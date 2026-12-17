@@ -57,7 +57,10 @@ const node = {
   filePath: 'src',
 } as const;
 
-function renderGraph(props: Parameters<typeof useSigma>[0] = {}) {
+function renderGraph(
+  props: Parameters<typeof useSigma>[0] = {},
+  sizes: { node?: number; edge?: number } = {},
+) {
   const ref = createRef<ReturnType<typeof useSigma>>();
   function Canvas() {
     const view = useSigma(props);
@@ -69,18 +72,55 @@ function renderGraph(props: Parameters<typeof useSigma>[0] = {}) {
   const view = ref.current;
   const camera = view?.sigmaRef.current?.getCamera();
   if (!view || !options || !camera) throw new Error('Sigma did not initialize');
-  return { view, graph, options, camera };
+
+  const nodeDisplay = (key: string, hidden = false, isHovered = false) => {
+    const attrs = { ...node, size: sizes.node ?? node.size, hidden };
+    const state = { ...itemState, isHovered, isDragged: false };
+    const data = evaluateNodeStyle(options.styles?.nodes, attrs, state, graphState, graph);
+    return { ...data, ...options.nodeReducer?.(key, data, attrs, state, graphState, graph) };
+  };
+  const edgeDisplay = (key: string, relationType = 'CALLS', isHierarchyEdge?: boolean) => {
+    const attrs = { relationType, isHierarchyEdge, size: sizes.edge ?? 2, color: node.color };
+    const state = { ...itemState, parallelIndex: 0, parallelCount: 1 };
+    const data = evaluateEdgeStyle(options.styles?.edges, attrs, state, graphState, graph);
+    return { ...data, ...options.edgeReducer?.(key, data, attrs, state, graphState, graph) };
+  };
+  return { view, graph, options, camera, nodeDisplay, edgeDisplay };
 }
 
 describe('Sigma graph rendering', () => {
+  it('preserves idle graph styles and only raises the hovered label', () => {
+    const { nodeDisplay, edgeDisplay } = renderGraph();
+    expect(nodeDisplay('a')).toMatchObject({
+      size: node.size,
+      color: node.color,
+      labelVisibility: 'auto',
+    });
+    expect(nodeDisplay('a', false, true)).toMatchObject({
+      size: node.size,
+      labelVisibility: 'visible',
+    });
+    expect(edgeDisplay('link')).toMatchObject({ color: node.color, size: 2, path: 'curved' });
+  });
+
+  it('keeps highlights visible when the input sizes are zero', () => {
+    const { graph, nodeDisplay, edgeDisplay } = renderGraph(
+      { highlightedNodeIds: new Set(['a', 'b']) },
+      { node: 0, edge: 0 },
+    );
+    graph.addNode('a', node);
+    graph.addNode('b', node);
+    graph.addEdgeWithKey('link', 'a', 'b');
+    expect(nodeDisplay('a').size).toBeCloseTo(12.8);
+    expect(edgeDisplay('link').size).toBe(3);
+  });
+
   it('keeps filtered nodes hidden and shows labels for hovered and highlighted nodes', () => {
-    const { graph, options, view } = renderGraph({ highlightedNodeIds: new Set(['match']) });
-    function display(key: string, hidden = false, isHovered = false) {
-      const attrs = { ...node, hidden };
-      const state = { ...itemState, isHovered, isDragged: false };
-      const data = evaluateNodeStyle(options.styles?.nodes, attrs, state, graphState, graph);
-      return { ...data, ...options.nodeReducer?.(key, data, attrs, state, graphState, graph) };
-    }
+    const {
+      nodeDisplay: display,
+      options,
+      view,
+    } = renderGraph({ highlightedNodeIds: new Set(['match']) });
     expect(options.settings?.itemSizesReference).toBe('screen');
     expect(display('match', true).visibility).toBe('hidden');
     expect(display('match')).toMatchObject({
@@ -89,7 +129,7 @@ describe('Sigma graph rendering', () => {
       labelPosition: 'above',
       color: '#06b6d4',
     });
-    expect(display('other').backdropVisibility).toBe('hidden');
+    expect(display('other')).toMatchObject({ backdropVisibility: 'hidden', size: 5 });
     expect(display('other', false, true)).toMatchObject({
       backdropVisibility: 'visible',
       backdropColor: '#12121c',
@@ -101,25 +141,73 @@ describe('Sigma graph rendering', () => {
     expect(display('match').labelVisibility).toBe('auto');
   });
 
+  it('prioritizes selection over blast radius and search highlights on both nodes and edges', () => {
+    const { graph, view, nodeDisplay, edgeDisplay } = renderGraph({
+      highlightedNodeIds: new Set(['a', 'c']),
+      blastRadiusNodeIds: new Set(['a', 'b']),
+    });
+    for (const id of ['a', 'b', 'c', 'd', 'e']) graph.addNode(id, node);
+    graph.addEdgeWithKey('both', 'a', 'b');
+    graph.addEdgeWithKey('mixed', 'b', 'c');
+    graph.addEdgeWithKey('one', 'c', 'd');
+    graph.addEdgeWithKey('neither', 'd', 'e');
+
+    expect(nodeDisplay('a')).toMatchObject({ color: '#ef4444', size: 18, zIndex: 3 });
+    expect(nodeDisplay('c')).toMatchObject({ color: '#06b6d4', size: 14 });
+    expect(nodeDisplay('d')).toMatchObject({ size: 4, zIndex: 0 });
+    expect(edgeDisplay('both')).toMatchObject({ color: '#ef4444', size: 6 });
+    expect(edgeDisplay('mixed')).toMatchObject({ color: '#06b6d4', size: 6 });
+    expect(edgeDisplay('one')).toMatchObject({ size: 1, zIndex: 1 });
+    expect(edgeDisplay('neither')).toMatchObject({ size: 0.2, zIndex: 0 });
+
+    act(() => view.setSelectedNode('b'));
+    expect(nodeDisplay('b')).toMatchObject({ color: node.color, size: 18, zIndex: 2 });
+    expect(nodeDisplay('a')).toMatchObject({ size: 13, zIndex: 1 });
+    expect(nodeDisplay('c')).toMatchObject({ size: 13, zIndex: 1 });
+    expect(nodeDisplay('d')).toMatchObject({ size: 6, zIndex: 0 });
+    expect(edgeDisplay('both')).toMatchObject({ size: 8, zIndex: 2 });
+    expect(edgeDisplay('mixed')).toMatchObject({ size: 8, zIndex: 2 });
+    expect(edgeDisplay('one')).toMatchObject({ size: 0.3, zIndex: 0 });
+  });
+
+  it('animates each effect above the selection and respects hidden nodes', () => {
+    vi.useFakeTimers();
+    const timing = { startTime: Date.now() - 100, duration: 800 };
+    const { nodeDisplay, view } = renderGraph({
+      animatedNodes: new Map([
+        ['a', { ...timing, type: 'pulse' }],
+        ['b', { ...timing, type: 'ripple' }],
+        ['c', { ...timing, type: 'glow' }],
+      ]),
+    });
+    act(() => view.setSelectedNode('a'));
+    expect(nodeDisplay('a', true).visibility).toBe('hidden');
+    expect(nodeDisplay('a')).toMatchObject({ color: '#06b6d4', size: 23, zIndex: 5 });
+    expect(nodeDisplay('b')).toMatchObject({ color: '#ef4444', size: 25, zIndex: 5 });
+    expect(nodeDisplay('c')).toMatchObject({ color: '#a855f7', size: 20, zIndex: 5 });
+    vi.setSystemTime(Date.now() + 200);
+    expect(nodeDisplay('a').size).toBe(15);
+    expect(nodeDisplay('b').color).toBe('#f87171');
+    expect(nodeDisplay('c').color).toBe('#c084fc');
+  });
+
   it.each([true, false])(
     'preserves curved edges and hierarchy styles with filtering %s',
     (filtered) => {
-      const { graph, options } = renderGraph({
+      const { edgeDisplay } = renderGraph({
         visibleEdgeTypes: filtered ? ['DEFINES', 'CONTAINS'] : undefined,
       });
-      function display(relationType: string, isHierarchyEdge: boolean) {
-        const attrs = { relationType, isHierarchyEdge, size: 2, color: '#336699' };
-        const state = { ...itemState, parallelIndex: 0, parallelCount: 1 };
-        const data = evaluateEdgeStyle(options.styles?.edges, attrs, state, graphState, graph);
-        return { ...data, ...options.edgeReducer?.('edge', data, attrs, state, graphState, graph) };
-      }
-      expect(display('CALLS', false).visibility).toBe(filtered ? 'hidden' : 'visible');
-      expect(display('HAS_METHOD', true)).toMatchObject({
+      expect(edgeDisplay('edge', 'CALLS', false).visibility).toBe(filtered ? 'hidden' : 'visible');
+      expect(edgeDisplay('edge', 'HAS_METHOD', true)).toMatchObject({
         visibility: 'visible',
         path: 'curved',
         size: 1,
       });
-      expect(display('HAS_PROPERTY', false)).toMatchObject({ visibility: 'visible', size: 2.4 });
+      expect(edgeDisplay('edge', 'HAS_PROPERTY', false)).toMatchObject({
+        visibility: 'visible',
+        size: 2.4,
+      });
+      expect(edgeDisplay('edge', 'DEFINES').size).toBe(2);
     },
   );
 
