@@ -44,6 +44,54 @@ const children = (node: Node | null | undefined): Node[] =>
   node?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
 const args = (node: Node): Node[] => children(node.childForFieldName('arguments'));
 
+/** A `const` declarator written directly at module scope (optionally exported). */
+function isModuleConst(declarator: Node): boolean {
+  const declaration = declarator.parent;
+  if (declaration?.type !== 'lexical_declaration' || declaration.children[0]?.type !== 'const')
+    return false;
+  const owner = declaration.parent;
+  return (
+    owner?.type === 'program' ||
+    (owner?.type === 'export_statement' && owner.parent?.type === 'program')
+  );
+}
+
+/** Whether a statement is erased at runtime (`import type …`, `export type … from`). */
+const typeOnlyStatement = (statement: Node): boolean =>
+  statement.children.some((child) => child.type === 'type');
+
+/**
+ * A read of a value that cannot change it: a member read, a call of it, `typeof`, a type position,
+ * or the declaration and re-export sites themselves. Anything else hands the value to code that may.
+ */
+function plainRead(node: Node): boolean {
+  const parent = node.parent;
+  if (!parent) return true;
+  switch (parent.type) {
+    case 'member_expression':
+    case 'subscript_expression':
+      return parent.childForFieldName('object')?.id === node.id;
+    case 'call_expression':
+      return parent.childForFieldName('function')?.id === node.id;
+    case 'new_expression':
+      return parent.childForFieldName('constructor')?.id === node.id;
+    case 'unary_expression':
+      return parent.children.some((child) => child.type === 'typeof');
+    case 'import_specifier':
+    case 'namespace_import':
+    case 'import_clause':
+    case 'export_specifier':
+    case 'type_query':
+    case 'nested_type_identifier':
+    case 'nested_identifier':
+      return true;
+    case 'variable_declarator':
+      return parent.childForFieldName('name')?.id === node.id;
+    default:
+      return false;
+  }
+}
+
 function literalPaths(node: Node | undefined): string[] | null {
   if (!node) return null;
   const value = plainString(node);
@@ -79,6 +127,18 @@ export function extractFrameworkRouteFacts(
     invocations: [],
   };
   const { bindingId, isGlobal, ambiguous } = lexical;
+  const moduleSources = new Set<string>();
+  let dynamicLoads = false;
+  /** Identifier reads that leave a plain member read, kept until import bindings are all known. */
+  const escapingReads: Node[] = [];
+  /** `require('…')` / `import('…')` results that leave a declaration or a member read. */
+  const escapingLoads: FrameworkExpression[] = [];
+  // A module-scope `const` that folds to a route path is published as a path value, classified as a
+  // registration reading the same constant in this file would classify it (#4111 follow-up).
+  const constPathOf = (value: Node | null | undefined): FrameworkPaths | null => {
+    const paths = value ? (constantPaths?.(value) ?? null) : null;
+    return paths && !Array.isArray(paths) && paths.express === 'throws' ? null : paths;
+  };
   // A literal is read as written, and the provider says which ones Express 5 rejects, so a literal
   // and the same text through a constant get the same judgment of the throw. A literal array is
   // rejected as a whole when one element is: the registration throws before it adds any.
@@ -234,6 +294,62 @@ export function extractFrameworkRouteFacts(
     const childFunction = LEXICAL_FUNCTION_TYPES.has(type) ? node : enclosingFunction;
     for (const child of children(node).reverse())
       nodes.push({ node: child, enclosingFunction: childFunction });
+    if ((type === 'identifier' || type === 'shorthand_property_identifier') && !plainRead(node))
+      escapingReads.push(node);
+    if (type === 'import_statement' && !typeOnlyStatement(node)) {
+      const source =
+        node.childForFieldName('source') ??
+        children(node)
+          .find((child) => child.type === 'import_require_clause')
+          ?.childForFieldName('source');
+      const specifier = source && plainString(source);
+      if (specifier !== null && specifier !== undefined) moduleSources.add(specifier);
+      // `createRequire` loads modules no specifier above names.
+      if (specifier === 'module' || specifier === 'node:module') dynamicLoads = true;
+    } else if (type === 'export_statement' && !typeOnlyStatement(node)) {
+      const source = node.childForFieldName('source');
+      const specifier = source && plainString(source);
+      if (specifier) moduleSources.add(specifier);
+    } else if (type === 'call_expression') {
+      const callee = node.childForFieldName('function');
+      const arguments_ = args(node);
+      const specifier = arguments_.length === 1 ? plainString(arguments_[0]) : null;
+      const loads =
+        callee?.type === 'import' ||
+        (callee?.type === 'identifier' && callee.text === 'require' && isGlobal(callee, 'require'));
+      if (loads && specifier) {
+        moduleSources.add(specifier);
+        // `import()` hands its namespace to a callback; a required value that is not bound or
+        // read through a member is handed on as well.
+        const parent = node.parent;
+        const bound =
+          parent?.type === 'variable_declarator' &&
+          parent.childForFieldName('value')?.id === node.id;
+        if (callee.type === 'import' || (!bound && !plainRead(node)))
+          escapingLoads.push({ kind: 'import', source: specifier, name: '*' });
+      } else if (loads) dynamicLoads = true;
+      else if (
+        (callee?.type === 'identifier' &&
+          ['eval', 'Function'].includes(callee.text) &&
+          isGlobal(callee, callee.text)) ||
+        (callee?.type === 'member_expression' &&
+          callee.childForFieldName('property')?.text === 'require')
+      )
+        dynamicLoads = true;
+    } else if (
+      type === 'new_expression' &&
+      node.childForFieldName('constructor')?.text === 'Function'
+    ) {
+      dynamicLoads = true;
+    }
+    if (
+      type === 'identifier' &&
+      node.text === 'require' &&
+      node.parent?.type !== 'call_expression' &&
+      isGlobal(node, 'require')
+    )
+      // `require` handed on as a value can load anything.
+      dynamicLoads = true;
     if (type === 'import_statement') {
       // ESM decomposition already carries precise aliases/type-only flags. CJS
       // imports are intentionally handled at their AST calls to guard require.
@@ -265,10 +381,18 @@ export function extractFrameworkRouteFacts(
       }
       // Only a named function can be called by name, so only it carries the
       // identity and parameters call-site forwarding needs.
+      const paths =
+        name?.type === 'identifier' && !enclosingFunction && isModuleConst(node)
+          ? constPathOf(value)
+          : null;
       if (name)
         bind(
           name,
-          value && FUNCTION_TYPES.includes(value.type) ? functionValue(value) : expression(value),
+          paths
+            ? { kind: 'path', paths }
+            : value && FUNCTION_TYPES.includes(value.type)
+              ? functionValue(value)
+              : expression(value),
         );
     } else if (type === 'function_declaration' || type === 'generator_function_declaration') {
       const name = node.childForFieldName('name');
@@ -481,6 +605,29 @@ export function extractFrameworkRouteFacts(
     if (cjsDefaultAssignments <= 1) facts.exports.push(...cjsExports);
   }
   facts.invalidBindings = [...invalid];
+  facts.moduleSources = [...moduleSources];
+  if (dynamicLoads) facts.dynamicLoads = true;
+  if (
+    cjsDefaultAssignments > 0 ||
+    cjsShortcutExports.length > 0 ||
+    cjsExports.length > 0 ||
+    cjsUnknownWrite ||
+    cjsShortcutDetached
+  )
+    facts.commonJsExports = true;
+  // Only an imported value can carry another module's namespace out of this file.
+  const importIds = new Set(
+    facts.bindings.filter(({ value }) => value.kind === 'import').map(({ id }) => id),
+  );
+  const escaped = new Set<string>();
+  for (const read of escapingReads) {
+    const id = bindingId(read, read.text, true);
+    if (id && importIds.has(id)) escaped.add(id);
+  }
+  facts.escapes = [
+    ...[...escaped].map((id): FrameworkExpression => ({ kind: 'binding', id })),
+    ...escapingLoads,
+  ];
   // A callee bound in this file to anything but a named function, an import or
   // an alias (a callback parameter such as `next(err)`, a local object) can
   // never reach a function registering on its parameters.
@@ -498,7 +645,7 @@ export function extractFrameworkRouteFacts(
     switch (value.kind) {
       case 'binding':
         return [...(valueKinds.get(value.id) ?? [])].some(
-          (kind) => kind !== 'handler' && kind !== 'unknown',
+          (kind) => kind !== 'handler' && kind !== 'unknown' && kind !== 'path',
         );
       case 'member':
         return allocatable(value.object);

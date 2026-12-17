@@ -2217,6 +2217,196 @@ function handler() {} function other() {}`);
   });
 });
 
+describe('a route path read from a constant another file declares', () => {
+  const SERVER = `import express from 'express'; const app = express();`;
+  const served = (sources: Record<string, string>) =>
+    composeFrameworkRoutePaths(resolve(sources))
+      .map(({ httpMethod, routePath }) => `${httpMethod} ${routePath}`)
+      .sort();
+
+  it.each([
+    [
+      { 'paths.ts': `export const USERS = '/users';` },
+      `import {USERS} from './paths'; app.get(USERS, h);`,
+    ],
+    [
+      { 'paths.ts': `export const USERS = '/users';` },
+      `import {USERS as U} from './paths'; app.get(U, h);`,
+    ],
+    [
+      { 'paths.ts': `export const USERS = '/users';` },
+      `import * as paths from './paths'; app.get(paths.USERS, h);`,
+    ],
+    [
+      { 'paths.ts': `const BASE = ''; export const USERS = \`\${BASE}/users\`;` },
+      `import {USERS} from './paths'; app.get(USERS, h);`,
+    ],
+    [
+      { 'paths.ts': `const USERS = '/users'; export { USERS as PATH };` },
+      `import {PATH} from './paths'; app.get(PATH, h);`,
+    ],
+    [
+      { 'paths.ts': `const USERS = '/users'; export default USERS;` },
+      `import USERS from './paths'; app.get(USERS, h);`,
+    ],
+    [
+      {
+        'paths.ts': `export const USERS = '/users';`,
+        'barrel.ts': `export { USERS as PATH } from './paths';`,
+      },
+      `import {PATH} from './barrel'; app.get(PATH, h);`,
+    ],
+    [
+      { 'paths.ts': `export const USERS = '/users';`, 'barrel.ts': `export * from './paths';` },
+      `import {USERS} from './barrel'; app.get(USERS, h);`,
+    ],
+    [
+      {
+        'paths.js': `export const USERS = '/users';`,
+        'log.ts': `import {USERS} from './paths'; console.log(USERS);`,
+      },
+      `import {USERS} from './paths'; app.get(USERS, h);`,
+    ],
+  ])('registers an imported module-scope const: %j / %s', (declared, registration) => {
+    expect(served({ ...declared, 'server.ts': `${SERVER} ${registration}` })).toEqual([
+      'GET /users',
+    ]);
+  });
+
+  it('mounts a router at an imported prefix, and a registration uses an imported route', () => {
+    expect(
+      served({
+        'paths.ts': `export const API = '/api'; export const ITEM = '/items/:id';`,
+        'server.ts': `${SERVER} import {API, ITEM} from './paths';
+          const router = express.Router(); router.get(ITEM, h); app.use(API, router);`,
+      }),
+    ).toEqual(['GET /api/items/:id']);
+  });
+
+  it('classifies an imported path for the receiving framework, as a same-file constant is', () => {
+    const paths = { 'paths.ts': `export const ITEM = '/items/:id?';` };
+    expect(
+      served({
+        ...paths,
+        'server.ts': `${SERVER} import {ITEM} from './paths'; app.get(ITEM, h);`,
+      }),
+    ).toEqual([]);
+    expect(
+      served({
+        ...paths,
+        'server.ts': `import {Hono} from 'hono'; import {ITEM} from './paths'; const app = new Hono(); app.get(ITEM, h);`,
+      }),
+    ).toEqual(['GET /items/:id?']);
+  });
+
+  it.each([
+    ['an import cycle', { 'paths.ts': `import './server'; export const USERS = '/users';` }],
+    [
+      'an indirect import cycle',
+      {
+        'paths.ts': `import { setup } from './setup'; export const USERS = '/users';`,
+        'setup.ts': `import './server'; export const setup = 1;`,
+      },
+    ],
+    [
+      'an unresolved relative import',
+      { 'paths.ts': `import './missing'; export const USERS = '/users';` },
+    ],
+    ['a dynamic require', { 'paths.ts': `require(name); export const USERS = '/users';` }],
+    ['a dynamic import', { 'paths.ts': `import(name); export const USERS = '/users';` }],
+    [
+      'createRequire',
+      { 'paths.ts': `import { createRequire } from 'node:module'; export const USERS = '/users';` },
+    ],
+    ['eval', { 'paths.ts': `eval(code); export const USERS = '/users';` }],
+    ['an export let', { 'paths.ts': `export let USERS = '/users';` }],
+    ['a CommonJS module', { 'paths.ts': `const USERS = '/users'; module.exports = { USERS };` }],
+    [
+      'a CommonJS export alongside',
+      { 'paths.ts': `export const USERS = '/users'; exports.extra = 1;` },
+    ],
+    [
+      'conflicting stars',
+      {
+        'one.ts': `export const USERS = '/users';`,
+        'two.ts': `export const USERS = '/people';`,
+        'paths.ts': `export * from './one'; export * from './two';`,
+      },
+    ],
+    [
+      'a namespace written by another module',
+      {
+        'paths.js': `export const USERS = '/users';`,
+        'patch.js': `import * as ns from './paths'; ns.USERS = '/evil';`,
+      },
+    ],
+    [
+      'a namespace handed to a call',
+      {
+        'paths.ts': `export const USERS = '/users';`,
+        'patch.ts': `import * as ns from './paths'; Object.assign(ns, { USERS: '/evil' });`,
+      },
+    ],
+    [
+      'a namespace aliased',
+      {
+        'paths.ts': `export const USERS = '/users';`,
+        'patch.ts': `import * as ns from './paths'; const alias = ns; mutate(alias);`,
+      },
+    ],
+    [
+      'a required module handed to a call',
+      { 'paths.ts': `export const USERS = '/users';`, 'patch.js': `patch(require('./paths'));` },
+    ],
+    [
+      'a required module written',
+      {
+        'paths.ts': `export const USERS = '/users';`,
+        'patch.js': `require('./paths').USERS = '/evil';`,
+      },
+    ],
+    [
+      'a barrel whose namespace escapes',
+      {
+        'one.ts': `export const USERS = '/users';`,
+        'paths.ts': `export * from './one';`,
+        'patch.ts': `import * as ns from './paths'; Object.assign(ns, { USERS: '/evil' });`,
+      },
+    ],
+  ])('withholds an imported path behind %s', (_, declared) => {
+    expect(
+      served({
+        ...declared,
+        'server.ts': `${SERVER} import {USERS} from './paths'; app.get(USERS, h);`,
+      }),
+    ).toEqual([]);
+  });
+
+  it.each([
+    `const {USERS} = require('./paths'); app.get(USERS, h);`,
+    `const paths = require('./paths'); app.get(paths.USERS, h);`,
+    `function mount(USERS) { app.get(USERS, h); } import {USERS} from './paths';`,
+    `import type {USERS} from './paths'; app.get(USERS, h);`,
+  ])('reads only an ES import of the constant at the registration: %s', (registration) => {
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'server.ts': `${SERVER} ${registration}`,
+      }),
+    ).toEqual([]);
+  });
+
+  it('leaves same-file constants and unrelated resolution unchanged', () => {
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'server.ts': `${SERVER} import {USERS} from './paths'; const LOCAL = '/local';
+          app.get(LOCAL, h); app.use(USERS); app.get(USERS);`,
+      }),
+    ).toEqual(['GET /local']);
+  });
+});
+
 // The predicate that says which paths Express 5 refuses is proved against the registration itself:
 // every path of a generated sample is registered on the installed Express (`createApp().get`), and
 // the predicate must say "throws" exactly when the registration throws.

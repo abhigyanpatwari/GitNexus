@@ -59,7 +59,32 @@ type Value =
   | { kind: 'instance'; allocation: FrameworkAllocation }
   | { kind: 'builder'; receiverId: string; paths: string[] }
   | { kind: 'array'; elements: (Value | undefined)[] }
-  | { kind: 'handler'; fn?: string };
+  | { kind: 'handler'; fn?: string }
+  /**
+   * A module-scope constant's route path, with every file it was read through. A registration in
+   * another file takes it only once each of those files has settled before the registration runs.
+   */
+  | { kind: 'path'; paths: FrameworkPaths; files: string[] };
+
+/** A value read through `filePath` as well: the path must be settled there too. */
+const through = (value: Value | undefined, filePath: string): Value | undefined =>
+  value?.kind === 'path' && !value.files.includes(filePath)
+    ? { ...value, files: [...value.files, filePath] }
+    : value;
+
+/** Route paths are visible only to the registration that asks for one. */
+const withoutPaths = (value: Value | undefined): Value | undefined =>
+  value?.kind === 'path'
+    ? undefined
+    : value?.kind === 'array'
+      ? { kind: 'array', elements: value.elements.map(withoutPaths) }
+      : value;
+
+/** A specifier that names a file of this repository, or may, when it does not resolve. */
+const LOCAL_SPECIFIER = /^(?:\.|\/|@\/|~\/|#)/;
+/** A JavaScript or TypeScript module, which can import further modules when it runs. */
+const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?|vue|svelte|astro)$/i;
+const MAX_REACH = 10_000;
 
 /** The paths a call registers or mounts, or `null` or `undefined` when the registration is withheld. */
 function instanceCallPaths(
@@ -103,6 +128,8 @@ const keyOf = (value: Value): string => {
       return `array:${value.elements.map((element) => element && keyOf(element)).join(',')}`;
     case 'handler':
       return `handler:${value.fn ?? ''}`;
+    case 'path':
+      return `path:${JSON.stringify(value.paths)}:${value.files.join('\0')}`;
   }
 };
 
@@ -126,14 +153,19 @@ export function resolveFrameworkRouteFacts(
   let remainingSteps = MAX_RESOLUTION_STEPS;
   const invalidValues = new Set<string>();
   const moduleTargets = new Map<string, readonly string[]>();
-  const targetFor = (filePath: string, source: string): string | undefined => {
+  const targetsOf = (filePath: string, source: string): readonly string[] => {
     const key = `${filePath}\0${source}`;
     if (!moduleTargets.has(key)) {
       moduleTargets.set(key, [...new Set(resolveImportTargets(filePath, source))]);
     }
-    const targets = moduleTargets.get(key)!;
+    return moduleTargets.get(key)!;
+  };
+  const targetFor = (filePath: string, source: string): string | undefined => {
+    const targets = targetsOf(filePath, source);
     return targets.length === 1 && byFile.has(targets[0]) ? targets[0] : undefined;
   };
+  /** Set while a registration evaluates its own path argument; see `withoutPaths`. */
+  let allowPaths = false;
   // Which names a file can publish, directly or through `export *`. `opaque`: some star
   // source is unresolved, or the chain is deeper than the resolver explores, so it may
   // publish anything and lookups walk it under the usual bounds. `null`: the file
@@ -248,11 +280,16 @@ export function resolveFrameworkRouteFacts(
     const first = candidates[0].value;
     return {
       found: true,
-      value:
+      // A path published through `export *` is read through this barrel as well.
+      value: through(
         first &&
-        candidates.every((candidate) => candidate.value && keyOf(candidate.value) === keyOf(first))
+          candidates.every(
+            (candidate) => candidate.value && keyOf(candidate.value) === keyOf(first),
+          )
           ? first
           : undefined,
+        filePath,
+      ),
     };
   };
   const imported = (
@@ -315,17 +352,25 @@ export function resolveFrameworkRouteFacts(
         return undefined;
       case 'handler':
         return { kind: 'handler', ...(expression.fn ? { fn: expression.fn } : {}) };
-      case 'array':
-        return {
+      case 'path':
+        value = { kind: 'path', paths: expression.paths, files: [] };
+        break;
+      case 'array': {
+        const array: Value = {
           kind: 'array',
           elements: expression.elements.map((element) =>
             evaluate(element, filePath, visiting, depth + 1),
           ),
         };
+        return depth === 0 && !allowPaths ? withoutPaths(array) : array;
+      }
       case 'binding': {
         if (invalidBindings.has(expression.id) || visiting.has(expression.id)) return undefined;
         const cached = cache.get(expression.id);
-        if (cached) return invalidValues.has(keyOf(cached)) ? undefined : cached;
+        if (cached) {
+          value = cached;
+          break;
+        }
         const binding = bindings.get(expression.id);
         if (!binding || binding.values.length !== 1) return undefined;
         value = evaluate(
@@ -397,7 +442,10 @@ export function resolveFrameworkRouteFacts(
         }
       }
     }
-    return value && remainingSteps > 0 && !invalidValues.has(keyOf(value)) ? value : undefined;
+    value = through(value, filePath);
+    const result =
+      value && remainingSteps > 0 && !invalidValues.has(keyOf(value)) ? value : undefined;
+    return depth === 0 && !allowPaths ? withoutPaths(result) : result;
   };
 
   const flatten = (value: Value | undefined): (Value | undefined)[] =>
@@ -535,6 +583,106 @@ export function resolveFrameworkRouteFacts(
     });
   };
 
+  // Cross-file route constants (#4111 follow-up). A registration may read a module-scope constant
+  // another file declares, through an ES import, only when that file (and every file the value is
+  // re-exported through) has run to completion before the registration's file runs: none of them
+  // can reach the importer again (an import cycle), load a module no specifier names, or publish
+  // through CommonJS, and no code can write to their module namespace.
+  /** Files whose exports some code may rewrite: a mutated or escaping namespace or `require` result. */
+  let poisonedFiles: Set<string> | undefined;
+  const poisoned = (): ReadonlySet<string> => {
+    if (poisonedFiles) return poisonedFiles;
+    const found = new Set<string>();
+    // The module namespace an expression is rooted in, through aliases and members. A named import
+    // is a value, not the namespace: passing a path constant to a call writes nothing.
+    const roots = (expression: FrameworkExpression, filePath: string, depth: number): void => {
+      if (depth > MAX_RESOLUTION_DEPTH) return;
+      if (expression.kind === 'import') {
+        if (!NAMESPACE_NAMES.has(expression.name)) return;
+        for (const target of targetsOf(filePath, expression.source)) found.add(target);
+      } else if (expression.kind === 'member') roots(expression.object, filePath, depth + 1);
+      else if (expression.kind === 'binding') {
+        const binding = bindings.get(expression.id);
+        if (binding) for (const value of binding.values) roots(value, binding.filePath, depth + 1);
+      }
+    };
+    for (const file of files)
+      for (const expression of [...file.mutations, ...(file.escapes ?? [])]) {
+        roots(expression, file.filePath, 0);
+        const value = evaluate(expression, file.filePath);
+        if (value?.kind === 'module') found.add(value.filePath);
+      }
+    poisonedFiles = found;
+    return found;
+  };
+  /** Every file a module's evaluation can run, or `opaque` when that is not known. */
+  const reaches = new Map<string, { files: ReadonlySet<string>; opaque: boolean }>();
+  const reachOf = (start: string) => {
+    const known = reaches.get(start);
+    if (known) return known;
+    const seen = new Set([start]);
+    const pending = [start];
+    let opaque = false;
+    for (
+      let filePath = pending.pop();
+      filePath !== undefined && !opaque;
+      filePath = pending.pop()
+    ) {
+      const file = byFile.get(filePath);
+      if (!file) {
+        opaque = SCRIPT_FILE.test(filePath);
+        continue;
+      }
+      if (!file.moduleSources || file.dynamicLoads) opaque = true;
+      for (const source of file.moduleSources ?? []) {
+        const targets = targetsOf(filePath, source);
+        if (targets.length > 1 || (!targets.length && LOCAL_SPECIFIER.test(source))) opaque = true;
+        for (const target of targets)
+          if (!seen.has(target)) {
+            seen.add(target);
+            pending.push(target);
+          }
+      }
+      if (seen.size > MAX_REACH) opaque = true;
+    }
+    const reach = { files: seen, opaque };
+    reaches.set(start, reach);
+    return reach;
+  };
+  const settledBefore = (filePath: string, importer: string): boolean => {
+    if (filePath === importer) return true;
+    const file = byFile.get(filePath);
+    if (!file?.moduleSources || file.commonJsExports) return false;
+    if (invalidValues.has(`module:${filePath}`) || poisoned().has(filePath)) return false;
+    const reach = reachOf(filePath);
+    return !reach.opaque && !reach.files.has(importer);
+  };
+  /** Whether a path argument reads an ES import: a named or default binding, or a namespace member. */
+  const readsEsImport = (expression: FrameworkExpression | undefined): boolean => {
+    const namespaceMember = expression?.kind === 'member';
+    const root = namespaceMember ? expression.object : expression;
+    if (root?.kind !== 'binding' || invalidBindings.has(root.id)) return false;
+    const values = bindings.get(root.id)?.values;
+    if (values?.length !== 1 || values[0].kind !== 'import') return false;
+    const { name } = values[0];
+    return namespaceMember ? name === '*' : !NAMESPACE_NAMES.has(name);
+  };
+  /** The path a registration reads from another file's constant, when it is settled. */
+  const importedPaths = (call: FrameworkCallFact, filePath: string): FrameworkPaths | null => {
+    if (call.paths || !(VERBS.has(call.method) || call.method === 'use')) return call.paths;
+    if (call.arguments.length < 2 || !readsEsImport(call.arguments[0])) return null;
+    allowPaths = true;
+    let value: Value | undefined;
+    try {
+      value = evaluate(call.arguments[0], filePath);
+    } finally {
+      allowPaths = false;
+    }
+    return value?.kind === 'path' && value.files.every((file) => settledBefore(file, filePath))
+      ? value.paths
+      : null;
+  };
+
   const result: ResolvedFrameworkRoutes = { allocations: [], registrations: [], mounts: [] };
   for (const file of files) {
     for (const binding of file.bindings)
@@ -543,7 +691,7 @@ export function resolveFrameworkRouteFacts(
       for (const target of forwardedTargets(call, file.filePath) ?? [
         {
           receiver: evaluate(call.receiver, file.filePath),
-          paths: call.paths,
+          paths: importedPaths(call, file.filePath),
           argument: (expression: FrameworkExpression) => evaluate(expression, file.filePath),
         },
       ])
