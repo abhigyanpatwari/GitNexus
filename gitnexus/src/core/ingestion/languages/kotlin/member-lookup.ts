@@ -700,6 +700,11 @@ function selectOrdinaryMember(
   const result = select(methods, site);
   // Shared dispatch would consider the member extensions again.
   if (excludedExtensions || result.kind === 'inapplicable') return result;
+  // An index site (#4461) must keep the selected `get` here: the compound
+  // receiver's subscript path calls this resolver with an explicit receiver
+  // and would otherwise bail out to shared dispatch, which never runs for
+  // synthetic index forms.
+  if (site.callForm === 'index') return inherited ? undefined : result;
   if (inherited) return;
   // An implicit extension receiver has no lexical class to dispatch
   // through. Named arguments and lambdas also depend on this overload set.

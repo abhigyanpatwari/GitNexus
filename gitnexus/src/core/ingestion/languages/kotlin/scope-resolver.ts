@@ -15,7 +15,7 @@ import {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { kotlinContainerElementType, kotlinIterableBases } from './captures.js';
-import { normalizeKotlinType } from './interpret.js';
+import { kotlinIndexedTypeName, normalizeKotlinType } from './interpret.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
@@ -204,9 +204,13 @@ export const kotlinScopeResolver: ScopeResolver = {
   // Uses the written arguments of `List<User>` or `Map<String, User>` to
   // select the element at the index site. `undefined` means "not
   // a container", so an `operator fun get` class does not fold `cache[k]` onto
-  // `Cache` itself.
+  // `Cache` itself. An index on a type the program declares (its own
+  // `List<T>`) reads that type's `get`, never the spelling's type arguments
+  // (#4461).
   elementTypeOf: kotlinElementType,
   indexValidationElementType: kotlinIndexValidationElementType,
+  indexedTypeName: kotlinIndexedTypeName,
+  subscriptMemberName: 'get',
 
   isStaticOnly: isKotlinStaticOnly,
 

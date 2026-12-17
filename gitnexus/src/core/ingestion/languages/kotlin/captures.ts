@@ -7,7 +7,7 @@ import { kotlinIndexValues, simpleValue } from './index-values.js';
 import { captureLambdaType, setKotlinLambdaFacts, type KotlinLambdaFacts } from './lambda-types.js';
 import {
   collectKotlinClassifier,
-  kotlinCompanionReturnType,
+  kotlinDeclaredReturnType,
   setKotlinClassifierEntries,
   type KotlinClassifierEntry,
 } from './classifier-factories.js';
@@ -556,7 +556,10 @@ export function emitKotlinScopeCaptures(
       if (fnNode !== null) {
         captureExtensionConstraints(grouped, fnNode);
         const name = groupedNodes['@declaration.name'];
-        const result = kotlinCompanionReturnType(fnNode);
+        // Record the written return type on the declaration so an index on a
+        // program-declared container can read `get`'s element (#4461), matching
+        // how Swift attaches subscript return types for the same path.
+        const result = kotlinDeclaredReturnType(fnNode);
         if (result)
           grouped['@declaration.return-type'] = syntheticCapture(
             '@declaration.return-type',

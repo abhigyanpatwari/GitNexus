@@ -114,6 +114,11 @@ export function kotlinCompanionReturnType(fn: SyntaxNode) {
     return kotlinMethodConfig.extractReturnType?.(fn);
 }
 
+/** Explicit return annotation on a function declaration, when present. */
+export function kotlinDeclaredReturnType(fn: SyntaxNode): string | undefined {
+  return kotlinCompanionReturnType(fn) ?? kotlinMethodConfig.extractReturnType?.(fn);
+}
+
 function companionArities(body: SyntaxNode | undefined): ConstructorArity[] | undefined {
   const companion = body?.namedChildren.find((child) => child.type === 'companion_object');
   // Inherited or delegated invoke signatures need information from other classes.

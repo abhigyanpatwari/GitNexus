@@ -1,5 +1,7 @@
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
-import { syntaxOffsets } from '../../utils/type-parameters.js';
+import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
+import { canonicalName } from './identifiers.js';
+import { kotlinNominalType } from './nullable-heritage.js';
 
 export function interpretKotlinImport(captures: CaptureMatch): ParsedImport | null {
   const kind = captures['@import.kind']?.text;
@@ -108,4 +110,51 @@ function classifierEnd(type: string): number | undefined {
   }
   // An owner may have callback arguments even when the final class has none.
   return hasArguments ? end : type.length;
+}
+
+/**
+ * `indexedTypeName` for Kotlin (#4461): the type a container spelling names, so
+ * the index step can check whether the program declares that type itself.
+ * `List<User>` (or `List<User>?`, or a bare `List`) → `List`; `pkg.List<User>`
+ * → `pkg.List`. Undefined for a name qualified by the standard library
+ * (`kotlin.List`, `kotlin.collections.List`) — those cannot be taken over.
+ */
+export function kotlinIndexedTypeName(type: string): string | undefined {
+  let container = withoutTypeComments(type).trim();
+  while (container.endsWith('?')) container = container.slice(0, -1).trim();
+  if (kotlinNominalType(container) === null) return undefined;
+  const end = classifierEnd(container);
+  if (end === undefined) return undefined;
+  const head = container.slice(0, end).trim();
+  if (!head || kotlinNominalType(head) === null) return undefined;
+  const parts = splitKotlinTypePath(head);
+  if (parts === undefined || parts[0] === 'kotlin') return undefined;
+  return parts.map(canonicalName).join('.');
+}
+
+/** Split a classifier path on depth-0 dots; keep backtick names whole. */
+function splitKotlinTypePath(head: string): string[] | undefined {
+  const parts: string[] = [];
+  let start = 0;
+  let i = 0;
+  while (i < head.length) {
+    const ch = head[i];
+    if (ch === '`') {
+      const close = head.indexOf('`', i + 1);
+      if (close < 0) return undefined;
+      i = close + 1;
+      continue;
+    }
+    if (ch === '.') {
+      const part = head.slice(start, i).trim();
+      if (!part) return undefined;
+      parts.push(part);
+      start = i + 1;
+    }
+    i++;
+  }
+  const last = head.slice(start).trim();
+  if (!last) return undefined;
+  parts.push(last);
+  return parts;
 }
