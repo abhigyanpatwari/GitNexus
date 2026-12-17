@@ -700,7 +700,7 @@ describe('gitnexus review-agent workflow security contract', () => {
     }
 
     const expectedClaudeAction =
-      'anthropics/claude-code-action/base-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412';
+      'anthropics/claude-code-action/base-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f';
     for (const id of ['claude', 'claude-repair']) {
       const step = workflowDocument.jobs?.analyze?.steps?.find((candidate) => candidate.id === id);
       expect(step?.uses, id).toBe(expectedClaudeAction);
