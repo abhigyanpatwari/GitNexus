@@ -118,7 +118,14 @@ export const goScopeResolver: ScopeResolver = {
   hoistedTypeBindingsRequireOwner: true,
   propagatesReturnTypesAcrossImports: true,
   allowGlobalFreeCallFallback: true,
-  isGlobalNameFallbackPlausible: goIsGlobalNameFallbackPlausible,
+  isGlobalNameFallbackPlausible: (ctx) => {
+    const declaringPath = ctx.candidate.filePath;
+    const declaring =
+      declaringPath === ctx.callerParsed.filePath
+        ? ctx.callerParsed
+        : ctx.parsedFileOf(declaringPath);
+    return goIsGlobalNameFallbackPlausible(ctx, declaring);
+  },
   isNamespaceMemberVisible: goIsNamespaceMemberVisible,
 
   populateNamespaceSiblings: (files, indexes, ctx) => {

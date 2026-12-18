@@ -71,13 +71,15 @@ export function goSimpleName(candidate: SymbolDefinition): string {
   return dot === -1 ? qualified : qualified.slice(dot + 1);
 }
 
-export function goIsGlobalNameFallbackPlausible(ctx: {
-  readonly sourceTextOf?: (filePath: string) => string | undefined;
-  readonly parsedFileOf?: (filePath: string) => ParsedFile | undefined;
-  readonly callerParsed: ParsedFile;
-  readonly candidate: SymbolDefinition;
-  readonly site?: { readonly rawQualifiedName?: string };
-}): boolean {
+export function goIsGlobalNameFallbackPlausible(
+  ctx: {
+    readonly sourceTextOf?: (filePath: string) => string | undefined;
+    readonly callerParsed: ParsedFile;
+    readonly candidate: SymbolDefinition;
+    readonly site?: { readonly rawQualifiedName?: string };
+  },
+  declaring?: ParsedFile,
+): boolean {
   // A PATH-QUALIFIED call (`pkg.Export()`) reached this tier because the
   // qualifier could not be followed. Qualification removes the bare-name
   // "only a dot import introduces this identifier" rule — not export or
@@ -85,7 +87,6 @@ export function goIsGlobalNameFallbackPlausible(ctx: {
   const isPackageQualified = ctx.site?.rawQualifiedName !== undefined;
   // Methods require a receiver, even within their own package or a dot import.
   if (ctx.candidate.type === 'Method' || ctx.candidate.qualifiedName?.includes('.')) return false;
-  const declaring = ctx.parsedFileOf?.(ctx.candidate.filePath);
   if (declaring !== undefined && isGoFunctionLocal(declaring, ctx.candidate)) return false;
   const callerDir = directoryOf(ctx.callerParsed.filePath);
   const candidateDir = directoryOf(ctx.candidate.filePath);

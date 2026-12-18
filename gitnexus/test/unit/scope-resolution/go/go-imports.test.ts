@@ -43,6 +43,12 @@ describe('Go import decomposition', () => {
     ['"github.com/nats-io/nats.go"', 'nats'],
     ['"github.com/mattn/go-sqlite3"', 'sqlite3'],
     ['"example.com/go-yaml/v2"', 'yaml'],
+    ['"example.com/123abc"', ''],
+    ['"example.com/go-123abc/v2"', ''],
+    ['"example.com/٣abc"', ''],
+    ['"example.com/_v3"', '_v3'],
+    ['"example.com/δ3"', 'δ3'],
+    ['pkg "example.com/123abc"', 'pkg'],
   ])('uses the same package qualifier for %s as route extraction', (spec, expected) => {
     const matches = parseThenSplit(`import ${spec}`);
     expect(matches[0]['@import.name']?.text).toBe(expected);
@@ -125,6 +131,7 @@ describe('Go import binding names', () => {
   it.each([
     ['"example.com/app/api/v2"', 'v2'],
     ['"example.com/app/storage"', 'endpoints'],
+    ['"example.com/app/123abc"', 'endpoints'],
     ['alias "example.com/app/storage"', 'alias'],
     ['storage "example.com/app/storage"', 'storage'],
   ])('resolves %s from the package clause while preserving aliases', (spec, expected) => {
