@@ -153,6 +153,11 @@ definition in the [dispatch fixture](../../gitnexus/test/fixtures/compiler-confo
 nested `dispatch` call the local `deliver`. `standard` calls the global definition.
 These observations cover the executed paths only.
 
+For shared workers, the [fixture ownership tests](../../gitnexus/tools/compiler-conformance/fixture-ownership.test.mjs)
+cover helpers called with several R project names, `Object.keys(...).map(helper)`
+and `it.each(Object.entries(...))`. Project names used only as labels do not
+count as fixture reads.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/r/) and its
   [scope resolver](../../gitnexus/src/core/ingestion/languages/r/scope-resolver.ts).
 - [Receiver corpus](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-receiver-corpus.test.ts)

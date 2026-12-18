@@ -106,11 +106,12 @@ test('recognizes both paths in a real filesystem rename', () => {
     import { rename as move } from 'node:fs/promises';
     fs.renameSync('fixtures/java/Source.java', 'archive');
     move('temporary', 'Moved.java');
+    move('Before.java', 'After.java');
     function example(fs) { fs.renameSync('Virtual.java', 'other'); }
   `);
   assert.deepEqual(
     uses.map(({ path }) => path),
-    ['fixtures/java/Source.java', 'Moved.java'],
+    ['fixtures/java/Source.java', 'Moved.java', 'Before.java', 'After.java'],
   );
 });
 
@@ -548,13 +549,29 @@ test('ties R projects to the parameter used by a dynamic fixture path', () => {
   `;
   assert.deepEqual(fixtureUses('r', source, suite), []);
   const worker = `
-    const counts = { 'r-namespace-imports': 2 };
-    it.each(Object.entries(counts))('worker', (fixture, count) => path.join(FIXTURES, fixture));
+    const load = (fixture) => path.join(FIXTURES, fixture);
+    const counts = {
+      'r-namespace-imports': 2,
+      'rust-methods': 1,
+      'r-no-such-project': 4,
+      'r-package-layout': 3,
+    };
   `;
-  assert.deepEqual(
-    fixtureUses('r', source + worker, suite).map(({ path }) => path),
-    ['fixtures/lang-resolution/r-namespace-imports'],
-  );
+  const shadowed = 'function check(Object) { Object.keys(counts).map(load); }';
+  assert.deepEqual(fixtureUses('r', source + worker + shadowed, suite), []);
+  for (const selection of [
+    "it.each(Object.entries(counts))('worker', (fixture, count) => path.join(FIXTURES, fixture));",
+    'Object.keys(counts).map(load);',
+    "const selected = { ...counts, 'r-package-layout': 1 } as const; Object.keys(selected).map(load);",
+    "it.each(Object.entries({ ...counts }))('inline', (fixture) => path.join(FIXTURES, fixture));",
+    "load('r-namespace-imports'); load('r-package-layout'); load('r-namespace-imports');",
+  ]) {
+    assert.deepEqual(
+      fixtureUses('r', source + worker + selection, suite).map(({ path }) => path),
+      ['fixtures/lang-resolution/r-namespace-imports', 'fixtures/lang-resolution/r-package-layout'],
+      selection,
+    );
+  }
 });
 
 test('guards direct Ruby capture input and leaves the performance tripwire independent', () => {

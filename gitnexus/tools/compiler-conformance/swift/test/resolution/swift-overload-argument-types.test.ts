@@ -82,6 +82,22 @@ interface Fixture {
 }
 
 const FIXTURES: Readonly<Record<string, Fixture>> = {
+  moduleName: {
+    title: 'an import path does not shadow a project type of the same name',
+    files: {
+      'Input.swift': `import Foundation
+struct Foundation {}
+struct Packet {}
+struct Sink {
+    func send(_ value: Foundation) {}
+    func send(_ value: Packet) {}
+}
+func use(sink: Sink) { sink.send(Foundation()) }
+`,
+    },
+    picks: [['use', 'send', 'Function:Input.swift:Sink.send#1~Foundation', 'Input.swift#5']],
+    declines: [],
+  },
   inheritedLabels: {
     title: 'only inherited methods with compatible labels compete',
     files: {

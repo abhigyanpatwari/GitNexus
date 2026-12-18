@@ -91,7 +91,9 @@ func useSibling() { 𐐀other() }
 func useType() { _ = 𐐀Model() }
 func useFrom() { 𐐀choose(from: 1) }
 func useTo() { 𐐀choose(to: 1) }
+#if true
 func 𐐀act() {}
+#endif
 class 𐐀Model {}
 `,
     'Sibling.swift': `func 𐐀other() {}

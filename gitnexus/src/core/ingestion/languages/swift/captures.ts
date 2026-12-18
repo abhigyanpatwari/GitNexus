@@ -630,6 +630,8 @@ function prepareSwiftCall(
 
 // A file can call its free functions before they are declared. Inspect only
 // top-level declarations here so a method on another type cannot hide an init.
+// The Swift grammar emits top-level #if directives and their declarations
+// as siblings, including when the directives are nested.
 function swiftFileFunctions(root: SyntaxNode): ReadonlySet<string> {
   const names = new Set<string>();
   for (const node of root.namedChildren) {

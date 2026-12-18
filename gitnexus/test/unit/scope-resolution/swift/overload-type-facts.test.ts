@@ -140,11 +140,37 @@ describe.skipIf(!swiftAvailable)('Swift overload type facts (#4571)', () => {
     expect(facts.macros).toBeUndefined();
   });
 
+  it('distinguishes import paths and compilation conditions from declarations', () => {
+    const imports = [
+      'import Foundation',
+      'import class Kit.Widget',
+      '@testable import `Other`.Tools',
+    ];
+    const source = [
+      ...imports,
+      '#if canImport(Kit.Tools)',
+      '#endif',
+      'struct Widget {}',
+      'struct Tools {}',
+    ];
+    const facts = factsOf(source.join('\n'));
+    expect(facts.imports).toEqual(imports);
+    expect(facts.names).toEqual([
+      ['Tools', 1],
+      ['Widget', 1],
+    ]);
+  });
+
   it('keeps uppercase functions in the free call channel and marks type initializers', () => {
     const source = `func use() { 𐐀act(); Mark(); _ = 𐐀Model() }
 func 𐐀act() {}
+#if compiler(>=5.0)
+#if true
 func Mark() {}
+#endif
+#endif
 class 𐐀Model {}
+class Other { func 𐐀Model() {} }
 `;
     const calls = emitSwiftScopeCaptures(source, 'Uppercase.swift').flatMap((match) => {
       const kind = match['@reference.call.free'] ?? match['@reference.call.constructor'];
@@ -585,12 +611,12 @@ func t(s: Sink) { #expect(s.take(LogA(), 1) == 0); _ = s.take(LogA(), 1) }`);
   });
 
   it('records only names and type facts for a file with a parse error', () => {
-    const broken = factsOf('class Kept {}\nclass Lost: {\n');
+    const broken = factsOf('class Kept {}\nimport Kit.Tools\nclass Lost: {\n');
     expect(broken.incomplete).toBe(true);
     expect(Object.fromEntries(broken.names)).toEqual({ Kept: 1, Lost: 1 });
     expect(broken.nominals).toEqual([{ name: 'Kept', kind: 'class', line: 1 }]);
     // It may declare any name it mentions, as a member of any type.
-    expect(broken.hidden).toEqual(['Kept', 'Lost']);
+    expect(broken.hidden).toEqual(['Kept', 'Kit', 'Lost', 'Tools']);
     expect(facts.hidden).toBeUndefined();
     // A MISSING token is a parse error too.
     const unclosed = factsOf(

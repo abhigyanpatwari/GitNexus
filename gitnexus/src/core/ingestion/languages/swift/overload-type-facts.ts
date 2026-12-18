@@ -944,10 +944,17 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
   }
 
   function visitIdentifier(parent: string) {
+    if (incomplete) hidden.add(canonicalName(cursor.nodeText));
+    // The grammar puts each import path segment under an identifier.
+    // Neither these segments nor #if conditions introduce declarations.
+    if (
+      parent === 'directive' ||
+      (parent === 'identifier' && types[depth - 2] === 'import_declaration')
+    )
+      return;
     if (!REFERENCE_PARENTS.has(parent) && startsUpper()) declare(canonicalName(cursor.nodeText));
     if (region && !NON_BINDING_PARENTS.has(parent))
       recordBinding(region, canonicalName(cursor.nodeText));
-    if (incomplete) hidden.add(canonicalName(cursor.nodeText));
   }
 
   function visitError(node: SyntaxNode) {

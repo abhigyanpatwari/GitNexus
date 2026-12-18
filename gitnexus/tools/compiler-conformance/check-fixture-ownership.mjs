@@ -334,29 +334,31 @@ function literal(node, bindings, seen = new Set()) {
   }
 }
 
-function sourceMapFixture(node, bindings, matchesFile, seen = new Set()) {
-  if (!node) return '';
+// Both source maps and parameterized project tables can wrap or spread local
+// objects. Resolve their keys in the binding's scope without evaluating values.
+function* fixtureKeys(node, bindings, seen = new Set()) {
+  if (!node) return;
   if (node.type === 'Identifier' && !seen.has(node.name)) {
     const init = bindingFor(bindings, node)?.path;
-    return init
-      ? sourceMapFixture(init.node, init.scope, matchesFile, new Set([...seen, node.name]))
-      : '';
+    if (init) yield* fixtureKeys(init.node, init.scope, new Set([...seen, node.name]));
+    return;
   }
-  if (node.type === 'TSAsExpression' || node.type === 'TSSatisfiesExpression')
-    return sourceMapFixture(node.expression, bindings, matchesFile, seen);
-  if (node.type !== 'ObjectExpression') return '';
+  if (node.type === 'TSAsExpression' || node.type === 'TSSatisfiesExpression') {
+    yield* fixtureKeys(node.expression, bindings, seen);
+    return;
+  }
+  if (node.type !== 'ObjectExpression') return;
   for (const property of node.properties) {
-    const match = sourceProperty(property, bindings, matchesFile, seen);
-    if (match) return match;
+    if (property.type === 'SpreadElement') yield* fixtureKeys(property.argument, bindings, seen);
+    else yield property.computed ? literal(property.key, bindings) : nameOf(property.key);
   }
-  return '';
 }
 
-function sourceProperty(property, bindings, matchesFile, seen) {
-  if (property.type === 'SpreadElement')
-    return sourceMapFixture(property.argument, bindings, matchesFile, seen);
-  const key = property.computed ? literal(property.key, bindings) : nameOf(property.key);
-  return matchesFile(key) ? key : '';
+function sourceMapFixture(node, bindings, matchesFile) {
+  for (const key of fixtureKeys(node, bindings)) {
+    if (matchesFile(key)) return key;
+  }
+  return '';
 }
 
 function requiredModule(node, scope) {
@@ -626,54 +628,56 @@ function fixtureCall(node, bindings, mocked) {
   return { binding, method, identifier, actualFs, isProject, explicitProjectPath };
 }
 
-function projectFromTable(call, method, bindings, projects) {
-  if (nameOf(call?.callee?.object) !== 'Object' || nameOf(call.callee.property) !== method)
-    return '';
-  const table = bindingFor(bindings, call.arguments[0])?.path?.node;
-  if (table?.type !== 'ObjectExpression') return '';
-  return table.properties.map((row) => nameOf(row.key)).find((key) => projects.has(key));
+function* projectFromTable(call, method, bindings) {
+  if (
+    nameOf(call?.callee?.object) === 'Object' &&
+    nameOf(call.callee.property) === method &&
+    !bindings.getBinding('Object')
+  ) {
+    yield* fixtureKeys(call.arguments[0], bindings);
+  }
 }
 
-function projectFromArgument(reference, projects) {
+function* projectFromArgument(reference) {
   const call = reference.parent;
-  if (call.type !== 'CallExpression') return '';
-  if (call.callee === reference.node) return literal(call.arguments[0], reference.scope);
-  if (nameOf(call.callee.property) === 'map' && call.arguments[0] === reference.node)
-    return projectFromTable(call.callee.object, 'keys', reference.scope, projects);
-  return '';
+  if (call.type !== 'CallExpression') return;
+  if (call.callee === reference.node) yield literal(call.arguments[0], reference.scope);
+  else if (nameOf(call.callee.property) === 'map' && call.arguments[0] === reference.node)
+    yield* projectFromTable(call.callee.object, 'keys', reference.scope);
 }
 
 // Trace the parameter in path.join(FIXTURES, name) back to the helper
 // argument or it.each table. A project name elsewhere can be graph metadata.
-function indirectProject(node, bindings, projects) {
+function* indirectProject(node, bindings) {
   const argument = node.arguments?.at(-1);
-  if (argument?.type !== 'Identifier') return '';
+  if (argument?.type !== 'Identifier') return;
   const parameter = bindings.getBinding(argument.name);
   const fn = parameter?.path.getFunctionParent();
-  if (!fn || fn.node.params[0] !== parameter.identifier) return '';
+  if (!fn || fn.node.params[0] !== parameter.identifier) return;
   const factory = fn.parent.callee;
-  if (nameOf(factory?.callee?.property) === 'each')
-    return projectFromTable(factory.arguments[0], 'entries', fn.parentPath.scope, projects);
+  if (nameOf(factory?.callee?.property) === 'each') {
+    yield* projectFromTable(factory.arguments[0], 'entries', fn.parentPath.scope);
+    return;
+  }
   const name = fn.node.id?.name ?? fn.parent.id?.name;
   const helper = name && fn.parentPath.scope.getBinding(name);
-  for (const reference of helper?.referencePaths ?? []) {
-    const project = projectFromArgument(reference, projects);
-    if (projects.has(project)) return project;
-  }
-  return '';
+  for (const reference of helper?.referencePaths ?? []) yield* projectFromArgument(reference);
 }
 
 function fixturePathArgument(paths, bindings, actualFs, policy) {
+  const matches = new Set();
   for (const arg of paths) {
     const candidate = literal(arg, bindings).replaceAll('\\', '/');
     if (policy.ownsProject(candidate) || (actualFs && policy.sourceFile(candidate)))
-      return candidate;
+      matches.add(candidate);
     if (policy.indirectProjects && candidate === 'fixtures/lang-resolution/*') {
-      const project = indirectProject(arg, bindings, policy.indirectProjects);
-      if (project) return 'fixtures/lang-resolution/' + project;
+      for (const project of indirectProject(arg, bindings)) {
+        if (policy.indirectProjects.has(project))
+          matches.add('fixtures/lang-resolution/' + project);
+      }
     }
   }
-  return '';
+  return [...matches];
 }
 
 function resolutionArgument(method, args, bindings, policy) {
@@ -691,21 +695,21 @@ function resolutionArgument(method, args, bindings, policy) {
   return '';
 }
 
-function fixtureArgument(
-  node,
-  bindings,
-  { method, actualFs, isProject, explicitProjectPath },
-  policy,
-) {
+function fixtureArgument(node, bindings, call, mocked, policy) {
+  const { method, actualFs, isProject, explicitProjectPath } = call;
   if ((actualFs && fsCalls.has(method)) || isProject || explicitProjectPath) {
     const count = twoPathFsCalls.has(method) ? 2 : 1;
     const paths = explicitProjectPath ? [node] : node.arguments.slice(0, count);
-    const fixture = fixturePathArgument(paths, bindings, actualFs, policy);
-    if (fixture) return fixture;
+    const fixtures = fixturePathArgument(paths, bindings, actualFs, policy);
+    if (fixtures.length) return fixtures;
   }
+  let match;
   if (isProject && (method === 'useFixture' || method === 'writeFixtureRepo'))
-    return sourceMapFixture(node.arguments[1], bindings, policy.projectFile);
-  return policy.resolutionRows ? resolutionArgument(method, node.arguments, bindings, policy) : '';
+    match = sourceMapFixture(node.arguments[1], bindings, policy.projectFile);
+  else if (policy.resolutionRows)
+    match = resolutionArgument(method, node.arguments, bindings, policy);
+  match ||= writtenFixture(node, bindings, call, mocked, policy);
+  return match ? [match] : [];
 }
 
 function writesCallableSource(node, bindings, { identifier, binding, method }) {
@@ -801,10 +805,9 @@ export function fixtureUses(
       });
     if (node.type !== 'CallExpression' && node.type !== 'NewExpression') return;
     const call = fixtureCall(node, bindings, mocked);
-    const match =
-      fixtureArgument(node, bindings, call, policy) ||
-      writtenFixture(node, bindings, call, mocked, policy);
-    if (match) findings.push({ line: node.loc.start.line, method: call.method, path: match });
+    for (const path of fixtureArgument(node, bindings, call, mocked, policy)) {
+      findings.push({ line: node.loc.start.line, method: call.method, path });
+    }
   }
   traverse(tree, { 'ObjectProperty|ArrayExpression|CallExpression|NewExpression': visit });
   const reportedPaths = new Set(findings.map((issue) => issue.path));
