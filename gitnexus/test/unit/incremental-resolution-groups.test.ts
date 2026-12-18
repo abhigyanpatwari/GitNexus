@@ -81,6 +81,7 @@ describe('incremental resolution groups', () => {
     ['a C# file', ['web/app.ts', 'App/Client.cs'], true],
     ['a Kotlin file', ['web/app.ts', 'app/Client.kt'], true],
     ['only languages without a group', ['web/app.ts', 'models/other.py', 'README.md'], false],
+    ['Rust sources but no Cargo manifest', ['src/main.rs', 'src/lib.rs'], false],
     ['no files', [], false],
   ])('reports whether a repository with %s has a resolution group', (_label, paths, expected) => {
     expect(hasResolutionGroups(paths)).toBe(expected);
@@ -97,11 +98,16 @@ describe('incremental resolution groups', () => {
       'util/util.go',
       'composer.json',
       'src/Client.php',
+      'Cargo.toml',
+      'app/Cargo.toml',
+      'app/src/main.rs',
+      'liba/src/lib.rs',
       'models/Foo.py',
       'README.md',
     ];
     const jsFamily = ['web/app.ts', 'web/legacy.js', 'web/View.vue'];
     const goFiles = ['cmd/main.go', 'util/util.go'];
+    const rustFiles = ['app/src/main.rs', 'liba/src/lib.rs'];
 
     it.each([
       ['tsconfig.json', jsFamily],
@@ -114,6 +120,10 @@ describe('incremental resolution groups', () => {
       ['go.mod', goFiles],
       ['go.work', goFiles],
       ['composer.json', ['src/Client.php']],
+      // `cargo-targets.ts` reads every Cargo.toml in the repository, member or not.
+      ['Cargo.toml', rustFiles],
+      ['app/Cargo.toml', rustFiles],
+      ['vendor/fork/Cargo.toml', rustFiles],
       // `workspace-packages.ts` reads `build.lib.entry` from the first of these names.
       ...VITE_CONFIG_FILES.map((name): [string, string[]] => [`packages/ui/${name}`, jsFamily]),
     ])('makes every file of the reading providers a candidate when %s changes', (config, files) => {
@@ -125,25 +135,44 @@ describe('incremental resolution groups', () => {
       expect(collectResolutionGroupFiles(['composer.json'], withoutConfig)).toEqual(
         new Set(['src/Client.php']),
       );
+      const withoutManifest = repo.filter((p) => p !== 'app/Cargo.toml');
+      expect(collectResolutionGroupFiles(['app/Cargo.toml'], withoutManifest)).toEqual(
+        new Set(rustFiles),
+      );
     });
 
     it('matches config names only, not lookalikes, and accepts Windows separators', () => {
-      for (const path of ['tsconfig.json.bak', 'my-package.json', 'go.mod.orig', 'go.work.sum']) {
+      for (const path of [
+        'tsconfig.json.bak',
+        'my-package.json',
+        'go.mod.orig',
+        'go.work.sum',
+        // `cargo package` keeps the unnormalized manifest under this name; no resolver reads it.
+        'Cargo.toml.orig',
+        'Cargo.lock',
+        'MyCargo.toml',
+        'rust-toolchain.toml',
+      ]) {
         expect(collectResolutionGroupFiles([path], repo)).toEqual(new Set());
       }
       expect(collectResolutionGroupFiles(['sub\\go.mod'], repo)).toEqual(new Set(goFiles));
+      expect(collectResolutionGroupFiles(['crates\\app\\Cargo.toml'], repo)).toEqual(
+        new Set(rustFiles),
+      );
     });
 
     it('leaves languages that read no config unaffected', () => {
       const changed = collectResolutionGroupFiles(['tsconfig.json', 'go.mod'], repo);
       expect(changed.has('models/Foo.py')).toBe(false);
       expect(changed.has('src/Client.php')).toBe(false);
+      expect(changed.has('app/src/main.rs')).toBe(false);
     });
 
     it.each([
       ['a tsconfig', ['web/app.ts', 'tsconfig.json']],
       ['a package manifest', ['package.json', 'models/Foo.py']],
       ['a composer manifest', ['composer.json']],
+      ['a Cargo manifest', ['Cargo.toml', 'src/main.rs']],
     ])('records row digests for a repository with %s', (_label, paths) => {
       expect(hasResolutionGroups(paths)).toBe(true);
     });
