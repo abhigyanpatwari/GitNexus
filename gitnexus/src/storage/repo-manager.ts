@@ -1692,6 +1692,11 @@ export class AnalysisNotFinalizedError extends Error {
       missing === 'meta'
         ? `${INDEX_METADATA_FILE} was not written to ${path.join(storagePath, INDEX_METADATA_FILE)}`
         : `registry entry for ${repoPath} was not added to ${registryPath}`;
+    // The caller may have analyzed a different directory. Avoid suggesting a
+    // copyable command if a shell could expand part of the path inside quotes.
+    const registration = /["$`!%\r\n]/.test(repoPath)
+      ? '"gitnexus index" with the repository path quoted for your shell'
+      : `gitnexus index "${repoPath}"`;
     // With the metadata on disk, running the same command again on this
     // checkout takes the up-to-date fast path, which does not register
     // (run-analyze, #2264), and fails here again. `gitnexus index` registers the
@@ -1701,9 +1706,9 @@ export class AnalysisNotFinalizedError extends Error {
         ? `The on-disk index is incomplete and was not registered. ` +
           `Re-run "gitnexus analyze" — if the problem persists, inspect ` +
           `${storagePath} for a stale lbug.wal that signals an aborted write.`
-        : `The index metadata was written, so running the same command again on this ` +
-          `checkout stops at the same check. Run "gitnexus index" to register the ` +
-          `existing index, or run the same command with --force to rebuild it.`;
+        : `The index metadata was written, but a normal retry will not register it. ` +
+          `Run ${registration} to register the existing index. ` +
+          `To rebuild it, repeat the original analyze command with --force.`;
     super(`Analysis did not finalize for ${repoPath}: ${detail}. ${remedy}`);
     this.name = 'AnalysisNotFinalizedError';
   }

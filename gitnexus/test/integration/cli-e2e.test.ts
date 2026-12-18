@@ -454,7 +454,7 @@ describe('CLI end-to-end', () => {
 
   it('already-up-to-date analyze fails when registry entry is missing (#1169)', () => {
     const gnHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-1169-fastpath-home-'));
-    const repo = makeMiniRepoCopy('mini-repo', 'gn-1169-fastpath-repo-');
+    const repo = makeMiniRepoCopy('mini repo', 'gn-1169-fastpath-repo-');
     const repoParent = path.dirname(repo);
 
     try {
@@ -477,7 +477,13 @@ describe('CLI end-to-end', () => {
       // not discoverable because the global registry entry is missing.
       fs.writeFileSync(path.join(gnHome, 'registry.json'), '[]', 'utf-8');
 
-      const second = runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 90_000);
+      // Repair must target the analyzed checkout even when invoked from outside it.
+      const second = runCliWithEnv(
+        ['analyze', repo],
+        repoParent,
+        { GITNEXUS_HOME: gnHome },
+        90_000,
+      );
       expect(
         second.status,
         [
@@ -492,9 +498,14 @@ describe('CLI end-to-end', () => {
 
       // Re-running the same command fails the same way, so the output has to
       // name the command that registers the existing index, and it has to work.
-      expect(`${second.stdout}${second.stderr}`).toContain('Run "gitnexus index"');
+      expect(`${second.stdout}${second.stderr}`).toContain(`Run gitnexus index "${repo}"`);
       expect(`${second.stdout}${second.stderr}`).not.toMatch(/Re-run "gitnexus analyze"/);
-      const registered = runCliWithEnv(['index'], repo, { GITNEXUS_HOME: gnHome }, 90_000);
+      const registered = runCliWithEnv(
+        ['index', repo],
+        repoParent,
+        { GITNEXUS_HOME: gnHome },
+        90_000,
+      );
       expect(registered.status, `stdout: ${registered.stdout}\nstderr: ${registered.stderr}`).toBe(
         0,
       );

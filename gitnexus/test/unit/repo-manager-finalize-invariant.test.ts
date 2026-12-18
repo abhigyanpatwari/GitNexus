@@ -133,10 +133,18 @@ describe('assertAnalysisFinalized (#1169)', () => {
       expect(err.message).toContain(path.resolve(tmpRepo.dbPath));
       // The metadata is on disk, so running the same command again takes the
       // up-to-date fast path, which does not register, and fails here again.
-      expect(err.message).toContain('Run "gitnexus index"');
+      expect(err.message).toContain(`Run gitnexus index "${path.resolve(tmpRepo.dbPath)}"`);
       expect(err.message).toContain('--force');
       expect(err.message).not.toContain('lbug.wal');
     }
+  });
+
+  it('keeps shell substitutions out of the suggested registration command', () => {
+    const repo = path.join(tmpRepo.dbPath, 'project-$TEAM');
+    const err = new AnalysisNotFinalizedError(repo, 'storage', 'registry-entry', 'registry');
+    expect(err.message).toContain(repo);
+    expect(err.message).toContain('"gitnexus index" with the repository path');
+    expect(err.message).not.toContain(`gitnexus index "${repo}"`);
   });
 
   it('resolves cleanly when meta.json exists AND a matching registry entry was written', async () => {
