@@ -543,6 +543,24 @@ test('prevents Ruby accessors returning to the TypeScript worker metadata suite'
   assert.deepEqual(fixtureUses('typescript', source, suite), []);
 });
 
+test('distinguishes Ruby lambdas from graph edge arrows in resolver tuples', () => {
+  const source = `
+    const rows = [
+      ['a.rb', 'rel:CALLS:Function:a.rb:handler->Method:a.rb:target#1'],
+      ['block.rb', '-> { 1 }'],
+      ['params.rb', '->(x) { x }'],
+      ['bare.rb', '-> x do x end'],
+      ['default.rb', '-> x = 1 { x }'],
+      ['keyword.rb', '-> x: do x end'],
+    ];
+  `;
+  const uses = fixtureUses('ruby', source, 'integration/resolvers/mixed.test.ts');
+  assert.deepEqual(
+    uses.map(({ path }) => path),
+    ['block.rb', 'params.rb', 'bare.rb', 'default.rb', 'keyword.rb'],
+  );
+});
+
 test('keeps Ruby and R fixture ownership distinct from graph metadata and other languages', () => {
   const source = `
     import { join } from 'node:path';

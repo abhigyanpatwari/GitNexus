@@ -111,7 +111,13 @@ const rules = new Map([
         'Ruby',
         ['.rb'],
         [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/(?:ruby|rb)-[^/]+/],
-        /\b(?:class|module|def|require(?:_relative)?|include|attr_(?:reader|writer|accessor))\s+|->|\b(?:lambda|proc)\s*[{(]/,
+        [
+          /\b(?:class|module|def|require(?:_relative)?|include|attr_(?:reader|writer|accessor))\s+/,
+          /\b(?:lambda|proc)\s*[{(]/,
+          // A graph edge also contains ->. Look for a parameter list or a block.
+          /->[ \t]*(?:[{(]|do\b)/,
+          /->[ \t]*[\p{L}_*&][^#;{}\r\n>]*(?:\{|[ \t]do\b)/u,
+        ],
       ),
       inlineSuites: /(?:^|\/)integration\/(?:resolvers\/|field-info-worker-metadata\.test\.ts$)/,
       captureMethod: 'emitRubyScopeCaptures',
