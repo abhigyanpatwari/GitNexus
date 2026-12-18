@@ -9,6 +9,10 @@ import { CLASS_FRAMEWORK_ANNOTATIONS_FEATURE } from '../../src/core/analysis-fea
 import { resolveAnalyzerRunnerIdentity } from '../../src/core/analyzer-identity.js';
 import { RebuildReasonCollector } from '../../src/core/rebuild-reasons.js';
 import { MAX_INCREMENTAL_WRITES } from '../../src/core/incremental/compaction-policy.js';
+import {
+  processDetectionCoverageStatus,
+  resolveProcessDetectionBudget,
+} from '../../src/core/ingestion/process-detection-budget.js';
 import type { EmbeddingCheckpoint } from '../../src/core/embedding-checkpoint.js';
 import { runtimeParseIdentity } from '../helpers/runtime-parse-identity.js';
 import { processCoverageFor } from '../helpers/process-coverage.js';
@@ -322,8 +326,10 @@ describe('featureKeyOf', () => {
   };
 
   it('shares equivalent process coverage across runs and keeps the limits and counters', () => {
-    const first = processCoverageFor();
-    const second = processCoverageFor();
+    // Only an automatic process limit can vary without invalidating the budget stamp.
+    const budget = resolveProcessDetectionBudget({}, {});
+    const first = processCoverageFor(budget);
+    const second = processCoverageFor(budget);
     const key = featureKeyOf({ ...base, ...first });
     second.processGraphGeneration.id = 'b'.repeat(32);
     expect(featureKeyOf({ ...base, ...second })).not.toBe(key);
@@ -335,10 +341,12 @@ describe('featureKeyOf', () => {
 
     coverage.effectiveLimits.maxProcesses++;
     coverage.effectiveLimits.maxProcessTraces += 2;
+    expect(processDetectionCoverageStatus(second).status).toBe('complete');
     expect(featureKeyOf({ ...base, ...second })).not.toBe(key);
     coverage.effectiveLimits = first.processDetection.coverage.effectiveLimits;
     coverage.truncation.truncated = true;
     coverage.truncation.tracesDepthCapped = 1;
+    expect(processDetectionCoverageStatus(second).status).toBe('incomplete');
     expect(featureKeyOf({ ...base, ...second })).not.toBe(key);
   });
 
