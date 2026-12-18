@@ -1294,7 +1294,7 @@ jobs:
           steps.claude-recheck.outcome == 'success'
         # Use the low-level base action: the high-level GitHub action can restore
         # project configuration from a moving base branch before invoking Claude.
-        uses: anthropics/claude-code-action/base-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1.0.292
+        uses: anthropics/claude-code-action/base-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
         env:
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1'
           CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '0'
@@ -1447,7 +1447,7 @@ jobs:
         if: >-
           steps.precheck.outputs.repair_reason != '' &&
           steps.repair-recheck.outcome == 'success'
-        uses: anthropics/claude-code-action/base-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1.0.292
+        uses: anthropics/claude-code-action/base-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
         env:
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1'
           CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '0'

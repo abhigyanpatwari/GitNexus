@@ -2,7 +2,7 @@ import type { ParsedFile } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { refineGoImportedReferences } from './imported-references.js';
 import { goConversionTypeBindings } from './type-conversions.js';
-import { buildGoMro, resolveGoMember } from './selector.js';
+import { buildGoMro, goAliasReceiverOwner, resolveGoMember } from './selector.js';
 import { populateGoOwners, populateGoWorkspaceOwners } from './method-owners.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { goProvider } from '../go.js';
@@ -15,6 +15,8 @@ import {
 } from './index.js';
 import { detectGoInterfaceImplementations } from './interface-impls.js';
 import { populateGoRangeBindings } from './range-binding.js';
+import { goRangeAssignmentMember } from './range-assignment.js';
+import { goCallResultElementType, goVarResultNeedsSelection } from './var-spec.js';
 import { goReceiverCallSite } from './receiver-call.js';
 import { expandGoWildcardNames } from './expand-wildcards.js';
 import { bindGoIndexedCalls } from './index-call-result.js';
@@ -55,6 +57,9 @@ export const goScopeResolver: ScopeResolver = {
 
   mergeBindings: (existing, incoming, scopeId) => goMergeBindings(existing, incoming, scopeId),
 
+  callResultElementType: goCallResultElementType,
+  callResultAssignmentApplies: goVarResultNeedsSelection,
+
   arityCompatibility: (callsite, def) => goArityCompatibility(def, callsite),
 
   // Only `*` — a pointer leaves the method set reachable by selector unchanged,
@@ -71,6 +76,8 @@ export const goScopeResolver: ScopeResolver = {
   // return type, so `models.User` and `api.User` both arrive as `User`. This
   // recovers `models.User` from the written spelling for receiver typing.
   qualifiedTypeLookupSpelling: goQualifiedTypeLookupSpelling,
+  selectReceiverTypeOwner: goAliasReceiverOwner,
+  resolveDeclaredReceiverMember: goRangeAssignmentMember,
 
   // The subscript counterpart of the stripper above, and the reason the two are
   // separate hooks: `*` is safe to strip at any class lookup, `[]` / `map[K]`
@@ -99,6 +106,9 @@ export const goScopeResolver: ScopeResolver = {
 
   isSuperReceiver: () => false,
 
+  // Go selectors use the declared method set. Once the owner and its
+  // embedded members have been checked, a subtype cannot supply the call.
+  resolveMissingReceiverMembersFromSubtypes: () => 'suppress',
   // Methods are declared outside their type; a receiver-less call sees package functions.
   freeCallsRequireInstanceOwnership: true,
   fieldFallbackOnMethodLookup: false,

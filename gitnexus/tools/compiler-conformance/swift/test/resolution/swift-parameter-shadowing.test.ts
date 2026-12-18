@@ -34,7 +34,7 @@ class Address {
   func check() -> Bool { return true }
   func append(_ u: User) {}
 }
-class User {
+struct User: Hashable {
   func toUser() -> User { return self }
   func save() {}
   func before() {}
@@ -107,7 +107,7 @@ class Repo: Sequence {
   func each(_ body: (Admin) -> Void) {}
 }
 func makeUserAsync() async throws -> User { return User() }
-extension Array { func save() {} }
+extension Array { func save() {}; func inside() {} }
 enum Pick { case user(Int) }
 enum Wrap: Error { case user(User), pair(User, Admin), none }
 func work() throws {}
@@ -207,7 +207,6 @@ func loopOverOwnName(_ l: Address) { for l: User in l.items() { l.inside() } }
 func nestedArrayRow(_ grid: [[User]]) { for row in grid { row.save() } }
 func nestedArrayShadow(_ row: Address, _ grid: [[User]]) { for row in grid { row.inside() }; row.after() }
 func nestedArrayInner(_ grid: [[User]]) { for row in grid { for u in row { u.save() } } }
-func nestedDictShadow(_ row: Address, _ grid: [[String: User]]) { for row in grid { row.inside() }; row.after() }
 func setLoopShadow(_ u: Address, _ users: Set<User>) { for u in users { u.save() }; u.after() }
 func capParamShadow(_ admins: [Admin]) { let g = { [xs = admins] (admins: Repo) in for u in xs { u.inside() }; _ = admins }; g(Repo()) }
 func capInnerShadow(_ admins: [Admin]) {
@@ -296,7 +295,7 @@ func guardShorthandLast(_ item: User?) { guard let item else { return }; item.in
 func ifShorthandArray(_ users: [User]?) { if let users { users.save() } }
 func guardShorthandArray(_ users: [User]?) { guard let users else { return }; users.save() }
 func commaShorthandArray(_ users: [User]?) { if let users, ok(User()) { users.save() } }
-func ifShorthandSet(_ users: Set<User>?) { if let users { users.save() } }
+func ifShorthandSet(_ users: Set<User>?) { if let users { for item in users { item.save() } } }
 func ifShorthandGenericArray(_ users: Array<User>?) { if let users { users.save() } }
 func ifShorthandArrayLoop(_ users: [User]?) { if let users { for u in users { u.save() } } }
 func guardShorthandArrayLoop(_ users: [User]?) { guard let users else { return }; for u in users { u.save() } }
@@ -314,7 +313,7 @@ func tupleInBlock(_ l: Address, _ t: (Admin, User), _ flag: Bool) { if flag { le
 func tupleLoop(_ l: Address, _ ts: [(User, Int)]) { for (l, _) in ts { l.inside() }; l.after() }
 func forCaseOptional(_ l: Address, _ xs: [User?]) { for case let l? in xs { l.inside() }; l.after() }
 func dictLoop(_ u: Address, _ m: [String: User]) { for (k, u) in m { u.inside(); _ = k }; u.after() }
-func dictEntryLoop(_ u: Address, _ m: [String: User]) { for entry in m { let (_, u) = entry; u.inside(); entry.save() }; u.after() }
+func dictEntryLoop(_ u: Address, _ m: [String: User]) { for entry in m { let (_, u) = entry; u.inside(); u.save() }; u.after() }
 func tupleEntryLoop(_ u: Address, _ ts: [(Int, User)]) { for entry in ts { let (_, u) = entry; u.inside() }; u.after() }
 func catchPayload(_ l: Address) {
   do { try work() } catch Wrap.user(let l) { l.inside() } catch {}
@@ -424,12 +423,11 @@ func tickedInBlock(_ x: Address, _ flag: Bool) { x.before(); if flag { let \`x\`
     { caller: 'recaptureInner', targets: ['User.save'] },
     { caller: 'selfCaptureIfLet', targets: ['User.save'] },
     { caller: 'captureOtherIfLet', targets: ['User.save'] },
-    { caller: 'optionalArray', targets: [] },
+    { caller: 'optionalArray', targets: ['Array.save'] },
     { caller: 'loopOverOwnName', targets: ['Address.items', 'User.inside'] },
-    { caller: 'nestedArrayRow', targets: [] },
-    { caller: 'nestedArrayShadow', targets: ['Address.after'] },
+    { caller: 'nestedArrayRow', targets: ['Array.save'] },
+    { caller: 'nestedArrayShadow', targets: ['Address.after', 'Array.inside'] },
     { caller: 'nestedArrayInner', targets: ['User.save'] },
-    { caller: 'nestedDictShadow', targets: ['Address.after'] },
     { caller: 'setLoopShadow', targets: ['Address.after', 'User.save'] },
     { caller: 'nestedShadow', targets: ['Address.after', 'Admin.inside', 'User.before'] },
     { caller: 'partialInout', targets: ['User.save'] },
@@ -464,11 +462,11 @@ func tickedInBlock(_ x: Address, _ flag: Bool) { x.before(); if flag { let \`x\`
     { caller: 'ifShorthand', targets: ['User.inside'] },
     { caller: 'ifShorthandLast', targets: ['User.inside'] },
     { caller: 'guardShorthandLast', targets: ['User.inside'] },
-    { caller: 'ifShorthandArray', targets: [] },
-    { caller: 'guardShorthandArray', targets: [] },
-    { caller: 'commaShorthandArray', targets: [] },
-    { caller: 'ifShorthandSet', targets: [] },
-    { caller: 'ifShorthandGenericArray', targets: [] },
+    { caller: 'ifShorthandArray', targets: ['Array.save'] },
+    { caller: 'guardShorthandArray', targets: ['Array.save'] },
+    { caller: 'commaShorthandArray', targets: ['Array.save'] },
+    { caller: 'ifShorthandSet', targets: ['User.save'] },
+    { caller: 'ifShorthandGenericArray', targets: ['Array.save'] },
     { caller: 'ifShorthandArrayLoop', targets: ['User.save'] },
     { caller: 'guardShorthandArrayLoop', targets: ['User.save'] },
     { caller: 'ifExplicitArrayLoop', targets: ['User.save'] },
@@ -484,7 +482,7 @@ func tickedInBlock(_ x: Address, _ flag: Bool) { x.before(); if flag { let \`x\`
     { caller: 'tupleLoop', targets: ['Address.after', 'User.inside'] },
     { caller: 'forCaseOptional', targets: ['Address.after', 'User.inside'] },
     { caller: 'dictLoop', targets: ['Address.after', 'User.inside'] },
-    { caller: 'dictEntryLoop', targets: ['Address.after', 'User.inside'] },
+    { caller: 'dictEntryLoop', targets: ['Address.after', 'User.inside', 'User.save'] },
     { caller: 'tupleEntryLoop', targets: ['Address.after', 'User.inside'] },
     { caller: 'catchPayload', targets: ['Address.after', 'User.inside'] },
     { caller: 'catchLocalPayload', targets: ['Address.after', 'User.check', 'User.inside'] },
@@ -501,7 +499,7 @@ func tickedInBlock(_ x: Address, _ flag: Bool) { x.before(); if flag { let \`x\`
     { caller: 'tickedParam', targets: ['Address.before', 'User.after'] },
     { caller: 'tickedInBlock', targets: ['Address.after', 'Address.before', 'User.inside'] },
   ])('keeps the correct method owners in $caller', ({ caller, targets }) => {
-    const member = /^Function:main\.swift:((?:Address|User|Admin|Repo|Box)\.\w+)#\d+$/;
+    const member = /^Function:main\.swift:([^.#]+\.[^#]+)#\d+/;
     expect(targetsFrom(result, caller, member)).toEqual(targets);
   });
 });
@@ -624,8 +622,8 @@ func standard(_ records: Swift.Set<Expected>) {
 
   const member = /^Function:main\.swift:([\w.]+\.save)(?:#\d+)?$/;
 
-  it('does not project the generic argument of a user-defined Set', () => {
-    expect(targetsFrom(result, 'custom', member)).not.toContain('Expected.save');
+  it('uses the iterator element of a user-defined Set', () => {
+    expect(targetsFrom(result, 'custom', member)).toEqual(['Actual.save']);
   });
 
   it('recognizes an explicitly qualified Swift.Set in the same file', () => {
@@ -656,5 +654,28 @@ func swiftWrapper(_ value: Swift.Optional<Requested>) {
 
   it('unwraps Swift.Optional in the same file', () => {
     expect(targetsFrom(result, 'swiftWrapper', member)).toEqual(['Requested.save']);
+  });
+});
+
+describe('Swift rejects members absent from the shadowing collection or tuple', () => {
+  const result = useFixture('swift-rejected-collection-members', {
+    'main.swift': `
+struct Address { func inside() {}; func after() {} }
+struct User: Hashable { func save() {}; func inside() {} }
+func nestedArrayShadow(_ row: Address, _ grid: [[User]]) { for row in grid { row.inside() }; row.after() }
+func nestedDictShadow(_ row: Address, _ grid: [[String: User]]) { for row in grid { row.inside() }; row.after() }
+func ifShorthandSet(_ users: Set<User>?) { if let users { users.save() } }
+func dictEntryLoop(_ u: Address, _ m: [String: User]) { for entry in m { let (_, u) = entry; u.inside(); entry.save() }; u.after() }
+`,
+  });
+
+  it.each([
+    { caller: 'nestedArrayShadow', targets: ['Address.after'] },
+    { caller: 'nestedDictShadow', targets: ['Address.after'] },
+    { caller: 'ifShorthandSet', targets: [] },
+    { caller: 'dictEntryLoop', targets: ['Address.after', 'User.inside'] },
+  ])('keeps only the valid members in $caller', ({ caller, targets }) => {
+    const member = /^Function:main\.swift:([^.#]+\.[^#]+)#\d+/;
+    expect(targetsFrom(result, caller, member)).toEqual(targets);
   });
 });

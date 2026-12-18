@@ -13,6 +13,8 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { goEmbedsPointer, goValueMethodSetContains } from './interface-impls.js';
+import { selectGoName } from './index-scalar.js';
+import { isGoPredeclaredScalar } from './basic-types.js';
 import {
   goIndexedElementType,
   goPointerBaseType,
@@ -139,6 +141,7 @@ function selectionRejection(
 
 function ownerOf(binding: TypeRef, scopes: ScopeResolutionIndexes): SymbolDefinition | undefined {
   const qualified = goQualifiedTypeLookupSpelling(binding, scopes);
+  if (qualified === null) return undefined;
   const scope = typeof qualified === 'object' ? qualified.scope : binding.declaredAtScope;
   const spelling =
     typeof qualified === 'object' ? qualified.spelling : (qualified ?? binding.rawName);
@@ -147,6 +150,36 @@ function ownerOf(binding: TypeRef, scopes: ScopeResolutionIndexes): SymbolDefini
     position: binding.lookupPosition,
   });
 }
+
+/** A type alias hides homonyms without owning a method set. Only a chain
+ * of exact, simple type declarations can supply a receiver through it. */
+export const goAliasReceiverOwner: NonNullable<ScopeResolver['selectReceiverTypeOwner']> = (
+  receiver,
+  _site,
+  scopes,
+) => {
+  // A typed integer index cannot borrow methods from a package that
+  // happens to declare its own int.
+  if (isGoPredeclaredScalar(receiver, scopes)) return null;
+  const spelling = receiver.declaredSpelling ?? receiver.rawName;
+  if (spelling !== receiver.rawName || !/^[\p{L}_][\p{L}\p{Nd}_]*$/u.test(spelling)) return;
+  let selected = selectGoName(
+    spelling,
+    { scope: receiver.declaredAtScope, position: receiver.lookupPosition },
+    scopes,
+    'type',
+  );
+  if (!selected || selected === 'predeclared' || selected.def.type !== 'TypeAlias') return;
+  const seen = new Set<SymbolDefinition>();
+  while (selected && selected !== 'predeclared' && selected.def.type === 'TypeAlias') {
+    const { def, scope } = selected;
+    if (seen.has(def) || !def.declaredType) return null;
+    seen.add(def);
+    selected = selectGoName(def.declaredType, { scope, position: def.nameRange }, scopes, 'type');
+  }
+  if (!selected || selected === 'predeclared') return null;
+  return ['Class', 'Struct', 'Interface'].includes(selected.def.type) ? selected.def : null;
+};
 
 /** A bound method value selects one accessible declaration, just like a call. */
 export function goMethodValue(

@@ -19,6 +19,7 @@ interface DartArityMetadata {
   parameterCount: number | undefined;
   requiredParameterCount: number | undefined;
   parameterTypes: readonly string[] | undefined;
+  readonly parameterNames?: readonly string[];
   readonly declaredParameterTypes?: readonly string[];
 }
 
@@ -38,15 +39,23 @@ export function computeDartArityMetadata(fnNode: SyntaxNode): DartArityMetadata 
   }
 
   const total = params.length;
-  const declared = params.some((p) => p.nullableHeritageType?.endsWith('?'))
-    ? params.map((p) =>
-        p.type && p.nullableHeritageType !== null
-          ? dartNominalType(p.nullableHeritageType ?? p.type)
-          : null,
-      )
+  // The overload list omits untyped parameters. Keep every slot, including
+  // all-dynamic signatures, when comparing indexed calls with declarations.
+  const needsDeclaredTypes =
+    types.length !== total ||
+    params.some(
+      (p) =>
+        p.nullableHeritageType?.endsWith('?') ||
+        /(?:^|\.)FutureOr</.test(p.nullableHeritageType ?? ''),
+    );
+  const declaredParameterTypes = needsDeclaredTypes
+    ? params.map((p) => {
+        const spelling = p.nullableHeritageType ?? p.type ?? 'dynamic';
+        return dartNominalType(spelling) ?? spelling;
+      })
     : undefined;
-  const declaredParameterTypes = declared?.every((type) => type !== null) ? declared : undefined;
   return {
+    parameterNames: params.some((p) => p.isNamed) ? params.map((p) => p.name) : undefined,
     declaredParameterTypes,
     parameterCount: total,
     requiredParameterCount: total - optionalCount,

@@ -390,6 +390,11 @@ test('owns resolution fixtures embedded as matrix rows, file maps and worker inp
   for (const [provider, file, code] of [
     ['java', 'A.java', 'class A {}'],
     ['go', 'a.go', 'package main'],
+    ['javascript', 'main.js', 'export function main() {}'],
+    ['javascript', 'module.cjs', 'module.exports = { name: 1 };'],
+    ['javascript', 'entry.mjs', "import './side-effect.js';"],
+    ['javascript', 'app.jsx', 'const App = () => <hello/>;'],
+    ['php', 'User.php', '<?php class User {}'],
     ['typescript', 'a.cts', 'const obj = { key() {} };'],
     ['typescript', 'effects.ts', "import './polyfill';"],
     ['typescript', 'compact.mts', 'import"./polyfill";'],
@@ -403,6 +408,20 @@ test('owns resolution fixtures embedded as matrix rows, file maps and worker inp
     ['cpp', 'a.cpp', '#include "a.hpp"'],
     ['csharp', 'A.cs', 'namespace App; class A {}'],
     ['swift', 'A.swift', 'struct Box {}'],
+    ['kotlin', 'A.kt', 'fun read() = 1'],
+    ['kotlin', 'build.kts', 'val greeting = "hello"'],
+    ['dart', 'a.dart', 'void main() {}'],
+    ['dart', 'count.dart', 'int count() { return 1; }'],
+    ['dart', 'answer.dart', 'int get answer => 42;'],
+    ['dart', 'block.dart', 'String? get title { return null; }'],
+    ['dart', 'model.dart', 'User? find() => null;'],
+    ['dart', 'async.dart', 'Future<List<data.User>> fetch<T>() async => [];'],
+    ['dart', 'library.dart', 'data.User read(int id) => data.User(id);'],
+    ['objective-c', 'A.m', '@implementation A\n@end'],
+    ['objective-c', 'B.mm', '#import "B.h"'],
+    ['objective-c', 'Helper.m', 'id helper(void) { return (id)0; }'],
+    ['objective-c', 'Value.mm', 'static double value() { return 1.5; }'],
+    ['objective-c', 'Read.m', 'NSString *readTitle(void) { return @"title"; }'],
     ['rust', 'a.rs', 'fn main() {}'],
   ]) {
     const snippet = `const src = ${JSON.stringify(code)}; const name = '${file}';`;
@@ -423,23 +442,61 @@ test('owns resolution fixtures embedded as matrix rows, file maps and worker inp
   }
 });
 
+test('owns worker fixtures and named projects in split resolver suites', () => {
+  const source = `
+    const { labelsFor: labels, callEdges } = createWorkerFixtures(run, worker);
+    labels('Handler.kt', 'val handler = { x: Int -> x }', 'handler');
+    callEdges('main.dart', 'void run() {}');
+    const analyze = runFixture;
+    analyze('kotlin-callable-alternatives');
+    analyze('dart-callable-alternatives');
+    analyze('objective-c-messages');
+    analyze('ruby-callable-alternatives');
+  `;
+  const paths = (provider) =>
+    fixtureUses(provider, source, 'integration/resolvers/providers.test.ts').map(
+      (issue) => issue.path,
+    );
+  assert.deepEqual(paths('kotlin'), ['Handler.kt', 'kotlin-callable-alternatives']);
+  assert.deepEqual(paths('dart'), ['main.dart', 'dart-callable-alternatives']);
+  assert.deepEqual(paths('objective-c'), ['objective-c-messages']);
+});
+
 test('reports a shared .h header under exactly one compiler owner', () => {
   for (const [suite, file, owner] of [
     ['mixed', 'value.h', 'cpp'],
     ['cpp-overloads', 'value.h', 'cpp'],
     ['c-coverage', 'value.h', 'c'],
     ['mixed', 'lang-resolution/c-macro/value.h', 'c'],
+    ['objc-overloads', 'value.h', 'objective-c'],
+    ['objective-c-provider', 'value.h', 'objective-c'],
+    ['mixed', 'compiler-conformance/objective-c-methods/value.h', 'objective-c'],
+    ['objective-c-provider', 'lang-resolution/c-macro/value.h', 'c'],
     ['c-coverage', 'lang-resolution/cpp-box/value.h', 'cpp'],
   ]) {
     const filename = 'integration/resolvers/' + suite + '.test.ts';
     const code = '#include "dep.h"\nstruct Box {};';
     for (const row of [{ file, source: code }, { path: file, content: code }, { [file]: code }]) {
       const source = 'const inputs = [' + JSON.stringify(row) + '];';
-      const owners = ['c', 'cpp'].filter(
+      const owners = ['c', 'cpp', 'objective-c'].filter(
         (candidate) => fixtureUses(candidate, source, filename).length,
       );
       assert.deepEqual(owners, [owner], filename + ' ' + file);
     }
+  }
+});
+
+test('recognizes Objective-C function prototypes only in headers owned by that provider', () => {
+  const source = 'const inputs = [{ "Helper.h": "id helper(void);" }];';
+  assert.equal(
+    fixtureUses('objective-c', source, 'integration/resolvers/objc-api.test.ts').length,
+    1,
+  );
+  for (const suite of ['cpp-api', 'c-api', 'mixed']) {
+    assert.equal(
+      fixtureUses('objective-c', source, 'integration/resolvers/' + suite + '.test.ts').length,
+      0,
+    );
   }
 });
 
@@ -458,6 +515,16 @@ test('guards shared resolution suites without claiming unrelated products or met
   ]) {
     assert.deepEqual(fixtureUses('typescript', row, filename), []);
   }
+  const workerInput =
+    "const rows = [{ path: 'after.mjs', content: 'export function after() {}' }];";
+  assert.deepEqual(
+    fixtureUses('javascript', workerInput, 'integration/dangling-owner-edges.test.ts'),
+    [],
+  );
+  assert.equal(
+    fixtureUses('javascript', workerInput, 'integration/resolvers/receiver.test.ts').length,
+    1,
+  );
   const metadata = "const edges = [{ file: 'src/main.go', source: 'Function:src/main.go:call' }];";
   assert.deepEqual(fixtureUses('go', metadata, 'integration/resolvers/matrix.test.ts'), []);
   assert.deepEqual(
@@ -470,14 +537,83 @@ test('guards shared resolution suites without claiming unrelated products or met
   );
 });
 
+test('checks filename and source pairs in table-driven resolver fixtures', () => {
+  const source = `
+    const legacy = 'const obj = { [077]() {} };';
+    const cases = [
+      ['process import', 'main.js', "import runtime from 'process';", 'env', true],
+      ['controller', 'User.php', '<?php class User {}'],
+      ['metadata', 'other.js', 'Function:other.js:read'],
+    ] as const;
+    it.each(cases)('%s', (label, file, content) => writeFixtureRepo(root, { [file]: content }));
+    it.each([['component.jsx', legacy]])('%s', (file, source) => run(file, source));
+  `;
+  const suite = 'integration/resolvers/receiver-origin-provider-review.test.ts';
+  const paths = (provider) => fixtureUses(provider, source, suite).map((issue) => issue.path);
+  assert.deepEqual(paths('javascript'), ['main.js', 'component.jsx']);
+  assert.deepEqual(paths('php'), ['User.php']);
+  assert.deepEqual(fixtureUses('javascript', source, 'integration/embedding.test.ts'), []);
+});
+
+test('checks the importing file in conformance suites that exercise resolver adapters', () => {
+  const source = `
+    const from = 'app/Main.php';
+    const { resolveImportTarget } = phpScopeResolver;
+    resolveImportTarget('User', from, files, config);
+  `;
+  const uses = fixtureUses('php', source, 'integration/php-import-index-reuse.test.ts');
+  assert.deepEqual(
+    uses.map((issue) => issue.path),
+    ['app/Main.php'],
+  );
+  assert.deepEqual(fixtureUses('php', source, 'unit/php-import-target-parity.test.ts'), []);
+});
+
+test('checks the source and file passed to the method extraction helper', () => {
+  const source = `
+    const code = 'class Example { #private() {} }';
+    parseAndExtractMethods(parser, code, SupportedLanguages.JavaScript, 'src/example.js');
+  `;
+  const uses = fixtureUses('javascript', source, 'integration/has-method.test.ts');
+  assert.deepEqual(
+    uses.map((issue) => issue.path),
+    ['src/example.js'],
+  );
+});
+
+test('detects migrated Kotlin and Dart fixtures outside the Vitest resolver directory', () => {
+  const examples = [
+    ['kotlin', 'inheritance-source-visibility-review', 'Child.kt', 'class Child : Base()'],
+    ['dart', 'dart-import-index-reuse', 'lib/main.dart', "import 'models.dart';"],
+    ['dart', 'dart-shared-line-calls', 'calls.dart', 'int first() => bound();'],
+  ];
+  for (const [provider, suite, file, content] of examples) {
+    const source = `writeFixtureRepo(root, ${JSON.stringify({ [file]: content })});`;
+    const uses = fixtureUses(provider, source, `integration/${suite}.test.ts`);
+    assert.deepEqual(
+      uses.map((use) => use.path),
+      [file],
+      suite,
+    );
+  }
+});
+
 test('reserves provider project paths even when a suite is outside the resolver directory', () => {
   for (const [owner, folder] of [
+    ['javascript', 'js-consumer-before-provider'],
+    ['javascript', 'javascript-array-method-callback'],
+    ['javascript', 'member-call-producer'],
+    ['javascript', 'parameter-producer'],
+    ['php', 'php-calls'],
     ['typescript', 'ts-references'],
     ['typescript', 'nuxt-auto-imports'],
     ['c', 'c-simple'],
     ['cpp', 'cpp-overloads'],
     ['csharp', 'csharp-global-using'],
     ['swift', 'swift-extension-access'],
+    ['kotlin', 'kotlin-calls'],
+    ['dart', 'dart-coverage'],
+    ['objective-c', 'objective-c-selectors'],
   ]) {
     const source = `import path from 'node:path'; runPipelineFromRepo(path.join(FIXTURES, '${folder}'));`;
     const uses = fixtureUses(owner, source, 'integration/shared.test.ts');

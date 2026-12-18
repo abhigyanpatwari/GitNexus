@@ -9,9 +9,11 @@ import type {
   ScopeId,
   ScopeLookup,
   SourcePosition,
+  TypeBindingTakeover,
   TypeRef,
 } from './types.js';
 import { importEdgeNamesFiles } from './import-visibility.js';
+import { typeBindingTakeoverAt } from './type-binding-takeovers.js';
 
 export interface ScopeClaimSelection {
   readonly status: 'absent' | 'blocked' | 'selected' | 'module';
@@ -21,6 +23,8 @@ export interface NameClaimResult {
   readonly status: 'absent' | 'blocked' | 'resolved';
   readonly scope?: Scope;
   readonly typeBinding?: TypeRef;
+  /** The selected value comes from the active position-ranged write. */
+  readonly fromTakeover?: true;
   readonly bindings: readonly BindingRef[];
   readonly imports: readonly ImportEdge[];
   readonly claims: readonly NameClaim[];
@@ -327,6 +331,31 @@ const isInferredWrite = (source: TypeRef['source']): boolean =>
 const isInferredFact = (source: TypeRef['source']): boolean =>
   isInferredWrite(source) || source === 'receiver-propagated';
 
+/** Preserve the provenance of the winning fact, including a write with no type. */
+function takeoverProvenance(
+  takeover: TypeBindingTakeover | undefined,
+  selectedType: TypeRef | undefined,
+): Pick<NameClaimResult, 'fromTakeover'> {
+  return takeover !== undefined && takeover.type === selectedType ? { fromTakeover: true } : {};
+}
+
+function blockedLexicalClaim(
+  scope: Scope,
+  name: string,
+  position: SourcePosition | undefined,
+  claims: readonly NameClaim[],
+): NameClaimResult {
+  const result = { ...ABSENT, status: 'blocked' as const, scope, claims };
+  const write = typeBindingTakeoverAt(scope, name, position);
+  // A blocking declaration can itself clear a value. A write from an earlier
+  // declaration cannot explain a later stop at a different source range.
+  if (write?.declaration === undefined || write.type !== undefined) return result;
+  const anchor = write.declaration;
+  if (claims.some((claim) => rangesOverlap(claim.range, anchor)))
+    return { ...result, fromTakeover: true };
+  return result;
+}
+
 export function lookupLexicalName(
   startScope: ScopeId,
   name: string,
@@ -392,7 +421,7 @@ export function lookupLexicalName(
       continue;
     }
     if (selected.status === 'blocked')
-      return { ...ABSENT, status: 'blocked', scope, claims: selected.claims };
+      return blockedLexicalClaim(scope, name, position, selected.claims);
     const hasClaimsForName = nameClaims.length > 0;
     const allBindings =
       sources.bindingsAt?.(scope, name) ?? scope.bindings.get(name) ?? NO_BINDINGS;
@@ -428,10 +457,19 @@ export function lookupLexicalName(
         );
       imports = NO_IMPORTS;
     }
-    const ownType = scope.typeBindings.get(name);
+    // A later declaration can take over a parameter's name in the
+    // parameter's own scope from its position on (#4483). Read it at the
+    // lookup's current position, which a redirect or a deferred parent clears.
+    const takeover = typeBindingTakeoverAt(scope, name, position);
+    const ownType = takeover !== undefined ? takeover.type : scope.typeBindings.get(name);
+    // A takeover whose value has no known type still owns the name over its
+    // span: the local holds that value, never an enclosing binding. Under
+    // complete claims a fact without a claim is a write, and an untyped write
+    // declares nothing.
     const typeFactOwnsName =
-      ownType !== undefined &&
-      !(scope.lookupPolicy?.nameClaimsComplete && isInferredWrite(ownType.source));
+      ownType !== undefined
+        ? !(scope.lookupPolicy?.nameClaimsComplete && isInferredWrite(ownType.source))
+        : takeover !== undefined && scope.lookupPolicy?.nameClaimsComplete !== true;
     const visibleImports = usableImports(imports, options.purpose);
     const owns =
       ownsImportOrBinding(selected, bindings, imports, visibleImports, options.purpose) ||
@@ -489,6 +527,7 @@ export function lookupLexicalName(
             : 'blocked',
         scope,
         typeBinding,
+        ...takeoverProvenance(takeover, typeBinding),
         bindings: usable,
         imports: visibleImports,
         claims: selected.claims,

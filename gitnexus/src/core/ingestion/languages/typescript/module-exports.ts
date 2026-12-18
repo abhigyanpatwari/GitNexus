@@ -4,7 +4,7 @@ import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { canonicalModuleExportName, canonicalTypeScriptName } from './identifiers.js';
 import { declarationScope } from './module-kind.js';
 import type { ConditionalEsmExports } from '../../ts-js-export-marker.js';
-import { tsconfigFor, type TsconfigIndex } from './tsconfig.js';
+import { tsconfigFor, type TsconfigIndex, type TsconfigScope } from './tsconfig.js';
 import { nodePackageIsEsm, type NodeWorkspacePackages } from './workspace-packages.js';
 
 /** The export name ECMAScript gives a module's default export. */
@@ -64,6 +64,52 @@ function projectModuleFormat(
   if (usesPackageFormat && nodePackageIsEsm(filePath, packages)) return 'esm';
   if ((isJs || esmEmit) && hasModuleSyntax) return 'esm';
   if (mode === 'commonjs' || nodeMode) return 'commonjs';
+}
+
+/** Apply the project's module detection rules after checking the file's syntax. */
+export function isProjectModule(
+  file: string,
+  jsx: boolean,
+  config: TsconfigScope | null,
+  packages?: NodeWorkspacePackages | null,
+): boolean {
+  const nodeModule = /^node(?:16|18|20|next)$/.test(config?.module ?? '');
+  const detection = config?.moduleDetection ?? (nodeModule ? 'force' : 'auto');
+  if (detection === 'force') return true;
+  if (detection === 'legacy') return false;
+  if (/\.[cm][jt]s$/i.test(file)) return true;
+  if (jsx && (config?.jsx === 'react-jsx' || config?.jsx === 'react-jsxdev')) return true;
+  const nodeResolution = config?.moduleResolution
+    ? ['node16', 'nodenext'].includes(config.moduleResolution)
+    : nodeModule;
+  return nodeResolution && nodePackageIsEsm(file, packages);
+}
+
+/** Project settings shared by TypeScript, JavaScript and Vue resolution. */
+export type ModuleConfig = {
+  tsconfigs?: TsconfigIndex | null;
+  nodeWorkspacePackages?: NodeWorkspacePackages | null;
+};
+
+/**
+ * Script declarations can shadow a runtime global across files. The capture
+ * rules out module syntax and CommonJS indicators first. Declaration files
+ * without module syntax stay global even with forced module detection.
+ * For JavaScript, an explicit Node ES module package also keeps bindings local.
+ * Vue components compile to modules regardless of their script contents.
+ */
+export function topLevelDeclarationsAreProgramGlobal(
+  file: ParsedFile,
+  config?: ModuleConfig,
+  project = tsconfigFor(config?.tsconfigs ?? null, file.filePath),
+): boolean {
+  const scope = declarationScope(file.captureSideChannel);
+  const filePath = file.filePath;
+  if (scope?.scriptUnlessConfigured !== true || !/\.[cm]?[jt]sx?$/i.test(filePath)) return false;
+  if (/\.d\.[cm]?ts$/i.test(filePath)) return true;
+  const packages = config?.nodeWorkspacePackages ?? null;
+  if (/\.jsx?$/i.test(filePath) && nodePackageIsEsm(filePath, packages)) return false;
+  return !isProjectModule(filePath, scope.containsJsx === true, project, packages);
 }
 
 /** Resolve ambiguous .js/.ts syntax using the project's compiler and Node package scope. */

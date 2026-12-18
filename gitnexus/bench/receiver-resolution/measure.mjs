@@ -1624,7 +1624,7 @@ class Service {
         // wildcard import's first-declared `save` (DART-04). The emitter now
         // mints the receiver text and the chain `2|svc|cgetUserAsync|a`; the
         // owner contract lives in
-        // test/integration/resolvers/dart-awaited-receiver-owner.test.ts.
+        // tools/compiler-conformance/dart/test/resolution/dart-awaited-receiver-owner.test.ts.
         id: 'awaitParen',
         expectedTarget: 'Method:models.dart:User.save#0',
         member: 'save',

@@ -24,6 +24,7 @@ import { yieldToEventLoop } from './utils/event-loop.js';
 import type { ExtractedRoute, ExtractedFetchCall } from './workers/parse-worker.js';
 import type { ExtractedDecoratorRoute } from './workers/parse-worker.js';
 import type { LanguageProvider, RouteHookConfig } from './language-provider.js';
+import { getProviderForFile } from './languages/index.js';
 import {
   normalizeFetchURL,
   omitsOptionalRouteParam,
@@ -219,26 +220,29 @@ export function buildExportedTypeMapFromGraph(
  */
 const ROUTE_EDGE_CONFIDENCE = EdgeConfidence.routeControllerCall;
 
+function routeControllerMethodId(
+  symbols: SymbolTableReader,
+  controllerDef: SymbolDefinition,
+  methodName: string,
+  routeFile: string,
+): string | undefined {
+  const exact = symbols
+    .lookupExactAll(controllerDef.filePath, methodName)
+    .filter((def) => def.type === 'Method' && def.ownerId === controllerDef.nodeId);
+  if (exact.length === 1) return exact[0].nodeId;
+  const fold = getProviderForFile(routeFile)?.normalizeRouteMethodName;
+  if (!fold) return;
+  return symbols.lookupExactUniqueCaseInsensitive(
+    controllerDef.filePath,
+    methodName,
+    controllerDef.nodeId,
+    fold,
+  )?.nodeId;
+}
+
 /**
- * Resolve a route's controller class from its normalized dot-joined
- * fully-qualified name (threaded by the Laravel extractor from a `use`/`::class`
- * reference). Two strategies, in order:
- *
- *   1. Direct qualified lookup — works when the type registry keys the class by
- *      its FQN (block-form namespaces, non-PHP frameworks, seeded test models).
- *   2. PSR-4 file-path disambiguation — PHP's common statement-form namespace
- *      (`namespace App\Http\Controllers;`) leaves the structure-phase
- *      `qualifiedName` as the *short* class name, so the registry has no FQN
- *      key. Instead, take the FQN's last segment as the class name, fetch the
- *      same-short-name candidates, and pick the one whose file path's tail
- *      matches the FQN's namespace tail (e.g. `App.Admin.OrderController` ↔
- *      `app/Admin/OrderController.php`). Requires ≥2 trailing segments (class +
- *      ≥1 namespace segment) and a unique winner — conservative, so a
- *      non-PSR-4 layout falls through to short-name resolution rather than
- *      guessing.
- *
- * Returns the resolved class, or `undefined` when the FQN cannot be uniquely
- * resolved (the caller then falls back to bare short-name resolution).
+ * Prefer the exact qualified class. For indexes with only short names, a
+ * unique candidate or a unique matching directory suffix can disambiguate it.
  */
 function resolveControllerByQualifiedName(
   model: SemanticModel,
@@ -287,31 +291,9 @@ function resolveControllerByQualifiedName(
 }
 
 /**
- * Create CALLS edges from extracted framework routes (e.g. Laravel) to their
- * controller methods. Runs for all languages — independent of call resolution.
- *
- * Resolution is registry-based (RING4-2 #943 retired the tiered resolver):
- *   - Controller: **qualified-first** (see {@link resolveControllerByQualifiedName}).
- *     When the routes file disambiguated the controller, the Laravel extractor
- *     threads `route.controllerQualifiedName` (a `use` import — incl. aliased
- *     `use … as X;` — or an inline qualified `::class`, normalized to the dot-
- *     joined key shape). The emitter resolves it by direct qualified lookup, or
- *     by PSR-4 file-path disambiguation when PHP's statement-form namespace left
- *     the registry keyed only by the short name — either way picking the
- *     specific class even when the short name is globally duplicated (the common
- *     admin/public `OrderController` split) or aliased. It falls back to the
- *     global short-name lookup (`lookupClassByName`), which still skips on
- *     ambiguity (`length !== 1`) — so a bare, genuinely ambiguous short name
- *     with no `use`/FQN correctly produces no (wrong) edge.
- *   - Method: resolved within the controller's own file via the symbol table
- *     (the legacy emitter only accepted same-file method resolutions).
- *
- * Edge confidence is a flat {@link ROUTE_EDGE_CONFIDENCE}. Route CALLS edges
- * are gated downstream by the process-trace (`MIN_TRACE_CONFIDENCE`) and
- * large-graph community (`MIN_CONFIDENCE_LARGE`) thresholds (both 0.5); a
- * resolved edge lands at exactly 0.5 and passes (`>= 0.5`). The guessed-method
- * fallback edge (`× 0.8` = 0.4) sits below the gate and is excluded from those
- * passes — acceptable for an edge whose target method could not be resolved.
+ * Link extracted routes to handlers independently of call resolution.
+ * Resolved methods reach the process-trace confidence threshold. Guessed
+ * methods intentionally stay below it.
  */
 export const processRoutesFromExtracted = async (
   graph: KnowledgeGraph,
@@ -356,13 +338,6 @@ export const processRoutesFromExtracted = async (
       continue;
     }
 
-    // Resolve the controller class. Qualified-first: when the routes file
-    // disambiguated the controller (a `use` import or inline `::class` FQN, both
-    // normalized to the registry's dot-joined key shape by the extractor), look
-    // it up by qualified name — this resolves aliased imports and same-short-name
-    // controllers in different namespaces. Fall back to the global short-name
-    // lookup, which still refuses ambiguous matches (`length !== 1 → skip`),
-    // mirroring the legacy global tier.
     let controllerDef: SymbolDefinition | undefined;
     if (route.controllerQualifiedName) {
       controllerDef = resolveControllerByQualifiedName(model, route.controllerQualifiedName);
@@ -375,10 +350,12 @@ export const processRoutesFromExtracted = async (
 
     const confidence = ROUTE_EDGE_CONFIDENCE;
 
-    // Method must live in the controller's own file (the legacy emitter only
-    // accepted same-file method resolutions).
-    const methodDefs = model.symbols.lookupExactAll(controllerDef.filePath, route.methodName);
-    const methodId = methodDefs[0]?.nodeId;
+    const methodId = routeControllerMethodId(
+      model.symbols,
+      controllerDef,
+      route.methodName,
+      route.filePath,
+    );
     const sourceId = generateId('File', route.filePath);
 
     if (!methodId) {
@@ -505,14 +482,6 @@ export function resolveRouteHandlerSymbols(
     admittedDecoratorRoutes,
     mountedCollisions,
   );
-
-  // Resolve a single same-file symbol by name. Exactly one match → its nodeId.
-  // Zero or many matches → undefined (fail-open). tRPC same-name handlers
-  // use pickSameFileHandler at the controller-less call site instead.
-  const uniqueSymbolId = (filePath: string, name: string): string | undefined => {
-    const defs = model.symbols.lookupExactAll(filePath, name);
-    return defs.length === 1 ? defs[0]?.nodeId : undefined;
-  };
 
   const uniqueById = (defs: readonly SymbolDefinition[]): SymbolDefinition | undefined => {
     const byId = new Map(defs.map((def) => [def.nodeId, def]));
@@ -653,7 +622,7 @@ export function resolveRouteHandlerSymbols(
   // Laravel framework routes — controller class + method name.
   for (const route of extractedRoutes) {
     // Match the routes phase's admission rule for extracted declarations.
-    if (!route.routePath) continue;
+    if (route.routePath == null) continue;
     let methodId: string | undefined;
     if (route.controllerName && route.methodName) {
       let controllerDef: SymbolDefinition | undefined;
@@ -664,7 +633,14 @@ export function resolveRouteHandlerSymbols(
         const controllerDefs = model.types.lookupClassByName(route.controllerName);
         if (controllerDefs.length === 1) controllerDef = controllerDefs[0];
       }
-      if (controllerDef) methodId = uniqueSymbolId(controllerDef.filePath, route.methodName);
+      if (controllerDef) {
+        methodId = routeControllerMethodId(
+          model.symbols,
+          controllerDef,
+          route.methodName,
+          route.filePath,
+        );
+      }
     } else if (!route.controllerName && route.methodName) {
       methodId = pickSameFileHandler(
         model.symbols.lookupExactAll(route.filePath, route.methodName),

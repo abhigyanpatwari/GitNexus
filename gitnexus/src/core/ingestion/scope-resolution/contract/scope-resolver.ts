@@ -367,6 +367,9 @@ export type ReceiverMemberResolution =
   | {
       readonly kind: 'ambiguous' | 'unknown' | 'inapplicable';
       readonly candidateIds: readonly string[];
+      /** A local declaration typed by argument inference before a later
+       * applicability check failed. This does not select a callee. */
+      readonly inferredArgument?: { readonly name: string; readonly type: TypeRef };
       /** False when candidate enumeration itself could not be completed. */
       readonly candidateSetComplete?: boolean;
       readonly detail?: string;
@@ -1386,6 +1389,18 @@ export interface ScopeResolver {
   readonly wildcardReexportExcludedNames?: ReadonlySet<string>;
 
   /**
+   * Check whether another file can replace a host receiver in the caller's
+   * program. Built once per pass, after the optional scope seal. Property
+   * dispatch checks lexical bindings first. Without this hook any top-level
+   * declaration keeps the receiver eligible for dispatch.
+   */
+  readonly createGlobalReceiverLookup?: (
+    files: readonly ParsedFile[],
+    indexes: ScopeResolutionIndexes,
+    resolutionConfig: unknown,
+  ) => (caller: ParsedFile, name: string) => boolean;
+
+  /**
    * Veto for a single `allowGlobalFreeCallFallback` guess.
    *
    * The fallback picks a callable because its SIMPLE NAME is unique in the
@@ -1463,6 +1478,10 @@ export interface ScopeResolver {
    * regression).
    */
   readonly freeCallsRequireInstanceOwnership?: boolean;
+
+  /** Apply the resolver's language-specific arity verdict to cross-file functions
+   * before selecting the target of a free call. */
+  readonly checkCrossFileFunctionArity?: boolean;
 
   /** Whether an unqualified call inside a type may dispatch to an inherited
    * instance method. Languages such as Swift allow implicit-self lookup,
@@ -1670,7 +1689,7 @@ export interface ScopeResolver {
    * Opting in is per-language ON PURPOSE rather than universal, for two
    * reasons. Correctness: `bare` would mistype `stat(&st).field` in C,
    * where a struct and a function may share a name and the free call is
-   * NOT a construction. Evidence: PHP, Swift, Dart and Kotlin already
+   * NOT a construction. Evidence: PHP, Swift and Dart already
    * resolve this shape through their own capture-side paths (verified
    * per language — the receiver typing here changed nothing for them),
    * so they stay unwired rather than carrying a redundant declaration.
@@ -2008,6 +2027,10 @@ export interface ScopeResolver {
     allFilePaths: ReadonlySet<string>,
     /** Written arguments when resolving an inline call; absent for stored type facts. */
     argumentsText?: string,
+    /** Where the call is read, when the site knows it, so a name bound over
+     *  only part of a scope (`Scope.typeBindingTakeovers`) is placed against
+     *  the call. Absent ⇒ the provider cannot place the call. */
+    lookupPosition?: TypeRef['lookupPosition'],
   ) => SymbolDefinition | undefined;
 
   /**
@@ -2143,14 +2166,24 @@ export interface ScopeResolver {
       }
     | undefined;
 
-  /** Resolve a member directly from a typed receiver whose declaration has
-   * no workspace owner. Decline to retain ordinary owner and namespace lookup. */
+  /** Resolve a member directly from a typed receiver. A dispatch result
+   * distinguishes a proven runtime implementation from the declared member.
+   * An anonymous contract may have no workspace declaration to publish.
+   * Decline to retain ordinary owner and namespace lookup. */
   readonly resolveDeclaredReceiverMember?: (
     receiver: TypeRef,
     memberName: string,
     site: ReferenceSite,
     scopes: ScopeResolutionIndexes,
-  ) => ReceiverMemberResolution | undefined;
+    model: SemanticModel,
+  ) =>
+    | ReceiverMemberResolution
+    | {
+        readonly kind: 'dispatch';
+        readonly declaration?: SymbolDefinition;
+        readonly implementation: SymbolDefinition;
+      }
+    | undefined;
 
   /** Select an owner when a declared receiver describes several possible types.
    * Return null when the provider recognizes the type but cannot select a declaration. */
@@ -2216,6 +2249,12 @@ export interface ScopeResolver {
     site: ReferenceSite,
     scopes: ScopeResolutionIndexes,
   ) => { readonly def: SymbolDefinition; readonly declaredSpelling: string } | undefined;
+  /** A rejected override cannot produce a value for a following member access. */
+  readonly isMethodReturnUnavailable?: (
+    method: SymbolDefinition,
+    scopes: ScopeResolutionIndexes,
+    model: SemanticModel,
+  ) => boolean;
 
   /** Source identity of a call whose result is this site's immediate receiver.
    * Captured from the AST, never inferred by comparing expression strings.

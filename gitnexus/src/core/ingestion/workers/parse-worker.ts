@@ -122,7 +122,7 @@ import {
   templateArgumentsIdTag,
   templateConstraintsIdTag,
 } from '../utils/template-arguments.js';
-import type { LanguageProvider } from '../language-provider.js';
+import type { ExtractedRouteRequireBinding, LanguageProvider } from '../language-provider.js';
 import {
   mergeCanonicalDefinitionProperties,
   runDefinitionPropertiesExtractor,
@@ -373,6 +373,19 @@ export interface ExtractedFetchCall extends FetchHttpFacts {
   requestSite?: string;
 }
 
+/** A call that renders a view by name, e.g. Laravel `view('posts.show')`. */
+export interface ExtractedViewRenderCall {
+  filePath: string;
+  viewName: string;
+  lineNumber: number;
+  /** As for {@link ExtractedFetchCall.enclosingId}. */
+  enclosingId?: string | null;
+  /** Language of the calling file; only its own functions can shadow the helper. */
+  language: SupportedLanguages;
+  /** As for `ViewRenderSite.shadowedBy` in language-provider.ts. */
+  shadowedBy?: string[];
+}
+
 export interface FetchWrapperDef extends FetchWrapperFacts {
   filePath: string;
   functionName: string;
@@ -609,6 +622,12 @@ export interface ParseWorkerResult {
    */
   routerModuleAliases?: ExtractedRouterModuleAlias[];
   /**
+   * Bootstrap router-group require bindings for cross-file prefix propagation
+   * (e.g. Lumen `$app->router->group(..., require ...)`). Optional for parse-cache
+   * backward compatibility.
+   */
+  routeRequireBindings?: ExtractedRouteRequireBinding[];
+  /**
    * Per-file Python module-level string constants (#2391). parse-impl aggregates
    * these into a repo-wide, file-path-keyed map and resolves each decorator
    * route's non-literal path expression against it. Optional for cache backward
@@ -616,6 +635,8 @@ export interface ParseWorkerResult {
    */
   moduleConstants?: ExtractedModuleConstants[];
   toolDefs: ExtractedToolDef[];
+  /** View-render call sites (optional for cache backward compatibility). */
+  viewRenderCalls?: ExtractedViewRenderCall[];
   ormQueries: ExtractedORMQuery[];
   constructorBindings: FileConstructorBindings[];
   /** All-scope type bindings from TypeEnv for BindingAccumulator (includes function-local). */
@@ -759,6 +780,7 @@ const NOOP_SYMBOL_TABLE: SymbolTableReader = {
   lookupExact: () => undefined,
   lookupExactFull: () => undefined,
   lookupExactAll: () => [],
+  lookupExactUniqueCaseInsensitive: () => undefined,
   lookupCallableByName: () => [],
   getFiles: () => [][Symbol.iterator](),
   getStats: () => ({ fileCount: 0 }),
@@ -2117,7 +2139,24 @@ const processFileGroupFiles = (
         // variable, so the sink signal was absent from 94% of them and
         // sink-terminated flows could effectively never fire.
         const fetchEnclosingId = requestEnclosingId(captureMap['route.fetch']);
-        const fetchURL = urlNode?.text ?? '';
+        const transport = captureMap['route.transport'];
+        let request;
+        if (transport) {
+          if (!parsedFile || httpFailed) continue;
+          try {
+            request = provider.extractTransportRequest?.(
+              tree,
+              parsedFile,
+              lineOffset,
+              transport,
+              urlNode,
+            );
+          } catch (err) {
+            httpFailure(err);
+          }
+          if (!request) continue;
+        }
+        const fetchURL = request?.fetchURL ?? urlNode?.text ?? '';
         let urlBase: FetchUrlBase | undefined;
         if (urlNode && parsedFile && !httpFailed) {
           try {
@@ -2129,7 +2168,9 @@ const processFileGroupFiles = (
         result.fetchCalls.push({
           filePath: file.path,
           fetchURL,
-          ...httpFactsOf(fetchMountEvidence(captureMap['route.fetch'], urlNode), { urlBase }),
+          ...httpFactsOf(request ?? fetchMountEvidence(captureMap['route.fetch'], urlNode), {
+            urlBase,
+          }),
           lineNumber: mapRow(captureMap['route.fetch'].startPosition.row),
           enclosingId: fetchEnclosingId,
           requestSite: `${mapRow(captureMap['route.fetch'].startPosition.row) + 1}:${captureMap['route.fetch'].startPosition.column}`,
@@ -3240,10 +3281,33 @@ const processFileGroupFiles = (
       );
     }
 
+    if (provider.extractViewRenderCalls) {
+      result.viewRenderCalls ??= [];
+      for (const site of provider.extractViewRenderCalls(tree)) {
+        const call: ExtractedViewRenderCall = {
+          filePath: file.path,
+          viewName: site.viewName,
+          lineNumber: site.lineNumber + lineOffset,
+          enclosingId: requestEnclosingId(site.node),
+          language,
+        };
+        if (site.shadowedBy !== undefined) call.shadowedBy = site.shadowedBy;
+        result.viewRenderCalls.push(call);
+      }
+    }
+
     // Extract framework routes via provider detection (e.g., Laravel routes.php)
     if (provider.isRouteFile?.(file.path)) {
       const extractedRoutes = extractLaravelRoutes(tree, file.path);
       for (const r of extractedRoutes) result.routes.push(r);
+    }
+
+    if (provider.extractRouteRequireBindings) {
+      const bindings = provider.extractRouteRequireBindings(tree, file.path, file.content);
+      if (bindings.length > 0) {
+        const target = (result.routeRequireBindings ??= []);
+        for (const binding of bindings) target.push(binding);
+      }
     }
 
     // Content-based route extraction via provider hook (path-gate lives on

@@ -115,6 +115,7 @@ export function swiftSequenceElement(type: string) {
 }
 
 export function swiftElementProjection(type: string): boolean {
+  if (type.endsWith('.forEach')) return !!swiftArraySpelling(type.slice(0, -'.forEach'.length));
   if (!type.endsWith('.Element')) return false;
   const base = type.slice(0, -'.Element'.length);
   return !!swiftArraySpelling(base) || !!swiftSequenceElement(base);

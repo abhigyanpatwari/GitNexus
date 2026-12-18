@@ -798,8 +798,6 @@ ${open} func f(_ items: [Item], _ option: ${name}<Guest>) { if let items = optio
     ['if case .some(let items) = maybe { use(items) }', 'Guest'],
     ['switch maybe { case .some(let items): use(items); default: break }', 'Guest'],
     ['switch any { case let items as Guest: use(items); default: break }', 'Guest'],
-    ['guests.forEach { items in use(items) }', 'Guest'],
-    ['items.forEach { items in use(items) }', 'Item'],
     ['guests.reduce(0) { n, items in use(items) }', '?'],
     ['let (items, _) = pair; use(items)', 'Guest'],
     // `groups` was rebound by the first clause, so the parameter's type is not read.
@@ -815,7 +813,6 @@ ${open} func f(_ items: [Item], _ option: ${name}<Guest>) { if let items = optio
     ['Optional<[Guest]>', 'if let items = xs?.last { use(items) }', 'Guest'],
     ['[Guest?]?', 'if let items = xs?.first { use(items) }', 'Guest?'],
     ['[Guest]?', 'guard let items = xs!.last else { return }; use(items)', 'Guest'],
-    ['[Guest]?', 'xs?.forEach { items in use(items) }', 'Guest'],
     ['[Guest]?', 'if let items = xs.first { use(items) }', '?'],
     ['[Guest]?', 'for items in xs { use(items) }', '?'],
     ['[Guest]??', 'if let items = xs?.first { use(items) }', '?'],
@@ -823,6 +820,27 @@ ${open} func f(_ items: [Item], _ option: ${name}<Guest>) { if let items = optio
     const source = `func f(_ items: [Item], _ xs: ${type}) { ${statement} }`;
     expect(bindingsFor(source, 'items').filter(([kind]) => kind === 'pattern')).toEqual([
       ['pattern', expected],
+    ]);
+  });
+
+  // An extension in another file can change the callback input. Preserve the
+  // collection spelling until the resolver can check the visible overloads.
+  it.each([
+    ['guests.forEach', '[Guest].forEach'],
+    ['items.forEach', '[Item].forEach'],
+    ['xs?.forEach', '[Guest].forEach'],
+  ])('defers the callback type of %s to workspace resolution', (callee, spelling) => {
+    const source = `func f(_ items: [Item], _ guests: [Guest], _ xs: [Guest]?) {
+      ${callee} { items in use(items) }
+    }`;
+    const patterns = emitSwiftScopeCaptures(source, 'shadow.swift').filter(
+      (m) => m['@type-binding.name']?.text === 'items' && m['@type-binding.pattern'],
+    );
+    expect(patterns).toMatchObject([
+      {
+        '@type-binding.type': { text: '?' },
+        '@type-binding.declared-spelling': { text: spelling },
+      },
     ]);
   });
 

@@ -98,6 +98,7 @@ import type {
   ScopeId,
   ScopeKind,
   SymbolDefinition,
+  TypeBindingTakeover,
   TypeRef,
 } from 'gitnexus-shared';
 import {
@@ -143,6 +144,8 @@ export type ScopeExtractorHooks = Pick<
   | 'interpretTypeBinding'
   | 'classifyCallForm'
   | 'elementTypeOf'
+  // Only `rename.canonicalName`: one name's spellings share its type facts.
+  | 'rename'
 >;
 
 // ─── Public entry point ─────────────────────────────────────────────────────
@@ -406,6 +409,8 @@ interface ScopeDraft {
   readonly ownedDefs: SymbolDefinition[];
   readonly imports: ImportEdge[];
   readonly typeBindings: Map<string, TypeRef>;
+  /** See `Scope.typeBindingTakeovers` — set at the end of pass 4 when needed. */
+  typeBindingTakeovers?: Map<string, TypeBindingTakeover[]>;
   readonly nameClaims?: readonly import('gitnexus-shared').NameClaim[];
   readonly lookupPolicy?: import('gitnexus-shared').ScopeLookupPolicy;
   readonly lexicalNames?: ReadonlySet<string>;
@@ -467,6 +472,9 @@ function draftToScope(draft: ScopeDraft): Scope {
     ownedDefs: Object.freeze(draft.ownedDefs.slice()),
     imports: Object.freeze(draft.imports.slice()),
     typeBindings: new Map(draft.typeBindings),
+    ...(draft.typeBindingTakeovers !== undefined
+      ? { typeBindingTakeovers: new Map(draft.typeBindingTakeovers) }
+      : {}),
     lexicalNames: draft.lexicalNames,
     nameClaims: draft.nameClaims,
     lookupPolicy: draft.lookupPolicy,
@@ -749,6 +757,33 @@ function pass2AttachDeclarations(
   }
 }
 
+function parameterBindingCapture(
+  match: CaptureMatch,
+): Pick<SymbolDefinition, 'requiredParameterNames' | 'variadicParameter'> {
+  if (!match['@declaration.required-parameter-names'] && !match['@declaration.variadic-index'])
+    return {};
+  const requiredParameterNames = parseJsonStringArrayCapture(
+    match['@declaration.required-parameter-names'],
+  );
+  const labels = {
+    ...(requiredParameterNames && { requiredParameterNames }),
+  };
+  const index = parseIntCapture(match['@declaration.variadic-index']);
+  const name = match['@declaration.variadic-name']?.text;
+  if (index === undefined || !name) return labels;
+  const requiredAfter = parseJsonStringArrayCapture(match['@declaration.required-after-vararg']);
+  const trailingLambdaName = match['@declaration.trailing-lambda-name']?.text;
+  return {
+    ...labels,
+    variadicParameter: {
+      index,
+      name,
+      ...(requiredAfter && { requiredAfter }),
+      ...(trailingLambdaName && { trailingLambdaName }),
+    },
+  };
+}
+
 function buildDefFromDeclarationMatch(
   match: CaptureMatch,
   anchor: { readonly name: string; readonly range: Range; readonly text: string },
@@ -763,8 +798,8 @@ function buildDefFromDeclarationMatch(
     match['@declaration.name'] ?? match[`@declaration.${kindStr}.name`] ?? match[anchor.name];
   if (nameCap === undefined) return undefined;
 
-  const qualifiedCap = match['@declaration.qualified_name'];
-  const qualifiedName = qualifiedCap?.text;
+  const facts = match[anchor.name]?.declaration;
+  const qualifiedName = facts?.qualifiedName ?? match['@declaration.qualified_name']?.text;
   const templateArguments =
     extractTemplateArguments(match['@declaration.template-arguments']?.text ?? '') ??
     extractTemplateArguments(qualifiedName ?? nameCap.text);
@@ -791,7 +826,8 @@ function buildDefFromDeclarationMatch(
   const declaredType = match['@declaration.field-type']?.text;
   const constantValue = match[constructionEvidenceTags.constantValue]?.text;
   const enumMembers = parseJsonStringArrayCapture(match[constructionEvidenceTags.enumMembers]);
-  const returnType = match['@declaration.return-type']?.text;
+  const returnType = facts?.returnType ?? match['@declaration.return-type']?.text;
+  const untypedReturnKind = facts?.untypedReturnKind;
   const templateConstraints = parseJsonCapture(match['@declaration.template-constraints']);
   // The DECLARED parameters, a different axis from `templateArguments` above:
   // that reads the arguments written on the name, this reads the list the
@@ -802,7 +838,8 @@ function buildDefFromDeclarationMatch(
   const isExplicit = parseBooleanCapture(match['@declaration.is-explicit']);
   const isDeleted = parseBooleanCapture(match['@declaration.is-deleted']);
   const isSynthetic = parseBooleanCapture(match['@declaration.is-synthetic']);
-  const restrictedVisibility = match['@declaration.restricted-visibility']?.text;
+  const restrictedVisibility =
+    facts?.restrictedVisibility ?? match['@declaration.restricted-visibility']?.text;
   const typeNamespaceOnly = match['@declaration.type-namespace-only'] !== undefined;
   const valueNamespaceRestrictions = parseJsonStringArrayCapture(
     match['@declaration.value-namespace-restrictions'],
@@ -831,6 +868,7 @@ function buildDefFromDeclarationMatch(
     ...(literalMemberName !== undefined ? { literalMemberName } : {}),
     ...(parameterCount !== undefined ? { parameterCount } : {}),
     ...(requiredParameterCount !== undefined ? { requiredParameterCount } : {}),
+    ...parameterBindingCapture(match),
     ...(parameterTypes !== undefined ? { parameterTypes } : {}),
     ...(parameterNames !== undefined ? { parameterNames } : {}),
     ...(declaredParameterTypes !== undefined ? { declaredParameterTypes } : {}),
@@ -839,6 +877,7 @@ function buildDefFromDeclarationMatch(
     ...(constantValue !== undefined && /^-?\d+$/u.test(constantValue) ? { constantValue } : {}),
     ...(enumMembers !== undefined ? { enumMembers } : {}),
     ...(returnType !== undefined ? { returnType } : {}),
+    ...(untypedReturnKind !== undefined ? { untypedReturnKind } : {}),
     ...(templateArguments !== undefined ? { templateArguments } : {}),
     ...(typeParameters !== undefined ? { typeParameters } : {}),
     ...(templateConstraints !== undefined ? { templateConstraints } : {}),
@@ -1327,6 +1366,12 @@ function pass4CollectTypeBindings(
 ): void {
   const draftById = new Map<ScopeId, ScopeDraft>();
   for (const d of drafts) draftById.set(d.id, d);
+  // Every fact written for a name in a scope, in match order, kept only to
+  // split off the declarations that own the name over a span (#4483). Keyed
+  // by the provider's canonical spelling: two spellings of one name (`x`,
+  // `` `x` ``) are one variable, so their facts are split together.
+  const written = new Map<ScopeDraft, Map<string, WrittenTypeBinding[]>>();
+  const canonicalName = provider.rename?.canonicalName;
 
   for (const match of matches) {
     const anchor = anchorCaptureFor(match, '@type-binding.');
@@ -1422,6 +1467,9 @@ function pass4CollectTypeBindings(
             lookupPurpose,
             source: parsed.source,
           };
+    // A declaration whose value has no known type (`@type-binding.untyped`)
+    // only hides other facts over its span; it is never the scope's fact.
+    const untyped = match['@type-binding.untyped'] !== undefined;
     // Prefer stronger sources when multiple matches fire for the same
     // bound name in the same scope. Example: `u: User = find()` matches
     // both the annotation and constructor-inferred patterns; the explicit
@@ -1429,10 +1477,51 @@ function pass4CollectTypeBindings(
     // regardless of query-match arrival order.
     const existing = host.typeBindings.get(parsed.boundName);
     if (
-      existing === undefined ||
-      typeBindingStrength(typeRef.source) >= typeBindingStrength(existing.source)
+      !untyped &&
+      (existing === undefined ||
+        typeBindingStrength(typeRef.source) >= typeBindingStrength(existing.source))
     ) {
       host.typeBindings.set(parsed.boundName, typeRef);
+    }
+    let byName = written.get(host);
+    if (byName === undefined) {
+      byName = new Map();
+      written.set(host, byName);
+    }
+    const extent = match['@type-binding.extent']?.range;
+    const resume = match['@type-binding.resume']?.range;
+    const write = match['@type-binding.write'] !== undefined;
+    const entry: WrittenTypeBinding = {
+      typeRef,
+      spelling: parsed.boundName,
+      ...(extent === undefined ? {} : { extent }),
+      ...(resume === undefined ? {} : { resume }),
+      ...(untyped ? { untyped: true as const } : {}),
+      ...(write ? { write: true as const } : {}),
+    };
+    const key = canonicalName === undefined ? parsed.boundName : canonicalName(parsed.boundName);
+    const list = byName.get(key);
+    if (list === undefined) byName.set(key, [entry]);
+    else list.push(entry);
+  }
+
+  for (const [host, byName] of written) {
+    for (const entries of byName.values()) {
+      if (entries.length < 2 && !isPositional(entries[0])) continue;
+      const split = splitTypeBindingTakeovers(entries);
+      if (split === undefined) continue;
+      // Every spelling written gets the same answer, keyed as written; a
+      // provider that canonicalizes its scopes later merges them into one.
+      for (const name of new Set(entries.map((entry) => entry.spelling))) {
+        // Only block-confined facts: the name has no scope-wide fact at all.
+        if (split.primary === undefined) host.typeBindings.delete(name);
+        else host.typeBindings.set(name, split.primary);
+        // None when the parameter's only later facts are writes.
+        if (split.takeovers.length > 0) {
+          host.typeBindingTakeovers ??= new Map();
+          host.typeBindingTakeovers.set(name, [...split.takeovers]);
+        }
+      }
     }
   }
 
@@ -1459,7 +1548,176 @@ function pass4CollectTypeBindings(
       const resolved = followChainedRef(ref, draftById, awaited);
       if (resolved !== ref) draft.typeBindings.set(name, resolved);
     }
+    for (const takeovers of draft.typeBindingTakeovers?.values() ?? []) {
+      for (let i = 0; i < takeovers.length; i++) {
+        const takeover = takeovers[i];
+        if (takeover.type === undefined) continue;
+        const resolved = followChainedRef(takeover.type, draftById, awaited);
+        if (resolved !== takeover.type) takeovers[i] = { ...takeover, type: resolved };
+      }
+    }
   }
+}
+
+/** One type fact pass 4 wrote for a name, with the block it is confined to. */
+interface WrittenTypeBinding {
+  readonly typeRef: TypeRef;
+  /** The bound name as written, which keys the scope's maps. */
+  readonly spelling: string;
+  /** `@type-binding.extent`: the block that confines the declaration. */
+  readonly extent?: Range;
+  /** `@type-binding.resume`: the declaration owns the name again from the end
+   *  of this node (the statement whose arm `extent` confined it to). */
+  readonly resume?: Range;
+  /** `@type-binding.untyped`: the declaration's value has no known type. */
+  readonly untyped?: true;
+  /** `@type-binding.write`: an assignment to a variable that keeps its
+   *  declared type, which declares nothing. */
+  readonly write?: true;
+}
+
+/** The fact owns the name only over a span: confined, or resumed after a join. */
+function isPositional(entry: WrittenTypeBinding): boolean {
+  return entry.extent !== undefined || entry.resume !== undefined;
+}
+
+/** Sources of a declaration that can take over a name from a position on. */
+const TAKEOVER_SOURCES: ReadonlySet<TypeRef['source']> = new Set([
+  'annotation',
+  'constructor-inferred',
+  'assignment-inferred',
+]);
+
+function startsAfter(a: Range, b: Range): boolean {
+  return a.startLine > b.startLine || (a.startLine === b.startLine && a.startCol > b.startCol);
+}
+
+/** The fact the strength rule keeps among `entries` (ties: the later match). */
+function strongestTypeBinding(entries: readonly WrittenTypeBinding[]): TypeRef {
+  let best = entries[0].typeRef;
+  for (const { typeRef } of entries)
+    if (typeBindingStrength(typeRef.source) >= typeBindingStrength(best.source)) best = typeRef;
+  return best;
+}
+
+/**
+ * The one parameter fact among `open`, and the later local declarations that
+ * reuse its name; `undefined` unless there is exactly one parameter fact and
+ * every other fact is a local declaration that starts after it, so receivers,
+ * decorators and return facts are never reordered.
+ */
+function splitParameter(
+  open: readonly WrittenTypeBinding[],
+): { parameter: TypeRef; later: WrittenTypeBinding[] } | undefined {
+  let parameter: TypeRef | undefined;
+  for (const { typeRef } of open) {
+    if (typeRef.source !== 'parameter-annotation') continue;
+    if (parameter !== undefined) return undefined;
+    parameter = typeRef;
+  }
+  const parameterRange = parameter?.bindingRange;
+  if (parameter === undefined || parameterRange === undefined) return undefined;
+  // A write to the parameter that keeps its declared type declares nothing:
+  // it neither takes over the name nor blocks a later declaration.
+  const later = open.filter((entry) => entry.typeRef !== parameter && entry.write !== true);
+  for (const { typeRef } of later) {
+    const range = typeRef.bindingRange;
+    if (
+      range === undefined ||
+      !TAKEOVER_SOURCES.has(typeRef.source) ||
+      !startsAfter(range, parameterRange)
+    )
+      return undefined;
+  }
+  return { parameter, later };
+}
+
+/**
+ * Split the facts written for one name in one scope into the scope's fact and
+ * the declarations that own the name only over a span of source (#4483).
+ *
+ * A scope keeps one fact per name, picked by `typeBindingStrength`. That rule
+ * settles several matches for ONE declaration (`u: User = find()`), but a
+ * parameter and a later `let l = User()` are two declarations: the local owns
+ * the name after it, the parameter before it. Strength alone typed every
+ * reference with whichever was stronger: the parameter everywhere when the
+ * local is inferred, the local everywhere (even before it) when it is
+ * annotated. Likewise a declaration the provider confines to a block
+ * (`@type-binding.extent`, for a language whose blocks are not scopes) owns
+ * the name only inside that block, whatever its strength.
+ *
+ * So:
+ *   - a parameter stays the scope's fact, and each later local declaration of
+ *     its name owns the name from the end of its declaration (its anchor, so
+ *     a provider ends the anchor where the name becomes bound) to the end of
+ *     its block (or of the scope);
+ *   - a block-confined declaration never becomes the scope's fact; it owns the
+ *     name over its block, and a name with only such facts has no scope fact;
+ *   - a match with `@type-binding.resume` continues a declaration after the
+ *     statement whose arm confined it: it owns the name from the end of that
+ *     statement, so sibling arms keep the earlier fact;
+ *   - an `@type-binding.untyped` declaration owns its span with no type;
+ *   - an `@type-binding.write` fact is an assignment in a language where a
+ *     variable keeps its declared type (`l = User()` for `l: Address`): it
+ *     declares nothing, so the parameter keeps the name.
+ *
+ * Returns `undefined`, leaving the strength rule's answer, when neither
+ * applies, or when a confined fact is not a local declaration.
+ */
+function splitTypeBindingTakeovers(
+  entries: readonly WrittenTypeBinding[],
+): { primary: TypeRef | undefined; takeovers: TypeBindingTakeover[] } | undefined {
+  const open = entries.filter((entry) => !isPositional(entry));
+  const confined = entries.filter(isPositional);
+  for (const { typeRef } of confined)
+    if (typeRef.bindingRange === undefined || !TAKEOVER_SOURCES.has(typeRef.source))
+      return undefined;
+
+  const parameterSplit = splitParameter(open);
+  if (parameterSplit === undefined && confined.length === 0) return undefined;
+  const typed = open.filter((entry) => entry.untyped !== true);
+  const primary =
+    parameterSplit?.parameter ?? (typed.length > 0 ? strongestTypeBinding(typed) : undefined);
+
+  const takeovers = typeBindingWindows([...(parameterSplit?.later ?? []), ...confined]);
+  return { primary, takeovers };
+}
+
+function typeBindingWindows(entries: readonly WrittenTypeBinding[]): TypeBindingTakeover[] {
+  // Several matches can fire for one declaration; they share its anchor, and
+  // the strength rule picks among them as before (ties: the later match). A
+  // continuation after a join is its own span of the same declaration.
+  const byDeclaration = new Map<string, WrittenTypeBinding>();
+  for (const entry of entries) {
+    const range = entry.typeRef.bindingRange;
+    const resume =
+      entry.resume === undefined ? '' : `@${entry.resume.endLine}:${entry.resume.endCol}`;
+    const key = `${range.startLine}:${range.startCol}-${range.endLine}:${range.endCol}${resume}`;
+    const previous = byDeclaration.get(key);
+    if (
+      previous === undefined ||
+      typeBindingStrength(entry.typeRef.source) >= typeBindingStrength(previous.typeRef.source)
+    )
+      byDeclaration.set(key, entry);
+  }
+
+  const takeovers: TypeBindingTakeover[] = [];
+  for (const { typeRef, extent, resume, untyped } of byDeclaration.values()) {
+    const range = typeRef.bindingRange;
+    const start = resume ?? range;
+    takeovers.push({
+      from: { startLine: start.endLine, startCol: start.endCol },
+      ...(extent === undefined
+        ? {}
+        : { until: { startLine: extent.endLine, startCol: extent.endCol } }),
+      declaration: range,
+      ...(untyped === true ? {} : { type: typeRef }),
+    });
+  }
+  takeovers.sort(
+    (a, b) => a.from.startLine - b.from.startLine || a.from.startCol - b.from.startCol,
+  );
+  return takeovers;
 }
 
 /** Max chain depth: practical programs rarely exceed 4-5 re-bindings;
@@ -1563,6 +1821,45 @@ export function referenceSitesInScope(
     scopeTree,
   );
   return sites;
+}
+
+function argumentBindingCapture(
+  match: CaptureMatch,
+): Pick<
+  ReferenceSite,
+  | 'namedArguments'
+  | 'namedArgumentPositions'
+  | 'hasTrailingLambda'
+  | 'singleScalarLiteral'
+  | 'spreadArguments'
+> {
+  if (
+    !match['@reference.named-arguments'] &&
+    !match['@reference.trailing-lambda'] &&
+    !match['@reference.single-scalar-literal'] &&
+    !match['@reference.spread-count']
+  )
+    return {};
+  const namedArguments = parseJsonStringArrayCapture(match['@reference.named-arguments']);
+  const positions = parseJsonCapture(match['@reference.named-argument-positions']);
+  const spreadCount = parseIntCapture(match['@reference.spread-count']);
+  return {
+    ...(namedArguments && { namedArguments }),
+    ...(Array.isArray(positions) &&
+      positions.length === namedArguments?.length &&
+      positions.every(Number.isSafeInteger) && { namedArgumentPositions: positions }),
+    ...(match['@reference.trailing-lambda'] && { hasTrailingLambda: true }),
+    ...(match['@reference.single-scalar-literal'] && { singleScalarLiteral: true }),
+    ...(spreadCount
+      ? {
+          spreadArguments: {
+            count: spreadCount,
+            firstPositional: parseIntCapture(match['@reference.first-positional-spread']),
+            names: parseJsonStringArrayCapture(match['@reference.named-spreads']),
+          },
+        }
+      : {}),
+  };
 }
 
 function pass5CollectReferences(
@@ -1700,6 +1997,7 @@ function pass5CollectReferences(
       ...(explicitReceiver !== undefined ? { explicitReceiver } : {}),
       ...constructorInitializerEvidence(match),
       ...(arity !== undefined ? { arity } : {}),
+      ...argumentBindingCapture(match),
       ...(argumentTypes !== undefined ? { argumentTypes } : {}),
       ...(argumentDetails !== undefined ? { argumentDetails } : {}),
       ...(argumentTypeClasses !== undefined ? { argumentTypeClasses } : {}),
@@ -2317,6 +2615,14 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@type-binding.type',
   '@type-binding.nullable-field',
   '@type-binding.awaited',
+  // The block that confines a declaration (#4483); usually wider than the anchor.
+  '@type-binding.extent',
+  // The statement after which a confined declaration owns its name again, and
+  // the marker for a declaration with no known type (#4483).
+  '@type-binding.resume',
+  '@type-binding.untyped',
+  // An assignment that keeps the variable's declared type (#4483).
+  '@type-binding.write',
   '@reference.name',
   '@reference.caller-scope',
   '@reference.lookup-scope',
@@ -2341,6 +2647,18 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@reference.operator',
   '@reference.arity',
   '@reference.parameter-types',
+  '@reference.spread-count',
+  '@reference.first-positional-spread',
+  '@reference.named-spreads',
+  '@declaration.required-parameter-names',
+  '@declaration.variadic-index',
+  '@declaration.variadic-name',
+  '@reference.named-arguments',
+  '@reference.named-argument-positions',
+  '@reference.trailing-lambda',
+  '@reference.single-scalar-literal',
+  '@declaration.required-after-vararg',
+  '@declaration.trailing-lambda-name',
   '@reference.parameter-type-classes',
   '@declaration.tuple-constructor-arity',
   '@declaration.value-namespace-restrictions',

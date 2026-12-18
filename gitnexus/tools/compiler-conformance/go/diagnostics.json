@@ -2434,6 +2434,48 @@
       "category": "error"
     }
   ],
+  "go-named-range": [
+    {
+      "file": "invalid/main.go",
+      "line": 13,
+      "column": 8,
+      "code": "typecheck",
+      "message": "k.Count undefined (type int has no field or method Count)",
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 18,
+      "column": 8,
+      "code": "typecheck",
+      "message": "k.Count undefined (type int has no field or method Count)",
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 23,
+      "column": 8,
+      "code": "typecheck",
+      "message": "k.Count undefined (type int has no field or method Count)",
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 28,
+      "column": 8,
+      "code": "typecheck",
+      "message": "r.Count undefined (type rune has no field or method Count)",
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 38,
+      "column": 4,
+      "code": "typecheck",
+      "message": "k.Tick undefined (type int has no field or method Tick)",
+      "category": "error"
+    }
+  ],
   "go-namespace-visibility": [
     {
       "file": "api/api_test.go",
@@ -2708,6 +2750,24 @@
       "category": "error"
     }
   ],
+  "go-range-assignment": [
+    {
+      "file": "invalid/main.go",
+      "line": 10,
+      "column": 4,
+      "code": "typecheck",
+      "message": "x.OnlyItem undefined (type Action has no field or method OnlyItem)",
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 15,
+      "column": 4,
+      "code": "typecheck",
+      "message": "x.OnlyItem undefined (type interface{Visit()} has no field or method OnlyItem)",
+      "category": "error"
+    }
+  ],
   "go-range-bindings": [
     {
       "file": "rejected/builtin/shadows.go",
@@ -2774,6 +2834,89 @@
       "column": 8,
       "code": "typecheck",
       "message": "value.Mark undefined (type Item has no field or method Mark)",
+      "category": "error"
+    }
+  ],
+  "go-range-iterator": [
+    {
+      "file": "invalid/main.go",
+      "line": 12,
+      "column": 16,
+      "code": "typecheck-soft",
+      "message": [
+        "cannot range over seq (variable of type WrongResult): func must be func(yield func(...) bool): yield func does not return bool",
+        "cannot range over seq (variable of func type WrongResult): func must be func(yield func(...) bool): yield func does not return bool"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 17,
+      "column": 16,
+      "code": "typecheck-soft",
+      "message": [
+        "cannot range over seq (variable of type OuterResult): func must be func(yield func(...) bool): unexpected results",
+        "cannot range over seq (variable of func type OuterResult): func must be func(yield func(...) bool): unexpected results"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 22,
+      "column": 16,
+      "code": "typecheck-soft",
+      "message": [
+        "cannot range over seq (variable of type TooMany): func must be func(yield func(...) bool): yield func has too many parameters",
+        "cannot range over seq (variable of func type TooMany): func must be func(yield func(...) bool): yield func has too many parameters"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 30,
+      "column": 16,
+      "code": "typecheck-soft",
+      "message": [
+        "cannot range over seq (variable of type Seq): func must be func(yield func(...) bool): yield func does not return bool",
+        "cannot range over seq (variable of func type Seq): func must be func(yield func(...) bool): yield func does not return bool"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "scalar/main.go",
+      "line": 8,
+      "column": 4,
+      "code": "typecheck",
+      "message": "n.Visit undefined (type float64 has no field or method Visit)",
+      "category": "error"
+    }
+  ],
+  "go-select-receive": [
+    {
+      "file": "invalid/main.go",
+      "line": 12,
+      "column": 5,
+      "code": "typecheck",
+      "message": "ok.Check undefined (type bool has no field or method Check)",
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 19,
+      "column": 13,
+      "code": "typecheck",
+      "message": [
+        "invalid operation: cannot receive from send-only channel out (variable of type chan<- Item)",
+        "invalid operation: cannot receive from send-only channel chan<- Item out (variable of type chan<- Item)"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "invalid/main.go",
+      "line": 28,
+      "column": 4,
+      "code": "typecheck",
+      "message": "p.Bad undefined (type int has no field or method Bad)",
       "category": "error"
     }
   ],

@@ -3,7 +3,7 @@ import { basename, delimiter, dirname, isAbsolute, join, normalize, sep } from '
 import { fileURLToPath } from 'node:url';
 
 const checkout = fileURLToPath(new URL('../../../', import.meta.url));
-const nativeDrivers = new Set(['clang', 'clang++', 'g++', 'dotnet', 'swiftc']);
+const nativeDrivers = new Set(['clang', 'clang++', 'g++', 'dotnet', 'swiftc', 'kotlinc', 'dart']);
 
 // Windows reports synthetic POSIX permission bits independent of the ACL.
 const writableByOthers = process.platform === 'win32' ? 0 : 0o002;
@@ -45,10 +45,12 @@ function configuredDriver(name) {
 }
 
 function driver(name, env) {
+  if (name === 'php') return configuredDriver(env.PHP_BIN?.trim() || 'php');
   if (name === 'python') return configuredDriver(env.PYTHON_BIN?.trim() || 'python3');
   if (name === 'go') return configuredDriver(env.GO?.trim() || 'go');
   if (name === 'rustc') return configuredDriver(env.RUSTC_BIN?.trim() || 'rustc');
   if (name === 'cargo') return configuredDriver(env.CARGO?.trim() || 'cargo');
+  if (name === 'kotlinc' && process.platform === 'win32') return { binary: 'kotlinc.bat' };
   const binary = binaryName(name);
   if (name === 'java') {
     if (!isAbsolute(env.JAVA_HOME ?? ''))

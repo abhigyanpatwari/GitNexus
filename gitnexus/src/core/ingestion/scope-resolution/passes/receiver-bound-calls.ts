@@ -66,6 +66,7 @@ import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
 import type {
   CallResultAssignmentSite,
   ParsedFile,
+  Range,
   ReferenceSite,
   ScopeId,
   SymbolDefinition,
@@ -75,6 +76,7 @@ import { EdgeConfidence, importEdgeFiles, importEdgeNamesFiles } from 'gitnexus-
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
+import { CALL_TARGET_TYPES } from '../../model/symbol-table.js';
 import type {
   ReceiverMemberResolution,
   ScopeResolver,
@@ -118,6 +120,7 @@ import {
   classOfQualifiedTypeSpelling,
   resolveCompoundReceiverClass,
   resolveCompoundReceiverTyped,
+  invokedMemberBinding,
   methodResultForBinding,
   type FoldedReceiverPosition,
   type TypedCompoundReceiver,
@@ -404,6 +407,7 @@ function unresolvedReceiverOutcome(
 
 type ReceiverBoundProviderSubset = Pick<
   ScopeResolver,
+  | 'isMethodReturnUnavailable'
   | 'isSuperReceiver'
   | 'isSuperReceiverInContext'
   | 'fieldFallbackOnMethodLookup'
@@ -970,8 +974,12 @@ interface ReceiverBoundOptions {
   readonly recordSourceBinding?: SourceBindingRecorder;
   /** Compile-time primaries, separate from runtime fanout in calleeIdSink. */
   readonly selectedCalls?: Map<string, SymbolDefinition | null>;
+  /** Full call ranges to exclude from property dispatch, including replay. */
+  readonly resolvedCallSites?: Set<string>;
   /** Apply only assignments fed by this newly selected compile-time primary. */
   readonly onSelectedCall?: (key: string, definition: SymbolDefinition | null) => void;
+  /** A rejected call can still establish the type of a declared argument. */
+  readonly onInferredArgument?: (key: string, name: string, type: TypeRef) => void;
   /** Full source identity to the legacy handled-site key, finalized after replay. */
   readonly pendingCallReceivers?: Map<string, string>;
   readonly callResultProducers?: ReadonlyMap<string, CallResultAssignmentSite>;
@@ -1017,6 +1025,29 @@ function isReceiverSite(site: ReferenceSite): site is ReferenceSite & {
   return (
     site.explicitReceiver !== undefined &&
     (site.kind === 'call' || site.kind === 'read' || site.kind === 'write')
+  );
+}
+
+/** An assignment cannot replace the value read by its own initializer.
+ * A callback parameter, however, belongs to a scope inside the call and
+ * depends on that call's selection throughout the callback body. */
+function callBindingVisibleAt(
+  assignment: CallResultAssignmentSite,
+  scope: Range,
+  use: Range,
+): boolean {
+  const call = assignment.callSite;
+  if (
+    call.endLine < use.startLine ||
+    (call.endLine === use.startLine && call.endCol <= use.startCol)
+  )
+    return true;
+  if (assignment.element === undefined) return false;
+  return (
+    (call.startLine < scope.startLine ||
+      (call.startLine === scope.startLine && call.startCol <= scope.startCol)) &&
+    (scope.endLine < call.endLine ||
+      (scope.endLine === call.endLine && scope.endCol <= call.endCol))
   );
 }
 
@@ -1078,7 +1109,12 @@ function emitReceiverBoundCallsInPass(
     filePath: string,
   ): boolean => {
     if (result === undefined || result.kind === 'resolved') return false;
+    // Clear the unavailable return before retaining any separately inferred local.
     recordCallSuppression(result, site, filePath, 'receiver-bound-calls', outcomeContext, options);
+    if (result.kind === 'inapplicable' && result.inferredArgument) {
+      const { name, type } = result.inferredArgument;
+      options.onInferredArgument?.(selectedCallKey(filePath, site.atRange), name, type);
+    }
     handledSites.add(`${filePath}:${site.atRange.startLine}:${site.atRange.startCol}`);
     return true;
   };
@@ -1165,7 +1201,11 @@ function emitReceiverBoundCallsInPass(
     options.allFilePaths,
   );
   const bindsQualifiedCallable = (typeRef: TypeRef): boolean => {
-    const definition = resolveProviderQualifiedCallee?.(typeRef.rawName, typeRef.declaredAtScope);
+    const definition = resolveProviderQualifiedCallee?.(
+      typeRef.rawName,
+      typeRef.declaredAtScope,
+      typeRef.lookupPosition,
+    );
     return definition !== undefined && CALLABLE_TYPES.has(definition.type);
   };
   // A class-like def NESTED in `owner` (`A.Item` inside `A`): its qualified
@@ -1479,6 +1519,10 @@ function emitReceiverBoundCallsInPass(
         : (owner: SymbolDefinition, name: string, site: ReferenceSite) =>
             resolveReceiverMember(owner, name, site, scopes, model),
     indexedTypeVisible,
+    isMethodReturnUnavailable:
+      provider.isMethodReturnUnavailable &&
+      ((method: SymbolDefinition) =>
+        provider.isMethodReturnUnavailable?.(method, scopes, model) === true),
     lookupOwnedMethods: (ownerId: string, memberName: string) =>
       model.methods.lookupAllByOwner(ownerId, memberName),
     stripReceiverCastExpressions: provider.stripReceiverCastExpressions === true,
@@ -2109,9 +2153,6 @@ function emitReceiverBoundCallsInPass(
         },
       };
     };
-    const methodResultAt = inferredMethodResultsForFile(scopes, parsed);
-    const nestedMethodResult = (site: ReferenceSite) =>
-      site.nameRange && methodResultAt?.(site.inScope, site.atRange, site.nameRange);
     const fileNamespaces = namespaceContext();
     const methodResultProof = inferredMethodResultsForFile(scopes, parsed);
     const resultForReceiver = (site: ReferenceSite) =>
@@ -2175,6 +2216,9 @@ function emitReceiverBoundCallsInPass(
       const recordMember = (definition: SymbolDefinition): void => {
         if (site.kind === 'call') {
           const key = selectedCallKey(parsed.filePath, site.atRange);
+          if (options.resolvedCallSites && CALL_TARGET_TYPES.has(definition.type)) {
+            options.resolvedCallSites.add(key);
+          }
           options.selectedCalls?.set(key, definition);
           options.onSelectedCall?.(key, definition);
           options.pendingCallReceivers?.delete(key);
@@ -2352,12 +2396,7 @@ function emitReceiverBoundCallsInPass(
           const assignment = options.callResultProducers.get(
             callResultBindingKey(currentScopeId, baseName),
           );
-          if (
-            assignment !== undefined &&
-            (assignment.callSite.startLine < site.atRange.startLine ||
-              (assignment.callSite.startLine === site.atRange.startLine &&
-                assignment.callSite.startCol <= site.atRange.startCol))
-          ) {
+          if (assignment && callBindingVisibleAt(assignment, currentScope.range, site.atRange)) {
             producerKey = selectedCallKey(parsed.filePath, assignment.callSite);
             selectedProducer = options.selectedCalls?.get(producerKey);
             unresolvedAssignment =
@@ -2660,6 +2699,10 @@ function emitReceiverBoundCallsInPass(
         const returned =
           selected == null ? undefined : index.declaredReturnTypeByCallableId.get(selected.nodeId);
         const indexOperandCheck = IndexOperandCheck.forChain(decodedChain, site.name);
+        // A selected method without a return annotation may still have a proven body result.
+        const foldBody = selected?.untypedReturnKind !== undefined && returned === undefined;
+        const boundResult =
+          producer === undefined || foldBody ? resultForReceiver(site) : undefined;
         let resolved = resolveSiteReceiver({
           site,
           chain: decodedChain,
@@ -2671,17 +2714,12 @@ function emitReceiverBoundCallsInPass(
             subscriptSite: site,
             indexOperandPosition: site.atRange,
             indexOperandCheck,
-            // A receiver that is not a producer call may read a bound method's inferred result.
-            ...(producer === undefined
-              ? {
-                  invokedMethodResult: nestedMethodResult(site),
-                  inferBoundMethodResults: resultForReceiver(site),
-                }
-              : {}),
+            invokedMethodResult: boundResult,
+            inferBoundMethodResults: boundResult,
           },
           validate: provider.indexValidationElementType,
           resolveReceiverChainOwner: provider.resolveReceiverChainOwner,
-          producer,
+          producer: foldBody ? undefined : producer,
           returned,
         });
         if (indexOperandCheck?.blocksMemberLookup) {
@@ -2715,6 +2753,18 @@ function emitReceiverBoundCallsInPass(
           resolved &&
           emitFoldedMember(resolved.def, resolved.declaredSpelling, resolved.addressable)
         ) {
+          continue;
+        }
+        if (resolved?.fromMethodResult && site.kind === 'call') {
+          suppressProviderResult(
+            {
+              kind: 'inapplicable',
+              candidateIds: [],
+              detail: `No member ${memberName} on the returned type ${resolved.def.qualifiedName ?? resolved.def.nodeId}.`,
+            },
+            site,
+            parsed.filePath,
+          );
           continue;
         }
         if (producer !== undefined) {
@@ -3245,8 +3295,40 @@ function emitReceiverBoundCallsInPass(
       const typeRef = findReceiverTypeBinding(site.inScope, receiverName, scopes, {
         position: site.atRange,
       });
+      let unresolvedValue: TypeRef | undefined;
       const handleDeclaredMember = (ref: TypeRef): boolean => {
-        const result = provider.resolveDeclaredReceiverMember?.(ref, memberName, site, scopes);
+        const result = provider.resolveDeclaredReceiverMember?.(
+          ref,
+          memberName,
+          site,
+          scopes,
+          model,
+        );
+        if (result?.kind === 'dispatch') {
+          if (result.declaration) {
+            providerSelectedMember = true;
+            emitResolvedMember(result.declaration);
+          }
+          // Secondary dispatch must never become the selected source binding
+          // or supply the static return type to a downstream receiver.
+          if (
+            tryEmitEdge(
+              graph,
+              scopes,
+              nodeLookup,
+              site,
+              result.implementation,
+              'interface-dispatch',
+              seen,
+              receiverAccessConfidence(site.kind),
+              collapse,
+              calleeCapture,
+            )
+          )
+            emitted++;
+          handledSites.add(siteKey);
+          return true;
+        }
         if (result?.kind !== 'resolved')
           return suppressProviderResult(result, site, parsed.filePath);
         if (!suppressSelectedInvocation(parsed.filePath, site, result.definition)) {
@@ -3396,38 +3478,35 @@ function emitReceiverBoundCallsInPass(
       // member-call-return captures produce this shape.
       if (typeRef !== undefined && chainHead !== undefined && bindingNamespaceFiles === undefined) {
         sourceBindingGrounded = true;
-        // Try the plain dotted-field walk first — covers property /
-        // collection-accessor shapes (`.Values`, Kotlin `.size`) and
-        // field chains. Fall back to call-form (`x()`) which treats
-        // the last segment as a method invocation. For rawNames that
-        // already contain `()` (Ruby member-call-return captures),
-        // pass through directly — the compound resolver handles the
-        // full expression including the call syntax.
-        // Each attempt carries its OWN spelling: the retry below used to reuse a
-        // recorder reset once, before the first call, so a spelling reported by
-        // the attempt that FAILED could be read as the retry's.
+        // A constructor-inferred binding records the callee of an actual call.
+        // Looking up that spelling as a field first can bind an inherited method's
+        // declared class instead of the instance on which it was invoked.
+        const called = invokedMemberBinding(typeRef);
+        const invoked = methodResultForBinding(
+          typeRef,
+          methodResultProof?.(typeRef.declaredAtScope, typeRef.bindingRange, undefined, () => {
+            compoundReceiverUnresolved ||= site.kind === 'call';
+          }),
+        );
+        const bindingOptions = {
+          ...fileCompoundOpts,
+          lookupPosition: typeRef.lookupPosition,
+          inferBoundMethodResults: invoked,
+        };
         let resolved = resolveCompoundReceiverTyped(
-          typeRef.rawName,
+          called ?? typeRef.rawName,
           typeRef.declaredAtScope,
           scopes,
           index,
-          { ...fileCompoundOpts, lookupPosition: typeRef.lookupPosition },
+          bindingOptions,
         );
-        const invoked = methodResultForBinding(
-          typeRef,
-          methodResultProof?.(typeRef.declaredAtScope, typeRef.bindingRange),
-        );
-        if (resolved === undefined && (!typeRef.rawName.includes('(') || invoked)) {
+        if (resolved === undefined && !called && (!typeRef.rawName.includes('(') || invoked)) {
           resolved = resolveCompoundReceiverTyped(
             typeRef.rawName + '()',
             typeRef.declaredAtScope,
             scopes,
             index,
-            {
-              ...fileCompoundOpts,
-              lookupPosition: typeRef.lookupPosition,
-              inferBoundMethodResults: invoked,
-            },
+            { ...bindingOptions, useMethodBody: typeRef.source === 'constructor-inferred' },
           );
         }
         const ownerDef = resolved?.def;
@@ -3592,6 +3671,7 @@ function emitReceiverBoundCallsInPass(
           handledSites.add(siteKey);
           continue;
         }
+        if (ownerDef === undefined && typeRef.lookupPurpose === 'value') unresolvedValue = typeRef;
         if (ownerDef !== undefined) {
           const languageResolution = provider.resolveReceiverMember?.(
             ownerDef,
@@ -4281,48 +4361,71 @@ function emitReceiverBoundCallsInPass(
       // keeps the member-name `ACCESSES` edge it had before this change.
       // Bare names only: a compound receiver keeps the #2744 drop above, whose
       // counts feed `unresolvedReceiverMembers`.
-      if (
-        options.recordResolutionOutcome !== undefined &&
-        !hiddenByEarlierSite &&
-        !compoundReceiverUnresolved &&
-        receiverNamespace === undefined &&
-        typeRef === undefined &&
-        site.receiverChain === undefined &&
-        BARE_TYPE_NAME_RE.test(receiverName)
-      ) {
-        const binder = findUntypedReceiverBinder(site.inScope, receiverName, scopes, {
-          position: site.atRange,
-        });
-        if (binder !== undefined) {
-          options.recordResolutionOutcome({
-            kind: 'suppressed',
-            reason: 'receiver-type-unresolved',
-            declineDetail: 'untyped-binder',
-            binderScopeId: binder.id,
-            candidateIds: [],
-            phase: 'receiver-bound-calls',
-            filePath: parsed.filePath,
-            name: site.name,
-            range: site.atRange,
-            siteKind: site.kind,
-          });
-        } else if (reportsUnboundReceiver(provider, receiverName, site)) {
-          options.recordResolutionOutcome({
-            kind: 'suppressed',
-            reason: 'receiver-unresolved',
-            candidateIds: [],
-            phase: 'receiver-bound-calls',
-            filePath: parsed.filePath,
-            name: site.name,
-            range: site.atRange,
-            siteKind: site.kind,
-          });
-        }
+      if (!hiddenByEarlierSite && !compoundReceiverUnresolved && receiverNamespace === undefined) {
+        recordUntypedReceiver(
+          site,
+          parsed.filePath,
+          scopes,
+          typeRef,
+          unresolvedValue,
+          provider,
+          options.recordResolutionOutcome,
+        );
       }
     }
   }
 
   return { emitted, dispatchFanoutSkipped, dispatchFanoutSkippedNames };
+}
+
+/** Explain a dropped simple receiver after all member resolution routes have run. */
+function recordUntypedReceiver(
+  site: ReferenceSite,
+  filePath: string,
+  scopes: ScopeResolutionIndexes,
+  typeRef: TypeRef | undefined,
+  unresolvedValue: TypeRef | undefined,
+  provider: ReceiverBoundProviderSubset,
+  record: ResolutionOutcomeRecorder | undefined,
+): void {
+  if (
+    !record ||
+    site.receiverChain !== undefined ||
+    (typeRef !== undefined && unresolvedValue === undefined)
+  )
+    return;
+  const name = site.explicitReceiver?.name;
+  if (name === undefined) return;
+  const binder = findUntypedReceiverBinder(
+    site.inScope,
+    name,
+    scopes,
+    { position: site.atRange },
+    unresolvedValue,
+  );
+  const base = {
+    kind: 'suppressed' as const,
+    candidateIds: [],
+    phase: 'receiver-bound-calls' as const,
+    filePath,
+    name: site.name,
+    range: site.atRange,
+    siteKind: site.kind,
+  };
+  if (binder !== undefined) {
+    record({
+      ...base,
+      reason: 'receiver-type-unresolved',
+      declineDetail: 'untyped-binder',
+      binderScopeId: binder.id,
+    });
+  } else if (
+    typeRef === undefined &&
+    reportsUnboundReceiver(provider, name, site) &&
+    BARE_TYPE_NAME_RE.test(name)
+  ) {
+    record({ ...base, reason: 'receiver-unresolved' });
+  }
 }
 
 /** A receiver of the exact shape `<name>.<name>` — a head and ONE member

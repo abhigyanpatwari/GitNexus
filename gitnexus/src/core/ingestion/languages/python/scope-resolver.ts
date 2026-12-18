@@ -14,6 +14,7 @@
 
 import type { ParsedFile, ReferenceSite, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
+import { stripTrailingCallSuffix } from '../../utils/template-arguments.js';
 import {
   pythonInvocationRejection,
   registerInvocationFacts,
@@ -46,6 +47,7 @@ import {
 import {
   registerPythonImplicitMethodResults,
   pythonCallBindsToMember,
+  resolvePythonChainedMember,
   pythonSubtypeCallPositionalCount,
   pythonSubtypePositionalCapacity,
 } from './subtype-dispatch.js';
@@ -159,9 +161,16 @@ const pythonScopeResolver: ScopeResolver = {
 
   applyCaptureSideChannel: applyPythonCaptureSideChannel,
 
-  isSuperReceiver: (text) => /^super\s*\(/.test(text),
+  // Only the first selector in super().build().run() dispatches on the parent.
+  isSuperReceiver: (text) =>
+    text.startsWith('super') && text.endsWith(')') && stripTrailingCallSuffix(text) === 'super',
 
-  resolveReceiverMember: resolvePythonPropertyInvocation,
+  resolveReceiverMember(owner, name, site, scopes, model, excludeMember) {
+    return (
+      resolvePythonPropertyInvocation(owner, name, site, scopes, model) ??
+      resolvePythonChainedMember(owner, name, site, scopes, model, excludeMember)
+    );
+  },
   receiverMemberLookupCoversAllCalls: true,
 
   // A variable or field identifies storage. Its callable value needs a

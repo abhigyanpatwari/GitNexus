@@ -1,4 +1,9 @@
-import { type ReferenceSite, type ScopeId, type SymbolDefinition } from 'gitnexus-shared';
+import {
+  type ReferenceSite,
+  type ScopeId,
+  type SymbolDefinition,
+  type TypeRef,
+} from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import {
@@ -11,6 +16,7 @@ import { conversionType } from './conversion-type.js';
 import { constructedMemberReceiver, constructedParameterFit } from './constructed-member.js';
 import {
   actualArguments,
+  argumentSlots,
   explicitArgumentFit,
   matchExtensionArguments,
   type Fit,
@@ -35,6 +41,8 @@ type Context = { caller: ScopeId; declaration: ScopeId; scopes: ScopeResolutionI
 type Caller = Pick<Context, 'caller' | 'scopes'> & { explicit?: readonly string[] };
 
 type ArgumentKind = 'value' | 'nullable-value' | 'reference' | 'ref-like';
+
+type RejectedOutput = { name: string; type: TypeRef };
 
 function argumentEvidence(arg: ExtensionArgument, ctx: Caller): ExtensionArgument {
   const evidence = arg.evidence;
@@ -99,6 +107,26 @@ function argumentKind(type: string, ctx: Context): ArgumentKind | undefined {
   return undefined;
 }
 
+/** An implicitly typed out variable contributes no bound for T. Match named
+ * arguments first so the input is independent of the written argument order. */
+function outputInput(
+  name: string,
+  args: readonly ExtensionArgument[],
+  params: readonly ExtensionParameter[],
+  ctx: Context,
+): ExtensionArgument | undefined {
+  if (params.length !== 2 || args.length !== 2 || params.some((p) => p.variadic)) return;
+  const slots = argumentSlots(args, params, ctx);
+  if (!slots) return;
+  const out = args[0].mode === 'out' ? 0 : 1;
+  const output = args[out];
+  const formal = slots[out].parameter;
+  if (output.mode !== 'out' || output.type !== 'var' || output.storage !== 'writable') return;
+  if (formal.mode !== 'out' || (formal.type !== name && formal.type !== name + '?')) return;
+  const input = slots[1 - out].parameter;
+  return !input.mode && input.type === name ? args[1 - out] : undefined;
+}
+
 /** Infer a single by-value type parameter from its input. Ref-like values require an
  * explicit anti-constraint, and null/default have no type from which to infer T. */
 function inferredFit(
@@ -107,15 +135,28 @@ function inferredFit(
   params: readonly ExtensionParameter[],
   constraints: readonly string[],
   ctx: Context,
-): Fit {
+): Fit | RejectedOutput {
   const name = def.typeParameters?.[0]?.name;
-  if (def.typeParameters?.length !== 1 || params.length !== 1 || params[0].type !== name)
-    return 'unknown';
-  const arg = args[0];
-  if (!arg || args.length !== 1 || (arg.name && arg.name !== params[0].name)) return 'no';
-  if (arg.mode || params[0].mode) return 'unknown';
+  if (def.typeParameters?.length !== 1 || !name) return 'unknown';
+  const single = params.length === 1 && params[0].type === name;
+  const arg = single ? args[0] : outputInput(name, args, params, ctx);
+  if (single && (args.length !== 1 || (arg?.name && arg.name !== params[0].name))) return 'no';
+  if (!arg || arg.mode || (single && params[0].mode)) return 'unknown';
   if (arg.type === 'null' || arg.type === 'default') return 'no';
-  return constraintFit(name, argumentKind(arg.type, ctx), constraints);
+  const kind = argumentKind(arg.type, ctx);
+  const fit = constraintFit(name, kind, constraints);
+  // Roslyn fixes T before validating constraints. A sole failed constraint
+  // can leave an out local with a known type and the invocation unbound.
+  if (!single && fit === 'no' && (kind === 'reference' || kind === 'value')) {
+    const variable = args.find((a) => a.mode === 'out')?.variable;
+    if (variable && params.some((p) => p.mode === 'out' && p.type === name)) {
+      return {
+        name: variable,
+        type: { rawName: arg.type, declaredAtScope: ctx.caller, source: 'assignment-inferred' },
+      };
+    }
+  }
+  return fit;
 }
 
 function constraintFit(
@@ -138,7 +179,7 @@ function checkedArgumentFit(
   args: readonly ExtensionArgument[],
   caller: Caller,
   constructed?: NonNullable<ReturnType<typeof constructedMemberReceiver>>,
-): Fit | undefined {
+): Fit | RejectedOutput | undefined {
   const owner = def.ownerId && caller.scopes.defs.get(def.ownerId);
   const facts = invocationFacts(def, caller.scopes);
   const declaration = owner && declaringScope(owner);
@@ -254,9 +295,10 @@ export function ordinaryArgumentRefusal(
   const receiver = constructedMemberReceiver(owner, site, scopes);
   if (receiver === null)
     return { kind: 'unknown', detail: 'csharp-constructed-receiver-unresolved', candidateIds: [] };
-  const verdicts = methods.map((def) =>
+  const checked = methods.map((def) =>
     checkedArgumentFit(def, args, ctx, methods.length === 1 ? receiver : undefined),
   );
+  const verdicts = checked.map((fit) => (typeof fit === 'object' ? 'no' : fit));
   if (methods.some((def, i) => verdicts[i] === 'unknown' && aliasedTarget(def, args, scopes)))
     return {
       kind: 'unknown',
@@ -271,6 +313,8 @@ export function ordinaryArgumentRefusal(
   const uncertain = unknownCount === 1;
   return {
     kind: uncertain ? 'unknown' : 'inapplicable',
+    inferredArgument:
+      checked.length === 1 && typeof checked[0] === 'object' ? checked[0] : undefined,
     detail: uncertain ? 'csharp-argument-conversion-unproven' : 'incompatible-argument',
     candidateIds: methods.map((def) => def.nodeId),
   };

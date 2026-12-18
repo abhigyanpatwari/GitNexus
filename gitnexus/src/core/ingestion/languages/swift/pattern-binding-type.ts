@@ -10,6 +10,7 @@
  */
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { stripSwiftTypePreservingDecoration } from './interpret.js';
+import { SWIFT_TYPE_IDENT } from './identifiers.js';
 import {
   swiftArraySpelling,
   swiftElementProjection,
@@ -28,7 +29,10 @@ export type WrittenTypeLookup = (name: string) => string | undefined;
 
 const OPTIONAL_ELEMENT_MEMBERS = new Set(['first', 'last']);
 /** A name, qualified name or array sugar, optionally optional: what a binding can carry. */
-const PLAIN_TYPE = /^[[\]\w.]+[?!]?$/;
+const PLAIN_TYPE = new RegExp(
+  String.raw`^${SWIFT_TYPE_IDENT}(?:\.${SWIFT_TYPE_IDENT})*[?!]?$`,
+  'u',
+);
 
 /** The lexical nominal path, including a qualified extension such as Outer.Inner. */
 function nominalPath(owner: SyntaxNode): string {
@@ -421,7 +425,13 @@ function declarationType(
 /** An unannotated closure parameter of `xs.map { x in ... }` is one element of `xs`. */
 function closureType(owner: SyntaxNode, lookup: WrittenTypeLookup): string | undefined {
   const callee = swiftElementClosureCallee(owner);
-  return callee && elementOf(collectionReceiver(callee, lookup));
+  if (!callee) return;
+  const type = collectionReceiver(callee, lookup);
+  const method = callee.childForFieldName('suffix')?.childForFieldName('suffix')?.text;
+  // Another file may declare a more specific forEach overload. Defer this
+  // input projection until the workspace can see the visible extensions.
+  if (method === 'forEach' && type && elementOf(type)) return `${type}.forEach`;
+  return elementOf(type);
 }
 
 function rootOf(node: SyntaxNode): SyntaxNode {
