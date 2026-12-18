@@ -94,6 +94,13 @@ A receiver-less, paren-less identifier that is a statement of its own is capture
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:ruby` from a built `gitnexus/` checkout.
+
+The [Ruby report](../../gitnexus/tools/compiler-conformance/ruby/report.rb) uses `TracePoint` to distinguish the override
+`Express#send_now` from the inherited `Delivery#audit` in the [dispatch fixture](../../gitnexus/test/fixtures/compiler-conformance/ruby-dispatch/).
+The [callable tests](../../gitnexus/tools/compiler-conformance/ruby/test/resolution/callable-value-flow.test.ts) recognize a bare method name
+as a call when no local binding claims it.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/ruby/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/ruby/scope-resolver.ts).
 - [ruby-accessor-dispatch.test.ts](../../gitnexus/tools/compiler-conformance/ruby/test/resolution/ruby-accessor-dispatch.test.ts).

@@ -1,9 +1,26 @@
+import { execFileSync } from 'node:child_process';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const checkout = fileURLToPath(new URL('../../../', import.meta.url));
-const nativeDrivers = new Set(['clang', 'clang++', 'g++', 'dotnet', 'swiftc', 'kotlinc', 'dart']);
+
+const nativeDrivers = new Map([
+  ['ruby', { commandEnv: 'RUBY_BIN' }],
+  ['r', { commandEnv: 'RSCRIPT_BIN', binary: 'Rscript' }],
+  ['php', { commandEnv: 'PHP_BIN' }],
+  ['python', { commandEnv: 'PYTHON_BIN', binary: 'python3' }],
+  ['go', { commandEnv: 'GO' }],
+  ['rustc', { commandEnv: 'RUSTC_BIN' }],
+  ['cargo', { commandEnv: 'CARGO' }],
+  ['dotnet', { pathEnv: 'GITNEXUS_CONFORMANCE_DOTNET' }],
+  ['swiftc', { pathEnv: 'GITNEXUS_CONFORMANCE_SWIFTC' }],
+  ['kotlinc', { windows: 'kotlinc.bat' }],
+  ['clang', {}],
+  ['clang++', {}],
+  ['g++', {}],
+  ['dart', {}],
+]);
 
 // Windows reports synthetic POSIX permission bits independent of the ACL.
 const writableByOthers = process.platform === 'win32' ? 0 : 0o002;
@@ -45,24 +62,21 @@ function configuredDriver(name) {
 }
 
 function driver(name, env) {
-  if (name === 'ruby') return configuredDriver(env.RUBY_BIN?.trim() || 'ruby');
-  if (name === 'r') return configuredDriver(env.RSCRIPT_BIN?.trim() || 'Rscript');
-  if (name === 'php') return configuredDriver(env.PHP_BIN?.trim() || 'php');
-  if (name === 'python') return configuredDriver(env.PYTHON_BIN?.trim() || 'python3');
-  if (name === 'go') return configuredDriver(env.GO?.trim() || 'go');
-  if (name === 'rustc') return configuredDriver(env.RUSTC_BIN?.trim() || 'rustc');
-  if (name === 'cargo') return configuredDriver(env.CARGO?.trim() || 'cargo');
-  if (name === 'kotlinc' && process.platform === 'win32') return { binary: 'kotlinc.bat' };
-  const binary = binaryName(name);
   if (name === 'java') {
     if (!isAbsolute(env.JAVA_HOME ?? ''))
       throw new Error('Set JAVA_HOME to an absolute JDK 21 path');
+    const binary = binaryName(name);
     return { binary, executable: join(env.JAVA_HOME, 'bin', binary) };
   }
-  if (!nativeDrivers.has(name)) throw new Error('Unsupported compiler ' + name);
-  if (name === 'dotnet') return { binary, executable: env.GITNEXUS_CONFORMANCE_DOTNET };
-  if (name === 'swiftc') return { binary, executable: env.GITNEXUS_CONFORMANCE_SWIFTC };
-  return { binary };
+  const spec = nativeDrivers.get(name);
+  if (!spec) throw new Error('Unsupported compiler ' + name);
+  if (spec.commandEnv) return configuredDriver(env[spec.commandEnv]?.trim() || spec.binary || name);
+  const binary = process.platform === 'win32' && spec.windows ? spec.windows : binaryName(name);
+  return { binary, executable: spec.pathEnv ? env[spec.pathEnv] : undefined };
+}
+
+export function compilerVersion(executable) {
+  return execFileSync(executable, ['--version'], { encoding: 'utf8' });
 }
 
 // Resolve only the requested tool. Each CI matrix job installs its own SDK.

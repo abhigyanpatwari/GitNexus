@@ -386,6 +386,47 @@ test('requires Go resolver source maps and local fixture writers to live in conf
   );
 });
 
+test('reserves callable fixture sources without claiming unrelated runSource functions', () => {
+  const filename = 'integration/resolvers/callable-value-flow.test.ts';
+  for (const [provider, extension, source] of [
+    ['python', 'py', 'def target(): pass'],
+    ['ruby', 'rb', 'def target; end'],
+    ['r', 'R', 'target <- function() 1'],
+    ['rust', 'rs', 'fn target() {}'],
+  ]) {
+    const code = JSON.stringify(source);
+    const snippet = `
+      const { runSource: run } = createCallableFixtures(runPipelineFromRepo);
+      const copy = run;
+      copy('${extension}', ${code});
+      function unrelated(runSource) { runSource('${extension}', ${code}); }
+      run('vue', ${code});
+      run('${extension}', 'graph metadata');
+    `;
+    const paths = (text) => fixtureUses(provider, text, filename).map((use) => use.path);
+    const expected = ['main.' + extension];
+    assert.deepEqual(paths(snippet), expected, provider);
+    const aliased = `
+      import { createCallableFixtures as create } from '../../helpers/callable-value-flow.js';
+      const { runSource: run } = create(runPipelineFromRepo);
+      const fixtures = create(runPipelineFromRepo);
+      run('${extension}', ${code});
+      fixtures.runSource('${extension}', ${code});
+    `;
+    assert.deepEqual(paths(aliased), [...expected, ...expected], provider);
+    assert.deepEqual(
+      paths(`function unrelated(createCallableFixtures) { ${snippet} }`),
+      [],
+      provider,
+    );
+    assert.deepEqual(
+      paths(`const rows = [{ extension: '${extension}', source: ${code} }];`),
+      expected,
+      provider,
+    );
+  }
+});
+
 test('owns resolution fixtures embedded as matrix rows, file maps and worker inputs', () => {
   for (const [provider, file, code] of [
     ['java', 'A.java', 'class A {}'],
@@ -430,6 +471,7 @@ test('owns resolution fixtures embedded as matrix rows, file maps and worker inp
   ]) {
     const snippet = `const src = ${JSON.stringify(code)}; const name = '${file}';`;
     for (const row of [
+      `createCallableFixtures(run).runSource('${file.split('.')[1]}', src)`,
       '{ file: name, source: src }',
       '{ path: name, content: src }',
       '{ [name]: src }',
@@ -727,6 +769,8 @@ test('detects migrated Kotlin and Dart fixtures outside the Vitest resolver dire
 
 test('reserves provider project paths even when a suite is outside the resolver directory', () => {
   for (const [owner, folder] of [
+    ['python', 'python-yet-to-register'],
+    ['rust', 'rust-yet-to-register'],
     ['javascript', 'js-consumer-before-provider'],
     ['javascript', 'javascript-array-method-callback'],
     ['javascript', 'member-call-producer'],

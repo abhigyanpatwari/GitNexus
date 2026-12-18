@@ -1,9 +1,32 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { productFiles, runTestFiles } from './test-runner.mjs';
+
+test('discovers product and provider tests in order and preserves explicit platform lists', (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'gitnexus-products-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.throws(() => productFiles(dir), /No product checks/);
+  assert.throws(() => runTestFiles([]), /No conformance tests/);
+  const files = ['product/check.ts', 'test/provider/parse.ts'];
+  for (const file of [...files, 'test/support/helper.ts']) {
+    const full = path.join(dir, file);
+    mkdirSync(path.dirname(full), { recursive: true });
+    writeFileSync(full, '');
+  }
+  assert.deepEqual(
+    productFiles(dir),
+    files.map((file) => path.join(dir, file)),
+  );
+  const platform = Object.freeze(['test/provider/parse.ts', 'product/missing.ts']);
+  assert.deepEqual(productFiles(dir, platform), [
+    path.join(dir, 'product/missing.ts'),
+    path.join(dir, 'test/provider/parse.ts'),
+  ]);
+});
 
 test('native conformance fails on skipped cases, todos, and empty suites or files', (t) => {
   const dir = mkdtempSync(path.join(tmpdir(), 'gitnexus-conformance-reporter-'));

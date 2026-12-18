@@ -38,10 +38,24 @@ Every applicable shape resolves, including four-hop chains, indexed receivers an
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:typescript` from a built `gitnexus/` checkout.
+
+The [solution fixture](../../gitnexus/test/fixtures/compiler-conformance/typescript-solution-sibling-projects/) checks that
+`@/lib/format` uses the project that includes the importing file (#4617).
+If multiple projects include the file, the resolver uses their settings only when
+the [relevant options agree](../../gitnexus/test/unit/tsconfig-index.test.ts). Otherwise it keeps
+the solution’s settings.
+The [callback tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/callable-value-flow.test.ts) follow an imported function through a wrapper in another file.
+
+With `GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY` enabled (#4167),
+[dispatch tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/property-dispatch-edge-budget.test.ts) count a target shared by
+receiver-specific and generic registrations once per call. [Incremental tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/property-dispatch-budget-incremental.test.ts)
+compare results with a fresh graph when the effective limit changes.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/typescript/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/typescript/scope-resolver.ts).
-- [typescript-callable-alternatives.test.ts](../../gitnexus/test/integration/resolvers/typescript-callable-alternatives.test.ts).
-- Compiler conformance fixtures: [type parameters](../../gitnexus/test/fixtures/lang-resolution/typescript-type-parameters/) and [pnpm workspace imports](../../gitnexus/test/fixtures/lang-resolution/typescript-pnpm-workspace-imports/). Run `npm run test:conformance:typescript` from a built `gitnexus/` checkout.
+- [typescript-callable-alternatives.test.ts](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/typescript-callable-alternatives.test.ts).
+- Compiler conformance fixtures: [type parameters](../../gitnexus/test/fixtures/lang-resolution/typescript-type-parameters/) and [pnpm workspace imports](../../gitnexus/test/fixtures/lang-resolution/typescript-pnpm-workspace-imports/).
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) and
 [current roadmap](../../type-resolution-roadmap.md#current-backlog).

@@ -40,11 +40,18 @@ The canonical `plainChain` now executes `svc->getUser()->save()` and resolves to
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:cpp` from a built `gitnexus/` checkout.
+
+The [function pointer tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/callable-value-flow.test.ts) use a written signature to select an overload
+and leave untyped overload sets unresolved. The [C++20 tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-trailing-requires.test.ts)
+keep declarations with different trailing `requires` clauses distinct (#4691).
+The resolver does not evaluate those constraints. CPP-01 and CPP-03 remain open.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/cpp/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/cpp/scope-resolver.ts).
-- [cpp-qualified-template-review.test.ts](../../gitnexus/test/integration/cpp-qualified-template-review.test.ts).
-- [cpp-qualified-factory-review.test.ts](../../gitnexus/test/integration/cpp-qualified-factory-review.test.ts).
-- [cpp-qualified-receiver-boundaries.test.ts](../../gitnexus/test/integration/cpp-qualified-receiver-boundaries.test.ts).
+- [cpp-qualified-template-review.test.ts](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-qualified-template-review.test.ts).
+- [cpp-qualified-factory-review.test.ts](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-qualified-factory-review.test.ts).
+- [cpp-qualified-receiver-boundaries.test.ts](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-qualified-receiver-boundaries.test.ts).
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) and
 [current roadmap](../../type-resolution-roadmap.md#current-backlog).

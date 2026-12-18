@@ -32,15 +32,25 @@ Every applicable cell in the checked-in row resolves, including slice indexing a
 
 | ID    | Evidence       | Gap or boundary                                                                             | Next planning step and acceptance                                                                                                                                                                                        |
 | ----- | -------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| GO-01 | Coverage audit | No failing shape is recorded in this row; package ownership is exercised by separate tests. | Map those tests to package-qualified receivers, cross-file struct ownership and build variants. Add missing exact-owner cases before proposing a fix; independent modules with matching type names must remain isolated. |
+| GO-01 | Coverage audit | Fixtures cover inferred import names, package functions beside file-local bindings, external test packages, cross-file struct ownership and build variants. | Verify exact ownership across independent modules that declare types with matching names. |
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:go` from a built `gitnexus/` checkout.
+
+The [import fixture](../../gitnexus/test/fixtures/compiler-conformance/go-import-assumed-package-names/) checks the `goimports`
+conventions that map `go-sqlite` to `sqlite` and `nats.go` to `nats` (#4640, #4692).
+An explicit alias takes precedence. Invalid inferred names are discarded.
+The [local name tests](../../gitnexus/tools/compiler-conformance/go/product/function-local-names.ts) compare call targets with
+`go/types` when a sibling file declares a local function with the same name as
+a package function (#4680). The [callback tests](../../gitnexus/tools/compiler-conformance/go/test/resolution/callable-value-flow.test.ts) check method parameters
+and multi-value assignments by position.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/go/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/go/scope-resolver.ts).
-- [go-build-variant-owners.test.ts](../../gitnexus/test/integration/go-build-variant-owners.test.ts).
-- [go-cross-file-struct-owner.test.ts](../../gitnexus/test/integration/go-cross-file-struct-owner.test.ts).
-- [go-external-test-package.test.ts](../../gitnexus/test/integration/resolvers/go-external-test-package.test.ts).
+- [build-variant-owners.ts](../../gitnexus/tools/compiler-conformance/go/product/build-variant-owners.ts).
+- [cross-file-struct-owner.ts](../../gitnexus/tools/compiler-conformance/go/product/cross-file-struct-owner.ts).
+- [External test packages in visibility-and-values.ts](../../gitnexus/tools/compiler-conformance/go/product/visibility-and-values.ts).
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) and
 [current roadmap](../../type-resolution-roadmap.md#current-backlog).

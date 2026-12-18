@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import { runResolutionChecks } from '../check-resolution.mjs';
-import { checkProjects, checkReports, readProjects } from '../native/projects.mjs';
+import { checkReports, verifyReportCompleteness } from '../native/projects.mjs';
+import { compareNativeProjects } from '../native/runner.mjs';
 import { compilerPath } from '../toolchain.mjs';
 import { phpReport } from './compiler-report.mjs';
 import { phpGraphReport } from './graph.mjs';
@@ -14,25 +15,19 @@ function verifyControls(project, reference) {
   [self.target, parent.target] = [parent.target, self.target];
   assert.throws(() => checkReports(project, reference, swapped), /Missing from .*Dispatch\.php:/);
 
-  const missing = { ...reference, sites: reference.sites.slice(1) };
-  assert.throws(() => checkReports(project, missing, missing), /compiler sites/);
-  const extra = { ...reference, sites: [...reference.sites, self] };
-  assert.throws(() => checkReports(project, reference, extra), /GitNexus sites/);
-  const dropped = { ...reference, edges: reference.edges.slice(1) };
-  assert.throws(() => checkReports(project, reference, dropped), /Missing from .*edge/);
+  verifyReportCompleteness(project, reference, self);
 }
 
 export async function comparePhpProjects(php) {
-  const projects = readProjects(new URL('./fixtures.json', import.meta.url), ['.php']);
-  await checkProjects(
-    projects,
-    (project) => {
+  await compareNativeProjects(import.meta.url, {
+    extensions: ['.php'],
+    observe: phpGraphReport,
+    report(project) {
       const reference = phpReport(php, project);
       verifyControls(project, reference);
       return reference;
     },
-    phpGraphReport,
-  );
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -5,7 +5,8 @@ import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compilerPath } from '../toolchain.mjs';
 import { workerGraphReport } from './graph.mjs';
-import { checkProjects, checkReports, readProjects } from './projects.mjs';
+import { checkReports, verifyReportCompleteness } from './projects.mjs';
+import { compareNativeProjects } from './runner.mjs';
 import { compilerReport } from './report.mjs';
 
 function dispatchReport(project, trace, { runtime, file, declaration, invocation }) {
@@ -55,17 +56,7 @@ function verifyDispatchControls(project, reference) {
   [first.target, other.target] = [other.target, first.target];
   assert.throws(() => checkReports(project, reference, swapped), /Missing from .*dispatch\./);
 
-  const missing = { ...reference, sites: reference.sites.slice(1) };
-  assert.throws(() => checkReports(project, missing, missing), /compiler sites/);
-  const extra = { ...reference, sites: [...reference.sites, reference.sites[0]] };
-  assert.throws(() => checkReports(project, reference, extra), /GitNexus sites/);
-
-  const [edge] = reference.edges;
-  const dropped = reference.edges.filter((e) => e.from !== edge.from || e.to !== edge.to);
-  assert.throws(
-    () => checkReports(project, reference, { ...reference, edges: dropped }),
-    /Missing from .*edge/,
-  );
+  verifyReportCompleteness(project, reference);
   const wrongCaller = structuredClone(reference);
   const [one] = wrongCaller.edges;
   const two = wrongCaller.edges.find((e) => e.from !== one.from && e.to !== one.to);
@@ -77,10 +68,10 @@ function verifyDispatchControls(project, reference) {
 export async function compareRuntimeProjects(providerUrl, config) {
   const { runtime, file, flags, reporter } = config;
   const executable = compilerPath(runtime);
-  const projects = readProjects(new URL('./fixtures.json', providerUrl), [extname(file)]);
-  await checkProjects(
-    projects,
-    (project) => {
+  await compareNativeProjects(providerUrl, {
+    extensions: [extname(file)],
+    observe: workerGraphReport,
+    report(project) {
       assert.equal(project.project, runtime + '-dispatch');
       assert.deepEqual(project.files, [file]);
       const script = fileURLToPath(new URL(reporter, providerUrl));
@@ -96,6 +87,5 @@ export async function compareRuntimeProjects(providerUrl, config) {
       verifyDispatchControls(project, reference);
       return reference;
     },
-    workerGraphReport,
-  );
+  });
 }

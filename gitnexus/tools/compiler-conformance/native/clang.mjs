@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, normalize } from 'node:path';
-import { compilerDiagnostics, diagnosticForCall, sourcePositions } from './positions.mjs';
+import { diagnosticForCall, sourcePositions } from './positions.mjs';
+import { readCompilerTree } from './llvm.mjs';
 import { compilerReport } from './report.mjs';
 import { compilerPath } from '../toolchain.mjs';
 
@@ -42,7 +42,7 @@ function declaration(node, source, positions, state) {
 const supportedErrors = ['too few arguments', 'too many arguments', 'ambiguous'];
 
 function compilerTree(root, file, compiler, flags) {
-  const result = spawnSync(
+  return readCompilerTree(
     compilerPath(compiler),
     [
       ...flags,
@@ -54,17 +54,8 @@ function compilerTree(root, file, compiler, flags) {
       '-ast-dump=json',
       file,
     ],
-    { cwd: root, encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
+    { root, file, identify: (line) => supportedErrors.find((text) => line.includes(text)) },
   );
-  if (result.error) throw result.error;
-  const diagnostics = compilerDiagnostics(
-    result.stderr,
-    file,
-    readFileSync(join(root, file)),
-    (line) => supportedErrors.find((text) => line.includes(text)),
-  );
-  assert.equal(result.status, diagnostics.length ? 1 : 0, result.stderr);
-  return { ast: JSON.parse(result.stdout), diagnostics };
 }
 
 function rejectedCall(node, file, names, position, diagnostics) {
@@ -79,7 +70,7 @@ function rejectedCall(node, file, names, position, diagnostics) {
 }
 
 function collectTranslationUnit(project, file, compiler, flags, state) {
-  const { ast, diagnostics } = compilerTree(project.root, file, compiler, flags);
+  const { tree: ast, diagnostics } = compilerTree(project.root, file, compiler, flags);
   const position = state.positions.get(file);
   // Declaration IDs are unique only within a single invocation of Clang.
   const symbols = new Map();

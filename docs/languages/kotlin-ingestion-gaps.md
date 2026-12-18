@@ -37,6 +37,14 @@ Every applicable shape in this row resolves. Separate qualified-factory controls
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:kotlin` from a built `gitnexus/` checkout.
+
+The [indexing tests](../../gitnexus/tools/compiler-conformance/kotlin/test/resolution/kotlin-shadowed-container-index.test.ts) cover a program-defined
+`List<User>` whose `get(Int)` returns `Address` (#4685). Here `list[0].save()`
+calls `Address.save`. An inherited `get(Int)` can also outrank a local `get(Number)`.
+Without a known return type the resolver leaves the receiver unresolved.
+The [callable reference tests](../../gitnexus/tools/compiler-conformance/kotlin/test/resolution/callable-value-flow.test.ts) follow a copy of `::target` through a callback.
+
 - [Kotlin compiler fixtures](../../gitnexus/tools/compiler-conformance/kotlin/fixtures.json) and [package visibility checks](../../gitnexus/tools/compiler-conformance/kotlin/test/resolution/kotlin-package-functions.test.ts).
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/kotlin/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/kotlin/scope-resolver.ts).
