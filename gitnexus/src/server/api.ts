@@ -1551,6 +1551,10 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           const snapshot = { metadataDirectory: entry.storagePath, metadata, graphPath: lbugPath };
           const semanticReady =
             mode !== 'bm25' && (await import('../core/embeddings/embedder.js')).isEmbedderReady();
+          const semanticWarning =
+            mode !== 'bm25' && !semanticReady
+              ? 'Semantic search unavailable: the embedder is not ready.'
+              : undefined;
           const semanticLane = async (execute: typeof executeQuery, text: string, count = 10) => {
             const { semanticSearch } = await import('../core/embeddings/embedding-pipeline.js');
             return semanticSearch(execute, text, count, undefined, snapshot, async (input) =>
@@ -1559,13 +1563,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           };
 
           if (mode === 'semantic') {
-            if (!semanticReady) {
-              return {
-                searchResults: [],
-                warning: 'Semantic search unavailable: the embedder is not ready.',
-              };
-            }
-            searchResults = await semanticLane(executeQuery, query, limit);
+            searchResults = semanticReady ? await semanticLane(executeQuery, query, limit) : [];
             // Normalize semantic results to HybridSearchResult shape
             searchResults = searchResults.map((r: any, i: number) => ({
               ...r,
@@ -1573,7 +1571,8 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
               rank: i + 1,
               sources: ['semantic'],
             }));
-          } else if (mode === 'bm25') {
+          } else if (!semanticReady) {
+            // Both an explicit BM25 request and a hybrid fallback use only keyword search.
             const ftsResponse = await searchFTSFromLbug(query, limit, undefined, ftsDisabledReason);
             ftsAvailable = ftsResponse.ftsAvailable;
             ftsQueryErrors = ftsResponse.nonBenignErrors ?? [];
@@ -1584,34 +1583,21 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
               sources: ['bm25'],
             }));
           } else {
-            // hybrid (default)
-            if (semanticReady) {
-              const hybrid = await hybridSearch(
-                query,
-                limit,
-                executeQuery,
-                semanticLane,
-                ftsDisabledReason,
-              );
-              searchResults = hybrid.results;
-              ftsAvailable = hybrid.ftsAvailable;
-              ftsQueryErrors = hybrid.ftsQueryErrors;
-              ftsMissingIndexes = hybrid.ftsMissingIndexes;
-            } else {
-              const ftsResponse = await searchFTSFromLbug(
-                query,
-                limit,
-                undefined,
-                ftsDisabledReason,
-              );
-              ftsAvailable = ftsResponse.ftsAvailable;
-              ftsQueryErrors = ftsResponse.nonBenignErrors ?? [];
-              ftsMissingIndexes = ftsResponse.missingIndexes ?? [];
-              searchResults = ftsResponse.results;
-            }
+            const hybrid = await hybridSearch(
+              query,
+              limit,
+              executeQuery,
+              semanticLane,
+              ftsDisabledReason,
+            );
+            searchResults = hybrid.results;
+            ftsAvailable = hybrid.ftsAvailable;
+            ftsQueryErrors = hybrid.ftsQueryErrors;
+            ftsMissingIndexes = hybrid.ftsMissingIndexes;
           }
 
-          if (!enrich) return { searchResults, ftsAvailable, ftsQueryErrors, ftsMissingIndexes };
+          const diagnostics = { ftsAvailable, ftsQueryErrors, ftsMissingIndexes, semanticWarning };
+          if (!enrich) return { searchResults, ...diagnostics };
 
           // Server-side enrichment: add connections, cluster, processes per result
           // Uses parameterized queries to prevent Cypher injection via nodeId
@@ -1697,14 +1683,12 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             }),
           );
 
-          return { searchResults: enriched, ftsAvailable, ftsQueryErrors, ftsMissingIndexes };
+          return { searchResults: enriched, ...diagnostics };
         },
         readOnlyFtsOptions(skipFts),
       );
       const response: any = { results: results.searchResults ?? results };
-      if (results.warning) {
-        response.warning = results.warning;
-      } else if (results.ftsQueryErrors?.length && !ftsDisabledReason) {
+      if (results.ftsQueryErrors?.length && !ftsDisabledReason) {
         logger.warn(
           { errors: results.ftsQueryErrors.map(redactPaths) },
           'HTTP search keyword lane reported FTS query errors',
@@ -1726,6 +1710,9 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           missingIndexes +
           '). Results may be missing matches from those node types. Run `gitnexus analyze --repair-fts`.';
         response.warning = [response.warning, repairWarning].filter(Boolean).join(' ');
+      }
+      if (results.semanticWarning) {
+        response.warning = [response.warning, results.semanticWarning].filter(Boolean).join(' ');
       }
       res.json(response);
     } catch (err: any) {

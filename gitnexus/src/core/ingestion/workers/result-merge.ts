@@ -38,6 +38,10 @@ export const mergeResult = (target: ParseWorkerResult, src: ParseWorkerResult): 
   if (src.fetchWrapperCalls) appendAll((target.fetchWrapperCalls ??= []), src.fetchWrapperCalls);
   if (src.fetchWrapperReexports)
     appendAll((target.fetchWrapperReexports ??= []), src.fetchWrapperReexports);
+  if (src.fetchUrlConstants) {
+    target.fetchUrlConstants ??= [];
+    appendAll(target.fetchUrlConstants, src.fetchUrlConstants);
+  }
   for (const file of src.routeFacts ?? [])
     (target.routeFacts ??= []).push({
       ...file,
@@ -62,7 +66,15 @@ export const mergeResult = (target: ParseWorkerResult, src: ParseWorkerResult): 
     target.springTypes ??= [];
     appendAll(target.springTypes, src.springTypes);
   }
+  if (src.routeRequireBindings) {
+    target.routeRequireBindings ??= [];
+    appendAll(target.routeRequireBindings, src.routeRequireBindings);
+  }
   appendAll(target.toolDefs, src.toolDefs);
+  if (src.viewRenderCalls) {
+    target.viewRenderCalls ??= [];
+    appendAll(target.viewRenderCalls, src.viewRenderCalls);
+  }
   appendAll(target.ormQueries, src.ormQueries);
   appendAll(target.constructorBindings, src.constructorBindings);
   appendAll(target.fileScopeBindings, src.fileScopeBindings);

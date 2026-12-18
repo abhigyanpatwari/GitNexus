@@ -22,7 +22,11 @@ export interface GroupRepoIndexRow {
  * never caught that, because `??` only falls back on `null` / `undefined`.
  */
 export const formatIndexStatusCell = (row: GroupRepoIndexRow): string => {
-  if (!row.indexStale) return 'OK        ';
+  if (!row.indexStale) {
+    // A failed probe keeps the legacy indexStale=false flag, not a fresh index.
+    if (row.status === 'unknown') return 'UNKNOWN   (could not verify HEAD)';
+    return 'OK        ';
+  }
   if (row.status === 'diverged') return 'STALE     (index differs from HEAD)';
   const n = row.commitsBehind;
   const count = typeof n === 'number' && n >= 0 ? String(n) : '?';

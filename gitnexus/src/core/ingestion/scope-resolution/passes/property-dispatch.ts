@@ -10,7 +10,7 @@
  * receiver-bound pass cannot resolve because object literals are not
  * IMPLEMENTS-linked implementors. This pass closes that soundness gap the
  * field-based way (Feldthaus et al., ICSE'13; CodeQL `impliedReceiverStep`):
- * key registrations by property name and connect every member-call site
+ * key registrations by property name and connect each unresolved member call
  * `x.<key>(...)` to every function registered under `<key>`.
  *
  * This pass is the SINGLE owner of `value-ref` resolution. The shared
@@ -30,9 +30,9 @@
  *     entirely rather than truncating silently — property-name collisions
  *     across unrelated objects are the documented field-based failure mode.
  *
- * Ordering: runs AFTER the precise emit passes. `graph.addRelationship` is
- * first-write-wins on the position-keyed edge id, so a site that already
- * resolved precisely to the same target keeps its precise edge.
+ * Ordering: runs AFTER the precise emit passes. A call resolved to a
+ * callable needs no fallback. A call resolved only to a stored property
+ * still needs the function registered under that key.
  *
  * Language-neutral: consumes only `value-ref` sites (any language that
  * emits the capture participates) and generic member-call sites.
@@ -46,9 +46,11 @@ import type {
   ScopeId,
   SymbolDefinition,
 } from 'gitnexus-shared';
+import { EdgeConfidence } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { tryEmitEdge, type CalleeIdCaptureCtx } from '../graph-bridge/edges.js';
+import { selectedCallKey } from './provider-call-outcome.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
 import type { CalleeIdSink } from '../graph-bridge/callee-id-sink.js';
 import {
@@ -59,6 +61,7 @@ import {
   isNamespaceNameShadowed,
   isOwnerNameShadowedBySomethingElse,
   lookupBindingsAt,
+  lookupNameClaim,
 } from '../scope/walkers.js';
 import {
   collectNamespaceTargets,
@@ -91,7 +94,7 @@ export const MAX_PROPERTY_DISPATCH_FANOUT = (() => {
 })();
 
 /** Below the 0.85 resolved baseline; same discount idea as interface-dispatch. */
-export const PROPERTY_DISPATCH_CONFIDENCE = 0.7;
+export const PROPERTY_DISPATCH_CONFIDENCE = EdgeConfidence.propertyDispatch;
 
 /**
  * Resolve a `value-ref` site to the callable it names.
@@ -886,6 +889,42 @@ function indexBoundedOwner(
     indexAssignmentHistory(group);
 }
 
+export interface PropertyDispatchOptions extends NamespaceTargetOptions {
+  /** Full call ranges that already resolved to a callable. */
+  readonly resolvedCallSites?: ReadonlySet<string>;
+  /** Values, namespaces and types supplied by the host or standard library. */
+  readonly externalReceiverNames?: ReadonlySet<string>;
+  /** A program-visible declaration that can replace the host receiver. */
+  readonly hasGlobalReceiver?: (caller: ParsedFile, name: string) => boolean;
+}
+
+/**
+ * Always check local bindings per call. Only the conservative fallback for
+ * providers without program boundaries can cache by receiver name alone.
+ */
+function isUnshadowedGlobalReceiver(
+  site: ReferenceSite,
+  caller: ParsedFile,
+  scopes: ScopeResolutionIndexes,
+  parsedFiles: readonly ParsedFile[],
+  options: PropertyDispatchOptions | undefined,
+  fileScopeDeclared: Map<string, boolean>,
+): boolean {
+  const name = site.explicitReceiver?.name;
+  if (name === undefined) return false;
+  if (options?.externalReceiverNames?.has(name) !== true) return false;
+  if (lookupNameClaim(site.inScope, name, scopes).status !== 'absent') return false;
+  if (options.hasGlobalReceiver) return !options.hasGlobalReceiver(caller, name);
+  let declared = fileScopeDeclared.get(name);
+  if (declared === undefined) {
+    declared = parsedFiles.some(
+      (file) => lookupNameClaim(file.moduleScope, name, scopes).status !== 'absent',
+    );
+    fileScopeDeclared.set(name, declared);
+  }
+  return !declared;
+}
+
 export function emitPropertyDispatchCalls(
   graph: KnowledgeGraph,
   scopes: ScopeResolutionIndexes,
@@ -900,7 +939,7 @@ export function emitPropertyDispatchCalls(
    * so the CALL and the REGISTRATION forms of `hub.fn` cannot disagree.
    */
   publishesImportedNames = false,
-  namespaceOptions?: NamespaceTargetOptions,
+  namespaceOptions?: PropertyDispatchOptions,
   recordSourceBinding?: SourceBindingRecorder,
   recordHandledCall?: (filePath: string, site: ReferenceSite) => void,
 ): {
@@ -910,6 +949,7 @@ export function emitPropertyDispatchCalls(
   skippedKeyNames: readonly string[];
 } {
   const seen = new Set<string>();
+  const fileScopeDeclared = new Map<string, boolean>();
   let usesEmitted = 0;
   const executionScope = makeExecutionScopeLookup(scopes);
 
@@ -1016,6 +1056,22 @@ export function emitPropertyDispatchCalls(
         const generic = registrations.get(site.name);
         const byOwner = ownedRegistrations.get(site.name);
         if (!generic && !byOwner) continue;
+        if (
+          namespaceOptions?.resolvedCallSites?.has(selectedCallKey(parsed.filePath, site.atRange))
+        )
+          continue;
+        if (
+          isUnshadowedGlobalReceiver(
+            site,
+            parsed,
+            scopes,
+            parsedFiles,
+            namespaceOptions,
+            fileScopeDeclared,
+          )
+        ) {
+          continue;
+        }
         const receiverName = site.propertyOwner?.name ?? site.explicitReceiver?.name;
         let owned: OwnerAssignments | undefined;
         if (byOwner !== undefined && receiverName) {

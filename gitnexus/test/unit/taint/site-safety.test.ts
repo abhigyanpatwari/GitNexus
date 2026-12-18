@@ -88,6 +88,157 @@ describe('hasTaintSafeSites — valid shapes pass', () => {
 });
 
 describe('hasTaintSafeSites — malformed indices reject', () => {
+  it.each([
+    { aliases: [[0, 999]] },
+    { aliases: 'invalid' },
+    { aliases: [[0, 0, { path: [42] }]] },
+    { aliases: [[0, 0, { path: [], copiedExcept: 'host' }]] },
+    { aliases: [[0, 0, { path: [], targetProperty: 42 }]] },
+    { aliases: [[0, 0, { path: [], reaches: false }]] },
+    { aliases: [[0, 0, { path: [], reaches: 1 }]] },
+    { aliases: [[0, 0, { path: [], store: false }]] },
+    { aliases: [[0, 0, { path: [], within: 1 }]] },
+    { aliases: [[0, 0, { path: [], targetProperty: null, copiedExcept: [] }]] },
+    { writes: [{ binding: 0, end: -1 }] },
+    { writes: [{ binding: 0, end: 1, property: 42 }] },
+    { writes: [{ binding: 0, end: 1, property: 'body', tail: [false] }] },
+    { simpleCondition: 'true' },
+    { calls: [[0, -1]] },
+    { keys: 'invalid' },
+    { keys: [['"oth\\x65r"']] },
+    { keys: [['"oth\\x65r"', 42]] },
+  ])('rejects malformed barrier facts on a statement without sites', (barrier) => {
+    const cfg = cfgOf('function f(req) { const other = req; }');
+    const stmt = cfg.blocks.flatMap((block) => block.statements ?? []).find((s) => !s.sites);
+    if (!stmt) throw new Error('missing statement');
+    Object.assign(stmt, { refinement: { barrier } });
+    expect(hasTaintSafeSites(cfg)).toBe(false);
+  });
+
+  it.each([
+    { path: [], targetProperty: null },
+    { path: ['body'], targetProperty: null, reaches: true },
+    { path: [], targetProperty: 'host', reaches: true },
+    { path: [null], reaches: true },
+    { path: ['body'], targetProperty: 'host', reaches: true, within: true, store: true },
+  ])('accepts the alias access %j', (access) => {
+    const cfg = cfgOf('function f(req) { const other = req; }');
+    const stmt = cfg.blocks.flatMap((block) => block.statements ?? []).find((s) => !s.sites);
+    if (!stmt) throw new Error('missing statement');
+    Object.assign(stmt, { refinement: { barrier: { aliases: [[0, 0, access]] } } });
+    expect(hasTaintSafeSites(cfg)).toBe(true);
+  });
+
+  // `Array.prototype.every` skips holes, so a sparse list would pass while its
+  // consumers (`for...of` plus destructuring) read `undefined` out of it.
+  const sparse = (...present: unknown[]): unknown[] => {
+    const list: unknown[] = new Array(present.length + 1);
+    present.forEach((item, i) => (list[i + 1] = item));
+    return list;
+  };
+
+  it.each([
+    ['keys', { keys: new Array(1) }],
+    ['keys after a valid pair', { keys: sparse(['"oth\\x65r"', 'other']) }],
+    ['aliases', { aliases: new Array(1) }],
+    ['alias path', { aliases: [[0, 0, { path: new Array(1) }]] }],
+    ['alias copiedExcept', { aliases: [[0, 0, { path: [], copiedExcept: new Array(1) }]] }],
+    ['writes', { span: [0, 10], writes: new Array(1) }],
+    [
+      'write tail',
+      { span: [0, 10], writes: [{ binding: 0, end: 1, property: 'body', tail: new Array(1) }] },
+    ],
+    ['calls', { span: [0, 10], calls: new Array(1) }],
+  ])('rejects a sparse list of %s', (_label, barrier) => {
+    const cfg = cfgOf('function f(req) { const other = req; }');
+    const stmt = cfg.blocks.flatMap((block) => block.statements ?? []).find((s) => !s.sites);
+    if (!stmt) throw new Error('missing statement');
+    Object.assign(stmt, { refinement: { barrier } });
+    expect(hasTaintSafeSites(cfg)).toBe(false);
+  });
+
+  it('rejects a call end offset of zero, which no call expression can have', () => {
+    const cfg = cfgOf('function f(req) { if (!isValidText(req.body)) return; exec(req.body); }');
+    expect(hasTaintSafeSites(cfg)).toBe(true);
+    const calls = cfg.blocks
+      .flatMap((block) => block.statements ?? [])
+      .flatMap((statement) => statement.refinement?.barrier?.calls ?? []);
+    expect(calls.length).toBeGreaterThan(0);
+    // Every harvested end is the absolute offset one past the call's last character.
+    expect(calls.every(([, end]) => end > 0)).toBe(true);
+    for (const statement of cfg.blocks.flatMap((block) => block.statements ?? [])) {
+      const barrier = statement.refinement?.barrier;
+      if (barrier?.calls)
+        Object.assign(barrier, { calls: barrier.calls.map(([site]) => [site, 0]) });
+    }
+    expect(hasTaintSafeSites(cfg)).toBe(false);
+  });
+
+  it.each([
+    [true, true],
+    [1, false],
+    ['yes', false],
+  ])('accepts only `true` as the inside flag of a harvested write (%j)', (flag, expected) => {
+    const cfg = cfgOf(
+      'function f(req) { if (!isValidText(req.body)) return; mutate({ ...req }); }',
+    );
+    const writes = cfg.blocks
+      .flatMap((block) => block.statements ?? [])
+      .flatMap((statement) => statement.refinement?.barrier?.writes ?? []);
+    const inside = writes.filter((write) => write.inside);
+    expect(inside.length).toBeGreaterThan(0);
+    for (const write of inside) Object.assign(write, { inside: flag });
+    expect(hasTaintSafeSites(cfg)).toBe(expected);
+  });
+
+  describe('barrier offsets outside the owning statement', () => {
+    const statementText = 'mutate(req.body);';
+    const source = `function f(req) { if (!isValidText(req.body)) return; ${statementText} exec(req.body); }`;
+    const start = source.indexOf(statementText);
+    const end = start + statementText.length;
+    type Barrier = { span?: unknown; writes?: unknown[]; calls?: unknown[] };
+    const harvest = (): { cfg: FunctionCfg; barrier: Barrier } => {
+      const cfg = cfgOf(source);
+      const barrier = cfg.blocks
+        .flatMap((block) => block.statements ?? [])
+        .flatMap((statement) => statement.refinement?.barrier ?? [])
+        .find((effects) => effects.span?.[0] === start);
+      if (!barrier) throw new Error('missing barrier facts');
+      return { cfg, barrier: barrier as Barrier };
+    };
+
+    it('records the span of the statement the offsets belong to, and accepts the harvested facts', () => {
+      const { cfg, barrier } = harvest();
+      expect(barrier.span).toEqual([start, end]);
+      expect(hasTaintSafeSites(cfg)).toBe(true);
+    });
+
+    it.each([
+      ['a write that ends after the statement', end + 1],
+      ['a write that ends at the statement start', start],
+      ['a write that ends far beyond any source', Number.MAX_SAFE_INTEGER],
+    ])('rejects %s', (_label, offset) => {
+      const { cfg, barrier } = harvest();
+      barrier.writes = barrier.writes?.map((write) => ({ ...(write as object), end: offset }));
+      expect(hasTaintSafeSites(cfg)).toBe(false);
+    });
+
+    it('rejects a call that ends after the statement', () => {
+      const { cfg, barrier } = harvest();
+      barrier.calls = [[0, end + 1]];
+      expect(hasTaintSafeSites(cfg)).toBe(false);
+    });
+
+    it.each([[[3, 2]], [[-1, 5]], [[0.5, 5]], ['0,5'], [[1, 2, 3]], [undefined]])(
+      'rejects the malformed span %j next to writes',
+      (span) => {
+        const { cfg, barrier } = harvest();
+        barrier.span = span;
+        expect(hasTaintSafeSites(cfg)).toBe(false);
+      },
+    );
+  });
+
   it('out-of-range receiver', () => {
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.receiver = 999)))).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.receiver = -1)))).toBe(false);
@@ -115,10 +266,23 @@ describe('hasTaintSafeSites — malformed indices reject', () => {
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.args = [[[0, 1, 2]]])))).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.args = [['x']])))).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.args = [0])))).toBe(false);
+    expect(
+      hasTaintSafeSites(mutateFirstSite((s) => (s.argBare = [42] as unknown as number[][]))),
+    ).toBe(false);
+    expect(hasTaintSafeSites(mutateFirstSite((s) => (s.argBare = [[999]])))).toBe(false);
+    expect(
+      hasTaintSafeSites(mutateFirstSite((s) => (s.argBare = [['x'] as unknown as number[]]))),
+    ).toBe(false);
+    expect(
+      hasTaintSafeSites(mutateFirstSite((s) => (s.argDynamic = [42] as unknown as number[][]))),
+    ).toBe(false);
+    expect(hasTaintSafeSites(mutateFirstSite((s) => (s.argDynamic = [[999]])))).toBe(false);
+    expect(hasTaintSafeSites(mutateFirstSite((s) => (s.argDynamic = [[0]])))).toBe(true);
   });
 
   it('out-of-range resultDefs / parent / spread / kind / callee', () => {
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.resultDefs = [999])))).toBe(false);
+    expect(hasTaintSafeSites(mutateFirstSite((s) => (s.resultDefs = new Array(1))))).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.parent = [999, 0])))).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.parent = [0, -1])))).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.parent = [0])))).toBe(false);

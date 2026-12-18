@@ -94,6 +94,18 @@ export async function startMcpUpdateNotifier(
   process.once('exit', () => stop?.());
 }
 
+/**
+ * Parse `mcp --http --port`: a digit-only integer from 1 to 65535, default
+ * 3000. `Number()` alone accepted `0x1F90`, `1e3` and `80.0` as valid ports,
+ * unlike `serve --port`. Kept inline: this module's static imports must stay
+ * leaf-only (see the module doc).
+ */
+export function parseMcpHttpPort(raw: string | undefined): number | undefined {
+  const trimmed = (raw ?? '3000').trim();
+  const port = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  return port >= 1 && port <= 65535 ? port : undefined;
+}
+
 export const mcpCommand = async (options?: {
   http?: boolean;
   port?: string;
@@ -168,8 +180,8 @@ export const mcpCommand = async (options?: {
     // Dynamically import the HTTP transport module AFTER the sentinel installs.
     // http-transport.ts pulls in express/cors/MCP SDK HTTP transport; these must
     // not load before installGlobalStdoutSentinel() runs (see module doc above).
-    const port = Number(options.port ?? 3000);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    const port = parseMcpHttpPort(options.port);
+    if (port === undefined) {
       logger.error(
         { port: options.port },
         `Invalid --port value: "${options.port ?? ''}". Must be an integer between 1 and 65535.`,

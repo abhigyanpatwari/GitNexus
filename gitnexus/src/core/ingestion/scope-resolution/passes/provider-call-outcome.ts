@@ -2,10 +2,11 @@ import type { ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
-import type { ReceiverMemberResolution } from '../contract/scope-resolver.js';
+import type { ReceiverMemberResolution, ScopeResolver } from '../contract/scope-resolver.js';
 import { resolveCallerGraphId, resolveDefGraphId } from '../graph-bridge/ids.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
-import type { ResolutionOutcome } from '../resolution-outcome.js';
+import type { SourceBindingRecorder } from '../source-binding-resolution.js';
+import type { ResolutionOutcome, ResolutionOutcomeRecorder } from '../resolution-outcome.js';
 
 /** A nested call and its consumer can share a start position. Keep the entire
  * AST call range so compile-time return types cannot alias those calls. */
@@ -167,4 +168,56 @@ export function providerCallOutcome(
       suppression.candidateSetComplete !== false,
     ),
   };
+}
+
+/** Check the selected definition before capture of a return type or publication. */
+export function selectedInvocationRejection(
+  reject: ScopeResolver['invocationRejection'],
+  definition: SymbolDefinition,
+  site: ReferenceSite,
+  filePath: string,
+  scopes: ScopeResolutionIndexes,
+): Exclude<ReceiverMemberResolution, { kind: 'resolved' }> | undefined {
+  const kind = site.kind === 'call' ? reject?.(definition, site, filePath, scopes) : undefined;
+  return (
+    kind && {
+      kind,
+      candidateIds: [definition.nodeId],
+      candidateSetComplete: kind === 'inapplicable',
+    }
+  );
+}
+
+/** A declined call supplies neither an invoked target nor a return type for its consumers. */
+export function recordCallSuppression(
+  result: Exclude<ReceiverMemberResolution, { kind: 'resolved' }>,
+  site: ReferenceSite,
+  filePath: string,
+  phase: string,
+  context: CallOutcomeContext,
+  options: {
+    readonly selectedCalls?: Map<string, SymbolDefinition | null>;
+    readonly onSelectedCall?: (key: string, definition: SymbolDefinition | null) => void;
+    readonly pendingCallReceivers?: Map<string, string>;
+    readonly recordSourceBinding?: SourceBindingRecorder;
+    readonly recordResolutionOutcome?: ResolutionOutcomeRecorder;
+  },
+): void {
+  if (site.kind === 'call') {
+    const key = selectedCallKey(filePath, site.atRange);
+    options.selectedCalls?.set(key, null);
+    options.onSelectedCall?.(key, null);
+    options.pendingCallReceivers?.delete(key);
+  }
+  const status = {
+    ambiguous: 'ambiguous',
+    inapplicable: 'blocked',
+    unknown: 'unresolved',
+  } as const;
+  options.recordSourceBinding?.(site, {
+    status: status[result.kind],
+    targetDefIds: result.candidateIds,
+    basis: result.kind === 'ambiguous' ? 'member-lookup-ambiguous' : 'overload-' + result.kind,
+  });
+  options.recordResolutionOutcome?.(providerCallOutcome(result, site, filePath, phase, context));
 }

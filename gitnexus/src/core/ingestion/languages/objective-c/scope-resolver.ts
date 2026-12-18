@@ -1,4 +1,5 @@
 import {
+  EdgeConfidence,
   SupportedLanguages,
   type ParsedFile,
   type SymbolDefinition,
@@ -429,7 +430,7 @@ function addRelationship(
   sourceId: string,
   targetId: string,
   reason: string,
-  confidence = 0.9,
+  confidence: number = EdgeConfidence.declaredHeritage,
 ): void {
   graph.addRelationship({
     id: relationshipId(type, sourceId, targetId, reason),
@@ -691,7 +692,7 @@ function emitObjectiveCUnresolvedMessageEvidence(
       unresolved.sourceMethodId,
       evidenceId,
       `objc-message: unresolved: ${unresolved.reason}`,
-      0.5,
+      EdgeConfidence.unresolvedMessageEvidence,
     );
   }
 }
@@ -769,9 +770,16 @@ function emitImplementationEvidence(
     graphNodeId('File', filePath),
     nodeId,
     'objc: implementation evidence',
-    1,
+    EdgeConfidence.fileDefinition,
   );
-  addRelationship(graph, 'DECLARES', nodeId, targetId, 'objc: implementation of merged symbol', 1);
+  addRelationship(
+    graph,
+    'DECLARES',
+    nodeId,
+    targetId,
+    'objc: implementation of merged symbol',
+    EdgeConfidence.declaredStructure,
+  );
 }
 
 function emitObjectiveCMessageEdges(
@@ -845,7 +853,9 @@ function emitObjectiveCMessageEdges(
         targets.kind === 'protocol'
           ? 'objc-message: protocol receiver'
           : `objc-message: ${message.receiverKind} receiver`,
-        targets.kind === 'protocol' ? 0.8 : 0.9,
+        targets.kind === 'protocol'
+          ? EdgeConfidence.protocolMessageTarget
+          : EdgeConfidence.messageReceiverTarget,
       );
     }
   }
@@ -938,6 +948,8 @@ function resolveBaseMessageReceiver(
       methodKind: '+',
     };
   if (message.receiverKind === 'self' || message.receiverKind === 'super') {
+    if (!message.sourceOwnerQualifiedName || !message.sourceOwnerName || !message.sourceMethodKind)
+      return undefined;
     const owner = workspace.containersByQualifiedName.get(message.sourceOwnerQualifiedName);
     const className = owner?.hostClass ?? owner?.name ?? message.sourceOwnerName;
     const name =
@@ -1001,7 +1013,8 @@ function resolveMemberReceiverType(
   message: ObjCMessageFact,
   workspace: ObjCWorkspaceFacts,
 ): ObjCTypeInfo | undefined {
-  if (message.receiverMemberName === undefined) return undefined;
+  if (message.receiverMemberName === undefined || message.sourceOwnerQualifiedName === undefined)
+    return undefined;
   const owner = workspace.containersByQualifiedName.get(message.sourceOwnerQualifiedName);
   let className = owner?.hostClass ?? owner?.name ?? message.sourceOwnerName;
   const seen = new Set<string>();
@@ -1157,7 +1170,7 @@ function emitCategoryDispatchEvidence(
     graphNodeId('File', facts.filePath),
     nodeId,
     `objc: category dispatch candidate evidence: ${message.selector}`,
-    1,
+    EdgeConfidence.fileDefinition,
   );
   addRelationship(
     graph,
@@ -1165,7 +1178,7 @@ function emitCategoryDispatchEvidence(
     message.sourceMethodId,
     nodeId,
     `objc-message: category dispatch candidates: ${message.selector}`,
-    0.7,
+    EdgeConfidence.dispatchCandidateSet,
   );
   for (const candidate of candidates) {
     if (graph.getNode(candidate.nodeId) === undefined) continue;
@@ -1175,7 +1188,7 @@ function emitCategoryDispatchEvidence(
       nodeId,
       candidate.nodeId,
       `objc-category-dispatch-candidate: ${message.selector}`,
-      0.5,
+      EdgeConfidence.dispatchCandidate,
     );
   }
 }
@@ -1217,7 +1230,7 @@ function emitProtocolMessageEvidence(
       graphNodeId('File', evidenceFilePath),
       nodeId,
       `objc: protocol receiver candidate evidence: ${protocolName} ${message.selector}`,
-      1,
+      EdgeConfidence.fileDefinition,
     );
     for (const candidate of candidates) {
       if (graph.getNode(candidate.nodeId) === undefined) continue;
@@ -1227,7 +1240,7 @@ function emitProtocolMessageEvidence(
         nodeId,
         candidate.nodeId,
         `objc-protocol-candidate: ${protocolName} ${message.selector}`,
-        0.5,
+        EdgeConfidence.dispatchCandidate,
       );
     }
   }
@@ -1238,6 +1251,6 @@ function emitProtocolMessageEvidence(
     message.sourceMethodId,
     nodeId,
     `objc-message: protocol receiver candidates: ${protocolName} ${message.selector}`,
-    0.7,
+    EdgeConfidence.dispatchCandidateSet,
   );
 }

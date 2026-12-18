@@ -1,5 +1,67 @@
 import { describe, expect, it } from 'vitest';
-import { preprocessSwiftConditionalDirectives } from '../../src/core/ingestion/languages/swift/conditional-directive-preprocess.js';
+import {
+  preprocessSwiftConditionalDirectives,
+  swiftConditionalLines,
+  swiftInactiveLines,
+  swiftUnavailableLines,
+} from '../../src/core/ingestion/languages/swift/conditional-directive-preprocess.js';
+
+it.each([
+  ['#if true', false],
+  ['#if false\n#else', false],
+  ['#if false\n#elseif true', false],
+  ['#if true\n#if true', false],
+  ['#if DEBUG', true],
+  ['#if DEBUG\n#if true', true],
+  ['#if DEBUG\n#elseif true', true],
+  ['#if true\n#if DEBUG', true],
+] as const)('classifies the final unclosed Swift branch after %s', (prefix, uncertain) => {
+  const source = prefix + '\nstruct A {}\n';
+  const line = prefix.split('\n').length + 1;
+  expect(swiftConditionalLines(source).has(line)).toBe(uncertain);
+  expect(swiftUnavailableLines(source).has(line)).toBe(uncertain);
+  expect(swiftInactiveLines(source).has(line)).toBe(false);
+  expect(preprocessSwiftConditionalDirectives(source)).toBe(source);
+});
+
+it.each([
+  ['#if false', 'func excluded() {}'],
+  ['#if DEBUG\n#if false', 'func excluded() {}'],
+  ['#if true\nfunc live() {}\n#else', 'func excluded() {}'],
+  ['#if DEBUG\n#elseif false', 'func excluded() {}'],
+])('keeps impossible branches inactive through end of file after %s', (prefix, body) => {
+  const source = prefix + '\n' + body;
+  const last = source.split('\n').length;
+  expect(swiftInactiveLines(source).has(last)).toBe(true);
+  expect(swiftConditionalLines(source).has(last)).toBe(false);
+  expect(preprocessSwiftConditionalDirectives(source)).toBe(source);
+});
+
+it.each([
+  ['false', 'DEBUG'],
+  ['DEBUG', 'false'],
+])(
+  'keeps literal exclusions inside #if %s / #if %s out of build-dependent lines',
+  (outer, inner) => {
+    const text = [
+      '#if ' + outer,
+      '#if ' + inner,
+      'func excluded() {}',
+      '#endif',
+      '#endif',
+      '#if RELEASE',
+      'func maybe() {}',
+      '#endif',
+    ].join('\n');
+    const conditional = swiftConditionalLines(text);
+    expect(conditional.has(3)).toBe(false);
+    expect(conditional.has(7)).toBe(true);
+    expect(swiftInactiveLines(text).has(3)).toBe(true);
+    const unavailable = swiftUnavailableLines(text);
+    expect(unavailable.has(3)).toBe(true);
+    expect(unavailable.has(7)).toBe(true);
+  },
+);
 
 /**
  * Assert the WHOLE output: `source` with exactly `blankedLines` replaced by
@@ -212,6 +274,35 @@ describe('Swift conditional-directive preprocessing', () => {
     ].join('\n');
 
     expectBlanked(source, [1, 3, 5, 7]);
+  });
+
+  it('blanks a nested #if/#elseif/#else group and no directive-looking text in a string or comment', () => {
+    // The compiler selects a branch according to the flags. The directive-like
+    // lines inside the string and comment remain ordinary text.
+    const source = [
+      'struct Box {',
+      '    let text = """',
+      '    #if A',
+      '    inside string',
+      '    #endif',
+      '    """',
+      '    /*',
+      '    #if B',
+      '    */',
+      '    #if A',
+      '    func which() -> String { "A" }',
+      '    #if B',
+      '    func extra() -> String { "A+B" }',
+      '    #endif',
+      '    #elseif C',
+      '    func which() -> String { "C" }',
+      '    #else',
+      '    func which() -> String { "none" }',
+      '    #endif',
+      '}',
+    ].join('\n');
+
+    expectBlanked(source, [9, 11, 13, 14, 16, 18]);
   });
 
   it('lets an unbalanced nested group also block its enclosing group', () => {

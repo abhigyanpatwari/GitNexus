@@ -1,0 +1,22 @@
+[
+  {
+    "project": "javascript-dispatch",
+    "families": ["heading", "print", "label"],
+    "sites": 5,
+    "edges": 4
+  },
+  {
+    "project": "javascript-override-results",
+    "families": ["step", "finish"],
+    "sites": 12,
+    "edges": 11,
+    "diagnostics": ["chains.js:29:2 TS2416", "chains.js:44:2 TS2416", "chains.js:69:24 TS2339"]
+  },
+  {
+    "project": "javascript-jsdoc",
+    "families": ["save", "shuffle", "[Symbol.iterator]"],
+    "sites": 4,
+    "edges": 2,
+    "diagnostics": ["collections.js:22:16 TS2339", "collections.js:39:20 TS2339"]
+  }
+]

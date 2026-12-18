@@ -124,17 +124,32 @@ const CPP_SCOPE_QUERY = `
     declarator: (identifier) @declaration.name
     value: (lambda_expression) @declaration.function))
 
-;; ─── Declarations — function definition with pointer return ─────────
+;; ─── Declarations — function definition with pointer/reference return ─
 (function_definition
   declarator: (pointer_declarator
     declarator: (function_declarator
       declarator: (identifier) @declaration.name))) @declaration.function
 
+(function_definition
+  declarator: (reference_declarator
+    (function_declarator
+      declarator: (identifier) @declaration.name))) @declaration.function
+
+;; Reference to a pointer: User*& slot() { ... }
+(function_definition
+  declarator: (pointer_declarator
+    declarator: (reference_declarator
+      (function_declarator
+        declarator: (identifier) @declaration.name)))) @declaration.function
+
 ;; Unwrap return-type declarators in the provider. An ordinary function with
 ;; a bare name has its own query above and needs no detached-owner lookup.
+;; Matching (qualified_identifier) directly captures out-of-line conversion
+;; operators (A::B::C::operator T() const {}) at arbitrary qualifier depth.
 (function_definition
   declarator: [
     (function_declarator declarator: [(qualified_identifier) (parenthesized_declarator)])
+    (qualified_identifier)
     (pointer_declarator)
     (reference_declarator)
     (parenthesized_declarator)
@@ -156,6 +171,16 @@ const CPP_SCOPE_QUERY = `
 (function_definition
   declarator: (function_declarator
     declarator: (operator_name) @declaration.name)) @declaration.method
+
+;; Inline conversion operator in class body: operator double() const { ... }
+(field_declaration_list
+  (function_definition
+    declarator: (operator_cast) @declaration.name) @declaration.method)
+
+;; tree-sitter-cpp wraps an operator_cast prototype in declaration, including inside a class.
+(field_declaration_list
+  (declaration
+    declarator: (operator_cast) @declaration.name) @declaration.method)
 
 ;; ─── Declarations — inline method with pointer return (field_identifier) ──
 ;; Covers: User* lookup(int id) { ... } inside a class body
@@ -213,11 +238,18 @@ const CPP_SCOPE_QUERY = `
       declarator: (operator_name) @declaration.name)
     value: (delete_expression))) @declaration.function
 
-;; Deleted free function with a pointer return type.
+;; Deleted free function with a pointer or reference return type.
 (declaration
   declarator: (init_declarator
     declarator: (pointer_declarator
       declarator: (function_declarator
+        declarator: (identifier) @declaration.name))
+    value: (delete_expression))) @declaration.function
+
+(declaration
+  declarator: (init_declarator
+    declarator: (reference_declarator
+      (function_declarator
         declarator: (identifier) @declaration.name))
     value: (delete_expression))) @declaration.function
 
@@ -226,11 +258,22 @@ const CPP_SCOPE_QUERY = `
   declarator: (function_declarator
     declarator: (operator_name) @declaration.name)) @declaration.function
 
-;; ─── Declarations — function prototype with pointer return ──────────
+;; ─── Declarations — function prototype with pointer/reference return ──
 (declaration
   declarator: (pointer_declarator
     declarator: (function_declarator
       declarator: (identifier) @declaration.name))) @declaration.function
+
+(declaration
+  declarator: (reference_declarator
+    (function_declarator
+      declarator: (identifier) @declaration.name))) @declaration.function
+
+(declaration
+  declarator: (pointer_declarator
+    declarator: (reference_declarator
+      (function_declarator
+        declarator: (identifier) @declaration.name)))) @declaration.function
 
 ;; Free operator prototype with reference return.
 (declaration
@@ -341,11 +384,20 @@ const CPP_SCOPE_QUERY = `
   declarator: (reference_declarator
     (identifier) @type-binding.name)) @type-binding.parameter
 
-;; Type bindings — pointer parameter (User* ptr)
+;; Type bindings — pointer parameter (User* ptr or User** ptr).
+;; The capture pass walks nested pointer declarators to the identifier.
 (parameter_declaration
   type: (_) @type-binding.type
   declarator: (pointer_declarator
-    declarator: (identifier) @type-binding.name)) @type-binding.parameter
+    declarator: [(identifier) (pointer_declarator)] @type-binding.name)) @type-binding.parameter
+
+(declaration
+  type: (_) @type-binding.type
+  declarator: [
+    (pointer_declarator declarator: (pointer_declarator) @type-binding.name)
+    (init_declarator
+      declarator: (pointer_declarator declarator: (pointer_declarator) @type-binding.name))
+  ]) @type-binding.annotation
 
 ;; ─── Type bindings — variable with type (init_declarator) ───────────
 ;; Covers: User user("alice"), User user = ..., int x = 0
@@ -497,22 +549,27 @@ const CPP_SCOPE_QUERY = `
   declarator: (function_declarator
     declarator: (identifier) @type-binding.name)) @type-binding.return
 
-;; Return type — out-of-class method: User Class::getUser() { ... }
-(function_definition
-  type: [(type_identifier) (qualified_identifier)] @type-binding.type
-  declarator: (function_declarator
-    declarator: (qualified_identifier
-      name: (identifier) @type-binding.name))) @type-binding.return
+;; Out-of-class method definitions (\`User Class::getUser() { ... }\`) must NOT emit
+;; \`@type-binding.return\` under the bare method name in the enclosing Module or
+;; Namespace scope: the member's return type already binds on the class via its
+;; in-class \`field_declaration\`, and a module-level bare binding overwrites any
+;; same-name free function's return type (#4562).
 
-;; Return type — pointer return: User* getUser() { ... }
+;; Return type — pointer/reference return: User* getUser() / User& getUser() { ... }
 (function_definition
   type: [(type_identifier) (qualified_identifier)] @type-binding.type
   declarator: (pointer_declarator
     declarator: (function_declarator
       declarator: (identifier) @type-binding.name))) @type-binding.return
 
+(function_definition
+  type: [(type_identifier) (qualified_identifier)] @type-binding.type
+  declarator: (reference_declarator
+    (function_declarator
+      declarator: (identifier) @type-binding.name))) @type-binding.return
+
 ;; ─── Type bindings — free-function PROTOTYPE return type ─────────────
-;; Covers: D makeD();  D* makeDp();  namespace rp { C make(); }
+;; Covers: D makeD();  D* makeDp();  D& makeDr();  namespace rp { C make(); }
 ;; The usual layout is "header declares, .cpp defines", and a .cpp is never
 ;; included — so the header prototype is the only return-type fact an includer
 ;; can see. Only definitions carried one, which left \`auto x = makeD(); x.m()\`
@@ -520,18 +577,23 @@ const CPP_SCOPE_QUERY = `
 ;; Inside a function body the same syntax declares a BLOCK-scope function (the
 ;; most vexing parse, \`D x();\`), whose binding would be hoisted to the module
 ;; like any return type; captures.ts keeps only the matches at namespace scope
-;; (isCppNamespaceScopeDeclaration). A reference return (\`D& f();\`) has no
-;; rule here because such a function is not declared as a Function at all.
+;; (isCppNamespaceScopeDeclaration).
 (declaration
   type: [(type_identifier) (qualified_identifier)] @type-binding.type
   declarator: (function_declarator
     declarator: (identifier) @type-binding.name)) @type-binding.return
 
-;; Prototype pointer return: D* makeDp();
+;; Prototype pointer/reference return: D* makeDp(); / D& makeDr();
 (declaration
   type: [(type_identifier) (qualified_identifier)] @type-binding.type
   declarator: (pointer_declarator
     declarator: (function_declarator
+      declarator: (identifier) @type-binding.name))) @type-binding.return
+
+(declaration
+  type: [(type_identifier) (qualified_identifier)] @type-binding.type
+  declarator: (reference_declarator
+    (function_declarator
       declarator: (identifier) @type-binding.name))) @type-binding.return
 
 ;; ─── Type bindings — inline method return type ──────────────────────
@@ -541,11 +603,17 @@ const CPP_SCOPE_QUERY = `
   declarator: (function_declarator
     declarator: (field_identifier) @type-binding.name)) @type-binding.return
 
-;; Inline method pointer return type: class Foo { User* lookup(int) { ... } };
+;; Inline method pointer/reference return type: User* / User& lookup(int) { ... }
 (function_definition
   type: [(type_identifier) (qualified_identifier)] @type-binding.type
   declarator: (pointer_declarator
     declarator: (function_declarator
+      declarator: (field_identifier) @type-binding.name))) @type-binding.return
+
+(function_definition
+  type: [(type_identifier) (qualified_identifier)] @type-binding.type
+  declarator: (reference_declarator
+    (function_declarator
       declarator: (field_identifier) @type-binding.name))) @type-binding.return
 
 ;; ─── Type bindings — method prototype return type in class body ──────
@@ -556,11 +624,17 @@ const CPP_SCOPE_QUERY = `
   declarator: (function_declarator
     declarator: (field_identifier) @type-binding.name)) @type-binding.return
 
-;; Method prototype pointer return type: User* lookup(int id);
+;; Method prototype pointer/reference return type: User* / User& lookup(int id);
 (field_declaration
   type: [(type_identifier) (qualified_identifier)] @type-binding.type
   declarator: (pointer_declarator
     declarator: (function_declarator
+      declarator: (field_identifier) @type-binding.name))) @type-binding.return
+
+(field_declaration
+  type: [(type_identifier) (qualified_identifier)] @type-binding.type
+  declarator: (reference_declarator
+    (function_declarator
       declarator: (field_identifier) @type-binding.name))) @type-binding.return
 
 ;; ─── Type bindings — field type declarations (class members) ────────

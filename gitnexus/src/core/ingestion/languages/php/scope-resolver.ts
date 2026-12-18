@@ -19,8 +19,22 @@
  * read (lazily, at resolution time), `phpProvider` is fully initialized.
  */
 
-import type { ParsedFile } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import { indexPhpFluentArguments } from './fluent-arguments.js';
+import {
+  phpCallerPrivateOwners,
+  phpCallScopes,
+  phpMemberIsAccessible,
+  phpUsingClasses,
+} from './member-visibility.js';
+import { collectTransitiveTraits, rememberDirectTraitUse } from './trait-use.js';
+import {
+  EdgeConfidence,
+  SupportedLanguages,
+  type ParsedFile,
+  type ReferenceSite,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
+import { decodeReceiverChain, hasRejectedIndexOperand } from '../../utils/receiver-chain-codec.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
   findReceiverTypeBinding,
@@ -28,7 +42,10 @@ import {
   isReceiverOwnedButUnbound,
   populateClassOwnedMembers,
 } from '../../scope-resolution/scope/walkers.js';
-import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import type {
+  ReceiverMemberResolution,
+  ScopeResolver,
+} from '../../scope-resolution/contract/scope-resolver.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import {
@@ -38,7 +55,6 @@ import {
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import type { SymbolDefinition } from 'gitnexus-shared';
 import { phpProvider } from '../php.js';
 import { phpArityCompatibility, phpMergeBindings } from './index.js';
 import {
@@ -48,7 +64,11 @@ import {
   loadPhpComposerConfig,
 } from './import-target.js';
 import { populatePhpNamespaceSiblings, getPhpNamespaceForFile } from './namespace-siblings.js';
-import { resolvePhpQualifiedCallee, resolvePhpQualifiedFreeCall } from './qualified-function.js';
+import {
+  asciiLowerCase,
+  resolvePhpQualifiedCallee,
+  resolvePhpQualifiedFreeCall,
+} from './qualified-function.js';
 
 /**
  * PHP MRO builder — extends the generic EXTENDS-only MRO with trait-use
@@ -134,6 +154,34 @@ function buildPhpExtendsOnlyMro(
   return buildMro(graph, parsedFiles, nodeLookup, defaultLinearize);
 }
 
+const DISPATCH_OWNER_TYPES = new Set(['Class', 'Trait', 'Interface']);
+const PHP_MEMBER_REFERENCES = new Set(['call', 'read', 'write']);
+
+const interfaceImplementorsByMro = new WeakMap<
+  ReadonlyMap<string, readonly string[]>,
+  ReadonlyMap<string, ReadonlySet<string>>
+>();
+
+function phpInterfaceImplementors(
+  graph: KnowledgeGraph,
+  defIds: ReadonlyMap<string, string>,
+  inheritance: ReadonlyMap<string, readonly string[]>,
+) {
+  const implementors = new Map<string, Set<string>>();
+  for (const edge of graph.iterRelationshipsByType('IMPLEMENTS')) {
+    if (graph.getNode(edge.targetId)?.label !== 'Interface') continue;
+    const iface = defIds.get(edge.targetId);
+    const owner = defIds.get(edge.sourceId);
+    if (!iface || !owner) continue;
+    for (const contract of [iface, ...(inheritance.get(iface) ?? [])]) {
+      const classes = implementors.get(contract) ?? new Set<string>();
+      classes.add(owner);
+      implementors.set(contract, classes);
+    }
+  }
+  return implementors;
+}
+
 function buildPhpMro(
   graph: KnowledgeGraph,
   parsedFiles: readonly ParsedFile[],
@@ -147,7 +195,7 @@ function buildPhpMro(
   const defIdByGraphId = new Map<string, string>();
   for (const parsed of parsedFiles) {
     for (const def of parsed.localDefs) {
-      if (def.type !== 'Class' && def.type !== 'Trait') continue;
+      if (!DISPATCH_OWNER_TYPES.has(def.type)) continue;
       const graphId = resolveDefGraphId(parsed.filePath, def, nodeLookup);
       if (graphId !== undefined) defIdByGraphId.set(graphId, def.nodeId);
     }
@@ -218,33 +266,15 @@ function buildPhpMro(
     }
   }
 
+  rememberDirectTraitUse(mro, directTraitUse);
+  interfaceImplementorsByMro.set(mro, phpInterfaceImplementors(graph, defIdByGraphId, mro));
   return mro;
 }
 
-/**
- * Collect the transitive closure of traits reachable from the seed set.
- * BFS over `directTraitUse` until fixpoint. The `seen` set guards against
- * cycles (invalid PHP but defensively handled) and prevents duplicate
- * entries when multiple seeds converge on the same trait. Insertion order
- * is preserved — first-seen wins for MRO ordering.
- */
-function collectTransitiveTraits(
-  seeds: readonly string[],
-  directTraitUse: ReadonlyMap<string, readonly string[]>,
-): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  const queue: string[] = [...seeds];
-  while (queue.length > 0) {
-    const t = queue.shift()!;
-    if (seen.has(t)) continue;
-    seen.add(t);
-    out.push(t);
-    for (const next of directTraitUse.get(t) ?? []) {
-      if (!seen.has(next)) queue.push(next);
-    }
-  }
-  return out;
+function isPhpFallbackCall(site: ReferenceSite): boolean {
+  if (site.kind !== 'call' || site.explicitReceiver === undefined) return false;
+  const chain = decodeReceiverChain(site.receiverChain);
+  return chain === undefined || (!chain.truncated && !hasRejectedIndexOperand(chain));
 }
 
 /**
@@ -276,8 +306,7 @@ function phpEmitUnresolvedReceiverEdges(
 
   for (const parsed of parsedFiles) {
     for (const site of parsed.referenceSites) {
-      if (site.kind !== 'call') continue;
-      if (site.explicitReceiver === undefined) continue;
+      if (!isPhpFallbackCall(site)) continue;
 
       const siteKey = `${parsed.filePath}:${site.atRange.startLine}:${site.atRange.startCol}`;
       if (handledSites.has(siteKey)) continue;
@@ -370,7 +399,7 @@ function phpEmitUnresolvedReceiverEdges(
         sourceId: callerGraphId,
         targetId: tgtGraphId,
         type: 'CALLS',
-        confidence: 0.6,
+        confidence: EdgeConfidence.uniqueMethodNameFallback,
         reason: 'php-unresolved-receiver-fallback',
       });
       emitted++;
@@ -379,25 +408,201 @@ function phpEmitUnresolvedReceiverEdges(
   return emitted;
 }
 
+/** The resolution of a member call or access among the `candidates` one owner declares. */
+function resolvePhpMemberAt(
+  candidates: readonly SymbolDefinition[],
+  ownerId: string,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  excludeMember?: (member: SymbolDefinition) => boolean,
+  scopeClassId?: string,
+): ReceiverMemberResolution | undefined {
+  if (!candidates.length) return undefined;
+  const permitted = candidates.filter(
+    (candidate) =>
+      !excludeMember?.(candidate) &&
+      phpMemberIsAccessible(candidate, ownerId, site.inScope, indexes, scopeClassId),
+  );
+  if (permitted.length === 0) return { kind: 'inapplicable', candidateIds: [] };
+  const compatible =
+    site.kind === 'call'
+      ? narrowOverloadCandidates(permitted, site.arity, site.argumentTypes)
+      : permitted;
+  const [match] = compatible;
+  if (compatible.length !== 1 || !match) {
+    return { kind: 'ambiguous', candidateIds: compatible.map((def) => def.nodeId) };
+  }
+  if (site.kind === 'call' && phpMissingInheritedReturn(match, indexes)) {
+    return {
+      kind: 'inapplicable',
+      candidateIds: [match.nodeId],
+      detail: 'Override omits inherited native return type',
+    };
+  }
+  return { kind: 'resolved', definition: match };
+}
+
+type ResolveAt = (ownerId: string, privateOnly: boolean) => ReceiverMemberResolution | undefined;
+
+/** A private method of the class the call is written in outranks the receiver's own. */
+function resolveCallerPrivate(
+  callerOwners: readonly string[],
+  resolveAt: ResolveAt,
+): ReceiverMemberResolution | undefined {
+  for (const ownerId of callerOwners) {
+    const found = resolveAt(ownerId, true);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/** Whether two resolutions bind to one declaration (or are the same refusal). */
+function sameResolution(a: ReceiverMemberResolution, b: ReceiverMemberResolution): boolean {
+  if (a.kind !== b.kind) return false;
+  return (
+    a.kind !== 'resolved' || (b.kind === 'resolved' && a.definition.nodeId === b.definition.nodeId)
+  );
+}
+
+/**
+ * The classes a call to a member of `owner` runs in, each with the class that
+ * stands for the receiver there; empty when the call runs in one class. A call
+ * written in a trait runs in each class that uses it. A trait receiver (`$this`
+ * and `self` in a trait) is the using class, and a method of the trait is only
+ * what a class that declares none of its own gets.
+ */
+function classesRunningCall(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+): readonly { readonly receiver: SymbolDefinition; readonly scopeClassId: string }[] {
+  if (owner.type === 'Trait') {
+    return phpUsingClasses(owner.nodeId, indexes).map((user) => ({
+      receiver: user,
+      scopeClassId: user.nodeId,
+    }));
+  }
+  const scopes = phpCallScopes(site.inScope, indexes);
+  return scopes.length > 1 ? scopes.map((id) => ({ receiver: owner, scopeClassId: id })) : [];
+}
+
+/**
+ * Resolve a member call once for each class it runs in. It resolves when every
+ * class reaches the same declaration; classes that reach different ones (a class
+ * with its own override) or that lack the member (php fails there at run time)
+ * leave it ambiguous, as for any receiver with several classes. A subclass of one
+ * of those classes that overrides the method is not asked, as for `$this` in a
+ * class. `undefined` when the call runs in one class or none.
+ */
+function resolveInEachClass(
+  owner: SymbolDefinition,
+  name: string,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  excludeMember?: (member: SymbolDefinition) => boolean,
+): ReceiverMemberResolution | undefined {
+  const runs = classesRunningCall(owner, site, indexes);
+  const found = runs.map((run) =>
+    resolvePhpReceiverMember(
+      run.receiver,
+      name,
+      site,
+      indexes,
+      model,
+      excludeMember,
+      run.scopeClassId,
+    ),
+  );
+  const first = found[0];
+  if (first === undefined) return undefined;
+  return found.every((result) => result !== undefined && sameResolution(result, first))
+    ? first
+    : { kind: 'ambiguous', candidateIds: [] };
+}
+
+function resolvePhpReceiverMember(
+  owner: SymbolDefinition,
+  name: string,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  excludeMember?: (member: SymbolDefinition) => boolean,
+  scopeClassId?: string,
+): ReceiverMemberResolution | undefined {
+  if (!PHP_MEMBER_REFERENCES.has(site.kind)) return undefined;
+  if (scopeClassId === undefined) {
+    const inEachClass = resolveInEachClass(owner, name, site, indexes, model, excludeMember);
+    if (inEachClass) return inEachClass;
+  }
+  const members = site.kind === 'call' ? model.methods : model.fields;
+  const resolveAt: ResolveAt = (ownerId, privateOnly) =>
+    resolvePhpMemberAt(
+      members
+        .lookupAllByOwner(ownerId, name)
+        .filter((candidate) => !privateOnly || candidate.restrictedVisibility === 'private'),
+      ownerId,
+      site,
+      indexes,
+      excludeMember,
+      scopeClassId,
+    );
+  const callerScope = scopeClassId ?? phpCallScopes(site.inScope, indexes)[0];
+  const callerOwners =
+    callerScope === undefined ? [] : phpCallerPrivateOwners(owner.nodeId, callerScope, indexes);
+  const privateFirst = resolveCallerPrivate(callerOwners, resolveAt);
+  if (privateFirst) return privateFirst;
+  for (const ownerId of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
+    const found = resolveAt(ownerId, false);
+    if (found) return found;
+  }
+  return { kind: 'ambiguous', candidateIds: [] };
+}
+
+const nativeContracts = new WeakMap<ScopeResolutionIndexes, ReadonlySet<string>>();
+
+function phpMethodName(method: SymbolDefinition): string {
+  return asciiLowerCase(method.qualifiedName?.split('.').at(-1) ?? '');
+}
+
+function phpNativeContracts(indexes: ScopeResolutionIndexes): ReadonlySet<string> {
+  const found = nativeContracts.get(indexes);
+  if (found) return found;
+  const contracts = new Set<string>();
+  const interfaces = interfaceImplementorsByMro.get(indexes.methodDispatch.mroByOwnerDefId);
+  for (const def of indexes.defs.byId.values()) {
+    if (!def.ownerId || !def.returnType || def.restrictedVisibility === 'private') continue;
+    const name = phpMethodName(def);
+    contracts.add(def.ownerId + '\0' + name);
+    for (const implementor of interfaces?.get(def.ownerId) ?? []) {
+      contracts.add(implementor + '\0' + name);
+    }
+  }
+  nativeContracts.set(indexes, contracts);
+  return contracts;
+}
+
+/** An override must repeat an inherited non-private native return type. PHPDoc imposes no such requirement. */
+function phpMissingInheritedReturn(
+  method: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+): boolean {
+  if (method.returnType || !method.ownerId || !method.untypedReturnKind) return false;
+  const required = phpNativeContracts(indexes);
+  const name = phpMethodName(method);
+  const owners = [
+    method.ownerId,
+    ...(indexes.methodDispatch.extendsOnlyMroFor?.(method.ownerId) ?? []),
+  ];
+  return owners.some((owner) => required.has(owner + '\0' + name));
+}
+
 const phpScopeResolver: ScopeResolver = {
+  isMethodReturnUnavailable: phpMissingInheritedReturn,
   // PHP has separate method and property namespaces. A same-spelled
   // method must never satisfy `$object->property`, or vice versa.
-  resolveReceiverMember(owner, name, site, indexes, model) {
-    if (!['call', 'read', 'write'].includes(site.kind)) return undefined;
-    const members = site.kind === 'call' ? model.methods : model.fields;
-    for (const ownerId of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
-      const candidates = members.lookupAllByOwner(ownerId, name);
-      if (!candidates.length) continue;
-      const compatible =
-        site.kind === 'call'
-          ? narrowOverloadCandidates(candidates, site.arity, site.argumentTypes)
-          : candidates;
-      return compatible.length === 1
-        ? { kind: 'resolved', definition: compatible[0]! }
-        : { kind: 'ambiguous', candidateIds: compatible.map((def) => def.nodeId) };
-    }
-    return { kind: 'ambiguous', candidateIds: [] };
-  },
+  receiverMemberLookupCoversAllCalls: true,
+  resolveReceiverMember: resolvePhpReceiverMember,
   language: SupportedLanguages.PHP,
   languageProvider: phpProvider,
   importEdgeReason: 'php-scope: use',
@@ -449,7 +654,10 @@ const phpScopeResolver: ScopeResolver = {
   // PHP same-namespace cross-file visibility — classes in the same
   // PHP namespace are visible without explicit `use` statements.
   // Mirrors C#'s `populateNamespaceSiblings`.
-  populateNamespaceSiblings: populatePhpNamespaceSiblings,
+  populateNamespaceSiblings(files, indexes, inputs) {
+    indexPhpFluentArguments(files, indexes);
+    populatePhpNamespaceSiblings(files, indexes, inputs);
+  },
 
   // PHP uses `parent` for super-class dispatch (not `super()`).
   isSuperReceiver: (text) => text.trim() === 'parent',

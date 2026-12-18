@@ -153,6 +153,44 @@ describe('incremental wiki update of a module with sub-modules', () => {
     expect((await run()).mode).toBe('full');
   });
 
+  it('restores a missing module page without a new commit', async () => {
+    await fs.unlink(path.join(wikiPath, 'billing.md'));
+
+    expect(await run()).toEqual({ pagesGenerated: 3, mode: 'incremental', failedModules: [] });
+    expect(requests.map((request) => request.page)).toEqual(['Billing', 'Commerce', 'overview']);
+    expect(requests[1].prompt).toContain('Billing page, revision 2.');
+    expect(await page('billing')).toContain('Billing page, revision 2.');
+    expect(await page('shipping')).toContain('Shipping page, revision 1.');
+    expect(await page('notes')).toContain('Notes page, revision 1.');
+
+    requests = [];
+    expect((await run()).mode).toBe('up-to-date');
+    expect(requests).toEqual([]);
+  });
+
+  it('restores a missing overview without rewriting module pages', async () => {
+    await fs.unlink(path.join(wikiPath, 'overview.md'));
+
+    expect(await run()).toEqual({ pagesGenerated: 1, mode: 'incremental', failedModules: [] });
+    expect(requests.map((request) => request.page)).toEqual(['overview']);
+    expect(await page('overview')).toContain('Overview page, revision 2.');
+    expect(await page('billing')).toContain('Billing page, revision 1.');
+  });
+
+  it('restores missing pages alongside ordinary changes', async () => {
+    await fs.unlink(path.join(wikiPath, 'shipping.md'));
+    await commitChange('notes.ts');
+
+    expect(await run()).toEqual({ pagesGenerated: 4, mode: 'incremental', failedModules: [] });
+    expect(requests.map((request) => request.page)).toEqual([
+      'Shipping',
+      'Notes',
+      'Commerce',
+      'overview',
+    ]);
+    expect(await page('billing')).toContain('Billing page, revision 1.');
+  });
+
   it('regenerates the sub-module page of a changed file before its parent page', async () => {
     await commitChange('billing.ts');
     // Git discovery during wiki generation must be independent of the checkout and PATH.

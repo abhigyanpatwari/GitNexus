@@ -1,5 +1,35 @@
-const { readFileSync } = require('node:fs');
+const { readFileSync, realpathSync } = require('node:fs');
 const path = require('node:path');
+
+function isInside(root, file) {
+  const relative = path.relative(root, file);
+  return (
+    relative !== '' &&
+    relative !== '..' &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
+}
+
+function resolveReportPath(argument, required = true) {
+  const roots = [process.cwd()];
+  if (process.env.RUNNER_TEMP) roots.push(path.resolve(process.env.RUNNER_TEMP));
+  const file = path.resolve(argument);
+  const outside = () =>
+    new Error(`Coverage report outside the checkout or RUNNER_TEMP: ${argument}`);
+  if (!roots.some((root) => isInside(root, file))) throw outside();
+  // A report or one of its parent directories may be a symlink.
+  let canonical;
+  try {
+    canonical = realpathSync.native(file);
+  } catch (error) {
+    // CI also passes artifact paths for packages that did not run.
+    if (!required && error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (!roots.some((root) => isInside(realpathSync.native(root), canonical))) throw outside();
+  return canonical;
+}
 
 function sourcePoint(location) {
   const start = location?.start;
@@ -51,9 +81,9 @@ function addBranchHits(file, baseline, reports, fileName) {
 }
 
 function supplementConformanceCoverage(files, vitestPath, evidencePaths) {
-  const vitest = JSON.parse(readFileSync(vitestPath, 'utf8'));
+  const vitest = JSON.parse(readFileSync(resolveReportPath(vitestPath), 'utf8'));
   const evidence = evidencePaths.map((evidencePath) =>
-    JSON.parse(readFileSync(evidencePath, 'utf8')),
+    JSON.parse(readFileSync(resolveReportPath(evidencePath), 'utf8')),
   );
   for (const source of new Set(evidence.flatMap(Object.keys))) {
     const name = `gitnexus/${source}`;
@@ -67,4 +97,4 @@ function supplementConformanceCoverage(files, vitestPath, evidencePaths) {
   }
 }
 
-module.exports = { supplementConformanceCoverage };
+module.exports = { resolveReportPath, supplementConformanceCoverage };

@@ -280,6 +280,15 @@ describe('Tier-A predicate registry', () => {
     expect(verdict('is_same_v', ['A', 'B'], ['char', 'int'])).toBe('incompatible');
   });
 
+  it('declines incomplete shapes when is_same_v has no display tokens', () => {
+    const compare = (...argumentTypeClasses: ParameterTypeClass[]) =>
+      verdict('is_same_v', ['A', 'B'], ['', ''], { argumentTypeClasses });
+    expect(compare(shape('int'))).toBe('unknown');
+    expect(compare(shape(''), shape(''))).toBe('unknown');
+    expect(compare(shape('unknown'), shape('unknown'))).toBe('unknown');
+    expect(compare(shape('int', 'unknown'), shape('int', 'unknown'))).toBe('unknown');
+  });
+
   it('is_void_v matches void, rejects int, unknown for blank', () => {
     expect(verdict('is_void_v', ['T'], ['void'])).toBe('compatible');
     expect(verdict('is_void_v', ['T'], ['int'])).toBe('incompatible');

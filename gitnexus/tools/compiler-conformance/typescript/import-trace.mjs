@@ -1,11 +1,11 @@
+import { compilerPath } from '../toolchain.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 /** Script files can satisfy side-effect imports without declaring a module symbol. */
 export function compilerImportTrace(root, config) {
-  const cli = fileURLToPath(new URL('bin/tsc', import.meta.resolve('typescript/package.json')));
+  const cli = compilerPath('tsc');
   const run = spawnSync(
     process.execPath,
     [

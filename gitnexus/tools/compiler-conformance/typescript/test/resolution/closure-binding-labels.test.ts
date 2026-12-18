@@ -1,0 +1,102 @@
+import { labelsFor, callTargetsFor, callEdgeIdsFor } from '../../../support/worker.js';
+import { describe, expect, it } from '../../../support/fixtures.js';
+describe('closure bindings emit a single Function node in every language', () => {
+  it('TypeScript: a NON-closure class field stays a Property', async () => {
+    // The closure rule must key on the initializer, not the field syntax —
+    // otherwise every class field would become a callable member.
+    expect(
+      await labelsFor('src/plain.ts', 'export class A {\n  address = "x";\n}\n', 'address'),
+    ).toEqual(['Property']);
+  });
+});
+describe('the declaration route does not double-emit (#2693)', () => {
+  it('TypeScript: one CALLS edge for one call site', async () => {
+    expect(
+      await callEdgeIdsFor(
+        'app.ts',
+        'const handler = (x: number) => x;\n\nexport function caller(): number {\n  return handler(1);\n}\n',
+      ),
+    ).toHaveLength(1);
+  });
+});
+describe('closure bindings resolve in the remaining languages (#2693)', () => {
+  it('TypeScript: a class-field arrow is a callable member, like Kotlin', async () => {
+    // A CALLS edge must target a CALLABLE node. This field used to emit
+    // Property, so the edge pointed at a non-callable — the same defect class
+    // as the `var` case below. Kotlin already modelled its class-body closure
+    // as Method + HAS_METHOD.
+    //
+    // This diverges from tsc (PropertyDeclaration) and SCIP (a `.` term), both
+    // of which class an arrow-initialised field as a property. Deliberate: the
+    // label means "is a call target" here, not "is a tsc symbol kind".
+    const targets = await callTargetsFor(
+      'Box.ts',
+      'export class Box {\n  handler = (x: number) => x;\n  caller(): number { return this.handler(1); }\n}\n',
+    );
+
+    expect(targets).toEqual(['Method:Box.ts:Box.handler']);
+  });
+
+  it('TypeScript: a generator EXPRESSION binding is a Function, like the other forms', async () => {
+    // `function*` as an expression is its own grammar node, matched by none of
+    // the closure-binding definition rules — so the binding emitted a `Const`
+    // and `g(1)` resolved to nothing, since `buildGraphTargetIndex` only
+    // admits a callable node. Same defect shape as the `var` case above.
+    const targets = await callTargetsFor(
+      'gen.ts',
+      'const g = function* (x: number) {\n  yield x;\n};\n\nexport function caller() {\n  return g(1);\n}\n',
+    );
+
+    expect(targets).toEqual(['Function:gen.ts:g']);
+  });
+
+  it('TypeScript: a generator DECLARATION is unaffected', async () => {
+    // The declaration form already resolved; it shares the emit path the new
+    // expression rules were inserted beside, so it is the guard against the
+    // insertion disturbing it.
+    const targets = await callTargetsFor(
+      'decl.ts',
+      'function* g(x: number) {\n  yield x;\n}\n\nexport function caller() {\n  return g(1);\n}\n',
+    );
+
+    expect(targets).toEqual(['Function:decl.ts:g']);
+  });
+});
+describe('a value binding is never aliased onto a same-named callable', () => {
+  it('TypeScript: a local aliasing a parameter does not call the same-named top-level function', async () => {
+    const targets = await callTargetsFor(
+      'alias.ts',
+      'export function handler(): number {\n  return 1;\n}\n\n' +
+        'export function caller(cb: () => number): number {\n  const handler = cb;\n  return handler();\n}\n',
+    );
+
+    expect(targets).toEqual([]);
+  });
+
+  it('TypeScript: a local closure does not call a same-named class method', async () => {
+    // `Svc` is never instantiated. The local arrow has its own Function node,
+    // which is the only legitimate target.
+    const targets = await callTargetsFor(
+      'svc.ts',
+      'export class Svc {\n  save(x: number): number {\n    return x;\n  }\n}\n\n' +
+        'export function run(): number {\n  const save = (x: number): number => x * 2;\n  return save(1);\n}\n',
+    );
+
+    // `run.save` — the local carries its enclosing function, so it can no
+    // longer be confused with a file-level `save` (#2699).
+    expect(targets).toEqual(['Function:svc.ts:run.save@7:2']);
+  });
+
+  it('TypeScript: a shadowing local does not also call the shadowed function', async () => {
+    // `caller` invokes `other` through the shadowing binding; the outer
+    // `handler` is unreachable from it.
+    const targets = await callTargetsFor(
+      'shadow.ts',
+      'export function handler(x: number): number {\n  return x;\n}\n' +
+        'export function other(x: number): number {\n  return x * 2;\n}\n\n' +
+        'export function caller(): number {\n  const handler = other;\n  return handler(1);\n}\n',
+    );
+
+    expect(targets).toEqual(['Function:shadow.ts:other']);
+  });
+});

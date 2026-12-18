@@ -4157,11 +4157,19 @@ async function runFullAnalysisInner(
     // every group member a rewrite candidate when one member changes. The row
     // digests are what let an unchanged member whose rows are identical in the
     // new graph stay out of the write set. Repositories with no group skip this.
-    const { collectResolutionGroupFiles, hasResolutionGroups } =
-      await import('./incremental/resolution-groups.js');
-    const currentRowDigests = hasResolutionGroups(allFilePaths)
-      ? computeFileRowDigests(pipelineResult.graph)
-      : undefined;
+    // Once an index has recorded digests, keep computing them: removing the
+    // last group member or resolution config would otherwise compare every
+    // candidate against nothing and discard the baseline a later restore needs.
+    const {
+      collectResolutionConfigReadFiles,
+      collectResolutionConfigReads,
+      collectResolutionGroupFiles,
+      hasResolutionGroups,
+    } = await import('./incremental/resolution-groups.js');
+    const currentRowDigests =
+      hasResolutionGroups(allFilePaths) || existingMeta?.fileRowDigests !== undefined
+        ? computeFileRowDigests(pipelineResult.graph)
+        : undefined;
     // The files whose rows a surgical write replaces; undefined on any run that
     // writes the whole graph.
     let surgicalWriteSet: ReadonlySet<string> | undefined;
@@ -4204,10 +4212,12 @@ async function runFullAnalysisInner(
       // a rewrite: the second walk below adds a candidate only when its rows
       // in the new graph differ from the rows recorded for it.
       const rewriteCandidates = new Set<string>();
-      for (const filePath of collectResolutionGroupFiles(
-        [...hashDiff.toWrite, ...hashDiff.deleted],
-        allFilePaths,
-      )) {
+      const changedConfigurationFiles = [...hashDiff.toWrite, ...hashDiff.deleted];
+      const configReads = await collectResolutionConfigReads(repoPath, changedConfigurationFiles);
+      for (const filePath of [
+        ...collectResolutionGroupFiles(changedConfigurationFiles, allFilePaths),
+        ...collectResolutionConfigReadFiles(changedConfigurationFiles, allFilePaths, configReads),
+      ]) {
         if (!writableFiles.has(filePath)) rewriteCandidates.add(filePath);
       }
       const dirtyStartedAt = existingMeta!.incrementalInProgress?.startedAt ?? Date.now();
@@ -6171,7 +6181,8 @@ async function runFullAnalysisInner(
       ...(pipelineResult.fileParseContexts?.size
         ? { fileParseContexts: Object.fromEntries(pipelineResult.fileParseContexts) }
         : {}),
-      // Recorded only where a resolution group exists. A file's entry moves
+      // Recorded where a resolution group or resolution config exists, and
+      // kept once recorded (see currentRowDigests). A file's entry moves
       // to its new digest only when this run wrote that file's rows.
       fileRowDigests:
         currentRowDigests === undefined

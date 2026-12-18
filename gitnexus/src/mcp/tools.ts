@@ -318,7 +318,7 @@ EXAMPLES:
 • Detect diamond inheritance:
   MATCH (d:Class)-[:CodeRelation {type: 'EXTENDS'}]->(b1), (d)-[:CodeRelation {type: 'EXTENDS'}]->(b2), (b1)-[:CodeRelation {type: 'EXTENDS'}]->(a), (b2)-[:CodeRelation {type: 'EXTENDS'}]->(a) WHERE b1 <> b2 RETURN d.name, b1.name, b2.name, a.name
 
-OUTPUT: { markdown, row_count } with a Markdown table. Empty: { markdown: "", row_count: 0 }.
+OUTPUT: { markdown, row_count } with a Markdown table. Empty: { markdown: "", row_count: 0 }. A literal | in a column name or a value is written \\|.
 
 TIPS:
 - All relationships use single CodeRelation table — filter with {type: 'CALLS'} etc.
@@ -450,7 +450,7 @@ ${HOT_READ_STALENESS_NOTE}`,
     name: 'detect_changes',
     description: `Map git diff hunks to indexed symbols and affected processes before committing or reviewing a PR. Inspect high-risk symbols with context() and full traces at gitnexus://repo/{name}/process/{name}.
 
-GIT WORKTREE SUPPORT: The server automatically detects its linked git worktree. Pass worktree to review changes in a different checkout.
+GIT WORKTREE SUPPORT: The server automatically detects its linked git worktree. Pass worktree to review another checkout.
 
 Mixed diffs count Markdown sections separately. incompatible_calls lists call sites whose language provider verified a removed keyword. summary.incompatible_call_count includes sites beyond the 1000-row limit. When checked, summary.incompatible_calls_checked records coverage. False means partial: incompatible_call_skips explains why and proven high/critical risk is retained. Providers report unresolved argument expansions as coverage limits.
 - partial: true — symbol mapping, process lookup, or keyword checking was incomplete. Failed symbol queries and unparseable diffs can affect both counts and risk. A failed process lookup alone leaves changed_count intact but can undercount affected processes and affect risk. unmapped_files lists supported source files with no mapped symbols, including source renames without hunks. Rebuild the index and inspect the diff. A zero count with partial:true is inconclusive.
@@ -461,7 +461,8 @@ Mixed diffs count Markdown sections separately. incompatible_calls lists call si
       properties: {
         scope: {
           type: 'string',
-          description: 'What to analyze: "unstaged" (default), "staged", "all", or "compare"',
+          description:
+            'What to analyze: "unstaged" (default), "staged", "all" (tracked changes vs HEAD; untracked sources only named), or "compare"',
           enum: [...DETECT_CHANGES_SCOPES],
           default: 'unstaged',
         },
@@ -980,7 +981,7 @@ WHEN TO USE: Debugging "how does A reach B?" — answers in one call what would 
 
 Traverses CALLS edges plus HAS_METHOD (class → member) edges, so a trace can descend from a class into its methods. Each hop's edge type is reported in edges[], so call hops and containment hops remain distinguishable.
 
-Returns: ordered hops with file:line, and an aligned edges[] of edge type + confidence. When no path exists, reports the furthest reachable node so you know where the chain breaks (and truncated: true if a traversal cap was hit first).
+Returns: ordered hops with file:line, and an aligned edges[] of edge type + confidence. On a single-repo no_path result, furthest is the last node discovered, or null. If truncated is true, a path may still exist: suggestion says whether maxDepth left a frontier unexplored or a traversal cap was reached. Without that flag, the search exhausted the reachable indexed nodes under the selected settings.
 
 Handles disambiguation: an ambiguous from/to name returns status "ambiguous" with role ("from" or "to"), ranked candidates and totalCandidates — the TRUE match count, not candidates[].length — plus candidatesTruncated:true and a "(showing M)" suffix on message when candidates[] is the shorter window. Re-call with from_uid/to_uid.
 

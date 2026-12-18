@@ -3,6 +3,7 @@ import {
   type FetchWrapperFacts,
   type FetchWrapperReexport,
 } from '../route-extractors/fetch-wrapper.js';
+import type { FetchUrlBase, FetchUrlConstant } from '../route-extractors/fetch-url-base.js';
 import { parentPort, threadId, workerData } from 'node:worker_threads';
 import {
   boundCallableStartPosition,
@@ -19,6 +20,7 @@ import {
 import Parser from 'tree-sitter';
 import { getLanguageGrammar, isLanguageAvailable } from '../../tree-sitter/parser-loader.js';
 import {
+  EdgeConfidence,
   buildPositionIndex,
   getLanguageFromFilename,
   SupportedLanguages,
@@ -63,6 +65,7 @@ import {
   findSplitBodyCallableAncestor,
   SPLIT_SIGNATURE_NODE_TYPES,
   getDefinitionNodeFromCaptures,
+  definitionCaptureMap,
   findEnclosingClassInfo,
   findObjectLiteralBindingInfo,
   isArrayContainedObjectLiteralMember,
@@ -86,7 +89,8 @@ import {
   type SyntaxNode,
 } from '../utils/ast-helpers.js';
 import { climbAncestors } from '../utils/ancestor-climb.js';
-import { isPositionQualifiedLocalLabel } from '../utils/callable-labels.js';
+import { storedDefinitionRange } from './definition-range.js';
+import { isOverloadableCallable, isPositionQualifiedLocalLabel } from '../utils/callable-labels.js';
 import type { MixedChainStep } from '../utils/call-analysis.js';
 import { buildTypeEnv } from '../type-env.js';
 import type { ConstructorBinding } from '../type-env.js';
@@ -118,7 +122,7 @@ import {
   templateArgumentsIdTag,
   templateConstraintsIdTag,
 } from '../utils/template-arguments.js';
-import type { LanguageProvider } from '../language-provider.js';
+import type { ExtractedRouteRequireBinding, LanguageProvider } from '../language-provider.js';
 import {
   mergeCanonicalDefinitionProperties,
   runDefinitionPropertiesExtractor,
@@ -296,7 +300,52 @@ export interface ExtractedAssignment {
   line?: number;
 }
 
-export interface ExtractedFetchCall {
+export interface FetchMountEvidence {
+  hasOmittedBase?: true;
+  /** Concrete request path for a literal base, or null when it cannot identify a mounted path. */
+  mountedFetchURL?: string | null;
+  httpMethod?: string;
+  /** The transport default can verify a mount but does not narrow ordinary URL matches. */
+  implicitHttpMethod?: true;
+}
+
+/** Every fact the HTTP extraction hooks write onto a request site, and nothing else. */
+export interface FetchHttpFacts extends FetchMountEvidence {
+  /**
+   * What the leading `${name}` of a template URL names, when it may hold a
+   * path. The routes phase reads the URL under that path as well as written,
+   * where the leading `${…}` is an origin.
+   */
+  urlBase?: FetchUrlBase;
+}
+
+/** The fields of `FetchHttpFacts`: a field added to the interface fails to compile until listed. */
+const HTTP_FACT_KEYS: Record<keyof FetchHttpFacts, true> = {
+  hasOmittedBase: true,
+  mountedFetchURL: true,
+  httpMethod: true,
+  implicitHttpMethod: true,
+  urlBase: true,
+};
+const HTTP_FACT_FIELDS = Object.keys(HTTP_FACT_KEYS) as (keyof FetchHttpFacts)[];
+
+/** The HTTP facts of one request site, as the hooks returned them: defined fields only. */
+function httpFactsOf(...sources: (FetchHttpFacts | undefined)[]): FetchHttpFacts {
+  const facts: Record<string, unknown> = {};
+  for (const source of sources)
+    for (const field of HTTP_FACT_FIELDS)
+      if (source?.[field] !== undefined) facts[field] = source[field];
+  return facts as FetchHttpFacts;
+}
+
+/** Remove every HTTP fact from a request site, which stays recorded as written. */
+function withdrawHttpFacts(call: FetchHttpFacts): void {
+  for (const field of HTTP_FACT_FIELDS) delete call[field];
+}
+
+export interface ExtractedFetchCall extends FetchHttpFacts {
+  /** Zero-based line of a callback's enclosing application method. */
+  ownerLine?: number;
   filePath: string;
   fetchURL: string;
   lineNumber: number;
@@ -306,6 +355,35 @@ export interface ExtractedFetchCall {
    * (text scans or callable forms the identity walk cannot name) (#3644).
    */
   enclosingId?: string | null;
+  /**
+   * Set by the routes phase on the readings of one request, the URL as written
+   * and the URL under its base path: a number no other request of the run
+   * has. `fetches:` counts a site once per route its readings link, so two
+   * readings that link one route are one request.
+   */
+  site?: number;
+  /**
+   * Set by the routes phase on the reading under a base path:
+   * `<name>=<path>`, the name the URL opens with and the path it holds. The
+   * edge that reading links carries it, so a reader of the edge can find the
+   * request in the client file.
+   */
+  underBase?: string;
+  /** 1-based line and 0-based column of the captured request, for group attribution. */
+  requestSite?: string;
+}
+
+/** A call that renders a view by name, e.g. Laravel `view('posts.show')`. */
+export interface ExtractedViewRenderCall {
+  filePath: string;
+  viewName: string;
+  lineNumber: number;
+  /** As for {@link ExtractedFetchCall.enclosingId}. */
+  enclosingId?: string | null;
+  /** Language of the calling file; only its own functions can shadow the helper. */
+  language: SupportedLanguages;
+  /** As for `ViewRenderSite.shadowedBy` in language-provider.ts. */
+  shadowedBy?: string[];
 }
 
 export interface FetchWrapperDef extends FetchWrapperFacts {
@@ -326,6 +404,9 @@ export interface ExtractedDecoratorRoute {
   httpMethod: string;
   decoratorName: string;
   lineNumber: number;
+  /** File-local declaration offsets for retaining independent routes after a failed rescan. */
+  ownerStart?: number;
+  methodStart?: number;
   /**
    * Decorator receiver identifier (e.g. `router` for `@router.get(...)`,
    * `app` for `@app.get(...)`). Used by parse-impl to decide which routes
@@ -347,6 +428,8 @@ export interface ExtractedDecoratorRoute {
    * attribute access), in which case the route is dropped at resolution.
    */
   routePathOperands?: Operand[];
+  /** An empty path can be unresolved or explicitly attributed to its file. */
+  emptyPathTarget?: 'unresolved' | 'file';
   /**
    * FastAPI `app.include_router(prefix='/x')` prefix that applies to
    * this route. Filled by parse-impl after cross-file aggregation; the
@@ -354,6 +437,14 @@ export interface ExtractedDecoratorRoute {
    * absent ⇒ no prefix applies.
    */
   prefix?: string | null;
+  /**
+   * The value `prefix` had before a mount declared in another file was joined
+   * to it: a NestJS controller prefix before `app.setGlobalPrefix()`. Present
+   * only on a route such a mount moved. The route is served under `prefix`;
+   * this one records the URL a client reaches it by when its base URL already
+   * holds the mount, so the routes phase can keep matching those clients.
+   */
+  unmountedPrefix?: string | null;
   /**
    * Name of the handler the route decorator sits on (the decorated
    * method/function — e.g. `create` for `@PostMapping("/orders") Order create()`).
@@ -503,6 +594,8 @@ export interface ParseWorkerResult {
   /** URL-bearing candidates, kept separate from confirmed outward-call sinks. */
   fetchWrapperCalls?: FetchWrapperCall[];
   fetchWrapperReexports?: FetchWrapperReexport[];
+  /** Exported URL bases that carry a path, for the calls that import one. */
+  fetchUrlConstants?: FetchUrlConstant[];
   decoratorRoutes: ExtractedDecoratorRoute[];
   /** JSON-safe per-file provider facts; relationships are resolved on every run. */
   routeFacts?: { filePath: string; facts: unknown; routePosition: number }[];
@@ -529,6 +622,12 @@ export interface ParseWorkerResult {
    */
   routerModuleAliases?: ExtractedRouterModuleAlias[];
   /**
+   * Bootstrap router-group require bindings for cross-file prefix propagation
+   * (e.g. Lumen `$app->router->group(..., require ...)`). Optional for parse-cache
+   * backward compatibility.
+   */
+  routeRequireBindings?: ExtractedRouteRequireBinding[];
+  /**
    * Per-file Python module-level string constants (#2391). parse-impl aggregates
    * these into a repo-wide, file-path-keyed map and resolves each decorator
    * route's non-literal path expression against it. Optional for cache backward
@@ -536,6 +635,8 @@ export interface ParseWorkerResult {
    */
   moduleConstants?: ExtractedModuleConstants[];
   toolDefs: ExtractedToolDef[];
+  /** View-render call sites (optional for cache backward compatibility). */
+  viewRenderCalls?: ExtractedViewRenderCall[];
   ormQueries: ExtractedORMQuery[];
   constructorBindings: FileConstructorBindings[];
   /** All-scope type bindings from TypeEnv for BindingAccumulator (includes function-local). */
@@ -679,6 +780,7 @@ const NOOP_SYMBOL_TABLE: SymbolTableReader = {
   lookupExact: () => undefined,
   lookupExactFull: () => undefined,
   lookupExactAll: () => [],
+  lookupExactUniqueCaseInsensitive: () => undefined,
   lookupCallableByName: () => [],
   getFiles: () => [][Symbol.iterator](),
   getStats: () => ({ fileCount: 0 }),
@@ -1005,6 +1107,15 @@ const findEnclosingFunctionId = (
   );
 };
 
+/** Declarations and the enclosing caller must identify the same overload. */
+function freeFunctionOverloadIdTag(
+  arity: number | undefined,
+  parameterTypes: readonly string[] | undefined,
+): string {
+  const tag = arity === undefined ? '' : `#${arity}`;
+  return parameterTypes?.length ? `${tag}~${parameterTypes.join(',')}` : tag;
+}
+
 /** The caller id `current` itself names, or undefined when the climb goes on past it. */
 const enclosingFunctionIdAt = (
   current: SyntaxNode,
@@ -1081,6 +1192,7 @@ const enclosingFunctionIdAt = (
       let arity: number | undefined;
       let encTypeTag = '';
       let graphIdSuffix = standaloneMethodInfo?.graphIdSuffix;
+      let encParameterShapeTag = '';
       if (finalLabel === 'Method' || finalLabel === 'Constructor') {
         if (standaloneMethodInfo) {
           arity = standaloneMethodInfo.parameters.some((p) => p.isVariadic)
@@ -1121,9 +1233,36 @@ const enclosingFunctionIdAt = (
             }
           }
         }
+      } else if (
+        finalLabel === 'Function' &&
+        classInfo === null &&
+        detachedOwnerName === undefined &&
+        objectOwnerName === undefined &&
+        provider.overloadsFreeFunctions === true &&
+        encLang &&
+        provider.methodExtractor?.extractFromNode
+      ) {
+        const info = provider.methodExtractor.extractFromNode(current, {
+          filePath,
+          language: encLang,
+        });
+        if (info) {
+          const props = buildMethodProps(info);
+          const parameters = props.parameterTypes as string[] | undefined;
+          graphIdSuffix =
+            info.graphIdSuffix ?? freeFunctionOverloadIdTag(arityForIdFromInfo(info), parameters);
+          encParameterShapeTag = parameterShapeIdTag(
+            parameters,
+            props.parameterTypeClasses as ParameterTypeClass[] | undefined,
+            true,
+          );
+        }
       }
       const arityTag = graphIdSuffix ?? (arity !== undefined ? `#${arity}${encTypeTag}` : '');
-      const result = generateId(finalLabel, `${filePath}:${qualifiedName}${arityTag}`);
+      const result = generateId(
+        finalLabel,
+        `${filePath}:${qualifiedName}${arityTag}${encParameterShapeTag}`,
+      );
       return result;
     }
   }
@@ -1594,13 +1733,12 @@ const processFileGroupFiles = (
 
     // Per-language source-text transform (e.g., UE macro stripping for C++).
     // Length-preserving — see LanguageProvider.preprocessSource contract.
-    parseContent =
-      getProvider(language).preprocessSource?.(parseContent, file.path) ?? parseContent;
+    const provider = getProvider(language);
+    const originalContent = parseContent;
+    parseContent = provider.preprocessSource?.(parseContent, file.path) ?? parseContent;
 
     const embeddedGrammar =
-      scriptLanguage !== undefined
-        ? getProvider(language).selectEmbeddedGrammar?.(scriptLanguage)
-        : undefined;
+      scriptLanguage !== undefined ? provider.selectEmbeddedGrammar?.(scriptLanguage) : undefined;
     if (embeddedGrammar && parser.getLanguage() !== embeddedGrammar) {
       parser.setLanguage(embeddedGrammar);
       let queries = compiledQueries.get(embeddedGrammar);
@@ -1626,6 +1764,7 @@ const processFileGroupFiles = (
         },
         file.path,
       );
+      tree = provider.recoverParseTree?.(tree, parseContent) ?? tree;
     } catch (err) {
       reportWarning(
         `Failed to parse file ${file.path}: ${err instanceof Error ? err.message : String(err)}`,
@@ -1646,7 +1785,6 @@ const processFileGroupFiles = (
       );
       continue;
     }
-    const provider = getProvider(language);
 
     // Owner map for provider.synthesizeStructureMembers: type-declaration AST
     // node id → graph node id for classes THIS file's capture loop materialized.
@@ -1672,7 +1810,11 @@ const processFileGroupFiles = (
         reportWarning(message);
       },
       tree,
-      { sourceKind: scopeSourceKind, parseContext: file.parseContext },
+      {
+        sourceKind: scopeSourceKind,
+        parseContext: file.parseContext,
+        originalText: originalContent,
+      },
       notebookSegments,
       lineOffset,
       scriptLanguage,
@@ -1878,6 +2020,7 @@ const processFileGroupFiles = (
     // group; it drops only this file's HTTP facts.
     const wrapperDefs: FetchWrapperDef[] = [];
     const wrapperFunctions: { name: string; node: SyntaxNode }[] = [];
+    const firstFetchCall = result.fetchCalls.length;
     let httpFailed = false;
     const httpFailure = (err: unknown) => {
       if (!httpFailed)
@@ -1886,12 +2029,17 @@ const processFileGroupFiles = (
         );
       httpFailed = true;
     };
+    const fetchMountEvidence = (call: SyntaxNode, argument?: SyntaxNode) => {
+      if (!parsedFile || !argument || httpFailed) return;
+      try {
+        return provider.fetchMountEvidence?.(tree, parsedFile, lineOffset, call, argument);
+      } catch (err) {
+        httpFailure(err);
+      }
+    };
 
     for (const match of matches) {
-      const captureMap: Record<string, SyntaxNode> = {};
-      for (const c of match.captures) {
-        captureMap[c.name] = c.node;
-      }
+      const captureMap = definitionCaptureMap(match, provider);
 
       if (isSuppressedConcreteTypedefDuplicate(captureMap, concreteTypedefRanges)) continue;
 
@@ -1991,11 +2139,41 @@ const processFileGroupFiles = (
         // variable, so the sink signal was absent from 94% of them and
         // sink-terminated flows could effectively never fire.
         const fetchEnclosingId = requestEnclosingId(captureMap['route.fetch']);
+        const transport = captureMap['route.transport'];
+        let request;
+        if (transport) {
+          if (!parsedFile || httpFailed) continue;
+          try {
+            request = provider.extractTransportRequest?.(
+              tree,
+              parsedFile,
+              lineOffset,
+              transport,
+              urlNode,
+            );
+          } catch (err) {
+            httpFailure(err);
+          }
+          if (!request) continue;
+        }
+        const fetchURL = request?.fetchURL ?? urlNode?.text ?? '';
+        let urlBase: FetchUrlBase | undefined;
+        if (urlNode && parsedFile && !httpFailed) {
+          try {
+            urlBase = provider.extractFetchUrlBase?.(urlNode, parsedFile, lineOffset);
+          } catch (err) {
+            httpFailure(err);
+          }
+        }
         result.fetchCalls.push({
           filePath: file.path,
-          fetchURL: urlNode ? urlNode.text : '',
-          lineNumber: captureMap['route.fetch'].startPosition.row + lineOffset,
+          fetchURL,
+          ...httpFactsOf(request ?? fetchMountEvidence(captureMap['route.fetch'], urlNode), {
+            urlBase,
+          }),
+          lineNumber: mapRow(captureMap['route.fetch'].startPosition.row),
           enclosingId: fetchEnclosingId,
+          requestSite: `${mapRow(captureMap['route.fetch'].startPosition.row) + 1}:${captureMap['route.fetch'].startPosition.column}`,
         });
         continue;
       }
@@ -2010,7 +2188,7 @@ const processFileGroupFiles = (
           result.fetchCalls.push({
             filePath: file.path,
             fetchURL: url,
-            lineNumber: captureMap['http_client'].startPosition.row + lineOffset,
+            lineNumber: mapRow(captureMap['http_client'].startPosition.row),
             enclosingId: clientEnclosingId,
           });
         }
@@ -2127,7 +2305,7 @@ const processFileGroupFiles = (
               sourceId: fileId,
               targetId: nodeId,
               type: 'DEFINES',
-              confidence: 1.0,
+              confidence: EdgeConfidence.fileDefinition,
               reason: '',
             });
           }
@@ -2138,7 +2316,7 @@ const processFileGroupFiles = (
               sourceId: propEnclosingClassId,
               targetId: nodeId,
               type: 'HAS_PROPERTY',
-              confidence: 1.0,
+              confidence: EdgeConfidence.memberOwnership,
               reason: '',
             });
           }
@@ -2667,6 +2845,10 @@ const processFileGroupFiles = (
         nodeLabel === 'Function' &&
         enclosingClassId === null &&
         provider.overloadsFreeFunctions === true;
+      const receiverQualifier =
+        nodeLabel === 'Method' && definitionNode
+          ? provider.receiverQualifier?.(definitionNode)
+          : undefined;
       // When same-arity collisions exist, append ~type1,type2 for further disambiguation.
       const needsAritySuffix =
         nodeLabel === 'Method' ||
@@ -2674,9 +2856,11 @@ const processFileGroupFiles = (
         (nodeLabel === 'Function' && enclosingClassId !== null) ||
         freeFunctionOverloads;
       let arityTag = needsAritySuffix && arityForId !== undefined ? `#${arityForId}` : '';
-      if (freeFunctionOverloads) {
-        const parameterTypes = methodProps.parameterTypes as string[] | undefined;
-        if (parameterTypes?.length) arityTag += `~${parameterTypes.join(',')}`;
+      if (freeFunctionOverloads || receiverQualifier) {
+        arityTag = freeFunctionOverloadIdTag(
+          arityForId,
+          methodProps.parameterTypes as string[] | undefined,
+        );
       } else if (arityTag && defMethodMap && defMethodInfo) {
         const groups = getMethodCollisionGroups(defMethodMap);
         arityTag += typeTagForId(
@@ -2690,11 +2874,16 @@ const processFileGroupFiles = (
         arityTag += constTagForId(defMethodMap, nodeName, arityForId, defMethodInfo, groups);
       }
       if (defMethodInfo?.graphIdSuffix !== undefined) arityTag = defMethodInfo.graphIdSuffix;
+      if (receiverQualifier) {
+        arityTag += `~receiver:${receiverQualifier}`;
+        methodProps.receiverQualifier = receiverQualifier;
+      }
       const parameterShapeTag =
         nodeLabel === 'Function' || nodeLabel === 'Method'
           ? parameterShapeIdTag(
               methodProps.parameterTypes as string[] | undefined,
               methodProps.parameterTypeClasses as ParameterTypeClass[] | undefined,
+              freeFunctionOverloads || arityTag.includes('~'),
             )
           : '';
       const classTemplateArguments =
@@ -2926,10 +3115,8 @@ const processFileGroupFiles = (
           name: nodeName,
           filePath: file.path,
           startLine,
-          ...(shouldObjectOwnerQualifyCallable(nodeLabel) || nodeLabel === 'Property'
-            ? { startColumn }
-            : {}),
-          endLine: definitionNode ? mapRow(definitionNode.endPosition.row) : startLine,
+          ...(isOverloadableCallable(nodeLabel) || nodeLabel === 'Property' ? { startColumn } : {}),
+          ...storedDefinitionRange(provider, definitionNode, nodeLabel, startLine, mapRow),
           language: language,
           isExported,
           ...(qualifiedTypeName !== undefined ? { qualifiedName: qualifiedTypeName } : {}),
@@ -3027,7 +3214,7 @@ const processFileGroupFiles = (
           sourceId: fileId,
           targetId: nodeId,
           type: 'DEFINES',
-          confidence: 1.0,
+          confidence: EdgeConfidence.fileDefinition,
           reason: '',
         });
       }
@@ -3041,7 +3228,7 @@ const processFileGroupFiles = (
           sourceId: ownerId,
           targetId: nodeId,
           type: memberEdgeType,
-          confidence: 1.0,
+          confidence: EdgeConfidence.memberOwnership,
           reason: objectLiteralOwnerInfo
             ? 'object literal member belongs to exported object binding'
             : '',
@@ -3063,6 +3250,7 @@ const processFileGroupFiles = (
               facts &&
               (facts.seed ||
                 facts.forwardsUrl ||
+                facts.forwardsOptions ||
                 facts.forwardsTo.length > 0 ||
                 facts.moduleScope ||
                 facts.urlReturn !== undefined ||
@@ -3093,10 +3281,33 @@ const processFileGroupFiles = (
       );
     }
 
+    if (provider.extractViewRenderCalls) {
+      result.viewRenderCalls ??= [];
+      for (const site of provider.extractViewRenderCalls(tree)) {
+        const call: ExtractedViewRenderCall = {
+          filePath: file.path,
+          viewName: site.viewName,
+          lineNumber: site.lineNumber + lineOffset,
+          enclosingId: requestEnclosingId(site.node),
+          language,
+        };
+        if (site.shadowedBy !== undefined) call.shadowedBy = site.shadowedBy;
+        result.viewRenderCalls.push(call);
+      }
+    }
+
     // Extract framework routes via provider detection (e.g., Laravel routes.php)
     if (provider.isRouteFile?.(file.path)) {
       const extractedRoutes = extractLaravelRoutes(tree, file.path);
       for (const r of extractedRoutes) result.routes.push(r);
+    }
+
+    if (provider.extractRouteRequireBindings) {
+      const bindings = provider.extractRouteRequireBindings(tree, file.path, file.content);
+      if (bindings.length > 0) {
+        const target = (result.routeRequireBindings ??= []);
+        for (const binding of bindings) target.push(binding);
+      }
     }
 
     // Content-based route extraction via provider hook (path-gate lives on
@@ -3154,6 +3365,9 @@ const processFileGroupFiles = (
         const calls = provider.extractFetchWrapperCalls?.(tree, parsedFile, lineOffset);
         const reexports = provider.extractFetchWrapperReexports?.(tree, parsedFile, lineOffset);
         const routeFacts = provider.extractRouteFacts?.(tree, parsedFile, lineOffset);
+        // Every hook runs before anything is recorded: one that throws leaves
+        // none of the file's facts behind.
+        const urlConstants = provider.extractFetchUrlConstants?.(tree, parsedFile, lineOffset);
         for (const call of calls ?? []) {
           // The wrapper call is a request site too (#3644): record the callable
           // that holds it, as the direct fetch sites do.
@@ -3163,6 +3377,11 @@ const processFileGroupFiles = (
         }
         for (const reexport of reexports ?? [])
           (result.fetchWrapperReexports ??= []).push(reexport);
+        if (urlConstants?.length) {
+          result.fetchUrlConstants ??= [];
+          // A loop, not spread arguments: a generated file may export thousands.
+          for (const constant of urlConstants) result.fetchUrlConstants.push(constant);
+        }
         if (routeFacts)
           (result.routeFacts ??= []).push({
             filePath: file.path,
@@ -3174,7 +3393,11 @@ const processFileGroupFiles = (
       }
     }
     if (parsedFile && !httpFailed) for (const def of wrapperDefs) result.fetchWrapperDefs.push(def);
-    else
+    else {
+      // A request site is a capture and stays; the base its URL opens with and the mount
+      // evidence are HTTP facts, withdrawn together, including the ones recorded before the failure.
+      for (let i = firstFetchCall; i < result.fetchCalls.length; i++)
+        withdrawHttpFacts(result.fetchCalls[i]);
       // These records stand for unknown facts. With `seed` false and nothing
       // forwarded they never prove a wrapper; they only make a name-only
       // match, a barrel or an import that may reach this file decline.
@@ -3189,6 +3412,7 @@ const processFileGroupFiles = (
           forwardsUrl: false,
           forwardsTo: [],
         });
+    }
 
     // Language-specific decorator route extraction via provider hook.
     // The provider's extractDecoratorRoutes walks the AST for framework-specific

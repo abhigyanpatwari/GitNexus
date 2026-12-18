@@ -59,13 +59,13 @@ const DART_SCOPE_QUERY = `
   type_parameters: (type_parameters)? @declaration.type-parameters) @declaration.class
 (enum_declaration name: (identifier) @declaration.name) @declaration.enum
 
-; ── Declarations — type aliases (old-style + new-style function typedefs) ────
-; Both forms parse as type_alias; the name position differs, and a generic
-; <T> parameter list intervenes for the generic variants. Per #1919 review CF2,
-; a generic type_parameters node sits between the name and the next anchor, so
-; the non-generic adjacency patterns silently drop the generic forms. Four
-; standalone patterns (NOT one alternation — the tree-sitter 0.21 hazard drops
-; sibling branches) keep the name capture unambiguous and single-match per form:
+; ── Declarations — type aliases ────────────────────────────────────────────
+; Three patterns capture the alias name once across four forms (#1919 CF2).
+; Old-style typedefs use separate patterns because type_parameters can come
+; between the name and formal_parameter_list. For new-style typedefs, a
+; single pattern allows optional type_parameters before "=".
+; Keep these patterns separate because tree-sitter 0.21 can drop sibling
+; branches in an alternation.
 ;   non-generic old-style  typedef int Cmp(int a, int b);
 ;       children: return-type, NAME, formal_parameter_list
 ;   generic old-style      typedef int Cmp<T>(T a, T b);          (CF2)
@@ -88,14 +88,12 @@ const DART_SCOPE_QUERY = `
   (type_parameters)
   .
   (formal_parameter_list)) @declaration.type_alias
+; Match the name independently of the right-hand side. Function, record and
+; generic aliases all declare a name. Capture simple targets in the emitter.
 (type_alias
   (type_identifier) @declaration.name
   .
-  "=") @declaration.type_alias
-(type_alias
-  (type_identifier) @declaration.name
-  .
-  (type_parameters)
+  (type_parameters)?
   .
   "=") @declaration.type_alias
 
@@ -149,12 +147,14 @@ const DART_SCOPE_QUERY = `
 ; ── Declarations — methods (inside class/mixin/extension bodies) ─────────────
 (method_signature
   (function_signature
-    name: (identifier) @declaration.name)) @declaration.method
+    name: (identifier) @declaration.name
+    (type_parameters)? @declaration.type-parameters)) @declaration.method
 
 ; ── Declarations — abstract methods (bodyless) ───────────────────────────────
 (declaration
   (function_signature
-    name: (identifier) @declaration.name)) @declaration.method
+    name: (identifier) @declaration.name
+    (type_parameters)? @declaration.type-parameters)) @declaration.method
 
 ; ── Declarations — constructors ──────────────────────────────────────────────
 (constructor_signature

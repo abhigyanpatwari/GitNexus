@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -67,6 +68,169 @@ def test_unusable_measurement_preserves_model_usage_and_stops_the_sweep(monkeypa
     )
     assert not row["ok"] and not row["resolved"] and row["error_kind"] == expected
     assert row["cost_usd"] == cost and row["input_tokens"] == 14
+
+
+def test_probe_servers_classifies_sandbox_error_causes(monkeypatch, tmp_path):
+    source = evaluator.Source(tmp_path, tmp_path, [])
+    client = evaluator.ModelClient(Path("claude"), "claude-sonnet-4-6", "high", "fixture")
+
+    def make_fake_propose(
+        *,
+        ok=True,
+        write_patch=True,
+        patch_bytes=b"offline probe",
+        list_repos_target="benchmark-target",
+        tools=None,
+        tool_results=None,
+        error_detail=None,
+    ):
+        def _fake_propose(prompt, *, source, graph_repo, runtime, proposal, client, augmented, out, label):
+            if tools is None:
+                declared_tools = [{"name": f"mcp__checkout__{name}"} for name in evaluator.TOOLS]
+                if augmented:
+                    declared_tools.append({"name": "mcp__gitnexus__list_repos"})
+            else:
+                declared_tools = tools
+
+            if tool_results is None:
+                results_blocks = [{"type": "tool_result", "tool_use_id": "toolu_mock_0", "content": "submitted"}]
+                if augmented:
+                    results_blocks.append(
+                        {"type": "tool_result", "tool_use_id": "toolu_mock_1", "content": list_repos_target}
+                    )
+            else:
+                results_blocks = tool_results
+
+            req = urllib.request.Request(
+                f"{client.base_url}/v1/messages",
+                data=json.dumps({
+                    "tools": declared_tools,
+                    "messages": [{"role": "user", "content": results_blocks}],
+                }).encode("utf-8"),
+                headers={"content-type": "application/json"},
+            )
+            urllib.request.urlopen(req)
+
+            if write_patch:
+                (proposal / "change.patch").write_bytes(patch_bytes)
+
+            return {"ok": ok, "error_kind": "session-error" if not ok else None, "error_detail": error_detail}
+
+        return _fake_propose
+
+    # Success case passes cleanly across both unaugmented and augmented passes
+    monkeypatch.setattr(evaluator, "propose", make_fake_propose())
+    evaluator._probe_servers(source, client, tmp_path)
+
+    # Issue #4046: 2/2 tool results succeed, but list_repos output lacks 'benchmark-target'
+    monkeypatch.setattr(evaluator, "propose", make_fake_propose(list_repos_target="unexpected-output"))
+    with pytest.raises(evaluator.SandboxError, match="list_repos did not report the benchmark-target repository"):
+        evaluator._probe_servers(source, client, tmp_path)
+
+    # Patch missing
+    monkeypatch.setattr(evaluator, "propose", make_fake_propose(write_patch=False))
+    with pytest.raises(evaluator.SandboxError, match="submit_patch did not write change.patch"):
+        evaluator._probe_servers(source, client, tmp_path)
+
+    # Patch content mismatch
+    monkeypatch.setattr(evaluator, "propose", make_fake_propose(patch_bytes=b"unexpected patch content"))
+    with pytest.raises(evaluator.SandboxError, match="change.patch does not hold the submitted probe patch"):
+        evaluator._probe_servers(source, client, tmp_path)
+
+    # Session failure with exit code and diagnostics
+    monkeypatch.setattr(
+        evaluator,
+        "propose",
+        make_fake_propose(ok=False, error_detail={"returncode": 137, "stderr_tail": "out of memory"}),
+    )
+    with pytest.raises(evaluator.SandboxError, match=r"the CLI session failed: exit code 137 \(out of memory\)"):
+        evaluator._probe_servers(source, client, tmp_path)
+
+    # Session failure falling back to stdout_tail when stderr_tail is empty
+    monkeypatch.setattr(
+        evaluator,
+        "propose",
+        make_fake_propose(ok=False, error_detail={"returncode": 1, "stderr_tail": "", "stdout_tail": "permission_denied"}),
+    )
+    with pytest.raises(evaluator.SandboxError, match=r"the CLI session failed: exit code 1 \(permission_denied\)"):
+        evaluator._probe_servers(source, client, tmp_path)
+
+    # Exit-0 application error prefers subtype/diagnostics over misleading 'exit code 0'
+    monkeypatch.setattr(
+        evaluator,
+        "propose",
+        make_fake_propose(
+            ok=False,
+            error_detail={"returncode": 0, "subtype": "is_error", "stdout_tail": "invalid tool use"},
+        ),
+    )
+    with pytest.raises(evaluator.SandboxError, match=r"the CLI session failed: is_error \(invalid tool use\)"):
+        evaluator._probe_servers(source, client, tmp_path)
+
+    # The result subtype is session output too: an echoed key is redacted from it
+    monkeypatch.setattr(
+        evaluator,
+        "propose",
+        make_fake_propose(
+            ok=False,
+            error_detail={"returncode": 0, "subtype": f"error_{client.api_key}_sk-ant-secret12345"},
+        ),
+    )
+    with pytest.raises(
+        evaluator.SandboxError, match=r"the CLI session failed: error_\[REDACTED\]_\[REDACTED\]"
+    ) as caught:
+        evaluator._probe_servers(source, client, tmp_path)
+    assert client.api_key not in str(caught.value)
+    assert "secret12345" not in str(caught.value)
+
+    # Process timeout prefers process_state and detail even with a termination return code
+    monkeypatch.setattr(
+        evaluator,
+        "propose",
+        make_fake_propose(
+            ok=False,
+            error_detail={"returncode": -15, "process_state": "timeout", "process_detail": "timed out after 120s"},
+        ),
+    )
+    with pytest.raises(evaluator.SandboxError, match=r"the CLI session failed: timeout \(timed out after 120s\)"):
+        evaluator._probe_servers(source, client, tmp_path)
+
+    # API tokens and secrets in stderr_tail are redacted from preflight errors
+    monkeypatch.setattr(
+        evaluator,
+        "propose",
+        make_fake_propose(
+            ok=False,
+            error_detail={"returncode": 1, "stderr_tail": f"error using key {client.api_key} and sk-ant-secret12345"},
+        ),
+    )
+    with pytest.raises(
+        evaluator.SandboxError,
+        match=r"the CLI session failed: exit code 1 \(error using key \[REDACTED\] and \[REDACTED\]\)",
+    ):
+        evaluator._probe_servers(source, client, tmp_path)
+
+    # Actual tool result count mismatch
+    monkeypatch.setattr(evaluator, "propose", make_fake_propose(tool_results=[]))
+    with pytest.raises(evaluator.SandboxError, match=r"not every probe tool call returned a successful tool result"):
+        evaluator._probe_servers(source, client, tmp_path)
+
+    # Missing required tools
+    monkeypatch.setattr(evaluator, "propose", make_fake_propose(tools=[]))
+    with pytest.raises(evaluator.SandboxError, match="required tools missing from the model request"):
+        evaluator._probe_servers(source, client, tmp_path)
+
+    # Declared unpermitted tool
+    monkeypatch.setattr(
+        evaluator,
+        "propose",
+        make_fake_propose(
+            tools=[{"name": f"mcp__checkout__{name}"} for name in evaluator.TOOLS]
+            + [{"name": "mcp__forbidden__exec"}]
+        ),
+    )
+    with pytest.raises(evaluator.SandboxError, match="tools outside the permitted set were offered"):
+        evaluator._probe_servers(source, client, tmp_path)
 
 
 @native
@@ -234,6 +398,10 @@ def test_native_paired_proposal_cost_and_grading(tmp_path):
             Path(os.environ["CLAUDE_CANARY_BIN"]), model, "high", "offline-fixture", provider.base_url, timeout=150
         )
         report = evaluator.evaluate([task], meta, runtime_root=runtime, client=client, out=out, oracle_root=oracles)
+        assert report["complete"], (
+            report["problems"],
+            [(row["arm"], row["run"], row["error_kind"]) for row in report["per_run"] if not row["ok"]],
+        )
         assert len(provider.requests) == 12
     assert observed == {False: 3, True: 3}
     assert len(tool_results) == 6
@@ -246,7 +414,7 @@ def test_native_paired_proposal_cost_and_grading(tmp_path):
         assert "Patch submitted" in str(results["toolu_mock_1"]["content"])
         if augmented:
             assert "benchmark-target" in str(results["toolu_mock_2"]["content"])
-    assert report["complete"] and report["schema"] == release_report.PROPOSAL_SCHEMA
+    assert report["schema"] == release_report.PROPOSAL_SCHEMA
     assert report["arms"]["baseline_nomcp"]["solved"] == 3 and report["arms"]["baseline"]["solved"] == 2
     for row in report["per_run"]:
         assert row["input_tokens"] == 22 and row["output_tokens"] == 14 and row["cost_usd"] == pytest.approx(0.000276)
@@ -254,3 +422,55 @@ def test_native_paired_proposal_cost_and_grading(tmp_path):
     # Historical release comparisons must reject a different measured toolset.
     with pytest.raises(ValueError, match="unsupported"):
         release_report.validate_report(report, runtime_sha=sha, task_set_digest=meta["task_set_digest"])
+
+
+class _FakeProvider:
+    """A provider whose recorded requests show a clean two-of-two tool round trip."""
+
+    base_url = "http://127.0.0.1:1"
+
+    def __init__(self, replies):
+        tools = [{"name": f"mcp__checkout__{name}"} for name in evaluator.TOOLS]
+        results = [
+            {"type": "tool_result", "tool_use_id": f"toolu_mock_{i}", "content": "benchmark-target"} for i in range(1)
+        ]
+        self.requests = [
+            SimpleNamespace(body={"tools": tools}),
+            SimpleNamespace(body={"messages": [{"role": "user", "content": results}]}),
+        ]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+@pytest.mark.parametrize(
+    ("ok", "patch_bytes", "expected"),
+    [
+        (False, b"offline probe", r"the CLI session failed \(session-error\)"),
+        (True, b"something else", "change.patch does not hold the submitted probe patch"),
+        (True, None, "submit_patch did not write change.patch"),
+    ],
+)
+def test_preflight_failure_names_the_predicate_that_rejected_the_probe(
+    monkeypatch, tmp_path, ok, patch_bytes, expected
+):
+    """The tally can read 1/1 (2/2 when augmented) while another predicate rejects the probe; the message must say which."""
+
+    def fake_propose(*_args, proposal, **_kwargs):
+        if patch_bytes is not None:
+            (proposal / "change.patch").write_bytes(patch_bytes)
+        return {"ok": ok, "error_kind": None if ok else "session-error"}
+
+    monkeypatch.setattr(evaluator, "propose", fake_propose)
+    monkeypatch.setattr(evaluator, "MockProvider", _FakeProvider)
+    # The fake request lists exactly the checkout tools, so the first (unaugmented) arm is the one probed.
+    source = evaluator.Source(tmp_path, tmp_path, [])
+    client = evaluator.ModelClient(Path("claude"), "claude-sonnet-4-6", "high", "fixture")
+    with pytest.raises(evaluator.SandboxError, match=expected) as caught:
+        evaluator._probe_servers(source, client, tmp_path)
+    message = str(caught.value)
+    assert "without GitNexus" in message
+    assert "(1/1 successful tool results)" in message

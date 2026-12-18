@@ -1,10 +1,15 @@
-import type { ParsedFile } from 'gitnexus-shared';
+import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
 import { logger } from '../../../logger.js';
 import { isClassLike, populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 
 import { goPackageDir, inferGoPackageName } from './package-clause.js';
+import { normalizeGoTypeName } from './interpret.js';
 import { stampGoInterfaceTypeParameters } from './generic-type-parameters.js';
-import { goFileBuildConstraint, goBuildConstraintsMayOverlap } from './build-constraints.js';
+import {
+  goFileBuildConstraint,
+  goBuildConstraintsMayOverlap,
+  type GoBuildConstraint,
+} from './build-constraints.js';
 
 /** Bound on the sample of no-package-clause paths named in the warning. */
 const SKIPPED_SAMPLE_CAP = 5;
@@ -76,6 +81,58 @@ export function populateGoWorkspaceOwners(
   }
 }
 
+// Structural implementation checks run before the sibling binding pass.
+// Keep only package-scope alias declarations from the same package bucket.
+// Import resolution copies ParsedFile while preserving its scopes.
+const signatureAliases = new WeakMap<
+  ParsedFile['scopes'],
+  {
+    aliases: ReadonlyMap<string, readonly SymbolDefinition[]>;
+    constraints: ReadonlyMap<string, GoBuildConstraint>;
+  }
+>();
+
+function recordGoSignatureAliases(
+  files: readonly ParsedFile[],
+  constraints: ReadonlyMap<string, GoBuildConstraint>,
+): void {
+  const aliases = new Map<string, SymbolDefinition[]>();
+  for (const file of files) {
+    const module = file.scopes.find((scope) => scope.id === file.moduleScope);
+    for (const [name, refs] of module?.bindings ?? []) {
+      for (const { def } of refs) {
+        if (def.type !== 'TypeAlias' || def.filePath !== file.filePath) continue;
+        const matches = aliases.get(name) ?? [];
+        matches.push(def);
+        aliases.set(name, matches);
+      }
+    }
+  }
+  const group = { aliases, constraints };
+  for (const file of files) signatureAliases.set(file.scopes, group);
+}
+
+/** An ordinary source file cannot see an alias declared only in a test.
+ * Distinct declarations in potentially active build variants are ambiguous. */
+export function goSignatureAlias(
+  file: ParsedFile,
+  name: string,
+): SymbolDefinition | null | undefined {
+  const group = signatureAliases.get(file.scopes);
+  const aliases = group?.aliases.get(name);
+  if (!group || !aliases) return undefined;
+  const source = group.constraints.get(file.filePath) ?? null;
+  let selected: SymbolDefinition | undefined;
+  for (const alias of aliases) {
+    if (alias.filePath.endsWith('_test.go') && !file.filePath.endsWith('_test.go')) continue;
+    if (!goBuildConstraintsMayOverlap(source, group.constraints.get(alias.filePath) ?? null))
+      continue;
+    if (selected && selected.nodeId !== alias.nodeId) return null;
+    selected = alias;
+  }
+  return selected;
+}
+
 function populateGoOwnersInPackage(
   parsedFiles: readonly ParsedFile[],
   fileContents?: ReadonlyMap<string, string>,
@@ -93,6 +150,7 @@ function populateGoOwnersInPackage(
       goFileBuildConstraint(parsed.filePath, fileContents?.get(parsed.filePath)),
     ]),
   );
+  if (fileContents) recordGoSignatureAliases(parsedFiles, constraints);
   for (const parsed of parsedFiles) {
     const moduleIds = new Set(
       parsed.scopes.filter((scope) => scope.kind === 'Module').map((scope) => scope.id),
@@ -142,7 +200,7 @@ function populateGoOwnersInPackage(
           }
         }
         if (receiverType === undefined) continue;
-        receiverType = receiverType.replace(/^\*+/, '').trim();
+        receiverType = normalizeGoTypeName(receiverType);
 
         // The per-file pass may have found a local declaration before the
         // workspace revealed a duplicate. Recompute receiver ownership from

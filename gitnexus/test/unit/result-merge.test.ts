@@ -99,6 +99,16 @@ describe('mergeResult', () => {
     expect(target.fetchWrapperReexports).toEqual([named, star]);
   });
 
+  it('retains exported URL bases across sub-batches', () => {
+    const target = emptyResult();
+    const api = { filePath: 'constants.ts', exportedNames: ['API'], path: '/api' };
+    const admin = { filePath: 'admin.ts', exportedNames: ['ADMIN', 'default'], path: '/admin' };
+    mergeResult(target, { ...emptyResult(), fetchUrlConstants: [api] });
+    mergeResult(target, emptyResult());
+    mergeResult(target, { ...emptyResult(), fetchUrlConstants: [admin] });
+    expect(target.fetchUrlConstants).toEqual([api, admin]);
+  });
+
   it('sums every CFG skip bucket by language across worker sub-batches', () => {
     const target = emptyResult();
     const first = {
@@ -168,6 +178,46 @@ describe('mergeResult', () => {
     const target = emptyResult();
     mergeResult(target, emptyResult());
     expect(target.scopeExtractionFailures).toBeUndefined();
+  });
+
+  it('unions routeRequireBindings across sub-batches', () => {
+    const target = emptyResult();
+    const first = {
+      filePath: 'bootstrap/app.php',
+      requiredPath: 'routes/web.php',
+      prefix: 'api',
+      namespace: 'App\\Http\\Controllers',
+      middleware: [],
+      namePrefix: 'api',
+      lineNumber: 1,
+      column: 0,
+      controller: null,
+      namespaceResets: false,
+      once: false,
+      appliesContext: true,
+      unguarded: true,
+      deferred: false,
+    };
+    const second = {
+      filePath: 'bootstrap/app.php',
+      requiredPath: 'routes/order.php',
+      prefix: 'orders',
+      namespace: 'App\\Http\\Controllers',
+      middleware: ['auth'],
+      namePrefix: 'orders',
+      lineNumber: 2,
+      column: 0,
+      controller: null,
+      namespaceResets: false,
+      once: false,
+      appliesContext: true,
+      unguarded: true,
+      deferred: false,
+    };
+    mergeResult(target, { ...emptyResult(), routeRequireBindings: [first] });
+    mergeResult(target, emptyResult());
+    mergeResult(target, { ...emptyResult(), routeRequireBindings: [second] });
+    expect(target.routeRequireBindings).toEqual([first, second]);
   });
 
   it('merges failure sets larger than the JavaScript argument limit', () => {
