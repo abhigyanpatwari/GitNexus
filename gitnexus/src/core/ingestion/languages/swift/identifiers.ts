@@ -8,3 +8,13 @@ export const canonicalName = (name: string): string =>
  * `Größe`), which ASCII classes such as `[A-Za-z_]\w*` truncate or reject.
  */
 export const SWIFT_TYPE_IDENT = String.raw`[\p{ID_Start}_][\p{ID_Continue}]*`;
+
+/**
+ * UpperCamelCase by its first character, the Swift convention for type names
+ * (`LogA`, `Café`); function and value names are lowerCamelCase. A call to such
+ * a name is read as an initializer call.
+ */
+export function startsUppercase(name: string): boolean {
+  const first = name.charAt(0);
+  return first !== '' && first === first.toUpperCase() && first !== first.toLowerCase();
+}
