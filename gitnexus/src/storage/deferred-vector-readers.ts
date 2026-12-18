@@ -122,8 +122,7 @@ export async function pinDeferredVector(
     release = undefined;
     return held ?? (async () => {});
   } catch (error) {
-    if (isMissingFilesystemError(error) && !(await vectorReadIsCurrent(slot, meta)))
-      return undefined;
+    if (isMissingFilesystemError(error)) return undefined;
     throw error;
   } finally {
     await release?.();

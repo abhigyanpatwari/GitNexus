@@ -582,7 +582,7 @@ describe('shared-store logical generations', () => {
         pinDeferredVector(slot, meta, async () => {
           throw missing;
         }),
-      ).rejects.toBe(missing);
+      ).resolves.toBeUndefined();
       const replaceArtifact = () =>
         saveMeta(slot, {
           ...meta,
