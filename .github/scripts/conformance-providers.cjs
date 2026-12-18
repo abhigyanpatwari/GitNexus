@@ -26,4 +26,6 @@ module.exports = [
   { id: 'kotlin', label: 'Kotlin' },
   { id: 'dart', label: 'Dart' },
   { id: 'objective-c', label: 'Objective-C' },
+  { id: 'javascript', label: 'JavaScript' },
+  { id: 'php', label: 'PHP' },
 ];

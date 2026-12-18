@@ -45,6 +45,7 @@ function configuredDriver(name) {
 }
 
 function driver(name, env) {
+  if (name === 'php') return configuredDriver(env.PHP_BIN?.trim() || 'php');
   if (name === 'python') return configuredDriver(env.PYTHON_BIN?.trim() || 'python3');
   if (name === 'go') return configuredDriver(env.GO?.trim() || 'go');
   if (name === 'rustc') return configuredDriver(env.RUSTC_BIN?.trim() || 'rustc');

@@ -37,6 +37,36 @@ it('keeps the overloaded producer only for a usable indexed receiver', () => {
   expect(producer(rejected)).toBeUndefined();
 });
 
+it('checks a fluent base signature only when no override hides it', () => {
+  const { parsed, scopes, sites } = buildScopeModel(
+    typescriptScopeResolver,
+    `class Base { step(n: number) { return this; } finish() {} }
+     class Override extends Base { step() { return new Base(); } }
+     class Typed extends Base { step(): Base { return new Base(); } }
+     class Inherited extends Base {}
+     function overridden(value: Override) { value.step().finish(); }
+     function typed(value: Typed) { value.step().finish(); }
+     function inherited(value: Inherited) { value.step().finish(); }`,
+    'fluent.ts',
+  );
+  const base = parsed.localDefs.find((def) => def.qualifiedName === 'Base');
+  if (!base) throw new Error('Expected a base class');
+  const indexes = {
+    ...scopes,
+    methodDispatch: {
+      ...scopes.methodDispatch,
+      mroFor: (id: typeof base.nodeId) => (id === base.nodeId ? [] : [base.nodeId]),
+    },
+  };
+  const captureSideChannel =
+    typescriptScopeResolver.languageProvider.collectCaptureSideChannel?.('fluent.ts');
+  indexTsCallArguments([{ ...parsed, captureSideChannel }], indexes);
+  const producers = sites
+    .filter((site) => site.kind === 'call' && site.name === 'finish')
+    .map((site) => tsReceiverCallSite?.(site, indexes)?.name);
+  expect(producers).toEqual([undefined, undefined, 'step']);
+});
+
 describe('indexed spread arity without argument types', () => {
   const model = buildScopeModel(
     typescriptScopeResolver,

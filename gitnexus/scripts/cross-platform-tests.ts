@@ -420,7 +420,6 @@ const WORKER_THREADS = [
   'test/unit/community-processor.test.ts',
   'test/integration/worker-pool.test.ts',
   'test/integration/worker-pool-admission.test.ts',
-  'test/integration/class-expression-owners.test.ts',
   'test/integration/parse-impl-quarantine-cache-skip.test.ts',
   // Fetch-wrapper facts and their resolution through workers and both stores.
   'test/integration/resolvers/fetch-wrapper-persistence.test.ts',

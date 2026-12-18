@@ -125,6 +125,7 @@ export const vueProvider = defineLanguage({
   bindingScopeFor: tsBindingScopeFor,
   importOwningScope: tsImportOwningScope,
   receiverBinding: tsReceiverBinding,
+  scopeOwnsReceivers: typescriptProvider.scopeOwnsReceivers,
   mergeBindings: (_scope, bindings) => typescriptMergeBindings(bindings),
   arityCompatibility: typescriptArityCompatibility,
   resolveImportTarget: resolveTsImportTarget,

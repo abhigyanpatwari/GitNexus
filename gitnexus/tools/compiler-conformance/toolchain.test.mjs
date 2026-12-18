@@ -55,6 +55,17 @@ test('selects Kotlin and Dart independently from an external toolchain directory
   }
 });
 
+test('uses an external PHP CLI and rejects missing or relative overrides', (t) => {
+  const suffix = process.platform === 'win32' ? '.exe' : '';
+  const { bin } = install(t, 'php' + suffix, 'php8.3' + suffix);
+  const selected = join(bin, 'php8.3' + suffix);
+  assert.equal(compilerPath('php', { PATH: bin, PHP_BIN: ' ' }), join(bin, 'php' + suffix));
+  assert.equal(compilerPath('php', { PATH: bin, PHP_BIN: 'php8.3' }), selected);
+  assert.equal(compilerPath('php', { PHP_BIN: selected }), selected);
+  assert.throws(() => compilerPath('php', { PATH: '' }), /No executable/);
+  assert.throws(() => compilerPath('php', { PHP_BIN: './php', PATH: bin }), /Invalid/);
+});
+
 test('selects CPython by absolute path or name and treats a blank override as absent', (t) => {
   const suffix = process.platform === 'win32' ? '.exe' : '';
   const { bin } = install(t, 'python3' + suffix, 'python3.13' + suffix);

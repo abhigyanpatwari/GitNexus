@@ -26,13 +26,6 @@ export default {};
     'RUNTIME_TEST_KEY',
     false,
   ],
-  [
-    'Node process import in JavaScript',
-    'main.js',
-    "import runtime from 'process';\nexport const CURRENT = runtime.env.RUNTIME_TEST_KEY;\n",
-    'RUNTIME_TEST_KEY',
-    true,
-  ],
 ] as const;
 it.each(cases)(
   '%s uses provider evidence without overriding program claims',

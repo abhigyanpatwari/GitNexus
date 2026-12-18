@@ -52,7 +52,7 @@
 
 import Parser from 'tree-sitter';
 import { unboundCallableQuery } from './unbound-callables.js';
-import { literalPropertyKeyQuery } from './identifiers.js';
+import { methodPropertyKeyQuery } from './identifiers.js';
 import { propertyAssignmentQuery } from './property-assignment-loop.js';
 import { nullTernaryQuery } from './null-ternary-query.js';
 import TS from 'tree-sitter-typescript';
@@ -118,7 +118,7 @@ const callablePairName = `[
   ]`;
 
 const methodNamePatterns = `(property_identifier) (string) (number)
-  (computed_property_name ${literalPropertyKeyQuery})`;
+  (computed_property_name ${methodPropertyKeyQuery})`;
 const returnTypePatterns = `(type_identifier) (nested_type_identifier) (generic_type)
   (array_type) (readonly_type) (union_type)`;
 
@@ -1320,7 +1320,7 @@ ${nullTernaryQuery('typescript')}
 ;; A literal subscript names the same property as its declaration.
 (subscript_expression
   object: (_) @reference.receiver
-  index: ${literalPropertyKeyQuery} @reference.name @reference.literal-key) @reference.read.member
+  index: ${methodPropertyKeyQuery} @reference.name @reference.literal-key) @reference.read.member
 
 ;; References — value position (#2437): a function identifier assigned as an
 ;; object-literal property value (\`{ emitScopeCaptures: emitCppScopeCaptures }\`)

@@ -390,6 +390,11 @@ test('owns resolution fixtures embedded as matrix rows, file maps and worker inp
   for (const [provider, file, code] of [
     ['java', 'A.java', 'class A {}'],
     ['go', 'a.go', 'package main'],
+    ['javascript', 'main.js', 'export function main() {}'],
+    ['javascript', 'module.cjs', 'module.exports = { name: 1 };'],
+    ['javascript', 'entry.mjs', "import './side-effect.js';"],
+    ['javascript', 'app.jsx', 'const App = () => <hello/>;'],
+    ['php', 'User.php', '<?php class User {}'],
     ['typescript', 'a.cts', 'const obj = { key() {} };'],
     ['typescript', 'effects.ts', "import './polyfill';"],
     ['typescript', 'compact.mts', 'import"./polyfill";'],
@@ -510,6 +515,16 @@ test('guards shared resolution suites without claiming unrelated products or met
   ]) {
     assert.deepEqual(fixtureUses('typescript', row, filename), []);
   }
+  const workerInput =
+    "const rows = [{ path: 'after.mjs', content: 'export function after() {}' }];";
+  assert.deepEqual(
+    fixtureUses('javascript', workerInput, 'integration/dangling-owner-edges.test.ts'),
+    [],
+  );
+  assert.equal(
+    fixtureUses('javascript', workerInput, 'integration/resolvers/receiver.test.ts').length,
+    1,
+  );
   const metadata = "const edges = [{ file: 'src/main.go', source: 'Function:src/main.go:call' }];";
   assert.deepEqual(fixtureUses('go', metadata, 'integration/resolvers/matrix.test.ts'), []);
   assert.deepEqual(
@@ -519,6 +534,50 @@ test('guards shared resolution suites without claiming unrelated products or met
       'integration/resolvers/matrix.test.ts',
     ),
     [],
+  );
+});
+
+test('checks filename and source pairs in table-driven resolver fixtures', () => {
+  const source = `
+    const legacy = 'const obj = { [077]() {} };';
+    const cases = [
+      ['process import', 'main.js', "import runtime from 'process';", 'env', true],
+      ['controller', 'User.php', '<?php class User {}'],
+      ['metadata', 'other.js', 'Function:other.js:read'],
+    ] as const;
+    it.each(cases)('%s', (label, file, content) => writeFixtureRepo(root, { [file]: content }));
+    it.each([['component.jsx', legacy]])('%s', (file, source) => run(file, source));
+  `;
+  const suite = 'integration/resolvers/receiver-origin-provider-review.test.ts';
+  const paths = (provider) => fixtureUses(provider, source, suite).map((issue) => issue.path);
+  assert.deepEqual(paths('javascript'), ['main.js', 'component.jsx']);
+  assert.deepEqual(paths('php'), ['User.php']);
+  assert.deepEqual(fixtureUses('javascript', source, 'integration/embedding.test.ts'), []);
+});
+
+test('checks the importing file in conformance suites that exercise resolver adapters', () => {
+  const source = `
+    const from = 'app/Main.php';
+    const { resolveImportTarget } = phpScopeResolver;
+    resolveImportTarget('User', from, files, config);
+  `;
+  const uses = fixtureUses('php', source, 'integration/php-import-index-reuse.test.ts');
+  assert.deepEqual(
+    uses.map((issue) => issue.path),
+    ['app/Main.php'],
+  );
+  assert.deepEqual(fixtureUses('php', source, 'unit/php-import-target-parity.test.ts'), []);
+});
+
+test('checks the source and file passed to the method extraction helper', () => {
+  const source = `
+    const code = 'class Example { #private() {} }';
+    parseAndExtractMethods(parser, code, SupportedLanguages.JavaScript, 'src/example.js');
+  `;
+  const uses = fixtureUses('javascript', source, 'integration/has-method.test.ts');
+  assert.deepEqual(
+    uses.map((issue) => issue.path),
+    ['src/example.js'],
   );
 });
 
@@ -541,6 +600,11 @@ test('detects migrated Kotlin and Dart fixtures outside the Vitest resolver dire
 
 test('reserves provider project paths even when a suite is outside the resolver directory', () => {
   for (const [owner, folder] of [
+    ['javascript', 'js-consumer-before-provider'],
+    ['javascript', 'javascript-array-method-callback'],
+    ['javascript', 'member-call-producer'],
+    ['javascript', 'parameter-producer'],
+    ['php', 'php-calls'],
     ['typescript', 'ts-references'],
     ['typescript', 'nuxt-auto-imports'],
     ['c', 'c-simple'],

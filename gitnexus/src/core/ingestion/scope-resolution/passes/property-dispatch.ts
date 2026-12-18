@@ -10,7 +10,7 @@
  * receiver-bound pass cannot resolve because object literals are not
  * IMPLEMENTS-linked implementors. This pass closes that soundness gap the
  * field-based way (Feldthaus et al., ICSE'13; CodeQL `impliedReceiverStep`):
- * key registrations by property name and connect every member-call site
+ * key registrations by property name and connect each unresolved member call
  * `x.<key>(...)` to every function registered under `<key>`.
  *
  * This pass is the SINGLE owner of `value-ref` resolution. The shared
@@ -30,9 +30,9 @@
  *     entirely rather than truncating silently — property-name collisions
  *     across unrelated objects are the documented field-based failure mode.
  *
- * Ordering: runs AFTER the precise emit passes. `graph.addRelationship` is
- * first-write-wins on the position-keyed edge id, so a site that already
- * resolved precisely to the same target keeps its precise edge.
+ * Ordering: runs AFTER the precise emit passes. A call resolved to a
+ * callable needs no fallback. A call resolved only to a stored property
+ * still needs the function registered under that key.
  *
  * Language-neutral: consumes only `value-ref` sites (any language that
  * emits the capture participates) and generic member-call sites.
@@ -50,6 +50,7 @@ import { EdgeConfidence } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { tryEmitEdge, type CalleeIdCaptureCtx } from '../graph-bridge/edges.js';
+import { selectedCallKey } from './provider-call-outcome.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
 import type { CalleeIdSink } from '../graph-bridge/callee-id-sink.js';
 import {
@@ -889,6 +890,8 @@ function indexBoundedOwner(
 }
 
 export interface PropertyDispatchOptions extends NamespaceTargetOptions {
+  /** Full call ranges that already resolved to a callable. */
+  readonly resolvedCallSites?: ReadonlySet<string>;
   /** Values, namespaces and types supplied by the host or standard library. */
   readonly externalReceiverNames?: ReadonlySet<string>;
   /** A program-visible declaration that can replace the host receiver. */
@@ -1053,6 +1056,10 @@ export function emitPropertyDispatchCalls(
         const generic = registrations.get(site.name);
         const byOwner = ownedRegistrations.get(site.name);
         if (!generic && !byOwner) continue;
+        if (
+          namespaceOptions?.resolvedCallSites?.has(selectedCallKey(parsed.filePath, site.atRange))
+        )
+          continue;
         if (
           isUnshadowedGlobalReceiver(
             site,

@@ -565,6 +565,11 @@ function methodFromRouteReason(reason: string): string | null {
 
 export class HttpRouteExtractor implements ContractExtractor {
   type = 'http' as const;
+  private readonly httpClientAliases: ReadonlySet<string>;
+
+  constructor(aliases: readonly string[] = []) {
+    this.httpClientAliases = new Set(aliases.map((alias) => alias.trim()).filter(Boolean));
+  }
 
   async canExtract(_repo: RepoHandle): Promise<boolean> {
     return true;
@@ -608,6 +613,7 @@ export class HttpRouteExtractor implements ContractExtractor {
           parser,
           readFile: (rel) => readSafe(repoPath, rel),
           parseSource: (p, src) => parseSourceSafe(p, src),
+          httpClientAliases: this.httpClientAliases,
           releaseTrees,
         });
         repoContextByPlugin.set(plugin.name, ctx);

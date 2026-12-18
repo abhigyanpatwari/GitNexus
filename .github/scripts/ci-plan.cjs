@@ -27,7 +27,9 @@ const conformanceInputs = new RegExp(
 );
 const conformanceFixtureRoots = [
   'lang-resolution/field-types/',
+  'lang-resolution/member-call-producer/',
   'lang-resolution/nuxt-auto-imports/',
+  'lang-resolution/parameter-producer/',
   'lang-resolution/polyglot-property-isolation/',
   'lang-resolution/spring-conditional-app/',
   'lang-resolution/spring-constructor-bean-lookup/',
@@ -41,7 +43,7 @@ function conformanceFixture(file) {
   if (!file.startsWith('test/fixtures/')) return false;
   const project = file.slice('test/fixtures/'.length);
   return (
-    /^(?:cross-file-binding|lang-resolution)\/(?:ts|tsx|rs|py)-/.test(project) ||
+    /^(?:cross-file-binding|lang-resolution)\/(?:ts|tsx|js|rs|py)-/.test(project) ||
     conformanceFixtureRoots.some((root) => project.startsWith(root))
   );
 }

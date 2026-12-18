@@ -156,6 +156,12 @@ export interface SymbolDefinition {
   parameterTypeClasses?: ParameterTypeClass[];
   /** Raw return type text extracted from AST (e.g. 'User', 'Promise<User>') */
   returnType?: string;
+  /**
+   * Evidence from a method body. A receiver result follows the invoked instance.
+   * A fresh instance of the declaring type has that fixed owner. Delegation
+   * consults the overridden method. An unknown result stops an ancestor walk.
+   */
+  readonly untypedReturnKind?: 'self' | 'declaring-type' | 'super' | 'unknown';
   /** Declared type for non-callable symbols — fields/properties (e.g. 'Address', 'List<User>') */
   declaredType?: string;
   /** Known integral constant on a value declaration, as a signed base-ten integer. */

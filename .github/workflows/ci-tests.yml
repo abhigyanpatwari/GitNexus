@@ -34,6 +34,8 @@ jobs:
           - { provider: kotlin, label: Kotlin }
           - { provider: dart, label: Dart }
           - { provider: objective-c, label: Objective-C }
+          - { provider: javascript, label: JavaScript }
+          - { provider: php, label: PHP }
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -81,6 +83,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang libclang-dev
           dirname "$(realpath /usr/bin/clang)" >> "$GITHUB_PATH"
+      - name: Select the installed PHP CLI
+        if: matrix.provider == 'php'
+        run: echo "PHP_BIN=$(command -v php)" >> "$GITHUB_ENV"
       - name: Select the installed Go compiler
         if: matrix.provider == 'go'
         run: echo "GO=$(command -v go)" >> "$GITHUB_ENV"
@@ -625,7 +630,7 @@ jobs:
     env:
       GITNEXUS_REQUIRE_FTS: '1'
       # Mirrors .github/scripts/conformance-providers.cjs; a pin test keeps them equal.
-      CONFORMANCE_PROVIDERS: go java typescript python c cpp csharp swift rust kotlin dart objective-c
+      CONFORMANCE_PROVIDERS: go java typescript python c cpp csharp swift rust kotlin dart objective-c javascript php
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -781,6 +786,20 @@ jobs:
         with:
           name: objective-c-conformance-coverage
           path: ${{ runner.temp }}/objective-c-conformance-coverage
+      - name: Download JavaScript conformance coverage
+        id: javascript-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: javascript-conformance-coverage
+          path: ${{ runner.temp }}/javascript-conformance-coverage
+      - name: Download PHP conformance coverage
+        id: php-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: php-conformance-coverage
+          path: ${{ runner.temp }}/php-conformance-coverage
       - name: Add compiler conformance to the CLI LCOV report
         id: conformance-lcov
         if: >-
@@ -796,7 +815,9 @@ jobs:
               steps.rust-lcov-download.outcome == 'success' &&
               steps.kotlin-lcov-download.outcome == 'success' &&
               steps.dart-lcov-download.outcome == 'success' &&
-              steps.objective-c-lcov-download.outcome == 'success' }}
+              steps.objective-c-lcov-download.outcome == 'success' &&
+              steps.javascript-lcov-download.outcome == 'success' &&
+              steps.php-lcov-download.outcome == 'success' }}
         working-directory: gitnexus
         run: |
           test -s coverage/lcov.info

@@ -55,6 +55,8 @@
     "serve": "tsx src/cli/index.ts serve",
     "dev": "tsx watch src/cli/index.ts",
     "test": "vitest run",
+    "test:conformance:javascript": "node tools/compiler-conformance/javascript/check.mjs",
+    "test:conformance:php": "node tools/compiler-conformance/php/check.mjs",
     "test:conformance:typescript": "node tools/compiler-conformance/typescript/check.mjs",
     "test:conformance:java": "node tools/compiler-conformance/java/check.mjs",
     "test:conformance:go": "node tools/compiler-conformance/go/check.mjs",
