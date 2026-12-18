@@ -10,9 +10,10 @@
  *
  * Reference: `languages/cobol/scope-resolver.ts` (minimal) + `languages/go/`.
  */
-import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import {
+  lookupBindingsAt,
   populateClassOwnedMembers,
   resolveInheritanceBaseInScope,
 } from '../../scope-resolution/scope/walkers.js';
@@ -191,9 +192,6 @@ function resolveLuaCallableAlias(
     return out;
   };
 
-  const memberCandidates = (file: ParsedFile, member: string): readonly SymbolDefinition[] =>
-    luaCallableCandidates(file, member);
-
   const seen = new Set<string>();
   const resolve = (
     current: string,
@@ -230,15 +228,45 @@ function resolveLuaCallableAlias(
       if (targetFile === undefined) return undefined;
       return resolveLuaExportedModuleMember(targetFile, member);
     }
-    const candidates = memberCandidates(currentParsed, member);
-    return candidates.length === 1
-      ? candidates[0]
-      : candidates.length > 1
-        ? 'ambiguous'
-        : undefined;
+    // Same-file dotted alias (`local f = M.answer`): match only methods whose
+    // recorded owner is `receiver`, so `M.answer` never binds to `Other.answer`.
+    const channel = currentParsed.captureSideChannel as LuaCaptureSideChannel | undefined;
+    if (channel?.kind !== 'lua') return undefined;
+    const owned: SymbolDefinition[] = [];
+    for (const pair of channel.methodOwners) {
+      if (pair.owner !== receiver || pair.method !== member) continue;
+      for (const def of currentParsed.localDefs) {
+        if (
+          def.type === 'Method' &&
+          isLuaMethodNamed(def, pair.method) &&
+          definitionIdPosition(def.nodeId, def.filePath)?.line === pair.defRow + 1
+        ) {
+          owned.push(def);
+        }
+      }
+    }
+    return owned.length === 1 ? owned[0] : owned.length > 1 ? 'ambiguous' : undefined;
   };
 
   return resolve(source, parsed, 0);
+}
+
+function isShadowedBeforeModule(
+  startScope: ScopeId,
+  moduleScope: ScopeId,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  let current: ScopeId | null = startScope;
+  while (current !== null && current !== moduleScope) {
+    const scope = scopes.scopeTree.getScope(current);
+    if (scope === undefined) break;
+    if (scope.bindings.has(name) || lookupBindingsAt(current, name, scopes).length > 0) {
+      return true;
+    }
+    current = scope.parent;
+  }
+  return false;
 }
 
 function emitLuaCallableAliasEdges(
@@ -262,6 +290,7 @@ function emitLuaCallableAliasEdges(
       const channel = parsed.captureSideChannel as LuaCaptureSideChannel | undefined;
       if (channel?.callableAliases.some((alias) => alias.destination === site.name) !== true)
         continue;
+      if (isShadowedBeforeModule(site.inScope, parsed.moduleScope, site.name, scopes)) continue;
       const target = resolveLuaCallableAlias(parsed, site.name, scopes, parsedFilesByPath);
       if (target === undefined || target === 'ambiguous') continue;
 

@@ -39,6 +39,10 @@ const LUA_SCOPE_QUERY = `
 (local_function_definition_statement
   name: (identifier) @declaration.name) @declaration.function
 
+;; ── Declarations — function parameters (shadow outer module-level aliases) ───
+(parameter_list
+  name: (identifier) @declaration.name @declaration.variable)
+
 ;; ── Declarations — methods: function Obj:method() / function Obj.field() ────
 ;;   name is a (variable) with table + method (colon) or table + field (dot).
 (function_definition_statement

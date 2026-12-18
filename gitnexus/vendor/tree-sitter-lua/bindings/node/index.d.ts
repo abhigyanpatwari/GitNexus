@@ -19,7 +19,8 @@ type NodeInfo =
   | (BaseNode & {
       fields: { [name: string]: ChildNode };
       children?: ChildNode;
-    });
+    })
+  | BaseNode;
 
 type Language = {
   name: string;

@@ -1318,6 +1318,59 @@ active()
     }
   }, 60000);
 
+  it('does not bind shadowed module-level aliases or wrong-owner same-file dotted aliases', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-scope-alias-shadow-owner-'));
+    try {
+      writeFixtureRepo(tmpDir, {
+        'util.lua': `local function answer()
+  return 42
+end
+return { ["ans\\x77er"] = answer }
+`,
+        'main.lua': `local util = require("util")
+local fn = util.answer
+local A = {}
+function A.work() return 1 end
+local B = {}
+function B.other() return 2 end
+local ok_same = A.work
+local bad_owner = B.work
+function caller(fn)
+  fn()
+end
+function direct()
+  util.answer()
+  ok_same()
+  bad_owner()
+end
+`,
+      });
+      const result = await runPipelineFromRepo(tmpDir, () => {});
+      const calls = getRelationships(result, 'CALLS').filter((edge) =>
+        edge.sourceFilePath?.endsWith('main.lua'),
+      );
+      expect(
+        calls.some(
+          (edge) =>
+            edge.source === 'caller' &&
+            edge.target === 'answer' &&
+            edge.targetFilePath?.endsWith('util.lua'),
+        ),
+      ).toBe(false);
+      expect(
+        calls.some(
+          (edge) =>
+            edge.source === 'direct' &&
+            edge.target === 'answer' &&
+            edge.targetFilePath?.endsWith('util.lua'),
+        ),
+      ).toBe(true);
+      expect(calls.some((edge) => edge.source === 'direct' && edge.target === 'work')).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 60000);
+
   it('does not synthesize partial classes for constructor aliases or 30log-style calls', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-scope-class-alias-negative-'));
     try {

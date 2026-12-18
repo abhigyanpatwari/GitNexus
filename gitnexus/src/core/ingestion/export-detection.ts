@@ -240,10 +240,19 @@ export const luaExportChecker: ExportChecker = (node, name) => {
       declaration = current;
       break;
     }
-    if (
-      current.type === 'function_definition_statement' ||
-      current.type === 'variable_assignment'
-    ) {
+    if (current.type === 'function_definition_statement') {
+      const fnName = current.childForFieldName('name');
+      const table = fnName?.type === 'variable' ? fnName.childForFieldName('table') : null;
+      if (table?.type === 'identifier') {
+        const root = findLuaRoot(current);
+        const ownerDecl = findLuaLocalBinding(current, table.text);
+        if (ownerDecl !== null) {
+          return ownerDecl.parent === root && luaModuleReturnExposesName(root, table.text);
+        }
+      }
+      return true;
+    }
+    if (current.type === 'variable_assignment') {
       return true;
     }
     current = current.parent;
@@ -260,6 +269,21 @@ function findLuaRoot(node: SyntaxNode): SyntaxNode {
   let root = node;
   while (root.parent !== null) root = root.parent;
   return root;
+}
+
+/** Find the innermost enclosing `local_variable_declaration` that binds `name`. */
+function findLuaLocalBinding(from: SyntaxNode, name: string): SyntaxNode | null {
+  let scope: SyntaxNode | null = from.parent;
+  while (scope !== null) {
+    for (const stmt of scope.namedChildren ?? []) {
+      if (stmt.type !== 'local_variable_declaration') continue;
+      if (stmt.startIndex > from.startIndex) break;
+      const vars = stmt.namedChildren?.find((c) => c.type === 'variable_list')?.namedChildren ?? [];
+      if (vars.some((v) => v.childForFieldName('name')?.text === name)) return stmt;
+    }
+    scope = scope.parent;
+  }
+  return null;
 }
 
 function unwrapLuaParenthesized(node: SyntaxNode | null | undefined): SyntaxNode | null {

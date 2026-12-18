@@ -87,8 +87,35 @@ describe.skipIf(!Lua)('Lua CFG visitor (control flow only)', () => {
     const test = block(cfg, 'ready()');
     expect(cfg.edges).toContainEqual({ from: body, to: test, kind: 'seq' });
     expect(cfg.edges).toContainEqual({ from: test, to: body, kind: 'loop-back' });
+    expect(cfg.edges.some((e) => e.from === test && e.kind === 'cond-true')).toBe(true);
     expect(reaches(cfg, test, block(cfg, 'after()'))).toBe(true);
     expect(reachable(cfg, block(cfg, 'after()'))).toBe(true);
+  });
+
+  it('handles generic for, stepped numeric for, do blocks, empty loops/arms, and stray break', () => {
+    const cfg = harness().cfgOf(
+      [
+        'function f(do_it)',
+        '  for k, v in pairs(do_it) do work(k, v) end',
+        '  for i = 1, 10, 2 do end',
+        '  while false do end',
+        '  repeat until done()',
+        '  do end',
+        '  do local a = 1; use(a) end',
+        '  if flag then end',
+        '  if other then break end',
+        'end',
+      ].join('\n'),
+    );
+    expect(cfg.blocks.some((b) => b.text.includes('pairs(do_it)'))).toBe(true);
+    expect(cfg.blocks.some((b) => b.text.includes('for i = 1, 10, 2'))).toBe(true);
+    expect(cfg.blocks.some((b) => b.text.includes('use(a)'))).toBe(true);
+    expect(isExitReachableFromAllBlocks(cfg)).toBe(true);
+    const nonFn = harness().parse('local x = 1').firstNamedChild;
+    expect(nonFn).not.toBeNull();
+    if (nonFn) {
+      expect(createLuaCfgVisitor().buildFunctionCfg(nonFn, 'a.lua')).toBeUndefined();
+    }
   });
 
   it('keeps nested functions opaque and handles empty bodies', () => {

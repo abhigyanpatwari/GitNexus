@@ -135,7 +135,7 @@ function decodeLuaShortString(body: string): string {
   return Buffer.from(bytes).toString('utf8');
 }
 
-function stripLuaString(s: string): string {
+export function stripLuaString(s: string): string {
   const long = s.match(/^\[(=*)\[([\s\S]*)\]\1\]$/);
   if (long) {
     // Lua long-bracket strings discard a single immediate leading newline

@@ -23,6 +23,7 @@ import Parser from 'tree-sitter';
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { nodeToCapture } from '../../utils/ast-helpers.js';
 import { getLuaParser, getLuaScopeQuery, getHeritageQuery, getMethodOwnerQuery } from './query.js';
+import { stripLuaString } from './interpret.js';
 import {
   setLuaHeritageFacts,
   clearLuaHeritageFactsForFile,
@@ -75,12 +76,6 @@ const LUA_CALLABLE_CAPTURE_OPTIONS = {
     });
   },
 } as const;
-
-function stripQuotes(s: string): string {
-  const longBracket = s.match(/^\[(=*)\[([\s\S]*)\]\1\]$/);
-  if (longBracket) return longBracket[2].replace(/^(?:\r\n|\n\r|\n|\r)/, '');
-  return s.replace(/^["']|["']$/g, '');
-}
 
 function unwrapLuaParenthesized(
   node: Parser.SyntaxNode | null | undefined,
@@ -193,14 +188,18 @@ function collectLuaImportCaptures(root: Parser.SyntaxNode): readonly CaptureMatc
  */
 function collectLuaCallableBindingCaptures(root: Parser.SyntaxNode): readonly CaptureMatch[] {
   const out: CaptureMatch[] = [];
-  const visit = (node: Parser.SyntaxNode): void => {
+  const visit = (node: Parser.SyntaxNode, inFunction: boolean): void => {
+    const nextInFunction =
+      inFunction ||
+      node.type === 'function_definition_statement' ||
+      node.type === 'local_function_definition_statement' ||
+      node.type === 'function_definition';
     if (node.type === 'local_variable_declaration') {
       const variables =
         node.namedChildren.find((child) => child.type === 'variable_list')?.namedChildren ?? [];
       const sources =
         node.namedChildren.find((child) => child.type === 'expression_list')?.namedChildren ?? [];
-      const count = Math.min(variables.length, sources.length);
-      for (let index = 0; index < count; index++) {
+      for (let index = 0; index < variables.length; index++) {
         const destination = variables[index];
         const source = sources[index];
         const name = destination?.childForFieldName('name');
@@ -208,27 +207,37 @@ function collectLuaCallableBindingCaptures(root: Parser.SyntaxNode): readonly Ca
           destination?.type !== 'variable' ||
           destination.childForFieldName('table') !== null ||
           destination.childForFieldName('field') !== null ||
-          name?.type !== 'identifier' ||
-          source === undefined
+          name?.type !== 'identifier'
         ) {
           continue;
         }
-        const declarationKind =
-          source.type === 'function_definition'
-            ? '@declaration.function'
-            : source.type === 'variable'
-              ? '@declaration.variable'
-              : undefined;
-        if (declarationKind === undefined) continue;
-        out.push({
-          [declarationKind]: nodeToCapture(declarationKind, node),
-          '@declaration.name': nodeToCapture('@declaration.name', name),
-        });
+        if (source?.type === 'function_definition') {
+          out.push({
+            '@declaration.function': nodeToCapture('@declaration.function', node),
+            '@declaration.name': nodeToCapture('@declaration.name', name),
+          });
+        } else if (source?.type === 'variable') {
+          out.push({
+            '@declaration.variable': nodeToCapture('@declaration.variable', node),
+            '@declaration.name': nodeToCapture('@declaration.name', name),
+          });
+        } else if (inFunction) {
+          // Record other function-local bindings so inner scopes shadow outer
+          // module-level callable aliases (e.g. `local fn = 1; fn()`).
+          const unwrapped = unwrapLuaParenthesized(source);
+          if (unwrapped !== null && (isRequireCall(unwrapped) || isMiddleclassCall(unwrapped))) {
+            continue;
+          }
+          out.push({
+            '@declaration.variable': nodeToCapture('@declaration.variable', name),
+            '@declaration.name': nodeToCapture('@declaration.name', name),
+          });
+        }
       }
     }
-    for (const child of node.namedChildren) visit(child);
+    for (const child of node.namedChildren) visit(child, nextInFunction);
   };
-  visit(root);
+  visit(root, false);
   return out;
 }
 
@@ -294,7 +303,7 @@ function collectLuaReturnedFields(root: Parser.SyntaxNode): readonly LuaReturned
         continue;
       const localName = value.childForFieldName('name');
       if (localName?.type !== 'identifier') continue;
-      returnedFields.push({ exportName: stripQuotes(key.text), localName: localName.text });
+      returnedFields.push({ exportName: stripLuaString(key.text), localName: localName.text });
     }
   }
   return returnedFields;
@@ -341,7 +350,7 @@ function collectLuaAssignmentMethodCaptures(root: Parser.SyntaxNode): {
         if (nestedInFunction) {
           continue;
         }
-        const methodName = method.type === 'string' ? stripQuotes(method.text) : method.text;
+        const methodName = method.type === 'string' ? stripLuaString(method.text) : method.text;
         const match: Record<string, Capture> = {
           '@declaration.method': nodeToCapture('@declaration.method', value),
           '@declaration.name': {
@@ -369,14 +378,17 @@ function collectLuaCallableAliases(root: Parser.SyntaxNode): readonly LuaCallabl
   const candidates = new Map<string, string>();
   const invalidated = new Set<string>();
   const visit = (node: Parser.SyntaxNode, inFunction: boolean): void => {
-    if (
-      !inFunction &&
-      (node.type === 'function_definition_statement' ||
-        node.type === 'local_function_definition_statement')
-    ) {
-      const name = node.childForFieldName('name');
-      if (name?.type === 'identifier') {
-        invalidated.add(name.text);
+    if (!inFunction) {
+      if (node.type === 'local_function_definition_statement') {
+        const name = node.childForFieldName('name');
+        if (name?.type === 'identifier') {
+          invalidated.add(name.text);
+        }
+      } else if (node.type === 'function_definition_statement') {
+        const name = node.childForFieldName('name');
+        if (name?.type === 'identifier' && candidates.has(name.text)) {
+          invalidated.add(name.text);
+        }
       }
     }
     const nextInFunction =
@@ -500,7 +512,7 @@ export function emitLuaScopeCaptures(
     // tree-sitter-lua's string node has no content child, so .text carries them.
     const nameCap = grouped['@declaration.name'];
     if (grouped['@declaration.class'] !== undefined && nameCap !== undefined) {
-      const stripped = stripQuotes(nameCap.text);
+      const stripped = stripLuaString(nameCap.text);
       if (stripped !== nameCap.text) {
         grouped['@declaration.name'] = { ...nameCap, text: stripped };
       }
@@ -530,7 +542,7 @@ export function emitLuaScopeCaptures(
   for (const m of getHeritageQuery().matches(tree.rootNode)) {
     const caps: Record<string, Parser.SyntaxNode> = {};
     for (const c of m.captures) caps[c.name] = c.node;
-    const child = stripQuotes(caps['child.name']?.text ?? '');
+    const child = stripLuaString(caps['child.name']?.text ?? '');
     const parent =
       caps['parent.name']?.text ??
       (caps['parent.module'] !== undefined && caps['parent.field'] !== undefined
@@ -564,7 +576,7 @@ export function emitLuaScopeCaptures(
     if (nestedInFunction) continue;
     methodOwners.push({
       owner,
-      method: stripQuotes(method),
+      method: stripLuaString(method),
       defRow: defNode.startPosition.row,
       defEndRow: defNode.endPosition.row,
     });

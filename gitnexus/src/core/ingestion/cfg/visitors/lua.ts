@@ -19,7 +19,7 @@
  *  - if / elseif / else            -> `cond-true` / `cond-false`
  *  - while / for                   -> `cond-true` / `loop-back` / `cond-false`
  *  - repeat … until cond           -> body, then the `until` test: `loop-back` to
- *                                     the body entry, `cond-false` to the loop exit
+ *                                     the body entry, `cond-true` to the loop exit
  *  - break / return                -> `break` / `return`
  *  - straight-line                 -> `seq`
  *
@@ -253,7 +253,18 @@ class LuaCfgWalk {
   private visitFor(stmt: SyntaxNode): TraversalResult {
     const body = stmt.childForFieldName('body');
     const headerEnd = body ? Math.max(startLineOf(stmt), startLineOf(body) - 1) : endLineOf(stmt);
-    const headerText = (stmt.text.split(/\bdo\b/)[0] ?? stmt.text).trim();
+    let headerText: string;
+    if (stmt.type === 'for_numeric_statement') {
+      const name = stmt.childForFieldName('name')?.text ?? '';
+      const start = stmt.childForFieldName('start')?.text ?? '';
+      const end = stmt.childForFieldName('end')?.text ?? '';
+      const step = stmt.childForFieldName('step')?.text;
+      headerText = `for ${name} = ${start}, ${end}${step ? `, ${step}` : ''}`;
+    } else {
+      const left = stmt.childForFieldName('left')?.text ?? '';
+      const right = stmt.childForFieldName('right')?.text ?? '';
+      headerText = `for ${left} in ${right}`;
+    }
     return this.visitTestFirstLoop(stmt, headerText, headerEnd);
   }
 
@@ -270,7 +281,7 @@ class LuaCfgWalk {
     const entry = body ? body.entry : test;
     if (body) this.builder.connect(body.exits, test, 'seq');
     this.builder.edge(test, entry, 'loop-back'); // `until` false: run the body again
-    this.builder.edge(test, loopExit, 'cond-false'); // `until` true: leave the loop
+    this.builder.edge(test, loopExit, 'cond-true'); // `until` true: leave the loop
     return { entry, exits: [loopExit] };
   }
 }
