@@ -61,6 +61,14 @@ withTestLbugDB(
       it('finds a non-ASCII camelCase name by one of its words', async () => {
         expect(await filesFor('übersicht')).toContain('src/i18n.ts');
       });
+
+      it('does not widen an exact identifier query to symbols sharing one of its words', async () => {
+        // `startWorker` shares "start" with `startHTTPServer` through its
+        // nameTerms. The query keeps the identifier whole: splitting it too
+        // made identifier queries 1.5-2.2x slower on a 166k-node index and
+        // turned a single precise hit into dozens.
+        expect(await filesFor('startHTTPServer')).toEqual(['src/server.ts']);
+      });
     });
   },
   {
@@ -105,6 +113,14 @@ withTestLbugDB(
           label: 'Property',
           name: 'maxRetryCount',
           filePath: 'src/config.ts',
+          startLine: 1,
+          endLine: 2,
+        },
+        {
+          id: 'f:startWorker',
+          label: 'Function',
+          name: 'startWorker',
+          filePath: 'src/worker.ts',
           startLine: 1,
           endLine: 2,
         },
