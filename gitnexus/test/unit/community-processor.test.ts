@@ -768,6 +768,7 @@ describe('community labels', () => {
       'Parser',
     ],
     ['file stem for root-level files', ['billing.ts', 'billing.ts', 'billing.test.ts'], 'Billing'],
+    ['dotted file stem', ['billing.test.ts', 'billing.test.ts', 'billing.ts'], 'Billing.test'],
     ['folder over a more common stem', ['src/pay/a.ts', 'src/core/b.ts', 'src/core/b.ts'], 'Pay'],
     [
       'smaller folder on a count tie',

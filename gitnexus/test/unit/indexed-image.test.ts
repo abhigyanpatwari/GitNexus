@@ -132,15 +132,19 @@ describe('classifyIndexedImages', () => {
     });
   });
 
-  it('maps an unstaged edit over a staged one into HEAD lines when the index holds HEAD', async () => {
+  it.each([
+    ['deletion', 'b\nc\nd\n'],
+    ['CRLF conversion', 'a\r\nb\r\nc\r\nd\r\n'],
+    ['deletion and CRLF conversion', 'b\r\nc\r\nd\r\n'],
+  ])('maps an unstaged edit back to HEAD after a staged %s', async (_case, staged) => {
     const dir = tempDirs.dir();
     initRepo(dir);
     const head = 'a\nb\nc\nd\n';
     writeFileSync(path.join(dir, 'f.ts'), head);
     commitAll(dir, 'init');
-    writeFileSync(path.join(dir, 'f.ts'), 'b\nc\nd\n');
+    writeFileSync(path.join(dir, 'f.ts'), staged);
     execFileSync('git', ['add', 'f.ts'], { cwd: dir });
-    writeFileSync(path.join(dir, 'f.ts'), 'b\nc\nD\n');
+    writeFileSync(path.join(dir, 'f.ts'), staged.replaceAll('d', 'D'));
     const diff = execFileSync('git', diffArgsFor('unstaged'), { cwd: dir, encoding: 'utf-8' });
     const { files, preImages } = parseDiffWithPreImage(diff);
     const { preImage, neither } = await classifyIndexedImages(
@@ -151,7 +155,7 @@ describe('classifyIndexedImages', () => {
       preImages,
     );
     expect(neither).toEqual([]);
-    // Staged line 3 (`d`) is HEAD line 4.
+    // Only the edit to `d` on HEAD line 4 belongs to the unstaged diff.
     expect(preImage.get(files[0])).toEqual([{ startLine: 4, endLine: 4 }]);
     // An index of some other revision still holds neither side.
     expect(await classify(dir, 'unstaged', { 'f.ts': sha256('other\n') })).toEqual({

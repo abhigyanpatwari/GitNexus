@@ -159,6 +159,8 @@ async function stagedHunkHeaders(cwd: string, filePath: string): Promise<HunkHea
         '--literal-pathspecs',
         'diff',
         '--cached',
+        // Match the unstaged diff so a CRLF conversion does not widen its hunks.
+        '--ignore-cr-at-eol',
         '--no-ext-diff',
         '--no-renames',
         '--color=never',

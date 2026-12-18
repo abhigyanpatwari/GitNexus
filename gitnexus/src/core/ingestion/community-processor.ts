@@ -887,7 +887,7 @@ export const labelFromFilePaths = (filePaths: string[]): string => {
       }
     }
 
-    const stem = parts.at(-1)?.split('.')[0];
+    const stem = parts.at(-1)?.replace(/\.[^.]*$/, '');
     if (stem && stem.toLowerCase() !== 'index') {
       stemCounts.set(stem, (stemCounts.get(stem) || 0) + 1);
     }
