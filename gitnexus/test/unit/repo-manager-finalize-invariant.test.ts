@@ -133,7 +133,10 @@ describe('assertAnalysisFinalized (#1169)', () => {
       expect(err.message).toContain(path.resolve(tmpRepo.dbPath));
       // The metadata is on disk, so running the same command again takes the
       // up-to-date fast path, which does not register, and fails here again.
-      expect(err.message).toContain(`Run gitnexus index "${path.resolve(tmpRepo.dbPath)}"`);
+      // This fixture has an index but no .git entry, as with analyze --skip-git.
+      expect(err.message).toContain(
+        `Run gitnexus index --allow-non-git "${path.resolve(tmpRepo.dbPath)}"`,
+      );
       expect(err.message).toContain('--force');
       expect(err.message).not.toContain('lbug.wal');
     }
@@ -143,8 +146,15 @@ describe('assertAnalysisFinalized (#1169)', () => {
     const repo = path.join(tmpRepo.dbPath, 'project-$TEAM');
     const err = new AnalysisNotFinalizedError(repo, 'storage', 'registry-entry', 'registry');
     expect(err.message).toContain(repo);
-    expect(err.message).toContain('"gitnexus index" with the repository path');
-    expect(err.message).not.toContain(`gitnexus index "${repo}"`);
+    expect(err.message).toContain('"gitnexus index --allow-non-git" with the repository path');
+    expect(err.message).not.toContain(`gitnexus index --allow-non-git "${repo}"`);
+  });
+
+  it('keeps a literal trailing backslash from escaping the closing quote on POSIX', () => {
+    const repo = path.join(tmpRepo.dbPath, 'project\\');
+    const err = new AnalysisNotFinalizedError(repo, 'storage', 'registry-entry', 'registry');
+    const lastPart = path.sep === '/' ? 'project\\\\' : 'project\\';
+    expect(err.message).toContain(`${lastPart}" to register the existing index`);
   });
 
   it('resolves cleanly when meta.json exists AND a matching registry entry was written', async () => {
