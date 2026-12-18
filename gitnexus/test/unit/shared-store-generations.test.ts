@@ -610,6 +610,27 @@ describe('shared-store logical generations', () => {
     }
   });
 
+  it.each(['EACCES', 'EPERM'])(
+    'declines a deferred vector read when the reader pin cannot be created (%s)',
+    async (code) => {
+      const meta = readyVectors();
+      await saveMeta(slot, meta);
+      const mkdir = fs.mkdir.bind(fs);
+      const spy = vi.spyOn(fs, 'mkdir').mockImplementation(async (target, opts) => {
+        if (target === path.join(slot, 'embedding-readers'))
+          throw Object.assign(new Error('permission denied'), { code });
+        return mkdir(target, opts);
+      });
+      const open = vi.fn(async () => {});
+      try {
+        await expect(pinDeferredVector(slot, meta, open)).resolves.toBeUndefined();
+        expect(open).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
   it('finishes the orphan scan when a listed branch disappears during inspection', async () => {
     await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
     const branch = path.join(slot, 'branches', 'feature');

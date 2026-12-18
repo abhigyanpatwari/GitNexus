@@ -263,7 +263,7 @@ describe('storage resolver', () => {
     );
   });
 
-  it('treats a lock-only storage directory as empty so non-force analyze can proceed', async () => {
+  it('treats a storage directory with only lock and admission artifacts as empty so non-force analyze can proceed', async () => {
     const repo = await makeTempDir('gitnexus-storage-resolver-lock-repo-');
     const storagePath = defaultStoragePath(repo);
     await fs.mkdir(storagePath, { recursive: true });

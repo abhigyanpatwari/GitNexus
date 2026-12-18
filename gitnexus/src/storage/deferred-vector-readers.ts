@@ -101,7 +101,17 @@ export async function pinDeferredVector(
       await embeddingJobDirectory(dir);
       release = await acquireFileLock(path.join(dir, name), { createParent: false });
     } catch (error) {
-      if (!isReadOnly(error)) throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EROFS') {
+        // A read-only filesystem cannot be mutated by cleanup either, so the
+        // point-in-time checks below are sufficient without a writable pin.
+      } else if (code === 'EACCES' || code === 'EPERM') {
+        // Permission errors do not prove cleanup is impossible; without a pin
+        // activeDeferredReaders() cannot see this reader.
+        return undefined;
+      } else {
+        throw error;
+      }
     }
     if (!(await vectorReadIsCurrent(slot, meta))) return undefined;
     await open();
