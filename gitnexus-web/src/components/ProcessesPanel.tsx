@@ -253,6 +253,12 @@ export const ProcessesPanel = () => {
   // Cache for process steps (so we don't re-query when toggling focus)
   const [processStepsCache, setProcessStepsCache] = useState<Map<string, string[]>>(new Map());
 
+  useEffect(() => {
+    setProcessStepsCache(new Map());
+    setSelectedProcess(null);
+    setFocusedProcessId(null);
+  }, [graph]);
+
   // Toggle focus for any process - loads steps on demand
   const handleToggleFocusForProcess = useCallback(
     async (processId: string) => {
