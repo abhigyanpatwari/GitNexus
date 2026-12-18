@@ -145,10 +145,12 @@ describe('content retention profiles', () => {
     expect(
       getFtsIndexes('symbol-no-file-content').find((index) => index.table === 'File')?.properties,
     ).toEqual(['name']);
-    // Only name-derived columns: `nameTerms` is the split words of `name` (#549).
+    // `name` plus at most `nameTerms`, the split words of `name` (#549).
     expect(
-      getFtsIndexes('name-only').every((index) =>
-        index.properties.every((property) => property === 'name' || property === 'nameTerms'),
+      getFtsIndexes('name-only').every(
+        (index) =>
+          index.properties.includes('name') &&
+          index.properties.every((property) => property === 'name' || property === 'nameTerms'),
       ),
     ).toBe(true);
   });
