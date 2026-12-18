@@ -14,7 +14,7 @@ exhaustively assessed. The supported behaviour is described in the [R provider g
 
 ## Receiver shape snapshot
 
-States below come from the [receiver corpus test](../../gitnexus/test/integration/resolvers/r-receiver-corpus.test.ts),
+States below come from the [receiver corpus test](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-receiver-corpus.test.ts),
 a table of call shapes, each with a caller, an exact expected target (or no edge) and the
 outcome recorded at the call. Its fixtures are `r-receiver-corpus/` (no `DESCRIPTION`, so
 the unique-name fallback is live; R6 `User` and `Address` both define `save`, and free
@@ -148,29 +148,29 @@ behaviour without a regression test.
 
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/r/) and its
   [scope resolver](../../gitnexus/src/core/ingestion/languages/r/scope-resolver.ts).
-- [Receiver corpus](../../gitnexus/test/integration/resolvers/r-receiver-corpus.test.ts)
+- [Receiver corpus](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-receiver-corpus.test.ts)
   with fixtures [`r-receiver-corpus/`](../../gitnexus/test/fixtures/lang-resolution/r-receiver-corpus/)
   and [`r-receiver-corpus-qualified/`](../../gitnexus/test/fixtures/lang-resolution/r-receiver-corpus-qualified/).
 - Receivers and `self`:
-  [r-self-binding.test.ts](../../gitnexus/test/integration/resolvers/r-self-binding.test.ts),
-  [r-chained-receivers.test.ts](../../gitnexus/test/integration/resolvers/r-chained-receivers.test.ts),
+  [r-self-binding.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-self-binding.test.ts),
+  [r-chained-receivers.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-chained-receivers.test.ts),
   [r-receiver-chain.test.ts](../../gitnexus/test/unit/scope-resolution/r/r-receiver-chain.test.ts),
-  [r-call-shapes.test.ts](../../gitnexus/test/integration/resolvers/r-call-shapes.test.ts),
-  [r-receiver-agreement.test.ts](../../gitnexus/test/integration/resolvers/r-receiver-agreement.test.ts),
-  [r-typed-receiver-members.test.ts](../../gitnexus/test/integration/resolvers/r-typed-receiver-members.test.ts).
+  [r-call-shapes.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-call-shapes.test.ts),
+  [r-receiver-agreement.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-receiver-agreement.test.ts),
+  [r-typed-receiver-members.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-typed-receiver-members.test.ts).
 - Locals and replacement calls:
-  [r-assignment-locals.test.ts](../../gitnexus/test/integration/resolvers/r-assignment-locals.test.ts),
-  [r-formal-shadows.test.ts](../../gitnexus/test/integration/resolvers/r-formal-shadows.test.ts),
-  [r-replacement-calls.test.ts](../../gitnexus/test/integration/resolvers/r-replacement-calls.test.ts),
+  [r-assignment-locals.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-assignment-locals.test.ts),
+  [r-formal-shadows.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-formal-shadows.test.ts),
+  [r-replacement-calls.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-replacement-calls.test.ts),
   [r-lexical-names.test.ts](../../gitnexus/test/unit/scope-resolution/r/r-lexical-names.test.ts),
-  [r-block-scopes.test.ts](../../gitnexus/test/integration/resolvers/r-block-scopes.test.ts).
+  [r-block-scopes.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-block-scopes.test.ts).
 - Qualified calls and exports:
-  [r-qualified-exports.test.ts](../../gitnexus/test/integration/resolvers/r-qualified-exports.test.ts),
-  [r-qualified-calls.test.ts](../../gitnexus/test/integration/resolvers/r-qualified-calls.test.ts),
+  [r-qualified-exports.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-qualified-exports.test.ts),
+  [r-qualified-calls.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-qualified-calls.test.ts),
   [r-qualified-visibility.test.ts](../../gitnexus/test/unit/scope-resolution/r/r-qualified-visibility.test.ts),
-  [r-package-visibility.test.ts](../../gitnexus/test/integration/resolvers/r-package-visibility.test.ts),
-  [r-s3method-registration.test.ts](../../gitnexus/test/integration/resolvers/r-s3method-registration.test.ts),
-  [r-s4-generator.test.ts](../../gitnexus/test/integration/resolvers/r-s4-generator.test.ts).
+  [r-package-visibility.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-package-visibility.test.ts),
+  [r-s3method-registration.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-s3method-registration.test.ts),
+  [r-s4-generator.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-s4-generator.test.ts).
 - Rename: [rename-provider-r.test.ts](../../gitnexus/test/integration/rename-provider-r.test.ts) and
   `rename-provider-r-part2.test.ts` to `rename-provider-r-part5.test.ts` (one fixture list dealt
   into five parts for the CI time budget; only part 1 is on the Windows and macOS list, the
@@ -180,7 +180,7 @@ behaviour without a regression test.
   with fixtures under `gitnexus/test/fixtures/rename-integration/r/`.
 - Work bounds:
   [r-replacement-scaling.test.ts](../../gitnexus/test/unit/scope-resolution/r/r-replacement-scaling.test.ts),
-  [r-pathological-inputs.test.ts](../../gitnexus/test/integration/resolvers/r-pathological-inputs.test.ts).
+  [r-pathological-inputs.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-pathological-inputs.test.ts).
 - Shared free-call ordering:
   [free-call-qualified-over-name-claim.test.ts](../../gitnexus/test/unit/scope-resolution/free-call-qualified-over-name-claim.test.ts),
   [rust-qualified-over-local.test.ts](../../gitnexus/test/integration/resolvers/rust-qualified-over-local.test.ts),

@@ -101,10 +101,11 @@ function publishedCalls(graph, names) {
 
 const callableLabels = new Set(['Method', 'Function', 'Constructor']);
 
-export async function graphReport(root, names) {
+export async function graphReport(root, names, files, parseWorkerUrl) {
   const observations = [];
   const publications = new Map();
-  const { graph } = await runPipelineFromRepo(root, () => {}, {
+  const result = await runPipelineFromRepo(root, () => {}, {
+    ...(parseWorkerUrl && { parseWorkerUrl, workerPoolSize: 1 }),
     onScopeResolved(observation) {
       observations.push(observation);
     },
@@ -114,6 +115,13 @@ export async function graphReport(root, names) {
       publications.get(key).add(targetId);
     },
   });
+  if (parseWorkerUrl) {
+    assert.equal(result.usedWorkerPool, true);
+    assert.equal(result.reparsedFileCount, files.length);
+    assert.deepEqual(result.scopeExtractionFailures, []);
+    assert.equal(result.unavailableScopeLanguageFiles, 0);
+  }
+  const { graph } = result;
   assert.ok(observations.length, 'No source bindings for ' + root);
   const declarations = [];
   for (const node of graph.nodes) {

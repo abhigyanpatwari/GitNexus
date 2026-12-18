@@ -105,6 +105,33 @@ const rules = new Map([
     ),
   ],
   [
+    'ruby',
+    {
+      ...resolutionFixtureRule(
+        'Ruby',
+        ['.rb'],
+        [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/(?:ruby|rb)-[^/]+/],
+        /\b(?:class|module|def|require(?:_relative)?|include|attr_(?:reader|writer|accessor))\s+|->|\b(?:lambda|proc)\s*[{(]/,
+      ),
+      inlineSuites: /(?:^|\/)integration\/(?:resolvers\/|field-info-worker-metadata\.test\.ts$)/,
+      captureMethod: 'emitRubyScopeCaptures',
+    },
+  ],
+  [
+    'r',
+    {
+      ...resolutionFixtureRule(
+        'R',
+        ['.R', '.r'],
+        [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/r-[^/]+/],
+        /<-|::|\b(?:function|library|require|source|setClass|setMethod|setRefClass|R6Class)\s*\(/,
+      ),
+      indirectProjects: new Set(
+        globSync('r-*', { cwd: new URL('../../test/fixtures/lang-resolution/', import.meta.url) }),
+      ),
+    },
+  ],
+  [
     'typescript',
     resolutionFixtureRule(
       'TypeScript',
@@ -573,11 +600,52 @@ function fixtureCall(node, bindings, mocked) {
   return { binding, method, identifier, actualFs, isProject, explicitProjectPath };
 }
 
+function projectFromTable(call, method, bindings, projects) {
+  if (nameOf(call?.callee?.object) !== 'Object' || nameOf(call.callee.property) !== method)
+    return '';
+  const table = bindingFor(bindings, call.arguments[0])?.path?.node;
+  if (table?.type !== 'ObjectExpression') return '';
+  return table.properties.map((row) => nameOf(row.key)).find((key) => projects.has(key));
+}
+
+function projectFromArgument(reference, projects) {
+  const call = reference.parent;
+  if (call.type !== 'CallExpression') return '';
+  if (call.callee === reference.node) return literal(call.arguments[0], reference.scope);
+  if (nameOf(call.callee.property) === 'map' && call.arguments[0] === reference.node)
+    return projectFromTable(call.callee.object, 'keys', reference.scope, projects);
+  return '';
+}
+
+// Trace the parameter in path.join(FIXTURES, name) back to the helper
+// argument or it.each table. A project name elsewhere can be graph metadata.
+function indirectProject(node, bindings, projects) {
+  const argument = node.arguments?.at(-1);
+  if (argument?.type !== 'Identifier') return '';
+  const parameter = bindings.getBinding(argument.name);
+  const fn = parameter?.path.getFunctionParent();
+  if (!fn || fn.node.params[0] !== parameter.identifier) return '';
+  const factory = fn.parent.callee;
+  if (nameOf(factory?.callee?.property) === 'each')
+    return projectFromTable(factory.arguments[0], 'entries', fn.parentPath.scope, projects);
+  const name = fn.node.id?.name ?? fn.parent.id?.name;
+  const helper = name && fn.parentPath.scope.getBinding(name);
+  for (const reference of helper?.referencePaths ?? []) {
+    const project = projectFromArgument(reference, projects);
+    if (projects.has(project)) return project;
+  }
+  return '';
+}
+
 function fixturePathArgument(paths, bindings, actualFs, policy) {
   for (const arg of paths) {
     const candidate = literal(arg, bindings).replaceAll('\\', '/');
     if (policy.ownsProject(candidate) || (actualFs && policy.sourceFile(candidate)))
       return candidate;
+    if (policy.indirectProjects && candidate === 'fixtures/lang-resolution/*') {
+      const project = indirectProject(arg, bindings, policy.indirectProjects);
+      if (project) return 'fixtures/lang-resolution/' + project;
+    }
   }
   return '';
 }
@@ -588,6 +656,8 @@ function resolutionArgument(method, args, bindings, policy) {
     if (policy.ownsProject('lang-resolution/' + project)) return project;
   }
   if (method === 'parseAndExtractMethods') return sourcePair(args[3], args[1], bindings, policy);
+  if (policy.captureMethod && method === policy.captureMethod)
+    return sourcePair(args[1], args[0], bindings, policy);
   if (method === 'resolveImportTarget') {
     const from = literal(args[1], bindings);
     if (policy.sourceFile(from)) return from;

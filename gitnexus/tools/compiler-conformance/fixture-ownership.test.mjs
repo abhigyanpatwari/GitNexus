@@ -395,6 +395,10 @@ test('owns resolution fixtures embedded as matrix rows, file maps and worker inp
     ['javascript', 'entry.mjs', "import './side-effect.js';"],
     ['javascript', 'app.jsx', 'const App = () => <hello/>;'],
     ['php', 'User.php', '<?php class User {}'],
+    ['ruby', 'app.rb', 'def dispatch; send_now(); end'],
+    ['ruby', 'mail.rb', 'class Mail; end'],
+    ['r', 'main.R', 'deliver <- function() 1'],
+    ['r', 'main.r', 'library(methods)'],
     ['typescript', 'a.cts', 'const obj = { key() {} };'],
     ['typescript', 'effects.ts', "import './polyfill';"],
     ['typescript', 'compact.mts', 'import"./polyfill";'],
@@ -447,11 +451,14 @@ test('owns worker fixtures and named projects in split resolver suites', () => {
     const { labelsFor: labels, callEdges } = createWorkerFixtures(run, worker);
     labels('Handler.kt', 'val handler = { x: Int -> x }', 'handler');
     callEdges('main.dart', 'void run() {}');
+    labels('app.rb', 'handler = ->(x) { x }', 'handler');
+    callEdges('types.R', 'setClass("Mail")');
     const analyze = runFixture;
     analyze('kotlin-callable-alternatives');
     analyze('dart-callable-alternatives');
     analyze('objective-c-messages');
     analyze('ruby-callable-alternatives');
+    analyze('r-qualified-exports');
   `;
   const paths = (provider) =>
     fixtureUses(provider, source, 'integration/resolvers/providers.test.ts').map(
@@ -460,6 +467,108 @@ test('owns worker fixtures and named projects in split resolver suites', () => {
   assert.deepEqual(paths('kotlin'), ['Handler.kt', 'kotlin-callable-alternatives']);
   assert.deepEqual(paths('dart'), ['main.dart', 'dart-callable-alternatives']);
   assert.deepEqual(paths('objective-c'), ['objective-c-messages']);
+  assert.deepEqual(paths('ruby'), ['app.rb', 'ruby-callable-alternatives']);
+  assert.deepEqual(paths('r'), ['types.R', 'r-qualified-exports']);
+});
+
+test('recognizes R projects selected by helpers or worker tables under the fixture root', () => {
+  const suite = 'integration/worker.test.ts';
+  const dynamic = `
+    import path from 'node:path';
+    const use = (fixture) => path.join(FIXTURES, fixture);
+  `;
+  for (const [row, project] of [
+    ["use('r-package-layout');", 'r-package-layout'],
+    [
+      "const cases = { 'r-call-attribution': 10 }; Object.keys(cases).map(use);",
+      'r-call-attribution',
+    ],
+  ]) {
+    const uses = fixtureUses('r', dynamic + row, suite);
+    assert.ok(
+      uses.some((issue) => issue.path.endsWith('/' + project)),
+      project,
+    );
+    assert.deepEqual(fixtureUses('r', row, suite), []);
+  }
+  assert.deepEqual(fixtureUses('r', dynamic + "use('rust-methods');", suite), []);
+  assert.deepEqual(fixtureUses('r', dynamic + "use('r-no-such-project');", suite), []);
+});
+
+test('ties R projects to the parameter used by a dynamic fixture path', () => {
+  const suite = 'integration/r-worker-owner-absence.test.ts';
+  const source = `
+    import path from 'node:path';
+    const metadata = { 'r-packages': 1 };
+    function other(name) { return path.join(FIXTURES, name); }
+    other('go-calls');
+    expect('r-package-layout').toBe(label);
+  `;
+  assert.deepEqual(fixtureUses('r', source, suite), []);
+  const worker = `
+    const counts = { 'r-namespace-imports': 2 };
+    it.each(Object.entries(counts))('worker', (fixture, count) => path.join(FIXTURES, fixture));
+  `;
+  assert.deepEqual(
+    fixtureUses('r', source + worker, suite).map(({ path }) => path),
+    ['fixtures/lang-resolution/r-namespace-imports'],
+  );
+});
+
+test('guards direct Ruby capture input and leaves the performance tripwire independent', () => {
+  const source = "emitRubyScopeCaptures('class Foo::Bar; end', 'test.rb');";
+  const uses = fixtureUses('ruby', source, 'integration/resolvers/ruby-namespaced.test.ts');
+  assert.deepEqual(
+    uses.map(({ path }) => path),
+    ['test.rb'],
+  );
+  assert.deepEqual(
+    fixtureUses('ruby', source, 'integration/ruby-scope-capture-tripwire.test.ts'),
+    [],
+  );
+});
+
+test('prevents Ruby accessors returning to the TypeScript worker metadata suite', () => {
+  const suite = 'integration/field-info-worker-metadata.test.ts';
+  const source = `
+    pool.dispatch([
+      { path: 'reader.rb', content: 'class Reader; attr_reader :foo; end' },
+      { path: 'fields.ts', content: 'class Holder { static p = new Target() }' },
+    ]);
+  `;
+  assert.deepEqual(
+    fixtureUses('ruby', source, suite).map(({ path }) => path),
+    ['reader.rb'],
+  );
+  assert.deepEqual(fixtureUses('typescript', source, suite), []);
+});
+
+test('keeps Ruby and R fixture ownership distinct from graph metadata and other languages', () => {
+  const source = `
+    import { join } from 'node:path';
+    const root = 'test/fixtures';
+    const projects = [
+      join(root, 'cross-file-binding', 'rb-cross-file'),
+      join(root, 'lang-resolution', 'ruby-calls'),
+      join(root, 'lang-resolution', 'r-warm-cache'),
+      join(root, 'lang-resolution', 'rust-methods'),
+    ];
+    for (const project of projects) runPipelineFromRepo(project);
+    const rows = [
+      ['app.rb', 'require_relative "mail"'],
+      ['app.r', 'mail::deliver()'],
+      ['metadata.rb', 'Method:app.rb:send_now'],
+      ['metadata.R', 'Function:app.R:deliver'],
+    ];
+  `;
+  const suite = 'integration/resolvers/mixed.test.ts';
+  const paths = (provider) => fixtureUses(provider, source, suite).map(({ path }) => path);
+  assert.deepEqual(paths('ruby'), [
+    'test/fixtures/cross-file-binding/rb-cross-file',
+    'test/fixtures/lang-resolution/ruby-calls',
+    'app.rb',
+  ]);
+  assert.deepEqual(paths('r'), ['test/fixtures/lang-resolution/r-warm-cache', 'app.r']);
 });
 
 test('reports a shared .h header under exactly one compiler owner', () => {

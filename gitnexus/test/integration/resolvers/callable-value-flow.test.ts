@@ -18,7 +18,7 @@ const CALLABLE_FLOW_PROVIDER_COVERAGE = {
   [SupportedLanguages.CPlusPlus]: 'dedicated',
   [SupportedLanguages.CSharp]: 'conformance',
   [SupportedLanguages.Go]: 'conformance',
-  [SupportedLanguages.Ruby]: 'matrix',
+  [SupportedLanguages.Ruby]: 'conformance',
   [SupportedLanguages.Rust]: 'conformance',
   [SupportedLanguages.PHP]: 'conformance',
   [SupportedLanguages.Kotlin]: 'conformance',
@@ -47,19 +47,6 @@ def target():
 def invoke(callback):
     callback()
 first = target
-second = first
-invoke(second)
-`,
-  },
-  {
-    language: SupportedLanguages.Ruby,
-    extension: 'rb',
-    caller: 'invoke',
-    target: 'target',
-    source: `
-def target; end
-def invoke(callback); callback.call; end
-first = method(:target)
 second = first
 invoke(second)
 `,
@@ -287,33 +274,6 @@ END PROGRAM TARGET.
     expect(callableCallSiteLines(result, 'INVOKE', 'TARGET')).toEqual([19]);
   }, 60_000);
 
-  it('does not treat a bare Ruby identifier as a callable reference — it is a call (#2522 review)', async () => {
-    const result = await runSource(
-      'rb',
-      `
-def process
-  'done'
-end
-
-def dispatch(cb)
-  cb.call
-end
-
-action = process
-dispatch(action)
-`,
-    );
-
-    // `action` holds process's RETURN VALUE (a String); a CALLS edge from
-    // dispatch to process here is over-linking.
-    expect(callableCallSiteLines(result, 'dispatch', 'process')).toEqual([]);
-    expect(
-      getRelationships(result, 'CALLS').filter(
-        (edge) => edge.rel.reason === 'callable-value-flow' && edge.target === 'process',
-      ),
-    ).toEqual([]);
-  }, 60_000);
-
   it.each([
     {
       language: 'Python',
@@ -326,19 +286,6 @@ def entry(enabled):
     if enabled:
         callback = target
     callback()
-`,
-    },
-    {
-      language: 'Ruby',
-      extension: 'rb',
-      source: `
-def target; end
-def entry(enabled)
-  if enabled
-    callback = method(:target)
-  end
-  callback.call
-end
 `,
     },
   ])(

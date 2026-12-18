@@ -55,6 +55,22 @@ test('selects Kotlin and Dart independently from an external toolchain directory
   }
 });
 
+for (const [runtime, binary, variable] of [
+  ['ruby', 'ruby', 'RUBY_BIN'],
+  ['r', 'Rscript', 'RSCRIPT_BIN'],
+]) {
+  test(`uses an external ${binary} and rejects missing or relative overrides`, (t) => {
+    const suffix = process.platform === 'win32' ? '.exe' : '';
+    const { bin } = install(t, binary + suffix, binary + '-custom' + suffix);
+    const custom = join(bin, binary + '-custom' + suffix);
+    assert.equal(compilerPath(runtime, { PATH: bin, [variable]: ' ' }), join(bin, binary + suffix));
+    assert.equal(compilerPath(runtime, { PATH: bin, [variable]: binary + '-custom' }), custom);
+    assert.equal(compilerPath(runtime, { [variable]: custom }), custom);
+    assert.throws(() => compilerPath(runtime, { PATH: '' }), /No executable/);
+    assert.throws(() => compilerPath(runtime, { PATH: bin, [variable]: './' + binary }), /Invalid/);
+  });
+}
+
 test('uses an external PHP CLI and rejects missing or relative overrides', (t) => {
   const suffix = process.platform === 'win32' ? '.exe' : '';
   const { bin } = install(t, 'php' + suffix, 'php8.3' + suffix);
