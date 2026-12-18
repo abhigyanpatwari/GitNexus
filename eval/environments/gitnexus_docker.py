@@ -152,6 +152,8 @@ class GitNexusDockerEnvironment(DockerEnvironment):
 
         logger.info("Running gitnexus analyze...")
         embeddings = "" if self.skip_embeddings else " --embeddings"
+        # mini-swe-agent's DockerEnvironment.execute reads only "command" from the action.
+        # Its keyword-only timeout controls the Docker subprocess.
         result = self.execute(
             {"command": f"cd /testbed && npx gitnexus analyze . --index-only{embeddings} 2>&1"},
             timeout=self.gitnexus_timeout,
