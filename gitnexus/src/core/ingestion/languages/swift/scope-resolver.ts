@@ -610,8 +610,35 @@ const resolveSwiftLabeledMember: NonNullable<ScopeResolver['resolveReceiverMembe
   if (!labels) return;
   const rejected: string[] = [];
   const hierarchy = new Set([owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]);
+  // A competitor visible on another owner needs full hierarchy ranking.
+  // Keep inaccessible declarations available for the type evidence check.
+  const resolveOverloads = (
+    id: string,
+    declared: readonly SymbolDefinition[],
+    candidates: readonly SymbolDefinition[],
+  ): ReceiverMemberResolution => {
+    const others = [...hierarchy].flatMap((other) =>
+      other === id ? [] : model.methods.lookupAllByOwner(other, name),
+    );
+    const competing = others.some(
+      (def) => !exclude?.(def) && swiftCallableAccess(caller.filePath, def, indexes) !== false,
+    );
+    if (!competing) {
+      const selected = selectSwiftOverloadByWrittenTypes(
+        owner,
+        { candidates, declared, inaccessible: others },
+        site,
+        caller,
+        labels,
+        indexes,
+      );
+      if (selected) return { kind: 'resolved', definition: selected };
+    }
+    return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
+  };
   for (const id of hierarchy) {
-    const methods = model.methods.lookupAllByOwner(id, name).filter((def) => !exclude?.(def));
+    const declared = model.methods.lookupAllByOwner(id, name);
+    const methods = declared.filter((def) => !exclude?.(def));
     if (!methods.length) continue;
     const matches = methods.filter(
       (def) =>
@@ -622,31 +649,7 @@ const resolveSwiftLabeledMember: NonNullable<ScopeResolver['resolveReceiverMembe
       argumentTypeClasses: site.argumentTypeClasses,
     });
     if (candidates.length === 1) return { kind: 'resolved', definition: candidates[0] };
-    if (candidates.length > 1) {
-      // A visible competitor in another owner needs full hierarchy ranking.
-      // Keep the excluded declarations so the source facts can account for
-      // them without treating a missing declaration as inaccessible.
-      const others = [...hierarchy].flatMap((other) =>
-        other === id ? [] : model.methods.lookupAllByOwner(other, name),
-      );
-      const alone = !others.some(
-        (def) => !exclude?.(def) && swiftCallableAccess(caller.filePath, def, indexes) !== false,
-      );
-      const selected = alone
-        ? selectSwiftOverloadByWrittenTypes(
-            owner,
-            candidates,
-            model.methods.lookupAllByOwner(id, name),
-            site,
-            caller,
-            labels,
-            indexes,
-            others,
-          )
-        : undefined;
-      if (selected !== undefined) return { kind: 'resolved', definition: selected };
-      return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
-    }
+    if (candidates.length > 1) return resolveOverloads(id, declared, candidates);
     rejected.push(...methods.map((def) => def.nodeId));
   }
   if (rejected.length) return { kind: 'inapplicable', candidateIds: rejected };
@@ -755,25 +758,9 @@ function resolveSwiftExtensionCall(
   const { scope, inExtension } = enclosing;
   const member = scope.ownedDefs.find((def) => def.type === 'Method' || def.type === 'Constructor');
   if (member?.ownerId === undefined) return undefined;
-  const rejectedLabels: string[] = [];
-  const rejectedVisibility: string[] = [];
-  const levels: SymbolDefinition[][] = [];
-  const owners = new Set([member.ownerId, ...indexes.methodDispatch.mroFor(member.ownerId)]);
-  for (const ownerId of owners) {
-    const methods = model.methods.lookupAllByOwner(ownerId, site.name);
-    if (methods.length === 0) continue;
-    const matches = swiftExtensionCandidates(site, scope, indexes, methods);
-    // A level that cannot be classified ends the walk; nearer levels still answer.
-    if (matches === undefined) {
-      if (levels.length > 0) break;
-      return undefined;
-    }
-    if (levels.length === 0) {
-      rejectedLabels.push(...matches.rejectedLabels);
-      rejectedVisibility.push(...matches.rejectedVisibility);
-    }
-    if (matches.matchingReceiver.length > 0) levels.push(matches.matchingReceiver);
-  }
+  const visible = swiftExtensionLevels(site, scope, indexes, model, member.ownerId);
+  if (!visible) return undefined;
+  const { levels, rejectedLabels, rejectedVisibility } = visible;
   if (levels.length > 0) {
     return resolveAcrossSwiftLevels(
       site,
@@ -794,6 +781,35 @@ function resolveSwiftExtensionCall(
         detail: 'Swift member visibility is inaccessible or could not be established',
       }
     : { kind: 'inapplicable', candidateIds: rejected };
+}
+
+function swiftExtensionLevels(
+  site: ReferenceSite,
+  scope: Scope,
+  indexes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  owner: string,
+) {
+  const rejectedLabels: string[] = [];
+  const rejectedVisibility: string[] = [];
+  const levels: SymbolDefinition[][] = [];
+  const owners = new Set([owner, ...indexes.methodDispatch.mroFor(owner)]);
+  for (const ownerId of owners) {
+    const methods = model.methods.lookupAllByOwner(ownerId, site.name);
+    if (methods.length === 0) continue;
+    const matches = swiftExtensionCandidates(site, scope, indexes, methods);
+    // A level that cannot be classified ends the walk; nearer levels still answer.
+    if (matches === undefined) {
+      if (levels.length > 0) break;
+      return undefined;
+    }
+    if (levels.length === 0) {
+      rejectedLabels.push(...matches.rejectedLabels);
+      rejectedVisibility.push(...matches.rejectedVisibility);
+    }
+    if (matches.matchingReceiver.length > 0) levels.push(matches.matchingReceiver);
+  }
+  return { levels, rejectedLabels, rejectedVisibility };
 }
 
 /**
@@ -856,9 +872,8 @@ function sameSwiftParameterTypes(
   if (left.length === 0) return true;
   const leftLabels = swiftParameterLabels(indexes, a);
   const rightLabels = swiftParameterLabels(indexes, b);
+  if (!leftLabels || !rightLabels) return false;
   return (
-    leftLabels !== undefined &&
-    rightLabels !== undefined &&
     leftLabels.length === rightLabels.length &&
     leftLabels.every((label, i) => label === rightLabels[i])
   );

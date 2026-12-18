@@ -1,7 +1,18 @@
 import type { BindingRef, ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import { indexExportsByName } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 
 import { isGoFunctionLocal } from './function-local.js';
+import { goSimpleName, isExportedGoName } from './name-fallback-visibility.js';
+
+/** Imports see exported names only. Same-package visibility is handled by package siblings. */
+export function goModuleExports(file: ParsedFile): ReadonlyMap<string, SymbolDefinition> {
+  return indexExportsByName(
+    file.localDefs.filter(
+      (def) => isExportedGoName(goSimpleName(def)) && !isGoFunctionLocal(file, def),
+    ),
+  );
+}
 
 /**
  * Expand Go dot imports (`import . "pkg"`) into binding augmentations.
@@ -47,11 +58,7 @@ export function expandGoDotImports(
       if (targetBindings === undefined || target === undefined) continue;
 
       for (const [name, refs] of targetBindings) {
-        if (name.length === 0) continue;
-        // V1: ASCII-only export check; Unicode uppercase identifiers (e.g. Ñame)
-        // are not recognized as exported. Conforms to Go community convention.
-        const first = name[0]!;
-        if (first < 'A' || first > 'Z') continue;
+        if (!isExportedGoName(name)) continue;
 
         // Check if the importer already has this name.
         const importerBindings = indexes.bindings.get(parsed.moduleScope);
@@ -84,20 +91,5 @@ export function expandGoWildcardNames(
   parsedFiles: readonly ParsedFile[],
 ): readonly string[] {
   const target = parsedFiles.find((parsed) => parsed.moduleScope === targetModuleScope);
-  if (target === undefined) return [];
-
-  const names: string[] = [];
-  for (const def of target.localDefs) {
-    const name = simpleName(def);
-    if (name === '' || isGoFunctionLocal(target, def)) continue;
-    // V1: ASCII-only export check; see expandGoDotImports for full note.
-    const first = name[0]!;
-    if (first < 'A' || first > 'Z') continue;
-    if (!names.includes(name)) names.push(name);
-  }
-  return names;
-}
-
-function simpleName(def: SymbolDefinition): string {
-  return def.qualifiedName?.split('.').pop() ?? def.qualifiedName ?? '';
+  return target ? [...goModuleExports(target).keys()] : [];
 }

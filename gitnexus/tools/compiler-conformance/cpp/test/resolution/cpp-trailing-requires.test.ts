@@ -26,7 +26,14 @@ template<class T> int only(T) requires std::is_integral_v<T> { return 3; }
 int pair() { return process(42); }
 int member() { Crate<double> crate; return crate.put(1); }
 int wideLong(long n) { return only(n); }
-int wideSize(std::size_t n) { return only(n); }`;
+int wideSize(std::size_t n) { return only(n); }
+template<class T> int sized(T) { return 0; }
+template<class T> int sized(T) requires (sizeof(T) > 0) { return mark(); }
+template<class T> int sized(T) requires (sizeof(T) > sizeof(int)) { return 2; }
+template<class T> int mixed(T) requires (std::is_integral_v<T> && (sizeof(T) == sizeof(int))) { return 1; }
+template<class T> int mixed(T) requires (std::is_integral_v<T> && (sizeof(T) != sizeof(int))) { return mark(); }
+int pickSize() { return sized(42); }
+int pickMixed() { return mixed(42); }`;
 
 describe('C++ trailing requires-clause', () => {
   const fixture = useFixture('cpp-trailing-requires', { 'case.cpp': source });
@@ -57,6 +64,18 @@ describe('C++ trailing requires-clause', () => {
 
   it('attributes a call to the overload it is written in', () => {
     expect(calls('process', 'mark')).toEqual([[5, 3]]);
+  });
+
+  it('keeps unsupported predicates distinct from each other and an unconstrained overload', () => {
+    expect(linesOf('Function', 'sized')).toEqual([17, 18, 19]);
+    expect(calls('sized', 'mark')).toEqual([[18, 3]]);
+    expect(linesOf('Function', 'mixed')).toEqual([20, 21]);
+    expect(calls('mixed', 'mark')).toEqual([[21, 3]]);
+  });
+
+  it('leaves overload selection unresolved when predicates need evaluation', () => {
+    expect(calls('pickSize', 'sized')).toEqual([]);
+    expect(calls('pickMixed', 'mixed')).toEqual([]);
   });
 
   it.each([

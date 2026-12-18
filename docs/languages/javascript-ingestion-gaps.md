@@ -48,6 +48,8 @@ counts distinct targets per eligible call. [Dispatch tests](../../gitnexus/tools
 check that an over-budget key loses all synthesized calls while direct calls and
 registration `USES` remain. [Incremental tests](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/property-dispatch-budget-incremental.test.ts)
 recheck unchanged callers when a key crosses the limit.
+The warning distinguishes a registration limit reached on an unused key from
+calls omitted on a key with eligible receivers.
 
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/javascript/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/javascript/scope-resolver.ts).

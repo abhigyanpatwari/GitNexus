@@ -1,7 +1,12 @@
+import { it } from '../../../support/fixtures.js';
 import {
-  registerIncrementalBudgetCases,
+  compareIncrementalBudget,
   registerBudgetChange,
 } from '../../../support/property-dispatch-incremental.js';
 
-registerIncrementalBudgetCases('ts');
+it(
+  'updates unchanged callers when a property key crosses the budget (ts)',
+  () => compareIncrementalBudget('ts'),
+  180_000,
+);
 registerBudgetChange();

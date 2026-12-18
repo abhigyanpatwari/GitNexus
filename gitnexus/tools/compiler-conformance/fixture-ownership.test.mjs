@@ -388,13 +388,13 @@ test('requires Go resolver source maps and local fixture writers to live in conf
 
 test('reserves callable fixture sources without claiming unrelated runSource functions', () => {
   const filename = 'integration/resolvers/callable-value-flow.test.ts';
-  for (const [provider, extension, source] of [
-    ['python', 'py', 'def target(): pass'],
-    ['ruby', 'rb', 'def target; end'],
-    ['r', 'R', 'target <- function() 1'],
-    ['rust', 'rs', 'fn target() {}'],
+  // These are literal tokens in a test source file, including their quotes.
+  for (const [provider, extension, code] of [
+    ['python', 'py', "'def target(): pass'"],
+    ['ruby', 'rb', "'def target; end'"],
+    ['r', 'R', "'target <- function() 1'"],
+    ['rust', 'rs', "'fn target() {}'"],
   ]) {
-    const code = JSON.stringify(source);
     const snippet = `
       const { runSource: run } = createCallableFixtures(runPipelineFromRepo);
       const copy = run;

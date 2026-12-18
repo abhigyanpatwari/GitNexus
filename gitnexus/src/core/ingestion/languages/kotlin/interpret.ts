@@ -123,40 +123,29 @@ export function kotlinIndexedTypeName(type: string): string | undefined {
   let container = withoutTypeComments(type).trim();
   while (container.endsWith('?')) container = container.slice(0, -1).trim();
   if (kotlinNominalType(container) === null) return undefined;
-  const end = classifierEnd(container);
-  if (end === undefined) return undefined;
-  const head = container.slice(0, end).trim();
-  if (!head || kotlinNominalType(head) === null) return undefined;
-  const parts = splitKotlinTypePath(head);
-  if (!parts) return undefined;
-  const names = parts.map(canonicalName);
+  const names = splitKotlinTypePath(container).map(canonicalName);
   if (names.length > 1 && names[0] === 'kotlin') return undefined;
   return names.join('.');
 }
 
-/** Split a classifier path on depth-0 dots; keep backtick names whole. */
-function splitKotlinTypePath(head: string): string[] | undefined {
+/** Read each classifier of a validated nominal path, skipping its type arguments. */
+function splitKotlinTypePath(container: string): string[] {
   const parts: string[] = [];
   let start = 0;
-  let i = 0;
-  while (i < head.length) {
-    const ch = head[i];
-    if (ch === '`') {
-      const close = head.indexOf('`', i + 1);
-      if (close < 0) return undefined;
-      i = close + 1;
-      continue;
-    }
-    if (ch === '.') {
-      const part = head.slice(start, i).trim();
-      if (!part) return undefined;
-      parts.push(part);
+  let end: number | undefined;
+  let depth = 0;
+  for (const i of syntaxOffsets(container)) {
+    if (container[i] === '<') {
+      if (depth === 0) end = i;
+      depth++;
+    } else if (container[i] === '>') {
+      depth--;
+    } else if (depth === 0 && container[i] === '.') {
+      parts.push(container.slice(start, end ?? i).trim());
       start = i + 1;
+      end = undefined;
     }
-    i++;
   }
-  const last = head.slice(start).trim();
-  if (!last) return undefined;
-  parts.push(last);
+  parts.push(container.slice(start, end).trim());
   return parts;
 }

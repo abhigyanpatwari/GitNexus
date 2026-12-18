@@ -77,12 +77,11 @@ export interface CppConstraintPayload {
   /** The sole supplied argument deduces a by-value type before a trailing pack. */
   readonly deducedPackSource?: boolean;
   /**
-   * C++20 trailing requires-clause (`void f(T) requires P;`), when it names
-   * at least one predicate. Kept apart from `expr`: two overloads that differ
-   * only by it get different payloads, hence different node IDs, and nothing
-   * evaluates it.
+   * C++20 trailing requires-clause (`void f(T) requires P;`). If any term is
+   * unknown, its spelling still distinguishes overloads. Only `expr` is
+   * evaluated, so these tokens contribute solely to the declaration ID.
    */
-  readonly trailingClause?: ConstraintExpr;
+  readonly trailingClause?: ConstraintExpr & { readonly tokens?: readonly string[] };
 }
 
 /** Accept a qualified type name only when its scope is independent of template arguments. */
@@ -244,22 +243,43 @@ export function extractCppTemplateConstraints(
   return { templateParams, ...deductions, expr, ...trailing };
 }
 
-/** The payload field for a trailing requires-clause; nothing for one that names no predicate. */
 function trailingClauseField(
   clause: SyntaxNode | null,
 ): Pick<CppConstraintPayload, 'trailingClause'> {
-  const parsed = clause === null ? undefined : parseRequiresClause(clause);
-  return parsed !== undefined && namesPredicate(parsed) ? { trailingClause: parsed } : {};
+  if (clause === null) return {};
+  // Parenthesized clauses put '(', the predicate and ')' in the same field.
+  // A comment after '(' can otherwise become the first named child.
+  const predicate = clause.childrenForFieldName('constraint').find((child) => child.isNamed);
+  const parsed = predicate ? parseAtomicOrBoolean(predicate) : parseRequiresClause(clause);
+  if (parsed === undefined) return {};
+  if (namesPredicate(parsed)) return { trailingClause: parsed };
+  return { trailingClause: { ...parsed, tokens: trailingClauseTokens(clause) } };
 }
 
-/** `unknown` terms alone tell two overloads apart no better than no clause. */
+/** Keep token boundaries and literal contents while ignoring spacing and comments. */
+function trailingClauseTokens(clause: SyntaxNode): string[] {
+  const tokens: string[] = [];
+  const pending = [clause];
+  while (pending.length > 0) {
+    const node = pending.pop()!;
+    if (node.isExtra) continue;
+    if (node.childCount === 0) tokens.push(node.text);
+    else {
+      const children = node.children;
+      for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
+    }
+  }
+  return tokens;
+}
+
+/** Every term must be named for the parsed expression alone to distinguish overloads. */
 function namesPredicate(expr: ConstraintExpr): boolean {
   switch (expr.kind) {
     case 'atomic':
       return true;
     case 'and':
     case 'or':
-      return expr.children.some((child) => namesPredicate(child));
+      return expr.children.every((child) => namesPredicate(child));
     case 'not':
       return namesPredicate(expr.child);
     case 'unknown':

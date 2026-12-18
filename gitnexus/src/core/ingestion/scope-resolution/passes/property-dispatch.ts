@@ -1034,38 +1034,45 @@ export function emitPropertyDispatchCalls(
 
   // The budget and emission walks must agree about which receivers can
   // dispatch. A resolved call or an unrelated owner costs no candidate pairs.
+  function dispatchSite(
+    parsed: ParsedFile,
+    site: ReferenceSite,
+    calleeCapture: CalleeIdCaptureCtx | undefined,
+  ) {
+    if (site.kind !== 'call' || site.callForm !== 'member') return undefined;
+    const generic = registrations.get(site.name);
+    const byOwner = ownedRegistrations.get(site.name);
+    if (!generic && !byOwner) return undefined;
+    if (namespaceOptions?.resolvedCallSites?.has(selectedCallKey(parsed.filePath, site.atRange)))
+      return undefined;
+    if (
+      isUnshadowedGlobalReceiver(
+        site,
+        parsed,
+        scopes,
+        parsedFiles,
+        namespaceOptions,
+        fileScopeDeclared,
+      )
+    ) {
+      return undefined;
+    }
+    const receiverName = site.propertyOwner?.name ?? site.explicitReceiver?.name;
+    const receiver =
+      byOwner && receiverName ? dispatchOwner(site, receiverName, scopes) : undefined;
+    const owned = receiver && byOwner?.get(dispatchOwnerKey(receiver));
+    const pairs = owned?.candidateCount ?? generic?.size ?? 0;
+    return { filePath: parsed.filePath, site, receiver, generic, owned, pairs, calleeCapture };
+  }
+
   function* propertyDispatchSites() {
     if (!registrations.size && !ownedRegistrations.size) return;
     for (const parsed of parsedFiles) {
       const calleeCapture: CalleeIdCaptureCtx | undefined =
         calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
       for (const site of parsed.referenceSites) {
-        if (site.kind !== 'call' || site.callForm !== 'member') continue;
-        const generic = registrations.get(site.name);
-        const byOwner = ownedRegistrations.get(site.name);
-        if (!generic && !byOwner) continue;
-        if (
-          namespaceOptions?.resolvedCallSites?.has(selectedCallKey(parsed.filePath, site.atRange))
-        )
-          continue;
-        if (
-          isUnshadowedGlobalReceiver(
-            site,
-            parsed,
-            scopes,
-            parsedFiles,
-            namespaceOptions,
-            fileScopeDeclared,
-          )
-        ) {
-          continue;
-        }
-        const receiverName = site.propertyOwner?.name ?? site.explicitReceiver?.name;
-        const receiver =
-          byOwner && receiverName ? dispatchOwner(site, receiverName, scopes) : undefined;
-        const owned = receiver && byOwner?.get(dispatchOwnerKey(receiver));
-        const pairs = owned?.candidateCount ?? generic?.size ?? 0;
-        yield { filePath: parsed.filePath, site, receiver, generic, owned, pairs, calleeCapture };
+        const candidate = dispatchSite(parsed, site, calleeCapture);
+        if (candidate) yield candidate;
       }
     }
   }

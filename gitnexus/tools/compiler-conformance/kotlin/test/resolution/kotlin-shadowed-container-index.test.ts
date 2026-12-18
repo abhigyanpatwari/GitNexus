@@ -57,3 +57,31 @@ it('indexes a program-declared List via get, not the spelling type argument (#44
   expect(bySource.dShadowInferred).toBeUndefined();
   expect(bySource.standardReading).toBe('Method:Main.kt:User.save#0');
 });
+
+const packages = useFixture(
+  'kotlin-subscript-type-scope',
+  {
+    'library/Containers.kt': `package library
+class User { fun save() = 1 }
+class BagList<T>(val item: T) { operator fun get(i: Int): T = item }
+class FixedList<T> { operator fun get(i: Int): User = User() }
+`,
+    'client/Use.kt': `package client
+import library.BagList
+import library.FixedList
+class User { fun save() = 2 }
+fun projected(l: BagList<User>) = l[0].save()
+fun fixed(l: FixedList<User>) = l[0].save()
+`,
+  },
+  { workerPoolSize: 1, skipGraphPhases: true },
+);
+
+it('resolves a substituted argument at the container use and a concrete return at its declaration', () => {
+  const calls = getRelationships(packages(), 'CALLS').filter((edge) => edge.target === 'save');
+  calls.sort((a, b) => a.source.localeCompare(b.source));
+  expect(calls.map((edge) => [edge.source, edge.rel.targetId])).toEqual([
+    ['fixed', 'Method:library/Containers.kt:User.save#0'],
+    ['projected', 'Method:client/Use.kt:User.save#0'],
+  ]);
+});

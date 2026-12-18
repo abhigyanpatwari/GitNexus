@@ -54,54 +54,45 @@ async function readEdges(repo: string, expectedCalls: number) {
 }
 
 /** A change in one caller can remove or restore edges from an unchanged caller. */
-export function registerIncrementalBudgetCases(extension: 'ts' | 'js') {
-  it(
-    `updates unchanged callers when a property key crosses the budget (${extension})`,
-    () =>
-      withDispatchRepo(async (root) => {
-        stubEnv(limit, '5');
-        const repo = path.join(root, 'incremental');
-        const coldRepo = path.join(root, 'cold');
-        const left = (count: number) =>
-          `export function left(provider) { ${'provider.run(); '.repeat(count)} }\n`;
-        const files: Record<string, string> = {
-          [`registry.${extension}`]: registry,
-          [`right.${extension}`]: 'export function right(provider) { provider.run(); }\n',
-          [`left.${extension}`]: left(1),
-        };
-        // Keep the edit small enough to exercise selective writeback.
-        for (let i = 0; i < 12; i++)
-          files[`independent-${i}.${extension}`] =
-            `export function standalone${i}() { return ${i}; }\n`;
-        await makeRepo(repo, files);
-        await makeRepo(coldRepo, files);
+export function compareIncrementalBudget(extension: 'ts' | 'js') {
+  return withDispatchRepo(async (root) => {
+    stubEnv(limit, '5');
+    const repo = path.join(root, 'incremental');
+    const coldRepo = path.join(root, 'cold');
+    const left = (count: number) =>
+      `export function left(provider) { ${'provider.run(); '.repeat(count)} }\n`;
+    const files: Record<string, string> = {
+      [`registry.${extension}`]: registry,
+      [`right.${extension}`]: 'export function right(provider) { provider.run(); }\n',
+      [`left.${extension}`]: left(1),
+    };
+    // Keep the edit small enough to exercise selective writeback.
+    for (let i = 0; i < 12; i++)
+      files[`independent-${i}.${extension}`] =
+        `export function standalone${i}() { return ${i}; }\n`;
+    await makeRepo(repo, files);
+    await makeRepo(coldRepo, files);
 
-        const steps = [
-          [1, 4],
-          [2, 0],
-          [1, 4],
-        ] as const;
-        for (const [step, [count, expectedCalls]] of steps.entries()) {
-          for (const target of [repo, coldRepo])
-            await fs.writeFile(path.join(target, `left.${extension}`), left(count));
-          const result = await runFullAnalysis(repo, OPTIONS, CALLBACKS);
-          if (step > 0) {
-            expect(result.incrementalStats).toMatchObject({
-              changedFiles: 1,
-              writeMode: 'incremental',
-            });
-          }
-          await runFullAnalysis(
-            coldRepo,
-            { ...OPTIONS, force: true, useParseCache: false },
-            CALLBACKS,
-          );
-          const cold = await readEdges(coldRepo, expectedCalls);
-          expect(await readEdges(repo, expectedCalls)).toEqual(cold);
-        }
-      }),
-    180_000,
-  );
+    const steps = [
+      [1, 4],
+      [2, 0],
+      [1, 4],
+    ] as const;
+    for (const [step, [count, expectedCalls]] of steps.entries()) {
+      for (const target of [repo, coldRepo])
+        await fs.writeFile(path.join(target, `left.${extension}`), left(count));
+      const result = await runFullAnalysis(repo, OPTIONS, CALLBACKS);
+      if (step > 0) {
+        expect(result.incrementalStats).toMatchObject({
+          changedFiles: 1,
+          writeMode: 'incremental',
+        });
+      }
+      await runFullAnalysis(coldRepo, { ...OPTIONS, force: true, useParseCache: false }, CALLBACKS);
+      const cold = await readEdges(coldRepo, expectedCalls);
+      expect(await readEdges(repo, expectedCalls)).toEqual(cold);
+    }
+  });
 }
 
 export function registerBudgetChange() {

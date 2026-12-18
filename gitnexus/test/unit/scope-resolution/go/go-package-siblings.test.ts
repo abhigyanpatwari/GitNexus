@@ -173,15 +173,20 @@ func work() {
 	_, _ = Shared, Hidden
 }
 func Shared() {}
+func Écho() {}
+func private() {}
 `,
       'pkg/a.go',
     );
     if (file === undefined) throw new Error('pkg/a.go did not parse');
     const exported = goScopeResolver.moduleExports?.(file);
-    expect([...(exported?.keys() ?? [])].sort()).toEqual(['Shared', 'work']);
+    expect(new Set(exported?.keys())).toEqual(new Set(['Shared', 'Écho']));
+    expect(exported?.has('work')).toBe(false);
     const shared = file.localDefs.filter((definition) => definition.qualifiedName === 'Shared');
     expect(exported?.get('Shared')).toBe(shared.at(-1));
-    expect(goScopeResolver.expandsWildcardTo?.(file.moduleScope, [file])).toEqual(['Shared']);
+    expect(new Set(goScopeResolver.expandsWildcardTo?.(file.moduleScope, [file]))).toEqual(
+      new Set(['Shared', 'Écho']),
+    );
   });
 
   it('do not hide a package-level declaration of the same name', () => {

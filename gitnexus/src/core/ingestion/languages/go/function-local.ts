@@ -1,5 +1,4 @@
 import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
-import { indexExportsByName } from 'gitnexus-shared';
 
 import { goTypeDeclarationKey } from './index-scalar.js';
 
@@ -39,9 +38,4 @@ function functionLocals(file: ParsedFile): ReadonlySet<string> {
  */
 export function isGoFunctionLocal(file: ParsedFile, def: SymbolDefinition): boolean {
   return functionLocals(file).has(goTypeDeclarationKey(def));
-}
-
-/** The definitions an import of `file` can bind by name: all but the function-local ones. */
-export function goModuleExports(file: ParsedFile): ReadonlyMap<string, SymbolDefinition> {
-  return indexExportsByName(file.localDefs.filter((def) => !isGoFunctionLocal(file, def)));
 }

@@ -1324,7 +1324,8 @@ function reachesNestedType(
  * type parameters (`get(): T` on `List<T>`), instantiate it from the
  * container spelling at the use site (`List<User>` → `User`). That is still
  * reading the subscript's return type — not peeling an argument off the
- * spelling while ignoring what the subscript produces (#4461).
+ * spelling while ignoring what the subscript produces (#4461). Return only
+ * substitutions so a concrete result keeps its own declaration scope.
  */
 function instantiateSubscriptReturn(
   returnSpelling: string | undefined,
@@ -1335,7 +1336,7 @@ function instantiateSubscriptReturn(
   const params = owner.typeParameters;
   const args =
     containerDeclared === undefined ? undefined : typeApplicationArguments(containerDeclared);
-  if (!params?.length || !args?.length) return returnSpelling;
+  if (!params?.length || !args?.length) return undefined;
   let nullable = '';
   let head = returnSpelling.trim();
   while (head.endsWith('?')) {
@@ -1343,9 +1344,9 @@ function instantiateSubscriptReturn(
     head = head.slice(0, -1).trim();
   }
   const slot = params.findIndex((parameter) => parameter.name === head);
-  if (slot < 0) return returnSpelling;
+  if (slot < 0) return undefined;
   const argument = args[slot]?.trim();
-  return argument ? argument + nullable : returnSpelling;
+  return argument ? argument + nullable : undefined;
 }
 
 /** Resolve every viable return where it was declared. Identical spellings
@@ -1392,36 +1393,46 @@ function subscriptElement(
           indexOrdinal: options.indexOrdinal,
         });
   if (options.resolveIndexedMember !== undefined && selected?.kind !== 'resolved') return undefined;
+  // The type argument belongs to the scope that supplied the container spelling.
+  // A concrete return belongs to the operator, even if the spelling is identical.
+  function resultType(spelling: string | undefined, scope: ScopeId | undefined) {
+    const substituted = instantiateSubscriptReturn(spelling, owner, containerDeclared);
+    if (substituted !== undefined) return { spelling: substituted, scope: declaredAt };
+    return spelling !== undefined && scope !== undefined ? { spelling, scope } : undefined;
+  }
   if (selected?.kind === 'resolved') {
     // Prefer an explicit resultType from the language's index resolver; otherwise
     // the selected declaration's return type (including extension `get` that is
     // not in `lookupOwnedMethods`). Instantiate owner type parameters from the
     // container spelling (`List<User>` + `get(): T` → `User`).
     const rawSpelling = selected.resultType?.spelling ?? selected.definition.returnType;
-    const spelling = instantiateSubscriptReturn(rawSpelling, owner, containerDeclared);
     const scope =
       selected.resultType?.scope ??
       (selected.definition.ownerId !== undefined
         ? index.classScopeByDefId.get(selected.definition.ownerId)?.id
         : undefined) ??
       index.classScopeByDefId.get(owner.nodeId)?.id;
-    if (spelling !== undefined && scope !== undefined) {
-      return resolveIndexedResult(spelling, scope, scopes, index, options.indexedTypeVisible);
+    const type = resultType(rawSpelling, scope);
+    if (type) {
+      return resolveIndexedResult(
+        type.spelling,
+        type.scope,
+        scopes,
+        index,
+        options.indexedTypeVisible,
+      );
     }
   }
   const results = members.map((declaration) => {
-    const resultSpelling = instantiateSubscriptReturn(
-      declaration.returnType,
-      owner,
-      containerDeclared,
-    );
     const scope =
       declaration.ownerId === undefined
         ? undefined
         : index.classScopeByDefId.get(declaration.ownerId)?.id;
-    return resultSpelling === undefined || scope === undefined
-      ? undefined
-      : resolveIndexedResult(resultSpelling, scope, scopes, index, options.indexedTypeVisible);
+    const type = resultType(declaration.returnType, scope);
+    return (
+      type &&
+      resolveIndexedResult(type.spelling, type.scope, scopes, index, options.indexedTypeVisible)
+    );
   });
   const first = results[0];
   if (

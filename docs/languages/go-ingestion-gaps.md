@@ -43,7 +43,10 @@ conventions that map `go-sqlite` to `sqlite` and `nats.go` to `nats` (#4640, #46
 An explicit alias takes precedence. Invalid inferred names are discarded.
 The [local name tests](../../gitnexus/tools/compiler-conformance/go/product/function-local-names.ts) compare call targets with
 `go/types` when a sibling file declares a local function with the same name as
-a package function (#4680). The [callback tests](../../gitnexus/tools/compiler-conformance/go/test/resolution/callable-value-flow.test.ts) check method parameters
+a package function (#4680). [Import visibility tests](../../gitnexus/test/unit/scope-resolution/go/go-package-siblings.test.ts)
+keep unexported names available to package siblings. Dot imports require a
+Unicode uppercase initial and exclude names declared inside functions.
+The [callback tests](../../gitnexus/tools/compiler-conformance/go/test/resolution/callable-value-flow.test.ts) check method parameters
 and multi-value assignments by position.
 
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/go/).

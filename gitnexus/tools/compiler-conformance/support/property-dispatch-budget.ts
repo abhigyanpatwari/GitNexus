@@ -18,7 +18,7 @@ function dispatchTargets(edges: ReturnType<typeof getRelationships>, reason = 'p
   return edges
     .filter((edge) => edge.rel.reason === reason)
     .map((edge) => edge.target)
-    .sort();
+    .sort((a, b) => a.localeCompare(b));
 }
 
 interface BudgetFixture {
@@ -90,34 +90,35 @@ export function callResolved() { service.run(); }
   }
 }
 
+export async function assertWholeKeyDrop(extension: 'ts' | 'js') {
+  // Three member calls and two registrations produce six candidate pairs.
+  const { calls, uses, records } = await analyze('5', { extension });
+  expect(dispatchTargets(calls)).toEqual(['other']);
+  expect(dispatchTargets(calls, 'callable-value-flow')).toEqual([]);
+  expect(
+    calls.filter((edge) => edge.source === 'callPlain' && edge.target === 'stable'),
+  ).toHaveLength(1);
+  // This call shares the dropped key but already has a precise namespace target.
+  expect(calls.filter((edge) => edge.source === 'callResolved').map((edge) => edge.target)).toEqual(
+    ['run'],
+  );
+  expect(dispatchTargets(uses, 'scope-resolution: value-ref')).toEqual([
+    'first',
+    'other',
+    'second',
+  ]);
+  expect(records).toContainEqual(
+    expect.objectContaining({
+      skippedKeys: 1,
+      skippedKeyNames: ['run'],
+      skippedEdgePairs: 6,
+      edgeBudget: 5,
+    }),
+  );
+}
+
 export function registerPropertyDispatchBudgetTests(extension: 'ts' | 'js') {
   afterEach(restoreEnv);
-  it(`drops a whole over-budget key without affecting other calls (${extension})`, async () => {
-    // Three member calls and two registrations produce six candidate pairs.
-    const { calls, uses, records } = await analyze('5', { extension });
-    expect(dispatchTargets(calls)).toEqual(['other']);
-    expect(dispatchTargets(calls, 'callable-value-flow')).toEqual([]);
-    expect(
-      calls.filter((edge) => edge.source === 'callPlain' && edge.target === 'stable'),
-    ).toHaveLength(1);
-    // This call shares the dropped key but already has a precise namespace target.
-    expect(
-      calls.filter((edge) => edge.source === 'callResolved').map((edge) => edge.target),
-    ).toEqual(['run']);
-    expect(dispatchTargets(uses, 'scope-resolution: value-ref')).toEqual([
-      'first',
-      'other',
-      'second',
-    ]);
-    expect(records).toContainEqual(
-      expect.objectContaining({
-        skippedKeys: 1,
-        skippedKeyNames: ['run'],
-        skippedEdgePairs: 6,
-        edgeBudget: 5,
-      }),
-    );
-  }, 60_000);
   it('charges a shared key only for targets on each receiver and preserves unrelated calls', async () => {
     const owned = {
       [`src/owned.${extension}`]: `
@@ -162,6 +163,21 @@ export function invoke() { one.act(); }
 
 export function registerDispatchBudgetCases() {
   const allTargets = ['first', 'first', 'first', 'other', 'second', 'second', 'second'];
+  it('reports a registration overflow with no eligible call sites', async () => {
+    const registrations = Array.from(
+      { length: 33 },
+      (_, i) => `export function f${i}() {}\nexport const table${i} = { unused: f${i} };\n`,
+    ).join('');
+    const { records } = await analyze('100', { files: { 'src/unused.ts': registrations } });
+    expect(records).toContainEqual(
+      expect.objectContaining({
+        msg: 'property-dispatch: registrations exceeded the fan-out limit without eligible calls',
+        skippedKeyNames: ['unused'],
+        skippedEdgePairs: 0,
+      }),
+    );
+  }, 60_000);
+
   it('allows a one-pair key at the minimum positive budget', async () => {
     const { calls, records } = await analyze('1');
     expect(dispatchTargets(calls)).toEqual(['other']);

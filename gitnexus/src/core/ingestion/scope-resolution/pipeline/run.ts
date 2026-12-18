@@ -2395,9 +2395,8 @@ export function runScopeResolution(
         recordHandledPropertyCall,
       );
   if (propertyDispatch.skippedKeys > 0) {
-    // Never drop dispatch coverage silently: a key exceeding either cap
-    // means member calls through that key get no synthesized
-    // CALLS — the #2437 false-safe gap reappears for exactly those keys.
+    // A registration set can exceed the cap even when nobody calls the key.
+    // Only a dropped candidate pair means dispatch coverage was lost (#2437).
     logger.warn(
       {
         lang: provider.language,
@@ -2407,7 +2406,9 @@ export function runScopeResolution(
         fanoutCap: MAX_PROPERTY_DISPATCH_FANOUT,
         edgeBudget: propertyDispatchBudget() ?? undefined,
       },
-      'property-dispatch: omitted candidate calls over the fan-out or per-key limit',
+      propertyDispatch.skippedEdgePairs > 0
+        ? 'property-dispatch: omitted candidate calls over the fan-out or per-key limit'
+        : 'property-dispatch: registrations exceeded the fan-out limit without eligible calls',
     );
   }
   probeEmit('property-dispatch-end');

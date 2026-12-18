@@ -319,6 +319,22 @@ describe('solution-style configs (#4613)', () => {
     );
   });
 
+  it('matches an explicit filename below a wildcard directory in a referenced project', async () => {
+    const index = await loadTsconfigIndex(
+      repo({
+        ...viteLayout,
+        'tsconfig.app.json': JSON.stringify({
+          compilerOptions: { paths: { '@/*': ['./src/*'] } },
+          include: ['src/*/entry.ts'],
+        }),
+      }),
+    );
+    const select = (file: string) => projectTsconfigFor(index, file, sameResolutionOptions);
+    expect(select('src/pkg/entry.ts')?.paths.map((mapping) => mapping.pattern)).toEqual(['@/*']);
+    expect(select('src/pkg/other.ts')?.files).toEqual([]);
+    expect(select('src/pkg/nested/entry.ts')?.files).toEqual([]);
+  });
+
   it('keeps the solution config for a file no referenced project includes', async () => {
     const index = await loadTsconfigIndex(repo(viteLayout));
 

@@ -115,23 +115,7 @@ export function indexSwiftOverloadTypeFacts(
   const qualified: (readonly [string, string])[] = [];
   const imports = new Map<string, string>();
   const hidden = new Set<string>();
-  const declares = (type: string, name: string): void => {
-    const types = declaring.get(name);
-    if (types === undefined) declaring.set(name, new Set([type]));
-    else types.add(type);
-  };
-  for (const file of parsedFiles) {
-    const facts = (
-      file.captureSideChannel as { overloadTypes?: SwiftOverloadTypeFacts } | undefined
-    )?.overloadTypes;
-    if (facts === undefined || facts.macros) {
-      typeIndexes.set(indexes, null);
-      return;
-    }
-    files.set(file.filePath, facts);
-    const source = fileContents.get(file.filePath) ?? '';
-    const lines = source.includes('#') ? swiftUnavailableLines(source) : new Set<number>();
-    if (lines.size > 0) conditional.set(file.filePath, lines);
+  function recordNominals(facts: SwiftOverloadTypeFacts, lines: ReadonlySet<number>) {
     for (const [name, count] of facts.names) counts.set(name, (counts.get(name) ?? 0) + count);
     for (const name of facts.global) global.add(name);
     for (const nominal of facts.nominals) {
@@ -143,6 +127,9 @@ export function indexSwiftOverloadTypeFacts(
       if (facts.incomplete || lines.has(nominal.line)) open.add(nominal.name);
       else if (!nominals.has(nominal.name)) nominals.set(nominal.name, nominal);
     }
+  }
+
+  function recordExtensions(facts: SwiftOverloadTypeFacts) {
     for (const [name, ...inherits] of facts.extensions) {
       if (name === undefined) continue;
       extended.add(name);
@@ -151,21 +138,6 @@ export function indexSwiftOverloadTypeFacts(
       else known.push(...inherits);
       if (facts.incomplete) open.add(name);
     }
-    for (const [type, ...names] of facts.methods) {
-      if (type === undefined) continue;
-      tally(methods, type, names);
-      for (const name of names) declares(type, name);
-    }
-    for (const [type, ...names] of facts.statics)
-      if (type !== undefined) tally(statics, type, names);
-    for (const [type, ...names] of facts.fields) {
-      if (type === undefined) continue;
-      tally(fields, type, names);
-      for (const name of names) declares(type, name);
-    }
-    qualified.push(...(facts.qualified ?? []));
-    imports.set(file.filePath, facts.imports.join('\n'));
-    for (const name of facts.hidden ?? []) hidden.add(name);
     for (const [alias, ...targets] of facts.aliases) {
       if (alias === undefined) continue;
       const known = aliases.get(alias) ?? new Set<string>();
@@ -173,26 +145,79 @@ export function indexSwiftOverloadTypeFacts(
       aliases.set(alias, known);
     }
     for (const name of facts.hiddenAliases ?? []) hiddenAliases.add(name);
+  }
+
+  function recordMembers(
+    groups: readonly (readonly string[])[],
+    totals: Map<string, Map<string, number>>,
+  ) {
+    for (const [type, ...names] of groups) {
+      if (type === undefined) continue;
+      tally(totals, type, names);
+      for (const name of names) {
+        const types = declaring.get(name);
+        if (types === undefined) declaring.set(name, new Set([type]));
+        else types.add(type);
+      }
+    }
+  }
+
+  function recordFile(filePath: string, facts: SwiftOverloadTypeFacts) {
+    files.set(filePath, facts);
+    const source = fileContents.get(filePath) ?? '';
+    const lines = source.includes('#') ? swiftUnavailableLines(source) : new Set<number>();
+    if (lines.size > 0) conditional.set(filePath, lines);
+    recordNominals(facts, lines);
+    recordExtensions(facts);
+    recordMembers(facts.methods, methods);
+    // The full method list already records the declaring type of each static.
+    for (const [type, ...names] of facts.statics)
+      if (type !== undefined) tally(statics, type, names);
+    recordMembers(facts.fields, fields);
+    qualified.push(...(facts.qualified ?? []));
+    imports.set(filePath, facts.imports.join('\n'));
+    for (const name of facts.hidden ?? []) hidden.add(name);
     for (const name of facts.failable) failable.add(name);
     for (const name of facts.open) open.add(name);
   }
-  // A qualified name is read by its last component, which is the project's
-  // type only when the first names one type of the project, module-wide; a
-  // module name (`Swift.Sequence`) can lead to a type the facts do not see.
-  for (const [qualifier, type] of qualified)
-    if (!global.has(qualifier) || counts.get(qualifier) !== 1 || !nominals.has(qualifier))
-      open.add(type);
-  for (const name of extended) {
-    // An extension of an alias extends what the alias stands for.
-    if (aliases.has(name)) for (const target of aliasedTypes(aliases, name)) open.add(target);
-    else if (hiddenAliases.has(name) && !nominals.has(name)) {
+
+  function openAliasTargets(name: string) {
+    for (const target of aliasedTypes(aliases, name)) open.add(target);
+  }
+
+  function markOpenTypes(): boolean {
+    // A qualified name is read by its last component, which is the project's
+    // type only when the first names one type of the project, module-wide; a
+    // module name (`Swift.Sequence`) can lead to a type the facts do not see.
+    for (const [qualifier, type] of qualified)
+      if (!global.has(qualifier) || counts.get(qualifier) !== 1 || !nominals.has(qualifier))
+        open.add(type);
+    for (const name of extended) {
+      // An extension of an alias extends what the alias stands for.
+      if (aliases.has(name)) openAliasTargets(name);
+      else if (hiddenAliases.has(name) && !nominals.has(name)) {
+        return false;
+      }
+    }
+    // A file that does not parse may extend a type through an alias it names.
+    for (const alias of aliases.keys()) if (hidden.has(alias)) openAliasTargets(alias);
+    return true;
+  }
+
+  for (const file of parsedFiles) {
+    const facts = (
+      file.captureSideChannel as { overloadTypes?: SwiftOverloadTypeFacts } | undefined
+    )?.overloadTypes;
+    if (facts === undefined || facts.macros) {
       typeIndexes.set(indexes, null);
       return;
     }
+    recordFile(file.filePath, facts);
   }
-  // A file that does not parse may extend a type through an alias it names.
-  for (const alias of aliases.keys())
-    if (hidden.has(alias)) for (const target of aliasedTypes(aliases, alias)) open.add(target);
+  if (!markOpenTypes()) {
+    typeIndexes.set(indexes, null);
+    return;
+  }
   typeIndexes.set(indexes, {
     files,
     counts,
@@ -387,6 +412,22 @@ function reachedBeforeMembers(
 const isConditional = (index: SwiftTypeIndex, filePath: string, line: number): boolean =>
   index.conditional.get(filePath)?.has(line) ?? false;
 
+/** A local, stored property or global selected by ordinary name lookup. */
+function propertyValue(
+  index: SwiftTypeIndex,
+  claim: NameClaimResult,
+  name: string,
+): SwiftValueFact | undefined {
+  const def = claim.bindings.length === 1 ? claim.bindings[0]?.def : undefined;
+  const range = def?.declarationRange;
+  if (def?.type !== 'Property' || range === undefined) return undefined;
+  if (isConditional(index, def.filePath, range.startLine)) return undefined;
+  const value = index.files.get(def.filePath)?.values[
+    swiftPositionKey(range.startLine, range.startCol)
+  ];
+  return value?.name === name ? value : undefined;
+}
+
 /** How the value a claim selected was declared, read from the declaration itself. */
 function declaredValue(
   index: SwiftTypeIndex,
@@ -394,17 +435,7 @@ function declaredValue(
   scope: Scope,
   name: string,
 ): SwiftValueFact | undefined {
-  if (claim.status === 'resolved') {
-    // A local, a stored property or a global.
-    const def = claim.bindings.length === 1 ? claim.bindings[0]?.def : undefined;
-    const range = def?.declarationRange;
-    if (def?.type !== 'Property' || range === undefined) return undefined;
-    if (isConditional(index, def.filePath, range.startLine)) return undefined;
-    const value = index.files.get(def.filePath)?.values[
-      swiftPositionKey(range.startLine, range.startCol)
-    ];
-    return value?.name === name ? value : undefined;
-  }
+  if (claim.status === 'resolved') return propertyValue(index, claim, name);
   if (claim.status !== 'blocked' || claim.bindings.length > 0 || claim.claims.length > 0)
     return undefined;
   if (isConditional(index, scope.filePath, scope.range.startLine)) return undefined;
@@ -462,6 +493,29 @@ function findsOnlyMember(index: SwiftTypeIndex, owner: string, name: string): bo
   return true;
 }
 
+/** Check the source binding count and lexical extent of a local against the scope lookup. */
+function visibleAtCall(
+  { call, site, file }: CallContext,
+  claim: NameClaimResult,
+  scope: Scope,
+  value: SwiftValueFact,
+  bound: number,
+): boolean {
+  const { region } = call;
+  if (region === undefined) return false;
+  const resolved = claim.status === 'resolved' ? claim.bindings[0]?.def : undefined;
+  const at = claim.status === 'resolved' ? resolved?.declarationRange : scope.range;
+  if (at === undefined) return false;
+  // A declaration in another file lies outside the one that holds the call.
+  const sameFile = (resolved?.filePath ?? scope.filePath) === file;
+  const inside = sameFile && within(region, at.startLine, at.startCol);
+  if (bound !== (inside ? 1 : 0)) return false;
+  return (
+    value.visible === undefined ||
+    (sameFile && within(value.visible, site.atRange.startLine, site.atRange.startCol))
+  );
+}
+
 /**
  * The type of the value a name refers to at a call, read from its written
  * declaration. The scope model does not see every binding form (closure
@@ -473,13 +527,14 @@ function findsOnlyMember(index: SwiftTypeIndex, owner: string, name: string): bo
  * declare, so a member must be the only one of its name that lookup meets.
  */
 function valueType(
-  { index, call, site, file, indexes }: CallContext,
+  context: CallContext,
   fact: SwiftArgumentFact | undefined,
 ): KnownType | undefined {
+  const { index, site, indexes } = context;
   const name = fact?.name;
   const bound = fact?.bound;
-  const { region } = call;
-  if (name === undefined || bound === undefined || region === undefined) return undefined;
+  if (name === undefined || bound === undefined || context.call.region === undefined)
+    return undefined;
   if (isImplicitValue(name)) return undefined;
   const claim = lookupNameClaim(site.inScope, name, indexes, {
     purpose: 'value',
@@ -494,19 +549,7 @@ function valueType(
   // A member of the type whose body holds the call.
   if (scope.kind === 'Class' && (value.in === undefined || !findsOnlyMember(index, value.in, name)))
     return undefined;
-  const resolved = claim.status === 'resolved' ? claim.bindings[0]?.def : undefined;
-  const at = claim.status === 'resolved' ? resolved?.declarationRange : scope.range;
-  if (at === undefined) return undefined;
-  // A declaration in another file lies outside the one that holds the call.
-  const sameFile = (resolved?.filePath ?? scope.filePath) === file;
-  const inside = sameFile && within(region, at.startLine, at.startCol);
-  if (bound !== (inside ? 1 : 0)) return undefined;
-  const { visible } = value;
-  if (
-    visible !== undefined &&
-    !(sameFile && within(visible, site.atRange.startLine, site.atRange.startCol))
-  )
-    return undefined;
+  if (!visibleAtCall(context, claim, scope, value, bound)) return undefined;
   // The written declaration must agree with the scope model's type fact.
   if (value.constructs !== undefined) {
     if (typeBinding.rawName !== value.constructs) return undefined;
@@ -667,6 +710,81 @@ function hasOwnNode(
   );
 }
 
+interface SwiftOverloadSet {
+  readonly candidates: readonly SymbolDefinition[];
+  readonly declared: readonly SymbolDefinition[];
+  readonly inaccessible: readonly SymbolDefinition[];
+}
+
+/** All declarations must be accounted for and only parameter types can affect ranking. */
+function comparableDeclarations(
+  { index, call, file, site }: CallContext,
+  { candidates, declared, inaccessible }: SwiftOverloadSet,
+  receiver: KnownType & { readonly isType: boolean },
+): SwiftDeclarationFact[] | undefined {
+  const declarations = candidates.map((candidate) => declarationOf(index, candidate));
+  const ranked: SwiftDeclarationFact[] = [];
+  for (const declaration of declarations) {
+    if (!rankedByTypes(index, declaration, call.args.length)) return undefined;
+    ranked.push(declaration);
+  }
+  const [first] = ranked;
+  const methodOwner = first?.owner;
+  if (
+    first === undefined ||
+    methodOwner === undefined ||
+    !isStableSpelling(index, first.result) ||
+    ranked.some(
+      (declaration, i) =>
+        declaration.owner !== methodOwner ||
+        declaration.result !== first.result ||
+        (declaration.isStatic === true) !== receiver.isType ||
+        declaration.mutating !== first.mutating ||
+        declaration.throws !== first.throws ||
+        // Only the owner's body and its extensions in that file see a
+        // `private` member.
+        (declaration.private === true &&
+          (candidates[i]?.filePath !== file || call.in !== methodOwner)),
+    )
+  )
+    return undefined;
+  if (
+    index.methods.get(methodOwner)?.get(site.name) !== declared.length ||
+    // A type-name receiver can also name an instance method, curried.
+    (receiver.isType && index.statics.get(methodOwner)?.get(site.name) !== declared.length) ||
+    !findsOnlyOwnMethods(index, receiver.name, methodOwner, site.name, inaccessible)
+  )
+    return undefined;
+  const imports = new Set(candidates.map((candidate) => index.imports.get(candidate.filePath)));
+  if (imports.size !== 1) return undefined;
+  return ranked;
+}
+
+/** An unknown argument is harmless only when all overloads require the same stable spelling. */
+function comparableArguments(
+  context: CallContext,
+  ranked: readonly SwiftDeclarationFact[],
+  inModule: (file: string) => boolean,
+): (KnownType | undefined)[] | undefined {
+  const { call, index } = context;
+  const known = call.args.map((arg) => argumentType(context, arg));
+  if (known.every((type) => type === undefined)) return undefined;
+  for (const [slot, type] of known.entries()) {
+    if (type !== undefined) {
+      if (!inModule(type.file)) return undefined;
+      continue;
+    }
+    const spelling = ranked[0]?.types[slot];
+    if (
+      spelling === undefined ||
+      ranked.some((declaration) => declaration.types[slot] !== spelling)
+    )
+      return undefined;
+    if (!isStableSpelling(index, spelling)) return undefined;
+  }
+  return known;
+}
+
 /**
  * Pick one of several same-arity, same-label member overloads (#4571) when
  * the arguments' written types match one overload's parameter types exactly.
@@ -709,14 +827,13 @@ function hasOwnNode(
  */
 export function selectSwiftOverloadByWrittenTypes(
   owner: SymbolDefinition,
-  candidates: readonly SymbolDefinition[],
-  declared: readonly SymbolDefinition[],
+  overloads: SwiftOverloadSet,
   site: ReferenceSite,
   caller: Scope,
   labels: readonly string[],
   indexes: ScopeResolutionIndexes,
-  inaccessible: readonly SymbolDefinition[],
 ): SymbolDefinition | undefined {
+  const { candidates, declared } = overloads;
   const index = typeIndexes.get(indexes);
   if (index == null || candidates.length < 2) return undefined;
   const call = index.files.get(caller.filePath)?.calls[swiftRangeKey(site.atRange)];
@@ -735,56 +852,10 @@ export function selectSwiftOverloadByWrittenTypes(
     !isClosed(index, receiver.name)
   )
     return undefined;
-  const declarations = candidates.map((candidate) => declarationOf(index, candidate));
-  const ranked: SwiftDeclarationFact[] = [];
-  for (const declaration of declarations) {
-    if (!rankedByTypes(index, declaration, call.args.length)) return undefined;
-    ranked.push(declaration);
-  }
-  const [first] = ranked;
-  const methodOwner = first?.owner;
-  if (
-    first === undefined ||
-    methodOwner === undefined ||
-    !isStableSpelling(index, first.result) ||
-    ranked.some(
-      (declaration, i) =>
-        declaration.owner !== methodOwner ||
-        declaration.result !== first.result ||
-        (declaration.isStatic === true) !== receiver.isType ||
-        declaration.mutating !== first.mutating ||
-        declaration.throws !== first.throws ||
-        // Only the owner's body and its extensions in that file see a
-        // `private` member.
-        (declaration.private === true &&
-          (candidates[i]?.filePath !== file || call.in !== methodOwner)),
-    )
-  )
-    return undefined;
-  if (
-    index.methods.get(methodOwner)?.get(site.name) !== declared.length ||
-    // A type-name receiver can also name an instance method, curried.
-    (receiver.isType && index.statics.get(methodOwner)?.get(site.name) !== declared.length) ||
-    !findsOnlyOwnMethods(index, receiver.name, methodOwner, site.name, inaccessible)
-  )
-    return undefined;
-  const imports = new Set(candidates.map((candidate) => index.imports.get(candidate.filePath)));
-  if (imports.size !== 1) return undefined;
-  const known = call.args.map((arg) => argumentType(context, arg));
-  if (known.every((type) => type === undefined)) return undefined;
-  for (const [slot, type] of known.entries()) {
-    if (type !== undefined) {
-      if (!inModule(type.file)) return undefined;
-      continue;
-    }
-    const spelling = first.types[slot];
-    if (
-      spelling === undefined ||
-      ranked.some((declaration) => declaration.types[slot] !== spelling)
-    )
-      return undefined;
-    if (!isStableSpelling(index, spelling)) return undefined;
-  }
+  const ranked = comparableDeclarations(context, overloads, receiver);
+  if (!ranked) return undefined;
+  const known = comparableArguments(context, ranked, inModule);
+  if (!known) return undefined;
   const matching = candidates.filter((candidate, i) =>
     known.every((type, slot) => {
       const spelling = ranked[i]?.types[slot];

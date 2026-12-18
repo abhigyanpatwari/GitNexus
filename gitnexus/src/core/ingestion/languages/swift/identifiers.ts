@@ -16,5 +16,6 @@ export const SWIFT_TYPE_IDENT = String.raw`[\p{ID_Start}_][\p{ID_Continue}]*`;
  */
 export function startsUppercase(name: string): boolean {
   const [first] = canonicalName(name);
-  return first !== undefined && first === first.toUpperCase() && first !== first.toLowerCase();
+  if (!first) return false;
+  return first === first.toUpperCase() && first !== first.toLowerCase();
 }

@@ -19,6 +19,7 @@ import {
   evaluateForTest,
   getRegistrySize,
 } from '../../../../src/core/ingestion/languages/cpp/constraint-filter.js';
+import { templateConstraintsIdTag } from '../../../../src/core/ingestion/utils/template-arguments.js';
 import type { ArityVerdict, ParameterTypeClass, SymbolDefinition } from 'gitnexus-shared';
 
 function templateConstraintsFor(src: string): CppConstraintPayload | undefined {
@@ -178,25 +179,76 @@ describe('extractCppTemplateConstraints — AST shapes', () => {
     expect(all.emptyPackNeedsSelection).toBe(true);
   });
 
-  it('F5 — a clause that names no predicate leaves the payload as it was', () => {
+  it('F5 — unsupported predicates distinguish overloads but ignore comments and spacing', () => {
+    const overloads = templateConstraintsOf(
+      `
+      template<class T> int probe(T value);
+      template<class T> int probe(T value) requires (sizeof(T) > 0);
+      template<class T> int probe(T value) requires (sizeof(T) > 1);
+      template<class T> int probe(T value) requires (sizeof(T) < 2);
+      template<class T> int probe(T value) requires requires { value.size(); };
+      template<class T> int probe(T value) requires requires { value.data(); };
+    `,
+      'probe',
+    );
+    expect(overloads[0].trailingClause).toBeUndefined();
+    const definition = templateConstraintsFor(`
+      template<class T> int probe(T value) requires ( sizeof ( T ) /* bytes */ > 0 ) { return 1; }
+    `);
+    expect(definition).toEqual(overloads[1]);
+    expect(new Set(overloads.map(templateConstraintsIdTag)).size).toBe(6);
+    for (const payload of overloads) {
+      expect(payload.expr).toEqual({ kind: 'unknown' });
+      expect(verdictFor(payload, 'int')).toBe('unknown');
+    }
+  });
+
+  it('F5 — mixed trailing terms preserve only the leading verdict', () => {
+    const [small, large] = templateConstraintsOf(
+      `
+      #include <type_traits>
+      template<class T> requires std::is_integral_v<T>
+      int pick(T) requires (std::is_floating_point_v<T> || (sizeof(T) <= 4));
+      template<class T> requires std::is_integral_v<T>
+      int pick(T) requires (std::is_floating_point_v<T> || (sizeof(T) > 4));
+    `,
+      'pick',
+    );
+    expect(templateConstraintsIdTag(small)).not.toBe(templateConstraintsIdTag(large));
+    const definition = templateConstraintsFor(`
+      template<class T> requires std::is_integral_v<T>
+      int pick(T) requires (/* small */ std::is_floating_point_v<T> || (sizeof (T) <= 4)) { return 1; }
+    `);
+    expect(definition).toEqual(small);
+    for (const payload of [small, large]) {
+      expect(payload.expr).toEqual(integral);
+      expect(payload.trailingClause).toMatchObject({
+        kind: 'or',
+        children: [floating, { kind: 'unknown' }],
+      });
+      expect(verdictFor(payload, 'int')).toBe('compatible');
+      expect(verdictFor(payload, 'double')).toBe('incompatible');
+    }
+  });
+
+  it('F5 — the trailing clause alone gives non-type templates an identity', () => {
     const source = `
       #include <type_traits>
-      template<class T> int probe(T value) requires requires { value.size(); };
-      template<class T> int plain(T value);
       template<int N> struct Fixed {
+        int plain();
         int raw() requires (N > 0);
         int range() requires ((N > 0) && !(N > 9));
         int get() requires std::is_integral_v<decltype(N)>;
         int some() requires ((N > 0) && std::is_integral_v<decltype(N)>);
       };
     `;
-    const [plain] = templateConstraintsOf(source, 'plain');
-    expect(templateConstraintsOf(source, 'probe')).toEqual([plain]);
-    // No type parameter, no predicate it can name: no payload, as before.
-    expect(templateConstraintsOf(source, 'raw')).toEqual([]);
-    expect(templateConstraintsOf(source, 'range')).toEqual([]);
-    // One named predicate is enough to keep the whole clause.
-    expect(templateConstraintsOf(source, 'some')[0].trailingClause).toEqual({
+    expect(templateConstraintsOf(source, 'plain')).toEqual([]);
+    const [raw] = templateConstraintsOf(source, 'raw');
+    const [range] = templateConstraintsOf(source, 'range');
+    expect(raw.trailingClause).toBeDefined();
+    expect(range.trailingClause).toBeDefined();
+    expect(templateConstraintsIdTag(raw)).not.toBe(templateConstraintsIdTag(range));
+    expect(templateConstraintsOf(source, 'some')[0].trailingClause).toMatchObject({
       kind: 'and',
       children: [{ kind: 'unknown' }, { ...integral, args: ['decltype(N)'] }],
     });

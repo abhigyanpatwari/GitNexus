@@ -36,6 +36,7 @@
  * The facts travel on the capture side channel, so worker runs and
  * parse-cache replays see the same facts.
  */
+import { compareCodeUnits } from '../../../../lib/utils.js';
 import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 import type { ParameterInfo } from '../../method-types.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -375,8 +376,12 @@ function isRankingModifier(modifier: SyntaxNode): boolean {
 
 /** The last component of a written type: `Outer.LogA` is `LogA`. */
 function lastTypeName(type: SyntaxNode | undefined): string | undefined {
-  const tail = type?.namedChildren.filter((child) => child.type === 'type_identifier').at(-1);
-  return tail === undefined ? undefined : canonicalName(tail.text);
+  const parts = type?.namedChildren ?? [];
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i];
+    if (part?.type === 'type_identifier') return canonicalName(part.text);
+  }
+  return undefined;
 }
 
 /** The first component of a qualified written type: `Swift.Sequence` has `Swift`. */
@@ -452,15 +457,17 @@ function withBindings(
 const isWeak = (node: SyntaxNode): boolean =>
   node.type === 'ownership_modifier' && node.text === 'weak';
 
-/** `let x: T = ...`, `var x: T` or `let x = T(...)`, with a single name, not
- *  `weak`, and no attribute that may be a macro. */
-function valueFact(
-  declaration: SyntaxNode,
-  context: string | undefined,
-  visible: SwiftValueFact['visible'],
-): SwiftValueFact | undefined {
+function obscuresValueType(child: SyntaxNode): boolean {
+  if (child.type === 'modifiers') {
+    return readAttributes(child).unseen || child.namedChildren.some(isWeak);
+  }
+  // Local declarations can have an attribute or ownership outside a modifiers node.
+  if (child.type === 'attribute') return !BUILT_IN_ATTRIBUTES.has(attributeName(child));
+  return isWeak(child);
+}
+
+function singleValueBinding(declaration: SyntaxNode) {
   let pattern: SyntaxNode | undefined;
-  let patterns = 0;
   let annotation: SyntaxNode | undefined;
   let value: SyntaxNode | undefined;
   let afterEquals = false;
@@ -470,33 +477,36 @@ function valueFact(
       value = child;
       afterEquals = false;
     }
+    if (obscuresValueType(child)) return undefined;
     switch (child.type) {
       case 'pattern':
-        patterns++;
+        if (pattern) return undefined;
         pattern = child;
         break;
       case 'type_annotation':
         annotation ??= child;
         break;
-      case 'modifiers':
-        if (readAttributes(child).unseen || child.namedChildren.some(isWeak)) return undefined;
-        break;
-      // A local's attribute or ownership, which no `modifiers` node holds.
-      case 'attribute':
-        if (!BUILT_IN_ATTRIBUTES.has(attributeName(child))) return undefined;
-        break;
-      case 'ownership_modifier':
-        if (isWeak(child)) return undefined;
-        break;
       case '=':
-        if (value === undefined) afterEquals = true;
+        afterEquals = value === undefined;
         break;
     }
   }
-  const names = patterns === 1 ? (pattern?.namedChildren ?? []) : [];
+  const names = pattern?.namedChildren ?? [];
   const [id] = names;
   if (names.length !== 1 || id?.type !== 'simple_identifier') return undefined;
-  const name = canonicalName(id.text);
+  return { name: canonicalName(id.text), annotation, value };
+}
+
+/** `let x: T = ...`, `var x: T` or `let x = T(...)`, with a single name, not
+ *  `weak`, and no attribute that may be a macro. */
+function valueFact(
+  declaration: SyntaxNode,
+  context: string | undefined,
+  visible: SwiftValueFact['visible'],
+): SwiftValueFact | undefined {
+  const binding = singleValueBinding(declaration);
+  if (!binding) return undefined;
+  const { name, annotation, value } = binding;
   const where = {
     ...(context === undefined ? {} : { in: context }),
     ...(visible === undefined ? {} : { visible }),
@@ -534,7 +544,7 @@ function readSignature(declaration: SyntaxNode): Signature {
         throws = child.text;
         break;
       case 'throws_clause':
-        throws = spaced(child.text).replace(/\s*([()])\s*/g, '$1');
+        throws = spaced(child.text).replace(/ ?([()]) ?/g, '$1');
         break;
       case 'type_parameters':
         typeParameters = true;
@@ -582,6 +592,21 @@ interface GraphMethod {
   readonly parameters: readonly Readonly<ParameterInfo>[];
 }
 
+function groupGraphMethods(methods: readonly GraphMethod[], suffixes: Record<string, string>) {
+  const groups = new Map<string, GraphMethod[]>();
+  for (const method of methods) {
+    if (method.parameters.some((parameter) => parameter.isVariadic)) {
+      suffixes[method.key] = '';
+      continue;
+    }
+    const tag = `${method.name}#${method.parameters.length}`;
+    const group = groups.get(tag);
+    if (group === undefined) groups.set(tag, [method]);
+    else group.push(method);
+  }
+  return groups.values();
+}
+
 /**
  * What the graph's node id for each method adds after its name, as the
  * shared id scheme (`typeTagForId`) builds it: a method with a variadic
@@ -593,18 +618,7 @@ function graphSuffixes(bodies: Iterable<readonly GraphMethod[]>): Record<string,
   const suffixes: Record<string, string> = {};
   const typeOf = (parameter: ParameterInfo): string | null => parameter.rawType ?? parameter.type;
   for (const methods of bodies) {
-    const groups = new Map<string, GraphMethod[]>();
-    for (const method of methods) {
-      if (method.parameters.some((parameter) => parameter.isVariadic)) {
-        suffixes[method.key] = '';
-        continue;
-      }
-      const tag = `${method.name}#${method.parameters.length}`;
-      const group = groups.get(tag);
-      if (group === undefined) groups.set(tag, [method]);
-      else group.push(method);
-    }
-    for (const group of groups.values()) {
+    for (const group of groupGraphMethods(methods, suffixes)) {
       const typed =
         group.length > 1 &&
         group.every((method) => method.parameters.every((parameter) => typeOf(parameter) !== null));
@@ -615,6 +629,47 @@ function graphSuffixes(bodies: Iterable<readonly GraphMethod[]>): Record<string,
     }
   }
   return suffixes;
+}
+
+function typeHeader(node: SyntaxNode, frame: Frame | undefined) {
+  const protocol = node.type === 'protocol_declaration';
+  const kind = protocol ? 'protocol' : (node.childForFieldName('declaration_kind')?.text ?? '');
+  let generic = frame?.generic ?? false;
+  let constrained = false;
+  let ranked = false;
+  let unseen = false;
+  let extended: SyntaxNode | undefined;
+  const inherits: string[] = [];
+  const qualifiers: string[] = [];
+  for (const child of node.namedChildren) {
+    switch (child.type) {
+      case 'type_parameters':
+        if (!protocol) generic = true;
+        break;
+      case 'type_constraints':
+        constrained = true;
+        break;
+      case 'modifiers': {
+        const attrs = readAttributes(child);
+        ranked = attrs.ranked;
+        unseen = attrs.unseen || (protocol && unseen);
+        break;
+      }
+      case 'inheritance_specifier': {
+        const supertype = child.namedChildren.find((part) => part.type === 'user_type');
+        inherits.push(lastTypeName(supertype) ?? '');
+        const qualifier = typeQualifier(supertype);
+        if (qualifier !== undefined) qualifiers.push(qualifier);
+        break;
+      }
+      case 'user_type':
+        extended ??= child;
+        break;
+    }
+  }
+  // A protocol's where clause brings the constrained type's members into scope.
+  if (protocol && constrained) unseen = true;
+  return { kind, generic, constrained, ranked, unseen, extended, inherits, qualifiers };
 }
 
 export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts {
@@ -708,56 +763,34 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     else list.push(...names);
   };
 
+  function visitExtension(
+    header: ReturnType<typeof typeHeader>,
+    body: string,
+    opaque: boolean,
+  ): Frame {
+    const { extended, inherits, unseen, qualifiers, constrained, generic } = header;
+    const name = lastTypeName(extended);
+    if (name !== undefined) {
+      extensions.push([name, ...inherits]);
+      if (unseen) open.add(name);
+      const qualifier = typeQualifier(extended);
+      if (qualifier !== undefined) qualified.push([qualifier, name]);
+      for (const other of qualifiers) qualified.push([other, name]);
+    }
+    // A where clause brings the constrained type's members into scope.
+    const context = constrained ? '' : (name ?? '');
+    return { kind: 'type', name, body, context, generic, opaque };
+  }
+
   const visitType = (node: SyntaxNode, frame: Frame | undefined, parent: string): Frame => {
-    const kind = node.childForFieldName('declaration_kind')?.text ?? '';
-    let generic = frame?.generic ?? false;
-    let constrained = false;
-    let ranked = false;
-    let unseen = false;
-    let extended: SyntaxNode | undefined;
-    const inherits: string[] = [];
-    const qualifiers: string[] = [];
-    for (const child of node.namedChildren) {
-      switch (child.type) {
-        case 'type_parameters':
-          generic = true;
-          break;
-        case 'type_constraints':
-          constrained = true;
-          break;
-        case 'modifiers':
-          ({ ranked, unseen } = readAttributes(child));
-          break;
-        case 'inheritance_specifier': {
-          const supertype = child.namedChildren.find((part) => part.type === 'user_type');
-          inherits.push(lastTypeName(supertype) ?? '');
-          const qualifier = typeQualifier(supertype);
-          if (qualifier !== undefined) qualifiers.push(qualifier);
-          break;
-        }
-        case 'user_type':
-          extended ??= child;
-          break;
-      }
-    }
-    const opaque = frame?.kind === 'callable' || constrained || ranked;
-    const body = startKey(node);
-    if (kind === 'extension') {
-      const name = lastTypeName(extended);
-      if (name !== undefined) {
-        extensions.push([name, ...inherits]);
-        if (unseen) open.add(name);
-        const qualifier = typeQualifier(extended);
-        if (qualifier !== undefined) qualified.push([qualifier, name]);
-        for (const other of qualifiers) qualified.push([other, name]);
-      }
-      // A `where` clause brings what it constrains `Self` to into scope:
-      // that type's members and member types.
-      const context = constrained ? '' : (name ?? '');
-      return { kind: 'type', name, body, context, generic, opaque };
-    }
+    const header = typeHeader(node, frame);
+    const { kind, generic, constrained, ranked, unseen, inherits, qualifiers } = header;
+    const protocol = node.type === 'protocol_declaration';
+    const opaque = protocol || frame?.kind === 'callable' || constrained || ranked;
+    if (kind === 'extension') return visitExtension(header, startKey(node), opaque);
+    const body = protocol ? undefined : startKey(node);
     const nameNode = node.childForFieldName('name');
-    if (nameNode === null || !NOMINAL_KINDS.has(kind))
+    if (nameNode === null || (!protocol && !NOMINAL_KINDS.has(kind)))
       return { kind: 'type', context: '', generic, opaque: true };
     const name = canonicalName(nameNode.text);
     declare(name);
@@ -774,46 +807,6 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
       ...(inherits.length > 0 ? { inherits } : {}),
     });
     return { kind: 'type', name, body, context: name, generic, opaque };
-  };
-
-  const visitProtocol = (node: SyntaxNode, frame: Frame | undefined, parent: string): Frame => {
-    const nameNode = node.childForFieldName('name');
-    const name = nameNode === null ? undefined : canonicalName(nameNode.text);
-    const inherits: string[] = [];
-    const qualifiers: string[] = [];
-    let unseen = false;
-    for (const child of node.namedChildren) {
-      if (child.type === 'inheritance_specifier') {
-        const supertype = child.namedChildren.find((part) => part.type === 'user_type');
-        inherits.push(lastTypeName(supertype) ?? '');
-        const qualifier = typeQualifier(supertype);
-        if (qualifier !== undefined) qualifiers.push(qualifier);
-      } else if (child.type === 'modifiers') unseen ||= readAttributes(child).unseen;
-      // `where Self: T` brings T's members and member types into scope.
-      else if (child.type === 'type_constraints') unseen = true;
-    }
-    if (name !== undefined) {
-      declare(name);
-      declareGlobal(node, parent, name);
-      addFields(frame, parent, [name]);
-      if (unseen) open.add(name);
-      for (const qualifier of qualifiers) qualified.push([qualifier, name]);
-      nominals.push({
-        name,
-        kind: 'protocol',
-        line: node.startPosition.row + 1,
-        ...(frame?.generic ? { generic: true as const } : {}),
-        ...(frame?.context === undefined ? {} : { outer: frame.context }),
-        ...(inherits.length > 0 ? { inherits } : {}),
-      });
-    }
-    return {
-      kind: 'type',
-      name,
-      context: name ?? '',
-      generic: frame?.generic ?? false,
-      opaque: true,
-    };
   };
 
   const visitAlias = (node: SyntaxNode, frame: Frame | undefined, parent: string): void => {
@@ -834,7 +827,7 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     declare(alias);
     declareGlobal(node, parent, alias);
     addFields(frame, parent, [alias]);
-    aliases.push([alias, ...[...targets].sort()]);
+    aliases.push([alias, ...[...targets].sort(compareCodeUnits)]);
   };
 
   const recordDeclaration = (
@@ -906,10 +899,9 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
   const offset = root.startIndex;
   const cursor = root.walk();
   const startsUpper = (): boolean => {
-    let at = cursor.startIndex - offset;
-    let code = source.charCodeAt(at);
-    if (code === 0x60) code = source.charCodeAt(++at);
-    if (code < 0x80) return code >= 0x41 && code <= 0x5a;
+    const at = cursor.startIndex - offset;
+    const code = source.codePointAt(source[at] === '`' ? at + 1 : at);
+    if (code !== undefined && code < 0x80) return code >= 0x41 && code <= 0x5a;
     return startsUppercase(canonicalName(cursor.nodeText));
   };
   const frames: (Frame | undefined)[] = [];
@@ -917,10 +909,8 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
   // Where each block being walked ends, by the depth of its `statements`.
   const blockEnds: (readonly [number, number] | undefined)[] = [];
   let depth = 0;
-  for (;;) {
-    const type = cursor.nodeType;
-    const frame = depth === 0 ? undefined : frames[depth - 1];
-    const parent = depth === 0 ? '' : (types[depth - 1] ?? '');
+
+  function updateRegions(type: string, parent: string) {
     if (errorDepth >= depth) errorDepth = -1;
     if (headerDepth >= depth) headerDepth = -1;
     if (regionDepth >= depth) {
@@ -945,204 +935,244 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
       };
       regionDepth = depth;
     }
-    let inner = frame;
-    if (!cursor.nodeIsNamed) {
-      // A keyword or punctuation.
-    } else if (type === 'simple_identifier') {
-      if (!REFERENCE_PARENTS.has(parent) && startsUpper()) declare(canonicalName(cursor.nodeText));
-      if (region !== undefined && !NON_BINDING_PARENTS.has(parent)) {
-        const name = canonicalName(cursor.nodeText);
-        region.bindings.set(name, (region.bindings.get(name) ?? 0) + 1);
+  }
+
+  function recordBinding(target: Region, name: string) {
+    target.bindings.set(name, (target.bindings.get(name) ?? 0) + 1);
+  }
+
+  function visitIdentifier(parent: string) {
+    if (!REFERENCE_PARENTS.has(parent) && startsUpper()) declare(canonicalName(cursor.nodeText));
+    if (region && !NON_BINDING_PARENTS.has(parent))
+      recordBinding(region, canonicalName(cursor.nodeText));
+    if (incomplete) hidden.add(canonicalName(cursor.nodeText));
+  }
+
+  function visitError(node: SyntaxNode) {
+    if (errorDepth >= 0) return;
+    errorDepth = depth;
+    // A declaration the parser could not read may hide any of these
+    // names, and a typealias among them may stand for any type.
+    const hidesAlias = node.text.includes('typealias');
+    for (const id of node.descendantsOfType(['type_identifier', 'simple_identifier'])) {
+      const name = canonicalName(id.text);
+      count(name);
+      if (hidesAlias) hiddenAliases.add(name);
+    }
+  }
+
+  function visitMacro(node: SyntaxNode, frame: Frame | undefined, parent: string) {
+    const name = node.namedChildren.find((child) => child.type === 'simple_identifier');
+    if (DECLARING_NOTHING.has(name?.text ?? '')) return;
+    if (parent === 'source_file') macros = true;
+    else if (TYPE_BODIES.has(parent)) markOpen(frame);
+    else if (parent === 'statements') localMacros = true;
+  }
+
+  function visitProperty(node: SyntaxNode, frame: Frame | undefined, parent: string) {
+    addFields(
+      frame,
+      parent,
+      node.namedChildren
+        .filter((child) => child.type === 'pattern')
+        .flatMap((pattern) => pattern.descendantsOfType('simple_identifier'))
+        .map((id) => canonicalName(id.text)),
+    );
+    if (incomplete) return;
+    // Every block's declarations sit in its `statements`; the scope
+    // model reaches them from the whole function, type body or file
+    // that holds the block. Outside a block, a declaration is a global
+    // or a member.
+    let visible: SwiftValueFact['visible'];
+    if (parent === 'statements') {
+      const end = blockEnds[depth - 1];
+      if (end === undefined) return;
+      const start = cursor.startPosition;
+      visible = [start.row + 1, start.column, end[0], end[1]];
+    } else if (parent !== 'source_file' && !MEMBER_BODIES.has(parent)) return;
+    const fact = valueFact(node, frame?.context, visible);
+    if (fact !== undefined) {
+      values[startKey(node)] = fact;
+      shadows[endKey(node)] = fact;
+    }
+  }
+
+  // tree-sitter reads `var x = T() { willSet(old) { ... } }` as a
+  // call of `T()` with a trailing closure, so the name an observer
+  // or setter binds can look like an argument.
+  function recordAccessorBindings(node: SyntaxNode, target: Region) {
+    const [callee, suffix] = node.namedChildren;
+    if (
+      callee?.type !== 'simple_identifier' ||
+      !ACCESSOR_KEYWORDS.has(callee.text) ||
+      suffix?.type !== 'call_suffix'
+    )
+      return;
+    for (const args of suffix.namedChildren) {
+      if (args.type !== 'value_arguments') continue;
+      for (const arg of args.namedChildren) {
+        for (const id of arg.namedChildren)
+          if (id.type === 'simple_identifier') recordBinding(target, canonicalName(id.text));
       }
-      if (incomplete) hidden.add(canonicalName(cursor.nodeText));
+    }
+  }
+
+  function visitCall(node: SyntaxNode, frame: Frame | undefined) {
+    if (incomplete) return;
+    if (region) recordAccessorBindings(node, region);
+    // A default argument, read outside the declaration.
+    if (headerDepth >= 0) return;
+    const call = memberCall(node);
+    if (call !== undefined)
+      pending.push({
+        ...call,
+        key: swiftRangeKey({
+          startLine: node.startPosition.row + 1,
+          startCol: node.startPosition.column,
+          endLine: node.endPosition.row + 1,
+          endCol: node.endPosition.column,
+        }),
+        ...(frame?.context === undefined ? {} : { in: frame.context }),
+        ...(region === undefined ? {} : { region }),
+      });
+  }
+
+  function visitDeclaration(
+    type: string,
+    frame: Frame | undefined,
+    parent: string,
+  ): Frame | undefined {
+    const node = cursor.currentNode;
+    switch (type) {
+      case 'ERROR':
+        visitError(node);
+        break;
+      case 'attribute':
+        // On a member, an attribute that may be a macro can add members
+        // to the type whose body holds it.
+        if (
+          parent === 'modifiers' &&
+          depth >= 3 &&
+          TYPE_BODIES.has(types[depth - 3] ?? '') &&
+          !BUILT_IN_ATTRIBUTES.has(attributeName(node))
+        )
+          markOpen(frames[depth - 3]);
+        break;
+      case 'macro_invocation':
+        visitMacro(node, frame, parent);
+        break;
+      case 'import_declaration':
+        imports.push(spaced(node.text));
+        break;
+      case 'class_declaration':
+      case 'protocol_declaration':
+        return visitType(node, frame, parent);
+      case 'typealias_declaration':
+        visitAlias(node, frame, parent);
+        break;
+      case 'associatedtype_declaration':
+        declareNode(node.childForFieldName('name'));
+        break;
+      case 'type_parameter':
+        declareNode(node.namedChildren.find((child) => child.type === 'type_identifier'));
+        break;
+      case 'enum_entry':
+        addFields(
+          frame,
+          parent,
+          node.namedChildren
+            .filter((child) => child.type === 'simple_identifier')
+            .map((child) => canonicalName(child.text)),
+        );
+        break;
+      case 'property_declaration':
+        visitProperty(node, frame, parent);
+        break;
+      case 'function_declaration':
+      case 'protocol_function_declaration':
+      case 'init_declaration':
+        if (type === 'function_declaration') addMethod(frame, parent, node);
+        return visitCallable(node, frame, parent);
+      case 'lambda_literal':
+        return {
+          kind: 'callable',
+          context: frame?.context,
+          generic: frame?.generic ?? false,
+          opaque: true,
+        };
+      case 'call_expression':
+        visitCall(node, frame);
+        break;
+    }
+    return frame;
+  }
+
+  function visitNode(type: string, frame: Frame | undefined, parent: string): Frame | undefined {
+    if (!cursor.nodeIsNamed) return frame;
+    if (type === 'simple_identifier') {
+      visitIdentifier(parent);
     } else if (type === 'type_identifier') {
       if (incomplete) hidden.add(canonicalName(cursor.nodeText));
     } else if (type === 'statements') {
       const end = cursor.endPosition;
       blockEnds[depth] = [end.row + 1, end.column];
     } else if (READ.has(type)) {
-      const node = cursor.currentNode;
-      switch (type) {
-        case 'ERROR': {
-          if (errorDepth >= 0) break;
-          errorDepth = depth;
-          // A declaration the parser could not read may hide any of these
-          // names, and a typealias among them may stand for any type.
-          const hidesAlias = node.text.includes('typealias');
-          for (const id of node.descendantsOfType(['type_identifier', 'simple_identifier'])) {
-            const name = canonicalName(id.text);
-            count(name);
-            if (hidesAlias) hiddenAliases.add(name);
-          }
-          break;
-        }
-        case 'attribute':
-          // On a member, an attribute that may be a macro can add members
-          // to the type whose body holds it.
-          if (
-            parent === 'modifiers' &&
-            depth >= 3 &&
-            TYPE_BODIES.has(types[depth - 3] ?? '') &&
-            !BUILT_IN_ATTRIBUTES.has(attributeName(node))
-          )
-            markOpen(frames[depth - 3]);
-          break;
-        case 'macro_invocation': {
-          const name = node.namedChildren.find((child) => child.type === 'simple_identifier');
-          if (DECLARING_NOTHING.has(name?.text ?? '')) break;
-          if (parent === 'source_file') macros = true;
-          else if (TYPE_BODIES.has(parent)) markOpen(frame);
-          else if (parent === 'statements') localMacros = true;
-          break;
-        }
-        case 'import_declaration':
-          imports.push(spaced(node.text));
-          break;
-        case 'class_declaration':
-          inner = visitType(node, frame, parent);
-          break;
-        case 'protocol_declaration':
-          inner = visitProtocol(node, frame, parent);
-          break;
-        case 'typealias_declaration':
-          visitAlias(node, frame, parent);
-          break;
-        case 'associatedtype_declaration':
-          declareNode(node.childForFieldName('name'));
-          break;
-        case 'type_parameter':
-          declareNode(node.namedChildren.find((child) => child.type === 'type_identifier'));
-          break;
-        case 'enum_entry':
-          addFields(
-            frame,
-            parent,
-            node.namedChildren
-              .filter((child) => child.type === 'simple_identifier')
-              .map((child) => canonicalName(child.text)),
-          );
-          break;
-        case 'property_declaration': {
-          addFields(
-            frame,
-            parent,
-            node.namedChildren
-              .filter((child) => child.type === 'pattern')
-              .flatMap((pattern) => pattern.descendantsOfType('simple_identifier'))
-              .map((id) => canonicalName(id.text)),
-          );
-          if (incomplete) break;
-          // Every block's declarations sit in its `statements`; the scope
-          // model reaches them from the whole function, type body or file
-          // that holds the block. Outside a block, a declaration is a global
-          // or a member.
-          let visible: SwiftValueFact['visible'];
-          if (parent === 'statements') {
-            const end = blockEnds[depth - 1];
-            if (end === undefined) break;
-            const start = cursor.startPosition;
-            visible = [start.row + 1, start.column, end[0], end[1]];
-          } else if (parent !== 'source_file' && !MEMBER_BODIES.has(parent)) break;
-          const fact = valueFact(node, frame?.context, visible);
-          if (fact !== undefined) {
-            values[startKey(node)] = fact;
-            shadows[endKey(node)] = fact;
-          }
-          break;
-        }
-        case 'function_declaration':
-        case 'protocol_function_declaration':
-        case 'init_declaration':
-          if (type === 'function_declaration') addMethod(frame, parent, node);
-          inner = visitCallable(node, frame, parent);
-          break;
-        case 'lambda_literal':
-          inner = {
-            kind: 'callable',
-            context: frame?.context,
-            generic: frame?.generic ?? false,
-            opaque: true,
-          };
-          break;
-        case 'call_expression': {
-          if (incomplete) break;
-          // tree-sitter reads `var x = T() { willSet(old) { ... } }` as a
-          // call of `T()` with a trailing closure, so the name an observer
-          // or setter binds can look like an argument.
-          const [callee, suffix] = node.namedChildren;
-          if (
-            region !== undefined &&
-            callee?.type === 'simple_identifier' &&
-            ACCESSOR_KEYWORDS.has(callee.text) &&
-            suffix?.type === 'call_suffix'
-          )
-            for (const args of suffix.namedChildren)
-              for (const arg of args.type === 'value_arguments' ? args.namedChildren : [])
-                for (const id of arg.namedChildren)
-                  if (id.type === 'simple_identifier') {
-                    const name = canonicalName(id.text);
-                    region.bindings.set(name, (region.bindings.get(name) ?? 0) + 1);
-                  }
-          // A default argument, read outside the declaration.
-          if (headerDepth >= 0) break;
-          const call = memberCall(node);
-          if (call !== undefined)
-            pending.push({
-              ...call,
-              key: swiftRangeKey({
-                startLine: node.startPosition.row + 1,
-                startCol: node.startPosition.column,
-                endLine: node.endPosition.row + 1,
-                endCol: node.endPosition.column,
-              }),
-              ...(frame?.context === undefined ? {} : { in: frame.context }),
-              ...(region === undefined ? {} : { region }),
-            });
-          break;
-        }
-      }
+      return visitDeclaration(type, frame, parent);
     }
-    frames[depth] = inner;
-    types[depth] = type;
+    return frame;
+  }
+
+  function advance(): boolean {
     if (cursor.gotoFirstChild()) {
       depth++;
-      continue;
+      return true;
     }
     while (!cursor.gotoNextSibling()) {
-      if (cursor.gotoParent()) {
-        depth--;
-        continue;
-      }
-      // A freestanding macro in a body may declare a local that any call
-      // there reaches before the declarations the facts see.
-      const calls: Record<string, SwiftCallFact> = {};
-      if (!localMacros) for (const call of pending) calls[call.key] = withBindings(call);
-      const byType = ([a]: readonly [string, unknown], [b]: readonly [string, unknown]): number =>
-        a < b ? -1 : a > b ? 1 : 0;
-      return {
-        names: [...names].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-        // What a file that does not parse declares is not fully known.
-        global: incomplete ? [] : [...global].sort(),
-        nominals,
-        extensions,
-        ...(qualified.length > 0 ? { qualified } : {}),
-        aliases,
-        ...(hiddenAliases.size > 0 ? { hiddenAliases: [...hiddenAliases].sort() } : {}),
-        failable: [...failable].sort(),
-        open: [...open].sort(),
-        methods: [...methods].sort(byType).map(([owner, list]) => [owner, ...list]),
-        statics: [...statics].sort(byType).map(([owner, list]) => [owner, ...list]),
-        fields: [...fields].sort(byType).map(([owner, list]) => [owner, ...[...list].sort()]),
-        imports,
-        ...(hidden.size > 0 ? { hidden: [...hidden].sort() } : {}),
-        declarations,
-        values,
-        shadows,
-        calls,
-        nodes: incomplete ? {} : graphSuffixes(bodyMethods.values()),
-        ...(incomplete ? { incomplete: true as const } : {}),
-        ...(macros ? { macros: true as const } : {}),
-      };
+      if (!cursor.gotoParent()) return false;
+      depth--;
     }
+    return true;
   }
+
+  do {
+    const type = cursor.nodeType;
+    const frame = depth === 0 ? undefined : frames[depth - 1];
+    const parent = depth === 0 ? '' : (types[depth - 1] ?? '');
+    updateRegions(type, parent);
+    frames[depth] = visitNode(type, frame, parent);
+    types[depth] = type;
+  } while (advance());
+
+  // A freestanding macro in a body may declare a local that any call
+  // there reaches before the declarations the facts see.
+  const calls: Record<string, SwiftCallFact> = {};
+  if (!localMacros) for (const call of pending) calls[call.key] = withBindings(call);
+  const byType = ([a]: readonly [string, unknown], [b]: readonly [string, unknown]): number =>
+    compareCodeUnits(a, b);
+  return {
+    names: [...names].sort(byType),
+    // What a file that does not parse declares is not fully known.
+    global: incomplete ? [] : [...global].sort(compareCodeUnits),
+    nominals,
+    extensions,
+    ...(qualified.length > 0 ? { qualified } : {}),
+    aliases,
+    ...(hiddenAliases.size > 0 ? { hiddenAliases: [...hiddenAliases].sort(compareCodeUnits) } : {}),
+    failable: [...failable].sort(compareCodeUnits),
+    open: [...open].sort(compareCodeUnits),
+    methods: [...methods].sort(byType).map(([owner, list]) => [owner, ...list]),
+    statics: [...statics].sort(byType).map(([owner, list]) => [owner, ...list]),
+    fields: [...fields]
+      .sort(byType)
+      .map(([owner, list]) => [owner, ...[...list].sort(compareCodeUnits)]),
+    imports,
+    ...(hidden.size > 0 ? { hidden: [...hidden].sort(compareCodeUnits) } : {}),
+    declarations,
+    values,
+    shadows,
+    calls,
+    nodes: incomplete ? {} : graphSuffixes(bodyMethods.values()),
+    ...(incomplete ? { incomplete: true as const } : {}),
+    ...(macros ? { macros: true as const } : {}),
+  };
 }

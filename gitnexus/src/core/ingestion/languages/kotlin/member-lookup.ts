@@ -801,7 +801,6 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
   // Only a plain dot on a nullable value restricts lookup to nullable extensions.
   if (requiresSafeCall(site, scopes))
     return selectExtension(owner, name, site, scopes, true, exclude);
-  let rejection: ReceiverMemberResolution | undefined;
   // Dispatching directly on Host cannot call Host's Card.render().
   // Exclude those declarations from ordinary and inherited method lookup.
   const extensions: string[] = [];
@@ -810,33 +809,51 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
     extensions.push(method.nodeId);
     return false;
   };
-  const ancestors = scopes.methodDispatch.mroFor(owner.nodeId);
-  const indexMethods: SymbolDefinition[] | undefined = site.callForm === 'index' ? [] : undefined;
-  for (const id of [owner.nodeId, ...ancestors]) {
+  function level(id: string) {
     const inherited = id !== owner.nodeId;
-    const field = model.fields.lookupAllByOwner(id, name).length;
-    if (inherited && field && indexMethods?.length) break;
-    if (inherited && field) return;
-    const members = model.methods.lookupAllByOwner(id, name);
+    const field = model.fields.lookupAllByOwner(id, name).length > 0;
+    // An inherited field blocks that whole level. A field on the receiver
+    // itself still lets its own methods compete before lookup stops.
+    const members = inherited && field ? [] : model.methods.lookupAllByOwner(id, name);
     const candidates = members.filter(ordinary);
-    if (indexMethods) {
-      appendIndexOverloads(indexMethods, candidates, scopes);
-    } else if (candidates.length) {
+    const excluded = !inherited && members.length > 0 && !candidates.length && !extensions.length;
+    return { inherited, candidates, stop: field || excluded };
+  }
+
+  const owners = [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)];
+  const fallback = (rejection?: ReceiverMemberResolution) => {
+    if (extensions.length) rejection ??= { kind: 'inapplicable', candidateIds: extensions };
+    return selectExtension(owner, name, site, scopes, false, exclude) ?? rejection;
+  };
+
+  // An index must rank the surviving overloads together across all visible
+  // levels. Ordinary calls can select the first applicable level.
+  const indexed = () => {
+    const methods: SymbolDefinition[] = [];
+    for (const id of owners) {
+      const { candidates, stop } = level(id);
+      appendIndexOverloads(methods, candidates, scopes);
+      if (!stop) continue;
+      if (!methods.length) return;
+      break;
+    }
+    if (!methods.length) return fallback();
+    const result = selectIndexOverloads(methods, site, scopes);
+    return result.kind === 'inapplicable' ? fallback(result) : result;
+  };
+  if (site.callForm === 'index') return indexed();
+
+  let rejection: ReceiverMemberResolution | undefined;
+  for (const id of owners) {
+    const { candidates, inherited, stop } = level(id);
+    if (candidates.length) {
       const result = selectOrdinaryMember(candidates, site, inherited, extensions.length > 0);
       if (result?.kind !== 'inapplicable') return result;
       rejection ??= result;
     }
-    const excluded = !inherited && members.length && !candidates.length && !extensions.length;
-    if (field && indexMethods?.length) break;
-    if (field || excluded) return;
+    if (stop) return;
   }
-  if (indexMethods?.length) {
-    const result = selectIndexOverloads(indexMethods, site, scopes);
-    if (result.kind !== 'inapplicable') return result;
-    rejection = result;
-  }
-  if (extensions.length) rejection ??= { kind: 'inapplicable', candidateIds: extensions };
-  return selectExtension(owner, name, site, scopes, false, exclude) ?? rejection;
+  return fallback(rejection);
 };
 
 function requiresSafeCall(site: ReferenceSite, scopes: ScopeResolutionIndexes): boolean {

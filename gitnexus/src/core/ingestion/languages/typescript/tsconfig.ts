@@ -191,6 +191,8 @@ export function sameModuleKind(a: TsconfigScope, b: TsconfigScope): boolean {
 export function fileSelection(scope: TsconfigScope) {
   const compile = (pattern: string, exclude: boolean) => {
     // TypeScript treats brackets, braces and parentheses literally. Only *, ** and ? are wildcards.
+    // The final segment alone decides whether to include a whole directory.
+    // An explicit filename like src/*/entry.ts already specifies the leaf.
     const tail = pattern.slice(pattern.lastIndexOf('/') + 1);
     let glob = pattern;
     if (!/[.*?]/.test(tail)) glob = pattern ? `${pattern}/**/*` : '**/*';
@@ -310,8 +312,16 @@ export async function loadTsconfigIndex(repoRoot: string): Promise<TsconfigIndex
     programs: ranked.filter((entry) => programs.has(entry.path)).map((entry) => entry.scope),
     standalonePrograms: standalone.map((entry) => entry.scope),
   };
-  // A solution-style config selects no files of its own: `"files": []`, no
-  // `include`. `projectTsconfigFor` hands its files to what it references.
+  registerSolutionProjects(index, ranked, references);
+  return index;
+}
+
+/** An empty solution delegates selection to its referenced projects. */
+function registerSolutionProjects(
+  index: TsconfigIndex,
+  ranked: readonly { path: string; scope: TsconfigScope }[],
+  references: ReadonlyMap<string, readonly string[]>,
+): void {
   const scopeByPath = new Map(ranked.map((entry) => [entry.path, entry.scope]));
   const solutionMembers = new Map<TsconfigScope, readonly TsconfigScope[]>();
   for (const entry of ranked) {
@@ -323,7 +333,6 @@ export async function loadTsconfigIndex(repoRoot: string): Promise<TsconfigIndex
     if (members.length > 0) solutionMembers.set(entry.scope, members);
   }
   if (solutionMembers.size > 0) solutionMembersByIndex.set(index, solutionMembers);
-  return index;
 }
 
 /**
