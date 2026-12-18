@@ -12,6 +12,12 @@
     "edges": 4
   },
   {
+    "project": "swift-argument-types",
+    "families": ["project", "take"],
+    "sites": 5,
+    "edges": 5
+  },
+  {
     "project": "swift-overloads",
     "families": ["load", "labelled", "read", "number", "text"],
     "sites": 11,
