@@ -82,6 +82,28 @@ interface Fixture {
 }
 
 const FIXTURES: Readonly<Record<string, Fixture>> = {
+  inheritedLabels: {
+    title: 'only inherited methods with compatible labels compete',
+    files: {
+      'Input.swift': `struct Packet {}
+struct Text {}
+class Parent {
+    func emit(legacy item: Packet) {}
+    func send(item: Any) {}
+}
+class Child: Parent {
+    func emit(item: Packet) {}
+    func emit(item: Text) {}
+    func send(item: Packet) {}
+    func send(item: Text) {}
+}
+func emitPacket(child: Child) { child.emit(item: Packet()) }
+func sendPacket(child: Child) { child.send(item: Packet()) }
+`,
+    },
+    picks: [['emitPacket', 'emit', 'Function:Input.swift:Child.emit#1~Packet', 'Input.swift#8']],
+    declines: [['sendPacket', 'send']],
+  },
   issue: {
     title: 'the cases from the issue',
     files: {

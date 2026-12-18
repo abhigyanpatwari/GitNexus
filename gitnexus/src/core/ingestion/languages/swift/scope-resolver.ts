@@ -70,6 +70,7 @@ import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js
 import {
   isClassLike,
   lookupBindingsAt,
+  lookupNameClaim,
   populateClassOwnedMembers,
 } from '../../scope-resolution/scope/walkers.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
@@ -126,6 +127,36 @@ import {
 import { SWIFT_ON_DEMAND_IMPORT_KINDS, swiftOnDemandImportTargets } from './on-demand-imports.js';
 
 const ZERO_RANGE = { startLine: 0, startCol: 0, endLine: 0, endCol: 0 } as const;
+
+// A provisional constructor may bind to an uppercase function once imports
+// and same-target declarations are visible. Preserve cached reference sites.
+const refineSwiftCallForms: NonNullable<ScopeResolver['resolveDependentReferences']> = (
+  files,
+  indexes,
+) => {
+  const changed = new Map<string, ReferenceSite[]>();
+  for (const { filePath, referenceSites } of files) {
+    let sites: ReferenceSite[] | undefined;
+    for (const [i, site] of referenceSites.entries()) {
+      if (site.kind !== 'call' || site.callForm !== 'constructor' || site.rawQualifiedName)
+        continue;
+      const { bindings } = lookupNameClaim(site.inScope, site.name, indexes, {
+        position: site.atRange,
+        purpose: 'value',
+        callee: true,
+      });
+      if (
+        !bindings.length ||
+        !bindings.every(({ def }) => def.type === 'Method' || def.type === 'Function')
+      )
+        continue;
+      sites ??= [...referenceSites];
+      sites[i] = { ...site, callForm: 'free' };
+    }
+    if (sites) changed.set(filePath, sites);
+  }
+  return changed;
+};
 
 const swiftScopeResolver: ScopeResolver = {
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
@@ -223,6 +254,7 @@ const swiftScopeResolver: ScopeResolver = {
   // members after all files are available so extensions declared in sibling
   // files work as well as extensions beside the original type.
   populateWorkspaceOwners: populateSwiftExtensionOwners,
+  resolveDependentReferences: refineSwiftCallForms,
   resolveUnqualifiedCall: (site, indexes, model) =>
     resolveSwiftExtensionCall(site, indexes, model) ?? resolveSwiftFreeFunctionCall(site, indexes),
 
@@ -610,8 +642,11 @@ const resolveSwiftLabeledMember: NonNullable<ScopeResolver['resolveReceiverMembe
   if (!labels) return;
   const rejected: string[] = [];
   const hierarchy = new Set([owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]);
-  // A competitor visible on another owner needs full hierarchy ranking.
-  // Keep inaccessible declarations available for the type evidence check.
+  const matchesCall = (def: SymbolDefinition) =>
+    swiftLabelsMatch(indexes, def, labels) &&
+    swiftCallableAccess(caller.filePath, def, indexes) !== false;
+  // Only viable candidates on another owner require full hierarchy ranking.
+  // Keep the other declarations for the type evidence completeness check.
   const resolveOverloads = (
     id: string,
     declared: readonly SymbolDefinition[],
@@ -620,9 +655,7 @@ const resolveSwiftLabeledMember: NonNullable<ScopeResolver['resolveReceiverMembe
     const others = [...hierarchy].flatMap((other) =>
       other === id ? [] : model.methods.lookupAllByOwner(other, name),
     );
-    const competing = others.some(
-      (def) => !exclude?.(def) && swiftCallableAccess(caller.filePath, def, indexes) !== false,
-    );
+    const competing = others.some((def) => !exclude?.(def) && matchesCall(def));
     if (!competing) {
       const selected = selectSwiftOverloadByWrittenTypes(
         owner,
@@ -640,11 +673,7 @@ const resolveSwiftLabeledMember: NonNullable<ScopeResolver['resolveReceiverMembe
     const declared = model.methods.lookupAllByOwner(id, name);
     const methods = declared.filter((def) => !exclude?.(def));
     if (!methods.length) continue;
-    const matches = methods.filter(
-      (def) =>
-        swiftLabelsMatch(indexes, def, labels) &&
-        swiftCallableAccess(caller.filePath, def, indexes) !== false,
-    );
+    const matches = methods.filter(matchesCall);
     const candidates = narrowOverloadCandidates(matches, site.arity, site.argumentTypes, {
       argumentTypeClasses: site.argumentTypeClasses,
     });

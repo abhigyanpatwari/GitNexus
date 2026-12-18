@@ -108,6 +108,14 @@ describe('extractCppTemplateConstraints — AST shapes', () => {
 
   const integral: ConstraintExpr = { kind: 'atomic', name: 'is_integral_v', args: ['T'] };
   const floating: ConstraintExpr = { ...integral, name: 'is_floating_point_v' };
+  const trailingIntegral = {
+    ...integral,
+    tokens: 'requires std :: is_integral_v < T >'.split(' '),
+  };
+  const trailingFloating = {
+    ...floating,
+    tokens: 'requires std :: is_floating_point_v < T >'.split(' '),
+  };
 
   it('F5 — a trailing requires-clause is recorded and not evaluated', () => {
     const [prototype, definition, twin, negated] = templateConstraintsOf(
@@ -124,13 +132,17 @@ describe('extractCppTemplateConstraints — AST shapes', () => {
       templateParams: ['T'],
       paramArgIndex: { T: 0 },
       expr: { kind: 'unknown' },
-      trailingClause: integral,
+      trailingClause: trailingIntegral,
     });
     // A prototype and its definition must agree: the payload is part of the node ID.
     expect(definition).toEqual(prototype);
     // The overload that differs only by the clause gets another payload.
-    expect(twin).toEqual({ ...prototype, trailingClause: floating });
-    expect(negated.trailingClause).toEqual({ kind: 'not', child: integral });
+    expect(twin).toEqual({ ...prototype, trailingClause: trailingFloating });
+    expect(negated.trailingClause).toEqual({
+      kind: 'not',
+      child: integral,
+      tokens: 'requires ( ! std :: is_integral_v < T > )'.split(' '),
+    });
     // The clause proves nothing yet: a double argument does not reject the integral overload.
     expect(verdictFor(prototype, 'double')).toBe('unknown');
     expect(verdictFor(prototype, 'int')).toBe('unknown');
@@ -149,6 +161,7 @@ describe('extractCppTemplateConstraints — AST shapes', () => {
     expect(payload.trailingClause).toEqual({
       kind: 'or',
       children: [floating, { kind: 'atomic', name: 'is_enum_v', args: ['T'] }],
+      tokens: 'requires ( std :: is_floating_point_v < T > || std :: is_enum_v < T > )'.split(' '),
     });
     expect(verdictFor(payload, 'int')).toBe('compatible');
     expect(verdictFor(payload, 'double')).toBe('incompatible');
@@ -169,14 +182,44 @@ describe('extractCppTemplateConstraints — AST shapes', () => {
       int box::Crate<T, Ts...>::put(T value) requires std::is_integral_v<T> { return 2; }
     `;
     const [first, inClass, outOfClass] = templateConstraintsOf(source, 'put');
-    expect(first.trailingClause).toEqual(floating);
-    expect(inClass.trailingClause).toEqual(integral);
+    expect(first.trailingClause).toEqual(trailingFloating);
+    expect(inClass.trailingClause).toEqual(trailingIntegral);
     expect(outOfClass).toEqual(inClass);
-    expect(templateConstraintsOf(source, 'peer')[0].trailingClause).toEqual(integral);
+    expect(templateConstraintsOf(source, 'peer')[0].trailingClause).toEqual(trailingIntegral);
     // Beside a parameter pack too, where the clause also asks for overload selection.
     const [all] = templateConstraintsOf(source, 'all');
-    expect(all.trailingClause).toEqual(integral);
+    expect(all.trailingClause).toEqual(trailingIntegral);
     expect(all.emptyPackNeedsSelection).toBe(true);
+  });
+
+  it('F5 — qualified predicates and argument tokens distinguish trailing clauses', () => {
+    const overloads = templateConstraintsOf(
+      `
+      template<class T> int enabled(T) requires alpha::enabled_v<T>;
+      template<class T> int enabled(T) requires beta::enabled_v<T>;
+      template<class T> int enabled(T) requires alpha::enabled_v<T*>;
+      template<class T> int enabled(T) requires enabled_v<T>;
+    `,
+      'enabled',
+    );
+    const definition = templateConstraintsFor(`
+      template<class T> int enabled(T) requires alpha :: /* predicate */ enabled_v< T > { return 1; }
+    `);
+    expect(definition).toEqual(overloads[0]);
+    expect(overloads).toHaveLength(4);
+    expect(new Set(overloads.map(templateConstraintsIdTag)).size).toBe(4);
+    for (const payload of overloads) expect(verdictFor(payload, 'int')).toBe('unknown');
+  });
+
+  it('F5 — trivia inside parentheses and decltype does not split a declaration', () => {
+    const prototype = templateConstraintsFor(`
+      template<int N> int get() requires ((std::is_integral_v<decltype(N)>));
+    `);
+    const definition = templateConstraintsFor(`
+      template<int N> int get() requires ((/* check */ std::is_integral_v<decltype( /* n */ N )>)) { return N; }
+    `);
+    expect(prototype?.trailingClause?.kind).toBe('atomic');
+    expect(definition).toEqual(prototype);
   });
 
   it('F5 — unsupported predicates distinguish overloads but ignore comments and spacing', () => {
@@ -258,7 +301,11 @@ describe('extractCppTemplateConstraints — AST shapes', () => {
         templateParams: [],
         paramArgIndex: {},
         expr: { kind: 'unknown' },
-        trailingClause: { ...integral, args: ['decltype(N)'] },
+        trailingClause: {
+          ...integral,
+          args: ['decltype(N)'],
+          tokens: 'requires std :: is_integral_v < decltype ( N ) >'.split(' '),
+        },
       },
     ]);
   });

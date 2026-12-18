@@ -6,6 +6,7 @@ import {
   swiftOverloadTypeFacts,
 } from '../../../../src/core/ingestion/languages/swift/overload-type-facts.js';
 import { startsUppercase } from '../../../../src/core/ingestion/languages/swift/identifiers.js';
+import { emitSwiftScopeCaptures } from '../../../../src/core/ingestion/languages/swift/captures.js';
 import { getSwiftParser } from '../../../../src/core/ingestion/languages/swift/query.js';
 import { swiftProvider } from '../../../../src/core/ingestion/languages/swift.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
@@ -134,6 +135,32 @@ describe.skipIf(!swiftAvailable)('Swift overload type facts (#4571)', () => {
     expect(facts.open).toEqual(['Sink']);
     expect(facts.incomplete).toBeUndefined();
     expect(facts.macros).toBeUndefined();
+  });
+
+  it('keeps uppercase functions in the free call channel and marks type initializers', () => {
+    const source = `func use() { 𐐀act(); Mark(); _ = 𐐀Model() }
+func 𐐀act() {}
+func Mark() {}
+class 𐐀Model {}
+`;
+    const calls = emitSwiftScopeCaptures(source, 'Uppercase.swift').flatMap((match) => {
+      const kind = match['@reference.call.free'] ?? match['@reference.call.constructor'];
+      return kind ? [[match['@reference.name']?.text, kind.name]] : [];
+    });
+    expect(calls).toEqual([
+      ['𐐀act', '@reference.call.free'],
+      ['Mark', '@reference.call.free'],
+      ['𐐀Model', '@reference.call.constructor'],
+    ]);
+  });
+
+  it('separates written parameter types from default expressions', () => {
+    const facts = factsOf(`struct Example {
+      func demo(n: Int = 0, user: User = User(), active: Bool = true) {}
+    }`);
+    expect(Object.values(facts.declarations).map((fact) => fact.types)).toEqual([
+      ['Int', 'User', 'Bool'],
+    ]);
   });
 
   it('records written parameter types and the traits that change ranking', () => {

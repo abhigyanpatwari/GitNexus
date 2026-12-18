@@ -45,8 +45,9 @@ Run `npm run test:conformance:cpp` from a built `gitnexus/` checkout.
 The [function pointer tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/callable-value-flow.test.ts) use a written signature to select an overload
 and leave untyped overload sets unresolved. The [C++20 tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-trailing-requires.test.ts)
 keep declarations with different trailing `requires` clauses distinct (#4691).
-When a predicate is unsupported, its tokens distinguish overloads. Whitespace
-and comments between tokens do not separate a declaration from its definition.
+The identity includes namespace qualifiers and argument tokens even for known
+predicates. `alpha::enabled_v<T>`, `beta::enabled_v<T>` and `alpha::enabled_v<T*>`
+stay distinct. Spacing and comments between tokens do not affect the identity.
 The resolver does not evaluate those constraints. CPP-01 and CPP-03 remain open.
 
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/cpp/).

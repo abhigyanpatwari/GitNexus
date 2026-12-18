@@ -658,8 +658,8 @@ function findsOnlyOwnMethods(
   }
   for (const type of index.declaring.get(name) ?? []) {
     if (type === owner || (!lookup.has(type) && isConcreteType(index, type))) continue;
-    // Only discount methods proved inaccessible at this call. An additional
-    // declaration or a property of the same name can still affect lookup.
+    // Discount only methods ruled out by access or argument labels.
+    // An unaccounted declaration or property can still affect lookup.
     if (
       index.fields.get(type)?.has(name) ||
       !hidden.has(type) ||

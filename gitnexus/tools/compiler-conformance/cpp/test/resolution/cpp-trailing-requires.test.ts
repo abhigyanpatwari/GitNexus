@@ -33,7 +33,12 @@ template<class T> int sized(T) requires (sizeof(T) > sizeof(int)) { return 2; }
 template<class T> int mixed(T) requires (std::is_integral_v<T> && (sizeof(T) == sizeof(int))) { return 1; }
 template<class T> int mixed(T) requires (std::is_integral_v<T> && (sizeof(T) != sizeof(int))) { return mark(); }
 int pickSize() { return sized(42); }
-int pickMixed() { return mixed(42); }`;
+int pickMixed() { return mixed(42); }
+namespace alpha { template<class T> constexpr bool enabled_v = std::is_integral_v<T>; }
+namespace beta { template<class T> constexpr bool enabled_v = std::is_floating_point_v<T>; }
+template<class T> int enabled(T) requires alpha::enabled_v<T> { return 1; }
+template<class T> int enabled(T) requires beta::enabled_v<T> { return mark(); }
+int pickEnabled() { return enabled(42); }`;
 
 describe('C++ trailing requires-clause', () => {
   const fixture = useFixture('cpp-trailing-requires', { 'case.cpp': source });
@@ -71,6 +76,12 @@ describe('C++ trailing requires-clause', () => {
     expect(calls('sized', 'mark')).toEqual([[18, 3]]);
     expect(linesOf('Function', 'mixed')).toEqual([20, 21]);
     expect(calls('mixed', 'mark')).toEqual([[21, 3]]);
+  });
+
+  it('distinguishes predicates with a common name in different namespaces', () => {
+    expect(linesOf('Function', 'enabled')).toEqual([26, 27]);
+    expect(calls('enabled', 'mark')).toEqual([[27, 3]]);
+    expect(calls('pickEnabled', 'enabled')).toEqual([]);
   });
 
   it('leaves overload selection unresolved when predicates need evaluation', () => {

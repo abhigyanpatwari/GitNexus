@@ -73,8 +73,11 @@ an unqualified call to `choose` stays ambiguous when the resolver lacks the
 argument types to distinguish an inherited `String` parameter from a local `Any`.
 
 For [member calls with matching labels and arity](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-overload-argument-types.test.ts),
-written argument types can identify one visible overload (#4688). Access control,
-competing owners or ambiguous type names can still prevent selection.
+written argument types can identify one visible overload (#4688). An inherited
+method with different labels does not compete. Multiple visible owners with
+matching labels or ambiguous type names can still prevent selection.
+The [top-level overload tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-top-level-overloads.test.ts) distinguish uppercase functions from
+initializers and check argument labels across files.
 The [callback tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/callable-value-flow.test.ts) cover a copied function passed to `invoke`.
 
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/swift/).

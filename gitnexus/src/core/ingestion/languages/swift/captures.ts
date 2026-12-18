@@ -628,6 +628,18 @@ function prepareSwiftCall(
   return true;
 }
 
+// A file can call its free functions before they are declared. Inspect only
+// top-level declarations here so a method on another type cannot hide an init.
+function swiftFileFunctions(root: SyntaxNode): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const node of root.namedChildren) {
+    if (node.type !== 'function_declaration') continue;
+    const name = node.childForFieldName('name');
+    if (name) names.add(canonicalName(name.text));
+  }
+  return names;
+}
+
 export function emitSwiftScopeCaptures(
   sourceText: string,
   filePath: string,
@@ -652,6 +664,7 @@ export function emitSwiftScopeCaptures(
   }
 
   const rawMatches = getSwiftScopeQuery().matches(tree.rootNode);
+  const fileFunctions = swiftFileFunctions(tree.rootNode);
   const out: CaptureMatch[] = [];
   const bindingRegions = new Set<string>();
   const optionalStatements = new Set<number>();
@@ -917,16 +930,11 @@ export function emitSwiftScopeCaptures(
       }
     }
 
-    // ── Constructor calls: Swift has no `new`, so `Foo()` is a free call
-    // whose callee is a type. Re-tag an UpperCamelCase free-call callee as
-    // a constructor reference so the resolver's constructor branch targets
-    // the type's Constructor/Class (mirrors how other no-`new` languages
-    // classify `Type(...)`). Types are UpperCamelCase by Swift convention;
-    // functions are lowerCamelCase — so the first-letter test is a reliable
-    // syntactic discriminator with no scope lookup. ──────────────────────
+    // Swift spells both calls as Foo(). Treat capitalization as provisional
+    // until the resolver can see functions declared in sibling files.
     if (grouped['@reference.call.free'] !== undefined) {
-      const calleeName = grouped['@reference.name']?.text ?? '';
-      if (startsUppercase(calleeName)) {
+      const calleeName = canonicalName(grouped['@reference.name']?.text ?? '');
+      if (startsUppercase(calleeName) && !fileFunctions.has(calleeName)) {
         // Build a fresh capture whose `.name` is the constructor tag — the
         // extractor's anchor classifier reads the capture's `.name`, not the
         // map key, so reusing the free-call capture object would keep
@@ -948,9 +956,8 @@ export function emitSwiftScopeCaptures(
     if (callTag !== undefined && grouped['@reference.arity'] === undefined) {
       const callNode = nodeIfType(nodeMap[callTag], 'call_expression');
       if (callNode !== null) {
-        if (callTag !== '@reference.call.constructor') {
-          captureSwiftArgumentLabels(overloadLabels, callNode, grouped[callTag].range);
-        }
+        // Keep argument labels even on provisional constructors.
+        captureSwiftArgumentLabels(overloadLabels, callNode, grouped[callTag].range);
         grouped['@reference.arity'] = syntheticCapture(
           '@reference.arity',
           callNode,

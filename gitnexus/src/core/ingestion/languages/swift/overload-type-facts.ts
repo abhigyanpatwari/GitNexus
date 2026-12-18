@@ -841,6 +841,8 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     const types: string[] = [];
     for (const parameter of signature.parameters) {
       const name = parameter.childForFieldName('name');
+      // The grammar places the default initializer beside the parameter.
+      // Its expression is outside this node, even for a nested call.
       const type = textAfter(parameter, ':');
       if (name === null || name.isMissing || type === undefined) return;
       parameterNames.push(canonicalName(name.text));

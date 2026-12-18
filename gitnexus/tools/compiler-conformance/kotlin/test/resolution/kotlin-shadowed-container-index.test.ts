@@ -85,3 +85,100 @@ it('resolves a substituted argument at the container use and a concrete return a
     ['projected', 'Method:client/Use.kt:User.save#0'],
   ]);
 });
+
+const visibility = useFixture(
+  'kotlin-index-package-visibility',
+  {
+    'other/Collections.kt': `package other
+class Address { fun save() = 1 }
+class List<T> { operator fun get(i: Int): Address = Address() }
+class HashMap<K, V> { operator fun get(i: K): Address = Address() }
+`,
+    'client/Use.kt': `package client
+class User { fun save() = 2 }
+fun standard(items: List<User>) = items[0].save()
+fun explicit(items: kotlin.collections.List<User>) = items[0].save()
+`,
+    'client/Imported.kt': `package client
+import other.List
+fun imported(items: List<User>) = items[0].save()
+`,
+    'client/Wildcard.kt': `package client
+import other.*
+fun wildcard(items: List<User>) = items[0].save()
+fun wildcardMap(items: HashMap<Int, User>) = items[0].save()
+`,
+    'client/Alias.kt': `package client
+import other.List as CustomList
+import other.Address as Delivery
+class Deliveries { operator fun get(i: Int): Delivery = Delivery() }
+fun delivered(items: Deliveries) = items[0].save()
+fun aliased(items: CustomList<User>) = items[0].save()
+fun standardAfterAlias(items: List<User>) = items[0].save()
+`,
+    'other/Use.kt': `package other
+import client.User
+fun sibling(items: List<User>) = items[0].save()
+`,
+  },
+  { workerPoolSize: 1, skipGraphPhases: true },
+);
+
+it('only lets a visible program type shadow the standard container', () => {
+  const calls = getRelationships(visibility(), 'CALLS').filter((edge) => edge.target === 'save');
+  calls.sort((a, b) => a.source.localeCompare(b.source));
+  expect(calls.map((edge) => [edge.source, edge.rel.targetId])).toEqual([
+    ['aliased', 'Method:other/Collections.kt:Address.save#0'],
+    ['delivered', 'Method:other/Collections.kt:Address.save#0'],
+    ['explicit', 'Method:client/Use.kt:User.save#0'],
+    ['imported', 'Method:other/Collections.kt:Address.save#0'],
+    ['sibling', 'Method:other/Collections.kt:Address.save#0'],
+    ['standard', 'Method:client/Use.kt:User.save#0'],
+    ['standardAfterAlias', 'Method:client/Use.kt:User.save#0'],
+    ['wildcard', 'Method:client/Use.kt:User.save#0'],
+    ['wildcardMap', 'Method:other/Collections.kt:Address.save#0'],
+  ]);
+});
+
+const operands = useFixture(
+  'kotlin-single-index-operand',
+  {
+    'Main.kt': `class User { fun save() {} }
+class Items { operator fun get(index: Int): User = User() }
+fun valid(items: Items) = items[0].save()
+fun invalid(items: Items) = items["a"].save()
+fun wrongType(items: Items, key: String) = items[key].save()
+`,
+  },
+  { workerPoolSize: 1, skipGraphPhases: true },
+);
+
+it('checks even a single index operator against known literal and bound operands', () => {
+  const calls = getRelationships(operands(), 'CALLS').filter((edge) => edge.target === 'save');
+  expect(calls.map((edge) => edge.source)).toEqual(['valid']);
+});
+
+const withExtension = useFixture(
+  'kotlin-single-index-extension',
+  {
+    'Main.kt': `class User { fun save() {} }
+class Message { fun save() {} }
+class Items { operator fun get(index: Int): User = User() }
+operator fun Items.get(index: String): Message = Message()
+fun member(items: Items) = items[0].save()
+fun extension(items: Items) = items["a"].save()
+fun bound(items: Items, key: String) = items[key].save()
+`,
+  },
+  { workerPoolSize: 1, skipGraphPhases: true },
+);
+
+it('tries an applicable extension when the only member get rejects the operand', () => {
+  const calls = getRelationships(withExtension(), 'CALLS').filter((edge) => edge.target === 'save');
+  calls.sort((a, b) => a.source.localeCompare(b.source));
+  expect(calls.map((edge) => [edge.source, edge.rel.targetId])).toEqual([
+    ['bound', 'Method:Main.kt:Message.save#0'],
+    ['extension', 'Method:Main.kt:Message.save#0'],
+    ['member', 'Method:Main.kt:User.save#0'],
+  ]);
+});

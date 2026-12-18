@@ -189,13 +189,13 @@ export function sameModuleKind(a: TsconfigScope, b: TsconfigScope): boolean {
 
 /** Whether a repo-relative path is one of the files a config's `files`/`include`/`exclude` select. */
 export function fileSelection(scope: TsconfigScope) {
+  const descendants = (dir: string) => (dir ? `${dir}/**/*` : '**/*');
   const compile = (pattern: string, exclude: boolean) => {
     // TypeScript treats brackets, braces and parentheses literally. Only *, ** and ? are wildcards.
-    // The final segment alone decides whether to include a whole directory.
-    // An explicit filename like src/*/entry.ts already specifies the leaf.
+    // Only a final segment with no dots or wildcards implies a directory.
+    // Like tsc, treat src/v1.0 literally. Use src/v1.0/**/* for its descendants.
     const tail = pattern.slice(pattern.lastIndexOf('/') + 1);
-    let glob = pattern;
-    if (!/[.*?]/.test(tail)) glob = pattern ? `${pattern}/**/*` : '**/*';
+    const glob = /[.*?]/.test(tail) ? pattern : descendants(pattern);
     return new Minimatch(glob.replace(/[[\]\\]/g, String.raw`\$&`), {
       nobrace: true,
       noext: true,
@@ -207,7 +207,9 @@ export function fileSelection(scope: TsconfigScope) {
     });
   };
   const files = new Set(scope.files);
-  const include = (scope.include ?? (scope.files ? [] : [scope.dir])).map((p) => compile(p, false));
+  // The default is recursive even when the project directory contains a dot.
+  const patterns = scope.include ?? (scope.files ? [] : [descendants(scope.dir)]);
+  const include = patterns.map((p) => compile(p, false));
   const exclude = scope.exclude?.map((p) => compile(p, true)) ?? [];
   return (file: string) => {
     if (files.has(file)) return true;

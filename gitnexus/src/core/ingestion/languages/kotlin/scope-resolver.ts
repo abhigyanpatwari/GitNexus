@@ -51,7 +51,11 @@ import {
 import { populateKotlinPackageSiblings, resolveKotlinSamePackageBase } from './package-siblings.js';
 import { attachKotlinSpringBeanCandidateMetadata } from './spring-bean-metadata.js';
 import { attachKotlinSpringAopMetadata } from './spring-aop.js';
-import { clearKotlinPackageFacts, declarationPosition } from './package-facts.js';
+import {
+  clearKotlinPackageFacts,
+  declarationPosition,
+  getKotlinPackageFact,
+} from './package-facts.js';
 import { attachKotlinSpringDiMetadata } from './spring-di.js';
 import { attachKotlinSpringConditionalMetadata } from './spring-conditionals.js';
 import { attachKotlinSpringNonHttpHandlerMetadata } from './spring-non-http-handlers.js';
@@ -65,12 +69,53 @@ import {
 } from './argument-calls.js';
 import {
   bindKotlinIterableArguments,
+  kotlinWildcardCanSupply,
   resolveKotlinExtensionCall,
   resolveKotlinMember,
   resolveKotlinFreeCall,
   resolveKotlinExternalMember,
   resolveKotlinNestedReceiver,
 } from './member-lookup.js';
+
+// An unbound container name can also be the standard library's List or Map.
+// Reject unrelated classes only when both packages are known. A missing file
+// or a qualified use gives the name-only search too little evidence.
+const kotlinTypeMayBeVisible: NonNullable<ScopeResolver['isGlobalNameFallbackPlausible']> = ({
+  callerParsed,
+  candidate,
+  site,
+  parsedFileOf,
+}) => {
+  if (
+    !isClassLike(candidate.type) ||
+    site.rawQualifiedName ||
+    candidate.filePath === callerParsed.filePath
+  )
+    return true;
+  if (!parsedFileOf(candidate.filePath)) return true;
+  const from = getKotlinPackageFact(callerParsed.filePath);
+  const target = getKotlinPackageFact(candidate.filePath);
+  if (from?.status !== 'known' || target?.status !== 'known') return true;
+  const pkg = target.packageName;
+  if (
+    pkg === from.packageName ||
+    pkg === 'java.lang' ||
+    pkg === 'kotlin' ||
+    pkg.startsWith('kotlin.')
+  )
+    return true;
+  const declared = candidate.qualifiedName ?? site.name;
+  const path = pkg ? `${pkg}.${declared}` : declared;
+  return (
+    callerParsed.parsedImports?.some((entry) =>
+      entry.kind === 'wildcard'
+        ? entry.targetRaw === `${pkg}.*` && kotlinWildcardCanSupply(site.name)
+        : (entry.kind === 'named' || entry.kind === 'alias') &&
+          entry.localName === site.name &&
+          entry.targetRaw === path,
+    ) ?? false
+  );
+};
 
 /**
  * Kotlin scope resolver for RFC #909 Ring 3.
@@ -210,6 +255,7 @@ export const kotlinScopeResolver: ScopeResolver = {
   elementTypeOf: kotlinElementType,
   indexValidationElementType: kotlinIndexValidationElementType,
   indexedTypeName: kotlinIndexedTypeName,
+  isGlobalNameFallbackPlausible: kotlinTypeMayBeVisible,
   subscriptMemberName: 'get',
 
   isStaticOnly: isKotlinStaticOnly,

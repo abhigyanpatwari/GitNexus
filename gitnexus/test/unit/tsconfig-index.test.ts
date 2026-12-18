@@ -335,6 +335,39 @@ describe('solution-style configs (#4613)', () => {
     expect(select('src/pkg/nested/entry.ts')?.files).toEqual([]);
   });
 
+  it.each([
+    ['src/v1.0', false],
+    ['src/v1.0/**/*', true],
+  ] as const)(
+    'matches tsc project selection for the dotted include %s',
+    async (pattern, included) => {
+      const index = await loadTsconfigIndex(
+        repo({
+          ...viteLayout,
+          'tsconfig.app.json': JSON.stringify({
+            compilerOptions: { paths: { '@/*': ['./src/*'] } },
+            include: [pattern],
+          }),
+        }),
+      );
+      const project = projectTsconfigFor(index, 'src/v1.0/app.ts', sameResolutionOptions);
+      expect(project?.paths.some(({ pattern }) => pattern === '@/*')).toBe(included);
+    },
+  );
+
+  it('uses the recursive default include for a project inside a dotted directory', async () => {
+    const index = await loadTsconfigIndex(
+      repo({
+        'v1.0/tsconfig.json': viteLayout['tsconfig.json'],
+        'v1.0/tsconfig.app.json': JSON.stringify({ compilerOptions: { module: 'esnext' } }),
+        'v1.0/tsconfig.node.json': viteLayout['tsconfig.node.json'],
+      }),
+    );
+    expect(projectTsconfigFor(index, 'v1.0/src/app.ts', sameResolutionOptions)?.module).toBe(
+      'esnext',
+    );
+  });
+
   it('keeps the solution config for a file no referenced project includes', async () => {
     const index = await loadTsconfigIndex(repo(viteLayout));
 

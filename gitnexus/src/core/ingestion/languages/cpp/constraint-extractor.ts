@@ -77,11 +77,11 @@ export interface CppConstraintPayload {
   /** The sole supplied argument deduces a by-value type before a trailing pack. */
   readonly deducedPackSource?: boolean;
   /**
-   * C++20 trailing requires-clause (`void f(T) requires P;`). If any term is
-   * unknown, its spelling still distinguishes overloads. Only `expr` is
-   * evaluated, so these tokens contribute solely to the declaration ID.
+   * The evaluator normalizes atomic names and arguments, losing qualifiers
+   * and declarators. Preserve every trailing clause's tokens for identity.
+   * Only `expr` participates in constraint evaluation.
    */
-  readonly trailingClause?: ConstraintExpr & { readonly tokens?: readonly string[] };
+  readonly trailingClause?: ConstraintExpr & { readonly tokens: readonly string[] };
 }
 
 /** Accept a qualified type name only when its scope is independent of template arguments. */
@@ -247,13 +247,10 @@ function trailingClauseField(
   clause: SyntaxNode | null,
 ): Pick<CppConstraintPayload, 'trailingClause'> {
   if (clause === null) return {};
-  // Parenthesized clauses put '(', the predicate and ')' in the same field.
-  // A comment after '(' can otherwise become the first named child.
-  const predicate = clause.childrenForFieldName('constraint').find((child) => child.isNamed);
-  const parsed = predicate ? parseAtomicOrBoolean(predicate) : parseRequiresClause(clause);
-  if (parsed === undefined) return {};
-  if (namesPredicate(parsed)) return { trailingClause: parsed };
-  return { trailingClause: { ...parsed, tokens: trailingClauseTokens(clause) } };
+  const parsed = parseRequiresClause(clause);
+  return {
+    trailingClause: { ...(parsed ?? { kind: 'unknown' }), tokens: trailingClauseTokens(clause) },
+  };
 }
 
 /** Keep token boundaries and literal contents while ignoring spacing and comments. */
@@ -270,21 +267,6 @@ function trailingClauseTokens(clause: SyntaxNode): string[] {
     }
   }
   return tokens;
-}
-
-/** Every term must be named for the parsed expression alone to distinguish overloads. */
-function namesPredicate(expr: ConstraintExpr): boolean {
-  switch (expr.kind) {
-    case 'atomic':
-      return true;
-    case 'and':
-    case 'or':
-      return expr.children.every((child) => namesPredicate(child));
-    case 'not':
-      return namesPredicate(expr.child);
-    case 'unknown':
-      return false;
-  }
 }
 
 function templateParameterConstraints(paramList: SyntaxNode) {
@@ -370,23 +352,14 @@ function extractEnableIfPredicate(typeNode: SyntaxNode | null): ConstraintExpr |
 /** Parse a requires-clause body. The body is a binary or unary expression
  *  over atomic predicates (variable templates like `is_integral_v<T>`). */
 function parseRequiresClause(requiresClause: SyntaxNode): ConstraintExpr | undefined {
-  // tree-sitter-cpp exposes the expression as a named child or via a
-  // `constraint` field. On parenthesized `requires (A && B)` the `constraint`
-  // field points at the anonymous `'('` token, so require `expr.isNamed`.
-  let expr: SyntaxNode | null = requiresClause.childForFieldName('constraint');
-  if (expr !== null && !expr.isNamed) expr = null;
-  if (expr === null) {
-    for (let i = 0; i < requiresClause.namedChildCount; i++) {
-      const c = requiresClause.namedChild(i);
-      if (c === null) continue;
-      // Skip the `requires` keyword token.
-      if (c.type === 'requires') continue;
-      expr = c;
-      break;
-    }
-  }
-  if (expr === null) return undefined;
-  return parseAtomicOrBoolean(expr);
+  // The constraint field can include anonymous parentheses. Comments are
+  // named extras and must not become the predicate at either nesting level.
+  const expr =
+    requiresClause
+      .childrenForFieldName('constraint')
+      .find((child) => child.isNamed && !child.isExtra) ??
+    requiresClause.namedChildren.find((child) => !child.isExtra && child.type !== 'requires');
+  return expr && parseAtomicOrBoolean(expr);
 }
 
 /**
@@ -403,8 +376,8 @@ function parseRequiresClause(requiresClause: SyntaxNode): ConstraintExpr | undef
 function parseAtomicOrBoolean(node: SyntaxNode): ConstraintExpr {
   // Unwrap parentheses.
   if (node.type === 'parenthesized_expression') {
-    const inner = node.namedChild(0);
-    return inner === null ? { kind: 'unknown' } : parseAtomicOrBoolean(inner);
+    const inner = node.namedChildren.find((child) => !child.isExtra);
+    return inner ? parseAtomicOrBoolean(inner) : { kind: 'unknown' };
   }
   // Boolean composition.
   if (
@@ -468,7 +441,10 @@ function parseAtomicTemplate(t: SyntaxNode): ConstraintExpr {
       // top level if needed; here we just record the textual identifier.
       const id =
         inner.type === 'type_identifier' ? inner : firstDescendantOfType(inner, 'type_identifier');
-      args.push(id !== null ? id.text : inner.text);
+      // This summary is hashed alongside the tokens. Keep decltype(N)
+      // compact and multi-word types separated, independent of source trivia.
+      const separator = inner.type === 'decltype' ? '' : ' ';
+      args.push(id?.text ?? trailingClauseTokens(inner).join(separator));
     }
   }
   return { kind: 'atomic', name, args };

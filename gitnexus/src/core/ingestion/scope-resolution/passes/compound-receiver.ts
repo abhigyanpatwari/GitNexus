@@ -173,11 +173,14 @@ interface ResolveCompoundReceiverOptions {
     site: ReferenceSite,
   ) => ReceiverMemberResolution | undefined;
   readonly subscriptSite?: ReferenceSite;
-  /** Whether a type the workspace-wide unique-name lookup found for an index
-   *  step's container name is one the code at `fromScope` can see, by the
-   *  language's own visibility rule (`ScopeResolver.isGlobalNameFallbackPlausible`).
-   *  Absent ⇒ that lookup is not used, and only a scope binding counts. */
-  readonly indexedTypeVisible?: (fromScope: ScopeId, candidate: SymbolDefinition) => boolean;
+  /** Whether this container or result type is visible under its written
+   *  name. A declaration's own name can differ from an import alias. Without
+   *  a visibility hook, only a scope binding counts. */
+  readonly indexedTypeVisible?: (
+    fromScope: ScopeId,
+    candidate: SymbolDefinition,
+    spelling: string,
+  ) => boolean;
   /** Walk up from the class scope to ancestor (Module) scopes when
    *  looking up a method's return-type typeBinding. Only enable for
    *  languages that hoist return-type bindings to Module scope (C#);
@@ -1176,7 +1179,7 @@ function visibleDeclaredTypeElement(
         candidate !== undefined &&
         isClassLike(candidate.type) &&
         reachesNestedType(candidate, declaredAtScope, scopes, index) &&
-        (visible === undefined || visible(declaredAtScope, candidate)),
+        (visible === undefined || visible(declaredAtScope, candidate, typeName)),
     );
   const [only] = declaredTypes;
   if (only === undefined) return STANDARD_READING;
@@ -1465,13 +1468,14 @@ function resolveIndexedResult(
     const candidates = [...scopes.qualifiedNames.get(spelling)]
       .map((id) => scopes.defs.get(id))
       .filter(
-        (d): d is SymbolDefinition => d !== undefined && isClassLike(d.type) && visible(scope, d),
+        (d): d is SymbolDefinition =>
+          d !== undefined && isClassLike(d.type) && visible(scope, d, spelling),
       );
     if (candidates.length === 1) definition = candidates[0];
   }
   if (
     definition === undefined ||
-    visible?.(scope, definition) === false ||
+    visible?.(scope, definition, spelling) === false ||
     (!spelling.includes('.') && !reachesNestedType(definition, scope, scopes, index))
   )
     return undefined;

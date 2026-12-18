@@ -266,6 +266,10 @@ const shadowableByStar = new Set([
   'ULong',
 ]);
 
+export function kotlinWildcardCanSupply(name: string): boolean {
+  return !EXTENSION_RECEIVERS.has(name) || shadowableByStar.has(name);
+}
+
 function classifier(name: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
   if (qualifiedBuiltIns.has(name)) return;
   const qualified = name.includes('.');
@@ -274,7 +278,7 @@ function classifier(name: string, scope: ScopeId, scopes: ScopeResolutionIndexes
     uniqueQualifiedNameFallback: qualified,
   });
   if (owner || qualified) return owner;
-  if (EXTENSION_RECEIVERS.has(name) && !shadowableByStar.has(name)) return;
+  if (!kotlinWildcardCanSupply(name)) return;
   return wildcardArgument(name, scope, scopes);
 }
 
@@ -770,9 +774,7 @@ function selectIndexOverloads(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
 ) {
-  if (methods.length < 2) return select(methods, site);
-  const argument = kotlinIndexArgument(site, scopes);
-  if (!argument) return select(methods, site);
+  if (!site.argumentTypes?.length) return select(methods, site);
   const rank = kotlinCallRank(site);
   const indexConversionRank = Object.assign((arg: string, parameter: string) => {
     const ordinary = rank(arg, parameter);
@@ -783,7 +785,7 @@ function selectIndexOverloads(
     if (expected === 'Any' && BASIC_TYPES.has(actual)) return 5;
     return undefined;
   }, rank);
-  return select(methods, { ...site, argumentTypes: [argument] }, indexConversionRank);
+  return select(methods, site, indexConversionRank);
 }
 
 // Applicable members win over extensions. Resolve the declared receiver
@@ -821,9 +823,9 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
   }
 
   const owners = [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)];
-  const fallback = (rejection?: ReceiverMemberResolution) => {
+  const fallback = (rejection?: ReceiverMemberResolution, lookupSite = site) => {
     if (extensions.length) rejection ??= { kind: 'inapplicable', candidateIds: extensions };
-    return selectExtension(owner, name, site, scopes, false, exclude) ?? rejection;
+    return selectExtension(owner, name, lookupSite, scopes, false, exclude) ?? rejection;
   };
 
   // An index must rank the surviving overloads together across all visible
@@ -837,9 +839,12 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
       if (!methods.length) return;
       break;
     }
-    if (!methods.length) return fallback();
-    const result = selectIndexOverloads(methods, site, scopes);
-    return result.kind === 'inapplicable' ? fallback(result) : result;
+    // Even a single member can be inapplicable, allowing a matching extension.
+    const argument = kotlinIndexArgument(site, scopes);
+    const indexSite = argument ? { ...site, argumentTypes: [argument] } : site;
+    if (!methods.length) return fallback(undefined, indexSite);
+    const result = selectIndexOverloads(methods, indexSite, scopes);
+    return result.kind === 'inapplicable' ? fallback(result, indexSite) : result;
   };
   if (site.callForm === 'index') return indexed();
 

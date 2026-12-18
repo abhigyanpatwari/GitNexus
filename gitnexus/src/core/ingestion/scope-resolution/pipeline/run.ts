@@ -1532,13 +1532,11 @@ export function runScopeResolution(
 
   // Replace the empty MethodDispatchIndex that finalizeScopeModel
   // builds by design with the populated one derived from the
-  // language's MRO, and install the provider's namespace exports. Spread
-  // produces a fresh `ScopeResolutionIndexes` instead of mutating the
-  // finalized result through an `as` cast — every member is written here,
-  // once, and downstream passes get an object whose readonly guarantees
-  // match the type system.
+  // language's MRO, and install the provider's namespace exports. The
+  // run owns this copy. Keep its identity stable after providers attach
+  // facts keyed by the index, even when they add dependent references.
   const sourceResolverForFile = input.sourceResolverForFile;
-  let indexes: ScopeResolutionIndexes = {
+  const indexes = {
     ...finalized,
     namespaceReceiverPaths: provider.namespaceReceiverPaths,
     // Keep all files available through lexical and import bindings. Name-only
@@ -1554,7 +1552,7 @@ export function runScopeResolution(
     ...(workspaceIndex.namespaceExportsByFile === undefined
       ? {}
       : { namespaceExportsByFile: workspaceIndex.namespaceExportsByFile }),
-  };
+  } satisfies ScopeResolutionIndexes;
 
   // Complete implicit namespace visibility and refine provider-owned type facts
   // before return propagation. New bindings use bindingAugmentations; existing
@@ -1585,7 +1583,7 @@ export function runScopeResolution(
       for (const site of referenceSites)
         if (!referenceBindings.has(site)) referenceBindings.set(site, unresolvedBinding());
     }
-    indexes = { ...indexes, referenceSites: parsedFiles.flatMap((file) => file.referenceSites) };
+    indexes.referenceSites = parsedFiles.flatMap((file) => file.referenceSites);
   }
 
   const hasHeritageBindings = input.heritageSubstitutions?.hasBindings;

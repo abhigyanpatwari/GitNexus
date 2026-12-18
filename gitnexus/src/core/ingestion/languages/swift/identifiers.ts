@@ -10,9 +10,8 @@ export const canonicalName = (name: string): string =>
 export const SWIFT_TYPE_IDENT = String.raw`[\p{ID_Start}_][\p{ID_Continue}]*`;
 
 /**
- * UpperCamelCase by its first character, the Swift convention for type names
- * (`LogA`, `Café`); function and value names are lowerCamelCase. A call to such
- * a name is read as an initializer call.
+ * Uppercase initial, a naming convention used for Swift type evidence.
+ * A capitalized identifier can also be the name of a function.
  */
 export function startsUppercase(name: string): boolean {
   const [first] = canonicalName(name);
