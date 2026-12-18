@@ -115,17 +115,51 @@ describe('callTool onIndexRead', () => {
     expect(reads).toEqual([]);
   });
 
-  it('reports nothing when the reader was replaced while the tool ran', async () => {
-    const local = backend as unknown as { ensureInitialized(repo: Handle): Promise<void> };
-    vi.spyOn(local, 'ensureInitialized').mockImplementation(async (repo) => {
-      repo.poolIdentity = { ino: 1, mtimeMs: 1, size: 1 } as Handle['poolIdentity'];
-      repo.lastCommit = 'opened';
+  describe('with the reader bound to one database file', () => {
+    const BOUND = { ino: 1, mtimeMs: 1, size: 1 };
+    const REPLACEMENT = { ino: 2, mtimeMs: 2, size: 2 };
+    let local: { ensureInitialized(repo: Handle): Promise<void> };
+    let queries: number;
+
+    beforeEach(() => {
+      local = backend as unknown as { ensureInitialized(repo: Handle): Promise<void> };
+      vi.spyOn(local, 'ensureInitialized').mockImplementation(async (repo) => {
+        repo.poolIdentity = BOUND as Handle['poolIdentity'];
+        repo.lastCommit = 'opened';
+      });
+      // The file on disk is the one the reader opened until the tool queries it.
+      lbugMocks.getLbugDbIdentity.mockReturnValue(BOUND);
+      lbugMocks.executeQuery.mockResolvedValue([]);
+      lbugMocks.executeParameterized.mockResolvedValue([]);
+      queries = 0;
     });
-    lbugMocks.getLbugDbIdentity.mockReturnValue({ ino: 2, mtimeMs: 2, size: 2 });
 
-    await backend.callTool('trace', { from: 'a', to: 'b' }, { onIndexRead });
+    /** Swap the database file the first time the tool reads the graph. */
+    function replaceReaderOnFirstQuery() {
+      const swap = async () => {
+        queries += 1;
+        lbugMocks.getLbugDbIdentity.mockReturnValue(REPLACEMENT);
+        return [];
+      };
+      lbugMocks.executeQuery.mockImplementation(swap);
+      lbugMocks.executeParameterized.mockImplementation(swap);
+    }
 
-    expect(local.ensureInitialized).toHaveBeenCalled();
-    expect(reads).toEqual([]);
+    it('reports the generation when the reader stayed on its file', async () => {
+      await backend.callTool('trace', { from: 'a', to: 'b' }, { onIndexRead });
+
+      expect(reads).toEqual([{ repoPath: '/checkout/repo', lastCommit: 'opened' }]);
+    });
+
+    it('reports nothing when the reader was replaced while the tool ran', async () => {
+      replaceReaderOnFirstQuery();
+
+      await backend.callTool('trace', { from: 'a', to: 'b' }, { onIndexRead });
+
+      expect(local.ensureInitialized).toHaveBeenCalled();
+      // The replacement happened inside the tool, after the reader was bound.
+      expect(queries).toBeGreaterThan(0);
+      expect(reads).toEqual([]);
+    });
   });
 });
