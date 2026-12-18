@@ -68,7 +68,12 @@ import { shapeQueryProcessAttaches } from './query-process-attaches.js';
 import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug/query-batch.js';
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
-import { pathSuffixOf } from './path-predicate.js';
+import {
+  pathInside,
+  pathSuffixOf,
+  repoRelativeHint,
+  type FileHintMatch,
+} from './path-predicate.js';
 import type {
   CallCompatibilityProvider,
   CallCompatibilityTarget,
@@ -186,6 +191,7 @@ import {
   CONTEXT_CHAIN_MAX_DEPTH,
   CHECKOUT_SOURCE_TOOLS,
   READ_FILE_DEFAULT_MAX_LINES,
+  IMPACT_MAX_DEPTH,
 } from '../tools.js';
 import { renameSymbol } from './rename/rename-plan.js';
 import { foldNumericToolArgumentAliases } from '../tool-arguments.js';
@@ -1434,6 +1440,55 @@ function tryRealpath(p: string): string {
   } catch {
     return path.resolve(p);
   }
+}
+
+/** The resolver's `file_path` filter for each kind of hint (path-predicate.ts). */
+const FILE_HINT_PREDICATE: Record<FileHintMatch, string> = {
+  exact: 'n.filePath = $filePath',
+  suffix: '(n.filePath = $filePath OR n.filePath ENDS WITH $fileSuffix)',
+  part: 'n.filePath CONTAINS $filePath',
+};
+
+/** The linked worktree the process runs in, per registered repository (resolveWorktreeCwd). */
+const worktreeRoots = new Map<string, string>();
+
+function worktreeRootOf(repoPath: string): string {
+  let root = worktreeRoots.get(repoPath);
+  if (root === undefined) {
+    // Runs git; process.cwd() does not change, so once per repository.
+    root = resolveWorktreeCwd(repoPath, process.cwd());
+    worktreeRoots.set(repoPath, root);
+  }
+  return root;
+}
+
+/**
+ * An absolute path's place in the repository: relative to the deepest of the
+ * registered path, the real path behind it and the linked worktree the process
+ * runs in, which can be nested in the checkout. The path's own real path is read only when none holds
+ * the path as written, and never for a network or device path (`\\host\…`,
+ * `//host/…`): resolving one would open a connection to that host.
+ * Exported so tests can pass the worktree root.
+ */
+export function pathInsideRepo(
+  repoPath: string,
+  absolutePath: string,
+  worktreeRoot: string = worktreeRootOf(repoPath),
+): string | undefined {
+  const roots = [repoPath, tryRealpath(repoPath), worktreeRoot];
+  const deepest = (target: string) => {
+    let best: string | undefined;
+    for (const root of roots) {
+      const inside = pathInside(root, target);
+      if (inside !== undefined && (best === undefined || inside.length < best.length)) {
+        best = inside;
+      }
+    }
+    return best;
+  };
+  const asWritten = deepest(absolutePath);
+  if (asWritten !== undefined || /^[\\/]{2}/.test(absolutePath)) return asWritten;
+  return deepest(tryRealpath(absolutePath));
 }
 
 /**
@@ -4292,6 +4347,10 @@ export class LocalBackend {
           method?: string;
         }>
       >();
+      // The route's own `handlerSymbolId` names its handler. HANDLES_ROUTE also
+      // links the handler's File to every route (linkRouteOwner), so the edge
+      // list alone cannot tell a File from the Method a controller route runs.
+      const ownHandlerByRoute = new Map<string, string>();
       try {
         for (const ids of chunk(
           routeDefinitions.map((def) => def.id as string),
@@ -4303,7 +4362,9 @@ export class LocalBackend {
             MATCH (handler)-[r:CodeRelation {type: 'HANDLES_ROUTE'}]->(route:Route)
             WHERE route.id IN $routeIds
             RETURN route.id AS routeId, handler.id AS handlerId, handler.name AS handlerName,
-                   handler.filePath AS handlerFilePath, route.name AS url, route.method AS method
+                   handler.filePath AS handlerFilePath, route.name AS url, route.method AS method,
+                   route.handlerSymbolId AS ownHandlerId
+            ORDER BY routeId, handlerId
           `,
             { routeIds: ids },
           );
@@ -4313,11 +4374,14 @@ export class LocalBackend {
               ['handlerFilePath', 3],
               ['url', 4],
               ['method', 5],
+              ['ownHandlerId', 6],
             ]);
             assertSymbolIdentity(queryRowValue(row, 'handlerId', 1));
             const routeId = String(row.routeId ?? row[0] ?? '');
             const handlerId = String(row.handlerId ?? row[1] ?? '');
             if (!routeId || !handlerId) continue;
+            const ownHandlerId = row.ownHandlerId ?? row[6];
+            if (ownHandlerId) ownHandlerByRoute.set(routeId, String(ownHandlerId));
             const list = handlersByRoute.get(routeId) ?? [];
             list.push({
               handlerId,
@@ -4340,8 +4404,12 @@ export class LocalBackend {
           def.follow_up = { tool: 'route_map', route: url };
         }
         const handlers = handlersByRoute.get(def.id);
+        const ownHandlerId = ownHandlerByRoute.get(def.id);
         const preferred =
-          handlers?.find((h) => h.handlerId.startsWith('Function:')) ?? handlers?.[0];
+          handlers?.find((h) => h.handlerId === ownHandlerId) ??
+          handlers?.find((h) => h.handlerId.startsWith('Function:')) ??
+          handlers?.find((h) => !h.handlerId.startsWith('File:')) ??
+          handlers?.[0];
         if (preferred) {
           def.handlerSymbolId = preferred.handlerId;
           if (preferred.handlerName) def.handlerName = preferred.handlerName;
@@ -4792,6 +4860,10 @@ export class LocalBackend {
     // FTS supplies at most three exact symbol IDs per file. Fetch a bounded
     // batch of files together instead of scanning the graph once per file.
     // Keep the database's ORDER BY for each file, including null line values.
+    // `labels(n)`, not `labels(n)[0]`: LadybugDB returns the label as a scalar
+    // string, so `[0]` is always '' and no keyword hit would carry its type (#4442).
+    const symbolColumns =
+      'n.id AS id, n.name AS name, labels(n) AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine';
     const hydratedSymbols = new Map<BM25SearchResult, any[]>();
     for (const hit of bm25Results) {
       assertIdentityFields(hit.filePath);
@@ -4814,7 +4886,7 @@ export class LocalBackend {
           `
               MATCH (n)
               WHERE n.id IN $nodeIds
-              RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+              RETURN ${symbolColumns}
               ORDER BY startLine, id
             `,
           { nodeIds: [...hitsByNodeId.keys()] },
@@ -4850,7 +4922,7 @@ export class LocalBackend {
                 `
               MATCH (n)
               WHERE n.id IN $nodeIds
-              RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+              RETURN ${symbolColumns}
               ORDER BY startLine, id
             `,
                 { nodeIds },
@@ -4865,7 +4937,7 @@ export class LocalBackend {
               MATCH (n)
               WHERE n.filePath = $filePath
                 AND NOT n.id STARTS WITH 'BasicBlock:'
-              RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+              RETURN ${symbolColumns}
               ORDER BY startLine, id
               LIMIT 3
             `,
@@ -5611,12 +5683,20 @@ export class LocalBackend {
 
     if (!name) return { kind: 'not_found' };
 
+    // An agent's absolute or `./` path is made repo-relative first and keeps its
+    // anchor; any other hint is matched as a part of the path (path-predicate.ts).
+    const fileHint = hints.file_path
+      ? repoRelativeHint(hints.file_path, (absolutePath) =>
+          pathInsideRepo(repo.repoPath, absolutePath),
+        )
+      : undefined;
     const isQualified = name.includes('/') || name.includes(':');
     let whereClause: string;
     const queryParams: Record<string, any> = { symName: name };
-    if (hints.file_path) {
-      whereClause = `WHERE n.name = $symName AND n.filePath CONTAINS $filePath`;
-      queryParams.filePath = hints.file_path;
+    if (fileHint) {
+      whereClause = `WHERE n.name = $symName AND ${FILE_HINT_PREDICATE[fileHint.match]}`;
+      queryParams.filePath = fileHint.path;
+      if (fileHint.match === 'suffix') queryParams.fileSuffix = pathSuffixOf(fileHint.path);
     } else if (isQualified) {
       // Parenthesised because the kind filter below is appended with AND, which
       // binds tighter than OR.
@@ -5832,7 +5912,10 @@ export class LocalBackend {
     // Score, sort desc, stable tiebreak on shorter filePath then lex uid.
     const scored = normalized.map((s) => ({
       ...s,
-      score: this.scoreCandidate({ kind: s.type, filePath: s.filePath || '' }, hints),
+      score: this.scoreCandidate(
+        { kind: s.type, filePath: s.filePath || '' },
+        { ...hints, file_path: fileHint?.path },
+      ),
     }));
     scored.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
@@ -9178,7 +9261,14 @@ export class LocalBackend {
       hasExplicitRelationTypes?: boolean;
     },
   ): Promise<any> {
-    const { maxDepth, relationTypes, includeTests, minConfidence } = opts;
+    const { relationTypes, includeTests, minConfidence } = opts;
+    // Every impact path lands here: callTool, impactByUid (group) and PDG's interprocedural
+    // walk. The inputSchema's 1..32 is advisory, and a negative or fractional depth would run
+    // zero hops and report no dependents, so apply the domain PDG impact and trace already use.
+    const maxDepth =
+      Number.isInteger(opts.maxDepth) && opts.maxDepth >= 1
+        ? Math.min(opts.maxDepth, IMPACT_MAX_DEPTH)
+        : 3;
     const skipPerSymbolEnrichment = opts.skipPerSymbolEnrichment ?? false;
     const skipEnrichment = opts.skipEnrichment ?? false;
     const hasExplicitLimit = typeof opts.limit === 'number' && Number.isFinite(opts.limit);

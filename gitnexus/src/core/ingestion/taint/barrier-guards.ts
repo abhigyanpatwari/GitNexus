@@ -1540,8 +1540,12 @@ function memberPropertyWriteIndex(
   // it counts as a write of it too (under-kill), unless the provider read the
   // escaped literal as another name.
   const literalKey = [UNESCAPED_STRING_KEY, ...otherKeys.map(escapeRegExpLiteral)].join('|');
-  const computedKey = String.raw`\[(?!\s*(?:${literalKey})\s*\])[^\]]*\]`;
-  const memberAccess = String.raw`(\.${escapedProp}|\[\s*(?:'${escapedProp}'|"${escapedProp}")\s*\]|${computedKey})`;
+  // Like the provider, allow nested parentheses around a lone literal. An
+  // expression such as (("other") + k) still falls through to computedKey.
+  const literalSubscript = (key: string) => String.raw`\[\s*(?:\(\s*)*(?:${key})(?:\s*\))*\s*\]`;
+  const computedKey = String.raw`(?!${literalSubscript(literalKey)})\[[^\]]*\]`;
+  const propBracket = literalSubscript(String.raw`'${escapedProp}'|"${escapedProp}"`);
+  const memberAccess = String.raw`(\.${escapedProp}|${propBracket}|${computedKey})`;
   const member = String.raw`(?<![A-Za-z0-9_$])${escapedRecv}\s*${memberAccess}`;
   const assignRe = new RegExp(String.raw`${member}\s*${ASSIGN_OP}`);
   const updateRe = new RegExp(

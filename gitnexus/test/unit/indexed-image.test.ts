@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'fs';
 import path from 'path';
 import { parseDiffWithPreImage } from '../../src/storage/git.js';
-import { classifyIndexedImages } from '../../src/storage/indexed-image.js';
+import { classifyIndexedImages, stagedRangeToHead } from '../../src/storage/indexed-image.js';
 import { diffArgsFor } from '../helpers/detect-changes-diff-args.js';
 import { createTempDirPool } from '../helpers/temp-dir-pool.js';
 import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
@@ -132,6 +132,34 @@ describe('classifyIndexedImages', () => {
     });
   });
 
+  it('maps an unstaged edit over a staged one into HEAD lines when the index holds HEAD', async () => {
+    const dir = tempDirs.dir();
+    initRepo(dir);
+    const head = 'a\nb\nc\nd\n';
+    writeFileSync(path.join(dir, 'f.ts'), head);
+    commitAll(dir, 'init');
+    writeFileSync(path.join(dir, 'f.ts'), 'b\nc\nd\n');
+    execFileSync('git', ['add', 'f.ts'], { cwd: dir });
+    writeFileSync(path.join(dir, 'f.ts'), 'b\nc\nD\n');
+    const diff = execFileSync('git', diffArgsFor('unstaged'), { cwd: dir, encoding: 'utf-8' });
+    const { files, preImages } = parseDiffWithPreImage(diff);
+    const { preImage, neither } = await classifyIndexedImages(
+      dir,
+      'unstaged',
+      { 'f.ts': sha256(head) },
+      files,
+      preImages,
+    );
+    expect(neither).toEqual([]);
+    // Staged line 3 (`d`) is HEAD line 4.
+    expect(preImage.get(files[0])).toEqual([{ startLine: 4, endLine: 4 }]);
+    // An index of some other revision still holds neither side.
+    expect(await classify(dir, 'unstaged', { 'f.ts': sha256('other\n') })).toEqual({
+      pre: [],
+      neither: ['f.ts'],
+    });
+  });
+
   it('hashes the checked-out bytes under core.autocrlf, as analyze read them', async () => {
     const dir = editedRepo((d) =>
       execFileSync('git', ['config', 'core.autocrlf', 'true'], { cwd: d }),
@@ -141,5 +169,60 @@ describe('classifyIndexedImages', () => {
     const analyzed = readFileSync(path.join(dir, 'f.ts'));
     writeFileSync(path.join(dir, 'f.ts'), AFTER.replace(/\n/g, '\r\n'));
     expect((await classify(dir, 'unstaged', { 'f.ts': sha256(analyzed) })).pre).toEqual(['f.ts']);
+  });
+});
+
+describe('stagedRangeToHead', () => {
+  // HEAD lines 5-6 replaced by staged lines 5-7: staged lines after 7 sit one lower in HEAD.
+  const replaced = [{ oldStart: 5, oldCount: 2, newStart: 5, newCount: 3 }];
+  // HEAD lines 5-6 deleted: staged line 5 is HEAD line 7.
+  const deleted = [{ oldStart: 5, oldCount: 2, newStart: 4, newCount: 0 }];
+  // Three lines inserted after HEAD line 5, as staged lines 6-8.
+  const inserted = [{ oldStart: 5, oldCount: 0, newStart: 6, newCount: 3 }];
+
+  it('keeps lines above every staged hunk where they are', () => {
+    expect(stagedRangeToHead({ startLine: 2, endLine: 3 }, replaced)).toEqual({
+      startLine: 2,
+      endLine: 3,
+    });
+  });
+
+  it('shifts lines below a staged hunk by its net line count', () => {
+    expect(stagedRangeToHead({ startLine: 9, endLine: 9 }, replaced)).toEqual({
+      startLine: 8,
+      endLine: 8,
+    });
+    expect(stagedRangeToHead({ startLine: 5, endLine: 5 }, deleted)).toEqual({
+      startLine: 7,
+      endLine: 7,
+    });
+  });
+
+  it('maps a staged-added line to the HEAD lines its hunk replaced', () => {
+    expect(stagedRangeToHead({ startLine: 6, endLine: 6 }, replaced)).toEqual({
+      startLine: 5,
+      endLine: 6,
+    });
+  });
+
+  it('maps a line inside a staged pure insertion to the gap it sits in', () => {
+    expect(stagedRangeToHead({ startLine: 7, endLine: 7 }, inserted)).toEqual({
+      startLine: 6,
+      endLine: 5,
+    });
+  });
+
+  it('keeps an insertion gap a gap', () => {
+    expect(stagedRangeToHead({ startLine: 10, endLine: 9 }, inserted)).toEqual({
+      startLine: 7,
+      endLine: 6,
+    });
+  });
+
+  it('puts a gap next to a staged deletion over the deleted HEAD lines', () => {
+    expect(stagedRangeToHead({ startLine: 5, endLine: 4 }, deleted)).toEqual({
+      startLine: 5,
+      endLine: 6,
+    });
   });
 });
