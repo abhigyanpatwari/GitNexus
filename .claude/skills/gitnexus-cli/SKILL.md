@@ -7,19 +7,25 @@ description: "Use when the user needs to run GitNexus CLI commands like analyze/
 
 Commands below use `node .gitnexus/run.cjs <command>` — the project-local runner `gitnexus analyze` drops next to the index. It auto-selects an available runner at call time (global `gitnexus`, else `pnpm dlx`, else `bunx`, else `npx`), so no package-manager assumption and no global install is required — including on a bun-only machine, which has no npm, npx or pnpm at all.
 
-> **Not analyzed yet, or `node .gitnexus/run.cjs` reports `Cannot find module`** (the gitignored runner is absent — e.g. a fresh clone or `git clean`)? (Re)generate it with `npx gitnexus analyze` from the project root, or `bunx gitnexus@latest analyze` on a bun-only machine. On **npm 11.x**, if `npx` crashes during install (`node.target is null`), install once with `npm i -g gitnexus` (then `gitnexus analyze`), or use `bunx gitnexus@latest analyze`, or `pnpm --allow-build=@ladybugdb/core --allow-build=gitnexus --allow-build=tree-sitter dlx gitnexus@latest analyze`. See [#1939](https://github.com/abhigyanpatwari/GitNexus/issues/1939).
+> **Missing `.gitnexus/run.cjs`?** If Node reports `Cannot find module` for this file after a fresh clone or `git clean`, regenerate it from the project root. Replace `1.6.12` in the examples with the exact GitNexus version from your project's lockfile or your editor's pinned MCP command.
+>
+> - npm — `npx gitnexus@1.6.12 analyze`
+> - Bun — `bunx gitnexus@1.6.12 analyze`
+> - pnpm — `pnpm --allow-build=@ladybugdb/core --allow-build=gitnexus --allow-build=tree-sitter dlx gitnexus@1.6.12 analyze`
+>
+> If `npx` crashes on **npm 11.x** with `node.target is null`, use the Bun or pnpm command above, or run `npm install -g gitnexus@1.6.12` followed by `gitnexus analyze`. See [#1939](https://github.com/abhigyanpatwari/GitNexus/issues/1939).
 
 ## Execution provenance (floating vs pinned)
 
 | Launcher | What it selects |
 | --- | --- |
-| `npx` / `bunx` / `pnpm dlx` **`gitnexus@latest`** | Floating registry tag — non-reproducible; may change between runs. Fine for bootstrap when no local runner exists. |
+| `npx` / `bunx` / `pnpm dlx` **`gitnexus@latest`** | Floating registry tag. The selected version can change between runs. |
 | `gitnexus setup` → **global binary** on PATH | Persists the absolute path to that `gitnexus` / `gitnexus.cmd` launcher (`command` + `args: ["mcp"]`). Faster cold start, but the binary's version tracks whatever is installed globally and can change on upgrade. |
 | `gitnexus setup` → **npx fallback** (no global binary) | Persists `npx -y gitnexus@<package.json version>` (the version of the CLI that ran `setup`). This is the only setup path that pins a registry version. |
 | `gitnexus setup` → **existing HTTP MCP entry** (Cursor / Claude Code only) | Those two editors pass `preserveHttpEntry`, so an existing remote/`gitnexus serve` HTTP entry is left unchanged. Other setup targets (Antigravity, OpenCode, CodeBuddy, Qoder, Droid, …) rewrite the local launcher entry and do **not** preserve HTTP. |
 | `node .gitnexus/run.cjs <cmd>` | Project-local runner written by `analyze`. Prefers a global `gitnexus` binary when present; otherwise may still fall back to `pnpm dlx` / `bunx` / `npx` with `@latest`. |
 
-Prefer `run.cjs` after the first successful analyze so the project carries its own entrypoint. Use an explicit `@latest` bootstrap only when recovering a missing runner.
+Prefer `run.cjs` after the first successful analyze. Recovering the runner with a specific version does not pin the runner itself. If subsequent runs must use the same version, keep using the versioned command.
 
 **Inspect the configured MCP launcher:** read the editor's GitNexus MCP entry (for example Claude Code `~/.claude.json`, Cursor MCP config, or the path `gitnexus setup` reported under "configured"). Check whether `command` is an absolute binary path, `npx`/`cmd` with a `gitnexus@x.y.z` arg, or an HTTP URL. `which gitnexus` / `where gitnexus` shows the current global binary, which may differ from an older absolute path still stored in the MCP config.
 
