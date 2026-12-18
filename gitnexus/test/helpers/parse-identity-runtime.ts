@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { RepoMeta } from '../../src/storage/repo-meta.js';
+import { tsxLoaderUrl } from './cli-entry.js';
 
 const exec = promisify(execFile);
 export const PACKAGE_ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -73,9 +74,7 @@ export async function analyzeRuntime(
   const { stdout } = await exec(
     process.execPath,
     [
-      ...(request.source
-        ? ['--import', path.join(PACKAGE_ROOT, 'node_modules/tsx/dist/loader.mjs')]
-        : []),
+      ...(request.source ? ['--import', tsxLoaderUrl()] : []),
       fileURLToPath(new URL('./parse-identity-child.mjs', import.meta.url)),
       requestPath,
     ],
