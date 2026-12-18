@@ -28,6 +28,9 @@ describe('splitIdentifierTerms', () => {
     expect(splitIdentifierTerms('base64Encode')).toBe('base64 Encode');
     expect(splitIdentifierTerms('parse_json_body')).toBe('');
     expect(splitIdentifierTerms('URL')).toBe('');
+    expect(splitIdentifierTerms('getÜbersicht')).toBe('get Übersicht');
+    expect(splitIdentifierTerms('получитьДанные')).toBe('получить Данные');
+    expect(splitIdentifierTerms('获取数据')).toBe('');
   });
 });
 
@@ -53,6 +56,10 @@ withTestLbugDB(
 
       it('still finds a symbol by its exact identifier', async () => {
         expect(await filesFor('parseJSONBody')).toContain('src/http.ts');
+      });
+
+      it('finds a non-ASCII camelCase name by one of its words', async () => {
+        expect(await filesFor('übersicht')).toContain('src/i18n.ts');
       });
     });
   },
@@ -98,6 +105,14 @@ withTestLbugDB(
           label: 'Property',
           name: 'maxRetryCount',
           filePath: 'src/config.ts',
+          startLine: 1,
+          endLine: 2,
+        },
+        {
+          id: 'f:getÜbersicht',
+          label: 'Function',
+          name: 'getÜbersicht',
+          filePath: 'src/i18n.ts',
           startLine: 1,
           endLine: 2,
         },

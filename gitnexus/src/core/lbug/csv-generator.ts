@@ -309,12 +309,13 @@ const formatFtsDescription = (description: string): string =>
  * column (#549). The FTS tokenizer splits `parse_json_body` on `_` but keeps
  * `parseJSONBody` as one token, so a natural-language query ("parse json
  * body") could not reach it. Empty when there is no case boundary: `name`
- * already holds that single token.
+ * already holds that single token. Unicode letter classes, because the
+ * tokenizer keeps non-ASCII letters inside a token too (`getÜbersicht`).
  */
 export const splitIdentifierTerms = (name: string): string => {
   const split = name
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+    .replace(/([\p{Ll}\p{Nd}])(\p{Lu})/gu, '$1 $2')
+    .replace(/(\p{Lu}+)(\p{Lu}\p{Ll})/gu, '$1 $2');
   return split === name ? '' : split;
 };
 
