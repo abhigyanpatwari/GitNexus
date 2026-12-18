@@ -114,6 +114,10 @@ import { qualifySwiftArrayBindings, prepareSwiftArrayOrigins } from './array-ide
 import { swiftCallableAccess, swiftIsCallableVisibleFromCaller } from './callable-visibility.js';
 import { resolveSwiftFreeFunctionCall } from './free-function-call.js';
 import {
+  indexSwiftOverloadTypeFacts,
+  selectSwiftOverloadByWrittenTypes,
+} from './argument-types.js';
+import {
   indexSwiftOverloadLabels,
   swiftArgumentLabels,
   swiftLabelsMatch,
@@ -238,6 +242,7 @@ const swiftScopeResolver: ScopeResolver = {
     prepareSwiftArrayExtensionMethods(parsedFiles, indexes, ctx);
     prepareSwiftSubscriptChecks(parsedFiles, indexes, ctx);
     indexSwiftOverloadLabels(parsedFiles, indexes);
+    indexSwiftOverloadTypeFacts(parsedFiles, indexes, ctx.fileContents);
   },
 
   // Same-target File→File IMPORTS edges (no syntactic `import`). The
@@ -603,7 +608,8 @@ const resolveSwiftLabeledMember: NonNullable<ScopeResolver['resolveReceiverMembe
   const labels = swiftArgumentLabels(indexes, caller.filePath, site.atRange);
   if (!labels) return;
   const rejected: string[] = [];
-  for (const id of new Set([owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)])) {
+  const hierarchy = new Set([owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]);
+  for (const id of hierarchy) {
     const methods = model.methods.lookupAllByOwner(id, name).filter((def) => !exclude?.(def));
     if (!methods.length) continue;
     const matches = methods.filter(
@@ -615,8 +621,26 @@ const resolveSwiftLabeledMember: NonNullable<ScopeResolver['resolveReceiverMembe
       argumentTypeClasses: site.argumentTypeClasses,
     });
     if (candidates.length === 1) return { kind: 'resolved', definition: candidates[0] };
-    if (candidates.length > 1)
+    if (candidates.length > 1) {
+      // Swift also weighs same-named members of supertypes and protocol
+      // extensions, so written types decide only when one type declares the name.
+      const alone = ![...hierarchy].some(
+        (other) => other !== id && model.methods.lookupAllByOwner(other, name).length > 0,
+      );
+      const selected = alone
+        ? selectSwiftOverloadByWrittenTypes(
+            owner,
+            candidates,
+            model.methods.lookupAllByOwner(id, name),
+            site,
+            caller,
+            labels,
+            indexes,
+          )
+        : undefined;
+      if (selected !== undefined) return { kind: 'resolved', definition: selected };
       return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
+    }
     rejected.push(...methods.map((def) => def.nodeId));
   }
   if (rejected.length) return { kind: 'inapplicable', candidateIds: rejected };
