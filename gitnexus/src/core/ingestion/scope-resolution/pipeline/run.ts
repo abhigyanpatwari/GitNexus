@@ -981,12 +981,11 @@ interface RunScopeResolutionStats {
   readonly referenceEdgesEmitted: number;
   readonly referenceSkipped: number;
   /**
-   * Property-dispatch keys dropped for exceeding either cap. Non-zero
-   * means member calls through those keys got NO synthesized CALLS — the
-   * #2437 false-safe gap for exactly those keys (names are in the warn log).
+   * Distinct property keys that exceeded the fan-out cap or per-key budget.
+   * Registrations alone can exceed the cap even if no call is eligible.
    */
   readonly propertyDispatchSkippedKeys: number;
-  /** Candidate CALLS pairs omitted by whole-key property-dispatch drops. */
+  /** Candidate call-target pairs omitted at eligible sites by either limit (#2437). */
   readonly propertyDispatchSkippedEdgePairs: number;
   /** Cross-file value references resolved through finalized import bindings. */
   readonly importedValueRefEdges: number;

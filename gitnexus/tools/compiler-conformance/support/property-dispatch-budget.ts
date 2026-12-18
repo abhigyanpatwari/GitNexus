@@ -172,6 +172,7 @@ export function registerDispatchBudgetCases() {
     expect(records).toContainEqual(
       expect.objectContaining({
         msg: 'property-dispatch: registrations exceeded the fan-out limit without eligible calls',
+        skippedKeys: 1,
         skippedKeyNames: ['unused'],
         skippedEdgePairs: 0,
       }),
