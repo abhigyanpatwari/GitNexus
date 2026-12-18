@@ -120,7 +120,7 @@ describe('incremental resolution groups', () => {
       ['go.mod', goFiles],
       ['go.work', goFiles],
       ['composer.json', ['src/Client.php']],
-      // `cargo-targets.ts` reads every Cargo.toml in the repository, member or not.
+      // `cargo-targets.ts` reads workspace members and other manifests alike.
       ['Cargo.toml', rustFiles],
       ['app/Cargo.toml', rustFiles],
       ['vendor/fork/Cargo.toml', rustFiles],
