@@ -2222,6 +2222,18 @@ async function runFullAnalysisInner(
     });
     options = { ...options, repairFts: false };
   }
+  // An index from another schema can lack a column the current FTS indexes
+  // cover (`nameTerms`, #549): repair would drop each index, then fail to
+  // recreate it. The schema gate below forces the rebuild instead. Only git
+  // repos stamp a fingerprint, so a missing one is evidence only there.
+  if (
+    options.repairFts &&
+    existingMeta &&
+    (repoHasGit || existingMeta.schemaFingerprint !== undefined) &&
+    schemaFingerprintMismatch(existingMeta.schemaFingerprint)
+  ) {
+    options = { ...options, repairFts: false };
+  }
   if (options.repairFts) {
     if (!existingMeta) {
       throw new Error(
