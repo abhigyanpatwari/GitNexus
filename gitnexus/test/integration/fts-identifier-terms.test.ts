@@ -15,6 +15,7 @@ import { withTestLbugDB } from '../helpers/test-indexed-db.js';
 import { buildTestGraph } from '../helpers/test-graph.js';
 import { searchFTSFromLbug } from '../../src/core/search/bm25-index.js';
 import { FTS_INDEXES } from '../../src/core/search/fts-schema.js';
+import { findMissingFtsColumns } from '../../src/core/search/fts-table-state.js';
 import { splitIdentifierTerms } from '../../src/core/lbug/csv-generator.js';
 
 const filesFor = async (query: string): Promise<string[]> =>
@@ -68,6 +69,12 @@ withTestLbugDB(
         // made identifier queries 1.5-2.2x slower on a 166k-node index and
         // turned a single precise hit into dozens.
         expect(await filesFor('startHTTPServer')).toEqual(['src/server.ts']);
+      });
+
+      it('finds no missing FTS column on a store built by the current schema', async () => {
+        // A false positive here would turn every --repair-fts into a rebuild.
+        const { executeQuery } = await import('../../src/core/lbug/lbug-adapter.js');
+        expect(await findMissingFtsColumns(executeQuery, FTS_INDEXES)).toEqual([]);
       });
     });
   },

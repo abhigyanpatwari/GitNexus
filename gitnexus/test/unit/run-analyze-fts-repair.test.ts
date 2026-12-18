@@ -844,7 +844,18 @@ describe('runFullAnalysis FTS repair and verification failure paths', () => {
     }
   });
 
-  it('rebuilds instead of repairing a non-git store that predates nameTerms (#549)', async () => {
+  it.each([
+    [
+      'rebuilds instead of repairing a non-git store that predates nameTerms (#549)',
+      'Prepare failed: Binder exception: Cannot find property nameTerms for n.',
+      'rebuild pipeline reached',
+    ],
+    [
+      'stops before dropping any index when the tables cannot be checked (#549)',
+      'Runtime exception: catalog read failed',
+      /could not be checked[\s\S]*no index was dropped/,
+    ],
+  ])('%s', async (_title, functionTableError, rejection) => {
     // A non-git repo records no schema fingerprint, so only the tables show
     // that the store predates `nameTerms`. Repairing it would drop each index
     // and then fail to recreate it.
@@ -857,11 +868,10 @@ describe('runFullAnalysis FTS repair and verification failure paths', () => {
       initLbug: vi.fn(async () => undefined),
       loadGraphToLbug: vi.fn(async () => undefined),
       getLbugStats: vi.fn(async () => ({})),
-      executeQuery: vi.fn(async (cypher: string) =>
-        cypher.includes("table_info('Function')")
-          ? ['id', 'name', 'filePath', 'content', 'description'].map((name) => ({ name }))
-          : [],
-      ),
+      executeQuery: vi.fn(async (cypher: string) => {
+        if (cypher.startsWith('MATCH (n:`Function`)')) throw new Error(functionTableError);
+        return [];
+      }),
       executeWithReusedStatement: vi.fn(async () => []),
       closeLbug: vi.fn(async () => undefined),
       wipeLbugDbFiles: vi.fn(async () => undefined),
@@ -881,7 +891,7 @@ describe('runFullAnalysis FTS repair and verification failure paths', () => {
       verifySearchFTSIndexes: vi.fn(async () => []),
     }));
 
-    const tmpRepo = await createTempDir('gitnexus-run-analyze-repair-pre-name-terms-');
+    const tmpRepo = await createTempDir('gitnexus-test-repair-pre-name-terms-');
     try {
       const { storagePath, lbugPath } = getStoragePaths(tmpRepo.dbPath);
       await fs.mkdir(storagePath, { recursive: true });
@@ -897,7 +907,7 @@ describe('runFullAnalysis FTS repair and verification failure paths', () => {
 
       await expect(
         runFullAnalysis(tmpRepo.dbPath, { repairFts: true }, { onProgress: () => {} }),
-      ).rejects.toThrow('rebuild pipeline reached');
+      ).rejects.toThrow(rejection);
       // Nothing was dropped on the way: the repair never started.
       expect(createSearchFTSIndexes).not.toHaveBeenCalled();
     } finally {

@@ -2353,9 +2353,20 @@ async function runFullAnalysisInner(
       }
       // A store that predates a column the FTS indexes cover (`nameTerms`,
       // #549) would lose each index to the drop and never get it back. Non-git
-      // repos record no fingerprint for the check above, so read the tables
-      // here, before anything is dropped, and rebuild instead.
-      if ((await findMissingFtsColumns(executeQuery, ftsIndexes)).length > 0) {
+      // repos record no fingerprint for the check above, so ask the tables
+      // here, before anything is dropped, and rebuild instead. A check that
+      // cannot answer stops the repair while every index is still intact.
+      let missingFtsColumns: string[];
+      try {
+        missingFtsColumns = await findMissingFtsColumns(executeQuery, ftsIndexes);
+      } catch (error) {
+        throw new Error(
+          'Cannot repair FTS indexes: the tables they cover could not be checked' +
+            ` (${error instanceof Error ? error.message : String(error)}), so no index was dropped. ` +
+            'Run `gitnexus analyze --force` to perform a full graph+FTS rebuild.',
+        );
+      }
+      if (missingFtsColumns.length > 0) {
         collector.add({
           key: 'schema-fingerprint',
           text: 'the index predates columns its search indexes cover — the database is rebuilt before its search indexes.',
