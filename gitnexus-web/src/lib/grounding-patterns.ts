@@ -7,3 +7,14 @@ export const FILE_REF_REGEX =
 // Pattern 2: Node refs - [[Type:Name]] or [[graph:Type:Name]]
 export const NODE_REF_REGEX =
   /\[\[(?:graph:)?(Class|Function|Method|Interface|File|Folder|Variable|Enum|Type|CodeElement):([^\]]+)\]\]/g;
+
+// `code-ref:` and `node-ref:` hrefs carry a percent-encoded target. A link the
+// model wrote itself may not be valid percent-encoding: return it as written
+// rather than throw, so neither rendering nor clicking the link fails.
+export const decodeGroundingTarget = (target: string): string => {
+  try {
+    return decodeURIComponent(target);
+  } catch {
+    return target;
+  }
+};
