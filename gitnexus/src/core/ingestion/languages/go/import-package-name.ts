@@ -7,7 +7,7 @@
 export function goImportPackageName(importPath: string): string {
   const segments = importPath.split('/').filter(Boolean);
   const leaf = segments.at(-1) ?? importPath;
-  const base = /^v\d+$/.test(leaf) && segments.length > 1 ? segments[segments.length - 2] : leaf;
+  const base = /^v\d+$/.test(leaf) ? (segments.at(-2) ?? leaf) : leaf;
   const name = base.startsWith('go-') ? base.slice('go-'.length) : base;
   const end = name.search(/[^\p{L}\p{Nd}_]/u);
   return end === -1 ? name : name.slice(0, end);
