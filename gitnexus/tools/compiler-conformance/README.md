@@ -80,6 +80,16 @@ Providers that launch a compiler use the `compilerPath` helper in [toolchain.mjs
 
 Use an absolute path for a trusted installation outside the checkout. Go, Rust, PHP, Ruby, R and Python also accept an executable name on `PATH`. Automatic lookup skips relative directories, `node_modules` and, on Unix, world-writable tool directories and executables. Explicit paths allow hosted SDKs with permissive file modes. Both lookup modes check the launcher and its resolved symlink target and preserve the requested driver name, which matters for `clang++`, `swiftc` and Rustup. Run `node --test tools/compiler-conformance/toolchain.test.mjs` from `gitnexus/` to verify selection without installing every compiler.
 
+## Adding a provider
+
+Keep compiler flags, runtime startup options, diagnostic rules and source coordinates in the provider. Register the driver in [toolchain.mjs](toolchain.mjs) and choose the parts of the harness it needs.
+
+- [The native runner](native/runner.mjs) reads the fixture manifest, compares reports and runs resolution tests. Supply a `report(project)` callback for a compiler invocation per project or a `build(directory)` callback that returns a reporter for the suite. The runner removes the temporary build directory even if compilation or comparison fails.
+- [The LLVM helper](native/llvm.mjs) reads a JSON syntax tree and the original source bytes. Clang and Swift each supply their own diagnostic parser.
+- [The TypeScript helper](native/typescript.mjs) collects compiler diagnostics and formats source ranges for TypeScript and JavaScript with `checkJs`. Each provider decides which diagnostics explain a rejected call.
+- [The dispatch helper](native/dispatch.mjs) compares calls observed by a runtime on fixed, checked-in examples. Ruby and R each own the trace script and the rules for locating declarations and calls.
+- [The Node test runner](test-runner.mjs) runs selected product and resolution files and checks that each actually ran tests. Pass a fixed list to `productFiles` for platform jobs. A full run discovers all product and provider tests.
+
 ## Resolution suites
 
 Build the CLI with `npm run build` from `gitnexus/`, then run `npm run test:conformance:<provider>`. Each command owns its compiler comparisons and its GitNexus resolution regressions. Compiler comparisons establish which declaration the compiler selects. The accompanying graph tests check evidence such as emitted edges, refusal reasons, worker parity and incremental results.

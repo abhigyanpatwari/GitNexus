@@ -6,6 +6,7 @@ import {
   CROSS_FILE_FIXTURES,
   getRelationships,
   getNodesByLabel,
+  getNodesByLabelFull,
   runPipelineFromRepo,
   type PipelineResult,
 } from '../../../support/fixtures.js';
@@ -19,9 +20,21 @@ describe('Phase 9 — Cross-File Call-Result Binding: Ruby', () => {
   }, 60000);
 
   it('detects User class with save and get_name methods', () => {
-    expect(getNodesByLabel(result, 'Class')).toContain('User');
-    expect(getNodesByLabel(result, 'Method')).toContain('save');
-    expect(getNodesByLabel(result, 'Method')).toContain('get_name');
+    const userFile = 'models/user.rb';
+    const classes = getNodesByLabelFull(result, 'Class')
+      .filter(({ properties }) => properties.filePath === userFile)
+      .map(({ name }) => name);
+    expect(classes).toContain('User');
+    const methods = getRelationships(result, 'HAS_METHOD')
+      .filter(
+        (edge) =>
+          edge.source === 'User' &&
+          edge.sourceFilePath === userFile &&
+          edge.targetFilePath === userFile,
+      )
+      .map(({ target }) => target);
+    expect(methods).toContain('save');
+    expect(methods).toContain('get_name');
   });
 
   it('detects get_user factory method', () => {
@@ -29,11 +42,10 @@ describe('Phase 9 — Cross-File Call-Result Binding: Ruby', () => {
   });
 
   it('resolves user.save in process() to User#save via cross-file return type', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find(
-      (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath.includes('models'),
-    );
-    expect(saveCall).toBeDefined();
+    const saveCalls = getRelationships(result, 'CALLS')
+      .filter((edge) => edge.source === 'process' && edge.target === 'save')
+      .map(({ sourceFilePath, targetFilePath }) => [sourceFilePath, targetFilePath]);
+    expect(saveCalls).toEqual([['app.rb', 'models/user.rb']]);
   });
 });
 

@@ -443,9 +443,27 @@ function bindingFor(scope, identifier) {
   const imported = id.properties.find((property) => nameOf(property.value) === name)?.key;
   if (!imported) return {};
   if (required && !required.imported) return { module: required.module, imported };
-  if (nameOf(init?.callee) === 'createWorkerFixtures') return { writesFixture: true };
-  if (nameOf(init?.callee) === 'createRenameFixtureHelpers')
-    return { writesFixture: renameFixtureWriters.has(nameOf(imported)) };
+  return fixtureHelper(init, value.scope, nameOf(imported));
+}
+
+function callableFactory(node, scope, method) {
+  if (method !== 'runSource') return false;
+  if (node?.type !== 'CallExpression' || node.callee.type !== 'Identifier') return false;
+  const name = node.callee.name;
+  const declaration = scope.getBinding(name)?.path;
+  if (!declaration) return name === 'createCallableFixtures';
+  return (
+    declaration.isImportSpecifier() &&
+    nameOf(declaration.node.imported) === 'createCallableFixtures'
+  );
+}
+
+function fixtureHelper(init, scope, method) {
+  const factory = nameOf(init?.callee);
+  if (factory === 'createWorkerFixtures') return { writesFixture: true };
+  if (factory === 'createRenameFixtureHelpers')
+    return { writesFixture: renameFixtureWriters.has(method) };
+  if (callableFactory(init, scope, method)) return { writesSource: true };
   return {};
 }
 
@@ -490,8 +508,8 @@ function fixtureRow(node, parent, bindings, policy) {
   return source && policy.matchesSource(literal(source.value, bindings)) ? file : undefined;
 }
 
-function sourcePair(filename, source, bindings, policy) {
-  const file = literal(filename, bindings);
+function sourcePair(filename, source, bindings, policy, prefix = '') {
+  const file = prefix + literal(filename, bindings);
   return policy.sourceFile(file) && policy.matchesSource(literal(source, bindings))
     ? file
     : undefined;
@@ -511,7 +529,9 @@ function virtualSource(node, parent, bindings, policy) {
   if (node.type === 'ArrayExpression' && policy.resolutionRows)
     return tupleFixture(node.elements, bindings, policy);
   if (node.type !== 'ObjectProperty') return undefined;
-  const row = policy.resolutionRows && fixtureRow(node, parent, bindings, policy);
+  const row =
+    (policy.resolutionRows || nameOf(node.key) === 'extension') &&
+    fixtureRow(node, parent, bindings, policy);
   if (row) return row;
   const key = node.computed ? literal(node.key, bindings) : nameOf(node.key);
   const value = node.value;
@@ -688,7 +708,16 @@ function fixtureArgument(
   return policy.resolutionRows ? resolutionArgument(method, node.arguments, bindings, policy) : '';
 }
 
-function writtenFixture(node, bindings, { identifier, binding }, mocked, policy) {
+function writesCallableSource(node, bindings, { identifier, binding, method }) {
+  if (identifier) return binding?.writesSource;
+  const owner = binding?.path;
+  return callableFactory(owner?.node ?? node.callee.object, owner?.scope ?? bindings, method);
+}
+
+function writtenFixture(node, bindings, call, mocked, policy) {
+  if (writesCallableSource(node, bindings, call))
+    return sourcePair(node.arguments[0], node.arguments[1], bindings, policy, 'main.');
+  const { identifier, binding } = call;
   if (!identifier || !binding) return '';
   for (const arg of node.arguments) {
     const candidate = (
