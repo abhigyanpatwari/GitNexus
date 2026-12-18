@@ -305,6 +305,20 @@ const formatFtsDescription = (description: string): string =>
   isBinaryContent(description) ? '' : normalizeFtsText(applyCjkSegmentationIfEnabled(description));
 
 /**
+ * Words of a camelCase/PascalCase identifier, for the FTS-only `nameTerms`
+ * column (#549). The FTS tokenizer splits `parse_json_body` on `_` but keeps
+ * `parseJSONBody` as one token, so a natural-language query ("parse json
+ * body") could not reach it. Empty when there is no case boundary: `name`
+ * already holds that single token.
+ */
+export const splitIdentifierTerms = (name: string): string => {
+  const split = name
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+  return split === name ? '' : split;
+};
+
+/**
  * Encode a row from the same ordered layout that owns its DDL, CSV header and
  * COPY column list (#2664).
  */
@@ -327,6 +341,8 @@ export const buildLayoutNodeRow = (
           return escapeCSVField(content);
         case 'description':
           return escapeCSVField(formatFtsDescription(String(value ?? '')));
+        case 'name-terms':
+          return escapeCSVField(splitIdentifierTerms(String(node.properties.name ?? '')));
         case 'string':
           return escapeCSVField(String(value ?? ''));
         default: {
@@ -598,7 +614,7 @@ export const streamAllCSVsToDisk = async (
       codeElementHeader,
     );
     const methodHeader =
-      'id,name,filePath,startLine,endLine,isExported,content,description,parameterCount,returnType';
+      'id,name,filePath,startLine,endLine,isExported,content,description,nameTerms,parameterCount,returnType';
     const methodWriter = new BufferedCSVWriter(path.join(csvDir, 'method.csv'), methodHeader);
     const codeElemWriter = new BufferedCSVWriter(
       path.join(csvDir, 'codeelement.csv'),
@@ -670,7 +686,7 @@ export const streamAllCSVsToDisk = async (
       'Module',
     ] as const;
     const propertyHeader =
-      'id,name,filePath,startLine,endLine,content,description,declaredType,isDetail';
+      'id,name,filePath,startLine,endLine,content,description,nameTerms,declaredType,isDetail';
     const multiLangWriters = new Map<string, BufferedCSVWriter>();
     for (const t of MULTI_LANG_TYPES) {
       let header = t === 'Property' ? propertyHeader : multiLangHeader;
@@ -771,6 +787,7 @@ export const streamAllCSVsToDisk = async (
               node.properties.isExported ? 'true' : 'false',
               escapeCSVField(content),
               escapeCSVField(formatFtsDescription(node.properties.description || '')),
+              escapeCSVField(splitIdentifierTerms(node.properties.name || '')),
               escapeCSVNumber(node.properties.parameterCount, 0),
               escapeCSVField(node.properties.returnType || ''),
             ].join(','),
@@ -895,6 +912,7 @@ export const streamAllCSVsToDisk = async (
               node.properties.isExported ? 'true' : 'false',
               escapeCSVField(content),
               escapeCSVField(formatFtsDescription(node.properties.description || '')),
+              escapeCSVField(splitIdentifierTerms(node.properties.name || '')),
             ];
             if (node.label === 'Class') {
               row.push(escapeCSVField(formatCSVStringArray(node.properties.frameworkAnnotations)));
@@ -918,6 +936,7 @@ export const streamAllCSVsToDisk = async (
                   escapeCSVNumber(node.properties.endLine, -1),
                   escapeCSVField(content),
                   escapeCSVField(formatFtsDescription(node.properties.description || '')),
+                  escapeCSVField(splitIdentifierTerms(node.properties.name || '')),
                   ...(node.label === 'Property'
                     ? [
                         escapeCSVField(node.properties.declaredType || ''),

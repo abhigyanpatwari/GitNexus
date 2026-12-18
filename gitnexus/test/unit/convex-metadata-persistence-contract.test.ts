@@ -68,8 +68,10 @@ describe('Convex endpoint metadata persistence contract', () => {
     expect(CONST_SCHEMA).toContain('convexEndpointFactory STRING');
     expect(FUNCTION_SCHEMA).toContain('convexEndpointFactory STRING');
     expect(CONST_SCHEMA).not.toContain('isExported BOOLEAN');
-    expect(copyQuery).toContain('content, description, convexEndpointFactory');
-    expect(functionCopyQuery).toContain('isExported, content, description, convexEndpointFactory');
+    expect(copyQuery).toContain('content, description, nameTerms, convexEndpointFactory');
+    expect(functionCopyQuery).toContain(
+      'isExported, content, description, nameTerms, convexEndpointFactory',
+    );
     expect(copyQuery).not.toContain('isExported');
   });
 

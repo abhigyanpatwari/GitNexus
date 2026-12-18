@@ -112,7 +112,12 @@ describe('createSearchFTSIndexes', () => {
     });
 
     expect(calls).toEqual(['drop:Function.function_fts', 'create:Function.function_fts:porter']);
-    expect(createFTSIndex).toHaveBeenCalledWith('Function', 'function_fts', ['name'], 'porter');
+    expect(createFTSIndex).toHaveBeenCalledWith(
+      'Function',
+      'function_fts',
+      ['name', 'nameTerms'],
+      'porter',
+    );
   });
 
   it('invokes onIndexStart/onIndexReady once per index', async () => {
