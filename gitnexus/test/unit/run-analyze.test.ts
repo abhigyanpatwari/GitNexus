@@ -22,6 +22,7 @@ import {
 import { SCHEMA_FINGERPRINT } from '../../src/core/lbug/schema.js';
 import { taintModelVersion } from '../../src/core/ingestion/taint/typescript-model.js';
 import { createTempDir } from '../helpers/test-db.js';
+import { processCoverageFor } from '../helpers/process-coverage.js';
 import { isDetectRejectWarning } from '../helpers/detect-reject-warning.js';
 import { readEmbeddingNodeIds } from '../helpers/embedding-seed.js';
 import { getIndexIncompleteReasons } from '../../src/core/index-freshness.js';
@@ -53,6 +54,7 @@ const saveCompactFixtureMeta = async (storagePath: string, meta: RepoMeta): Prom
   await initLbug(lbugPath, { skipFts: true });
   await closeLbug();
   await saveMeta(storagePath, {
+    ...processCoverageFor(),
     ...meta,
     graphCompaction: {
       version: 1,

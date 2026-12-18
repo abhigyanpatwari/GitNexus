@@ -11,6 +11,7 @@ import { RebuildReasonCollector } from '../../src/core/rebuild-reasons.js';
 import { MAX_INCREMENTAL_WRITES } from '../../src/core/incremental/compaction-policy.js';
 import type { EmbeddingCheckpoint } from '../../src/core/embedding-checkpoint.js';
 import { runtimeParseIdentity } from '../helpers/runtime-parse-identity.js';
+import { processCoverageFor } from '../helpers/process-coverage.js';
 import { SCHEMA_FINGERPRINT } from '../../src/core/lbug/schema.js';
 import {
   ensurePrivateSharedGraph,
@@ -319,6 +320,27 @@ describe('featureKeyOf', () => {
     schemaFingerprint: 'fp1',
     analysisFeatures: { x: 1 },
   };
+
+  it('shares equivalent process coverage across runs and keeps the limits and counters', () => {
+    const first = processCoverageFor();
+    const second = processCoverageFor();
+    const key = featureKeyOf({ ...base, ...first });
+    second.processGraphGeneration.id = 'b'.repeat(32);
+    expect(featureKeyOf({ ...base, ...second })).not.toBe(key);
+
+    const { coverage } = second.processDetection;
+    coverage.generation = second.processGraphGeneration.id;
+    expect(featureKeyOf({ ...base, ...second })).toBe(key);
+    expect(coverage.generation).toBe('b'.repeat(32));
+
+    coverage.effectiveLimits.maxProcesses++;
+    coverage.effectiveLimits.maxProcessTraces += 2;
+    expect(featureKeyOf({ ...base, ...second })).not.toBe(key);
+    coverage.effectiveLimits = first.processDetection.coverage.effectiveLimits;
+    coverage.truncation.truncated = true;
+    coverage.truncation.tracesDepthCapped = 1;
+    expect(featureKeyOf({ ...base, ...second })).not.toBe(key);
+  });
 
   it('ignores per-checkout and per-run fields', () => {
     expect(

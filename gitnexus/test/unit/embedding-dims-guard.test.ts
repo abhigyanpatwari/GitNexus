@@ -39,6 +39,7 @@ import {
   type RepoMeta,
 } from '../../src/storage/repo-manager.js';
 import { createTempDir, type TestDBHandle } from '../helpers/test-db.js';
+import { processCoverageFor } from '../helpers/process-coverage.js';
 
 const CURRENT_ANALYSIS_FEATURES = {
   [CLASS_FRAMEWORK_ANNOTATIONS_FEATURE.id]: CLASS_FRAMEWORK_ANNOTATIONS_FEATURE.version,
@@ -142,6 +143,7 @@ async function seedIndexedRepo(
       analysisFeatures: CURRENT_ANALYSIS_FEATURES,
       runnerIdentity: resolveAnalyzerRunnerIdentity(runAnalyzeUrl),
       parseCacheIdentity: { base: parseIdentity.identity.base },
+      ...processCoverageFor(),
       embeddingDims,
       graphCompaction: {
         version: 1,

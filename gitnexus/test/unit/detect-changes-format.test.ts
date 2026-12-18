@@ -12,9 +12,10 @@ describe('formatDetectChangesResult — zero-symbol honesty (#3131)', () => {
     setCliLanguage(null);
   });
 
-  it('caps HTTP consumer and caller listings', () => {
+  it('caps HTTP consumer and caller listings while reporting process coverage', () => {
     const text = formatDetectChangesResult({
       summary: { changed_count: 1 },
+      process_coverage: { status: 'incomplete' },
       affected_route_consumers: Array.from({ length: 16 }, (_, i) => ({
         changedSymbol: 'List',
         handler: i === 0 ? 'List' : 'ListHandler',
@@ -24,6 +25,7 @@ describe('formatDetectChangesResult — zero-symbol honesty (#3131)', () => {
         callers: Array.from({ length: 17 }, (_, n) => 'page' + n + '.js'),
       })),
     });
+    expect(text).toContain('PROCESS COVERAGE INCOMPLETE');
     expect(text).toContain('List → ListHandler → GET /items → client14.js');
     expect(text).toContain('List → GET /items → client0.js');
     expect(text).not.toContain('List → List →');
@@ -300,5 +302,18 @@ describe('formatDetectChangesResult — zero-symbol honesty (#3131)', () => {
     });
     expect(text).toContain('PARTIAL RESULT');
     expect(text).toContain('Could not list untracked sources (git status failed).');
+  });
+
+  it.each([
+    ['complete', 'Process coverage: complete'],
+    ['incomplete', 'PROCESS COVERAGE INCOMPLETE'],
+    ['unknown', 'PROCESS COVERAGE UNKNOWN'],
+  ] as const)('prints %s process coverage independently from partial/truncated', (status, note) => {
+    const text = formatDetectChangesResult({
+      process_coverage: { status },
+      summary: { changed_count: 0, changed_files: 0, affected_count: 0, risk_level: 'none' },
+    });
+    expect(text).toContain(note);
+    expect(text).not.toContain('PARTIAL RESULT');
   });
 });

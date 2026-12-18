@@ -74,6 +74,7 @@ import {
   repoRelativeHint,
   type FileHintMatch,
 } from './path-predicate.js';
+import { processDetectionCoverageStatus } from '../../core/ingestion/process-detection-budget.js';
 import type {
   CallCompatibilityProvider,
   CallCompatibilityTarget,
@@ -7270,6 +7271,23 @@ export class LocalBackend {
     if ('error' in selection) return selection;
     await this.ensureInitialized(repo);
 
+    const processMeta = await this.readToolMetadata(repo);
+    const coverageStatus = processDetectionCoverageStatus({
+      processDetection: processMeta?.processDetection,
+      processGraphGeneration: processMeta?.processGraphGeneration,
+      graphGeneration: processMeta?.graphGeneration,
+      analysisInProgress: processMeta?.incrementalInProgress !== undefined,
+    });
+    const process_coverage =
+      coverageStatus.status === 'unknown'
+        ? { status: coverageStatus.status, reason: coverageStatus.reason }
+        : {
+            status: coverageStatus.status,
+            generation: coverageStatus.generation,
+            truncation: coverageStatus.truncation,
+            effective_limits: coverageStatus.effectiveLimits,
+          };
+
     const { execFileSync } = await import('child_process');
     // Ignore CR-only EOL differences without involving a shell.
     const diffArgs = detectChangesDiffArgs(selection);
@@ -7330,7 +7348,7 @@ export class LocalBackend {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (err: any) {
-      return { error: `Git diff failed: ${err.message}` };
+      return { error: `Git diff failed: ${err.message}`, process_coverage };
     }
 
     const { files: fileDiffs, unparsedGitHeaders, preImages } = parseDiffWithPreImage(diffOutput);
@@ -7371,6 +7389,7 @@ export class LocalBackend {
         },
         changed_symbols: [],
         affected_processes: [],
+        process_coverage,
         ...(untracked.sources?.length && {
           omitted_untracked_sources: untracked.sources,
           omitted_untracked_sources_count: untracked.total,
@@ -7845,6 +7864,7 @@ export class LocalBackend {
         incompatible_calls: brokenCalls.slice(0, DETECT_CHANGES_MAX_LISTED_SYMBOLS),
       }),
       affected_processes: Array.from(affectedProcesses.values()),
+      process_coverage,
       ...(routeConsumers.length && { affected_route_consumers: routeConsumers }),
       ...(unmappedFiles.length > 0 && { unmapped_files: unmappedFiles }),
       ...(untracked.sources?.length && {
