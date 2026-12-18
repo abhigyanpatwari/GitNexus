@@ -64,6 +64,7 @@ const IDENT_LANG: ReadonlyMap<string, SupportedLanguages> = new Map([
   ['CPP', SupportedLanguages.CPlusPlus],
   ['C', SupportedLanguages.C],
   ['Zig', SupportedLanguages.Zig],
+  ['Lua', SupportedLanguages.Lua],
   ['ObjectiveC', SupportedLanguages.ObjectiveC],
   ['Cobol', SupportedLanguages.Cobol],
   ['R', SupportedLanguages.R],
@@ -90,6 +91,7 @@ export const EXT_LANG: ReadonlyMap<string, SupportedLanguages> = new Map([
   ['c', SupportedLanguages.C],
   ['h', SupportedLanguages.C],
   ['zig', SupportedLanguages.Zig],
+  ['lua', SupportedLanguages.Lua],
   ['m', SupportedLanguages.ObjectiveC],
   ['cbl', SupportedLanguages.Cobol],
   ['cob', SupportedLanguages.Cobol],
@@ -122,13 +124,14 @@ const PATH_LANG: readonly [RegExp, SupportedLanguages][] = [
   [/swift/, SupportedLanguages.Swift],
   [/dart/, SupportedLanguages.Dart],
   [/zig/, SupportedLanguages.Zig],
+  [/\/lua[-/.]|lua-/, SupportedLanguages.Lua],
   [/\/r[-/]/, SupportedLanguages.R],
 ];
 
 const LANG_ARG =
-  /,\s*(Rust|Java|CSharp|Kotlin|Go|Python|TypeScript|JavaScript|PHP|Php|Ruby|Swift|Dart|CPlusPlus|Cpp|CPP|Zig|R)\s*[,)]/;
+  /,\s*(Rust|Java|CSharp|Kotlin|Go|Python|TypeScript|JavaScript|PHP|Php|Ruby|Swift|Dart|CPlusPlus|Cpp|CPP|Zig|Lua|R)\s*[,)]/;
 const LANG_FIRST_ARG =
-  /\(\s*(Rust|Java|CSharp|Kotlin|Go|Python|TypeScript|JavaScript|PHP|Ruby|Swift|Dart|CPlusPlus|Zig|R)\s*,/;
+  /\(\s*(Rust|Java|CSharp|Kotlin|Go|Python|TypeScript|JavaScript|PHP|Ruby|Swift|Dart|CPlusPlus|Zig|Lua|R)\s*,/;
 
 /**
  * The language a test feeds inline source in: named in its code (`text`), by a file-name literal,

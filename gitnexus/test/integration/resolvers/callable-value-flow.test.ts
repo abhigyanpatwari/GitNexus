@@ -25,6 +25,7 @@ const CALLABLE_FLOW_PROVIDER_COVERAGE = {
   [SupportedLanguages.Kotlin]: 'conformance',
   [SupportedLanguages.Swift]: 'conformance',
   [SupportedLanguages.Dart]: 'conformance',
+  [SupportedLanguages.Lua]: 'matrix',
   [SupportedLanguages.Vue]: 'matrix',
   [SupportedLanguages.Cobol]: 'matrix',
   [SupportedLanguages.Zig]: 'matrix',
@@ -154,6 +155,21 @@ pub fn main() void {
     const second = first;
     invoke(second);
 }
+`,
+  },
+  {
+    language: SupportedLanguages.Lua,
+    extension: 'lua',
+    caller: 'invoke',
+    target: 'target',
+    source: `
+function target() end
+function invoke(callback) callback() end
+function entry()
+  local first = target
+  local second = first
+  invoke(second)
+end
 `,
   },
 ] as const;

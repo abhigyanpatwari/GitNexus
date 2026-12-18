@@ -34,6 +34,18 @@ describe('source-shape language detection: R', () => {
   });
 });
 
+describe('source-shape language detection: Lua', () => {
+  it('names Lua from lua-prefixed or /lua/ paths without matching substring words like evaluation', () => {
+    expect(languageOf('run()', 'gitnexus/test/integration/resolvers/lua-scope.test.ts', [])).toBe(
+      SupportedLanguages.Lua,
+    );
+    expect(languageOf('run()', 'gitnexus/test/unit/scope-resolution/lua/x.test.ts', [])).toBe(
+      SupportedLanguages.Lua,
+    );
+    expect(languageOf('run()', 'gitnexus/test/unit/evaluation/metrics.test.ts', [])).toBeNull();
+  });
+});
+
 describe('source-shape type-declaration node types', () => {
   it('admits declaration nodes of the supported grammars', () => {
     for (const type of [

@@ -330,6 +330,17 @@ const CASES: ReadonlyMap<SupportedLanguages, ConformanceCase> = new Map([
     },
   ],
   [
+    SupportedLanguages.Lua,
+    {
+      files: ['vendor/ghost.lua', 'lib/main.lua'],
+      fromFile: 'lib/main.lua',
+      resolutionConfig: undefined,
+      external: 'external.ghost',
+      decoy: 'vendor/ghost.lua',
+      reachesDecoy: 'vendor.ghost',
+    },
+  ],
+  [
     SupportedLanguages.Swift,
     {
       files: [

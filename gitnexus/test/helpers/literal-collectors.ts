@@ -89,6 +89,7 @@ const DIR_LANG: Record<string, SupportedLanguages> = {
   kotlin: SupportedLanguages.Kotlin,
   swift: SupportedLanguages.Swift,
   dart: SupportedLanguages.Dart,
+  lua: SupportedLanguages.Lua,
   vue: SupportedLanguages.Vue,
   zig: SupportedLanguages.Zig,
 };
@@ -101,6 +102,7 @@ const BASENAME_LANGS: Record<string, SupportedLanguages[]> = {
   'typescript-javascript': [SupportedLanguages.TypeScript, SupportedLanguages.JavaScript],
   csharp: [SupportedLanguages.CSharp],
   dart: [SupportedLanguages.Dart],
+  lua: [SupportedLanguages.Lua],
   go: [SupportedLanguages.Go],
   php: [SupportedLanguages.PHP],
   python: [SupportedLanguages.Python],
