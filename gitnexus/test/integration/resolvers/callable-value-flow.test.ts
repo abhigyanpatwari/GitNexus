@@ -4,26 +4,10 @@ import {
   callsFrom,
   callableTargetIds,
 } from '../../helpers/callable-value-flow.js';
-import { runtimeParseIdentity } from '../../helpers/runtime-parse-identity.js';
 import { describe, expect, it } from 'vitest';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { providers } from '../../../src/core/ingestion/languages/index.js';
 import { getRelationships, runPipelineFromRepo } from '../../integration/resolvers/helpers.js';
-import {
-  loadParseCache,
-  saveParseCache,
-  type ParseCache,
-} from '../../../src/storage/parse-cache.js';
-import {
-  getDurableParsedFileDir,
-  pruneAndSaveDurableParsedFileStore,
-} from '../../../src/storage/parsedfile-store.js';
-
-const parseIdentity = await runtimeParseIdentity();
-
 type CallableFlowCoverage = 'conformance' | 'matrix' | 'dedicated' | 'not-applicable';
 
 const CALLABLE_FLOW_PROVIDER_COVERAGE = {
@@ -38,9 +22,9 @@ const CALLABLE_FLOW_PROVIDER_COVERAGE = {
   [SupportedLanguages.Ruby]: 'matrix',
   [SupportedLanguages.Rust]: 'conformance',
   [SupportedLanguages.PHP]: 'matrix',
-  [SupportedLanguages.Kotlin]: 'matrix',
+  [SupportedLanguages.Kotlin]: 'conformance',
   [SupportedLanguages.Swift]: 'conformance',
-  [SupportedLanguages.Dart]: 'matrix',
+  [SupportedLanguages.Dart]: 'conformance',
   [SupportedLanguages.Lua]: 'matrix',
   [SupportedLanguages.Vue]: 'matrix',
   [SupportedLanguages.Cobol]: 'matrix',
@@ -82,22 +66,6 @@ second = first
 invoke(second)
 `,
   },
-
-  {
-    language: SupportedLanguages.Kotlin,
-    extension: 'kt',
-    caller: 'invoke',
-    target: 'target',
-    source: `
-fun target() {}
-fun invoke(callback: () -> Unit) { callback() }
-fun main() {
-  val first = ::target
-  val second = first
-  invoke(second)
-}
-`,
-  },
   {
     language: SupportedLanguages.PHP,
     extension: 'php',
@@ -122,21 +90,6 @@ def invoke(callback); callback.call; end
 first = method(:target)
 second = first
 invoke(second)
-`,
-  },
-  {
-    language: SupportedLanguages.Dart,
-    extension: 'dart',
-    caller: 'invoke',
-    target: 'target',
-    source: `
-void target() {}
-void invoke(void Function() callback) { callback(); }
-void main() {
-  final first = target;
-  final second = first;
-  invoke(second);
-}
 `,
   },
   {
@@ -477,43 +430,11 @@ def entry(enabled)
 end
 `,
     },
-    {
-      language: 'Kotlin',
-      extension: 'kt',
-      caller: 'invoke',
-      source: `
-fun target() {}
-fun other() {}
-fun invoke(callback: () -> Unit) { callback() }
-fun entry(enabled: Boolean) {
-    var chosen = ::other
-    if (enabled) {
-        chosen = ::target
-    }
-    invoke(chosen)
-}
-`,
-    },
-    {
-      language: 'Dart',
-      extension: 'dart',
-      source: `
-void target() {}
-
-void entry(bool enabled) {
-  var callback = () {};
-  if (enabled) {
-    callback = target;
-  }
-  callback();
-}
-`,
-    },
   ])(
     'keeps function-scoped callable assignments visible outside nested $language blocks',
-    async ({ extension, source, caller = 'entry' }) => {
+    async ({ extension, source }) => {
       const result = await runSource(extension, source);
-      expect(callsFrom(result, caller)).toContainEqual({
+      expect(callsFrom(result, 'entry')).toContainEqual({
         target: 'target',
         reason: 'callable-value-flow',
       });
@@ -535,67 +456,6 @@ void entry(bool enabled) {
 
     expect(callableTargetIds(result, 'main.js')).toEqual([]);
   }, 60_000);
-
-  it('replays closure-binding resolution from the durable warm parse cache (#2693)', async () => {
-    // The #2693 captures are provider-synthesized (Dart's fieldless
-    // `initialized_identifier` seed) and the function-local closure `Function`
-    // node is minted at parse time — both are replayed VERBATIM from the parse
-    // cache, so a serialization change would surface only on the SECOND
-    // analyze. Every other test in this PR runs cold and would stay green.
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-closure-warm-repo-'));
-    const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-closure-warm-store-'));
-    try {
-      fs.writeFileSync(
-        path.join(root, 'app.dart'),
-        'var handler = (int x) => x;\n\nint caller() {\n  return handler(1);\n}\n',
-        'utf8',
-      );
-      fs.writeFileSync(
-        path.join(root, 'App.kt'),
-        'val handler = { x: Int -> x }\n\nfun caller(): Int {\n    return handler(1)\n}\n',
-        'utf8',
-      );
-      const coldCache: ParseCache = {
-        identity: parseIdentity,
-        entries: new Map(),
-        usedKeys: new Set(),
-        storagePath: storage,
-        writeStoragePath: storage,
-        onDiskKeys: new Set(),
-      };
-      const cold = await runPipelineFromRepo(root, () => {}, {
-        skipGraphPhases: true,
-        parseCache: coldCache,
-      });
-      const savedKeys = await saveParseCache(storage, coldCache);
-      await pruneAndSaveDurableParsedFileStore(
-        getDurableParsedFileDir(storage),
-        parseIdentity.base,
-        new Set(savedKeys),
-      );
-      const warmCache = await loadParseCache(storage, parseIdentity, storage);
-      const warm = await runPipelineFromRepo(root, () => {}, {
-        skipGraphPhases: true,
-        parseCache: warmCache,
-      });
-      const project = (result: Awaited<ReturnType<typeof runSource>>) =>
-        getRelationships(result, 'CALLS')
-          .map(
-            (edge) =>
-              `${edge.sourceFilePath}:${edge.source}->${edge.targetFilePath}:${edge.target}`,
-          )
-          .sort();
-
-      expect(project(warm)).toEqual(project(cold));
-      expect(project(warm)).toEqual([
-        'App.kt:caller->App.kt:handler',
-        'app.dart:caller->app.dart:handler',
-      ]);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync(storage, { recursive: true, force: true });
-    }
-  }, 120_000);
 
   it('does not read a Zig member call `x.f(arg)` as a direct call named `f` (Zig PR review, F2)', async () => {
     // tree-sitter-zig spells `field_expression` as `object:`/`member:`. Read as

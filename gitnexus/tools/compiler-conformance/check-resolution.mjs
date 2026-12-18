@@ -62,6 +62,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // Keep the native worker and storage regressions on Windows and macOS too.
   runNativeTests(
     [
+      // Verify reuse of pubspec metadata across native parsing and resolution.
+      'dart/test/resolution/dart.test.ts',
       'swift/test/resolution/swift-incremental-on-demand.test.ts',
       'typescript/test/resolution/class-expression-owners.test.ts',
       'typescript/test/resolution/dangling-owner-edges.test.ts',

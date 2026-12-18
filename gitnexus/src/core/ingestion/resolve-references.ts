@@ -522,9 +522,21 @@ function lookupForSite(
   };
   switch (site.kind) {
     case 'call': {
+      const { arity, namedArguments, namedArgumentPositions, hasTrailingLambda, spreadArguments } =
+        site;
       const opts: Parameters<MethodRegistry['lookup']>[2] = {
         ...lookupOptions,
-        ...(site.arity !== undefined ? { callsite: { arity: site.arity } } : {}),
+        ...(arity !== undefined
+          ? {
+              callsite: {
+                arity,
+                namedArguments,
+                namedArgumentPositions,
+                hasTrailingLambda,
+                spreadArguments,
+              },
+            }
+          : {}),
         ...(site.explicitReceiver !== undefined ? { explicitReceiver: site.explicitReceiver } : {}),
       };
       return methodRegistry.lookup(site.name, lookupScope, opts);
