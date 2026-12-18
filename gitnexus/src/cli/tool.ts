@@ -38,17 +38,25 @@ import type { StalePolicy } from './stale-policy-choices.js';
 let _backend: LocalBackend | null = null;
 
 /** Apply the CLI policy to the index generation this call read. */
+type ToolCallContext = Parameters<LocalBackend['callTool']>[2];
+
 async function stalePolicy(
   backend: LocalBackend,
   method: string,
   params: Record<string, unknown>,
   options: { stalePolicy?: StalePolicy } | undefined,
+  { catchErrors = false }: { catchErrors?: boolean } = {},
 ) {
+  // Pass a context only when there is one, so a plain call keeps its two arguments.
+  const call = (...context: [ToolCallContext?]) =>
+    catchErrors
+      ? callToolOrError(backend, method, params, ...context)
+      : backend.callTool(method, params, ...context);
   if (options?.stalePolicy !== 'error') {
-    return applyStalePolicy(await backend.callTool(method, params), options?.stalePolicy);
+    return applyStalePolicy(await call(), options?.stalePolicy);
   }
   const indexed: IndexedRepo[] = [];
-  const result = await backend.callTool(method, params, {
+  const result = await call({
     onIndexRead({ repoPath, lastCommit }) {
       indexed.push({ repoPath, lastCommit });
     },
@@ -152,6 +160,29 @@ function output<T>(data: T, render?: (data: T) => string): void {
 }
 
 /**
+ * Some `callTool` failures throw instead of returning an `error` payload: an
+ * unknown `--repo`, or a `--branch` that was never indexed. Uncaught, they end
+ * the command on a Node stack trace. Report them as that payload, which
+ * `output()` prints and fails on like any other backend error.
+ */
+async function callToolOrError(
+  backend: LocalBackend,
+  method: string,
+  params: Record<string, unknown>,
+  context?: ToolCallContext,
+): ReturnType<LocalBackend['callTool']> {
+  try {
+    return await (context
+      ? backend.callTool(method, params, context)
+      : backend.callTool(method, params));
+  } catch (error) {
+    // `output()` fails only on a non-blank `error`.
+    const message = error instanceof Error ? error.message : String(error);
+    return { error: message.trim() ? message : `${method} failed` };
+  }
+}
+
+/**
  * Parse a `--limit` CLI option into a positive row cap, or `undefined` when the
  * flag is absent, non-numeric, zero, or negative.
  *
@@ -213,6 +244,7 @@ export async function queryCommand(
         branch: options?.branch,
       },
       options,
+      { catchErrors: true },
     );
     output(staled.result);
     reportStalePolicy(staled);
@@ -264,6 +296,7 @@ export async function contextCommand(
       branch: options?.branch,
     },
     options,
+    { catchErrors: true },
   );
   const result = staled.result;
   if (limit !== undefined) {
@@ -439,6 +472,7 @@ export async function cypherCommand(
       branch: options?.branch,
     },
     options,
+    { catchErrors: true },
   );
   const result = staled.result;
   if (limit !== undefined) {
@@ -489,6 +523,7 @@ export async function detectChangesCommand(options?: {
       branch: options?.branch,
     },
     options,
+    { catchErrors: true },
   );
   const result = staled.result;
   if (limit !== undefined) {

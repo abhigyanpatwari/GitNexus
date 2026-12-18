@@ -11,6 +11,7 @@
  */
 
 import type { GraphNode, SupportedLanguages } from 'gitnexus-shared';
+import { EdgeConfidence } from 'gitnexus-shared';
 import type { PipelinePhase, PipelineContext } from './types.js';
 import {
   DI_RESOLVERS,
@@ -41,6 +42,7 @@ interface NameIndex {
 interface CandidateSite extends DiInjectionMatch {
   siteNodeId: string;
   language: SupportedLanguages;
+  scope: string;
 }
 
 interface PendingEdge {
@@ -52,35 +54,47 @@ interface PendingEdge {
 
 type ProvidedTypesByLanguage = Map<string, Map<string, Set<string>>>;
 
+/** Containers can register the same names independently within one language. */
+function injectionScope(node: GraphNode): string {
+  const { language, diScope } = node.properties;
+  return typeof diScope === 'string' ? `${language}\0${diScope}` : (language ?? '');
+}
+
+function indexedTypeKey(language: string, name: string): string {
+  return isSupportedLanguage(language)
+    ? (DI_RESOLVERS.get(language)?.typeNameKey?.(name) ?? name)
+    : name;
+}
+
 function addProvidedType(
   index: ProvidedTypesByLanguage,
-  language: string,
+  node: GraphNode,
   typeName: string,
-  providerId: string,
+  exact = false,
 ): void {
-  const byName = index.get(language) ?? new Map<string, Set<string>>();
-  const names = new Set([typeName, typeName.slice(typeName.lastIndexOf('.') + 1)]);
+  const scope = injectionScope(node);
+  const byName = index.get(scope) ?? new Map<string, Set<string>>();
+  const key = indexedTypeKey(node.properties.language ?? '', typeName);
+  const names = exact ? [key] : new Set([key, key.slice(key.lastIndexOf('.') + 1)]);
   for (const name of names) {
     const providers = byName.get(name) ?? new Set<string>();
-    providers.add(providerId);
+    providers.add(node.id);
     byName.set(name, providers);
   }
-  index.set(language, byName);
+  index.set(scope, byName);
 }
 
 function emptyNameIndex(): NameIndex {
   return { byQualifiedName: new Map(), bySimpleName: new Map() };
 }
 
-function addIndexedName(index: NameIndex, node: GraphNode): void {
+function addIndexedName(index: NameIndex, node: GraphNode, language: string): void {
   const qualifiedName = node.properties.qualifiedName;
   if (typeof qualifiedName === 'string') {
-    index.byQualifiedName.set(
-      qualifiedName,
-      index.byQualifiedName.has(qualifiedName) ? AMBIGUOUS : node.id,
-    );
+    const key = indexedTypeKey(language, qualifiedName);
+    index.byQualifiedName.set(key, index.byQualifiedName.has(key) ? AMBIGUOUS : node.id);
   }
-  const simpleName = node.properties.name;
+  const simpleName = indexedTypeKey(language, node.properties.name);
   index.bySimpleName.set(simpleName, index.bySimpleName.has(simpleName) ? AMBIGUOUS : node.id);
 }
 
@@ -106,6 +120,18 @@ function isConcreteTypeNode(node: GraphNode | undefined): boolean {
   return node?.label === 'Class' || node?.label === 'Record' || node?.label === 'Enum';
 }
 
+function indexPreferences(
+  language: string,
+  preferences: NonNullable<DiProviderMatch['preferenceByType']>,
+): Map<string, string> {
+  // A Map keeps user-supplied names such as "constructor" out of Object.prototype.
+  const byType = new Map<string, string>();
+  for (const [name, reason] of Object.entries(preferences)) {
+    byType.set(indexedTypeKey(language, name), reason);
+  }
+  return byType;
+}
+
 export const diPhase: PipelinePhase<DIOutput> = {
   name: 'di',
   deps: ['mro'],
@@ -120,6 +146,7 @@ export const diPhase: PipelinePhase<DIOutput> = {
 
     const candidates: CandidateSite[] = [];
     const providers = new Map<string, DiProviderMatch>();
+    const preferences = new Map<string, Map<string, string>>();
     const providedTypes = new Map<string, Map<string, Set<string>>>();
     const providerNames = new Map<string, Map<string, Set<string>>>();
     const providerNodes = new Map<string, GraphNode>();
@@ -133,16 +160,25 @@ export const diPhase: PipelinePhase<DIOutput> = {
       const provider = resolver.matchProvider(node);
       if (provider !== null) {
         providers.set(node.id, provider);
+        if (provider.preferenceByType) {
+          preferences.set(node.id, indexPreferences(language, provider.preferenceByType));
+        }
         providerNodes.set(node.id, node);
-        const namesByLanguage = providerNames.get(language) ?? new Map<string, Set<string>>();
+        const scope = injectionScope(node);
+        const namesByLanguage = providerNames.get(scope) ?? new Map<string, Set<string>>();
         for (const name of provider.names) {
           const namedProviders = namesByLanguage.get(name) ?? new Set<string>();
           namedProviders.add(node.id);
           namesByLanguage.set(name, namedProviders);
         }
-        providerNames.set(language, namesByLanguage);
+        providerNames.set(scope, namesByLanguage);
         if (provider.providedTypeName !== undefined) {
-          addProvidedType(providedTypes, language, provider.providedTypeName, node.id);
+          addProvidedType(providedTypes, node, provider.providedTypeName);
+        }
+        // An explicit binding can supply an interface even when a structural
+        // edge is missing. Do not make its short name available across namespaces.
+        for (const alias of provider.providedTypeAliases ?? []) {
+          addProvidedType(providedTypes, node, alias, true);
         }
         if (provider.declaredByNodeId !== undefined) {
           const declared = providersByDeclarer.get(provider.declaredByNodeId) ?? new Set<string>();
@@ -151,7 +187,13 @@ export const diPhase: PipelinePhase<DIOutput> = {
         }
       }
       for (const match of resolver.matchInjectionSites(node)) {
-        candidates.push({ ...match, siteNodeId: node.id, language });
+        candidates.push({
+          ...match,
+          targetTypeName: indexedTypeKey(language, match.targetTypeName),
+          siteNodeId: node.id,
+          language,
+          scope: injectionScope(node),
+        });
       }
     });
 
@@ -202,15 +244,16 @@ export const diPhase: PipelinePhase<DIOutput> = {
       const language = node.properties.language;
       if (typeof language !== 'string' || !candidateLanguages.has(language)) return;
       const indexes = concreteType ? classesByLanguage : interfacesByLanguage;
-      const index = indexes.get(language) ?? emptyNameIndex();
-      addIndexedName(index, node);
-      indexes.set(language, index);
+      const scope = injectionScope(node);
+      const index = indexes.get(scope) ?? emptyNameIndex();
+      addIndexedName(index, node, language);
+      indexes.set(scope, index);
       if (concreteType) providerNodes.set(node.id, node);
     });
 
     const concreteSubtypesByRoot = new Map<string, ReadonlySet<string>>();
-    const concreteSubtypes = (rootTypeId: string, language: string): ReadonlySet<string> => {
-      const cacheKey = `${language}\0${rootTypeId}`;
+    const concreteSubtypes = (rootTypeId: string, scope: string): ReadonlySet<string> => {
+      const cacheKey = `${scope}\0${rootTypeId}`;
       const cached = concreteSubtypesByRoot.get(cacheKey);
       if (cached !== undefined) return cached;
 
@@ -222,11 +265,8 @@ export const diPhase: PipelinePhase<DIOutput> = {
         if (typeId === undefined || visited.has(typeId)) continue;
         visited.add(typeId);
         const typeNode = ctx.graph.getNode(typeId);
-        if (
-          typeNode !== undefined &&
-          isConcreteTypeNode(typeNode) &&
-          typeNode.properties.language === language
-        ) {
+        if (!typeNode || injectionScope(typeNode) !== scope) continue;
+        if (isConcreteTypeNode(typeNode) && typeNode.properties.isAbstract !== true) {
           concrete.add(typeId);
         }
         const children = orderedDirectSubtypes.get(typeId) ?? [];
@@ -245,19 +285,16 @@ export const diPhase: PipelinePhase<DIOutput> = {
     for (const [providerId, provider] of providers) {
       if (provider.providedTypeName === undefined) continue;
       const providerNode = providerNodes.get(providerId);
-      const language = providerNode?.properties.language;
+      if (!providerNode) continue;
+      const language = providerNode.properties.language;
       if (typeof language !== 'string') continue;
-      const cacheKey = `${language}\0${provider.providedTypeName}`;
+      const scope = injectionScope(providerNode);
+      const providedKey = indexedTypeKey(language, provider.providedTypeName);
+      const cacheKey = `${scope}\0${providedKey}`;
       let assignableTypeNames = assignableNamesByProvidedType.get(cacheKey);
       if (assignableTypeNames === undefined) {
-        const classEntry = resolveIndexedName(
-          classesByLanguage.get(language),
-          provider.providedTypeName,
-        );
-        const interfaceEntry = resolveIndexedName(
-          interfacesByLanguage.get(language),
-          provider.providedTypeName,
-        );
+        const classEntry = resolveIndexedName(classesByLanguage.get(scope), providedKey);
+        const interfaceEntry = resolveIndexedName(interfacesByLanguage.get(scope), providedKey);
         const rootTypeId =
           typeof classEntry === 'string' && interfaceEntry === undefined
             ? classEntry
@@ -274,10 +311,8 @@ export const diPhase: PipelinePhase<DIOutput> = {
             if (visited.has(typeId)) continue;
             visited.add(typeId);
             const typeNode = ctx.graph.getNode(typeId);
-            if (
-              (typeNode?.label === 'Class' || typeNode?.label === 'Interface') &&
-              typeNode.properties.language === language
-            ) {
+            if (!typeNode || injectionScope(typeNode) !== scope) continue;
+            if (typeNode.label === 'Class' || typeNode.label === 'Interface') {
               names.add(typeNode.properties.name);
               const qualifiedName = typeNode.properties.qualifiedName;
               if (typeof qualifiedName === 'string') names.add(qualifiedName);
@@ -291,7 +326,7 @@ export const diPhase: PipelinePhase<DIOutput> = {
         assignableNamesByProvidedType.set(cacheKey, assignableTypeNames);
       }
       for (const typeName of assignableTypeNames) {
-        addProvidedType(providedTypes, language, typeName, providerId);
+        addProvidedType(providedTypes, providerNode, typeName);
       }
     }
 
@@ -316,11 +351,11 @@ export const diPhase: PipelinePhase<DIOutput> = {
         candidate.edgeSource === 'site' && siteNode !== undefined ? siteNode.id : consumerClassId;
 
       const classEntry = resolveIndexedName(
-        classesByLanguage.get(candidate.language),
+        classesByLanguage.get(candidate.scope),
         candidate.targetTypeName,
       );
       const interfaceEntry = resolveIndexedName(
-        interfacesByLanguage.get(candidate.language),
+        interfacesByLanguage.get(candidate.scope),
         candidate.targetTypeName,
       );
       if (
@@ -346,9 +381,9 @@ export const diPhase: PipelinePhase<DIOutput> = {
             ? interfaceEntry
             : undefined;
       const structural = new Set(
-        rootTypeId === undefined ? [] : concreteSubtypes(rootTypeId, candidate.language),
+        rootTypeId === undefined ? [] : concreteSubtypes(rootTypeId, candidate.scope),
       );
-      for (const id of providedTypes.get(candidate.language)?.get(candidate.targetTypeName) ?? []) {
+      for (const id of providedTypes.get(candidate.scope)?.get(candidate.targetTypeName) ?? []) {
         structural.add(id);
       }
       for (const id of providersByDeclarer.get(edgeSourceId) ?? []) structural.delete(id);
@@ -362,7 +397,7 @@ export const diPhase: PipelinePhase<DIOutput> = {
       let viable: string[];
       if (namedSelection !== undefined) {
         const named = [
-          ...(providerNames.get(candidate.language)?.get(namedSelection.name) ?? []),
+          ...(providerNames.get(candidate.scope)?.get(namedSelection.name) ?? []),
         ].filter((id) => structural.has(id));
         if (named.length > 0) {
           viable = named;
@@ -379,7 +414,9 @@ export const diPhase: PipelinePhase<DIOutput> = {
       }
 
       if (candidate.cardinality === 'collection') {
-        const confidence = usedNamedSelection ? 0.9 : 0.8;
+        const confidence = usedNamedSelection
+          ? EdgeConfidence.namedCollectionInjection
+          : EdgeConfidence.typedCollectionInjection;
         for (const targetId of viable) {
           queueEdge({
             sourceId: edgeSourceId,
@@ -392,17 +429,34 @@ export const diPhase: PipelinePhase<DIOutput> = {
       }
 
       if (viable.length === 1) {
+        // A named site whose name matched nothing fell back to its type.
+        const typeMatch =
+          namedSelection === undefined
+            ? EdgeConfidence.typedInjection
+            : EdgeConfidence.typeFallbackInjection;
         queueEdge({
           sourceId: edgeSourceId,
           targetId: viable[0],
-          confidence: usedNamedSelection ? 0.95 : namedSelection === undefined ? 0.9 : 0.85,
+          confidence: usedNamedSelection ? EdgeConfidence.namedInjection : typeMatch,
           reason: candidate.reason + selectionSuffix,
         });
         continue;
       }
 
+      // Only an unqualified request can use the resolved declaration to find
+      // a more specific preference. Never match a qualified target by its tail.
+      const qualified =
+        rootTypeId !== undefined && !candidate.targetTypeName.includes('.')
+          ? ctx.graph.getNode(rootTypeId)?.properties.qualifiedName
+          : undefined;
       const preferred = viable.flatMap((id) => {
-        const reason = providers.get(id)?.preferenceReason;
+        const byType = preferences.get(id);
+        const reason =
+          byType?.get(candidate.targetTypeName) ??
+          (typeof qualified === 'string'
+            ? byType?.get(indexedTypeKey(candidate.language, qualified))
+            : undefined) ??
+          providers.get(id)?.preferenceReason;
         return reason === undefined ? [] : [{ id, reason }];
       });
       if (!usedNamedSelection && preferred.length === 1) {
@@ -410,7 +464,7 @@ export const diPhase: PipelinePhase<DIOutput> = {
         queueEdge({
           sourceId: edgeSourceId,
           targetId: selected.id,
-          confidence: 0.95,
+          confidence: EdgeConfidence.preferredProviderInjection,
           reason: `${candidate.reason}${selectionSuffix}; ${selected.reason}`,
         });
         continue;
@@ -425,7 +479,7 @@ export const diPhase: PipelinePhase<DIOutput> = {
         queueEdge({
           sourceId: edgeSourceId,
           targetId,
-          confidence: 0.5,
+          confidence: EdgeConfidence.ambiguousInjection,
           reason: `${candidate.reason}${selectionSuffix}; ambiguous candidates: ${candidateNames}`,
         });
       }

@@ -237,7 +237,7 @@
   },
   "python-dict-items-loop/app.py": {
     "captureGroups": 9,
-    "digest": "c96cf28c20ef23f72c824a46bf29e60215d9503298654a42d6b6354f933081da"
+    "digest": "a1226fa98abc4b4b0687bad2268859231ff1503625ab7d6101473a5c0ccd0361"
   },
   "python-dict-items-loop/repo.py": {
     "captureGroups": 18,
@@ -328,8 +328,8 @@
     "digest": "15798c3aa797e163c6859b5abbd0a5fcf0281d2ccd995b0258b522202d695a27"
   },
   "python-enumerate-loop/app.py": {
-    "captureGroups": 29,
-    "digest": "9e220a218bb41d9298d928a67c64dd774fa757d8d1a7822bff8af5456e9693cc"
+    "captureGroups": 28,
+    "digest": "9a05c83a55f0bbf6f90f661a550901ff10ceb47ed6da636a3f8ef7cbd8108a98"
   },
   "python-enumerate-loop/repo.py": {
     "captureGroups": 8,
@@ -361,7 +361,7 @@
   },
   "python-for-call-expr/main.py": {
     "captureGroups": 15,
-    "digest": "1b937e43f7daac20daa819e3e488b8af2708f988f0808dc50596cc2681e7532e"
+    "digest": "3d23e19e243a11ba7ff2ce59be1a6f99370dd3168035a22dc272ebf270c2b1e5"
   },
   "python-for-call-expr/models.py": {
     "captureGroups": 45,
@@ -525,7 +525,7 @@
   },
   "python-member-access-for-loop/app.py": {
     "captureGroups": 28,
-    "digest": "b2cf809b814421441963d9c8d37fbe756f834a0e92c6229279bdc799c4909303"
+    "digest": "dee4d26939e2c9962cf82cadca8ed30d0f3285bec2b3455894e5c7bea2036665"
   },
   "python-member-access-for-loop/models/repo.py": {
     "captureGroups": 7,
@@ -546,6 +546,10 @@
   "python-method-chain-binding/app.py": {
     "captureGroups": 20,
     "digest": "80a9bd98589085986083404fb7ec100c6cebfb54f06d59f1a02fcf323adf8515"
+  },
+  "python-method-chain-binding/explicit_chain.py": {
+    "captureGroups": 13,
+    "digest": "a062c352c66a65560826d301de733f7e8a6d970fd2ffe275771e32856bc07996"
   },
   "python-method-chain-binding/models.py": {
     "captureGroups": 53,
@@ -652,8 +656,8 @@
     "digest": "be1e4339d6f7d31c86c60fa950ca455a38b7ec18a223f5b2fef4dadbae0d3328"
   },
   "python-multi-segment-ancestor-import/backend/routers/cron.py": {
-    "captureGroups": 26,
-    "digest": "6cb57b1ffc8c99b41fa99d342697bc82b6eeedf744101a496744621a6a09974d"
+    "captureGroups": 30,
+    "digest": "3ed01591aa825463141ee9b5bf48b74c5c8b12d2c185181de769038040b2d92a"
   },
   "python-multi-segment-ancestor-import/backend/services/__init__.py": {
     "captureGroups": 1,
@@ -742,6 +746,18 @@
   "python-overload-dispatch/service.py": {
     "captureGroups": 40,
     "digest": "6ad070cc3b7b75d92a70da96ee2dfe512b74f063bb6e5ad809344c8974b02986"
+  },
+  "python-parameter-delete/app.py": {
+    "captureGroups": 50,
+    "digest": "60031fe793015e251c7706f1b0d4ed851285ad56cb170829c63650fa3abf6b65"
+  },
+  "python-parameter-flow/app.py": {
+    "captureGroups": 498,
+    "digest": "0ed915281c00a7e77703cb8b858df72dd4d50bb395217149a7f5211de62840b9"
+  },
+  "python-parameter-shadowing/app.py": {
+    "captureGroups": 1265,
+    "digest": "1b44abe6e579239fa2a6cd74db43caec7722dcf3296ccf988724cd24de264ebb"
   },
   "python-parent-resolution/models/__init__.py": {
     "captureGroups": 1,
@@ -903,6 +919,42 @@
     "captureGroups": 12,
     "digest": "5e2c847ee321e3837c2163429564ecbe48d7906031bcc8d811c69a7b52378701"
   },
+  "python-takeover-field-owner/app.py": {
+    "captureGroups": 33,
+    "digest": "54785435de8338abe79f0ea425d138a2dff0aeb20a3614be78c2706f02b7ffce"
+  },
+  "python-union-receiver/app.py": {
+    "captureGroups": 128,
+    "digest": "b916031842b9ba9f1b0c8d977ca86829dc3486e6a4573fbc2ee46a89cea5a539"
+  },
+  "python-union-receiver/combining_mark.py": {
+    "captureGroups": 11,
+    "digest": "768969d0f57919e5392b1db6ce52e0a3ba4eea461771fe99cd9ff97766cbd901"
+  },
+  "python-union-receiver/deferred.py": {
+    "captureGroups": 24,
+    "digest": "a720c9464ca0ae6c3f55e76824a30abf3bbcf8628021c44e8053e7ef18d63021"
+  },
+  "python-union-receiver/generic_union.py": {
+    "captureGroups": 25,
+    "digest": "a6a4e274900cb49407dd070d47612af48647bcf1a5f29a94a00719a503c3ee09"
+  },
+  "python-union-receiver/global_union.py": {
+    "captureGroups": 23,
+    "digest": "111938db46a85e432a9d70e463e6e8f6ffa796d154c3e031ca6562383695b5c3"
+  },
+  "python-union-receiver/guards.py": {
+    "captureGroups": 348,
+    "digest": "a24c916b3772d7d249fb0f54c501f9c302e3efe31fbf29fe87ea3ce4eef3d48e"
+  },
+  "python-union-receiver/keywords.py": {
+    "captureGroups": 439,
+    "digest": "3bcf52c1403f0e9d301e813a47deed3cafb9cffd6e8507fc82afc88e3c8b1c3e"
+  },
+  "python-union-receiver/servers.py": {
+    "captureGroups": 31,
+    "digest": "714c0a52e33136ee829bf69b5939d11b2c56f53d87b61fbc92ea23e9ae81dc77"
+  },
   "python-variadic-resolution/app.py": {
     "captureGroups": 5,
     "digest": "a9a377bff2d2abea4bf2375401c9fe6b53c756b987ef81eab0569ae1ea58b9a7"
@@ -912,8 +964,8 @@
     "digest": "098fb35569049e23ad36d1cddbe286e9700b6620baf4bf82d7136b9233ea11bb"
   },
   "python-walrus-chain/app.py": {
-    "captureGroups": 41,
-    "digest": "22c1476c4fb725b707cfcb15cd645ae560d2ba4de207b88c9c096600d3546742"
+    "captureGroups": 43,
+    "digest": "8f82a7b794b650bcba5b0e8a982506b117fe591d1a3bb77923ae6443b0896754"
   },
   "python-walrus-chain/repo.py": {
     "captureGroups": 8,

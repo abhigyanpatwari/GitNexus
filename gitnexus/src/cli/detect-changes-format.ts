@@ -36,10 +36,19 @@ type DetectChangesResult = {
   summary?: DetectChangesSummary;
   changed_symbols?: ChangedSymbol[];
   affected_processes?: AffectedProcess[];
+  affected_route_consumers?: import('../mcp/local/changed-route-consumers.js').ChangedRouteConsumer[];
   unmapped_files?: string[];
+  omitted_untracked_sources?: string[];
+  omitted_untracked_sources_count?: number;
+  untracked_probe_failed?: boolean;
   incompatible_calls?: import('../core/ingestion/call-compatibility.js').BrokenKeywordCall[];
   incompatible_call_skips?: { filePath?: string; reason: string }[];
 };
+
+function routeConsumerSymbols(changed: string, handler: string) {
+  const symbols = handler && handler !== changed ? [changed, handler] : [changed];
+  return symbols.map(formatPathForTerminal).join(' → ');
+}
 
 export function formatDetectChangesResult(result: unknown): string {
   const payload = (result ?? {}) as DetectChangesResult;
@@ -82,6 +91,35 @@ export function formatDetectChangesResult(result: unknown): string {
       }),
     );
   }
+  // Scope `all` is tracked-vs-HEAD. Name untracked indexed sources outside that
+  // diff whether tracked changes exist or not; cap the preview at 10 while
+  // computing overflow against `omitted_untracked_sources_count`.
+  if (payload.omitted_untracked_sources?.length) {
+    const listed = payload.omitted_untracked_sources.slice(0, 10);
+    const files = listed.map(formatPathForTerminal).join(', ');
+    const total = Math.max(
+      payload.omitted_untracked_sources.length,
+      payload.omitted_untracked_sources_count ?? 0,
+    );
+    const overflow = total - listed.length;
+    const hasTrackedChanges =
+      (summary.changed_files ?? 0) > 0 ||
+      (summary.changed_count ?? 0) > 0 ||
+      (payload.incompatible_calls?.length ?? 0) > 0;
+    notes.push(
+      t(
+        hasTrackedChanges
+          ? 'tool.detectChanges.omittedUntrackedScope'
+          : 'tool.detectChanges.omittedUntracked',
+        {
+          files: overflow > 0 ? `${files}, … (+${overflow})` : files,
+        },
+      ),
+    );
+  }
+  // Independent of `summary.message`: that text describes the tracked diff and
+  // must not hide that the untracked probe failed.
+  if (payload.untracked_probe_failed) notes.push(t('tool.detectChanges.untrackedProbeFailed'));
   // The plain truncation note reassures that the counts are whole. That is only
   // true when the run did NOT also degrade — `changed_count` sums the batches
   // that succeeded — so the two flags together get a different sentence.
@@ -117,6 +155,8 @@ export function formatDetectChangesResult(result: unknown): string {
     if (payload.partial) {
       return notes.join('\n');
     }
+    // Omission note already explains the tracked-clean / untracked-outside case.
+    if (payload.omitted_untracked_sources?.length) return notes.join('\n');
     return [...notes, t('tool.detectChanges.noChanges')].join('\n');
   }
 
@@ -154,6 +194,28 @@ export function formatDetectChangesResult(result: unknown): string {
     const total = summary.incompatible_call_count ?? payload.incompatible_calls.length;
     if (total > shown.length)
       lines.push(t('tool.detectChanges.overflowMore', { count: total - shown.length }));
+    lines.push('');
+  }
+
+  if (payload.affected_route_consumers?.length) {
+    lines.push(t('tool.detectChanges.routeConsumers'));
+    const shown = payload.affected_route_consumers.slice(0, 15);
+    for (const item of shown) {
+      const files = [item.file, ...item.callers.slice(0, 15)].map(formatPathForTerminal);
+      const symbols = routeConsumerSymbols(item.changedSymbol, item.handler);
+      lines.push(
+        `  ${symbols} → ${item.method ?? '*'} ${formatPathForTerminal(item.route)} → ${files[0]}`,
+      );
+      for (const caller of files.slice(1)) lines.push(`    ← ${caller}`);
+      if (item.callers.length > 15)
+        lines.push(t('tool.detectChanges.overflowMore', { count: item.callers.length - 15 }));
+    }
+    if (shown.length < payload.affected_route_consumers.length)
+      lines.push(
+        t('tool.detectChanges.overflowMore', {
+          count: payload.affected_route_consumers.length - shown.length,
+        }),
+      );
     lines.push('');
   }
 

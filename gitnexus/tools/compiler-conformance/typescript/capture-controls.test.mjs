@@ -1,3 +1,4 @@
+import { bundledParseWorker } from '../bundled-worker.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { compareCodeUnits } from '../compare.mjs';
@@ -64,6 +65,7 @@ const cases = [
     content: 'module.exports.value = 1;',
     resolver: typescriptScopeResolver,
     expected: true,
+    scriptUnlessConfigured: true,
   },
   {
     path: 'esm.ts',
@@ -74,16 +76,13 @@ const cases = [
 ];
 
 test('CommonJS export writes agree between main-thread and worker parsing', async () => {
-  const pool = createWorkerPool(
-    new URL('../../../dist/core/ingestion/workers/parse-worker.js', import.meta.url),
-    1,
-  );
+  const pool = createWorkerPool(bundledParseWorker, 1);
   try {
     const output = await pool.dispatch(cases.map(({ path, content }) => ({ path, content })));
     const files = output.flatMap((result) => result.parsedFiles);
     assert.equal(files.length, cases.length);
     const workerFiles = new Map(files.map((file) => [file.filePath, file]));
-    for (const { path, content, resolver, expected } of cases) {
+    for (const { path, content, resolver, expected, scriptUnlessConfigured } of cases) {
       for (const worker of [false, true]) {
         let observed = false;
         runScopeResolution(
@@ -99,7 +98,14 @@ test('CommonJS export writes agree between main-thread and worker parsing', asyn
                 (site) => site.kind === 'write' && site.name === 'value',
               );
               assert.equal(writes.length, 1, path);
-              assert.equal(parsed.captureSideChannel, expected, path);
+              const channel = parsed.captureSideChannel;
+              if (scriptUnlessConfigured) {
+                assert.equal(channel.kind, 'typescript-declarations', path);
+                assert.equal(channel.scriptUnlessConfigured, true, path);
+                assert.equal(channel.commonJs, expected, path);
+              } else {
+                assert.equal(channel, expected, path);
+              }
               assert.equal(isCommonJsExportAssignment(writes[0], indexes, parsed), expected, path);
               observed = true;
             },

@@ -80,6 +80,27 @@ export interface ModuleConstants {
 
 const NO_UNFOLDABLE_DECLARATIONS: ReadonlySet<string> = new Set<string>();
 
+/** The directory part of a repository file key (`a/b/c.ts` -> `a/b`). */
+export function dirOf(fileKey: string): string {
+  const slash = fileKey.lastIndexOf('/');
+  return slash >= 0 ? fileKey.slice(0, slash) : '';
+}
+
+/** Collapse `a/b/../c` and `./` segments in a POSIX-ish path. */
+export function normalizePosix(path: string): string {
+  const out: string[] = [];
+  for (const seg of path.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0 && out.at(-1) !== '..') out.pop();
+      else out.push('..');
+    } else {
+      out.push(seg);
+    }
+  }
+  return out.join('/');
+}
+
 /**
  * Declaration keys a language extractor found but could not fold. Java and
  * Kotlin both use this metadata to keep lower-priority imports from replacing

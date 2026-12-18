@@ -11,11 +11,13 @@ import type {
   CallableFlowOperand,
   CallableFlowSite,
   NodeLabel,
+  ParameterTypeClass,
   ParsedFile,
   ScopeId,
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
+import { EdgeConfidence } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
@@ -804,7 +806,10 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     const targets = dynamicCallees.get(key);
     if (targets === undefined || targets.size === 0) continue;
     resolvedInvokes++;
-    const confidence = targets.size === 1 ? 0.8 : 0.7;
+    const confidence =
+      targets.size === 1
+        ? EdgeConfidence.singleCallableValueTarget
+        : EdgeConfidence.multipleCallableValueTargets;
     for (const target of targets.values()) {
       if (
         tryEmitEdgeWithExplicitTargetId(
@@ -1085,7 +1090,11 @@ function declarationSignatureCompatible(
   }
   if (
     left.parameterTypeClasses !== undefined &&
-    !sameOptionalArray(left.parameterTypeClasses, right.parameterTypeClasses)
+    !sameOptionalArray(
+      left.parameterTypeClasses,
+      right.parameterTypeClasses,
+      sameParameterTypeClass,
+    )
   ) {
     return false;
   }
@@ -1810,15 +1819,51 @@ function sameCallableSignature(base: Target, candidate: Target, graph: Knowledge
     return false;
   }
   if (!sameOptionalArray(left.parameterTypes, right.parameterTypes)) return false;
-  if (!sameOptionalArray(left.parameterTypeClasses, right.parameterTypeClasses)) return false;
+  if (
+    !sameOptionalArray(
+      left.parameterTypeClasses,
+      right.parameterTypeClasses,
+      sameParameterTypeClass,
+    )
+  )
+    return false;
   const leftConst = graph.getNode(base.id)?.properties.isConst === true;
   const rightConst = graph.getNode(candidate.id)?.properties.isConst === true;
   return leftConst === rightConst;
 }
 
-function sameOptionalArray<T>(left: readonly T[] | undefined, right: readonly T[] | undefined) {
+function sameOptionalArray<T>(
+  left: readonly T[] | undefined,
+  right: readonly T[] | undefined,
+  same: (a: T, b: T) => boolean = (a, b) => a === b,
+): boolean {
   if (left === undefined || right === undefined) return left === right;
-  return JSON.stringify(left) === JSON.stringify(right);
+  return left.length === right.length && left.every((item, index) => same(item, right[index]));
+}
+
+/** The aggregate cv cannot locate qualifiers on a multilevel pointer or on
+ * a reference to a qualified pointer. Require level evidence for those types. */
+function sameParameterTypeClass(left: ParameterTypeClass, right: ParameterTypeClass): boolean {
+  const qualifiedPointerReference =
+    left.referenceKind !== undefined && (left.pointerCv ?? 'none') !== 'none';
+  const needsLevels = (left.pointerDepth > 1 && left.cv !== 'none') || qualifiedPointerReference;
+  if (needsLevels && (left.cvLevels === undefined || right.cvLevels === undefined)) return false;
+  return (
+    left.base === right.base &&
+    left.cv === right.cv &&
+    left.indirection === right.indirection &&
+    left.pointerDepth === right.pointerDepth &&
+    (left.typeIdentity ?? left.base) === (right.typeIdentity ?? right.base) &&
+    left.referenceKind === right.referenceKind &&
+    left.forwardingReference === right.forwardingReference &&
+    left.singleArgumentDeduction === right.singleArgumentDeduction &&
+    (left.pointerCv ?? 'none') === (right.pointerCv ?? 'none') &&
+    left.pointeeKind === right.pointeeKind &&
+    sameOptionalArray(left.templateArguments, right.templateArguments) &&
+    (left.cvLevels === undefined ||
+      right.cvLevels === undefined ||
+      sameOptionalArray(left.cvLevels, right.cvLevels))
+  );
 }
 
 function isUnresolvedOverloadSet(targets: readonly Target[]): boolean {

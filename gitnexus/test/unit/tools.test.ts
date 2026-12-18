@@ -293,6 +293,13 @@ describe('GITNEXUS_TOOLS', () => {
     expect(renameTool.inputSchema.required).toContain('new_name');
   });
 
+  it('trace advertises how to interpret an incomplete single-repo search', () => {
+    const description = GITNEXUS_TOOLS.find((t) => t.name === 'trace')?.description;
+    expect(description).toMatch(/single-repo[^.]*no_path[^.]*furthest[^.]*null/i);
+    expect(description).toMatch(/truncated[^.]*maxDepth[^.]*traversal cap/i);
+    expect(description).not.toMatch(/where the chain breaks/i);
+  });
+
   it('trace tool advertises cross-repo @group support plus pdg/crossDepth flags (U3)', () => {
     const traceTool = GITNEXUS_TOOLS.find((t) => t.name === 'trace')!;
     const props = traceTool.inputSchema.properties as Record<

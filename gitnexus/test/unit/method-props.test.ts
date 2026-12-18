@@ -4,9 +4,10 @@ import {
   typeTagForId,
   arityForIdFromInfo,
   constTagForId,
+  parameterShapeIdTag,
 } from '../../src/core/ingestion/utils/method-props.js';
 import type { MethodInfo } from '../../src/core/ingestion/method-types.js';
-import { SupportedLanguages } from 'gitnexus-shared';
+import { SupportedLanguages, type ParameterTypeClass } from 'gitnexus-shared';
 
 function makeMethodInfo(
   name: string,
@@ -272,5 +273,102 @@ describe('constTagForId', () => {
     const map = buildMethodMap([m]);
 
     expect(constTagForId(map, 'clear', 0, m)).toBe('');
+  });
+});
+
+describe('parameterShapeIdTag', () => {
+  const refClass: ParameterTypeClass = {
+    base: 'int',
+    cv: 'none',
+    indirection: 'lvalue-ref',
+    pointerDepth: 0,
+  };
+  const constRefClass: ParameterTypeClass = {
+    base: 'int',
+    cv: 'const',
+    indirection: 'lvalue-ref',
+    pointerDepth: 0,
+  };
+
+  it('ignores by-value cv even beside a parameter whose shape participates in the signature', () => {
+    const scalar: ParameterTypeClass = { ...refClass, indirection: 'value' };
+    const pointer: ParameterTypeClass = { ...refClass, indirection: 'pointer', pointerDepth: 1 };
+    const tag = (...classes: ParameterTypeClass[]) =>
+      parameterShapeIdTag(
+        classes.map((parameter) => parameter.base),
+        classes,
+        true,
+      );
+    for (const cv of ['const', 'volatile', 'const volatile'] as const) {
+      expect(tag({ ...scalar, cv })).toBe(tag(scalar));
+      expect(tag({ ...scalar, cv }, pointer)).toBe(tag(scalar, pointer));
+      expect(tag({ ...pointer, cv })).not.toBe(tag(pointer));
+      expect(tag({ ...refClass, cv })).not.toBe(tag(refClass));
+    }
+  });
+
+  it('preserves distinct value identities in concrete scalar and mixed signatures', () => {
+    const scalar: ParameterTypeClass = { ...refClass, indirection: 'value' };
+    const wide = { ...scalar, typeIdentity: 'long' };
+    expect(parameterShapeIdTag(['int'], [wide])).toBe('');
+    expect(parameterShapeIdTag(['long'], [wide], true)).toBe(
+      parameterShapeIdTag(['int'], [wide], true),
+    );
+    for (const suffix of [[], [refClass]]) {
+      const tag = (first: ParameterTypeClass) => {
+        const signature = [first, ...suffix];
+        return parameterShapeIdTag(
+          signature.map((c) => c.base),
+          signature,
+          true,
+        );
+      };
+      expect(tag(wide)).not.toBe(tag(scalar));
+      expect(tag({ ...wide, cv: 'const' })).toBe(tag(wide));
+    }
+  });
+
+  it('keeps concrete non-template shapes empty by default and emits distinct tags when includeConcreteShapes is enabled', () => {
+    expect(parameterShapeIdTag(['int'], [refClass])).toBe('');
+    expect(parameterShapeIdTag(['int'], [refClass], true)).toBe('~shape:int:none:lvalue-ref:0');
+    expect(parameterShapeIdTag(['int'], [constRefClass], true)).toBe(
+      '~shape:int:const:lvalue-ref:0',
+    );
+  });
+});
+
+describe('parameterShapeIdTag multi-level pointers', () => {
+  const pp = (cvLevels?: ParameterTypeClass['cvLevels']): ParameterTypeClass => ({
+    base: 'int',
+    cv: 'const',
+    indirection: 'pointer',
+    pointerDepth: 2,
+    ...(cvLevels !== undefined ? { cvLevels } : {}),
+  });
+
+  it('keeps `int* const*` and `const int**` apart, which share `cv`', () => {
+    const innerConst = parameterShapeIdTag(['int'], [pp(['none', 'const'])], true);
+    const baseConst = parameterShapeIdTag(['int'], [pp(['const', 'none'])], true);
+    expect(innerConst).toBe('~shape:int:const:pointer:2:none.const');
+    expect(baseConst).toBe('~shape:int:const:pointer:2:const.none');
+  });
+
+  it('leaves depth 0 and 1 tags and levels-less depth 2 tags unchanged', () => {
+    expect(parameterShapeIdTag(['int'], [pp()], true)).toBe('~shape:int:const:pointer:2');
+    // no qualified level: nothing to tell apart, so the text is as before
+    expect(parameterShapeIdTag(['int'], [{ ...pp(['none', 'none']), cv: 'none' }], true)).toBe(
+      '~shape:int:none:pointer:2',
+    );
+    const one: ParameterTypeClass = {
+      base: 'int',
+      cv: 'const',
+      indirection: 'pointer',
+      pointerDepth: 1,
+    };
+    expect(parameterShapeIdTag(['int'], [one], true)).toBe('~shape:int:const:pointer:1');
+    // a stray levels array on a depth-1 class does not reach the id
+    expect(parameterShapeIdTag(['int'], [{ ...one, cvLevels: ['const'] }], true)).toBe(
+      '~shape:int:const:pointer:1',
+    );
   });
 });

@@ -20,7 +20,9 @@ import {
   type ControlDepEdge,
 } from '../cfg/control-dependence.js';
 import type { BindingEntry, FunctionCfg, SiteRecord, StatementFacts } from '../cfg/types.js';
-import type { ProgramPoint } from '../cfg/reaching-defs.js';
+import type { FunctionDefUse, ProgramPoint } from '../cfg/reaching-defs.js';
+import { blockWritesCheckedMember } from './barrier-mutations.js';
+import { decodeStringLiteral } from '../utils/ecmascript-literals.js';
 import type { ParsedImport } from 'gitnexus-shared';
 export interface BarrierController {
   readonly controllerBlock: number;
@@ -840,8 +842,54 @@ function isSimpleValidatorArg(arg: string): boolean {
   return /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?$/.test(arg);
 }
 
-function compactConditionText(blockText: string): string {
-  return unwrapOuterParens(blockText.replace(/\s+/g, ''));
+/**
+ * Two-character sequences that are one token, or open a comment, when written
+ * without the space between them. `! !x` is not among them: `!!x` lexes as two `!`.
+ */
+const JOINED_TOKENS = new Set([
+  '++',
+  '--',
+  '**',
+  '&&',
+  '||',
+  '??',
+  '==',
+  '!=',
+  '<=',
+  '>=',
+  '=>',
+  '+=',
+  '-=',
+  '*=',
+  '/=',
+  '%=',
+  '&=',
+  '|=',
+  '^=',
+  '<<',
+  '>>',
+  '?.',
+  '//',
+  '/*',
+  '..',
+]);
+
+/** Whether dropping the space between these characters would lex differently. */
+function spaceSeparatesTokens(before: string, after: string): boolean {
+  if (/[\w$]/.test(before) && /[\w$]/.test(after)) return true;
+  // `1 .x` reads a property of 1; `1.x` is a malformed number.
+  if (/\d/.test(before) && after === '.') return true;
+  return JOINED_TOKENS.has(before + after);
+}
+
+/** Exported for tests: the condition text with every space removed that does not separate two tokens. */
+export function compactConditionText(blockText: string): string {
+  // Preserve token boundaries inside operands: a unary operator followed by a name, `+ +x`, `a - -b`, `/ /re/`.
+  return unwrapOuterParens(
+    blockText.replace(/\s+/g, (space, at: number) =>
+      spaceSeparatesTokens(blockText[at - 1] ?? '', blockText[at + space.length] ?? '') ? ' ' : '',
+    ),
+  );
 }
 
 export function isSimpleValidatorCondition(blockText: string, callee: string): boolean {
@@ -939,6 +987,102 @@ export function memberPropertiesAtArg(
   return [...props];
 }
 
+/** True when any member-read into this arg continues past its recorded property. */
+function argHasDeeperMemberRead(
+  sites: readonly SiteRecord[],
+  siteIndex: number,
+  argPos: number,
+): boolean {
+  for (const s of sites) {
+    if (s.kind !== 'member-read' || s.deeper !== true) continue;
+    if (s.parent?.[0] === siteIndex && s.parent?.[1] === argPos) return true;
+  }
+  return false;
+}
+
+/**
+ * Bindings that appear as bare identifiers in call `siteIndex` arg `argPos`
+ * (`exec(data)` / `exec(data.host + data)`). Empty when the harvest only saw
+ * the binding as a member-read object (`exec(data.host)`), or when the
+ * provider does not populate {@link SiteRecord.argBare}.
+ */
+export function bareBindingsAtArg(
+  sites: readonly SiteRecord[],
+  siteIndex: number,
+  argPos: number,
+): readonly number[] {
+  const site = sites[siteIndex];
+  if (!site || site.kind === 'member-read') return [];
+  return site.argBare?.[argPos] ?? [];
+}
+
+/**
+ * Bindings read through a dynamic index (`data[key]`) in call `siteIndex` arg
+ * `argPos`. The key is unproven, so such a read is never a plain whole-binding
+ * use. Empty when the provider does not populate {@link SiteRecord.argDynamic}.
+ */
+function dynamicBindingsAtArg(
+  sites: readonly SiteRecord[],
+  siteIndex: number,
+  argPos: number,
+): readonly number[] {
+  return sites[siteIndex]?.argDynamic?.[argPos] ?? [];
+}
+
+/**
+ * How a sink argument should match a barrier controller for binding `b`.
+ * Distinguishes plain binding (no member reads) from under-kill cases that
+ * must not fall through as `sinkProperty === undefined` (#4424).
+ */
+export type SinkBarrierArgMatch =
+  | { kind: 'plain' }
+  | { kind: 'property'; property: string }
+  | { kind: 'underKill' };
+
+/**
+ * Classify sink arg `argPos` of `siteIndex` for barrier matching on `bindingIdx`.
+ *
+ * - `plain` — no member reads (`exec(data)`).
+ * - `property` — pure `b.prop` (not deeper, not mixed with bare `b`), only when
+ *   the call site tracks {@link SiteRecord.argBare}.
+ * - `underKill` — mixed / multi-prop / deeper / dynamic-index, or member-read
+ *   without argBare metadata from the provider.
+ */
+export function sinkBarrierArgMatch(
+  sites: readonly SiteRecord[],
+  siteIndex: number,
+  argPos: number,
+  bindingIdx: number,
+): SinkBarrierArgMatch {
+  const props = memberPropertiesAtArg(sites, siteIndex, argPos);
+  if (dynamicBindingsAtArg(sites, siteIndex, argPos).includes(bindingIdx))
+    return { kind: 'underKill' };
+  if (props.length === 0) return { kind: 'plain' };
+  if (props.length > 1) return { kind: 'underKill' };
+  if (argHasDeeperMemberRead(sites, siteIndex, argPos)) return { kind: 'underKill' };
+  const site = sites[siteIndex];
+  // Providers that omit argBare cannot prove the arg is a pure property use
+  // (`data.host + data` looks like a lone `host` member-read without bare meta).
+  if (site?.argBare === undefined) return { kind: 'underKill' };
+  if (bareBindingsAtArg(sites, siteIndex, argPos).includes(bindingIdx))
+    return { kind: 'underKill' };
+  return { kind: 'property', property: props[0] };
+}
+
+/**
+ * @deprecated Prefer {@link sinkBarrierArgMatch} — `undefined` conflated plain
+ * with under-kill. Kept as a thin wrapper for any residual callers.
+ */
+export function sinkPropertyForBarrierArg(
+  sites: readonly SiteRecord[],
+  siteIndex: number,
+  argPos: number,
+  bindingIdx: number,
+): string | undefined {
+  const m = sinkBarrierArgMatch(sites, siteIndex, argPos, bindingIdx);
+  return m.kind === 'property' ? m.property : undefined;
+}
+
 interface CallSiteControllerCtx {
   readonly cfg: FunctionCfg;
   readonly block: FunctionCfg['blocks'][number];
@@ -957,6 +1101,9 @@ interface CallSiteControllerCtx {
 function controllersForCallSite(ctx: CallSiteControllerCtx): BarrierController[] {
   const { site } = ctx;
   if (site.kind !== 'call' || !site.callee) return [];
+  const statement = ctx.block.statements?.[ctx.statementIndex];
+  if (statement?.refinement?.barrier?.calls && !statement.refinement.barrier.simpleCondition)
+    return [];
   // Name shape gates cheap rejection; body alphabet is required to kill.
   if (!isBarrierCalleeName(site.callee)) return [];
   if (calleeIsExcludedBarrier(site.callee, ctx.excludeBarrierCallees)) return [];
@@ -1349,24 +1496,52 @@ export function subjectBindingAssignedOnValidatedPath(
   return false;
 }
 
+/** A lone string-literal key without escapes: its text is the property name. */
+const UNESCAPED_STRING_KEY = String.raw`(?:'[^'\\\]]*'|"[^"\\\]]*")`;
+/** Bounds the pattern. A block with more escaped keys keeps the conservative reading. */
+const MAX_DECODED_KEYS = 32;
+
 /**
- * True when a validated member property is assigned on the controller's
- * validated branch *before* the sink (`req.body = …` then `exec(req.body)`).
- * Matches the *receiver binding* plus property (`req.body =`), not a bare
- * `.body =` on a different object. In the sink block, compares assign vs
- * *this* sink-call position in `block.text` (not the first call).
+ * Escaped literal keys of the block that name a property other than `prop`. The
+ * name recorded beside a literal is a stored fact and is not consulted: the literal
+ * is decoded here, and one that cannot be decoded keeps the conservative reading.
  */
-/** Earliest index of a member assign / update / destructure write in `text`. */
-function memberPropertyWriteIndex(text: string, receiver: string, prop: string): number {
+function keysNamingOtherProperties(
+  block: FunctionCfg['blocks'][number],
+  prop: string,
+): readonly string[] {
+  const keys = new Set<string>();
+  for (const statement of block.statements ?? []) {
+    for (const [literal] of statement.refinement?.barrier?.keys ?? []) {
+      const name = decodeStringLiteral(literal);
+      if (name !== null && name !== prop) keys.add(literal);
+    }
+  }
+  return keys.size > MAX_DECODED_KEYS ? [] : [...keys];
+}
+
+/**
+ * Earliest index of a member assign / update / destructure write in `text`.
+ * `otherKeys` are bracket keys, as written, known to name another property.
+ */
+function memberPropertyWriteIndex(
+  text: string,
+  receiver: string,
+  prop: string,
+  otherKeys: readonly string[],
+): number {
   const escapedProp = escapeRegExpLiteral(prop);
   const escapedRecv = escapeRegExpLiteral(receiver);
   // Identifier start boundary — not `\b`, which fails before `$`-prefixed
   // names (`$req.body =` has no word boundary before `$`). Include compound
   // assignments (`+=`, `||=`, …) and updates (`req.body++` / `++req.body`).
-  // A computed key other than a lone string literal (`req[k]`, `req[`body`]`)
-  // may name `prop`, so it counts as a write of it too (under-kill).
-  const computedKey = String.raw`\[(?!\s*['"][^'"\]]*['"]\s*\])[^\]]*\]`;
-  const memberAccess = String.raw`(\.${escapedProp}|\[['"]${escapedProp}['"]\]|${computedKey})`;
+  // A computed key other than an unescaped lone string literal (`req[k]`,
+  // `req[`body`]`, `req["\x62ody"]`, `req['\u0062ody']`) may name `prop`, so
+  // it counts as a write of it too (under-kill), unless the provider read the
+  // escaped literal as another name.
+  const literalKey = [UNESCAPED_STRING_KEY, ...otherKeys.map(escapeRegExpLiteral)].join('|');
+  const computedKey = String.raw`\[(?!\s*(?:${literalKey})\s*\])[^\]]*\]`;
+  const memberAccess = String.raw`(\.${escapedProp}|\[\s*(?:'${escapedProp}'|"${escapedProp}")\s*\]|${computedKey})`;
   const member = String.raw`(?<![A-Za-z0-9_$])${escapedRecv}\s*${memberAccess}`;
   const assignRe = new RegExp(String.raw`${member}\s*${ASSIGN_OP}`);
   const updateRe = new RegExp(
@@ -1387,6 +1562,13 @@ function memberPropertyWriteIndex(text: string, receiver: string, prop: string):
   return idxs.length === 0 ? -1 : Math.min(...idxs);
 }
 
+/**
+ * True when a validated member property is assigned on the controller's
+ * validated branch *before* the sink (`req.body = …` then `exec(req.body)`).
+ * Matches the *receiver binding* plus property (`req.body =`), not a bare
+ * `.body =` on a different object. In the sink block, compares assign vs
+ * *this* sink-call position in `block.text` (not the first call).
+ */
 export function memberPropertyAssignedOnValidatedPath(
   cfg: FunctionCfg,
   index: BarrierGuardIndex,
@@ -1401,7 +1583,12 @@ export function memberPropertyAssignedOnValidatedPath(
   for (const blockIndex of validatedRegionBlocks(index, controller)) {
     const block = cfg.blocks[blockIndex];
     if (!block?.text) continue;
-    const assignIdx = memberPropertyWriteIndex(block.text, receiver, prop);
+    const assignIdx = memberPropertyWriteIndex(
+      block.text,
+      receiver,
+      prop,
+      keysNamingOtherProperties(block, prop),
+    );
     if (assignIdx < 0) continue;
     if (block.index === sinkPoint.blockIndex) {
       // Before/inside the sink call, or after it when the block can re-enter.
@@ -1411,6 +1598,27 @@ export function memberPropertyAssignedOnValidatedPath(
       continue;
     }
     if (blockMayPrecedeSink(cfg, block, sinkPoint)) return true;
+  }
+  return false;
+}
+
+/** Additional invalidations for providers supplying evaluated mutation operands. */
+export function subjectMutatedThroughOtherChannels(
+  cfg: FunctionCfg,
+  index: BarrierGuardIndex,
+  controller: BarrierController,
+  sink: ProgramPoint,
+  siteIndex: number,
+  defUse: FunctionDefUse,
+): boolean {
+  const effects = cfg.blocks[sink.blockIndex]?.statements?.[sink.stmtIndex]?.refinement?.barrier;
+  const end = effects?.calls?.find(([site]) => site === siteIndex)?.[1];
+  // A provider that records no operand facts has nothing to read here.
+  if (end === undefined) return false;
+  for (const block of validatedRegionBlocks(index, controller)) {
+    const reaches = blockReaches(cfg, block, sink.blockIndex);
+    if (block !== sink.blockIndex && !reaches) continue;
+    if (blockWritesCheckedMember(cfg, defUse, block, controller, sink, end, reaches)) return true;
   }
   return false;
 }

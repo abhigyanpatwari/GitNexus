@@ -20,6 +20,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { glob } from 'glob';
 import type { ParsedFile } from 'gitnexus-shared';
+import { EdgeConfidence } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { createIgnoreFilter } from '../../../../config/ignore-service.js';
 import { generateId } from '../../../../lib/utils.js';
@@ -938,7 +939,7 @@ export function emitRazorViewComponentEdges(
         sourceId,
         targetId,
         type: 'CALLS',
-        confidence: 0.9,
+        confidence: EdgeConfidence.namedComponentUse,
         reason: 'aspnet-razor-view-component',
       });
     }

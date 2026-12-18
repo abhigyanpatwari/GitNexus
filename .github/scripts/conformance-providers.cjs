@@ -14,6 +14,18 @@
 //     and `<id>` in that job's `CONFORMANCE_PROVIDERS` value.
 // `label` names the CI check: `tests / <label> compiler conformance`.
 module.exports = [
+  { id: 'go', label: 'Go' },
   { id: 'java', label: 'Java' },
   { id: 'typescript', label: 'TypeScript' },
+  { id: 'python', label: 'Python' },
+  { id: 'c', label: 'C' },
+  { id: 'cpp', label: 'C++' },
+  { id: 'csharp', label: 'C#' },
+  { id: 'swift', label: 'Swift' },
+  { id: 'rust', label: 'Rust' },
+  { id: 'kotlin', label: 'Kotlin' },
+  { id: 'dart', label: 'Dart' },
+  { id: 'objective-c', label: 'Objective-C' },
+  { id: 'javascript', label: 'JavaScript' },
+  { id: 'php', label: 'PHP' },
 ];

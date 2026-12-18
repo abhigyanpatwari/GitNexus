@@ -3,6 +3,7 @@ import { logger } from '../../../logger.js';
 import { dartProvider } from '../dart.js';
 import { emitDartScopeCaptures } from './captures.js';
 import {
+  type DartCaptureSideChannel,
   dartCaptureDependsOnPackageLanguageVersion,
   dartVersionHasWildcardVariables,
 } from './language-version.js';
@@ -42,6 +43,18 @@ function packageVersion(filePath: string, config: DartPackageConfig | undefined)
   }
   for (const dir of visited) cached.set(dir, version);
   return version;
+}
+
+/** Before Dart 2.12, an unmarked formal accepts null. A file override
+ * takes precedence over its nearest manifest, even on a worker cache hit. */
+export function usesLegacyNullability(file: ParsedFile, config: unknown): boolean {
+  const capture = file.captureSideChannel as DartCaptureSideChannel | undefined;
+  const version =
+    capture?.languageVersionOverride ??
+    packageVersion(file.filePath, config as DartPackageConfig | undefined);
+  if (!version) return false;
+  const [major, minor] = version.split('.').map(Number);
+  return major < 2 || (major === 2 && minor < 12);
 }
 
 /** The package version under which a `_` parameter/local still binds, or null

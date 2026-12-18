@@ -8,11 +8,12 @@ delete correctnessEnv.GITNEXUS_BENCH;
 for (const args of [
   [
     '--test',
-    ...['fixture-ownership', 'native-reporter', 'platform-packages'].map((name) =>
+    fileURLToPath(new URL('../fixture-ownership.test.mjs', import.meta.url)),
+    ...['native-reporter', 'platform-packages'].map((name) =>
       fileURLToPath(new URL('./' + name + '.test.mjs', import.meta.url)),
     ),
   ],
-  [fileURLToPath(new URL('./check-fixture-ownership.mjs', import.meta.url))],
+  [fileURLToPath(new URL('../check-fixture-ownership.mjs', import.meta.url)), 'java'],
   [fileURLToPath(new URL('./check-compiler.mjs', import.meta.url)), ...process.argv.slice(2)],
   [fileURLToPath(new URL('./check-resolution.mjs', import.meta.url))],
   [spring],

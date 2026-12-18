@@ -115,11 +115,13 @@ const RUST_SCOPE_QUERY = `
 
 ;; Declarations — const
 (const_item
-  name: (identifier) @declaration.name) @declaration.const
+  name: (identifier) @declaration.name
+  type: (_) @declaration.field-type) @declaration.const
 
 ;; Declarations — static
 (static_item
-  name: (identifier) @declaration.name) @declaration.const
+  name: (identifier) @declaration.name
+  type: (_) @declaration.field-type) @declaration.const
 
 ;; Imports
 (use_declaration) @import.statement

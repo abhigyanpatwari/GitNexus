@@ -18,7 +18,7 @@
  * format that downstream consumers (queries, edges, MCP) expect.
  */
 
-import type { NodeLabel, ParameterTypeClass } from 'gitnexus-shared';
+import type { GraphNode, NodeLabel, ParameterTypeClass } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import {
   isOverloadableCallable,
@@ -49,7 +49,7 @@ function parseQualifiedFromId(id: string, label: NodeLabel, filePath: string): s
 }
 
 function stripCallableDisambiguatorTags(qualifiedName: string): string {
-  return qualifiedName.replace(/~shape:.*$/, '').replace(/~c:[a-z0-9]+$/, '');
+  return qualifiedName.replace(/~(?:shape|receiver):.*$/, '').replace(/~c:[a-z0-9]+$/, '');
 }
 
 /**
@@ -131,8 +131,51 @@ export function localNameKey(filePath: string, label: NodeLabel, name: string): 
   return `<l>:${filePath}::${label}::${name}`;
 }
 
-/** Tombstone for a position claimed by two nodes — see `positionKey`. */
+/** Tombstone for a source position or signature claimed by distinct nodes. */
 export const AMBIGUOUS_POSITION = '';
+
+function registerShapeKey(lookup: Map<string, string>, key: string, id: string): void {
+  const prior = lookup.get(key);
+  lookup.set(key, prior === undefined || prior === id ? id : AMBIGUOUS_POSITION);
+}
+
+export function receiverShapeTag(
+  shape: string,
+  isConst: boolean,
+  qualifier?: string,
+  types: readonly string[] = [],
+): string {
+  const parameters = shape || `~parameters:${JSON.stringify(types)}`;
+  return `${parameters}|receiver:${qualifier ?? (isConst ? 'const' : 'mutable')}`;
+}
+
+function registerParameterShape(
+  lookup: Map<string, string>,
+  node: GraphNode,
+  name: string,
+  types?: readonly string[],
+): void {
+  if (!isOverloadableCallable(node.label)) return;
+  const classes = node.properties.parameterTypeClasses as readonly ParameterTypeClass[] | undefined;
+  const shape = parameterShapeIdTag(types, classes, true);
+  const key = (tag: string) => qualifiedKey(node.properties.filePath, node.label, name + tag);
+  if (shape) registerShapeKey(lookup, key(shape), node.id);
+  if (node.label !== 'Method') return;
+  const qualifier = node.properties.receiverQualifier;
+  const receiver = typeof qualifier === 'string' ? qualifier : undefined;
+  // A detached body can carry parameter metadata even when its graph ID omits
+  // the overload signature. Only a signature-bearing node can anchor a sibling.
+  if (
+    (shape && node.id.includes(shape)) ||
+    (receiver && node.id.includes(`~receiver:${receiver}`))
+  ) {
+    registerShapeKey(
+      lookup,
+      key(receiverShapeTag(shape, node.properties.isConst === true, receiver, types)),
+      node.id,
+    );
+  }
+}
 
 export function buildGraphNodeLookup(
   graph: KnowledgeGraph,
@@ -213,13 +256,7 @@ export function buildGraphNodeLookup(
         const aKey = qualifiedKey(props.filePath, node.label, `${keyQualified}#${pCount}`);
         if (!lookup.has(aKey)) lookup.set(aKey, node.id);
       }
-      const pClasses = (props as { parameterTypeClasses?: readonly ParameterTypeClass[] })
-        .parameterTypeClasses;
-      const shapeTag = parameterShapeIdTag(pTypes, pClasses);
-      if (shapeTag !== '' && isOverloadableCallable(node.label)) {
-        const shapeKey = qualifiedKey(props.filePath, node.label, `${keyQualified}${shapeTag}`);
-        if (!lookup.has(shapeKey)) lookup.set(shapeKey, node.id);
-      }
+      registerParameterShape(lookup, node, keyQualified, pTypes);
       // SFINAE / `requires`-clause disambiguation (issue #1579) — register
       // a constraint-fingerprinted key so resolveDefGraphId can locate the
       // correct overload by hashing the def's `templateConstraints`. Mirrors

@@ -1,5 +1,21 @@
-import { kotlinNominalType, kotlinNullableTypePattern } from './nullable-heritage.js';
-import { SupportedLanguages, type ParsedFile } from 'gitnexus-shared';
+import { resolveKotlinClassifierFactory } from './classifier-factories.js';
+import {
+  kotlinIterableElement,
+  kotlinNominalType,
+  kotlinNullableTypePattern,
+} from './nullable-heritage.js';
+import {
+  makeScopeId,
+  SupportedLanguages,
+  type ParsedFile,
+  type TypeBindingTakeover,
+  type ScopeId,
+  type TypeRef,
+} from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { kotlinContainerElementType, kotlinIterableBases } from './captures.js';
+import { normalizeKotlinType } from './interpret.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
@@ -10,8 +26,8 @@ import {
 import { canonicalName } from './identifiers.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
-import { isClassLike } from '../../scope-resolution/scope/walkers.js';
-import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
+import { kotlinElementType, kotlinIndexValidationElementType } from './index-operand.js';
 import { kotlinProvider } from '../kotlin.js';
 import {
   kotlinArityCompatibility,
@@ -21,9 +37,11 @@ import {
   type KotlinResolveContext,
 } from './index.js';
 import { clearCompanionScopes } from './companion-scopes.js';
+import { kotlinImportedOverloads } from './import-target.js';
 import {
   applyKotlinCaptureSideChannel,
   clearKotlinClassAnnotationFacts,
+  kotlinLoopReturns,
 } from './capture-side-channel.js';
 import { isKotlinStaticOnly } from './owners.js';
 import {
@@ -33,12 +51,26 @@ import {
 import { populateKotlinPackageSiblings, resolveKotlinSamePackageBase } from './package-siblings.js';
 import { attachKotlinSpringBeanCandidateMetadata } from './spring-bean-metadata.js';
 import { attachKotlinSpringAopMetadata } from './spring-aop.js';
-import { clearKotlinPackageFacts } from './package-facts.js';
+import { clearKotlinPackageFacts, declarationPosition } from './package-facts.js';
 import { attachKotlinSpringDiMetadata } from './spring-di.js';
 import { attachKotlinSpringConditionalMetadata } from './spring-conditionals.js';
 import { attachKotlinSpringNonHttpHandlerMetadata } from './spring-non-http-handlers.js';
 import { attachKotlinSpringConfigBindings } from './spring-config-bindings.js';
 import { attachKotlinSpringDynamicLookup } from './spring-dynamic-lookup.js';
+import { kotlinConversionRank } from './conversion-rank.js';
+import {
+  bindKotlinLoopArguments,
+  resolveKotlinArgumentCalls,
+  kotlinCompanionReceiver,
+} from './argument-calls.js';
+import {
+  bindKotlinIterableArguments,
+  resolveKotlinExtensionCall,
+  resolveKotlinMember,
+  resolveKotlinFreeCall,
+  resolveKotlinExternalMember,
+  resolveKotlinNestedReceiver,
+} from './member-lookup.js';
 
 /**
  * Kotlin scope resolver for RFC #909 Ring 3.
@@ -83,6 +115,14 @@ export const kotlinScopeResolver: ScopeResolver = {
   },
   normalizeNullableHeritageSignature: (type) => kotlinNominalType(type) ?? type,
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
+  namedItems: kotlinImportedOverloads,
+  // Visible overloads coexist under one import name until call-site narrowing.
+  // An empty namespace list excludes a file-private declaration from the import.
+  wildcardCollisionNamespaces: (def, from) => {
+    if (def.type !== 'Function') return ['default'];
+    if (def.filePath !== from && def.isExported === false) return [];
+    return [def.nodeId];
+  },
   populateWorkspaceReferences: (parsedFiles) =>
     canonicalizeWorkspaceBindings(parsedFiles, canonicalName),
   language: SupportedLanguages.Kotlin,
@@ -119,7 +159,20 @@ export const kotlinScopeResolver: ScopeResolver = {
 
   mergeBindings: (existing, incoming) => [...kotlinMergeBindings([...existing, ...incoming])],
 
+  checkCrossFileFunctionArity: true,
+  constructionSyntax: { bare: true },
+  receiverMemberLookupCoversAllCalls: true,
   arityCompatibility: (callsite, def) => kotlinArityCompatibility(def, callsite),
+
+  conversionRankFn: kotlinConversionRank,
+  resolveDependentReferences: (files, scopes, _workspace, allFilePaths) =>
+    resolveKotlinArgumentCalls(files, scopes, resolveKotlinExtensionCall, allFilePaths),
+  resolveReceiverMember: resolveKotlinMember,
+  resolveReceiverChainOwner: resolveKotlinNestedReceiver,
+  receiverCallSite: kotlinCompanionReceiver,
+  resolveExternalReceiverMember: resolveKotlinExternalMember,
+  resolveUnqualifiedCall: (site, scopes, model) =>
+    resolveKotlinClassifierFactory(site, scopes) ?? resolveKotlinFreeCall(site, scopes, model),
 
   buildMro: (graph, parsedFiles, nodeLookup) => buildKotlinMro(graph, parsedFiles, nodeLookup),
 
@@ -148,11 +201,12 @@ export const kotlinScopeResolver: ScopeResolver = {
   // properties on the stdlib types, resolved by the ordinary member walk rather
   // than by unwrapping a generic here.
   //
-  // Fed the annotation AS WRITTEN (`List<User>`, `Map<String, User>`), which
-  // `normalizeKotlinType` had already reduced to `User`. `undefined` means "not
+  // Uses the written arguments of `List<User>` or `Map<String, User>` to
+  // select the element at the index site. `undefined` means "not
   // a container", so an `operator fun get` class does not fold `cache[k]` onto
   // `Cache` itself.
-  elementTypeOf: indexOnlyElementType,
+  elementTypeOf: kotlinElementType,
+  indexValidationElementType: kotlinIndexValidationElementType,
 
   isStaticOnly: isKotlinStaticOnly,
 
@@ -168,6 +222,7 @@ export const kotlinScopeResolver: ScopeResolver = {
   freeCallsRequireInstanceOwnership: true,
   postExtractSourceTextPolicy: 'uncached-files',
   populateNamespaceSiblings: populateKotlinPackageSiblings,
+  populateRangeBindings: populateKotlinRangeBindings,
   resolveImplicitInheritanceBase: resolveKotlinSamePackageBase,
   emitPostResolutionEdges: (graph, parsedFiles, nodeLookup, indexes) => {
     attachKotlinSpringBeanCandidateMetadata(graph, parsedFiles, nodeLookup, indexes);
@@ -269,4 +324,118 @@ function closeInterfaces(
     }
   }
   return out;
+}
+
+function iterableElements(scopes: ScopeResolutionIndexes) {
+  const elements = new Map<ScopeId, string>();
+  for (const base of scopes.referenceSites) {
+    if (base.kind !== 'inherits' || base.typeArguments?.length !== 1) continue;
+    if (!kotlinIterableBases.has(base.name)) continue;
+    if (
+      findClassBindingInScope(base.inScope, base.name, scopes, undefined, {
+        purpose: 'type',
+        uniqueQualifiedNameFallback: false,
+      })
+    )
+      continue;
+    elements.set(base.inScope, base.typeArguments[0]);
+  }
+  return elements;
+}
+
+function loopElementResolver(scopes: ScopeResolutionIndexes) {
+  let elements: ReadonlyMap<ScopeId, string> | undefined;
+  return (ref: TypeRef): TypeRef | undefined => {
+    const spelling = ref.declaredSpelling ?? ref.rawName;
+    const ownerName = kotlinQualifiedTypeLookupSpelling(ref) ?? ref.rawName;
+    const owner = findClassBindingInScope(ref.declaredAtScope, ownerName, scopes, undefined, {
+      purpose: 'type',
+      uniqueQualifiedNameFallback: false,
+    });
+    if (!owner) {
+      const standard = kotlinContainerElementType(spelling, 'entries', null);
+      if (!standard) return;
+      return { ...ref, rawName: normalizeKotlinType(standard), declaredSpelling: standard };
+    }
+    if (!owner.declarationRange) return;
+    const id = makeScopeId({
+      filePath: owner.filePath,
+      range: owner.declarationRange,
+      kind: 'Class',
+    });
+    elements ??= iterableElements(scopes);
+    const formal = elements.get(id);
+    if (!formal) return;
+    // Holder in Iterable<Holder<T>> belongs to the declaration. Only T
+    // comes from the producer or parameter that supplied the arguments.
+    const element = kotlinIterableElement(
+      formal,
+      owner.typeParameters ?? [],
+      typeApplicationArguments(spelling),
+    );
+    if (!element) return;
+    const fromArgument = element.substituted.has(element.formal.replace(/\?$/, ''));
+    const result = {
+      ...ref,
+      declaredAtScope: fromArgument ? ref.declaredAtScope : id,
+      rawName: normalizeKotlinType(element.spelling),
+      declaredSpelling: element.spelling,
+    };
+    if (!fromArgument && element.substituted.size) {
+      bindKotlinIterableArguments(result, element.formal, element.substituted, ref.declaredAtScope);
+    }
+    return result;
+  };
+}
+
+function bindLoopElements(
+  bindArguments: ReturnType<typeof bindKotlinLoopArguments>,
+  file: ParsedFile,
+  entries: readonly TypeBindingTakeover[],
+  headers: ReadonlyMap<string, string | undefined>,
+  elementOf: ReturnType<typeof loopElementResolver>,
+) {
+  let updated: TypeBindingTakeover[] | undefined;
+  for (const [i, entry] of entries.entries()) {
+    const position = declarationPosition(entry.declaration);
+    if (!headers.has(position)) continue;
+    const ref = entry.type;
+    if (!ref) continue;
+    // An unproven element must not inherit the collection's own methods.
+    const container = headers.get(position);
+    const type = elementOf(
+      container
+        ? { ...ref, rawName: normalizeKotlinType(container), declaredSpelling: container }
+        : ref,
+    );
+    bindArguments(file.filePath, position, type);
+    updated ??= entries.slice();
+    updated[i] = { ...entry, type };
+  }
+  return updated;
+}
+
+// The producer's return annotation and local class imports are now linked.
+// Change only the loop variable's block-local binding. The function and
+// ordinary assignments still denote the collection.
+function populateKotlinRangeBindings(files: readonly ParsedFile[], scopes: ScopeResolutionIndexes) {
+  const elementOf = loopElementResolver(scopes);
+  const bindArguments = bindKotlinLoopArguments(scopes);
+  for (const file of files) {
+    const positions = kotlinLoopReturns.get(file.filePath);
+    if (!positions) continue;
+    const headers = new Map(
+      positions.map((entry) => (typeof entry === 'string' ? ([entry, undefined] as const) : entry)),
+    );
+    for (const scope of file.scopes) {
+      const bindings = scope.typeBindingTakeovers;
+      if (!bindings) continue;
+      for (const [name, entries] of bindings) {
+        const updated = bindLoopElements(bindArguments, file, entries, headers, elementOf);
+        // The range hook writes the type map. Keep the finalized array and
+        // each declaration anchor intact for other readers of the old facts.
+        if (updated) (bindings as Map<string, readonly TypeBindingTakeover[]>).set(name, updated);
+      }
+    }
+  }
 }

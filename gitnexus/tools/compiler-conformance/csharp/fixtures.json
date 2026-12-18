@@ -1,0 +1,549 @@
+[
+  {
+    "project": "csharp-partial-indexers",
+    "families": ["Save"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "csharp-member-visibility",
+    "families": ["Pick"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "csharp-explicit-ordinary-arguments",
+    "families": ["F", "G", "H", "Static"],
+    "sites": 13,
+    "edges": 7,
+    "diagnostics": ["CS0452", "CS1503", "CS0411", "CS0411", "CS1503", "CS0452"]
+  },
+  {
+    "project": "csharp-member-alias-visibility",
+    "families": ["Take"],
+    "sites": 1,
+    "edges": 1
+  },
+  {
+    "project": "csharp-member-passing-modes",
+    "families": ["Read", "Take", "Alter", "Choose", "ByRef", "One"],
+    "sites": 13,
+    "edges": 11,
+    "diagnostics": ["CS1615", "CS1503"]
+  },
+  {
+    "project": "csharp-generic-result-chain",
+    "families": ["Hit"],
+    "sites": 8,
+    "edges": 7,
+    "diagnostics": ["CS1061"]
+  },
+  {
+    "project": "csharp-interface-range",
+    "families": ["Hit"],
+    "sites": 5,
+    "edges": 5
+  },
+  {
+    "project": "csharp-derived-method-visibility",
+    "families": ["Hit"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "csharp-protected-member-arguments",
+    "families": ["Pick"],
+    "sites": 9,
+    "edges": 9
+  },
+  {
+    "project": "csharp-params-local-functions",
+    "families": ["Hit"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-qualified-member-modes",
+    "families": ["Check", "Choose", "StaticRead", "Pair"],
+    "sites": 11,
+    "edges": 11
+  },
+  {
+    "project": "csharp-generic-result-namespace",
+    "families": ["Hit"],
+    "sites": 4,
+    "edges": 3,
+    "diagnostics": ["CS1061"]
+  },
+  {
+    "project": "csharp-extension-readonly",
+    "families": ["Read", "View"],
+    "sites": 9,
+    "edges": 7,
+    "diagnostics": ["CS1615", "CS1503"]
+  },
+  {
+    "project": "csharp-specialized-extensions",
+    "families": ["Ext", "Read", "Constrained", "PairValue"],
+    "sites": 14,
+    "edges": 10,
+    "diagnostics": ["CS1929", "CS0411", "CS0453", "CS1929"]
+  },
+  {
+    "project": "csharp-char-constructor",
+    "families": ["Only", "Either"],
+    "sites": 6,
+    "edges": 5,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-split-constructors",
+    "families": ["Split", "Other"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "csharp-constructor-enum-real-casts",
+    "families": ["N"],
+    "sites": 6,
+    "edges": 6
+  },
+  {
+    "project": "csharp-repeated-namespace-receivers",
+    "families": ["Value"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "csharp-named-params-elements",
+    "families": ["Pack", "M"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "csharp-constructor-uint-constants",
+    "families": ["Take"],
+    "sites": 10,
+    "edges": 10
+  },
+  {
+    "project": "csharp-overloads",
+    "families": ["Pick", "Accept"],
+    "sites": 6,
+    "edges": 6
+  },
+  {
+    "project": "csharp-array-extensions",
+    "families": [
+      "Visit",
+      "Collect",
+      "GetLength",
+      "GetLongLength",
+      "GetValue",
+      "GetLowerBound",
+      "GetUpperBound",
+      "Duplicate",
+      "PreferArray",
+      "CompareItems",
+      "EqualItems"
+    ],
+    "sites": 25,
+    "edges": 25
+  },
+  {
+    "project": "csharp-initializers",
+    "families": ["Super"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "csharp-constructors",
+    "families": ["Ticket", "Stamp"],
+    "sites": 12,
+    "edges": 12
+  },
+  {
+    "project": "csharp-optional-factory-results",
+    "families": ["Box"],
+    "sites": 6,
+    "edges": 6
+  },
+  {
+    "project": "csharp-null-overload-order",
+    "families": ["Read", "First", "Second", "Third"],
+    "sites": 4,
+    "edges": 3,
+    "diagnostics": ["CS0121"]
+  },
+  {
+    "project": "csharp-rejections",
+    "families": ["Stamp", "Read", "Inspect", "Numeric"],
+    "sites": 5,
+    "edges": 0,
+    "diagnostics": ["CS1503", "CS1739", "CS0121", "CS0121", "CS0121"]
+  },
+  {
+    "project": "csharp-index-members",
+    "families": ["Touch", "Missing"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-receiver-chain",
+    "families": ["Next", "Put"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-index-extensions",
+    "families": ["Touch", "Marker"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "csharp-lookup",
+    "families": ["Mark", "AddByte"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-literal-boundaries",
+    "families": ["Box"],
+    "sites": 4,
+    "edges": 2,
+    "diagnostics": ["CS1503", "CS1503"]
+  },
+  {
+    "project": "csharp-in-arguments",
+    "families": ["Read"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-enum-cast",
+    "families": ["Pick"],
+    "sites": 9,
+    "edges": 7,
+    "diagnostics": ["CS1503", "CS1503"]
+  },
+  {
+    "project": "csharp-char-constant",
+    "families": ["Accept"],
+    "sites": 2,
+    "edges": 1,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-nullable-field",
+    "families": ["Field"],
+    "sites": 1,
+    "edges": 0,
+    "diagnostics": ["CS1955"]
+  },
+  {
+    "project": "csharp-field-extension",
+    "families": ["Field"],
+    "sites": 1,
+    "edges": 1
+  },
+  {
+    "project": "csharp-string-array-extension",
+    "families": ["Read"],
+    "sites": 1,
+    "edges": 1
+  },
+  {
+    "project": "csharp-field-hidden",
+    "families": ["Field"],
+    "sites": 1,
+    "edges": 1
+  },
+  {
+    "project": "csharp-string-ordinary",
+    "families": ["Show", "Pick", "Numeric"],
+    "sites": 9,
+    "edges": 9
+  },
+  {
+    "project": "csharp-string-local",
+    "families": ["Show"],
+    "sites": 1,
+    "edges": 0,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-array-overload-target",
+    "families": ["Show", "Choose", "Mix"],
+    "sites": 6,
+    "edges": 4,
+    "diagnostics": ["CS0121", "CS0120"]
+  },
+  {
+    "project": "csharp-interface-covariance",
+    "families": ["Read", "Compare", "Equal", "Visit"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "csharp-utf8-extensions",
+    "families": ["Pick"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-utf8-interface-extension",
+    "families": ["Pick"],
+    "sites": 1,
+    "edges": 1
+  },
+  {
+    "project": "csharp-shadowed-readonly-span",
+    "families": ["Pick"],
+    "sites": 1,
+    "edges": 0,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-escaped-bounds",
+    "families": ["Use"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-dependent-bounds",
+    "families": ["Forward", "Reverse"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "csharp-jagged-extensions",
+    "families": ["Pick"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "csharp-constructed-fields",
+    "families": ["Pick"],
+    "sites": 16,
+    "edges": 11,
+    "diagnostics": ["CS1503", "CS1503", "CS1503", "CS1503", "CS1503"]
+  },
+  {
+    "project": "csharp-real-integral-casts",
+    "families": ["Number"],
+    "sites": 5,
+    "edges": 5
+  },
+  {
+    "project": "csharp-cast-boundaries",
+    "families": ["Number"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-native-width",
+    "families": ["Number"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-span-nulls",
+    "families": ["Take", "View"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "csharp-constraint-forms",
+    "families": ["Select", "Ping"],
+    "sites": 5,
+    "edges": 4,
+    "diagnostics": ["CS0452"]
+  },
+  {
+    "project": "csharp-escaped-constructed-constraints",
+    "families": ["Put"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-nullable-targets",
+    "families": [
+      "Pick",
+      "Widen",
+      "Box",
+      "Reject",
+      "Narrow",
+      "Signed",
+      "Unsigned",
+      "Unwrap",
+      "Read",
+      "Only"
+    ],
+    "sites": 19,
+    "edges": 14,
+    "diagnostics": ["CS0121", "CS1503", "CS1503", "CS1503", "CS1503"]
+  },
+  {
+    "project": "csharp-protected-receivers",
+    "families": ["Decode", "Shared", "Static"],
+    "sites": 11,
+    "edges": 7,
+    "diagnostics": ["CS1540", "CS1540", "CS1540", "CS1540"]
+  },
+  {
+    "project": "csharp-variadic-binding",
+    "families": ["Pick", "Many"],
+    "sites": 14,
+    "edges": 10,
+    "diagnostics": ["CS0120", "CS0120", "CS0121", "CS0176"]
+  },
+  {
+    "project": "csharp-argument-sources",
+    "families": [
+      "Pick",
+      "TakeList",
+      "TakeCollection",
+      "TakeRows",
+      "Inspect",
+      "Read",
+      "View",
+      "Route"
+    ],
+    "sites": 18,
+    "edges": 15,
+    "diagnostics": ["CS1503", "CS1503", "CS1503"]
+  },
+  {
+    "project": "csharp-constructor-collections",
+    "families": ["Only", "ObjectList", "Bucket"],
+    "sites": 17,
+    "edges": 14,
+    "diagnostics": ["CS1503", "CS1503", "CS1503"]
+  },
+  {
+    "project": "csharp-tuple-arguments",
+    "families": ["BytePair", "Only", "Nested"],
+    "sites": 8,
+    "edges": 7,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-struct-interfaces",
+    "families": ["Comparable", "Ordered", "Equal", "Exact"],
+    "sites": 7,
+    "edges": 6,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-ref-identity",
+    "families": ["Target"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-interface-index",
+    "families": ["Read"],
+    "sites": 1,
+    "edges": 1
+  },
+  {
+    "project": "csharp-local-constants",
+    "families": ["Pick", "Num", "Narrow", "Only", "Unsigned"],
+    "sites": 11,
+    "edges": 10,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-readonly-references",
+    "families": ["Take"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "csharp-list-inference",
+    "families": ["Pick", "Format", "Decide"],
+    "sites": 11,
+    "edges": 11
+  },
+  {
+    "project": "csharp-constructed-field-overloads",
+    "families": ["Put"],
+    "sites": 6,
+    "edges": 5,
+    "diagnostics": ["CS0122"]
+  },
+  {
+    "project": "csharp-list-object",
+    "families": ["QualifiedObject", "KeywordObject", "GlobalObject", "NullableObject", "ExactList"],
+    "sites": 6,
+    "edges": 6
+  },
+  {
+    "project": "csharp-stackalloc-arguments",
+    "families": ["Views"],
+    "sites": 6,
+    "edges": 5,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-list-shadow",
+    "families": ["Pick", "Only"],
+    "sites": 2,
+    "edges": 1,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-nameof-generics",
+    "families": ["Pick"],
+    "sites": 6,
+    "edges": 6
+  },
+  {
+    "project": "csharp-constructor-signed-nullable",
+    "families": ["Narrow", "Number", "Native", "Wide", "Standard"],
+    "sites": 7,
+    "edges": 7
+  },
+  {
+    "project": "csharp-nullable-reference-rank",
+    "families": ["Take", "Forward", "Read", "Choose", "Text", "Compare", "Rank"],
+    "sites": 7,
+    "edges": 7
+  },
+  {
+    "project": "csharp-struct-default",
+    "families": ["Point", "Choose"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "csharp-array-equals",
+    "families": ["Equals", "SetValue"],
+    "sites": 5,
+    "edges": 5
+  },
+  {
+    "project": "csharp-parent-extensions",
+    "families": ["InChild", "InParent"],
+    "sites": 3,
+    "edges": 2,
+    "diagnostics": ["CS1061"]
+  },
+  { "project": "csharp-collection-variance", "families": ["Sink"], "sites": 6, "edges": 6 },
+  { "project": "csharp-named-generics", "families": ["M", "Write"], "sites": 5, "edges": 5 },
+  {
+    "project": "csharp-list-arguments",
+    "families": ["Take", "Only"],
+    "sites": 7,
+    "edges": 5,
+    "diagnostics": ["CS1503", "CS1503"]
+  },
+  {
+    "project": "csharp-array-elements",
+    "families": ["Pick", "Require"],
+    "sites": 5,
+    "edges": 4,
+    "diagnostics": ["CS1503"]
+  },
+  { "project": "csharp-array-identity", "families": ["Pick", "Nested"], "sites": 4, "edges": 4 }
+]

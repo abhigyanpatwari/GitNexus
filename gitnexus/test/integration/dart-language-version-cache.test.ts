@@ -72,7 +72,7 @@ const LEGACY_PUBSPEC = "name: app\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\n";
 const MODERN_PUBSPEC = 'name: app\nenvironment:\n  sdk: ^3.7.0\n';
 const OVERRIDE_BODY = "import 'models.dart';\nvoid o(Other _) { _.save(); }\n";
 
-/** Eight Dart files; four have a `_` parameter or local (K = 4). */
+/** Nine Dart files, four with a `_` parameter or local (K = 4). */
 const FILES: Record<string, string> = {
   'pubspec.yaml': LEGACY_PUBSPEC,
   'lib/models.dart': 'class Other { void save() {} }\nclass User { void save() {} }\n',
@@ -87,6 +87,9 @@ const FILES: Record<string, string> = {
   'lib/pattern.dart': 'int p(Object o) => switch (o) { _ => 0 };\n',
   'packages/inner/lib/inner.dart':
     'class Inner { void save() {} }\nclass Decoy { void save() {} }\nvoid i(Inner _) { _.save(); }\n',
+  'packages/inner/lib/nullable.dart': `class Argument {}
+class Sink { void take(Argument value) {} void number(int n) {} }
+void use(List<Sink> items) { items[0].take(null); items[0].number(null); }`,
 };
 
 const INNER = 'packages/inner/lib/inner.dart';
@@ -130,6 +133,12 @@ const STEPS: readonly Step[] = [
   {
     name: 'pubspec added',
     mutate: write('pubspec.yaml', LEGACY_PUBSPEC),
+    recaptured: [LOCAL, OVERRIDE, PARAM, INNER],
+    reparsed: 0,
+  },
+  {
+    name: 'nested SDK lower bound predates null safety',
+    mutate: write('packages/inner/pubspec.yaml', 'name: inner\nenvironment:\n  sdk: ^2.9.0\n'),
     recaptured: [LOCAL, OVERRIDE, PARAM, INNER],
     reparsed: 0,
   },
@@ -270,7 +279,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Dart))(
     };
 
     it('captures again only the K files with a _ parameter or local on the first, uncached run', () => {
-      expect(initial.result.reparsedFileCount).toBe(8);
+      expect(initial.result.reparsedFileCount).toBe(9);
       expect(initial.recaptured).toEqual([LOCAL, OVERRIDE, PARAM, INNER].sort());
       expect(initial.mainThreadCaptures).toBe(4);
       expect(initial.sourcesHeld).toEqual(initial.recaptured);
@@ -290,7 +299,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Dart))(
         const observation = at(warm, name);
         const expected = [...step.recaptured].sort();
         expect(observation.result.reparsedFileCount).toBe(step.reparsed);
-        expect(observation.result.parseCacheHitFileCount).toBe(8 - step.reparsed);
+        expect(observation.result.parseCacheHitFileCount).toBe(9 - step.reparsed);
         expect(observation.recaptured).toEqual(expected);
         expect(observation.mainThreadCaptures).toBe(expected.length);
         expect(observation.sourcesHeld).toEqual(expected);
@@ -307,6 +316,17 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Dart))(
         expect(observation.sourcesHeld).toEqual(expected);
       },
     );
+
+    it('changes null argument compatibility when only the nested SDK constraint changes', () => {
+      const calls = (step: string) =>
+        getRelationships(at(warm, step).result, 'CALLS')
+          .filter((edge) => edge.sourceFilePath === 'packages/inner/lib/nullable.dart')
+          .map((edge) => edge.target)
+          .sort();
+      expect(calls('pubspec added')).toEqual([]);
+      expect(calls('nested SDK lower bound predates null safety')).toEqual(['number', 'take']);
+      expect(calls('nested modern pubspec added')).toEqual([]);
+    });
 
     it('binds _ as a parameter or local in the pre-3.7 package', () => {
       expect(saveCalls(at(warm, 'unchanged tree').result)).toEqual([

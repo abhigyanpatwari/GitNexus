@@ -8,7 +8,8 @@
  * coreInitLbug with a different path closes the previous native DB handle
  * and opens a new one — sharing a single handle avoids unnecessary churn.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { Connection } from '@ladybugdb/core';
 import fs from 'fs/promises';
 import path from 'path';
 import { PassThrough } from 'node:stream';
@@ -16,6 +17,7 @@ import type { Response } from 'express';
 import type { GraphRelationship } from 'gitnexus-shared';
 import { withTestLbugDB } from '../helpers/test-indexed-db.js';
 import { skipUnlessFtsAvailable } from '../helpers/fts-availability.js';
+import { closeQueryResults } from '../../src/core/lbug/query-result-utils.js';
 import {
   SPRING_AUTO_CONFIGURATION_SYNTHETIC_DESCRIPTION,
   SPRING_AUTO_CONFIGURATION_SYNTHETIC_ID_PREFIX,
@@ -96,13 +98,51 @@ withTestLbugDB(
         expect(streamed).toEqual(expect.arrayContaining(buffered.relationships));
       });
 
-      it('createFTSIndex: creates FTS index on Function table without error', async (ctx) => {
+      it('builds Unicode search indexes on one native thread after COPY and restores the connection budget (#3898)', async (ctx) => {
         await skipUnlessFtsAvailable(ctx);
-        const { createFTSIndex } = await import('../../src/core/lbug/lbug-adapter.js');
+        const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+        await adapter.flushWAL();
+        const setting = "CALL CURRENT_SETTING('threads') RETURN *";
+        const [original] = await adapter.executeQuery(setting);
+        const threadsDuringBuild: number[] = [];
+        const query = Connection.prototype.query;
+        // The FTS term dictionary bulk-builds string keys just like node COPY.
+        // Read the live setting on the locked connection before each native build.
+        const probe = vi.spyOn(Connection.prototype, 'query').mockImplementation(async function (
+          this: Connection,
+          sql,
+          progress,
+        ) {
+          if (sql.startsWith('CALL CREATE_FTS_INDEX')) {
+            const result = await query.call(this, setting);
+            try {
+              const cursor = Array.isArray(result) ? result[0] : result;
+              const [row] = await cursor.getAll();
+              threadsDuringBuild.push(Number(row.threads));
+            } finally {
+              await closeQueryResults(result);
+            }
+          }
+          return query.call(this, sql, progress);
+        });
 
-        await expect(
-          createFTSIndex('Function', 'function_fts', ['name', 'content']),
-        ).resolves.toBeUndefined();
+        try {
+          await adapter.executeQuery('CALL threads=10');
+          for (const [table, index] of [
+            ['File', 'file_fts'],
+            ['Function', 'function_fts'],
+          ]) {
+            await adapter.createFTSIndex(table, index, ['name', 'content']);
+            expect(await adapter.executeQuery(setting)).toEqual([{ threads: '10' }]);
+            const hits = await adapter.queryFTS(table, index, 'берёза');
+            expect(hits, index).toMatchObject([{ filePath: 'src/index.ts' }]);
+          }
+          expect(threadsDuringBuild).toEqual([1, 1]);
+        } finally {
+          probe.mockRestore();
+          await adapter.executeQuery(`CALL threads=${Number(original.threads)}`);
+          await adapter.dropFTSIndex('File', 'file_fts');
+        }
       });
 
       it('loadFTSExtension(conn): loads on an explicit connection and returns true', async (ctx) => {
@@ -713,7 +753,13 @@ withTestLbugDB(
       const storagePath = path.join(handle.tmpHandle.dbPath, 'storage');
       await fs.mkdir(storagePath, { recursive: true });
 
-      await loadGraphToLbug(graph, '/test/repo', storagePath);
+      const repo = handle.tmpHandle.dbPath;
+      await fs.mkdir(path.join(repo, 'src'));
+      await fs.writeFile(
+        path.join(repo, 'src', 'index.ts'),
+        '// Entry point\nexport function main() { return "берёза"; }\n',
+      );
+      await loadGraphToLbug(graph, repo, storagePath);
     },
   },
 );

@@ -1,15 +1,24 @@
-import type { ParsedFile } from 'gitnexus-shared';
-import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import type { ParsedFile, Range } from 'gitnexus-shared';
+import { nodeToCapture, sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
 
-/** Wildcard-variable answer for one parsed tree during one capture. */
+/** A null check on the list and a check on its selected element are independent. */
+export interface DartIndexGuards {
+  readonly container: boolean;
+  readonly element: boolean;
+  readonly key?: boolean;
+  readonly precedingContainers?: boolean;
+}
+
+/** Per-tree facts collected during capture and shared with the resolver. */
 interface DartLanguageVersionState {
-  /** Answer when the file carries no leading `// @dart=` override. */
-  readonly defaultWildcards: boolean;
-  /** Resolved answer. Undefined until a `_` binder first asks. */
-  wildcards?: boolean;
+  readonly override?: string;
+  readonly wildcards: boolean;
   /** A `_` binder asked and no file override answered: the capture depends on
    * the language version supplied by the caller. */
   packageSensitive: boolean;
+  indexedCalls?: Record<string, { name: string; range: Range }>;
+  /** A legacy true guarded only the element. */
+  guardedIndexes?: Record<string, DartIndexGuards | true>;
 }
 
 const stateByTree = new WeakMap<object, DartLanguageVersionState>();
@@ -19,11 +28,29 @@ const stateByTree = new WeakMap<object, DartLanguageVersionState>();
 let latestCapture: { readonly filePath: string; readonly state: DartLanguageVersionState } | null =
   null;
 
-/** Plain data carried on `ParsedFile.captureSideChannel`. Present only for a
- * file whose capture depends on its package's language version. */
+/** Plain data carried on `ParsedFile.captureSideChannel`. */
 export interface DartCaptureSideChannel {
   readonly kind: 'dart';
-  readonly packageLanguageVersionSensitive: true;
+  /** Explicit file version survives package changes and cached resolution. */
+  readonly languageVersionOverride?: string;
+  readonly packageLanguageVersionSensitive?: true;
+  readonly indexedCalls?: DartLanguageVersionState['indexedCalls'];
+  readonly guardedIndexes?: DartLanguageVersionState['guardedIndexes'];
+}
+
+export function recordDartGuardedIndex(consumer: SyntaxNode, facts: DartIndexGuards): void {
+  const state = stateByTree.get(consumer.tree);
+  if (!state) return;
+  const guards = (state.guardedIndexes ??= {});
+  guards[sourceRangeKey(nodeToCapture('@reference.name', consumer).range)] = facts;
+}
+
+export function recordDartIndexedCall(consumer: SyntaxNode, head: SyntaxNode): void {
+  const state = stateByTree.get(consumer.tree);
+  if (!state) return;
+  const calls = (state.indexedCalls ??= {});
+  const key = sourceRangeKey(nodeToCapture('@reference.name', consumer).range);
+  calls[key] = { name: head.text, range: nodeToCapture('@reference.name', head).range };
 }
 
 /** `_` declares a parameter or local before Dart 3.7 and nothing from 3.7 on. */
@@ -37,15 +64,30 @@ export function dartVersionHasWildcardVariables(version: string): boolean {
   return dartLanguageVersionHasWildcardVariables(major, minor);
 }
 
+function leadingVersion(root: SyntaxNode): string | undefined {
+  for (let node = root.firstNamedChild; node; node = node.nextNamedSibling) {
+    if (node.type === 'script_tag') continue;
+    if (node.type !== 'comment' && node.type !== 'documentation_comment') break;
+    const version = /^\/\/\s*@dart\s*=\s*(\d+\.\d+)\s*$/.exec(node.text);
+    if (version) return version[1];
+  }
+}
+
+function versionState(root: SyntaxNode, version: string): DartLanguageVersionState {
+  const override = leadingVersion(root);
+  return {
+    override,
+    wildcards: dartVersionHasWildcardVariables(override ?? version),
+    packageSensitive: false,
+  };
+}
+
 export function setDartDefaultLanguageVersion(
   node: SyntaxNode,
   version: string,
   filePath?: string,
 ): void {
-  const state: DartLanguageVersionState = {
-    defaultWildcards: dartVersionHasWildcardVariables(version),
-    packageSensitive: false,
-  };
+  const state = versionState(node, version);
   stateByTree.set(node.tree, state);
   latestCapture = filePath === undefined ? null : { filePath, state };
 }
@@ -60,38 +102,28 @@ export function dartUsesWildcardVariables(node: SyntaxNode): boolean {
   const tree = node.tree;
   let state = stateByTree.get(tree);
   if (state === undefined) {
-    state = { defaultWildcards: true, packageSensitive: false };
+    state = versionState(tree.rootNode, '3.7');
     stateByTree.set(tree, state);
   }
-  if (state.wildcards !== undefined) return state.wildcards;
-  let enabled = state.defaultWildcards;
-  let overridden = false;
-  for (const child of tree.rootNode.namedChildren) {
-    if (child.type === 'script_tag') continue;
-    if (child.type !== 'comment' && child.type !== 'documentation_comment') break;
-    const version = /^\/\/\s*@dart\s*=\s*(\d+)\.(\d+)\s*$/.exec(child.text);
-    if (version !== null) {
-      enabled = dartLanguageVersionHasWildcardVariables(Number(version[1]), Number(version[2]));
-      overridden = true;
-      break;
-    }
-  }
-  state.wildcards = enabled;
-  state.packageSensitive = !overridden;
-  return enabled;
+  state.packageSensitive = state.override === undefined;
+  return state.wildcards;
 }
 
 /** Worker-side snapshot for `LanguageProvider.collectCaptureSideChannel`:
- * called immediately after the capture of `filePath`. Undefined for a file
- * with no `_` parameter/local, or with a file-level override, whose capture is
- * the same under every package language version. */
+ * called immediately after the capture of `filePath`. */
 export function collectDartCaptureSideChannel(
   filePath: string,
 ): DartCaptureSideChannel | undefined {
-  if (latestCapture === null || latestCapture.filePath !== filePath) return undefined;
-  return latestCapture.state.packageSensitive
-    ? { kind: 'dart', packageLanguageVersionSensitive: true }
-    : undefined;
+  if (latestCapture?.filePath !== filePath) return undefined;
+  const { override, packageSensitive, indexedCalls, guardedIndexes } = latestCapture.state;
+  if (!override && !packageSensitive && !indexedCalls && !guardedIndexes) return undefined;
+  return {
+    kind: 'dart',
+    ...(override && { languageVersionOverride: override }),
+    ...(packageSensitive && { packageLanguageVersionSensitive: true }),
+    ...(indexedCalls && { indexedCalls }),
+    ...(guardedIndexes && { guardedIndexes }),
+  };
 }
 
 /** Whether a reused `ParsedFile` must be captured again when its package

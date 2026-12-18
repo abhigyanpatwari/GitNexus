@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import Parser from 'tree-sitter';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
-import { createFetchWrapperContext } from '../../src/core/ingestion/route-extractors/fetch-wrapper.js';
+import { createFetchWrapperContext } from '../../src/core/ingestion/languages/typescript/fetch-wrapper.js';
 
 import { buildFetchWrapperIndex } from '../../src/core/ingestion/route-extractors/fetch-wrapper-index.js';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
@@ -227,6 +227,157 @@ for (const [language, grammar] of [
       expect(
         createFetchWrapperContext(tree, parsedFile).facts(tree.rootNode.firstNamedChild!),
       ).toMatchObject({ seed, forwardsUrl });
+    });
+
+    // A binding is an alias of fetch when every value it can hold is fetch or another such alias.
+    // Node 22 decides each row: the third column is whether the call inside `load` always reaches
+    // the platform fetch. The two fallback rows are the exception: Node runs the caller's function
+    // when one is set, but a function whose default is fetch still seeds a wrapper, as a
+    // parameter default does. Only the request-method table below withholds such a callee.
+    it.each([
+      ['direct alias', 'function load(url) { const send = fetch; send(url); }', true],
+      [
+        'two-hop chain',
+        'function load(url) { const send = fetch; const request = send; request(url); }',
+        true,
+      ],
+      [
+        'three-hop chain',
+        'function load(url) { const a = fetch; const b = a; const c = b; c(url); }',
+        true,
+      ],
+      [
+        'module-level chain',
+        'const send = fetch; const request = send; function load(url) { request(url); }',
+        true,
+      ],
+      [
+        'chain declared after the function that uses it',
+        'function load(url) { request(url); } const send = fetch; const request = send;',
+        true,
+      ],
+      [
+        'conditional with fetch in both arms',
+        'function load(url, flag) { const choose = flag ? fetch : globalThis.fetch; choose(url); }',
+        true,
+      ],
+      [
+        'conditional of two aliases',
+        'function load(url, f) { const a = fetch; const b = window.fetch; const c = f ? a : b; c(url); }',
+        true,
+      ],
+      [
+        'conditional with a custom arm',
+        'function load(url, flag) { const choose = flag ? fetch : custom; choose(url); }',
+        false,
+      ],
+      [
+        'conditional with a custom first arm',
+        'function load(url, flag) { const choose = flag ? custom : fetch; choose(url); }',
+        false,
+      ],
+      [
+        'conditional of an alias and a custom arm',
+        'function load(url, f) { const a = fetch; const c = f ? a : custom; c(url); }',
+        false,
+      ],
+      [
+        'fetch || custom (fetch is truthy)',
+        'function load(url) { const c = fetch || custom; c(url); }',
+        true,
+      ],
+      [
+        'fetch ?? custom (fetch is not nullish)',
+        'function load(url) { const c = fetch ?? custom; c(url); }',
+        true,
+      ],
+      // A function whose default is fetch and that a caller may replace (the injectable-fetch
+      // idiom, as with a parameter default) seeds a wrapper; Node runs `maybe` when it is set.
+      [
+        'fetch as the fallback of `maybe ??`',
+        'function load(url, maybe) { const c = maybe ?? fetch; c(url); }',
+        true,
+      ],
+      [
+        'fetch as the fallback of `options.fetch ||`',
+        'function load(url, options) { const c = options.fetch || fetch; c(url); }',
+        true,
+      ],
+      [
+        'fetch as the fallback of `options.fetch ??`',
+        'function load(url, options) { const c = options.fetch ?? fetch; c(url); }',
+        true,
+      ],
+      // Fetch first: fetch is truthy and never nullish, so the right operand is never reached.
+      [
+        '`fetch || options.fetch`',
+        'function load(url, options) { const c = fetch || options.fetch; c(url); }',
+        true,
+      ],
+      // Nothing says the value is fetch, a default or a fallback: not a wrapper.
+      ['a member alone', 'function load(url, options) { const c = options.fetch; c(url); }', false],
+      [
+        'a declared function before `||` fetch (it is truthy)',
+        'function custom() {} function load(url) { const c = custom || fetch; c(url); }',
+        false,
+      ],
+      [
+        'a function expression before `??` fetch',
+        'function load(url) { const c = (() => 1) ?? fetch; c(url); }',
+        false,
+      ],
+      [
+        'alias chain through a conditional that can be custom',
+        'function load(url, f) { const a = fetch; const b = f ? a : custom; const c = b; c(url); }',
+        false,
+      ],
+      [
+        'destructured from globalThis',
+        'function load(url) { const { fetch: send } = globalThis; send(url); }',
+        true,
+      ],
+      [
+        'shorthand destructured from window',
+        'function load(url) { const { fetch } = window; fetch(url); }',
+        true,
+      ],
+      [
+        'destructured from another object',
+        'function load(url, api) { const { fetch: send } = api; send(url); }',
+        false,
+      ],
+      [
+        'another property of globalThis',
+        'function load(url) { const { setTimeout: send } = globalThis; send(url); }',
+        false,
+      ],
+      [
+        'chain whose tail is reassigned',
+        'function load(url) { let send = fetch; let request = send; request = custom; request(url); }',
+        false,
+      ],
+      ['self-referencing pair', 'function load(url) { let a = b; let b = a; a(url); }', false],
+      [
+        'parameter default conditional',
+        'function load(url, flag, send = flag ? fetch : custom) { send(url); }',
+        false,
+      ],
+      [
+        'chain from a parameter default',
+        'function load(url, send = fetch) { const request = send; request(url); }',
+        false,
+      ],
+    ])('reads the alias chain of %s', (_shape, source, seed) => {
+      const { tree, parsedFile } = analyze(source);
+      const fn =
+        tree.rootNode.namedChildren.find(
+          (node) =>
+            node.type === 'function_declaration' && node.childForFieldName('name')?.text === 'load',
+        ) ?? tree.rootNode;
+      expect(createFetchWrapperContext(tree, parsedFile).facts(fn)).toMatchObject({
+        seed,
+        forwardsUrl: seed,
+      });
     });
 
     it.each([
@@ -535,6 +686,108 @@ for (const [language, grammar] of [
       const { tree, context } = analyze(source);
       const request = tree.rootNode.descendantsOfType('function_declaration')[0];
       expect(context.facts(request)).toMatchObject({ exportedNames: ['default'], seed: true });
+    });
+
+    it.each([
+      ["{ method: 'POST' }", 'POST'],
+      ['options', undefined],
+    ] as const)('matches provider method evidence for %s', (options, expectedMethod) => {
+      const { tree, parsedFile, context } = analyze(
+        `export function request(url, options) { return fetch(url, ${options}); }`,
+      );
+      const definition = tree.rootNode.firstNamedChild!;
+      const fromContext = context.facts(definition);
+      const provider = language === 'JavaScript' ? javascriptProvider : typescriptProvider;
+      expect(fromContext).toEqual(
+        provider.extractFetchWrapperFacts!(definition, undefined, parsedFile, 0),
+      );
+      expect(fromContext?.urlArguments).toHaveLength(1);
+      expect(fromContext?.urlArguments?.[0]?.httpMethod).toBe(expectedMethod);
+    });
+
+    function providerCalls(source: string) {
+      const { tree, parsedFile } = analyze(source);
+      const provider = language === 'JavaScript' ? javascriptProvider : typescriptProvider;
+      return provider.extractFetchWrapperCalls?.(tree, parsedFile, 0) ?? [];
+    }
+
+    it('reads the method of a direct fetch alias and a Unicode literal base', () => {
+      const source = "const α = '/api'; const send = fetch; send(`${α}/cats`, { method: 'POST' });";
+      const [call] = providerCalls(source);
+      expect(call.mountedFetchURL).toBe('/api/cats');
+      expect(call.httpMethod).toBe('POST');
+    });
+
+    // The method of a request is read only where the callee always is fetch: through an alias
+    // chain or a conditional with fetch in both arms, not through a conditional that can be custom.
+    it.each([
+      [
+        'an alias chain',
+        "const send = fetch; const request = send; request('/api/x', { method: 'POST' });",
+        'POST',
+        'fetch-alias',
+      ],
+      [
+        'a conditional with fetch in both arms',
+        "const pick = flag ? fetch : window.fetch; pick('/api/x', { method: 'POST' });",
+        'POST',
+        'fetch-alias',
+      ],
+      [
+        'a destructured fetch',
+        "const { fetch: send } = globalThis; send('/api/x', { method: 'POST' });",
+        'POST',
+        'fetch-alias',
+      ],
+      [
+        'an injectable fallback',
+        "const pick = options.fetch ?? fetch; pick('/api/x', { method: 'POST' });",
+        undefined,
+        'binding',
+      ],
+      [
+        'a conditional with a custom arm',
+        "const pick = flag ? fetch : custom; pick('/api/x', { method: 'POST' });",
+        undefined,
+        'binding',
+      ],
+      [
+        'a chain through such a conditional',
+        "const pick = flag ? fetch : custom; const run = pick; run('/api/x', { method: 'POST' });",
+        undefined,
+        'binding',
+      ],
+    ])('reads the request method through %s', (_shape, source, httpMethod, kind) => {
+      const [call] = providerCalls(source);
+      expect(call.httpMethod).toBe(httpMethod);
+      expect(call.target.kind).toBe(kind);
+    });
+
+    it('withholds fetch method evidence for an injectable default or conditional callee', () => {
+      const calls = providerCalls(`
+        function select(flag, replacement) {
+          const choose = flag ? fetch : replacement;
+          choose('/conditional', { method: 'PUT' });
+        }
+        function use(send = fetch) { send('/injected', { method: 'POST' }); }
+      `);
+      expect(calls.map((call) => [call.fetchURL, call.httpMethod])).toEqual([
+        ['/conditional', undefined],
+        ['/injected', undefined],
+      ]);
+    });
+
+    it('keeps the raw wrapper URL when the provider records a mount base', () => {
+      const { tree, parsedFile, context } = analyze(
+        'function load(base) { return send(`${base}/extra`); }',
+      );
+      const [legacy] = context.calls();
+      expect(legacy?.fetchURL).toBe('${base}/extra');
+      expect(legacy?.hasOmittedBase).toBeUndefined();
+      const provider = language === 'JavaScript' ? javascriptProvider : typescriptProvider;
+      expect(provider.extractFetchWrapperCalls!(tree, parsedFile, 0)).toMatchObject([
+        { fetchURL: '${base}/extra', hasOmittedBase: true },
+      ]);
     });
 
     it('recognizes an anonymous default export', () => {

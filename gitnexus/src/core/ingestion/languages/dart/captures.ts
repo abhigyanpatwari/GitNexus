@@ -30,7 +30,7 @@
 
 import Parser from 'tree-sitter';
 import type { LanguageProvider } from '../../language-provider.js';
-import type { Capture, CaptureMatch, MixedChainStep } from 'gitnexus-shared';
+import type { Capture, CaptureMatch, IndexOperand, MixedChainStep } from 'gitnexus-shared';
 import {
   nodeToCapture,
   syntheticCapture,
@@ -39,12 +39,16 @@ import {
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
 import { computeDartArityMetadata } from './arity-metadata.js';
+import { dartNominalType } from './nullable-heritage.js';
 import {
   isDartReceiverType,
   isDartStaticWithin,
   synthesizeDartReceiverBinding,
 } from './receiver-binding.js';
 import {
+  dartTypeApplication,
+  dartQualifiedAnnotation,
+  isDartIntegerSpelling,
   synthesizeDartParameterBindings,
   synthesizeDartSignatureBindings,
 } from './signature-bindings.js';
@@ -53,13 +57,19 @@ import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { encodeMarker } from '../../utils/heritage-marker.js';
-import { DART_BUILT_INS } from './built-ins.js';
+import { DART_BUILT_INS, invalidDartListIndex, listType } from './built-ins.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { decodeReceiverChain, encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
-import { dartUsesWildcardVariables, setDartDefaultLanguageVersion } from './language-version.js';
+import {
+  dartUsesWildcardVariables,
+  setDartDefaultLanguageVersion,
+  recordDartIndexedCall,
+  recordDartGuardedIndex,
+} from './language-version.js';
 import { dartMethodConfig } from '../../method-extractors/configs/dart.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
+import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
 
 /**
  * `LanguageProvider.scopeOwnsReceivers` for Dart — the read side of
@@ -229,6 +239,89 @@ function dartLexicalFunctionOwner(input: SyntaxNode, links: DartTreeLinks): Synt
   return links.get(input.id)?.functionOwner;
 }
 
+const DART_NESTED_SCOPE_TYPES = new Set([
+  'function_expression',
+  'local_function_declaration',
+  'lambda_expression',
+  'class_definition',
+]);
+const DART_RETURN_BLOCKS = new Set(['block']);
+const DART_DEFERRED_BODIES = new Set(['async', 'sync*', 'async*']);
+
+function dartReturnExpression(node: SyntaxNode): SyntaxNode {
+  let value = node;
+  while (value.namedChildCount === 1) {
+    const inner = value.namedChild(0);
+    if (inner?.type !== 'parenthesized_expression') break;
+    value = inner;
+  }
+  return value;
+}
+
+function isDartSuperMethodCall(node: SyntaxNode, methodName: string | undefined): boolean {
+  // Both the arrow body and the block's return statement contain the same flat
+  // sequence. A fourth selector would call a member of the parent's result.
+  return (
+    methodName !== undefined &&
+    node.namedChildCount === 3 &&
+    node.namedChild(0)?.type === 'super' &&
+    node.namedChild(1)?.namedChild(0)?.text === methodName &&
+    node.namedChild(2)?.namedChild(0)?.type === 'argument_part'
+  );
+}
+
+function dartEnclosingClassName(declNode: SyntaxNode): string | undefined {
+  let cur = declNode.parent;
+  while (cur !== null && cur.type !== 'class_definition') cur = cur.parent;
+  return cur?.childForFieldName('name')?.text;
+}
+
+function dartConstructsOwner(node: SyntaxNode, name: string | undefined): boolean {
+  if (!name) return false;
+  const value = node.namedChild(0);
+  if (node.namedChildCount === 2) return isDirectConstruction(value) && value.text === name;
+  return (
+    node.namedChildCount === 1 &&
+    value?.type === 'new_expression' &&
+    value.namedChildCount === 2 &&
+    value.namedChild(0)?.text === name &&
+    value.namedChild(1)?.type === 'arguments'
+  );
+}
+
+function classifyDartUntypedMethodReturn(
+  declNode: SyntaxNode,
+  bodyNode: SyntaxNode | null,
+  methodName: string | undefined,
+) {
+  const declared = dartMethodConfig.extractReturnType?.(declNode);
+  const className = dartEnclosingClassName(declNode);
+  if (declared && declared !== className) return undefined;
+  const unknown = declared ? undefined : 'unknown';
+  if (!bodyNode || bodyNode.children.some((part) => DART_DEFERRED_BODIES.has(part.type)))
+    return unknown;
+  const first = bodyNode.namedChild(0);
+  const isBlock = first?.type === 'block';
+  const kind = classifyUntypedMethodReturn(isBlock ? first : dartReturnExpression(bodyNode), {
+    nestedScopeTypes: DART_NESTED_SCOPE_TYPES,
+    blockTypes: DART_RETURN_BLOCKS,
+    returnNodeType: 'return_statement',
+    isExpressionBody: !isBlock,
+    unwrapReturnExpr: dartReturnExpression,
+    isSelfExpr: (node) => node.namedChildCount === 1 && node.namedChild(0)?.type === 'this',
+    isSelfConstructionExpr: (node) => dartConstructsOwner(node, className),
+    isSuperCallExpr: (node) => isDartSuperMethodCall(node, methodName),
+    extractExhaustiveBranchArms: (stmt) => {
+      if (stmt.type !== 'if_statement') return null;
+      const consequence = stmt.childForFieldName('consequence');
+      const alternative = stmt.childForFieldName('alternative');
+      return consequence !== null && alternative !== null ? [consequence, alternative] : null;
+    },
+  });
+  if (declared && kind !== 'self') return undefined;
+  return kind ?? unknown;
+}
+
 export function emitDartScopeCaptures(
   sourceText: string,
   filePath: string,
@@ -282,6 +375,7 @@ export function emitDartScopeCaptures(
   // single tree walk files each binder under the body that owns it, and the
   // names ride the scope match as `@scope.lexical-names` once the walk ends.
   const lexicalScopes: DartLexicalScopes = new Map();
+  const indexedCalls: IndexedCall[] = [];
 
   // ── Pass A: query-driven scopes / declarations / imports ────────────────
   for (const match of getDartScopeQuery().matches(root)) {
@@ -294,6 +388,7 @@ export function emitDartScopeCaptures(
     }
     if (Object.keys(grouped).length === 0) continue;
 
+    captureDartIndexType(grouped, nodeMap);
     const importNode = nodeMap['@import.statement'];
     if (importNode !== undefined) {
       if (findChild(importNode, 'library_export') !== null) {
@@ -346,6 +441,22 @@ export function emitDartScopeCaptures(
         declTag === '@dart.accessor' || declTag === '@dart.callable-body';
 
       attachArityMetadata(grouped, declNode);
+      const methodName = grouped['@declaration.name']?.text;
+      // The grammar also parses an unannotated method as a constructor
+      // signature. Only an actual constructor bears the declaring class name.
+      if (
+        declTag === '@declaration.method' ||
+        (declTag === '@declaration.constructor' && methodName !== dartEnclosingClassName(declNode))
+      ) {
+        const untypedKind = classifyDartUntypedMethodReturn(declNode, bodyNode, methodName);
+        const method = grouped[declTag];
+        if (method && untypedKind) {
+          grouped[declTag] = {
+            ...method,
+            declaration: { untypedReturnKind: untypedKind },
+          };
+        }
+      }
       // A callable's result type is distinct from a same-spelled value. Keep
       // `_()`'s annotation on its definition without lending it to `_.m()`.
       if (grouped['@declaration.name']?.text === '_') {
@@ -390,12 +501,6 @@ export function emitDartScopeCaptures(
         const parameterBindings = signatureBindings.filter(
           (cm) => cm['@type-binding.parameter'] !== undefined,
         );
-        // A closure bound to a name keeps its parameter list as a child, which
-        // the signature helper above cannot read, so its typed parameters
-        // were never bound at all.
-        if (declNode.type === 'function_expression') {
-          parameterBindings.push(...synthesizeDartParameterBindings(declNode, bodyNode));
-        }
         registerDartLexicalScope(lexicalScopes, bodyNode, 'member', {
           match: scopeMatch,
           providesThis: receiver.length > 0,
@@ -406,6 +511,16 @@ export function emitDartScopeCaptures(
         // Emitted with the scope, above; a bodiless declaration has none.
         if (cm['@type-binding.parameter'] !== undefined) continue;
         if (withholdsReturnBinding && cm['@type-binding.return'] !== undefined) continue;
+        // Indexed calls read the selected declaration's result. A binding by
+        // name alone would confuse a local function with an outer one.
+        const type = cm['@type-binding.type']?.text;
+        if (cm['@type-binding.return'] && type && listType.test(type)) {
+          grouped['@declaration.return-type'] = syntheticCapture(
+            '@declaration.return-type',
+            declNode,
+            type,
+          );
+        }
         out.push(cm);
       }
       continue;
@@ -524,7 +639,7 @@ export function emitDartScopeCaptures(
         treeLinks.get(node.id)?.parent?.type !== 'selector' &&
         treeLinks.get(node.id)?.parent?.type !== 'cascade_section')
     ) {
-      emitSelectorReference(node, out, seenReadSpans, treeLinks);
+      emitSelectorReference(node, out, seenReadSpans, treeLinks, owner, indexedCalls);
       return;
     }
     if (type === 'cascade_section') {
@@ -573,8 +688,10 @@ export function emitDartScopeCaptures(
         binders: scope.declared,
         assigned: assignedByScope.get(key!) ?? noWrites,
       });
-    emitVarTypeBinding(node, out, memo, treeLinks);
+    emitVarTypeBinding(node, out, memo, treeLinks, scope);
   }
+  emitGuardedIndexBindings(lexicalScopes, assignedByScope, out);
+  for (const call of indexedCalls) recordIndexGuards(call, treeLinks, lexicalScopes);
   attachDartLexicalNames(lexicalScopes, out, treeLinks, staticBefore);
 
   out.push(
@@ -645,7 +762,7 @@ function dartCallableCallee(selector: SyntaxNode, links: DartTreeLinks): SyntaxN
  * Top-level `function_signature` (parent `program`) and abstract `declaration`
  * nodes are unaffected.
  */
-function findFunctionBody(declNode: SyntaxNode): SyntaxNode | null {
+export function findFunctionBody(declNode: SyntaxNode): SyntaxNode | null {
   // A closure literal carries its body as a CHILD (function_expression_body),
   // unlike a Dart declaration whose body is the next named SIBLING. Without
   // this branch the caller synthesizes no @scope.function for a closure at all,
@@ -763,6 +880,10 @@ interface DartLexicalScope {
   readonly declared: Map<string, number>;
   /** A member's parameter bindings, published once `declared` is complete. */
   readonly parameterBindings: readonly CaptureMatch[];
+  /** Reuse the original annotation when a null check promotes an index or list. */
+  nullableAnnotations?: Map<string, CaptureMatch>;
+  /** A typedef can hide the nullable suffix until imports have been resolved. */
+  nonNullKeys?: Map<string, number>;
   /**
    * `member`: a declared function's scope, always emitted (Pass A).
    * `nested`: a closure or local function, and `block`: a statement that opens
@@ -1117,6 +1238,112 @@ function dartParameterRedeclared(cm: CaptureMatch, scope: DartLexicalScope): boo
   return name !== undefined && (scope.declared.get(name) ?? 0) > 1;
 }
 
+/** Only the conjuncts of a true condition are guaranteed in the then branch. */
+function* branchTests(test: SyntaxNode | null): Generator<SyntaxNode> {
+  if (!test) return;
+  if (test.type === 'logical_and_expression') {
+    yield* branchTests(test.firstNamedChild);
+    yield* branchTests(test.lastNamedChild);
+  } else if (test.type === 'parenthesized_expression') {
+    yield* branchTests(test.firstNamedChild);
+  } else {
+    yield test;
+  }
+}
+
+function testedIntegerSpelling(test: SyntaxNode): string | undefined {
+  const type = test.lastNamedChild;
+  if (type?.type !== 'type_test') return;
+  // The grammar names both 'is' and 'is!' as is_operator. Comments
+  // between the operator and the annotation are named siblings too.
+  const operator = type.firstNamedChild;
+  if (operator?.type !== 'is_operator' || operator.text !== 'is') return;
+  const first = nextDartNonCommentSibling(operator);
+  if (first?.type !== 'type_identifier') return;
+  const name = nextDartNonCommentSibling(first);
+  if (!name) return first.text === 'int' ? 'int' : undefined;
+  if (name.type !== 'type_identifier' || nextDartNonCommentSibling(name)) return;
+  const spelling = dartQualifiedAnnotation(first, name);
+  if (isDartIntegerSpelling(first, spelling)) return spelling;
+}
+
+// A selector can be a sibling of its receiver. In null != key?.abs()
+// the identifier alone is not the operand being checked.
+function nonNullOperand(test: SyntaxNode) {
+  const left = test.firstNamedChild;
+  if (!left) return;
+  const operator = nextDartNonCommentSibling(left);
+  if (operator?.type !== 'equality_operator' || operator.text !== '!=') return;
+  const right = nextDartNonCommentSibling(operator);
+  if (!right || nextDartNonCommentSibling(right)) return;
+  if (left.type === 'null_literal') return right;
+  if (right.type === 'null_literal') return left;
+}
+
+function nonNullIndexSpelling(
+  test: SyntaxNode,
+  name: SyntaxNode,
+  owner: DartLexicalScope,
+  branch: DartLexicalScope,
+) {
+  branch.nonNullKeys ??= new Map();
+  branch.nonNullKeys.set(name.text, test.endIndex);
+  const binding =
+    owner.nullableAnnotations?.get(name.text) ??
+    owner.parameterBindings.find((cm) => cm['@type-binding.name']?.text === name.text);
+  const nullable = binding?.['@type-binding.type']?.text;
+  if (!nullable?.endsWith('?')) return;
+  const spelling = nullable.slice(0, -1);
+  if (listType.test(spelling) || isDartIntegerSpelling(name, spelling)) return spelling;
+}
+
+function guardedIndexBinding(
+  test: SyntaxNode,
+  owner: DartLexicalScope,
+  branch: DartLexicalScope,
+  written: ReadonlySet<string> | undefined,
+) {
+  if (test.type !== 'type_test_expression' && test.type !== 'equality_expression') return;
+  const name = test.type === 'equality_expression' ? nonNullOperand(test) : test.firstNamedChild;
+  if (name?.type !== 'identifier') return;
+  if (branch.names.has(name.text) || owner.declared.get(name.text) !== 1 || written?.has(name.text))
+    return;
+  const spelling =
+    test.type === 'type_test_expression'
+      ? testedIntegerSpelling(test)
+      : nonNullIndexSpelling(test, name, owner, branch);
+  if (!spelling) return;
+  return {
+    '@type-binding.annotation': nodeToCapture('@type-binding.annotation', name),
+    '@type-binding.name': nodeToCapture('@type-binding.name', name),
+    '@type-binding.type': syntheticCapture('@type-binding.type', name, spelling),
+  };
+}
+
+/** Narrow a single, unwritten binding only inside the then branch.
+ * dartBlockScopeCapture stops before the else, and nested declarations
+ * still shadow this binding. */
+function emitGuardedIndexBindings(
+  scopes: DartLexicalScopes,
+  writes: ReadonlyMap<string, ReadonlySet<string>>,
+  out: CaptureMatch[],
+): void {
+  for (const branch of scopes.values()) {
+    const { anchor, parent } = branch;
+    if (!parent || anchor.type !== 'if_statement') continue;
+    const owner = scopes.get(parent);
+    if (!owner) continue;
+    const promoted = new Map<string, CaptureMatch>();
+    for (const test of branchTests(anchor.firstNamedChild)) {
+      const guarded = guardedIndexBinding(test, owner, branch, writes.get(parent));
+      if (guarded) promoted.set(guarded['@type-binding.name'].text, guarded);
+    }
+    if (!promoted.size) continue;
+    out.push({ '@scope.block': dartBlockScopeCapture(anchor) });
+    for (const binding of promoted.values()) out.push(binding);
+  }
+}
+
 /** Every node type `visitDartDeclaredName` reads a declared name from. */
 const DART_DECLARED_NAME_TYPES: ReadonlySet<string> = new Set([
   'initialized_variable_definition',
@@ -1255,6 +1482,13 @@ function attachArityMetadata(grouped: Record<string, Capture>, declNode: SyntaxN
       String(meta.requiredParameterCount),
     );
   }
+  if (meta.parameterNames && grouped['@declaration.method']) {
+    grouped['@declaration.parameter-names'] = syntheticCapture(
+      '@declaration.parameter-names',
+      declNode,
+      JSON.stringify(meta.parameterNames),
+    );
+  }
   if (meta.declaredParameterTypes && grouped['@declaration.method']) {
     grouped['@declaration.declared-parameter-types'] = syntheticCapture(
       '@declaration.declared-parameter-types',
@@ -1271,15 +1505,100 @@ function attachArityMetadata(grouped: Record<string, Capture>, declNode: SyntaxN
   }
 }
 
-/** The declared type of a class field (`Address address = …` → `Address`). */
-function extractFieldType(declNode: SyntaxNode): string | null {
-  for (let i = 0; i < declNode.namedChildCount; i++) {
-    const c = declNode.namedChild(i);
-    if (c !== null && (c.type === 'type_identifier' || c.type === 'nullable_type')) {
-      return c.text.replace(/\?+$/, '');
+/** Keep a whole name or function type. A callback returning int is not an
+ * integer, and a prefix alone cannot identify a qualified type. */
+function simpleAliasTarget(alias: SyntaxNode): Capture | undefined {
+  const equals = alias.children.find((child) => child.type === '=');
+  if (!equals) {
+    // Old-style typedefs put the alias name between the result and parameters.
+    const params = alias.namedChildren.find((child) => child.type === 'formal_parameter_list');
+    return params && syntheticCapture('@declaration.field-type', params, 'Function');
+  }
+  const target = nextDartNonCommentSibling(equals);
+  if (target?.type !== 'type_identifier' && target?.type !== 'function_type') return;
+  const next = nextDartNonCommentSibling(target);
+  if (!next) return nodeToCapture('@declaration.field-type', target);
+  if (target.type !== 'type_identifier') return;
+  const name = next.type === 'type_identifier' ? next : target;
+  let spelling = name === target ? target.text : target.text + '.' + name.text;
+  let suffix = nextDartNonCommentSibling(name);
+  if (suffix?.type === 'type_arguments') {
+    spelling += suffix.text;
+    suffix = nextDartNonCommentSibling(suffix);
+  }
+  if (suffix?.type === 'nullable_type') spelling += '?';
+  const type = dartNominalType(spelling);
+  if (type) return syntheticCapture('@declaration.field-type', target, type);
+}
+
+// A representation of type int alone grants no integer operations. Only an
+// extension type that explicitly implements int can supply an SDK list key.
+function implementedInteger(extension: SyntaxNode): Capture | undefined {
+  const interfaces = extension.childForFieldName('interfaces');
+  if (!interfaces) return;
+  for (const name of interfaces.namedChildren) {
+    if (name.type !== 'type_identifier' || name.nextSibling?.type === '.') continue;
+    const prefix = name.previousSibling?.type === '.' ? name.previousNamedSibling : null;
+    const spelling = prefix ? prefix.text + '.' + name.text : name.text;
+    // This spelling is only a candidate. A single interface may alias int,
+    // but the index resolver must prove that before accepting the key.
+    const single = interfaces.namedChildCount === (prefix ? 2 : 1);
+    if (single || isDartIntegerSpelling(name, spelling))
+      return syntheticCapture('@declaration.field-type', name, spelling);
+  }
+}
+
+function captureDartIndexType(grouped: Record<string, Capture>, nodes: Record<string, SyntaxNode>) {
+  const alias = nodes['@declaration.type_alias'];
+  const extension = nodes['@declaration.class'];
+  let target: Capture | undefined;
+  if (alias) {
+    target = simpleAliasTarget(alias);
+    // Only a nominal alias can forward its type arguments to a list key.
+    if (target && target.text !== 'Function' && !target.text.endsWith(')')) {
+      const params = alias.namedChildren.find((child) => child.type === 'type_parameters');
+      if (params)
+        grouped['@declaration.type-parameters'] = nodeToCapture(
+          '@declaration.type-parameters',
+          params,
+        );
     }
+  } else if (extension?.type === 'extension_type_declaration')
+    target = implementedInteger(extension);
+  if (target) grouped['@declaration.field-type'] = target;
+}
+
+/** Stop at the declared name so an initializer cannot supply the annotation. */
+function fieldTypeNode(declNode: SyntaxNode): SyntaxNode | null {
+  if (declNode.firstNamedChild?.type === 'inferred_type') return null;
+  for (let i = 0; i < declNode.namedChildCount; i++) {
+    const child = declNode.namedChild(i);
+    if (child?.type === 'identifier') return null;
+    if (
+      child?.type === 'type_identifier' ||
+      child?.type === 'nullable_type' ||
+      child?.type === 'function_type' ||
+      child?.type === 'void_type'
+    )
+      return child;
   }
   return null;
+}
+
+function extractFieldType(declNode: SyntaxNode): string | null {
+  const type = fieldTypeNode(declNode);
+  if (!type) return null;
+  const next = nextDartNonCommentSibling(type);
+  if (next?.type === 'type_identifier') return dartQualifiedAnnotation(type, next);
+  if (next?.type === 'type_arguments') return dartTypeApplication(type.text, next);
+  if (
+    next?.type === 'nullable_type' &&
+    (type.text === 'int' || declNode.type === 'initialized_variable_definition')
+  )
+    return type.text + '?';
+  // Some grammar shapes include the suffix in the local's type node.
+  if (declNode.type === 'initialized_variable_definition') return type.text;
+  return type.text.replace(/\?$/, '');
 }
 
 // ─── References: calls + member reads (postfix chains) ──────────────────────
@@ -1300,7 +1619,7 @@ function selectorName(inner: SyntaxNode): SyntaxNode | null {
 
 /** Count call arguments under a `selector(argument_part(arguments(…)))`. */
 function countArgs(argPart: SyntaxNode): number {
-  const args = argPart.namedChild(0);
+  const args = findChild(argPart, 'arguments');
   if (args === null) return 0;
   let n = 0;
   for (let i = 0; i < args.namedChildCount; i++) {
@@ -1318,7 +1637,8 @@ function computeReceiverText(
   nameSelector: SyntaxNode,
   links: DartTreeLinks,
   last: SyntaxNode | null = links.get(nameSelector.id)!.previous,
-): string | null {
+  consumer?: SyntaxNode,
+): DartCascadeReceiver | null {
   const selectors: SyntaxNode[] = [];
   let cur = last;
   let head: SyntaxNode | null = null;
@@ -1335,8 +1655,40 @@ function computeReceiverText(
   if (!isNameableHead(head)) return null;
   selectors.reverse();
   let text = head.text;
-  for (const s of selectors) text += s.text;
-  return text;
+  let structural = false;
+  for (const s of selectors) {
+    text += s.text;
+    const first = selectorInner(s)?.namedChild(0);
+    if (
+      s.firstChild?.type === '!' ||
+      first?.type === 'index_selector' ||
+      first?.type === 'type_arguments'
+    )
+      structural = true;
+  }
+  if (!structural) return { text };
+  if (consumer && selectors[0]?.namedChild(0)?.type === 'argument_part') {
+    return { text, chain: indexedCallChain(consumer, head, selectors) };
+  }
+  const steps = dartSelectorSteps(selectors);
+  if (steps === null) return { text };
+  if (steps.length === 0) return { text: head.text };
+  return { text, chain: encodeReceiverChain(head.text, steps) };
+}
+
+// For fetch()[i].save(), retain the exact call producing the list. Only
+// trailing subscripts can be applied directly to the selected result.
+function indexedCallChain(
+  consumer: SyntaxNode,
+  head: SyntaxNode,
+  selectors: readonly SyntaxNode[],
+) {
+  if (head.type !== 'identifier') return;
+  const steps = dartSelectorSteps(selectors.slice(1));
+  if (!steps?.length || !steps.every((step) => step.kind === 'index')) return;
+  const chain = encodeReceiverChain(head.text, steps);
+  if (chain) recordDartIndexedCall(consumer, head);
+  return chain;
 }
 
 /** A postfix-chain head the receiver text can name as it stands. */
@@ -1349,21 +1701,100 @@ function selectorInner(selector: SyntaxNode): SyntaxNode | null {
   return selector.type === 'selector' ? selector.namedChild(0) : selector;
 }
 
-/**
- * Chain steps for a run of postfix selectors: `.getUser` `()` is one call
- * step, `.address` / `?.address` a field step. `null` for any selector the
- * chain cannot carry — an index `[0]`, a non-null `!`, a type-argument list, a
- * call applied to something that is not a member. The chain is refused whole
- * rather than minted short: a chain missing a hop decodes as a different,
- * shorter receiver and would type the call against the wrong owner.
- */
+function hasAssertedKey(index: SyntaxNode): boolean {
+  return (
+    index.namedChildCount === 2 &&
+    index.namedChild(0)?.type === 'identifier' &&
+    index.namedChild(1)?.firstChild?.type === '!'
+  );
+}
+
+function dartIndexOperand(index: SyntaxNode): IndexOperand | undefined {
+  if (index.namedChildCount !== 1 && !hasAssertedKey(index)) return;
+  const key = index.namedChild(0);
+  if (key?.type === 'identifier') return { kind: 'binding', value: key.text };
+  // Literal operands carry their Dart type. Both 1.5 and 1e2 yield double.
+  const value = dartLiteralType(key);
+  return value && { kind: 'literal', value };
+}
+
+function dartLiteralType(node: SyntaxNode | null) {
+  switch (node?.type) {
+    case 'decimal_integer_literal':
+    case 'hex_integer_literal':
+      return 'int';
+    case 'string_literal':
+      return 'String';
+    case 'decimal_floating_point_literal':
+      return 'double';
+    case 'true':
+    case 'false':
+      return 'bool';
+    case 'null_literal':
+      return 'Null';
+  }
+}
+
+/** Keep literal types in source order. A named argument can precede a positional one. */
+function indexedArgumentTypes(part: SyntaxNode, name: SyntaxNode): CaptureMatch | undefined {
+  const args = findChild(part, 'arguments');
+  if (!args) return;
+  const types: string[] = [];
+  const labels: string[] = [];
+  const positions: number[] = [];
+  for (const arg of args.namedChildren) {
+    if (arg.type !== 'argument' && arg.type !== 'named_argument') continue;
+    if (arg.type === 'named_argument') {
+      const label = findChild(arg, 'label');
+      const identifier = label && findChild(label, 'identifier');
+      if (!identifier) return;
+      labels.push(identifier.text);
+      positions.push(types.length);
+    }
+    const value = arg.namedChildren.filter(
+      (n) => n.type !== 'label' && n.type !== 'comment' && n.type !== 'documentation_comment',
+    );
+    types.push(value.length === 1 ? (dartLiteralType(value[0]) ?? '') : '');
+  }
+  if (!types.some(Boolean)) return;
+  const facts: Record<string, Capture> = {
+    '@reference.parameter-types': syntheticCapture(
+      '@reference.parameter-types',
+      name,
+      JSON.stringify(types),
+    ),
+  };
+  if (labels.length) {
+    facts['@reference.named-arguments'] = syntheticCapture(
+      '@reference.named-arguments',
+      name,
+      JSON.stringify(labels),
+    );
+    facts['@reference.named-argument-positions'] = syntheticCapture(
+      '@reference.named-argument-positions',
+      name,
+      JSON.stringify(positions),
+    );
+  }
+  return facts;
+}
+
+// A null assertion preserves the owner. Never shorten an unsupported
+// expression to its first typed prefix, which would change the receiver.
 function dartSelectorSteps(selectors: readonly SyntaxNode[]): MixedChainStep[] | null {
   const steps: MixedChainStep[] = [];
   for (let i = 0; i < selectors.length; i++) {
-    const inner = selectorInner(selectors[i]!);
+    const selector = selectors[i]!;
+    if (selector.firstChild?.type === '!') continue;
+    const inner = selectorInner(selector);
     if (inner === null || !ASSIGNABLE_SELECTORS.has(inner.type)) return null;
+    const index = inner.namedChild(0);
+    if (index?.type === 'index_selector') {
+      steps.push({ kind: 'index', operand: dartIndexOperand(index) });
+      continue;
+    }
     const nameId = selectorName(inner);
-    if (nameId === null) return null; // `[0]`: an index selector names no member
+    if (nameId === null) return null;
     const next = selectors[i + 1];
     const nextInner = next === undefined ? null : selectorInner(next);
     if (nextInner !== null && nextInner.type === 'argument_part') {
@@ -1484,11 +1915,71 @@ function parenthesizedReceiver(
   return { text, chain: encodeReceiverChain(run.base.text, steps) };
 }
 
+interface IndexedCall {
+  name: SyntaxNode;
+  selector: SyntaxNode;
+  owner: SyntaxNode | null;
+}
+
+/** Delay the check until every local shadow and write in the body is known. */
+function checkedIndexKey(
+  index: SyntaxNode,
+  owner: SyntaxNode | null,
+  scopes: DartLexicalScopes,
+): boolean {
+  if (hasAssertedKey(index)) return true;
+  const key = index.firstNamedChild;
+  if (!owner || index.namedChildCount !== 1 || key?.type !== 'identifier') return false;
+  const name = key.text;
+  let scope = scopes.get(nodeSpanKey(owner));
+  while (scope?.kind === 'block' && !scope.names.has(name)) {
+    const checked = scope.nonNullKeys?.get(name);
+    if (checked !== undefined && key.startIndex >= checked) return true;
+    scope = scope.parent ? scopes.get(scope.parent) : undefined;
+  }
+  return false;
+}
+
+// A postfix assertion can guard the list, the key, or the resulting element.
+// Read the selectors in pairs so the three checks cannot stand in for one another.
+function recordIndexGuards(
+  { name, selector, owner }: IndexedCall,
+  links: DartTreeLinks,
+  scopes: DartLexicalScopes,
+): void {
+  const previous = links.get(selector.id)?.previous;
+  const asserted = previous?.firstChild?.type === '!';
+  let subscript = asserted ? links.get(previous.id)?.previous : previous;
+  const containers: boolean[] = [];
+  let key = false;
+  while (subscript) {
+    const inner = selectorInner(subscript);
+    const index = inner?.namedChild(0);
+    if (!inner || index?.type !== 'index_selector') break;
+    if (!containers.length) key = checkedIndexKey(index, owner, scopes);
+    const before = links.get(subscript.id)?.previous;
+    const checked = before?.firstChild?.type === '!';
+    containers.push(checked || inner.type === 'conditional_assignable_selector');
+    subscript = checked ? links.get(before.id)?.previous : before;
+  }
+  const container = containers[0] ?? false;
+  // The fold identifies the final subscript. Earlier steps share a guard
+  // only when every preceding list in the run has its own check.
+  const precedingContainers = containers.length > 1 && containers.slice(1).every(Boolean);
+  // Only the member selector in xs?[i]?.save() guards the element.
+  // The separate subscript selector above guards the list.
+  const element = asserted || selectorInner(selector)?.type === 'conditional_assignable_selector';
+  if (container || element || key || precedingContainers)
+    recordDartGuardedIndex(name, { container, element, key, precedingContainers });
+}
+
 function emitSelectorReference(
   selector: SyntaxNode,
   out: CaptureMatch[],
   seenReadSpans: Set<string>,
   links: DartTreeLinks,
+  owner: SyntaxNode | null,
+  indexedCalls: IndexedCall[],
 ): void {
   // `super.member` and the final member of an assignment target are bare
   // assignable selectors; other postfix members have a `selector` wrapper.
@@ -1524,26 +2015,37 @@ function emitSelectorReference(
         const nameId = selectorName(prevInner);
         if (nameId === null) return;
         if (DART_BUILT_INS.has(nameId.text)) return; // legacy suppresses built-in-named calls
-        const recv = computeReceiverText(prev, links);
-        // A parenthesized head (`(await svc.getUserAsync()).save()`) names no
-        // receiver text of its own; see `parenthesizedReceiver`.
-        const paren = recv === null ? parenthesizedReceiver(prev, links) : null;
-        const receiverText = recv ?? paren?.text ?? null;
+        const receiver =
+          computeReceiverText(prev, links, undefined, nameId) ?? parenthesizedReceiver(prev, links);
+        const receiverText = receiver?.text ?? null;
+        let argumentTypes: CaptureMatch | undefined;
+        if (
+          receiver?.chain &&
+          decodeReceiverChain(receiver.chain)?.steps.at(-1)?.kind === 'index'
+        ) {
+          argumentTypes = indexedArgumentTypes(inner, nameId);
+          indexedCalls.push({
+            name: nameId,
+            selector: prev,
+            owner,
+          });
+        }
         const cm: CaptureMatch = {
           '@reference.call.member': nodeToCapture('@reference.call.member', nameId),
           '@reference.name': nodeToCapture('@reference.name', nameId),
           '@reference.arity': syntheticCapture('@reference.arity', nameId, String(arity)),
+          ...argumentTypes,
           ...(receiverText !== null
             ? { '@reference.receiver': syntheticCapture('@reference.receiver', prev, receiverText) }
             : {}),
           // Anchored on the name, like `@reference.call.member`, so the site's
           // anchor (the widest `@reference.*` capture) does not move.
-          ...(paren?.chain !== undefined
+          ...(receiver?.chain !== undefined
             ? {
                 '@reference.receiver-chain': syntheticCapture(
                   '@reference.receiver-chain',
                   nameId,
-                  paren.chain,
+                  receiver.chain,
                 ),
               }
             : {}),
@@ -1580,7 +2082,14 @@ function emitSelectorReference(
     out.push({
       [tag]: nodeToCapture(tag, nameId),
       '@reference.name': nodeToCapture('@reference.name', nameId),
-      '@reference.receiver': syntheticCapture('@reference.receiver', selector, recv),
+      '@reference.receiver': syntheticCapture('@reference.receiver', selector, recv.text),
+      ...(recv.chain && {
+        '@reference.receiver-chain': syntheticCapture(
+          '@reference.receiver-chain',
+          nameId,
+          recv.chain,
+        ),
+      }),
     });
   }
 }
@@ -1610,15 +2119,11 @@ function emitCascadeReference(
   while (previous !== null && DART_COMMENT_TYPES.has(previous.type)) {
     previous = links.get(previous.id)?.previous ?? null;
   }
-  const paren = parenthesizedReceiver(cascade, links, previous);
-  const base = (previous?.type === 'cascade_section' ? receivers.get(previous.id) : undefined) ?? {
-    text:
-      computeReceiverText(cascade, links, previous) ??
-      paren?.text ??
-      previous?.text ??
-      '<unknown cascade receiver>',
-    chain: paren?.chain,
-  };
+  const base = (previous?.type === 'cascade_section' ? receivers.get(previous.id) : undefined) ??
+    computeReceiverText(cascade, links, previous) ??
+    parenthesizedReceiver(cascade, links, previous) ?? {
+      text: previous?.text ?? '<unknown cascade receiver>',
+    };
   receivers.set(cascade.id, base);
   let text = base.text;
   const decoded = decodeReceiverChain(base.chain);
@@ -1860,6 +2365,7 @@ function emitVarTypeBinding(
   out: CaptureMatch[],
   memo: DartClassMemo,
   links: DartTreeLinks,
+  scope: DartLexicalScope | undefined,
 ): void {
   const nameNode = initVarDef.childForFieldName('name');
   // A local named `_` declares nothing (Dart 3.7 wildcard variables), so its
@@ -1867,6 +2373,30 @@ function emitVarTypeBinding(
   // wraps a field or a top-level variable in `initialized_identifier` or
   // `static_final_declaration`, never `initialized_variable_definition`.
   if (nameNode === null || (nameNode.text === '_' && dartUsesWildcardVariables(initVarDef))) return;
+  const annotation = extractFieldType(initVarDef);
+  // A declaration can prove an invalid key even when the initializer has
+  // no type. A List<T> can itself be the key or the indexed container.
+  if (
+    annotation &&
+    (invalidDartListIndex(annotation) ||
+      // Keep the prefix for lookup. The import may expose a user class
+      // named int or a typedef that resolves to the SDK integer type.
+      annotation === 'int' ||
+      annotation.endsWith('.int') ||
+      annotation.includes('<'))
+  ) {
+    const binding = {
+      '@type-binding.annotation': nodeToCapture('@type-binding.annotation', initVarDef),
+      '@type-binding.name': nodeToCapture('@type-binding.name', nameNode),
+      '@type-binding.type': syntheticCapture('@type-binding.type', initVarDef, annotation),
+    };
+    if (scope && annotation.endsWith('?')) {
+      scope.nullableAnnotations ??= new Map();
+      scope.nullableAnnotations.set(nameNode.text, binding);
+    }
+    out.push(binding);
+    return;
+  }
   const callee = findDirectCallValue(initVarDef)?.text ?? qualifiedCallValue(initVarDef);
   if (callee === null) return;
   // A name bound more than once or assigned anywhere in its outermost body is

@@ -92,6 +92,9 @@ files changed and deletes the pages of modules that are gone; other `.md` files 
 folder are left alone. If such a run stops before the end, the next run at the same commit
 completes it, and a run at another commit writes again the pages it changed.
 
+If a generated Markdown page is missing, a normal rerun rebuilds it even when the
+repository commit has not changed. Existing unrelated module pages are kept.
+
 The completion limit must be a positive integer supported by your model. It applies to
 OpenAI-compatible HTTP providers; local agent CLI providers manage their own limits.
 For reasoning models, the limit includes reasoning tokens as well as the visible answer.

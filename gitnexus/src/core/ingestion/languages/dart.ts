@@ -46,6 +46,7 @@ import {
   dartArityCompatibility,
 } from './dart/index.js';
 import { DART_BUILT_INS } from './dart/built-ins.js';
+import { findFunctionBody } from './dart/captures.js';
 import { collectDartCaptureSideChannel } from './dart/language-version.js';
 import { assertCloneable } from '../workers/clone-safety.js';
 
@@ -81,6 +82,23 @@ const dartEnclosingFunctionFinder = (
   const funcName = target.childForFieldName?.('name')?.text ?? null;
   return funcName ? { funcName, label } : null;
 };
+
+/** Local function bodies can be the last child of several grammar wrappers. */
+function hasFollowingCodeOnLine(body: SyntaxNode): boolean {
+  const row = body.endPosition.row;
+  let current: SyntaxNode | null = body;
+  while (current?.endPosition.row === row) {
+    const next: SyntaxNode | null = current.nextNamedSibling;
+    if (next === null) {
+      current = current.parent;
+      continue;
+    }
+    if (next.startPosition.row !== row) return false;
+    if (!next.isExtra) return true;
+    current = next;
+  }
+  return false;
+}
 
 export const dartProvider = defineLanguage({
   rename: dartRenameProvider,
@@ -128,6 +146,17 @@ export const dartProvider = defineLanguage({
   callExtractor: createCallExtractor(dartCallConfig),
   fieldExtractor: createFieldExtractor(dartFieldConfig),
   methodExtractor: createMethodExtractor(dartMethodConfig),
+  definitionEndPosition: (node, label) => {
+    if (
+      (label === 'Function' && node.type === 'function_signature') ||
+      (label === 'Method' && node.type === 'method_signature')
+    ) {
+      const body = findFunctionBody(node);
+      if (!body || !hasFollowingCodeOnLine(body)) return body?.endPosition;
+      return { ...body.endPosition, sharedLineSource: [node.startIndex, body.endIndex] as const };
+    }
+    return undefined;
+  },
   variableExtractor: createVariableExtractor(dartVariableConfig),
   classExtractor: createClassExtractor(dartClassConfig),
   // ── Dartdoc (`///`) → description (issue #2270) ──
@@ -140,9 +169,8 @@ export const dartProvider = defineLanguage({
   // emit-side `ScopeResolver` lives in `dart/scope-resolver.ts`; the same
   // function references flow through both interfaces.
   emitScopeCaptures: emitDartScopeCaptures,
-  // Carries one capture-time fact past the worker boundary and the durable
-  // stores: whether a `_` parameter/local makes this file's capture depend on
-  // its package's language version (`dart/package-language-version.ts`).
+  // Keep package-version sensitivity and the calls that produce indexed
+  // receivers across worker serialization and durable cache replay.
   collectCaptureSideChannel: (filePath) => assertCloneable(collectDartCaptureSideChannel(filePath)),
   // Dart's `ownsReceivers` masks FIELD NAMES a member body rebinds, not `this`
   // (which Dart binds lexically in every closure form, so there is nothing to

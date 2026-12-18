@@ -40,10 +40,15 @@ export function csharpSystemKeyword(qualifiedName: string): string | undefined {
   return systemKeywords.get(qualifiedName);
 }
 
+const nativeIntegers = new Set(['nint', 'nuint']);
+
+export function isCsharpNativeInteger(name: string): boolean {
+  return nativeIntegers.has(name);
+}
+
 /** Native-sized integer aliases are contextual and can name workspace declarations. */
 export function isCsharpReservedTypeKeyword(name: string): boolean {
   return (
-    name === 'void' ||
-    (name !== 'nint' && name !== 'nuint' && CSHARP_PREDEFINED_TYPE_ALIASES.has(name))
+    name === 'void' || (!isCsharpNativeInteger(name) && CSHARP_PREDEFINED_TYPE_ALIASES.has(name))
   );
 }

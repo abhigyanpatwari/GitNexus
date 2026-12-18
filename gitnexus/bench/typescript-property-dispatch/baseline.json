@@ -4,60 +4,60 @@
     "small": {
       "sites": 64,
       "keyRegistrations": 8,
-      "sourceBytes": 4589,
-      "workload": "bf9cfc7dad7eac2754872d87d197a4ea9b3db2806f62ce0eba227d7dd38f48d2",
+      "sourceBytes": 8675,
+      "workload": "62bfc5cbec2375895b6f625822ba697414e60e7069b5275acaa715b79ac1854e",
       "graph": {
         "exact": 64,
         "speculative": 512,
         "registrations": 9,
         "control": 2,
-        "targets": "7381d56000db5e0a16163218996c408c07f9cf6b3df22a7eea81e11d685d0db5"
+        "targets": "13d6de4d28185b1d4c88307c710e8ecafef73112c1b9a3a2b1e704a9bf05bc5b"
       }
     },
     "wide": {
       "sites": 256,
       "keyRegistrations": 8,
-      "sourceBytes": 16265,
-      "workload": "6748e36b3703eca3b032057938a0d043bfd8bbc8dea5e8b99a357945348b1d7f",
+      "sourceBytes": 32795,
+      "workload": "6a2cb6fb2f90153f1ad006c8422bcc02dcf216067d6acb9786c1fa98ee75fd09",
       "graph": {
         "exact": 256,
         "speculative": 2048,
         "registrations": 9,
         "control": 2,
-        "targets": "ffed5736eba1a0ce34dbb85a7344e39648126d5289f380bb3d1c50bf35e83d86"
+        "targets": "61542752edfcca00e92318ab9a8b316624d4dcafac7c48eea0c2691f23b33218"
       }
     },
     "dense": {
       "sites": 64,
       "keyRegistrations": 32,
-      "sourceBytes": 6239,
-      "workload": "ef5e772652c4973bb22272e0e04a63e25c73a4d7df0693966ca8040073415b3a",
+      "sourceBytes": 10325,
+      "workload": "c16dbb5034635191eb03b94b5f8f7d8a257fff4f6c209e7b965f028efcfbff66",
       "graph": {
         "exact": 64,
         "speculative": 2048,
         "registrations": 33,
         "control": 2,
-        "targets": "ff79bb8be0f26de06ded7fb8fcef7322a314c466765e902a34e8740a0d934926"
+        "targets": "d3ec55842880ab1e757af2f85ff28ddea335e7ec838aebb91b3d0d88a2a768e9"
       }
     },
     "wideDense": {
       "sites": 256,
       "keyRegistrations": 32,
-      "sourceBytes": 17915,
-      "workload": "2f51133487cb17984241c46cd063ecc78d97856e9bd803ff1e8e3a5e77a258c8",
+      "sourceBytes": 34445,
+      "workload": "cd1834916432a31ae7e876035fe2479b4ece32d2b12c4322299d1aea62adb474",
       "graph": {
         "exact": 256,
         "speculative": 8192,
         "registrations": 33,
         "control": 2,
-        "targets": "9bc257c9bcbcd8a33bb193d97bdf25a08f050e3423346fa343a1145edb7452e6"
+        "targets": "b3f46bba5cda8497d483d51485887229b14ebc47e29a2593a0cda01d4cc5cc71"
       }
     },
     "overCap": {
       "sites": 256,
       "keyRegistrations": 33,
-      "sourceBytes": 17984,
-      "workload": "d5df8a2d1f5aeb709b5abe8004134d974fe5e228776c0b8b8ac87a137a3db791",
+      "sourceBytes": 34514,
+      "workload": "9537731830fcc8b82ee4c1de9e7d83e87430b139637cc481ebeb678fcb64b1c7",
       "graph": {
         "exact": 256,
         "speculative": 0,
