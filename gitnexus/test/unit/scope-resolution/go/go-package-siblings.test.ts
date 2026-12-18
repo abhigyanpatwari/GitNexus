@@ -3,6 +3,9 @@ import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../../../src/core/ingestion/model/scope-resolution-indexes.js';
 import { populateGoPackageSiblings } from '../../../../src/core/ingestion/languages/go/index.js';
 import { createEagerImportVisibility } from 'gitnexus-shared';
+import { goProvider } from '../../../../src/core/ingestion/languages/go.js';
+import { goScopeResolver } from '../../../../src/core/ingestion/languages/go/scope-resolver.js';
+import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 
 describe('Go package siblings', () => {
   it('augments bindings only for files in the same package directory', () => {
@@ -105,6 +108,109 @@ describe('Go package siblings', () => {
         ?.get('Foo')
         ?.map((b) => b.def.nodeId),
     ).toEqual(['a-foo']);
+  });
+});
+
+describe('names declared inside a Go function', () => {
+  const siblingNames = (source: string, copy = (file: ParsedFile) => file) => {
+    const files = [
+      ['pkg/a.go', source],
+      ['pkg/b.go', 'package pkg\n'],
+    ] as const;
+    const parsedFiles = files.map(([path, text]) => {
+      const file = extractParsedFile(goProvider, text, path);
+      if (file === undefined) throw new Error(`${path} did not parse`);
+      return copy(file);
+    });
+    const indexes = {
+      moduleScopes: {
+        byFilePath: new Map(parsedFiles.map((file) => [file.filePath, file.moduleScope])),
+      },
+      imports: createEagerImportVisibility(new Map()),
+      bindings: new Map(),
+      bindingAugmentations: new Map(),
+    } as unknown as ScopeResolutionIndexes;
+    populateGoPackageSiblings(parsedFiles, indexes, { fileContents: new Map(files) });
+    const seen = indexes.bindingAugmentations.get(parsedFiles[1].moduleScope);
+    return [...(seen ?? [])]
+      .flatMap(([name, refs]) => refs.map(({ def }) => `${def.type} ${name}`))
+      .sort();
+  };
+
+  const LOCALS = `package pkg
+func work(param int) {
+	short := func() {}
+	var long = func() {}
+	const constant = 1
+	for item := range []int{} { _ = item }
+	if ok := true; ok { nested := func() {}; _ = nested }
+	_ = func() { deep := func() {}; _ = deep }
+	type record struct{ field int }
+	type runner interface{ Run() }
+	_, _, _ = short, long, constant
+}`;
+
+  it('are not published to sibling files', () => {
+    expect(siblingNames(LOCALS)).toEqual(['Function work']);
+  });
+
+  it('are recognized when the parsed file does not share definition objects', () => {
+    // A parsed file replayed from a cache can hold a separate copy of each record.
+    const withCopiedDefs = (file: ParsedFile): ParsedFile => ({
+      ...file,
+      localDefs: file.localDefs.map((definition) => ({ ...definition })),
+    });
+    expect(siblingNames(LOCALS, withCopiedDefs)).toEqual(['Function work']);
+  });
+
+  it('are not published to a dot import', () => {
+    const file = extractParsedFile(
+      goProvider,
+      `package pkg
+func work() {
+	Shared := func() {}
+	Hidden := func() {}
+	_, _ = Shared, Hidden
+}
+func Shared() {}
+`,
+      'pkg/a.go',
+    );
+    if (file === undefined) throw new Error('pkg/a.go did not parse');
+    const exported = goScopeResolver.moduleExports?.(file);
+    expect([...(exported?.keys() ?? [])].sort()).toEqual(['Shared', 'work']);
+    const shared = file.localDefs.filter((definition) => definition.qualifiedName === 'Shared');
+    expect(exported?.get('Shared')).toBe(shared.at(-1));
+    expect(goScopeResolver.expandsWildcardTo?.(file.moduleScope, [file])).toEqual(['Shared']);
+  });
+
+  it('do not hide a package-level declaration of the same name', () => {
+    expect(
+      siblingNames(`package pkg
+func helper() { helper := func() {}; _ = helper }
+var literal = func() { literal := func() {}; _ = literal }
+func (box Box) Open() {}
+type Box struct{ Size int }
+type Opener interface{ OpenAll() }
+var (
+	first = func() {}
+	second = func() {}
+)
+`),
+    ).toEqual([
+      'Function first',
+      'Function helper',
+      'Function literal',
+      'Function second',
+      'Interface Opener',
+      'Method Open',
+      'Method OpenAll',
+      'Property Size',
+      'Struct Box',
+      'Variable first',
+      'Variable literal',
+      'Variable second',
+    ]);
   });
 });
 

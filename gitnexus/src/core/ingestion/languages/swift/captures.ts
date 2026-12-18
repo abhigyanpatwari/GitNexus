@@ -44,7 +44,7 @@ import {
 } from '../../utils/ast-helpers.js';
 import { splitSwiftImport } from './import-decomposer.js';
 import { swiftQualifiedBaseTail } from './base-type.js';
-import { canonicalName } from './identifiers.js';
+import { canonicalName, startsUppercase } from './identifiers.js';
 import { swiftDeclaredAccess } from './declared-access.js';
 import { computeSwiftArityMetadata } from './arity-metadata.js';
 import { isVariadicParameter, omissible } from './parameter-shape.js';
@@ -68,6 +68,7 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { recordSwiftNameFacts, type SwiftIndexSignature } from './name-facts.js';
+import { recordSwiftOverloadTypeFacts } from './overload-type-facts.js';
 import {
   swiftAdditiveIndexBase,
   swiftArrayCallBase,
@@ -925,8 +926,7 @@ export function emitSwiftScopeCaptures(
     // syntactic discriminator with no scope lookup. ──────────────────────
     if (grouped['@reference.call.free'] !== undefined) {
       const calleeName = grouped['@reference.name']?.text ?? '';
-      const first = calleeName.charAt(0);
-      if (first !== '' && first === first.toUpperCase() && first !== first.toLowerCase()) {
+      if (startsUppercase(calleeName)) {
         // Build a fresh capture whose `.name` is the constructor tag — the
         // extractor's anchor classifier reads the capture's `.name`, not the
         // map key, so reusing the free-call capture object would keep
@@ -982,6 +982,8 @@ export function emitSwiftScopeCaptures(
   // A side effect read back by `collectSwiftCaptureSideChannel`; captures
   // unchanged.
   recordSwiftNameFacts(filePath, tree.rootNode, indexSignatures, wrappers, nominalIndices);
+  // Written types for picking between same-arity overloads (#4571).
+  recordSwiftOverloadTypeFacts(filePath, tree.rootNode);
 
   return out;
 }

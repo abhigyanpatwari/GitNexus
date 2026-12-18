@@ -1,7 +1,7 @@
 /**
  * Unit tests for the C++ SFINAE / `requires`-clause constraint pipeline
  * (issue #1579). Three sections per the plan:
- *   1. Extractor — F1, F2, F4 shapes plus an unknown-bail row.
+ *   1. Extractor — F1, F2, F4 shapes, the F5 identity field, an unknown-bail row.
  *   2. Kleene 3-valued evaluator — AND / OR / NOT truth-table rows.
  *   3. Predicate registry — `is_integral_v`, `is_floating_point_v`,
  *      `is_arithmetic_v`, `is_same_v` × representative type tokens;
@@ -28,6 +28,26 @@ function templateConstraintsFor(src: string): CppConstraintPayload | undefined {
     if (cap !== undefined) return JSON.parse(cap.text) as CppConstraintPayload;
   }
   return undefined;
+}
+
+/** The payload of every declaration named `name`, in source order. */
+function templateConstraintsOf(src: string, name: string): CppConstraintPayload[] {
+  return emitCppScopeCaptures(src, 'test.cpp')
+    .filter((m) => m['@declaration.name']?.text === name)
+    .map((m) => m['@declaration.template-constraints'])
+    .filter((cap) => cap !== undefined)
+    .map((cap) => JSON.parse(cap.text) as CppConstraintPayload);
+}
+
+/** Verdict of one call argument against the payload a declaration carries. */
+function verdictFor(payload: CppConstraintPayload, argumentType: string): ArityVerdict {
+  const def: SymbolDefinition = {
+    nodeId: 'x',
+    filePath: 'x.cpp',
+    type: 'Function',
+    templateConstraints: payload,
+  };
+  return cppConstraintCompatibility({ arity: 1 }, def, { argumentTypes: [argumentType] });
 }
 
 // ─── Section 1: Extractor ─────────────────────────────────────────────────
@@ -83,6 +103,112 @@ describe('extractCppTemplateConstraints — AST shapes', () => {
     } else {
       throw new Error(`expected atomic, got ${payload!.expr.kind}`);
     }
+  });
+
+  const integral: ConstraintExpr = { kind: 'atomic', name: 'is_integral_v', args: ['T'] };
+  const floating: ConstraintExpr = { ...integral, name: 'is_floating_point_v' };
+
+  it('F5 — a trailing requires-clause is recorded and not evaluated', () => {
+    const [prototype, definition, twin, negated] = templateConstraintsOf(
+      `
+      #include <type_traits>
+      template<class T> int* process(T value) requires std::is_integral_v<T>;
+      template<class T> int* process(T value) requires std::is_integral_v<T> { return nullptr; }
+      template<class T> int* process(T value) requires std::is_floating_point_v<T>;
+      template<class T> int* process(T value, int) requires (!std::is_integral_v<T>);
+    `,
+      'process',
+    );
+    expect(prototype).toEqual({
+      templateParams: ['T'],
+      paramArgIndex: { T: 0 },
+      expr: { kind: 'unknown' },
+      trailingClause: integral,
+    });
+    // A prototype and its definition must agree: the payload is part of the node ID.
+    expect(definition).toEqual(prototype);
+    // The overload that differs only by the clause gets another payload.
+    expect(twin).toEqual({ ...prototype, trailingClause: floating });
+    expect(negated.trailingClause).toEqual({ kind: 'not', child: integral });
+    // The clause proves nothing yet: a double argument does not reject the integral overload.
+    expect(verdictFor(prototype, 'double')).toBe('unknown');
+    expect(verdictFor(prototype, 'int')).toBe('unknown');
+  });
+
+  it('F5 — the leading clause keeps its verdict beside a trailing one', () => {
+    const [payload] = templateConstraintsOf(
+      `
+      #include <type_traits>
+      template<class T> requires std::is_integral_v<T>
+      auto narrow(T value) -> int requires (std::is_floating_point_v<T> || std::is_enum_v<T>);
+    `,
+      'narrow',
+    );
+    expect(payload.expr).toEqual(integral);
+    expect(payload.trailingClause).toEqual({
+      kind: 'or',
+      children: [floating, { kind: 'atomic', name: 'is_enum_v', args: ['T'] }],
+    });
+    expect(verdictFor(payload, 'int')).toBe('compatible');
+    expect(verdictFor(payload, 'double')).toBe('incompatible');
+  });
+
+  it('F5 — members of a class template carry the clause in and out of the class', () => {
+    const source = `
+      #include <type_traits>
+      namespace box {
+      template<class T, class... Ts> struct Crate {
+        int put(T value) requires std::is_floating_point_v<T>;
+        int put(T value) requires std::is_integral_v<T>;
+        int all(T first, Ts... rest) requires std::is_integral_v<T>;
+        friend int peer(T value) requires std::is_integral_v<T> { return 1; }
+      };
+      }
+      template<class T, class... Ts>
+      int box::Crate<T, Ts...>::put(T value) requires std::is_integral_v<T> { return 2; }
+    `;
+    const [first, inClass, outOfClass] = templateConstraintsOf(source, 'put');
+    expect(first.trailingClause).toEqual(floating);
+    expect(inClass.trailingClause).toEqual(integral);
+    expect(outOfClass).toEqual(inClass);
+    expect(templateConstraintsOf(source, 'peer')[0].trailingClause).toEqual(integral);
+    // Beside a parameter pack too, where the clause also asks for overload selection.
+    const [all] = templateConstraintsOf(source, 'all');
+    expect(all.trailingClause).toEqual(integral);
+    expect(all.emptyPackNeedsSelection).toBe(true);
+  });
+
+  it('F5 — a clause that names no predicate leaves the payload as it was', () => {
+    const source = `
+      #include <type_traits>
+      template<class T> int probe(T value) requires requires { value.size(); };
+      template<class T> int plain(T value);
+      template<int N> struct Fixed {
+        int raw() requires (N > 0);
+        int range() requires ((N > 0) && !(N > 9));
+        int get() requires std::is_integral_v<decltype(N)>;
+        int some() requires ((N > 0) && std::is_integral_v<decltype(N)>);
+      };
+    `;
+    const [plain] = templateConstraintsOf(source, 'plain');
+    expect(templateConstraintsOf(source, 'probe')).toEqual([plain]);
+    // No type parameter, no predicate it can name: no payload, as before.
+    expect(templateConstraintsOf(source, 'raw')).toEqual([]);
+    expect(templateConstraintsOf(source, 'range')).toEqual([]);
+    // One named predicate is enough to keep the whole clause.
+    expect(templateConstraintsOf(source, 'some')[0].trailingClause).toEqual({
+      kind: 'and',
+      children: [{ kind: 'unknown' }, { ...integral, args: ['decltype(N)'] }],
+    });
+    // No type parameter, but a clause it can read: the clause alone makes the payload.
+    expect(templateConstraintsOf(source, 'get')).toEqual([
+      {
+        templateParams: [],
+        paramArgIndex: {},
+        expr: { kind: 'unknown' },
+        trailingClause: { ...integral, args: ['decltype(N)'] },
+      },
+    ]);
   });
 
   it('unknown-bail row — non-template constraint payload returns unknown', () => {

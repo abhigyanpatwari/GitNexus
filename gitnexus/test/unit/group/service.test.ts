@@ -738,6 +738,41 @@ repos:
       }
     });
 
+    it('marks an index as unverified when a non-git group member cannot resolve HEAD', async () => {
+      const { cleanup, tmpDir } = makeTmpGroup();
+      try {
+        vi.stubEnv('GITNEXUS_HOME', tmpDir);
+        const repoPath = path.join(tmpDir, 'without-git');
+        const storagePath = path.join(repoPath, '.gitnexus');
+        fs.mkdirSync(storagePath, { recursive: true });
+        fs.writeFileSync(
+          path.join(storagePath, 'gitnexus.json'),
+          JSON.stringify({ lastCommit: 'a'.repeat(40), indexedAt: '2026-01-01T00:00:00.000Z' }),
+        );
+        const svc = new GroupService(
+          makePort({
+            resolveRepo: vi.fn(
+              async (name?: string): Promise<GroupRepoHandle> => ({
+                id: name || 'test',
+                name: name || 'test',
+                repoPath,
+                storagePath,
+              }),
+            ),
+          }),
+        );
+        const result = (await svc.groupStatus({ name: 'test-group' })) as {
+          repos: Record<string, GroupRepoIndexRow & { missing: boolean }>;
+        };
+        const row = result.repos['app/backend'];
+        expect(row).toMatchObject({ missing: false, indexStale: false, status: 'unknown' });
+        expect(formatIndexStatusCell(row)).toBe('UNKNOWN   (could not verify HEAD)');
+      } finally {
+        vi.unstubAllEnvs();
+        cleanup();
+      }
+    });
+
     it('renders a real rollback as an index that differs from HEAD', async () => {
       const { cleanup, tmpDir } = makeTmpGroup();
       try {

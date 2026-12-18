@@ -11,7 +11,10 @@ import type {
   ReceiverMemberResolution,
   ScopeResolver,
 } from '../../scope-resolution/contract/scope-resolver.js';
-import { narrowOverloads } from '../../scope-resolution/passes/overload-narrowing.js';
+import {
+  narrowOverloads,
+  type ConversionRankFn,
+} from '../../scope-resolution/passes/overload-narrowing.js';
 import {
   findAllCallableBindingsInScope,
   findClassBindingInScope,
@@ -34,6 +37,7 @@ import {
   kotlinReceiverCall,
 } from './argument-calls.js';
 import { kotlinArityCompatibility } from './arity.js';
+import { KOTLIN_UINT_LITERAL } from './argument-types.js';
 import { excludesCall, kotlinNestedResult } from './classifier-factories.js';
 import { isKotlinSafeCall, kotlinLiteralReceiver } from './capture-side-channel.js';
 import { isKotlinStaticOnly } from './owners.js';
@@ -53,12 +57,13 @@ import { kotlinQualifiedTypeLookupSpelling } from './qualified-callee.js';
 function select(
   methods: readonly SymbolDefinition[],
   site: ReferenceSite,
+  rank?: ConversionRankFn,
 ): ReceiverMemberResolution {
   const named = kotlinNamedArgumentTypes(site);
   const args = kotlinOverloadArguments(methods, site, named);
   const { candidates, unresolved } = narrowOverloads(methods, site.arity, args, {
     providerArity: (def) => kotlinArityCompatibility(def, site),
-    conversionRankFn: kotlinCallRank(site, named !== undefined),
+    conversionRankFn: rank ?? kotlinCallRank(site, named !== undefined),
     incompatibleConversionsAreFinal: true,
   });
   if (candidates.length === 1 && !unresolved) {
@@ -711,6 +716,76 @@ function selectOrdinaryMember(
   return explicit && !contextual ? undefined : result;
 }
 
+// An index is a synthetic call. Its operand belongs to the matching step
+// of the receiver chain, not to the method invoked on the resulting value.
+function kotlinIndexArgument(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+  const chain = decodeReceiverChain(site.receiverChain);
+  const step = chain?.steps.filter((s) => s.kind === 'index')[site.indexOrdinal ?? 0];
+  const key = step?.operand;
+  if (key?.kind === 'binding') {
+    const binding = findReceiverTypeBinding(site.inScope, key.value, scopes, {
+      position: site.atRange,
+    });
+    if (!binding) return;
+    const { key: type } = extensionOwner(binding, scopes);
+    return type === 'Int' ? 'kotlin.Int' : type;
+  }
+  if (key?.kind !== 'literal') return;
+  const value = key.value;
+  if (/^integer(8|16|32)$/.test(value)) return 'Int';
+  if (/^unsigned(8|16|32)$/.test(value)) return KOTLIN_UINT_LITERAL;
+  if (value === 'integer64') return 'Long';
+  if (value === 'unsigned64') return 'ULong';
+  return BASIC_TYPES.has(value) ? value : undefined;
+}
+
+// A nearer override replaces its base signature, but a wider overload
+// must compete with inherited ones. Keep unknown signatures distinct.
+function appendIndexOverloads(
+  methods: SymbolDefinition[],
+  candidates: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+) {
+  for (const def of candidates) {
+    const types = def.declaredParameterTypes ?? def.parameterTypes;
+    const overridden =
+      types?.length &&
+      types.every(Boolean) &&
+      methods.some((near) => {
+        if (
+          !near.ownerId ||
+          !def.ownerId ||
+          !scopes.methodDispatch.mroFor(near.ownerId).includes(def.ownerId)
+        )
+          return false;
+        const other = near.declaredParameterTypes ?? near.parameterTypes;
+        return other?.length === types.length && other.every((type, i) => type === types[i]);
+      });
+    if (!overridden) methods.push(def);
+  }
+}
+
+function selectIndexOverloads(
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
+  if (methods.length < 2) return select(methods, site);
+  const argument = kotlinIndexArgument(site, scopes);
+  if (!argument) return select(methods, site);
+  const rank = kotlinCallRank(site);
+  const indexConversionRank = Object.assign((arg: string, parameter: string) => {
+    const ordinary = rank(arg, parameter);
+    if (ordinary !== undefined) return ordinary;
+    const expected = argumentIdentity(parameter, site.inScope, scopes);
+    const actual = arg === 'kotlin.Int' ? 'Int' : arg;
+    if (builtInParents.get(actual)?.includes(expected)) return 4;
+    if (expected === 'Any' && BASIC_TYPES.has(actual)) return 5;
+    return undefined;
+  }, rank);
+  return select(methods, { ...site, argumentTypes: [argument] }, indexConversionRank);
+}
+
 // Applicable members win over extensions. Resolve the declared receiver
 // in its own scope to distinguish unrelated classes with the same spelling.
 export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMember']> = (
@@ -736,19 +811,29 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
     return false;
   };
   const ancestors = scopes.methodDispatch.mroFor(owner.nodeId);
+  const indexMethods: SymbolDefinition[] | undefined = site.callForm === 'index' ? [] : undefined;
   for (const id of [owner.nodeId, ...ancestors]) {
     const inherited = id !== owner.nodeId;
     const field = model.fields.lookupAllByOwner(id, name).length;
+    if (inherited && field && indexMethods?.length) break;
     if (inherited && field) return;
     const members = model.methods.lookupAllByOwner(id, name);
     const candidates = members.filter(ordinary);
-    if (candidates.length) {
+    if (indexMethods) {
+      appendIndexOverloads(indexMethods, candidates, scopes);
+    } else if (candidates.length) {
       const result = selectOrdinaryMember(candidates, site, inherited, extensions.length > 0);
       if (result?.kind !== 'inapplicable') return result;
       rejection ??= result;
     }
     const excluded = !inherited && members.length && !candidates.length && !extensions.length;
+    if (field && indexMethods?.length) break;
     if (field || excluded) return;
+  }
+  if (indexMethods?.length) {
+    const result = selectIndexOverloads(indexMethods, site, scopes);
+    if (result.kind !== 'inapplicable') return result;
+    rejection = result;
   }
   if (extensions.length) rejection ??= { kind: 'inapplicable', candidateIds: extensions };
   return selectExtension(owner, name, site, scopes, false, exclude) ?? rejection;

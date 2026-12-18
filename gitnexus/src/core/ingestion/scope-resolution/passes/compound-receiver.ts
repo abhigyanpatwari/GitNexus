@@ -42,6 +42,7 @@ import {
   erasedTypeApplication,
   matchingOpenParen,
   stripTemplateArguments,
+  typeApplicationArguments,
 } from '../../utils/template-arguments.js';
 import { indexAccessRoute, IndexOperandCheck } from './index-access.js';
 import {
@@ -1161,6 +1162,7 @@ function elementFromSpelling(
  *  `Array`) that the language lets this file see. */
 function visibleDeclaredTypeElement(
   typeName: string,
+  declared: string,
   declaredAtScope: ScopeId,
   scopes: ScopeResolutionIndexes,
   index: WorkspaceResolutionIndex,
@@ -1179,7 +1181,7 @@ function visibleDeclaredTypeElement(
   const [only] = declaredTypes;
   if (only === undefined) return STANDARD_READING;
   return declaredTypes.length === 1 && visible !== undefined
-    ? subscriptElement(only, declaredAtScope, scopes, index, options)
+    ? subscriptElement(only, declaredAtScope, scopes, index, options, declared)
     : undefined;
 }
 
@@ -1219,7 +1221,7 @@ function namedTypeElement(
   if (qualified !== undefined) {
     return qualified === null
       ? undefined
-      : subscriptElement(qualified, declaredAtScope, scopes, index, options);
+      : subscriptElement(qualified, declaredAtScope, scopes, index, options, declared);
   }
   const bound = findClassBindingInScope(declaredAtScope, typeName, scopes, undefined, {
     purpose: 'type',
@@ -1228,11 +1230,11 @@ function namedTypeElement(
   });
   if (bound !== undefined) {
     return reachesNestedType(bound, declaredAtScope, scopes, index)
-      ? subscriptElement(bound, declaredAtScope, scopes, index, options)
+      ? subscriptElement(bound, declaredAtScope, scopes, index, options, declared)
       : undefined;
   }
   if (typeName.includes('.')) return undefined;
-  return visibleDeclaredTypeElement(typeName, declaredAtScope, scopes, index, options);
+  return visibleDeclaredTypeElement(typeName, declared, declaredAtScope, scopes, index, options);
 }
 
 /**
@@ -1273,6 +1275,11 @@ export function elementOfIndexStep(
 ): IndexedElement | undefined {
   const typeName = options.indexedTypeName?.(declared);
   if (typeName !== undefined) {
+    // `elementTypeOf` still runs its index-key checks (declared operator
+    // parameters, standard container keys). Only the rejectOperand side
+    // effect matters here — the peeled spelling is ignored when a program
+    // type supplies the element via its subscript (#4461).
+    options.elementTypeOf?.(declared, options.indexRoute ?? { kind: 'index' });
     const named = namedTypeElement(
       typeName,
       declared,
@@ -1312,6 +1319,35 @@ function reachesNestedType(
   return false;
 }
 
+/**
+ * When a program-declared container's subscript returns one of the owner's
+ * type parameters (`get(): T` on `List<T>`), instantiate it from the
+ * container spelling at the use site (`List<User>` → `User`). That is still
+ * reading the subscript's return type — not peeling an argument off the
+ * spelling while ignoring what the subscript produces (#4461).
+ */
+function instantiateSubscriptReturn(
+  returnSpelling: string | undefined,
+  owner: SymbolDefinition,
+  containerDeclared: string | undefined,
+): string | undefined {
+  if (returnSpelling === undefined) return undefined;
+  const params = owner.typeParameters;
+  const args =
+    containerDeclared === undefined ? undefined : typeApplicationArguments(containerDeclared);
+  if (!params?.length || !args?.length) return returnSpelling;
+  let nullable = '';
+  let head = returnSpelling.trim();
+  while (head.endsWith('?')) {
+    nullable += '?';
+    head = head.slice(0, -1).trim();
+  }
+  const slot = params.findIndex((parameter) => parameter.name === head);
+  if (slot < 0) return returnSpelling;
+  const argument = args[slot]?.trim();
+  return argument ? argument + nullable : returnSpelling;
+}
+
 /** Resolve every viable return where it was declared. Identical spellings
  *  can denote different nested classes in two members of an overload set. */
 function subscriptElement(
@@ -1328,6 +1364,7 @@ function subscriptElement(
     | 'indexOrdinal'
     | 'indexedTypeVisible'
   >,
+  containerDeclared?: string,
 ): IndexedElement | undefined {
   const name = options.subscriptMemberName;
   const lookup = options.lookupOwnedMethods;
@@ -1355,12 +1392,29 @@ function subscriptElement(
           indexOrdinal: options.indexOrdinal,
         });
   if (options.resolveIndexedMember !== undefined && selected?.kind !== 'resolved') return undefined;
-  if (selected?.kind === 'resolved' && selected.resultType) {
-    const { spelling, scope } = selected.resultType;
-    return resolveIndexedResult(spelling, scope, scopes, index, options.indexedTypeVisible);
+  if (selected?.kind === 'resolved') {
+    // Prefer an explicit resultType from the language's index resolver; otherwise
+    // the selected declaration's return type (including extension `get` that is
+    // not in `lookupOwnedMethods`). Instantiate owner type parameters from the
+    // container spelling (`List<User>` + `get(): T` → `User`).
+    const rawSpelling = selected.resultType?.spelling ?? selected.definition.returnType;
+    const spelling = instantiateSubscriptReturn(rawSpelling, owner, containerDeclared);
+    const scope =
+      selected.resultType?.scope ??
+      (selected.definition.ownerId !== undefined
+        ? index.classScopeByDefId.get(selected.definition.ownerId)?.id
+        : undefined) ??
+      index.classScopeByDefId.get(owner.nodeId)?.id;
+    if (spelling !== undefined && scope !== undefined) {
+      return resolveIndexedResult(spelling, scope, scopes, index, options.indexedTypeVisible);
+    }
   }
   const results = members.map((declaration) => {
-    const resultSpelling = declaration.returnType;
+    const resultSpelling = instantiateSubscriptReturn(
+      declaration.returnType,
+      owner,
+      containerDeclared,
+    );
     const scope =
       declaration.ownerId === undefined
         ? undefined

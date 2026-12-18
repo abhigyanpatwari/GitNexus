@@ -9,10 +9,13 @@
  *   F4 — C++20 leading requires-clause:
  *        `template<class T> requires P void f(T);`
  *
+ * A fifth shape is recorded for the node identity and not evaluated:
+ *   F5 — C++20 trailing requires-clause (#1897):
+ *        `template<class T> void f(T) requires P;`
+ *
  * Deferred (return `{kind:'unknown'}`):
  *   F3 — void-default `typename = enable_if_t<P>` (cppref labels this
  *        `/* WRONG *\/` because adjacent overloads collapse to redeclarations)
- *   F5 — trailing requires (`void f(T) requires P;`)
  *   `requires_expression` blocks (`requires { typename T::U; }`)
  *   `decltype(...)`, fold-expressions, user-defined `_v` aliases.
  *
@@ -73,6 +76,13 @@ export interface CppConstraintPayload {
   readonly emptyPackNeedsSelection?: boolean;
   /** The sole supplied argument deduces a by-value type before a trailing pack. */
   readonly deducedPackSource?: boolean;
+  /**
+   * C++20 trailing requires-clause (`void f(T) requires P;`), when it names
+   * at least one predicate. Kept apart from `expr`: two overloads that differ
+   * only by it get different payloads, hence different node IDs, and nothing
+   * evaluates it.
+   */
+  readonly trailingClause?: ConstraintExpr;
 }
 
 /** Accept a qualified type name only when its scope is independent of template arguments. */
@@ -197,7 +207,13 @@ export function extractCppTemplateConstraints(
     if (parsed !== undefined) exprs.push(parsed);
   }
 
-  if (templateParams.length === 0 && exprs.length === 0) return undefined;
+  // F5 — C++20 trailing `requires` clause, a child of the function declarator.
+  const trailingNode = funcDeclarator && childOfType(funcDeclarator, 'requires_clause');
+  const trailing = trailingClauseField(trailingNode);
+
+  if (templateParams.length === 0 && exprs.length === 0 && trailing.trailingClause === undefined) {
+    return undefined;
+  }
 
   const { paramArgIndex, paramUnwraps } = buildParamDeductions(templateParams, funcDeclarator);
   const deductions = Object.keys(paramUnwraps).length
@@ -221,12 +237,34 @@ export function extractCppTemplateConstraints(
       expr,
       ...(deduced && { deducedPackSource: true }),
       emptyPackNeedsSelection:
-        !acceptsEmptyPack ||
-        requiresClause !== null ||
-        (funcDeclarator !== null && childOfType(funcDeclarator, 'requires_clause') !== null),
+        !acceptsEmptyPack || requiresClause !== null || trailingNode !== null,
+      ...trailing,
     };
   }
-  return { templateParams, ...deductions, expr };
+  return { templateParams, ...deductions, expr, ...trailing };
+}
+
+/** The payload field for a trailing requires-clause; nothing for one that names no predicate. */
+function trailingClauseField(
+  clause: SyntaxNode | null,
+): Pick<CppConstraintPayload, 'trailingClause'> {
+  const parsed = clause === null ? undefined : parseRequiresClause(clause);
+  return parsed !== undefined && namesPredicate(parsed) ? { trailingClause: parsed } : {};
+}
+
+/** `unknown` terms alone tell two overloads apart no better than no clause. */
+function namesPredicate(expr: ConstraintExpr): boolean {
+  switch (expr.kind) {
+    case 'atomic':
+      return true;
+    case 'and':
+    case 'or':
+      return expr.children.some((child) => namesPredicate(child));
+    case 'not':
+      return namesPredicate(expr.child);
+    case 'unknown':
+      return false;
+  }
 }
 
 function templateParameterConstraints(paramList: SyntaxNode) {

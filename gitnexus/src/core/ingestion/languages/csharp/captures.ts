@@ -38,7 +38,7 @@ import {
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
 import { renderCsharpHeritageType } from './heritage-type-shape.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
-import { expressionEvidence } from './expression-evidence.js';
+import { expressionEvidence, integerArgumentConstant } from './expression-evidence.js';
 import { expressionVariableType } from './member-scope-types.js';
 import { isLiftedValueType } from './conversion-rank.js';
 import { csharpNominalConstraint, csharpNullableConstraints } from './nullable-heritage.js';
@@ -1375,10 +1375,7 @@ function invocationResult(node: SyntaxNode, depth: number): ArgumentValue {
   });
   const member = memberExpression(callee, depth, types);
   if (typeof member === 'string') return member;
-  const integers = args.map((arg) => {
-    const value = arg.firstNamedChild;
-    return value?.type === 'integer_literal' ? value.text : null;
-  });
+  const integers = args.map((arg) => integerArgumentConstant(arg.firstNamedChild)?.integer ?? null);
   return integers.some(Boolean) ? { ...member, integers } : member;
 }
 

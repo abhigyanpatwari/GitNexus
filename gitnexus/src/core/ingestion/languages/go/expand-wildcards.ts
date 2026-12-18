@@ -1,6 +1,8 @@
 import type { BindingRef, ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 
+import { isGoFunctionLocal } from './function-local.js';
+
 /**
  * Expand Go dot imports (`import . "pkg"`) into binding augmentations.
  *
@@ -17,6 +19,7 @@ export function expandGoDotImports(
   indexes: ScopeResolutionIndexes,
 ): void {
   const augmentations = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
+  const fileByPath = new Map(parsedFiles.map((file) => [file.filePath, file]));
 
   for (const parsed of parsedFiles) {
     const moduleEdges = indexes.imports.edgesAt(parsed.moduleScope);
@@ -40,7 +43,8 @@ export function expandGoDotImports(
 
       // Walk target module's local bindings — these are the exported symbols.
       const targetBindings = indexes.bindings.get(targetModule);
-      if (targetBindings === undefined) continue;
+      const target = fileByPath.get(targetFile);
+      if (targetBindings === undefined || target === undefined) continue;
 
       for (const [name, refs] of targetBindings) {
         if (name.length === 0) continue;
@@ -66,7 +70,7 @@ export function expandGoDotImports(
         }
 
         for (const ref of refs) {
-          if (ref.origin !== 'local') continue;
+          if (ref.origin !== 'local' || isGoFunctionLocal(target, ref.def)) continue;
           if (entries.some((e) => e.def.nodeId === ref.def.nodeId)) continue;
           entries.push({ def: ref.def, origin: 'wildcard' });
         }
@@ -85,7 +89,7 @@ export function expandGoWildcardNames(
   const names: string[] = [];
   for (const def of target.localDefs) {
     const name = simpleName(def);
-    if (name === '') continue;
+    if (name === '' || isGoFunctionLocal(target, def)) continue;
     // V1: ASCII-only export check; see expandGoDotImports for full note.
     const first = name[0]!;
     if (first < 'A' || first > 'Z') continue;
