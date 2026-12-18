@@ -876,7 +876,7 @@ export const labelFromFilePaths = (filePaths: string[]): string => {
   const stemCounts = new Map<string, number>();
 
   filePaths.forEach((filePath) => {
-    const parts = filePath.replace(/\\/g, '/').split('/').filter(Boolean);
+    const parts = filePath.replaceAll('\\', '/').split('/').filter(Boolean);
     if (parts.length === 0) return;
 
     // Walk up from the parent directory to the nearest non-generic folder
@@ -887,7 +887,7 @@ export const labelFromFilePaths = (filePaths: string[]): string => {
       }
     }
 
-    const stem = parts[parts.length - 1].split('.')[0];
+    const stem = parts.at(-1)?.split('.')[0];
     if (stem && stem.toLowerCase() !== 'index') {
       stemCounts.set(stem, (stemCounts.get(stem) || 0) + 1);
     }

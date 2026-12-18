@@ -31,8 +31,8 @@ export function emptyProcessResult(
   };
 }
 
-/** Seed a current index when testing a separate preflight or recovery condition. */
-export const processCoverageFor = (budget = resolveProcessDetectionBudget({}, {})) => {
+/** Match the analyzer's active limits unless the test supplies a specific budget. */
+export const processCoverageFor = (budget = resolveProcessDetectionBudget()) => {
   const generation = 'a'.repeat(32);
   const { stats, effectiveLimits } = emptyProcessResult(budget);
   return {

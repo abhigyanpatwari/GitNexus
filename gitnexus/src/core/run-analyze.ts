@@ -6003,14 +6003,26 @@ async function runFullAnalysisInner(
     );
     logNameFallbackSummary(nameFallbackSummary);
 
-    const processDetectionCoverageToReuse = preserveDerivedLayer
-      ? existingMeta?.processDetection?.coverage
-      : undefined;
-    const processGraphGenerationId = pipelineResult.processResult
-      ? randomUUID().replaceAll('-', '')
-      : processDetectionCoverageToReuse
-        ? existingMeta?.processGraphGeneration?.id
-        : undefined;
+    const processDetection = toProcessDetectionStamp(processDetectionBudget);
+    if (pipelineResult.processResult) {
+      processDetection.coverage = {
+        version: 1,
+        generation: randomUUID().replaceAll('-', ''),
+        truncation: pipelineResult.processResult.stats.truncation,
+        effectiveLimits: pipelineResult.processResult.effectiveLimits,
+      };
+    } else if (
+      preserveDerivedLayer &&
+      existingMeta?.processDetection?.coverage &&
+      existingMeta.processGraphGeneration?.id
+    ) {
+      processDetection.coverage = {
+        ...existingMeta.processDetection.coverage,
+        generation: existingMeta.processGraphGeneration.id,
+      };
+    } else {
+      processDetection.uncertified = true;
+    }
 
     // Annotated so the capabilities stamp below is compile-checked against
     // RepoMeta's status unions (tri-review 4669518496 P1/U3) — an unannotated
@@ -6241,29 +6253,10 @@ async function runFullAnalysisInner(
       // stamp after an on→off flip; the next pdgModeMismatch then compares
       // off==off and incremental eligibility is restored.
       pdg: resolvePdgConfig(options),
-      processGraphGeneration: processGraphGenerationId
-        ? { version: 1, id: processGraphGenerationId }
+      processGraphGeneration: processDetection.coverage
+        ? { version: 1, id: processDetection.coverage.generation }
         : undefined,
-      processDetection: {
-        ...toProcessDetectionStamp(processDetectionBudget),
-        ...(pipelineResult.processResult && processGraphGenerationId
-          ? {
-              coverage: {
-                version: 1 as const,
-                generation: processGraphGenerationId,
-                truncation: pipelineResult.processResult.stats.truncation,
-                effectiveLimits: pipelineResult.processResult.effectiveLimits,
-              },
-            }
-          : processDetectionCoverageToReuse && processGraphGenerationId
-            ? {
-                coverage: {
-                  ...processDetectionCoverageToReuse,
-                  generation: processGraphGenerationId,
-                },
-              }
-            : { uncertified: true as const }),
-      },
+      processDetection,
     };
     // Re-resolve at the commit boundary. Long analyses can overlap an npm
     // upgrade, rebuilt dist tree, or native dependency replacement; stamping

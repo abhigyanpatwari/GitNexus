@@ -205,11 +205,10 @@ function stagedLineToHead(
       shift += h.oldCount - h.newCount;
       continue;
     }
-    if (h.newCount > 0 && line >= h.newStart) {
-      if (h.oldCount === 0) return edge === 'start' ? h.oldStart + 1 : h.oldStart;
-      return edge === 'start' ? h.oldStart : h.oldStart + h.oldCount - 1;
-    }
-    break;
+    if (h.newCount === 0 || line < h.newStart) break;
+    // A pure insertion is an empty range starting after oldStart.
+    const firstHead = h.oldCount === 0 ? h.oldStart + 1 : h.oldStart;
+    return edge === 'start' ? firstHead : firstHead + h.oldCount - 1;
   }
   return line + shift;
 }

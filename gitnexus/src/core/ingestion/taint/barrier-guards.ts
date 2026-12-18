@@ -1544,7 +1544,7 @@ function memberPropertyWriteIndex(
   // expression such as (("other") + k) still falls through to computedKey.
   const literalSubscript = (key: string) => String.raw`\[\s*(?:\(\s*)*(?:${key})(?:\s*\))*\s*\]`;
   const computedKey = String.raw`(?!${literalSubscript(literalKey)})\[[^\]]*\]`;
-  const propBracket = literalSubscript(String.raw`'${escapedProp}'|"${escapedProp}"`);
+  const propBracket = literalSubscript(`'${escapedProp}'|"${escapedProp}"`);
   const memberAccess = String.raw`(\.${escapedProp}|${propBracket}|${computedKey})`;
   const member = String.raw`(?<![A-Za-z0-9_$])${escapedRecv}\s*${memberAccess}`;
   const assignRe = new RegExp(String.raw`${member}\s*${ASSIGN_OP}`);
