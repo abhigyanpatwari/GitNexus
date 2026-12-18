@@ -35,6 +35,11 @@ const GO_SCOPE_QUERY = `
 (type_declaration
   (type_spec
     type: [(struct_type) (interface_type)]) @scope.class)
+;; Non-aggregate generic declarations also own a lexical scope for their type parameters.
+(type_spec type_parameters: (type_parameter_list)
+  type: [(type_identifier) (qualified_type) (generic_type) (pointer_type) (array_type) (slice_type)
+         (map_type) (channel_type) (function_type) (parenthesized_type)]) @scope.block
+(type_alias type_parameters: (type_parameter_list)) @scope.block
 (function_declaration) @scope.function
 (method_declaration) @scope.function
 (func_literal) @scope.function
@@ -48,6 +53,7 @@ const GO_SCOPE_QUERY = `
 (default_case) @scope.block
 (type_case) @scope.block
 (communication_case) @scope.block
+(communication_case communication: (receive_statement ":=") (statement_list) @scope.block)
 
 ;; Declarations — struct
 ;;
@@ -67,7 +73,38 @@ const GO_SCOPE_QUERY = `
 ;; Same lockstep requirement as @declaration.struct above (#2837).
 (type_declaration
   (type_spec name: (type_identifier) @declaration.name
-    type: (interface_type)) @declaration.interface)
+    type: (interface_type) @declaration.field-type) @declaration.interface)
+
+;; Keep the RHS with its declaration across worker and disk caches. An alias retains the
+;; RHS identity; a defined type has its own identity and inherits the RHS's underlying type.
+(type_alias name: (type_identifier) @declaration.name
+  type: (_) @declaration.field-type) @declaration.type_alias
+;; Named package types that can own methods are captured once as classes below.
+;; A pointer definition and a local definition have no receiver methods.
+(type_spec name: (type_identifier) @declaration.name
+  type: (pointer_type) @declaration.field-type) @declaration.typedef
+(statement_list (type_declaration
+  (type_spec name: (type_identifier) @declaration.name
+    type: ${GO_RECEIVER_BASES} @declaration.field-type) @declaration.typedef))
+(labeled_statement (type_declaration
+  (type_spec name: (type_identifier) @declaration.name
+    type: ${GO_RECEIVER_BASES} @declaration.field-type) @declaration.typedef))
+(function_declaration type_parameters: (type_parameter_list
+  (type_parameter_declaration name: (identifier) @declaration.name) @declaration.typedef))
+(type_spec type_parameters: (type_parameter_list
+  (type_parameter_declaration name: (identifier) @declaration.name) @declaration.typedef)
+  type: [(struct_type) (interface_type)])
+(type_spec type_parameters: (type_parameter_list
+  (type_parameter_declaration name: (identifier) @declaration.name) @declaration.typedef)
+  type: [(type_identifier) (qualified_type) (generic_type) (pointer_type) (array_type) (slice_type)
+         (map_type) (channel_type) (function_type) (parenthesized_type)])
+(type_alias type_parameters: (type_parameter_list
+  (type_parameter_declaration name: (identifier) @declaration.name) @declaration.typedef))
+;; A method's receiver type arguments declare the corresponding type parameters in its signature.
+(method_declaration receiver: (parameter_list (parameter_declaration type: [
+  (generic_type type_arguments: (type_arguments (type_elem (type_identifier) @declaration.name) @declaration.typedef))
+  (pointer_type (generic_type type_arguments: (type_arguments (type_elem (type_identifier) @declaration.name) @declaration.typedef)))
+])))
 
 ;; A package type defined from a named or composite type has its own method set. Its
 ;; type_spec declares the owner without opening a class-body scope.
@@ -103,9 +140,10 @@ const GO_SCOPE_QUERY = `
 (method_declaration
   name: (field_identifier) @declaration.name) @declaration.method
 
-;; Declarations — interface methods
-(method_elem
-  name: (field_identifier) @declaration.name) @declaration.method
+;; Only a named interface owns method declarations. Anonymous constraints
+;; and map keys carry the signature in their type spelling.
+(type_spec type: (interface_type
+  (method_elem name: (field_identifier) @declaration.name) @declaration.method))
 
 ;; Declarations — struct fields
 (struct_type
@@ -117,18 +155,26 @@ const GO_SCOPE_QUERY = `
 ;; Declarations — variables
 (var_declaration
   (var_spec
-    (identifier) @declaration.name)) @declaration.variable
+    name: (identifier) @declaration.name
+    type: (_)? @declaration.field-type)) @declaration.variable
 (var_declaration
   (var_spec_list
     (var_spec
-      (identifier) @declaration.name))) @declaration.variable
+      name: (identifier) @declaration.name
+      type: (_)? @declaration.field-type))) @declaration.variable
 
 (const_declaration
   (const_spec
-    (identifier) @declaration.name)) @declaration.const
+    ;; Only the first identifier has a name field in a const_spec.
+    (identifier) @declaration.name
+    type: (_)? @declaration.field-type)) @declaration.const
 
 (short_var_declaration
-  left: (expression_list (identifier) @declaration.name)) @declaration.variable
+  left: (expression_list [(identifier) (true) (false) (nil)] @declaration.name)) @declaration.variable
+((range_clause
+   left: (expression_list [(identifier) (true) (false) (nil)] @declaration.name)
+   ":=") @declaration.variable
+ (#not-eq? @declaration.name "_"))
 
 ;; Imports
 (import_spec) @import.statement
@@ -147,6 +193,37 @@ const GO_SCOPE_QUERY = `
     (parameter_declaration
       name: (identifier) @type-binding.name
       type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (struct_type) (generic_type)] @type-binding.type))) @type-binding.parameter
+
+;; Type bindings — named results (func f() (u *User)). A named result is a
+;; variable of the function body, scoped as a parameter is (Go spec,
+;; Declarations and scope), so it is typed as one (#4483).
+(function_declaration
+  name: (identifier) @_fn_name
+  result: (parameter_list
+    (parameter_declaration
+      name: (identifier) @type-binding.name
+      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (generic_type)] @type-binding.type))) @type-binding.parameter
+
+(method_declaration
+  name: (field_identifier) @_fn_name
+  result: (parameter_list
+    (parameter_declaration
+      name: (identifier) @type-binding.name
+      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (generic_type)] @type-binding.type))) @type-binding.parameter
+
+;; A function literal's parameters and named results are its own variables
+;; too (\`func() (u *User) { u.Save() }\`).
+(func_literal
+  parameters: (parameter_list
+    (parameter_declaration
+      name: (identifier) @type-binding.name
+      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (generic_type)] @type-binding.type))) @type-binding.parameter
+
+(func_literal
+  result: (parameter_list
+    (parameter_declaration
+      name: (identifier) @type-binding.name
+      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (generic_type)] @type-binding.type))) @type-binding.parameter
 
 ;; Type bindings — constructor-inferred (:= T{})
 (short_var_declaration
@@ -171,18 +248,13 @@ const GO_SCOPE_QUERY = `
     (type_assertion_expression
       type: (_) @type-binding.type))) @type-binding.assertion
 
-(var_declaration
-  (var_spec
-    name: (identifier) @type-binding.name
-    value: (expression_list
-      (type_assertion_expression
-        type: (_) @type-binding.type)))) @type-binding.assertion
 
+;; Inferred var_spec bindings are paired with initializers by position in
+;; synthesizeGoTypeBindings. An explicit type applies to every name.
 ;; Type bindings — explicit var type
-(var_declaration
-  (var_spec
-    name: (identifier) @type-binding.name
-    type: (_) @type-binding.type)) @type-binding.assignment
+(var_spec
+  name: (identifier) @type-binding.name
+  type: (_) @type-binding.type) @type-binding.assignment
 
 ;; Every identifier directly under const_spec shares its explicit type. The
 ;; grammar labels only the first identifier of a comma-separated list as name.
@@ -218,22 +290,24 @@ const GO_SCOPE_QUERY = `
   left: (expression_list (identifier) @type-binding.name)
   right: (expression_list (identifier) @type-binding.type)) @type-binding.alias
 
-;; Type bindings — variable alias var form (var x = y)
-(var_declaration
-  (var_spec
-    name: (identifier) @type-binding.name
-    value: (expression_list (identifier) @type-binding.type))) @type-binding.alias
-
-;; Type bindings — call-return var form (var x = Func())
-(var_declaration
-  (var_spec
-    name: (identifier) @type-binding.name
-    value: (expression_list (call_expression
-      function: (identifier) @type-binding.type)))) @type-binding.call-return
-
 ;; References — free calls
 (call_expression
   function: (identifier) @reference.name) @reference.call.free
+
+;; Single type arguments can parse as an index or a conversion. The provider
+;; resolves the declaration before admitting an instantiated function call.
+(call_expression
+  function: (index_expression operand: (identifier) @reference.name)) @reference.call.free
+(type_conversion_expression
+  type: (generic_type type: (type_identifier) @reference.name)) @reference.call.free
+
+;; The grammar also uses conversion syntax for a one-argument generic
+;; function call. Keep the qualifier until package lookup distinguishes them.
+(type_conversion_expression
+  type: (generic_type
+    type: (qualified_type
+      package: (package_identifier) @reference.receiver
+      name: (type_identifier) @reference.name))) @reference.call.member
 
 ;; References — member calls
 (call_expression

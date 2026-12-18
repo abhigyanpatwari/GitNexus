@@ -14,6 +14,7 @@
 
 import type { ParsedFile, ReferenceSite, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
+import { stripTrailingCallSuffix } from '../../utils/template-arguments.js';
 import {
   pythonInvocationRejection,
   registerInvocationFacts,
@@ -26,7 +27,11 @@ import type {
   ArityVerdict,
   ScopeResolver,
 } from '../../scope-resolution/contract/scope-resolver.js';
-import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import {
+  registerPythonKeyDefinitions,
+  pythonIndexedElement,
+  pythonNamedIndexValidation,
+} from './index-declarations.js';
 import { pythonProvider } from '../python.js';
 import { expandPythonWildcardNames, pythonModuleExports } from './expand-wildcards.js';
 import { pythonUnionClasses } from './union-receiver.js';
@@ -42,6 +47,7 @@ import {
 import {
   registerPythonImplicitMethodResults,
   pythonCallBindsToMember,
+  resolvePythonChainedMember,
   pythonSubtypeCallPositionalCount,
   pythonSubtypePositionalCapacity,
 } from './subtype-dispatch.js';
@@ -103,6 +109,7 @@ const pythonScopeResolver: ScopeResolver = {
   populateNamespaceSiblings(files, scopes) {
     registerPythonImplicitMethodResults(files, scopes);
     registerInvocationFacts(files, scopes);
+    registerPythonKeyDefinitions(files, scopes.scopeTree);
   },
   importEdgeReason: 'python-scope: import',
 
@@ -154,9 +161,16 @@ const pythonScopeResolver: ScopeResolver = {
 
   applyCaptureSideChannel: applyPythonCaptureSideChannel,
 
-  isSuperReceiver: (text) => /^super\s*\(/.test(text),
+  // Only the first selector in super().build().run() dispatches on the parent.
+  isSuperReceiver: (text) =>
+    text.startsWith('super') && text.endsWith(')') && stripTrailingCallSuffix(text) === 'super',
 
-  resolveReceiverMember: resolvePythonPropertyInvocation,
+  resolveReceiverMember(owner, name, site, scopes, model, excludeMember) {
+    return (
+      resolvePythonPropertyInvocation(owner, name, site, scopes, model) ??
+      resolvePythonChainedMember(owner, name, site, scopes, model, excludeMember)
+    );
+  },
   receiverMemberLookupCoversAllCalls: true,
 
   // A variable or field identifies storage. Its callable value needs a
@@ -189,7 +203,8 @@ const pythonScopeResolver: ScopeResolver = {
   // `cfg['k'].run()` on a `__getitem__`-bearing class from folding onto the
   // class itself. Answering the route at all is what keeps `repos[0].save()`
   // resolving.
-  elementTypeOf: indexOnlyElementType,
+  elementTypeOf: pythonIndexedElement,
+  indexValidationElementType: pythonNamedIndexValidation,
 
   // `server: AsyncServer | SyncServer` names two classes. The receiver pass
   // binds a member call on it only when both arms reach the same declaration.

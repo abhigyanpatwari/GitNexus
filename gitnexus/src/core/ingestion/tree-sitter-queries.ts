@@ -19,8 +19,12 @@ import {
   lexicalHocDefinitionQuery,
   wrappedCallableDeclarationQueries,
 } from './ts-js-hoc-utils.js';
+import { browserRequestQuery } from './languages/typescript/browser-request.js';
 import { unboundCallableQuery } from './languages/typescript/unbound-callables.js';
-import { literalPropertyKeyQuery } from './languages/typescript/identifiers.js';
+import {
+  literalPropertyKeyQuery,
+  methodPropertyKeyQuery,
+} from './languages/typescript/identifiers.js';
 
 // An anonymous default class takes its ESM export name in both grammars.
 const anonymousDefaultClassQuery = `
@@ -108,9 +112,9 @@ ${anonymousDefaultClassQuery}
 
 ; Literal class and interface keys take their name from the provider so that
 ; escaped strings and different numeric spellings resolve to the same key.
-[(method_definition name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal)
- (method_signature name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal)
- (abstract_method_signature name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal)] @definition.method
+[(method_definition name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal)
+ (method_signature name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal)
+ (abstract_method_signature name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal)] @definition.method
 
 ; Abstract method signatures in abstract classes
 (abstract_method_signature
@@ -777,6 +781,8 @@ ${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@name', fn
   arguments: (arguments
     (string (string_fragment) @route.url))) @route.fetch
 
+${browserRequestQuery}
+
 ; axios.get/post/put/delete/patch('/path'), $.get/post/ajax({url:'/path'})
 (call_expression
   function: (member_expression
@@ -818,7 +824,7 @@ ${anonymousDefaultClassQuery}
   name: (property_identifier) @name) @definition.method
 
 (method_definition
-  name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal) @definition.method
+  name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal) @definition.method
 
 ; ES2022 #private methods
 (method_definition
@@ -1449,6 +1455,8 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@name', fn
   arguments: (arguments
     (string (string_fragment) @route.url))) @route.fetch
 
+${browserRequestQuery}
+
 ; axios.get/post, $.get/post/ajax
 (call_expression
   function: (member_expression
@@ -1693,7 +1701,8 @@ export const GO_QUERIES = `
 ; Functions & Methods
 (function_declaration name: (identifier) @name) @definition.function
 (method_declaration name: (field_identifier) @name) @definition.method
-(method_elem name: (field_identifier) @name) @definition.method
+(type_spec type: (interface_type
+  (method_elem name: (field_identifier) @name) @definition.method))
 
 ; Types
 ;
@@ -1987,6 +1996,7 @@ export const CSHARP_QUERIES = `
 
 ; Primary constructors (C# 12): class User(string name, int age) { }
 (class_declaration name: (identifier) @name (parameter_list) @definition.constructor)
+(struct_declaration name: (identifier) @name (parameter_list) @definition.constructor)
 (record_declaration name: (identifier) @name (parameter_list) @definition.constructor)
 
 ; Using

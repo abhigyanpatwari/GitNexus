@@ -23,11 +23,21 @@ From `gitnexus/`:
 | `npm run test:unit`             | Unit tests only (`test/unit/`)                     | Tight development loop                |
 | `npm run test:integration`      | Integration tests under `test/integration/` | After changing pipelines, DB, workers |
 | `npm run test:conformance:java` | javac comparisons and GitNexus product checks      | After building the CLI (JDK 21)       |
-| `npm run test:conformance:typescript` | TypeScript compiler comparisons and Node module checks | After building the CLI |
+| `npm run test:conformance:typescript` | TypeScript compiler, module and resolver checks | After building the CLI |
+| `npm run test:conformance:javascript` | JavaScript call targets, JSDoc and resolver checks | After building the CLI |
+| `npm run test:conformance:php` | PHP lint, runtime dispatch and resolver checks | After building the CLI (PHP CLI 8.2+) |
 | `npm run test:conformance:go` | `go/types` comparisons and Go resolver, worker and persistence checks | After building the CLI (Go 1.23+) |
 | `npm run test:conformance:python` | CPython call comparisons and GitNexus product checks | After building the CLI (CPython 3.13) |
+| `npm run test:conformance:c` | C17 call resolution and linkage | After building the CLI (Clang) |
+| `npm run test:conformance:cpp` | C++20 overloads, conversions and member resolution | After building the CLI (Clang++ and G++) |
+| `npm run test:conformance:csharp` | C# 12 constructor, extension and member resolution | After building the CLI (.NET SDK 8+) |
+| `npm run test:conformance:swift` | Swift calls, subscripts and imports | After building the CLI (Swift 6.4.3) |
+| `npm run test:conformance:rust` | Rust compiler and graph comparisons | After building the CLI (rustc) |
+| `npm run test:conformance:kotlin` | Kotlin package visibility, extensions and overload selection | After building the CLI (JDK 21, Kotlin 2.2.21) |
+| `npm run test:conformance:dart` | Dart analyzer bindings, imports and typed receivers | After building the CLI (Dart SDK 3.10.7) |
+| `npm run test:conformance:objective-c` | Clang message sends, selectors and call edges | After building the CLI (Clang and libclang headers) |
 | `npm run test:coverage`         | Full suite + v8 coverage with thresholds           | Checking coverage impact              |
-| `npm test -- test/integration/resolvers/c.test.ts` | One resolver integration suite (C shown; substitute the affected suite) | After building the CLI with resolver changes |
+| `node tools/compiler-conformance/check-fixture-ownership.mjs --all` | Check Vitest fixture ownership for every provider | After moving or adding fixtures |
 | `npm run test:cross-platform`   | Platform-sensitive subset only                     | Debugging a Windows/macOS issue       |
 | `npm run test:watch`            | Vitest in watch mode                               | Active development                    |
 | `npm run test:dupes`            | Duplicate-test scan of lines changed vs `main`     | Before adding tests or benchmarks     |
@@ -59,10 +69,23 @@ npm run build
 npm run test:conformance:java
 # TypeScript checks use the compiler installed with the CLI.
 npm run test:conformance:typescript
+# JavaScript uses the same compiler with checkJs enabled.
+npm run test:conformance:javascript
+# Use a PHP CLI 8.2+ installation on PATH or set PHP_BIN.
+npm run test:conformance:php
 # Go checks require the `go` toolchain on PATH (or GO pointing to the binary).
 npm run test:conformance:go
 # Python resolver and graph checks use CPython 3.13.
 PYTHON_BIN=python3.13 npm run test:conformance:python
+# Run the affected provider with its native toolchain.
+npm run test:conformance:c
+npm run test:conformance:cpp
+npm run test:conformance:csharp
+npm run test:conformance:swift
+npm run test:conformance:rust
+npm run test:conformance:kotlin
+npm run test:conformance:dart
+npm run test:conformance:objective-c
 cd ../gitnexus-web && npx tsc -b --noEmit && npm test
 ```
 
@@ -96,7 +119,7 @@ Every run gets a temporary `GITNEXUS_HOME` and `GITNEXUS_EMBEDDING_RUNTIME_DIR` 
 
 - **Unit** — Pure logic, parsers, graph/query helpers; fast; no network.
 - **Integration** — Real combinations (filesystem, MCP wiring, larger pipelines) as already organized under `gitnexus/test/integration`.
-- **Resolver / parity** — Go, Java, and TypeScript compiler fixtures live in `test/fixtures/compiler-conformance/`. Python resolver drivers and native product checks live in `tools/compiler-conformance/python/`. Other languages have resolver suites in `test/integration/resolvers/`.
+- **Resolver / parity** — Use the [compiler conformance guide](gitnexus/tools/compiler-conformance/README.md#resolution-suites) for Java, Go, TypeScript, JavaScript, PHP, Python, C, C++, C#, Swift, Rust, Kotlin, Dart and Objective-C. Keep provider-specific resolution cases in the owning conformance job, including rows of shared test matrices. Other languages continue to use `test/integration/resolvers/`.
 - **E2E (web)** — Critical user paths only; prefer `data-testid` attributes for stable selectors. Tests run against real backend (`gitnexus serve`) and Vite dev server.
 
 ## Scope-resolution tests
@@ -106,6 +129,10 @@ Run `npm run test:conformance:java` from a built `gitnexus/` checkout with JDK 2
 The same command runs product checks for Spring, persistence, rename, and fixtures that exercise Java alongside other languages. These checks verify behavior specific to GitNexus after the compiler comparisons. The Java job also runs the fixture benchmarks. For a clean checkout, `npm run test:java` builds the CLI before invoking the conformance command.
 
 From a built `gitnexus/` checkout, run `npm run test:conformance:typescript` to compare declaration locations and graph edges with the pinned TypeScript compiler. The suite also checks ESM and CommonJS behavior against Node.
+
+For JavaScript, run `npm run test:conformance:javascript`. The [JavaScript fixtures](gitnexus/tools/compiler-conformance/README.md#javascript-fixtures) use TypeScript's `checkJs` to compare individual calls, their target declarations and rejected members.
+
+For PHP, run `npm run test:conformance:php`. The [PHP reporter](gitnexus/tools/compiler-conformance/README.md#php-fixtures) checks syntax and executes a fixed dispatch fixture with the PHP CLI. Both commands also run the provider's resolution tests.
 
 Run `npm run test:conformance:python` from a built checkout for CPython 3.13 comparisons and the resolver graph, parser, and MCP tool checks. Vitest runs the Python scope-resolution unit suites and capture golden. Add each resolver fixture and its driver to the [Python manifest](gitnexus/tools/compiler-conformance/python/fixtures.json).
 
@@ -143,7 +170,7 @@ The subset is defined in `gitnexus/scripts/cross-platform-tests.ts` and includes
 - **Native addon loading** — tree-sitter grammar loading smoke tests
 - **Filesystem behavior** — CRLF handling, directory walking, symlinks
 
-When adding a platform-sensitive Vitest case, add it to the appropriate section in `scripts/cross-platform-tests.ts`. On releases the same two hosts run the native Go and Java product checks. From `gitnexus/`, use `node tools/compiler-conformance/go/check-products.mjs --platform` to exercise Go's build-variant ownership, worker metadata and persisted incremental state.
+When adding a platform-sensitive Vitest case, add it to the appropriate section in `scripts/cross-platform-tests.ts`. On releases the same two hosts run the native Go and Java product checks, Dart package resolution and selected Swift, TypeScript, JavaScript and PHP worker and storage cases. From `gitnexus/`, use `node tools/compiler-conformance/go/check-products.mjs --platform` for Go's build variants and persisted incremental state, and `node tools/compiler-conformance/check-resolution.mjs --platform` for Dart, Swift, TypeScript, JavaScript and PHP.
 
 ### Automatic shard balancing
 
@@ -195,7 +222,7 @@ PRs compare the checked-out merge commit with its first parent. The `Select CI c
 
 | Change | PR checks |
 | --- | --- |
-| CLI | CLI and test typechecks, sharded Linux Vitest coverage, Go, Java, TypeScript, and Python conformance for runtime source changes |
+| CLI | CLI and test typechecks, sharded Linux Vitest coverage, all [registered compiler conformance jobs](.github/scripts/conformance-providers.cjs) for runtime source changes |
 | Web | Web typecheck, unit tests with coverage, Chromium E2E |
 | Shared package | CLI, web, compiler conformance, and Chromium |
 | Eval | Locked pytest suite and workflow evidence preflight |

@@ -1,0 +1,46 @@
+import { describe, it, expect } from '../../../support/fixtures.js';
+import { callTargetsFor, callEdgeIdsFor } from '../../../support/worker.js';
+describe('closure bindings resolve in the remaining languages (#2693)', () => {
+  it('JavaScript: a class-field arrow is a callable member', async () => {
+    const targets = await callTargetsFor(
+      'C.js',
+      'export class C {\n  handler = (x) => x;\n  caller() { return this.handler(1); }\n}\n',
+    );
+
+    expect(targets).toEqual(['Method:C.js:C.handler']);
+  });
+
+  it('JavaScript: a `var` closure binding is a Function, like const/let', async () => {
+    // `var` is a different grammar node than const/let, so it kept a Variable
+    // label — and the CALLS edge that resolved through the declaration route
+    // pointed at a NON-callable node.
+    const targets = await callTargetsFor(
+      'c.js',
+      'var handler = (x) => x;\n\nexport function caller() { return handler(1); }\n',
+    );
+
+    expect(targets).toEqual(['Function:c.js:handler']);
+  });
+
+  it('JavaScript: an exported `var` generator expression resolves too', async () => {
+    // Covers the two axes the rules multiply over — declaration keyword and
+    // export wrapper — in the language where `var` is idiomatic.
+    const targets = await callTargetsFor(
+      'gen.js',
+      'export var g = function* (x) {\n  yield x;\n};\n\nexport function caller() {\n  return g(1);\n}\n',
+    );
+
+    expect(targets).toEqual(['Function:gen.js:g']);
+  });
+});
+describe('a closure binding as a call SOURCE (#2699 part B)', () => {
+  it('JavaScript: a free arrow binding IS the caller anchor', async () => {
+    // The counter-case: an aligned @scope.function makes the closure the anchor.
+    const targets = await callEdgeIdsFor(
+      'c.js',
+      'export function target(x) { return x; }\nvar handler = (x) => target(x);\n',
+    );
+
+    expect(targets).toEqual(['rel:CALLS:Function:c.js:handler->Function:c.js:target']);
+  });
+});

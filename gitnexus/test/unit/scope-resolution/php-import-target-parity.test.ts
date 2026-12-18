@@ -44,7 +44,7 @@
  * This file calls the resolver functions directly, so it does NOT guard PR
  * #1918 review finding P1 — a defensive `new Set(allFilePaths)` in
  * `php/scope-resolver.ts` leaves every arm here green. That is
- * `test/integration/php-import-index-reuse.test.ts`.
+ * `tools/compiler-conformance/php/test/resolution/php-import-index-reuse.test.ts`.
  */
 import { describe, expect, it } from 'vitest';
 import type { ParsedFile, ParsedImport, SymbolDefinition, WorkspaceIndex } from 'gitnexus-shared';
@@ -1113,7 +1113,7 @@ describe('PHP import-target index reuse (#2901)', () => {
   /**
    * Counts iterations of the file-set Set. This is the resolver-level half of
    * the guard — a rescan reintroduced INSIDE the resolver. The adapter-level
-   * copy hazard is `test/integration/php-import-index-reuse.test.ts`.
+   * copy hazard is covered by the PHP conformance suite in `php-import-index-reuse.test.ts`.
    */
   it('iterates the file set once for many imports with no composer.json', () => {
     const files = new CountingSet(GENERATED_FILES);

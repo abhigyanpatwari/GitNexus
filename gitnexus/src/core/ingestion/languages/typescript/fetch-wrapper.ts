@@ -72,9 +72,19 @@ export interface FetchWrapperContext {
 const firstNamed = (node: Node | null | undefined): Node | null =>
   node ? transparentInner(node) : null;
 
-function calleeName(node: Parser.SyntaxNode | null): string | undefined {
-  // The TS grammar puts `await f<T>(...)` inside the call's function field.
-  while (node?.type === 'await_expression') node = firstNamed(node);
+// For generic calls the grammar includes the prefix of `void f<T>()` or
+// `await f<T>()` in the callee. A void expression in a value position still drops its operand.
+function callPrefixOperand(node: Node | null): Node | null {
+  while (
+    node?.type === 'await_expression' ||
+    (node?.type === 'unary_expression' && node.childForFieldName('operator')?.text === 'void')
+  )
+    node = firstNamed(node);
+  return node;
+}
+
+function calleeName(node: Node | null): string | undefined {
+  node = callPrefixOperand(node);
   // Unlike constant names, configured wrapper names may start with this/super.
   const parts: string[] = [];
   while (node?.type === 'member_expression') {
@@ -426,7 +436,7 @@ export function createFetchWrapperContext(
   // `atUse` is false for code that runs after the module body, where a later
   // declaration is already initialized.
   const targetOf = (callee: Node | null, atUse = true): CalleeTarget => {
-    const node = unwrap(callee);
+    const node = unwrap(callPrefixOperand(callee));
     if (!node) return { kind: 'blocked' };
     if (node.type === 'member_expression') return { kind: 'member' };
     if (node.type !== 'identifier') return { kind: 'blocked' };
@@ -2077,7 +2087,12 @@ export function createFetchWrapperContext(
   const requestArgument = (call: Node) => {
     const first = firstNamed(call.childForFieldName('arguments'));
     const options = first?.type === 'object' ? first : undefined;
-    const argument = options ? requestOption(options, 'url') : first;
+    let argument = options ? requestOption(options, 'url') : first;
+    // Follow only bindings whose initializer is stable at the read. Bound the
+    // walk for cyclic or exceptionally long alias chains.
+    for (let hops = 0; argument?.type === 'identifier' && hops < 32; hops++) {
+      argument = unwrap(literalInitializer(argument) ?? null);
+    }
     if (argument?.type !== 'string' && argument?.type !== 'template_string') return undefined;
     const fetchURL = options ? requestUrl(argument) : argument.text.slice(1, -1);
     if (!fetchURL || !stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) return undefined;

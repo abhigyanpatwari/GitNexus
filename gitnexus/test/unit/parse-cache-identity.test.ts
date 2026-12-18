@@ -50,6 +50,7 @@ describe('parse cache artifact identity', () => {
     'src/core/tree-sitter/query.scm',
     'src/core/ingestion/languages/new-provider.ts',
     'src/core/ingestion/preprocess.ts',
+    'src/core/ingestion/utils/receiver-chain-codec.ts',
     'src/core/ingestion/workers/helper.ts',
     'src/core/ingestion/taint/guard-refinement.ts',
     'src/core/ingestion/taint/value-refinement.ts',

@@ -148,6 +148,7 @@ export const goProvider = defineLanguage({
     type: ${GO_RECEIVER_BASES}) @definition.class))
 `,
   typeConfig: goConfig,
+  providesStructuralMethodImplementations: true,
   exportChecker: goExportChecker,
   callExtractor: createCallExtractor(goCallConfig),
   fieldExtractor: createFieldExtractor(goFieldConfig),

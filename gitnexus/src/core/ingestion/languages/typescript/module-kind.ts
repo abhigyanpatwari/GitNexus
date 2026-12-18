@@ -2,12 +2,14 @@ import type { CaptureMatch } from 'gitnexus-shared';
 import type { LanguageProvider } from '../../language-provider.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { assertCloneable } from '../../workers/clone-safety.js';
-import { isCommonJsModule } from './cjs-export-assignment.js';
+import { hasCompilerCommonJsIndicator, isCommonJsModule } from './cjs-export-assignment.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 import { boundNames } from './local-loaders.js';
 import { hasEsmSyntax, type ConditionalEsmExports } from '../../ts-js-export-marker.js';
 import type { CallEvidence } from './argument-evidence.js';
 import type { EnumValues } from './enum-arguments.js';
+import type { IndexedInvocations } from './indexed-invocations.js';
+import type { IndexSignatures } from './index-signatures.js';
 
 type CaptureEmitter = NonNullable<LanguageProvider['emitScopeCaptures']>;
 
@@ -20,12 +22,16 @@ type DeclarationScope = {
   script: boolean;
   globalNames: string[];
   scriptNames?: string[];
+  /** No module syntax. Project settings decide whether declarations are shared. */
+  scriptUnlessConfigured?: true;
   containsJsx?: boolean;
   referencePaths?: string[];
   safeParamAccesses?: Record<string, ParamAccessGuard>;
   paramDefaultSteps?: Record<string, number[]>;
   callArguments?: CallEvidence;
   enumValues?: EnumValues;
+  indexSignatures?: IndexSignatures;
+  indexedInvocations?: IndexedInvocations;
   possibleCommonJsDefaults?: string[];
   conditionalEsmExports?: ConditionalEsmExports;
 };
@@ -222,6 +228,7 @@ class DeclarationNames {
 function collectModuleDeclarations(
   root: SyntaxNode,
   filePath: string,
+  externalModule: boolean,
   sourceText?: string,
   captures?: CaptureMatch[],
 ) {
@@ -230,7 +237,6 @@ function collectModuleDeclarations(
   if (!ordinarySource && !mayDeclareGlobals) return;
   const statements = root.namedChildren;
   const referencePaths = leadingReferencePaths(statements, sourceText);
-  const externalModule = hasEsmSyntax(root, sourceText);
   if (externalModule && !referencePaths.length && !mayDeclareGlobals) return;
   const script = !externalModule && ordinarySource;
   if (!script && !externalModule) return;
@@ -252,11 +258,6 @@ function collectModuleDeclarations(
     globalNames,
     ...(referencePaths.length && { referencePaths }),
     ...(script && !declarationFile && { scriptNames }),
-    ...(script &&
-      filePath.endsWith('.tsx') &&
-      root.descendantsOfType(['jsx_element', 'jsx_self_closing_element']).length && {
-        containsJsx: true,
-      }),
   };
 }
 
@@ -267,15 +268,38 @@ export function recordCommonJsModuleKind(
   captures?: CaptureMatch[],
   callArguments?: CallEvidence,
   enumValues?: EnumValues,
+  indexSignatures?: IndexSignatures,
 ): void {
   pending = { filePath, value: isCommonJsModule(root, filePath) };
-  if (callArguments || enumValues) {
+  if (callArguments || enumValues || indexSignatures) {
     const scope = ensureDeclarationScope(pending);
     if (callArguments) scope.callArguments = callArguments;
     if (enumValues) scope.enumValues = enumValues;
+    if (indexSignatures) scope.indexSignatures = indexSignatures;
   }
-  const metadata = collectModuleDeclarations(root, filePath, sourceText, captures);
+  const externalModule = hasEsmSyntax(root, sourceText);
+  const metadata = collectModuleDeclarations(root, filePath, externalModule, sourceText, captures);
   if (metadata) Object.assign(ensureDeclarationScope(pending), metadata);
+  if (externalModule) return;
+  if (/\.[cm]?jsx?$/i.test(filePath) && hasCompilerCommonJsIndicator(root)) return;
+  recordScriptCandidate(root, filePath, pending);
+}
+
+function recordScriptCandidate(root: SyntaxNode, filePath: string, entry: PendingDeclarations) {
+  const scope = ensureDeclarationScope(entry);
+  scope.scriptUnlessConfigured = true;
+  if (
+    /\.[jt]sx$/i.test(filePath) &&
+    root.descendantsOfType(['jsx_element', 'jsx_self_closing_element']).length
+  )
+    scope.containsJsx = true;
+}
+
+export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInvocations): void {
+  if (/\.[cm]?jsx?$/iu.test(filePath)) return;
+  if (!Object.keys(facts.calls).length && !Object.keys(facts.members).length) return;
+  const scope = pendingDeclarations(filePath);
+  if (scope) scope.indexedInvocations = facts;
 }
 
 export function collectCommonJsModuleKind(

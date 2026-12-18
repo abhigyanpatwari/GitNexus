@@ -62,6 +62,7 @@ import type {
   ExtractedDecoratorRoute,
   ExtractedToolDef,
   FetchMountEvidence,
+  ExtractedViewRenderCall,
 } from './workers/parse-worker.js';
 import type { ElementAccessRoute } from './scope-resolution/contract/scope-resolver.js';
 import type { SemanticModel } from './model/semantic-model.js';
@@ -75,6 +76,39 @@ export interface RouteFrameworkAlias {
   readonly importPath: string;
   readonly type: string;
   readonly framework: string;
+}
+
+/**
+ * Cross-file router group/require binding emitted per file by a provider that
+ * composes route groups across included/required route files.
+ */
+export interface ExtractedRouteRequireBinding {
+  filePath: string;
+  /** Repo-relative path to the required route file (normalized slashes). */
+  requiredPath: string;
+  prefix: string | null;
+  namespace: string | null;
+  /** True when the group namespace resets outer group namespaces. */
+  namespaceResets: boolean;
+  middleware: string[];
+  namePrefix: string | null;
+  /** Group `controller` class, when the require sits inside that group. */
+  controller: string | null;
+  lineNumber: number;
+  /** Orders requires that share a line. */
+  column: number;
+  /** True for single-execution includes (`require_once` / `include_once`). */
+  once: boolean;
+  /** True inside a router group; false for a bare require, which loads the file as-is. */
+  appliesContext: boolean;
+  /** True only when the require runs whenever the code before it in the same host ran. */
+  unguarded: boolean;
+  /**
+   * True when the require is inside a function or other body that does not run
+   * just because its file was loaded. Such an edge must not hide that file's
+   * own entry walk.
+   */
+  deferred: boolean;
 }
 
 /** User route configuration handed to provider route hooks on the main thread. */
@@ -317,6 +351,12 @@ export interface DeclaredSourceDirectory {
   ): readonly (readonly string[])[];
 }
 
+/** Select independent first-pass captures when a provider cannot rescan a file. */
+export interface RouteRetention {
+  route(capture: ExtractedDecoratorRoute): boolean;
+  inheritance(capture: SharedSpringType): SharedSpringType | undefined;
+}
+
 interface LanguageProviderConfig {
   readonly callCompatibility?: CallCompatibilityProvider;
   // ── Identity ──────────────────────────────────────────────────────
@@ -421,6 +461,10 @@ interface LanguageProviderConfig {
    * Default: undefined (no preprocessing — `file.content` is parsed verbatim).
    */
   readonly preprocessSource?: (sourceText: string, filePath: string) => string;
+
+  /** Recover a grammar ambiguity from a degraded tree. A replacement must
+   * preserve the original source text and offsets for every reported node. */
+  readonly recoverParseTree?: (tree: Parser.Tree, sourceText: string) => Parser.Tree;
 
   /** Buffer whose coordinates appear in reference-edge identities, when they
    * are not original-file coordinates. The ingestion guard checks bounds in
@@ -667,6 +711,9 @@ interface LanguageProviderConfig {
   readonly mroStrategy?: MroStrategy;
   /** Static and instance methods have separate override and implementation contracts. */
   readonly separateStaticAndInstanceMethods?: boolean;
+  /** The structural resolver publishes all method-to-contract edges. An
+   * embedded owner's interfaces need not hold for the embedding type. */
+  readonly providesStructuralMethodImplementations?: boolean;
   /** Compare language-specific override annotations after ordinary type substitution.
    * A nearer CLR/ABI-identical slot can prohibit fallback to a deeper ancestor. */
   readonly overrideSignature?: {
@@ -753,8 +800,7 @@ interface LanguageProviderConfig {
     reader: (relativePath: string) => string | null,
     parser?: Parser | null,
   ) => ExtractedRoute[];
-  /**
-   * Extract routes from file text without an AST.
+  /** Extract routes from file text without an AST.
    *
    * Content-based (regex / line scan), not tree-sitter. tRPC uses this hook:
    * procedure routers are recognized from source text (`publicProcedure.query`)
@@ -764,6 +810,46 @@ interface LanguageProviderConfig {
    * Default: undefined (no text-route extraction).
    */
   readonly extractTextRoutes?: (filePath: string, content: string) => ExtractedRoute[];
+
+  /**
+   * Optional case folding for controller methods. When no unique owned method
+   * matches exactly, both route CALLS and handler symbols require one unique
+   * match under this provider's identifier rules.
+   */
+  readonly normalizeRouteMethodName?: (name: string) => string;
+
+  /**
+   * Extract cross-file router group/require bindings from a parsed file
+   * (AST-based, worker-side).
+   */
+  readonly extractRouteRequireBindings?: (
+    tree: Parser.Tree,
+    filePath: string,
+    content: string,
+  ) => ExtractedRouteRequireBinding[];
+
+  /**
+   * Expand extracted routes with cross-file router group/require bindings
+   * collected across all files.
+   */
+  readonly applyRouteRequireContexts?: (
+    routes: readonly ExtractedRoute[],
+    files: Iterable<string>,
+    bindings: readonly ExtractedRouteRequireBinding[],
+  ) => ExtractedRoute[];
+
+  /** Calls that render a template by name (e.g. Laravel `view('posts.show')`).
+   *  The parse worker records each with its enclosing callable; the
+   *  template-links phase links that callable (or the file, outside any callable) to the
+   *  template. Default: undefined. */
+  readonly extractViewRenderCalls?: (tree: Parser.Tree) => ViewRenderSite[];
+
+  /**
+   * Template files this provider's frameworks own, read as text, and the files
+   * each one references (layouts, partials, components). The template-links
+   * phase adds one IMPORTS edge per resolved file. Default: undefined.
+   */
+  readonly templateLinker?: TemplateLinker;
 
   /** Extract tool registrations after captures, using only emitted callable identities.
    * The map keys are declaration-name AST node IDs, local to this parsed tree. */
@@ -814,6 +900,14 @@ interface LanguageProviderConfig {
     context: {
       readonly graph?: KnowledgeGraph;
       readonly routeHookConfig?: RouteHookConfig;
+      /** Read the source of a fact-bearing file when other files settle its bindings. */
+      readonly readRouteSource?: (filePath: string) => string | undefined;
+      /** Displace that file's first-pass routes, including a result with zero routes. */
+      readonly replaceFileRoutes?: (
+        filePath: string,
+        inheritance?: readonly SharedSpringType[],
+        retainFirstPass?: RouteRetention,
+      ) => void;
       readonly resolutionConfigFor?: (filePath: string) => unknown;
       resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[];
     },
@@ -835,6 +929,15 @@ interface LanguageProviderConfig {
       resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[];
     },
   ) => ((route: ExtractedDecoratorRoute) => readonly ExtractedDecoratorRoute[]) | undefined;
+
+  /** Resolve a transport-specific request, or reject a shadowed client. */
+  readonly extractTransportRequest?: (
+    tree: Parser.Tree,
+    parsed: ParsedFile,
+    lineOffset: number,
+    root: Parser.SyntaxNode,
+    argument?: Parser.SyntaxNode,
+  ) => { fetchURL: string; httpMethod: string } | undefined;
 
   /** Request-site evidence for matching routes relocated by a provider. */
   readonly fetchMountEvidence?: (
@@ -1091,10 +1194,7 @@ interface LanguageProviderConfig {
    * Fold one file's non-literal route-path operand list
    * (`routePathExpr`/`routePathOperands` of an `ExtractedDecoratorRoute`)
    * against the repo-wide, file-path-keyed constant map, or null when it cannot
-   * be fully folded (skip floor — never a phantom path). Languages whose
-   * qualified refs resolve through class imports (`Outer.CONST`,
-   * `com.example.ApiPaths.USERS`) need this hook because the shared fold has no
-   * notion of qualified names; Python's bare-name refs use the shared default.
+   * be fully folded. An empty string represents a successfully folded empty path.
    *
    * Default: undefined (the parse phase falls back to the shared
    * language-agnostic operand fold).
@@ -1127,27 +1227,16 @@ interface LanguageProviderConfig {
    *  Default: undefined (no language-specific filtering). */
   readonly builtInNames?: ReadonlySet<string>;
 
-  // ── Program boundary (receiver-origin classification only) ───────────
+  // ── Program boundary ────────────────────────────────────────────────
   /**
-   * Values, namespaces and types the language's RUNTIME or STANDARD LIBRARY
-   * supplies without the program declaring them — `document`, `process`,
-   * `System`, `Dictionary` — matched against a bare identifier: a dropped
-   * receiver's chain base, or the head of the type a receiver chain ends at.
+   * Values, namespaces and types supplied by the runtime or standard library.
+   * `classifyReceiverOrigin` uses these names to identify external calls.
+   * `emitPropertyDispatchCalls` skips a matching receiver unless a local binding
+   * or a declaration visible in the caller's program can replace it.
    *
-   * Read ONLY by `classifyReceiverOrigin`, which labels a call it could not
-   * resolve `external` (nothing in the program could have been the target)
-   * instead of `unknown`. Kept apart from `builtInNames` on purpose: that set
-   * also filters CALLEE names out of the call graph (`parse-worker.ts`,
-   * `type-env.ts`, the free-call fallback), so `process` there would drop every
-   * call to an in-program function named `process`. Nothing here can change an
-   * edge.
-   *
-   * A name only counts where the program binds nothing by it at the site and
-   * declares no type or value by it, so a local `document` parameter or an
-   * in-program `class System` still wins. The failure is asymmetric — a wrong
-   * entry hides a real resolver gap behind `epistemic: 'exact'`, a missing one
-   * only costs a hedge — so a set should under-include. Default: undefined (no
-   * name is evidence).
+   * Keep this set conservative. A false positive can hide a resolution gap
+   * or a real call. `builtInNames` also filters callee names, so using it
+   * here would suppress dispatch on ordinary user-defined receivers.
    */
   readonly externalReceiverNames?: ReadonlySet<string>;
   /**
@@ -1593,6 +1682,55 @@ interface LanguageProviderConfig {
     def: SymbolDefinition,
     callsite: Callsite,
   ) => 'compatible' | 'unknown' | 'incompatible';
+}
+
+/** A call that renders a named view template, found by a provider's AST scan. */
+export interface ViewRenderSite {
+  /**
+   * Template name as the call evaluates it, e.g. `posts.show`: a string
+   * literal's value with its escapes decoded (`"posts\x2eshow"` is
+   * `posts.show`), never a name built at runtime.
+   */
+  viewName: string;
+  /** 0-based line of the call within the parsed tree. */
+  lineNumber: number;
+  /** The call node, so the worker can attribute it to its enclosing callable. */
+  node: SyntaxNode;
+  /** Potential helper overrides in lookup order, checked in the caller's application. */
+  shadowedBy?: string[];
+}
+
+/** A framework's template files and what each one references, for {@link LanguageProviderConfig.templateLinker}. */
+export interface TemplateLinker {
+  /** Whether a scanned path is one of these templates. */
+  readonly isTemplate: (filePath: string) => boolean;
+  /** Persisted reason of the template-to-file IMPORTS edges. */
+  readonly reason: string;
+  /**
+   * The existing files a template references, resolved the way its framework
+   * resolves them; `allPathSet` holds every scanned path.
+   */
+  readonly references: (
+    filePath: string,
+    content: string,
+    allPathSet: ReadonlySet<string>,
+  ) => readonly string[];
+  /**
+   * Code that renders these templates by name ({@link LanguageProviderConfig.extractViewRenderCalls}):
+   * the file each recorded call renders, resolved the way the framework
+   * resolves it. A call missing from the result renders no project file (its
+   * helper is shadowed, or no file matches). The template-links phase sources
+   * each edge at the call's enclosing callable, else its file.
+   */
+  readonly renders?: {
+    /** Persisted reason of the code-to-template IMPORTS edges. */
+    readonly reason: string;
+    readonly resolve: (
+      calls: readonly ExtractedViewRenderCall[],
+      graph: KnowledgeGraph,
+      allPathSet: ReadonlySet<string>,
+    ) => ReadonlyMap<ExtractedViewRenderCall, string>;
+  };
 }
 
 /** Runtime type — same as LanguageProviderConfig but with defaults guaranteed present. */

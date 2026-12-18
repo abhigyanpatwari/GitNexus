@@ -1,3 +1,4 @@
+import { compilerPath } from '../toolchain.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
@@ -8,10 +9,6 @@ const GO_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ORACLE_DIR = path.join(GO_DIR, 'oracle');
 
 let cachedBinaryPath = null;
-
-function resolveGoBinary() {
-  return process.env.GO?.trim() || 'go';
-}
 
 function goEnv() {
   return {
@@ -26,7 +23,7 @@ function goEnv() {
 export function ensureGoOracleBinary() {
   if (cachedBinaryPath) return cachedBinaryPath;
 
-  const goBin = resolveGoBinary();
+  const goBin = compilerPath('go');
   const env = goEnv();
   const probe = spawnSync(goBin, ['version'], { encoding: 'utf8', env });
   if (probe.error || probe.status !== 0) {

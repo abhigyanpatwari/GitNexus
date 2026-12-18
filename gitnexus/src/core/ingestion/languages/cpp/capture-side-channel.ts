@@ -35,6 +35,8 @@ import {
   setCppImplicitObjects,
   type CppImplicitObjectFacts,
 } from './implicit-object.js';
+import { cppIndexDeclarations, type CppIndexDeclaration } from './index-declarations.js';
+import { cppIndexSpecializations, type CppIndexSpecialization } from './index-operand.js';
 import { collectCppUsingDeclarations, type CppUsingDeclaration } from './using-bindings.js';
 import { collectCppAdlSideChannel, applyCppAdlSideChannel, type CppAdlSideChannel } from './adl.js';
 import {
@@ -56,6 +58,11 @@ import {
   collectCppMemberLookupSideChannel,
   type CppMemberLookupSideChannel,
 } from './member-lookup.js';
+import {
+  applyCppCtadSideChannel,
+  collectCppCtadSideChannel,
+  type CppCtadSideChannel,
+} from './ctad.js';
 
 /**
  * Plain JSON-serializable composite of every C++ capture-time side-channel
@@ -79,6 +86,9 @@ export interface CppCaptureSideChannel {
   readonly memberLookup: CppMemberLookupSideChannel;
   readonly implicitObjects?: CppImplicitObjectFacts;
   readonly usingDeclarations?: readonly CppUsingDeclaration[];
+  readonly indexDeclarations?: readonly CppIndexDeclaration[];
+  readonly indexSpecializations?: readonly CppIndexSpecialization[];
+  readonly ctad?: CppCtadSideChannel;
 }
 
 /**
@@ -94,6 +104,11 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
   const memberLookup = collectCppMemberLookupSideChannel(filePath);
   const implicitObjects = cppImplicitObjectFacts(filePath);
   const usingDeclarations = collectCppUsingDeclarations(filePath);
+  const indexDeclarations = cppIndexDeclarations(filePath);
+  const indexSpecializations = cppIndexSpecializations(filePath);
+  const ctad = collectCppCtadSideChannel(filePath);
+  const hasCtad =
+    ctad.sites.length > 0 || ctad.classShapes.length > 0 || ctad.deductionGuides.length > 0;
 
   const isEmpty =
     adl.argInfoBySite.length === 0 &&
@@ -105,8 +120,9 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     twoPhase.dependentPackBaseClasses.length === 0 &&
     memberLookup.baseEdges.length === 0 &&
     memberLookup.memberUsings.length === 0 &&
-    usingDeclarations.length === 0 &&
-    implicitObjects === undefined;
+    usingDeclarations.length + indexSpecializations.length + indexDeclarations.length === 0 &&
+    implicitObjects === undefined &&
+    !hasCtad;
   if (isEmpty) return undefined;
 
   return {
@@ -118,6 +134,9 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     memberLookup,
     ...(implicitObjects && { implicitObjects }),
     usingDeclarations,
+    ...(indexDeclarations.length ? { indexDeclarations } : {}),
+    ...(indexSpecializations.length ? { indexSpecializations } : {}),
+    ...(hasCtad ? { ctad } : {}),
   };
 }
 
@@ -143,4 +162,5 @@ export function applyCppCaptureSideChannel(parsed: ParsedFile): void {
   if (data.fileLocal !== undefined) applyCppFileLocalSideChannel(parsed.filePath, data.fileLocal);
   if (data.twoPhase !== undefined) applyCppTwoPhaseSideChannel(parsed.filePath, data.twoPhase);
   applyCppMemberLookupSideChannel(parsed.filePath, data.memberLookup);
+  applyCppCtadSideChannel(parsed.filePath, data.ctad);
 }

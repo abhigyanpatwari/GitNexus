@@ -384,11 +384,20 @@ const CPP_SCOPE_QUERY = `
   declarator: (reference_declarator
     (identifier) @type-binding.name)) @type-binding.parameter
 
-;; Type bindings — pointer parameter (User* ptr)
+;; Type bindings — pointer parameter (User* ptr or User** ptr).
+;; The capture pass walks nested pointer declarators to the identifier.
 (parameter_declaration
   type: (_) @type-binding.type
   declarator: (pointer_declarator
-    declarator: (identifier) @type-binding.name)) @type-binding.parameter
+    declarator: [(identifier) (pointer_declarator)] @type-binding.name)) @type-binding.parameter
+
+(declaration
+  type: (_) @type-binding.type
+  declarator: [
+    (pointer_declarator declarator: (pointer_declarator) @type-binding.name)
+    (init_declarator
+      declarator: (pointer_declarator declarator: (pointer_declarator) @type-binding.name))
+  ]) @type-binding.annotation
 
 ;; ─── Type bindings — variable with type (init_declarator) ───────────
 ;; Covers: User user("alice"), User user = ..., int x = 0
@@ -540,12 +549,11 @@ const CPP_SCOPE_QUERY = `
   declarator: (function_declarator
     declarator: (identifier) @type-binding.name)) @type-binding.return
 
-;; Return type — out-of-class method: User Class::getUser() { ... }
-(function_definition
-  type: [(type_identifier) (qualified_identifier)] @type-binding.type
-  declarator: (function_declarator
-    declarator: (qualified_identifier
-      name: (identifier) @type-binding.name))) @type-binding.return
+;; Out-of-class method definitions (\`User Class::getUser() { ... }\`) must NOT emit
+;; \`@type-binding.return\` under the bare method name in the enclosing Module or
+;; Namespace scope: the member's return type already binds on the class via its
+;; in-class \`field_declaration\`, and a module-level bare binding overwrites any
+;; same-name free function's return type (#4562).
 
 ;; Return type — pointer/reference return: User* getUser() / User& getUser() { ... }
 (function_definition

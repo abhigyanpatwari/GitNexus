@@ -78,3 +78,62 @@ const nullableNames = new RegExp(
 export function kotlinNullableTypePattern(type: string): RegExp | undefined {
   return type.includes('?') && kotlinNominalType(type) !== null ? nullableNames : undefined;
 }
+
+// An out projection supplies the readable type. An in projection only
+// promises the declared upper bound, just like a star on a read.
+export function kotlinReadProjection(argument: string | undefined) {
+  if (argument && /^in\s/u.test(argument)) return '*';
+  return argument?.replace(/^out\s+/u, '');
+}
+
+// A star in the element position reads as its upper bound. Follow direct
+// bounds (B : A) before substituting nested arguments (B : List<A>).
+function elementBound(
+  formal: string,
+  parameters: readonly { name: string; bound?: string }[],
+  supplied: readonly string[] | undefined,
+) {
+  let type = kotlinNominalType(formal);
+  if (!supplied?.length) return type;
+  const seen = new Set<number>();
+  while (type) {
+    const key = type.replace(/\?$/, '');
+    const slot = parameters.findIndex((p) => p.name === key);
+    if (slot < 0 || kotlinReadProjection(supplied[slot]) !== '*') return type;
+    if (seen.has(slot)) return;
+    seen.add(slot);
+    // The implicit bound is the standard type even when a parameter is named Any.
+    const bound = kotlinNominalType(parameters[slot].bound ?? 'kotlin.Any?');
+    if (!bound) return;
+    type = type.endsWith('?') && !bound.endsWith('?') ? bound + '?' : bound;
+  }
+}
+
+// In Iterable<List<T?>> the type variable can occur at any nesting depth.
+// Replace whole, unqualified parameters once, preserving their nullability.
+export function kotlinIterableElement(
+  formal: string,
+  parameters: readonly { name: string; bound?: string }[],
+  supplied: readonly string[] | undefined,
+) {
+  const type = elementBound(formal, parameters, supplied);
+  if (!type) return;
+  const substituted = new Set<string>();
+  let missing = false;
+  const spelling = type.replace(nullableNames, (name) => {
+    const key = name.replace(/\?$/, '').trimEnd();
+    const slot = parameters.findIndex((p) => p.name === key);
+    if (slot < 0) return name;
+    const argument = supplied?.[slot];
+    // Only the element itself is read here. Keep projections inside e.g. Box<T>.
+    const value = name === type ? kotlinReadProjection(argument) : argument;
+    if (!value) {
+      missing = true;
+      return name;
+    }
+    substituted.add(key);
+    return name.endsWith('?') && !value.endsWith('?') && value !== '*' ? value + '?' : value;
+  });
+  if (missing || !kotlinNominalType(spelling)) return;
+  return { spelling, formal: type, substituted };
+}

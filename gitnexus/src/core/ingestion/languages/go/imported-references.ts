@@ -6,6 +6,9 @@ import {
   type SymbolDefinition,
 } from 'gitnexus-shared';
 import { skipGoTypeTrivia } from './interpret.js';
+import { goWithoutComments } from './generic-type-parameters.js';
+import { indexedCallArity } from './index-call-result.js';
+import { selectGoName } from './index-scalar.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { isNamespaceNameShadowed } from '../../scope-resolution/scope/walkers.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
@@ -60,6 +63,40 @@ function constantReceiver(
   return {
     ...site,
     explicitReceiver: { ...site.explicitReceiver, typeId: owner.nodeId, addressable: false },
+  };
+}
+
+/** In f[T](x), f may denote a value, a conversion type, or a generic function.
+ * In funcs[i](x) the identifier reads a container. Keeping it as a free call
+ * can bind an unrelated function shadowed by that container. */
+function indexedFreeRead(
+  site: ReferenceSite,
+  source: { content: string },
+  offset: ReturnType<typeof createOffsetLookup>,
+  indexes: ScopeResolutionIndexes,
+): ReferenceSite | undefined {
+  if (site.kind !== 'call' || site.callForm !== 'free' || !site.nameRange) return;
+  const { endLine, endCol } = site.nameRange;
+  const open = skipGoTypeTrivia(source.content, offset(source, endLine, endCol));
+  if (open === undefined || source.content[open] !== '[') return;
+  const selected = selectGoName(
+    site.name,
+    { scope: site.inScope, position: site.atRange },
+    indexes,
+    'value',
+  );
+  if (selected && selected !== 'predeclared' && selected.def.type === 'Function') {
+    const end = offset(source, site.atRange.endLine, site.atRange.endCol);
+    const args = goWithoutComments(source.content.slice(open, end - 1)).trimEnd();
+    const spread = (args.endsWith(',') ? args.slice(0, -1).trimEnd() : args).endsWith('...');
+    if (indexedCallArity(selected.def, site.arity ?? -1, spread) !== 'incompatible') return;
+  }
+  return {
+    ...site,
+    kind: 'read',
+    callForm: undefined,
+    arity: undefined,
+    atRange: { ...site.atRange, endLine, endCol },
   };
 }
 
@@ -155,6 +192,7 @@ export function refineGoImportedReferences(
       if (replacements.has(site)) continue;
       const typed =
         qualifiedEmbed(site, targets, modules, indexes) ??
+        indexedFreeRead(site, source, offset, indexes) ??
         indexedPackageRead(site, source, offset, targets, modules, indexes) ??
         constantReceiver(site, targets, modules, indexes);
       if (typed) replacements.set(site, typed);

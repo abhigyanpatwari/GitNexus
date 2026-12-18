@@ -110,9 +110,7 @@ async function evidenceFor(url, records) {
   return result;
 }
 
-// The same source can run in a standalone module and inside the worker. Merge
-// only identical source ranges. A hit on an enclosing range proves nothing
-// about a nested branch that the other representation emitted.
+// The same source can run in a standalone module and inside the worker.
 function addEvidence(report, source, { statementMap, s, branchMap, b }) {
   const target = (report[source] ??= { statementMap: {}, s: {}, branchMap: {}, b: {} });
   for (const [id, location] of Object.entries(statementMap)) {
@@ -120,9 +118,17 @@ function addEvidence(report, source, { statementMap, s, branchMap, b }) {
     target.statementMap[key] = location;
     target.s[key] = (target.s[key] ?? 0) + s[id];
   }
+  // Bundling can move or erase end columns. Match the branch kind and every
+  // ordered start, as the gate does for each outcome. Preserve repeats within
+  // a single module so the gate can still reject ambiguous source positions.
+  const occurrences = new Map();
   for (const [id, branch] of Object.entries(branchMap)) {
-    const key = JSON.stringify([branch.type, branch.loc, branch.locations]);
-    target.branchMap[key] = branch;
+    const starts = branch.locations.map((location) => location?.start);
+    const signature = JSON.stringify([branch.type, branch.loc?.start, starts]);
+    const occurrence = occurrences.get(signature) ?? 0;
+    occurrences.set(signature, occurrence + 1);
+    const key = signature + ':' + occurrence;
+    target.branchMap[key] ??= branch;
     const previous = target.b[key];
     target.b[key] = b[id].map((hits, index) => hits + (previous?.[index] ?? 0));
   }

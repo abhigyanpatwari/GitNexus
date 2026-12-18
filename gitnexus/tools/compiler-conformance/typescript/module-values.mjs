@@ -1,3 +1,4 @@
+import { compilerPath } from '../toolchain.mjs';
 import assert from 'node:assert/strict';
 import { compareCodeUnits, compareStringTuples } from '../compare.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -16,7 +17,7 @@ export async function checkCommonJsForwarding() {
   );
   const emitted = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-cjs-forwarding-'));
   try {
-    const cli = fileURLToPath(new URL('bin/tsc', import.meta.resolve('typescript/package.json')));
+    const cli = compilerPath('tsc');
     execFileSync(process.execPath, [cli, '--project', project, '--outDir', emitted]);
     const load = createRequire(path.join(emitted, 'consumer.js'));
     const source = load('./source.js');
@@ -123,7 +124,7 @@ export async function checkNativeEsmExports() {
         'module.exports = function cjsOnly() {};',
       );
     }
-    const cli = fileURLToPath(new URL('bin/tsc', import.meta.resolve('typescript/package.json')));
+    const cli = compilerPath('tsc');
     execFileSync(process.execPath, [cli, '--project', src]);
     cpSync(path.join(src, 'package.json'), path.join(out, 'package.json'));
     const exportsByFile = new Map();
@@ -188,7 +189,7 @@ export async function checkNodeModuleFormat() {
     new URL('../../../test/fixtures/typescript-commonjs-forwarding/', import.meta.url),
   );
   const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-node-format-'));
-  const cli = fileURLToPath(new URL('bin/tsc', import.meta.resolve('typescript/package.json')));
+  const cli = compilerPath('tsc');
   try {
     await Array.fromAsync(['commonjs', 'module'], async (type) => {
       const project = path.join(root, type);
@@ -264,7 +265,7 @@ export async function checkModuleValues() {
         },
       }),
     );
-    const cli = fileURLToPath(new URL('bin/tsc', import.meta.resolve('typescript/package.json')));
+    const cli = compilerPath('tsc');
     const build = spawnSync(process.execPath, [cli, '--project', project, '--pretty', 'false'], {
       encoding: 'utf8',
     });

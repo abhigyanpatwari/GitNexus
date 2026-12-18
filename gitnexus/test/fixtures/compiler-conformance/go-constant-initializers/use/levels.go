@@ -41,3 +41,6 @@ func ReadFromCall(next func() unit.Box[int]) int {
 func Label() string { return unit.Name.Text() }
 func Active() bool  { return unit.Active.Enabled() }
 func Half() float64 { return unit.Half.Read() }
+
+func ConvertGeneric(x struct{ Item int }) unit.Box[int] { return unit.Box[int](x) }
+func InvokeGeneric(x int) int                           { return unit.Identity[int](x) }

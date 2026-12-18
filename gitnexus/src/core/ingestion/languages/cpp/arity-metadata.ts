@@ -4,6 +4,7 @@ import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-pa
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { getCppParser } from './query.js';
 import { canonicalArrayExtent } from './integer-literal.js';
+import { canonicalCppTypeTerm, parseCppTypeTerm } from './template-specialization.js';
 
 export interface CppArityInfo {
   parameterCount?: number;
@@ -768,18 +769,27 @@ function parseTopLevelTemplateArguments(rawType: string): string[] | undefined {
     } else if (ch === '>') {
       if (depth === 0) {
         const finalArg = rawType.slice(argStart, i).trim();
-        if (finalArg.length > 0) args.push(normalizeCppParamType(finalArg));
+        if (finalArg.length > 0) args.push(normalizeCppTemplateArgType(finalArg));
         return args.length > 0 ? args : undefined;
       }
       depth--;
     } else if (ch === ',' && depth === 0) {
       const arg = rawType.slice(argStart, i).trim();
-      if (arg.length > 0) args.push(normalizeCppParamType(arg));
+      if (arg.length > 0) args.push(normalizeCppTemplateArgType(arg));
       argStart = i + 1;
     }
   }
 
   return undefined;
+}
+
+/** Template deduction must retain which pointer level owns each qualifier. */
+export function normalizeCppTemplateArgType(raw: string): string {
+  const trimmed = raw.trim();
+  // Pointer and array layers recurse too, even without a nested template.
+  if (trimmed.length > 512) return trimmed;
+  const term = parseCppTypeTerm(trimmed);
+  return term ? canonicalCppTypeTerm(term) : trimmed;
 }
 
 function findFuncDeclarator(node: SyntaxNode): SyntaxNode | null {

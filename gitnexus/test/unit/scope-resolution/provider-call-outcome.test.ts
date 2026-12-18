@@ -308,6 +308,7 @@ function receiverFixture() {
   const run = (
     resolution: ReceiverMemberResolution,
     dispatch?: ScopeResolver['resolveSelectedMethodImplementation'],
+    resolveDeclaredReceiverMember?: ScopeResolver['resolveDeclaredReceiverMember'],
   ) => {
     emitReceiverBoundCalls(
       graph,
@@ -319,6 +320,7 @@ function receiverFixture() {
         isSuperReceiver: () => false,
         arityCompatibility: () => 'compatible',
         resolveReceiverMember: () => resolution,
+        resolveDeclaredReceiverMember,
         resolveSelectedMethodImplementation: dispatch,
       },
       buildWorkspaceResolutionIndex([parsed]),
@@ -763,6 +765,24 @@ describe('provider call outcomes', () => {
       );
     },
   );
+
+  it('blocks a deleted declared-receiver selection before ordinary member fallback', () => {
+    const f = receiverFixture();
+    const calls = f.run({ kind: 'resolved', definition: f.member }, undefined, (receiver) => {
+      expect(receiver.rawName).toBe('Owner');
+      return { kind: 'resolved', definition: { ...f.member, isDeleted: true } };
+    });
+    expect(calls).toEqual([]);
+    expect(f.handled.has('caller.ts:3:2')).toBe(true);
+    expect(f.outcomes).toContainEqual(
+      expect.objectContaining({
+        kind: 'suppressed',
+        phase: 'receiver-bound-calls',
+        reason: 'selected-callable-deleted',
+        candidateIds: [f.member.nodeId],
+      }),
+    );
+  });
 
   it('preserves the selected declaration while dispatching its signature', () => {
     const f = receiverFixture();
