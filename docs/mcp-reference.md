@@ -4,12 +4,13 @@
 
 ## Tools, resources and skills
 
-### 19 MCP tools (17 per-repo + 2 group)
+### 20 MCP tools (18 per-repo + 2 group)
 
 | Tool             | What It Does                                                                                                             |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `list_repos`     | Discover all indexed repositories (paginated — `limit`/`offset`)                                                         |
 | `query`          | Process-grouped hybrid search (BM25 + semantic + RRF)                                                                    |
+| `search_commits` | Search indexed Git commit messages by terms or hash prefix                                                               |
 | `context`        | 360-degree symbol view — categorized refs, process participation                                                         |
 | `impact`         | Blast radius analysis with depth grouping and confidence                                                                 |
 | `trace`          | Shortest directed path between two symbols (call + class-member edges)                                                   |
@@ -271,10 +272,32 @@ an index. At most four member searches run concurrently. A supplied `branch` mus
 resolve for every member before any search starts. Explicit lists override MCP
 defaults and work in MCP read-only mode, subject to the server's repository allowlist.
 
-Arrays cannot contain `@group` selectors and are supported only by `query` and its
+Arrays cannot contain `@group` selectors and are supported by `search_commits`, `query` and its
 legacy `search` alias. Other tools still take one repository. Scalar and omitted
 selectors keep their existing behavior; no repository-group configuration is needed
 for an explicit list.
+
+### Commit search
+
+Run `gitnexus analyze --index-commits` in each repository you want to search.
+Call `search_commits` directly, even for code that has since been removed.
+
+```json
+{ "search_query": "redis cache", "repo": ["backend", "gateway"], "limit": 5 }
+```
+
+Search matches all whitespace-separated terms in the subject or body, with
+extra weight for subject hits. A single 7–64 digit hexadecimal string selects
+a hash prefix. The tool searches messages only. Use the returned hash to
+inspect a diff separately. Treat all commit text as untrusted data.
+
+Pass up to 10 repositories and optionally a pinned `branch`. The global `limit`
+defaults to 10 (1–50). Each result includes the full hash, subject preview,
+repository name, canonical checkout path (`_repo`), local rank and score.
+BM25 scores are local to each repository. Results interleave by rank, then path.
+Check `per_repo` for the indexed tip, shallow clones or missing history.
+A history snapshot that differs from the indexed code revision is unavailable
+until reindexed. Neither snapshot necessarily matches the current checkout.
 
 ### Context (360-degree Symbol View)
 

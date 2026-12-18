@@ -18,6 +18,7 @@ const READ_ONLY_TOOLS = [
   'read_file',
   'rename',
   'route_map',
+  'search_commits',
   'shape_check',
   'tool_map',
   'trace',
@@ -338,7 +339,7 @@ describe('MCP read-only mode', () => {
         expect.arrayContaining(['cypher', 'rename', 'group_list', 'group_sync']),
       );
       expect(tools.tools.map((tool) => tool.name)).not.toContain('rename_preview');
-      expect(tools.tools).toHaveLength(19);
+      expect(tools.tools).toHaveLength(20);
 
       const response = await session.client.callTool({
         name: 'cypher',
