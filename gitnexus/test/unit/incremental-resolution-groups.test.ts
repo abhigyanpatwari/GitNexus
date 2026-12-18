@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   collectResolutionConfigReadFiles,
   collectResolutionConfigReads,
@@ -9,6 +9,11 @@ import {
   hasResolutionGroups,
 } from '../../src/core/incremental/resolution-groups.js';
 import { VITE_CONFIG_FILES } from '../../src/core/ingestion/languages/typescript/workspace-packages.js';
+
+beforeEach(() => {
+  vi.stubEnv('GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY', undefined);
+});
+afterEach(() => vi.unstubAllEnvs());
 
 describe('incremental resolution groups', () => {
   it('refreshes Java across directories when an unmentioned package type changes or is deleted', () => {
@@ -361,5 +366,42 @@ describe('incremental resolution groups', () => {
         new Set(),
       );
     });
+  });
+});
+
+describe('property-dispatch budget invalidation', () => {
+  it.each([
+    'added.ts',
+    'removed.js',
+    'pkg/deleted.go',
+    'views/deleted.vue',
+    'Rakefile',
+    'nested/Gemfile',
+    'removed/Guardfile',
+    'old/Vagrantfile',
+    'Brewfile',
+  ])('checks current source rows after a change to %s when the budget is enabled', (changed) => {
+    vi.stubEnv('GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY', '5');
+    const sources = [
+      'left.ts',
+      'right.js',
+      'view.vue',
+      'pkg/model.go',
+      'Model.java',
+      'Rakefile',
+      'nested/Gemfile',
+      'Guardfile',
+      'Vagrantfile',
+      'Brewfile',
+      'lib/hooks.rb',
+    ];
+    expect(collectResolutionGroupFiles([changed], [...sources, 'README.md'])).toEqual(
+      new Set(sources),
+    );
+    expect(collectResolutionGroupFiles([], sources)).toEqual(new Set());
+    expect(collectResolutionGroupFiles(['README.md'], sources)).toEqual(new Set());
+    expect(hasResolutionGroups(['left.ts'])).toBe(true);
+    expect(hasResolutionGroups(['Rakefile'])).toBe(true);
+    expect(hasResolutionGroups(['README.md'])).toBe(false);
   });
 });
