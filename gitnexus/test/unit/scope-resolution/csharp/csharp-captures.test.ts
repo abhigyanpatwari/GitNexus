@@ -389,6 +389,13 @@ class Target {
   });
 });
 
+it('preserves a zero constant in a nested C# invocation', () => {
+  emitCsharpScopeCaptures(wrap('Pick(Inner(0));'), 'C.cs');
+  expect(Object.values(collectExtensionFacts('C.cs')?.members.calls ?? {})).toEqual([
+    [{ name: 'Inner', args: ['int'], integers: ['0'] }],
+  ]);
+});
+
 it('keeps named arguments in the C# matcher with their values in written order', () => {
   const captured = emitCsharpScopeCaptures(
     wrap('this.Call(second: "text", first: 3u);'),

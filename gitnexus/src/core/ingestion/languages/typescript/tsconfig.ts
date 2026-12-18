@@ -232,12 +232,18 @@ async function* readProjectConfigs(paths: ReadonlySet<string>, reads: ConfigRead
     yield readCompilerOptions(absPath, 0, reads).then((options) => ({ absPath, options }));
 }
 
-function repoRelativeFileSelection(repoRoot: string, options: ResolvedOptions) {
-  const selection: Pick<ResolvedOptions, 'files' | 'include' | 'exclude'> = {};
+function repoRelativeFileSelection(
+  repoRoot: string,
+  { outDir, declarationDir, ...options }: ResolvedOptions,
+) {
+  // Apply implicit exclusions only after merging the entire extends chain.
+  // An explicit exclude, even [], replaces them. Explicit files still win.
+  const outputs = [outDir, declarationDir].filter((dir) => dir !== undefined);
+  if (outputs.length) options.exclude ??= outputs;
   for (const key of ['files', 'include', 'exclude'] as const) {
-    if (options[key]) selection[key] = options[key].map((entry) => repoRelative(repoRoot, entry));
+    if (options[key]) options[key] = options[key].map((entry) => repoRelative(repoRoot, entry));
   }
-  return selection;
+  return options;
 }
 
 /** Load every tsconfig in the repo, resolving `extends` chains. */
@@ -265,8 +271,10 @@ export async function loadTsconfigIndex(repoRoot: string): Promise<TsconfigIndex
     // package lookups — silently inherited the repo root's aliases instead.
     // An empty scope is the accurate answer for such a file, and only a scope
     // can express it.
-    const selection = repoRelativeFileSelection(repoRoot, options);
-    const { references: declared = [], ...compilerOptions } = options;
+    const { references: declared = [], ...compilerOptions } = repoRelativeFileSelection(
+      repoRoot,
+      options,
+    );
     const targets = declared.filter((target) => {
       const relative = path.relative(repoRoot, target);
       return (
@@ -281,7 +289,6 @@ export async function loadTsconfigIndex(repoRoot: string): Promise<TsconfigIndex
     ranked.push({
       scope: {
         ...compilerOptions,
-        ...selection,
         dir: repoRelative(repoRoot, path.dirname(absPath)),
         baseUrl,
         paths,
@@ -358,6 +365,8 @@ interface ResolvedOptions {
   noResolve?: boolean;
   references?: string[];
   baseUrl?: string;
+  outDir?: string;
+  declarationDir?: string;
   paths?: TsPathMapping[];
   moduleDetection?: string;
   module?: string;
@@ -424,8 +433,8 @@ async function readCompilerOptions(
     for (const key of ['moduleDetection', 'module', 'moduleResolution', 'jsx'] as const) {
       if (typeof opts[key] === 'string') own[key] = opts[key].toLowerCase();
     }
-    if (typeof opts.baseUrl === 'string') {
-      own.baseUrl = path.resolve(dir, opts.baseUrl);
+    for (const key of ['baseUrl', 'outDir', 'declarationDir'] as const) {
+      if (typeof opts[key] === 'string') own[key] = path.resolve(dir, opts[key]);
     }
     if (opts.paths !== null && typeof opts.paths === 'object' && !Array.isArray(opts.paths)) {
       // tsc resolves `paths` targets against the effective `baseUrl` — this

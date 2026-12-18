@@ -45,6 +45,9 @@ calls `Address.save`. An inherited `get(Int)` can also outrank a local `get(Numb
 An unrelated package's `List` leaves the standard `List<User>` intact. Kotlin's
 default `List` also wins over a star import, while a named import can replace it.
 If the only member accepts `Int`, a `String` index can select an extension.
+For a user-defined key, the resolver compares the operand's class with the
+parameter's class in the scope that declares `get`. An import alias can refer
+to the same class. A different class with the same name does not match.
 For `BagList<User>` with `get(Int): T`, the type argument resolves where the
 container type was written. A concrete return resolves where `get` was declared.
 That lookup uses the written import alias when the return type has one.

@@ -1376,7 +1376,7 @@ function invocationResult(node: SyntaxNode, depth: number): ArgumentValue {
   const member = memberExpression(callee, depth, types);
   if (typeof member === 'string') return member;
   const integers = args.map((arg) => integerArgumentConstant(arg.firstNamedChild)?.integer ?? null);
-  return integers.some(Boolean) ? { ...member, integers } : member;
+  return integers.some((value) => value !== null) ? { ...member, integers } : member;
 }
 
 function memberExpression(node: SyntaxNode, depth: number, args?: string[]): ArgumentValue {

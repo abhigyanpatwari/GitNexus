@@ -20,6 +20,9 @@ it.each([
   ['𐐨name', false],
   ['`LogA`', true],
   ['`logA`', false],
+  ['ßite', false],
+  ['`ßite`', false],
+  ['ẞite', true],
   ['', false],
   ['_Type', false],
 ] as const)('checks the first Swift identifier code point in %s', (name, upper) => {

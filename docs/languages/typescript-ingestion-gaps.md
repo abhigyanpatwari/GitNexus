@@ -45,6 +45,9 @@ The [solution fixture](../../gitnexus/test/fixtures/compiler-conformance/typescr
 A solution with an empty `files` or `include` list delegates to its references
 when neither list selects files. Omitting both lists enables the project's
 default recursive selection.
+Without `exclude`, the resolver omits the effective `outDir` and
+`declarationDir` after applying `extends`. An explicit `exclude` replaces
+those defaults. Files listed in `files` still belong to the project.
 An include such as `src/*/entry.ts` matches files one directory below `src`.
 For a dotted directory, `src/v1.0` matches the literal path. Use
 `src/v1.0/**/*` to include descendants. If `tsconfig.json` lives in `v1.0`

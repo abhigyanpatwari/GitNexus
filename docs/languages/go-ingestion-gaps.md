@@ -41,6 +41,9 @@ Run `npm run test:conformance:go` from a built `gitnexus/` checkout.
 The [import fixture](../../gitnexus/test/fixtures/compiler-conformance/go-import-assumed-package-names/) checks the `goimports`
 conventions that map `go-sqlite` to `sqlite` and `nats.go` to `nats` (#4640, #4692).
 An explicit alias takes precedence. Invalid inferred names are discarded.
+The Go oracle counts the two local constructors in `types.go`. The two
+qualified literals in `clients.go` refer to declarations in dependencies
+outside the fixture, so they must not link to the local types.
 The [local name tests](../../gitnexus/tools/compiler-conformance/go/product/function-local-names.ts) compare call targets with
 `go/types` when a sibling file declares a local function with the same name as
 a package function (#4680). [Import visibility tests](../../gitnexus/test/unit/scope-resolution/go/go-package-siblings.test.ts)

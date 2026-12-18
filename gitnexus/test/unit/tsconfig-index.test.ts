@@ -374,6 +374,47 @@ describe('solution-style configs (#4613)', () => {
     );
   });
 
+  it.each([
+    [{}, false, false],
+    [{ include: ['**/*'] }, false, false],
+    [{ exclude: [] }, true, true],
+    [{ exclude: ['src'] }, true, true],
+    [{ files: ['out/gen.ts'] }, true, false],
+  ] as const)('applies implicit output exclusions with %j', async (selection, out, types) => {
+    const index = await loadTsconfigIndex(
+      repo({
+        'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './app.json' }] }),
+        'config/base.json': JSON.stringify({
+          compilerOptions: { outDir: '../out', declaration: true, declarationDir: '../types.v1' },
+        }),
+        'app.json': JSON.stringify({
+          extends: './config/base.json',
+          compilerOptions: { module: 'esnext' },
+          ...selection,
+        }),
+      }),
+    );
+    const selected = (file: string) =>
+      projectTsconfigFor(index, file, sameModuleKind)?.module === 'esnext';
+    expect(selected('out/gen.ts')).toBe(out);
+    expect(selected('types.v1/gen.d.ts')).toBe(types);
+  });
+
+  it('applies the derived output directory after resolving extends', async () => {
+    const index = await loadTsconfigIndex(
+      repo({
+        'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './app.json' }] }),
+        'config/base.json': JSON.stringify({ compilerOptions: { outDir: '../out' } }),
+        'app.json': JSON.stringify({
+          extends: './config/base.json',
+          compilerOptions: { outDir: 'new', module: 'esnext' },
+        }),
+      }),
+    );
+    expect(projectTsconfigFor(index, 'out/gen.ts', sameModuleKind)?.module).toBe('esnext');
+    expect(projectTsconfigFor(index, 'new/gen.ts', sameModuleKind)?.module).toBeUndefined();
+  });
+
   it('keeps the solution config for a file no referenced project includes', async () => {
     const index = await loadTsconfigIndex(repo(viteLayout));
 

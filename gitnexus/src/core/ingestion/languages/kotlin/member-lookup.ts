@@ -456,7 +456,7 @@ function selectReceiverOverloads(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
 ): ReceiverMemberResolution {
-  if (overloads.length < 2) return select(overloads, site);
+  if (overloads.length < 2) return selectApplicableExtension(overloads, site, scopes);
   const strict = overloads.filter((def) => !acceptsNullReceiver(def, scopes));
   if (!strict.length || strict.length === overloads.length)
     return selectApplicableExtension(overloads, site, scopes);
@@ -477,7 +477,10 @@ function selectApplicableExtension(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
 ): ReceiverMemberResolution {
-  const best = select(overloads, site);
+  const best =
+    site.callForm === 'index'
+      ? selectIndexOverloads(overloads, site, scopes)
+      : select(overloads, site);
   if (best.kind !== 'ambiguous') return best;
   const tied = new Set(best.candidateIds);
   const concrete = overloads.filter((def) => tied.has(def.nodeId) && !def.typeParameters?.length);
@@ -769,6 +772,27 @@ function appendIndexOverloads(
   }
 }
 
+// Each get can import its parameter under a different name. Rank the
+// classifier visible to the declaration against the one bound to the key.
+function indexParameterView(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+  const types = def.declaredParameterTypes ?? def.parameterTypes;
+  if (!types?.length) return def;
+  const local =
+    def.declarationRange &&
+    makeScopeId({
+      filePath: def.filePath,
+      range: def.declarationRange,
+      kind: 'Function',
+    });
+  const scope =
+    (local && scopes.scopeTree.getScope(local)?.id) ?? scopes.moduleScopes.get(def.filePath);
+  if (!scope) return def;
+  const declaredParameterTypes = types.map((type) =>
+    type ? argumentIdentity(type, scope, scopes) : type,
+  );
+  return { ...def, declaredParameterTypes };
+}
+
 function selectIndexOverloads(
   methods: readonly SymbolDefinition[],
   site: ReferenceSite,
@@ -776,15 +800,23 @@ function selectIndexOverloads(
 ) {
   if (!site.argumentTypes?.length) return select(methods, site);
   const rank = kotlinCallRank(site);
-  const indexConversionRank = Object.assign((arg: string, parameter: string) => {
-    const ordinary = rank(arg, parameter);
-    if (ordinary !== undefined) return ordinary;
-    const expected = argumentIdentity(parameter, site.inScope, scopes);
-    const actual = arg === 'kotlin.Int' ? 'Int' : arg;
-    if (builtInParents.get(actual)?.includes(expected)) return 4;
-    if (expected === 'Any' && BASIC_TYPES.has(actual)) return 5;
-    return undefined;
-  }, rank);
+  const indexConversionRank = Object.assign(
+    (arg: string, parameter: string) => {
+      const ordinary = rank(arg, parameter);
+      if (ordinary !== undefined) return ordinary;
+      const actual = arg === 'kotlin.Int' ? 'Int' : arg;
+      if (builtInParents.get(actual)?.includes(parameter)) return 4;
+      if (parameter === 'Any' && BASIC_TYPES.has(actual)) return 5;
+      return undefined;
+    },
+    rank,
+    {
+      variadicOverloads(candidates: readonly SymbolDefinition[], args: readonly string[]) {
+        const views = rank.variadicOverloads?.(candidates, args) ?? candidates;
+        return views.map((def) => indexParameterView(def, scopes));
+      },
+    },
+  );
   return select(methods, site, indexConversionRank);
 }
 

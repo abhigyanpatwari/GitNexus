@@ -182,3 +182,52 @@ it('tries an applicable extension when the only member get rejects the operand',
     ['member', 'Method:Main.kt:User.save#0'],
   ]);
 });
+
+const customKeys = useFixture(
+  'kotlin-class-index-operand',
+  {
+    'keys/Token.kt': `package keys
+class Token
+`,
+    'store/Items.kt': `package store
+import keys.Token as Key
+class User { fun save() {} }
+class Message { fun save() {} }
+class Single { operator fun get(index: Key): User = User() }
+class Items {
+    operator fun get(index: Key): User = User()
+    operator fun get(index: String): Message = Message()
+}
+class Shelf
+operator fun Shelf.get(index: Key): User = User()
+`,
+    'client/Use.kt': `package client
+import keys.Token
+import store.Single
+import store.Items
+import store.Shelf
+import store.get
+fun single(items: Single, key: Token) = items[key].save()
+fun overloaded(items: Items, key: Token) = items[key].save()
+fun stringKey(items: Items) = items["name"].save()
+fun extension(items: Shelf, key: Token) = items[key].save()
+`,
+    'client/Other.kt': `package client
+import store.Single
+class Key
+fun wrongType(items: Single, key: Key) = items[key].save()
+`,
+  },
+  { workerPoolSize: 1, skipGraphPhases: true },
+);
+
+it('compares index classifiers in the operand and operator declaration scopes', () => {
+  const calls = getRelationships(customKeys(), 'CALLS').filter((edge) => edge.target === 'save');
+  calls.sort((a, b) => a.source.localeCompare(b.source));
+  expect(calls.map((edge) => [edge.source, edge.rel.targetId])).toEqual([
+    ['extension', 'Method:store/Items.kt:User.save#0'],
+    ['overloaded', 'Method:store/Items.kt:User.save#0'],
+    ['single', 'Method:store/Items.kt:User.save#0'],
+    ['stringKey', 'Method:store/Items.kt:Message.save#0'],
+  ]);
+});

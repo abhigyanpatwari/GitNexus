@@ -43,7 +43,8 @@ The [delegate tests](../../gitnexus/tools/compiler-conformance/csharp/test/resol
 The [conversion tests](../../gitnexus/tools/compiler-conformance/csharp/test/resolution/csharp-call-conversions.test.ts) check signed constants (#4651).
 `Bar(-1)` fits the instance method’s `sbyte` parameter. `Bar(-200)` and
 `Bar(-0xC8)` select the `int` extension method, including when parentheses
-surround the decimal value.
+surround the decimal value. The [capture tests](../../gitnexus/test/unit/scope-resolution/csharp/csharp-captures.test.ts)
+check that a nested call such as `Pick(Inner(0))` retains the zero as text.
 
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/csharp/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/csharp/scope-resolver.ts).

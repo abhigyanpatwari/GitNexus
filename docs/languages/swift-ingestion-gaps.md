@@ -79,6 +79,9 @@ method with different labels does not compete. Multiple visible owners with
 matching labels or ambiguous type names can still prevent selection.
 The [top-level overload tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-top-level-overloads.test.ts) distinguish uppercase functions from
 initializers and check argument labels across files.
+The [identifier tests](../../gitnexus/test/unit/scope-resolution/swift/overload-type-facts.test.ts)
+check the first Unicode code point, including lowercase `ß`, uppercase `ẞ`
+and backtick-escaped names.
 The [callback tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/callable-value-flow.test.ts) cover a copied function passed to `invoke`.
 
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/swift/).
