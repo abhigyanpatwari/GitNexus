@@ -109,6 +109,57 @@ describe('Go package siblings', () => {
         ?.map((b) => b.def.nodeId),
     ).toEqual(['a-foo']);
   });
+
+  it('imports package declarations even when a receiver method has the same name', () => {
+    const source = `package pkg
+type Box struct { Size int }
+type Opener interface { CanOpen() }
+func (Box) Open() {}
+func (*Box) Shared() {}
+func Shared() {}
+`;
+    const target = extractParsedFile(goProvider, source, 'pkg/a.go');
+    if (!target) throw new Error('pkg/a.go did not parse');
+    const expected = ['Box', 'Opener', 'Shared'];
+    const exported = goScopeResolver.moduleExports?.(target);
+    expect([...(exported?.keys() ?? [])].sort()).toEqual(expected);
+    expect(exported?.get('Shared')?.type).toBe('Function');
+    expect(
+      [...(goScopeResolver.expandsWildcardTo?.(target.moduleScope, [target]) ?? [])].sort(),
+    ).toEqual(expected);
+
+    const caller = parsed('app/use.go', 'module:app');
+    const bindings = target.scopes.find((scope) => scope.id === target.moduleScope)?.bindings;
+    const indexes = {
+      moduleScopes: { byFilePath: new Map([[target.filePath, target.moduleScope]]) },
+      imports: createEagerImportVisibility(
+        new Map([
+          [
+            caller.moduleScope,
+            [
+              {
+                kind: 'wildcard-expanded',
+                targetFile: target.filePath,
+                localName: 'Shared',
+                targetExportedName: 'Shared',
+              },
+            ],
+          ],
+        ]),
+      ),
+      bindings: new Map([[target.moduleScope, bindings]]),
+      bindingAugmentations: new Map(),
+    } as unknown as ScopeResolutionIndexes;
+    populateGoPackageSiblings([caller, target], indexes, {
+      fileContents: new Map([
+        [target.filePath, source],
+        [caller.filePath, 'package app\nimport . "pkg"\n'],
+      ]),
+    });
+    const imported = indexes.bindingAugmentations.get(caller.moduleScope);
+    expect([...(imported?.keys() ?? [])].sort()).toEqual(expected);
+    expect(imported?.get('Shared')?.map(({ def }) => def.type)).toEqual(['Function']);
+  });
 });
 
 describe('names declared inside a Go function', () => {

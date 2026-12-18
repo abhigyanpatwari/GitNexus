@@ -44,7 +44,13 @@ describe.skipIf(!swiftAvailable)(
   () => {
     const result = useFixture(
       'swift-inherited-overloads',
-      { 'Types.swift': TYPES, 'Callers.swift': CALLERS },
+      {
+        'Types.swift': TYPES,
+        'Callers.swift': CALLERS,
+        'Use.swift': `func onReceiver(_ chooser: Chooser) -> Int { chooser.choose("x") }
+func onOverride(_ chooser: Chooser) -> Int { chooser.pick(1) }
+`,
+      },
       { skipGraphPhases: true },
     );
 
@@ -84,11 +90,20 @@ describe.skipIf(!swiftAvailable)(
       expect(candidateIds.some((id) => id.startsWith('def:Types.swift#9:'))).toBe(true);
     });
 
-    it('keeps an override as the target of a call with its base method signature', () => {
-      expect(callTargetsFrom('overridden')).toEqual(['Types.swift:pick']);
-      const target = getRelationships(result(), 'CALLS').find(
-        (edge) => edge.source === 'overridden',
-      )?.rel.targetId;
+    it('keeps the inherited String overload in contention on an explicit receiver', () => {
+      expect(callTargetsFrom('onReceiver')).toEqual([]);
+      const outcome = getResolutionOutcomes(result()).find(
+        (o) => o.name === 'choose' && o.filePath === 'Use.swift',
+      );
+      const candidates = outcome?.kind === 'suppressed' ? outcome.candidateIds : [];
+      expect(candidates.some((id) => id.startsWith('def:Types.swift#2:'))).toBe(true);
+      expect(candidates.some((id) => id.startsWith('def:Types.swift#7:'))).toBe(true);
+    });
+
+    it.each(['overridden', 'onOverride'])('keeps the override as the target in %s', (caller) => {
+      expect(callTargetsFrom(caller)).toEqual(['Types.swift:pick']);
+      const target = getRelationships(result(), 'CALLS').find((edge) => edge.source === caller)?.rel
+        .targetId;
       expect(target).toContain('Chooser.pick');
     });
   },

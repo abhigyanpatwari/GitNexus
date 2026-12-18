@@ -44,8 +44,10 @@ An explicit alias takes precedence. Invalid inferred names are discarded.
 The [local name tests](../../gitnexus/tools/compiler-conformance/go/product/function-local-names.ts) compare call targets with
 `go/types` when a sibling file declares a local function with the same name as
 a package function (#4680). [Import visibility tests](../../gitnexus/test/unit/scope-resolution/go/go-package-siblings.test.ts)
-keep unexported names available to package siblings. Dot imports require a
-Unicode uppercase initial and exclude names declared inside functions.
+keep unexported names available to package siblings. Qualified and dot imports
+expose package declarations with a Unicode uppercase initial. Receiver methods,
+interface methods, fields and function locals stay out of the package namespace,
+even when a method shares a name with a package function.
 The [callback tests](../../gitnexus/tools/compiler-conformance/go/test/resolution/callable-value-flow.test.ts) check method parameters
 and multi-value assignments by position.
 

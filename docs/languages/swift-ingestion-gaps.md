@@ -69,8 +69,9 @@ Run `npm run test:conformance:swift` from a built `gitnexus/` checkout.
 The [label fixture](../../gitnexus/test/fixtures/compiler-conformance/swift-inherited-labels/) checks that `step(base:)` reaches
 the parent and `step(child:)` reaches the child in both type bodies and extensions
 (#4664). In the [inherited overload tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-inherited-overloads.test.ts),
-an unqualified call to `choose` stays ambiguous when the resolver lacks the
-argument types to distinguish an inherited `String` parameter from a local `Any`.
+both `choose("x")` and `chooser.choose("x")` stay ambiguous when the resolver
+lacks the argument types to distinguish an inherited `String` parameter from
+a local `Any`. When the labels and parameter types match, the override wins.
 
 For [member calls with matching labels and arity](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-overload-argument-types.test.ts),
 written argument types can identify one visible overload (#4688). An inherited

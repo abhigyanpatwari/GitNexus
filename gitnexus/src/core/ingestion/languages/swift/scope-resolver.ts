@@ -640,47 +640,41 @@ const resolveSwiftLabeledMember: NonNullable<ScopeResolver['resolveReceiverMembe
   if (!caller) return;
   const labels = swiftArgumentLabels(indexes, caller.filePath, site.atRange);
   if (!labels) return;
-  const rejected: string[] = [];
   const hierarchy = new Set([owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]);
-  const matchesCall = (def: SymbolDefinition) =>
-    swiftLabelsMatch(indexes, def, labels) &&
-    swiftCallableAccess(caller.filePath, def, indexes) !== false;
-  // Only viable candidates on another owner require full hierarchy ranking.
-  // Keep the other declarations for the type evidence completeness check.
-  const resolveOverloads = (
-    id: string,
-    declared: readonly SymbolDefinition[],
-    candidates: readonly SymbolDefinition[],
-  ): ReceiverMemberResolution => {
-    const others = [...hierarchy].flatMap((other) =>
-      other === id ? [] : model.methods.lookupAllByOwner(other, name),
-    );
-    const competing = others.some((def) => !exclude?.(def) && matchesCall(def));
-    if (!competing) {
-      const selected = selectSwiftOverloadByWrittenTypes(
-        owner,
-        { candidates, declared, inaccessible: others },
-        site,
-        caller,
-        labels,
-        indexes,
-      );
-      if (selected) return { kind: 'resolved', definition: selected };
-    }
-    return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
-  };
+  const levels: SymbolDefinition[][] = [];
+  const inaccessible: SymbolDefinition[] = [];
+  const rejected: string[] = [];
+  let declared: readonly SymbolDefinition[] = [];
   for (const id of hierarchy) {
-    const declared = model.methods.lookupAllByOwner(id, name);
-    const methods = declared.filter((def) => !exclude?.(def));
-    if (!methods.length) continue;
-    const matches = methods.filter(matchesCall);
-    const candidates = narrowOverloadCandidates(matches, site.arity, site.argumentTypes, {
-      argumentTypeClasses: site.argumentTypeClasses,
-    });
-    if (candidates.length === 1) return { kind: 'resolved', definition: candidates[0] };
-    if (candidates.length > 1) return resolveOverloads(id, declared, candidates);
+    const local = model.methods.lookupAllByOwner(id, name);
+    if (!local.length) continue;
+    const methods = local.filter((def) => !exclude?.(def));
+    const matches = methods.filter(
+      (def) =>
+        swiftLabelsMatch(indexes, def, labels) &&
+        swiftCallableAccess(caller.filePath, def, indexes) !== false,
+    );
+    if (matches.length) {
+      levels.push(matches);
+      declared = local;
+    } else {
+      inaccessible.push(...local);
+    }
     rejected.push(...methods.map((def) => def.nodeId));
   }
+  // Even one matching method on the receiver can compete with an inherited
+  // overload. Written type evidence is complete only for a single owner.
+  const result = resolveAcrossSwiftLevels(site, indexes, levels, true, (candidates) =>
+    selectSwiftOverloadByWrittenTypes(
+      owner,
+      { candidates, declared, inaccessible },
+      site,
+      caller,
+      labels,
+      indexes,
+    ),
+  );
+  if (result) return result;
   if (rejected.length) return { kind: 'inapplicable', candidateIds: rejected };
 };
 
@@ -851,13 +845,15 @@ function swiftExtensionLevels(
  * unknown, instead of resolving to the nearer `Any` overload.
  *
  * When no inherited candidate competes, the nearest level answers only if
- * `answersNearest`.
+ * `answersNearest`. Only a single matching level can use the written-type
+ * selector, which requires all candidates to belong to one owner.
  */
 function resolveAcrossSwiftLevels(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
   levels: readonly (readonly SymbolDefinition[])[],
   answersNearest: boolean,
+  selectOnOneLevel?: (candidates: readonly SymbolDefinition[]) => SymbolDefinition | undefined,
 ): ReceiverMemberResolution | undefined {
   const nearest = levels[0] ?? [];
   const overloadSet = [...nearest];
@@ -873,6 +869,8 @@ function resolveAcrossSwiftLevels(
     argumentTypeClasses: site.argumentTypeClasses,
   });
   if (candidates.length > 1) {
+    const selected = levels.length === 1 ? selectOnOneLevel?.(candidates) : undefined;
+    if (selected) return { kind: 'resolved', definition: selected };
     return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
   }
   const definition = candidates[0];

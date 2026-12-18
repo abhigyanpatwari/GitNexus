@@ -42,6 +42,9 @@ Run `npm run test:conformance:typescript` from a built `gitnexus/` checkout.
 
 The [solution fixture](../../gitnexus/test/fixtures/compiler-conformance/typescript-solution-sibling-projects/) checks that
 `@/lib/format` uses the project that includes the importing file (#4617).
+A solution with an empty `files` or `include` list delegates to its references
+when neither list selects files. Omitting both lists enables the project's
+default recursive selection.
 An include such as `src/*/entry.ts` matches files one directory below `src`.
 For a dotted directory, `src/v1.0` matches the literal path. Use
 `src/v1.0/**/*` to include descendants. If `tsconfig.json` lives in `v1.0`

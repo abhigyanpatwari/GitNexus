@@ -327,7 +327,9 @@ function registerSolutionProjects(
   const scopeByPath = new Map(ranked.map((entry) => [entry.path, entry.scope]));
   const solutionMembers = new Map<TsconfigScope, readonly TsconfigScope[]>();
   for (const entry of ranked) {
-    if (entry.scope.files?.length !== 0 || entry.scope.include) continue;
+    const { files, include } = entry.scope;
+    // Omitting both selects **/*. An explicit empty list disables that default.
+    if ((!files && !include) || files?.length || include?.length) continue;
     const members = (references.get(entry.path) ?? []).flatMap((target) => {
       const member = scopeByPath.get(target);
       return member && member !== entry.scope ? [member] : [];

@@ -293,11 +293,9 @@ describe('solution-style configs (#4613)', () => {
   // files: tsserver opens a file in the referenced project that includes it.
   // The nearest-config rule must not hand the file to the empty solution when
   // that project sits in the same directory (the Vite default layout).
+  const references = [{ path: './tsconfig.app.json' }, { path: './tsconfig.node.json' }];
   const viteLayout = {
-    'tsconfig.json': JSON.stringify({
-      files: [],
-      references: [{ path: './tsconfig.app.json' }, { path: './tsconfig.node.json' }],
-    }),
+    'tsconfig.json': JSON.stringify({ files: [], references }),
     'tsconfig.app.json': JSON.stringify({
       compilerOptions: { module: 'esnext', paths: { '@/*': ['./src/*'] } },
       include: ['src'],
@@ -308,16 +306,24 @@ describe('solution-style configs (#4613)', () => {
     }),
   };
 
-  it('governs a file by the same-directory referenced project that includes it', async () => {
-    const index = await loadTsconfigIndex(repo(viteLayout));
+  it.each([{ files: [] }, { include: [] }, { files: [], include: [] }])(
+    'delegates the explicit empty selection %j to referenced projects',
+    async (selection) => {
+      const index = await loadTsconfigIndex(
+        repo({
+          ...viteLayout,
+          'tsconfig.json': JSON.stringify({ ...selection, references }),
+        }),
+      );
 
-    const app = projectTsconfigFor(index, 'src/components/Panel.tsx', sameResolutionOptions);
-    expect(app?.paths.map((mapping) => mapping.pattern)).toEqual(['@/*']);
-    expect(app?.module).toBe('esnext');
-    expect(projectTsconfigFor(index, 'vite.config.ts', sameResolutionOptions)?.module).toBe(
-      'nodenext',
-    );
-  });
+      const app = projectTsconfigFor(index, 'src/components/Panel.tsx', sameResolutionOptions);
+      expect(app?.paths.map((mapping) => mapping.pattern)).toEqual(['@/*']);
+      expect(app?.module).toBe('esnext');
+      expect(projectTsconfigFor(index, 'vite.config.ts', sameResolutionOptions)?.module).toBe(
+        'nodenext',
+      );
+    },
+  );
 
   it('matches an explicit filename below a wildcard directory in a referenced project', async () => {
     const index = await loadTsconfigIndex(
@@ -478,12 +484,17 @@ describe('solution-style configs (#4613)', () => {
     ).toEqual(['@/*']);
   });
 
-  it('leaves a tsconfig.json that selects files itself in charge', async () => {
+  it.each([
+    {},
+    { include: ['src'] },
+    { files: [], include: ['src'] },
+    { files: ['src/main.ts'], include: [] },
+  ])('keeps a config that selects files itself in charge for %j', async (selection) => {
     const index = await loadTsconfigIndex(
       repo({
         'tsconfig.json': JSON.stringify({
           compilerOptions: { baseUrl: '.', paths: { '@root/*': ['src/*'] } },
-          include: ['src'],
+          ...selection,
           references: [{ path: './tsconfig.app.json' }],
         }),
         'tsconfig.app.json': JSON.stringify({
