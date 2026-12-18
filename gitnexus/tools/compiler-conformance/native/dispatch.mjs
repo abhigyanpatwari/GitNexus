@@ -3,9 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bundledParseWorker } from '../bundled-worker.mjs';
 import { compilerPath } from '../toolchain.mjs';
-import { graphReport } from './graph.mjs';
+import { workerGraphReport } from './graph.mjs';
 import { checkProjects, checkReports, readProjects } from './projects.mjs';
 import { compilerReport } from './report.mjs';
 
@@ -16,7 +15,7 @@ function dispatchReport(project, trace, { runtime, file, declaration, invocation
   const definitions = new Map();
   const callers = new Map();
   for (const [index, text] of lines.entries()) {
-    const match = declaration.exec(text);
+    const match = text.match(declaration);
     if (!match) continue;
     const name = match[1];
     const line = index + 1;
@@ -29,7 +28,7 @@ function dispatchReport(project, trace, { runtime, file, declaration, invocation
     assert.match(row, /^\w+\t\d+\t\d+\t\d+$/, 'Invalid ' + runtime + ' trace row');
     const [name, line, caller, target] = row.split('\t');
     const text = lines[Number(line) - 1];
-    assert.equal(invocation.exec(text)?.[1], name, 'Unexpected call at ' + file + ':' + line);
+    assert.equal(text?.match(invocation)?.[1], name, 'Unexpected call at ' + file + ':' + line);
     return {
       file,
       name,
@@ -92,9 +91,11 @@ export async function compareRuntimeProjects(providerUrl, config) {
       });
       const reference = dispatchReport(project, trace, config);
       assert.throws(() => dispatchReport(project, trace.repeat(2), config), /runtime observations/);
+      const invalidLine = trace.replace(/\t\d+\t/, '\t0\t');
+      assert.throws(() => dispatchReport(project, invalidLine, config), /Unexpected call at/);
       verifyDispatchControls(project, reference);
       return reference;
     },
-    (root, names, files) => graphReport(root, names, files, bundledParseWorker),
+    workerGraphReport,
   );
 }

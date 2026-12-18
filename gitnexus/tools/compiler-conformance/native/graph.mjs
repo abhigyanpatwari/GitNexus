@@ -101,11 +101,24 @@ function publishedCalls(graph, names) {
 
 const callableLabels = new Set(['Method', 'Function', 'Constructor']);
 
-export async function graphReport(root, names, files, parseWorkerUrl) {
+export async function graphReport(root, names) {
+  return collectGraphReport(root, names);
+}
+
+export async function workerGraphReport(root, names, files) {
+  // Only the runtime dispatch checks require the packaged worker.
+  const { bundledParseWorker } = await import('../bundled-worker.mjs');
+  return collectGraphReport(root, names, {
+    parseWorkerUrl: bundledParseWorker,
+    fileCount: files.length,
+  });
+}
+
+async function collectGraphReport(root, names, worker) {
   const observations = [];
   const publications = new Map();
   const result = await runPipelineFromRepo(root, () => {}, {
-    ...(parseWorkerUrl && { parseWorkerUrl, workerPoolSize: 1 }),
+    ...(worker && { parseWorkerUrl: worker.parseWorkerUrl, workerPoolSize: 1 }),
     onScopeResolved(observation) {
       observations.push(observation);
     },
@@ -115,9 +128,9 @@ export async function graphReport(root, names, files, parseWorkerUrl) {
       publications.get(key).add(targetId);
     },
   });
-  if (parseWorkerUrl) {
+  if (worker) {
     assert.equal(result.usedWorkerPool, true);
-    assert.equal(result.reparsedFileCount, files.length);
+    assert.equal(result.reparsedFileCount, worker.fileCount);
     assert.deepEqual(result.scopeExtractionFailures, []);
     assert.equal(result.unavailableScopeLanguageFiles, 0);
   }
