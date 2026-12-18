@@ -32,6 +32,7 @@ export interface AnalyzeOptions {
   /** Commander negated flag: false only when --no-parse-cache is passed. */
   parseCache?: boolean;
   repairFts?: boolean;
+  indexCommits?: boolean;
   skipFts?: boolean;
   /**
    * Embedding generation toggle. Commander parses `--embeddings [limit]` as:

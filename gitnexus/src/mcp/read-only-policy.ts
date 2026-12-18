@@ -5,6 +5,7 @@ type GitNexusTool = (typeof GITNEXUS_TOOLS)[number];
 export const MCP_READ_ONLY_TOOLS = new Set([
   'list_repos',
   'query',
+  'search_commits',
   'context',
   'read_file',
   'grep',
@@ -136,7 +137,7 @@ export function toolForReadOnlyMcp(tool: GitNexusTool, readOnly: boolean): GitNe
     properties.repo = {
       ...repo,
       description:
-        tool.name === 'query'
+        tool.name === 'query' || tool.name === 'search_commits'
           ? 'Indexed repository name or path, or a list of repositories. Group-mode values beginning with @ are unavailable in MCP read-only mode.'
           : 'Indexed repository name or path. Group-mode values beginning with @ are unavailable in MCP read-only mode.',
     };
