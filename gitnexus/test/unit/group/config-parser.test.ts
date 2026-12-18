@@ -323,3 +323,26 @@ links:
     expect(() => parseGroupConfig(yaml)).toThrow(/nonexistent/i);
   });
 });
+
+it.each([
+  '[]',
+  '{outside/server.ts: "https://events.example"}',
+  '{hr/hiring/backend/./src/server.ts: "https://events.example"}',
+  '{hr/hiring/backend//src/server.ts: "https://events.example"}',
+  '{hr/hiring/backend/src/: "https://events.example"}',
+  '{hr/hiring/backend/../relay/server.ts: "https://events.example"}',
+  '{hr/hiring/backend/server.ts: "https://events.example/private"}',
+  '{hr/hiring/backend/a.ts: "https://events.example", hr/hiring/backend/b.ts: "https://events.example"}',
+])('rejects ambiguous or invalid Socket.IO server mappings: %s', (mapping) => {
+  expect(() => parseGroupConfig(VALID_YAML + '\nsocketio_servers: ' + mapping)).toThrow(
+    /socketio_servers|Socket.IO server origin/,
+  );
+});
+
+it('preserves valid Socket.IO server paths containing dots', () => {
+  const file = 'hr/hiring/backend/src/server.prod.ts';
+  const config = parseGroupConfig(
+    VALID_YAML + '\nsocketio_servers:\n  ' + file + ': https://events.example',
+  );
+  expect(config.socketio_servers).toEqual({ [file]: 'https://events.example' });
+});

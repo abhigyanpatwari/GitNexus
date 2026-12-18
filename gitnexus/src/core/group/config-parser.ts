@@ -35,6 +35,7 @@ const DEFAULT_DETECT = {
   grpc: true,
   thrift: true,
   topics: true,
+  socketio: false,
   includes: false,
   workspace_deps: false,
 };
@@ -43,6 +44,48 @@ const DEFAULT_MATCHING = {
   exclude_links_paths: [] as string[],
   exclude_links_param_only_paths: false,
 };
+
+function parseDetect(rawDetect: unknown) {
+  if (
+    rawDetect !== undefined &&
+    (!rawDetect || typeof rawDetect !== 'object' || Array.isArray(rawDetect))
+  ) {
+    throw new Error('detect must be a mapping of boolean flags');
+  }
+  for (const [key, value] of Object.entries((rawDetect as Record<string, unknown>) || {})) {
+    if (key in DEFAULT_DETECT && typeof value !== 'boolean') {
+      throw new Error(`detect.${key} must be true or false`);
+    }
+  }
+  return { ...DEFAULT_DETECT, ...(rawDetect as object) };
+}
+
+function parseServerOrigins(input: unknown, repos: Record<string, string>) {
+  const servers: Record<string, string> = {};
+
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('socketio_servers must map server source files to HTTP(S) origins');
+  }
+  for (const [file, value] of Object.entries(input)) {
+    const url = typeof value === 'string' && URL.canParse(value) ? new URL(value) : null;
+    if (
+      !url ||
+      !['https:', 'http:'].includes(url.protocol) ||
+      url.origin !== value ||
+      file.split('/').some((part) => part === '' || part === '.' || part === '..') ||
+      !Object.keys(repos).some((repo) => file.startsWith(repo + '/'))
+    ) {
+      throw new Error(
+        `Invalid socketio_servers entry for ${file}: expected a member/file and canonical HTTP(S) origin`,
+      );
+    }
+    if (Object.values(servers).includes(url.origin))
+      throw new Error(`Duplicate Socket.IO server origin: ${url.origin}`);
+    servers[file] = url.origin;
+  }
+
+  return servers;
+}
 
 export function parseGroupConfig(yamlContent: string): GroupConfig {
   const raw = yaml.load(yamlContent, { schema: yaml.JSON_SCHEMA }) as Record<string, unknown>;
@@ -105,23 +148,14 @@ export function parseGroupConfig(yamlContent: string): GroupConfig {
     };
   });
 
-  const rawDetect = raw.detect;
-  if (
-    rawDetect !== undefined &&
-    (!rawDetect || typeof rawDetect !== 'object' || Array.isArray(rawDetect))
-  ) {
-    throw new Error('detect must be a mapping of boolean flags');
-  }
-  for (const [key, value] of Object.entries((rawDetect as Record<string, unknown>) || {})) {
-    if (key in DEFAULT_DETECT && typeof value !== 'boolean') {
-      throw new Error(`detect.${key} must be true or false`);
-    }
-  }
-  const detect = { ...DEFAULT_DETECT, ...((rawDetect as object) || {}) };
+  const detect = parseDetect(raw.detect);
   const matching = { ...DEFAULT_MATCHING, ...((raw.matching as object) || {}) };
   const packages = (raw.packages as Record<string, Record<string, string>>) || {};
 
   return {
+    ...(raw.socketio_servers === undefined
+      ? {}
+      : { socketio_servers: parseServerOrigins(raw.socketio_servers, repos) }),
     version: 1,
     name: raw.name as string,
     description: (raw.description as string) || '',

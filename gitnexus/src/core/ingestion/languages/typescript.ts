@@ -6,6 +6,7 @@
  * queries (TypeScript grammar has interface/type nodes), and language ID.
  */
 
+import { findTypeScriptEndpoints } from './typescript/socketio.js';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { isBuiltin } from 'node:module';
 import type Parser from 'tree-sitter';
@@ -628,6 +629,7 @@ const httpExtraction = {
 };
 
 export const typescriptProvider = defineLanguage({
+  socketIoEndpoints: findTypeScriptEndpoints,
   id: SupportedLanguages.TypeScript,
   rename: typescriptRenameProvider,
   extensions: ['.ts', '.tsx', '.mts', '.cts'],
@@ -741,6 +743,7 @@ export const typescriptProvider = defineLanguage({
 });
 
 export const javascriptProvider = defineLanguage({
+  socketIoEndpoints: findTypeScriptEndpoints,
   id: SupportedLanguages.JavaScript,
   rename: typescriptRenameProvider,
   extensions: ['.js', '.jsx', '.mjs', '.cjs'],
