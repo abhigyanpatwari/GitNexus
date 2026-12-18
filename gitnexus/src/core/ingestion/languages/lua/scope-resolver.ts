@@ -32,6 +32,7 @@ import {
   clearLuaHeritageFacts,
   type LuaCaptureSideChannel,
   type LuaCallableAlias,
+  type LuaMethodOwnerPair,
 } from './capture-side-channel.js';
 
 const LUA_EXTENSIONS = ['.lua', '/init.lua'] as const;
@@ -46,6 +47,16 @@ function isLuaMethodNamed(def: SymbolDefinition, method: string): boolean {
   return def.qualifiedName === method || def.qualifiedName?.endsWith(`.${method}`) === true;
 }
 
+function matchesLuaMethodOwnerDef(def: SymbolDefinition, pair: LuaMethodOwnerPair): boolean {
+  if (def.type !== 'Method' || !isLuaMethodNamed(def, pair.method)) return false;
+  // `parsed.localDefs` carries scope definition IDs with the 1-based capture
+  // line and 0-based column, while the side-channel row/col are tree-sitter's
+  // 0-based coordinates. Matching both prevents same-line collisions.
+  const pos = definitionIdPosition(def.nodeId, def.filePath);
+  if (pos === undefined || pos.line !== pair.defRow + 1) return false;
+  return pair.defCol === undefined || pos.column === pair.defCol;
+}
+
 function populateLuaOwners(parsed: ParsedFile): void {
   const channel = parsed.captureSideChannel as LuaCaptureSideChannel | undefined;
   if (channel?.kind === 'lua') {
@@ -55,16 +66,7 @@ function populateLuaOwners(parsed: ParsedFile): void {
         .map((def) => [def.qualifiedName ?? '', def]),
     );
     for (const pair of channel.methodOwners) {
-      const method = parsed.localDefs.find(
-        (def) =>
-          def.type === 'Method' &&
-          isLuaMethodNamed(def, pair.method) &&
-          // `parsed.localDefs` carries scope definition IDs with the
-          // 1-based capture line, while the side-channel row is tree-sitter's
-          // 0-based row. Parse the definition ID instead of relying on a
-          // substring that could be confused with a callable suffix.
-          definitionIdPosition(def.nodeId, def.filePath)?.line === pair.defRow + 1,
-      );
+      const method = parsed.localDefs.find((def) => matchesLuaMethodOwnerDef(def, pair));
       const owner = classes.get(pair.owner);
       if (method !== undefined && owner !== undefined) method.ownerId = owner.nodeId;
     }
@@ -128,11 +130,7 @@ function resolveLuaExportedModuleMember(
     for (const pair of channel.methodOwners) {
       if (pair.method !== memberName || !returnedTables.has(pair.owner)) continue;
       for (const def of target.localDefs) {
-        if (
-          def.type === 'Method' &&
-          isLuaMethodNamed(def, pair.method) &&
-          definitionIdPosition(def.nodeId, def.filePath)?.line === pair.defRow + 1
-        ) {
+        if (matchesLuaMethodOwnerDef(def, pair)) {
           pushUnique(def);
         }
       }
@@ -236,11 +234,7 @@ function resolveLuaCallableAlias(
     for (const pair of channel.methodOwners) {
       if (pair.owner !== receiver || pair.method !== member) continue;
       for (const def of currentParsed.localDefs) {
-        if (
-          def.type === 'Method' &&
-          isLuaMethodNamed(def, pair.method) &&
-          definitionIdPosition(def.nodeId, def.filePath)?.line === pair.defRow + 1
-        ) {
+        if (matchesLuaMethodOwnerDef(def, pair)) {
           owned.push(def);
         }
       }

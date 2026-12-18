@@ -112,6 +112,24 @@ return ({ in_table = (in_table), M = M })
 `);
     expect(luaExportChecker(findIdentifier(tree2.rootNode, 'in_table'), 'in_table')).toBe(true);
     expect(luaExportChecker(findIdentifier(tree2.rootNode, 'member'), 'member')).toBe(true);
+
+    const tree3 = parseLua(`
+local function guarded_export() end
+local function inner_only()
+  local function hidden() end
+  return hidden
+end
+if enabled then
+  return guarded_export
+end
+`);
+    expect(
+      luaExportChecker(findIdentifier(tree3.rootNode, 'guarded_export'), 'guarded_export'),
+    ).toBe(true);
+    expect(luaExportChecker(findIdentifier(tree3.rootNode, 'hidden'), 'hidden')).toBe(false);
+    expect(luaExportChecker(findIdentifier(tree3.rootNode, 'inner_only'), 'inner_only')).toBe(
+      false,
+    );
   });
 
   it('exercises luaProvider.shouldSkipDefinitionCapture on aligned and cross-paired class declarations', () => {
@@ -213,10 +231,10 @@ return { ["pub\\x43"] = Bar, bare = kept }
     if idx == 2 then goto done end
   end
   ::done::
-  local t = { key = param }
+  local t = { key = param, [param] = 1 }
   -- comment mentioning helper
   local s = "helper"
-  return t.key, obj:method()
+  return t.key, t[param], obj:method()
 end
 local function run()
   return helper(1)
@@ -232,6 +250,7 @@ end
     expect(byName('done').every((o) => o.role === 'unrelated')).toBe(true);
     expect(byName('key').some((o) => o.role === 'unrelated')).toBe(true);
     expect(byName('param').some((o) => o.role === 'binding')).toBe(true);
+    expect(byName('param').filter((o) => o.role === 'name')).toHaveLength(3); // value, [param], t[param]
     expect(byName('idx').some((o) => o.role === 'binding')).toBe(true);
     expect(byName('helper')).toHaveLength(2); // decl + call, NOT comment or string
     expect(byName('key').every((o) => o.referenceSite === undefined)).toBe(true);

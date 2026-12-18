@@ -166,7 +166,6 @@ function collectLuaImportCaptures(root: Parser.SyntaxNode): readonly CaptureMatc
       const source = requireStringNode(node);
       if (source !== undefined) {
         out.push(importCapture(node, source));
-        return;
       }
     }
 
@@ -275,10 +274,25 @@ function collectLuaMiddleclassCaptures(root: Parser.SyntaxNode): readonly Captur
   return out;
 }
 
+function collectLuaModuleReturns(root: Parser.SyntaxNode): readonly Parser.SyntaxNode[] {
+  const returns: Parser.SyntaxNode[] = [];
+  const visit = (node: Parser.SyntaxNode): void => {
+    for (const child of node.namedChildren) {
+      if (LUA_CALLABLE_CAPTURE_OPTIONS.functionNodeTypes.has(child.type)) continue;
+      if (child.type === 'return_statement') {
+        returns.push(child);
+        continue;
+      }
+      visit(child);
+    }
+  };
+  visit(root);
+  return returns;
+}
+
 function collectLuaReturnedNames(root: Parser.SyntaxNode): readonly string[] {
   const returnedNames: string[] = [];
-  for (const node of root.namedChildren) {
-    if (node.type !== 'return_statement') continue;
+  for (const node of collectLuaModuleReturns(root)) {
     const expressionList = node.namedChildren.find((child) => child.type === 'expression_list');
     const first = unwrapLuaParenthesized(expressionList?.namedChildren[0]);
     const name = first?.childForFieldName('name');
@@ -289,8 +303,7 @@ function collectLuaReturnedNames(root: Parser.SyntaxNode): readonly string[] {
 
 function collectLuaReturnedFields(root: Parser.SyntaxNode): readonly LuaReturnedField[] {
   const returnedFields: LuaReturnedField[] = [];
-  for (const node of root.namedChildren) {
-    if (node.type !== 'return_statement') continue;
+  for (const node of collectLuaModuleReturns(root)) {
     const expressionList = node.namedChildren.find((child) => child.type === 'expression_list');
     const table = unwrapLuaParenthesized(expressionList?.namedChildren[0]);
     if (table?.type !== 'table') continue;
@@ -364,6 +377,7 @@ function collectLuaAssignmentMethodCaptures(root: Parser.SyntaxNode): {
           owner: owner.text,
           method: methodName,
           defRow: value.startPosition.row,
+          defCol: value.startPosition.column,
           defEndRow: value.endPosition.row,
         });
       }
@@ -578,6 +592,7 @@ export function emitLuaScopeCaptures(
       owner,
       method: stripLuaString(method),
       defRow: defNode.startPosition.row,
+      defCol: defNode.startPosition.column,
       defEndRow: defNode.endPosition.row,
     });
   }

@@ -294,9 +294,30 @@ function unwrapLuaParenthesized(node: SyntaxNode | null | undefined): SyntaxNode
   return current;
 }
 
+const LUA_FUNCTION_NODE_TYPES = new Set([
+  'function_definition_statement',
+  'local_function_definition_statement',
+  'function_definition',
+]);
+
+function collectLuaModuleReturns(root: SyntaxNode): SyntaxNode[] {
+  const returns: SyntaxNode[] = [];
+  const visit = (node: SyntaxNode): void => {
+    for (const child of node.namedChildren ?? []) {
+      if (LUA_FUNCTION_NODE_TYPES.has(child.type)) continue;
+      if (child.type === 'return_statement') {
+        returns.push(child);
+        continue;
+      }
+      visit(child);
+    }
+  };
+  visit(root);
+  return returns;
+}
+
 function luaModuleReturnExposesName(root: SyntaxNode, name: string): boolean {
-  for (const statement of root.namedChildren ?? []) {
-    if (statement.type !== 'return_statement') continue;
+  for (const statement of collectLuaModuleReturns(root)) {
     const expressionList = statement.namedChildren?.find(
       (child) => child.type === 'expression_list',
     );

@@ -1325,22 +1325,32 @@ active()
         'util.lua': `local function answer()
   return 42
 end
-return { ["ans\\x77er"] = answer }
+if true then
+  return { ["ans\\x77er"] = answer }
+end
 `,
+        'extra.lua': 'return {}\n',
         'main.lua': `local util = require("util")
+require("util", require("extra"))
 local fn = util.answer
-local A = {}
-function A.work() return 1 end
-local B = {}
-function B.other() return 2 end
+local A, B = class("A"), class("B")
+function A.work() return 1 end; function B.work() return 2 end
+local Sub = class("Sub", B)
+local C = {}
+function C.other() return 3 end
 local ok_same = A.work
-local bad_owner = B.work
+local bad_owner = C.work
 function caller(fn)
   fn()
 end
 function direct()
   util.answer()
   ok_same()
+end
+function inherited_same_line()
+  Sub:work()
+end
+function wrong_owner()
   bad_owner()
 end
 `,
@@ -1349,6 +1359,10 @@ end
       const calls = getRelationships(result, 'CALLS').filter((edge) =>
         edge.sourceFilePath?.endsWith('main.lua'),
       );
+      const imports = getRelationships(result, 'IMPORTS').filter((edge) =>
+        edge.sourceFilePath?.endsWith('main.lua'),
+      );
+      expect(imports.some((edge) => edge.targetFilePath?.endsWith('extra.lua'))).toBe(true);
       expect(
         calls.some(
           (edge) =>
@@ -1366,6 +1380,12 @@ end
         ),
       ).toBe(true);
       expect(calls.some((edge) => edge.source === 'direct' && edge.target === 'work')).toBe(true);
+      expect(
+        calls.some((edge) => edge.source === 'inherited_same_line' && edge.target === 'work'),
+      ).toBe(true);
+      expect(calls.some((edge) => edge.source === 'wrong_owner' && edge.target === 'work')).toBe(
+        false,
+      );
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

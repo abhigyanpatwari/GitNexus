@@ -30,6 +30,7 @@ import {
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import {
   AMBIGUOUS_POSITION,
+  exactPositionKey,
   positionKey,
   type GraphNodeLookup,
 } from '../../scope-resolution/graph-bridge/node-lookup.js';
@@ -122,13 +123,18 @@ export function emitLuaHeritageEdges(
     }
 
     // ── HAS_METHOD: function ClassName:method() / function ClassName.method() ─
-    for (const { owner, method, defRow, defEndRow } of channel.methodOwners) {
+    for (const { owner, method, defRow, defCol, defEndRow } of channel.methodOwners) {
       const classGid = graphIdByFileAndName.get(`${parsed.filePath}::${owner}`);
       if (classGid === undefined) continue;
-      // Resolve the Method graph node by position (0-based row + simple name).
-      const methodGid = nodeLookup.get(
-        positionKey(parsed.filePath, 'Method' as NodeLabel, defRow, method),
-      );
+      // Resolve the Method graph node by exact (row, column) first, falling
+      // back to (0-based row, simple name) when startColumn is not indexed.
+      const exactMethodGid =
+        defCol !== undefined
+          ? nodeLookup.get(exactPositionKey(parsed.filePath, 'Method' as NodeLabel, defRow, defCol))
+          : undefined;
+      const methodGid =
+        exactMethodGid ??
+        nodeLookup.get(positionKey(parsed.filePath, 'Method' as NodeLabel, defRow, method));
       // Fail closed when multiple same-named methods share a row: nodeLookup
       // stores AMBIGUOUS_POSITION (''), which must never become a targetId.
       if (methodGid === AMBIGUOUS_POSITION) continue;

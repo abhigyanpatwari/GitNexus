@@ -37,7 +37,7 @@ const loadCache = new Map<string, LoadResult>();
 const logged = new Set<string>();
 
 /**
- * Runtime opt-out for genuinely-optional grammars (Swift/Dart/Kotlin).
+ * Runtime opt-out for genuinely-optional grammars (Swift/Dart/Kotlin/Zig/Lua).
  *
  * `GITNEXUS_SKIP_OPTIONAL_GRAMMARS` has historically been an *install-time*
  * env only — the postinstall build scripts read it to skip building the

@@ -25,6 +25,8 @@ export interface LuaMethodOwnerPair {
   readonly method: string;
   /** 0-based row of the `function_definition_statement` (for Method node lookup). */
   readonly defRow: number;
+  /** 0-based column of the method declaration node (disambiguates same-line methods). */
+  readonly defCol?: number;
   /** 0-based inclusive end row of the function definition (fallback node range). */
   readonly defEndRow: number;
 }

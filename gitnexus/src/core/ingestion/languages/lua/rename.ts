@@ -27,8 +27,13 @@ function role(node: Parser.SyntaxNode): RenameOccurrence['role'] {
   if (!parent) return 'name';
   // `goto done` / `::done::` name labels, which live in their own namespace.
   if (parent.type === 'goto_statement' || parent.type === 'label_statement') return 'unrelated';
-  // A table constructor key (`{ name = value }`) is a string key, not a variable.
-  if (parent.type === 'field' && parent.childForFieldName('key')?.id === node.id)
+  // A bare table constructor key (`{ name = value }`) is a string key, not a
+  // variable; computed bracket keys (`{ [name] = value }`) remain lexical names.
+  if (
+    parent.type === 'field' &&
+    parent.childForFieldName('key')?.id === node.id &&
+    parent.firstChild?.type !== '['
+  )
     return 'unrelated';
   if (
     parent.type === 'parameter_list' ||
