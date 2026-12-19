@@ -159,6 +159,38 @@ describe('framework receiver provenance through ingestion', () => {
     }
   }, 60000);
 
+  it('reads route paths from constants another file declares, and not behind an import cycle', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-route-imported-constant-'));
+    try {
+      fs.writeFileSync(
+        path.join(root, 'paths.ts'),
+        `export const API = '/api'; export const USERS = '/users';`,
+      );
+      fs.writeFileSync(
+        path.join(root, 'cyclic.ts'),
+        `import './server'; export const ORDERS = '/orders';`,
+      );
+      fs.writeFileSync(
+        path.join(root, 'server.ts'),
+        `
+        import express from 'express';
+        import { API, USERS } from './paths';
+        import { ORDERS } from './cyclic';
+        const app = express();
+        const router = express.Router();
+        router.get(USERS, handler);
+        router.get(ORDERS, handler);
+        app.use(API, router);
+        function handler() {}
+      `,
+      );
+      const result = await runPipelineFromRepo(root, () => {});
+      expect(getNodesByLabel(result, 'Route').sort()).toEqual(['/api/users']);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 60000);
+
   it('keeps the proven Express endpoint and rejects an unrelated storage method', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-route-provenance-'));
     try {
