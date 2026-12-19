@@ -1548,7 +1548,30 @@ function implementedInteger(extension: SyntaxNode): Capture | undefined {
   }
 }
 
+/** Capture a candidate subscript on its owner. The resolver binds the
+ * formal's spelling in this library before comparing it with the key.
+ * Reuse the body capture so parameters and locals have exactly one scope. */
+function captureDartSubscript(
+  signature: SyntaxNode,
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+) {
+  const [result, keyword, name, parameters] = signature.children;
+  if (result?.type !== 'type_identifier' || keyword?.type !== 'operator' || name?.type !== '[]')
+    return;
+  // Nullability, a library prefix and type arguments add children to one
+  // formal. Let the shared Dart parameter reader interpret that spelling.
+  const formals = parameters?.namedChildren.filter((child) => !child.isExtra);
+  if (formals?.length !== 1 || formals[0].type !== 'formal_parameter') return;
+  nodes['@declaration.method'] = signature;
+  grouped['@declaration.method'] = nodeToCapture('@declaration.method', signature);
+  grouped['@declaration.name'] = nodeToCapture('@declaration.name', name);
+  grouped['@declaration.return-type'] = nodeToCapture('@declaration.return-type', result);
+}
+
 function captureDartIndexType(grouped: Record<string, Capture>, nodes: Record<string, SyntaxNode>) {
+  const body = nodes['@dart.callable-body'];
+  if (body?.type === 'operator_signature') return captureDartSubscript(body, grouped, nodes);
   const alias = nodes['@declaration.type_alias'];
   const extension = nodes['@declaration.class'];
   let target: Capture | undefined;

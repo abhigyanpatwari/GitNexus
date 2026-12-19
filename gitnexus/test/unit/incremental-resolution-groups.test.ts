@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SupportedLanguages } from 'gitnexus-shared';
 import {
   collectResolutionConfigReadFiles,
   collectResolutionConfigReads,
@@ -9,6 +10,13 @@ import {
   hasResolutionGroups,
 } from '../../src/core/incremental/resolution-groups.js';
 import { VITE_CONFIG_FILES } from '../../src/core/ingestion/languages/typescript/workspace-packages.js';
+import { isCsharpResolutionConfigFile } from '../../src/core/ingestion/languages/csharp/constructor-projects.js';
+import {
+  captureResolutionInputs,
+  createResolutionInputTracker,
+} from '../../src/core/incremental/resolution-inputs.js';
+import { loadTsconfigIndex } from '../../src/core/ingestion/languages/typescript/tsconfig.js';
+import { loadNuxtAutoImports } from '../../src/core/ingestion/languages/typescript/nuxt-auto-imports.js';
 
 beforeEach(() => {
   vi.stubEnv('GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY', undefined);
@@ -107,12 +115,19 @@ describe('incremental resolution groups', () => {
       'app/Cargo.toml',
       'app/src/main.rs',
       'liba/src/lib.rs',
+      'lib/main.rb',
+      'Sources/App/Main.swift',
+      'app/Client.cs',
+      'lib/a.c',
+      'lib/b.cpp',
+      'lib/include.h',
       'models/Foo.py',
       'README.md',
     ];
     const jsFamily = ['web/app.ts', 'web/legacy.js', 'web/View.vue'];
     const goFiles = ['cmd/main.go', 'util/util.go'];
     const rustFiles = ['app/src/main.rs', 'liba/src/lib.rs'];
+    const cFamily = ['lib/a.c', 'lib/b.cpp', 'lib/include.h'];
 
     it.each([
       ['tsconfig.json', jsFamily],
@@ -125,6 +140,22 @@ describe('incremental resolution groups', () => {
       ['go.mod', goFiles],
       ['go.work', goFiles],
       ['composer.json', ['src/Client.php']],
+      ['gems/Gemfile', ['lib/main.rb']],
+      ['Gemfile.lock', ['lib/main.rb']],
+      ['gems/example.gemspec', ['lib/main.rb']],
+      ['nested/Package.swift', ['Sources/App/Main.swift']],
+      ['App.xcodeproj/project.pbxproj', ['Sources/App/Main.swift']],
+      ['app/App.csproj', ['app/Client.cs']],
+      ['app\\Directory.Build.props', ['app/Client.cs']],
+      ['Directory.Build.targets', ['app/Client.cs']],
+      ['compile_flags.txt', cFamily],
+      ['src/.ccls', cFamily],
+      ['src/.clangd', cFamily],
+      ['build/compile_commands.json', cFamily],
+      ['lib\\out\\compile_commands.json', cFamily],
+      ['lib/release/compile_commands.json', cFamily],
+      ['CMakeLists.txt', cFamily],
+      ['.vscode/c_cpp_properties.json', cFamily],
       // `cargo-targets.ts` reads workspace members and other manifests alike.
       ['Cargo.toml', rustFiles],
       ['app/Cargo.toml', rustFiles],
@@ -133,6 +164,37 @@ describe('incremental resolution groups', () => {
       ...VITE_CONFIG_FILES.map((name): [string, string[]] => [`packages/ui/${name}`, jsFamily]),
     ])('makes every file of the reading providers a candidate when %s changes', (config, files) => {
       expect(collectResolutionGroupFiles([config], repo)).toEqual(new Set(files));
+    });
+
+    it('only matches a database at the direct build locations the C-family loader probes', () => {
+      expect(
+        collectResolutionGroupFiles(
+          [
+            'vendor/CMakeLists.txt',
+            'lib\\vendor\\.clangd',
+            'build/compile_flags.txt',
+            'lib/cmake-build-fast/.ccls',
+            'vendor/build/compile_commands.json',
+            'out/nested/compile_commands.json',
+            'dist/.vscode/c_cpp_properties.json',
+          ],
+          repo,
+        ),
+      ).toEqual(new Set());
+    });
+
+    it('follows the C# project reader’s Windows path comparison for MSBuild inputs', () => {
+      for (const name of [
+        'src\\APP.CSPROJ',
+        'src/directory.build.PROPS',
+        'DIRECTORY.BUILD.targets',
+        'directory.packages.props',
+        'directory.build.rsp',
+      ]) {
+        expect(isCsharpResolutionConfigFile(name, 'win32')).toBe(true);
+        expect(isCsharpResolutionConfigFile(name, 'linux')).toBe(false);
+      }
+      expect(isCsharpResolutionConfigFile('DIRECTORY.BUILD.props.bak', 'win32')).toBe(false);
     });
 
     it('treats a deleted config file like a changed one', () => {
@@ -152,6 +214,12 @@ describe('incremental resolution groups', () => {
         'my-package.json',
         'go.mod.orig',
         'go.work.sum',
+        'Gemfile.bak',
+        'App.csproj.cache',
+        'Directory.Build.props.bak',
+        'compile_flags.txt.in',
+        'project.pbxproj',
+        'c_cpp_properties.json',
         // `cargo package` keeps the unnormalized manifest under this name; no resolver reads it.
         'Cargo.toml.orig',
         'Cargo.lock',
@@ -214,6 +282,170 @@ describe('incremental resolution groups', () => {
     ];
     const readsOf = async (root: string, changed: string[]): Promise<string[]> =>
       listed(await collectResolutionConfigReads(root, changed));
+
+    it('detects reordered include paths in a build tree outside the source inventory', async () => {
+      const database = 'build/compile_commands.json';
+      const command = (paths: string[]) =>
+        JSON.stringify([{ file: 'main.cpp', arguments: ['clang++', ...paths, '-c', 'main.cpp'] }]);
+      const root = await makeRepo({ [database]: command(['-Ia', '-Ib']) });
+      const files = ['main.cpp', 'other.c', 'unrelated.py'];
+      const initial = await captureResolutionInputs(root, files);
+      const providers = new Set([SupportedLanguages.C, SupportedLanguages.CPlusPlus]);
+      expect(initial.changed).toEqual(providers);
+      const write = (args: string[]) => fs.writeFile(path.join(root, database), command(args));
+      await write(['-O2', '-Ia', '-Ib']);
+      expect((await captureResolutionInputs(root, files, initial.digests)).changed.size).toBe(0);
+      await write(['-Ib', '-Ia']);
+      const reordered = await captureResolutionInputs(root, files, initial.digests);
+      expect(reordered.changed).toEqual(providers);
+      expect(
+        collectResolutionConfigReadFiles([], files, reordered.reads, reordered.changed),
+      ).toEqual(new Set(['main.cpp', 'other.c']));
+    });
+
+    it.each(['directoryScopes', 'translationUnits', 'cmakeLinkHeaders'])(
+      'compares %s by key while preserving the order of include paths',
+      async (key) => {
+        const paths = (dirs: string[]) =>
+          key === 'cmakeLinkHeaders'
+            ? dirs
+            : { headerSearchPaths: dirs, userHeaderSearchPaths: [] };
+        const snapshot = async (files: string[], dirs: string[]) => {
+          const tracker = createResolutionInputTracker('.');
+          await tracker.onResolutionConfig(SupportedLanguages.CPlusPlus, {
+            headers: new Set(),
+            [key]: new Map(files.map((file) => [file, paths(dirs)])),
+          });
+          return tracker.digests[SupportedLanguages.CPlusPlus];
+        };
+        const first = await snapshot(['a', 'b'], ['include', 'other']);
+        expect(first).toBeDefined();
+        expect(await snapshot(['b', 'a'], ['include', 'other'])).toEqual(first);
+        expect(await snapshot(['a', 'b'], ['other', 'include'])).not.toEqual(first);
+      },
+    );
+
+    it('tracks client and server mappings only for the provider that loaded them', async () => {
+      const imports = '.nuxt/imports.d.ts';
+      const root = await makeRepo({
+        [imports]: "export { useThing } from '../lib/work'\n",
+        'lib/work.ts': 'export function useThing() {}',
+        'server/utils/auth.ts': 'export function verify() {}',
+      });
+      const before = await captureResolutionInputs(root, jsFamily);
+      const nuxtAutoImports = await loadNuxtAutoImports(root);
+      await fs.writeFile(
+        path.join(root, imports),
+        "export { useThing as renamed } from '../lib/work'\n",
+      );
+      const tracker = createResolutionInputTracker(root);
+      await tracker.onResolutionConfig(SupportedLanguages.TypeScript, { nuxtAutoImports });
+      expect(tracker.digests).toEqual(before.digests);
+      const renamed = await captureResolutionInputs(root, jsFamily, tracker.digests);
+      expect(renamed.changed).toEqual(new Set([SupportedLanguages.TypeScript]));
+      await fs.writeFile(
+        path.join(root, 'server/utils/auth.ts'),
+        'export function authenticate() {}',
+      );
+      const server = await captureResolutionInputs(root, jsFamily, renamed.digests);
+      expect(server.changed).toEqual(renamed.changed);
+      expect((await captureResolutionInputs(root, jsFamily, server.digests)).changed.size).toBe(0);
+    });
+
+    it('tracks package type overrides and Express versions even for unnamed packages', async () => {
+      const manifest = (type: string, express: string) =>
+        JSON.stringify({ type, dependencies: { express } });
+      const root = await makeRepo({
+        'package.json': '{"type":"module"}',
+        'web/package.json': manifest('commonjs', '^4.18.0'),
+      });
+      const before = await captureResolutionInputs(root, jsFamily);
+      const target = path.join(root, 'web/package.json');
+      await fs.writeFile(target, manifest('module', '^4.18.0'));
+      const module = await captureResolutionInputs(root, jsFamily, before.digests);
+      expect(module.changed).toEqual(
+        new Set([SupportedLanguages.JavaScript, SupportedLanguages.TypeScript]),
+      );
+      await fs.writeFile(target, manifest('module', '^5.0.0'));
+      expect((await captureResolutionInputs(root, jsFamily, module.digests)).changed).toEqual(
+        module.changed,
+      );
+    });
+
+    it('distinguishes an empty authoritative namespace set from the implicit default', async () => {
+      const mappings = { psr4: new Map([['Lib\\', ['src']]]) };
+      const first = createResolutionInputTracker('.');
+      await first.onResolutionConfig(SupportedLanguages.PHP, mappings);
+      const next = createResolutionInputTracker('.', first.digests);
+      await next.onResolutionConfig(SupportedLanguages.PHP, {
+        ...mappings,
+        authoritativePsr4: new Set(),
+      });
+      expect(next.changed).toEqual(new Set([SupportedLanguages.PHP]));
+    });
+
+    it('compares installed project settings once for the active language family', async () => {
+      const base = 'node_modules/@scope/preset/base.json';
+      const options = (target: string) =>
+        JSON.stringify({ compilerOptions: { paths: { '@/*': ['../../../' + target + '/*'] } } });
+      const root = await makeRepo({
+        'tsconfig.json': '{"extends":"@scope/preset/base.json"}',
+        [base]: options('first'),
+      });
+      const files = ['a.ts', 'b.js', 'c.vue', 'other.py', 'd.php'];
+      const before = await captureResolutionInputs(root, files);
+      expect(before.reads.get('typescript')).toBe(before.reads.get('javascript'));
+      expect(before.reads.get('typescript')).not.toContain(base);
+      expect(Object.keys(before.digests).sort()).toEqual(['javascript', 'typescript', 'vue']);
+      expect(JSON.stringify(before.digests)).not.toMatch(/first|preset|node_modules/);
+      await fs.writeFile(path.join(root, base), '\n' + options('first'));
+      const unchanged = await captureResolutionInputs(root, files, before.digests);
+      expect(unchanged.changed.size).toBe(0);
+      await fs.writeFile(path.join(root, base), options('next'));
+      const after = await captureResolutionInputs(root, files, before.digests);
+      expect(collectResolutionConfigReadFiles([], files, after.reads, after.changed)).toEqual(
+        new Set(['a.ts', 'b.js', 'c.vue']),
+      );
+      await fs.unlink(path.join(root, base));
+      const removed = await captureResolutionInputs(root, files, after.digests);
+      expect(removed.changed).toEqual(after.changed);
+    });
+
+    it('records the settings used to build the graph even when the disk has already changed', async () => {
+      const root = await makeRepo({
+        'tsconfig.json': '{"extends":"./settings/old.json"}',
+        'settings/old.json': '{"compilerOptions":{"strict":true}}',
+      });
+      const files = ['caller.ts'];
+      const before = await captureResolutionInputs(root, files);
+      const tsconfigs = await loadTsconfigIndex(root);
+      await fs.writeFile(path.join(root, 'tsconfig.json'), '{}');
+      const tracker = createResolutionInputTracker(root);
+      await tracker.onResolutionConfig(SupportedLanguages.TypeScript, { tsconfigs });
+      expect(tracker.digests).toEqual(before.digests);
+      const reads = await collectResolutionConfigReads(root, ['settings/old.json'], tracker.reads);
+      expect(reads.get('typescript')).toContain('settings/old.json');
+      expect((await captureResolutionInputs(root, files, tracker.digests)).changed).toEqual(
+        new Set(['typescript']),
+      );
+    });
+
+    it('handles a package-local manifest appearing and disappearing outside the scan', async () => {
+      const root = await makeRepo({ 'api/app.php': '' });
+      const files = ['api/app.php', 'a.ts', 'lib/One.php'];
+      const manifest = path.join(root, 'api/composer.json');
+      const empty = await captureResolutionInputs(root, files);
+      expect(empty.digests).toEqual({});
+      await fs.writeFile(manifest, JSON.stringify({ autoload: { 'psr-4': { 'App\\': 'src/' } } }));
+      const added = await captureResolutionInputs(root, files, empty.digests);
+      expect(added.changed).toEqual(new Set(['php']));
+      expect(added.digests.php).toMatch(/^[a-f0-9]{64}$/);
+      expect((await captureResolutionInputs(root, files, added.digests)).changed.size).toBe(0);
+      await fs.unlink(manifest);
+      const deleted = await captureResolutionInputs(root, files, added.digests);
+      expect(deleted.changed).toEqual(new Set(['php']));
+      expect(deleted.digests).toEqual({});
+    });
 
     it('makes the files of the reading providers candidates when a followed file changes', () => {
       const reads = new Map(

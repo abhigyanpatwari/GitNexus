@@ -189,6 +189,8 @@ export const swiftProvider = defineLanguage({
   overloadsFreeFunctions: true,
   rename: swiftRenameProvider,
   id: SupportedLanguages.Swift,
+  isResolutionConfigFile: (file) =>
+    /(?:^|[\\/])Package\.swift$/.test(file) || /\.xcodeproj[\\/]project\.pbxproj$/.test(file),
   extensions: ['.swift'],
   preprocessSource: preprocessSwiftConditionalDirectives,
   entryPointPatterns: [

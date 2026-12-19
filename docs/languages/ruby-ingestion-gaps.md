@@ -96,6 +96,11 @@ A receiver-less, paren-less identifier that is a statement of its own is capture
 
 Run `npm run test:conformance:ruby` from a built `gitnexus/` checkout.
 
+The [configuration tests](../../gitnexus/tools/compiler-conformance/ruby/test/resolution/incremental-resolution-config.test.ts)
+move a path gem in `Gemfile` between two implementations. The unchanged
+`require` and the method call both follow the new path after an ordinary
+analysis (#4544).
+
 The [Ruby report](../../gitnexus/tools/compiler-conformance/ruby/report.rb) uses `TracePoint` to distinguish the override
 `Express#send_now` from the inherited `Delivery#audit` in the [dispatch fixture](../../gitnexus/test/fixtures/compiler-conformance/ruby-dispatch/).
 The [callable tests](../../gitnexus/tools/compiler-conformance/ruby/test/resolution/callable-value-flow.test.ts) recognize a bare method name

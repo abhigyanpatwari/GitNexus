@@ -1,4 +1,9 @@
 {
+  "compiler-conformance/python-shadowed-list": {
+    "entry": "import shadow, ordinary, imported\nusers = [shadow.User()]\nassert shadow.local(shadow.list()) == imported.imported(shadow.list()) == shadow.upper(shadow.List()) == 2\nassert shadow.ordered(shadow.OrderedDict()) == shadow.inherited(shadow.DefaultDict()) == 2\nassert shadow.qualified(users) == ordinary.ordinary(users) == ordinary.annotated(users) == 1",
+    "sites": 11,
+    "edges": 11
+  },
   "compiler-conformance/python-descriptor-binding": {
     "driver": "descriptor-binding.py",
     "sites": 37,

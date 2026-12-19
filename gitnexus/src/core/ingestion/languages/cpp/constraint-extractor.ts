@@ -9,31 +9,45 @@
  *   F4 — C++20 leading requires-clause:
  *        `template<class T> requires P void f(T);`
  *
- * A fifth shape is recorded for the node identity and not evaluated:
+ * A trailing clause contributes to identity and to ordering when it
+ * consists of supported named concepts:
  *   F5 — C++20 trailing requires-clause (#1897):
  *        `template<class T> void f(T) requires P;`
  *
- * Deferred (return `{kind:'unknown'}`):
- *   F3 — void-default `typename = enable_if_t<P>` (cppref labels this
- *        `/* WRONG *\/` because adjacent overloads collapse to redeclarations)
- *   `requires_expression` blocks (`requires { typename T::U; }`)
- *   `decltype(...)`, fold-expressions, user-defined `_v` aliases.
+ * Dependent defaults (including void_t), requirement sequences and other
+ * substitution-dependent expressions carry identity but no truth value.
  *
- * The output payload is opaque to shared code — only
- * `constraint-filter.ts` consumes it. See ISO `[temp.constr.normal]` /
+ * The output payload is opaque to shared code. The provider filters
+ * candidates before ordering them. See ISO `[temp.constr.normal]` /
  * `<https://en.cppreference.com/w/cpp/language/constraints>` for the
  * normalization the Kleene 3-valued evaluator implements.
  */
 
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { associatedConstraintOrder } from './constraint-order.js';
+import { localConceptCondition, type ConceptCondition } from './concept-conditions.js';
 import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
 
 export type ConstraintExpr =
-  | { readonly kind: 'atomic'; readonly name: string; readonly args: readonly string[] }
+  | {
+      readonly kind: 'atomic';
+      readonly name: string;
+      readonly args: readonly string[];
+      readonly condition?: ConceptCondition;
+    }
   | { readonly kind: 'and'; readonly children: readonly ConstraintExpr[] }
   | { readonly kind: 'or'; readonly children: readonly ConstraintExpr[] }
   | { readonly kind: 'not'; readonly child: ConstraintExpr }
-  | { readonly kind: 'unknown' };
+  | {
+      readonly kind: 'unknown';
+      /** Substitution-dependent syntax distinguishes declarations without proving viability. */
+      readonly defaultType?: readonly string[];
+      readonly parameters?: readonly string[];
+      readonly requirements?: readonly {
+        readonly kind: string;
+        readonly tokens: readonly string[];
+      }[];
+    };
 
 export type CppTemplateParamUnwrap =
   | {
@@ -71,6 +85,12 @@ export interface CppConstraintPayload {
    *  enable_if defaults, requires clause, etc.) are present they are
    *  implicitly conjoined under a top-level `and` node. */
   readonly expr: ConstraintExpr;
+  /** Bounded disjunction of conjunctions for ordering tied declarations.
+   * Presence does not establish that a constraint is satisfied. */
+  readonly constraintOrder?: readonly (readonly {
+    readonly key: string;
+    readonly opaque?: true;
+  }[])[];
   /** A constructor call may omit a function parameter pack when the remaining
    * template arguments and constraints do not require independent evidence. */
   readonly emptyPackNeedsSelection?: boolean;
@@ -79,7 +99,7 @@ export interface CppConstraintPayload {
   /**
    * The evaluator normalizes atomic names and arguments, losing qualifiers
    * and declarators. Preserve every trailing clause's tokens for identity.
-   * Only `expr` participates in constraint evaluation.
+   * A known false local concept can veto a trailing overload before ordering.
    */
   readonly trailingClause?: ConstraintExpr & { readonly tokens: readonly string[] };
 }
@@ -195,7 +215,7 @@ export function extractCppTemplateConstraints(
   const paramList = childOfType(templateDecl, 'template_parameter_list');
   if (paramList === null) return undefined;
 
-  const { templateParams, exprs } = templateParameterConstraints(paramList);
+  const { templateParams, exprs, typeParamsOnly } = templateParameterConstraints(paramList);
 
   // F4 — C++20 leading `requires` clause. Tree-sitter-cpp exposes it as a
   // `requires_clause` child of `template_declaration` (sibling of the
@@ -225,22 +245,54 @@ export function extractCppTemplateConstraints(
         ? exprs[0]
         : { kind: 'and', children: exprs };
 
+  const clauses = trailing.trailingClause ? [...exprs, trailing.trailingClause] : exprs;
   const parameters = funcDeclarator?.childForFieldName('parameters');
   if (parameters?.namedChildren.some((param) => param.type === 'variadic_parameter_declaration')) {
-    const params = paramList.namedChildren;
+    const params = paramList.namedChildren.filter((param) => !param.isExtra);
     const deduced = deducedPackSource(params, parameters);
     const acceptsEmptyPack = params.every((p) => p === deduced || acceptsEmptyTemplatePack(p));
+    const fixed = fixedParametersBeforePack(params, parameters, templateParams);
     return {
       templateParams,
       ...deductions,
       expr,
+      ...associatedConstraintOrder(fixed, clauses),
       ...(deduced && { deducedPackSource: true }),
       emptyPackNeedsSelection:
         !acceptsEmptyPack || requiresClause !== null || trailingNode !== null,
       ...trailing,
     };
   }
-  return { templateParams, ...deductions, expr, ...trailing };
+  const order = typeParamsOnly ? associatedConstraintOrder(templateParams, clauses) : {};
+  return { templateParams, ...deductions, expr, ...trailing, ...order };
+}
+
+/** Two bare, trailing type packs have the same deduction pattern for
+ * any number of arguments. Only the fixed prefix may occur in the
+ * constraint formula. Pattern packs and folds require pack substitution. */
+function fixedParametersBeforePack(
+  params: readonly SyntaxNode[],
+  parameters: SyntaxNode,
+  names: readonly string[],
+): readonly string[] {
+  const args = parameters.namedChildren.filter((param) => !param.isExtra);
+  const pack = args.at(-1);
+  if (
+    params.length !== names.length ||
+    args.length !== names.length ||
+    params.at(-1)?.type !== 'variadic_type_parameter_declaration' ||
+    !params.slice(0, -1).every((param) => param.type === 'type_parameter_declaration') ||
+    pack?.type !== 'variadic_parameter_declaration'
+  )
+    return [];
+  const [type, dots, identifier, extra] = trailingClauseTokens(pack);
+  if (type !== names.at(-1) || dots !== '...' || extra !== undefined) return [];
+  if (
+    identifier !== undefined &&
+    pack.childForFieldName('declarator')?.firstNamedChild?.type !== 'identifier'
+  )
+    return [];
+  return names.slice(0, -1);
 }
 
 function trailingClauseField(
@@ -269,20 +321,32 @@ function trailingClauseTokens(clause: SyntaxNode): string[] {
   return tokens;
 }
 
+function recordTypeParameter(param: SyntaxNode, names: string[], exprs: ConstraintExpr[]): void {
+  // The first identifier in an unnamed default may be void_t, not a parameter.
+  const optional = param.type === 'optional_type_parameter_declaration';
+  const id = optional ? param.childForFieldName('name') : childOfType(param, 'type_identifier');
+  if (id !== null) names.push(id.text);
+  const defaultType = optional && param.childForFieldName('default_type');
+  if (!defaultType) return;
+  const tokens = trailingClauseTokens(defaultType);
+  if (tokens.some((token) => names.includes(token)))
+    exprs.push({ kind: 'unknown', defaultType: tokens });
+}
+
 function templateParameterConstraints(paramList: SyntaxNode) {
   const templateParams: string[] = [];
   const exprs: ConstraintExpr[] = [];
+  let typeParamsOnly = true;
 
   for (let i = 0; i < paramList.namedChildCount; i++) {
     const param = paramList.namedChild(i);
-    if (param === null) continue;
-    if (
+    if (!param || param.isExtra) continue;
+    const typeParameter =
       param.type === 'type_parameter_declaration' ||
-      param.type === 'optional_type_parameter_declaration' ||
-      param.type === 'variadic_type_parameter_declaration'
-    ) {
-      const id = firstDescendantOfType(param, 'type_identifier');
-      if (id !== null) templateParams.push(id.text);
+      param.type === 'optional_type_parameter_declaration';
+    if (!typeParameter) typeParamsOnly = false;
+    if (typeParameter || param.type === 'variadic_type_parameter_declaration') {
+      recordTypeParameter(param, templateParams, exprs);
       continue;
     }
     // Non-type parameter — F1 / F2 default-value carries the enable_if
@@ -301,7 +365,7 @@ function templateParameterConstraints(paramList: SyntaxNode) {
       }
     }
   }
-  return { templateParams, exprs };
+  return { templateParams, exprs, typeParamsOnly };
 }
 
 /**
@@ -323,6 +387,7 @@ function extractEnableIfPredicate(typeNode: SyntaxNode | null): ConstraintExpr |
   // `qualified_identifier` whose `name` field is the `template_type`.
   // F1 shape (unqualified `enable_if_t<...>`) is `template_type` directly.
   if (t !== null && t.type === 'qualified_identifier') {
+    if (t.childForFieldName('scope')?.text !== 'std') return undefined;
     const inner = t.childForFieldName('name') ?? firstDescendantOfType(t, 'template_type');
     if (inner !== null && inner.type === 'template_type') {
       t = inner;
@@ -370,8 +435,8 @@ function parseRequiresClause(requiresClause: SyntaxNode): ConstraintExpr | undef
  *   - parenthesized_expression → unwrap
  *   - anything else → `{kind:'unknown'}` (monotonicity-safe)
  *
- * `requires_expression` blocks intentionally fall through to 'unknown'
- * — they need substitution semantics we don't model in V1.
+ * Requirement sequences retain their syntax for identity. Substitution
+ * would be necessary to decide whether each requirement is satisfied.
  */
 function parseAtomicOrBoolean(node: SyntaxNode): ConstraintExpr {
   // Unwrap parentheses.
@@ -385,8 +450,14 @@ function parseAtomicOrBoolean(node: SyntaxNode): ConstraintExpr {
     node.type === 'constraint_conjunction' ||
     node.type === 'constraint_disjunction'
   ) {
-    const left = node.childForFieldName('left') ?? node.namedChild(0);
-    const right = node.childForFieldName('right') ?? node.namedChild(1);
+    // In a conjunction/disjunction the grammar assigns parentheses to
+    // the same field as their contents. Only recurse into the expression.
+    const operand = (side: string, index: number) =>
+      node.childrenForFieldName(side).find((child) => child.isNamed && !child.isExtra) ??
+      node.namedChildren.filter((child) => !child.isExtra)[index] ??
+      null;
+    const left = operand('left', 0);
+    const right = operand('right', 1);
     const opText =
       node.childForFieldName('operator')?.text ?? findBinaryOperatorToken(node, left, right);
     if (left !== null && right !== null && opText !== null) {
@@ -415,12 +486,33 @@ function parseAtomicOrBoolean(node: SyntaxNode): ConstraintExpr {
     // `std::is_integral_v<T>` shape (without template_type wrapping).
     const inner = node.childForFieldName('name');
     if (inner !== null && (inner.type === 'template_type' || inner.type === 'template_function')) {
-      return parseAtomicTemplate(inner);
+      const scope = node.childForFieldName('scope')?.text;
+      const atom = parseAtomicTemplate(inner);
+      if (atom.kind !== 'atomic' || (scope === 'std' && atom.name.endsWith('_v'))) return atom;
+      return { ...atom, name: `${scope ?? ''}::${atom.name}` };
     }
     return { kind: 'unknown' };
   }
-  // `requires { typename T::U; }` blocks and decltype: out of V1 scope.
+  if (node.type === 'requires_expression') return requirementIdentity(node);
   return { kind: 'unknown' };
+}
+
+/** Preserve order, parameter declarations, noexcept and return constraints.
+ * The grammar emits the semicolon of a type requirement as a separate node. */
+function requirementIdentity(node: SyntaxNode): ConstraintExpr {
+  const parameters = node.childForFieldName('parameters');
+  const sequence = node.childForFieldName('requirements');
+  const requirements = (sequence?.namedChildren ?? [])
+    .filter((item) => !item.isExtra && item.text !== ';')
+    .map((item) => ({
+      kind: childOfType(item, 'requires_clause') ? 'nested_requirement' : item.type,
+      tokens: trailingClauseTokens(item),
+    }));
+  return {
+    kind: 'unknown',
+    parameters: parameters ? trailingClauseTokens(parameters) : [],
+    requirements,
+  };
 }
 
 function parseAtomicTemplate(t: SyntaxNode): ConstraintExpr {
@@ -432,22 +524,16 @@ function parseAtomicTemplate(t: SyntaxNode): ConstraintExpr {
   if (argList !== null) {
     for (let i = 0; i < argList.namedChildCount; i++) {
       const arg = argList.namedChild(i);
-      if (arg === null) continue;
-      if (arg.type !== 'type_descriptor') continue;
-      const inner = arg.childForFieldName('type') ?? arg.namedChild(0);
-      if (inner === null) continue;
-      // For Tier-A predicates the args are bare template-parameter names
-      // (`T`, `U`). Anything more elaborate is bailed via 'unknown' at the
-      // top level if needed; here we just record the textual identifier.
-      const id =
-        inner.type === 'type_identifier' ? inner : firstDescendantOfType(inner, 'type_identifier');
-      // This summary is hashed alongside the tokens. Keep decltype(N)
-      // compact and multi-word types separated, independent of source trivia.
-      const separator = inner.type === 'decltype' ? '' : ' ';
-      args.push(id?.text ?? trailingClauseTokens(inner).join(separator));
+      if (!arg || arg.isExtra) continue;
+      // Only a bare T may look up the deduction for T. Keep declarators,
+      // qualifiers and nested arguments in the key for every other form.
+      const separator = arg.childForFieldName('type')?.type === 'decltype' ? '' : ' ';
+      args.push(trailingClauseTokens(arg).join(separator));
     }
   }
-  return { kind: 'atomic', name, args };
+  const condition =
+    args.length === 1 ? localConceptCondition(t, name, trailingClauseTokens) : undefined;
+  return { kind: 'atomic', name, args, ...(condition && { condition }) };
 }
 
 const DEDUCTION_PARAMETER_TYPES = new Set([

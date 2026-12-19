@@ -24,6 +24,7 @@ import type {
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { resolveDartImportTarget } from './import-target.js';
+import { dartLibraryScopes, type DartLibraryScope } from './library-parts.js';
 import { DART_PACKAGE_SCHEME, dartPackageImportName } from './package-uri.js';
 
 type Exports = ReadonlyMap<string, SymbolDefinition>;
@@ -49,6 +50,7 @@ interface PlainImport {
  * and by structured clone, so the facts never reach a cache or a worker.
  */
 interface DartLibraryFacts {
+  readonly parts?: DartLibraryScope;
   /** Public export closure: own declarations plus everything `export` republishes. */
   readonly exports: Exports;
   /** Plain imports with an indexed target, in directive order. */
@@ -64,6 +66,12 @@ type WithLibraryFacts = ParsedFile & { readonly [LIBRARY_FACTS]?: DartLibraryFac
 
 function libraryFactsOf(file: ParsedFile): DartLibraryFacts | undefined {
   return (file as WithLibraryFacts)[LIBRARY_FACTS];
+}
+
+export function inSameDartLibrary(file: ParsedFile, otherPath: string): boolean {
+  return (
+    file.filePath === otherPath || libraryFactsOf(file)?.parts?.members.has(otherPath) === true
+  );
 }
 
 const NO_IMPORTS: readonly PlainImport[] = [];
@@ -87,7 +95,7 @@ function simpleNameOf(def: SymbolDefinition): string {
  */
 export function dartCandidateIsExportOnly(file: ParsedFile, candidate: SymbolDefinition): boolean {
   const facts = libraryFactsOf(file);
-  if (facts === undefined || candidate.filePath === file.filePath) return false;
+  if (facts === undefined || inSameDartLibrary(file, candidate.filePath)) return false;
   const name = simpleNameOf(candidate);
   if (facts.exports.get(name)?.nodeId !== candidate.nodeId) return false;
   for (const imported of facts.imports) {
@@ -104,10 +112,13 @@ export function dartCandidateIsExportOnly(file: ParsedFile, candidate: SymbolDef
 }
 
 /** Module bindings are exact; flattened localDefs also contains class members. */
-function dartLocalExports(file: ParsedFile): Exports {
+function dartLocalExports(file: ParsedFile, parts?: DartLibraryScope): Exports {
   const exports = new Map<string, SymbolDefinition>();
-  const module = file.scopes.find((scope) => scope.id === file.moduleScope);
-  for (const [name, bindings] of module?.bindings ?? []) {
+  const declarations =
+    parts?.root === file.filePath
+      ? parts.bindings
+      : file.scopes.find((scope) => scope.id === file.moduleScope)?.bindings;
+  for (const [name, bindings] of declarations ?? []) {
     if (name.startsWith('_')) continue;
     let only: SymbolDefinition | undefined;
     let distinct = 0;
@@ -164,18 +175,15 @@ export function populateDartLibraryExports(
   work?: DartExportClosureWork,
 ): void {
   const paths = new Set(files.map((file) => file.filePath));
-  const targetOf = (file: ParsedFile, imp: ParsedImport): string | undefined => {
-    const resolved = resolveDartImportTarget(
-      imp.targetRaw,
-      file.filePath,
-      paths,
-      ctx.resolutionConfig,
-    );
+  const partsByPath = dartLibraryScopes(files, paths, ctx.resolutionConfig);
+  const targetOf = (filePath: string, imp: ParsedImport): string | undefined => {
+    const resolved = resolveDartImportTarget(imp.targetRaw, filePath, paths, ctx.resolutionConfig);
     return typeof resolved === 'string' ? resolved : undefined;
   };
 
   const locals = new Map<string, Exports>();
-  for (const file of files) locals.set(file.filePath, dartLocalExports(file));
+  for (const file of files)
+    locals.set(file.filePath, dartLocalExports(file, partsByPath.get(file.filePath)));
 
   // Exported library → the `export` directives that read it.
   const dependents = new Map<string, Array<{ path: string; filters: NameFilters }>>();
@@ -184,7 +192,7 @@ export function populateDartLibraryExports(
     for (const imp of file.parsedImports) {
       if (imp.exportsOnly !== true) continue;
       exporters.add(file.filePath);
-      const target = targetOf(file, imp);
+      const target = targetOf(file.filePath, imp);
       // A library exporting itself adds nothing to its own namespace.
       if (target === undefined || target === file.filePath || !locals.has(target)) continue;
       let list = dependents.get(target);
@@ -261,11 +269,12 @@ export function populateDartLibraryExports(
     const exports = exportsOf(file.filePath);
     if (exports === undefined) continue;
     const exporter = exporters.has(file.filePath);
+    const parts = partsByPath.get(file.filePath);
     const imports: PlainImport[] = [];
     const unresolved: string[] = [];
-    for (const imp of file.parsedImports) {
+    for (const imp of parts?.imports ?? file.parsedImports) {
       if (imp.exportsOnly === true || imp.kind !== 'wildcard') continue;
-      const library = targetOf(file, imp);
+      const library = targetOf(parts?.root ?? file.filePath, imp);
       const libraryExports = library === undefined ? undefined : exportsOf(library);
       if (library !== undefined && libraryExports !== undefined) {
         imports.push({ library, exports: libraryExports, filters: imp.nameFilters });
@@ -276,6 +285,7 @@ export function populateDartLibraryExports(
     }
     const facts: DartLibraryFacts = {
       exports,
+      parts,
       imports: imports.length === 0 ? NO_IMPORTS : imports,
       unresolvedPackageLibraries: unresolved.length === 0 ? NO_LIBRARIES : unresolved,
     };
@@ -387,7 +397,7 @@ export function populateDartImportNamespaces(
 
   for (const file of parsedFiles) {
     const facts = libraryFactsOf(file);
-    if (facts === undefined || facts.imports.length === 0) continue;
+    if (!facts || (!facts.parts && !facts.imports.length)) continue;
     const namespaces: string[] = [];
     const imported: BindingTable[] = [];
     for (const plain of facts.imports) {
@@ -409,6 +419,13 @@ export function populateDartImportNamespaces(
     }
     const overrides = importOverrides(imported, conflicts, indexes.bindings.get(file.moduleScope));
     const lookup: (readonly string[])[] = [];
+    // The library's declarations, including private ones, shadow imports.
+    // Share a single table between the root and all of its parts.
+    if (facts.parts) {
+      const key = 'dart-parts:' + facts.parts.root;
+      tables.set(key, facts.parts.bindings);
+      lookup.push([key]);
+    }
     if (overrides !== undefined) {
       const key = overrideNamespaceKey(file.filePath);
       tables.set(key, overrides);

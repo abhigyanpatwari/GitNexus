@@ -27,7 +27,27 @@ and no same-named call to a different owner. WRONG-TARGET records incorrect edge
 | `decoratedFieldType`    | RESOLVES       | `this.repo?.save();`                    |
 
 Dart preserves `List<T>` through parameter, field, local and return bindings. The
-index step selects `T`. A null assertion preserves the owner, and explicit method
+index step selects `T` for the SDK list. For a workspace `List<T>`, the
+resolver checks the operator's parameter in the declaring library and
+the key at the call site (#4461). The [string-key fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/string_key.dart)
+checks that a literal, a nullable binding and `null` select `Address.save`
+for a `String?` parameter. The [map-key fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/map_key.dart)
+checks a `Map<String, int>` key with and without a library prefix.
+The [cache tests](../../gitnexus/tools/compiler-conformance/dart/test/resolution/dart-postfix-receivers.test.ts)
+also check aliases, a null assertion, mismatched arguments and a local
+class named `String`. The resolver compares nominal arguments in their own
+libraries. Substitution of the container's type parameters, general subtype
+conversions and arbitrary index expressions remain limited.
+A library and its parts
+share declarations when `part` and `part of` agree by URI or library name.
+The [part fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/with_part.dart)
+selects `PartAddress.save` from the operator in `custom_list.dart`.
+A same-named class in an unrelated library leaves the SDK list intact.
+A null-aware index
+(`items?[0]`) or a null check on `items` preserves the declared result.
+Unguarded nullable receivers and qualified or nullable operator result
+types remain unresolved.
+A null assertion preserves the owner, and explicit method
 type arguments leave the number of value arguments unchanged. See the
 [analyzer comparisons](../../gitnexus/tools/compiler-conformance/dart/fixtures.json)
 and [postfix receiver tests](../../gitnexus/tools/compiler-conformance/dart/test/resolution/dart-postfix-receivers.test.ts).

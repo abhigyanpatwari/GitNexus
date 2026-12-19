@@ -48,6 +48,7 @@ import {
 } from './inline-namespaces.js';
 import { populateCppRangeBindings } from './range-bindings.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
+import { preferCppConstraint } from './constraint-order.js';
 import {
   clearCppUserDefinedConversions,
   populateCppUserDefinedConversions,
@@ -63,7 +64,8 @@ import {
   incompatibleCppKey,
   registerCppIndexSpecializations,
 } from './index-operand.js';
-import { isCppIndexContainerLookalike, stripCppSpecifiers } from './interpret.js';
+import { stripCppSpecifiers } from './interpret.js';
+import { shadowsCppIndexContainer } from './index-declarations.js';
 import { perFileSet } from '../../utils/per-file-set.js';
 import {
   clearCppUsingDeclarations,
@@ -172,6 +174,7 @@ export const cppScopeResolver: ScopeResolver = {
   // C++20 `requires P`) provably fail at the call site. Three-valued —
   // `'unknown'` keeps the candidate, preserving "degrade not lie".
   constraintCompatibility: cppConstraintCompatibility,
+  selectMostConstrained: preferCppConstraint,
   matchTemplateSpecializations: matchCppTemplateSpecializations,
 
   buildMro: buildCppMemberLookupMro,
@@ -341,7 +344,7 @@ export const cppScopeResolver: ScopeResolver = {
       return CPP_SIMPLE_POINTEE_RE.test(pointee) ? pointee : undefined;
     }
     const declared = cppDeclaredIndexResult(containerType, via);
-    if (declared !== undefined || isCppIndexContainerLookalike(t)) return declared;
+    if (declared !== undefined || shadowsCppIndexContainer(t, via)) return declared;
     return extractElementTypeFromString(t);
   },
   indexValidationElementType: cppIndexValidationElementType,

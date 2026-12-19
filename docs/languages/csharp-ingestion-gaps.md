@@ -39,6 +39,18 @@ The matrix resolves local nullable fields, the tested chain wrappers and, since 
 
 Run `npm run test:conformance:csharp` from a built `gitnexus/` checkout.
 
+The [indexer tests](../../gitnexus/tools/compiler-conformance/csharp/test/resolution/typed-subscript-operands.test.ts)
+check that a local `List<User>` can return `Address` from its integer indexer
+while `System.Collections.Generic.List<User>` still returns `User` (#4461).
+
+The [configuration tests](../../gitnexus/tools/compiler-conformance/csharp/test/resolution/incremental-resolution-config.test.ts)
+verify constructor targets after an aliased project reference switches
+libraries. They also check that removing a global using from
+`Directory.Build.props` removes the call that depended on it (#4544).
+On Windows the project scan and change detector both ignore case in
+project file extensions and the detector accepts the on-disk spelling
+of MSBuild directory files. Other platforms retain exact case matching.
+
 The [delegate tests](../../gitnexus/tools/compiler-conformance/csharp/test/resolution/callable-value-flow.test.ts) follow a copied `Action` into its invocation.
 The [conversion tests](../../gitnexus/tools/compiler-conformance/csharp/test/resolution/csharp-call-conversions.test.ts) check signed constants (#4651).
 `Bar(-1)` fits the instance method’s `sbyte` parameter. `Bar(-200)` and

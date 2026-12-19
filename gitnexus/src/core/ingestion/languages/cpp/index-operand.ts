@@ -26,6 +26,7 @@ import {
   cppLexicalOperand,
   registerCppIndexDeclarations,
   resetCppIndexDeclarations,
+  shadowsCppIndexContainer,
 } from './index-declarations.js';
 
 const NON_ARITHMETIC_EXPRESSIONS = new Set([
@@ -166,6 +167,35 @@ function signedCppNumberIndex(
     return cppNumberIndex(subscript, operator + value.text, classify);
 }
 
+/** Only built-in int addition and subtraction preserve the exact key here.
+ * A class can overload either operator and a wider operand can change the result. */
+function intOffsetOperand(
+  subscript: SyntaxNode,
+  expression: SyntaxNode,
+  classify: NumberClass,
+): IndexOperand | undefined {
+  const operator = expression.childForFieldName('operator')?.text;
+  if (operator !== '+' && operator !== '-') return;
+  const parameters = directFunctionParameters(subscript);
+  const isInt = (node: SyntaxNode | null) => {
+    if (node?.type === 'number_literal') {
+      const shape = classify(node.text);
+      return (shape?.typeIdentity ?? shape?.base) === 'int';
+    }
+    if (node?.type !== 'identifier') return false;
+    return parameters?.namedChildren.some((parameter) => {
+      const id = parameter.childForFieldName('declarator');
+      return (
+        id?.type === 'identifier' &&
+        id.text === node.text &&
+        parameter.childForFieldName('type')?.text === 'int'
+      );
+    });
+  };
+  if (isInt(expression.childForFieldName('left')) && isInt(expression.childForFieldName('right')))
+    return { kind: 'literal', value: 'int' };
+}
+
 export function cppIndexOperand(
   subscript: SyntaxNode,
   classify: NumberClass,
@@ -183,6 +213,8 @@ export function cppIndexOperand(
   switch (operand.type) {
     case 'identifier':
       return { kind: 'binding', value: operand.text };
+    case 'binary_expression':
+      return intOffsetOperand(subscript, operand, classify);
     case 'unary_expression':
       return signedCppNumberIndex(subscript, operand, classify);
     case 'number_literal':
@@ -665,6 +697,12 @@ export function cppIndexValidationElementType(
   if (written.endsWith('*')) return written.slice(0, -1).trim();
   const declared = cppDeclaredIndexResult(type, via);
   if (declared) return declared;
+  if (shadowsCppIndexContainer(written, via)) {
+    // An unselected workspace subscript cannot justify a spelling-based
+    // member read, even when there is only one matching method name.
+    via.markMemberlessElement?.();
+    return undefined;
+  }
   const collection = CPP_STANDARD_INDEX_CONTAINER.exec(written)?.[1];
   if (!collection || mayUseCustomOperator(collection, written, via)) return undefined;
   const elements = typeApplicationArguments(written);

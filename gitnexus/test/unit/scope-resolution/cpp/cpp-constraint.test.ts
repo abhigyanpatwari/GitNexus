@@ -8,7 +8,7 @@
  *      surface-size assertion guards the registry shape.
  */
 
-import { describe, it, expect } from 'vitest';
+import { assert, describe, it, expect } from 'vitest';
 import { emitCppScopeCaptures } from '../../../../src/core/ingestion/languages/cpp/captures.js';
 import type {
   ConstraintExpr,
@@ -20,6 +20,7 @@ import {
   getRegistrySize,
 } from '../../../../src/core/ingestion/languages/cpp/constraint-filter.js';
 import { templateConstraintsIdTag } from '../../../../src/core/ingestion/utils/template-arguments.js';
+import { preferCppConstraint } from '../../../../src/core/ingestion/languages/cpp/constraint-order.js';
 import type { ArityVerdict, ParameterTypeClass, SymbolDefinition } from 'gitnexus-shared';
 
 function templateConstraintsFor(src: string): CppConstraintPayload | undefined {
@@ -29,6 +30,12 @@ function templateConstraintsFor(src: string): CppConstraintPayload | undefined {
     if (cap !== undefined) return JSON.parse(cap.text) as CppConstraintPayload;
   }
   return undefined;
+}
+
+function requiredConstraints(src: string): CppConstraintPayload {
+  const payload = templateConstraintsFor(src);
+  assert.isDefined(payload, src);
+  return payload;
 }
 
 /** The payload of every declaration named `name`, in source order. */
@@ -41,14 +48,21 @@ function templateConstraintsOf(src: string, name: string): CppConstraintPayload[
 }
 
 /** Verdict of one call argument against the payload a declaration carries. */
-function verdictFor(payload: CppConstraintPayload, argumentType: string): ArityVerdict {
+function verdictFor(
+  payload: CppConstraintPayload,
+  argumentType: string,
+  shape?: ParameterTypeClass,
+): ArityVerdict {
   const def: SymbolDefinition = {
     nodeId: 'x',
     filePath: 'x.cpp',
     type: 'Function',
     templateConstraints: payload,
   };
-  return cppConstraintCompatibility({ arity: 1 }, def, { argumentTypes: [argumentType] });
+  return cppConstraintCompatibility({ arity: 1 }, def, {
+    argumentTypes: [argumentType],
+    argumentTypeClasses: shape && [shape],
+  });
 }
 
 // ─── Section 1: Extractor ─────────────────────────────────────────────────
@@ -310,6 +324,55 @@ describe('extractCppTemplateConstraints — AST shapes', () => {
     ]);
   });
 
+  it('distinguishes each kind of dependent requirement without substituting it', () => {
+    const forms = [
+      'v.draw();',
+      'v.size();',
+      'typename T::value_type;',
+      '{ v.draw() } noexcept -> Drawable;',
+      'requires Drawable<T>;',
+      'v.draw(); typename T::value_type;',
+    ];
+    const guards = forms.map((body) =>
+      requiredConstraints(`template<class T> requires requires(T v) { ${body} } void draw(T);`),
+    );
+    expect(new Set(guards.map(templateConstraintsIdTag)).size).toBe(forms.length);
+    for (const guard of guards) expect(verdictFor(guard, 'int')).toBe('unknown');
+    expect(
+      templateConstraintsFor(
+        'template<class T> requires requires (T v) { v . draw( /* arg */ ); } void draw(T) {}',
+      ),
+    ).toEqual(guards[0]);
+  });
+
+  it('keeps dependent defaults in identity, outside the deduced parameter map', () => {
+    const guard = (member: string) =>
+      requiredConstraints(`template<class T, class = std::void_t<decltype(std::declval<T>().${member}())>>
+        void render(T);`);
+    const draw = guard('draw');
+    expect(draw.templateParams).toEqual(['T']);
+    expect(templateConstraintsIdTag(draw)).not.toBe(templateConstraintsIdTag(guard('size')));
+    expect(verdictFor(draw, 'int')).toBe('unknown');
+  });
+
+  it('keeps independent defaults out of substitution identity', () => {
+    const plain = templateConstraintsFor('template<class T, class = void> void sort(T);');
+    expect(templateConstraintsFor('template<class T, class = std::string> void sort(T);')).toEqual(
+      plain,
+    );
+    expect(templateConstraintsFor('template<class T, class = Box<int>> void sort(T);')).toEqual(
+      plain,
+    );
+  });
+
+  it.each(['foreign::is_integral_v<T>', 'std::is_integral_v<T*>', 'std::is_integral_v<Box<T>>'])(
+    'does not apply a standard predicate to a different name or type in %s',
+    (predicate) => {
+      const payload = requiredConstraints(`template<class T> requires ${predicate} void f(T);`);
+      expect(verdictFor(payload, 'double')).toBe('unknown');
+    },
+  );
+
   it('unknown-bail row — non-template constraint payload returns unknown', () => {
     // Use a predicate name the registry doesn't recognize, plus an
     // unsupported boolean composition shape (decltype). Even if the
@@ -329,6 +392,218 @@ describe('extractCppTemplateConstraints — AST shapes', () => {
       const reachableKinds = collectKinds(payload.expr);
       expect(reachableKinds.has('unknown')).toBe(true);
     }
+  });
+});
+
+describe('C++ constraint ordering', () => {
+  it('distinguishes a declared concept ending in _v from a variable or an unknown trait', () => {
+    const use = 'template<class T> requires Compact_v<T> int pick(T);';
+    const concept = 'template<class X> concept Compact_v = sizeof(X) <= 4;';
+    const variable = 'template<class X> constexpr bool Compact_v = true;';
+    expect(requiredConstraints(concept + use).constraintOrder).toBeDefined();
+    expect(requiredConstraints(variable + use).constraintOrder).toBeUndefined();
+    expect(requiredConstraints(use).constraintOrder).toBeUndefined();
+  });
+
+  it('orders only the fixed arguments before a plain deduced trailing pack', () => {
+    const prefix = 'template<class T, class... Rest> ';
+    for (const declaration of [
+      'requires A<T> int pick(T, Rest...);',
+      'int pick(T, Rest... rest) requires A<T>;',
+    ]) {
+      const data = requiredConstraints(prefix + declaration);
+      expect(data.constraintOrder).toBeDefined();
+      expect(data.emptyPackNeedsSelection).toBe(true);
+    }
+    for (const declaration of [
+      'requires A<T> int pick(T, const Rest&... rest);',
+      'requires A<T> int pick(Rest..., T);',
+      'requires (A<Rest> && ...) int pick(T, Rest...);',
+    ]) {
+      expect(requiredConstraints(prefix + declaration).constraintOrder).toBeUndefined();
+    }
+  });
+
+  it('checks a local concept only when its definition and argument are known', () => {
+    const predicate = 'template<typename X> concept Numeric = std::is_integral_v<X>;';
+    const consume = 'template<class T> requires Numeric<T> int consume(T);';
+    const known = requiredConstraints(predicate + consume);
+    expect(verdictFor(known, 'int')).toBe('compatible');
+    expect(verdictFor(known, 'double')).toBe('incompatible');
+    const local =
+      predicate + 'namespace other { template<class X> concept Numeric = true; ' + consume + '}';
+    expect(verdictFor(requiredConstraints(local), 'double')).toBe('compatible');
+    for (const source of [
+      consume + predicate,
+      predicate + 'template<class T> requires other::Numeric<T> int consume(T);',
+      'template<class X> concept Numeric = requires(X x) { x.count(); };' + consume,
+    ]) {
+      expect(verdictFor(requiredConstraints(source), 'double')).toBe('unknown');
+    }
+  });
+
+  it('looks past later variable templates and their specializations to a visible outer concept', () => {
+    const outer = 'template<class T> concept Allowed = false;';
+    const use = 'template<class T> requires Allowed<T> int consume(T);';
+    const inner = 'template<class T> constexpr bool Allowed = true;';
+    const specialization = 'template<> constexpr bool Allowed<int> = false;';
+    const check = (source: string) =>
+      verdictFor(requiredConstraints(outer + 'namespace ns {' + source + '}'), 'int');
+    expect(check(use + inner)).toBe('incompatible');
+    expect(check(use + inner + specialization)).toBe('incompatible');
+    expect(check(inner + specialization + use)).toBe('unknown');
+  });
+
+  it('classifies long by its integral base without guessing its width', () => {
+    const payload = requiredConstraints(`
+      template<class X> concept Integral = std::is_integral_v<X>;
+      template<class T> requires Integral<T> int consume(T);
+    `);
+    const shape: ParameterTypeClass = {
+      base: 'int',
+      typeIdentity: 'long',
+      indirection: 'value',
+      pointerDepth: 0,
+      cv: 'none',
+    };
+    expect(verdictFor(payload, 'long', shape)).toBe('compatible');
+    expect(verdictFor(payload, 'long', { ...shape, indirection: 'pointer', pointerDepth: 1 })).toBe(
+      'incompatible',
+    );
+  });
+
+  it('preserves precise widths and declines target-dependent layouts', () => {
+    const payload = requiredConstraints(`
+      template<class X> concept Small = sizeof(X) <= 0x4;
+      template<class T> requires Small<T> int consume(T);
+    `);
+    for (const [typeIdentity, expected] of [
+      ['int', 'compatible'],
+      ['long long', 'incompatible'],
+      ['long', 'unknown'],
+      ['Custom', 'unknown'],
+    ] as const) {
+      const shape: ParameterTypeClass = {
+        base: 'int',
+        typeIdentity,
+        indirection: 'value',
+        pointerDepth: 0,
+        cv: 'none',
+      };
+      expect(verdictFor(payload, 'int', shape)).toBe(expected);
+    }
+    expect(verdictFor(payload, 'int')).toBe('unknown');
+  });
+
+  it.each(['T&', 'const T&', 'T*'])('preserves the deduced width through %s', (parameter) => {
+    const guard = requiredConstraints(`
+      template<class X> concept Small = sizeof(X) <= 4;
+      template<class T> requires Small<T> int consume(${parameter});
+    `);
+    const pointer = parameter === 'T*';
+    expect(
+      verdictFor(guard, 'int', {
+        base: 'int',
+        typeIdentity: 'long long',
+        indirection: pointer ? 'pointer' : 'value',
+        pointerDepth: pointer ? 1 : 0,
+        cv: 'none',
+      }),
+    ).toBe('incompatible');
+  });
+
+  it('distinguishes local predicates from similarly named standard traits', () => {
+    const local = 'template<class T> constexpr bool is_scalar_v = false;';
+    const use = 'template<class T> requires is_scalar_v<T> int consume(T);';
+    const standard = 'template<class T> requires std::is_scalar_v<T> int consume(T);';
+    expect(verdictFor(requiredConstraints(local + use), 'int')).toBe('incompatible');
+    expect(verdictFor(requiredConstraints(local + standard), 'int')).toBe('compatible');
+    const variant = 'template<> constexpr bool is_scalar_v<int> = true;';
+    expect(verdictFor(requiredConstraints(local + variant + use), 'int')).toBe('unknown');
+  });
+
+  it.each([
+    ['< 4', 'incompatible'],
+    ['<= 4', 'compatible'],
+    ['> 4', 'incompatible'],
+    ['>= 4', 'compatible'],
+    ['== 4', 'compatible'],
+    ['!= 4', 'incompatible'],
+  ])('checks the boundary of sizeof(T) %s', (test, expected) => {
+    const guard = requiredConstraints(`
+      template<class X> concept Fits = sizeof(X) ${test};
+      template<class T> requires Fits<T> int consume(T);
+    `);
+    expect(
+      verdictFor(guard, 'int', {
+        base: 'int',
+        indirection: 'value',
+        pointerDepth: 0,
+        cv: 'none',
+      }),
+    ).toBe(expected);
+  });
+
+  function candidate(clause: string, params = ['T']): SymbolDefinition {
+    const source =
+      'template<' +
+      params.map((p) => 'class ' + p).join(', ') +
+      '> requires ' +
+      clause +
+      ' void visit(' +
+      params.join(', ') +
+      ');';
+    return {
+      nodeId: clause,
+      type: 'Function',
+      filePath: 'test.cpp',
+      parameterCount: params.length,
+      parameterTypeClasses: params.map((base) => ({
+        base,
+        indirection: 'value',
+        pointerDepth: 0,
+        cv: 'none',
+      })),
+      templateConstraints: templateConstraintsFor(source),
+    };
+  }
+
+  it('compares concept arguments by position and compares every alternative', () => {
+    const weak = candidate('A<T> || B<T>', ['T', 'U']);
+    const strong = candidate('(B<X> || A<X>) && C<Y>', ['X', 'Y']);
+    const reversed = candidate('C<Y> && (A<X> || B<X>)', ['X', 'Y']);
+    const wrongSlot = candidate('A<Y> && C<X>', ['X', 'Y']);
+    expect(preferCppConstraint([weak, strong])).toBe(strong);
+    expect(preferCppConstraint([strong, weak])).toBe(strong);
+    expect(preferCppConstraint([weak, reversed])).toBe(reversed);
+    expect(preferCppConstraint([weak, wrongSlot])).toBeUndefined();
+  });
+
+  it('declines ties, unrelated predicates, substitutions and incomplete evidence', () => {
+    const base = candidate('A<T>');
+    for (const value of [
+      'A<T> && A<T>',
+      'A<T> || (A<T> && B<T>)',
+      'other::A<T> && B<T>',
+      'A<T*> && B<T>',
+      'A<T> && (!B<T>)',
+      'A<T> && custom_v<T>',
+      'A<T> && requires(T x) { x.draw(); }',
+    ]) {
+      const other = candidate(value);
+      expect(other.templateConstraints).toBeDefined();
+      expect(preferCppConstraint([base, other])).toBeUndefined();
+    }
+    const strong = candidate('A<T> && B<T>');
+    expect(preferCppConstraint([base, { ...strong, parameterTypeClasses: [] }])).toBeUndefined();
+    expect(preferCppConstraint([base, { ...strong, ownerId: 'another' }])).toBeUndefined();
+  });
+
+  it('declines an exponential expansion as a whole', () => {
+    const product = Array.from({ length: 12 }, (_, i) => `(P${i}<T> || Q${i}<T>)`).join(' && ');
+    const complex = candidate('A<T> && ' + product);
+    expect(complex.templateConstraints).toBeDefined();
+    expect(preferCppConstraint([candidate('A<T>'), complex])).toBeUndefined();
   });
 });
 
@@ -426,8 +701,8 @@ describe('evaluate — Kleene 3-valued truth table', () => {
 // ─── Section 3: Predicate registry ─────────────────────────────────────────
 
 describe('Tier-A predicate registry', () => {
-  it('registry size is exactly 11 (surface-guard against accidental adds)', () => {
-    expect(getRegistrySize()).toBe(11);
+  it('registry size is exactly 16 (surface-guard against accidental adds)', () => {
+    expect(getRegistrySize()).toBe(16);
   });
 
   const shape = (
@@ -467,6 +742,51 @@ describe('Tier-A predicate registry', () => {
         : {}),
     });
   }
+
+  it.each([
+    ['is_fundamental_v', 'compatible', 'incompatible', 'incompatible'],
+    ['is_compound_v', 'incompatible', 'compatible', 'compatible'],
+    ['is_scalar_v', 'compatible', 'compatible', 'compatible'],
+  ])(
+    '%s requires evidence for aliases and supports enum and pointer arguments',
+    (name, int, enumeration, pointer) => {
+      expect(verdict(name, ['T'], ['int'])).toBe(int);
+      expect(verdict(name, ['T'], ['enum:Color'])).toBe(enumeration);
+      expect(verdict(name, ['T'], ['Alias'])).toBe('unknown');
+      expect(
+        verdict(name, ['T'], ['int'], { argumentTypeClasses: [shape('int', 'pointer')] }),
+      ).toBe(pointer);
+    },
+  );
+
+  it.each(['lvalue-ref', 'rvalue-ref'] as const)(
+    'deduces a value from a variable declared with %s and passed to a by-value T',
+    (indirection) => {
+      const facts = {
+        argumentTypeClasses: [
+          { ...shape('int', indirection, 'const'), singleArgumentDeduction: true as const },
+        ],
+        parameterTypeClasses: [shape('T')],
+      };
+      for (const trait of ['is_const_v', 'is_lvalue_reference_v', 'is_rvalue_reference_v'])
+        expect(verdict(trait, ['T'], ['int'], facts)).toBe('incompatible');
+      expect(verdict('is_scalar_v', ['T'], ['int'], facts)).toBe('compatible');
+    },
+  );
+
+  it('distinguishes reference categories only with shape evidence', () => {
+    for (const [name, kind] of [
+      ['is_lvalue_reference_v', 'lvalue-ref'],
+      ['is_rvalue_reference_v', 'rvalue-ref'],
+    ] as const) {
+      expect(verdict(name, ['T'], ['int'])).toBe('unknown');
+      for (const actual of ['lvalue-ref', 'rvalue-ref', 'value'] as const) {
+        expect(verdict(name, ['T'], ['int'], { argumentTypeClasses: [shape('int', actual)] })).toBe(
+          actual === kind ? 'compatible' : 'incompatible',
+        );
+      }
+    }
+  });
 
   it('is_integral_v matches int, rejects double, unknown for blank', () => {
     expect(verdict('is_integral_v', ['T'], ['int'])).toBe('compatible');

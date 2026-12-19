@@ -40,6 +40,15 @@ JSDoc supplies the types in the passing plain, deep, optional, awaited and index
 
 Run `npm run test:conformance:javascript` from a built `gitnexus/` checkout.
 
+JavaScript shares the project configuration loader with TypeScript and Vue.
+The [incremental checks](../../gitnexus/test/unit/incremental-resolution-groups.test.ts)
+cover alias changes inherited from an installed preset (#4544). Each active
+language rechecks its consumers even if the preset is outside the source scan.
+The [package format test](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/incremental-resolution-config.test.ts)
+switches an ignored manifest to ES modules at the same commit and checks
+that the published graph drops the stale CommonJS call. Package settings
+also include the Express major version used for route resolution.
+
 The [reassignment tests](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/callable-value-flow.test.ts) retain the original declaration and any known
 replacement. An oversized target set must never produce a partial result.
 

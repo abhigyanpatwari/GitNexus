@@ -30,6 +30,7 @@ export type ResolutionConfigReads = ReadonlyMap<string, ReadonlySet<string>>;
 export async function collectResolutionConfigReads(
   repoPath: string,
   changedFiles: readonly string[],
+  observed?: ResolutionConfigReads,
 ): Promise<ResolutionConfigReads> {
   const readers = Object.values(providers) as LanguageProvider[];
   const needed = new Set(
@@ -40,11 +41,19 @@ export async function collectResolutionConfigReads(
       .map((provider) => provider.readResolutionConfigFiles),
   );
   const shared = new Map<unknown, Promise<ReadonlySet<string>>>();
+  // Prefer paths observed during the pipeline. Unobserved family members
+  // using the same loader can share these instead of rereading the disk.
+  for (const provider of readers) {
+    const files = observed?.get(provider.id);
+    if (files && provider.readResolutionConfigFiles)
+      shared.set(provider.readResolutionConfigFiles, Promise.resolve(files));
+  }
   const pending: (readonly [string, Promise<ReadonlySet<string>>])[] = [];
   for (const provider of readers) {
     const read = provider.readResolutionConfigFiles;
     if (!read || !needed.has(read)) continue;
-    let files = shared.get(read);
+    const captured = observed?.get(provider.id);
+    let files = captured ? Promise.resolve(captured) : shared.get(read);
     if (!files) {
       files = read(repoPath).then((paths) => new Set(paths));
       shared.set(read, files);
@@ -131,15 +140,20 @@ export function collectResolutionConfigReadFiles(
   changedFiles: readonly string[],
   currentFiles: readonly string[],
   configReads: ResolutionConfigReads,
+  changedSettings: ReadonlySet<string> = new Set(),
 ): Set<string> {
-  const changed = new Set(changedFiles.map((filePath) => filePath.replaceAll('\\', '/')));
-  const providerIds = new Set<string>();
+  const changed = changedFiles.map((filePath) => filePath.replaceAll('\\', '/'));
+  const providerIds = new Set(changedSettings);
   for (const [id, files] of configReads) {
-    if ([...changed].some((filePath) => files.has(filePath))) providerIds.add(id);
+    if (changed.some((filePath) => files.has(filePath))) providerIds.add(id);
   }
-  return new Set(
-    currentFiles.filter((filePath) => isAffectedFile(filePath, new Set(), providerIds)),
-  );
+  const affected = new Set<string>();
+  if (!providerIds.size) return affected;
+  for (const file of currentFiles) {
+    const provider = getProviderForFile(file);
+    if (provider && providerIds.has(provider.id)) affected.add(file);
+  }
+  return affected;
 }
 
 /** Whether any current file belongs to a resolution group or is build

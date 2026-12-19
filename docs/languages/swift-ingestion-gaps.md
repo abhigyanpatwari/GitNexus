@@ -66,6 +66,26 @@ Sources: [receiver baseline](../../gitnexus/bench/receiver-resolution/BASELINE.m
 
 Run `npm run test:conformance:swift` from a built `gitnexus/` checkout.
 
+The [configuration tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/incremental-resolution-config.test.ts)
+move a library target in `Package.swift`. The unchanged client imports the
+new target directory after an ordinary analysis, matching a fresh index (#4544).
+
+The [result-context fixture](../../gitnexus/test/fixtures/compiler-conformance/swift-result-context/)
+checks helpers on a concrete enum and a test suite across files (#3426).
+After owner and argument-label lookup, a direct return or a typed initializer
+can distinguish overloads with the same inputs and different results. Only
+the whole expression receives that expected type, including a call wrapped
+in `try`, `try!`, or `await`. An async overload needs an explicit `await`.
+`try?` changes optionality and does not pass the expected type through.
+Nested calls, generic substitutions and unproven aliases can still leave a tie. The
+[implicit call tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-top-level-overloads.test.ts)
+place an unrelated overload before the pair to check that registration
+order cannot hide a result-only tie.
+When input lists differ, literal arguments can exclude incompatible
+standard scalar parameters. Unknown arguments, shadowed types, added
+conformances and competing literal conversions can leave several input
+lists. The expected result never chooses between those lists.
+
 The [label fixture](../../gitnexus/test/fixtures/compiler-conformance/swift-inherited-labels/) checks that `step(base:)` reaches
 the parent and `step(child:)` reaches the child in both type bodies and extensions
 (#4664). In the [inherited overload tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-inherited-overloads.test.ts),

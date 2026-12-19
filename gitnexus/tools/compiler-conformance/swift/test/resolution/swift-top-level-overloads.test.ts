@@ -155,6 +155,75 @@ describe('Swift overloads with the same erased parameter type', () => {
   });
 });
 
+describe('Swift implicit calls with a result-only pair after another overload', () => {
+  const result = useFixture('swift-result-pair', {
+    'Factory.swift': `struct Factory {
+  func make(_ x: String) -> Bool { true }
+  func stringValue() -> String { make(3) }
+  func numberValue() -> Int { make(3) }
+  func other() -> Bool { make("abc") }
+  func unconstrained() { _ = make(3) }
+  func erased() -> Any { make(3) }
+  func unknown(_ input: Any) -> Bool { make(input) }
+  func wrongLiteral() -> Bool { make(3) }
+  func unsupported() -> String { make(true) }
+}`,
+    'Int.swift': 'extension Factory { func make(_ x: Int) -> Int { 1 } }',
+    'Text.swift': 'extension Factory { func make(_ x: Int) -> String { "result" } }',
+  });
+
+  it('uses the argument and result even when the first registered method has different inputs', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'make');
+    for (const [source, file] of [
+      ['stringValue', 'Text.swift'],
+      ['numberValue', 'Int.swift'],
+      ['other', 'Factory.swift'],
+    ]) {
+      const targets = calls
+        .filter((edge) => edge.source === source)
+        .map((edge) => edge.rel.targetId);
+      expect(targets, source).toEqual([`Function:${file}:Factory.make#1`]);
+    }
+  });
+
+  it('declines a discarded result and an existential that admits either return type', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'make');
+    expect(calls.filter(({ source }) => ['unconstrained', 'erased'].includes(source))).toEqual([]);
+  });
+
+  it('never uses the result to bypass an unknown or incompatible argument', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'make');
+    expect(
+      calls.filter(({ source }) => ['unknown', 'wrongLiteral', 'unsupported'].includes(source)),
+    ).toEqual([]);
+  });
+});
+
+describe('Swift result ties with unresolved literal conversions', () => {
+  const result = useFixture('swift-uncertain-literals', {
+    'Mixer.swift': `struct Token {}
+struct Mixer {
+  func convert(_ x: Double) -> Bool { true }
+  func opaque(_ x: Token) -> Bool { true }
+  func numeric() -> Bool { convert(3) }
+  func unknown() -> Bool { opaque(true) }
+}`,
+    'Int.swift': `extension Mixer {
+  func convert(_ x: Int) -> Int { 1 }
+  func opaque(_ x: Int) -> Int { 1 }
+}`,
+    'Text.swift': `extension Mixer {
+  func convert(_ x: Int) -> String { "int" }
+  func opaque(_ x: Int) -> String { "int" }
+}`,
+  });
+
+  it('does not rank two numeric conversions or assume a custom literal conformance', () => {
+    const calls = getRelationships(result(), 'CALLS');
+    expect(calls.filter(({ target }) => ['convert', 'opaque'].includes(target))).toEqual([]);
+  });
+});
+
 // Swift accepts each declaration and rejects an unconstrained choose(by:) as ambiguous.
 describe('Swift free functions overloaded only by result type', () => {
   const result = useFixture('swift-result-overloads', {
@@ -170,6 +239,16 @@ func make() -> String { text() }
 func select(_ x: Int) -> Int { number() }
 func select(_ x: Int) -> String { text() }
 func ambiguous() { _ = choose(by: 0) }
+func explicitResult() -> Int { return choose(by: 0) }
+func shorthand() -> String { select(3) }
+func typedValue() -> String { let value: String = mixed(by: 1); return value }
+func emptyArguments() -> String { make() }
+func nested() -> String { let fn = { choose(by: 1) }; return "?" }
+func argument() -> String { identity(choose(by: 1)) }
+func identity<T>(_ value: T) -> T { value }
+func consume() -> String { _ = make(); return "?" }
+typealias Alias = String
+func unprovenAlias() -> Alias { choose(by: 0) }
 `,
   });
 
@@ -190,5 +269,22 @@ func ambiguous() { _ = choose(by: 0) }
     }
     expect(graph.getNode('Function:main.swift:mixed#1~Int~labels:with')).toBeDefined();
     expect(calls.filter((edge) => edge.sourceId === 'Function:main.swift:ambiguous#0')).toEqual([]);
+  });
+
+  it('uses the expected type of a direct return or typed local initializer, excluding nested calls', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((call) =>
+      ['choose', 'mixed', 'make', 'select'].includes(call.target),
+    );
+    const targets = (source: string) =>
+      calls.filter((call) => call.source === source).map((call) => call.rel.targetId);
+    for (const [source, signature] of [
+      ['explicitResult', 'choose#1~Int~returns:Int'],
+      ['shorthand', 'select#1~Int~returns:String'],
+      ['typedValue', 'mixed#1~Int~labels:by~returns:String'],
+      ['emptyArguments', 'make#0~returns:String'],
+    ])
+      expect(targets(source), source).toEqual([`Function:main.swift:${signature}`]);
+    for (const source of ['ambiguous', 'nested', 'argument', 'consume', 'unprovenAlias'])
+      expect(targets(source), source).toEqual([]);
   });
 });

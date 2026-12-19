@@ -3,13 +3,18 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import {
   findClassBindingInScope,
+  lookupNameClaim,
   resolveQualifiedClassSpelling,
 } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 
 import { hasExplicitSpecifier } from './explicit-specifier.js';
-import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
+import {
+  CPP_FUNDAMENTAL_POINTEE,
+  CPP_STANDARD_INDEX_CONTAINER,
+  isCppIndexContainerLookalike,
+} from './interpret.js';
 import { cppClassScopeId, cppQualifiedTypeLookupSpelling } from './using-bindings.js';
 
 const INDEXABLE_MEMBER_DECLARATIONS = new Set([
@@ -110,7 +115,7 @@ function valueSubscript(member: SyntaxNode, key: string): Subscript | undefined 
       (n) =>
         n.type === 'delete_method_clause' ||
         n.type === 'storage_class_specifier' ||
-        n.type === 'type_qualifier',
+        (n.type === 'type_qualifier' && n.text !== 'constexpr'),
     )
   )
     return;
@@ -405,17 +410,51 @@ function qualifiedIndexSite(name: string, via: Route) {
   if (expanded === null) return;
   const spelling = expanded ?? rawName;
   const def = resolveQualifiedClassSpelling(scope, spelling, indexes);
-  if (!def?.nameRange) return;
   const tail = spelling.slice(spelling.lastIndexOf('::') + 2);
+  return classIndexSite(tail, def, indexes);
+}
+
+function classIndexSite(
+  name: string,
+  def: SymbolDefinition | undefined,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!def?.nameRange) return;
   const site = byWorkspace
     .get(indexes)
-    ?.get(tail)
+    ?.get(name)
     ?.find((site) => site.fact.kind === 'class' && sameIndexSite(site, def));
   return site && { ...site, def };
 }
 
-/** A fixed result on a qualified template can be used without instantiating
- * it only when the operator's result names the same class at both sites. */
+function indexTemplateBinding(head: string, via: Route) {
+  const context = via.declarationContext;
+  if (!context) return;
+  const { scope, indexes, position } = context;
+  return lookupNameClaim(scope, head, indexes, { purpose: 'type', position });
+}
+
+/** A blocked external using-declaration (e.g. using std::vector) has no
+ * workspace definition. Only a real binding displaces the standard reading. */
+export function shadowsCppIndexContainer(type: string, via: Route): boolean {
+  const qualified = 'std::' + type;
+  const head = CPP_STANDARD_INDEX_CONTAINER.exec(qualified)?.[1];
+  if (!head) return isCppIndexContainerLookalike(type);
+  const claim = indexTemplateBinding(head, via);
+  return !!claim?.bindings.length || claim?.typeBinding !== undefined;
+}
+
+function templateIndexSite(head: string, via: Route, indexes: ScopeResolutionIndexes) {
+  if (head.includes('::')) return qualifiedIndexSite(head, via);
+  if (!CPP_STANDARD_INDEX_CONTAINER.test('std::' + head + '<')) return;
+  const bindings = indexTemplateBinding(head, via)?.bindings;
+  const def = bindings?.[0]?.def;
+  if (!def || bindings?.some((entry) => entry.def.nodeId !== def.nodeId)) return;
+  return classIndexSite(head, def, indexes);
+}
+
+/** A fixed result has to name the same class at both sites. A bare template
+ * parameter instead takes the argument written on this specialization. */
 export function cppIndexSubscripts(name: string, via: Route): readonly Subscript[] | undefined {
   const open = name.indexOf('<');
   if (open < 0) {
@@ -424,27 +463,31 @@ export function cppIndexSubscripts(name: string, via: Route): readonly Subscript
   }
   const head = name.slice(0, open).trimEnd();
   const indexes = via.declarationContext?.indexes;
-  if (!indexes || !head.includes('::')) return;
-  const site = qualifiedIndexSite(head, via);
+  if (!indexes) return;
+  const site = templateIndexSite(head, via, indexes);
   const methods = site?.fact.subscripts;
   const parameters = site?.def.typeParameters;
-  if (
-    !methods ||
-    !parameters?.length ||
-    parameters.length !== typeApplicationArguments(name)?.length
-  )
-    return;
+  if (!methods?.length || !parameters?.length) return;
+  const args = typeApplicationArguments(name);
+  if (parameters.length !== args?.length) return;
   const entries = byWorkspace.get(indexes)?.get(site.fact.name);
   if (entries?.some((entry) => entry.fact.kind === 'specialization')) return;
   const scope = cppClassScopeId(indexes, site.def.nodeId);
   if (!scope) return;
-  for (const { result } of methods) {
-    if (parameters.some((param) => param.name === result)) return;
+  const resolved: Subscript[] = [];
+  for (const method of methods) {
+    const { result } = method;
+    const slot = parameters.findIndex((param) => param.name === result);
+    if (slot >= 0) {
+      resolved.push({ ...method, result: args[slot] });
+      continue;
+    }
     const visible = resolveIndexSite(result, via);
     if (!visible || !sameIndexSite(visible, findClassBindingInScope(scope, result, indexes)))
       return;
+    resolved.push(method);
   }
-  return methods;
+  return resolved;
 }
 
 function resolveIndexSite(name: string, via: Route): IndexSite | undefined {

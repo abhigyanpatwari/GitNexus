@@ -1,5 +1,23 @@
 [
   {
+    "project": "swift-result-context",
+    "families": [
+      "prepare",
+      "format",
+      "finish",
+      "answer",
+      "assertCorrect",
+      "value",
+      "score",
+      "token",
+      "request",
+      "fetch",
+      "load"
+    ],
+    "sites": 20,
+    "edges": 20
+  },
+  {
     "project": "swift-shadowed-loop-owners",
     "families": ["mark"],
     "sites": 23,

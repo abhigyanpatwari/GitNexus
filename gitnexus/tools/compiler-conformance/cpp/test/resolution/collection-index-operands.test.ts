@@ -19,6 +19,57 @@ import {
 const cases: readonly IndexCase[] = [
   {
     language: SupportedLanguages.CPlusPlus,
+    file: 'Using.cpp',
+    source: `#include <vector>
+using std::vector;
+struct User { int save(); };
+struct Other { int save(); };
+namespace decoy { template<class T> struct vector { Other operator[](int); }; }
+int useStandard(vector<User> xs) { return xs[0].save(); }
+`,
+    calls: ['useStandard'],
+    readMembers: ['save'],
+    reads: { useStandard: ['User.save'] },
+  },
+  {
+    language: SupportedLanguages.CPlusPlus,
+    file: 'Shadow.cpp',
+    owner: 'Address',
+    source: `#include <vector>
+struct User { int score; int save(); };
+struct Address { int score; int save(); };
+template<class T> struct vector { Address operator[](int); };
+template<class T> struct array { private: Address operator[](int); };
+template<class K, class V> struct map { K operator[](int); };
+int shadow(vector<User> xs) { return xs[0].save(); }
+int firstParameter(map<Address, User> xs) { return xs[0].save(); }
+int read(vector<User> xs) { return xs[0].score; }
+int standard(std::vector<User> xs) { return xs[0].score; }
+int hidden(array<User> xs) { return xs[0].save(); }
+int badKey(vector<User> xs) { return xs["key"].save(); }
+int wrongConst(const vector<User>& xs) { return xs[0].save(); }
+int computed(vector<User> xs, int i) { return xs[i + 1].save(); }
+struct Offset { const char* operator+(int); };
+int custom(vector<User> xs, Offset i) { return xs[i + 1].save(); }
+int shadowed(vector<User> xs, int i) { { Offset i; return xs[i + 1].save(); } }
+`,
+    calls: ['shadow', 'firstParameter', 'computed'],
+    readMembers: ['save', 'score'],
+    reads: {
+      shadow: ['Address.save'],
+      firstParameter: ['Address.save'],
+      read: ['Address.score'],
+      standard: ['User.score'],
+      hidden: [],
+      badKey: [],
+      wrongConst: [],
+      computed: ['Address.save'],
+      custom: [],
+      shadowed: [],
+    },
+  },
+  {
+    language: SupportedLanguages.CPlusPlus,
     file: 'Main.cpp',
     source: `#include <cstddef>
 #include <map>
@@ -165,6 +216,13 @@ registerCollectionCases(
   },
   cases,
   [
+    {
+      file: 'Shadow.cpp',
+      resolver: cppScopeResolver,
+      callers: ['shadow', 'firstParameter', 'hidden'],
+      expected: ['Address', 'Address', undefined],
+      withoutFacts: [undefined, undefined, undefined],
+    },
     {
       file: 'Specialized.cpp',
       resolver: cppScopeResolver,

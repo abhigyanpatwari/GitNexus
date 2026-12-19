@@ -40,6 +40,22 @@ Every applicable shape resolves, including the bounded Box/Rc/Arc field case and
 
 Run `npm run test:conformance:rust` from a built `gitnexus/` checkout.
 
+The [shadowed Vec fixture](../../gitnexus/test/fixtures/compiler-conformance/rust-shadowed-vec/)
+compares `xs[0].save()` with rustc for a local `Vec<User>` and for
+`std::vec::Vec<User>` (#4461). The local type's `Index::Output` is `Address`
+even when the caller imports only `User` and `Vec`. The resolver requires an
+unconditional implementation alongside the type and one provable key match.
+An unsupported output such as `[T]` for a different key no longer blocks
+that match. An unsuffixed integer can still match several integer keys.
+The [subscript tests](../../gitnexus/tools/compiler-conformance/rust/test/resolution/collection-index-operands.test.ts)
+distinguish `0usize` from `0` on replay while retaining the value for array
+bounds checks.
+An unknown key or a conflicting output name can leave the call unresolved.
+The [glob tests](../../gitnexus/tools/compiler-conformance/rust/product/index-globs.ts)
+check sibling modules exporting their own `Vec`. Importing `std::ops::Index`
+in one module does not establish which trait another module implements.
+The prelude remains visible outside.
+
 The [manifest tests](../../gitnexus/tools/compiler-conformance/rust/test/resolution/incremental-resolution-config.test.ts) compare incremental
 and fresh graphs after changing only `Cargo.toml` (#4686). A renamed dependency,
 path change, workspace dependency or library path can redirect a call in an

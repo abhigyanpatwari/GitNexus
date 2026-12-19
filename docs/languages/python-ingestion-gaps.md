@@ -69,6 +69,13 @@ cover these limits, scope ownership, shadowing and callable arguments.
 
 Run `npm run test:conformance:python` from a built `gitnexus/` checkout.
 
+The [shadowed list fixture](../../gitnexus/test/fixtures/compiler-conformance/python-shadowed-list/)
+compares local and imported `list` classes with `builtins.list` and `typing.List`
+under CPython (#4461). It also checks a local `OrderedDict` and a subclass
+that inherits its indexer. For a workspace class, indexing uses the return annotation
+of an applicable instance `__getitem__` in its declaration scope. A class in
+an unrelated module cannot shadow the built-in by name alone.
+
 The [callback tests](../../gitnexus/tools/compiler-conformance/python/product/callable-value-flow.ts) cover local copies, assignments
 inside nested blocks and call spans in the original source. A `CALLS` edge belongs
 to the invocation of the parameter. The bare-name `USES` rules above still apply

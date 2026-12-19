@@ -803,6 +803,14 @@ export interface ScopeResolver {
     ctx: ConstraintContext,
   ) => ArityVerdict;
 
+  /** Break a tie only after ordinary and argument-dependent lookup have
+   * combined their candidates and conversion ranking has completed.
+   * Return a member of this set, or undefined to preserve ambiguity. */
+  readonly selectMostConstrained?: (
+    candidates: readonly SymbolDefinition[],
+    ctx: ConstraintContext,
+  ) => SymbolDefinition | undefined;
+
   /**
    * Optional per-language specialization selector for parameterized class
    * lookups (`resolveClassBindingForName`). Receives candidate definitions of

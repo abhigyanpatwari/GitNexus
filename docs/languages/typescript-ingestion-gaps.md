@@ -40,6 +40,21 @@ Every applicable shape resolves, including four-hop chains, indexed receivers an
 
 Run `npm run test:conformance:typescript` from a built `gitnexus/` checkout.
 
+The [index signature tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/typed-subscript-operands.test.ts)
+compare an `Array<User>` declared inside a module with a native `User[]`.
+Only the module's own index signature returns `Address` (#4461).
+
+The [configuration tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/incremental-resolution-config.test.ts)
+compare persisted imports and calls with a fresh index after a project, alias
+or Vite entry changes (#4544). An installed preset can change without a Git
+commit. The analyzer checks the effective project options, references and
+workspace source entries before reusing the graph. This includes inherited
+settings and the entry selected by an ignored Vite config.
+TypeScript also checks Nuxt client and Nitro server auto-imports separately.
+Regenerating `.nuxt/imports.d.ts` can redirect both `IMPORTS` and `CALLS`
+at the same commit, even when Git ignores the generated file.
+This check does not install packages or evaluate configuration scripts.
+
 The [solution fixture](../../gitnexus/test/fixtures/compiler-conformance/typescript-solution-sibling-projects/) checks that
 `@/lib/format` uses the project that includes the importing file (#4617).
 A solution with an empty `files` or `include` list delegates to its references

@@ -258,6 +258,10 @@ import { shadowCandidatesFor } from './incremental/shadow-candidates.js';
 import { shouldEscalateIncrementalWrite } from './incremental/escalation-gate.js';
 import { computeFileRowDigests, nextFileRowDigests } from './incremental/file-row-digests.js';
 import {
+  captureResolutionInputs,
+  createResolutionInputTracker,
+} from './incremental/resolution-inputs.js';
+import {
   graphCompactionReason,
   incrementalMutationLimit,
   incrementalMutationRows,
@@ -3185,7 +3189,19 @@ async function runFullAnalysisInner(
       // re-analysis whenever an index authored where FTS was unavailable was
       // later read on a host where it loads — which is a legitimate, common
       // state, and the invariant `analyzer-identity-cli.test.ts` pins.
-      if (((!dirty && !indexedContentChanged) || dirtySnapshotMatches) && !healUnregistered) {
+      // HEAD and source hashes cannot see installed or ignored configuration.
+      // Only pay for this check when we would otherwise skip the pipeline.
+      if (
+        ((!dirty && !indexedContentChanged) || dirtySnapshotMatches) &&
+        !healUnregistered &&
+        (
+          await captureResolutionInputs(
+            repoPath,
+            Object.keys(existingMeta.fileHashes ?? {}),
+            existingMeta.resolutionInputDigests,
+          )
+        ).changed.size === 0
+      ) {
         const processDetectionStamp =
           existingMeta.processDetection ?? toProcessDetectionStamp(processDetectionBudget);
         if (options.registryName) {
@@ -3660,6 +3676,10 @@ async function runFullAnalysisInner(
   let pipelineResult;
   let inputFileHashes: Map<string, string> | undefined;
   let inputScannedPathDigest: string | undefined;
+  const resolutionInputs = createResolutionInputTracker(
+    repoPath,
+    existingMeta?.resolutionInputDigests,
+  );
   const previouslyIndexedPaths = existingMeta?.fileHashes
     ? new Set(Object.keys(existingMeta.fileHashes))
     : undefined;
@@ -3738,6 +3758,7 @@ async function runFullAnalysisInner(
         routeHookConfig: options.routeHookConfig,
         skipDerivedGraphPhases,
         previouslyIndexedPaths,
+        onResolutionConfig: resolutionInputs.onResolutionConfig,
         springActuatorPath: options.springActuatorPath,
         asyncApiSpecPath: options.asyncApiSpecPath,
         springActuatorScanExclusions,
@@ -3873,6 +3894,7 @@ async function runFullAnalysisInner(
     isIncremental &&
     !!hashDiff &&
     shouldPreservePersistedDerivedGraph(hashDiff) &&
+    resolutionInputs.changed.size === 0 &&
     !processDetectionMismatch;
   if (skipDerivedGraphPhases && !preserveDerivedLayer) {
     progress('communities', 58, 'Detecting code communities and flows...');
@@ -4186,7 +4208,9 @@ async function runFullAnalysisInner(
       hasResolutionGroups,
     } = await import('./incremental/resolution-groups.js');
     const currentRowDigests =
-      hasResolutionGroups(allFilePaths) || existingMeta?.fileRowDigests !== undefined
+      hasResolutionGroups(allFilePaths) ||
+      existingMeta?.fileRowDigests !== undefined ||
+      Object.keys(resolutionInputs.digests).length > 0
         ? computeFileRowDigests(pipelineResult.graph)
         : undefined;
     // The files whose rows a surgical write replaces; undefined on any run that
@@ -4232,10 +4256,19 @@ async function runFullAnalysisInner(
       // in the new graph differ from the rows recorded for it.
       const rewriteCandidates = new Set<string>();
       const changedConfigurationFiles = [...hashDiff.toWrite, ...hashDiff.deleted];
-      const configReads = await collectResolutionConfigReads(repoPath, changedConfigurationFiles);
+      const configReads = await collectResolutionConfigReads(
+        repoPath,
+        changedConfigurationFiles,
+        resolutionInputs.reads,
+      );
       for (const filePath of [
         ...collectResolutionGroupFiles(changedConfigurationFiles, allFilePaths),
-        ...collectResolutionConfigReadFiles(changedConfigurationFiles, allFilePaths, configReads),
+        ...collectResolutionConfigReadFiles(
+          changedConfigurationFiles,
+          allFilePaths,
+          configReads,
+          resolutionInputs.changed,
+        ),
       ]) {
         if (!writableFiles.has(filePath)) rewriteCandidates.add(filePath);
       }
@@ -6219,6 +6252,9 @@ async function runFullAnalysisInner(
       // Embedding sync also needs snapshot identity for non-git checkouts.
       // Incremental DB eligibility still independently requires repoHasGit.
       fileHashes: newFileHashesRecord,
+      ...(Object.keys(resolutionInputs.digests).length
+        ? { resolutionInputDigests: resolutionInputs.digests }
+        : {}),
       ...(pipelineResult.fileParseContexts?.size
         ? { fileParseContexts: Object.fromEntries(pipelineResult.fileParseContexts) }
         : {}),

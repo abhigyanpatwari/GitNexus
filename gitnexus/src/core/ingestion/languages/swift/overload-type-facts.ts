@@ -42,7 +42,7 @@ import type { ParameterInfo } from '../../method-types.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { swiftDeclaredAccess } from './declared-access.js';
 import { canonicalName, startsUppercase } from './identifiers.js';
-import { isStaticMember } from './name-facts.js';
+import { isStaticMember, LITERAL_TYPES } from './name-facts.js';
 
 export type SwiftNominalKind = 'class' | 'struct' | 'enum' | 'actor' | 'protocol';
 
@@ -78,8 +78,9 @@ export interface SwiftDeclarationFact {
   readonly mutating?: true;
   /** `throws`, `rethrows` or a typed `throws(E)`, as written. */
   readonly throws?: string;
+  readonly async?: true;
   /** Swift may rank it by something these facts do not model: generic parameters,
-   *  `async`, an attribute or modifier, or a generic, constrained, protocol or
+   *  an attribute or modifier, or a generic, constrained, protocol or
    *  local context. */
   readonly opaque?: true;
 }
@@ -114,6 +115,13 @@ export interface SwiftCallFact {
   readonly region?: readonly [number, number, number, number];
   /** The innermost type, or extended type, whose body holds it. */
   readonly in?: string;
+}
+
+export interface SwiftResultContext {
+  readonly type: string;
+  readonly awaited?: true;
+  /** Syntax kinds only, recorded when every argument is a literal. */
+  readonly literals?: readonly string[];
 }
 
 export interface SwiftOverloadTypeFacts {
@@ -155,8 +163,11 @@ export interface SwiftOverloadTypeFacts {
   /** For a file with a parse error, every name it mentions: it may declare
    *  any of them, as a member of any type. */
   readonly hidden?: readonly string[];
-  /** Functions and initializers with parameters, by declaration start. */
+  /** Callables with written parameters or a written result, by declaration start. */
   readonly declarations: Readonly<Record<string, SwiftDeclarationFact>>;
+  /** Result required by a direct return or typed initializer, by full call range.
+   * A nested call can share the start of a chain without sharing its result. */
+  readonly expectedResults?: Readonly<Record<string, string | SwiftResultContext>>;
   /** Single-name value declarations, by declaration start. */
   readonly values: Readonly<Record<string, SwiftValueFact>>;
   /** The same declarations by declaration end. A local that shadows a
@@ -300,7 +311,8 @@ interface Signature {
   readonly throws?: string;
   readonly result: string;
   readonly typeParameters: boolean;
-  /** `async`, a `where` clause, or an attribute outside `modifiers`, such as
+  readonly async: boolean;
+  /** A `where` clause or an attribute outside `modifiers`, such as
    *  a property wrapper on a parameter (`@W _ x: T`). */
   readonly opaque: boolean;
   /** `init?` or `init!`. */
@@ -325,6 +337,15 @@ const startKey = (node: SyntaxNode): string =>
 
 const endKey = (node: SyntaxNode): string =>
   swiftPositionKey(node.endPosition.row + 1, node.endPosition.column);
+
+function callRangeKey(node: SyntaxNode): string {
+  return swiftRangeKey({
+    startLine: node.startPosition.row + 1,
+    startCol: node.startPosition.column,
+    endLine: node.endPosition.row + 1,
+    endCol: node.endPosition.column,
+  });
+}
 
 const spaced = (text: string): string => text.replace(/\s+/g, ' ');
 
@@ -411,15 +432,20 @@ interface MemberCall {
   readonly receiver?: string;
 }
 
+function callArguments(suffix: SyntaxNode | null | undefined) {
+  if (suffix?.type !== 'call_suffix' || suffix.hasError) return undefined;
+  const parts = suffix.namedChildren.filter((child) => !child.isExtra);
+  if (parts.length !== 1 || parts[0]?.type !== 'value_arguments') return undefined;
+  return parts[0].namedChildren.filter((child) => child.type === 'value_argument');
+}
+
 /** Labels as `captureSwiftArgumentLabels` reads them, the receiver when it is
  *  a plain name, and each argument's evidence. */
 function memberCall(call: SyntaxNode): MemberCall | undefined {
   const [callee, suffix] = call.namedChildren;
-  if (callee?.type !== 'navigation_expression' || suffix?.type !== 'call_suffix') return undefined;
-  if (suffix.hasError) return undefined;
-  const parts = suffix.namedChildren.filter((child) => !child.isExtra);
-  if (parts.length !== 1 || parts[0]?.type !== 'value_arguments') return undefined;
-  const values = parts[0].namedChildren.filter((child) => child.type === 'value_argument');
+  if (callee?.type !== 'navigation_expression') return undefined;
+  const values = callArguments(suffix);
+  if (!values) return undefined;
   const args = values.map((arg) => argumentFact(arg.childForFieldName('value')));
   if (!args.some((arg) => arg.name !== undefined || arg.constructs !== undefined)) return undefined;
   const labels = values.map((arg) => canonicalName(arg.childForFieldName('name')?.text ?? ''));
@@ -451,6 +477,21 @@ function withBindings(
     ...(region === undefined ? {} : { region: region.range }),
     ...(call.in === undefined ? {} : { in: call.in }),
   };
+}
+
+function writtenParameters(signature: Signature) {
+  if (!signature.parameters.length && !signature.result) return;
+  const names: string[] = [];
+  const types: string[] = [];
+  for (const parameter of signature.parameters) {
+    const name = parameter.childForFieldName('name');
+    // The grammar places the default initializer beside the parameter.
+    const type = textAfter(parameter, ':');
+    if (name === null || name.isMissing || type === undefined) return;
+    names.push(canonicalName(name.text));
+    types.push(type);
+  }
+  return { names, types };
 }
 
 /** A `weak` variable holds an Optional, whatever its initializer builds. */
@@ -524,6 +565,7 @@ function readSignature(declaration: SyntaxNode): Signature {
   let throws: string | undefined;
   let result = '';
   let typeParameters = false;
+  let async = false;
   let opaque = false;
   let failable = false;
   let afterArrow = false;
@@ -549,8 +591,10 @@ function readSignature(declaration: SyntaxNode): Signature {
       case 'type_parameters':
         typeParameters = true;
         break;
-      case 'type_constraints':
       case 'async':
+        async = true;
+        break;
+      case 'type_constraints':
       case 'attribute':
         opaque = true;
         break;
@@ -563,7 +607,7 @@ function readSignature(declaration: SyntaxNode): Signature {
         break;
     }
   }
-  return { parameters, modifiers, throws, result, typeParameters, opaque, failable };
+  return { parameters, modifiers, throws, result, typeParameters, async, opaque, failable };
 }
 
 // The facts of the file captured last, read back right after its capture
@@ -684,6 +728,7 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
   const failable = new Set<string>();
   const open = new Set<string>();
   const declarations: Record<string, SwiftDeclarationFact> = {};
+  const expectedResults: Record<string, string | SwiftResultContext> = {};
   const values: Record<string, SwiftValueFact> = {};
   const shadows: Record<string, SwiftValueFact> = {};
   const pending: (MemberCall & {
@@ -830,40 +875,68 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     aliases.push([alias, ...[...targets].sort(compareCodeUnits)]);
   };
 
+  function expectResult(expression: SyntaxNode | null | undefined, result: string) {
+    let call = expression;
+    let awaited = false;
+    while (call?.type === 'try_expression' || call?.type === 'await_expression') {
+      // try? changes the result's optionality. try, try! and await preserve it.
+      if (call.type === 'await_expression') awaited = true;
+      else if (call.firstNamedChild?.text === 'try?') return;
+      call = call.childForFieldName('expr');
+    }
+    if (call?.type !== 'call_expression') return;
+    const kinds = callArguments(call.lastNamedChild)?.map(
+      (arg) => arg.childForFieldName('value')?.type ?? '',
+    );
+    const literals =
+      kinds?.length && kinds.every((kind) => LITERAL_TYPES[kind]) ? kinds : undefined;
+    expectedResults[callRangeKey(call)] =
+      awaited || literals
+        ? { type: result, ...(awaited ? { awaited: true } : {}), ...(literals ? { literals } : {}) }
+        : result;
+  }
+
+  // Inspect just the immediate body. Do not propagate its result into a
+  // closure, an argument, a discarded value, a throw, or an inner call.
+  function returnedCalls(node: SyntaxNode, result: string) {
+    const body = node.childForFieldName('body');
+    const block = body?.namedChildren.find((child) => child.type === 'statements');
+    if (!block) return;
+    const statements = block.namedChildren.filter((child) => !child.isExtra);
+    if (statements.length === 1) expectResult(statements[0], result);
+    for (const statement of statements) {
+      if (
+        statement.type === 'control_transfer_statement' &&
+        statement.firstChild?.type === 'return'
+      )
+        expectResult(statement.childForFieldName('result'), result);
+    }
+  }
+
   const recordDeclaration = (
     node: SyntaxNode,
     frame: Frame | undefined,
     parent: string,
     signature: Signature,
   ): void => {
-    if (signature.parameters.length === 0) return;
-    const parameterNames: string[] = [];
-    const types: string[] = [];
-    for (const parameter of signature.parameters) {
-      const name = parameter.childForFieldName('name');
-      // The grammar places the default initializer beside the parameter.
-      // Its expression is outside this node, even for a nested call.
-      const type = textAfter(parameter, ':');
-      if (name === null || name.isMissing || type === undefined) return;
-      parameterNames.push(canonicalName(name.text));
-      types.push(type);
-    }
+    const parameters = writtenParameters(signature);
+    if (!parameters) return;
     const member = TYPE_BODIES.has(parent) && frame?.kind === 'type';
     const modifiers = signature.modifiers?.namedChildren ?? [];
     const opaque =
       node.type !== 'function_declaration' ||
-      !member ||
-      frame.generic ||
-      frame.opaque ||
+      (!member && parent !== 'source_file') ||
+      frame?.generic ||
+      frame?.opaque ||
       signature.typeParameters ||
       signature.opaque ||
       modifiers.some(isRankingModifier);
+    if (!opaque && signature.result) returnedCalls(node, signature.result);
     const mutating = modifiers.some(
       (child) => child.type === 'mutation_modifier' && child.text === 'mutating',
     );
     declarations[startKey(node)] = {
-      names: parameterNames,
-      types,
+      ...parameters,
       result: signature.result,
       ...(member && frame.name !== undefined ? { owner: frame.name } : {}),
       ...(frame?.context === undefined ? {} : { in: frame.context }),
@@ -871,6 +944,7 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
       ...(isStaticMember(node) ? { isStatic: true as const } : {}),
       ...(mutating ? { mutating: true as const } : {}),
       ...(signature.throws === undefined ? {} : { throws: signature.throws }),
+      ...(signature.async ? { async: true as const } : {}),
       ...(opaque ? { opaque: true as const } : {}),
     };
   };
@@ -1001,6 +1075,7 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     } else if (parent !== 'source_file' && !MEMBER_BODIES.has(parent)) return;
     const fact = valueFact(node, frame?.context, visible);
     if (fact !== undefined) {
+      if (fact.type) expectResult(node.childForFieldName('value'), fact.type);
       values[startKey(node)] = fact;
       shadows[endKey(node)] = fact;
     }
@@ -1035,12 +1110,7 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     if (call !== undefined)
       pending.push({
         ...call,
-        key: swiftRangeKey({
-          startLine: node.startPosition.row + 1,
-          startCol: node.startPosition.column,
-          endLine: node.endPosition.row + 1,
-          endCol: node.endPosition.column,
-        }),
+        key: callRangeKey(node),
         ...(frame?.context === undefined ? {} : { in: frame.context }),
         ...(region === undefined ? {} : { region }),
       });
@@ -1152,10 +1222,13 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     types[depth] = type;
   } while (advance());
 
-  // A freestanding macro in a body may declare a local that any call
-  // there reaches before the declarations the facts see.
-  const calls: Record<string, SwiftCallFact> = {};
-  if (!localMacros) for (const call of pending) calls[call.key] = withBindings(call);
+  function boundCalls() {
+    const calls: Record<string, SwiftCallFact> = {};
+    // A freestanding macro can introduce a shadowing local.
+    if (localMacros) return calls;
+    for (const call of pending) calls[call.key] = withBindings(call);
+    return calls;
+  }
   const byType = ([a]: readonly [string, unknown], [b]: readonly [string, unknown]): number =>
     compareCodeUnits(a, b);
   return {
@@ -1177,9 +1250,10 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     imports,
     ...(hidden.size > 0 ? { hidden: [...hidden].sort(compareCodeUnits) } : {}),
     declarations,
+    ...(Object.keys(expectedResults).length > 0 ? { expectedResults } : {}),
     values,
     shadows,
-    calls,
+    calls: boundCalls(),
     nodes: incomplete ? {} : graphSuffixes(bodyMethods.values()),
     ...(incomplete ? { incomplete: true as const } : {}),
     ...(macros ? { macros: true as const } : {}),
