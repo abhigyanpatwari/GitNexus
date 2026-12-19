@@ -59,6 +59,7 @@ const LBUG_DB_TESTS = [
   'test/integration/lbug-pool-stability.test.ts',
   'test/integration/local-backend.test.ts',
   'test/integration/bm25-symbol-hydration.test.ts',
+  'test/integration/query-symbol-type.test.ts',
   'test/integration/local-backend-calltool.test.ts',
   'test/integration/search-core.test.ts',
   'test/integration/search-pool.test.ts',

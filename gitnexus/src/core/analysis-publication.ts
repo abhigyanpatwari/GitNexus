@@ -270,11 +270,19 @@ export async function prepareAnalysisPublication(
   const graphFile =
     mode === 'in-place' && sourceFile !== 'lbug' ? sourceFile : `lbug.generation.${id}`;
   const metadataFile = `analysis-meta-${id}.json`;
+  const processDetection = metadata.processDetection?.coverage
+    ? {
+        ...metadata.processDetection,
+        coverage: { ...metadata.processDetection.coverage, generation: id },
+      }
+    : metadata.processDetection;
   const preparedMeta: RepoMeta = {
     ...metadata,
     vectorGeneration: preserveVectorCoverage(metadata, id),
     graphPath: graphFile,
     graphGeneration: { version: 1, id, coveredContent },
+    processGraphGeneration: processDetection?.coverage ? { version: 1, id } : undefined,
+    processDetection,
   };
   if (metadata.embeddingDeferred) {
     const { captureDeferredSources } = await import('../storage/deferred-embedding-snapshot.js');
