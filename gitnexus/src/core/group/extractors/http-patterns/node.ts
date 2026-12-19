@@ -1,3 +1,4 @@
+import { inSeries } from '../../../../lib/utils.js';
 import Parser from 'tree-sitter';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
@@ -19,7 +20,8 @@ import type {
 import { getProviderForFile } from '../../../ingestion/languages/index.js';
 import { extractParsedFile } from '../../../ingestion/scope-extractor-bridge.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
-import { extractFrameworkRouteFacts } from '../../../ingestion/route-extractors/framework-route-facts.js';
+import { importsExpressFour } from '../../../ingestion/languages/typescript/workspace-packages.js';
+import { extractFrameworkRouteFacts } from '../../../ingestion/languages/typescript/framework-constant-paths.js';
 import { resolveFrameworkRoutePaths } from '../../../ingestion/route-extractors/framework-route-paths.js';
 import type {
   FrameworkRoute,
@@ -51,7 +53,7 @@ import {
   resolveJsPathExpression,
   type JsModuleFacts,
   type JsRepoFacts,
-} from '../../../ingestion/route-extractors/js-const-resolver.js';
+} from '../../../ingestion/languages/typescript/js-const-resolver.js';
 
 /**
  * Node.js / TypeScript HTTP plugin family. Handles:
@@ -106,8 +108,8 @@ const FETCH_WITH_OPTIONS_SPEC: PatternSpec<Record<string, never>> = {
 // whatever name the app chose) and passes the path by reference from a shared
 // route table (`api.get(API_ROUTE_PATH.LINKS)`). The query therefore matches
 // ANY identifier receiver with an HTTP-verb method and ANY first argument;
-// `scanBundle` admits a match only after PROVING the receiver is an axios
-// instance and resolving the argument to a path.
+// `scanBundle` requires a known client and a resolvable path. An explicit
+// group alias also admits calls with string and template literals.
 //
 // The proof gate is load-bearing: proven Express registrations such as
 // `router.get('/x', handler)` / `app.post(...)` are PROVIDERS. A
@@ -383,6 +385,7 @@ function buildImportMap(tree: Parser.Tree): Map<string, { name: string; module: 
 
 interface NodeRepoContext {
   readonly facts: JsRepoFacts;
+  readonly httpClientAliases?: ReadonlySet<string>;
   readonly resolutionConfig: unknown;
   readonly files: ReadonlySet<string>;
   readonly configurationAvailable: boolean;
@@ -425,12 +428,13 @@ function grammarForFile(rel: string): unknown | null {
 async function buildNodeRepoContext(args: {
   repoPath: string;
   files: string[];
+  httpClientAliases?: ReadonlySet<string>;
   readFile: (rel: string) => string | null;
   parseSource: (parser: Parser, src: string) => Parser.Tree | null;
   releaseTrees?: () => Promise<void>;
 }): Promise<NodeRepoContext> {
   const cached = REPO_CONTEXT_BY_FILE_LIST.get(args.files);
-  if (cached) return cached;
+  if (cached) return { ...cached, httpClientAliases: args.httpClientAliases };
 
   const byFile = new Map<string, JsModuleFacts>();
   const parsers = new Map<unknown, Parser>();
@@ -469,10 +473,10 @@ async function buildNodeRepoContext(args: {
 
   if (sawAxios) {
     const releaseTrees = args.releaseTrees ?? createTreeReleaser();
-    for (const { rel, language } of eligible) {
+    await inSeries(eligible, async ({ rel, language }) => {
       try {
         const content = args.readFile(rel);
-        if (content === null) continue;
+        if (content === null) return;
         // Lets the previous iterations' dropped trees be freed.
         await releaseTrees();
         // `parseSource` belongs INSIDE the guard: `safe-parse.ts` throws
@@ -482,7 +486,7 @@ async function buildNodeRepoContext(args: {
         // caches per plugin NAME, made all three JS/TS plugins re-walk it and
         // fail the same way before falling back to literal-only scanning.
         const tree = args.parseSource(parserFor(language), content);
-        if (!tree) continue;
+        if (!tree) return;
         // The context outlives this file; the clone copies the strings sliced
         // from its source, so they do not keep the whole source alive.
         byFile.set(normalizeRel(rel), structuredClone(extractJsModuleFacts(tree)));
@@ -490,7 +494,7 @@ async function buildNodeRepoContext(args: {
         // One malformed file must never abort the pre-pass — it simply stays
         // unresolved, exactly as it is without this pass at all.
       }
-    }
+    });
   }
 
   // Both Node resolvers consume the same tsconfig/jsconfig/workspace inputs;
@@ -509,7 +513,7 @@ async function buildNodeRepoContext(args: {
     configurationAvailable,
   };
   REPO_CONTEXT_BY_FILE_LIST.set(args.files, ctx);
-  return ctx;
+  return { ...ctx, httpClientAliases: args.httpClientAliases };
 }
 
 /** Adapt exact lexical handler evidence without guessing from a missing name. */
@@ -619,7 +623,9 @@ function resolveNodeProject(
     );
     return typeof target === 'string' ? [target] : (target ?? []);
   };
-  const routes = resolveFrameworkRoutePaths([...facts.values()], resolveImportTargets);
+  const routes = resolveFrameworkRoutePaths([...facts.values()], resolveImportTargets, (file) =>
+    importsExpressFour(file, context?.resolutionConfig),
+  );
   const detections = new Map<string, HttpDetection[]>();
   const detect = (filePath: string, detection: HttpDetection): void => {
     const found = detections.get(filePath) ?? [];
@@ -803,6 +809,7 @@ function scanBundle(
       path,
       name: null,
       line: pathNode.startPosition.row + 1,
+      requestSite: `${match.captures.fn.startPosition.row + 1}:${match.captures.fn.startPosition.column}`,
       confidence: 0.7,
     });
   }
@@ -822,21 +829,22 @@ function scanBundle(
       path,
       name: null,
       line: pathNode.startPosition.row + 1,
+      requestSite: `${match.captures.fn.startPosition.row + 1}:${match.captures.fn.startPosition.column}`,
       confidence: 0.7,
     });
   }
 
-  // Consumer: <httpClient>.<verb>(url) — `axios` itself, or any receiver the
-  // repo pre-pass proves is an axios instance.
+  // Consumer: <httpClient>.<verb>(url). Aliases are local to this group.
+  const aliases = (repoContext as NodeRepoContext | undefined)?.httpClientAliases;
   for (const match of runCompiledPatterns(bundle.httpClient, tree)) {
     const methodNode = match.captures.http_method;
     const pathNode = match.captures.path;
     const objNode = match.captures.obj;
     if (!methodNode || !pathNode || !objNode) continue;
 
-    // Receiver gate. `axios.get(...)` needs no proof; anything else must be
-    // traced to an `axios.create(...)` binding, or it is not ours to claim.
     const receiver = objNode.text;
+    const literal = pathNode.type === 'string' || pathNode.type === 'template_string';
+    const isAlias = literal && aliases?.has(receiver);
 
     // Cross-file resolution is the only work in this file that walks a
     // repo-wide graph, and `HttpLanguagePlugin.scan` may not throw: a single
@@ -844,30 +852,22 @@ function scanBundle(
     // contract set (`sync.ts` catches a throw here as an unexplained "missing
     // repo", silently, for every contract type).
     try {
-      // The receiver is admitted when it IS the axios module — the bare
-      // spelling this pattern trusted before it was widened, or a declared
-      // import/require of 'axios' under any name — or when it traces to an
-      // `axios.create(...)` instance. Nothing else.
+      // Keep module and instance detection independent of the opt-in list.
       const isModule =
         facts === null || fileKey === undefined
           ? receiver === 'axios'
           : isAxiosNamespace(fileKey, receiver, facts);
-      if (!isModule) {
+      if (!isModule && !isAlias) {
         if (!facts || fileKey === undefined) continue;
         if (!isHttpClientRef(fileKey, receiver, facts)) continue;
       }
 
-      const path = resolveConsumerPath(
-        pathNode,
-        facts,
-        fileKey,
-        isModule && (pathNode.type === 'string' || pathNode.type === 'template_string'),
-      );
+      const path = resolveConsumerPath(pathNode, facts, fileKey, isModule && literal);
       if (path === null) continue;
 
       out.push({
         role: 'consumer',
-        framework: 'axios',
+        framework: isAlias ? receiver : 'axios',
         method: methodNode.text.toUpperCase(),
         path,
         name: null,

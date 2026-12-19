@@ -1,0 +1,253 @@
+import {
+  registerIncrementalCases,
+  type ConfigCase,
+  stubIsolatedStorage,
+  writeFiles,
+  makeRepo,
+  OPTIONS,
+  CALLBACKS,
+} from '../../../../../test/helpers/incremental-resolution.js';
+import { stubEnv, restoreEnv } from '../../../support/fixtures.js';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { describe, expect, it } from '../../../support/fixtures.js';
+import { closeLbug } from '../../../../../dist/core/lbug/lbug-adapter.js';
+import { runFullAnalysis } from '../../../../../dist/core/run-analyze.js';
+import { commitAll } from '../../../../../test/helpers/temp-git-repo.js';
+import { readCallTargets } from '../../../../../test/helpers/incremental-test-repo.js';
+import { createTempDir } from '../../../../../test/helpers/test-db.js';
+const CASES: ConfigCase[] = [
+  {
+    name: 'tsconfig paths alias',
+    files: {
+      'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libA/*"]}}}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'libB/work.ts': 'export function work() { return 2; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libB/*"]}}}\n',
+    },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: ['Function:libB/work.ts:work'],
+  },
+  {
+    name: 'tsconfig deleted',
+    files: {
+      'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libA/*"]}}}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: { 'tsconfig.json': null },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: [],
+  },
+  {
+    name: 'tsconfig reached through extends',
+    files: {
+      'tsconfig.base.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libA/*"]}}}\n',
+      'tsconfig.json': '{"extends":"./tsconfig.base.json"}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'libB/work.ts': 'export function work() { return 2; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'tsconfig.base.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libB/*"]}}}\n',
+    },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: ['Function:libB/work.ts:work'],
+  },
+  {
+    name: 'tsconfig base reached through extends under an arbitrary name',
+    files: {
+      'tsconfig.json': '{"extends":"./settings/aliases.json"}\n',
+      'settings/aliases.json':
+        '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libA/*"]}}}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'libB/work.ts': 'export function work() { return 2; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'settings/aliases.json':
+        '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libB/*"]}}}\n',
+    },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: ['Function:libB/work.ts:work'],
+  },
+  {
+    name: 'tsconfig base reached through a chain of extends, edited at the far end',
+    files: {
+      'tsconfig.json': '{"extends":"./settings/middle"}\n',
+      'settings/middle.json': '{"extends":"../shared/aliases.cfg"}\n',
+      'shared/aliases.cfg': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libA/*"]}}}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'libB/work.ts': 'export function work() { return 2; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'shared/aliases.cfg': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libB/*"]}}}\n',
+    },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: ['Function:libB/work.ts:work'],
+  },
+  {
+    // `extends` reads any existing file as JSON, whatever its extension says it is.
+    name: 'tsconfig base reached through extends whose name is a source file',
+    files: {
+      'tsconfig.json': '{"extends":"./settings/base.ts"}\n',
+      'settings/base.ts': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libA/*"]}}}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'libB/work.ts': 'export function work() { return 2; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'settings/base.ts': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libB/*"]}}}\n',
+    },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: ['Function:libB/work.ts:work'],
+  },
+  {
+    // `go.mod` is a configuration file by name, but only to the Go provider.
+    name: 'tsconfig base reached through extends whose name is another language manifest',
+    files: {
+      'tsconfig.json': '{"extends":"./settings/go.mod"}\n',
+      'settings/go.mod': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libA/*"]}}}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'libB/work.ts': 'export function work() { return 2; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'settings/go.mod': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libB/*"]}}}\n',
+    },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: ['Function:libB/work.ts:work'],
+  },
+  {
+    name: 'tsconfig base deleted',
+    files: {
+      'tsconfig.json': '{"extends":"./settings/aliases.json"}\n',
+      'settings/aliases.json':
+        '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libA/*"]}}}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: { 'settings/aliases.json': null },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: [],
+  },
+  {
+    // #4544 / #4613: the project is reached only through the solution's
+    // `references`, under a name the file-name test does not match.
+    name: 'project referenced by a solution tsconfig in the same directory',
+    files: {
+      'tsconfig.json': '{"files":[],"references":[{"path":"./app.project.json"}]}\n',
+      'app.project.json':
+        '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libA/*"]}},"include":["app.ts","libA","libB"]}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'libB/work.ts': 'export function work() { return 2; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'app.project.json':
+        '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libB/*"]}},"include":["app.ts","libA","libB"]}\n',
+    },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: ['Function:libB/work.ts:work'],
+  },
+  ...['vite.config.ts', 'vite.config.mjs', 'vite.config.cts'].map(
+    (config): ConfigCase => ({
+      name: `${config} library entry`,
+      files: {
+        'package.json': '{"name":"root","private":true,"workspaces":["packages/*"]}\n',
+        'packages/lib/package.json': '{"name":"@acme/lib","main":"./dist/bundle.js"}\n',
+        [`packages/lib/${config}`]:
+          "export default { build: { lib: { entry: 'src/first.ts' } } };\n",
+        'packages/lib/src/first.ts': 'export function work() { return 1; }\n',
+        'packages/lib/src/second.ts': 'export function work() { return 2; }\n',
+        'packages/app/package.json': '{"name":"@acme/app"}\n',
+        'packages/app/main.ts':
+          "import { work } from '@acme/lib';\nexport function main() { return work(); }\n",
+      },
+      edit: {
+        [`packages/lib/${config}`]:
+          "export default { build: { lib: { entry: 'src/second.ts' } } };\n",
+      },
+      caller: 'Function:packages/app/main.ts:main',
+      before: ['Function:packages/lib/src/first.ts:work'],
+      after: ['Function:packages/lib/src/second.ts:work'],
+    }),
+  ),
+  {
+    name: 'workspace package names',
+    files: {
+      'package.json': '{"name":"root","private":true,"workspaces":["packages/*"]}\n',
+      'packages/a/package.json': '{"name":"@acme/utils","main":"index.ts"}\n',
+      'packages/a/index.ts': 'export function work() { return 1; }\n',
+      'packages/b/package.json': '{"name":"@acme/legacy","main":"index.ts"}\n',
+      'packages/b/index.ts': 'export function work() { return 2; }\n',
+      'packages/app/package.json': '{"name":"@acme/app"}\n',
+      'packages/app/main.ts':
+        "import { work } from '@acme/utils';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'packages/a/package.json': '{"name":"@acme/legacy","main":"index.ts"}\n',
+      'packages/b/package.json': '{"name":"@acme/utils","main":"index.ts"}\n',
+    },
+    caller: 'Function:packages/app/main.ts:main',
+    before: ['Function:packages/a/index.ts:work'],
+    after: ['Function:packages/b/index.ts:work'],
+  },
+];
+describe('incremental analyze re-resolves unchanged files when build configuration changes', () => {
+  it.each(CASES)(
+    '$name: a config-only commit matches a cold rebuild',
+    registerIncrementalCases({ runFullAnalysis, closeLbug, expect, stubEnv, restoreEnv }),
+    180_000,
+  );
+
+  // Review on #4533: removing the last recognised config used to drop the
+  // recorded row digests, so every candidate compared unequal and was rewritten,
+  // and restoring the config then had no baseline either.
+  it('removing and restoring an unrelated last config rewrites nothing', async () => {
+    const temp = await createTempDir();
+    try {
+      const root = await fs.realpath(temp.dbPath);
+      stubIsolatedStorage(root, stubEnv);
+      const repo = path.join(root, 'repo');
+      const manifest = '{"name":"docs"}\n';
+      await makeRepo(repo, {
+        'docs/package.json': manifest,
+        'util.ts': 'export function work() { return 1; }\n',
+        'app.ts': "import { work } from './util';\nexport function main() { return work(); }\n",
+        'other.ts': 'export const x = 1;\n',
+      });
+      await runFullAnalysis(repo, OPTIONS, CALLBACKS);
+
+      for (const edit of [{ 'docs/package.json': null }, { 'docs/package.json': manifest }]) {
+        await writeFiles(repo, edit);
+        commitAll(repo, 'toggle the unrelated manifest');
+        const run = await runFullAnalysis(repo, OPTIONS, CALLBACKS);
+        expect(run.incrementalStats).toMatchObject({
+          writeMode: 'incremental',
+          affectedDependents: 0,
+        });
+        expect(await readCallTargets(repo, 'Function:app.ts:main')).toEqual([
+          'Function:util.ts:work',
+        ]);
+      }
+    } finally {
+      await closeLbug();
+      restoreEnv();
+      await temp.cleanup();
+    }
+  }, 180_000);
+});

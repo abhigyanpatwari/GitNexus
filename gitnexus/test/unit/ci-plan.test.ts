@@ -34,7 +34,7 @@ const { affected, plan } = createRequire(import.meta.url)(
 type WorkflowJob = {
   name?: string;
   if?: string;
-  steps?: { name?: string; with?: { name?: string } }[];
+  steps?: { name?: string; run?: string; with?: { name?: string } }[];
   strategy?: { matrix?: { os?: string[]; include?: { label: string }[] } };
 };
 function jobsFor(workflow: string) {
@@ -47,7 +47,7 @@ it('reserves the release matrix for Publish', () => {
   for (const name of [
     'cross-platform',
     'packaged-install-smoke',
-    'java-platform-conformance',
+    'platform-conformance',
     'benchmarks',
     'file-result-reuse-benchmark',
     'analyze-resume-benchmark',
@@ -68,6 +68,31 @@ it('reserves the release matrix for Publish', () => {
   expect(jobs['eval-tests'].if).toBe('fromJSON(inputs.plan).run.eval');
 });
 
+it('runs the compiler platform product checks on the release hosts', () => {
+  const platform = jobsFor('ci-tests')['platform-conformance'];
+  expect(platform.strategy?.matrix?.os).toEqual(['windows-latest', 'macos-26']);
+  const commands = platform.steps?.map((step) => step.run);
+  expect(commands).toContain('node tools/compiler-conformance/check-resolution.mjs --platform');
+  for (const provider of ['go', 'java']) {
+    expect(commands).toContain(
+      `node tools/compiler-conformance/${provider}/check-products.mjs --platform`,
+    );
+  }
+});
+
+it('checks all compiler fixture owners when an ordinary CLI test changes', () => {
+  expect(affected(['gitnexus/test/unit/graph-metadata.test.ts'])).toContain('cli');
+  const typecheck = jobsFor('ci-quality').typecheck;
+  expect(typecheck.if).toBe('fromJSON(inputs.plan).run.cli');
+  expect(typecheck.steps).toContainEqual(
+    expect.objectContaining({
+      if: '${{ !fromJSON(inputs.plan).run.conformance }}',
+      'working-directory': 'gitnexus',
+      run: 'node tools/compiler-conformance/check-fixture-ownership.mjs --all',
+    }),
+  );
+});
+
 it.each([
   [['README.md', 'docs/guide.md'], []],
   [['gitnexus/src/cli/doctor.ts'], ['quality', 'cli', 'conformance']],
@@ -81,8 +106,86 @@ it.each([
     ['gitnexus/src/core/group/extractors/grpc-extractor.ts'],
     ['quality', 'cli', 'conformance', 'abi'],
   ],
-  [['gitnexus/test/fixtures/javascript/example.js'], ['quality', 'cli']],
+  [['gitnexus/test/fixtures/javascript/example.js'], ['quality', 'cli', 'conformance']],
+  [['gitnexus/test/fixtures/lang-resolution/js-calls/main.js'], ['quality', 'cli', 'conformance']],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/php-calls/main.php'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [['gitnexus/test/fixtures/lang-resolution/ruby-calls/app.rb'], ['quality', 'cli', 'conformance']],
+  [
+    ['gitnexus/test/fixtures/cross-file-binding/rb-consumer-before-provider/a_consumer.rb'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/r-packages/pkgA/NAMESPACE'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [['gitnexus/test/fixtures/lang-resolution/other-calls/main.txt'], ['quality', 'cli']],
+  [
+    ['gitnexus/test/fixtures/cross-file-binding/rs-cross-file/src/lib.rs'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/cross-file-binding/ts-simple/app.ts'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/ts-cast-receiver/app.ts'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/field-types/models.ts'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/member-call-producer/src/consumer.js'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/nuxt-auto-imports/app.ts'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/parameter-producer/src/nested-block.js'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/vue-basic/types.ts'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [['gitnexus/test/fixtures/mini-repo/src/index.ts'], ['quality', 'cli', 'conformance', 'browser']],
+  [
+    ['gitnexus/test/fixtures/vue-scope/vue-cross-file/src/models.ts'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/nullable-reference-heritage/Ref.cs'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/spring-constructor-bean-lookup/pom.xml'],
+    ['quality', 'cli', 'conformance'],
+  ],
   [['gitnexus/test/fixtures/java/Example.java'], ['quality', 'cli', 'conformance']],
+  [
+    ['gitnexus/test/fixtures/cross-file-binding/py-cross-file/src/app.py'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [['gitnexus/test/helpers/resolution-graph.ts'], ['quality', 'cli', 'conformance']],
+  [['gitnexus/test/helpers/test-db.ts'], ['quality', 'cli', 'conformance']],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/go-calls/cmd/main.go'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/tools/compiler-conformance/go/check-products.mjs'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/cross-file-binding/go-cross-file/models/user.go'],
+    ['quality', 'cli', 'conformance'],
+  ],
   [
     ['gitnexus/tools/compiler-conformance/typescript/compare.mjs'],
     ['quality', 'cli', 'conformance'],
@@ -512,8 +615,10 @@ describe('release reuse', () => {
   it.each([
     [[], [], []],
     [['quality / typecheck'], [], ['cli', 'conformance']],
+    [['tests / Go compiler conformance'], [], ['cli', 'conformance']],
     [['tests / Java compiler conformance'], [], ['cli', 'conformance']],
     [['tests / TypeScript compiler conformance'], [], ['cli', 'conformance']],
+    [['tests / Python compiler conformance'], [], ['cli', 'conformance']],
     [[], ['coverage-reports'], ['cli', 'conformance', 'web']],
     [['quality / lint'], [], ['quality']],
   ] as const)(

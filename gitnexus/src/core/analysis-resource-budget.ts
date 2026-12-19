@@ -203,17 +203,19 @@ export function resolveAnalysisResourceBudget(
         ),
       )
     : totalMb - Math.max(embeddingFixedMb, parseFixedMb);
-  const mainHeapMb =
-    request.mainHeapMb === undefined
-      ? Math.min(
-          16_384,
-          maximumMainMb,
-          inheritsMainHeap ? Math.max(MIN_MAIN_HEAP_MB, Math.floor(totalMb * 0.35)) : Infinity,
-          request.mainHeapLimitMb === undefined
-            ? Infinity
-            : Math.max(MIN_MAIN_HEAP_MB, integer(request.mainHeapLimitMb, 'main heap limit')),
-        )
-      : integer(request.mainHeapMb, 'main heap reservation');
+  let mainHeapMb: number;
+  if (request.mainHeapMb === undefined) {
+    const inheritedLimit = inheritsMainHeap
+      ? Math.max(MIN_MAIN_HEAP_MB, Math.floor(totalMb * 0.35))
+      : Infinity;
+    const requestedLimit =
+      request.mainHeapLimitMb === undefined
+        ? Infinity
+        : Math.max(MIN_MAIN_HEAP_MB, integer(request.mainHeapLimitMb, 'main heap limit'));
+    mainHeapMb = Math.min(16_384, maximumMainMb, inheritedLimit, requestedLimit);
+  } else {
+    mainHeapMb = integer(request.mainHeapMb, 'main heap reservation');
+  }
   const totalBytes = bytes(totalMb, 'resource budget');
   // --memory-budget has an established 200 MiB minimum. Preserve that explicit
   // choice; the larger floor is only the automatic sizing policy.
@@ -255,11 +257,10 @@ export function resolveAnalysisResourceBudget(
   const ownWorkerHeapMb =
     explicitWorkerHeapMb ??
     Math.min(4096, Math.floor(workerBudgetMb / Math.max(1, workers)) - WORKER_NATIVE_MB);
-  const workerHeapMb = !includeParsing
-    ? 0
-    : inheritsMainHeap
-      ? Math.max(mainHeapMb, ownWorkerHeapMb)
-      : ownWorkerHeapMb;
+  const activeWorkerHeapMb = inheritsMainHeap
+    ? Math.max(mainHeapMb, ownWorkerHeapMb)
+    : ownWorkerHeapMb;
+  const workerHeapMb = includeParsing ? activeWorkerHeapMb : 0;
   const parseReservedMb =
     headroomMb +
     supervisorMb +

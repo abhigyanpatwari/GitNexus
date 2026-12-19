@@ -10,7 +10,8 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { isBuiltin } from 'node:module';
 import type Parser from 'tree-sitter';
 import { blockCallableIdentity, unboundCallableName } from './typescript/unbound-callables.js';
-import { literalMethodName } from './typescript/identifiers.js';
+import { methodPropertyName } from './typescript/identifiers.js';
+import { linkMiniProgramCalls } from './typescript/mini-program.js';
 import type { CaptureMatch, NodeLabel, ParsedFile } from 'gitnexus-shared';
 import { defineLanguage } from '../language-provider.js';
 import type { AstFrameworkPatternConfig, LanguageProvider } from '../language-provider.js';
@@ -80,6 +81,7 @@ const memberAssignmentLabel = (node: SyntaxNode): NodeLabel | null => {
 import { createTypeScriptCfgVisitor } from '../cfg/visitors/typescript.js';
 import { typeConfig as typescriptConfig } from '../type-extractors/typescript.js';
 import { tsExportChecker } from '../export-detection.js';
+import { browserRequest } from './typescript/browser-request.js';
 import { TYPESCRIPT_QUERIES, JAVASCRIPT_QUERIES } from '../tree-sitter-queries.js';
 import { typescriptFieldExtractor } from '../field-extractors/typescript.js';
 import { createFieldExtractor } from '../field-extractors/generic.js';
@@ -144,14 +146,20 @@ import {
 } from '../route-extractors/nest-inherited-routes.js';
 import {
   createFetchWrapperContext,
+  snapshotDependencies,
   type FetchWrapperContext,
-} from '../route-extractors/fetch-wrapper.js';
-import { extractFrameworkRouteFacts } from '../route-extractors/framework-route-facts.js';
+} from './typescript/fetch-wrapper.js';
+import { importsExpressFour } from './typescript/workspace-packages.js';
+import { extractFrameworkRouteFacts } from './typescript/framework-constant-paths.js';
 import { resolveProjectFrameworkRouteFacts } from '../route-extractors/framework-route-paths.js';
 import { extractTrpcRoutes, shouldScanForTrpcRoutes } from '../route-extractors/trpc.js';
 import { extractConvexEndpointProperties } from './typescript/convex-endpoint-metadata.js';
 import { extractToolDefinitions } from './typescript/tool-definitions.js';
 import { typescriptRenameProvider } from './typescript/rename.js';
+import {
+  isJsResolutionConfigFile,
+  jsResolutionConfigFilesRead,
+} from './typescript/resolution-config-files.js';
 
 const extractJsTsRoutes = (...args: Parameters<typeof extractDispatchGuardRoutes>) => [
   ...extractDispatchGuardRoutes(...args),
@@ -168,9 +176,12 @@ const resolveJsTsRouteFacts: NonNullable<LanguageProvider['resolveRouteFacts']> 
   files,
   context,
 ) => {
+  if (context.graph) linkMiniProgramCalls(context.graph, files);
   const nest = nestProject(files, context.resolveImportTargets);
   return [
-    ...resolveProjectFrameworkRouteFacts(files, context),
+    ...resolveProjectFrameworkRouteFacts(files, context, (file) =>
+      importsExpressFour(file, context.resolutionConfigFor?.(file)),
+    ),
     ...resolveNestInheritedRoutes(nest.files, context.resolveImportTargets, nest.lookup),
   ];
 };
@@ -235,7 +246,7 @@ const pairKeyName = (keyNode: SyntaxNode | null | undefined): string | null => {
 // Graph method metadata uses the same literal keys as the definition query.
 const tsJsMethodNames = {
   extractLiteralName: (node: SyntaxNode, filePath?: string) =>
-    literalMethodName(node.childForFieldName('name'), filePath),
+    methodPropertyName(node.childForFieldName('name'), filePath),
   extractName(node: SyntaxNode) {
     const key = node.childForFieldName('name');
     return key?.type === 'computed_property_name' ? undefined : key?.text;
@@ -277,7 +288,8 @@ const tsExtractFunctionName = (
     node.type === 'method_signature' ||
     node.type === 'abstract_method_signature'
   ) {
-    const funcName = literalMethodName(node.childForFieldName('name'), filePath);
+    const nameNode = node.childForFieldName('name');
+    const funcName = methodPropertyName(nameNode, filePath);
     return funcName === undefined ? null : { funcName, label: 'Method' };
   }
   if (node.type !== 'arrow_function' && node.type !== 'function_expression') return null;
@@ -504,20 +516,13 @@ export const BUILT_INS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Host objects a JavaScript runtime supplies as globals, for
- * `LanguageProvider.externalReceiverNames`: a dropped receiver rooted at one
- * (`document.body.appendChild`, `process.env.API_BASE`,
- * `Buffer.from(raw).toString()`) reached code no index contains.
+ * Runtime globals used to classify receiver chains and guard property
+ * dispatch. An unshadowed `Promise.all` belongs to the runtime even when
+ * a program function is registered under `all`.
  *
- * Separate from `BUILT_INS`, which also filters CALLEE names out of the call
- * graph — `process` there would drop every call to a program function named
- * `process`. Here a name counts only when the program binds nothing by it at
- * the site and declares nothing by it anywhere, so a `document` parameter or a
- * module-level `function process()` keeps the receiver hedged.
- *
- * Host objects only, and only ones an application does not name its own
- * values after: `location`, `history`, `self` and `crypto` are ordinary local
- * names, and reaching them through `window` is already covered.
+ * Keep callee names such as `useState`, `memo` and `forEach` in `BUILT_INS`
+ * alone. Common application names like `location` and `history` are covered
+ * when reached through `window`.
  */
 export const EXTERNAL_RECEIVER_NAMES: ReadonlySet<string> = new Set([
   // Browser host.
@@ -529,6 +534,28 @@ export const EXTERNAL_RECEIVER_NAMES: ReadonlySet<string> = new Set([
   // Node host.
   'process',
   'Buffer',
+  // ECMAScript. `Reflect` is a receiver only: kept out of `BUILT_INS` so a
+  // program callable named `Reflect` still gets its call-result type.
+  'Reflect',
+  'Object',
+  'Array',
+  'String',
+  'Number',
+  'Boolean',
+  'Symbol',
+  'BigInt',
+  'Map',
+  'Set',
+  'WeakMap',
+  'WeakSet',
+  'Promise',
+  'Math',
+  'Date',
+  'RegExp',
+  'Error',
+  'JSON',
+  // The console every browser and Node supplies.
+  'console',
 ]);
 
 /**
@@ -564,6 +591,14 @@ function httpContext(
   return context;
 }
 const httpExtraction = {
+  snapshotDependencies,
+  extractTransportRequest: (
+    tree: Parser.Tree,
+    parsed: ParsedFile,
+    lineOffset: number,
+    root: Parser.SyntaxNode,
+    argument?: Parser.SyntaxNode,
+  ) => browserRequest(root, argument, httpContext(tree, parsed, lineOffset).bindings),
   fetchMountEvidence: (
     tree: Parser.Tree,
     parsed: ParsedFile,
@@ -572,26 +607,27 @@ const httpExtraction = {
     argument: Parser.SyntaxNode,
   ) => httpContext(tree, parsed, lineOffset).requestEvidence(call, argument),
   extractRouteFacts: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) => {
-    const facts = extractFrameworkRouteFacts(
-      tree,
-      parsedFile,
-      lineOffset,
-      httpContext(tree, parsedFile, lineOffset).bindings,
-    );
+    const http = httpContext(tree, parsedFile, lineOffset);
+    const facts = extractFrameworkRouteFacts(tree, parsedFile, lineOffset, http.bindings);
     const nest = extractNestInheritanceFacts(
       tree,
       parsedFile.filePath,
       parsedFile.parsedImports,
       lineOffset,
-      httpContext(tree, parsedFile, lineOffset).bindings,
+      http.bindings,
     );
     // One payload per file, so JS, TS and TSX stay one fact family.
-    return nest === undefined ? facts : { ...facts, nest };
+    const mini = http.miniProgram();
+    return !mini && !nest ? facts : { ...facts, ...(nest && { nest }), ...(mini && { mini }) };
   },
   extractFetchWrapperCalls: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
     httpContext(tree, parsedFile, lineOffset).calls(),
   extractFetchWrapperReexports: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
-    httpContext(tree, parsedFile, lineOffset).reexports(),
+    httpContext(tree, parsedFile, lineOffset).reexports(true),
+  extractFetchUrlBase: (url: Parser.SyntaxNode, parsedFile: ParsedFile, lineOffset: number) =>
+    httpContext(url.tree, parsedFile, lineOffset).urlBase(url, true),
+  extractFetchUrlConstants: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
+    httpContext(tree, parsedFile, lineOffset).urlConstants(true),
   extractFetchWrapperFacts: (
     definition: Parser.SyntaxNode,
     name: Parser.SyntaxNode | undefined,
@@ -604,6 +640,8 @@ export const typescriptProvider = defineLanguage({
   id: SupportedLanguages.TypeScript,
   rename: typescriptRenameProvider,
   extensions: ['.ts', '.tsx', '.mts', '.cts'],
+  isResolutionConfigFile: isJsResolutionConfigFile,
+  readResolutionConfigFiles: jsResolutionConfigFilesRead,
   entryPointPatterns: [/^use[A-Z]/],
   astFrameworkPatterns: [
     {
@@ -715,6 +753,8 @@ export const javascriptProvider = defineLanguage({
   id: SupportedLanguages.JavaScript,
   rename: typescriptRenameProvider,
   extensions: ['.js', '.jsx', '.mjs', '.cjs'],
+  isResolutionConfigFile: isJsResolutionConfigFile,
+  readResolutionConfigFiles: jsResolutionConfigFilesRead,
   entryPointPatterns: [/^use[A-Z]/],
   astFrameworkPatterns: [
     {

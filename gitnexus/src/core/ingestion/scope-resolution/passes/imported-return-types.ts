@@ -42,10 +42,12 @@
 import type {
   BindingRef,
   ImportEdge,
+  LookupPurpose,
   ParsedFile,
   Scope,
   ScopeId,
   SymbolDefinition,
+  TypeBindingTakeover,
   TypeRef,
 } from 'gitnexus-shared';
 import { importEdgeFiles } from 'gitnexus-shared';
@@ -220,22 +222,39 @@ function bindsTargetModule(
   return (dot === -1 ? file : file.slice(0, dot)) === edge.localName;
 }
 
-/** The target modules `edge` binds its local name to. A grouped module import
- * (`ImportVisibility.statementsAt`) is asked once per file, as its per-file
- * edges would be, with each file's module scope. */
+/** A provider may expose a different module under the imported local name than
+ * the file the import loaded. An empty list means no parsed module owns it. */
+function providerBoundModules(
+  edge: ImportEdge,
+  file: string,
+  scopes: ScopeResolutionIndexes,
+): ScopeId[] | undefined {
+  const paths = scopes.namespaceReceiverPaths?.(
+    {
+      localName: edge.localName,
+      importPath: edge.targetExportedName,
+      targetFile: edge.namespaceTargetFile ?? file,
+      explicitAlias: edge.explicitAlias,
+    },
+    (candidate) => scopes.moduleScopes.has(candidate),
+  );
+  return paths?.flatMap(([name, path]) => {
+    const scope = name === edge.localName ? scopes.moduleScopes.get(path) : undefined;
+    return scope === undefined ? [] : [scope];
+  });
+}
+
+/** The target modules `edge` binds its local name to. Grouped imports use the
+ * same lookup as a separate statement for each file. */
 function boundTargetModules(edge: ImportEdge, scopes: ScopeResolutionIndexes): ScopeId[] {
-  const grouped = edge.groupsFiles === true ? importEdgeFiles(edge, scopes.imports) : undefined;
-  if (grouped === undefined)
-    return bindsTargetModule(edge) && edge.targetModuleScope !== undefined
-      ? [edge.targetModuleScope]
-      : [];
-  const modules: ScopeId[] = [];
-  for (const targetFile of grouped) {
-    const moduleScope = scopes.moduleScopes.get(targetFile);
-    if (moduleScope !== undefined && bindsTargetModule(edge, targetFile, moduleScope))
-      modules.push(moduleScope);
-  }
-  return modules;
+  if (edge.kind !== 'namespace' || edge.linkStatus === 'unresolved') return [];
+  return importEdgeFiles(edge, scopes.imports).flatMap((file) => {
+    const provided = providerBoundModules(edge, file, scopes);
+    if (provided !== undefined) return provided;
+    const scope =
+      edge.groupsFiles === true ? scopes.moduleScopes.get(file) : edge.targetModuleScope;
+    return scope !== undefined && bindsTargetModule(edge, file, scope) ? [scope] : [];
+  });
 }
 
 function namespaceLocalNames(scopes: ScopeResolutionIndexes): ReadonlySet<string> {
@@ -389,9 +408,17 @@ export function bindQualifiedCalleeResolver(
 ): QualifiedCalleeResolver | undefined {
   if (hook === undefined) return undefined;
   let allFilePaths = filePaths;
-  return (calleeText, inScope, _lookupPosition, argumentsText) => {
+  return (calleeText, inScope, lookupPosition, argumentsText) => {
     allFilePaths ??= new Set(parsedFiles.map((parsed) => parsed.filePath));
-    return hook(calleeText, inScope, scopes, workspaceIndex, allFilePaths, argumentsText);
+    return hook(
+      calleeText,
+      inScope,
+      scopes,
+      workspaceIndex,
+      allFilePaths,
+      argumentsText,
+      lookupPosition,
+    );
   };
 }
 
@@ -407,11 +434,22 @@ export function qualifiedCalleeReturnType(
   scopes: ScopeResolutionIndexes,
   resolveCallee: QualifiedCalleeResolver | undefined,
   argumentsText?: string,
+  lookupPosition?: TypeRef['lookupPosition'],
 ): TypeRef | undefined {
-  const callee = resolveCallee?.(calleeText, inScope, undefined, argumentsText);
+  const callee = resolveCallee?.(calleeText, inScope, lookupPosition, argumentsText);
   if (callee === undefined) return undefined;
   const returned = producerTypeRef(callee.nodeId, scopes);
   return returned?.source === 'return-annotation' ? returned : undefined;
+}
+
+/** Older and synthesized bindings can omit the lookup purpose recorded at extraction. */
+export function typeRefLookupPurpose(binding: TypeRef): LookupPurpose {
+  return (
+    binding.lookupPurpose ??
+    (binding.source === 'assignment-inferred' || binding.source === 'constructor-inferred'
+      ? 'value'
+      : 'type')
+  );
 }
 
 /** Walk `ref.rawName` through the scope chain's typeBindings looking
@@ -435,7 +473,14 @@ export function followChainPostFinalize(
       // only the provider can read (`com.acme.mod.make`, #3498).
       const returned =
         namespaceCallReturnType(current.rawName, lookupScope, scopes, current.lookupPosition) ??
-        qualifiedCalleeReturnType(current.rawName, lookupScope, scopes, resolveCallee);
+        qualifiedCalleeReturnType(
+          current.rawName,
+          lookupScope,
+          scopes,
+          resolveCallee,
+          undefined,
+          current.lookupPosition,
+        );
       // A qualified return type (`-> models.Order`) names a namespace of the
       // producer's module, which the consumer's receiver lookup would read
       // against its own imports. Stop at the call rather than hand it over.
@@ -456,11 +501,7 @@ export function followChainPostFinalize(
       current = followedStep(start, returned, depth === 0 ? awaited : undefined);
       continue;
     }
-    const purpose =
-      current.lookupPurpose ??
-      (current.source === 'constructor-inferred' || current.source === 'assignment-inferred'
-        ? 'value'
-        : 'type');
+    const purpose = typeRefLookupPurpose(current);
     const lookup = { purpose, position: current.lookupPosition };
     const claim = lookupNameClaim(lookupScope, current.rawName, scopes, lookup);
     // A TYPE read that finds a type has its answer. A callable's return fact
@@ -513,7 +554,14 @@ export function followChainPostFinalize(
     // Last, a callee path no scope binds (`rp::make`): the provider names the
     // callable, and its return annotation continues the chain (#3498).
     if (next === undefined && claim.status === 'absent')
-      next = qualifiedCalleeReturnType(current.rawName, lookupScope, scopes, resolveCallee);
+      next = qualifiedCalleeReturnType(
+        current.rawName,
+        lookupScope,
+        scopes,
+        resolveCallee,
+        undefined,
+        current.lookupPosition,
+      );
     if (next === undefined) return current;
     if (visited.has(next.rawName)) return current;
     visited.add(next.rawName);
@@ -643,6 +691,22 @@ export function propagateImportedReturnTypes(
         };
   const scopesByFile = new Map(parsedFiles.map((file) => [file.filePath, file.scopes]));
   const follower = createChainFollower(indexes, resolveCallee, awaited);
+  // A declaration that owns a name over a span (#4483) is followed like the
+  // scope's own facts: `let l = makeUser()` owns `l` after it.
+  const followTakeovers = (scope: Scope): void => {
+    for (const takeovers of scope.typeBindingTakeovers?.values() ?? []) {
+      const mutable = takeovers as TypeBindingTakeover[];
+      for (let i = 0; i < mutable.length; i++) {
+        const takeover = mutable[i];
+        if (takeover.type === undefined) continue;
+        const resolved = follower.follow(takeover.type, scope.id);
+        if (resolved !== takeover.type) {
+          mutable[i] = { ...takeover, type: resolved };
+          follower.clear();
+        }
+      }
+    }
+  };
 
   // Walk SCCs in reverse-topological order (`indexes.sccs` is leaves-
   // first per `tarjanSccs`). For each file we mirror import bindings
@@ -724,6 +788,7 @@ export function propagateImportedReturnTypes(
           follower.clear();
         }
       }
+      followTakeovers(importerModule);
     }
   }
 
@@ -741,6 +806,7 @@ export function propagateImportedReturnTypes(
           follower.clear();
         }
       }
+      followTakeovers(scope);
     }
   }
 }

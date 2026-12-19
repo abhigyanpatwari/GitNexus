@@ -8,13 +8,23 @@ import {
 import { getGoParser, getGoScopeQuery } from './query.js';
 import { recordGoCacheHit, recordGoCacheMiss } from './cache-stats.js';
 import { computeGoCallArity, computeGoDeclarationArity } from './arity-metadata.js';
+import { recordGoConstantCaptures } from './constant-captures.js';
 import { splitGoImportStatement } from './import-decomposer.js';
 import { synthesizeGoReceiverBinding } from './receiver-binding.js';
-import { synthesizeGoTypeBindings, extractSimpleTypeNameText } from './type-binding.js';
+import { addGoTypeNameClaims } from './local-type-claims.js';
+import {
+  synthesizeGoTypeBindings,
+  extractSimpleTypeNameText,
+  goTypeSwitchClauseNames,
+  goVarInitializers,
+} from './type-binding.js';
+import { collectGoLocalNameClaims } from './local-name-claims.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { goIndexOperand } from './index-operand.js';
+import { captureGoIndexChain } from './index-call-result.js';
 
 /** Range for a capture that marks no source span. */
 const ZERO_RANGE = Object.freeze({ startLine: 0, startCol: 0, endLine: 0, endCol: 0 });
@@ -70,15 +80,21 @@ const GO_CALLABLE_CAPTURE_OPTIONS = {
   // review). A length mismatch (multi-return call RHS) recognizes the node
   // but emits nothing.
   extractAssignment: (node: SyntaxNode) => {
-    if (node.type !== 'short_var_declaration' && node.type !== 'assignment_statement') {
-      return undefined;
+    let destinations: readonly SyntaxNode[];
+    let sources: readonly SyntaxNode[];
+    if (node.type === 'var_spec') {
+      const spec = goVarInitializers(node);
+      destinations = spec.names;
+      sources = spec.values;
+    } else {
+      if (node.type !== 'short_var_declaration' && node.type !== 'assignment_statement')
+        return undefined;
+      const left = node.childForFieldName('left');
+      const right = node.childForFieldName('right');
+      if (left?.type !== 'expression_list' || right?.type !== 'expression_list') return undefined;
+      destinations = left.namedChildren;
+      sources = right.namedChildren;
     }
-    const left = node.childForFieldName('left');
-    const right = node.childForFieldName('right');
-    if (left === null || right === null) return undefined;
-    if (left.type !== 'expression_list' || right.type !== 'expression_list') return undefined;
-    const destinations = left.namedChildren.filter((child): child is SyntaxNode => child !== null);
-    const sources = right.namedChildren.filter((child): child is SyntaxNode => child !== null);
     if (destinations.length <= 1 && sources.length <= 1) return undefined;
     if (destinations.length !== sources.length) return [];
     return destinations.map((destination, index) => ({ destination, source: sources[index]! }));
@@ -121,6 +137,8 @@ export function emitGoScopeCaptures(
 
   const rawMatches = getGoScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
+  const nameClaims = collectGoLocalNameClaims(tree.rootNode);
+  const clauseNames = goTypeSwitchClauseNames(tree.rootNode);
 
   for (const m of rawMatches) {
     const grouped: Record<string, Capture> = {};
@@ -139,6 +157,27 @@ export function emitGoScopeCaptures(
       nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
+
+    // A block's local declarations own their names from the end of their
+    // specs only; see `collectGoLocalNameClaims`.
+    const claimScopeNode =
+      nodeMap['@scope.function'] ??
+      nodeMap['@scope.block'] ??
+      nodeMap['@scope.module'] ??
+      nodeMap['@scope.class'];
+    if (claimScopeNode)
+      addGoTypeNameClaims(grouped, claimScopeNode, nameClaims.get(claimScopeNode.id));
+    // A type-switch clause without a single type declares the switch's name
+    // with the guard's type; see `goTypeSwitchClauseNames`.
+    const clauseNode = nodeMap['@scope.block'];
+    const declared = clauseNode === undefined ? undefined : clauseNames.get(clauseNode.id);
+    if (clauseNode !== undefined && declared !== undefined) {
+      grouped['@scope.lexical-names'] = syntheticCapture(
+        '@scope.lexical-names',
+        clauseNode,
+        JSON.stringify(declared),
+      );
+    }
 
     if (grouped['@import.statement'] !== undefined) {
       // The captured node is the `import_spec`; the original code preferred its
@@ -220,7 +259,9 @@ export function emitGoScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      const receiver = nodeMap['@reference.receiver'];
+      captureGoIndexChain(grouped, receiver);
+      synthesizeReceiverChainCapture(grouped, receiver, undefined, goIndexOperand);
       out.push(grouped);
       continue;
     }
@@ -233,13 +274,11 @@ export function emitGoScopeCaptures(
       nodeMap['@reference.call.member'] ??
       nodeMap['@reference.call.constructor'];
     if (callNode !== undefined && grouped['@reference.arity'] === undefined) {
-      if (callNode.type === 'call_expression' || callNode.type === 'composite_literal') {
-        grouped['@reference.arity'] = syntheticCapture(
-          '@reference.arity',
-          callNode,
-          String(computeGoCallArity(callNode)),
-        );
-      }
+      grouped['@reference.arity'] = syntheticCapture(
+        '@reference.arity',
+        callNode,
+        String(computeGoCallArity(callNode)),
+      );
     }
 
     // Mark — do NOT drop — the read site on a member call's callee.
@@ -275,12 +314,15 @@ export function emitGoScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    const receiver = nodeMap['@reference.receiver'];
+    captureGoIndexChain(grouped, receiver);
+    synthesizeReceiverChainCapture(grouped, receiver, undefined, goIndexOperand);
     out.push(grouped);
   }
 
   // Layer on type-binding synthesis (new/make/qualified composite literal)
-  const synthesized = synthesizeGoTypeBindings(tree.rootNode);
+  recordGoConstantCaptures(_filePath, tree.rootNode);
+  const synthesized = synthesizeGoTypeBindings(tree.rootNode, _filePath);
   out.push(...synthesized);
 
   // Synthesize typeBindings for struct fields so compound receiver
@@ -343,17 +385,8 @@ export function emitGoScopeCaptures(
  *     unnamed token, so `field_declaration.type` already points at the inner
  *     shape above; no `pointer_type` unwrap is needed in this grammar version.
  *
- * The captured `@reference.name` is reduced to its bare simple identifier so the
- * V1 simple-name `findClassBindingInScope` contract keeps holding — `pkg.Base`
- * → `Base`, `Box[T]` → `Box`. {@link goEmbedBaseNameNode} returns the node whose
- * `.text` EQUALS `normalizeSupertypeName(base)` for every shape (verified by
- * real-parse), so this synth stays at parity with the legacy leg's reduction.
- * For a bare `type_identifier` it returns the same node, keeping the simple-base
- * path byte-identical.
- *
- * The EXTENDS-vs-IMPLEMENTS split is decided downstream from the resolved
- * target's symbol kind (`preEmitInheritanceEdges`): an embedded struct resolves
- * to EXTENDS, an embedded interface to IMPLEMENTS.
+ * The captured name retains its package qualifier and omits type arguments.
+ * Thus an embed of foreign.T[int] cannot select a same-named local T.
  */
 function synthesizeGoInheritanceReferences(root: SyntaxNode): CaptureMatch[] {
   const out: CaptureMatch[] = [];
@@ -398,8 +431,7 @@ function synthesizeGoInheritanceReferences(root: SyntaxNode): CaptureMatch[] {
 
 /**
  * Emit one `@reference.inherits` / `@reference.name` match for a Go embed base
- * node, reducing the name to its bare simple identifier. No-ops when `baseNode`
- * is null or not one of the embed shapes.
+ * node when it names a type supported by the grammar.
  */
 function emitGoEmbedInheritance(
   baseNode: SyntaxNode | null,
@@ -409,34 +441,24 @@ function emitGoEmbedInheritance(
   if (baseNode === null) return;
   const nameNode = goEmbedBaseNameNode(baseNode);
   if (nameNode === null) return;
+  const qualified = nameNode.type === 'qualified_type';
+  const identifier = qualified ? nameNode.childForFieldName('name') : nameNode;
+  if (!identifier) return;
   out.push({
     '@reference.inherits': nodeToCapture('@reference.inherits', baseNode),
-    '@reference.name': nodeToCapture('@reference.name', nameNode),
+    '@reference.name': nodeToCapture('@reference.name', identifier),
+    ...(qualified
+      ? { '@reference.qualified-name': nodeToCapture('@reference.qualified-name', nameNode) }
+      : {}),
     // Added ONLY for the pointer form, so a value embed's capture set is
     // byte-identical to what it was before this marker existed.
     ...(embeddedAsPointer ? { '@reference.embedded-pointer': EMBEDDED_POINTER_MARKER } : {}),
   });
 }
 
-/**
- * Reduce a Go embed base node to its trailing bare `type_identifier`, matching
- * the node shapes the legacy heritage query accepted (`goHeritageShapes`) and
- * the reduction `normalizeSupertypeName` performs (verified by real-parse to
- * yield an identical `.text` for each shape):
- *   - `type_identifier`                          → the node itself (`Base`)
- *   - `qualified_type` name: (type_identifier)   → the trailing `name:` id
- *                                                  (`pkg.Base` → `Base`)
- *   - `generic_type` type: <any of the above>    → recurse into `type:`
- *                                                  (`Box[T]` → `Box`)
- * Any other node type returns null (no edge), keeping this emitter at parity
- * with the legacy leg.
- */
+/** Retain the qualifier of an embedded type and strip its type arguments. */
 function goEmbedBaseNameNode(node: SyntaxNode): SyntaxNode | null {
-  if (node.type === 'type_identifier') return node;
-  if (node.type === 'qualified_type') {
-    const name = node.childForFieldName('name');
-    return name !== null ? goEmbedBaseNameNode(name) : null;
-  }
+  if (node.type === 'type_identifier' || node.type === 'qualified_type') return node;
   if (node.type === 'generic_type') {
     const inner = node.childForFieldName('type');
     return inner !== null ? goEmbedBaseNameNode(inner) : null;
@@ -539,11 +561,11 @@ function isRawMultiAssignTypeBinding(nodeMap: Record<string, SyntaxNode>): boole
 
   // These tags are captured directly ON the short_var_declaration, so the
   // captured node IS what the original findNodeAtRange(root, range,
-  // 'short_var_declaration') re-derived. The var_declaration (var-form)
-  // variants — @type-binding.assertion (`var x = e.(T)`) and
-  // @type-binding.call-return (`var x = Func()`) — anchor on a var_declaration
-  // instead; the old range+type lookup found no short_var_declaration at that
-  // range and returned null -> false, which this type guard reproduces exactly.
+  // 'short_var_declaration') re-derived. The var-form variants —
+  // @type-binding.assertion (`var x = e.(T)`) and @type-binding.call-return
+  // (`var x = Func()`) — anchor on a var_spec instead; the old range+type
+  // lookup found no short_var_declaration at that range and returned null ->
+  // false, which this type guard reproduces exactly.
   if (anchor.type !== 'short_var_declaration') return false;
   const node = anchor;
   const lhs = node.childForFieldName('left');

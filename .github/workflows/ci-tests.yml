@@ -22,8 +22,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { provider: go, label: Go }
           - { provider: java, label: Java }
           - { provider: typescript, label: TypeScript }
+          - { provider: python, label: Python }
+          - { provider: c, label: C }
+          - { provider: cpp, label: C++ }
+          - { provider: csharp, label: C# }
+          - { provider: swift, label: Swift }
+          - { provider: rust, label: Rust }
+          - { provider: kotlin, label: Kotlin }
+          - { provider: dart, label: Dart }
+          - { provider: objective-c, label: Objective-C }
+          - { provider: javascript, label: JavaScript }
+          - { provider: php, label: PHP }
+          - { provider: ruby, label: Ruby }
+          - { provider: r, label: R }
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -37,24 +51,88 @@ jobs:
           # Coverage evidence is limited to sources changed in the tested merge tree.
           fetch-depth: 2
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.provider == 'go'
+        with:
+          go-version: '1.23'
+          cache: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        if: matrix.provider == 'java'
+        if: matrix.provider == 'java' || matrix.provider == 'kotlin'
         with:
           distribution: temurin
           java-version: '21'
-      - name: Enable source maps for conformance coverage
-        working-directory: gitnexus
+      - name: Install Kotlin compiler 2.2.21
+        if: matrix.provider == 'kotlin'
+        working-directory: ${{ runner.temp }}
         run: |
-          jq '.compilerOptions.sourceMap = true' tsconfig.json > "$RUNNER_TEMP/conformance-tsconfig.json"
-          mv "$RUNNER_TEMP/conformance-tsconfig.json" tsconfig.json
-      # npm ci runs prepare, including the production build and shared-module rewrites.
+          curl --proto "=https" --fail --silent --show-error --location --retry 3 -o kotlin.zip \
+            https://github.com/JetBrains/kotlin/releases/download/v2.2.21/kotlin-compiler-2.2.21.zip
+          echo 'a623871f1cd9c938946948b70ef9170879f0758043885bbd30c32f024e511714  kotlin.zip' | sha256sum --check -
+          unzip -q kotlin.zip
+          echo "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
+      - name: Install Dart SDK 3.10.7
+        if: matrix.provider == 'dart'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --proto "=https" --fail --silent --show-error --location --retry 3 -o dart.zip \
+            https://storage.googleapis.com/dart-archive/channels/stable/release/3.10.7/sdk/dartsdk-linux-x64-release.zip
+          echo '8a4eeacf4d7690e03389d6328241bc69a1b61cb980f23d50f62ebacb5920ec74  dart.zip' | sha256sum --check -
+          unzip -q dart.zip
+          echo "$RUNNER_TEMP/dart-sdk/bin" >> "$GITHUB_PATH"
+      - name: Install Clang and libclang development files
+        if: matrix.provider == 'objective-c'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev
+          dirname "$(realpath /usr/bin/clang)" >> "$GITHUB_PATH"
+      - name: Select the installed PHP CLI
+        if: matrix.provider == 'php'
+        run: echo "PHP_BIN=$(command -v php)" >> "$GITHUB_ENV"
+      - name: Install Ruby
+        if: matrix.provider == 'ruby'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ruby
+          echo "RUBY_BIN=/usr/bin/ruby" >> "$GITHUB_ENV"
+      - name: Install Rscript
+        if: matrix.provider == 'r'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends r-base-core
+          echo "RSCRIPT_BIN=/usr/bin/Rscript" >> "$GITHUB_ENV"
+      - name: Select the installed Go compiler
+        if: matrix.provider == 'go'
+        run: echo "GO=$(command -v go)" >> "$GITHUB_ENV"
+      - name: Select the installed Rust compiler
+        if: matrix.provider == 'rust'
+        run: echo "RUSTC_BIN=$(command -v rustc)" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: conformance-python
+        if: matrix.provider == 'python'
+        with:
+          python-version: '3.13'
       - uses: ./.github/actions/setup-gitnexus
+        env:
+          GITNEXUS_BUILD_SOURCE_MAPS: '1'
       - name: Ensure FTS + VECTOR extensions installed
         working-directory: gitnexus
         run: node --import tsx scripts/ensure-fts.ts
+      - name: Verify shared toolchain and compiler comparison controls
+        if: matrix.provider == 'c'
+        working-directory: gitnexus
+        run: >-
+          node --import tsx --test
+          tools/compiler-conformance/toolchain.test.mjs
+          tools/compiler-conformance/native/controls.test.mjs
+          tools/compiler-conformance/support/fixtures.test.ts
       - name: Compare fixture declarations with GitNexus
         working-directory: gitnexus
         env:
+          # Hosted Ubuntu makes /usr/share writable, including these driver targets.
+          # Pin the system launchers so the runners do not search PATH for them.
+          GITNEXUS_CONFORMANCE_DOTNET: /usr/bin/dotnet
+          GITNEXUS_CONFORMANCE_SWIFTC: /usr/local/bin/swiftc
+          PYTHON_BIN: ${{ steps.conformance-python.outputs.python-path }}
           NODE_V8_COVERAGE: ${{ runner.temp }}/conformance-v8
           GITNEXUS_BENCH: '1'
           GITNEXUS_WORKER_READY_TIMEOUT_MS: '60000'
@@ -73,16 +151,16 @@ jobs:
         working-directory: gitnexus
         run: >-
           node tools/compiler-conformance/report-source-coverage.mjs
-          "$RUNNER_TEMP/conformance-v8" coverage/conformance/source-coverage.json
+          "$RUNNER_TEMP/conformance-v8" coverage/conformance/source-coverage.json --require-bundled-worker
       - name: Upload compiler conformance LCOV
         uses: ./.github/actions/upload-test-artifact
         with:
           name: ${{ matrix.provider }}-conformance-coverage
           path: gitnexus/coverage/conformance/
 
-  java-platform-conformance:
+  platform-conformance:
     if: fromJSON(inputs.plan).release
-    name: Java platform conformance (${{ matrix.os }})
+    name: Native platform conformance (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -108,6 +186,12 @@ jobs:
       - name: Check persisted Java behavior and non-ASCII paths
         working-directory: gitnexus
         run: node tools/compiler-conformance/java/check-products.mjs --platform
+      - name: Check Go worker and incremental behavior
+        working-directory: gitnexus
+        run: node tools/compiler-conformance/go/check-products.mjs --platform
+      - name: Check resolution through workers and persistent stores
+        working-directory: gitnexus
+        run: node tools/compiler-conformance/check-resolution.mjs --platform
 
   benchmark-baseline:
     if: fromJSON(inputs.plan).release
@@ -560,7 +644,7 @@ jobs:
     env:
       GITNEXUS_REQUIRE_FTS: '1'
       # Mirrors .github/scripts/conformance-providers.cjs; a pin test keeps them equal.
-      CONFORMANCE_PROVIDERS: java typescript
+      CONFORMANCE_PROVIDERS: go java typescript python c cpp csharp swift rust kotlin dart objective-c javascript php ruby r
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -632,6 +716,13 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'pull_request' && fromJSON(inputs.plan).run.conformance }}
         # Keep Vitest's line and branch inventory separate from the combined Sonar LCOV.
         run: install -D -m 644 gitnexus/coverage/lcov.info "$RUNNER_TEMP/lcov/gitnexus/coverage/vitest-lcov.info"
+      - name: Download Go conformance coverage
+        id: go-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: go-conformance-coverage
+          path: ${{ runner.temp }}/go-conformance-coverage
       - name: Download Java conformance coverage
         id: java-lcov-download
         if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
@@ -646,9 +737,117 @@ jobs:
         with:
           name: typescript-conformance-coverage
           path: ${{ runner.temp }}/typescript-conformance-coverage
+      - name: Download Python conformance coverage
+        id: python-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: python-conformance-coverage
+          path: ${{ runner.temp }}/python-conformance-coverage
+      - name: Download C conformance coverage
+        id: c-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: c-conformance-coverage
+          path: ${{ runner.temp }}/c-conformance-coverage
+      - name: Download C++ conformance coverage
+        id: cpp-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: cpp-conformance-coverage
+          path: ${{ runner.temp }}/cpp-conformance-coverage
+      - name: Download C# conformance coverage
+        id: csharp-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: csharp-conformance-coverage
+          path: ${{ runner.temp }}/csharp-conformance-coverage
+      - name: Download Swift conformance coverage
+        id: swift-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: swift-conformance-coverage
+          path: ${{ runner.temp }}/swift-conformance-coverage
+      - name: Download Rust conformance coverage
+        id: rust-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: rust-conformance-coverage
+          path: ${{ runner.temp }}/rust-conformance-coverage
+      - name: Download Kotlin conformance coverage
+        id: kotlin-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: kotlin-conformance-coverage
+          path: ${{ runner.temp }}/kotlin-conformance-coverage
+      - name: Download Dart conformance coverage
+        id: dart-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: dart-conformance-coverage
+          path: ${{ runner.temp }}/dart-conformance-coverage
+      - name: Download Objective-C conformance coverage
+        id: objective-c-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: objective-c-conformance-coverage
+          path: ${{ runner.temp }}/objective-c-conformance-coverage
+      - name: Download JavaScript conformance coverage
+        id: javascript-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: javascript-conformance-coverage
+          path: ${{ runner.temp }}/javascript-conformance-coverage
+      - name: Download PHP conformance coverage
+        id: php-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: php-conformance-coverage
+          path: ${{ runner.temp }}/php-conformance-coverage
+      - name: Download Ruby conformance coverage
+        id: ruby-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: ruby-conformance-coverage
+          path: ${{ runner.temp }}/ruby-conformance-coverage
+      - name: Download R conformance coverage
+        id: r-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: r-conformance-coverage
+          path: ${{ runner.temp }}/r-conformance-coverage
       - name: Add compiler conformance to the CLI LCOV report
         id: conformance-lcov
-        if: ${{ !cancelled() && steps.java-lcov-download.outcome == 'success' && steps.typescript-lcov-download.outcome == 'success' }}
+        if: >-
+          ${{ !cancelled() &&
+              steps.go-lcov-download.outcome == 'success' &&
+              steps.java-lcov-download.outcome == 'success' &&
+              steps.typescript-lcov-download.outcome == 'success' &&
+              steps.python-lcov-download.outcome == 'success' &&
+              steps.c-lcov-download.outcome == 'success' &&
+              steps.cpp-lcov-download.outcome == 'success' &&
+              steps.csharp-lcov-download.outcome == 'success' &&
+              steps.swift-lcov-download.outcome == 'success' &&
+              steps.rust-lcov-download.outcome == 'success' &&
+              steps.kotlin-lcov-download.outcome == 'success' &&
+              steps.dart-lcov-download.outcome == 'success' &&
+              steps.objective-c-lcov-download.outcome == 'success' &&
+              steps.javascript-lcov-download.outcome == 'success' &&
+              steps.php-lcov-download.outcome == 'success' &&
+              steps.ruby-lcov-download.outcome == 'success' &&
+              steps.r-lcov-download.outcome == 'success' }}
         working-directory: gitnexus
         run: |
           test -s coverage/lcov.info
@@ -687,7 +886,7 @@ jobs:
         run: node --import tsx scripts/test-completeness.ts --web-only
       - name: Set up the Docker image's Node version
         if: fromJSON(inputs.plan).run.docker && !fromJSON(inputs.plan).run.cli && !fromJSON(inputs.plan).run.web
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           package-manager-cache: false
@@ -897,6 +1096,10 @@ jobs:
       - uses: ./.github/actions/setup-gitnexus
         with:
           build: 'true'
+      - name: Check Python import paths on the native filesystem
+        if: matrix.shard == 1
+        working-directory: gitnexus
+        run: node tools/compiler-conformance/python/check-products.mjs --platform
       # Warm-cache the installed LadybugDB FTS + VECTOR extensions
       # (~/.lbdb/extension) per OS + lockfile so a warm run skips the network
       # install entirely, and the parallel shards share one download across
@@ -1111,7 +1314,7 @@ jobs:
           lifecycle-scripts: 'false'
 
       # Reproduce #3599's runtime after the shared action selects Node 22.x.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: matrix.os == 'ubuntu-24.04-arm'
         with:
           node-version: '22.23.1'
@@ -1324,7 +1527,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
@@ -1340,7 +1543,7 @@ jobs:
       # Switch to the engines-floor Node AFTER building — native deps built on
       # 22.x load across the whole 22.x ABI line, and nothing installs after this
       # (so no package-manager cache is needed).
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22.18.0'
           package-manager-cache: false
@@ -1531,6 +1734,19 @@ jobs:
         with:
           name: go-route-facts-benchmark
           path: gitnexus/go-route-facts.json
+          retention-days: 5
+
+      - name: Go ownership and deferred callable-flow scaling (#4027)
+        if: ${{ !cancelled() }}
+        working-directory: gitnexus
+        run: node --experimental-test-module-mocks bench/go-resolution-scaling/measure.cjs --check --output go-resolution-scaling.json
+
+      - name: Upload Go resolution measurements
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/upload-test-artifact
+        with:
+          name: go-resolution-scaling
+          path: gitnexus/go-resolution-scaling.json
           retention-days: 5
 
       - name: Cross-language scope-capture fingerprint + scaling guards
@@ -2084,7 +2300,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         id: uv
         with:
           version: '0.11.23'
@@ -2131,7 +2347,7 @@ jobs:
         coverage-merge,
         abi-assert,
         cross-platform,
-        java-platform-conformance,
+        platform-conformance,
         benchmarks,
         eval-tests,
         eval-containment-linux,
@@ -2240,14 +2456,14 @@ jobs:
           persist-credentials: false
           # Oracle controls replay the immutable historical task sources.
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22.18.0'
           cache: npm
           cache-dependency-path: |
             gitnexus/package-lock.json
             gitnexus-shared/package-lock.json
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.11.23'
           python-version: '3.13'
@@ -2364,7 +2580,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.11.23'
           python-version: '3.13'

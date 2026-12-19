@@ -41,7 +41,7 @@ Measured on a 5-core host with 3 indexed repos, 5 concurrent clients issuing the
 query: shared `--http` ran the batch in 7.7 s at a flat 517 MB, versus 30.0 s and
 +514 MB (~103 MB per extra client) for per-client stdio — with identical results.
 
-You can also query the graph directly from the terminal — `gitnexus query`, `context`, `impact`, `trace`, `cypher`, `detect-changes`, and `check` mirror the MCP tools of the same names, and `gitnexus doctor` prints runtime platform capabilities.
+You can also query the graph directly from the terminal — `gitnexus query`, `context`, `impact`, `trace`, `cypher`, `detect-changes`, and `check` mirror the MCP tools of the same names, and `gitnexus doctor` prints runtime platform capabilities. `detect-changes` reports process coverage separately from listing truncation and exits nonzero when coverage is unknown or incomplete.
 
 `gitnexus impact <symbol> --max-tokens 1000` budgets compact JSON at four UTF-8 bytes per token. Single-repo callgraph results retain the nearest dependants first. Counts and risk remain complete; `pagination.trimmedForBudget` describes omitted symbols. Group and PDG results must fit intact. If required content cannot fit, the command returns a JSON error and exits nonzero. Extremely small budgets return JSON `null` with the same failure status. Budgeted output is compact even on a terminal; other direct tool output is compact when piped and indented on a terminal.
 
@@ -121,6 +121,8 @@ gitnexus analyze --wal-checkpoint-threshold 67108864  # LadybugDB WAL auto-check
 An operation must name a protocol, either through its own `bindings` or through the `servers[].protocol` of the servers its channel resolves to (a channel that lists no `servers` resolves to all of them); operations that name none are refused, as are operations whose two readings name different brokers, and channels that inherit a multi-protocol server set without choosing. HTTP and WebSocket documents are refused for destination minting: there the host rather than the address names the place, and an HTTP endpoint is already modelled as a `Route`. A parameterized address — a channel declaring `parameters`, or an address containing `{` — is refused rather than keyed: two services publishing `{env}.orders` share a pattern, not a queue. AsyncAPI **2.x is refused** under its own counted reason and never mapped, because its `publish`/`subscribe` are inverted relative to 3.x `send`/`receive` and a naive mapping would reverse the async graph while leaving it connected. Every refusal is counted, and a configured path that yields nothing is reported rather than passed over in silence.
 
 Like Actuator snapshots, documents are external to git freshness — replacing one moves no commit and dirties no file — so an enabled run always rebuilds, and the first later run without the option rebuilds once to remove document-derived evidence. There is no glob-based auto-discovery, and the option is unsupported with `--watch`.
+
+When stderr is redirected, `analyze` writes a plain progress line such as `32% | Parsing chunks 79-93/128...` to stderr every ten seconds. This also applies when stdout is a terminal.
 
 If `analyze` reports a worker parse timeout on a large or unusual repository, it keeps running and falls back safely. To give slow worker jobs more time, use `--worker-timeout 60` or set `GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS=60000`. For very large files, `GITNEXUS_WORKER_SUB_BATCH_MAX_BYTES` controls the worker job byte budget.
 
@@ -228,9 +230,17 @@ Notes:
 
 ## Environment variables
 
+| Build variable | Default | Effect | When to tune |
+| --- | --- | --- | --- |
+| `GITNEXUS_BUILD_SOURCE_MAPS` | Unset | With `1`, the CLI build emits source maps for the compiler output and the bundled parse worker. | Set for compiler conformance coverage in CI or to reproduce its source mappings locally. |
+
 | Scope index variable | Default | Effect | When to tune |
 | --- | --- | --- | --- |
 | `GITNEXUS_DISK_SCOPE_INDEX` | Unset or blank (automatic) | Any language that builds a PDG can spill lexical scopes to a backing store at 70% or more of the V8 heap limit. Full-scope debug output and resolved-file callbacks keep scopes resident in automatic mode. `1`, `true`, or `yes` forces disk storage. Other nonblank values, including `0`, keep scopes resident. | Use `0` to avoid shard I/O or `1` to explicitly select disk-backed resolution. |
+
+| Property dispatch variable | Default | Effect | When to tune |
+| --- | --- | --- | --- |
+| `GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY` | Unlimited | A positive safe integer limits candidate pairs per property key. Each eligible member call counts its distinct registered targets, including assignments to that receiver. If the total exceeds the limit, the whole key loses its synthesized `CALLS`. Direct calls and registration `USES` remain. Warnings report dropped keys and pair counts. Invalid or unset values leave only the existing fan-out cap. | Use `GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY=8192 gitnexus analyze --index-only` when limiting dispatch expansion is worth incomplete call coverage. Changing or removing the effective limit rebuilds the graph and preserves valid parse caches. While enabled, source edits recheck all source rows and rewrite only changed rows. |
 
 | HTTP embedding variable | Default | Effect | When to tune |
 | --- | --- | --- | --- |

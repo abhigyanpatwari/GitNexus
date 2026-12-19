@@ -16,12 +16,14 @@
  */
 
 import type { Capture, CaptureMatch, Range } from 'gitnexus-shared';
+import { compareCodeUnits } from '../../../../lib/utils.js';
 import {
   nodeToCapture,
   syntheticCapture,
   walkNamedTree,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
+import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { splitImportStatement } from './import-decomposer.js';
 import { expandPythonScopeMatches, getPythonParser, pythonScopeQueryMatches } from './query.js';
 import {
@@ -31,23 +33,31 @@ import {
   type NotebookLineSegment,
 } from '../../ipynb-extractor.js';
 import {
+  isPythonDelegatedCall,
   synthesizeConstructorFieldTypeBindings,
   synthesizeReceiverTypeBinding,
 } from './receiver-binding.js';
 import { synthesizeDependsReferences } from './depends-references.js';
 import { computePythonArityMetadata } from './arity-metadata.js';
+import { recordInvocationArguments, recordInvocationDeclaration } from './invocation.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { isPythonGlobalDeclaration, pythonFunctionDefinitionLabel } from './simple-hooks.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { capturePythonKeyDefinitions } from './index-declarations.js';
+import { pythonIndexOperandForFile } from './index-operand.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { applyPythonLexicalBindings } from './lexical-bindings.js';
+import { pythonCallShapeOf } from './call-binding.js';
 import { isPythonTypeAnnotation, pythonAttributeAccessKinds } from './attribute-references.js';
 import {
   beginPythonSubtypeDispatchCapture,
+  recordPythonChainedArguments,
+  recordPythonKeywordCall,
   recordPythonSimplePositionalCall,
   recordPythonSubtypeMethodShape,
+  recordPythonUnionClass,
 } from './subtype-dispatch.js';
 import {
   beginPythonModuleAccessorCapture,
@@ -56,6 +66,7 @@ import {
   synthesizePythonCallResultAssignment,
 } from './module-accessors.js';
 import { synthesizePythonInstanceFieldCaptures } from './instance-fields.js';
+import { parameterBranchArms, type BranchArm } from './branch-arms.js';
 
 const PYTHON_CALLABLE_CAPTURE_OPTIONS = {
   functionNodeTypes: new Set(['function_definition', 'lambda']),
@@ -88,6 +99,13 @@ const PYTHON_CALLABLE_CAPTURE_OPTIONS = {
       : undefined;
   },
 } as const;
+
+/** An unannotated override shadows the ancestor even when a bound result cannot be proven. */
+function methodDeclarationCapture(anchor: Capture, fnNode: SyntaxNode): Capture {
+  const method = { ...anchor, name: '@declaration.method' };
+  if (fnNode.childForFieldName('return_type') !== null) return method;
+  return { ...method, declaration: { ...method.declaration, untypedReturnKind: 'unknown' } };
+}
 
 export function emitPythonScopeCaptures(
   sourceText: string,
@@ -132,8 +150,6 @@ export function emitPythonScopeCaptures(
   } else {
     recordCacheHit();
   }
-  if (parseText.includes('__all__')) recordPythonLiteralAll(filePath, tree.rootNode);
-
   let rawMatches: ReturnType<typeof pythonScopeQueryMatches>;
   try {
     rawMatches = pythonScopeQueryMatches(tree.rootNode);
@@ -141,8 +157,12 @@ export function emitPythonScopeCaptures(
     throw scopeExtractionError('scope query', filePath, err);
   }
 
+  capturePythonKeyDefinitions(filePath, tree.rootNode, parseText.includes('__index__'));
+  if (parseText.includes('__all__')) recordPythonLiteralAll(filePath, tree.rootNode);
+  const pythonSubscriptSelectsElement = pythonIndexOperandForFile(tree.rootNode);
   const out: CaptureMatch[] = [];
   const dependsCalleeSites = new Set<string>();
+  const resultCalls = resultProducingMembers(tree.rootNode);
 
   for (const captures of expandPythonScopeMatches(rawMatches)) {
     // Group captures by their tag name. Tree-sitter strips the leading
@@ -163,6 +183,8 @@ export function emitPythonScopeCaptures(
     }
     if (Object.keys(grouped).length === 0) continue;
 
+    narrowForTargetAnchor(grouped, nodeMap['@type-binding.alias']);
+
     const bareRead = nodeMap['@reference.read.identifier'];
     if (bareRead !== undefined && isPythonTypeAnnotation(bareRead)) continue;
 
@@ -174,13 +196,18 @@ export function emitPythonScopeCaptures(
         delete reference['@reference.read.member'];
         const tag = `@reference.${kind}.member`;
         reference[tag] = nodeToCapture(tag, attribute);
-        synthesizeReceiverChainCapture(reference, nodeMap['@reference.receiver']);
+        synthesizeReceiverChainCapture(
+          reference,
+          nodeMap['@reference.receiver'],
+          undefined,
+          pythonSubscriptSelectsElement,
+        );
         out.push(reference);
       }
       continue;
     }
 
-    recordPythonSubtypeCallShape(grouped, nodeMap, filePath, subtypeLineMapper);
+    recordPythonSubtypeCallShape(grouped, nodeMap, resultCalls, filePath, subtypeLineMapper);
 
     const assignedNode = nodeMap['@declaration.variable'];
     if (assignedNode !== undefined) {
@@ -224,17 +251,21 @@ export function emitPythonScopeCaptures(
         // instead of re-parsing the receiver's source text. Self-gating: a
         // non-call match, an absent receiver, or a chain with no nameable base
         // all leave `grouped` untouched.
-        synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+        synthesizeReceiverChainCapture(
+          grouped,
+          nodeMap['@reference.receiver'],
+          undefined,
+          pythonSubscriptSelectsElement,
+        );
         out.push(grouped);
       }
       continue;
     }
 
-    if (grouped['@scope.class'] !== undefined) {
-      out.push(
-        grouped,
-        ...synthesizePythonInstanceFieldCaptures(nodeMap['@scope.class']!, filePath),
-      );
+    const classNode = nodeMap['@scope.class'];
+    if (classNode !== undefined) {
+      recordPythonUnionClass(filePath, classNode, subtypeLineMapper);
+      out.push(grouped, ...synthesizePythonInstanceFieldCaptures(classNode, filePath));
       continue;
     }
 
@@ -244,7 +275,12 @@ export function emitPythonScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeReceiverChainCapture(
+        grouped,
+        nodeMap['@reference.receiver'],
+        undefined,
+        pythonSubscriptSelectsElement,
+      );
       out.push(grouped);
       // `@scope.function` is captured directly on the `function_definition`
       // node (query: `(function_definition) @scope.function`), so it IS the
@@ -287,9 +323,11 @@ export function emitPythonScopeCaptures(
       const anchorNode = nodeMap['@declaration.function']!;
       const fnNode = anchorNode.type === 'function_definition' ? anchorNode : null;
       if (fnNode !== null) {
-        if (pythonFunctionDefinitionLabel(fnNode, 'Function') === 'Method') {
+        const method = pythonFunctionDefinitionLabel(fnNode, 'Function') === 'Method';
+        recordInvocationDeclaration(filePath, fnNode, method, subtypeLineMapper);
+        if (method) {
           delete grouped['@declaration.function'];
-          grouped['@declaration.method'] = { ...anchorCap, name: '@declaration.method' };
+          grouped['@declaration.method'] = methodDeclarationCapture(anchorCap, fnNode);
           recordPythonSubtypeMethodShape(filePath, fnNode, subtypeLineMapper);
         }
         const arity = computePythonArityMetadata(fnNode);
@@ -323,7 +361,12 @@ export function emitPythonScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeReceiverChainCapture(
+        grouped,
+        nodeMap['@reference.receiver'],
+        undefined,
+        pythonSubscriptSelectsElement,
+      );
       out.push(grouped);
       continue;
     }
@@ -333,7 +376,12 @@ export function emitPythonScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    synthesizeReceiverChainCapture(
+      grouped,
+      nodeMap['@reference.receiver'],
+      undefined,
+      pythonSubscriptSelectsElement,
+    );
     out.push(grouped);
   }
 
@@ -350,17 +398,263 @@ export function emitPythonScopeCaptures(
             !dependsCalleeSites.has(`${value.range.startLine}:${value.range.startCol}`)
           );
         });
-  const lexicalCaptures = applyPythonLexicalBindings(
-    references,
+  const lexicalCaptures = confineBranchRebindings(
+    applyPythonLexicalBindings(
+      references,
+      tree.rootNode,
+      filePath,
+      notebookSegments === undefined ? undefined : (range) => remapRange(range, notebookSegments),
+    ),
     tree.rootNode,
-    filePath,
-    notebookSegments === undefined ? undefined : (range) => remapRange(range, notebookSegments),
   );
   if (notebookSegments !== undefined) {
     return lexicalCaptures.map((match) => remapCaptureMatch(match, notebookSegments));
   }
   return lexicalCaptures;
 }
+
+/**
+ * Anchor a for-loop target's type binding on the loop header (`for l in xs`)
+ * instead of the whole `for_statement` (#4483). A binding that reuses a
+ * parameter's name owns it from the end of its anchor; anchored on the whole
+ * loop, the body still read the parameter. A target that rebinds a parameter
+ * is typed only in the loop body: the loop may run zero times, so it
+ * continues untyped after it (`confineBranchRebindings`). The header still
+ * holds the target, so the target's name claim keeps matching the fact.
+ */
+function narrowForTargetAnchor(grouped: Record<string, Capture>, alias: SyntaxNode | undefined) {
+  if (alias?.type !== 'for_statement') return;
+  const left = alias.childForFieldName('left');
+  const right = alias.childForFieldName('right');
+  if (left === null || right === null) return;
+  grouped['@type-binding.alias'] = {
+    name: '@type-binding.alias',
+    range: {
+      startLine: alias.startPosition.row + 1,
+      startCol: alias.startPosition.column,
+      endLine: right.endPosition.row + 1,
+      endCol: right.endPosition.column,
+    },
+    text: `for ${left.text} in ${right.text}`,
+  };
+}
+
+/** Anchors of a local's type binding; parameters, returns and receivers are not rebindings. */
+const LOCAL_BINDING_TAGS = [
+  '@type-binding.constructor',
+  '@type-binding.alias',
+  '@type-binding.annotation',
+] as const;
+const NON_LOCAL_BINDING_TAGS = [
+  '@type-binding.parameter',
+  '@type-binding.return',
+  '@type-binding.self',
+  '@type-binding.cls',
+  '@type-binding.uncertain-receiver',
+  '@type-binding.instance-field',
+] as const;
+
+/** Find the parameter write and the branches that contain it. */
+function parameterRebinding(match: CaptureMatch, root: SyntaxNode) {
+  const tag = LOCAL_BINDING_TAGS.find((candidate) => match[candidate] !== undefined);
+  const name = match['@type-binding.name']?.text;
+  const anchor = tag === undefined ? undefined : match[tag];
+  if (
+    anchor === undefined ||
+    name === undefined ||
+    NON_LOCAL_BINDING_TAGS.some((candidate) => match[candidate] !== undefined)
+  )
+    return undefined;
+  const { range } = anchor;
+  const declaration = root.descendantForPosition(
+    { row: range.startLine - 1, column: range.startCol },
+    { row: range.endLine - 1, column: range.endCol },
+  );
+  const splits = parameterBranchArms(declaration, name);
+  if (splits.length === 0) return undefined;
+  return { declaration, splits, tag };
+}
+
+function pythonSettledArms(boundTypes: ReadonlyMap<number, ReadonlySet<string>>) {
+  const typeKeys = new Map<number, string | undefined>();
+  const boundType = (declaration: SyntaxNode): string | undefined => {
+    if (typeKeys.has(declaration.id)) return typeKeys.get(declaration.id);
+    const bound = boundTypes.get(declaration.id);
+    const key = bound === undefined ? undefined : [...bound].sort(compareCodeUnits).join('\n');
+    typeKeys.set(declaration.id, key);
+    return key;
+  };
+  // The same text binds the same type in every arm only while no name it
+  // reads is rebound in the branch: `p = u` after `u = A()` in one arm and
+  // `u = B()` in the other binds two types. `parameterBranchArms` sets
+  // `rebinds` with every `settledBy`; with no such check, nothing settles.
+  return ({ settledBy, rebinds }: BranchArm): boolean => {
+    if (settledBy === undefined || rebinds === undefined) return false;
+    const first = settledBy[0] && boundType(settledBy[0]);
+    if (first === undefined || !settledBy.every((node) => boundType(node) === first)) return false;
+    return !first
+      .split('\n')
+      .flatMap((entry) => entry.slice(entry.indexOf('=') + 1).match(TYPE_NAME_PATTERN) ?? [])
+      .some((name) => rebinds(name));
+  };
+}
+
+function pythonResume(match: CaptureMatch, out: CaptureMatch[]) {
+  // Each continuation carries only the binding, never the match's other facts.
+  const binding: Record<string, Capture> = {};
+  for (const [key, capture] of Object.entries(match))
+    if (key.startsWith('@type-binding.') || key.startsWith('@type.') || key.startsWith('@binding.'))
+      binding[key] = capture;
+  /** The binding again from the end of `from` to the end of `until`. */
+  return (from: SyntaxNode, typed: boolean, until: SyntaxNode | undefined): void => {
+    out.push({
+      ...binding,
+      '@type-binding.resume': nodeToCapture('@type-binding.resume', from),
+      ...(typed
+        ? {}
+        : { '@type-binding.untyped': syntheticCapture('@type-binding.untyped', from, '') }),
+      ...(until === undefined
+        ? {}
+        : { '@type-binding.extent': nodeToCapture('@type-binding.extent', until) }),
+    });
+  };
+}
+
+// Undefined stops this binding. A boolean describes whether the next arm
+// still receives this declaration's concrete type.
+function pythonTryContinuation(
+  split: BranchArm,
+  body: NonNullable<BranchArm['tryBody']>,
+  outer: SyntaxNode | undefined,
+  typed: boolean,
+  resume: ReturnType<typeof pythonResume>,
+): boolean | undefined {
+  if (!typed) {
+    resume(split.arm, false, outer);
+    return false;
+  }
+  // A later binding in the body leaves the value a completed body ends with.
+  if (!body.lastWrite) return undefined;
+  // A handler can follow any part of the body; the `else` only all of it.
+  if (body.handlers !== undefined) resume(split.arm, false, body.handlers);
+  if (body.orElse !== undefined && body.handlers !== undefined)
+    resume(body.handlers, true, body.orElse);
+  if (body.final !== undefined)
+    resume(body.orElse ?? body.handlers ?? split.arm, false, body.final);
+  // The `else` or `finally` rebinds the name: its declarations decide past the `try`.
+  if (body.after === undefined) return undefined;
+  const after = body.after === 'typed';
+  resume(split.join, after, outer);
+  return after;
+}
+
+function pythonJumpContinuation(
+  split: BranchArm,
+  resume: ReturnType<typeof pythonResume>,
+): boolean {
+  // A jump took the rebinding past this join. A `try` body's handlers and
+  // `finally` still follow it: something before the jump can raise.
+  if (split.escapes) {
+    if (split.tryBody !== undefined) resume(split.arm, false, split.join);
+    // One out of a handler or the `else` still runs the `finally`.
+    else if (split.final !== undefined) resume(split.join, false, split.final);
+    return true;
+  }
+  // The loop runs its body again with this value: the body before the
+  // rebinding (and a `while` condition) reads either value.
+  if (split.loopsFrom !== undefined) resume(split.loopsFrom, false, split.arm);
+  return false;
+}
+
+function pythonBranchContinuations(
+  splits: readonly BranchArm[],
+  declaration: SyntaxNode,
+  settles: (arm: BranchArm) => boolean,
+  resume: ReturnType<typeof pythonResume>,
+): void {
+  // Whether the value reaching the current join is still this declaration's.
+  let typed = true;
+  for (const [index, split] of splits.entries()) {
+    const outer = splits[index + 1]?.arm;
+    if (pythonJumpContinuation(split, resume)) continue;
+    // A jump landed here: from now on the name is one of several values.
+    if (split.landed) typed = false;
+    const body = split.tryBody;
+    if (body !== undefined) {
+      const result = pythonTryContinuation(split, body, outer, typed, resume);
+      if (result === undefined) break;
+      typed = result;
+      continue;
+    }
+    const settled = split.definite === true || settles(split);
+    // The last arm's assignment carries the settled type past the join; it
+    // is the latest declaration there, so the name's claim agrees.
+    if (settled && split.settledBy && split.settledBy.at(-1)?.id !== declaration.id) break;
+    typed = settled;
+    resume(split.join, settled, outer);
+  }
+}
+
+/**
+ * Confine the type fact of a parameter's rebinding to the branch arm that
+ * holds it (#4483; see `branch-arms.ts`). The fact owns the name to the end
+ * of its arm (`@type-binding.extent`), so later sibling arms keep the
+ * parameter. After the statement that joins the arms
+ * (`@type-binding.resume`) the arm may not have run, so the name continues
+ * with no type (`@type-binding.untyped`): neither the parameter's nor the
+ * arm's. Only when every arm of a branch that always runs one, and reaches
+ * the join, ends by assigning the name the same way does the type continue
+ * past the join. An arm that jumps out continues only where the jump lands,
+ * and untyped in the handlers and `finally` of each `try` body it leaves and
+ * in the `finally` of each handler or `else` it leaves.
+ * A `try` body's handlers and `finally` read the name untyped; its `else`,
+ * and the code past the `try` when no handler finishes normally, keep the
+ * type. A loop body that runs again with the rebinding's value reads the
+ * name untyped from where each iteration starts (`loopsFrom`).
+ */
+function confineBranchRebindings(
+  matches: readonly CaptureMatch[],
+  root: SyntaxNode,
+): readonly CaptureMatch[] {
+  const rebindings = new Map<CaptureMatch, { declaration: SyntaxNode; splits: BranchArm[] }>();
+  // What each rebinding declaration's matches bind, to compare settling arms.
+  const boundTypes = new Map<number, Set<string>>();
+  for (const match of matches) {
+    const rebinding = parameterRebinding(match, root);
+    if (rebinding === undefined) continue;
+    const { declaration, tag } = rebinding;
+    rebindings.set(match, rebinding);
+    let bound = boundTypes.get(declaration.id);
+    if (bound === undefined) {
+      bound = new Set();
+      boundTypes.set(declaration.id, bound);
+    }
+    bound.add(`${tag}=${match['@type-binding.type']?.text ?? ''}`);
+  }
+  if (rebindings.size === 0) return matches;
+  const settles = pythonSettledArms(boundTypes);
+
+  const out: CaptureMatch[] = [];
+  for (const match of matches) {
+    const rebinding = rebindings.get(match);
+    if (rebinding === undefined) {
+      out.push(match);
+      continue;
+    }
+    const { declaration, splits } = rebinding;
+    if (splits[0]?.skipped) continue;
+    out.push({
+      ...match,
+      '@type-binding.extent': nodeToCapture('@type-binding.extent', splits[0].arm),
+    });
+    const resume = pythonResume(match, out);
+    pythonBranchContinuations(splits, declaration, settles, resume);
+  }
+  return out;
+}
+
+/** The names a written type reads (`models.User`, `list[User]`, `"User"`). */
+const TYPE_NAME_PATTERN = /[\p{L}_][\p{L}\p{N}_]*/gu;
 
 function resolveNotebookCaptureSource(
   sourceText: string,
@@ -416,12 +710,15 @@ function remapCaptureMatch(
 
 /**
  * Record fixed positional argument counts for inferred method results
- * and missing-member subtype dispatch. Ordinary reference arity stays unchanged:
- * count-only metadata cannot model Python keyword binding or definition order.
+ * and missing-member subtype dispatch, and the keywords of a member call for
+ * union argument binding. Ordinary reference arity stays unchanged: count-only
+ * metadata cannot model Python keyword binding or definition order. A call that
+ * unpacks `*` or `**` arguments is recorded for neither.
  */
 function recordPythonSubtypeCallShape(
   grouped: Record<string, Capture>,
   nodeMap: Readonly<Record<string, SyntaxNode>>,
+  resultCalls: ReadonlySet<number>,
   filePath: string,
   mapLine?: (line: number) => number,
 ): void {
@@ -441,24 +738,49 @@ function recordPythonSubtypeCallShape(
   const args = argumentList.namedChildren.filter(
     (child): child is SyntaxNode => child !== null && child.type !== 'comment',
   );
-  if (
-    args.some(
-      (arg) =>
-        arg.type === 'list_splat' ||
-        arg.type === 'dictionary_splat' ||
-        arg.type === 'keyword_argument',
-    )
-  ) {
+  recordInvocationArguments(filePath, callNode, nodeMap['@reference.name'], args, mapLine);
+  if (args.some((arg) => arg.type === 'list_splat' || arg.type === 'dictionary_splat')) return;
+  const selector = callTag === '@reference.call.member' ? nodeMap['@reference.name'] : undefined;
+  if (selector && resultCalls.has(callNode.id)) {
+    recordPythonChainedArguments(filePath, selector, mapLine);
+  }
+  if (args.some((arg) => arg.type === 'keyword_argument')) {
+    if (!selector) return;
+    const shape = pythonCallShapeOf(callNode);
+    if (shape) recordPythonKeywordCall(filePath, selector, shape, mapLine);
     return;
   }
+  recordPythonSimplePositionalCall(filePath, callNode, args.length, mapLine, selector);
+}
 
-  recordPythonSimplePositionalCall(
-    filePath,
-    callNode,
-    args.length,
-    mapLine,
-    callTag === '@reference.call.member' ? nodeMap['@reference.name'] : undefined,
-  );
+/** A call receiver, an assigned value, or the expression in a return statement. */
+function resultExpression(context: SyntaxNode): SyntaxNode | null {
+  switch (context.type) {
+    case 'call': {
+      const callee = context.childForFieldName('function');
+      return callee?.type === 'attribute' ? callee.childForFieldName('object') : null;
+    }
+    case 'assignment':
+      return context.childForFieldName('left')?.type === 'identifier'
+        ? context.childForFieldName('right')
+        : null;
+    default:
+      return context.firstNamedChild;
+  }
+}
+
+/** Each `.parent` lookup walks from the root. Collect producer calls from their consumers
+ * once so a chain uses linear time even when it contains thousands of member calls. */
+function resultProducingMembers(root: SyntaxNode): ReadonlySet<number> {
+  const calls = new Set<number>();
+  for (const context of root.descendantsOfType(['call', 'assignment', 'return_statement'])) {
+    const value = resultExpression(context);
+    if (!value) continue;
+    const call = unwrapTransparentReceiver(value);
+    if (call.type !== 'call' || call.childForFieldName('function')?.type !== 'attribute') continue;
+    if (context.type !== 'return_statement' || isPythonDelegatedCall(call)) calls.add(call.id);
+  }
+  return calls;
 }
 
 /**

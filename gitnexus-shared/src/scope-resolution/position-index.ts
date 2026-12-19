@@ -85,18 +85,36 @@ export function buildPositionIndex(scopes: readonly Scope[]): PositionIndex {
 
 // ─── Internals ──────────────────────────────────────────────────────────────
 
-interface Entry {
-  readonly id: ScopeId;
+interface RangeEntry {
   readonly range: Range;
 }
 
-interface FileIndex {
-  readonly entries: readonly Entry[];
+interface Entry extends RangeEntry {
+  readonly id: ScopeId;
+}
+
+interface FileIndex<T extends RangeEntry = Entry> {
+  readonly entries: readonly T[];
   readonly maximumEnds: readonly Range[];
 }
 
+/** Find the innermost declaration containing a complete range, including its end. */
+export function buildRangeLookup<T extends RangeEntry>(
+  entries: T[],
+): (range: Range) => T | undefined {
+  if (!entries.length) return () => undefined;
+  entries.sort(compareEntry);
+  const index = { entries, maximumEnds: buildEndIndex(entries) };
+  return (range) => {
+    const upper = findLastStartLteIndex(entries, range.startLine, range.startCol);
+    if (upper < 0) return undefined;
+    const match = findLastContainingEntry(index, upper, range.endLine, range.endCol);
+    return match < 0 ? undefined : entries[match];
+  };
+}
+
 /** Each tree node stores the latest end in its contiguous entry interval. */
-function buildEndIndex(entries: readonly Entry[]): Range[] {
+function buildEndIndex(entries: readonly RangeEntry[]): Range[] {
   const maximumEnds: Range[] = [];
   // Post-order without recursion: a node combines its children once both exist.
   const stack: [node: number, first: number, last: number, combine: boolean][] = [
@@ -130,7 +148,7 @@ function buildEndIndex(entries: readonly Entry[]): Range[] {
  * siblings in the array. The rightmost containing entry is the
  * innermost scope.
  */
-function compareEntry(a: Entry, b: Entry): number {
+function compareEntry(a: RangeEntry, b: RangeEntry): number {
   if (a.range.startLine !== b.range.startLine) return a.range.startLine - b.range.startLine;
   if (a.range.startCol !== b.range.startCol) return a.range.startCol - b.range.startCol;
   if (a.range.endLine !== b.range.endLine) return b.range.endLine - a.range.endLine;
@@ -158,7 +176,7 @@ function endIsAtOrAfter(range: Range, line: number, col: number): boolean {
  * Classic "upper bound - 1" binary search: find the first entry that
  * starts *after* the query, then step back one.
  */
-function findLastStartLteIndex(arr: readonly Entry[], line: number, col: number): number {
+function findLastStartLteIndex(arr: readonly RangeEntry[], line: number, col: number): number {
   let lo = 0;
   let hi = arr.length;
   while (lo < hi) {
@@ -174,7 +192,7 @@ function findLastStartLteIndex(arr: readonly Entry[], line: number, col: number)
 
 /** Rightmost entry at or before `upper` whose range still contains the point. */
 function findLastContainingEntry(
-  file: FileIndex,
+  file: FileIndex<RangeEntry>,
   upper: number,
   line: number,
   col: number,

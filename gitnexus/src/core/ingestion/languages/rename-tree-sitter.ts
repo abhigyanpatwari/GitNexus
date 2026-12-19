@@ -34,9 +34,10 @@ export function createTreeSitterRenameSource(
         },
       );
     }
-    const tree =
+    const initialTree =
       providedTree ??
       parseSourceSafe(await createParserForLanguage(languageProvider.id, filePath), parseText);
+    const tree = languageProvider.recoverParseTree?.(initialTree, parseText) ?? initialTree;
     if (!tree || tree.rootNode.hasError)
       throw Object.assign(new Error(`Cannot establish semantic coverage for ${filePath}.`), {
         code: 'parse_error',

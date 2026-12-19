@@ -23,6 +23,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 type Step = {
   name?: string;
   id?: string;
+  if?: string;
   uses?: string;
   run?: string;
   env?: Record<string, string>;
@@ -93,10 +94,12 @@ describe('SonarQube Cloud analysis in GitHub Actions', () => {
     // fork commits can sit at its path.
     expect(scanSteps.map((step) => step.name)).toEqual([
       "Check out the scanner settings of this workflow's revision",
+      'Resolve the Dart reporter dependencies from the workflow revision',
       'Move the settings out of the workspace',
       'Check out the revision to analyse',
       'Require the expected commit',
       'Refuse links that leave the checkout',
+      'Supply the Dart package map to the scanner',
       'Authenticate to SonarQube Cloud',
       'Install SonarScanner',
       'SonarQube scan',
@@ -143,7 +146,11 @@ describe('SonarQube Cloud analysis in GitHub Actions', () => {
       ref: '${{ github.sha }}',
       path: '.sonar-settings',
       'persist-credentials': false,
-      'sparse-checkout': 'sonar-project.properties',
+      'sparse-checkout': [
+        'sonar-project.properties',
+        'gitnexus/tools/compiler-conformance/dart/pubspec.yaml',
+        'gitnexus/tools/compiler-conformance/dart/pubspec.lock',
+      ].join('\n'),
       'sparse-checkout-cone-mode': false,
     });
     const move = scanStep('Move the settings out of the workspace').run ?? '';
@@ -156,6 +163,25 @@ describe('SonarQube Cloud analysis in GitHub Actions', () => {
       args: '--version',
       projectBaseDir: '${{ runner.temp }}/sonar-empty',
     });
+  });
+
+  it('resolves the locked Dart packages before the analysed checkout exists', () => {
+    const setup = scanStep('Resolve the Dart reporter dependencies from the workflow revision');
+    expect(setup.run).toContain(
+      '.sonar-settings/gitnexus/tools/compiler-conformance/dart/pubspec.',
+    );
+    expect(setup.run).toContain('cd "$RUNNER_TEMP/sonar-dart"');
+    expect(setup.run).toContain('dart pub get --enforce-lockfile --no-precompile');
+    const dart = workflow('ci-tests').jobs['compiler-conformance'].steps?.find(
+      (step) => step.if === "matrix.provider == 'dart'",
+    );
+    const download = dart?.run?.split('unzip')[0].trim();
+    expect(download).toContain('curl --proto "=https"');
+    expect(download).toContain('sha256sum --check');
+    expect(setup.run).toContain(download);
+    for (const step of scanSteps.slice(scanSteps.indexOf(setup) + 1)) {
+      expect(step.run ?? '').not.toMatch(/\bdart\s+pub\b/);
+    }
   });
 
   it('analyses a pull request once: here for this repository, after the handoff for a fork', () => {
@@ -256,6 +282,35 @@ describe('SonarQube Cloud analysis in GitHub Actions', () => {
     }
     expect(settings.get('sonar.coverage.exclusions')).toBe('**/*');
     expect([...settings.keys()].some((key) => key.includes('lcov'))).toBe(false);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('Dart package map for the scanner', () => {
+  it('only writes the trusted package map to a fresh reporter directory', () => {
+    const temp = tempDir('gitnexus-sonar-dart-');
+    const checkout = path.join(temp, 'checkout');
+    const reporter = path.join(checkout, 'gitnexus/tools/compiler-conformance/dart');
+    const trusted = path.join(temp, 'sonar-dart/.dart_tool');
+    mkdirSync(trusted, { recursive: true });
+    writeFileSync(path.join(trusted, 'package_config.json'), 'trusted');
+    mkdirSync(reporter, { recursive: true });
+    const step = scanStep('Supply the Dart package map to the scanner');
+    const supply = () =>
+      spawnSync('bash', ['-c', step.run ?? 'exit 99'], {
+        cwd: checkout,
+        env: { ...process.env, RUNNER_TEMP: temp },
+      }).status;
+    const dest = path.join(reporter, '.dart_tool');
+    expect(supply()).toBe(0);
+    expect(existsSync(dest)).toBe(false);
+    writeFileSync(path.join(reporter, 'report.dart'), '');
+    symlinkSync('..', dest);
+    expect(supply()).not.toBe(0);
+    expect(existsSync(path.join(reporter, '../package_config.json'))).toBe(false);
+    rmSync(dest);
+    expect(supply()).toBe(0);
+    expect(readFileSync(path.join(dest, 'package_config.json'), 'utf8')).toBe('trusted');
+    expect(supply()).not.toBe(0);
   });
 });
 

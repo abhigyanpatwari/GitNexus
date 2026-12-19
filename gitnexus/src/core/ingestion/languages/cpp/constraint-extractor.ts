@@ -9,10 +9,13 @@
  *   F4 — C++20 leading requires-clause:
  *        `template<class T> requires P void f(T);`
  *
+ * A fifth shape is recorded for the node identity and not evaluated:
+ *   F5 — C++20 trailing requires-clause (#1897):
+ *        `template<class T> void f(T) requires P;`
+ *
  * Deferred (return `{kind:'unknown'}`):
  *   F3 — void-default `typename = enable_if_t<P>` (cppref labels this
  *        `/* WRONG *\/` because adjacent overloads collapse to redeclarations)
- *   F5 — trailing requires (`void f(T) requires P;`)
  *   `requires_expression` blocks (`requires { typename T::U; }`)
  *   `decltype(...)`, fold-expressions, user-defined `_v` aliases.
  *
@@ -23,6 +26,7 @@
  */
 
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
 
 export type ConstraintExpr =
   | { readonly kind: 'atomic'; readonly name: string; readonly args: readonly string[] }
@@ -31,22 +35,144 @@ export type ConstraintExpr =
   | { readonly kind: 'not'; readonly child: ConstraintExpr }
   | { readonly kind: 'unknown' };
 
+export type CppTemplateParamUnwrap =
+  | {
+      readonly kind: 'pointer';
+      readonly depth: number;
+      /** Qualifiers supplied by the pattern (const T*), not deduced into T. */
+      readonly qualifiers?: readonly ('const' | 'volatile')[];
+    }
+  | { readonly kind: 'lvalue-ref'; readonly qualifiers?: readonly ('const' | 'volatile')[] }
+  | {
+      readonly kind: 'template-arg';
+      readonly containerBase: string;
+      readonly argIndex: number;
+      readonly pointerDepth: number;
+    };
+
 export interface CppConstraintPayload {
   /** Ordered template parameter names (type-params only — non-type defaults
    *  carrying enable_if predicates are folded into `expr`). */
   readonly templateParams: readonly string[];
   /**
-   * Mapping from each template parameter name to the call-site argument
-   * index where its deduced type lives. Computed by scanning the function's
-   * parameter list for the first parameter whose type is the bare template
-   * parameter name (or template-typed by it). Missing entries → 'unknown'
-   * verdict at evaluation time.
+   * Mapping from each uniquely-deducible template parameter name to the
+   * call-site argument index where its deduced type lives. Parameters with
+   * zero or multiple occurrences across the function signature are omitted so
+   * evaluation yields `'unknown'` (#1896).
    */
   readonly paramArgIndex: { readonly [paramName: string]: number };
+  /**
+   * Optional per-parameter unwrap instructions for one-level peeled deduction
+   * (`T*`, `const T&`, `std::vector<T>`, `std::pair<T, U>`). Omitted when all
+   * deduced parameters are bare by-value `T`.
+   */
+  readonly paramUnwraps?: { readonly [paramName: string]: CppTemplateParamUnwrap };
   /** Root constraint expression. When multiple constraints (multiple
    *  enable_if defaults, requires clause, etc.) are present they are
    *  implicitly conjoined under a top-level `and` node. */
   readonly expr: ConstraintExpr;
+  /** A constructor call may omit a function parameter pack when the remaining
+   * template arguments and constraints do not require independent evidence. */
+  readonly emptyPackNeedsSelection?: boolean;
+  /** The sole supplied argument deduces a by-value type before a trailing pack. */
+  readonly deducedPackSource?: boolean;
+  /**
+   * The evaluator normalizes atomic names and arguments, losing qualifiers
+   * and declarators. Preserve every trailing clause's tokens for identity.
+   * Only `expr` participates in constraint evaluation.
+   */
+  readonly trailingClause?: ConstraintExpr & { readonly tokens: readonly string[] };
+}
+
+/** Accept a qualified type name only when its scope is independent of template arguments. */
+function independentQualifiedType(type: SyntaxNode): boolean {
+  const firstScope = type.childForFieldName('scope');
+  for (let name: SyntaxNode | null = type; name?.type === 'qualified_identifier'; ) {
+    const scope = name.childForFieldName('scope');
+    if (scope && scope.type !== 'namespace_identifier') return false;
+    name = name.childForFieldName('name');
+    if (name?.type === 'type_identifier') break;
+    if (name?.type !== 'qualified_identifier') return false;
+  }
+  if (!firstScope) return true; // Explicit global qualification.
+  for (let owner = type.parent; owner; owner = owner.parent) {
+    if (owner.type !== 'template_declaration') continue;
+    const parameters = owner.childForFieldName('parameters')?.namedChildren ?? [];
+    if (
+      parameters.some((p) => {
+        const id =
+          p.childForFieldName('name') ??
+          p.childForFieldName('declarator') ??
+          p.namedChildren.find((c) => c.type === 'type_identifier');
+        return id?.text === firstScope.text;
+      })
+    )
+      return false;
+  }
+  return true;
+}
+
+function integerDefaultFits(value: SyntaxNode, unsigned: boolean): boolean {
+  let spelling = value.text;
+  if (value.type === 'unary_expression') {
+    const operand = value.childForFieldName('argument');
+    const sign = value.childForFieldName('operator')?.text;
+    if ((sign !== '-' && sign !== '+') || operand?.type !== 'number_literal') return false;
+    spelling = sign + operand.text;
+  } else if (value.type !== 'number_literal') return false;
+  const literal = splitIntegerLiteral(spelling.replace(/^[+-]/, '').replaceAll("'", ''));
+  if (!literal) return false;
+  const magnitude = integerLiteralValue(literal.digits);
+  if (magnitude === undefined) return false;
+  const negative = spelling.startsWith('-');
+  // Negating an unsigned operand can wrap before the template argument conversion.
+  if (negative && /u/i.test(literal.suffix)) return false;
+  const n = negative ? -magnitude : magnitude;
+  return unsigned ? n >= 0n && n <= 4_294_967_295n : n >= -2_147_483_648n && n <= 2_147_483_647n;
+}
+
+/** These defaults need no substitution or deduction from a call argument. */
+function acceptsEmptyTemplatePack(param: SyntaxNode): boolean {
+  if (param.type === 'comment') return true;
+  if (param.type === 'variadic_type_parameter_declaration') {
+    return param.firstChild?.type === 'class' || param.firstChild?.type === 'typename';
+  }
+  if (param.type === 'optional_type_parameter_declaration') {
+    const type = param.childForFieldName('default_type');
+    return (
+      type?.type === 'primitive_type' ||
+      type?.type === 'type_identifier' ||
+      (type?.type === 'qualified_identifier' && independentQualifiedType(type))
+    );
+  }
+  if (param.type !== 'optional_parameter_declaration') return false;
+  const type = param.childForFieldName('type')?.text;
+  const value = param.childForFieldName('default_value');
+  if (type === 'bool') return value?.type === 'true' || value?.type === 'false';
+  const unsigned = type === 'unsigned' || type === 'unsigned int';
+  if (!unsigned && type !== 'int') return false;
+  return value !== null && integerDefaultFits(value, unsigned);
+}
+
+/** In Box(T value, Ts... rest), only T is deduced from the one supplied argument.
+ * A dependent pattern such as T* or Box<T> still needs substitution and matching. */
+function deducedPackSource(
+  templateParams: SyntaxNode[],
+  parameters: SyntaxNode,
+): SyntaxNode | undefined {
+  const params = parameters.namedChildren.filter((param) => param.type !== 'comment');
+  if (params.length !== 2 || params[1].type !== 'variadic_parameter_declaration') return;
+  const first = params[0];
+  const type = first.childForFieldName('type');
+  const declarator = first.childForFieldName('declarator');
+  if (type?.type !== 'type_identifier' || (declarator && declarator.type !== 'identifier')) return;
+  return templateParams.find(
+    (param) =>
+      (param.type === 'type_parameter_declaration' ||
+        param.type === 'optional_type_parameter_declaration') &&
+      (param.firstChild?.type === 'class' || param.firstChild?.type === 'typename') &&
+      firstDescendantOfType(param, 'type_identifier')?.text === type.text,
+  );
 }
 
 /**
@@ -69,6 +195,81 @@ export function extractCppTemplateConstraints(
   const paramList = childOfType(templateDecl, 'template_parameter_list');
   if (paramList === null) return undefined;
 
+  const { templateParams, exprs } = templateParameterConstraints(paramList);
+
+  // F4 — C++20 leading `requires` clause. Tree-sitter-cpp exposes it as a
+  // `requires_clause` child of `template_declaration` (sibling of the
+  // template_parameter_list).
+  const requiresClause = childOfType(templateDecl, 'requires_clause');
+  if (requiresClause !== null) {
+    const parsed = parseRequiresClause(requiresClause);
+    if (parsed !== undefined) exprs.push(parsed);
+  }
+
+  // F5 — C++20 trailing `requires` clause, a child of the function declarator.
+  const trailingNode = funcDeclarator && childOfType(funcDeclarator, 'requires_clause');
+  const trailing = trailingClauseField(trailingNode);
+
+  if (templateParams.length === 0 && exprs.length === 0 && trailing.trailingClause === undefined) {
+    return undefined;
+  }
+
+  const { paramArgIndex, paramUnwraps } = buildParamDeductions(templateParams, funcDeclarator);
+  const deductions = Object.keys(paramUnwraps).length
+    ? { paramArgIndex, paramUnwraps }
+    : { paramArgIndex };
+  const expr: ConstraintExpr =
+    exprs.length === 0
+      ? { kind: 'unknown' }
+      : exprs.length === 1
+        ? exprs[0]
+        : { kind: 'and', children: exprs };
+
+  const parameters = funcDeclarator?.childForFieldName('parameters');
+  if (parameters?.namedChildren.some((param) => param.type === 'variadic_parameter_declaration')) {
+    const params = paramList.namedChildren;
+    const deduced = deducedPackSource(params, parameters);
+    const acceptsEmptyPack = params.every((p) => p === deduced || acceptsEmptyTemplatePack(p));
+    return {
+      templateParams,
+      ...deductions,
+      expr,
+      ...(deduced && { deducedPackSource: true }),
+      emptyPackNeedsSelection:
+        !acceptsEmptyPack || requiresClause !== null || trailingNode !== null,
+      ...trailing,
+    };
+  }
+  return { templateParams, ...deductions, expr, ...trailing };
+}
+
+function trailingClauseField(
+  clause: SyntaxNode | null,
+): Pick<CppConstraintPayload, 'trailingClause'> {
+  if (clause === null) return {};
+  const parsed = parseRequiresClause(clause);
+  return {
+    trailingClause: { ...(parsed ?? { kind: 'unknown' }), tokens: trailingClauseTokens(clause) },
+  };
+}
+
+/** Keep token boundaries and literal contents while ignoring spacing and comments. */
+function trailingClauseTokens(clause: SyntaxNode): string[] {
+  const tokens: string[] = [];
+  const pending = [clause];
+  while (pending.length > 0) {
+    const node = pending.pop()!;
+    if (node.isExtra) continue;
+    if (node.childCount === 0) tokens.push(node.text);
+    else {
+      const children = node.children;
+      for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
+    }
+  }
+  return tokens;
+}
+
+function templateParameterConstraints(paramList: SyntaxNode) {
   const templateParams: string[] = [];
   const exprs: ConstraintExpr[] = [];
 
@@ -100,27 +301,7 @@ export function extractCppTemplateConstraints(
       }
     }
   }
-
-  // F4 — C++20 leading `requires` clause. Tree-sitter-cpp exposes it as a
-  // `requires_clause` child of `template_declaration` (sibling of the
-  // template_parameter_list).
-  const requiresClause = childOfType(templateDecl, 'requires_clause');
-  if (requiresClause !== null) {
-    const parsed = parseRequiresClause(requiresClause);
-    if (parsed !== undefined) exprs.push(parsed);
-  }
-
-  if (templateParams.length === 0 && exprs.length === 0) return undefined;
-
-  const paramArgIndex = buildParamArgIndex(templateParams, funcDeclarator);
-  const expr: ConstraintExpr =
-    exprs.length === 0
-      ? { kind: 'unknown' }
-      : exprs.length === 1
-        ? exprs[0]
-        : { kind: 'and', children: exprs };
-
-  return { templateParams, paramArgIndex, expr };
+  return { templateParams, exprs };
 }
 
 /**
@@ -171,21 +352,14 @@ function extractEnableIfPredicate(typeNode: SyntaxNode | null): ConstraintExpr |
 /** Parse a requires-clause body. The body is a binary or unary expression
  *  over atomic predicates (variable templates like `is_integral_v<T>`). */
 function parseRequiresClause(requiresClause: SyntaxNode): ConstraintExpr | undefined {
-  // tree-sitter-cpp exposes the expression as a named child or via a
-  // `constraint` field. Probe both.
-  let expr: SyntaxNode | null = requiresClause.childForFieldName('constraint');
-  if (expr === null) {
-    for (let i = 0; i < requiresClause.namedChildCount; i++) {
-      const c = requiresClause.namedChild(i);
-      if (c === null) continue;
-      // Skip the `requires` keyword token.
-      if (c.type === 'requires') continue;
-      expr = c;
-      break;
-    }
-  }
-  if (expr === null) return undefined;
-  return parseAtomicOrBoolean(expr);
+  // The constraint field can include anonymous parentheses. Comments are
+  // named extras and must not become the predicate at either nesting level.
+  const expr =
+    requiresClause
+      .childrenForFieldName('constraint')
+      .find((child) => child.isNamed && !child.isExtra) ??
+    requiresClause.namedChildren.find((child) => !child.isExtra && child.type !== 'requires');
+  return expr && parseAtomicOrBoolean(expr);
 }
 
 /**
@@ -202,20 +376,24 @@ function parseRequiresClause(requiresClause: SyntaxNode): ConstraintExpr | undef
 function parseAtomicOrBoolean(node: SyntaxNode): ConstraintExpr {
   // Unwrap parentheses.
   if (node.type === 'parenthesized_expression') {
-    const inner = node.namedChild(0);
-    return inner === null ? { kind: 'unknown' } : parseAtomicOrBoolean(inner);
+    const inner = node.namedChildren.find((child) => !child.isExtra);
+    return inner ? parseAtomicOrBoolean(inner) : { kind: 'unknown' };
   }
   // Boolean composition.
-  if (node.type === 'binary_expression') {
-    const left = node.childForFieldName('left');
-    const right = node.childForFieldName('right');
-    const opNode = node.childForFieldName('operator');
-    if (left !== null && right !== null && opNode !== null) {
-      const op = opNode.text;
+  if (
+    node.type === 'binary_expression' ||
+    node.type === 'constraint_conjunction' ||
+    node.type === 'constraint_disjunction'
+  ) {
+    const left = node.childForFieldName('left') ?? node.namedChild(0);
+    const right = node.childForFieldName('right') ?? node.namedChild(1);
+    const opText =
+      node.childForFieldName('operator')?.text ?? findBinaryOperatorToken(node, left, right);
+    if (left !== null && right !== null && opText !== null) {
       const l = parseAtomicOrBoolean(left);
       const r = parseAtomicOrBoolean(right);
-      if (op === '&&') return { kind: 'and', children: [l, r] };
-      if (op === '||') return { kind: 'or', children: [l, r] };
+      if (opText === '&&') return { kind: 'and', children: [l, r] };
+      if (opText === '||') return { kind: 'or', children: [l, r] };
     }
     return { kind: 'unknown' };
   }
@@ -263,56 +441,284 @@ function parseAtomicTemplate(t: SyntaxNode): ConstraintExpr {
       // top level if needed; here we just record the textual identifier.
       const id =
         inner.type === 'type_identifier' ? inner : firstDescendantOfType(inner, 'type_identifier');
-      args.push(id !== null ? id.text : inner.text);
+      // This summary is hashed alongside the tokens. Keep decltype(N)
+      // compact and multi-word types separated, independent of source trivia.
+      const separator = inner.type === 'decltype' ? '' : ' ';
+      args.push(id?.text ?? trailingClauseTokens(inner).join(separator));
     }
   }
   return { kind: 'atomic', name, args };
 }
 
-/** Build a `paramName → call-site argument index` map by scanning the
- *  function's parameter list for parameters typed by each template param. */
-function buildParamArgIndex(
+const DEDUCTION_PARAMETER_TYPES = new Set([
+  'parameter_declaration',
+  'optional_parameter_declaration',
+  'variadic_parameter_declaration',
+]);
+
+/**
+ * Scan the function's parameter list to record unique one-level deduction
+ * paths (`[temp.deduct.call]`, issue #1896):
+ *   - bare `T` (by value) -> `paramArgIndex[T] = argIdx`
+ *   - `T*` / `const T*`   -> `pointer` unwrap
+ *   - `T&` / `const T&`   -> `lvalue-ref` unwrap (forwarding `T&&` stays unknown)
+ *   - `C<..., T, ...>`    -> one-level `template-arg` unwrap when `T` is a
+ *                            direct undecorated template argument
+ *
+ * Any template parameter appearing in multiple parameter positions (or
+ * multiple times within a single parameter, e.g. `pair<T, T>`) is omitted so
+ * evaluation conservatively yields `'unknown'`.
+ */
+function buildParamDeductions(
   templateParams: readonly string[],
   funcDeclarator: SyntaxNode | null,
-): { [paramName: string]: number } {
-  const out: { [paramName: string]: number } = {};
-  if (funcDeclarator === null || templateParams.length === 0) return out;
-  const paramList = funcDeclarator.childForFieldName('parameters');
-  if (paramList === null) return out;
+): {
+  paramArgIndex: { [paramName: string]: number };
+  paramUnwraps: { [paramName: string]: CppTemplateParamUnwrap };
+} {
+  // Template names must survive JSON capture even when they name an Object property.
+  const paramArgIndex: Record<string, number> = Object.create(null);
+  const paramUnwraps: Record<string, CppTemplateParamUnwrap> = Object.create(null);
+  const paramList = funcDeclarator?.childForFieldName('parameters');
+  if (!paramList || templateParams.length === 0) return { paramArgIndex, paramUnwraps };
+
+  const templateSet = new Set(templateParams);
+  const occurrences = new Map<string, number>();
+  const candidates = new Map<string, { argIdx: number; unwrap?: CppTemplateParamUnwrap }>();
 
   let argIdx = 0;
+  let afterPack = false;
   for (let i = 0; i < paramList.childCount; i++) {
     const p = paramList.child(i);
-    if (p === null) continue;
-    if (
-      p.type !== 'parameter_declaration' &&
-      p.type !== 'optional_parameter_declaration' &&
-      p.type !== 'variadic_parameter_declaration'
-    ) {
-      continue;
-    }
-    const typeNode = p.childForFieldName('type');
-    if (typeNode !== null) {
-      const tname = bareTypeIdentifier(typeNode);
-      if (tname !== null && templateParams.includes(tname) && !(tname in out)) {
-        out[tname] = argIdx;
-      }
-    }
+    if (!p || !DEDUCTION_PARAMETER_TYPES.has(p.type)) continue;
+    const index = argIdx;
     argIdx++;
+    // A pack consumes a variable number of arguments. Keep counting
+    // occurrences after it, but only use positions before the pack.
+    afterPack ||= p.type === 'variadic_parameter_declaration';
+    const typeNode = p.childForFieldName('type');
+    if (typeNode === null) continue;
+    countTemplateParamOccurrences(typeNode, templateSet, occurrences);
+    if (!afterPack) {
+      extractOneLevelDeductionsFromParameter(p, typeNode, index, templateSet, candidates);
+    }
   }
-  return out;
+
+  for (const tname of templateParams) {
+    if (occurrences.get(tname) !== 1) continue;
+    const cand = candidates.get(tname);
+    if (cand === undefined) continue;
+    paramArgIndex[tname] = cand.argIdx;
+    if (cand.unwrap !== undefined) paramUnwraps[tname] = cand.unwrap;
+  }
+
+  return { paramArgIndex, paramUnwraps };
 }
 
-function bareTypeIdentifier(typeNode: SyntaxNode): string | null {
-  if (typeNode.type === 'type_identifier') return typeNode.text;
-  // Allow `T const`, `T&`, `T*` shapes — the inner type_identifier still wins.
-  const id = firstDescendantOfType(typeNode, 'type_identifier');
-  return id !== null ? id.text : null;
+function countTemplateParamOccurrences(
+  node: SyntaxNode,
+  templateSet: ReadonlySet<string>,
+  counts: Map<string, number>,
+): void {
+  if (
+    (node.type === 'type_identifier' || node.type === 'identifier') &&
+    templateSet.has(node.text)
+  ) {
+    // A qualified name can contain a parameter in its scope or template
+    // arguments, but its last identifier names a member of that scope.
+    if (
+      node.parent?.type === 'qualified_identifier' &&
+      node.parent.childForFieldName('name')?.id === node.id
+    )
+      return;
+    counts.set(node.text, (counts.get(node.text) ?? 0) + 1);
+    return;
+  }
+  for (let i = 0; i < node.childCount; i++) {
+    const c = node.child(i);
+    if (c !== null) countTemplateParamOccurrences(c, templateSet, counts);
+  }
+}
+
+function deducibleCoreType(
+  typeNode: SyntaxNode,
+  templateSet: ReadonlySet<string>,
+): SyntaxNode | null {
+  // Unwrap namespace-qualified type (`std::vector<T>`) only when the qualifier
+  // scope itself contains no template parameter; `typename T::value_type` and
+  // `Box<T>::iterator` are ISO `[temp.deduct.type]/5` non-deduced contexts.
+  let coreType = typeNode;
+  while (coreType.type === 'qualified_identifier') {
+    const scope = coreType.childForFieldName('scope');
+    if (scope !== null && subtreeContainsTemplateParam(scope, templateSet)) return null;
+    const name = coreType.childForFieldName('name');
+    if (name === null) return null;
+    coreType = name;
+  }
+  if (typeNode.type === 'qualified_identifier' && coreType.type === 'type_identifier') return null;
+  return coreType;
+}
+
+function bareTemplateArgument(
+  node: SyntaxNode,
+  templateSet: ReadonlySet<string>,
+): string | undefined {
+  if (
+    node.type !== 'type_descriptor' ||
+    childOfType(node, 'type_qualifier') !== null ||
+    node.childForFieldName('declarator') !== null
+  )
+    return undefined;
+  const type = node.childForFieldName('type');
+  if (type?.type !== 'type_identifier' || !templateSet.has(type.text)) return undefined;
+  return type.text;
+}
+
+function extractOneLevelDeductionsFromParameter(
+  paramNode: SyntaxNode,
+  typeNode: SyntaxNode,
+  argIdx: number,
+  templateSet: ReadonlySet<string>,
+  out: Map<string, { argIdx: number; unwrap?: CppTemplateParamUnwrap }>,
+): void {
+  const declShape = inspectParameterDeclarator(paramNode);
+  if (declShape === null) return;
+
+  const coreType = deducibleCoreType(typeNode, templateSet);
+  if (coreType === null) return;
+
+  if (coreType.type === 'type_identifier' && templateSet.has(coreType.text)) {
+    const tname = coreType.text;
+    if (declShape.pointerDepth > 0) {
+      out.set(tname, {
+        argIdx,
+        unwrap: {
+          kind: 'pointer',
+          depth: declShape.pointerDepth,
+          ...(declShape.qualifiers.length && { qualifiers: declShape.qualifiers }),
+        },
+      });
+      return;
+    }
+    if (declShape.refKind === 'none') {
+      out.set(tname, { argIdx });
+      return;
+    }
+    // Forwarding reference (`T&&` without cv-qualifier) deduces `U&` on lvalues
+    // and `U` on rvalues; leave unknown without expression value-category facts.
+    if (declShape.refKind === 'rvalue-ref' && declShape.qualifiers.length === 0) {
+      return;
+    }
+    out.set(tname, {
+      argIdx,
+      unwrap: {
+        kind: 'lvalue-ref',
+        ...(declShape.qualifiers.length && { qualifiers: declShape.qualifiers }),
+      },
+    });
+    return;
+  }
+
+  if (coreType.type !== 'template_type') return;
+  recordContainerDeductions(typeNode, coreType, declShape.pointerDepth, argIdx, templateSet, out);
+}
+
+function recordContainerDeductions(
+  typeNode: SyntaxNode,
+  coreType: SyntaxNode,
+  pointerDepth: number,
+  argIdx: number,
+  templateSet: ReadonlySet<string>,
+  out: Map<string, { argIdx: number; unwrap?: CppTemplateParamUnwrap }>,
+): void {
+  const nameNode = coreType.childForFieldName('name');
+  const argList =
+    coreType.childForFieldName('arguments') ?? childOfType(coreType, 'template_argument_list');
+  if (nameNode === null || argList === null) return;
+  // A matching tail alone cannot prove that two templates are the same type.
+  const containerBase = typeNode.text
+    .slice(0, argList.startIndex - typeNode.startIndex)
+    .replaceAll(/\s+/g, '');
+  if (containerBase === '') return;
+
+  let slotIdx = 0;
+  for (let i = 0; i < argList.namedChildCount; i++) {
+    const argDesc = argList.namedChild(i);
+    if (argDesc === null || argDesc.isExtra) continue;
+    const name = bareTemplateArgument(argDesc, templateSet);
+    if (name !== undefined) {
+      out.set(name, {
+        argIdx,
+        unwrap: { kind: 'template-arg', containerBase, argIndex: slotIdx, pointerDepth },
+      });
+    }
+    slotIdx++;
+  }
+}
+
+function inspectParameterDeclarator(paramNode: SyntaxNode): {
+  pointerDepth: number;
+  refKind: 'none' | 'lvalue-ref' | 'rvalue-ref';
+  qualifiers: readonly ('const' | 'volatile')[];
+} | null {
+  const qualifiers = paramNode.children
+    .filter((child) => child.type === 'type_qualifier')
+    .map((child) => child.text.trim())
+    .filter((word) => word === 'const' || word === 'volatile');
+
+  let pointerDepth = 0;
+  let refKind: 'none' | 'lvalue-ref' | 'rvalue-ref' = 'none';
+  let cur: SyntaxNode | null = paramNode.childForFieldName('declarator');
+  // Each step descends one declarator. A partial count would leave extra
+  // pointer levels on the deduced template argument.
+  while (cur !== null) {
+    if (cur.type === 'function_declarator' || cur.type === 'array_declarator') return null;
+    if (cur.type === 'pointer_declarator' || cur.type === 'abstract_pointer_declarator') {
+      pointerDepth++;
+      cur = cur.childForFieldName('declarator') ?? cur.namedChild(cur.namedChildCount - 1);
+      continue;
+    }
+    if (cur.type === 'reference_declarator' || cur.type === 'abstract_reference_declarator') {
+      refKind = cur.text.trim().startsWith('&&') ? 'rvalue-ref' : 'lvalue-ref';
+      cur = cur.childForFieldName('declarator') ?? cur.namedChild(0);
+      continue;
+    }
+    break;
+  }
+  return { pointerDepth, refKind, qualifiers };
+}
+
+function subtreeContainsTemplateParam(node: SyntaxNode, templateSet: ReadonlySet<string>): boolean {
+  if (
+    (node.type === 'type_identifier' || node.type === 'identifier') &&
+    templateSet.has(node.text)
+  ) {
+    return true;
+  }
+  for (let i = 0; i < node.childCount; i++) {
+    const c = node.child(i);
+    if (c !== null && subtreeContainsTemplateParam(c, templateSet)) return true;
+  }
+  return false;
 }
 
 function stripQualifiedPrefix(text: string): string {
   const idx = text.lastIndexOf('::');
   return idx >= 0 ? text.slice(idx + 2) : text;
+}
+
+function findBinaryOperatorToken(
+  node: SyntaxNode,
+  left: SyntaxNode | null,
+  right: SyntaxNode | null,
+): string | null {
+  for (let i = 0; i < node.childCount; i++) {
+    const c = node.child(i);
+    if (c === null || c === left || c === right) continue;
+    const t = c.text.trim();
+    if (t === '&&' || t === '||') return t;
+  }
+  return null;
 }
 
 function childOfType(node: SyntaxNode, type: string): SyntaxNode | null {

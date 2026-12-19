@@ -1,6 +1,6 @@
 /**
  * Unit test: Java Spring @RequestMapping / @GetMapping route extraction
- * via the dedicated `route-extractors/spring.ts` module.
+ * via the dedicated `languages/java/spring-routes.ts` module.
  *
  * Tests the extractSpringRoutes function directly (no worker pool needed)
  * and validates per-class prefix resolution, multi-class handling, and
@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
-import { extractSpringRoutes } from '../../../../../src/core/ingestion/route-extractors/spring.js';
+import { extractSpringRoutes } from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
 
 function parse(code: string): Parser.Tree {
   const parser = new Parser();
@@ -22,7 +22,8 @@ function parse(code: string): Parser.Tree {
 it('compiles Spring queries on first use and reuses them across files', async (t) => {
   const compile = t.mock.method(Parser, 'Query');
   try {
-    const spring = await import('../../../../../src/core/ingestion/route-extractors/spring.js');
+    const spring =
+      await import('../../../../../dist/core/ingestion/languages/java/spring-routes.js');
     assert.equal(compile.mock.callCount(), 0);
 
     const source = '@RestController class C { @GetMapping("/x") String x() { return ""; } }';
@@ -35,6 +36,42 @@ it('compiles Spring queries on first use and reuses them across files', async (t
   } finally {
     compile.mock.restore();
   }
+});
+
+describe('extractSpringRoutes: array-valued paths', () => {
+  // Every listed path is served (Spring MVC), under the class prefix when there is one. The query
+  // matches once per array element, so each element is its own match and none is dropped.
+  const SOURCE = `
+@RestController
+@RequestMapping("/p")
+class C {
+  @GetMapping({"/a", "/b"}) String arr() { return ""; }
+  @GetMapping(path = {"/c", "/d"}) String named() { return ""; }
+  @PostMapping(value = {"/e", "/f"}) String value() { return ""; }
+  @GetMapping("/g") String one() { return ""; }
+}
+@RestController
+class Plain {
+  @RequestMapping(path = {"/x", "/y"}, method = RequestMethod.PUT) String put() { return ""; }
+}
+`;
+
+  it('emits one route per listed path, in every spelling', () => {
+    const routes = extractSpringRoutes(parse(SOURCE), 'C.java')
+      .map((route) => `${route.httpMethod} ${route.prefix ?? ''}${route.routePath}`)
+      .sort(compareCodeUnits);
+    assert.deepEqual(routes, [
+      'GET /p/a',
+      'GET /p/b',
+      'GET /p/c',
+      'GET /p/d',
+      'GET /p/g',
+      'POST /p/e',
+      'POST /p/f',
+      'PUT /x',
+      'PUT /y',
+    ]);
+  });
 });
 
 describe('extractSpringRoutes', () => {

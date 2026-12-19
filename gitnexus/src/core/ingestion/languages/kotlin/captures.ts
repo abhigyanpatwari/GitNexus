@@ -1,3 +1,15 @@
+import {
+  recordKotlinIndexDeclaration,
+  setKotlinIndexDeclarations,
+  type KotlinIndexDeclarations,
+} from './index-operators.js';
+import { kotlinIndexValues, simpleValue } from './index-values.js';
+import { captureLambdaType, setKotlinLambdaFacts, type KotlinLambdaFacts } from './lambda-types.js';
+import {
+  collectKotlinClassifier,
+  setKotlinClassifierEntries,
+  type KotlinClassifierEntry,
+} from './classifier-factories.js';
 import { makeScopeId, type Capture, type CaptureMatch, type ScopeId } from 'gitnexus-shared';
 import {
   materializeClassAnnotationFacts,
@@ -6,21 +18,38 @@ import {
 import {
   nodeIfType,
   nodeToCapture,
+  sourceRangeKey,
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
 import { kotlinClassIdentity } from '../../class-extractors/configs/jvm.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
+import { parseTypeParameterList } from '../../utils/type-parameters.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
-import { computeKotlinArityMetadata } from './arity-metadata.js';
+import { isKotlinCheckedReceiver, isUppercaseName, kotlinArgumentTypes } from './argument-types.js';
+import { canonicalName } from './identifiers.js';
+import { kotlinReadProjection } from './nullable-heritage.js';
+import { computeKotlinArityMetadata, type KotlinArityMetadata } from './arity-metadata.js';
 import { splitKotlinImportHeader } from './import-decomposer.js';
 import { recordKotlinCacheHit, recordKotlinCacheMiss } from './cache-stats.js';
 import { KOTLIN_QUALIFIED_CALLEE_TAG, normalizeKotlinType } from './interpret.js';
-import { synthesizeKotlinReceiverBinding } from './receiver-binding.js';
+import {
+  extensionReceiverNode,
+  synthesizeKotlinReceiverBinding,
+  type KotlinMemberExtensions,
+} from './receiver-binding.js';
 import { getKotlinParser, getKotlinScopeQuery } from './query.js';
 import { collectKotlinNameClaims } from './lexical-bindings.js';
 import { markCompanionScope } from './companion-scopes.js';
 import {
+  setKotlinOrdinaryGetters,
+  setKotlinPackageFunctions,
+  setKotlinWorkspaceFacts,
+  type KotlinLoopReturn,
+  setKotlinArgumentCalls,
+  literalReceiverKey,
+  setKotlinLiteralReceivers,
+  setKotlinSafeCalls,
   setKotlinClassAnnotationFacts,
   setKotlinSpringAopFacts,
   setKotlinSpringConditionalFacts,
@@ -30,7 +59,12 @@ import {
   setKotlinSpringNonHttpHandlerFacts,
   setKotlinSpringConfigConsumerFacts,
 } from './capture-side-channel.js';
-import { captureKotlinPackageFact } from './package-facts.js';
+import {
+  captureKotlinPackageFact,
+  declarationPosition,
+  declarationVisibility,
+} from './package-facts.js';
+import type { JvmFunctionVisibility } from '../jvm/source-visibility.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeLombokAccessorCaptures } from './lombok-synthesizer.js';
 import { captureKotlinSpringDiClassFact, type KotlinSpringDiClassFact } from './spring-di.js';
@@ -39,6 +73,11 @@ import type { SpringDynamicLookupFact } from '../../frameworks/spring/dynamic-lo
 import { captureKotlinSpringDynamicLookupFact } from './spring-dynamic-lookup.js';
 import type { SpringMessageProducerFact } from '../../frameworks/spring/message-producers.js';
 import { captureKotlinSpringMessageProducerFact } from './spring-message-producers.js';
+import {
+  kotlinIndexOperand,
+  recordKotlinIndexFact,
+  type KotlinIndexFacts,
+} from './index-operand.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { captureKotlinSpringAopFacts, type KotlinSpringAopFact } from './spring-aop.js';
 import {
@@ -149,7 +188,6 @@ export function emitKotlinScopeCaptures(
   }
   captureKotlinPackageFact(filePath, tree.rootNode);
 
-  const out: CaptureMatch[] = [];
   const classAnnotations = new Map<ScopeId, Set<string>>();
   const springAopFacts: KotlinSpringAopFact[] = [];
   const springAopTypeNodeIds = new Set<number>();
@@ -160,23 +198,59 @@ export function emitKotlinScopeCaptures(
   const springDiClassNodeIds = new Set<number>();
   const springDynamicLookupFacts: SpringDynamicLookupFact[] = [];
   const springMessageProducerFacts: SpringMessageProducerFact[] = [];
+  const classifiers: KotlinClassifierEntry[] = [];
+  const lambdaFacts: KotlinLambdaFacts = { declarations: [], aliases: [], tails: [] };
+  const packageFunctions: Record<string, JvmFunctionVisibility> = {};
+  const literalReceivers: Record<string, string> = {};
+  const safeCalls: string[] = [];
+  const memberExtensions: KotlinMemberExtensions = {};
+  const argumentCalls: Record<string, string[]> = {};
+  const receiverCalls: Record<string, string> = {};
+  const namedArgumentTypes: Record<string, string[]> = {};
   const springMemberCallNodeIds = new Set<number>();
-  const returnTypes = collectKotlinReturnTypeTexts(tree.rootNode);
-  out.push(...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes));
-  const typedLoopVariables = new Set<number>();
-  out.push(...synthesizeKotlinLoopBindings(tree.rootNode, returnTypes, typedLoopVariables));
-  out.push(...synthesizeKotlinSmartCastBindings(tree.rootNode));
-  out.push(...synthesizeKotlinLambdaBindings(tree.rootNode, returnTypes));
-  out.push(...synthesizeKotlinInheritanceReferences(tree.rootNode));
-  out.push(...synthesizeKotlinSecondaryConstructorDeclarations(tree.rootNode));
-
   const matches = getKotlinScopeQuery().matches(tree.rootNode);
   const scopeNodes = new Set<number>();
+  const indexDeclarations: KotlinIndexDeclarations = {
+    operators: {},
+    parameters: {},
+    enums: {},
+    returnedKeys: {},
+  };
+  const indexValues = kotlinIndexValues(tree.rootNode, indexDeclarations);
+  const indexFacts: KotlinIndexFacts = {
+    evidence: (node) => kotlinIndexOperand(node, indexValues),
+    ordinaryGetters: [],
+  };
   for (const match of matches) {
     for (const capture of match.captures) {
-      if (capture.name.startsWith('scope.')) scopeNodes.add(capture.node.id);
+      if (capture.name.startsWith('scope.')) {
+        scopeNodes.add(capture.node.id);
+        recordKotlinIndexDeclaration(indexDeclarations, capture.node);
+      }
+      recordKotlinIndexFact(indexFacts, capture.name, capture.node);
     }
   }
+
+  const returnTypes = collectKotlinReturnTypeTexts(tree.rootNode);
+  const typedLoopVariables = new Set<number>();
+  // Emit in the usual capture order while sharing the lexical environment of each binder.
+  const binderTypes: KotlinBinderTypes = {
+    loops: [],
+    loopReturns: [],
+    lambdas: [],
+    typedLoopVariables,
+    argumentTypes: new Map(),
+  };
+  const out: CaptureMatch[] = [
+    ...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes, scopeNodes, binderTypes),
+    ...binderTypes.loops,
+    ...synthesizeKotlinSmartCastBindings(tree.rootNode),
+    ...binderTypes.lambdas,
+    ...synthesizeKotlinCatchParameterBindings(tree.rootNode),
+    ...synthesizeKotlinInheritanceReferences(tree.rootNode),
+    ...synthesizeKotlinSecondaryConstructorDeclarations(tree.rootNode, lambdaFacts),
+  ];
+
   const nameClaims = collectKotlinNameClaims(tree.rootNode, scopeNodes, typedLoopVariables);
   for (const match of matches) {
     const grouped: Record<string, Capture> = {};
@@ -196,6 +270,7 @@ export function emitKotlinScopeCaptures(
     const declaration =
       groupedNodes['@declaration.class'] ?? groupedNodes['@declaration.interface'];
     if (declaration !== undefined) {
+      captureExtensionConstraints(grouped, declaration);
       const type = kotlinClassIdentity.resolveContainerTypeOwner(declaration, filePath);
       if (type) {
         grouped['@declaration.qualified_name'] = syntheticCapture(
@@ -205,6 +280,13 @@ export function emitKotlinScopeCaptures(
         );
       }
     }
+
+    const localDecl = nodeIfType(
+      groupedNodes['@type-binding.annotation'] ?? groupedNodes['@type-binding.constructor'],
+      'property_declaration',
+    );
+    const localExtent = localDecl === null ? null : kotlinLocalBlockExtent(localDecl, scopeNodes);
+    if (localExtent !== null) grouped['@type-binding.extent'] = localExtent;
 
     const scopeTag = Object.keys(groupedNodes).find((tag) => tag.startsWith('@scope.'));
     const scopeNode = scopeTag === undefined ? undefined : groupedNodes[scopeTag];
@@ -216,6 +298,17 @@ export function emitKotlinScopeCaptures(
         JSON.stringify(claims),
       );
     }
+
+    captureLambdaType(
+      lambdaFacts,
+      groupedNodes['@declaration.interface'] ?? groupedNodes['@declaration.type_alias'],
+      grouped['@declaration.name']?.range,
+    );
+    collectKotlinClassifier(
+      classifiers,
+      groupedNodes['@declaration.class'] ?? groupedNodes['@declaration.interface'],
+      grouped['@declaration.name']?.range,
+    );
 
     // One visit per member call node: the same invocation can back several
     // query matches, and both Spring call-shape captures must see it once.
@@ -442,7 +535,12 @@ export function emitKotlinScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver']);
+      synthesizeReceiverChainCapture(
+        grouped,
+        groupedNodes['@reference.receiver'],
+        undefined,
+        indexFacts.evidence,
+      );
       out.push(grouped);
       const fnNode = nodeIfType(groupedNodes['@scope.function'], 'function_declaration');
       if (fnNode !== null) {
@@ -455,7 +553,35 @@ export function emitKotlinScopeCaptures(
     if (declTag !== undefined) {
       const fnNode = nodeIfType(groupedNodes[declTag], 'function_declaration');
       if (fnNode !== null) {
+        captureExtensionConstraints(grouped, fnNode);
+        const name = groupedNodes['@declaration.name'];
+        // Use the exact declaration for overloaded operators such as `get` (#4461).
+        const result = returnTypes.byDeclaration.get(fnNode.id);
+        if (result)
+          grouped['@declaration.return-type'] = syntheticCapture(
+            '@declaration.return-type',
+            fnNode,
+            result,
+          );
+        if (name && fnNode.parent?.type === 'class_body' && extensionReceiverNode(fnNode))
+          memberExtensions[declarationPosition(grouped['@declaration.name'].range)] =
+            declarationVisibility(fnNode);
+        if (fnNode.parent?.type === 'source_file' && name) {
+          const visibility = packageFunctionVisibility(fnNode);
+          if (visibility) {
+            const range = grouped['@declaration.name'].range;
+            packageFunctions[declarationPosition(range)] = visibility;
+          } else {
+            // Keep file-private overloads available locally and out of imports.
+            grouped['@declaration.is-exported'] = syntheticCapture(
+              '@declaration.is-exported',
+              fnNode,
+              'false',
+            );
+          }
+        }
         const arity = computeKotlinArityMetadata(fnNode);
+        captureParameterBinding(grouped, fnNode, arity, lambdaFacts);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
             '@declaration.parameter-count',
@@ -470,7 +596,9 @@ export function emitKotlinScopeCaptures(
             String(arity.requiredParameterCount),
           );
         }
-        if (arity.declaredParameterTypes && fnNode.parent?.type === 'class_body') {
+        // Top-level overloads need the same nullable formals as members.
+        // Keep parameter-types unchanged for the declaration's graph ID.
+        if (arity.declaredParameterTypes) {
           grouped['@declaration.declared-parameter-types'] = syntheticCapture(
             '@declaration.declared-parameter-types',
             fnNode,
@@ -494,6 +622,7 @@ export function emitKotlinScopeCaptures(
       const callNode = nodeIfType(groupedNodes[callTag], 'call_expression');
       if (callNode !== null) {
         const args = callArguments(callNode);
+        captureArgumentBinding(grouped, callNode, args);
         grouped['@reference.arity'] = syntheticCapture(
           '@reference.arity',
           callNode,
@@ -502,7 +631,15 @@ export function emitKotlinScopeCaptures(
         grouped['@reference.parameter-types'] = syntheticCapture(
           '@reference.parameter-types',
           callNode,
-          JSON.stringify(args.map(inferArgType)),
+          JSON.stringify(
+            kotlinArgumentTypes(
+              args,
+              grouped[callTag]!.range,
+              argumentCalls,
+              binderTypes.argumentTypes,
+              namedArgumentTypes,
+            ),
+          ),
         );
       }
     }
@@ -512,13 +649,44 @@ export function emitKotlinScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver']);
+    synthesizeReceiverChainCapture(
+      grouped,
+      groupedNodes['@reference.receiver'],
+      undefined,
+      indexFacts.evidence,
+    );
     out.push(grouped);
 
-    const extensionFallback = extensionFreeCallFallback(grouped, groupedNodes);
-    if (extensionFallback !== null) out.push(extensionFallback);
+    // A literal extension call has one member site. A second free-call
+    // candidate at this range could bind an unrelated top-level function.
+    const member = grouped['@reference.call.member'];
+    if (member) {
+      const receiver = groupedNodes['@reference.receiver'];
+      const capture = grouped['@reference.receiver'];
+      if (capture && receiver?.type === 'call_expression')
+        receiverCalls[sourceRangeKey(member.range)] = sourceRangeKey(capture.range);
+      const type = simpleValue(receiver);
+      if (type) literalReceivers[literalReceiverKey(member.range)] = type;
+      if (
+        receiver?.nextNamedSibling?.firstChild?.type === '?.' ||
+        isKotlinCheckedReceiver(receiver)
+      )
+        safeCalls.push(literalReceiverKey(member.range));
+    }
   }
 
+  setKotlinIndexDeclarations(filePath, indexDeclarations);
+  setKotlinOrdinaryGetters(filePath, indexFacts.ordinaryGetters);
+  setKotlinPackageFunctions(filePath, packageFunctions);
+  setKotlinWorkspaceFacts(
+    filePath,
+    binderTypes.loopReturns,
+    gradleProjects(filePath, tree.rootNode),
+    memberExtensions,
+  );
+  setKotlinLiteralReceivers(filePath, literalReceivers);
+  setKotlinSafeCalls(filePath, safeCalls);
+  setKotlinArgumentCalls(filePath, argumentCalls, namedArgumentTypes, receiverCalls);
   setKotlinClassAnnotationFacts(filePath, materializeClassAnnotationFacts(classAnnotations));
   setKotlinSpringAopFacts(filePath, springAopFacts);
   setKotlinSpringConditionalFacts(filePath, springConditionalFacts);
@@ -530,9 +698,16 @@ export function emitKotlinScopeCaptures(
     captureKotlinSpringConfigConsumerFacts(tree.rootNode, filePath),
   );
   setKotlinSpringMessageProducerFacts(filePath, springMessageProducerFacts);
+  setKotlinLambdaFacts(filePath, lambdaFacts);
+  setKotlinClassifierEntries(filePath, classifiers);
   out.push(...synthesizeLombokAccessorCaptures(tree.rootNode));
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, KOTLIN_CALLABLE_CAPTURE_OPTIONS));
   return out;
+}
+
+function packageFunctionVisibility(fn: SyntaxNode): JvmFunctionVisibility | undefined {
+  const visibility = declarationVisibility(fn);
+  return visibility === 'private' || visibility === 'protected' ? undefined : visibility;
 }
 
 function isKotlinBeanCandidateClass(classNode: SyntaxNode): boolean {
@@ -543,6 +718,36 @@ function isKotlinBeanCandidateClass(classNode: SyntaxNode): boolean {
   return !modifiers?.namedChildren.some(
     (child) => child.type === 'class_modifier' && child.text.trim() === 'annotation',
   );
+}
+
+// Extension receivers and projected iterable elements need both inline
+// bounds and bounds written in a where clause.
+function captureExtensionConstraints(grouped: Record<string, Capture>, fn: SyntaxNode) {
+  const header = grouped['@declaration.type-parameters'];
+  if (!header || (fn.type === 'function_declaration' && !fn.childForFieldName('receiver'))) return;
+  const where = fn.namedChildren.find((part) => part.type === 'type_constraints');
+  if (!where) return;
+  const parameters = parseTypeParameterList(header.text);
+  if (!parameters) return;
+  const constraints = where.namedChildren.filter((child) => child.type === 'type_constraint');
+  const items = parameters.map(({ name, bound }) => {
+    const bounds = bound ? [bound] : [];
+    for (const constraint of constraints) {
+      if (constraint.firstNamedChild?.text === name && constraint.lastNamedChild)
+        bounds.push(constraint.lastNamedChild.text);
+    }
+    return bounds.length ? name + ': ' + bounds.join(' & ') : name;
+  });
+  grouped['@declaration.type-parameters'] = { ...header, text: '<' + items.join(', ') + '>' };
+}
+
+export const kotlinIterableBases: ReadonlySet<string> = new Set(['Iterable', 'MutableIterable']);
+
+function delegatedIterableArguments(userType: SyntaxNode, name: string): CaptureMatch {
+  // In "Iterable<T> by data" the anchor ends in the delegate, so the
+  // ordinary heritage parser cannot read the type arguments from it.
+  if (!kotlinIterableBases.has(name)) return {};
+  return { '@reference.type-arguments': nodeToCapture('@reference.type-arguments', userType) };
 }
 
 /**
@@ -602,6 +807,7 @@ function synthesizeKotlinInheritanceReferences(rootNode: SyntaxNode): CaptureMat
       out.push({
         '@reference.inherits': nodeToCapture('@reference.inherits', child),
         '@reference.name': nodeToCapture('@reference.name', nameNode),
+        ...(delegation && delegatedIterableArguments(userType, nameNode.text)),
       });
     }
   }
@@ -653,7 +859,10 @@ function kotlinEnclosingTypeNameNode(node: SyntaxNode): SyntaxNode | null {
  * and the constructor name auto-hoists to the enclosing class scope (exactly the
  * binding shape a normal method declaration produces).
  */
-function synthesizeKotlinSecondaryConstructorDeclarations(rootNode: SyntaxNode): CaptureMatch[] {
+function synthesizeKotlinSecondaryConstructorDeclarations(
+  rootNode: SyntaxNode,
+  lambdaFacts: KotlinLambdaFacts,
+): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   for (const ctorNode of descendantsOfType(rootNode, 'secondary_constructor')) {
     const keyword = ctorNode.namedChildren.find((c) => c.type === 'constructor');
@@ -675,6 +884,7 @@ function synthesizeKotlinSecondaryConstructorDeclarations(rootNode: SyntaxNode):
     };
 
     const arity = computeKotlinArityMetadata(ctorNode);
+    captureParameterBinding(match, ctorNode, arity, lambdaFacts);
     if (arity.parameterCount !== undefined) {
       match['@declaration.parameter-count'] = syntheticCapture(
         '@declaration.parameter-count',
@@ -717,45 +927,173 @@ function kotlinUserTypeNameNode(userType: SyntaxNode): SyntaxNode | null {
   return nameNode;
 }
 
-function synthesizeKotlinLoopBindings(
-  rootNode: SyntaxNode,
-  returnTypes: ReadonlyMap<string, string>,
-  typedVariables: Set<number>,
-): CaptureMatch[] {
-  const out: CaptureMatch[] = [];
-  for (const fnNode of descendantsOfType(rootNode, 'function_declaration')) {
-    const localTypes = collectKotlinLocalTypeTexts(fnNode, returnTypes);
-    for (const forNode of descendantsOfType(fnNode, 'for_statement')) {
-      const variable = forNode.namedChildren.find((child) => child.type === 'variable_declaration');
-      const name = variable?.namedChildren.find((child) => child.type === 'simple_identifier');
-      if (variable === undefined || name === undefined) continue;
+function includedProjectPath(arg: SyntaxNode): string | undefined {
+  if (arg.type !== 'value_argument' || arg.firstNamedChild?.type !== 'string_literal') return;
+  const name = /^":?([\w.:-]+)"$/.exec(arg.text)?.[1];
+  if (!name) return;
+  const parts = name.split(':');
+  if (parts.some((part) => !part || part === '.' || part === '..')) return;
+  return parts.join('/');
+}
 
-      const explicitType = variable.namedChildren.find((child) => isKotlinTypeNode(child));
-      const iterable = forNode.namedChildren.find(
-        (child) => child.id !== variable.id && child.type !== 'control_structure_body',
-      );
-      const rawType =
-        explicitType?.text ??
-        (iterable === undefined
-          ? null
-          : inferKotlinIterableElementType(iterable, localTypes, returnTypes));
-      if (rawType === null || rawType.trim() === '') continue;
-      typedVariables.add(variable.id);
-
-      const anchor =
-        forNode.namedChildren.find((child) => child.type === 'control_structure_body') ?? forNode;
-      out.push({
-        '@type-binding.annotation': nodeToCapture('@type-binding.annotation', anchor),
-        '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
-        '@type-binding.type': syntheticCapture(
-          '@type-binding.type',
-          explicitType ?? iterable ?? name,
-          normalizeKotlinType(rawType),
-        ),
-      });
+// Only direct, literal includes establish a project directory. Keep known
+// paths even when another include makes the set of roots incomplete.
+function gradleProjects(file: string, root: SyntaxNode): (string | null)[] | undefined {
+  if (!/(?:^|[/\\])settings\.gradle\.kts$/.test(file)) return;
+  const projects = new Set<string | null>();
+  for (const call of root.descendantsOfType('call_expression')) {
+    const callee = call.firstNamedChild;
+    if (callee?.text !== 'include' && callee?.lastNamedChild?.text !== '.include') continue;
+    const suffix = call.lastNamedChild;
+    const args =
+      suffix?.type === 'call_suffix'
+        ? suffix.namedChildren.find((child) => child.type === 'value_arguments')
+        : undefined;
+    if (call.parent?.id !== root.id || !args) {
+      projects.add(null);
+      continue;
+    }
+    for (const arg of args.namedChildren) {
+      if (!arg.isExtra) projects.add(includedProjectPath(arg) ?? null);
     }
   }
-  return out;
+  return [...projects];
+}
+
+interface KotlinBinderTypes {
+  readonly loops: CaptureMatch[];
+  readonly loopReturns: KotlinLoopReturn[];
+  readonly lambdas: CaptureMatch[];
+  readonly typedLoopVariables: Set<number>;
+  readonly argumentTypes: Map<number, string>;
+}
+
+function synthesizeKotlinLoopBindings(
+  forNode: SyntaxNode,
+  localTypes: KotlinLocals,
+  returnTypes: KotlinReturns,
+  binders: KotlinBinderTypes,
+): string | null {
+  const variable = forNode.namedChildren.find((child) => child.type === 'variable_declaration');
+  const name = variable?.namedChildren.find((child) => child.type === 'simple_identifier');
+  if (variable === undefined || name === undefined) return null;
+
+  const explicitType = variable.namedChildren.find((child) => isKotlinTypeNode(child));
+  const iterable = forNode.namedChildren.find(
+    (child) => child.id !== variable.id && child.type !== 'control_structure_body',
+  );
+  const inferred =
+    !explicitType && iterable
+      ? inferKotlinIterableElementType(iterable, localTypes, returnTypes)
+      : null;
+  // A callee or custom iterable left for linking is not an element type yet.
+  const knownType = explicitType?.text ?? inferred?.element ?? null;
+  const rawType = knownType ?? inferred?.container;
+  if (!rawType?.trim()) return null;
+  binders.typedLoopVariables.add(variable.id);
+
+  const body = forNode.namedChildren.find((child) => child.type === 'control_structure_body');
+  const header = kotlinLoopHeaderCapture(forNode, body);
+  const position = declarationPosition(header.range);
+  if (knownType === null) binders.loopReturns.push(position);
+  else if (inferred?.container && !inferred.container.split('<', 1)[0].includes('.'))
+    binders.loopReturns.push([position, inferred.container]);
+  binders.loops.push({
+    '@type-binding.annotation': header,
+    '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+    '@type-binding.type': syntheticCapture(
+      '@type-binding.type',
+      explicitType ?? iterable ?? name,
+      rawType,
+    ),
+    // The loop body is not a scope: confine the variable to it so a
+    // same-named parameter keeps its type outside the loop (#4483).
+    ...(body === undefined
+      ? {}
+      : { '@type-binding.extent': nodeToCapture('@type-binding.extent', body) }),
+  });
+  return knownType?.trim() ? knownType : null;
+}
+
+/**
+ * A loop variable's anchor: the loop header up to the body (`for (l in xs)`),
+ * where the variable becomes bound (#4483). Its type binding owns the name
+ * from the anchor's end, so the iterable still reads an outer `l`; the body
+ * is the extent. Without a body the whole loop is the anchor.
+ */
+function kotlinLoopHeaderCapture(forNode: SyntaxNode, body: SyntaxNode | undefined): Capture {
+  const name = '@type-binding.annotation';
+  if (body === undefined) return nodeToCapture(name, forNode);
+  const header = body.previousSibling ?? forNode;
+  return {
+    name,
+    range: {
+      startLine: forNode.startPosition.row + 1,
+      startCol: forNode.startPosition.column,
+      endLine: header.endPosition.row + 1,
+      endCol: header.endPosition.column,
+    },
+    text: forNode.text.slice(0, header.endIndex - forNode.startIndex),
+  };
+}
+
+/**
+ * The branch, loop, `try` or `finally` block a local `val`/`var` is declared
+ * in, when that block is not itself a scope (#4483). The query makes scopes
+ * only for smart-cast bodies, lambdas, catch blocks and accessors, so a local
+ * in a plain `if`/`else`/`when`/loop body or `try`/`finally` block lands in
+ * the function scope; the extent keeps it from typing a same-named parameter
+ * after the block ends.
+ */
+function kotlinLocalBlockExtent(
+  declaration: SyntaxNode,
+  scopeNodes: ReadonlySet<number>,
+): Capture | null {
+  const name = '@type-binding.extent';
+  for (let node = declaration.parent; node !== null; node = node.parent) {
+    if (scopeNodes.has(node.id)) return null;
+    if (node.type === 'control_structure_body') {
+      // A `do` body's own locals stay in scope through the trailing `while`
+      // condition, which runs after the body. A local of a block nested in
+      // the body already stopped at that block's body.
+      const loop = node.parent;
+      if (loop?.type !== 'do_while_statement') return nodeToCapture(name, node);
+      return {
+        name,
+        range: {
+          startLine: node.startPosition.row + 1,
+          startCol: node.startPosition.column,
+          endLine: loop.endPosition.row + 1,
+          endCol: loop.endPosition.column,
+        },
+        text: loop.text.slice(node.startIndex - loop.startIndex),
+      };
+    }
+    // A `try` or `finally` block has no node of its own: span its braces.
+    const block = node.parent;
+    if (
+      node.type === 'statements' &&
+      (block?.type === 'try_expression' || block?.type === 'finally_block')
+    ) {
+      const open = node.previousSibling;
+      const close = node.nextSibling;
+      if (open?.type !== '{' || close?.type !== '}') return nodeToCapture(name, node);
+      return {
+        name,
+        range: {
+          startLine: open.startPosition.row + 1,
+          startCol: open.startPosition.column,
+          endLine: close.endPosition.row + 1,
+          endCol: close.endPosition.column,
+        },
+        text: block.text.slice(
+          open.startIndex - block.startIndex,
+          close.endIndex - block.startIndex,
+        ),
+      };
+    }
+  }
+  return null;
 }
 
 /**
@@ -842,11 +1180,7 @@ function buildNarrowedTypeBindingCapture(
   return {
     '@type-binding.annotation': nodeToCapture('@type-binding.annotation', bodyAnchor),
     '@type-binding.name': syntheticCapture('@type-binding.name', subject, subject.text),
-    '@type-binding.type': syntheticCapture(
-      '@type-binding.type',
-      typeNode,
-      normalizeKotlinType(typeNode.text),
-    ),
+    '@type-binding.type': nodeToCapture('@type-binding.type', typeNode),
     // Marker consumed by `kotlinBindingScopeFor` in simple-hooks.ts to
     // override the scope-extractor's auto-hoist. Unbraced arm bodies
     // (`is User -> obj.save()`) make the body anchor coincide with the
@@ -896,52 +1230,52 @@ function buildNarrowedTypeBindingCapture(
  * acceptance criterion per the U9 plan.
  */
 function synthesizeKotlinLambdaBindings(
-  rootNode: SyntaxNode,
-  returnTypes: ReadonlyMap<string, string>,
-): CaptureMatch[] {
-  const out: CaptureMatch[] = [];
-  const classMembers = collectKotlinClassMembers(rootNode);
+  lambdaNode: SyntaxNode,
+  localTypes: KotlinLocals,
+  returnTypes: KotlinReturns,
+  classMembers: KotlinClassMembers,
+  out: CaptureMatch[],
+): ReadonlyMap<string, string> {
+  const types = new Map<string, string>();
+  const anchor = lambdaBodyAnchor(lambdaNode);
+  if (anchor === null) return types;
+  const inferredType = inferKotlinLambdaReceiverType(
+    lambdaNode,
+    localTypes,
+    returnTypes,
+    classMembers,
+  );
 
-  for (const fnNode of descendantsOfType(rootNode, 'function_declaration')) {
-    const localTypes = collectKotlinLocalTypeTexts(fnNode, returnTypes);
-    for (const lambdaNode of descendantsOfType(fnNode, 'lambda_literal')) {
-      const anchor = lambdaBodyAnchor(lambdaNode);
-      if (anchor === null) continue;
-
-      const inferredType = inferKotlinLambdaReceiverType(
-        lambdaNode,
-        localTypes,
-        returnTypes,
-        classMembers,
-      );
-
-      const params = explicitLambdaParameters(lambdaNode);
-      if (params.length === 0) {
-        // No explicit `(x ->)` parameter list — implicit `it` is in
-        // scope inside the body. Synthesize the `it` type-binding so
-        // calls like `it.save()` resolve through the typeBinding chain.
-        const typeNode = inferredType?.typeNode ?? lambdaNode;
-        const typeText = inferredType?.typeText ?? '';
-        out.push(buildLambdaTypeBindingCapture(anchor, 'it', typeNode, typeText));
-      } else {
-        // Explicit parameters: `{ user -> ... }`, `{ (a, b) -> ... }`,
-        // `{ key, value -> ... }`. Emit one binding per parameter.
-        // For multi-arg lambdas (destructuring, `forEachIndexed { i, x
-        // -> ... }`), the per-arg type inference is finer than what we
-        // currently support — we bind the FIRST parameter to the
-        // inferred receiver type (matches single-arg idioms) and bind
-        // additional parameters with an empty/erased type, which still
-        // gates leakage but won't drive call resolution for those names.
-        for (let i = 0; i < params.length; i++) {
-          const paramName = params[i]!.text;
-          const typeNode = i === 0 ? (inferredType?.typeNode ?? params[i]!) : params[i]!;
-          const typeText = i === 0 ? (inferredType?.typeText ?? '') : '';
-          out.push(buildLambdaTypeBindingCapture(anchor, paramName, typeNode, typeText));
-        }
-      }
+  const params = explicitLambdaParameters(lambdaNode);
+  if (params.length === 0) {
+    // No explicit `(x ->)` parameter list — implicit `it` is in
+    // scope inside the body. Synthesize the `it` type-binding so
+    // calls like `it.save()` resolve through the typeBinding chain.
+    const typeNode = inferredType?.typeNode ?? lambdaNode;
+    const typeText = inferredType?.typeText ?? '';
+    types.set('it', typeText);
+    out.push(buildLambdaTypeBindingCapture(anchor, 'it', typeNode, typeText));
+  } else {
+    // Explicit parameters: `{ user -> ... }`, `{ (a, b) -> ... }`,
+    // `{ key, value -> ... }`. Emit one binding per parameter.
+    // For multi-arg lambdas (destructuring, `forEachIndexed { i, x
+    // -> ... }`), the per-arg type inference is finer than what we
+    // currently support — we bind the FIRST parameter to the
+    // inferred receiver type (matches single-arg idioms) and bind
+    // additional parameters with an empty/erased type, which still
+    // gates leakage but won't drive call resolution for those names.
+    for (const [i, param] of params.entries()) {
+      const paramName = param.text;
+      // A written type (`{ u: User -> ... }`) is the parameter's type.
+      const declared = param.parent?.namedChildren.find((child) => isKotlinTypeNode(child));
+      const inferred = i === 0 ? inferredType : undefined;
+      const typeNode = declared ?? inferred?.typeNode ?? param;
+      const typeText = declared?.text ?? inferred?.typeText ?? '';
+      types.set(paramName, typeText);
+      out.push(buildLambdaTypeBindingCapture(anchor, paramName, typeNode, typeText));
     }
   }
-  return out;
+  return types;
 }
 
 /** Anchor node used for synthesized lambda-body type-bindings.
@@ -980,11 +1314,7 @@ function buildLambdaTypeBindingCapture(
   return {
     '@type-binding.annotation': nodeToCapture('@type-binding.annotation', anchor),
     '@type-binding.name': syntheticCapture('@type-binding.name', anchor, name),
-    '@type-binding.type': syntheticCapture(
-      '@type-binding.type',
-      typeNode,
-      typeText === '' ? '' : normalizeKotlinType(typeText),
-    ),
+    '@type-binding.type': syntheticCapture('@type-binding.type', typeNode, typeText),
     // Marker consumed by `kotlinBindingScopeFor` (simple-hooks.ts) to
     // pin this binding inside the lambda Block scope — without it the
     // scope-extractor would auto-hoist the binding to the enclosing
@@ -1059,8 +1389,8 @@ const KOTLIN_THIS_RECEIVER_LAMBDAS = new Set(['apply', 'run', 'with']);
  *  fallback when the type isn't known. */
 function inferKotlinLambdaReceiverType(
   lambdaNode: SyntaxNode,
-  localTypes: ReadonlyMap<string, string>,
-  returnTypes: ReadonlyMap<string, string>,
+  localTypes: KotlinLocals,
+  returnTypes: KotlinReturns,
   classMembers: KotlinClassMembers,
 ): { typeText: string; typeNode: SyntaxNode } | null {
   const callExpr = findEnclosingCallExpression(lambdaNode);
@@ -1092,7 +1422,7 @@ function inferKotlinLambdaReceiverType(
   if (receiverType === null) return null;
 
   if (KOTLIN_ELEMENT_TYPE_LAMBDAS.has(memberName)) {
-    const element = kotlinContainerElementType(receiverType, 'values');
+    const element = kotlinContainerElementType(receiverType, 'entries');
     if (element === null || element === '') return null;
     return { typeText: element, typeNode: lambdaNode };
   }
@@ -1101,10 +1431,10 @@ function inferKotlinLambdaReceiverType(
     KOTLIN_SCOPE_FUNCTION_LAMBDAS.has(memberName) ||
     KOTLIN_THIS_RECEIVER_LAMBDAS.has(memberName)
   ) {
-    // Strip nullable suffix for `?.let { ... }` semantics — inside the
-    // body, the receiver is non-null per Kotlin smart-cast.
-    const stripped = normalizeKotlinType(receiverType);
-    return { typeText: stripped, typeNode: lambdaNode };
+    // Only a safe call narrows the receiver. A plain let can receive null.
+    const safe = receiver.nextNamedSibling?.firstChild?.text === '?.';
+    const typeText = safe ? receiverType.replace(/\?$/, '') : receiverType;
+    return { typeText, typeNode: lambdaNode };
   }
 
   return null;
@@ -1116,8 +1446,8 @@ function inferKotlinLambdaReceiverType(
  *  `call_expression` whose callee return type is in `returnTypes`. */
 function inferKotlinLambdaReceiverExpressionType(
   receiver: SyntaxNode,
-  localTypes: ReadonlyMap<string, string>,
-  returnTypes: ReadonlyMap<string, string>,
+  localTypes: KotlinLocals,
+  returnTypes: KotlinReturns,
   classMembers: KotlinClassMembers,
 ): string | null {
   if (receiver.type === 'simple_identifier') {
@@ -1154,7 +1484,7 @@ function inferKotlinLambdaReceiverExpressionType(
   if (receiver.type === 'call_expression') {
     const callee = receiver.namedChildren.find((c) => c.type === 'simple_identifier');
     if (callee === undefined) return null;
-    return returnTypes.get(callee.text) ?? null;
+    return kotlinCallResult(returnTypes, callee.text, receiver, localTypes) ?? null;
   }
 
   return null;
@@ -1180,40 +1510,366 @@ function findEnclosingCallExpression(lambdaNode: SyntaxNode): SyntaxNode | null 
   return null;
 }
 
+/** Visit arguments alongside the declarations that can change their bindings. */
+const KOTLIN_LOCAL_BINDERS = [
+  'property_declaration',
+  'control_structure_body',
+  'lambda_literal',
+  'catch_block',
+  'function_declaration',
+  'value_argument',
+];
+
+function kotlinLocalBindings(fnNode: SyntaxNode) {
+  // A value can read a parameter: `val user = user ?: return` takes the
+  // parameter's type (#4483).
+  const localTypes = new Map<string, string>();
+  for (const { name, type } of kotlinFunctionParameters(fnNode))
+    if (type !== undefined) localTypes.set(name, type);
+  // Names still in `localTypes` (or hidden from it) that go out of scope
+  // before the function ends, innermost (earliest end) last, with the type
+  // each one hid.
+  const expiring: { end: Point; name: string; hidden: string | undefined; unknown: boolean }[] = [];
+  // Names declared here whose type is not known.
+  const unknown = new Set<string>();
+  // `name` has `type` (none: it is declared, but its type is not known
+  // here) until `end`, the end of its block or scope, if before the
+  // function's end; the declaration it hid is in effect again after that.
+  const declare = (name: string, type: string | undefined, end: Point | undefined): void => {
+    if (end !== undefined)
+      expiring.push({ end, name, hidden: localTypes.get(name), unknown: unknown.has(name) });
+    if (type === undefined) {
+      localTypes.delete(name);
+      unknown.add(name);
+    } else {
+      localTypes.set(name, type);
+      unknown.delete(name);
+    }
+  };
+  const expire = (position: Point): void => {
+    // A value reads the declaration in effect where it is written (#4483):
+    // drop names whose block or scope has ended, so
+    // `val copy = l` after `if (c) { val l = KUser() }` does not read the
+    // block's `l`; the outer declaration it hid is in effect again.
+    while (expiring.length > 0) {
+      const top = expiring.at(-1);
+      if (!top || comparePoints(top.end, position) > 0) break;
+      expiring.pop();
+      if (top.hidden === undefined) localTypes.delete(top.name);
+      else localTypes.set(top.name, top.hidden);
+      if (top.unknown) unknown.add(top.name);
+      else unknown.delete(top.name);
+    }
+  };
+  return { localTypes, unknown, declare, expire };
+}
+
+interface KotlinLocalContext {
+  readonly classMembers: KotlinClassMembers;
+  readonly returnTypes: KotlinReturns;
+  readonly binderTypes: KotlinBinderTypes;
+  readonly scopeNodes: ReadonlySet<number>;
+}
+
+function appendKotlinLoopBindings(
+  node: SyntaxNode,
+  localTypes: KotlinLocals,
+  returnTypes: KotlinReturns,
+  binderTypes: KotlinBinderTypes,
+  declare: ReturnType<typeof kotlinLocalBindings>['declare'],
+): void {
+  const loop = node.parent;
+  if (loop?.type !== 'for_statement') return;
+  const names = kotlinDeclaredNames(loop);
+  const type =
+    names.length === 1
+      ? synthesizeKotlinLoopBindings(loop, localTypes, returnTypes, binderTypes)
+      : undefined;
+  for (const name of names) declare(name.text, type ?? undefined, node.endPosition);
+}
+
+// Save the positional argument's type before a later declaration can shadow
+// the binding. Named arguments need a parameter mapping first.
+function captureKotlinArgumentType(
+  node: SyntaxNode,
+  localTypes: KotlinLocals,
+  argumentTypes: Map<number, string>,
+): void {
+  const value = node.namedChildCount === 1 ? node.namedChild(0) : null;
+  if (value?.type !== 'simple_identifier') return;
+  const type = localTypes.get(value.text);
+  if (type !== undefined) argumentTypes.set(node.id, type);
+}
+
+function captureKotlinParameters(
+  node: SyntaxNode,
+  { localTypes, declare }: ReturnType<typeof kotlinLocalBindings>,
+  { returnTypes, binderTypes, classMembers }: KotlinLocalContext,
+): void {
+  if (node.type === 'value_argument') {
+    captureKotlinArgumentType(node, localTypes, binderTypes.argumentTypes);
+    return;
+  }
+  // A loop variable, lambda parameter or catch parameter hides an outer
+  // declaration of its name inside its body, with the type its own
+  // binding has: `for (l in us) { val c = l }` types `c` as `l` does.
+  if (node.type === 'control_structure_body') {
+    appendKotlinLoopBindings(node, localTypes, returnTypes, binderTypes, declare);
+  } else if (node.type === 'lambda_literal') {
+    const types = synthesizeKotlinLambdaBindings(
+      node,
+      localTypes,
+      returnTypes,
+      classMembers,
+      binderTypes.lambdas,
+    );
+    for (const [name, type] of types)
+      declare(name, type === '' ? undefined : type, node.endPosition);
+  } else if (node.type === 'catch_block') {
+    const parameter = kotlinCatchParameter(node);
+    if (parameter !== undefined)
+      declare(parameter.name.text, parameter.type?.text, node.endPosition);
+  } else if (node.type === 'function_declaration') {
+    // Inside a local function its own parameters hide outer names.
+    for (const { name, type } of kotlinFunctionParameters(node))
+      declare(name, type, node.endPosition);
+  }
+}
+
+function unresolvedKotlinProperty(
+  prop: SyntaxNode,
+  scopeNodes: ReadonlySet<number>,
+  out: CaptureMatch[],
+  hides: (name: string) => boolean,
+  declare: ReturnType<typeof kotlinLocalBindings>['declare'],
+  end: Point | undefined,
+): void {
+  // Confined like any other local in a nested block (#4483).
+  const extent = kotlinLocalBlockExtent(prop, scopeNodes);
+  const confined = extent === null ? {} : { '@type-binding.extent': extent };
+  const qualified = kotlinPackageQualifiedCallBinding(prop);
+  // The query's constructor match or the qualified call types the local.
+  const typedElsewhere = qualified !== null || kotlinCallsPlainName(prop);
+  if (qualified !== null) out.push({ ...qualified, ...confined });
+  for (const name of kotlinDeclaredNames(prop)) {
+    // Its type is not known here, unless a destructured variable writes
+    // one; either way it hides an outer declaration of its name.
+    const written = name.parent?.namedChildren.find((c) => isKotlinTypeNode(c));
+    if (hides(name.text)) declare(name.text, written?.text, end);
+    if (typedElsewhere) continue;
+    // It owns its name over its span, typed or not, so a call on it
+    // never reads the type of a parameter it hides (#4483).
+    out.push({
+      '@type-binding.annotation': nodeToCapture('@type-binding.annotation', prop),
+      '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+      ...(written === undefined
+        ? {
+            '@type-binding.type': syntheticCapture('@type-binding.type', name, name.text),
+            '@type-binding.untyped': syntheticCapture('@type-binding.untyped', name, ''),
+          }
+        : { '@type-binding.type': nodeToCapture('@type-binding.type', written) }),
+      ...confined,
+    });
+  }
+}
+
+function captureKotlinLocalProperty(
+  prop: SyntaxNode,
+  fnNode: SyntaxNode,
+  { localTypes, unknown, declare }: ReturnType<typeof kotlinLocalBindings>,
+  { returnTypes, classMembers, scopeNodes }: KotlinLocalContext,
+  out: CaptureMatch[],
+): void {
+  const inferred = inferKotlinPropertyType(prop, localTypes, returnTypes, classMembers);
+  // A class-body member ends with its class body, so it never reaches a
+  // read after the class in the enclosing function.
+  const end = kotlinLocalScopeEnd(prop, fnNode, scopeNodes);
+  // A member of a local class or object hides no local or parameter of
+  // the function around it: a name resolves to the function's first.
+  const member = prop.parent?.type === 'class_body';
+  const hides = (name: string): boolean => !member || (!localTypes.has(name) && !unknown.has(name));
+  if (inferred === null) {
+    unresolvedKotlinProperty(prop, scopeNodes, out, hides, declare, end);
+    return;
+  }
+  if (hides(inferred.name.text)) declare(inferred.name.text, inferred.rawType, end);
+  if (inferred.synthetic) {
+    const extent = kotlinLocalBlockExtent(prop, scopeNodes);
+    out.push({
+      '@type-binding.annotation': nodeToCapture('@type-binding.annotation', prop),
+      '@type-binding.name': syntheticCapture(
+        '@type-binding.name',
+        inferred.name,
+        inferred.name.text,
+      ),
+      // Keep the arguments of an inferred collection. For other locals
+      // preserve the existing normalized classifier for joined branches.
+      '@type-binding.type': syntheticCapture(
+        '@type-binding.type',
+        inferred.source,
+        inferred.rawType.includes('<') ? inferred.rawType : normalizeKotlinType(inferred.rawType),
+      ),
+      // Same extent as the query's match for this declaration (#4483).
+      ...(extent === null ? {} : { '@type-binding.extent': extent }),
+    });
+  }
+}
+
 function synthesizeKotlinLocalAssignmentBindings(
   rootNode: SyntaxNode,
-  returnTypes: ReadonlyMap<string, string>,
+  returnTypes: KotlinReturns,
+  scopeNodes: ReadonlySet<number>,
+  binderTypes: KotlinBinderTypes,
 ): CaptureMatch[] {
   const out: CaptureMatch[] = [];
-  const classMembers = collectKotlinClassMembers(rootNode);
+  const context = {
+    classMembers: collectKotlinClassMembers(rootNode),
+    returnTypes,
+    scopeNodes,
+    binderTypes,
+  };
   for (const fnNode of descendantsOfType(rootNode, 'function_declaration')) {
-    const localTypes = new Map<string, string>();
-    for (const prop of descendantsOfType(fnNode, 'property_declaration')) {
-      const inferred = inferKotlinPropertyType(prop, localTypes, returnTypes, classMembers);
-      if (inferred === null) {
-        const qualified = kotlinPackageQualifiedCallBinding(prop);
-        if (qualified !== null) out.push(qualified);
-        continue;
-      }
-      localTypes.set(inferred.name.text, inferred.rawType);
-      if (inferred.synthetic) {
-        out.push({
-          '@type-binding.annotation': nodeToCapture('@type-binding.annotation', prop),
-          '@type-binding.name': syntheticCapture(
-            '@type-binding.name',
-            inferred.name,
-            inferred.name.text,
-          ),
-          '@type-binding.type': syntheticCapture(
-            '@type-binding.type',
-            inferred.source,
-            normalizeKotlinType(inferred.rawType),
-          ),
-        });
+    // The enclosing function's walk covers a local function, whose values can
+    // read the enclosing function's locals (#4483).
+    if (insideKotlinFunction(fnNode)) continue;
+    const bindings = kotlinLocalBindings(fnNode);
+    // Parameters enter at their body's start. A property enters only after its
+    // initializer, which may contain another lambda or loop reading the old value.
+    const at = (node: SyntaxNode) =>
+      node.type === 'property_declaration' ? node.endIndex : node.startIndex;
+    const binders = fnNode.descendantsOfType(KOTLIN_LOCAL_BINDERS);
+    binders.sort((a, b) => at(a) - at(b));
+    for (const node of binders) {
+      if (node.id === fnNode.id) continue;
+      if (node.type === 'property_declaration') {
+        bindings.expire(node.endPosition);
+        captureKotlinLocalProperty(node, fnNode, bindings, context, out);
+      } else {
+        bindings.expire(node.startPosition);
+        captureKotlinParameters(node, bindings, context);
       }
     }
   }
   return out;
+}
+
+/** Is `node` inside the body of a function declaration? */
+function insideKotlinFunction(node: SyntaxNode): boolean {
+  for (let parent = node.parent; parent !== null; parent = parent.parent)
+    if (parent.type === 'function_declaration') return true;
+  return false;
+}
+
+type Point = SyntaxNode['startPosition'];
+
+function comparePoints(a: Point, b: Point): number {
+  return a.row - b.row || a.column - b.column;
+}
+
+/** The name nodes a `val`/`var` or a `for` loop declares, destructured or not. */
+function kotlinDeclaredNames(node: SyntaxNode): SyntaxNode[] {
+  const names: SyntaxNode[] = [];
+  for (const child of node.namedChildren) {
+    if (child.type !== 'variable_declaration' && child.type !== 'multi_variable_declaration')
+      continue;
+    const variables =
+      child.type === 'variable_declaration'
+        ? [child]
+        : child.namedChildren.filter((c) => c.type === 'variable_declaration');
+    for (const variable of variables) {
+      const name = variable.namedChildren.find((c) => c.type === 'simple_identifier');
+      if (name !== undefined && name.text !== '_') names.push(name);
+    }
+  }
+  return names;
+}
+
+/** `val x = f(...)`, which the query's constructor match types by the callee `f`. */
+function kotlinCallsPlainName(prop: SyntaxNode): boolean {
+  return (
+    prop.namedChildren.some((c) => c.type === 'variable_declaration') &&
+    prop.namedChildren.some(
+      (c) =>
+        c.type === 'call_expression' && c.namedChildren.some((n) => n.type === 'simple_identifier'),
+    )
+  );
+}
+
+/**
+ * The parameters of a function declaration, each with its written type; none
+ * for a `vararg` one, whose type is an array of the written element type.
+ */
+function kotlinFunctionParameters(
+  fnNode: SyntaxNode,
+): { name: string; type: string | undefined }[] {
+  const list = fnNode.namedChildren.find((c) => c.type === 'function_value_parameters');
+  const out: { name: string; type: string | undefined }[] = [];
+  for (const parameter of list?.namedChildren ?? []) {
+    if (parameter.type !== 'parameter') continue;
+    const name = parameter.namedChildren.find((c) => c.type === 'simple_identifier');
+    if (name === undefined) continue;
+    const modifiers = parameter.previousNamedSibling;
+    const vararg =
+      modifiers?.type === 'parameter_modifiers' &&
+      modifiers.namedChildren.some((m) => m.text === 'vararg');
+    const type = parameter.namedChildren.find((c) => isKotlinTypeNode(c));
+    out.push({ name: name.text, type: vararg ? undefined : type?.text });
+  }
+  return out;
+}
+
+/** The parameter of `catch (e: T)`: its name and its written type. */
+function kotlinCatchParameter(
+  catchBlock: SyntaxNode,
+): { name: SyntaxNode; type: SyntaxNode | undefined } | undefined {
+  const name = catchBlock.namedChildren.find((c) => c.type === 'simple_identifier');
+  if (name === undefined) return undefined;
+  return { name, type: catchBlock.namedChildren.find((c) => isKotlinTypeNode(c)) };
+}
+
+/**
+ * A catch parameter's type, on the catch block's scope (#4483). Without it the
+ * parameter bound no name, so `catch (l: E) { l.m() }` read a parameter or
+ * local `l` of the enclosing function. The anchor is the parameter's name,
+ * inside the block, so the binding stays on the block's scope; it is the
+ * block's parameter, so a later local of the same name in the block takes the
+ * name over from its own declaration on.
+ */
+function synthesizeKotlinCatchParameterBindings(rootNode: SyntaxNode): CaptureMatch[] {
+  const out: CaptureMatch[] = [];
+  for (const catchBlock of descendantsOfType(rootNode, 'catch_block')) {
+    const parameter = kotlinCatchParameter(catchBlock);
+    if (parameter?.type === undefined) continue;
+    out.push({
+      '@type-binding.parameter': nodeToCapture('@type-binding.parameter', parameter.name),
+      '@type-binding.name': syntheticCapture(
+        '@type-binding.name',
+        parameter.name,
+        parameter.name.text,
+      ),
+      '@type-binding.type': nodeToCapture('@type-binding.type', parameter.type),
+    });
+  }
+  return out;
+}
+
+/**
+ * Where the local `prop` goes out of scope inside `fnNode`: the end of its
+ * block (`kotlinLocalBlockExtent`) or of the nearest scope below the function
+ * (a lambda, catch block or nested function); `undefined` when it stays in
+ * scope to the end of the function.
+ */
+function kotlinLocalScopeEnd(
+  prop: SyntaxNode,
+  fnNode: SyntaxNode,
+  scopeNodes: ReadonlySet<number>,
+): Point | undefined {
+  const extent = kotlinLocalBlockExtent(prop, scopeNodes);
+  if (extent !== null) return { row: extent.range.endLine - 1, column: extent.range.endCol };
+  for (let node = prop.parent; node !== null && node.id !== fnNode.id; node = node.parent) {
+    if (scopeNodes.has(node.id)) return node.endPosition;
+  }
+  return undefined;
 }
 
 /** A package name by Kotlin's naming convention: lower-case first letter. Class
@@ -1352,49 +2008,70 @@ function collectKotlinFunctionReturn(fnNode: SyntaxNode, target: Map<string, str
   if (mname !== undefined && rtype !== undefined) target.set(mname, rtype);
 }
 
-function collectKotlinLocalTypeTexts(
-  fnNode: SyntaxNode,
-  returnTypes: ReadonlyMap<string, string>,
-): Map<string, string> {
-  const out = new Map<string, string>();
-  // Preserve declaration order for local inference while skipping expression
-  // nodes that cannot introduce either a parameter or a property binding.
-  for (const node of fnNode.descendantsOfType(['parameter', 'property_declaration'])) {
-    if (node.type === 'parameter') {
-      const name = descendantsOfType(node, 'simple_identifier')[0];
-      const type = node.namedChildren.find((child) => isKotlinTypeNode(child));
-      if (name !== undefined && type !== undefined) out.set(name.text, type.text);
-      continue;
-    }
-
-    if (node.type === 'property_declaration') {
-      const inferred = inferKotlinPropertyType(node, out, returnTypes);
-      if (inferred !== null) out.set(inferred.name.text, inferred.rawType);
-    }
-  }
-  return out;
+type KotlinLocals = Pick<ReadonlyMap<string, string>, 'get'>;
+interface KotlinReturns {
+  readonly byDeclaration: ReadonlyMap<number, string>;
+  readonly common: ReadonlyMap<string, string | null>;
+  readonly byParameters: ReadonlyMap<string, string | null>;
 }
 
-function collectKotlinReturnTypeTexts(rootNode: SyntaxNode): Map<string, string> {
-  const out = new Map<string, string>();
+function kotlinReturnKey(name: string, types: readonly (string | undefined)[]): string {
+  return JSON.stringify([name, ...types]);
+}
+
+function kotlinCallResult(
+  returns: KotlinReturns,
+  name: string,
+  call: SyntaxNode,
+  localTypes: KotlinLocals,
+): string | null | undefined {
+  const common = returns.common.get(name);
+  if (common !== null) return common;
+  // Distinct return types require a matching positional signature. A named
+  // argument, spread or unresolved expression cannot identify an overload.
+  const types = [];
+  for (const arg of callArguments(call)) {
+    if (arg.type !== 'value_argument' || arg.namedChildCount !== 1) return null;
+    const value = arg.namedChild(0);
+    if (!value) return null;
+    const type =
+      value.type === 'simple_identifier' ? localTypes.get(value.text) : simpleValue(value);
+    if (!type) return null;
+    types.push(type);
+  }
+  return returns.byParameters.get(kotlinReturnKey(name, types)) ?? null;
+}
+
+function collectKotlinReturnTypeTexts(rootNode: SyntaxNode): KotlinReturns {
+  const byDeclaration = new Map<number, string>();
+  const common = new Map<string, string | null>();
+  const byParameters = new Map<string, string | null>();
+  const record = (map: Map<string, string | null>, key: string, value: string | null) => {
+    const existing = map.get(key);
+    map.set(key, existing === undefined || existing === value ? value : null);
+  };
   for (const fnNode of descendantsOfType(rootNode, 'function_declaration')) {
-    const name = fnNode.namedChildren.find((child) => child.type === 'simple_identifier');
-    const paramsIndex = fnNode.namedChildren.findIndex(
-      (child) => child.type === 'function_value_parameters',
-    );
+    const children = fnNode.namedChildren;
+    const name = children.find((child) => child.type === 'simple_identifier');
+    const paramsIndex = children.findIndex((child) => child.type === 'function_value_parameters');
     const type =
       paramsIndex < 0
         ? undefined
-        : fnNode.namedChildren.slice(paramsIndex + 1).find((child) => isKotlinTypeNode(child));
-    if (name !== undefined && type !== undefined) out.set(name.text, type.text);
+        : children.find((child, i) => i > paramsIndex && isKotlinTypeNode(child));
+    const result = type?.text ?? null;
+    if (result) byDeclaration.set(fnNode.id, result.trim());
+    if (!name) continue;
+    record(common, name.text, result);
+    const types = kotlinFunctionParameters(fnNode).map((param) => param.type);
+    record(byParameters, kotlinReturnKey(name.text, types), result);
   }
-  return out;
+  return { byDeclaration, common, byParameters };
 }
 
 function inferKotlinPropertyType(
   prop: SyntaxNode,
-  localTypes: ReadonlyMap<string, string>,
-  returnTypes: ReadonlyMap<string, string>,
+  localTypes: KotlinLocals,
+  returnTypes: KotlinReturns,
   classMembers?: KotlinClassMembers,
 ): { name: SyntaxNode; rawType: string; source: SyntaxNode; synthetic: boolean } | null {
   const variable = prop.namedChildren.find((child) => child.type === 'variable_declaration');
@@ -1409,36 +2086,184 @@ function inferKotlinPropertyType(
   const value = prop.namedChildren.find(
     (child) => child.id !== variable.id && child.type !== 'binding_pattern_kind',
   );
-  if (value?.type === 'simple_identifier') {
-    const rawType = localTypes.get(value.text);
-    return rawType === undefined ? null : { name, rawType, source: value, synthetic: true };
-  }
+  if (value === undefined) return null;
+  const inferred = inferKotlinValueType(value, localTypes, returnTypes, classMembers);
+  return inferred === null ? null : { name, ...inferred, synthetic: true };
+}
 
-  if (value?.type === 'navigation_expression') {
-    // `val addr = user.address` — receiver type → field on that class (#1760).
-    const chained = inferKotlinNavigationFieldType(value, localTypes, classMembers);
-    if (chained === null) return null;
-    return { name, rawType: chained, source: value, synthetic: true };
+function kotlinCallValueType(
+  value: SyntaxNode,
+  localTypes: KotlinLocals,
+  returnTypes: KotlinReturns,
+  classMembers: KotlinClassMembers | undefined,
+): { rawType: string; source: SyntaxNode } | null {
+  const callee = value.namedChildren.find(
+    (child) => child.type === 'simple_identifier' || child.type === 'navigation_expression',
+  );
+  if (callee === undefined) return null;
+  if (callee.type === 'simple_identifier') {
+    const result = kotlinCallResult(returnTypes, callee.text, value, localTypes);
+    const rawType =
+      result === undefined && isUppercaseName(callee.text) ? callee.text : (result ?? null);
+    return rawType === null ? null : { rawType, source: callee };
   }
+  // `val city = addr.getCity()` — receiver type → method return on that class (#1760).
+  const chained = inferKotlinNavigationCallReturnType(callee, localTypes, classMembers);
+  return chained === null ? null : { rawType: chained, source: callee };
+}
 
-  if (value?.type === 'call_expression') {
-    const callee = value.namedChildren.find(
-      (child) => child.type === 'simple_identifier' || child.type === 'navigation_expression',
-    );
-    if (callee === undefined) return null;
-    if (callee.type === 'simple_identifier') {
-      const rawType =
-        returnTypes.get(callee.text) ?? (isUppercaseName(callee.text) ? callee.text : null);
-      if (rawType === null) return null;
-      return { name, rawType, source: callee, synthetic: true };
+function kotlinElvisType(
+  value: SyntaxNode,
+  inner: (node: SyntaxNode | undefined) => ReturnType<typeof inferKotlinValueType>,
+): ReturnType<typeof inferKotlinValueType> {
+  // `a ?: b` is `a` without its nullable marker, or `b` when `a` is null:
+  // the two must agree, unless `b` jumps (`?: return`) or is `null`.
+  const [leftNode, rightNode] = namedNonComments(value);
+  const left = inner(leftNode);
+  if (left === null) return null;
+  const type = stripKotlinNullable(left.rawType);
+  if (rightNode === undefined || rightNode.type === 'jump_expression' || rightNode.text === 'null')
+    return { ...left, rawType: type };
+  const right = inner(rightNode);
+  return right !== null && stripKotlinNullable(right.rawType) === type
+    ? { ...left, rawType: type }
+    : null;
+}
+
+/**
+ * The type of a local's value, when this file tells it: a name in
+ * `localTypes`, a field or method chain, or a call. It reads through
+ * parentheses, `!!`, the left side of `?:` and the branches of an `if` or
+ * `when` (#4483), so `val user = user ?: return` takes the type of the
+ * parameter it shadows.
+ */
+function inferKotlinValueType(
+  value: SyntaxNode,
+  localTypes: KotlinLocals,
+  returnTypes: KotlinReturns,
+  classMembers: KotlinClassMembers | undefined,
+): { rawType: string; source: SyntaxNode } | null {
+  const inner = (node: SyntaxNode | undefined) =>
+    node === undefined ? null : inferKotlinValueType(node, localTypes, returnTypes, classMembers);
+  switch (value.type) {
+    case 'simple_identifier': {
+      const rawType = localTypes.get(value.text);
+      return rawType === undefined ? null : { rawType, source: value };
     }
-    // `val city = addr.getCity()` — receiver type → method return on that class (#1760).
-    const chained = inferKotlinNavigationCallReturnType(callee, localTypes, classMembers);
-    if (chained === null) return null;
-    return { name, rawType: chained, source: callee, synthetic: true };
+    case 'navigation_expression': {
+      // `val addr = user.address` — receiver type → field on that class (#1760).
+      const chained = inferKotlinNavigationFieldType(value, localTypes, classMembers);
+      return chained === null ? null : { rawType: chained, source: value };
+    }
+    case 'call_expression':
+      return kotlinCallValueType(value, localTypes, returnTypes, classMembers);
+    case 'parenthesized_expression':
+      return inner(namedNonComments(value)[0]);
+    case 'postfix_expression': {
+      // `a!!` is `a` without its nullable marker; `a++` is not read through.
+      if (value.lastChild?.type !== '!!') return null;
+      const operand = inner(namedNonComments(value)[0]);
+      return operand === null
+        ? null
+        : { ...operand, rawType: stripKotlinNullable(operand.rawType) };
+    }
+    case 'elvis_expression':
+      return kotlinElvisType(value, inner);
+    case 'if_expression':
+    case 'when_expression':
+      return inferKotlinBranchesType(value, localTypes, returnTypes, classMembers);
+    default:
+      return null;
   }
+}
 
-  return null;
+/** Evaluate a branch in source order. An untyped local still hides its outer name. */
+function kotlinBranchBindings(
+  statements: readonly SyntaxNode[],
+  outer: KotlinLocals,
+  returns: KotlinReturns,
+  classMembers: KotlinClassMembers | undefined,
+): KotlinLocals {
+  if (statements.length < 2) return outer;
+  const declared = new Map<string, string | undefined>();
+  const locals: KotlinLocals = {
+    get: (name) => (declared.has(name) ? declared.get(name) : outer.get(name)),
+  };
+  for (const statement of statements.slice(0, -1)) {
+    if (statement.type !== 'property_declaration') continue;
+    const inferred = inferKotlinPropertyType(statement, locals, returns, classMembers);
+    if (inferred) declared.set(inferred.name.text, inferred.rawType);
+    else for (const name of kotlinDeclaredNames(statement)) declared.set(name.text, undefined);
+  }
+  return locals;
+}
+
+function kotlinBranchValue(
+  body: SyntaxNode | null | undefined,
+  localTypes: KotlinLocals,
+  returnTypes: KotlinReturns,
+  classMembers: KotlinClassMembers | undefined,
+): ReturnType<typeof inferKotlinValueType> | 'jump' | 'null' {
+  if (body === null || body === undefined) return null;
+  // A braced branch yields its last statement, a bare one its expression.
+  let values = namedNonComments(body);
+  const [block] = values;
+  if (values.length === 1 && block?.type === 'statements') values = namedNonComments(block);
+  const result = values.at(-1);
+  if (result === undefined) return null;
+  if (result.type === 'jump_expression') return 'jump';
+  if (result.type === 'null_literal') return 'null';
+  const locals = kotlinBranchBindings(values, localTypes, returnTypes, classMembers);
+  return inferKotlinValueType(result, locals, returnTypes, classMembers);
+}
+
+function kotlinBranchValues(expr: SyntaxNode) {
+  return expr.type === 'if_expression'
+    ? [expr.childForFieldName('consequence'), expr.childForFieldName('alternative')]
+    : namedNonComments(expr)
+        .filter((entry) => entry.type === 'when_entry')
+        .map((entry) => entry.namedChildren.find((c) => c.type === 'control_structure_body'));
+}
+
+/**
+ * The type the branches of an `if` or `when` agree on. A branch that jumps
+ * (`return`, `throw`, `break`, `continue`) has no value, and a `null` branch
+ * only makes the type nullable; any other branch whose type is unknown or
+ * differs leaves the whole value unknown, as does an `if` without `else`.
+ */
+function inferKotlinBranchesType(
+  expr: SyntaxNode,
+  localTypes: KotlinLocals,
+  returnTypes: KotlinReturns,
+  classMembers: KotlinClassMembers | undefined,
+): { rawType: string; source: SyntaxNode } | null {
+  const bodies = kotlinBranchValues(expr);
+  let joined: string | undefined;
+  let nullable = false;
+  for (const body of bodies) {
+    const inferred = kotlinBranchValue(body, localTypes, returnTypes, classMembers);
+    if (inferred === null) return null;
+    if (inferred === 'jump') continue;
+    if (inferred === 'null') {
+      nullable = true;
+      continue;
+    }
+    const type = stripKotlinNullable(inferred.rawType);
+    if (type !== inferred.rawType) nullable = true;
+    if (joined !== undefined && joined !== type) return null;
+    joined = type;
+  }
+  if (joined === undefined) return null;
+  if (!nullable) return { rawType: joined, source: expr };
+  // A nullable function type keeps its arrow inside parentheses.
+  return { rawType: joined.includes('->') ? `(${joined})?` : `${joined}?`, source: expr };
+}
+
+/** A Kotlin type without its trailing nullable marker: `User?` is `User`. */
+function stripKotlinNullable(text: string): string {
+  let out = text.trim();
+  while (out.endsWith('?')) out = out.slice(0, -1).trim();
+  return out;
 }
 
 /** Resolve `receiver.field` → field's declared type, where `receiver`
@@ -1447,7 +2272,7 @@ function inferKotlinPropertyType(
  *  when any link in the chain is unknown — safe over-conservative. */
 function inferKotlinNavigationFieldType(
   nav: SyntaxNode,
-  localTypes: ReadonlyMap<string, string>,
+  localTypes: KotlinLocals,
   classMembers: KotlinClassMembers | undefined,
 ): string | null {
   if (classMembers === undefined) return null;
@@ -1477,7 +2302,7 @@ function inferKotlinNavigationFieldType(
  *  factory's return type (#1756). */
 function inferKotlinNavigationCallReturnType(
   navCallee: SyntaxNode,
-  localTypes: ReadonlyMap<string, string>,
+  localTypes: KotlinLocals,
   classMembers: KotlinClassMembers | undefined,
 ): string | null {
   if (classMembers === undefined) return null;
@@ -1496,12 +2321,18 @@ function inferKotlinNavigationCallReturnType(
 
 function inferKotlinIterableElementType(
   iterable: SyntaxNode,
-  localTypes: ReadonlyMap<string, string>,
-  returnTypes: ReadonlyMap<string, string>,
-): string | null {
+  localTypes: KotlinLocals,
+  returnTypes: KotlinReturns,
+): { element: string | null; container?: string } | null {
+  // Keep the application intact for the linked pass when the element
+  // depends on a user class's Iterable declaration.
+  const element = (container: string) => ({
+    element: kotlinContainerElementType(container, 'entries', null),
+    container,
+  });
   if (iterable.type === 'simple_identifier') {
     const raw = localTypes.get(iterable.text);
-    return raw === undefined ? null : kotlinContainerElementType(raw, 'values');
+    return raw === undefined ? null : element(raw);
   }
 
   if (iterable.type === 'navigation_expression') {
@@ -1511,43 +2342,71 @@ function inferKotlinIterableElementType(
       ?.namedChildren.find((child) => child.type === 'simple_identifier')?.text;
     if (receiver?.type !== 'simple_identifier') return null;
     const raw = localTypes.get(receiver.text);
-    return raw === undefined ? null : kotlinContainerElementType(raw, member ?? 'values');
+    return raw === undefined
+      ? null
+      : { element: kotlinContainerElementType(raw, member ?? 'entries', null) };
   }
 
-  if (iterable.type === 'call_expression') {
-    const callee = iterable.namedChildren.find((child) => child.type === 'simple_identifier');
-    if (callee === undefined) return null;
-    const raw = returnTypes.get(callee.text);
-    if (raw !== undefined) return kotlinContainerElementType(raw, 'values');
-    // Cross-file fallback (#1759): the callee's return type is unknown
-    // locally because the function lives in another file. Emit the
-    // callee name itself as the binding's rawName; `propagateImported
-    // ReturnTypes` will chain-follow `loopvar → callee → <ElementType>`
-    // once the imported module's `callee → ElementType` mirror lands at
-    // module scope. If `callee` isn't actually an imported callable
-    // (e.g. a local lambda or unrelated symbol), chain-follow fails
-    // safely and no edge is emitted.
-    return callee.text;
-  }
-
-  return null;
+  if (iterable.type !== 'call_expression') return null;
+  const callee = iterable.namedChildren.find((child) => child.type === 'simple_identifier');
+  if (callee === undefined) return null;
+  const raw = kotlinCallResult(returnTypes, callee.text, iterable, localTypes);
+  if (raw === null) return null;
+  if (raw !== undefined) return element(raw);
+  // Cross-file fallback (#1759): the callee's return type is unknown
+  // locally because the function lives in another file. Emit the
+  // callee name so import propagation can supply the return annotation.
+  // Only this loop variable takes the element of that return type.
+  return { element: null, container: callee.text };
 }
 
-function isUppercaseName(text: string): boolean {
-  return /^[A-Z]/.test(text);
+// Qualifying a user type as e.g. example.List never gives it List's
+// iteration contract. Only strip a package that owns the standard type.
+function standardContainerName(name: string): string | undefined {
+  const dot = name.lastIndexOf('.');
+  if (dot < 0) return name;
+  const pkg = name.slice(0, dot);
+  const base = name.slice(dot + 1);
+  if (base === 'Array') return pkg === 'kotlin' ? base : undefined;
+  if (base === 'Sequence') return pkg === 'kotlin.sequences' ? base : undefined;
+  if (pkg === 'java.lang' && base === 'Iterable') return base;
+  if (
+    pkg === 'java.util' &&
+    /^(?:List|ArrayList|Set|Collection|Map|HashMap|LinkedHashMap)$/.test(base)
+  )
+    return base;
+  return pkg === 'kotlin.collections' ? base : undefined;
 }
 
-function kotlinContainerElementType(rawType: string, member: string): string | null {
+export function kotlinContainerElementType(
+  rawType: string,
+  member: string,
+  // An explicit null defers custom iterables until their declarations are linked.
+  fallback: string | null = normalizeKotlinType(rawType),
+): string | null {
   const parsed = parseKotlinGeneric(rawType);
-  if (parsed === null) return normalizeKotlinType(rawType);
+  if (parsed === null) return fallback;
 
-  const base = parsed.base.split('.').pop() ?? parsed.base;
+  const base = standardContainerName(parsed.base);
+  if (!base) return null;
   if (isKotlinMapType(base)) {
-    if (member === 'keys') return parsed.args[0] ?? null;
-    return parsed.args[1] ?? null;
+    if (member === 'keys') return projectedElement(parsed.args[0]);
+    if (member === 'values') return projectedElement(parsed.args[1]);
+    // A map iterates the same entries as map.entries. Only map.values
+    // and indexing select the value on its own.
+    if (member !== 'entries' || parsed.args.length !== 2) return null;
+    const entry = base === 'Map' ? 'Map.Entry' : 'MutableMap.MutableEntry';
+    return `${entry}<${parsed.args.join(', ')}>`;
   }
-  if (isKotlinIterableType(base)) return parsed.args[0] ?? null;
-  return normalizeKotlinType(rawType);
+  if (isKotlinIterableType(base)) return projectedElement(parsed.args[0]);
+  return fallback;
+}
+
+// Reading a projected standard collection yields its upper bound.
+// A star nested in a Map.Entry or another application stays a projection.
+function projectedElement(type: string | undefined) {
+  const value = kotlinReadProjection(type);
+  return value === '*' ? 'Any?' : (value ?? null);
 }
 
 function parseKotlinGeneric(text: string): { base: string; args: string[] } | null {
@@ -1590,7 +2449,9 @@ function isKotlinIterableType(base: string): boolean {
     'Set',
     'MutableSet',
     'Collection',
+    'MutableCollection',
     'Iterable',
+    'MutableIterable',
     'Sequence',
     'Array',
   ].includes(base);
@@ -1639,58 +2500,177 @@ function callArguments(callNode: SyntaxNode): SyntaxNode[] {
   return [...args, ...trailingLambdas];
 }
 
-function inferArgType(argNode: SyntaxNode): string {
-  const value = argNode.namedChild(0) ?? argNode;
-  switch (value.type) {
-    case 'integer_literal':
-    case 'long_literal':
-      return 'Int';
-    case 'real_literal':
-      return 'Double';
-    case 'string_literal':
-    case 'line_string_literal':
-    case 'multi_line_string_literal':
-      return 'String';
-    case 'character_literal':
-      return 'Char';
-    case 'boolean_literal':
-      return 'Boolean';
-    case 'call_expression': {
-      const first = value.namedChild(0);
-      return first?.type === 'simple_identifier' ? first.text : '';
-    }
-    default:
-      return '';
+function captureParameterBinding(
+  grouped: Record<string, Capture>,
+  fnNode: SyntaxNode,
+  {
+    parameterNames,
+    requiredParameterNames,
+    variadicParameter: parameter,
+    lambdaTailType,
+  }: KotlinArityMetadata,
+  lambdaFacts: KotlinLambdaFacts,
+): void {
+  if (parameterNames) {
+    grouped['@declaration.parameter-names'] = syntheticCapture(
+      '@declaration.parameter-names',
+      fnNode,
+      JSON.stringify(parameterNames),
+    );
+  }
+  if (requiredParameterNames) {
+    grouped['@declaration.required-parameter-names'] = syntheticCapture(
+      '@declaration.required-parameter-names',
+      fnNode,
+      JSON.stringify(requiredParameterNames),
+    );
+  }
+  const nameRange = grouped['@declaration.name']?.range;
+  if (lambdaTailType && nameRange) {
+    lambdaFacts.tails.push([declarationPosition(nameRange), lambdaTailType]);
+  }
+  if (!parameter) return;
+  grouped['@declaration.variadic-index'] = syntheticCapture(
+    '@declaration.variadic-index',
+    fnNode,
+    String(parameter.index),
+  );
+  grouped['@declaration.variadic-name'] = syntheticCapture(
+    '@declaration.variadic-name',
+    fnNode,
+    parameter.name,
+  );
+  if (parameter.requiredAfter) {
+    grouped['@declaration.required-after-vararg'] = syntheticCapture(
+      '@declaration.required-after-vararg',
+      fnNode,
+      JSON.stringify(parameter.requiredAfter),
+    );
+  }
+  if (parameter.trailingLambdaName) {
+    grouped['@declaration.trailing-lambda-name'] = syntheticCapture(
+      '@declaration.trailing-lambda-name',
+      fnNode,
+      parameter.trailingLambdaName,
+    );
   }
 }
 
-function extensionFreeCallFallback(
-  grouped: Record<string, Capture>,
-  groupedNodes: Record<string, SyntaxNode>,
-): CaptureMatch | null {
-  const member = grouped['@reference.call.member'];
-  const receiver = grouped['@reference.receiver'];
-  const name = grouped['@reference.name'];
-  if (member === undefined || receiver === undefined || name === undefined) return null;
-
-  // The `@reference.call.member` anchor IS the `call_expression`, and the
-  // `@reference.receiver` anchor IS the receiver node — both threaded from the
-  // query match (no per-match root walk).
-  const callNode = nodeIfType(groupedNodes['@reference.call.member'], 'call_expression');
-  if (callNode === null) return null;
-  const receiverNode = groupedNodes['@reference.receiver'];
-  if (receiverNode === undefined || !isLiteralReceiver(receiverNode)) return null;
-
-  const out: Record<string, Capture> = {
-    '@reference.call.free': syntheticCapture('@reference.call.free', callNode, callNode.text),
-    '@reference.name': syntheticCapture('@reference.name', callNode, name.text),
-  };
-  if (grouped['@reference.arity'] !== undefined)
-    out['@reference.arity'] = grouped['@reference.arity'];
-  if (grouped['@reference.parameter-types'] !== undefined) {
-    out['@reference.parameter-types'] = grouped['@reference.parameter-types'];
+function argumentLabel(arg: SyntaxNode): string | undefined {
+  if (arg.childCount < 3) return undefined;
+  let name: SyntaxNode | undefined;
+  for (const child of arg.children) {
+    if (child.type === '=') return name && canonicalName(name.text);
+    if (child.type === 'simple_identifier') name = child;
   }
-  return out;
+  return undefined;
+}
+
+function isScalarLiteralArgument(arg: SyntaxNode): boolean {
+  if (arg.type !== 'value_argument') return false;
+  let value = arg.lastNamedChild;
+  while (value?.isExtra) value = value.previousNamedSibling;
+  while (value?.type === 'parenthesized_expression') value = value.firstNamedChild;
+  if (value?.type === 'prefix_expression') {
+    const number = value.lastNamedChild;
+    return (
+      number !== null &&
+      ['integer_literal', 'long_literal', 'unsigned_literal', 'real_literal'].includes(number.type)
+    );
+  }
+  return (
+    value !== null &&
+    (value.type === 'null_literal' || value.type === 'unsigned_literal' || isLiteralReceiver(value))
+  );
+}
+
+function captureLambdaArgumentShape(
+  grouped: Record<string, Capture>,
+  call: SyntaxNode,
+  args: readonly SyntaxNode[],
+): void {
+  if (args.length === 1 && isScalarLiteralArgument(args[0])) {
+    grouped['@reference.single-scalar-literal'] = syntheticCapture(
+      '@reference.single-scalar-literal',
+      call,
+      'true',
+    );
+  }
+  if (args.at(-1)?.type === 'annotated_lambda') {
+    grouped['@reference.trailing-lambda'] = syntheticCapture(
+      '@reference.trailing-lambda',
+      call,
+      'true',
+    );
+  }
+}
+
+function captureNamedArguments(
+  grouped: Record<string, Capture>,
+  call: SyntaxNode,
+  args: readonly SyntaxNode[],
+  names: readonly string[],
+  positions: readonly number[],
+): void {
+  if (!names.length) return;
+  grouped['@reference.named-arguments'] = syntheticCapture(
+    '@reference.named-arguments',
+    call,
+    JSON.stringify(names),
+  );
+  const valueCount = args.length - Number(args.at(-1)?.type === 'annotated_lambda');
+  if (positions.length !== valueCount) {
+    grouped['@reference.named-argument-positions'] = syntheticCapture(
+      '@reference.named-argument-positions',
+      call,
+      JSON.stringify(positions),
+    );
+  }
+}
+
+function captureArgumentBinding(
+  grouped: Record<string, Capture>,
+  call: SyntaxNode,
+  args: readonly SyntaxNode[],
+): void {
+  captureLambdaArgumentShape(grouped, call, args);
+  let count = 0;
+  let firstPositional: number | undefined;
+  const names: string[] = [];
+  const namedArguments: string[] = [];
+  const positions: number[] = [];
+  for (const [index, arg] of args.entries()) {
+    if (arg.type !== 'value_argument') continue;
+    const parts = arg.namedChildren;
+    const label = argumentLabel(arg);
+    if (label) {
+      namedArguments.push(label);
+      positions.push(index);
+    }
+    if (!parts.some((part) => part.type === 'spread_expression')) continue;
+    count++;
+    if (label) names.push(label);
+    else firstPositional ??= index;
+  }
+  captureNamedArguments(grouped, call, args, namedArguments, positions);
+  if (count === 0) return;
+  grouped['@reference.spread-count'] = syntheticCapture(
+    '@reference.spread-count',
+    call,
+    String(count),
+  );
+  if (firstPositional !== undefined)
+    grouped['@reference.first-positional-spread'] = syntheticCapture(
+      '@reference.first-positional-spread',
+      call,
+      String(firstPositional),
+    );
+  if (names.length)
+    grouped['@reference.named-spreads'] = syntheticCapture(
+      '@reference.named-spreads',
+      call,
+      JSON.stringify(names),
+    );
 }
 
 function isLiteralReceiver(node: SyntaxNode): boolean {

@@ -11,7 +11,7 @@
  * This is a FORWARD-DRIFT guard: it locks in the current (verified-at-parity)
  * capture output as the baseline. It does not independently re-prove the
  * original legacy↔registry parity — that is established by
- * `test/integration/resolvers/swift.test.ts` (77/77 in both modes).
+ * `tools/compiler-conformance/swift/test/resolution/swift.test.ts`.
  *
  * Regenerate the golden intentionally with `UPDATE_GOLDEN=1` in the environment.
  *

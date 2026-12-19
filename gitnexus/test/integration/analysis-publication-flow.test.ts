@@ -4,7 +4,11 @@ import path from 'node:path';
 import { fork, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { continuePreparedAnalysis, runFullAnalysis } from '../../src/core/run-analyze.js';
+import {
+  continuePreparedAnalysis,
+  resolvePdgConfig,
+  runFullAnalysis,
+} from '../../src/core/run-analyze.js';
 import { verifyPublishedAnalysisGraph } from '../../src/core/analysis-graph-verification.js';
 import { resolveAnalysisResourceBudget } from '../../src/core/analysis-resource-budget.js';
 import { loadMeta, saveMeta } from '../../src/storage/repo-manager.js';
@@ -96,6 +100,47 @@ it('keeps automatic plain graph analysis on its existing publication path', asyn
   expect(beforeWork).not.toHaveBeenCalled();
   expect((await meta()).graphGeneration).toBeUndefined();
   await expect(fs.stat(path.join(slot, 'lbug'))).resolves.toBeDefined();
+}, 120_000);
+
+it('publishes process coverage under the graph generation it certifies', async () => {
+  await runFullAnalysis(repo, { ...options, pdg: true }, callbacks);
+  const indexed = await meta();
+  const generation = indexed.graphGeneration?.id;
+
+  expect(generation).toBeTruthy();
+  expect(indexed.processGraphGeneration?.id).toBe(generation);
+  expect(indexed.processDetection?.coverage?.generation).toBe(generation);
+  expect(indexed.pdg).toEqual(resolvePdgConfig({ pdg: true }));
+  expect(indexed.processDetection?.coverage?.effectiveLimits.maxProcessTraces).toBe(
+    indexed.processDetection?.coverage?.effectiveLimits.maxProcesses * 2,
+  );
+}, 120_000);
+
+it('retains process coverage when an empty commit reuses the derived graph', async () => {
+  await runFullAnalysis(repo, options, callbacks);
+  const first = await meta();
+  const firstCoverage = first.processDetection?.coverage;
+  if (!firstCoverage) throw new Error('Missing initial process coverage receipt');
+
+  execFileSync(
+    'git',
+    ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-qm', 'empty'],
+    { cwd: repo, stdio: 'pipe' },
+  );
+  const phases: string[] = [];
+  await runFullAnalysis(repo, options, {
+    onProgress: (phase) => phases.push(phase),
+  });
+
+  const indexed = await meta();
+  const generation = indexed.graphGeneration?.id;
+  expect(phases).not.toContain('communities');
+  expect(indexed.processGraphGeneration?.id).toBe(generation);
+  expect(indexed.processDetection?.coverage?.generation).toBe(generation);
+  expect(indexed.processDetection?.coverage?.truncation).toEqual(firstCoverage.truncation);
+  expect(indexed.processDetection?.coverage?.effectiveLimits).toEqual(
+    firstCoverage.effectiveLimits,
+  );
 }, 120_000);
 
 it('does not return up to date past an embedding checkpoint it will not resume', async () => {

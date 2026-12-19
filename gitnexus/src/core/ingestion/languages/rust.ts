@@ -17,6 +17,7 @@ import { defineLanguage } from '../language-provider.js';
 import { assertCloneable } from '../workers/clone-safety.js';
 import { createLeadingDocDescriptionExtractor, type SyntaxNode } from '../utils/ast-helpers.js';
 import { typeConfig as rustConfig } from '../type-extractors/rust.js';
+import { specializedTraitReceiver } from './rust/receiver-binding.js';
 import { rustExportChecker } from '../export-detection.js';
 import { RUST_QUERIES } from '../tree-sitter-queries.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
@@ -28,7 +29,10 @@ import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { rustVariableConfig } from '../variable-extractors/configs/rust.js';
 import { createCallExtractor } from '../call-extractors/generic.js';
 import { rustCallConfig } from '../call-extractors/configs/rust.js';
+import { macroArgumentRange } from './rust/macro-argument-calls.js';
 import { createRustCfgVisitor } from '../cfg/visitors/rust.js';
+import { extractAxumRoutes } from './rust/axum.js';
+import { isRustResolutionConfigFile } from './rust/resolution-config-files.js';
 import {
   emitRustScopeCaptures,
   collectRustCaptureSideChannel,
@@ -130,6 +134,7 @@ export const rustProvider = defineLanguage({
   rename: rustRenameProvider,
   id: SupportedLanguages.Rust,
   extensions: ['.rs'],
+  isResolutionConfigFile: isRustResolutionConfigFile,
   entryPointPatterns: [/^(get|post|put|delete)_handler$/i, /^handle_/, /^new$/, /^run$/, /^spawn/],
   astFrameworkPatterns: [
     {
@@ -173,6 +178,9 @@ export const rustProvider = defineLanguage({
   mroStrategy: 'qualified-syntax',
   callExtractor: createCallExtractor(rustCallConfig),
   fieldExtractor: createFieldExtractor(rustFieldConfig),
+  // Otherwise the container fallback can fold the implementation into
+  // the trait signature when its target is not a plain identifier.
+  resolveContainerTypeOwner: (node) => (specializedTraitReceiver(node) ? false : null),
   methodExtractor: createMethodExtractor({
     ...rustMethodConfig,
     extractFunctionName: rustExtractFunctionName,
@@ -190,7 +198,7 @@ export const rustProvider = defineLanguage({
   // ── RFC #909 Ring 3: scope-based resolution hooks ──────────
   emitScopeCaptures: emitRustScopeCaptures,
   collectCaptureSideChannel: (filePath) => assertCloneable(collectRustCaptureSideChannel(filePath)),
-  cfgVisitor: createRustCfgVisitor(),
+  cfgVisitor: createRustCfgVisitor(macroArgumentRange),
   interpretImport: interpretRustImport,
   // `use` is a compile-time path alias, not a statement that runs. Writing one
   // inside a function body — `fn f() { use crate::m::X; }`, which is legal —
@@ -214,4 +222,14 @@ export const rustProvider = defineLanguage({
   importOwningScope: rustImportOwningScope,
   receiverBinding: rustReceiverBinding,
   arityCompatibility: rustArityCompatibility,
+  extractDecoratorRoutes: (tree, filePath, lineOffset) => {
+    return extractAxumRoutes(tree.rootNode).map((route) => ({
+      filePath,
+      routePath: route.routePath,
+      decoratorName: 'route',
+      httpMethod: undefined,
+      lineNumber: route.lineNumber + lineOffset,
+      source: 'rust-axum-route',
+    }));
+  },
 });

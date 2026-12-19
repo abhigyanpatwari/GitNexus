@@ -6,6 +6,7 @@ import { LBUG_QUERY_BATCH_SIZE } from '../../src/core/lbug/query-batch.js';
 import { runFullAnalysis } from '../../src/core/run-analyze.js';
 import { getStoragePaths } from '../../src/storage/repo-manager.js';
 import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
+import { createIsolatedAnalysisRepo } from '../helpers/incremental-test-repo.js';
 import { createTempDir } from '../helpers/test-db.js';
 
 async function readFetchState(repo: string) {
@@ -33,13 +34,7 @@ it.each([
     const temp = await createTempDir();
     const deletedFiles = vi.spyOn(lbugAdapter, 'deleteNodesForFiles');
     try {
-      const root = await fs.realpath(temp.dbPath);
-      const repo = path.join(root, 'repo');
-      await fs.mkdir(repo);
-      vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
-      vi.stubEnv('GITNEXUS_STORAGE_PATH', undefined);
-      vi.stubEnv('GITNEXUS_STORAGE_ROOT', undefined);
-      vi.stubEnv('GITNEXUS_SHARED_STORE', 'off');
+      const repo = await createIsolatedAnalysisRepo(temp.dbPath, vi.stubEnv);
 
       const write = (file: string, source: string) => fs.writeFile(path.join(repo, file), source);
       const route = (url: string) =>

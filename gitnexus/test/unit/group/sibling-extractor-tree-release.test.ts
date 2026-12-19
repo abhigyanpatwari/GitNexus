@@ -62,7 +62,7 @@ describe('sibling extractors release trees as they parse', () => {
 
     await countingTurns(() => make().extract(null, tmpDir, makeRepo(tmpDir)));
 
-    expect(turnProbe.parseTurns.length).toBe(FILES);
+    expect(turnProbe.parseTurns).toHaveLength(FILES);
     expect(maxParsesPerTurn()).toBeLessThanOrEqual(PARSES_PER_RELEASE);
   });
 });

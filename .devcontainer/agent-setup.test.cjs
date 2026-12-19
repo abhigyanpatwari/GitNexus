@@ -100,6 +100,23 @@ test('a notify array spread over several lines is removed whole', () => {
   assert.deepEqual(cleanCodexConfig(text), { text: 'model = "x"\n', removed: ['notify'] });
 });
 
+test('notify ignores quoted brackets, escaped quotes and comments before the next table', () => {
+  const keep = 'model = "x"\n[[hooks]] # kept\ncommand = "npx"\n';
+  const text =
+    String.raw`notify = [
+  "C:\\tools\\notify.exe",
+  "a \"quoted\" ]", # ]
+  '[done]',
+]
+` + keep;
+  assert.deepEqual(cleanCodexConfig(text), { text: keep, removed: ['notify'] });
+});
+
+test('a long unfinished bracket sequence stays in the TOML preamble', () => {
+  const text = '['.repeat(32_768) + '\n';
+  assert.deepEqual(cleanCodexConfig(text), { text, removed: [] });
+});
+
 test('a comment after a table header or a value does not hide a host-only entry', () => {
   const text = [
     'model = "x"',
@@ -123,6 +140,19 @@ test('a comment after a table header or a value does not hide a host-only entry'
 test('a line that opens with a bracket but is no table header stays where it is', () => {
   const text = 'args = [\n  ["a", "b"],\n]\n\n[tui]\nx = 1\n';
   assert.deepEqual(cleanCodexConfig(text), { text, removed: [] });
+});
+
+test('only exact TOML assignment keys count, including when a value contains equals signs', () => {
+  const keep = '[mcp_servers.keep]\ncommand_line = "C:/tools/x"\ncommand = "x=y"\n';
+  const drop = '[mcp_servers.drop]\ncommand\t= "C:/tools/x=y"\n';
+  assert.deepEqual(cleanCodexConfig(keep + drop), {
+    text: keep.trimEnd(),
+    removed: ['mcp_servers.drop'],
+  });
+  const config = 'sandbox_mode_hint = true\napproval_policy\t= "never"\n';
+  const result = withSandboxDefaults(config, false);
+  assert.match(result, /^sandbox_mode = /m);
+  assert.equal(result.match(/^approval_policy\s*=/gm)?.length, 1);
 });
 
 test('sandbox defaults are added only where the sandbox cannot start and none is chosen', () => {
@@ -242,7 +272,7 @@ test('Claude MCP servers started by a Windows executable are removed, others kep
 });
 
 test('the mod folder joins the plugin folders once and keeps the ones already there', () => {
-  const dir = '/home/node/.claude/mods/side-panels';
+  const dir = path.join('/home/node', '.claude', 'mods', 'side-panels');
   assert.equal(withPluginDir({ model: 'm' }, dir).env.CLAUDE_CODE_PLUGIN_DIRS, dir);
 
   const other = { env: { CLAUDE_CODE_PLUGIN_DIRS: '/opt/mine', DEBUG: '1' } };

@@ -66,7 +66,17 @@ export function csharpArraySuffix(type: string): { element: string; ranks: strin
   return { element: type.slice(0, end), ranks };
 }
 
-export const csharpParameterMode = /^(?:ref|out|in|this)\s+/u;
+export const csharpParameterMode = /^(?:ref(?:\s+readonly)?|out|in|this)\s+/u;
+
+/** For overload checks, a ref readonly parameter accepts the same passing
+ * modes as in. Keep the full written mode in the declaration's graph ID. */
+export function csharpPassingMode(text: string) {
+  const prefix = csharpParameterMode.exec(text)?.[0] ?? '';
+  return {
+    spelling: text.slice(prefix.length),
+    mode: prefix.includes('readonly') ? 'in' : prefix.trim() || undefined,
+  };
+}
 
 interface TupleElements {
   visit(label: string | undefined, offset: number, length: number): void;
@@ -88,7 +98,7 @@ function tupleElementLabel(argument: string): RegExpExecArray | null {
   return label;
 }
 
-type ResolveName = (name: string, arity: number) => NominalName | undefined;
+type ResolveName = (name: string, arity: number, argumentList?: string) => NominalName | undefined;
 
 interface TypeInfo {
   value?: boolean;
@@ -182,7 +192,7 @@ class CsharpTypeRenderer {
     const args = nominal.argumentList ? completeArguments(nominal.argumentList) : undefined;
     if (nominal.argumentList && !args) return undefined;
     const { resolveName } = this;
-    const name = resolveName(nominal.name, args?.length ?? 0);
+    const name = resolveName(nominal.name, args?.length ?? 0, nominal.argumentList);
     if (!name) return undefined;
     const annotated = nominal.nullable && !name.reference;
     if (info) info.value = !annotated && name.reference === false;
@@ -264,4 +274,11 @@ export function renderCsharpHeritageType(
   tupleElements?: TupleElements,
 ): string | undefined {
   return new CsharpTypeRenderer(resolveName, preserveRankBoundaries, tupleElements).render(type);
+}
+
+/** Tuple element labels do not contribute to the constructed type's identity. */
+export function csharpTupleElementTypes(type: string): readonly string[] | undefined {
+  if (!type.startsWith('(') || !type.endsWith(')')) return undefined;
+  const shape = renderCsharpHeritageType(type, undefined, false, { omitLabels: true, visit() {} });
+  return shape ? typeApplicationArguments('<' + shape.slice(1, -1) + '>') : undefined;
 }

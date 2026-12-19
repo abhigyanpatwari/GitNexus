@@ -116,7 +116,7 @@ export function throughParameter() { return invoke(calc\u0075late); }
 );
 
 it.each(cases)(
-  'preserves raw %s member keys and canonicalizes only lexical receiver bases',
+  'preserves raw %s member keys and canonicalizes lexical receiver and index names',
   (language, directory, file) => {
     const resolver = SCOPE_RESOLVERS.get(language)!;
     const content = fs.readFileSync(
@@ -131,14 +131,15 @@ it.each(cases)(
       (site) => site.kind === 'call' && site.explicitReceiver?.name.includes('worker'),
     )!;
     expect(member).toBeDefined();
-    const chain = `2|${member.explicitReceiver!.name}|c${member.name}|i`;
+    const escaped = member.explicitReceiver.name;
+    const chain = `3|${escaped}|c${member.name}|ib${escaped}`;
     const withChain = { ...parsed, referenceSites: [{ ...member, receiverChain: chain }] };
     const workspace = [withChain];
     resolver.populateWorkspaceReferences!(workspace, { fileContents: new Map() });
     const normalized = workspace[0].referenceSites[0];
     expect(normalized.name).toBe(member.name);
     expect(normalized.explicitReceiver?.name).toBe('worker');
-    expect(normalized.receiverChain).toBe(`2|worker|c${member.name}|i`);
+    expect(normalized.receiverChain).toBe(`3|worker|c${member.name}|ibworker`);
     expect(normalized.atRange).toBe(member.atRange);
     expect(withChain.referenceSites[0].receiverChain).toBe(chain);
     resolver.populateWorkspaceReferences!(workspace, { fileContents: new Map() });

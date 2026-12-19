@@ -43,6 +43,10 @@ import {
 } from './analyze-write-preflight.js';
 export { pdgModeMismatch, resolvePdgConfig };
 import { PDG_EDGE_TYPES } from './lbug/pdg-emit-sink.js';
+import {
+  propertyDispatchBudget,
+  propertyDispatchBudgetMismatch,
+} from './ingestion/scope-resolution/property-dispatch-budget.js';
 import path from 'path';
 import fs from 'fs/promises';
 import { constants as fsConstants, existsSync } from 'node:fs';
@@ -269,6 +273,7 @@ import {
 import {
   formatInvalidProcessDetectionOverride,
   processDetectionBudgetMismatch,
+  processDetectionCoverageStatus,
   resolveProcessDetectionBudget,
   toProcessDetectionStamp,
   uncertifyProcessDetectionStamp,
@@ -2845,6 +2850,15 @@ async function runFullAnalysisInner(
     });
   }
 
+  // A budget flip changes CALLS for unchanged files too. Rebuild before the
+  // same-commit fast path, retaining parse caches whose extraction is unchanged.
+  if (existingMeta && propertyDispatchBudgetMismatch(existingMeta.propertyDispatchBudget)) {
+    addGateReason({
+      key: 'property-dispatch-budget',
+      text: 'property dispatch budget changed — rebuilding CALLS to match the effective setting.',
+    });
+  }
+
   // Analyzer provenance is part of freshness, not merely diagnostics. A
   // same-commit fast path must not preserve metadata produced by an older,
   // malformed, or dependency/native-different runner. Force a real rebuild so
@@ -3021,10 +3035,15 @@ async function runFullAnalysisInner(
       log(formatInvalidProcessDetectionOverride(knob, raw));
     },
   );
-  const processDetectionMismatch = processDetectionBudgetMismatch(
-    existingMeta?.processDetection,
-    processDetectionBudget,
-  );
+  const processCoverage = processDetectionCoverageStatus({
+    processDetection: existingMeta?.processDetection,
+    processGraphGeneration: existingMeta?.processGraphGeneration,
+    graphGeneration: existingMeta?.graphGeneration,
+    analysisInProgress: Boolean(existingMeta?.incrementalInProgress),
+  });
+  const processDetectionMismatch =
+    processCoverage.status === 'unknown' ||
+    processDetectionBudgetMismatch(existingMeta?.processDetection, processDetectionBudget);
 
   // A shared-store slot (#3352) can record HEAD with no graph behind it: a
   // publish interrupted between its renames, or a commit graph reclaimed from
@@ -4157,11 +4176,19 @@ async function runFullAnalysisInner(
     // every group member a rewrite candidate when one member changes. The row
     // digests are what let an unchanged member whose rows are identical in the
     // new graph stay out of the write set. Repositories with no group skip this.
-    const { collectResolutionGroupFiles, hasResolutionGroups } =
-      await import('./incremental/resolution-groups.js');
-    const currentRowDigests = hasResolutionGroups(allFilePaths)
-      ? computeFileRowDigests(pipelineResult.graph)
-      : undefined;
+    // Once an index has recorded digests, keep computing them: removing the
+    // last group member or resolution config would otherwise compare every
+    // candidate against nothing and discard the baseline a later restore needs.
+    const {
+      collectResolutionConfigReadFiles,
+      collectResolutionConfigReads,
+      collectResolutionGroupFiles,
+      hasResolutionGroups,
+    } = await import('./incremental/resolution-groups.js');
+    const currentRowDigests =
+      hasResolutionGroups(allFilePaths) || existingMeta?.fileRowDigests !== undefined
+        ? computeFileRowDigests(pipelineResult.graph)
+        : undefined;
     // The files whose rows a surgical write replaces; undefined on any run that
     // writes the whole graph.
     let surgicalWriteSet: ReadonlySet<string> | undefined;
@@ -4204,10 +4231,12 @@ async function runFullAnalysisInner(
       // a rewrite: the second walk below adds a candidate only when its rows
       // in the new graph differ from the rows recorded for it.
       const rewriteCandidates = new Set<string>();
-      for (const filePath of collectResolutionGroupFiles(
-        [...hashDiff.toWrite, ...hashDiff.deleted],
-        allFilePaths,
-      )) {
+      const changedConfigurationFiles = [...hashDiff.toWrite, ...hashDiff.deleted];
+      const configReads = await collectResolutionConfigReads(repoPath, changedConfigurationFiles);
+      for (const filePath of [
+        ...collectResolutionGroupFiles(changedConfigurationFiles, allFilePaths),
+        ...collectResolutionConfigReadFiles(changedConfigurationFiles, allFilePaths, configReads),
+      ]) {
         if (!writableFiles.has(filePath)) rewriteCandidates.add(filePath);
       }
       const dirtyStartedAt = existingMeta!.incrementalInProgress?.startedAt ?? Date.now();
@@ -5987,6 +6016,27 @@ async function runFullAnalysisInner(
     );
     logNameFallbackSummary(nameFallbackSummary);
 
+    const processDetection = toProcessDetectionStamp(processDetectionBudget);
+    if (pipelineResult.processResult) {
+      processDetection.coverage = {
+        version: 1,
+        generation: randomUUID().replaceAll('-', ''),
+        truncation: pipelineResult.processResult.stats.truncation,
+        effectiveLimits: pipelineResult.processResult.effectiveLimits,
+      };
+    } else if (
+      preserveDerivedLayer &&
+      existingMeta?.processDetection?.coverage &&
+      existingMeta.processGraphGeneration?.id
+    ) {
+      processDetection.coverage = {
+        ...existingMeta.processDetection.coverage,
+        generation: existingMeta.processGraphGeneration.id,
+      };
+    } else {
+      processDetection.uncertified = true;
+    }
+
     // Annotated so the capabilities stamp below is compile-checked against
     // RepoMeta's status unions (tri-review 4669518496 P1/U3) — an unannotated
     // literal widens the vectorSearch.status ternary to `string` and the
@@ -6009,6 +6059,7 @@ async function runFullAnalysisInner(
       contentRetentionSchemaVersion: CONTENT_RETENTION_SCHEMA_VERSION,
       ftsProfile,
       runnerIdentity,
+      propertyDispatchBudget: propertyDispatchBudget(),
       // Persist only normalized repo-relative exclusions, never absolute paths
       // or payloads. Keep them after runtime enrichment is disabled so a later
       // ordinary scan cannot rediscover an unchanged snapshot as source/FTS.
@@ -6171,7 +6222,8 @@ async function runFullAnalysisInner(
       ...(pipelineResult.fileParseContexts?.size
         ? { fileParseContexts: Object.fromEntries(pipelineResult.fileParseContexts) }
         : {}),
-      // Recorded only where a resolution group exists. A file's entry moves
+      // Recorded where a resolution group or resolution config exists, and
+      // kept once recorded (see currentRowDigests). A file's entry moves
       // to its new digest only when this run wrote that file's rows.
       fileRowDigests:
         currentRowDigests === undefined
@@ -6215,7 +6267,10 @@ async function runFullAnalysisInner(
       // stamp after an on→off flip; the next pdgModeMismatch then compares
       // off==off and incremental eligibility is restored.
       pdg: resolvePdgConfig(options),
-      processDetection: toProcessDetectionStamp(processDetectionBudget),
+      processGraphGeneration: processDetection.coverage
+        ? { version: 1, id: processDetection.coverage.generation }
+        : undefined,
+      processDetection,
     };
     // Re-resolve at the commit boundary. Long analyses can overlap an npm
     // upgrade, rebuilt dist tree, or native dependency replacement; stamping
@@ -6393,6 +6448,16 @@ async function runFullAnalysisInner(
         )
       : false;
     if (!options.graphPublication && useAtomicSwap && builtDbExists) {
+      const liveMeta = (await loadMeta(metaDir)) ?? existingMeta;
+      if (liveMeta) {
+        // The new graph is not metadata-certified until the later save. If a
+        // reader or crash lands between the swap and that save, it must not
+        // reuse counters from the previous graph generation.
+        await saveMeta(metaDir, {
+          ...liveMeta,
+          processDetection: uncertifyProcessDetectionStamp(liveMeta.processDetection),
+        });
+      }
       await assertLbugPublicationReady(buildPath);
       const releaseInitLock = await acquireInitLock(lbugPath);
       try {
