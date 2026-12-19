@@ -24,6 +24,7 @@
  */
 
 import { GroupNotFoundError, loadGroupConfig } from './config-parser.js';
+import { reportCaughtFault } from '../fault-class.js';
 import { getGroupDir } from './storage.js';
 import {
   bridgeProvenanceUnknown,
@@ -538,10 +539,13 @@ async function resolveAcrossMembers(
         if (!resolveSymbol) return null;
         try {
           return { member, outcome: await resolveSymbol(member.handle, query) };
-        } catch {
+        } catch (err) {
           // A throw means the member's DB could not be queried — NOT that the
           // symbol is absent. Record it so a not_found can be flagged as
-          // possibly-incomplete rather than asserting the symbol does not exist.
+          // possibly-incomplete rather than asserting the symbol does not exist,
+          // and report it like an unreachable member: a later error result ran
+          // on incomplete group data.
+          reportCaughtFault(err);
           return { member, failed: true };
         }
       },
@@ -758,6 +762,7 @@ export async function runGroupTrace(
   try {
     config = await loadGroupConfig(groupDir);
   } catch (e) {
+    reportCaughtFault(e);
     if (e instanceof GroupNotFoundError) {
       return {
         status: 'error',
@@ -786,7 +791,8 @@ export async function runGroupTrace(
         try {
           const handle = await deps.port.resolveRepo(registryName);
           return { repoPath, registryName, handle };
-        } catch {
+        } catch (err) {
+          reportCaughtFault(err);
           return { repoPath, failed: true };
         }
       },
@@ -798,6 +804,11 @@ export async function runGroupTrace(
     if ('failed' in m) unreachableMembers.push(m.repoPath);
     else members.push(m);
   }
+  // Every failure was reported as it was caught, as `resolveGroupRepo` does, so
+  // a server fault wins whatever order the members failed in. The result
+  // carries it whether it ends in an error or not, since the trace ran on
+  // incomplete group data; a member the registry does not list reports client,
+  // which flags only an error result.
   if (members.length === 0) {
     return {
       status: 'error',

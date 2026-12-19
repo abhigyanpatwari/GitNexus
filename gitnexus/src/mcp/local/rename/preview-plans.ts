@@ -10,6 +10,8 @@ import {
   type RenameSymbol,
 } from 'gitnexus-shared';
 import { walkRepositoryPaths } from '../../../core/ingestion/filesystem-walker.js';
+import { markFault } from '../../../core/fault-class.js';
+import { missingUnderLiveRoot, rethrowVanishedSource } from '../path-fault.js';
 import { validateRenameResolution, type RenameResolutionVersion } from './resolution-version.js';
 
 const MAX_BYTES = 64 * 1024 * 1024;
@@ -92,6 +94,24 @@ function graphVersion(nodes: readonly GraphNode[], references: readonly string[]
   }
   digest.update(JSON.stringify([...references].sort()));
   return digest.digest('hex');
+}
+
+/** The failure for a source that changed, moved or vanished after the preview. */
+const sourceChanged = (root: string, file: string): RenameFailure =>
+  new RenameFailure(
+    'source_changed',
+    `Source contents or target changed after preview: ${path.relative(root, file)}. Review a fresh preview.`,
+  );
+
+/**
+ * A source missing when the preview is applied: the working copy changed, the
+ * caller's, while the repository root is still a directory; with the root gone
+ * or no longer a directory, the same failure is the server's.
+ */
+async function vanishedSource(root: string, file: string, error: unknown): Promise<never> {
+  const failure = sourceChanged(root, file);
+  if (!(await missingUnderLiveRoot(error, root))) markFault(failure, 'server');
+  throw failure;
 }
 
 /** Process-local capabilities: no caller-provided edit payload is ever trusted. */
@@ -225,13 +245,12 @@ export class RenamePreviewPlans {
         const current = await readRenameSourceVersion(file);
         if (current.real === version.real && current.hash === version.hash) continue;
       } catch (error) {
+        // A source replaced by a directory keeps its own error, as the caller's.
         if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? ''))
-          throw error;
+          return rethrowVanishedSource(root)(error);
+        return vanishedSource(root, file, error);
       }
-      throw new RenameFailure(
-        'source_changed',
-        `Source contents or target changed after preview: ${path.relative(root, file)}. Review a fresh preview.`,
-      );
+      throw sourceChanged(root, file);
     }
     await validateRenameResolution(preview.plan.resolution);
     return preview.plan;

@@ -9,6 +9,7 @@ import type lbug from '@ladybugdb/core';
 import { logger } from '../logger.js';
 import { effectiveRamBytes } from '../ingestion/utils/effective-ram.js';
 import { QUERY_MAX_RSS_ENV, resolveQueryRssBudgetBytes } from './query-memory-guard.js';
+import { STORAGE_VERSION_MISMATCH_RE, WAL_CORRUPTION_RE } from './engine-exception.js';
 
 // ─── Windows non-ASCII path workaround (#1811) ───────────────────────────────
 //
@@ -911,9 +912,6 @@ export const pastEofReadRemedy = (message: string, mode: StagedBuildMode): strin
   );
 };
 
-/** Matches WAL corruption errors from the LadybugDB engine. */
-const WAL_CORRUPTION_RE = /corrupt(ed)?\s+wal|invalid\s+wal\s+record|wal.*corrupt|checksum.*wal/i;
-
 export const WAL_RECOVERY_SUGGESTION =
   'WAL corruption detected. Run `gitnexus analyze --force` to rebuild the index.';
 
@@ -922,14 +920,6 @@ export function isWalCorruptionError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return WAL_CORRUPTION_RE.test(msg);
 }
-
-/** Matches a LadybugDB storage-version mismatch: the on-disk file was
- *  written by a different @ladybugdb/core build (a different storage
- *  version) than the one currently installed — e.g. an index built by a
- *  newer engine, opened after downgrading the pinned dependency. Example:
- *  "Runtime exception: Trying to read a database file with a different
- *  version. Database file version: 43, Current build storage version: 42" */
-const STORAGE_VERSION_MISMATCH_RE = /database file with a different version/i;
 
 export const STORAGE_VERSION_MISMATCH_SUGGESTION =
   'This index was written by a different @ladybugdb/core build (a different storage version) than the one currently installed. Run `gitnexus analyze --force` on this repo to rebuild it with the current engine.';

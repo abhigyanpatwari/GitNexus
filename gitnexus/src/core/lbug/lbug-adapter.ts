@@ -13,6 +13,7 @@ import { escapeCypherString } from 'gitnexus-shared';
 import { GLOBAL_NAME_FALLBACK_REASON, MODULE_MEMBERSHIP_REASON } from '../graph/edge-reasons.js';
 import { withConnLock } from './conn-lock.js';
 import { isWalDriverActive } from './wal-driver-state.js';
+import { FTS_INCONSISTENCY_SIGNATURE } from './engine-exception.js';
 import { KnowledgeGraph } from '../graph/types.js';
 import { loadMeta, type ContentRetention } from '../../storage/repo-meta.js';
 import { allowsFtsCrashWalPark, hasRecoveredInPlaceFtsAbort } from '../search/fts-crash-marker.js';
@@ -1173,8 +1174,6 @@ const throwIfBufferPoolExhausted = (error: unknown, context?: string): void => {
   const remedy = bufferPoolExhaustionRemedy(message);
   if (remedy) throw new Error(`${context ?? message} ${remedy}`, { cause: error });
 };
-
-const FTS_INCONSISTENCY_SIGNATURE = /^Runtime exception: FTS index '[^']+' is inconsistent:/;
 
 const throwIfFtsIndexInconsistent = (error: unknown, context?: string): void => {
   const message = error instanceof Error ? error.message : String(error);

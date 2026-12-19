@@ -52,6 +52,8 @@ import {
   type RenameSymbol,
   type OccurrenceEdit,
 } from './rename-plan.js';
+import { markFault } from '../../../core/fault-class.js';
+import { rethrowVanishedSource } from '../path-fault.js';
 import { renameResolutionVersion, type RenameResolutionVersion } from './resolution-version.js';
 
 interface GraphRenamePlan extends RenamePlan {
@@ -122,8 +124,8 @@ export async function planGraphRename(
     const existing = contents.get(filePath);
     if (existing !== undefined) return existing;
     const absolute = repositoryPath(repoPath, filePath);
-    repositoryPath(root, await fs.realpath(absolute));
-    const bytes = await fs.readFile(absolute);
+    repositoryPath(root, await fs.realpath(absolute).catch(rethrowVanishedSource(repoPath)));
+    const bytes = await fs.readFile(absolute).catch(rethrowVanishedSource(repoPath));
     const content = bytes.toString('utf8');
     if (!Buffer.from(content, 'utf8').equals(bytes)) {
       throw new RenameFailure(
@@ -387,16 +389,20 @@ export async function planGraphRename(
           });
     if (isIssue(replacementResult)) reject(replacementResult);
     for (const replacement of replacementResult as readonly RenameReplacement[]) {
+      // A provider that breaks its own span contract is the server's, whatever the code.
       if (
         replacement.start < 0 ||
         replacement.length <= 0 ||
         source.content.slice(replacement.start, replacement.start + replacement.length) !==
           replacement.oldText
       )
-        throw new RenameFailure(
-          'unsupported_occurrence',
-          `The provider returned an invalid source span in ${source.path}.`,
-          'unsupported',
+        throw markFault(
+          new RenameFailure(
+            'unsupported_occurrence',
+            `The provider returned an invalid source span in ${source.path}.`,
+            'unsupported',
+          ),
+          'server',
         );
       const edit: OccurrenceEdit = {
         file_path: source.path,
@@ -408,10 +414,13 @@ export async function planGraphRename(
       const id = `${source.path}:${edit.start}:${edit.length}`;
       const previous = edits.get(id);
       if (previous && previous.new_text !== edit.new_text) {
-        throw new RenameFailure(
-          'unsupported_occurrence',
-          'Two symbol identities require incompatible source rewrites.',
-          'unsupported',
+        throw markFault(
+          new RenameFailure(
+            'unsupported_occurrence',
+            'Two symbol identities require incompatible source rewrites.',
+            'unsupported',
+          ),
+          'server',
         );
       }
       edits.set(id, edit);
@@ -595,10 +604,13 @@ export async function planGraphRename(
       group.length &&
       group[group.length - 1]!.start + group[group.length - 1]!.length > edit.start
     ) {
-      throw new RenameFailure(
-        'unsupported_occurrence',
-        'Provider source rewrites overlap.',
-        'unsupported',
+      throw markFault(
+        new RenameFailure(
+          'unsupported_occurrence',
+          'Provider source rewrites overlap.',
+          'unsupported',
+        ),
+        'server',
       );
     }
     group.push(edit);
@@ -658,7 +670,7 @@ export async function planGraphRename(
       replacement && updatedSource && familyIds.has(original!.nodeId)
         ? (
             occurrenceIndex(updatedSource).byDefinitionId.get(replacement.nodeId) ??
-            occurrenceAt(updatedSource, replacement.nameRange)
+            rewrittenOccurrenceAt(updatedSource, replacement.nameRange)
           ).name
         : node.properties.name;
     return replacement
@@ -912,6 +924,19 @@ function occurrenceAt(source: RenameSource, range: Range | undefined): RenameOcc
     );
   }
   return matches[0]!;
+}
+
+/**
+ * `occurrenceAt` in a source this plan rewrote. The rename produced that name,
+ * so a provider that cannot find it there is the planner's or the provider's
+ * failure, not the code's.
+ */
+function rewrittenOccurrenceAt(source: RenameSource, range: Range | undefined): RenameOccurrence {
+  try {
+    return occurrenceAt(source, range);
+  } catch (error) {
+    throw markFault(error, 'server');
+  }
 }
 
 /** Edits of one file with the cumulative length change before each, so a
