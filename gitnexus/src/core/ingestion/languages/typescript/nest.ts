@@ -113,7 +113,7 @@ import type {
 import { isDev } from '../../utils/env.js';
 import { logger } from '../../../logger.js';
 
-function standaloneScopes(tree: Parser.Tree, filePath: string) {
+function standaloneScopes(tree: Parser.Tree, filePath: string, withImports = false) {
   const source = tree.rootNode.text;
   const scriptLanguage = tsCachedTreeMatchesGrammar(tree, 'file.tsx') ? 'tsx' : 'ts';
   const captures = jsCachedTreeMatchesGrammar(tree)
@@ -121,7 +121,11 @@ function standaloneScopes(tree: Parser.Tree, filePath: string) {
     : emitTsScopeCaptures(source, filePath, tree, { scriptLanguage });
   // The JS/TS captures already carry the declaring scope and name space of
   // each runtime name claim. This lookup needs no type or call interpretation.
-  return extractScopes(captures, filePath, {});
+  return extractScopes(
+    captures,
+    filePath,
+    withImports ? { interpretImport: interpretTsImport } : {},
+  );
 }
 
 function standaloneOwnership(tree: Parser.Tree, filePath: string): LexicalBindings['ownership'] {
@@ -219,36 +223,37 @@ interface DecoratorImports {
   names: Map<string, string | null>;
   /** Local names of a `Version` from another module, which may re-export Nest's. */
   otherVersions: Set<string>;
-  /** Local names of runtime namespace imports of `@nestjs/common` (`import * as N`). */
-  namespaces: Set<string>;
+  /** Runtime namespace imports by local name, including module-level `require` bindings. */
+  namespaces: Map<string, string>;
   hasController: boolean;
   hasMethod: boolean;
 }
 
 const decoratorImportsByTree = new WeakMap<Parser.Tree, DecoratorImports>();
 
-/** The bindings URI versioning reads: a `Version` of another module, a namespace of Nest's. */
+/** Record named and namespace imports that can supply version decorators. */
 function recordVersionBinding(
   imports: DecoratorImports,
   local: string,
-  binding: { name: string; nest: boolean; runtimeNest: boolean; namespace: boolean },
+  binding: { name: string; source: string | null; namespace: boolean },
 ): void {
-  if (!binding.nest && binding.name === 'Version') imports.otherVersions.add(local);
-  if (binding.runtimeNest && binding.namespace) imports.namespaces.add(local);
+  if (binding.source !== '@nestjs/common' && binding.name === 'Version')
+    imports.otherVersions.add(local);
+  if (binding.namespace && binding.source) imports.namespaces.set(local, binding.source);
 }
 
 function collectDecoratorImports(statement: Parser.SyntaxNode, imports: DecoratorImports) {
   if (!DECORATOR_IMPORT_HINT.test(statement.text) && !NAMESPACE_IMPORT_HINT.test(statement.text))
     return;
   const target = statement.childForFieldName('source');
-  const nest = target !== null && plainString(target) === '@nestjs/common';
+  const source = target && plainString(target);
   for (const capture of splitImportStatement(statement)) {
     const entry = interpretTsImport(capture);
     // A side-effect import has no binding; default and namespace bindings have
     // no Nest decorator export under their local name.
     if (!entry || !('importedName' in entry)) continue;
     const name = entry.importedName;
-    const runtimeNest = nest && !entry.typeOnly;
+    const runtimeNest = source === '@nestjs/common' && !entry.typeOnly;
     const controller = runtimeNest && name === 'Controller';
     const method = runtimeNest && NEST_METHOD_DECORATORS.has(name);
     const version = runtimeNest && VERSION_EXPORTS.has(name);
@@ -256,12 +261,24 @@ function collectDecoratorImports(statement: Parser.SyntaxNode, imports: Decorato
     imports.names.set(local, controller || method || version ? name : null);
     recordVersionBinding(imports, local, {
       name,
-      nest,
-      runtimeNest,
-      namespace: entry.kind === 'namespace',
+      source,
+      namespace: entry.kind === 'namespace' && !entry.typeOnly,
     });
     imports.hasController ||= controller;
     imports.hasMethod ||= method;
+  }
+}
+
+/** The provider also recognizes `const N = require(...)` and `import N = require(...)`. */
+function collectRequiredNamespaces(tree: Parser.Tree, filePath: string, imports: DecoratorImports) {
+  try {
+    const { parsedImports, moduleScope } = standaloneScopes(tree, filePath, true);
+    const topLevel = parsedImports.filter((entry) => entry.declaredAtScope === moduleScope);
+    for (const [name, source] of importedNamespaces(topLevel)) {
+      if (source) imports.namespaces.set(canonicalTypeScriptName(name), source);
+    }
+  } catch {
+    // An incomplete scope tree cannot establish loader bindings. ESM imports remain readable.
   }
 }
 
@@ -269,17 +286,21 @@ function collectDecoratorImports(statement: Parser.SyntaxNode, imports: Decorato
 function decoratorImports(tree: Parser.Tree, filePath: string, source: string) {
   const cached = decoratorImportsByTree.get(tree);
   if (cached) return cached;
-  if (!source.includes('@') || !source.includes('import') || !DECORATOR_IMPORT_HINT.test(source))
-    return undefined;
+  if (!source.includes('@') || !DECORATOR_IMPORT_HINT.test(source)) return undefined;
+  const checkRequires =
+    source.includes('require') && /\\u|\b(?:Version|VERSION_NEUTRAL)\b/.test(source);
+  if (!source.includes('import') && !checkRequires) return undefined;
 
   const imports: DecoratorImports = {
     ownsValue: decoratorOwner(tree, filePath, source),
     names: new Map(),
     otherVersions: new Set(),
-    namespaces: new Set(),
+    namespaces: new Map(),
     hasController: false,
     hasMethod: false,
   };
+  // Read ESM imports last so their decoded module names win over raw scope captures.
+  if (checkRequires) collectRequiredNamespaces(tree, filePath, imports);
   for (const statement of tree.rootNode.namedChildren) {
     if (statement.type === 'import_statement') collectDecoratorImports(statement, imports);
   }
@@ -437,7 +458,7 @@ function isNestNamespaceMember(node: Parser.SyntaxNode | null, name: string): bo
   if (namespace?.type !== 'identifier' || property?.type !== 'property_identifier') return false;
   const local = canonicalTypeScriptName(namespace.text);
   const bindings = decoratorImportsByTree.get(node.tree);
-  if (!bindings?.namespaces.has(local)) return false;
+  if (bindings?.namespaces.get(local) !== '@nestjs/common') return false;
   return canonicalTypeScriptName(property.text) === name && bindings.ownsValue(namespace, local);
 }
 
@@ -476,16 +497,23 @@ function isNestVersion(call: Parser.SyntaxNode): boolean {
 /**
  * Whether a decorator call that is not proven to be Nest's `@Version()` may
  * still be it: a `Version` the file does not import from Nest (declared in
- * it, required, or shadowing the import), one reached through a namespace, or
- * one imported from a module that can re-export it.
+ * it, required, or shadowing the import), or one imported from a module
+ * that can re-export it.
  */
 function mayBeVersion(call: Parser.SyntaxNode): boolean {
   const callee = call.childForFieldName('function');
-  if (callee?.type === 'member_expression')
+  const imports = decoratorImportsByTree.get(call.tree);
+  if (callee?.type === 'member_expression') {
+    // Keep a shadowed Nest namespace or a possible local re-export conservative.
+    // Other packages and ordinary objects can define unrelated Version decorators.
+    const namespace = callee.childForFieldName('object');
+    if (namespace?.type !== 'identifier') return false;
+    const source = imports?.namespaces.get(canonicalTypeScriptName(namespace.text));
+    if (source !== '@nestjs/common' && !source?.startsWith('.')) return false;
     return canonicalTypeScriptName(callee.childForFieldName('property')?.text ?? '') === 'Version';
+  }
   if (callee?.type !== 'identifier') return false;
   const local = canonicalTypeScriptName(callee.text);
-  const imports = decoratorImportsByTree.get(call.tree);
   return local === 'Version' || (imports?.otherVersions.has(local) ?? false);
 }
 

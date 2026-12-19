@@ -15,7 +15,8 @@ export const FRAMEWORK_MOUNT_EXPANSION_LIMIT = 10_000;
 export function precedesOnStack(first: FrameworkRoute, second: FrameworkRoute): boolean {
   const a = first.headOrder;
   const b = second.headOrder;
-  return a !== undefined && a.stack === b?.stack && a.offset < b.offset;
+  if (!a || !b) return false;
+  return a.stack === b.stack && a.offset < b.offset;
 }
 
 export function composeFrameworkRoutePaths(

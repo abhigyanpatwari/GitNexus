@@ -103,7 +103,7 @@ export function routeMatchScore(fetchURL: string, routeURL: string): number | un
   }
 
   const missing = routeParts.length - fetchParts.length;
-  if (missing !== 0 && (missing !== 1 || !routeURL.includes('?'))) return undefined;
+  if (missing < 0 || (missing > 0 && !routeURL.includes('?'))) return undefined;
   const literal = alignedScore(fetchParts, routeParts, true);
   const best = fetchURL.includes('[')
     ? Math.max(literal, alignedScore(fetchParts, routeParts, false))
@@ -111,25 +111,53 @@ export function routeMatchScore(fetchURL: string, routeURL: string): number | un
   return best === -Infinity ? undefined : best;
 }
 
-/**
- * Express 4 can omit one parameter anywhere, including /users/:id?/posts.
- * Keep the best prefix with and without an omission. Each segment advances
- * both scores once, even when several parameters could have been omitted.
- */
 function alignedScore(fetchParts: string[], routeParts: string[], allowLiteral: boolean): number {
-  const canOmit = routeParts.length > fetchParts.length;
-  let direct = 0;
-  let omitted = -Infinity;
+  const missing = routeParts.length - fetchParts.length;
+  if (missing > 0) return scoreWithOmissions(fetchParts, routeParts, allowLiteral, missing);
+  let score = 0;
   for (const [i, route] of routeParts.entries()) {
-    if (omitted >= 0) omitted += segmentScore(fetchParts[i - 1], route, allowLiteral);
-    if (canOmit && route.startsWith(':') && route.endsWith('?') && isPathParam(route)) {
-      omitted = Math.max(omitted, direct);
-    }
-    if (direct >= 0) direct += segmentScore(fetchParts[i], route, allowLiteral);
-    if (direct < 0 && omitted < 0) break;
+    score += segmentScore(fetchParts[i], route, allowLiteral);
+    if (score < 0) break;
   }
-  // An exact path wins over an otherwise equal match omitting a parameter.
-  return canOmit ? omitted - 0.5 : direct;
+  return score;
+}
+
+/**
+ * Each Express 4 optional parameter may be omitted independently. scores[k]
+ * holds the best alignment of the route prefix with k omissions. Walk it
+ * backwards so skipping the current segment reads the previous prefix's score.
+ */
+function scoreWithOmissions(
+  fetchParts: string[],
+  routeParts: string[],
+  allowLiteral: boolean,
+  missing: number,
+): number {
+  const optional = routeParts.map(
+    (part) => part.startsWith(':') && part.endsWith('?') && isPathParam(part),
+  );
+  let remaining = optional.filter(Boolean).length;
+  if (remaining < missing) return -Infinity;
+  const scores = new Array<number>(missing + 1).fill(-Infinity);
+  scores[0] = 0;
+  let seen = 0;
+  for (const [i, route] of routeParts.entries()) {
+    if (optional[i]) {
+      seen++;
+      remaining--;
+    }
+    // Keep only counts that can reach the required total with the remaining parameters.
+    const min = Math.max(0, missing - remaining);
+    let reachable = false;
+    for (let k = Math.min(seen, missing); k >= min; k--) {
+      const matched = scores[k] + segmentScore(fetchParts[i - k], route, allowLiteral);
+      scores[k] = optional[i] && k > 0 ? Math.max(matched, scores[k - 1]) : matched;
+      reachable ||= scores[k] >= 0;
+    }
+    if (!reachable) return -Infinity;
+  }
+  // A single penalty breaks ties in favor of an exact path.
+  return scores[missing] - 0.5;
 }
 
 function segmentScore(part: string | undefined, route: string, allowLiteral: boolean): number {

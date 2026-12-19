@@ -258,11 +258,11 @@ The resolver excludes proven server registrations from client calls even
 when a dynamic mount hides the route.
 
 A literal can fill a `:name` or `{name}` segment when the request spells every
-static segment of the route. The matcher can omit one optional Express 4
-parameter anywhere in the path. An exact path wins over an otherwise equal
-match with an omission. For HEAD, OPTIONS and requests whose paths differ
-from the matched pattern, `FETCHES` records the request site, verb and caller
-so HTTP contracts can identify the client.
+static segment of the route. Each optional Express 4 parameter can be omitted
+independently, including between required segments. An exact path wins over
+an otherwise equal match with omissions. For HEAD, OPTIONS and requests whose
+paths differ from the matched pattern, `FETCHES` records the request site,
+verb and caller so HTTP contracts can identify the client.
 
 Express receiver facts reuse the existing AST and `ParsedFile` lexical identities.
 They follow explicit ESM/CommonJS imports and exports through the configured

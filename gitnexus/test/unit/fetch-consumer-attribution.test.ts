@@ -218,6 +218,17 @@ describe('FETCHES consumer attribution (#3644)', () => {
     ]);
   });
 
+  it('ranks several omissions below the exact path and above a less specific pattern', () => {
+    const pattern = '/users/:id?/posts/:tab?';
+    const routes = new Map([
+      ['/users/:section', ['GET /users/:section']],
+      [pattern, ['GET ' + pattern]],
+    ]);
+    expect(matchFetchRouteKeys('/users/posts', routes)).toEqual(['GET ' + pattern]);
+    routes.set('/users/posts', ['GET /users/posts']);
+    expect(matchFetchRouteKeys('/users/posts', routes)).toEqual(['GET /users/posts']);
+  });
+
   it('names the callable whose span contains the request site', () => {
     const graph = createKnowledgeGraph();
     addCallable(graph, 'Function:src/client.ts:fetchRepos', 2, 6);

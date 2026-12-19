@@ -216,6 +216,20 @@ describe('routeMatches', () => {
     expect(routeMatches('/other/[param]', '/:team?/users/:id?')).toBe(false);
   });
 
+  it('omits multiple whole parameters independently around required segments', () => {
+    expect(routeMatches('/users', '/users/:id?/:tab?')).toBe(true);
+    expect(routeMatches('/', '/:team?/:id?')).toBe(true);
+    const route = '/:org?/users/:id(\\d+)?/posts/:tab?';
+    expect(routeMatches('/users/posts', route)).toBe(true);
+    expect(routeMatches('/users/42/posts', route)).toBe(true);
+    expect(routeMatches('/[param]/users/posts', route)).toBe(true);
+    expect(routeMatches('/users/posts/recent', route)).toBe(true);
+    expect(routeMatches('/users', route)).toBe(false);
+    expect(routeMatches('/users/comments', route)).toBe(false);
+    expect(routeMatches('/[param]/42/posts', route)).toBe(false);
+    expect(routeMatches('/users', '/users/:id?/:tab.json?')).toBe(false);
+  });
+
   it('only omits a segment made of one optional parameter with a complete constraint', () => {
     expect(routeMatches('/trains', '/trains/:from([A-Z]+)-:to([A-Z]+)?')).toBe(false);
     expect(routeMatches('/trains', '/trains/:from(a)(b)?')).toBe(false);

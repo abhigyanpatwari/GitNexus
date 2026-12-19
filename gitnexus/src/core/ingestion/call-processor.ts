@@ -941,6 +941,13 @@ function compatibleRouteKeys(
   );
 }
 
+/** A route served at this URL takes precedence over a mounted alias for the same method. */
+function preferServedKeys(matching: string[], routeURL: string): string[] {
+  if (matching.length < 2) return matching;
+  const served = matching.filter((key) => routeKeyUrl(key) === routeURL);
+  return served.length ? served : matching;
+}
+
 /**
  * The route node keys a normalized fetch URL links to. `[param]` matches any
  * route segment, so `/api/analyze/[param]` matches both `/api/analyze/upload`
@@ -965,13 +972,10 @@ export const matchFetchRouteKeys = (
   for (const [routeURL, routeKeys] of routeUrlToKeys) {
     const score = routeMatchScore(normalized, routeURL);
     if (score === undefined) continue;
-    // An omitted base may leave a mounted alias at a served URL. Only a route that
-    // accepts this method can take precedence over that alias.
     const matching = heads
       ? routeKeys.filter((key) => key.startsWith('/') || heads.has(key))
       : compatibleRouteKeys(routeKeys, httpMethod, headFallbackKeys);
-    const served = matching.length > 1 && matching.filter((key) => routeKeyUrl(key) === routeURL);
-    const eligible = served && served.length ? served : matching;
+    const eligible = preferServedKeys(matching, routeURL);
     const candidates = include ? eligible.filter(include) : eligible;
     if (!candidates.length) continue;
     tied = score === bestScore || (tied && score < bestScore);

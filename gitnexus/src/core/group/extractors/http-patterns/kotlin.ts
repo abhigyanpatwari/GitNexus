@@ -1277,17 +1277,16 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
           return m.name !== null;
         });
       const mappings = kotlinTypeMappings(typeNode);
+      const readable = mappings.every(kotlinMappingPathsAreLiteral);
       out.push({
         filePath,
         kind,
         name: unquoteKotlinIdentifier(nameNode.text),
         isController: kind === 'class' ? kotlinClassIsController(typeNode) : false,
         classPrefixes: prefixByClassId.get(typeNode.id) ?? [],
-        // A mapping without a path is still the type's own mapping, at the root.
-        ...(mappings.length > 0 && { emptyFoldPrefix: 'resolved' as const }),
-        ...(!mappings.every(kotlinMappingPathsAreLiteral) && {
-          prefixUnreadable: true,
-        }),
+        // A pathless mapping declares the root. An unreadable path cannot establish it.
+        ...(mappings.length > 0 && readable && { emptyFoldPrefix: 'resolved' as const }),
+        ...(!readable && { prefixUnreadable: true }),
         implementedInterfaces: kind === 'class' ? collectKotlinSupertypes(typeNode) : [],
         methods,
       });

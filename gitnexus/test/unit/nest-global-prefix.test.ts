@@ -1754,6 +1754,73 @@ describe('NestJS URI versioning', () => {
     expect(served(sources)).toEqual(['GET /api/nd/x', 'GET /api/ns/y', 'GET /api/v5/ns/x']);
   });
 
+  it('keeps Nest versions when unrelated decorators also use the name Version', () => {
+    const sources = versioned(
+      `app.setGlobalPrefix('api');
+       app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });`,
+      `import { Controller, Get, Version as ApiVersion } from '@nestjs/common';
+       import * as common from '@nestjs/common';
+       import * as validation from 'validation-lib';
+       const local = { Version: (_mode: string) => () => {} };
+       @Controller('dogs')
+       export class DogsController {
+         @validation.Version('strict') @Get('list') list() {}
+       }
+       @Controller({ path: 'cats', version: '2' })
+       export class CatsController {
+         @local.Version('strict') @Get('list') list() {}
+         @validation.Version('strict') @common.Version('3') @Get('one') one() {}
+         @validation.Version('strict') @ApiVersion('4') @Get('two') two() {}
+       }`,
+      'DogsController, CatsController',
+    );
+    expect(served(sources)).toEqual([
+      'GET /api/v1/dogs/list',
+      'GET /api/v2/cats/list',
+      'GET /api/v3/cats/one',
+      'GET /api/v4/cats/two',
+    ]);
+  });
+
+  it.each([
+    `const common = require('@nestjs/common');`,
+    `import common = require('@nestjs/common');`,
+    String.raw`import * as common from '@nestjs/c\u006fmmon';`,
+  ])('recognizes a Nest namespace loaded with %s', (load) => {
+    const sources = versioned(
+      `app.setGlobalPrefix('api'); app.enableVersioning();`,
+      `import { Controller, Get } from '@nestjs/common';
+       ${load}
+       const local = { Version: (_mode: string) => () => {} };
+       function unrelated() { const local = require('@nestjs/common'); }
+       @Controller({ path: 'cats', version: '2' })
+       export class CatsController {
+         @local.Version('strict') @Get('list') list() {}
+         @common.Version('3') @Get('one') one() {}
+         @common.Version(common.VERSION_NEUTRAL) @Get('all') all() {}
+       }`,
+      'CatsController',
+    );
+    expect(served(sources)).toEqual([
+      'GET /api/cats/all',
+      'GET /api/v2/cats/list',
+      'GET /api/v3/cats/one',
+    ]);
+  });
+
+  it('recognizes a required VERSION_NEUTRAL without a handler override', () => {
+    const sources = versioned(
+      `app.setGlobalPrefix('api');
+       app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });`,
+      `import { Controller, Get } from '@nestjs/common';
+       const common = require('@nestjs/common');
+       @Controller({ path: 'cats', version: common.VERSION_NEUTRAL })
+       export class CatsController { @Get('all') all() {} }`,
+      'CatsController',
+    );
+    expect(served(sources)).toEqual(['GET /api/cats/all']);
+  });
+
   it('reads versioning enabled before the prefix as after it', () => {
     expect(
       served(
