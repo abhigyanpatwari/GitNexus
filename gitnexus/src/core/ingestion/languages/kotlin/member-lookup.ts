@@ -29,6 +29,7 @@ import {
   kotlinCallRank,
   kotlinNamedArgumentTypes,
   kotlinOverloadArguments,
+  kotlinRankedOverloadView,
 } from './conversion-rank.js';
 import {
   kotlinClassifierCall,
@@ -59,15 +60,20 @@ function select(
   scopes: ScopeResolutionIndexes,
   rank?: ConversionRankFn,
 ): ReceiverMemberResolution {
-  const named = kotlinNamedArgumentTypes(site);
-  const args = kotlinOverloadArguments(methods, site, named);
-  const { candidates, unresolved } = narrowOverloads(methods, site.arity, args, {
-    providerArity: (def) => kotlinArityCompatibility(def, site),
-    conversionRankFn: rank ?? kotlinCallRank(site, named !== undefined, scopes),
+  const view = kotlinRankedOverloadView(methods, site, kotlinNamedArgumentTypes(site), scopes);
+  const args = kotlinOverloadArguments(view.methods, view.site, view.named);
+  const { candidates, unresolved } = narrowOverloads(view.methods, view.site.arity, args, {
+    providerArity: (def) => kotlinArityCompatibility(def, view.site),
+    conversionRankFn: rank ?? kotlinCallRank(view.site, view.named !== undefined, scopes),
     incompatibleConversionsAreFinal: true,
   });
-  if (candidates.length === 1 && !unresolved) {
-    return { kind: 'resolved', definition: candidates[0] };
+  // A sole member still has to reject a known incompatible argument. An
+  // untyped slot cannot choose among overloads, but it also cannot hide
+  // the only declaration, matching shared dispatch's sole-receiver skip.
+  const opaqueArguments = Boolean(args?.length) && args.every((type) => type === '');
+  if (candidates.length === 1 && (!unresolved || (methods.length === 1 && opaqueArguments))) {
+    const chosen = methods.find((def) => def.nodeId === candidates[0]?.nodeId) ?? candidates[0];
+    return { kind: 'resolved', definition: chosen };
   }
   const kind = candidates.length ? 'ambiguous' : 'inapplicable';
   return {
@@ -290,6 +296,7 @@ function standardName(name: string) {
 // both spell User while denoting different classes.
 function argumentIdentity(name: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
   const base = name.replace(/\?$/, '');
+  if (isClassLike(scopes.defs.get(base)?.type)) return name;
   const owner = classifier(base, scope, scopes);
   const identity =
     owner?.nodeId ?? standardName(base) ?? scopes.scopeTree.getScope(scope)?.filePath + '#' + base;
@@ -955,13 +962,19 @@ export function resolveKotlinExtensionCall(
   if (!receiver) return;
   const parent = scopes.scopeTree.getParent(scope.id);
   if (parent?.kind === 'Class') {
-    // Leave ordinary implicit class calls to the shared dispatch path.
-    if (
-      !importedExtensions(site, site.name, scopes) &&
-      !memberExtensions(site, site.name, scopes).length &&
-      !visibleExtensions(site, site.name, scopes).some((def) => extensionReceiver(def, scopes))
-    )
-      return;
+    const extensions =
+      importedExtensions(site, site.name, scopes) ||
+      memberExtensions(site, site.name, scopes).length > 0 ||
+      visibleExtensions(site, site.name, scopes).some((def) => extensionReceiver(def, scopes));
+    // Ordinary implicit members still need scoped class ranking. Shared
+    // dispatch only has the unscoped numeric ranker.
+    if (!extensions) {
+      if (!model) return;
+      const { definition: owner } = extensionOwner(receiver, scopes);
+      return owner
+        ? resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly)
+        : undefined;
+    }
   } else if (parent?.kind !== 'Module') return;
   const { definition: owner, key } = extensionOwner(receiver, scopes);
   const nullableOnly = receiver.declaredSpelling?.endsWith('?') === true;

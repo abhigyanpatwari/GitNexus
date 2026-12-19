@@ -32,6 +32,7 @@ import {
   kotlinNamedArgumentTypes,
   kotlinOverloadArguments,
   kotlinParameterRank,
+  kotlinRankedOverloadView,
 } from './conversion-rank.js';
 import { nonCallableTypes } from './lambda-types.js';
 import { extensionReceiverNode } from './receiver-binding.js';
@@ -456,18 +457,26 @@ export function selectFactory(
 ): UnqualifiedCallResolution {
   const arity = (def: SymbolDefinition) => kotlinArityCompatibility(def, site);
   const eligible = candidates.filter((def) => arity(def) !== 'incompatible');
-  const named = kotlinNamedArgumentTypes(site);
-  const args = kotlinOverloadArguments(eligible, site, named);
-  const { candidates: narrowed, unresolved } = narrowOverloads(eligible, site.arity, args, {
-    providerArity: arity,
-    conversionRankFn: kotlinCallRank(site, named !== undefined, scopes),
-    incompatibleConversionsAreFinal: true,
-  });
+  const view = kotlinRankedOverloadView(eligible, site, kotlinNamedArgumentTypes(site), scopes);
+  const args = kotlinOverloadArguments(view.methods, view.site, view.named);
+  const { candidates: narrowed, unresolved } = narrowOverloads(
+    view.methods,
+    view.site.arity,
+    args,
+    {
+      providerArity: (def) => kotlinArityCompatibility(def, view.site),
+      conversionRankFn: kotlinCallRank(view.site, view.named !== undefined, scopes),
+      incompatibleConversionsAreFinal: true,
+    },
+  );
   // An opaque slot cannot decide an overload. Arity alone may already
   // identify a single factory, unless a known conversion rules it out.
   if (unresolved && eligible.length > 1)
     return { kind: 'unknown', candidateIds: narrowed.map((def) => def.nodeId) };
-  if (narrowed.length === 1) return { kind: 'resolved', definition: narrowed[0] };
+  if (narrowed.length === 1) {
+    const chosen = eligible.find((def) => def.nodeId === narrowed[0]?.nodeId) ?? narrowed[0];
+    return { kind: 'resolved', definition: chosen };
+  }
   return {
     kind: narrowed.length ? 'ambiguous' : 'inapplicable',
     candidateIds: (narrowed.length ? narrowed : candidates).map((def) => def.nodeId),

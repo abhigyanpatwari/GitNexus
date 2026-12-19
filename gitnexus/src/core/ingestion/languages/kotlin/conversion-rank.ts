@@ -16,15 +16,21 @@
  *     not in scope)
  */
 
-import type { ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import {
+  makeScopeId,
+  type ReferenceSite,
+  type ScopeId,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   candidatesByArity,
   type ConversionRankFn,
 } from '../../scope-resolution/passes/overload-narrowing.js';
-import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js';
+import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { KOTLIN_LAMBDA, KOTLIN_UINT_LITERAL } from './argument-types.js';
-import { integerParameterTypes } from './integer-types.js';
+import { inheritIntegerParameterTypes, integerParameterTypes } from './integer-types.js';
+import { inheritLambdaTail } from './lambda-types.js';
 import { kotlinArityCompatibility } from './arity.js';
 import { kotlinNominalType } from './nullable-heritage.js';
 
@@ -103,6 +109,123 @@ function rankKotlinConversion(argType: string, paramType: string): number | unde
   return BASIC_TYPES.has(argument) && BASIC_TYPES.has(parameter) ? Infinity : undefined;
 }
 
+function declarationTypeScope(
+  def: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+): ScopeId | undefined {
+  const local =
+    def.declarationRange &&
+    makeScopeId({
+      filePath: def.filePath,
+      range: def.declarationRange,
+      kind: 'Function',
+    });
+  return (local && scopes.scopeTree.getScope(local)?.id) ?? scopes.moduleScopes.get(def.filePath);
+}
+
+function kotlinClassBinding(
+  name: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const existing = scopes.defs.get(name);
+  if (existing && isClassLike(existing.type)) return existing;
+  const found = findClassBindingInScope(scope, name, scopes, undefined, {
+    purpose: 'type',
+    uniqueQualifiedNameFallback: name.includes('.'),
+  });
+  return found ?? nestedClassBinding(name, scope, scopes);
+}
+
+// Outer.LogA is a nested classifier. Package-style lookup does not walk
+// into the owner class when the caller is outside that class.
+function nestedClassBinding(
+  name: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const parts = name.split('.');
+  if (parts.length < 2 || parts.some((part) => !part)) return;
+  let owner = findClassBindingInScope(scope, parts[0]!, scopes, undefined, {
+    purpose: 'type',
+    uniqueQualifiedNameFallback: false,
+  });
+  if (!owner) return;
+  for (const part of parts.slice(1)) {
+    if (!owner.declarationRange) return;
+    const classScope = makeScopeId({
+      filePath: owner.filePath,
+      range: owner.declarationRange,
+      kind: 'Class',
+    });
+    const nested = scopes.scopeTree
+      .getScope(classScope)
+      ?.bindings.get(part)
+      ?.find((binding) => isClassLike(binding.def.type))?.def;
+    if (!nested || nested.ownerId !== owner.nodeId) return;
+    owner = nested;
+  }
+  return owner;
+}
+
+// Rank by the class a spelling denotes, not by the caller's import name.
+// Parameter types belong to the declaration; argument types belong to the call.
+function kotlinClassIdentity(
+  type: string,
+  scope: ScopeId | undefined,
+  scopes: ScopeResolutionIndexes,
+): string {
+  if (!type || !scope || type.startsWith('<')) return type;
+  const nullable = type.endsWith('?');
+  const base = nullable ? type.slice(0, -1) : type;
+  if (isClassLike(scopes.defs.get(base)?.type)) return type;
+  const nominal = kotlinNominalType(base);
+  if (
+    !nominal ||
+    BASIC_TYPES.has(nominal) ||
+    nominal === 'Any' ||
+    nominal === 'kotlin.Int' ||
+    nominal.includes('<')
+  )
+    return type;
+  const owner = kotlinClassBinding(nominal, scope, scopes);
+  if (!owner) return type;
+  return nullable ? owner.nodeId + '?' : owner.nodeId;
+}
+
+export function kotlinRankedOverloadView(
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  named: readonly string[] | undefined,
+  scopes: ScopeResolutionIndexes,
+): {
+  readonly methods: readonly SymbolDefinition[];
+  readonly site: ReferenceSite;
+  readonly named: readonly string[] | undefined;
+} {
+  const argumentTypes = (named ?? site.argumentTypes)?.map((type) =>
+    kotlinClassIdentity(type, site.inScope, scopes),
+  );
+  const rankedSite =
+    argumentTypes === undefined ? site : named ? { ...site } : { ...site, argumentTypes };
+  if (named && argumentTypes) setKotlinNamedArgumentTypes(rankedSite, argumentTypes);
+  return {
+    methods: methods.map((def) => {
+      const types = integerParameterTypes(def) ?? def.declaredParameterTypes ?? def.parameterTypes;
+      if (!types) return def;
+      const scope = declarationTypeScope(def, scopes);
+      const declaredParameterTypes = types.map((type) => kotlinClassIdentity(type, scope, scopes));
+      if (declaredParameterTypes.every((type, index) => type === types[index])) return def;
+      const ranked = { ...def, declaredParameterTypes };
+      inheritIntegerParameterTypes(def, ranked);
+      inheritLambdaTail(def, ranked);
+      return ranked;
+    }),
+    site: rankedSite,
+    named: named ? argumentTypes : undefined,
+  };
+}
+
 // Class arguments convert to a matching nullable parameter. A different
 // class is inapplicable once both names resolve and neither is an ancestor.
 function kotlinNominalConversion(
@@ -111,14 +234,15 @@ function kotlinNominalConversion(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
 ): number | undefined {
-  const argument = kotlinNominalType(argType.replace(/\?$/, ''));
-  const parameter = kotlinNominalType(paramType.replace(/\?$/, ''));
-  if (!argument || !parameter || argument === parameter) return;
-  if (BASIC_TYPES.has(argument) || BASIC_TYPES.has(parameter)) return;
-  if (argument === 'Any' || parameter === 'Any') return;
-  const lookup = { purpose: 'type' as const, uniqueQualifiedNameFallback: false };
-  const argClass = findClassBindingInScope(site.inScope, argument, scopes, undefined, lookup);
-  const paramClass = findClassBindingInScope(site.inScope, parameter, scopes, undefined, lookup);
+  const argument = argType.replace(/\?$/, '');
+  const parameter = paramType.replace(/\?$/, '');
+  const argumentName = kotlinNominalType(argument) ?? argument;
+  const parameterName = kotlinNominalType(parameter) ?? parameter;
+  if (!argumentName || !parameterName || argumentName === parameterName) return;
+  if (BASIC_TYPES.has(argumentName) || BASIC_TYPES.has(parameterName)) return;
+  if (argumentName === 'Any' || parameterName === 'Any') return;
+  const argClass = kotlinClassBinding(argumentName, site.inScope, scopes);
+  const paramClass = kotlinClassBinding(parameterName, site.inScope, scopes);
   if (!argClass || !paramClass) return;
   if (argClass.nodeId === paramClass.nodeId) return 1;
   if (scopes.methodDispatch.mroFor(argClass.nodeId).includes(paramClass.nodeId)) return 2;

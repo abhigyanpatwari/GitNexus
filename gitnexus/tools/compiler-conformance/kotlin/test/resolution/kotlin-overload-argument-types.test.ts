@@ -968,3 +968,52 @@ fun iface(): Int = Pick.asMarker(Tagged())
     ],
   );
 }, 120_000);
+
+it('ranks class overloads for implicit members, aliases and nested types', async () => {
+  await assertCachedCalls(
+    {
+      'lib/Types.kt': `package lib
+class LogA
+class ListB
+object Nullable {
+    fun project(log: LogA?, tick: Long): Int = 0
+    fun project(items: ListB?, tick: Long): Int = 1
+}
+`,
+      'app/Call.kt': `package app
+import lib.LogA
+import lib.Nullable
+fun imported(log: LogA): Int = Nullable.project(log, 5L)
+`,
+      'app/Alias.kt': `package app
+import lib.LogA as Row
+import lib.Nullable
+fun aliased(row: Row): Int = Nullable.project(row, 5L)
+`,
+      'Host.kt': `package fx
+class LogA
+class ListB
+class Host {
+    fun pick(x: LogA?): Int = 0
+    fun pick(x: ListB?): Int = 1
+    fun call(log: LogA): Int = pick(log)
+}
+class Outer {
+    class LogA
+    class ListB
+    fun pick(x: LogA?): Int = 0
+    fun pick(x: ListB?): Int = 1
+    fun call(log: LogA): Int = pick(log)
+}
+fun nested(o: Outer, log: Outer.LogA): Int = o.pick(log)
+`,
+    },
+    [
+      'Function:app/Call.kt:imported#1~LogA -> Method:lib/Types.kt:Nullable.project#2~LogA?,Long',
+      'Function:app/Alias.kt:aliased#1~Row -> Method:lib/Types.kt:Nullable.project#2~LogA?,Long',
+      'Method:Host.kt:Host.call#1 -> Method:Host.kt:Host.pick#1~LogA?',
+      'Method:Host.kt:Outer.call#1 -> Method:Host.kt:Outer.pick#1~LogA?',
+      'Function:Host.kt:nested#2~Outer,Outer -> Method:Host.kt:Outer.pick#1~LogA?',
+    ],
+  );
+}, 120_000);
