@@ -23,6 +23,9 @@ describe.each([
     ['{ path: [/* no mounts */] }', [], 0],
     ['/* root */', [null], 0],
     ["[/* mount */ 'live']", ['live'], 0],
+    ["['first', 'second']", ['first', 'second'], 0],
+    ["{ path: ['first', 'second'] }", ['first', 'second'], 0],
+    ["['first', DYNAMIC_PATH]", [], 1],
     ['/* computed */ DYNAMIC_PATH', [], 1],
   ] as const)('reads the mount in @Controller(%s)', (argument, prefixes, warnings) => {
     const parser = new Parser();

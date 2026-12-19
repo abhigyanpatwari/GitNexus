@@ -305,8 +305,6 @@ export interface FetchMountEvidence {
   /** Concrete request path for a literal base, or null when it cannot identify a mounted path. */
   mountedFetchURL?: string | null;
   httpMethod?: string;
-  /** The transport default can verify a mount but does not narrow ordinary URL matches. */
-  implicitHttpMethod?: true;
 }
 
 /** Every fact the HTTP extraction hooks write onto a request site, and nothing else. */
@@ -324,7 +322,6 @@ const HTTP_FACT_KEYS: Record<keyof FetchHttpFacts, true> = {
   hasOmittedBase: true,
   mountedFetchURL: true,
   httpMethod: true,
-  implicitHttpMethod: true,
   urlBase: true,
 };
 const HTTP_FACT_FIELDS = Object.keys(HTTP_FACT_KEYS) as (keyof FetchHttpFacts)[];
@@ -1523,11 +1520,8 @@ const processBatch = (
   return result;
 };
 
-// HTTP client methods that are ONLY used by clients, not Express route registration.
-// Methods like get/post/put/delete/patch overlap with Express — those are captured by
-// provider route facts as registrations, not consumers. The fetch() global
-// function is captured separately by the route.fetch query.
-const HTTP_CLIENT_ONLY_METHODS = new Set(['head', 'options', 'request', 'ajax']);
+// Client methods with no corresponding capture in the framework route resolver.
+const HTTP_CLIENT_ONLY_METHODS = new Set(['options', 'request', 'ajax']);
 
 // Decorator names that indicate HTTP route handlers (NestJS, Flask, FastAPI, Spring)
 const ROUTE_DECORATOR_NAMES = new Set([
@@ -2181,13 +2175,24 @@ const processFileGroupFiles = (
       // HTTP client calls: axios.get('/path'), $.post('/path'), requests.get('/path')
       // Verbs shared with provider registrations are handled by dedicated consumer captures.
       if (captureMap['http_client'] && captureMap['http_client.url']) {
-        const method = captureMap['http_client.method']?.text;
+        const property = captureMap['http_client.method'];
+        const method = property?.text;
         const url = captureMap['http_client.url'].text;
-        if (method && HTTP_CLIENT_ONLY_METHODS.has(method) && url.startsWith('/')) {
+        if (
+          method &&
+          (method === 'head' || HTTP_CLIENT_ONLY_METHODS.has(method)) &&
+          url.startsWith('/')
+        ) {
           const clientEnclosingId = requestEnclosingId(captureMap['http_client']);
           result.fetchCalls.push({
             filePath: file.path,
             fetchURL: url,
+            // HEAD is also a server registration. The routes phase can identify
+            // the exact site after resolving the receiver across files.
+            ...(method === 'head' && {
+              httpMethod: 'HEAD',
+              requestSite: `${mapRow(property.startPosition.row) + 1}:${property.startPosition.column}`,
+            }),
             lineNumber: mapRow(captureMap['http_client'].startPosition.row),
             enclosingId: clientEnclosingId,
           });

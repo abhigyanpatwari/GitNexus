@@ -39,7 +39,7 @@ const FUNCTION_TYPES = [
   'generator_function',
   'generator_function_declaration',
 ];
-const METHODS = new Set(['get', 'post', 'put', 'delete', 'patch', 'all', 'route', 'use']);
+const METHODS = new Set(['get', 'head', 'post', 'put', 'delete', 'patch', 'all', 'route', 'use']);
 const children = (node: Node | null | undefined): Node[] =>
   node?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
 const args = (node: Node): Node[] => children(node.childForFieldName('arguments'));
@@ -435,8 +435,9 @@ export function extractFrameworkRouteFacts(
       }
     } else if (type === 'call_expression') {
       const callee = node.childForFieldName('function');
-      const method = callee?.childForFieldName('property')?.text;
-      if (callee?.type === 'member_expression' && method && METHODS.has(method)) {
+      const property = callee?.childForFieldName('property');
+      const method = property?.text;
+      if (callee?.type === 'member_expression' && property && method && METHODS.has(method)) {
         const arguments_ = args(node);
         const handler = arguments_.at(-1);
         // An inline handler has no binding; its Function node carries the
@@ -449,6 +450,9 @@ export function extractFrameworkRouteFacts(
           arguments: arguments_.map((argument) => expression(argument)),
           paths: callPaths(method, arguments_),
           lineNumber: node.startPosition.row + lineOffset,
+          ...(method === 'head' && {
+            methodSite: `${property.startPosition.row + lineOffset + 1}:${property.startPosition.column}`,
+          }),
           ...(handlerName ? { handlerName } : {}),
         });
       } else if (
