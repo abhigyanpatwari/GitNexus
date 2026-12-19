@@ -310,6 +310,7 @@ export function createAutoSyncAnalysisRunner(
           if (settled) return;
           resources = resolveHostAnalysisResources({
             includeEmbeddings,
+            deferEmbeddings: options.deferEmbeddings,
             supervisorBytes: Math.ceil(analysisSupervisorReservation() / (concurrency ?? 1)),
             concurrency,
           });

@@ -1,3 +1,6 @@
+import path from 'node:path';
+import { pinDeferredVector, vectorReadIsCurrent } from '../../storage/deferred-vector-readers.js';
+import { isMissingFilesystemError } from '../../storage/repo-meta.js';
 import type { RepoMeta } from '../../storage/repo-meta.js';
 import type { EmbeddingIdentity } from './embedding-identity.js';
 import { embeddingVectorIdentity, legacyVectorsServable } from './embedding-job-identity.js';
@@ -66,14 +69,33 @@ export async function searchVectorGeneration(
   }
   const dbPath = selected.path;
   const artifactIdentity = selected.generation.artifactIdentity ?? selected.generation.identity;
-  const release = pinRepo(dbPath);
-  try {
+  // Deferred workers publish a private artifact incarnation. Older completed
+  // receipts also carried the deferred model stamp after publication.
+  const deferred =
+    snapshot.metadata &&
+    (snapshot.metadata.deferredVectorIdentity ||
+      artifactIdentity !== selected.generation.identity ||
+      (snapshot.metadata.vectorGeneration &&
+        path.basename(path.dirname(snapshot.metadataDirectory)) === 'branches'))
+      ? snapshot.metadata
+      : undefined;
+  const open = async () => {
     await assertOwnedVectorGeneration(snapshot.metadataDirectory, artifactIdentity);
     await initLbug(dbPath, dbPath, {
       kind: 'vector',
       bufferPoolBytes: 64 * 1024 * 1024,
       threads: 2,
     });
+  };
+  let unpin: (() => Promise<void>) | undefined;
+  const release = pinRepo(dbPath);
+  try {
+    if (deferred) {
+      unpin = await pinDeferredVector(snapshot.metadataDirectory, deferred, open);
+      if (!unpin) return [];
+    } else {
+      await open();
+    }
     const execute = (query: string, parameters: Record<string, unknown> = {}) =>
       executeParameterized(dbPath, query, parameters);
     const artifact = await execute(
@@ -142,7 +164,16 @@ export async function searchVectorGeneration(
         return true;
       })
       .slice(0, limit);
+  } catch (error) {
+    if (
+      deferred &&
+      isMissingFilesystemError(error) &&
+      !(await vectorReadIsCurrent(snapshot.metadataDirectory, deferred))
+    )
+      return [];
+    throw error;
   } finally {
     release();
+    await unpin?.();
   }
 }

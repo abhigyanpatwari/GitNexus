@@ -55,6 +55,38 @@ it('reserves local model capacity only for invocations that may embed', () => {
   expect(resolveHostAnalysisResources({ includeEmbeddings: true }).embedding.modelBytes).toBe(0);
 });
 
+it('reserves native export capacity without model or queue for a deferred legacy graph', async () => {
+  mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 0 } });
+  const includeEmbeddings = await analysisMayEmbed('/repo', { deferEmbeddings: true, force: true });
+  const budget = resolveHostAnalysisResources({ includeEmbeddings, deferEmbeddings: true });
+  expect(budget.embedding.vectorPoolBytes).toBeGreaterThan(0);
+  expect(budget.embedding.modelBytes).toBe(0);
+  expect(budget.embedding.queueBytes).toBe(0);
+  expect(budget.embedding.reservedBytes).toBeGreaterThan(0);
+  mocks.loadMeta.mockResolvedValue(null);
+  const fresh = resolveHostAnalysisResources({
+    includeEmbeddings: await analysisMayEmbed('/repo', { deferEmbeddings: true }),
+    deferEmbeddings: true,
+  });
+  expect(fresh.embedding.vectorPoolBytes).toBe(0);
+  expect(fresh.embedding.reservedBytes).toBe(0);
+});
+
+it('ignores embedding thread configuration for a deferred legacy export', () => {
+  vi.stubEnv('GITNEXUS_EMBEDDING_THREADS', '2');
+  const request = { includeEmbeddings: true, deferEmbeddings: true };
+  const budget = resolveHostAnalysisResources(request);
+  // Deferral does not read GITNEXUS_EMBEDDING_THREADS; native threads use the default cap.
+  expect(budget.embedding.nativeThreads).toBe(4);
+  expect(budget.embedding.modelBytes).toBe(0);
+  // A malformed or over-limit thread value must not fail admission during deferral,
+  // since no embedding generation runs.
+  vi.stubEnv('GITNEXUS_EMBEDDING_THREADS', '17');
+  expect(() => resolveHostAnalysisResources(request)).not.toThrow();
+  vi.stubEnv('GITNEXUS_EMBEDDING_THREADS', 'not-a-number');
+  expect(() => resolveHostAnalysisResources(request)).not.toThrow();
+});
+
 it("charges each worker the main heap when this process's flags leave its cap unenforced", () => {
   const request = { includeEmbeddings: false, mainHeapMb: 4096 };
   const capped = resolveHostAnalysisResources(request);
@@ -156,3 +188,16 @@ it('keeps plain preservation free of model work and lets explicit drop abandon r
   expect(await analysisMayEmbed('/repo', { dropEmbeddings: true })).toBe(false);
   expect(await analysisMayEmbed('/repo', { dropEmbeddings: true, embeddings: true })).toBe(true);
 });
+
+it.each([{}, { stats: { embeddings: 0 } }])(
+  'admits the vector export pool for a deferred legacy rebuild with unverified counts: %o',
+  async (meta) => {
+    mocks.loadMeta.mockResolvedValue(meta);
+    expect(await analysisMayEmbed('/repo', { force: true, deferEmbeddings: true })).toBe(true);
+    expect(await analysisMayEmbed('/repo', { deferEmbeddings: true })).toBe(true);
+    mocks.loadMeta.mockResolvedValue({ ...meta, graphGeneration: { id: 'a'.repeat(32) } });
+    expect(await analysisMayEmbed('/repo', { force: true, deferEmbeddings: true })).toBe(false);
+    mocks.loadMeta.mockResolvedValue(null);
+    expect(await analysisMayEmbed('/repo', { force: true, deferEmbeddings: true })).toBe(false);
+  },
+);

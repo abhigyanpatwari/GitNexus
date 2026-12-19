@@ -758,7 +758,7 @@ class SocketLockUnavailable extends Error {
  * realpaths to itself, so the common (non-aliased) case is unchanged — a holder
  * that used the old resolved name is never orphaned.
  */
-const canonicalizeDir = (p: string): string => {
+export const canonicalizeDir = (p: string): string => {
   const resolved = path.resolve(p);
   const tail: string[] = [];
   let dir = resolved;

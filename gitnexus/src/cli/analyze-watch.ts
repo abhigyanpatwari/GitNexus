@@ -133,6 +133,8 @@ export async function resolveWatchOptions(
     ['--no-parse-cache', cli.parseCache === false],
     ['--repair-fts', cli.repairFts],
     ['--embeddings', cli.embeddings],
+    ['--source-worktree', cli.sourceWorktree],
+    ['--defer-embeddings', cli.deferEmbeddings],
     ['--drop-embeddings', cli.dropEmbeddings],
     ['--skills', cli.skills],
     ['--default-branch', cli.defaultBranch],

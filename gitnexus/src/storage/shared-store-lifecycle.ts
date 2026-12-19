@@ -13,7 +13,12 @@ import { existsSync } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 import { acquireIndexLock, requireExclusiveIndexLock, type IndexLockHandle } from './index-lock.js';
-import { sharedMemberGatePath } from './analysis-slot-lock.js';
+import {
+  acquireBranchAdmissionLock,
+  sharedMemberGatePath,
+  sharedMemberRetirementLock,
+} from './analysis-slot-lock.js';
+import { acquireFileLock } from './file-lock.js';
 import {
   canonicalizePath,
   findRegistryEntryByRepoPath,
@@ -122,27 +127,60 @@ async function memberMetadataDirectories(slot: string): Promise<string[]> {
   return directories;
 }
 
+async function directoryHasRetainedAnalysis(directory: string): Promise<boolean> {
+  try {
+    await fs.lstat(path.join(directory, 'analysis-publication.json'));
+    return true;
+  } catch (error) {
+    if (!isMissingFilesystemError(error)) throw error;
+  }
+  const { hasActiveDeferredWorker } = await import('./deferred-embedding-snapshot.js');
+  if (await hasActiveDeferredWorker(directory)) return true;
+  const { activeDeferredReaders } = await import('./deferred-vector-readers.js');
+  if ((await activeDeferredReaders(directory)).length) return true;
+  const metadata = await loadMetaStrict(directory);
+  if (
+    metadata &&
+    (metadata.embeddingDeferred ||
+      Object.hasOwn(metadata, 'embeddingJob') ||
+      Object.hasOwn(metadata, 'embeddingCheckpoint') ||
+      Object.hasOwn(metadata, 'legacyVectorSource'))
+  )
+    return true;
+  return false;
+}
+
 /** The writer releases its lock before an exit-only supervisor reacquires it.
  * Its durable intent still owns the files throughout that gap and a restart.
- * A malformed receipt is retained evidence, never permission to delete it. */
-async function hasRetainedAnalysis(slot: string): Promise<boolean> {
+ * A malformed receipt is retained evidence, never permission to delete it.
+ * Undefined means the member has already disappeared during inspection. */
+async function hasRetainedAnalysis(slot: string): Promise<boolean | undefined> {
   for (const directory of await memberMetadataDirectories(slot)) {
     try {
-      await fs.lstat(path.join(directory, 'analysis-publication.json'));
-      return true;
+      if (await directoryHasRetainedAnalysis(directory)) return true;
     } catch (error) {
+      // Another cleanup may remove an enumerated directory before inspection.
+      // Missing evidence within a still-present slot must still abort collection.
       if (!isMissingFilesystemError(error)) throw error;
+      const disappeared = await fs.lstat(directory).then(
+        () => false,
+        (err: NodeJS.ErrnoException) => err.code === 'ENOENT',
+      );
+      if (!disappeared) throw error;
+      // Do not enqueue a removed member: acquiring its lock could recreate it.
+      if (directory === slot) return undefined;
     }
-    const metadata = await loadMetaStrict(directory);
-    if (
-      metadata &&
-      (Object.hasOwn(metadata, 'embeddingJob') ||
-        Object.hasOwn(metadata, 'embeddingCheckpoint') ||
-        Object.hasOwn(metadata, 'legacyVectorSource'))
-    )
-      return true;
   }
-  return false;
+  // Reader and metadata probes can return empty results when the member
+  // disappears mid-scan rather than throwing. Distinguish that from an
+  // existing member without retained work before enqueueing it for GC.
+  return fs.lstat(slot).then(
+    () => false,
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return undefined;
+      throw error;
+    },
+  );
 }
 
 /**
@@ -161,7 +199,7 @@ const orphanMembers = async (slots: string[]): Promise<Set<string>> => {
     const meta = await loadMeta(slot);
     if (!meta?.repoPath) continue;
     if (!existsSync(meta.repoPath)) {
-      if (!(await hasRetainedAnalysis(slot))) orphans.add(slot);
+      if ((await hasRetainedAnalysis(slot)) === false) orphans.add(slot);
       continue;
     }
     if (!entries) continue;
@@ -170,7 +208,7 @@ const orphanMembers = async (slots: string[]): Promise<Set<string>> => {
       !entry ||
       !registryPathEquals(canonicalizePath(entry.storagePath), canonicalizePath(slot))
     ) {
-      if (!(await hasRetainedAnalysis(slot))) orphans.add(slot);
+      if ((await hasRetainedAnalysis(slot)) === false) orphans.add(slot);
     }
   }
   return orphans;
@@ -199,6 +237,7 @@ export const reclaimSharedStoreLocked = async (
   const commitsDir = path.join(storeRoot, 'commits');
   const referenced = new Set<string>();
   const heldMemberGates: IndexLockHandle[] = [];
+  const heldReaderGates: (() => Promise<void>)[] = [];
   try {
     let slots = (await listDirStrict(checkoutsDir)).map((name) => path.join(checkoutsDir, name));
     if (opts.gc) {
@@ -216,6 +255,9 @@ export const reclaimSharedStoreLocked = async (
             sweep: false,
           });
           requireExclusiveIndexLock(gate, `Cannot acquire the shared member gate at ${slot}.`);
+          // A member may also disappear after the scan, before we own its
+          // gate. Do not let the file-backed index lock recreate that slot.
+          await fs.lstat(slot);
           // Recheck durable work under ownership before deleting anything. In
           // particular, acquiring the lock must not sweep a just-prepared graph.
           lock = await acquireIndexLock(slot, { timeoutMs: 1, sweep: false });
@@ -225,13 +267,22 @@ export const reclaimSharedStoreLocked = async (
           continue;
         }
         const branchLocks: IndexLockHandle[] = [];
+        let readerGate: (() => Promise<void>) | undefined;
         let dropped = false;
         let deleting = false;
         try {
           let busy = lock.lockFree;
+          const directories = busy ? [] : await memberMetadataDirectories(slot);
           if (!busy) {
-            for (const branch of (await memberMetadataDirectories(slot)).slice(1)) {
+            for (const branch of directories.slice(1)) {
               try {
+                // Branch cleanup takes this gate before checking the slot and
+                // acquiring its workload lock. Keep it through member removal.
+                branchLocks.push(await acquireBranchAdmissionLock(branch, { timeoutMs: 1 }));
+                if (!(await fs.lstat(branch)).isDirectory()) {
+                  busy = true;
+                  break;
+                }
                 const branchLock = await acquireIndexLock(branch, { timeoutMs: 1, sweep: false });
                 branchLocks.push(branchLock);
                 if (branchLock.lockFree) {
@@ -242,6 +293,17 @@ export const reclaimSharedStoreLocked = async (
                 busy = true;
                 break;
               }
+            }
+          }
+          // Close admission for every reader in the member with a lock that
+          // remains outside the recursively removed storage tree.
+          if (!busy) {
+            try {
+              // Socket/pipe index locks need no filesystem directory. The
+              // persistent reader gate must create its own parent in that case.
+              readerGate = await acquireFileLock(sharedMemberRetirementLock(storeRoot, slot));
+            } catch {
+              busy = true;
             }
           }
           if (busy || !(await orphanMembers([slot])).has(slot)) {
@@ -264,12 +326,19 @@ export const reclaimSharedStoreLocked = async (
           result.droppedMembers.push(slot);
           dropped = true;
         } finally {
-          for (const branchLock of branchLocks) branchLock.release();
-          lock.release();
-          // A deleted member must not be recreated until all graph and store
-          // deletion finishes. This gate is outside the recursively removed tree.
-          if (dropped || deleting) heldMemberGates.push(gate);
-          else gate.release();
+          try {
+            if (readerGate) {
+              if (dropped || deleting) heldReaderGates.push(readerGate);
+              else await readerGate();
+            }
+          } finally {
+            for (const branchLock of branchLocks.reverse()) branchLock.release();
+            lock.release();
+            // A deleted member must not be recreated until all graph and store
+            // deletion finishes. This gate is outside the recursively removed tree.
+            if (dropped || deleting) heldMemberGates.push(gate);
+            else gate.release();
+          }
         }
       }
       slots = slots.filter((slot) => !orphans.has(slot));
@@ -318,7 +387,11 @@ export const reclaimSharedStoreLocked = async (
     }
     return result;
   } finally {
-    for (const gate of heldMemberGates) gate.release();
+    try {
+      await Promise.all(heldReaderGates.map((release) => release()));
+    } finally {
+      for (const gate of heldMemberGates) gate.release();
+    }
   }
 };
 

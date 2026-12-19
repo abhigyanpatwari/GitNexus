@@ -47,8 +47,24 @@ interface HttpConfig {
 
 export interface EmbeddingRequestOptions {
   signal?: AbortSignal;
+  beforeProviderBatch?: () => Promise<void>;
   /** Encoded successful response bound, reserved by the calling job. */
   maxResponseBytes?: number;
+}
+
+class EmbeddingAdmissionError extends DOMException {
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error), 'AbortError');
+  }
+}
+
+/** An ownership failure terminates retries without counting against provider health. */
+export async function admitEmbeddingBatch(check: () => Promise<void>): Promise<void> {
+  try {
+    await check();
+  } catch (error) {
+    throw new EmbeddingAdmissionError(error);
+  }
 }
 
 // A local resource limit aborts the request without retrying or penalising
@@ -147,9 +163,33 @@ const abortableSleep = (ms: number, signal?: AbortSignal): Promise<void> => {
   });
 };
 
-const paceHttpRequest = async (minIntervalMs: number, signal?: AbortSignal): Promise<void> => {
+/** Stop waiting on cancellation without losing a later rejection from the
+ * underlying read-only admission check or the queued pacing turn. */
+async function waitForAbortable(pending: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return pending;
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(cancelledError());
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    await Promise.race([pending, aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+const paceHttpRequest = async (
+  minIntervalMs: number,
+  { signal, beforeProviderBatch }: EmbeddingRequestOptions,
+): Promise<void> => {
   throwIfAborted(signal);
-  if (minIntervalMs <= 0) return;
+  if (minIntervalMs <= 0) {
+    if (beforeProviderBatch)
+      await waitForAbortable(admitEmbeddingBatch(beforeProviderBatch), signal);
+    return;
+  }
   const waitTurn = httpPaceQueue.then(async () => {
     throwIfAborted(signal);
     const waitMs =
@@ -158,10 +198,14 @@ const paceHttpRequest = async (minIntervalMs: number, signal?: AbortSignal): Pro
         : Math.max(0, lastHttpRequestStartedAt + minIntervalMs - Date.now());
     await abortableSleep(waitMs, signal);
     throwIfAborted(signal);
+    // Check the generation after waiting, and hold this turn until admission finishes.
+    if (beforeProviderBatch)
+      await waitForAbortable(admitEmbeddingBatch(beforeProviderBatch), signal);
+    throwIfAborted(signal);
     lastHttpRequestStartedAt = Date.now();
   });
   httpPaceQueue = waitTurn.catch(() => undefined);
-  await waitTurn;
+  await waitForAbortable(waitTurn, signal);
 };
 
 /**
@@ -538,7 +582,7 @@ const httpEmbedBatch = async (
       },
       {
         fetchImpl: async (input, init) => {
-          await paceHttpRequest(minIntervalMs, requestOptions.signal);
+          await paceHttpRequest(minIntervalMs, requestOptions);
           throwIfAborted(requestOptions.signal);
           const timeoutSignal = AbortSignal.timeout(timeoutMs);
           const signal = requestOptions.signal
@@ -623,6 +667,7 @@ const httpEmbedBatch = async (
       },
     );
   } catch (err) {
+    if (err instanceof EmbeddingAdmissionError) throw err;
     if (err instanceof EmbeddingResponseBudgetError) {
       throw new HttpEmbeddingError(err.message, { cause: err });
     }

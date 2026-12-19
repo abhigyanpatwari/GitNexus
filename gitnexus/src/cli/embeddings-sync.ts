@@ -1,15 +1,31 @@
 import { lstat } from 'node:fs/promises';
 import { getHeapStatistics } from 'node:v8';
-import { ensurePrivateSharedGraph } from '../core/shared-store-analyze.js';
-import { resolveGraphPath } from '../storage/shared-store.js';
+import { ensurePrivateSharedGraph, publishSharedGraph } from '../core/shared-store-analyze.js';
+import {
+  resolveGraphPath,
+  sharedStoreLayout,
+  storeRootOfCheckoutSlot,
+} from '../storage/shared-store.js';
 import { resolveHostAnalysisResources } from '../core/analysis-host-resources.js';
-import { readPreparedAnalysis } from '../core/analysis-publication.js';
+import { readPreparedAnalysis, syncPublishedMetadata } from '../core/analysis-publication.js';
 import path from 'node:path';
+import { deferredEmbeddingSkip } from '../core/embedding-mode.js';
+import { reclaimAnalysisArtifacts } from '../storage/analysis-artifact-cleanup.js';
+import { parseIntegerOption } from './int-option.js';
 import { cliInfo } from './cli-message.js';
-import { getGitRoot } from '../storage/git.js';
+import { getCurrentCommit, getGitRoot } from '../storage/git.js';
 import { requireExclusiveIndexLock, sweepStagingArtifacts } from '../storage/index-lock.js';
 import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
-import { getStoragePaths, loadMeta } from '../storage/repo-manager.js';
+import {
+  getStoragePaths,
+  loadMeta,
+  saveMeta,
+  resolveBranchPlacement,
+} from '../storage/repo-manager.js';
+import {
+  requireGraphGeneration,
+  syncDeferredVectors,
+} from '../core/embeddings/deferred-vector-publication.js';
 import {
   decideEmbeddingResume,
   embeddingIdentityDiffers,
@@ -34,19 +50,38 @@ const providerLabel = (identity: EmbeddingRunIdentity): string =>
     : `${identity.provider}, validation ${identity.runtimeVersion}`;
 
 /** Add missing embeddings directly to a healthy index, checkpointing periodically. */
-export const embeddingsSyncCommand = async (inputPath?: string): Promise<void> => {
+export const embeddingsSyncCommand = async (
+  inputPath?: string,
+  options: { branch?: string; generation?: string; nodeLimit?: string } = {},
+): Promise<void> => {
   const repoPath = inputPath ? path.resolve(inputPath) : getGitRoot(process.cwd());
   if (!repoPath) throw new Error('Not inside a git repository. Pass a repository path.');
 
-  const { metaPath } = getStoragePaths(repoPath);
+  const nodeLimit =
+    options.nodeLimit === undefined
+      ? undefined
+      : parseIntegerOption(options.nodeLimit, '--node-limit', { minimum: 0 });
+  if (options.branch === '') throw new Error('--branch must not be empty');
+  if (options.generation === '') throw new Error('--generation must not be empty');
+  if (nodeLimit !== undefined && options.generation === undefined)
+    throw new Error('--node-limit requires a pinned --generation');
+
+  const placement =
+    options.branch === undefined ? {} : await resolveBranchPlacement(repoPath, options.branch);
+  const { metaPath } = getStoragePaths(repoPath, placement.branch);
   const metaDir = path.dirname(metaPath);
   // Writes go to the slot's own graph. A shared-store checkout that reads an
   // immutable commit graph (#3352) takes a private copy first.
-  const resources = resolveHostAnalysisResources({
-    mainHeapMb: Math.ceil(getHeapStatistics().heap_size_limit / 1024 ** 2),
-    includeParsing: false,
-    includeEmbeddings: true,
-  });
+  const reserveEmbeddingResources = () =>
+    resolveHostAnalysisResources({
+      mainHeapMb: Math.ceil(getHeapStatistics().heap_size_limit / 1024 ** 2),
+      includeParsing: false,
+      includeEmbeddings: true,
+    });
+  // Preserve the early preflight for ordinary sync. A pinned node-limit run
+  // can instead be a metadata-only skip or an already completed generation;
+  // decide that under slot ownership before reserving a model.
+  const preflightResources = nodeLimit === undefined ? reserveEmbeddingResources() : undefined;
   const lock = await acquireAnalysisSlotLock(metaDir, { sweep: false });
   try {
     requireExclusiveIndexLock(
@@ -55,7 +90,18 @@ export const embeddingsSyncCommand = async (inputPath?: string): Promise<void> =
     );
     // Sync writes the published graph and cannot recover a staged generation.
     // Reject even malformed receipts before sweeping staging files or writing.
-    const recoveryCheckpoint = (await loadMeta(metaDir))?.embeddingCheckpoint;
+    const initial = await loadMeta(metaDir);
+    if (options.branch !== undefined && initial && initial.branch !== options.branch) {
+      // The resolver intentionally selects the flat slot for an unstamped
+      // legacy index. Sync its existing graph without claiming a new owner;
+      // a named branch directory or restamped flat slot must still match.
+      const unownedFlat =
+        placement.branch === undefined && (initial.branch === undefined || initial.branch === '');
+      if (!unownedFlat) throw new Error('Requested branch does not own this index slot');
+    }
+    if (options.generation !== undefined)
+      requireGraphGeneration(options.generation, initial?.graphGeneration?.id);
+    const recoveryCheckpoint = initial?.embeddingCheckpoint;
     if (recoveryCheckpoint && Object.hasOwn(recoveryCheckpoint, 'recovery')) {
       throw new Error(
         'Cannot sync embeddings: the index checkpoint references staged embeddings. ' +
@@ -71,10 +117,8 @@ export const embeddingsSyncCommand = async (inputPath?: string): Promise<void> =
     const meta = await loadMeta(metaDir);
     if (!meta)
       throw new Error(`No GitNexus index found for ${repoPath}. Run gitnexus analyze first.`);
-    if (meta.incrementalInProgress) {
+    if (meta.incrementalInProgress || meta.graphWriteCollapsed)
       throw new Error('The structural index is incomplete. Run gitnexus analyze --force first.');
-    }
-
     const lbugPath = resolveGraphPath(metaDir);
     let lbugStat;
     try {
@@ -90,6 +134,40 @@ export const embeddingsSyncCommand = async (inputPath?: string): Promise<void> =
       );
     }
 
+    if (meta.embeddingSkipped) {
+      const { nodeCount, nodeLimit: priorLimit } = meta.embeddingSkipped;
+      if (priorLimit === nodeLimit) {
+        await syncPublishedMetadata(metaDir, meta);
+        await reclaimAnalysisArtifacts(metaDir, meta);
+        cliInfo(
+          `Embeddings skipped: ${nodeCount} graph nodes exceed the ${priorLimit}-node limit.`,
+        );
+        return;
+      }
+      throw new Error(
+        `Embeddings skipped: ${nodeCount} graph nodes exceed the ${priorLimit}-node limit. Re-run analyze with a higher limit or --embeddings 0.`,
+      );
+    }
+    if (nodeLimit !== undefined) {
+      if (!meta.embeddingDeferred) {
+        if (meta.vectorGeneration?.graphGeneration === options.generation) return;
+        throw new Error('--node-limit requires a deferred graph generation');
+      }
+      const count = meta.stats?.nodes;
+      if (count === undefined || !Number.isSafeInteger(count) || count < 0)
+        throw new Error('Cannot apply node limit without a verified graph node count.');
+      const skip = deferredEmbeddingSkip(count, nodeLimit);
+      if (skip) {
+        const skipped = { ...meta, embeddingDeferred: undefined, embeddingSkipped: skip };
+        await saveMeta(metaDir, skipped);
+        await syncPublishedMetadata(metaDir, skipped);
+        await reclaimAnalysisArtifacts(metaDir, skipped);
+        cliInfo(`Embeddings skipped: ${count} graph nodes exceed the ${nodeLimit}-node limit.`);
+        return;
+      }
+    }
+
+    const resources = preflightResources ?? reserveEmbeddingResources();
     const { resolveEmbeddingIdentity } = await import('../core/embeddings/embedding-identity.js');
     const identity = resolveEmbeddingIdentity();
     if (meta.embeddingCheckpoint) {
@@ -124,48 +202,82 @@ export const embeddingsSyncCommand = async (inputPath?: string): Promise<void> =
           `but this run embeds at ${EMBEDDING_DIMS} dimensions. Run gitnexus analyze --embeddings --force.`,
       );
 
-    if (!isHttpMode()) {
-      const assessment = assessLocalEmbeddingRuntime();
-      if (assessment.status === 'blocked' || assessment.status === 'prefix-unloadable') {
-        throw new Error(assessment.message);
+    const compute = async (
+      metadataDirectory: string,
+      graphPath: string,
+      beforeProviderBatch?: () => Promise<void>,
+    ) => {
+      if (!isHttpMode()) {
+        const assessment = assessLocalEmbeddingRuntime();
+        if (assessment.status === 'blocked' || assessment.status === 'prefix-unloadable') {
+          throw new Error(assessment.message);
+        }
+        if (assessment.status === 'needs-install') {
+          cliInfo(`Local embedding runtime is not installed.`);
+          cliInfo(`Downloading it now from your npm registry into ${getEmbeddingRuntimeDir()} …`);
+          try {
+            await installEmbeddingRuntime(
+              {},
+              getEmbeddingInstallTimeoutMs(ANALYZE_EMBEDDING_INSTALL_TIMEOUT_MS),
+            );
+          } catch (err) {
+            throw new Error(
+              `Could not install the embedding runtime: ${err instanceof Error ? err.message : String(err)}\n\n` +
+                localEmbeddingStackMissingMessage(),
+            );
+          }
+        }
       }
-      if (assessment.status === 'needs-install') {
-        cliInfo(`Local embedding runtime is not installed.`);
-        cliInfo(`Downloading it now from your npm registry into ${getEmbeddingRuntimeDir()} …`);
+
+      cliInfo(`Embedding ${repoPath}`);
+      let lastPercent = -1;
+      const { runAnalysisEmbeddingPhase } = await import('../core/analysis-embedding-phase.js');
+      return runAnalysisEmbeddingPhase({
+        metadataDirectory,
+        graphPath,
+        resources,
+        nodeLimit: 0,
+        beforeProviderBatch,
+        expectedGeneration: meta.graphGeneration?.id,
+        callbacks: {
+          onLog: cliInfo,
+          onProgress: (_phase, percent, message) => {
+            const rounded = Math.floor(percent);
+            if (rounded !== lastPercent) {
+              lastPercent = rounded;
+              cliInfo(`  ${rounded}% — ${message}`);
+            }
+          },
+        },
+      });
+    };
+    const deferred = Boolean(meta.graphGeneration && meta.embeddingDeferred);
+    const completed = deferred
+      ? await syncDeferredVectors(metaDir, meta, lbugPath, lock, compute)
+      : await compute(metaDir, lbugPath);
+    // Deferred computation releases the online lock. Only publish from the
+    // flat shared checkout slot, after rechecking its current generation.
+    const storeRoot = storeRootOfCheckoutSlot(metaDir);
+    if (deferred && storeRoot) {
+      const layout = sharedStoreLayout(path.basename(storeRoot), repoPath);
+      if (path.relative(layout.checkoutSlot, metaDir) === '') {
+        const publication = await acquireAnalysisSlotLock(metaDir, { sweep: false });
         try {
-          await installEmbeddingRuntime(
-            {},
-            getEmbeddingInstallTimeoutMs(ANALYZE_EMBEDDING_INSTALL_TIMEOUT_MS),
-          );
-        } catch (err) {
-          throw new Error(
-            `Could not install the embedding runtime: ${err instanceof Error ? err.message : String(err)}\n\n` +
-              localEmbeddingStackMissingMessage(),
-          );
+          requireExclusiveIndexLock(publication, 'Cannot lock completed graph for sharing');
+          const current = await loadMeta(metaDir);
+          if (
+            current &&
+            current.graphGeneration?.id === meta.graphGeneration?.id &&
+            !current.embeddingDeferred &&
+            !(await readPreparedAnalysis(metaDir))
+          ) {
+            await publishSharedGraph(layout, repoPath, getCurrentCommit(repoPath), cliInfo);
+          }
+        } finally {
+          publication.release();
         }
       }
     }
-
-    cliInfo(`Embedding ${repoPath}`);
-    let lastPercent = -1;
-    const { runAnalysisEmbeddingPhase } = await import('../core/analysis-embedding-phase.js');
-    const completed = await runAnalysisEmbeddingPhase({
-      metadataDirectory: metaDir,
-      graphPath: lbugPath,
-      resources,
-      nodeLimit: 0,
-      expectedGeneration: meta.graphGeneration?.id,
-      callbacks: {
-        onLog: cliInfo,
-        onProgress: (_phase, percent, message) => {
-          const rounded = Math.floor(percent);
-          if (rounded !== lastPercent) {
-            lastPercent = rounded;
-            cliInfo(`  ${rounded}% — ${message}`);
-          }
-        },
-      },
-    });
     cliInfo(`Embeddings ready: ${completed.stats?.embeddings ?? 0}`);
   } finally {
     lock.release();

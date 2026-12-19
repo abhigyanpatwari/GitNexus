@@ -61,7 +61,11 @@ export function selectVectorGeneration(
 ): VectorReadSelection {
   if (metadata?.incrementalInProgress || metadata?.graphWriteCollapsed)
     return { kind: 'unavailable', reason: 'graph-generation-unverified' };
-  if (metadata?.embeddingCheckpoint && metadata.embeddingCheckpoint.kind !== 'unverified-count')
+  if (
+    !metadata?.embeddingSkipped &&
+    metadata?.embeddingCheckpoint &&
+    metadata.embeddingCheckpoint.kind !== 'unverified-count'
+  )
     return { kind: 'unavailable', reason: 'embedding-pending' };
   if (!metadata?.graphGeneration && !metadata?.vectorGeneration && !metadata?.embeddingJob)
     return { kind: 'legacy' };
@@ -75,6 +79,8 @@ export function selectVectorGeneration(
     !metadataMatchesGraph(metadataDirectory, metadata, graphPath)
   )
     return { kind: 'unavailable', reason: 'graph-generation-unverified' };
+  if (metadata.embeddingSkipped) return { kind: 'unavailable', reason: 'embedding-node-limit' };
+  if (metadata.embeddingDeferred) return { kind: 'unavailable', reason: 'embedding-pending' };
   if (
     !vector &&
     !metadata.embeddingJob &&
@@ -145,4 +151,40 @@ export async function assertOwnedVectorGeneration(
   if (!stat.isFile() || stat.isSymbolicLink())
     throw new Error('Vector generation must be an owned regular file');
   return file;
+}
+
+/** The generation's own worker writes its attempt receipt under the snapshot lease.
+ * A failed attempt is resumable; a missing or obsolete receipt remains pending. */
+export async function deferredFailure(
+  directory: string,
+  metadata: RepoMeta | null | undefined,
+): Promise<string | undefined> {
+  if (
+    !metadata?.embeddingDeferred ||
+    metadata.embeddingSkipped ||
+    !metadata.graphGeneration ||
+    !metadata.deferredVectorIdentity
+  )
+    return;
+  try {
+    const { deferredSnapshotPath } = await import('./deferred-embedding-snapshot.js');
+    const { embeddingJobDirectory, readEmbeddingJobRecord } = await import('./embedding-job.js');
+    const root = await embeddingJobDirectory(directory);
+    const snapshot = deferredSnapshotPath(root, metadata.graphGeneration.id);
+    const value = (await readEmbeddingJobRecord(snapshot, 'attempt.json')) as {
+      version?: unknown;
+      graphGeneration?: unknown;
+      vectorIdentity?: unknown;
+      state?: unknown;
+    } | null;
+    if (
+      value?.version === 1 &&
+      value.graphGeneration === metadata.graphGeneration.id &&
+      value.vectorIdentity === metadata.deferredVectorIdentity &&
+      value.state === 'failed'
+    )
+      return 'Deferred embedding attempt failed. Run gitnexus embeddings sync to resume.';
+  } catch {
+    // Missing, corrupt or retired receipts never make a usable graph unavailable.
+  }
 }
