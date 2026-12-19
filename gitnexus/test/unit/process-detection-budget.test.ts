@@ -133,6 +133,13 @@ describe('processDetectionBudgetMismatch (KTD4)', () => {
     expect(processDetectionBudgetMismatch(undefined, defaults)).toBe(false);
   });
 
+  it('handles a null process stamp read from legacy metadata', () => {
+    const { processDetection } = JSON.parse('{"processDetection":null}');
+    expect(processDetectionBudgetMismatch(processDetection, defaults)).toBe(false);
+    const custom = resolveProcessDetectionBudget({ maxProcesses: 25 }, {});
+    expect(processDetectionBudgetMismatch(processDetection, custom)).toBe(true);
+  });
+
   it('mismatches a missing stamp when any override is set', () => {
     expect(
       processDetectionBudgetMismatch(
@@ -253,6 +260,17 @@ describe('processDetectionCoverageStatus', () => {
     [{ ...certified, graphGeneration: { id: 'b'.repeat(32) } }, 'generation-mismatch'],
   ] as const)('treats missing, legacy, dirty or stale metadata as unknown', (source, reason) => {
     expect(processDetectionCoverageStatus(source)).toEqual({ status: 'unknown', reason });
+  });
+
+  it('distinguishes a null graph generation in persisted JSON from an absent one', () => {
+    const malformed = JSON.parse(JSON.stringify({ ...certified, graphGeneration: null }));
+    expect(processDetectionCoverageStatus(malformed)).toEqual({
+      status: 'unknown',
+      reason: 'generation-mismatch',
+    });
+    expect(
+      processDetectionCoverageStatus({ ...certified, graphGeneration: undefined }).status,
+    ).toBe('complete');
   });
 
   it('rejects malformed counters instead of certifying them as clean', () => {

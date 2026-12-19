@@ -145,6 +145,31 @@ describe('classifyIndexedImages', () => {
     });
   });
 
+  it('withholds every unchecked destination if the staged rename probe fails', async () => {
+    const dir = tempDirs.dir();
+    initRepo(dir);
+    for (const name of ['a', 'b']) writeFileSync(path.join(dir, name + '.ts'), BEFORE);
+    commitAll(dir, 'init');
+    for (const name of ['a', 'b']) {
+      execFileSync('git', ['mv', name + '.ts', name + '-new.ts'], { cwd: dir });
+      writeFileSync(path.join(dir, name + '-new.ts'), AFTER);
+    }
+    const diff = execFileSync('git', diffArgsFor('unstaged'), { cwd: dir, encoding: 'utf-8' });
+    const { files, preImages } = parseDiffWithPreImage(diff);
+    expect(files.map((file) => file.filePath)).toEqual(['a-new.ts', 'b-new.ts']);
+    // The working directory disappears between the first diff and the staged probe.
+    const result = await classifyIndexedImages(
+      path.join(dir, 'unavailable'),
+      'unstaged',
+      { 'a.ts': sha256(BEFORE), 'b.ts': sha256(BEFORE) },
+      files,
+      preImages,
+    );
+    expect(result.neither).toEqual(files);
+    expect(result.stagedRenameSources.size).toBe(0);
+    expect(result.preImage.size).toBe(0);
+  });
+
   it('withholds the mapping if the staged rename changes after the unstaged diff', async () => {
     const dir = tempDirs.dir();
     initRepo(dir);

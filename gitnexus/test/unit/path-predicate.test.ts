@@ -17,6 +17,34 @@ describe('repoRelativeHint', () => {
     });
   });
 
+  it.each([
+    ['C:/repo', String.raw`c:\repo\src\a.ts`],
+    [String.raw`C:\repo`, 'C:/repo/src/a.ts'],
+    [String.raw`\\host\share\repo`, String.raw`\\host\share\repo\src\a.ts`],
+    ['//host/share/repo', '//host/share/repo/src/a.ts'],
+  ])('anchors the Windows path under %s on any host', (checkout, hint) => {
+    expect(repoRelativeHint(hint, (target) => pathInside(checkout, target))).toEqual({
+      path: 'src/a.ts',
+      match: 'exact',
+    });
+  });
+
+  it.runIf(path.sep === '/')('never treats a foreign drive as relative to the server cwd', () => {
+    const hint = String.raw`C:\repo\src\a.ts`;
+    const cwd = process.cwd();
+    const realpath = vi.spyOn(fs.realpathSync, 'native');
+    try {
+      expect(pathInside(cwd, hint)).toBeUndefined();
+      expect(repoRelativeHint(hint, (target) => pathInsideRepo(cwd, target, cwd))).toEqual({
+        path: 'C:/repo/src/a.ts',
+        match: 'exact',
+      });
+      expect(realpath.mock.calls.every(([target]) => target === cwd)).toBe(true);
+    } finally {
+      realpath.mockRestore();
+    }
+  });
+
   it('reads a ./ path as the path or a trailing run of its segments', () => {
     const suffix = { path: 'src/b/helper.ts', match: 'suffix' };
     expect(repoRelativeHint('./src/b/helper.ts', inside)).toEqual(suffix);
@@ -56,6 +84,12 @@ describe('pathInside', () => {
 
   it('keeps a directory whose name starts with two dots', () => {
     expect(pathInside(root, path.join(root, '..cache', 'a.ts'))).toBe(path.join('..cache', 'a.ts'));
+  });
+
+  it('rejects other Windows drives, shares and paths that leave the root', () => {
+    expect(pathInside('C:/repo', 'D:/repo/a.ts')).toBeUndefined();
+    expect(pathInside('//host/share/repo', '//host/other/repo/a.ts')).toBeUndefined();
+    expect(pathInside('C:/repo', String.raw`C:\repo\..\other\a.ts`)).toBeUndefined();
   });
 });
 

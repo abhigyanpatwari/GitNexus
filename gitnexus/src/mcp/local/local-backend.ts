@@ -1486,7 +1486,9 @@ export function pathInsideRepo(
     return best;
   };
   const asWritten = deepest(absolutePath);
-  if (asWritten !== undefined || /^[\\/]{2}/.test(absolutePath)) return asWritten;
+  // A foreign absolute path must never be opened relative to the server cwd.
+  if (asWritten !== undefined || !path.isAbsolute(absolutePath) || /^[\\/]{2}/.test(absolutePath))
+    return asWritten;
   return deepest(tryRealpath(absolutePath));
 }
 

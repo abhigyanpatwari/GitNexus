@@ -288,7 +288,7 @@ export const uncertifyProcessDetectionStamp = (
 const isCompleteStamp = (
   recorded: ProcessDetectionStamp | undefined,
 ): recorded is ProcessDetectionStamp =>
-  recorded !== undefined &&
+  !!recorded &&
   (recorded.maxProcesses === null ||
     (typeof recorded.maxProcesses === 'number' && Number.isInteger(recorded.maxProcesses))) &&
   Number.isInteger(recorded.maxProcessBranching) &&
@@ -357,7 +357,9 @@ export const processDetectionCoverageStatus = (
   if (
     processGeneration?.version !== 1 ||
     processGeneration.id !== coverage.generation ||
-    (source.graphGeneration !== undefined && source.graphGeneration.id !== coverage.generation)
+    // Older indexes may omit this field. A present but malformed value (including
+    // null in the persisted JSON) cannot certify the generation.
+    (source.graphGeneration !== undefined && source.graphGeneration?.id !== coverage.generation)
   )
     return { status: 'unknown', reason: 'generation-mismatch' };
   const stamp = source.processDetection;

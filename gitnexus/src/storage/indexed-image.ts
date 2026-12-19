@@ -74,8 +74,8 @@ interface StagedRename {
   stagedBlob: string;
 }
 
-/** An unstaged diff alone cannot name the source of a rename already in Git's index. */
-async function readStagedRenames(cwd: string): Promise<Map<string, StagedRename>> {
+/** An empty map certifies no staged renames. A failed probe cannot do that. */
+async function readStagedRenames(cwd: string): Promise<Map<string, StagedRename> | null> {
   const renames = new Map<string, StagedRename>();
   try {
     const { stdout } = await execFileAsync(
@@ -96,9 +96,10 @@ async function readStagedRenames(cwd: string): Promise<Map<string, StagedRename>
     // Each raw rename record has three NUL-delimited fields, even for paths
     // containing spaces, tabs or newlines. Keep both blob IDs for range mapping.
     const fields = stdout.split('\0');
+    if ((fields.length - 1) % 3 !== 0 || fields.at(-1) !== '') return null;
     for (let i = 0; i + 2 < fields.length; i += 3) {
       const header = /^:\d+ \d+ ([0-9a-f]+) ([0-9a-f]+) R\d+$/.exec(fields[i]);
-      if (!header) continue;
+      if (!header || !fields[i + 1] || !fields[i + 2]) return null;
       renames.set(fields[i + 2], {
         source: fields[i + 1],
         headBlob: header[1],
@@ -106,7 +107,7 @@ async function readStagedRenames(cwd: string): Promise<Map<string, StagedRename>
       });
     }
   } catch {
-    // No verified aliases. Leave unindexed destinations to the unmapped-file check.
+    return null;
   }
   return renames;
 }
@@ -147,7 +148,7 @@ export async function classifyIndexedImages(
     newBlob: string;
     rename?: StagedRename;
   }[] = [];
-  let renames: Map<string, StagedRename> | undefined;
+  let renameProbe: Promise<Map<string, StagedRename> | null> | undefined;
   for (const file of files) {
     const { hunks, oldBlob, newBlob } = preImages.get(file) ?? {};
     if (!hunks || !oldBlob || !newBlob || file.hunks.length === 0) continue;
@@ -155,7 +156,14 @@ export async function classifyIndexedImages(
     let rename: StagedRename | undefined;
     const indexedNew = recorded(file.filePath);
     if (scope === 'unstaged' && !file.oldFilePath && indexedNew === undefined) {
-      renames ??= await readStagedRenames(cwd);
+      // Share even a failed probe across all destinations. Without a reliable
+      // source path, a suffix match might attribute the edit to another file.
+      renameProbe ??= readStagedRenames(cwd);
+      const renames = await renameProbe;
+      if (!renames) {
+        result.neither.push(file);
+        continue;
+      }
       rename = renames.get(file.filePath);
     }
     const original = rename?.source ?? file.oldFilePath ?? file.filePath;
