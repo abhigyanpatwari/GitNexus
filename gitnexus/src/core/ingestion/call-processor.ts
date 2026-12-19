@@ -24,6 +24,7 @@ import { yieldToEventLoop } from './utils/event-loop.js';
 import type { ExtractedRoute, ExtractedFetchCall } from './workers/parse-worker.js';
 import type { ExtractedDecoratorRoute } from './workers/parse-worker.js';
 import type { LanguageProvider, RouteHookConfig } from './language-provider.js';
+import { getProviderForFile } from './languages/index.js';
 import { normalizeFetchURL, routeMatches } from './route-extractors/nextjs.js';
 import {
   isTestRouteFile,
@@ -215,26 +216,29 @@ export function buildExportedTypeMapFromGraph(
  */
 const ROUTE_EDGE_CONFIDENCE = EdgeConfidence.routeControllerCall;
 
+function routeControllerMethodId(
+  symbols: SymbolTableReader,
+  controllerDef: SymbolDefinition,
+  methodName: string,
+  routeFile: string,
+): string | undefined {
+  const exact = symbols
+    .lookupExactAll(controllerDef.filePath, methodName)
+    .filter((def) => def.type === 'Method' && def.ownerId === controllerDef.nodeId);
+  if (exact.length === 1) return exact[0].nodeId;
+  const fold = getProviderForFile(routeFile)?.normalizeRouteMethodName;
+  if (!fold) return;
+  return symbols.lookupExactUniqueCaseInsensitive(
+    controllerDef.filePath,
+    methodName,
+    controllerDef.nodeId,
+    fold,
+  )?.nodeId;
+}
+
 /**
- * Resolve a route's controller class from its normalized dot-joined
- * fully-qualified name (threaded by the Laravel extractor from a `use`/`::class`
- * reference). Two strategies, in order:
- *
- *   1. Direct qualified lookup — works when the type registry keys the class by
- *      its FQN (block-form namespaces, non-PHP frameworks, seeded test models).
- *   2. PSR-4 file-path disambiguation — PHP's common statement-form namespace
- *      (`namespace App\Http\Controllers;`) leaves the structure-phase
- *      `qualifiedName` as the *short* class name, so the registry has no FQN
- *      key. Instead, take the FQN's last segment as the class name, fetch the
- *      same-short-name candidates, and pick the one whose file path's tail
- *      matches the FQN's namespace tail (e.g. `App.Admin.OrderController` ↔
- *      `app/Admin/OrderController.php`). Requires ≥2 trailing segments (class +
- *      ≥1 namespace segment) and a unique winner — conservative, so a
- *      non-PSR-4 layout falls through to short-name resolution rather than
- *      guessing.
- *
- * Returns the resolved class, or `undefined` when the FQN cannot be uniquely
- * resolved (the caller then falls back to bare short-name resolution).
+ * Prefer the exact qualified class. For indexes with only short names, a
+ * unique candidate or a unique matching directory suffix can disambiguate it.
  */
 function resolveControllerByQualifiedName(
   model: SemanticModel,
@@ -283,31 +287,9 @@ function resolveControllerByQualifiedName(
 }
 
 /**
- * Create CALLS edges from extracted framework routes (e.g. Laravel) to their
- * controller methods. Runs for all languages — independent of call resolution.
- *
- * Resolution is registry-based (RING4-2 #943 retired the tiered resolver):
- *   - Controller: **qualified-first** (see {@link resolveControllerByQualifiedName}).
- *     When the routes file disambiguated the controller, the Laravel extractor
- *     threads `route.controllerQualifiedName` (a `use` import — incl. aliased
- *     `use … as X;` — or an inline qualified `::class`, normalized to the dot-
- *     joined key shape). The emitter resolves it by direct qualified lookup, or
- *     by PSR-4 file-path disambiguation when PHP's statement-form namespace left
- *     the registry keyed only by the short name — either way picking the
- *     specific class even when the short name is globally duplicated (the common
- *     admin/public `OrderController` split) or aliased. It falls back to the
- *     global short-name lookup (`lookupClassByName`), which still skips on
- *     ambiguity (`length !== 1`) — so a bare, genuinely ambiguous short name
- *     with no `use`/FQN correctly produces no (wrong) edge.
- *   - Method: resolved within the controller's own file via the symbol table
- *     (the legacy emitter only accepted same-file method resolutions).
- *
- * Edge confidence is a flat {@link ROUTE_EDGE_CONFIDENCE}. Route CALLS edges
- * are gated downstream by the process-trace (`MIN_TRACE_CONFIDENCE`) and
- * large-graph community (`MIN_CONFIDENCE_LARGE`) thresholds (both 0.5); a
- * resolved edge lands at exactly 0.5 and passes (`>= 0.5`). The guessed-method
- * fallback edge (`× 0.8` = 0.4) sits below the gate and is excluded from those
- * passes — acceptable for an edge whose target method could not be resolved.
+ * Link extracted routes to handlers independently of call resolution.
+ * Resolved methods reach the process-trace confidence threshold. Guessed
+ * methods intentionally stay below it.
  */
 export const processRoutesFromExtracted = async (
   graph: KnowledgeGraph,
@@ -352,13 +334,6 @@ export const processRoutesFromExtracted = async (
       continue;
     }
 
-    // Resolve the controller class. Qualified-first: when the routes file
-    // disambiguated the controller (a `use` import or inline `::class` FQN, both
-    // normalized to the registry's dot-joined key shape by the extractor), look
-    // it up by qualified name — this resolves aliased imports and same-short-name
-    // controllers in different namespaces. Fall back to the global short-name
-    // lookup, which still refuses ambiguous matches (`length !== 1 → skip`),
-    // mirroring the legacy global tier.
     let controllerDef: SymbolDefinition | undefined;
     if (route.controllerQualifiedName) {
       controllerDef = resolveControllerByQualifiedName(model, route.controllerQualifiedName);
@@ -371,10 +346,12 @@ export const processRoutesFromExtracted = async (
 
     const confidence = ROUTE_EDGE_CONFIDENCE;
 
-    // Method must live in the controller's own file (the legacy emitter only
-    // accepted same-file method resolutions).
-    const methodDefs = model.symbols.lookupExactAll(controllerDef.filePath, route.methodName);
-    const methodId = methodDefs[0]?.nodeId;
+    const methodId = routeControllerMethodId(
+      model.symbols,
+      controllerDef,
+      route.methodName,
+      route.filePath,
+    );
     const sourceId = generateId('File', route.filePath);
 
     if (!methodId) {
@@ -501,14 +478,6 @@ export function resolveRouteHandlerSymbols(
     admittedDecoratorRoutes,
     mountedCollisions,
   );
-
-  // Resolve a single same-file symbol by name. Exactly one match → its nodeId.
-  // Zero or many matches → undefined (fail-open). tRPC same-name handlers
-  // use pickSameFileHandler at the controller-less call site instead.
-  const uniqueSymbolId = (filePath: string, name: string): string | undefined => {
-    const defs = model.symbols.lookupExactAll(filePath, name);
-    return defs.length === 1 ? defs[0]?.nodeId : undefined;
-  };
 
   const uniqueById = (defs: readonly SymbolDefinition[]): SymbolDefinition | undefined => {
     const byId = new Map(defs.map((def) => [def.nodeId, def]));
@@ -649,7 +618,7 @@ export function resolveRouteHandlerSymbols(
   // Laravel framework routes — controller class + method name.
   for (const route of extractedRoutes) {
     // Match the routes phase's admission rule for extracted declarations.
-    if (!route.routePath) continue;
+    if (route.routePath == null) continue;
     let methodId: string | undefined;
     if (route.controllerName && route.methodName) {
       let controllerDef: SymbolDefinition | undefined;
@@ -660,7 +629,14 @@ export function resolveRouteHandlerSymbols(
         const controllerDefs = model.types.lookupClassByName(route.controllerName);
         if (controllerDefs.length === 1) controllerDef = controllerDefs[0];
       }
-      if (controllerDef) methodId = uniqueSymbolId(controllerDef.filePath, route.methodName);
+      if (controllerDef) {
+        methodId = routeControllerMethodId(
+          model.symbols,
+          controllerDef,
+          route.methodName,
+          route.filePath,
+        );
+      }
     } else if (!route.controllerName && route.methodName) {
       methodId = pickSameFileHandler(
         model.symbols.lookupExactAll(route.filePath, route.methodName),
@@ -905,15 +881,21 @@ const matchSpecificity = (fetchURL: string, routeURL: string): number => {
 export const matchFetchRouteKeys = (
   normalized: string,
   routeUrlToKeys: Map<string, string[]>,
+  httpMethod?: string,
 ): string[] | undefined => {
   let best: string[] | undefined;
   let bestScore = -1;
   let tied = false;
   for (const [routeURL, routeKeys] of routeUrlToKeys) {
     if (!routeMatches(normalized, routeURL)) continue;
+    // Rank only compatible routes. A more specific path can serve a different verb.
+    const candidates = httpMethod
+      ? routeKeys.filter((key) => key.startsWith('/') || key.startsWith(httpMethod + ' '))
+      : routeKeys;
+    if (!candidates.length) continue;
     const score = matchSpecificity(normalized, routeURL);
     tied = score === bestScore || (tied && score < bestScore);
-    if (score > bestScore) [best, bestScore] = [routeKeys, score];
+    if (score > bestScore) [best, bestScore] = [candidates, score];
   }
   return tied ? undefined : best;
 };
@@ -931,6 +913,12 @@ export interface MountedFetchRoutes {
   ordinary: ReadonlySet<string>;
 }
 
+/** The default method of a transport verifies mounts but leaves ordinary URLs verb-less (#2289). */
+function ordinaryRequestMethod(call: ExtractedFetchCall): string | undefined {
+  if (call.underBase) return underBaseMethod(call);
+  return call.implicitHttpMethod ? undefined : call.httpMethod;
+}
+
 /** A relocated route needs a compatible request method and, when known, the actual base. */
 export function requestRouteKeys(
   call: ExtractedFetchCall,
@@ -938,16 +926,20 @@ export function requestRouteKeys(
   served: Map<string, string[]>,
   mounts?: MountedFetchRoutes,
 ): string[] {
-  const servedKeys = matchFetchRouteKeys(normalized, served) ?? [];
+  const ordinaryVerb = ordinaryRequestMethod(call);
+  const servedKeys = matchFetchRouteKeys(normalized, served, ordinaryVerb) ?? [];
   if (!mounts) return servedKeys;
   const keys = new Set(
     servedKeys.filter((key) => !mounts.methods.has(key) || mounts.ordinary.has(key)),
   );
+  const verb = ordinaryVerb ?? call.httpMethod;
   let relocated = servedKeys;
   if (call.mountedFetchURL !== undefined) {
     const actual = call.mountedFetchURL && normalizeFetchURL(call.mountedFetchURL);
-    relocated = actual ? (matchFetchRouteKeys(actual, served) ?? []) : [];
-  } else if (call.hasOmittedBase) relocated = matchFetchRouteKeys(normalized, mounts.urls) ?? [];
+    relocated = actual ? (matchFetchRouteKeys(actual, served, verb) ?? []) : [];
+  } else if (call.hasOmittedBase)
+    relocated = matchFetchRouteKeys(normalized, mounts.urls, verb) ?? [];
+  else if (ordinaryVerb !== verb) relocated = matchFetchRouteKeys(normalized, served, verb) ?? [];
   for (const key of relocated) {
     if (!mounts.methods.has(key)) continue;
     const method = mounts.methods.get(key);
@@ -1038,8 +1030,8 @@ function appendFetchSites(reason: string, edge: FetchEdgeEvidence): string {
  * When consumerContents is provided, extracts property access patterns from
  * consumer files and encodes them in the edge reason field.
  *
- * Ordinary routes retain URL-only matching (#2289), including every verb at a
- * shared URL. For relocated routes, the provider supplies the request method
+ * Requests with no explicit method match every ordinary verb at a shared URL (#2289).
+ * For relocated routes, the provider supplies the request method
  * and any known base so a new edge identifies a compatible route.
  *
  * The edge is file-level. Its reason also names the callables that hold the
@@ -1121,6 +1113,9 @@ export const processNextjsFetchRoutes = (
     if (!routeKeys?.length) continue;
     const sourceId = generateId('File', call.filePath);
     const callable = callables.of(call);
+    // ownerLine and callable spans use zero-based syntax rows. Only lineNumber is one-based.
+    const owner =
+      call.ownerLine === undefined ? undefined : callables.at(call.filePath, call.ownerLine);
 
     // Connect to every Route node at this URL (one per verb).
     for (const routeKey of routeKeys) {
@@ -1139,6 +1134,7 @@ export const processNextjsFetchRoutes = (
         edges.set(id, edge);
       }
       recordFetchSite(edge, call, callable);
+      if (owner && !owner.includes('|')) edge.via.add(owner);
     }
   }
 

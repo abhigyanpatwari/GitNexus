@@ -5,8 +5,9 @@
  * Pins the chain data consumed by compound receiver resolution.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { emitTsScopeCaptures } from '../../src/core/ingestion/languages/typescript/index.js';
+import { getTsParser } from '../../src/core/ingestion/languages/typescript/query.js';
 
 /** The chain captures produced for a source, keyed by the member being called. */
 function chainsFor(src: string): Record<string, string> {
@@ -31,6 +32,30 @@ declare const repos: User[];
 `;
 
 describe('TypeScript receiver-chain capture', () => {
+  it.each([8, 64])('walks a linear number of preceding statements for %i index uses', (count) => {
+    const source =
+      'class User { save() {} }\nfunction keys(v: User[], k: number) {\n' +
+      'v[k].save();\n'.repeat(count) +
+      '}\n';
+    const tree = getTsParser().parse(source);
+    let prototype = Object.getPrototypeOf(tree.rootNode);
+    while (prototype && !Object.hasOwn(prototype, 'previousNamedSibling')) {
+      prototype = Object.getPrototypeOf(prototype);
+    }
+    const reads = vi.spyOn(prototype, 'previousNamedSibling', 'get');
+    try {
+      const captures = emitTsScopeCaptures(source, 'probe.ts', tree);
+      const chains = captures
+        .filter((match) => match['@reference.name']?.text === 'save')
+        .map((match) => match['@reference.receiver-chain']?.text);
+      expect(chains).toEqual(Array(count).fill('3|v|ibk'));
+      // Allow several passes over the block, while detecting a full prefix scan per use.
+      expect(reads.mock.calls.length).toBeLessThanOrEqual(4 * count);
+    } finally {
+      reads.mockRestore();
+    }
+  });
+
   it('emits a chain for a plain call-chain receiver', () => {
     expect(chainsFor(`${MODELS}\nsvc.getUser().save();\n`)).toMatchObject({
       save: '2|svc|cgetUser',
@@ -55,13 +80,10 @@ describe('TypeScript receiver-chain capture', () => {
     });
   });
 
-  it('emits a name-free index step for a subscript receiver', () => {
-    // The declaration `repos: User[]` at the top of MODELS exists for this.
-    // A subscript receiver contains neither `.` nor `(`, so Case 0's old
-    // punctuation gate never fired and this call was INVISIBLE — no edge and no
-    // recorded drop. The chain is what makes it visible; the `i` step carries no
-    // name because a subscript key is a value, not a member.
-    expect(chainsFor(`${MODELS}\nrepos[0].save();\n`)).toMatchObject({ save: '2|repos|i' });
+  it.each(['0', '"0"', '0x0'])('keeps the numeric property key of %s in the index step', (key) => {
+    expect(chainsFor(`${MODELS}\nrepos[${key}].save();\n`)).toMatchObject({
+      save: '3|repos|iln:p:0',
+    });
   });
 
   it('emits one index step per subscript, so a nested container is not flattened', () => {
@@ -69,7 +91,7 @@ describe('TypeScript receiver-chain capture', () => {
     // COUNT is the only thing that distinguishes `nested[0]` (still a container)
     // from `nested[0][1]` (an element).
     const src = `${MODELS}\ndeclare const nested: User[][];\nnested[0][1].save();\n`;
-    expect(chainsFor(src)).toMatchObject({ save: '2|nested|i|i' });
+    expect(chainsFor(src)).toMatchObject({ save: '3|nested|iln:p:0|iln:p:1' });
   });
 
   it('emits no chain for a bare-name receiver — there is nothing to fold', () => {

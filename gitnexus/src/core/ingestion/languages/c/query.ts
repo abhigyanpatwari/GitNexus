@@ -188,6 +188,11 @@ const C_SCOPE_QUERY = `
 (call_expression
   function: (identifier) @reference.name) @reference.call.free
 
+;; Parenthesizing a function designator preserves its identity.
+(call_expression
+  function: (parenthesized_expression
+    (identifier) @reference.name)) @reference.call.free
+
 ;; References — member calls via pointer (ptr->func())
 (call_expression
   function: (field_expression

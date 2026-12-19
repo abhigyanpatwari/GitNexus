@@ -635,6 +635,25 @@ describe('loadCsharpResolutionConfig — one-pass namespace scan (#1881)', () =>
     }
   });
 
+  it.skipIf(process.platform === 'win32').each([
+    ['Hidden.csproj', true],
+    ['HIDDEN.CSPROJ', true],
+    ['notes.txt', false],
+  ] as const)(
+    'checks project ownership when a nested symlink is named %s',
+    async (name, opaque) => {
+      const project = '<Project Sdk="Microsoft.NET.Sdk"/>';
+      const root = await makeTempRepo({ 'Root.csproj': project, 'Nested/Real.xml': project });
+      try {
+        await fsp.symlink('Real.xml', path.join(root, 'Nested', name));
+        const config = await loadCsharpResolutionConfig(root);
+        expect(config.constructorProjects?.opaque).toBe(opaque);
+      } finally {
+        await fsp.rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   it('reports incomplete namespaces when a compiled source is a symlink', async () => {
     const root = await makeTempRepo({
       'App/App.csproj':

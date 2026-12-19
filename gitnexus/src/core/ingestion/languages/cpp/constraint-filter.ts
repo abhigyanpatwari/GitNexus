@@ -27,12 +27,20 @@ import type {
   ParameterTypeClass,
   SymbolDefinition,
 } from 'gitnexus-shared';
+import { classifyCppParameterType, normalizeCppTemplateArgType } from './arity-metadata.js';
+import { CPP_FUNDAMENTAL_POINTEE, stripCppSpecifiers } from './interpret.js';
 import { classifyType, type TypeClass } from './type-classifier.js';
-import type { ConstraintExpr, CppConstraintPayload } from './constraint-extractor.js';
+import type {
+  ConstraintExpr,
+  CppConstraintPayload,
+  CppTemplateParamUnwrap,
+} from './constraint-extractor.js';
 
 interface ConstraintArgClass {
   readonly typeClass: TypeClass;
   readonly shape?: ParameterTypeClass;
+  /** A deduced template argument retains the full type even when its class is shared. */
+  readonly templateArgument?: string;
 }
 
 type AtomicEvaluator = (args: readonly ConstraintArgClass[]) => ArityVerdict;
@@ -50,6 +58,17 @@ type AtomicEvaluator = (args: readonly ConstraintArgClass[]) => ArityVerdict;
 // family widening lives here in the predicate evaluators instead.
 function isIntegralClass(c: TypeClass | undefined): boolean {
   return c === 'integral' || c === 'bool' || c === 'char';
+}
+
+// A typedef or using-declaration can give one type several unrelated names.
+// Different spellings prove inequality only for types whose identity is known.
+function knownBuiltinType(spelling: string): boolean {
+  return CPP_FUNDAMENTAL_POINTEE.test(stripCppSpecifiers(spelling.replaceAll(/[&*]/g, ' ')));
+}
+
+function templateArgumentEquality(left: string, right: string): ArityVerdict {
+  if (left === right) return 'compatible';
+  return knownBuiltinType(left) && knownBuiltinType(right) ? 'incompatible' : 'unknown';
 }
 
 const REGISTRY = new Map<string, AtomicEvaluator>([
@@ -112,9 +131,11 @@ const REGISTRY = new Map<string, AtomicEvaluator>([
   [
     'is_same_v',
     (args) => {
-      if (args.length < 2 || args[0].typeClass === 'unknown' || args[1].typeClass === 'unknown') {
-        return 'unknown';
-      }
+      if (args.length < 2) return 'unknown';
+      const [{ templateArgument: left }, { templateArgument: right }] = args;
+      if (left !== undefined && right !== undefined) return templateArgumentEquality(left, right);
+      if (left !== undefined || right !== undefined) return 'unknown';
+      if (args[0].typeClass === 'unknown' || args[1].typeClass === 'unknown') return 'unknown';
       return args[0].typeClass === args[1].typeClass ? 'compatible' : 'incompatible';
     },
   ],
@@ -137,10 +158,13 @@ function unaryShapeVerdict(
   const arg = args[0];
   if (arg === undefined || arg.typeClass === 'unknown') return 'unknown';
   const shape = arg.shape;
-  if (shape === undefined || shape.indirection === 'unknown' || shape.cv === 'unknown') {
+  if (shape === undefined || shape.indirection === 'unknown') {
     return 'unknown';
   }
-  if (options.requireTopLevelCv === true && shape.indirection === 'pointer') {
+  if (
+    options.requireTopLevelCv === true &&
+    (shape.cv === 'unknown' || shape.indirection === 'pointer')
+  ) {
     return 'unknown';
   }
   return predicate(shape) ? 'compatible' : 'incompatible';
@@ -207,14 +231,9 @@ function evaluate(
     case 'atomic': {
       const evaluator = REGISTRY.get(expr.name);
       if (evaluator === undefined) return 'unknown';
-      const classes = expr.args.map((paramName) => {
-        const argIdx = payload.paramArgIndex[paramName];
-        if (argIdx === undefined) return { typeClass: 'unknown' as TypeClass };
-        return classifyConstraintArg(
-          tokenForArg(ctx, argIdx),
-          shapeForTemplateParam(ctx, paramName, argIdx, def),
-        );
-      });
+      const classes = expr.args.map((paramName) =>
+        resolveTemplateParamConstraintArg(paramName, payload, ctx, def),
+      );
       return evaluator(classes);
     }
     case 'and': {
@@ -242,6 +261,166 @@ function evaluate(
       return 'unknown';
     }
   }
+}
+
+function resolveTemplateParamConstraintArg(
+  paramName: string,
+  payload: CppConstraintPayload,
+  ctx: ConstraintContext,
+  def?: SymbolDefinition,
+): ConstraintArgClass {
+  // JSON parsing restores Object.prototype on both deduction maps.
+  if (!Object.hasOwn(payload.paramArgIndex, paramName)) return { typeClass: 'unknown' };
+  const argIdx = payload.paramArgIndex[paramName];
+  const { paramUnwraps } = payload;
+  const unwrap =
+    paramUnwraps && Object.hasOwn(paramUnwraps, paramName) ? paramUnwraps[paramName] : undefined;
+  if (unwrap === undefined) {
+    const shape = shapeForTemplateParam(ctx, paramName, argIdx, def);
+    const token = tokenForArg(ctx, argIdx);
+    const arg = classifyConstraintArg(token, shape);
+    // Deducing a by-value parameter discards top-level cv, not pointee cv.
+    if (!shape) return arg;
+    return { ...arg, templateArgument: templateParamIdentity(shape, shape.pointerDepth, 'none') };
+  }
+  return unwrapConstraintArg(unwrap, ctx, argIdx);
+}
+
+/** Keep every surviving pointer level. The aggregate cv field alone cannot
+ * distinguish int* const from const int*. */
+function templateParamIdentity(
+  shape: ParameterTypeClass,
+  depth: number,
+  outer: ParameterTypeClass['cv'],
+): string | undefined {
+  if (outer === 'unknown' || shape.indirection === 'unknown' || shape.pointeeKind) return undefined;
+  const base = shape.typeIdentity ?? shape.base;
+  if (!base || base === 'unknown') return undefined;
+  const args = shape.templateArguments ? `<${shape.templateArguments.join(', ')}>` : '';
+  let spelling = shape.typeIdentity ?? shape.base + args;
+  for (let level = 0; level <= depth; level++) {
+    const cv = level === depth ? outer : pointeeCv(shape, level);
+    if (cv === 'unknown') return undefined;
+    if (level > 0) spelling += '*';
+    if (cv === 'none') continue;
+    spelling = level === 0 ? `${cv} ${spelling}` : `${spelling} ${cv}`;
+  }
+  return normalizeCppTemplateArgType(spelling);
+}
+
+function pointeeCv(shape: ParameterTypeClass, level: number): ParameterTypeClass['cv'] {
+  return shape.cvLevels?.[level] ?? (shape.pointerDepth === 1 ? shape.cv : 'unknown');
+}
+
+function qualifierAfterDeduction(
+  cv: ParameterTypeClass['cv'],
+  provided: Extract<CppTemplateParamUnwrap, { kind: 'pointer' }>['qualifiers'],
+): ParameterTypeClass['cv'] {
+  if (!provided || cv === 'unknown') return cv;
+  const keepConst = cv.includes('const') && !provided.includes('const');
+  const keepVolatile = cv.includes('volatile') && !provided.includes('volatile');
+  if (keepConst) return keepVolatile ? 'const volatile' : 'const';
+  return keepVolatile ? 'volatile' : 'none';
+}
+
+function unwrapConstraintArg(
+  unwrap: CppTemplateParamUnwrap,
+  ctx: ConstraintContext,
+  argIdx: number,
+): ConstraintArgClass {
+  const argShape = ctx.argumentTypeClasses?.[argIdx];
+  const argToken = tokenForArg(ctx, argIdx);
+
+  switch (unwrap.kind) {
+    case 'pointer': {
+      if (
+        argShape === undefined ||
+        argShape.indirection !== 'pointer' ||
+        argShape.pointerDepth < unwrap.depth
+      ) {
+        return { typeClass: 'unknown' };
+      }
+      const remDepth = argShape.pointerDepth - unwrap.depth;
+      const cv = qualifierAfterDeduction(pointeeCv(argShape, remDepth), unwrap.qualifiers);
+      const peeledShape: ParameterTypeClass = {
+        base: argShape.base,
+        cv,
+        indirection: remDepth > 0 ? 'pointer' : 'value',
+        pointerDepth: remDepth,
+      };
+      // The original token can still include the pointer removed by deduction.
+      return {
+        ...classifyConstraintArg(argShape.base, peeledShape),
+        templateArgument: templateParamIdentity(argShape, remDepth, cv),
+      };
+    }
+    case 'lvalue-ref':
+      return unwrapReferenceArgument(unwrap, argShape, argToken);
+    case 'template-arg':
+      return unwrapContainerArgument(unwrap, argShape);
+  }
+}
+
+function referenceQualifier(shape: ParameterTypeClass, token?: string): ParameterTypeClass['cv'] {
+  if (!shape.pointerDepth) return shape.cv;
+  if (shape.pointerCv) return shape.pointerCv;
+  // The string classifier drops outer pointer cv for a by-value parameter.
+  // Read the written type as a reference when that qualifier is still present.
+  if (!token?.includes('*')) return 'none';
+  return classifyCppParameterType(token, '&').pointerCv ?? 'none';
+}
+
+function unwrapReferenceArgument(
+  unwrap: Extract<CppTemplateParamUnwrap, { kind: 'lvalue-ref' }>,
+  shape: ParameterTypeClass | undefined,
+  token: string | undefined,
+): ConstraintArgClass {
+  if (!shape) return classifyConstraintArg(token);
+  if (shape.indirection === 'unknown') return { typeClass: 'unknown' };
+  // T& keeps the argument's qualifiers. A qualifier written on const T&
+  // belongs to the reference pattern, even when T is itself a pointer.
+  const cv = qualifierAfterDeduction(referenceQualifier(shape, token), unwrap.qualifiers);
+  return {
+    ...classifyConstraintArg(token, {
+      base: shape.base,
+      cv,
+      indirection: shape.pointerDepth ? 'pointer' : 'value',
+      pointerDepth: shape.pointerDepth,
+    }),
+    templateArgument: templateParamIdentity(shape, shape.pointerDepth, cv),
+  };
+}
+
+function unwrapContainerArgument(
+  unwrap: Extract<CppTemplateParamUnwrap, { kind: 'template-arg' }>,
+  argShape: ParameterTypeClass | undefined,
+): ConstraintArgClass {
+  if (argShape === undefined || argShape.indirection === 'unknown') {
+    return { typeClass: 'unknown' };
+  }
+  if (unwrap.pointerDepth > 0) {
+    if (argShape.indirection !== 'pointer' || argShape.pointerDepth !== unwrap.pointerDepth) {
+      return { typeClass: 'unknown' };
+    }
+  } else if (argShape.indirection === 'pointer') {
+    return { typeClass: 'unknown' };
+  }
+  if (argShape.base.replaceAll(/\s+/g, '') !== unwrap.containerBase) {
+    return { typeClass: 'unknown' };
+  }
+  const rawElem = argShape.templateArguments?.[unwrap.argIndex];
+  if (rawElem === undefined || rawElem === '' || rawElem === 'unknown') {
+    return { typeClass: 'unknown' };
+  }
+  if (rawElem.startsWith('enum:')) {
+    return {
+      typeClass: 'enum',
+      templateArgument: rawElem,
+      shape: { base: rawElem, cv: 'none', indirection: 'value', pointerDepth: 0 },
+    };
+  }
+  const elemShape = classifyCppParameterType(rawElem, undefined, rawElem);
+  return { ...classifyConstraintArg(elemShape.base, elemShape), templateArgument: rawElem };
 }
 
 /** Exposed for unit tests — lets `cpp-constraint.test.ts` assert

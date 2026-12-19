@@ -1,0 +1,381 @@
+import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
+import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { canonicalTypeScriptName, literalMethodName } from './identifiers.js';
+import { resolveTsTarget } from './import-target.js';
+import { indexedInvocationFiles, registerIndexedInvocations } from './indexed-invocations.js';
+import { declarationScope } from './module-kind.js';
+
+const INDEX_SIGNATURE_BODIES = new Set(['interface_body', 'object_type', 'class_body']);
+const DECLARATION_WRAPPERS = new Set([
+  'export_statement',
+  'expression_statement',
+  'ambient_declaration',
+]);
+
+export type IndexKeyType = 'number' | 'string' | 'symbol';
+export interface IndexProperty {
+  name: string;
+  value?: string;
+}
+export interface IndexSignature {
+  key?: IndexKeyType;
+  enumKeys?: readonly string[];
+  mappedKey?: string;
+  base?: string;
+  value?: string;
+  namedProperties?: IndexProperty[];
+  /** Declarations in separately written module or namespace bodies may merge. */
+  mergeRegion?: string;
+}
+export type IndexSignatures = Record<string, IndexSignature>;
+type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
+type Context = NonNullable<IndexRoute['declarationContext']>;
+interface DeclaredSignature extends IndexSignature {
+  def: SymbolDefinition;
+  scope: ScopeId;
+}
+const signaturesByTree = new WeakMap<
+  ScopeResolutionIndexes['scopeTree'],
+  Map<string, DeclaredSignature>
+>();
+
+export function indexKeyType(spelling: string | undefined): IndexKeyType | undefined {
+  if (spelling === 'number' || spelling === 'string' || spelling === 'symbol') return spelling;
+}
+
+/** Inherited members or a second call/index signature may change the result. */
+function soleIndexSignature(declaration: SyntaxNode): IndexSignature | undefined {
+  const body = declaration.childForFieldName('body') ?? declaration.childForFieldName('value');
+  if (!body || !INDEX_SIGNATURE_BODIES.has(body.type)) return;
+  const heritage = declaration.namedChildren.find(
+    (n) => n.type === 'extends_type_clause' || n.type === 'class_heritage',
+  );
+  if (heritage) return inheritedIndexSignature(declaration, heritage, body);
+  const mapped = mappedIndexSignature(body);
+  if (mapped) return mapped;
+  return signatureFromMembers(body);
+}
+
+/** Forward unchanged type parameters through a single, empty interface extension. */
+function inheritedIndexSignature(
+  declaration: SyntaxNode,
+  heritage: SyntaxNode,
+  body: SyntaxNode,
+): IndexSignature | undefined {
+  if (declaration.type !== 'interface_declaration' || body.namedChildren.some((n) => !n.isExtra))
+    return;
+  const parents = heritage.namedChildren.filter((n) => !n.isExtra);
+  if (parents.length !== 1) return;
+  const base = parents[0];
+  const parameters =
+    declaration.childForFieldName('type_parameters')?.namedChildren.filter((n) => !n.isExtra) ?? [];
+  if (base.type === 'type_identifier' && !parameters.length)
+    return { base: canonicalTypeScriptName(base.text) };
+  const name = base.childForFieldName('name'),
+    args = base.childForFieldName('type_arguments')?.namedChildren.filter((n) => !n.isExtra);
+  if (
+    base.type !== 'generic_type' ||
+    name?.type !== 'type_identifier' ||
+    args?.length !== parameters.length
+  )
+    return;
+  if (
+    args.every(
+      (a, i) =>
+        a.type === 'type_identifier' && a.text === parameters[i].childForFieldName('name')?.text,
+    )
+  )
+    return { base: canonicalTypeScriptName(name.text) };
+}
+
+function mappedIndexSignature(body: SyntaxNode): IndexSignature | undefined {
+  const members = body.namedChildren.filter((n) => !n.isExtra);
+  if (members.length !== 1 || members[0].type !== 'index_signature') return;
+  const item = members[0],
+    clause = item.namedChildren.find((n) => n.type === 'mapped_type_clause');
+  const domain = clause?.childForFieldName('type');
+  if (
+    domain?.type !== 'type_identifier' ||
+    clause.childForFieldName('alias') ||
+    item.childForFieldName('type')?.type !== 'type_annotation'
+  )
+    return;
+  const value = resultSpelling(item);
+  if (value) return { mappedKey: canonicalTypeScriptName(domain.text), value };
+}
+
+function memberName(node: SyntaxNode): string | undefined {
+  const name = node.childForFieldName('name');
+  if (name?.type === 'property_identifier') return canonicalTypeScriptName(name.text);
+  return literalMethodName(name);
+}
+
+function isNamedProperty(node: SyntaxNode): boolean {
+  if (node.type !== 'property_signature' && node.type !== 'method_signature') return false;
+  return memberName(node) !== undefined;
+}
+
+function resultSpelling(member: SyntaxNode): string | undefined {
+  const value = member.childForFieldName('type')?.lastNamedChild;
+  if (value?.type === 'type_identifier' || value?.type === 'predefined_type')
+    return canonicalTypeScriptName(value.text);
+}
+
+function signatureFromMembers(body: SyntaxNode): IndexSignature | undefined {
+  const members = body.namedChildren.filter((child) => child.type !== 'comment');
+  const signature = members.find((child) => child.type === 'index_signature');
+  const properties = members.filter((member) => member !== signature);
+  if (properties.some((member) => !isNamedProperty(member))) return;
+  const key = indexKeyType(signature?.childForFieldName('index_type')?.text);
+  if (signature && !key) return;
+  // A numeric property can be declared on its own, without an index signature.
+  if (
+    !signature &&
+    !properties.some((member) => {
+      const name = memberName(member);
+      return name !== undefined && String(Number(name)) === name;
+    })
+  )
+    return;
+  const fact: IndexSignature = signature ? { key, value: resultSpelling(signature) } : {};
+  if (properties.length) {
+    fact.namedProperties = properties.map((member) => ({
+      name: memberName(member),
+      value: member.type === 'property_signature' ? resultSpelling(member) : undefined,
+    }));
+  }
+  return fact;
+}
+
+function enclosingMergeRegion(declaration: SyntaxNode): string | undefined {
+  let statement = declaration;
+  while (statement.parent && DECLARATION_WRAPPERS.has(statement.parent.type)) {
+    statement = statement.parent;
+  }
+  if (statement.parent?.type !== 'statement_block') return;
+  const owner = statement.parent.parent;
+  if (owner?.type === 'ambient_declaration') return 'global';
+  if (owner?.type !== 'internal_module' && owner?.type !== 'module') return;
+  const name = owner.childForFieldName('name');
+  if (name?.type === 'string') return 'external:' + (literalMethodName(name) ?? '');
+  if (name) return `${enclosingMergeRegion(owner) ?? ''}.${canonicalTypeScriptName(name.text)}`;
+}
+
+export function recordIndexSignature(
+  nodes: Readonly<Record<string, SyntaxNode>>,
+  facts: IndexSignatures | undefined,
+): IndexSignatures | undefined {
+  const declaration =
+    nodes['@declaration.interface'] ??
+    nodes['@declaration.type_alias'] ??
+    nodes['@declaration.class'];
+  if (!declaration) return facts;
+  const signature = soleIndexSignature(declaration);
+  const mergeRegion = enclosingMergeRegion(declaration);
+  if (!signature && !mergeRegion) return facts;
+  facts ??= {};
+  facts[`${declaration.startPosition.row + 1}:${declaration.startPosition.column}`] = {
+    ...signature,
+    ...(mergeRegion && { mergeRegion }),
+  };
+  return facts;
+}
+
+export function recordEnumIndexKeys(
+  node: SyntaxNode,
+  values: readonly [string, string | number][],
+  facts?: IndexSignatures,
+): IndexSignatures | undefined {
+  const members = node.childForFieldName('body')?.namedChildren.filter((child) => !child.isExtra);
+  if (!members?.length || members.length !== values.length) return facts;
+  facts ??= {};
+  facts[`${node.startPosition.row + 1}:${node.startPosition.column}`] = {
+    enumKeys: values.map(([, value]) => String(value)),
+    mergeRegion: enclosingMergeRegion(node),
+  };
+  return facts;
+}
+
+const signatureDeclarations = new Set(['TypeAlias', 'Interface', 'Class', 'Enum']);
+
+function declaredSignatures(file: ParsedFile): DeclaredSignature[] {
+  const facts = declarationScope(file.captureSideChannel)?.indexSignatures;
+  if (!facts) return [];
+  const declarations: DeclaredSignature[] = [];
+  for (const scope of file.scopes) {
+    for (const def of scope.ownedDefs) {
+      const at = def.declarationRange;
+      if (!at || !signatureDeclarations.has(def.type)) continue;
+      const fact = facts[`${at.startLine}:${at.startCol}`];
+      if (
+        fact &&
+        (fact.key || fact.namedProperties || fact.enumKeys || fact.mappedKey || fact.base)
+      )
+        declarations.push({ ...fact, def, scope: scope.id });
+    }
+  }
+  return declarations;
+}
+
+const simpleName = (def: SymbolDefinition) =>
+  def.qualifiedName?.slice(def.qualifiedName.lastIndexOf('.') + 1);
+
+interface MergeSpace {
+  id: string;
+  externalModule?: boolean;
+  augmentation?: string;
+}
+
+function declarationSpace(file: ParsedFile, host: Scope, def: SymbolDefinition): MergeSpace {
+  const facts = declarationScope(file.captureSideChannel);
+  const at = def.declarationRange;
+  const region = at && facts?.indexSignatures?.[`${at.startLine}:${at.startCol}`]?.mergeRegion;
+  if (region?.startsWith('external:'))
+    return { id: host.id, augmentation: region.slice('external:'.length) };
+  if (region?.startsWith('global')) return { id: region };
+  if (region) return { id: `${facts?.script ? 'global' : file.filePath}${region}` };
+  if (host.kind !== 'Module') return { id: host.id };
+  return facts?.script ? { id: 'global' } : { id: host.id, externalModule: true };
+}
+
+interface DeclarationCounts {
+  seen: Map<string, string>;
+  merged: Set<string>;
+  filePaths: ReadonlySet<string>;
+  external: Map<string, SymbolDefinition[]>;
+  augmentations: Map<string, Set<string | null>>;
+}
+
+function countDeclaration(
+  tally: DeclarationCounts,
+  def: SymbolDefinition,
+  name: string,
+  space: MergeSpace,
+): void {
+  const key = `${space.id}\0${name}`;
+  const previous = tally.seen.get(key);
+  if (previous) {
+    tally.merged.add(previous);
+    tally.merged.add(def.nodeId);
+  } else tally.seen.set(key, def.nodeId);
+  if (space.augmentation !== undefined) {
+    const targets = tally.augmentations.get(name) ?? new Set<string | null>();
+    targets.add(
+      resolveTsTarget(space.augmentation, {
+        fromFile: def.filePath,
+        allFilePaths: tally.filePaths,
+      }),
+    );
+    tally.augmentations.set(name, targets);
+    tally.merged.add(def.nodeId);
+  } else if (space.externalModule && def.isExported !== false) {
+    const candidates = tally.external.get(name) ?? [];
+    candidates.push(def);
+    tally.external.set(name, candidates);
+  }
+}
+
+function countFileDeclarations(
+  file: ParsedFile,
+  names: ReadonlySet<string>,
+  tally: DeclarationCounts,
+): void {
+  const scopes = new Map(file.scopes.map((scope) => [scope.id, scope]));
+  for (const scope of file.scopes) {
+    const host = (scope.kind === 'Class' && scope.parent && scopes.get(scope.parent)) || scope;
+    for (const def of scope.ownedDefs) {
+      const name = simpleName(def);
+      if (name && names.has(name) && signatureDeclarations.has(def.type))
+        countDeclaration(tally, def, name, declarationSpace(file, host, def));
+    }
+  }
+}
+
+/** A function or ordinary block owns its declarations, including inside a script file.
+ * An external module augmentation can add members to an exported interface in another file. */
+function countDeclarations(files: readonly ParsedFile[], names: ReadonlySet<string>): Set<string> {
+  const tally: DeclarationCounts = {
+    seen: new Map(),
+    merged: new Set(),
+    external: new Map(),
+    augmentations: new Map(),
+    filePaths: new Set(files.map((file) => file.filePath)),
+  };
+  for (const file of files) countFileDeclarations(file, names, tally);
+  for (const [name, targets] of tally.augmentations) {
+    for (const def of tally.external.get(name) ?? []) {
+      if (targets.has(null) || targets.has(def.filePath)) tally.merged.add(def.nodeId);
+    }
+  }
+  return tally.merged;
+}
+
+export function indexTsSignatures(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+): void {
+  const signatures = files.flatMap(declaredSignatures);
+  const names = new Set(signatures.flatMap(({ def }) => simpleName(def) ?? []));
+  const invocations = indexedInvocationFiles(files, names);
+  if (!names.size) return;
+  const merged = countDeclarations(files, names);
+  if (invocations) registerIndexedInvocations(indexes.scopeTree, invocations, merged);
+  const byId = new Map<string, DeclaredSignature>();
+  for (const signature of signatures) {
+    if (!merged.has(signature.def.nodeId)) byId.set(signature.def.nodeId, signature);
+  }
+  signaturesByTree.set(indexes.scopeTree, byId);
+}
+
+function uniqueDeclaration(name: string, context: Context): SymbolDefinition | undefined {
+  const { scope, indexes, position } = context;
+  const { bindings } = lookupNameClaim(scope, name, indexes, { purpose: 'type', position });
+  const first = bindings[0]?.def;
+  if (first && bindings.every(({ def }) => def.nodeId === first.nodeId)) return first;
+}
+
+export function boundIndexSignature(name: string, context: Context): DeclaredSignature | undefined {
+  const signatures = signaturesByTree.get(context.indexes.scopeTree);
+  if (!signatures?.size) return;
+  let declaration = uniqueDeclaration(name, context);
+  const seen = new Set<string>();
+  while (declaration && !seen.has(declaration.nodeId)) {
+    seen.add(declaration.nodeId);
+    const signature = signatures.get(declaration.nodeId);
+    if (!signature?.base) return signature;
+    const base = uniqueDeclaration(signature.base, {
+      ...context,
+      scope: signature.scope,
+      position: signature.def.declarationRange,
+    });
+    if ((base?.typeParameters?.length ?? 0) !== (signature.def.typeParameters?.length ?? 0)) return;
+    declaration = base;
+  }
+}
+
+export function signatureElement(
+  signature: DeclaredSignature,
+  container: string,
+  context: Context,
+  value: string | undefined,
+): string | undefined {
+  const { def } = signature;
+  if (!value) return;
+  const parameter =
+    def.typeParameters?.findIndex(({ name }) => canonicalTypeScriptName(name) === value) ?? -1;
+  if (parameter >= 0) return typeApplicationArguments(container)?.[parameter];
+  // The shared field walk will resolve this spelling at the container declaration. A
+  // concrete result type from another declaration must denote the same symbol there.
+  const result = uniqueDeclaration(value, {
+    ...context,
+    scope: signature.scope,
+    position: def.declarationRange,
+  });
+  if (!result) return;
+  const spellings = [value, ...(typeApplicationArguments(container) ?? [])];
+  return spellings.find((name) => uniqueDeclaration(name, context)?.nodeId === result.nodeId);
+}

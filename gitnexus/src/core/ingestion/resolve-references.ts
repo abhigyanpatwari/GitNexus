@@ -522,9 +522,21 @@ function lookupForSite(
   };
   switch (site.kind) {
     case 'call': {
+      const { arity, namedArguments, namedArgumentPositions, hasTrailingLambda, spreadArguments } =
+        site;
       const opts: Parameters<MethodRegistry['lookup']>[2] = {
         ...lookupOptions,
-        ...(site.arity !== undefined ? { callsite: { arity: site.arity } } : {}),
+        ...(arity !== undefined
+          ? {
+              callsite: {
+                arity,
+                namedArguments,
+                namedArgumentPositions,
+                hasTrailingLambda,
+                spreadArguments,
+              },
+            }
+          : {}),
         ...(site.explicitReceiver !== undefined ? { explicitReceiver: site.explicitReceiver } : {}),
       };
       return methodRegistry.lookup(site.name, lookupScope, opts);
@@ -608,7 +620,11 @@ function lookupForSite(
         site.explicitReceiver === undefined
           ? fieldHits.filter((hit) => hit.def?.type !== 'Property')
           : fieldHits;
-      if (receiverlessFieldHits.length > 0) return receiverlessFieldHits;
+      // A selector used as the callee can read a function-valued field.
+      // Its call site owns method dispatch, including a refused receiver.
+      if (receiverlessFieldHits.length > 0 || site.inCalleePosition === true) {
+        return receiverlessFieldHits;
+      }
       const methodHits = methodRegistry.lookup(site.name, lookupScope, lookupOptions);
       if (methodHits.length > 0) return methodHits;
       return classRegistry.lookup(site.name, lookupScope, lookupOptions);

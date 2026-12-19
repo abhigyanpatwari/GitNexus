@@ -17,6 +17,7 @@
  * generalization plan.
  */
 
+import { skipsReferenceSite } from '../reference-site-skip.js';
 import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
 import type {
   DefId,
@@ -34,7 +35,11 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
-import type { ScopeResolver, UnqualifiedCallResolution } from '../contract/scope-resolver.js';
+import type {
+  QualifiedConstructorResult,
+  ScopeResolver,
+  UnqualifiedCallResolution,
+} from '../contract/scope-resolver.js';
 import {
   callSuppressionIdentities,
   providerCallOutcome,
@@ -53,6 +58,7 @@ import type { CalleeIdSink } from '../graph-bridge/callee-id-sink.js';
 import {
   sourceBindingForDefinition,
   type SourceBindingRecorder,
+  type SourceBindingResolution,
 } from '../source-binding-resolution.js';
 import {
   lookupNameClaim,
@@ -66,9 +72,11 @@ import {
   type CallableBindingCandidate,
 } from '../scope/walkers.js';
 import {
-  isOverloadAmbiguousAfterNormalization,
-  narrowOverloadCandidates,
+  narrowOverloads,
+  narrowOverloadCandidatesOrUnknown,
+  suppressionReasonForOverload,
   type ConversionRankFn,
+  type OverloadNarrowingHookCtx,
 } from './overload-narrowing.js';
 
 export interface PublishedFreeCallSite {
@@ -76,6 +84,58 @@ export interface PublishedFreeCallSite {
   readonly range: ReferenceSite['atRange'];
   readonly callerId: string;
   readonly targetId: string;
+}
+
+/** Undefined keeps the selected function. Null means the provider ruled it out
+ * and no unique enclosing function applies. A replacement keeps its source claim. */
+export function applicableFunctionFallback(
+  selected: SymbolDefinition | undefined,
+  site: ReferenceSite,
+  parsed: ParsedFile,
+  claim: NameClaimResult,
+  scopes: ScopeResolutionIndexes,
+  hooks: OverloadNarrowingHookCtx,
+) {
+  if (!selected || hooks.providerArity?.(selected) !== 'incompatible') return;
+  if (selected.filePath !== parsed.filePath) return null;
+  // An enclosing declaration is a new candidate. A proven mismatch cannot
+  // fall back to its arity alone, even when there is no other overload.
+  const fallbackHooks = { ...hooks, incompatibleConversionsAreFinal: true };
+  const narrow = (bindings: NameClaimResult['bindings']) => {
+    const byId = new Map(bindings.map(({ def }) => [def.nodeId, def]));
+    const { candidates, unresolved } = narrowOverloads(
+      [...byId.values()],
+      site.arity,
+      site.argumentTypes,
+      fallbackHooks,
+    );
+    if (unresolved) return null;
+    if (candidates.length === 0) return;
+    return candidates.length === 1 ? { candidates, claim } : null;
+  };
+  const lookup = { position: site.atRange, purpose: 'value' as const, callee: true };
+  const visited = new Set<ScopeId>();
+  while (claim.scope?.parent && claim.scope.id !== parsed.moduleScope) {
+    if (visited.has(claim.scope.id)) return null;
+    visited.add(claim.scope.id);
+    claim = lookupNameClaim(claim.scope.parent, site.name, scopes, lookup);
+    if (claim.status !== 'resolved' || !claim.scope) return null;
+    // The finalized module bucket also contains nested declarations.
+    const lexical = new Set(claim.scope.bindings.get(site.name)?.map(({ def }) => def.nodeId));
+    const bindings = claim.bindings.filter(
+      (ref) => ref.origin !== 'local' || lexical.has(ref.def.nodeId),
+    );
+    if (bindings.some(({ def }) => def.type !== 'Function')) return null;
+    const match = narrow(bindings);
+    if (match !== undefined) return match;
+  }
+  if (claim.scope?.id !== parsed.moduleScope) return null;
+  const siblings = scopes.bindingAugmentations.get(parsed.moduleScope)?.get(site.name) ?? [];
+  return (
+    narrow(
+      siblings.filter(({ origin, def }) => origin === 'namespace' && def.type === 'Function'),
+    ) ?? null
+  );
 }
 
 export function emitFreeCallFallback(
@@ -91,6 +151,7 @@ export function emitFreeCallFallback(
   workspaceIndex: WorkspaceResolutionIndex,
   options: {
     readonly allowGlobalFallback?: boolean;
+    readonly crossFileFunctionArity?: ScopeResolver['arityCompatibility'];
     /** Language whose pass this is, carried onto the fallback outcome records
      *  so the analyze summary can report guesses/refusals PER LANGUAGE. A
      *  repo-wide total hides which language's rules are the loose ones. */
@@ -315,7 +376,7 @@ export function emitFreeCallFallback(
     for (const site of parsed.referenceSites) {
       if (site.kind !== 'call') continue;
       if (site.explicitReceiver !== undefined) continue;
-      if (options.skipSites?.has(siteKey(parsed.filePath, site)) === true) continue;
+      if (skipsReferenceSite(options.skipSites, siteKey(parsed.filePath, site), site)) continue;
       options.recordSourceBinding?.(site, {
         status: 'unresolved',
         targetDefIds: [],
@@ -326,7 +387,7 @@ export function emitFreeCallFallback(
         purpose: 'value' as const,
         callee: true,
       };
-      const nameClaim = lookupNameClaim(site.inScope, site.name, scopes, lookupOptions);
+      let nameClaim = lookupNameClaim(site.inScope, site.name, scopes, lookupOptions);
       const strictClaim = hasExplicitNameClaim(nameClaim, site.name);
       const qualifier =
         site.callForm === 'constructor' ? site.rawQualifiedName?.split(/[.:]/, 1)[0] : undefined;
@@ -367,18 +428,27 @@ export function emitFreeCallFallback(
         site.rawQualifiedName !== undefined
           ? options.resolveQualifiedFreeCall(site, parsed, scopes, workspaceIndex, allFilePaths())
           : undefined;
-      const constructorTypes =
-        site.callForm === 'constructor' && site.rawQualifiedName !== undefined
+      const constructorLookup =
+        site.callForm === 'constructor'
           ? options.resolveQualifiedConstructor?.({
               callerParsed: parsed,
               callerScope: site.inScope,
+              call: {
+                site,
+                scopes,
+                constructorsOf: (owner) => explicitConstructors(owner, workspaceIndex, scopes),
+              },
               workspaceParsedFiles: parsedFiles,
-              rawQualifiedName: site.rawQualifiedName,
+              rawQualifiedName: site.rawQualifiedName ?? site.name,
               resolutionConfig: options.resolutionConfig,
             })
           : undefined;
       // The first selected type drives the usual construction path below; the others, bound by
       // other compilations of the same file, each get their own edge.
+      const decision =
+        constructorLookup && 'resolution' in constructorLookup ? constructorLookup : undefined;
+      const constructorTypes =
+        constructorLookup && !('resolution' in constructorLookup) ? constructorLookup : undefined;
       const constructorOwners = constructorTypes?.[0];
       if (constructorTypes?.length === 0) {
         options.recordSourceBinding?.(site, {
@@ -389,7 +459,12 @@ export function emitFreeCallFallback(
         handledSites.add(siteKey(parsed.filePath, site));
         continue;
       }
-      if (blocksCall && qualifiedFnDef === undefined && constructorOwners === undefined) {
+      if (
+        blocksCall &&
+        !decision &&
+        qualifiedFnDef === undefined &&
+        constructorOwners === undefined
+      ) {
         options.recordSourceBinding?.(site, {
           status: 'blocked',
           targetDefIds: [],
@@ -452,7 +527,10 @@ export function emitFreeCallFallback(
       let globalFallbackVetoTarget: SymbolDefinition | undefined;
       let invisibleConstructor = false;
       let resolution: UnqualifiedCallResolution | undefined;
-      if (site.callForm === 'constructor') {
+      if (decision) {
+        // The common provider branch assigns the selected constructor to fnDef for CALLS emission.
+        resolution = decision.resolution;
+      } else if (site.callForm === 'constructor') {
         // `ns.Type{}` names its type through a namespace import: a type the
         // language will not let that qualifier reach is not found, rather than
         // rediscovered below by its simple name (`namespaceMemberVisible`).
@@ -561,14 +639,13 @@ export function emitFreeCallFallback(
                     explicitConstructors(owner, workspaceIndex, scopes),
                   )
                 : explicitConstructors(classDef, workspaceIndex, scopes);
-            if (constructors.length > 0)
-              resolution = options.resolveConstructorCall?.(
-                classDef,
-                constructors,
-                site,
-                scopes,
-                model,
-              );
+            resolution = options.resolveConstructorCall?.(
+              classDef,
+              constructors,
+              site,
+              scopes,
+              model,
+            );
             if (!resolution) fnDef = pickConstructorOrClass(classDef, constructors, site.arity);
           }
         }
@@ -672,7 +749,6 @@ export function emitFreeCallFallback(
               scopes,
               lookupOptions,
             );
-            fnDef = sourceCandidates[0];
           } else {
             eligibleBindingCandidates = bindingCandidates.filter((candidate) => {
               const def = candidate.def;
@@ -689,9 +765,8 @@ export function emitFreeCallFallback(
               );
               return ownerReachable || staticallyImported;
             });
-            fnDef = eligibleBindingCandidates[0]?.def;
             sourceCandidates = eligibleBindingCandidates.map((candidate) => candidate.def);
-            if (fnDef === undefined && bindingCandidates.length > 0) {
+            if (sourceCandidates.length === 0 && bindingCandidates.length > 0) {
               recordSuppressed({
                 recordSourceBinding: options.recordSourceBinding,
                 site,
@@ -704,6 +779,14 @@ export function emitFreeCallFallback(
               });
             }
           }
+          const arityCompatibility = options.crossFileFunctionArity;
+          // A local function takes precedence over imports only when the
+          // provider can bind the call or has insufficient arity evidence.
+          const functionArity =
+            arityCompatibility &&
+            ((definition: SymbolDefinition) =>
+              definition.type === 'Function' ? arityCompatibility(site, definition) : undefined);
+          fnDef = sourceCandidates[0];
           if (
             fnDef !== undefined &&
             options.isBuiltInName?.(site.name) === true &&
@@ -738,58 +821,74 @@ export function emitFreeCallFallback(
             // stopped resolving (verified via a scratch probe fixture).
             fnDef = undefined;
           }
+          // Enclosing and imported functions must satisfy the same conversions
+          // and constraints as the original lexical overloads.
+          const functionHooks: OverloadNarrowingHookCtx = {
+            providerArity: functionArity,
+            argumentTypeClasses: site.argumentTypeClasses,
+            conversionRankFn: options.conversionRankFn,
+            conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
+            constraintCompatibility: options.constraintCompatibility,
+          };
           if (
             fnDef !== undefined &&
             (options.conversionRankFn !== undefined || bindingCandidates !== undefined)
           ) {
-            const allCallables =
-              eligibleBindingCandidates === undefined
-                ? findAllCallableBindingsInScope(site.inScope, site.name, scopes, lookupOptions)
-                : eligibleBindingCandidates.map((candidate) => candidate.def);
+            const allCallables = sourceCandidates;
             if (allCallables.length > 1) {
-              const narrowed = narrowOverloadCandidates(
+              const { candidates: narrowed, unresolved } = narrowOverloads(
                 allCallables,
                 site.arity,
                 site.argumentTypes,
-                {
-                  argumentTypeClasses: site.argumentTypeClasses,
-                  conversionRankFn: options.conversionRankFn,
-                  conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
-                  constraintCompatibility: options.constraintCompatibility,
-                },
+                functionHooks,
               );
-              if (narrowed.length === 1) {
+              if (!unresolved && narrowed.length === 1) {
                 fnDef = narrowed[0];
                 sourceCandidates = narrowed;
-              } else if (narrowed.length > 1) {
-                // Multiple survivors after conversion-rank scoring.
-                // Suppress when all candidates share the same file (true
-                // overloads) — mirrors ADL merged-candidate path behavior.
-                // Cross-file candidates are shadowing; keep first-match.
-                const sameFile = narrowed.every((d) => d.filePath === narrowed[0]!.filePath);
-                if (sameFile) {
-                  recordSuppressed({
-                    recordSourceBinding: options.recordSourceBinding,
-                    site,
-                    phase: 'free-call-fallback',
-                    filePath: parsed.filePath,
-                    name: site.name,
-                    range: site.atRange,
-                    reason: suppressionReasonForOverload(narrowed, site.arity, {
-                      conversionRankFn: options.conversionRankFn,
-                      argumentTypes: site.argumentTypes,
-                    }),
-                    candidates: narrowed,
-                  });
-                  handledSites.add(siteKey(parsed.filePath, site));
-                  continue;
-                }
+              } else if (
+                unresolved ||
+                (narrowed.length > 1 &&
+                  (narrowed.every((d) => d.filePath === narrowed[0]!.filePath) ||
+                    functionArity?.(fnDef) === 'incompatible'))
+              ) {
+                // A rejected lexical candidate cannot break a tie across files.
+                recordSuppressed({
+                  recordSourceBinding: options.recordSourceBinding,
+                  site,
+                  phase: 'free-call-fallback',
+                  filePath: parsed.filePath,
+                  name: site.name,
+                  range: site.atRange,
+                  reason: suppressionReasonForOverload(narrowed, site.arity, {
+                    unresolved,
+                    conversionRankFn: options.conversionRankFn,
+                    argumentTypes: site.argumentTypes,
+                  }),
+                  candidates: narrowed,
+                });
+                handledSites.add(siteKey(parsed.filePath, site));
+                continue;
               }
               // narrowed.length === 0: keep the first-match fnDef —
               // preserves local-shadows-import.
               if (narrowed.length === 0) sourceCandidates = [];
             }
           }
+          const alternative =
+            functionArity &&
+            applicableFunctionFallback(fnDef, site, parsed, nameClaim, scopes, functionHooks);
+          if (fnDef && alternative === null) {
+            options.recordSourceBinding?.(site, {
+              status: 'unresolved',
+              targetDefIds: [fnDef.nodeId],
+              basis: 'free-call-incompatible',
+            });
+            handledSites.add(siteKey(parsed.filePath, site));
+            continue;
+          }
+          nameClaim = alternative?.claim ?? nameClaim;
+          fnDef = alternative?.candidates[0] ?? fnDef;
+          sourceCandidates = alternative?.candidates ?? sourceCandidates;
         } else {
           // The provider owns declaration normalization and lexical barriers
           // for its argument-dependent candidate tier.
@@ -831,81 +930,37 @@ export function emitFreeCallFallback(
             handledSites.add(key);
             continue;
           }
-          if (adl === undefined || adl.length === 0) {
-            // No ADL contribution. Default behavior: `ordinary[0]` —
-            // scope-chain walk preserves local-shadows-import precedence.
-            //
-            // Narrowing kicks in when either disambiguation signal is
-            // present: any candidate carries `templateConstraints`
-            // (SFINAE / `requires`-clause guarded templates, #1579), OR
-            // a conversion-rank function is provided (#1606 / #1578).
-            // Both hooks are threaded into `narrowOverloadCandidates`
-            // via the unified `OverloadNarrowingHookCtx`.
-            const hasConstraints = ordinary.some((d) => d.templateConstraints !== undefined);
-            const canNarrow = hasConstraints || options.conversionRankFn !== undefined;
-            if (ordinary.length === 0 || !canNarrow) {
-              fnDef = ordinary[0];
-              sourceCandidates = ordinary;
-            } else {
-              const narrowed = narrowOverloadCandidates(ordinary, site.arity, site.argumentTypes, {
+          const hasAdl = adl !== undefined && adl.length > 0;
+          let lookup = ordinary;
+          if (hasAdl) {
+            const seenIds = new Set<string>();
+            lookup = [...ordinary, ...adl].filter((def) => {
+              if (seenIds.has(def.nodeId)) return false;
+              seenIds.add(def.nodeId);
+              return true;
+            });
+          }
+          const canNarrow =
+            hasAdl ||
+            options.conversionRankFn !== undefined ||
+            ordinary.some((def) => def.templateConstraints !== undefined);
+          if (!canNarrow || lookup.length === 0) {
+            fnDef = ordinary[0];
+            sourceCandidates = ordinary;
+          } else {
+            const { candidates: narrowed, unresolved } = narrowOverloads(
+              lookup,
+              site.arity,
+              site.argumentTypes,
+              {
                 argumentTypeClasses: site.argumentTypeClasses,
                 conversionRankFn: options.conversionRankFn,
-                incompatibleConversionsAreFinal: blockScopeDeclFound,
+                incompatibleConversionsAreFinal: !hasAdl && blockScopeDeclFound,
                 conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
                 constraintCompatibility: options.constraintCompatibility,
-              });
-              if (narrowed.length === 1) {
-                fnDef = narrowed[0];
-                sourceCandidates = narrowed;
-              } else if (narrowed.length === 0) {
-                handledSites.add(key);
-                continue;
-              } else {
-                // These candidates share the selected lexical tier. Different
-                // files do not establish precedence between imported overloads.
-                recordSuppressed({
-                  recordSourceBinding: options.recordSourceBinding,
-                  site,
-                  phase: 'free-call-fallback',
-                  filePath: parsed.filePath,
-                  name: site.name,
-                  range: site.atRange,
-                  reason: suppressionReasonForOverload(narrowed, site.arity, {
-                    conversionRankFn: options.conversionRankFn,
-                    argumentTypes: site.argumentTypes,
-                  }),
-                  candidates: narrowed,
-                });
-                handledSites.add(key);
-                continue;
-              }
-            }
-          } else {
-            const merged: SymbolDefinition[] = [];
-            const seenMerge = new Set<string>();
-            const push = (defs: readonly SymbolDefinition[]): void => {
-              for (const d of defs) {
-                if (seenMerge.has(d.nodeId)) continue;
-                seenMerge.add(d.nodeId);
-                merged.push(d);
-              }
-            };
-            push(ordinary);
-            push(adl);
-
-            const narrowed = narrowOverloadCandidates(merged, site.arity, site.argumentTypes, {
-              argumentTypeClasses: site.argumentTypeClasses,
-              conversionRankFn: options.conversionRankFn,
-              conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
-              constraintCompatibility: options.constraintCompatibility,
-            });
-            if (narrowed.length === 1) {
-              fnDef = narrowed[0];
-              sourceCandidates = narrowed;
-            } else if (narrowed.length === 0) {
-              handledSites.add(key);
-              continue;
-            } else if (narrowed.length > 1) {
+              },
+            );
+            if (unresolved || narrowed.length !== 1) {
               recordSuppressed({
                 recordSourceBinding: options.recordSourceBinding,
                 site,
@@ -914,20 +969,17 @@ export function emitFreeCallFallback(
                 name: site.name,
                 range: site.atRange,
                 reason: suppressionReasonForOverload(narrowed, site.arity, {
+                  unresolved,
                   conversionRankFn: options.conversionRankFn,
                   argumentTypes: site.argumentTypes,
                 }),
-                candidates: narrowed,
+                candidates: narrowed.length ? narrowed : lookup,
               });
-              if (isOverloadAmbiguousAfterNormalization(narrowed, site.arity)) {
-                handledSites.add(key);
-                continue;
-              }
-              // Multiple survivors remain after conversion-rank scoring;
-              // suppress instead of picking arbitrarily.
               handledSites.add(key);
               continue;
             }
+            fnDef = narrowed[0];
+            sourceCandidates = narrowed;
           }
         }
       }
@@ -1091,13 +1143,18 @@ export function emitFreeCallFallback(
       }
       // Observe the source declaration BEFORE constructor retargeting, caller
       // mapping and edge collapse can discard or change its identity.
-      if (resolution?.kind === 'implementation') {
-        options.recordSourceBinding?.(site, {
-          status: 'unresolved',
-          targetDefIds: resolution.candidateIds,
-          basis: 'overload-unknown',
-        });
-      } else if (options.recordSourceBinding !== undefined) {
+      if (
+        options.recordSourceBinding !== undefined &&
+        !recordProviderCallBinding(
+          options.recordSourceBinding,
+          site,
+          resolution,
+          constructorLookup,
+          fnDef,
+          scopes,
+          nameClaim,
+        )
+      ) {
         const sourceDef = writtenDefinition ?? fnDef;
         const candidateIds = [
           ...new Set(sourceCandidates?.map((candidate) => candidate.nodeId) ?? [sourceDef.nodeId]),
@@ -1167,11 +1224,14 @@ export function emitFreeCallFallback(
           ),
         );
       }
-      const extraTargets = (constructorTypes?.slice(1) ?? []).flatMap((group) => {
-        const picked = constructionTargetOf(group, options, site, scopes, model, workspaceIndex);
-        return picked === undefined ? [] : [picked];
-      });
-      for (const target of new Set([fnDef, ...extraTargets])) {
+      const extraTargets =
+        decision?.additionalTargets ??
+        (constructorTypes?.slice(1) ?? []).flatMap((group) => {
+          const picked = constructionTargetOf(group, options, site, scopes, model, workspaceIndex);
+          return picked === undefined ? [] : [picked];
+        });
+      const selectedCallTargets = new Set([fnDef, ...extraTargets]);
+      for (const target of selectedCallTargets) {
         const tgtGraphId = resolveDefGraphId(target.filePath, target, nodeLookup);
         if (
           tgtGraphId === undefined ||
@@ -1296,6 +1356,51 @@ export function constructionSiteReason(
     : base;
 }
 
+/** A provider can distinguish an executable target from the declaration the caller wrote. */
+function recordProviderCallBinding(
+  record: SourceBindingRecorder,
+  site: ReferenceSite,
+  resolution: UnqualifiedCallResolution | undefined,
+  construction: QualifiedConstructorResult | undefined,
+  selected: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+  claim: NameClaimResult,
+): boolean {
+  if (resolution?.kind === 'implementation') {
+    record(site, {
+      status: 'unresolved',
+      targetDefIds: resolution.candidateIds,
+      basis: 'overload-unknown',
+    });
+    return true;
+  }
+  if (!construction) return false;
+  // The name denotes the type in each compilation. CALLS keeps the selected constructors.
+  const targets =
+    'resolution' in construction
+      ? [selected, ...(construction.additionalTargets ?? [])]
+      : construction.flatMap((parts) => parts.slice(0, 1));
+  record(site, constructionBinding(targets, scopes, claim));
+  return true;
+}
+
+function constructionBinding(
+  targets: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+  claim: NameClaimResult,
+): SourceBindingResolution {
+  const types = new Map<string, SymbolDefinition>();
+  for (const target of targets) {
+    const type = target.type === 'Constructor' ? scopes.defs.get(target.ownerId ?? '') : target;
+    if (!type) return { status: 'unresolved', targetDefIds: [], basis: 'construction' };
+    types.set(type.nodeId, type);
+  }
+  const [type] = types.values();
+  if (types.size === 1)
+    return sourceBindingForDefinition(type, 'construction', claim.bindings, claim.scope?.id);
+  return { status: 'ambiguous', targetDefIds: [...types.keys()], basis: 'construction' };
+}
+
 /** The distinct class-like definitions among a name claim's bindings. */
 function classBindingsOf(bindings: NameClaimResult['bindings']): SymbolDefinition[] {
   return [
@@ -1321,27 +1426,6 @@ function siteKey(
   return `${filePath}:${site.atRange.startLine}:${site.atRange.startCol}`;
 }
 
-function suppressionReasonForOverload(
-  candidates: readonly SymbolDefinition[],
-  arity: number | undefined,
-  ctx: {
-    readonly conversionRankFn?: ConversionRankFn;
-    readonly argumentTypes?: readonly string[];
-  },
-): ResolutionSuppressionReason {
-  if (isOverloadAmbiguousAfterNormalization(candidates, arity)) {
-    return 'overload-ambiguous-normalization';
-  }
-  if (
-    ctx.conversionRankFn !== undefined &&
-    ctx.argumentTypes !== undefined &&
-    ctx.argumentTypes.length > 0
-  ) {
-    return 'conversion-rank-tied';
-  }
-  return 'overload-ambiguous';
-}
-
 function recordSuppressedOutcome(
   record: ResolutionOutcomeRecorder | undefined,
   input: {
@@ -1361,9 +1445,16 @@ function recordSuppressedOutcome(
     readonly identityContext?: CallOutcomeContext;
   },
 ): void {
+  // Candidates that all failed narrowing were rejected, not tied: the call is
+  // blocked, as the member-call passes record the same reason.
+  const tied =
+    input.reason !== 'overload-inapplicable' &&
+    input.reason !== 'overload-unknown' &&
+    input.candidates.length > 1;
+  const unselected = input.reason === 'overload-unknown' ? 'unresolved' : 'blocked';
   if (input.site !== undefined)
     input.recordSourceBinding?.(input.site, {
-      status: input.candidates.length > 1 ? 'ambiguous' : 'blocked',
+      status: tied ? 'ambiguous' : unselected,
       targetDefIds: input.candidates.map((candidate) => candidate.nodeId),
       basis: input.reason,
     });
@@ -1527,28 +1618,23 @@ export function pickUniqueGlobalCallable(
     scopeDefs = built;
     if (cacheKey !== undefined) scopeDefsCache!.set(cacheKey, built);
   }
-  if (scopeDefs.length === 1) return scopeDefs[0];
-
-  // When multiple scope-index candidates exist, attempt arity narrowing
-  // before falling back to the semantic-model lookup. This handles
-  // registry-primary languages where the model is not populated for the
-  // migrated language's files (call-processor skips them).
-  if (scopeDefs.length > 1 && callArity !== undefined) {
-    const arityMatch = narrowByArity(scopeDefs, callArity);
-    if (arityMatch !== undefined) return arityMatch;
-  }
-  // When arity narrowing left >1 candidate, try overload narrowing with
-  // argument types + conversion ranking (#1578). This picks the unique
-  // best-rank candidate when exact-type or conversion-rank scoring can
-  // disambiguate (e.g., `f(int)` vs `f(double)` called with `f(2.5)`).
-  if (scopeDefs.length > 1) {
-    const narrowed = narrowOverloadCandidates(scopeDefs, callArity, callArgTypes, {
+  // A sole arity match still needs a resolved conversion. Apply the same
+  // rule to both indexes so a second lookup cannot revive an unknown call.
+  const narrowGlobal = (pool: readonly SymbolDefinition[]) => {
+    if (!conversionRankFn || !callArgTypes?.length) {
+      if (pool.length <= 1) return pool;
+      const match = callArity === undefined ? undefined : narrowByArity(pool, callArity);
+      if (match) return [match];
+    }
+    return narrowOverloadCandidatesOrUnknown(pool, callArity, callArgTypes, {
       argumentTypeClasses: callArgTypeClasses,
       conversionRankFn,
       conversionOnlyArgTypePrefixes,
     });
-    if (narrowed.length === 1) return narrowed[0];
-  }
+  };
+  const scopeMatches = narrowGlobal(scopeDefs);
+  if (scopeMatches === undefined) return undefined;
+  if (scopeMatches.length === 1) return scopeMatches[0];
 
   const defs: SymbolDefinition[] = [];
   const seen = new Set<string>();
@@ -1575,25 +1661,8 @@ export function pickUniqueGlobalCallable(
   push(model.symbols.lookupCallableByName(name));
   push(model.methods.lookupMethodByName(name));
 
-  if (defs.length === 1) return defs[0];
-
-  // When multiple candidates exist and the call site has a known arity,
-  // narrow by parameter count.
-  if (defs.length > 1 && callArity !== undefined) {
-    const arityMatch = narrowByArity(defs, callArity);
-    if (arityMatch !== undefined) return arityMatch;
-  }
-  // Same argument-type + conversion-rank narrowing for the model pool.
-  if (defs.length > 1) {
-    const narrowed = narrowOverloadCandidates(defs, callArity, callArgTypes, {
-      argumentTypeClasses: callArgTypeClasses,
-      conversionRankFn,
-      conversionOnlyArgTypePrefixes,
-    });
-    if (narrowed.length === 1) return narrowed[0];
-  }
-
-  return undefined;
+  const modelMatches = narrowGlobal(defs);
+  return modelMatches?.length === 1 ? modelMatches[0] : undefined;
 }
 
 /**
@@ -1640,10 +1709,7 @@ function constructionTargetOf(
   const constructors = group.flatMap((owner) =>
     explicitConstructors(owner, workspaceIndex, scopes),
   );
-  const resolution =
-    constructors.length > 0
-      ? options.resolveConstructorCall?.(classDef, constructors, site, scopes, model)
-      : undefined;
+  const resolution = options.resolveConstructorCall?.(classDef, constructors, site, scopes, model);
   if (resolution === undefined) return pickConstructorOrClass(classDef, constructors, site.arity);
   return resolution.kind === 'resolved' ? resolution.definition : undefined;
 }
@@ -1792,71 +1858,34 @@ export function pickImplicitThisOverload(
   // on a nearer ancestor fail-closes — do not fall through to a farther
   // override. Falling through to the global name lookup makes inherited
   // defaults depend on file order.
-  const own = model.methods.lookupAllByOwner(classDefId, site.name);
-  const ownPicked = pickUniqueImplicitThisCandidate(own, site, hookCtx, workspaceIndex);
-  if (ownPicked !== undefined) return ownPicked;
-  if (own.length > 0) {
-    const ownCompatible = narrowOverloadCandidates(own, site.arity, site.argumentTypes, {
-      argumentTypeClasses: site.argumentTypeClasses,
-      conversionRankFn: hookCtx?.conversionRankFn,
-      conversionOnlyArgTypePrefixes: hookCtx?.conversionOnlyArgTypePrefixes,
-      constraintCompatibility: hookCtx?.constraintCompatibility,
-    });
-    if (ownCompatible.length > 0) return undefined;
-  }
-  if (hookCtx?.implicitThisWalksMro !== true) return undefined;
-
-  for (const ownerId of scopes.methodDispatch?.mroFor(classDefId) ?? []) {
-    const inherited = model.methods.lookupAllByOwner(ownerId, site.name);
-    const inheritedPicked = pickUniqueImplicitThisCandidate(
-      inherited,
-      site,
-      hookCtx,
-      workspaceIndex,
+  const candidatesOn = (ownerId: string) =>
+    narrowOverloadCandidatesOrUnknown(
+      model.methods.lookupAllByOwner(ownerId, site.name),
+      site.arity,
+      site.argumentTypes,
+      {
+        argumentTypeClasses: site.argumentTypeClasses,
+        conversionRankFn: hookCtx?.conversionRankFn,
+        conversionOnlyArgTypePrefixes: hookCtx?.conversionOnlyArgTypePrefixes,
+        constraintCompatibility: hookCtx?.constraintCompatibility,
+      },
     );
-    if (inheritedPicked !== undefined) return inheritedPicked;
-    if (inherited.length > 0) {
-      const inheritedCompatible = narrowOverloadCandidates(
-        inherited,
-        site.arity,
-        site.argumentTypes,
-        {
-          argumentTypeClasses: site.argumentTypeClasses,
-          conversionRankFn: hookCtx?.conversionRankFn,
-          conversionOnlyArgTypePrefixes: hookCtx?.conversionOnlyArgTypePrefixes,
-          constraintCompatibility: hookCtx?.constraintCompatibility,
-        },
-      );
-      if (inheritedCompatible.length > 0) return undefined;
+  let candidates = candidatesOn(classDefId);
+  // Only a proven empty set permits lookup on the next owner.
+  if (candidates?.length === 0 && hookCtx?.implicitThisWalksMro) {
+    for (const ownerId of scopes.methodDispatch?.mroFor(classDefId) ?? []) {
+      candidates = candidatesOn(ownerId);
+      if (candidates?.length !== 0) break;
     }
   }
-  return undefined;
+  return pickUniqueImplicitThisCandidate(candidates, workspaceIndex);
 }
 
 function pickUniqueImplicitThisCandidate(
-  overloads: readonly SymbolDefinition[],
-  site: {
-    readonly arity?: number;
-    readonly argumentTypes?: readonly string[];
-    readonly argumentTypeClasses?: readonly import('gitnexus-shared').ParameterTypeClass[];
-  },
-  hookCtx:
-    | {
-        readonly conversionRankFn?: ConversionRankFn;
-        readonly conversionOnlyArgTypePrefixes?: readonly string[];
-        readonly constraintCompatibility?: ScopeResolver['constraintCompatibility'];
-      }
-    | undefined,
+  candidates: readonly SymbolDefinition[] | undefined,
   workspaceIndex: WorkspaceResolutionIndex,
 ): SymbolDefinition | undefined {
-  if (overloads.length === 0) return undefined;
-  const candidates = narrowOverloadCandidates(overloads, site.arity, site.argumentTypes, {
-    argumentTypeClasses: site.argumentTypeClasses,
-    conversionRankFn: hookCtx?.conversionRankFn,
-    conversionOnlyArgTypePrefixes: hookCtx?.conversionOnlyArgTypePrefixes,
-    constraintCompatibility: hookCtx?.constraintCompatibility,
-  });
-  if (candidates.length === 0) return undefined;
+  if (!candidates?.length) return undefined;
   if (candidates.length === 1) return candidates[0];
   const witnesses = preferExtensionWitnesses(candidates, workspaceIndex);
   return witnesses.length === 1 ? witnesses[0] : undefined;

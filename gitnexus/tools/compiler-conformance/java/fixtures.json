@@ -110,10 +110,10 @@
   "compiler-conformance/java-review-followups-per-reference": 2,
   "compiler-conformance/java-review-followups-r5-anonymous-this": 4,
   "compiler-conformance/java-sam-object-identity": {
-    "sites": 6,
+    "sites": 11,
     "rejections": {
-      "receiver-unresolved": 1,
-      "inapplicable": 1
+      "receiver-unresolved": 2,
+      "inapplicable": 2
     }
   },
   "compiler-conformance/java-sam-split-package": 8,
@@ -167,6 +167,7 @@
   },
   "lang-resolution/java-chain-call": 2,
   "lang-resolution/java-child-extends-parent": 1,
+  "lang-resolution/java-constant-enum-access": 2,
   "lang-resolution/java-constructor-calls": {
     "sites": 1,
     "constructors": true

@@ -46,6 +46,7 @@ describe('scope-resolution source content policy', () => {
       ...kotlinScopeResolver,
       populateWorkspaceReferences: undefined,
       populateNamespaceSiblings: undefined,
+      populateRangeBindings: undefined,
       emitPostResolutionEdges: undefined,
       postExtractSourceTextPolicy: undefined,
     } as ScopeResolver;

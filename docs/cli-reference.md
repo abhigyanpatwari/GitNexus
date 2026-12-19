@@ -230,9 +230,17 @@ Notes:
 
 ## Environment variables
 
+| Build variable | Default | Effect | When to tune |
+| --- | --- | --- | --- |
+| `GITNEXUS_BUILD_SOURCE_MAPS` | Unset | With `1`, the CLI build emits source maps for the compiler output and the bundled parse worker. | Set for compiler conformance coverage in CI or to reproduce its source mappings locally. |
+
 | Scope index variable | Default | Effect | When to tune |
 | --- | --- | --- | --- |
 | `GITNEXUS_DISK_SCOPE_INDEX` | Unset or blank (automatic) | Any language that builds a PDG can spill lexical scopes to a backing store at 70% or more of the V8 heap limit. Full-scope debug output and resolved-file callbacks keep scopes resident in automatic mode. `1`, `true`, or `yes` forces disk storage. Other nonblank values, including `0`, keep scopes resident. | Use `0` to avoid shard I/O or `1` to explicitly select disk-backed resolution. |
+
+| Property dispatch variable | Default | Effect | When to tune |
+| --- | --- | --- | --- |
+| `GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY` | Unlimited | A positive safe integer limits candidate pairs per property key. Each eligible member call counts its distinct registered targets, including assignments to that receiver. If the total exceeds the limit, the whole key loses its synthesized `CALLS`. Direct calls and registration `USES` remain. Warnings report dropped keys and pair counts. Invalid or unset values leave only the existing fan-out cap. | Use `GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY=8192 gitnexus analyze --index-only` when limiting dispatch expansion is worth incomplete call coverage. Changing or removing the effective limit rebuilds the graph and preserves valid parse caches. While enabled, source edits recheck all source rows and rewrite only changed rows. |
 
 | HTTP embedding variable | Default | Effect | When to tune |
 | --- | --- | --- | --- |

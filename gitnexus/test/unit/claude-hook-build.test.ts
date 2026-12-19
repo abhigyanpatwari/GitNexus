@@ -1,5 +1,7 @@
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -30,13 +32,21 @@ function fixture(): string {
   const root = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-hook-build-'));
   roots.push(root);
   write(root, 'gitnexus/package.json', '{"name":"gitnexus","type":"module"}\n');
-  for (const name of ['build.js', 'build-web.js']) {
+  for (const name of ['build.js', 'build-web.js', 'rewrite-shared-imports.js']) {
     write(
       root,
       `gitnexus/scripts/${name}`,
       readFileSync(path.join(REPO_ROOT, 'gitnexus/scripts', name)),
     );
   }
+  const codec = createRequire(import.meta.url).resolve('@jridgewell/sourcemap-codec/package.json');
+  cpSync(
+    path.dirname(codec),
+    path.join(root, 'gitnexus/node_modules/@jridgewell/sourcemap-codec'),
+    {
+      recursive: true,
+    },
+  );
   return root;
 }
 

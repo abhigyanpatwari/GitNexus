@@ -1,15 +1,19 @@
+import { compilerPath } from '../toolchain.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { compareCodeUnits } from '../compare.mjs';
+import { diagnosticKey, programDiagnostics, relative, sourceRange } from '../native/typescript.mjs';
 import { compilerImportTrace } from './import-trace.mjs';
 import { withWorkspacePackages } from './workspace.mjs';
 import { existsSync, globSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { API, SymbolFlags } from 'typescript/unstable/sync';
 import { NodeFlags, SyntaxKind } from 'typescript/unstable/ast';
 import { skipTrivia } from 'typescript/unstable/ast/scanner';
+
+export { sourceRange };
 
 export const graphRelations = [
   'CALLS',
@@ -38,19 +42,6 @@ export const relations = [
 
 export function emptyReport() {
   return Object.fromEntries(relations.map((relation) => [relation, { sites: [], edges: [] }]));
-}
-
-function relative(root, source) {
-  return path.relative(root, source.fileName).split(path.sep).join('/');
-}
-
-export function sourceRange(root, node) {
-  const file = node.getSourceFile();
-  const position = (offset) => {
-    const { line, character } = file.getLineAndCharacterOfPosition(offset);
-    return line + 1 + ':' + character;
-  };
-  return { file: relative(root, file), start: position(node.getStart()), end: position(node.end) };
 }
 
 function startOfDeclaration(node) {
@@ -208,16 +199,9 @@ export function compilerReport(root, expectedDiagnostics = [], inventory = false
 }
 
 function collectDiagnostics(root, program, diagnostics) {
-  const compilerDiagnostics = [
-    ...program.getConfigFileParsingDiagnostics(),
-    ...program.getProgramDiagnostics(),
-    ...program.getGlobalDiagnostics(),
-    ...program.getSyntacticDiagnostics(),
-    ...program.getSemanticDiagnostics(),
-  ];
   const erasedValueUses = new Map();
   const nonCallableExpressions = new Set();
-  for (const diagnostic of compilerDiagnostics) {
+  for (const diagnostic of programDiagnostics(program)) {
     if (diagnostic.code === 2349) {
       nonCallableExpressions.add(
         JSON.stringify([diagnostic.fileName, diagnostic.pos, diagnostic.end]),
@@ -233,10 +217,7 @@ function collectDiagnostics(root, program, diagnostics) {
       diagnostics.push('project TS' + diagnostic.code);
       continue;
     }
-    const { line, character } = file.getLineAndCharacterOfPosition(diagnostic.pos);
-    diagnostics.push(
-      relative(root, file) + ':' + (line + 1) + ':' + character + ' TS' + diagnostic.code,
-    );
+    diagnostics.push(diagnosticKey(root, file, diagnostic));
   }
   return { erasedValueUses, nonCallableExpressions };
 }
@@ -293,7 +274,7 @@ function reportProject(
     // resolved references so a solution opens each member exactly once.
     let references = [];
     if (!scratch) {
-      const cli = fileURLToPath(new URL('bin/tsc', import.meta.resolve('typescript/package.json')));
+      const cli = compilerPath('tsc');
       const shown = JSON.parse(
         execFileSync(process.execPath, [cli, '--project', config, '--showConfig'], {
           encoding: 'utf8',

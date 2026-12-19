@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   collectResolutionConfigReadFiles,
   collectResolutionConfigReads,
@@ -9,6 +9,11 @@ import {
   hasResolutionGroups,
 } from '../../src/core/incremental/resolution-groups.js';
 import { VITE_CONFIG_FILES } from '../../src/core/ingestion/languages/typescript/workspace-packages.js';
+
+beforeEach(() => {
+  vi.stubEnv('GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY', undefined);
+});
+afterEach(() => vi.unstubAllEnvs());
 
 describe('incremental resolution groups', () => {
   it('refreshes Java across directories when an unmentioned package type changes or is deleted', () => {
@@ -81,6 +86,7 @@ describe('incremental resolution groups', () => {
     ['a C# file', ['web/app.ts', 'App/Client.cs'], true],
     ['a Kotlin file', ['web/app.ts', 'app/Client.kt'], true],
     ['only languages without a group', ['web/app.ts', 'models/other.py', 'README.md'], false],
+    ['Rust sources but no Cargo manifest', ['src/main.rs', 'src/lib.rs'], false],
     ['no files', [], false],
   ])('reports whether a repository with %s has a resolution group', (_label, paths, expected) => {
     expect(hasResolutionGroups(paths)).toBe(expected);
@@ -97,11 +103,16 @@ describe('incremental resolution groups', () => {
       'util/util.go',
       'composer.json',
       'src/Client.php',
+      'Cargo.toml',
+      'app/Cargo.toml',
+      'app/src/main.rs',
+      'liba/src/lib.rs',
       'models/Foo.py',
       'README.md',
     ];
     const jsFamily = ['web/app.ts', 'web/legacy.js', 'web/View.vue'];
     const goFiles = ['cmd/main.go', 'util/util.go'];
+    const rustFiles = ['app/src/main.rs', 'liba/src/lib.rs'];
 
     it.each([
       ['tsconfig.json', jsFamily],
@@ -114,6 +125,10 @@ describe('incremental resolution groups', () => {
       ['go.mod', goFiles],
       ['go.work', goFiles],
       ['composer.json', ['src/Client.php']],
+      // `cargo-targets.ts` reads workspace members and other manifests alike.
+      ['Cargo.toml', rustFiles],
+      ['app/Cargo.toml', rustFiles],
+      ['vendor/fork/Cargo.toml', rustFiles],
       // `workspace-packages.ts` reads `build.lib.entry` from the first of these names.
       ...VITE_CONFIG_FILES.map((name): [string, string[]] => [`packages/ui/${name}`, jsFamily]),
     ])('makes every file of the reading providers a candidate when %s changes', (config, files) => {
@@ -125,25 +140,44 @@ describe('incremental resolution groups', () => {
       expect(collectResolutionGroupFiles(['composer.json'], withoutConfig)).toEqual(
         new Set(['src/Client.php']),
       );
+      const withoutManifest = repo.filter((p) => p !== 'app/Cargo.toml');
+      expect(collectResolutionGroupFiles(['app/Cargo.toml'], withoutManifest)).toEqual(
+        new Set(rustFiles),
+      );
     });
 
     it('matches config names only, not lookalikes, and accepts Windows separators', () => {
-      for (const path of ['tsconfig.json.bak', 'my-package.json', 'go.mod.orig', 'go.work.sum']) {
+      for (const path of [
+        'tsconfig.json.bak',
+        'my-package.json',
+        'go.mod.orig',
+        'go.work.sum',
+        // `cargo package` keeps the unnormalized manifest under this name; no resolver reads it.
+        'Cargo.toml.orig',
+        'Cargo.lock',
+        'MyCargo.toml',
+        'rust-toolchain.toml',
+      ]) {
         expect(collectResolutionGroupFiles([path], repo)).toEqual(new Set());
       }
       expect(collectResolutionGroupFiles(['sub\\go.mod'], repo)).toEqual(new Set(goFiles));
+      expect(collectResolutionGroupFiles(['crates\\app\\Cargo.toml'], repo)).toEqual(
+        new Set(rustFiles),
+      );
     });
 
     it('leaves languages that read no config unaffected', () => {
       const changed = collectResolutionGroupFiles(['tsconfig.json', 'go.mod'], repo);
       expect(changed.has('models/Foo.py')).toBe(false);
       expect(changed.has('src/Client.php')).toBe(false);
+      expect(changed.has('app/src/main.rs')).toBe(false);
     });
 
     it.each([
       ['a tsconfig', ['web/app.ts', 'tsconfig.json']],
       ['a package manifest', ['package.json', 'models/Foo.py']],
       ['a composer manifest', ['composer.json']],
+      ['a Cargo manifest', ['Cargo.toml', 'src/main.rs']],
     ])('records row digests for a repository with %s', (_label, paths) => {
       expect(hasResolutionGroups(paths)).toBe(true);
     });
@@ -332,5 +366,42 @@ describe('incremental resolution groups', () => {
         new Set(),
       );
     });
+  });
+});
+
+describe('property-dispatch budget invalidation', () => {
+  it.each([
+    'added.ts',
+    'removed.js',
+    'pkg/deleted.go',
+    'views/deleted.vue',
+    'Rakefile',
+    'nested/Gemfile',
+    'removed/Guardfile',
+    'old/Vagrantfile',
+    'Brewfile',
+  ])('checks current source rows after a change to %s when the budget is enabled', (changed) => {
+    vi.stubEnv('GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY', '5');
+    const sources = [
+      'left.ts',
+      'right.js',
+      'view.vue',
+      'pkg/model.go',
+      'Model.java',
+      'Rakefile',
+      'nested/Gemfile',
+      'Guardfile',
+      'Vagrantfile',
+      'Brewfile',
+      'lib/hooks.rb',
+    ];
+    expect(collectResolutionGroupFiles([changed], [...sources, 'README.md'])).toEqual(
+      new Set(sources),
+    );
+    expect(collectResolutionGroupFiles([], sources)).toEqual(new Set());
+    expect(collectResolutionGroupFiles(['README.md'], sources)).toEqual(new Set());
+    expect(hasResolutionGroups(['left.ts'])).toBe(true);
+    expect(hasResolutionGroups(['Rakefile'])).toBe(true);
+    expect(hasResolutionGroups(['README.md'])).toBe(false);
   });
 });

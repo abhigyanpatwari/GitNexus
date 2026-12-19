@@ -9,6 +9,7 @@ import {
 } from '../../../src/core/group/extractors/http-route-extractor.js';
 import { getPluginForFile } from '../../../src/core/group/extractors/http-patterns/index.js';
 import type { RepoHandle } from '../../../src/core/group/types.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 describe('HttpRouteExtractor', () => {
   let tmpDir: string;
@@ -1960,6 +1961,81 @@ export const deleteUser = (id: string) => axios.delete(\`/api/users/\${id}\`);
       },
     );
 
+    it('does NOT detect a wrapped client (request.get) without configured aliases', async () => {
+      const dir = path.join(tmpDir, 'wrapped-no-alias');
+      fs.mkdirSync(path.join(dir, 'api'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'api/user.js'),
+        `
+import request from '@/utils/request.js';
+export function getUsers() { return request.get('/api/users'); }
+`,
+      );
+
+      // Default extractor (no aliases): only built-in clients (axios) are
+      // recognized, so the wrapped \`request.get\` must NOT become a consumer.
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+      expect(consumers.find((c) => c.contractId === 'http::GET::/api/users')).toBeUndefined();
+    });
+
+    it('detects a wrapped client (request.get) when opted in via http_client_aliases', async () => {
+      const dir = path.join(tmpDir, 'wrapped-with-alias');
+      fs.mkdirSync(path.join(dir, 'api'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'api/user.js'),
+        `
+import request from '@/utils/request.js';
+export function getUsers() { return request.get('/api/users'); }
+export function removeUser(id) { return request.delete(\`/api/users/\${id}\`); }
+`,
+      );
+
+      // Extractor configured with the wrapper name (mirrors group.yaml
+      // \`detect.http_client_aliases: [request]\`).
+      const aliasExtractor = new HttpRouteExtractor(['request']);
+      const contracts = await aliasExtractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      const getRoute = consumers.find((c) => c.contractId === 'http::GET::/api/users');
+      expect(getRoute).toBeDefined();
+      expect(getRoute?.meta.framework).toBe('request');
+      expect(
+        consumers.find((c) => c.contractId === 'http::DELETE::/api/users/{param}'),
+      ).toBeDefined();
+    });
+
+    it('isolates aliases by group while retaining proven clients across TS and TSX', async () => {
+      fs.writeFileSync(
+        path.join(tmpDir, 'client.ts'),
+        `import axios from 'axios';
+const api = axios.create();
+const path = '/not-a-literal';
+api.get('/users');
+request.post('wx/login');
+request.get(path);`,
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'view.tsx'),
+        "export const save = () => http.patch('/orders');",
+      );
+      const repo = makeRepo(tmpDir);
+      const [first, second, defaults] = await Promise.all([
+        new HttpRouteExtractor([' request ', 'request']).extract(null, tmpDir, repo),
+        new HttpRouteExtractor(['http']).extract(null, tmpDir, repo),
+        extractor.extract(null, tmpDir, repo),
+      ]);
+      expect(first.map((c) => c.contractId).sort()).toEqual([
+        'http::GET::/users',
+        'http::POST::/wx/login',
+      ]);
+      expect(second.map((c) => c.contractId).sort()).toEqual([
+        'http::GET::/users',
+        'http::PATCH::/orders',
+      ]);
+      expect(defaults.map((c) => c.contractId)).toEqual(['http::GET::/users']);
+    });
+
     it('extracts jQuery $.get and $.post shorthand', async () => {
       const dir = path.join(tmpDir, 'jquery-shorthand');
       fs.mkdirSync(path.join(dir, 'public/js'), { recursive: true });
@@ -3034,8 +3110,9 @@ interface InventoryClient {
       },
     );
 
-    itKotlinConsumer('applies @FeignClient(path) and @RequestMapping prefixes', async () => {
-      // One interface per file — the real-world layout (e.g. InventoryClient.kt).
+    itKotlinConsumer('rejects type-level MVC mappings on Feign clients', async () => {
+      // OpenFeign rejects PrecedenceClient. InventoryClient fails Kotlin compilation
+      // because the named path argument requires an array.
       const dir = path.join(tmpDir, 'kotlin-feign-prefix');
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
       fs.writeFileSync(
@@ -3072,13 +3149,8 @@ interface InventoryClient {
       const contracts = await extractor.extract(null, dir, makeRepo(dir));
       const consumers = contracts.filter((c) => c.role === 'consumer');
 
-      // @FeignClient(path) wins over @RequestMapping.
-      expect(consumers.find((c) => c.contractId === 'http::GET::/feign-path/orders')).toBeDefined();
+      expect(consumers).toEqual([]);
       expect(consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders')).toBeUndefined();
-      // @RequestMapping is the fallback prefix when there is no @FeignClient(path).
-      expect(
-        consumers.find((c) => c.contractId === 'http::GET::/api/inventory/{param}'),
-      ).toBeDefined();
     });
 
     itKotlinConsumer(
@@ -3208,12 +3280,8 @@ interface AiClient {
     });
 
     itKotlinConsumer(
-      'applies the @RequestMapping interface prefix to @RequestLine consumers (no @FeignClient path) — #2254 P2 parity',
+      'rejects a type-level MVC mapping on a Feign client using RequestLine',
       async () => {
-        // Parity with java.ts, which merges the @RequestMapping prefix into
-        // feignPrefixByInterfaceId: an interface with @RequestMapping("/orders")
-        // and a @RequestLine method (no @FeignClient(path)) must apply the prefix.
-        // Kotlin previously dropped it (PR #2254 tri-review, kotlin.ts:978).
         const dir = path.join(tmpDir, 'kotlin-request-line-rm-prefix');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
         fs.writeFileSync(
@@ -3235,21 +3303,13 @@ interface OrderClient {
         const contracts = await extractor.extract(null, dir, makeRepo(dir));
         const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        expect(
-          consumers.find(
-            (c) =>
-              c.contractId === 'http::GET::/orders/{param}' &&
-              c.meta.framework === 'openfeign' &&
-              c.confidence === 0.75,
-          ),
-        ).toBeDefined();
-        // The un-prefixed form must NOT be emitted (the prefix was applied).
+        expect(consumers).toEqual([]);
         expect(consumers.find((c) => c.contractId === 'http::GET::/{param}')).toBeUndefined();
       },
     );
 
     itKotlinConsumer(
-      'prefers @FeignClient(path) over @RequestMapping for @RequestLine consumers',
+      'rejects a type-level MVC mapping after a Feign client path on a RequestLine interface',
       async () => {
         const dir = path.join(tmpDir, 'kotlin-request-line-feign-path-wins');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
@@ -3272,10 +3332,7 @@ interface OrderClient {
         const contracts = await extractor.extract(null, dir, makeRepo(dir));
         const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        // @FeignClient(path) wins over @RequestMapping (parity with the @GetMapping path).
-        expect(
-          consumers.find((c) => c.contractId === 'http::GET::/feign-path/orders/{param}'),
-        ).toBeDefined();
+        expect(consumers).toEqual([]);
         expect(
           consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders/{param}'),
         ).toBeUndefined();
@@ -3451,16 +3508,12 @@ interface MalformedClient {
       },
     );
 
-    itKotlinConsumer(
-      'prefers @FeignClient(path) over @RequestMapping when @RequestMapping appears first (Kotlin)',
-      async () => {
-        // Source-order independence twin: @FeignClient(path) wins even when
-        // @RequestMapping is the first annotation.
-        const dir = path.join(tmpDir, 'kotlin-feign-prefix-precedence-reversed');
-        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-        fs.writeFileSync(
-          path.join(dir, 'src', 'ReversedClient.kt'),
-          `package com.example
+    itKotlinConsumer('rejects a type-level MVC mapping before a Feign client path', async () => {
+      const dir = path.join(tmpDir, 'kotlin-feign-prefix-precedence-reversed');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src', 'ReversedClient.kt'),
+        `package com.example
 import org.springframework.cloud.openfeign.FeignClient
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.RequestMapping
@@ -3472,19 +3525,14 @@ interface ReversedClient {
     fun getOrders(): Any
 }
 `,
-        );
+      );
 
-        const contracts = await extractor.extract(null, dir, makeRepo(dir));
-        const consumers = contracts.filter((c) => c.role === 'consumer');
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        expect(
-          consumers.find((c) => c.contractId === 'http::GET::/feign-path/orders'),
-        ).toBeDefined();
-        expect(
-          consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders'),
-        ).toBeUndefined();
-      },
-    );
+      expect(consumers).toEqual([]);
+      expect(consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders')).toBeUndefined();
+    });
 
     itKotlinConsumer(
       'classifies a @RestController class as provider and a @FeignClient interface as consumer',
@@ -3676,11 +3724,8 @@ class WarehouseController(private val svc: Svc) : com.example.WarehouseApi {
     );
 
     itKotlinConsumer(
-      'a @FeignClient API interface implemented by a controller yields both a consumer and a provider',
+      'keeps the implementing controller route when OpenFeign rejects its interface',
       async () => {
-        // catalog-service pattern: an `api` module publishes a @FeignClient contract that
-        // the service's own @RestController implements. The interface is the
-        // client SDK (consumer); the implementing controller is the provider.
         const dir = path.join(tmpDir, 'kotlin-feign-api-implemented');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
         fs.writeFileSync(
@@ -3714,14 +3759,7 @@ class WarehouseController(private val svc: Svc) : WarehouseApi {
         const providers = contracts.filter((c) => c.role === 'provider');
         const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        // Interface (published @FeignClient client SDK) → consumer.
-        expect(
-          consumers.find(
-            (c) =>
-              c.contractId === 'http::GET::/warehouses/{param}/stock' &&
-              c.meta.framework === 'openfeign',
-          ),
-        ).toBeDefined();
+        expect(consumers).toEqual([]);
         // Implementing @RestController → provider (route inherited from the interface).
         expect(
           providers.find(
@@ -4307,6 +4345,198 @@ class WidgetController : WidgetApi {
               c.symbolRef.filePath.endsWith('WidgetController.kt'),
           ),
         ).toBeDefined();
+      },
+    );
+
+    // Spring MVC applies a class-level @RequestMapping prefix to an inherited handler, so a
+    // route published without a prefix the collector cannot read is one the application does
+    // not serve. Mirrors the Java rule (`prefixUnreadable`): a prefix with no readable arm
+    // publishes nothing, and one with a readable arm publishes under that arm only (Spring
+    // registers the handler under `/a` as well as under the constant's value).
+    describe.each([
+      ['a constant', '@RequestMapping(Paths.BASE)', []],
+      ['a placeholder', String.raw`@RequestMapping("\${api.base}")`, []],
+      ['a constant element', '@RequestMapping(["/a", Paths.BASE])', ['http::GET::/a/items']],
+      [
+        'a placeholder element',
+        String.raw`@RequestMapping(["/a", "\${api.base}"])`,
+        ['http::GET::/a/items'],
+      ],
+      ['arrayOf with a constant', '@RequestMapping(path = arrayOf(Paths.BASE))', []],
+    ])('a Kotlin class prefix that is %s', (_label, mapping, published) => {
+      const write = async (name: string, iface: string, controller: string) => {
+        const dir = path.join(tmpDir, name);
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Api.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+${iface}
+interface Api {
+    @GetMapping("/items")
+    fun list(): Any
+}
+`,
+        );
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Ctl.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RestController
+${controller}
+class Ctl : Api {
+    override fun list(): Any = TODO()
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        return contracts.filter((c) => c.role === 'provider').map((c) => c.contractId);
+      };
+
+      itKotlinConsumer('publishes only its readable arms on the controller', async () => {
+        expect(await write('kotlin-unreadable-controller-prefix', '', mapping)).toEqual(published);
+      });
+
+      itKotlinConsumer('publishes only its readable arms on the interface', async () => {
+        expect(await write('kotlin-unreadable-interface-prefix', mapping, '')).toEqual(published);
+      });
+    });
+
+    itKotlinConsumer(
+      'still publishes the inherited route when both Kotlin class prefixes are literal',
+      async () => {
+        const dir = path.join(tmpDir, 'kotlin-readable-prefixes');
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Api.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RequestMapping("/v1")
+interface Api {
+    @GetMapping("/items")
+    fun list(): Any
+}
+`,
+        );
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Ctl.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RestController
+@RequestMapping(["/a", "/b"])
+class Ctl : Api {
+    override fun list(): Any = TODO()
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(
+          contracts
+            .filter((c) => c.role === 'provider')
+            .map((c) => c.contractId)
+            .sort(compareCodeUnits),
+        ).toEqual(['http::GET::/a/v1/items', 'http::GET::/b/v1/items']);
+      },
+    );
+
+    // Every spelling of a literal class-level path still publishes the inherited route under it:
+    // `value =` and `path =` are aliases, a collection or `arrayOf` lists paths, and a non-path
+    // argument such as `method =` is not part of the prefix.
+    describe.each([
+      ['value = a collection', '@RequestMapping(value = ["/a"])', ['http::GET::/a/items']],
+      ['path = arrayOf', '@RequestMapping(path = arrayOf("/a"))', ['http::GET::/a/items']],
+      [
+        'a path with a method member',
+        '@RequestMapping("/a", method = [RequestMethod.GET])',
+        ['http::GET::/a/items'],
+      ],
+      [
+        'two literal paths',
+        '@RequestMapping(["/a", "/b"])',
+        ['http::GET::/a/items', 'http::GET::/b/items'],
+      ],
+      ['no argument at all', '@RequestMapping', ['http::GET::/items']],
+    ])('a Kotlin class prefix written as %s', (_label, mapping, expected) => {
+      itKotlinConsumer('publishes the inherited route under every path', async () => {
+        const dir = path.join(
+          tmpDir,
+          `kotlin-prefix-spelling-${expected.length}-${mapping.length}`,
+        );
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Api.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+interface Api {
+    @GetMapping("/items")
+    fun list(): Any
+}
+`,
+        );
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Ctl.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RestController
+${mapping}
+class Ctl : Api {
+    override fun list(): Any = TODO()
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(
+          contracts
+            .filter((c) => c.role === 'provider')
+            .map((c) => c.contractId)
+            .sort(compareCodeUnits),
+        ).toEqual(expected);
+      });
+    });
+
+    itKotlinConsumer(
+      'gives a Kotlin Feign client with a type-level mapping no consumer, and one without a path the bare route',
+      async () => {
+        const dir = path.join(tmpDir, 'kotlin-feign-blocked-and-bare');
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Clients.kt'),
+          `package com.example
+import org.springframework.cloud.openfeign.FeignClient
+import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.RequestMapping
+import feign.RequestLine
+
+@FeignClient(name = "mapped")
+@RequestMapping("/m")
+interface MappedClient {
+    @GetMapping("/blocked")
+    fun blocked(): String
+
+    @RequestLine("GET /blocked-line")
+    fun blockedLine(): String
+}
+
+@FeignClient(name = "bare")
+interface BareClient {
+    @GetMapping("/bare")
+    fun bare(): String
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(
+          contracts
+            .filter((c) => c.role === 'consumer')
+            .map((c) => c.contractId)
+            .sort(compareCodeUnits),
+        ).toEqual(['http::GET::/bare']);
       },
     );
 

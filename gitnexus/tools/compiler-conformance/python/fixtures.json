@@ -920,6 +920,21 @@
       }
     ]
   },
+  "inline/callable-copy": {
+    "entry": "import main",
+    "sites": 2,
+    "edges": 2
+  },
+  "inline/callable-nested-block": {
+    "entry": "from main import entry\nentry(True)",
+    "sites": 1,
+    "edges": 1
+  },
+  "inline/callable-source-spans": {
+    "entry": "from main import caller, Service\ncaller(Service())",
+    "sites": 1,
+    "edges": 1
+  },
   "inline/classmethod-alias": {
     "driver": "inline-classmethod-alias.py",
     "sites": 2,
@@ -988,6 +1003,40 @@
         "start": "37:4",
         "end": "37:16",
         "status": "external"
+      }
+    ]
+  },
+  "inline/concrete-slice-members": {
+    "driver": "inline-concrete-slice-members.py",
+    "sites": 11,
+    "edges": 11,
+    "negativeSites": [
+      {
+        "file": "Views.py",
+        "start": "14:11",
+        "end": "14:28",
+        "status": "external"
+      },
+      {
+        "file": "Views.py",
+        "start": "23:11",
+        "end": "23:34",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "Views.py",
+        "start": "26:11",
+        "end": "26:32",
+        "status": "raises",
+        "exception": "ValueError"
+      },
+      {
+        "file": "Views.py",
+        "start": "29:11",
+        "end": "29:29",
+        "status": "raises",
+        "exception": "TypeError"
       }
     ]
   },
@@ -1470,6 +1519,120 @@
         "target": "negatives.py#6:4",
         "reason": "Maybe.step returns self only on one branch; a different input yields None.",
         "product": "product/implicit-self-return.ts#leaves the result untyped when the method may return something else"
+      }
+    ]
+  },
+  "inline/index-declared-values": {
+    "driver": "inline-index-declared-values.py",
+    "sites": 20,
+    "edges": 20,
+    "negativeSites": [
+      {
+        "file": "views.py",
+        "start": "9:11",
+        "end": "9:25",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "12:11",
+        "end": "12:32",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "15:11",
+        "end": "15:37",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "18:11",
+        "end": "18:35",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "28:11",
+        "end": "28:25",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ],
+    "declines": [
+      {
+        "file": "views.py",
+        "start": "41:8",
+        "end": "41:17",
+        "target": "keys.py#13:0",
+        "reason": "Assigning Mutable.__index__ in the function obscures the imported class binding for Mutable(). The subsequent indexed User.save call still resolves.",
+        "product": "product/indexed-receivers.ts#checks the imported operand declaration at the concrete list subscript"
+      }
+    ]
+  },
+  "inline/index-initialized-fields": {
+    "driver": "inline-index-initialized-fields.py",
+    "sites": 17,
+    "edges": 17,
+    "negativeSites": [
+      {
+        "file": "views.py",
+        "start": "19:8",
+        "end": "19:28",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "22:8",
+        "end": "22:32",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "25:8",
+        "end": "25:26",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ],
+    "declines": [
+      {
+        "file": "views.py",
+        "start": "31:8",
+        "end": "31:28",
+        "target": "views.py#2:1",
+        "reason": "Custom.__getitem__ has no return annotation. Its string index is admissible but the resulting receiver type is unknown.",
+        "product": "product/indexed-receivers.ts#refuses keys on the concrete display initialized by the local constructor"
+      },
+      {
+        "file": "views.py",
+        "start": "33:3",
+        "end": "33:11",
+        "target": "views.py#14:0",
+        "reason": "Holder names an overridable parameter whose default happens to be Alternate. Its constructor cannot be selected statically.",
+        "product": "product/indexed-receivers.ts#refuses keys on the concrete display initialized by the local constructor"
+      },
+      {
+        "file": "views.py",
+        "start": "34:8",
+        "end": "34:15",
+        "target": "views.py#16:1",
+        "reason": "The result of calling the Holder parameter has no proven type for get().",
+        "product": "product/indexed-receivers.ts#refuses keys on the concrete display initialized by the local constructor"
+      },
+      {
+        "file": "views.py",
+        "start": "34:8",
+        "end": "34:27",
+        "target": "views.py#2:1",
+        "reason": "The index on the unknown get() result does not prove that the element is a User.",
+        "product": "product/indexed-receivers.ts#refuses keys on the concrete display initialized by the local constructor"
       }
     ]
   },
@@ -3715,6 +3878,937 @@
       }
     ]
   },
+  "lang-resolution/python-parameter-delete": {
+    "driver": "parameter-delete.py",
+    "sites": 5,
+    "edges": 5,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "12:11",
+        "end": "12:19",
+        "status": "raises",
+        "exception": "UnboundLocalError"
+      },
+      {
+        "file": "app.py",
+        "start": "17:11",
+        "end": "17:19",
+        "status": "raises",
+        "exception": "UnboundLocalError"
+      }
+    ]
+  },
+  "lang-resolution/python-parameter-flow": {
+    "driver": "parameter-flow.py",
+    "sites": 84,
+    "edges": 82,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "128:19",
+        "end": "128:31",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "159:12",
+        "end": "159:26",
+        "status": "raises",
+        "exception": "ValueError"
+      },
+      {
+        "file": "app.py",
+        "start": "171:13",
+        "end": "171:21",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "179:13",
+        "end": "179:21",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "187:13",
+        "end": "187:21",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "205:8",
+        "end": "205:29",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "207:11",
+        "end": "207:24",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "211:13",
+        "end": "211:21",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "219:13",
+        "end": "219:21",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "220:19",
+        "end": "220:40",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "222:11",
+        "end": "222:24",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "227:13",
+        "end": "227:21",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "228:8",
+        "end": "228:29",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "230:24",
+        "end": "230:37",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "231:11",
+        "end": "231:24",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "236:13",
+        "end": "236:21",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "246:8",
+        "end": "246:29",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "247:11",
+        "end": "247:24",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "252:13",
+        "end": "252:21",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "260:8",
+        "end": "260:29",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "261:11",
+        "end": "261:24",
+        "status": "external"
+      }
+    ],
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "65:11",
+        "end": "65:19",
+        "targets": ["app.py#2:4", "app.py#6:4"],
+        "reason": "The second operand can be skipped, so p may still hold the input.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      },
+      {
+        "file": "app.py",
+        "start": "70:11",
+        "end": "70:19",
+        "targets": ["app.py#2:4", "app.py#6:4"],
+        "reason": "Only one arm assigns p, and both arms reach the call.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      },
+      {
+        "file": "app.py",
+        "start": "114:11",
+        "end": "114:19",
+        "targets": ["app.py#2:4", "app.py#6:4"],
+        "reason": "A failed guard retains a successful capture. A nonmatching sequence leaves the input intact.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      },
+      {
+        "file": "app.py",
+        "start": "135:11",
+        "end": "135:19",
+        "targets": ["app.py#2:4", "app.py#6:4"],
+        "reason": "The context manager can suppress an exception before the store completes.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      },
+      {
+        "file": "app.py",
+        "start": "142:11",
+        "end": "142:19",
+        "targets": ["app.py#2:4", "app.py#6:4"],
+        "reason": "The supplied manager can suppress the exception before the store.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      },
+      {
+        "file": "app.py",
+        "start": "160:11",
+        "end": "160:19",
+        "targets": ["app.py#154:4", "app.py#2:4"],
+        "reason": "The constructor can raise before the new value replaces the parameter.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      },
+      {
+        "file": "app.py",
+        "start": "205:20",
+        "end": "205:28",
+        "targets": ["app.py#2:4", "app.py#6:4"],
+        "reason": "The first and later iterations reach this call with different receivers.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      },
+      {
+        "file": "app.py",
+        "start": "220:31",
+        "end": "220:39",
+        "targets": ["app.py#2:4", "app.py#6:4"],
+        "reason": "A parameter supplies the iterator. Consecutive iterations observe different receivers.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      },
+      {
+        "file": "app.py",
+        "start": "228:20",
+        "end": "228:28",
+        "targets": ["app.py#2:4", "app.py#6:4"],
+        "reason": "The write in one iteration changes the receiver of the next iteration.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      },
+      {
+        "file": "app.py",
+        "start": "260:20",
+        "end": "260:28",
+        "targets": ["app.py#2:4", "app.py#6:4"],
+        "reason": "A handler can continue after the store or the loop can retain the original receiver.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "app.py",
+        "start": "10:20",
+        "end": "10:23",
+        "targets": ["app.py#5:0"],
+        "reason": "The constant condition always skips this constructor. The static graph retains the written call.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      },
+      {
+        "file": "app.py",
+        "start": "20:18",
+        "end": "20:21",
+        "targets": ["app.py#5:0"],
+        "reason": "The constant condition always skips this constructor. The static graph retains the written call.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      },
+      {
+        "file": "app.py",
+        "start": "30:17",
+        "end": "30:20",
+        "targets": ["app.py#5:0"],
+        "reason": "The constant condition always skips this constructor. The static graph retains the written call.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      },
+      {
+        "file": "app.py",
+        "start": "35:17",
+        "end": "35:20",
+        "targets": ["app.py#5:0"],
+        "reason": "The constant condition always skips this constructor. The static graph retains the written call.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      },
+      {
+        "file": "app.py",
+        "start": "54:10",
+        "end": "54:13",
+        "targets": ["app.py#5:0"],
+        "reason": "The constant condition always skips this constructor. The static graph retains the written call.",
+        "product": "product/parameter-flow.ts#Python parameter receivers on reachable paths"
+      }
+    ]
+  },
+  "lang-resolution/python-parameter-shadowing": {
+    "driver": "parameter-shadowing.py",
+    "sites": 266,
+    "edges": 259,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "71:4",
+        "end": "71:14",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "143:8",
+        "end": "143:18",
+        "status": "raises",
+        "exception": "ValueError"
+      },
+      {
+        "file": "app.py",
+        "start": "143:8",
+        "end": "143:18",
+        "status": "raises",
+        "exception": "KeyError"
+      },
+      {
+        "file": "app.py",
+        "start": "202:8",
+        "end": "202:18",
+        "status": "raises",
+        "exception": "ValueError"
+      },
+      {
+        "file": "app.py",
+        "start": "211:8",
+        "end": "211:18",
+        "status": "raises",
+        "exception": "ExceptionGroup"
+      },
+      {
+        "file": "app.py",
+        "start": "211:8",
+        "end": "211:18",
+        "status": "raises",
+        "exception": "KeyError"
+      },
+      {
+        "file": "app.py",
+        "start": "223:8",
+        "end": "223:18",
+        "status": "raises",
+        "exception": "ExceptionGroup"
+      },
+      {
+        "file": "app.py",
+        "start": "223:8",
+        "end": "223:18",
+        "status": "raises",
+        "exception": "KeyError"
+      },
+      {
+        "file": "app.py",
+        "start": "223:8",
+        "end": "223:18",
+        "status": "raises",
+        "exception": "OSError"
+      },
+      {
+        "file": "app.py",
+        "start": "249:8",
+        "end": "249:18",
+        "status": "raises",
+        "exception": "ValueError"
+      },
+      {
+        "file": "app.py",
+        "start": "257:8",
+        "end": "257:18",
+        "status": "raises",
+        "exception": "ValueError"
+      },
+      {
+        "file": "app.py",
+        "start": "493:8",
+        "end": "493:18",
+        "status": "raises",
+        "exception": "ValueError"
+      },
+      {
+        "file": "app.py",
+        "start": "502:8",
+        "end": "502:18",
+        "status": "raises",
+        "exception": "ValueError"
+      },
+      {
+        "file": "app.py",
+        "start": "514:12",
+        "end": "514:22",
+        "status": "raises",
+        "exception": "ValueError"
+      },
+      {
+        "file": "app.py",
+        "start": "525:8",
+        "end": "525:18",
+        "status": "raises",
+        "exception": "KeyError"
+      },
+      {
+        "file": "app.py",
+        "start": "525:8",
+        "end": "525:18",
+        "status": "raises",
+        "exception": "ExceptionGroup"
+      },
+      {
+        "file": "app.py",
+        "start": "654:9",
+        "end": "654:29",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "662:9",
+        "end": "662:29",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "673:9",
+        "end": "673:29",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "749:9",
+        "end": "749:32",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "755:9",
+        "end": "755:26",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "762:13",
+        "end": "762:33",
+        "status": "external"
+      }
+    ],
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "52:8",
+        "end": "52:16",
+        "target": "app.py#16:4",
+        "reason": "The unannotated context manager target does not carry the return type of __enter__.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "58:8",
+        "end": "58:16",
+        "target": "app.py#16:4",
+        "reason": "The context manager binds a fresh value whose type is unknown to the index.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "118:4",
+        "end": "118:12",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "The two paths reaching this call bind different receiver classes.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "127:8",
+        "end": "127:16",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "The two paths reaching this call bind different receiver classes.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "155:4",
+        "end": "155:13",
+        "targets": ["app.py#15:4", "app.py#9:4"],
+        "reason": "The two paths reaching this call bind different receiver classes.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "171:4",
+        "end": "171:12",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "The two paths reaching this call bind different receiver classes.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "180:4",
+        "end": "180:12",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "The two paths reaching this call bind different receiver classes.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "188:4",
+        "end": "188:12",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "The two paths reaching this call bind different receiver classes.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "206:8",
+        "end": "206:16",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "Control can enter finally with either the original receiver or the one assigned by the handler.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "215:8",
+        "end": "215:16",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "Several matching subgroups may run in order. The receiver depends on which preceding handlers ran.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "227:8",
+        "end": "227:16",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "Several matching subgroups may run in order. The receiver depends on which preceding handlers ran.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "229:8",
+        "end": "229:16",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "Several matching subgroups may run in order. The receiver depends on which preceding handlers ran.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "252:15",
+        "end": "252:23",
+        "target": "app.py#10:4",
+        "reason": "The handler runs after an interrupted try block whose assignment may not have completed.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "260:8",
+        "end": "260:17",
+        "target": "app.py#9:4",
+        "reason": "An exception may transfer control to the handler before the assignment is complete.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "270:4",
+        "end": "270:12",
+        "target": "app.py#16:4",
+        "reason": "The handler may leave the original binding in place when the constructor fails.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "286:8",
+        "end": "286:17",
+        "target": "app.py#15:4",
+        "reason": "The finally block also runs when the try block exits before the assignment.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "295:8",
+        "end": "295:16",
+        "target": "app.py#16:4",
+        "reason": "A failed construction still runs finally and retains the previous binding.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "304:12",
+        "end": "304:22",
+        "target": "app.py#14:4",
+        "reason": "The finally block can run after either an interrupted assignment or a return.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "317:4",
+        "end": "317:13",
+        "targets": ["app.py#15:4", "app.py#9:4"],
+        "reason": "Control leaves the try block along paths with different receivers.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "328:4",
+        "end": "328:12",
+        "target": "app.py#10:4",
+        "reason": "A handler may interrupt the store or resume a loop with an earlier value. The driver takes the normal path.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "341:4",
+        "end": "341:12",
+        "target": "app.py#10:4",
+        "reason": "A handler may interrupt the store or resume a loop with an earlier value. The driver takes the normal path.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "346:8",
+        "end": "346:18",
+        "target": "app.py#5:4",
+        "reason": "A handler may interrupt the store or resume a loop with an earlier value. The driver takes the normal path.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "355:4",
+        "end": "355:12",
+        "target": "app.py#10:4",
+        "reason": "A handler may interrupt the store or resume a loop with an earlier value. The driver takes the normal path.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "395:4",
+        "end": "395:12",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "Control leaves the try block along paths with different receivers.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "400:8",
+        "end": "400:18",
+        "target": "app.py#5:4",
+        "reason": "A handler may interrupt the store or resume a loop with an earlier value. The driver takes the normal path.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "407:4",
+        "end": "407:12",
+        "target": "app.py#10:4",
+        "reason": "A handler may interrupt the store or resume a loop with an earlier value. The driver takes the normal path.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "412:8",
+        "end": "412:18",
+        "target": "app.py#5:4",
+        "reason": "A handler may interrupt the store or resume a loop with an earlier value. The driver takes the normal path.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "419:4",
+        "end": "419:12",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "Control leaves the try block along paths with different receivers.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "425:4",
+        "end": "425:12",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "The receiver depends on the iterations and exits taken by the loop. Both targets were observed.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "432:4",
+        "end": "432:12",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "The receiver depends on the iterations and exits taken by the loop. Both targets were observed.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "439:4",
+        "end": "439:12",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "The receiver depends on the iterations and exits taken by the loop. Both targets were observed.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "455:4",
+        "end": "455:12",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "The receiver depends on the iterations and exits taken by the loop. Both targets were observed.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "465:4",
+        "end": "465:12",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "The two paths reaching this call bind different receiver classes.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "507:8",
+        "end": "507:17",
+        "targets": ["app.py#15:4", "app.py#9:4"],
+        "reason": "Control can enter finally with either the original receiver or the one assigned by the handler.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "519:12",
+        "end": "519:20",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "Control can enter finally with either the original receiver or the one assigned by the handler.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "531:8",
+        "end": "531:17",
+        "targets": ["app.py#15:4", "app.py#9:4"],
+        "reason": "Several matching subgroups may run in order. The receiver depends on which preceding handlers ran.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "533:8",
+        "end": "533:17",
+        "targets": ["app.py#15:4", "app.py#9:4"],
+        "reason": "Several matching subgroups may run in order. The receiver depends on which preceding handlers ran.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "559:8",
+        "end": "559:17",
+        "targets": ["app.py#15:4", "app.py#9:4"],
+        "reason": "Control leaves the try block along paths with different receivers.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "560:4",
+        "end": "560:12",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "Control leaves the try block along paths with different receivers.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "568:8",
+        "end": "568:18",
+        "target": "app.py#5:4",
+        "reason": "A continue can carry a new binding to another iteration. The index does not correlate the condition across iterations.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "576:8",
+        "end": "576:18",
+        "target": "app.py#5:4",
+        "reason": "A continue can carry a new binding to another iteration. The index does not correlate the condition across iterations.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "585:12",
+        "end": "585:22",
+        "target": "app.py#5:4",
+        "reason": "A continue can carry a new binding to another iteration. The index does not correlate the condition across iterations.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "586:8",
+        "end": "586:17",
+        "target": "app.py#9:4",
+        "reason": "A continue can carry a new binding to another iteration. The index does not correlate the condition across iterations.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "592:12",
+        "end": "592:22",
+        "target": "app.py#5:4",
+        "reason": "A continue can carry a new binding to another iteration. The index does not correlate the condition across iterations.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "596:8",
+        "end": "596:17",
+        "target": "app.py#9:4",
+        "reason": "A continue can carry a new binding to another iteration. The index does not correlate the condition across iterations.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "605:12",
+        "end": "605:22",
+        "target": "app.py#5:4",
+        "reason": "A continue can carry a new binding to another iteration. The index does not correlate the condition across iterations.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "608:8",
+        "end": "608:17",
+        "target": "app.py#9:4",
+        "reason": "A continue can carry a new binding to another iteration. The index does not correlate the condition across iterations.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "618:4",
+        "end": "618:12",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "The receiver depends on the iterations and exits taken by the loop. Both targets were observed.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "627:4",
+        "end": "627:12",
+        "targets": ["app.py#10:4", "app.py#16:4"],
+        "reason": "The receiver depends on the iterations and exits taken by the loop. Both targets were observed.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "658:4",
+        "end": "658:12",
+        "target": "app.py#16:4",
+        "reason": "Suppression can resume after an interrupted assignment. The driver exercises a successful construction.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "682:8",
+        "end": "682:18",
+        "targets": ["app.py#14:4", "app.py#5:4"],
+        "reason": "The receiver depends on the iterations and exits taken by the loop. Both targets were observed.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "687:10",
+        "end": "687:20",
+        "targets": ["app.py#14:4", "app.py#5:4"],
+        "reason": "The receiver depends on the iterations and exits taken by the loop. Both targets were observed.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "724:4",
+        "end": "724:14",
+        "targets": ["app.py#15:4", "app.py#9:4"],
+        "reason": "The two paths reaching this call bind different receiver classes.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "729:8",
+        "end": "729:17",
+        "target": "app.py#16:4",
+        "reason": "The iterable parameter has no element annotation. The loop may also execute zero times.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "730:4",
+        "end": "730:14",
+        "targets": ["app.py#15:4", "app.py#9:4"],
+        "reason": "The iterable parameter has no element annotation. The loop may also execute zero times.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "751:4",
+        "end": "751:12",
+        "target": "app.py#16:4",
+        "reason": "Suppression can resume after an interrupted assignment. The driver exercises a successful construction.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "757:4",
+        "end": "757:12",
+        "target": "app.py#16:4",
+        "reason": "Suppression can resume after an interrupted assignment. The driver exercises a successful construction.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "app.py",
+        "start": "238:8",
+        "end": "238:18",
+        "targets": ["app.py#5:4"],
+        "reason": "The try body contains only pass, so it cannot raise an exception group.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "240:12",
+        "end": "240:19",
+        "targets": ["app.py#13:0"],
+        "reason": "The try body contains only pass, so it cannot raise an exception group.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "242:8",
+        "end": "242:16",
+        "reason": "The try body contains only pass, so it cannot raise an exception group.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "669:4",
+        "end": "669:12",
+        "reason": "The body returns before this call. None of the operations in the driver raise a suppressed exception.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      },
+      {
+        "file": "app.py",
+        "start": "677:4",
+        "end": "677:12",
+        "reason": "The body returns before this call. None of the operations in the driver raise a suppressed exception.",
+        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
+      }
+    ]
+  },
   "lang-resolution/python-parent-resolution": {
     "entry": "from models.user import User; from models.base import BaseModel; assert User.__base__ is BaseModel",
     "sites": 0,
@@ -3883,6 +4977,19 @@
         "file": "models/user.py",
         "start": "5:8",
         "end": "5:15",
+        "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-takeover-field-owner": {
+    "entry": "from app import A, read_after, write_after\nassert read_after(A()) == 'B.tag'\nassert write_after(A()) == 'B/written'",
+    "sites": 2,
+    "edges": 2,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "17:11",
+        "end": "17:18",
         "status": "external"
       }
     ]

@@ -37,6 +37,37 @@ function call(target: CalleeTarget, functionName = 'request'): FetchWrapperCall 
 }
 
 describe('fetch wrapper target classification', () => {
+  it('only uses member name evidence when an options forwarder is unambiguous', () => {
+    const member = { ...call({ kind: 'member' }, 'api.request'), optionsCall: 'wrapper' as const };
+    const forward = definition('send', { functionName: 'api.request', forwardsOptions: true });
+    expect(buildFetchWrapperIndex([forward]).urlsForCall(member)).toEqual(['/api/items']);
+    const stringWrapper = definition('fetch', { functionName: 'api.request', seed: true });
+    expect(buildFetchWrapperIndex([forward, stringWrapper]).urlsForCall(member)).toEqual([]);
+    expect(buildFetchWrapperIndex([stringWrapper]).urlsForCall(member)).toEqual([]);
+  });
+
+  it('requires all member candidates to agree on the effective options verb', () => {
+    const member = {
+      ...call({ kind: 'member' }, 'api.send'),
+      optionsCall: 'wrapper' as const,
+      httpMethod: 'GET',
+    };
+    const fixed = definition('send', {
+      functionName: 'api.send',
+      forwardsOptions: true,
+      optionsMethod: 'POST',
+    });
+    const other = { ...fixed, definitionId: 'other' };
+    const index = buildFetchWrapperIndex([fixed, other]);
+    expect(index.urlsForCall(member)).toEqual(['/api/items']);
+    expect(index.methodForCall(member)).toBe('POST');
+    for (const optionsMethod of ['PUT', undefined]) {
+      const mixed = buildFetchWrapperIndex([fixed, { ...other, optionsMethod }]);
+      expect(mixed.urlsForCall(member)).toEqual([]);
+      expect(mixed.methodForCall(member)).toBeUndefined();
+    }
+  });
+
   it('preserves configured opaque clients when their bodies have no proven HTTP sink', () => {
     const index = buildFetchWrapperIndex(
       [

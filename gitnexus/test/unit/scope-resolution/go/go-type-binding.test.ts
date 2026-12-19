@@ -8,9 +8,62 @@ import {
   normalizeGoTypeName,
 } from '../../../../src/core/ingestion/languages/go/index.js';
 import { getGoParser } from '../../../../src/core/ingestion/languages/go/query.js';
-import { goQualifiedTypeLookupSpelling } from '../../../../src/core/ingestion/languages/go/interpret.js';
+import {
+  canonicalGoTypeSpelling,
+  goMapValueType,
+  goQualifiedTypeLookupSpelling,
+} from '../../../../src/core/ingestion/languages/go/interpret.js';
+
+it.each(['/* ] */ string', 'string /* [ */', '// key\nstring'])(
+  'checks the key under map comments in %s',
+  (key) => {
+    const map = 'map[' + key + ']Item';
+    expect(goMapValueType(map, (type) => type === 'string')).toBe('Item');
+    expect(goMapValueType(map, (type) => type !== 'string')).toBeUndefined();
+  },
+);
 
 describe('Go receiver binding', () => {
+  it.each(['struct { A [2]other.T }', 'struct /* note */ { A [2]other.T }'])(
+    'preserves the complete anonymous type %s',
+    (type) => {
+      const field = emitGoScopeCaptures(
+        'package p\ntype S struct { Info ' + type + ' }',
+        'fields.go',
+      ).find((m) => m['@type-binding.field'] && m['@type-binding.name']?.text === 'Info');
+      expect(field && interpretGoTypeBinding(field)?.rawTypeName).toBe(type);
+    },
+  );
+
+  it('captures the non-blank declaration in either position of a range clause', () => {
+    const source = `package p
+func f(xs []int) {
+    for _, v := range xs { _ = v }
+    for i, _ := range xs { _ = i }
+}`;
+    const names = emitGoScopeCaptures(source, 'range.go')
+      .filter((m) => m['@declaration.variable'])
+      .map((m) => m['@declaration.name']?.text);
+    expect(names).toEqual(['v', 'i']);
+  });
+
+  it('keeps the declared field type and its package as an explicit annotation', () => {
+    const field = emitGoScopeCaptures(
+      'package p\ntype S struct { Item other.T }',
+      'fields.go',
+    ).find((m) => m['@type-binding.field']);
+    expect(field && interpretGoTypeBinding(field)).toEqual({
+      boundName: 'Item',
+      rawTypeName: 'other.T',
+      source: 'annotation',
+    });
+  });
+
+  it('does not infer a member access for an unfinished selector', () => {
+    const captures = emitGoScopeCaptures('package p\nfunc f(){ value := data. }', 'editing.go');
+    expect(captures.some((m) => m['@type-binding.member-access'])).toBe(false);
+  });
+
   it('synthesizes receiver type binding for method', () => {
     const src = 'package main\ntype User struct{}\nfunc (u *User) Save() {}';
     const tree = getGoParser().parse(src);
@@ -50,7 +103,8 @@ describe('Go type binding synthesis — 7 patterns', () => {
     const matches = synthesizeGoTypeBindings(tree.rootNode as any);
     const makeMatch = matches.find((m) => m['@type-binding.make']);
     expect(makeMatch?.['@type-binding.name']?.text).toBe('sl');
-    expect(makeMatch?.['@type-binding.type']?.text).toBe('User');
+    expect(makeMatch?.['@type-binding.type']?.text).toBe('[]User');
+    expect(interpretGoTypeBinding(makeMatch ?? {})?.rawTypeName).toBe('User');
   });
 
   it('synthesizes make(map[K]V) type binding', () => {
@@ -59,7 +113,8 @@ describe('Go type binding synthesis — 7 patterns', () => {
     const matches = synthesizeGoTypeBindings(tree.rootNode as any);
     const makeMatch = matches.find((m) => m['@type-binding.make']);
     expect(makeMatch?.['@type-binding.name']?.text).toBe('m');
-    expect(makeMatch?.['@type-binding.type']?.text).toBe('User');
+    expect(makeMatch?.['@type-binding.type']?.text).toBe('map[string]User');
+    expect(interpretGoTypeBinding(makeMatch ?? {})?.rawTypeName).toBe('User');
   });
 
   it('supplements qualified type constructor: pkg.Foo{}', () => {
@@ -71,7 +126,7 @@ describe('Go type binding synthesis — 7 patterns', () => {
     expect(qMatch).toBeDefined();
   });
 
-  it('prefers concrete RHS composite literal type for explicit interface var declarations', () => {
+  it('captures the interface annotation and the concrete initializer separately', () => {
     const src = `package main
 type Repository interface{ Save(User) error }
 type User struct{}
@@ -88,6 +143,72 @@ func main() {
         m['@type-binding.type']?.text === 'SqlRepository',
     );
     expect(concreteMatch).toBeDefined();
+    const annotation = matches.find(
+      (m) => m['@type-binding.assignment'] && m['@type-binding.name']?.text === 'repo',
+    );
+    expect(annotation && interpretGoTypeBinding(annotation)).toEqual({
+      boundName: 'repo',
+      rawTypeName: 'Repository',
+      source: 'annotation',
+    });
+  });
+
+  it('distinguishes a typed constant from an inferred copy', () => {
+    const matches = emitGoScopeCaptures(
+      'package p\nconst Initial Level = 2\nfunc f(){ copy := Initial }',
+      'level.go',
+    );
+    const bindings = matches.map(interpretGoTypeBinding).filter(Boolean);
+    expect(bindings).toContainEqual({
+      boundName: 'Initial',
+      rawTypeName: 'Level',
+      source: 'annotation',
+    });
+    expect(bindings).toContainEqual({
+      boundName: 'copy',
+      rawTypeName: 'Initial',
+      source: 'assignment-inferred',
+    });
+  });
+
+  it('preserves pkg.Type qualifier for var-spec composite literal constructors', () => {
+    const src = `package main
+func main() {
+  var saver api.Saver = store.GoodStore{}
+  _ = saver
+}`;
+    const matches = emitGoScopeCaptures(src, 'main.go');
+    const qMatch = matches.find(
+      (m) =>
+        m['@type-binding.constructor'] !== undefined &&
+        m['@type-binding.name']?.text === 'saver' &&
+        m['@type-binding.type']?.text === 'store.GoodStore',
+    );
+    expect(qMatch).toBeDefined();
+    if (!qMatch) return;
+    expect(interpretGoTypeBinding(qMatch)).toEqual({
+      boundName: 'saver',
+      rawTypeName: 'GoodStore',
+      source: 'constructor-inferred',
+    });
+  });
+
+  it('synthesizes member-access bindings for short var and untyped var selector chains', () => {
+    const src = `package main
+func main() {
+  addr := user.Address
+  var city = user.Address.City
+  _ = addr
+  _ = city
+}`;
+    const matches = emitGoScopeCaptures(src, 'main.go');
+    const memberBindings = matches
+      .filter((m) => m['@type-binding.member-access'] !== undefined)
+      .map((m) => interpretGoTypeBinding(m));
+    expect(memberBindings).toEqual([
+      { boundName: 'city', rawTypeName: 'user.Address.City', source: 'assignment-inferred' },
+      { boundName: 'addr', rawTypeName: 'user.Address', source: 'assignment-inferred' },
+    ]);
   });
 
   it('supplements generic type constructor: Box[User]{}', () => {
@@ -160,6 +281,15 @@ func main() {
     expect(normalizeGoTypeName('func() error')).toBe('error');
     expect(normalizeGoTypeName('models.User')).toBe('User');
     expect(normalizeGoTypeName('List[User]')).toBe('List');
+    // A bracketed map key ends at its balancing `]` (#4483).
+    expect(normalizeGoTypeName('map[Box[int]]User')).toBe('User');
+    expect(normalizeGoTypeName('map[[2]int]*models.User')).toBe('User');
+    // A bracket inside a string in the key's array length is not the key's end.
+    expect(normalizeGoTypeName('map[[len("]")]int]*models.User')).toBe('User');
+    expect(normalizeGoTypeName('map[[len(`]`)]int]User')).toBe('User');
+    expect(normalizeGoTypeName('map[map[string]int]User')).toBe('User');
+    // A raw string in the value's array length may span lines.
+    expect(normalizeGoTypeName('map[int][len(`a\nb`)]User')).toBe('User');
   });
 
   it('captures and normalizes fixed-array parameter type bindings', () => {
@@ -236,6 +366,110 @@ func Use(cb func() (int, error), v interface{ Foo() }) {}`;
       source: 'parameter-annotation',
     });
   });
+
+  it('reads a type written with spaces gofmt drops as gofmt spells it (#4483)', () => {
+    const src = `package main
+type Key struct{}
+type User struct{}
+func Spaced(mm map [Key] User, xs [ ]User, in <- chan User, out chan <- *User, p * User) {}`;
+    const parsed = emitGoScopeCaptures(src, 'main.go')
+      .filter((m) => m['@type-binding.parameter'])
+      .map((m) => interpretGoTypeBinding(m));
+
+    expect(parsed).toEqual([
+      {
+        boundName: 'mm',
+        rawTypeName: 'User',
+        declaredSpelling: 'map[Key]User',
+        source: 'parameter-annotation',
+      },
+      {
+        boundName: 'xs',
+        rawTypeName: 'User',
+        declaredSpelling: '[]User',
+        source: 'parameter-annotation',
+      },
+      {
+        boundName: 'in',
+        rawTypeName: 'User',
+        declaredSpelling: '<-chan User',
+        source: 'parameter-annotation',
+      },
+      {
+        boundName: 'out',
+        rawTypeName: 'User',
+        declaredSpelling: 'chan<- *User',
+        source: 'parameter-annotation',
+      },
+      {
+        boundName: 'p',
+        rawTypeName: 'User',
+        declaredSpelling: '*User',
+        source: 'parameter-annotation',
+      },
+    ]);
+  });
+});
+
+describe('canonicalGoTypeSpelling (#4483)', () => {
+  it.each([
+    'User',
+    'map[string]User',
+    'map[Box[int]]User',
+    '[]*User',
+    '[3]User',
+    '[...]User',
+    '*models.User',
+    'chan User',
+    'chan *User',
+    'chan []User',
+    'chan<- *User',
+    '<-chan User',
+    'chan (<-chan int)',
+    'func() error',
+    'func() (int, error)',
+    'func(a, b []User) []User',
+    'func(xs ...int)',
+    'Box[int, string]',
+    'interface{}',
+    'interface{ Foo() }',
+    'interface{ Foo(); Bar() }',
+    'struct{ x Box[int] }',
+    '(*User, error)',
+  ])('leaves the gofmt spelling %s unchanged', (spelling) => {
+    expect(canonicalGoTypeSpelling(spelling)).toBe(spelling);
+  });
+
+  it.each<[string, string]>([
+    ['map [string]User', 'map[string]User'],
+    ['map [ Key ] Val', 'map[Key]Val'],
+    ['func(a Box [int])', 'func(a Box[int])'],
+    ['func(a Box [int], b [ ]User)', 'func(a Box[int], b []User)'],
+    ['struct{ x Pair [K, V] }', 'struct{ x Pair[K, V] }'],
+    ['map[ Box [int] ]Val', 'map[Box[int]]Val'],
+    ['[ ]User', '[]User'],
+    ['[ 3 ] User', '[3]User'],
+    ['[ ... ]User', '[...]User'],
+    ['* models . User', '*models.User'],
+    ['<- chan User', '<-chan User'],
+    ['chan <- User', 'chan<- User'],
+    ['chan<-User', 'chan<- User'],
+    ['chan*User', 'chan *User'],
+    ['chan  \t[]User', 'chan []User'],
+    ['func (a int) error', 'func(a int) error'],
+    ['func( a , b int )  error', 'func(a, b int) error'],
+    ['func(m map [K]V)', 'func(m map[K]V)'],
+    ['Box [int]', 'Box[int]'],
+    ['interface { }', 'interface{}'],
+    ['struct {\n\tx int\n}', 'struct{ x int }'],
+    ['( *User , error )', '(*User, error)'],
+    ['map[ [len("a  b")]int ]V', 'map[[len("a  b")]int]V'],
+    ['[len(`x  ]`)] User', '[len(`x  ]`)]User'],
+    ['X𐐀chan [T]', 'X𐐀chan[T]'],
+    ['func(a Box [[len("]")]int])', 'func(a Box[[len("]")]int])'],
+  ])('spells %j as gofmt does', (written, canonical) => {
+    expect(canonicalGoTypeSpelling(written)).toBe(canonical);
+  });
 });
 
 describe('Go type binding — null guard (#1346, #1366)', () => {
@@ -300,20 +534,20 @@ describe('goQualifiedTypeLookupSpelling', () => {
     source: 'parameter-annotation',
   });
 
-  it.each<[string, string | undefined]>([
+  it.each<[string, string | null | undefined]>([
     ['models.User', 'models.User'],
     ['*models.User', 'models.User'],
-    ['[]*models.User', 'models.User'],
-    ['map[string]*models.User', 'models.User'],
-    ['chan models.User', 'models.User'],
-    ['func() *models.User', 'models.User'],
+    ['[]*models.User', null],
+    ['map[string]*models.User', null],
+    ['chan models.User', null],
+    ['func() *models.User', null],
     ['models.Box[int]', 'models.Box'],
-    ['[4]models.User', 'models.User'],
+    ['[4]models.User', null],
     ['*User', undefined],
-    ['[]User', undefined],
+    ['[]User', null],
     ['interface{ Save() }', undefined],
     ['a.b.User', undefined],
-  ])('recovers the qualified name written as %s', (written, expected) => {
+  ])('identifies the direct method owner for %s', (written, expected) => {
     expect(goQualifiedTypeLookupSpelling(writtenAs(written))).toBe(expected);
   });
 

@@ -24,6 +24,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
+import { decodeReceiverChain, hasRejectedIndexOperand } from '../../utils/receiver-chain-codec.js';
 import {
   callNullModes,
   type CallNullMode,
@@ -41,12 +42,15 @@ import {
 import { declarationScope } from './module-kind.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { acceptsEnum, enumArgument, indexEnumArguments } from './enum-arguments.js';
+import { typescriptArityCompatibility } from './arity.js';
 
 type Argument = Extract<CallableFlowSite, { kind: 'argument' }>;
 const argumentsByCall = new WeakMap<ReferenceSite, Argument[]>();
 const evidenceByCall = new WeakMap<ReferenceSite, (ArgumentEvidence | null)[]>();
 
-function isSpreadArgument(arg: ArgumentEvidence | null): arg is { spread: string | null } {
+function isSpreadArgument(
+  arg: ArgumentEvidence | null,
+): arg is Extract<ArgumentEvidence, { spread: unknown }> {
   return typeof arg === 'object' && arg !== null && 'spread' in arg;
 }
 
@@ -54,6 +58,7 @@ function hasSpreadArguments(site: ReferenceSite): boolean {
   return evidenceByCall.get(site)?.some(isSpreadArgument) ?? false;
 }
 const receiverCalls = new WeakMap<ReferenceSite, ReferenceSite>();
+const inapplicableFluentCalls = new WeakMap<ReferenceSite, string>();
 type OverloadUse = { argument: Argument; call: ReferenceSite; owners: ReadonlySet<string> };
 type AssignmentUse = {
   consumers: OverloadUse[];
@@ -168,15 +173,17 @@ function indexOverloadFamilies(files: readonly ParsedFile[], indexes: ScopeResol
 function indexReferenceCalls(
   sites: readonly ReferenceSite[],
   families: OverloadFamilies,
+  fluentNames: ReadonlySet<string>,
   argumentFacts?: CallEvidence,
 ) {
-  const hasOverload = sites.some(
+  const needsCallLookup = sites.some(
     (site) =>
       site.kind === 'call' &&
-      (families.methodOwners.has(site.name) ||
+      (fluentNames.has(site.name) ||
+        families.methodOwners.has(site.name) ||
         (site.callForm === 'free' && families.functionNames.has(site.name))),
   );
-  const calls = hasOverload ? new Map<string, ReferenceSite>() : undefined;
+  const calls = needsCallLookup ? new Map<string, ReferenceSite>() : undefined;
   for (const site of sites) {
     if (site.kind !== 'call') continue;
     if (calls) {
@@ -187,6 +194,7 @@ function indexReferenceCalls(
     }
     argumentsByCall.delete(site);
     receiverCalls.delete(site);
+    inapplicableFluentCalls.delete(site);
   }
   return calls;
 }
@@ -210,6 +218,7 @@ function recordArgumentUse(
   fact: CallableFlowSite,
   calls: ReadonlyMap<string, ReferenceSite>,
   families: OverloadFamilies,
+  fluentNames: ReadonlySet<string>,
   usesByScope: UsesByScope,
   indexes: ScopeResolutionIndexes,
 ): void {
@@ -221,7 +230,12 @@ function recordArgumentUse(
   const call = calls.get(callRangeKey(fact.callSite));
   if (!call || call.argumentTypes?.[fact.parameterIndex] !== '') return;
   const owners = families.methodOwners.get(call.name);
-  if (!owners && !(call.callForm === 'free' && families.functionNames.has(call.name))) return;
+  if (
+    !owners &&
+    !fluentNames.has(call.name) &&
+    !(call.callForm === 'free' && families.functionNames.has(call.name))
+  )
+    return;
   const args = argumentsByCall.get(call);
   if (args) args.push(fact);
   else argumentsByCall.set(call, [fact]);
@@ -278,26 +292,140 @@ function recordAssignmentUse(
   usesByAssignment.set(assignment, entry);
 }
 
+/** A selected signature can return a different element type from its
+ * implementation. Keep the exact producer only for a complete chain whose
+ * indexes can be checked against the receiver and selected result. */
+function indexOverloadedReceivers(
+  producers: Readonly<Record<string, string>>,
+  calls: ReadonlyMap<string, ReferenceSite>,
+  families: OverloadFamilies,
+): void {
+  for (const [outerKey, innerKey] of Object.entries(producers)) {
+    const outer = calls.get(outerKey);
+    const inner = calls.get(innerKey);
+    if (!outer || !inner?.explicitReceiver || !families.methodOwners.has(inner.name)) continue;
+    const chain = decodeReceiverChain(outer.receiverChain);
+    if (
+      !chain ||
+      chain.truncated ||
+      hasRejectedIndexOperand(chain) ||
+      chain.steps.some((step) => step.kind === 'index' && !step.operand)
+    )
+      continue;
+    receiverCalls.set(outer, inner);
+  }
+}
+
+function fluentCandidate(method: SymbolDefinition): SymbolDefinition | null {
+  return method.untypedReturnKind && method.untypedReturnKind !== 'unknown' ? method : null;
+}
+
+function fluentMethodNames(files: readonly ParsedFile[]) {
+  const names = new Set<string>();
+  for (const file of files) {
+    for (const method of file.localDefs) {
+      if (!method.ownerId || !fluentCandidate(method)) continue;
+      const name = simpleQualifiedName(method);
+      if (name) names.add(name);
+    }
+  }
+  return names;
+}
+
+function fluentMethodsByOwner(files: readonly ParsedFile[]) {
+  // Only allocate entries for names that have a fluent result somewhere.
+  const names = fluentMethodNames(files);
+  const byOwner = new Map<string, Map<string, SymbolDefinition | null>>();
+  if (!names.size) return { names, byOwner };
+  for (const file of files) {
+    for (const method of file.localDefs) {
+      if (!method.ownerId || method.type !== 'Method') continue;
+      const name = simpleQualifiedName(method);
+      if (!name || !names.has(name)) continue;
+      // A null entry stops lookup at a typed, unknown or ambiguous override.
+      const methods = byOwner.get(method.ownerId) ?? new Map<string, SymbolDefinition | null>();
+      methods.set(name, methods.has(name) ? null : fluentCandidate(method));
+      byOwner.set(method.ownerId, methods);
+    }
+  }
+  return { names, byOwner };
+}
+
+type FluentMethods = ReturnType<typeof fluentMethodsByOwner>;
+
+function fluentDeclaration(
+  call: ReferenceSite,
+  nested: ReferenceSite | undefined,
+  methods: FluentMethods,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!methods.names.has(call.name)) return undefined;
+  const owner = argumentReceiverOwner(call, indexes, nested);
+  if (!owner) return undefined;
+  for (const id of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
+    const method = methods.byOwner.get(id)?.get(call.name);
+    if (method !== undefined) return method;
+  }
+}
+
+/** An inapplicable invocation cannot supply a value, even if its body returns this. */
+function indexInapplicableFluentCalls(
+  calls: ReadonlyMap<string, ReferenceSite>,
+  methods: FluentMethods,
+  indexes: ScopeResolutionIndexes,
+): void {
+  for (const outer of calls.values()) {
+    const inner = chainedReceiver(outer, calls)?.inner;
+    if (!inner?.explicitReceiver) continue;
+    const method = fluentDeclaration(inner, chainedReceiver(inner, calls)?.inner, methods, indexes);
+    if (!method || (method.parameterCount === 0 && inner.arity === 0)) continue;
+    const wrongCount =
+      !hasSpreadArguments(inner) && typescriptArityCompatibility(method, inner) === 'incompatible';
+    if (!wrongCount && selectProjectOverload([method], inner, indexes) !== null) continue;
+    inapplicableFluentCalls.set(inner, method.nodeId);
+    receiverCalls.set(outer, inner);
+  }
+}
+
+function indexFileCallArguments(
+  file: ParsedFile,
+  families: OverloadFamilies,
+  fluent: FluentMethods,
+  indexes: ScopeResolutionIndexes,
+): void {
+  const declarations = declarationScope(file.captureSideChannel);
+  const argumentFacts = declarations?.callArguments;
+  const producers = declarations?.indexedInvocations?.producers;
+  const assignments = file.callResultAssignmentSites ?? [];
+  if (
+    !fluent.names.size &&
+    !file.callableFlowSites?.length &&
+    !assignments.length &&
+    !argumentFacts &&
+    !producers
+  )
+    return;
+  const calls = indexReferenceCalls(file.referenceSites, families, fluent.names, argumentFacts);
+  if (!calls) return;
+  if (producers) indexOverloadedReceivers(producers, calls, families);
+  const usesByScope = assignmentScopes(assignments);
+  for (const fact of file.callableFlowSites ?? [])
+    recordArgumentUse(fact, calls, families, fluent.names, usesByScope, indexes);
+  if (fluent.names.size) indexInapplicableFluentCalls(calls, fluent, indexes);
+  for (const assignment of assignments)
+    recordAssignmentUse(assignment, calls, families, usesByScope);
+}
+
 /** Join worker facts after imports and their local aliases have been bound. */
 export function indexTsCallArguments(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
 ): void {
+  for (const file of files) indexEnumArguments(file, indexes);
   const families = indexOverloadFamilies(files, indexes);
-  if (!families.methodOwners.size && !families.functionNames.size) return;
-  for (const file of files) {
-    indexEnumArguments(file, indexes);
-    const argumentFacts = declarationScope(file.captureSideChannel)?.callArguments;
-    const assignments = file.callResultAssignmentSites ?? [];
-    if (!file.callableFlowSites?.length && !assignments.length && !argumentFacts) continue;
-    const calls = indexReferenceCalls(file.referenceSites, families, argumentFacts);
-    if (!calls) continue;
-    const usesByScope = assignmentScopes(assignments);
-    for (const fact of file.callableFlowSites ?? [])
-      recordArgumentUse(fact, calls, families, usesByScope, indexes);
-    for (const assignment of assignments)
-      recordAssignmentUse(assignment, calls, families, usesByScope);
-  }
+  const fluent = fluentMethodsByOwner(files);
+  if (!families.methodOwners.size && !families.functionNames.size && !fluent.names.size) return;
+  for (const file of files) indexFileCallArguments(file, families, fluent, indexes);
 }
 
 /** Resolve a factory’s return annotation in the scope that declared it. */
@@ -331,28 +459,36 @@ function chainedReceiverOwner(inner: ReferenceSite, indexes: ScopeResolutionInde
   });
 }
 
-function matchesOverloadOwner(
+function argumentReceiverOwner(
   call: ReferenceSite,
-  owners: ReadonlySet<string>,
   indexes: ScopeResolutionIndexes,
   inner?: ReferenceSite,
-): boolean {
+) {
   const receiver = call.explicitReceiver?.name;
-  if (!receiver) return false;
+  if (!receiver) return undefined;
   const type =
     !inner &&
     findReceiverTypeBinding(call.inScope, receiver, indexes, {
       purpose: 'value',
       position: call.atRange,
     });
-  const owner = inner
+  return inner
     ? chainedReceiverOwner(inner, indexes)
     : type &&
-      findClassBindingInScope(type.declaredAtScope, type.rawName, indexes, undefined, {
-        purpose: type.lookupPurpose ?? 'type',
-        position: type.lookupPosition,
-        uniqueQualifiedNameFallback: false,
-      });
+        findClassBindingInScope(type.declaredAtScope, type.rawName, indexes, undefined, {
+          purpose: type.lookupPurpose ?? 'type',
+          position: type.lookupPosition,
+          uniqueQualifiedNameFallback: false,
+        });
+}
+
+function matchesOverloadOwner(
+  call: ReferenceSite,
+  owners: ReadonlySet<string>,
+  indexes: ScopeResolutionIndexes,
+  inner?: ReferenceSite,
+): boolean {
+  const owner = argumentReceiverOwner(call, indexes, inner);
   return (
     !!owner &&
     [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)].some((id) => owners.has(id))
@@ -412,12 +548,22 @@ function byPosition(a: Range, b: Range): number {
   return a.startLine - b.startLine || a.startCol - b.startCol;
 }
 
-/** A tuple with a statically known length and primitive element types. */
-function fixedPrimitiveTuple(spelling?: string): string[] | undefined {
+/** A tuple's length is independent of whether its elements can be ranked. */
+function fixedTupleItems(spelling?: string): string[] | undefined {
   const tuple = spelling?.replace(/^readonly\s+/u, '').trim();
   if (!tuple?.startsWith('[') || !tuple.endsWith(']')) return undefined;
   if (/^\[\s*\]$/u.test(tuple)) return [];
   const items = typeApplicationArguments(tuple);
+  const optionalLabel = /^[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*\s*\?\s*:/u;
+  if (
+    items?.some((item) => item.startsWith('...') || item.endsWith('?') || optionalLabel.test(item))
+  )
+    return undefined;
+  return items;
+}
+
+function fixedPrimitiveTuple(spelling?: string): string[] | undefined {
+  const items = fixedTupleItems(spelling);
   return items?.every((item) => primitiveTypes.has(item)) ? items : undefined;
 }
 
@@ -615,6 +761,21 @@ function methodsForArguments(
   return methods;
 }
 
+function inapplicableFluentResult(
+  owner: SymbolDefinition,
+  name: string,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  excludeMember?: (method: SymbolDefinition) => boolean,
+): ReceiverMemberResolution | undefined {
+  const rejected = inapplicableFluentCalls.get(site);
+  if (!rejected) return undefined;
+  const methods = methodsForArguments(owner, name, indexes, model, excludeMember);
+  if (methods.length === 1 && methods[0]?.nodeId === rejected)
+    return { kind: 'inapplicable', candidateIds: [rejected] };
+}
+
 export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = (
   owner,
   name,
@@ -625,6 +786,8 @@ export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = 
 ) => {
   if (receiverTypeIsOutOfScope(owner, site, indexes))
     return { kind: 'inapplicable', candidateIds: [] };
+  const fluent = inapplicableFluentResult(owner, name, site, indexes, model, excludeMember);
+  if (fluent) return fluent;
   const declarations = interfaceDeclarationOrder(owner, indexes);
   if (declarations) {
     const methods = [...declarations.keys()].flatMap((id) =>
@@ -718,6 +881,36 @@ function boundCallArguments(
   return { types, evidence: evidenceByCall.get(site), enumArguments };
 }
 
+function spreadBinding(name: string, site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  const binding = findReceiverTypeBinding(site.inScope, name, indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
+  return binding?.declaredSpelling ?? binding?.rawName;
+}
+
+/** Arity needs only the tuple lengths, even when argument types are unavailable. */
+export function expandedSpreadArity(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  evidence?: readonly (ArgumentEvidence | null)[],
+): number | undefined {
+  if (!evidence?.some(isSpreadArgument)) return;
+  let arity = 0;
+  for (const arg of evidence) {
+    if (!isSpreadArgument(arg)) {
+      arity++;
+      continue;
+    }
+    const length = arg.spread
+      ? fixedTupleItems(spreadBinding(arg.spread, site, indexes))?.length
+      : arg.tupleLength;
+    if (length === undefined) return;
+    arity += length;
+  }
+  return arity;
+}
+
 function expandSpreadArguments(
   call: CallArguments,
   site: ReferenceSite,
@@ -736,11 +929,7 @@ function expandSpreadArguments(
       continue;
     }
     if (!arg.spread) return undefined;
-    const binding = findReceiverTypeBinding(site.inScope, arg.spread, indexes, {
-      purpose: 'value',
-      position: site.atRange,
-    });
-    const items = fixedPrimitiveTuple(binding?.declaredSpelling ?? binding?.rawName);
+    const items = fixedPrimitiveTuple(spreadBinding(arg.spread, site, indexes));
     if (!items) return undefined;
     for (const item of items) {
       types.push(item);

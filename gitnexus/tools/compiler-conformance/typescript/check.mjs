@@ -1,5 +1,6 @@
+import { runResolutionChecks } from '../check-resolution.mjs';
+import { runTestFiles } from '../test-runner.mjs';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -7,7 +8,7 @@ import { runPipelineFromRepo } from '../../../dist/core/ingestion/pipeline.js';
 import { lookupNameClaim } from '../../../dist/core/ingestion/scope-resolution/scope/walkers.js';
 import { resolveDefGraphId } from '../../../dist/core/ingestion/scope-resolution/graph-bridge/ids.js';
 import { buildGraphNodeLookup } from '../../../dist/core/ingestion/scope-resolution/graph-bridge/node-lookup.js';
-import { compareReports } from '../compare.mjs';
+import { compareReports, relationshipSite } from '../compare.mjs';
 import { graphDeclaration } from '../gitnexus-report.mjs';
 import { compilerReport, emptyReport, graphRelations, relations } from './compiler-report.mjs';
 
@@ -154,14 +155,6 @@ function recordInventory(result, graph, owners, { graphIdentity, callableIdentit
     if (method?.label === 'Method')
       result.HAS_METHOD.edges.push({ from: graphIdentity(owner), to: callableIdentity(method) });
   }
-}
-
-function relationshipSite(relation, edge, file) {
-  if (relation !== 'CALLS' && relation !== 'USES') return;
-  const prefix = 'rel:' + relation + ':' + edge.sourceId + '->' + edge.targetId + ':';
-  if (!edge.id.startsWith(prefix)) return;
-  const span = /^(\d+:\d+):(\d+:\d+)$/.exec(edge.id.slice(prefix.length));
-  if (span) return { file, start: span[1], end: span[2] };
 }
 
 function reportedRelation(relation, edge, to) {
@@ -532,16 +525,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const controls = ['controls.test.mjs', 'capture-controls.test.mjs', 'product/mcp-tools.ts'].map(
     (file) => fileURLToPath(new URL(file, import.meta.url)),
   );
-  const reporter = new URL('../java/native-reporter.mjs', import.meta.url);
-  execFileSync(
-    process.execPath,
-    ['--import', 'tsx', '--test', '--test-reporter=' + reporter.href, ...controls],
-    {
-      cwd: fileURLToPath(new URL('../../../', import.meta.url)),
-      stdio: 'inherit',
-      env: { ...process.env, GITNEXUS_CONFORMANCE_TEST_FILES: JSON.stringify(controls) },
-    },
-  );
+  runTestFiles(controls, { serial: false });
 
   const corpus = fileURLToPath(
     new URL('../../../test/fixtures/compiler-conformance/', import.meta.url),
@@ -571,5 +555,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       diagnostics,
       new Set(manifest.diagnosticsOnly),
     );
+    runResolutionChecks(import.meta.url);
   }
 }

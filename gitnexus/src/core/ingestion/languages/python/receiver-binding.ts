@@ -11,8 +11,13 @@
  */
 
 import type { CaptureMatch } from 'gitnexus-shared';
+import type { MethodResultOrigin } from '../../scope-resolution/passes/inferred-method-results.js';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { decoratorNames, isBuiltinDescriptor } from './builtin-descriptors.js';
+import {
+  decoratorNames,
+  isBuiltinDescriptor,
+  pythonValueBindingsInScope,
+} from './builtin-descriptors.js';
 import { isPythonGlobalDeclaration, isPythonNonlocalDeclaration } from './simple-hooks.js';
 import { pythonReceiverField } from './field-helpers.js';
 
@@ -338,70 +343,265 @@ function rebindsName(node: SyntaxNode, name: string): boolean {
   }
 }
 
-/** The last named child of `body` that is not a comment. */
-function lastStatement(body: SyntaxNode): SyntaxNode | null {
-  const statements = body.namedChildren.filter((child) => child.type !== 'comment');
-  return statements[statements.length - 1] ?? null;
-}
-
-/** Whether `statement` is `return <name>` with nothing else returned. */
-function returnsName(statement: SyntaxNode, name: string): boolean {
-  const values = statement.namedChildren.filter((child) => child.type !== 'comment');
-  const [value] = values;
+/** A final conditional has no fallthrough only when every arm returns. */
+function endsWithReturn(body: SyntaxNode | null): boolean {
+  let last = body?.lastNamedChild;
+  while (last?.type === 'comment') last = last.previousNamedSibling;
+  if (last?.type !== 'if_statement') return last?.type === 'return_statement';
+  const alternatives = last.childrenForFieldName('alternative');
   return (
-    values.length === 1 && value?.type === 'identifier' && value.text.normalize('NFKC') === name
+    alternatives.at(-1)?.type === 'else_clause' &&
+    endsWithReturn(last.childForFieldName('consequence')) &&
+    alternatives.every((arm) =>
+      endsWithReturn(arm.childForFieldName(arm.type === 'elif_clause' ? 'consequence' : 'body')),
+    )
   );
 }
 
-/**
- * Whether `body` returns `name` on every `return` of its own scope, is not a
- * generator, and never rebinds `name`. A nested definition's signature
- * and bases can execute in this frame, even though its body has its own scope.
- */
-function onlyReturnsName(body: SyntaxNode, name: string): boolean {
+/** A nested definition's signature executes in this frame, its body does not. */
+function methodBodyNodes(body: SyntaxNode): SyntaxNode[] {
+  const nodes: SyntaxNode[] = [];
   const pending = [...body.namedChildren];
   for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
-    if (rebindsName(node, name)) return false;
-    if (node.type === 'yield') return false;
-    if (node.type === 'return_statement' && !returnsName(node, name)) return false;
+    nodes.push(node);
     const nestedBody = NESTED_RETURN_SCOPES.has(node.type) ? node.childForFieldName('body') : null;
     for (const child of node.namedChildren) {
       if (child.id !== nestedBody?.id) pending.push(child);
     }
   }
-  return true;
+  return nodes;
 }
 
-/**
- * The enclosing class name when `fnNode` is an unannotated instance method
- * that always hands back its own receiver — the fluent-builder shape
- * `def step(self): ...; return self` — or `null` otherwise.
- *
- * Such a method returns exactly what `-> Self` describes, so callers type its
- * result the same way: `Builder().step().build()` reaches `Builder.build`.
- * Only a provable shape qualifies, so an unrelated return never borrows the
- * class:
- * - no return annotation (an annotation, `-> Self` included, keeps its own path);
- * - a bound instance receiver (not `@classmethod`, `@staticmethod`, or a
- *   free function);
- * - not `async` and not a generator, whose call results are not the receiver;
- * - every `return` in the method's own body returns the receiver by name,
- *   and the last top-level statement is such a `return`, so no path falls
- *   through to an implicit `None`;
- * - the receiver name is never rebound, deleted or redeclared in the body
- *   (see `rebindsName`).
- */
-export function pythonImplicitSelfReturnClassName(fnNode: SyntaxNode): string | null {
-  if (fnNode.childForFieldName('return_type') !== null) return null;
-  // A property binds the getter's value on a read, and a decorator may
-  // replace the function entirely. Only an ordinary method qualifies.
-  if (fnNode.parent?.type === 'decorated_definition') return null;
-  if (fnNode.children.some((child) => child.type === 'async')) return null;
+function ungroup(node: SyntaxNode | null): SyntaxNode | null {
+  let value = node;
+  while (value?.type === 'parenthesized_expression' && value.namedChildCount === 1) {
+    value = value.firstNamedChild;
+  }
+  return value;
+}
+
+/** A local that already captured the receiver survives a subsequent direct reassignment.
+ * More complicated writes can also change the object itself or run in a different order. */
+function receiverValidUntil(
+  body: SyntaxNode,
+  nodes: readonly SyntaxNode[],
+  name: string,
+): number | undefined {
+  const writes = nodes.filter((node) => rebindsName(node, name));
+  const [write] = writes;
+  if (!write) return Number.POSITIVE_INFINITY;
+  if (
+    writes.length !== 1 ||
+    write.type !== 'assignment' ||
+    write.childForFieldName('left')?.type !== 'identifier' ||
+    write.parent?.parent?.id !== body.id
+  )
+    return undefined;
+  return write.startIndex;
+}
+
+function localAliasAssignment(statement: SyntaxNode) {
+  const assignment = statement.firstNamedChild;
+  if (statement.type !== 'expression_statement' || assignment?.type !== 'assignment')
+    return undefined;
+  const target = assignment.childForFieldName('left');
+  const value = ungroup(assignment.childForFieldName('right'));
+  if (target?.type !== 'identifier' || value?.type !== 'identifier') return undefined;
+  return {
+    assignment,
+    target: target.text.normalize('NFKC'),
+    source: value.text.normalize('NFKC'),
+  };
+}
+
+/** Only an unconditional, single assignment can give another local the receiver's identity. */
+function receiverAliases(
+  body: SyntaxNode,
+  nodes: readonly SyntaxNode[],
+  receiver: string,
+  validUntil: number,
+): Map<string, number> {
+  const aliases = new Map([[receiver, -1]]);
+  for (const statement of body.namedChildren) {
+    const alias = localAliasAssignment(statement);
+    if (!alias || alias.target === receiver || !aliases.has(alias.source)) continue;
+    if (alias.source === receiver && alias.assignment.startIndex >= validUntil) continue;
+    if (nodes.some((node) => node.id !== alias.assignment.id && rebindsName(node, alias.target)))
+      continue;
+    aliases.set(alias.target, alias.assignment.endIndex);
+  }
+  if (Number.isFinite(validUntil)) aliases.delete(receiver);
+  return aliases;
+}
+
+/** A unique global class declaration. A local parameter, later rebinding or nested class
+ * can give its spelling a different meaning inside the method. */
+function moduleClass(module: SyntaxNode, name: string): SyntaxNode | undefined {
+  const bindings = pythonValueBindingsInScope(module, name);
+  const declaration = bindings.length === 1 ? bindings[0]?.parent : undefined;
+  return declaration?.type === 'class_definition' && declaration.parent?.id === module.id
+    ? declaration
+    : undefined;
+}
+
+type InitializerCheck = (initializer: SyntaxNode) => boolean;
+
+/** An initializer may override an inherited signature. An opaque binding or
+ * a generator/coroutine cannot prove an ordinary successful construction. */
+function acceptsEmptyInitialization(owner: SyntaxNode, acceptsCall: InitializerCheck) {
+  const [binding, ...others] = pythonValueBindingsInScope(owner, '__init__');
+  if (!binding) return undefined;
+  const fn = binding.parent;
+  const body = fn?.childForFieldName('body');
+  if (
+    others.length ||
+    fn?.type !== 'function_definition' ||
+    fn.parent?.id !== owner.childForFieldName('body')?.id ||
+    fn.children.some((child) => child.type === 'async') ||
+    !body ||
+    !acceptsCall(fn)
+  )
+    return false;
+  return methodBodyNodes(body).every((node) => {
+    if (node.type !== 'return_statement') return node.type !== 'yield';
+    return node.namedChildren.every((value) => value.type === 'none' || value.type === 'comment');
+  });
+}
+
+function ordinaryConstructor(owner: SyntaxNode, acceptsCall: InitializerCheck): boolean {
+  const active = new Set<number>();
+  // The same ancestor can be reached through a base that overrides __init__
+  // and through another that still inherits it. Both paths must reject __new__.
+  const withInitializer = new Set<number>();
+  const withoutInitializer = new Set<number>();
+  const module = owner.tree.rootNode;
+
+  function visit(current: SyntaxNode, needsInitializer: boolean): boolean {
+    if (active.has(current.id)) return false;
+    const checked = needsInitializer ? withInitializer : withoutInitializer;
+    if (checked.has(current.id)) return true;
+    if (pythonValueBindingsInScope(current, '__new__').length) return false;
+    const ownInitializer = needsInitializer
+      ? acceptsEmptyInitialization(current, acceptsCall)
+      : undefined;
+    if (ownInitializer === false) return false;
+    active.add(current.id);
+    const bases = current.childForFieldName('superclasses')?.namedChildren ?? [];
+    const accepted = bases.every((base) => {
+      if (base.type !== 'identifier') return false;
+      const parent = moduleClass(module, base.text);
+      if (parent) return visit(parent, needsInitializer && !ownInitializer);
+      return base.text === 'object' && pythonValueBindingsInScope(module, 'object').length === 0;
+    });
+    active.delete(current.id);
+    if (accepted) checked.add(current.id);
+    return accepted;
+  }
+
+  return visit(owner, true);
+}
+
+function namesDeclaringClass(
+  fn: SyntaxNode,
+  receiver: PythonBoundReceiver,
+  name: SyntaxNode | null,
+): boolean {
+  if (name?.type !== 'identifier' || name.text !== receiver.className) return false;
+  if (pythonValueBindingsInScope(fn, name.text).length > 0) return false;
+  const owner = moduleClass(fn.tree.rootNode, name.text);
+  return owner !== undefined && owner.id === findEnclosingClassDefinition(fn)?.id;
+}
+
+function delegatesToParent(
+  fn: SyntaxNode,
+  receiver: PythonBoundReceiver,
+  callee: SyntaxNode | null,
+): boolean {
+  if (
+    callee?.type !== 'attribute' ||
+    callee.childForFieldName('attribute')?.text !== fn.childForFieldName('name')?.text
+  )
+    return false;
+  const target = callee.childForFieldName('object');
+  if (target?.type !== 'call' || target.childForFieldName('function')?.text !== 'super')
+    return false;
+  if (
+    pythonValueBindingsInScope(fn, 'super').length ||
+    pythonValueBindingsInScope(fn.tree.rootNode, 'super').length
+  )
+    return false;
+  const args = target.childForFieldName('arguments')?.namedChildren ?? [];
+  if (!args.length) return !pythonValueBindingsInScope(fn, '__class__').length;
+  return (
+    args.length === 2 &&
+    namesDeclaringClass(fn, receiver, args[0] ?? null) &&
+    args[1]?.type === 'identifier' &&
+    args[1].text.normalize('NFKC') === receiver.name.normalize('NFKC')
+  );
+}
+
+/** The unannotated override directly invokes the parent implementation of this method. */
+export function isPythonDelegatedCall(call: SyntaxNode): boolean {
+  const fn = call.closest('function_definition');
+  if (!fn || fn.childForFieldName('return_type')) return false;
+  const receiver = classifyPythonBoundReceiver(fn);
+  return (
+    receiver?.kind === 'instance' &&
+    delegatesToParent(fn, receiver, call.childForFieldName('function'))
+  );
+}
+
+function returnOrigin(
+  statement: SyntaxNode,
+  fn: SyntaxNode,
+  receiver: PythonBoundReceiver,
+  aliases: ReadonlyMap<string, number>,
+): MethodResultOrigin | undefined {
+  const values = statement.namedChildren.filter((child) => child.type !== 'comment');
+  const value = values.length === 1 ? ungroup(values[0] ?? null) : null;
+  if (value?.type === 'identifier') {
+    const initialized = aliases.get(value.text.normalize('NFKC'));
+    return initialized !== undefined && initialized < value.startIndex ? 'receiver' : undefined;
+  }
+  if (value?.type !== 'call' || value.childForFieldName('arguments')?.namedChildCount !== 0)
+    return undefined;
+  const callee = value.childForFieldName('function');
+  if (namesDeclaringClass(fn, receiver, callee)) return 'declaring-type';
+  return aliases.has(receiver.name.normalize('NFKC')) && delegatesToParent(fn, receiver, callee)
+    ? 'super'
+    : undefined;
+}
+
+/** Every normal exit must return the same proven result. The caller separately
+ * proves that the access binds this method and that its arguments fit. */
+export function pythonImplicitMethodResult(
+  fnNode: SyntaxNode,
+  acceptsEmptyCall: InitializerCheck,
+): MethodResultOrigin | undefined {
+  if (
+    fnNode.childForFieldName('return_type') ||
+    fnNode.parent?.type === 'decorated_definition' ||
+    fnNode.children.some((child) => child.type === 'async')
+  )
+    return undefined;
   const receiver = classifyPythonBoundReceiver(fnNode);
-  if (receiver?.kind !== 'instance') return null;
   const body = fnNode.childForFieldName('body');
-  if (!body || lastStatement(body)?.type !== 'return_statement') return null;
-  return onlyReturnsName(body, receiver.name.normalize('NFKC')) ? receiver.className : null;
+  if (receiver?.kind !== 'instance' || !body || !endsWithReturn(body)) return undefined;
+  const name = receiver.name.normalize('NFKC');
+  const nodes = methodBodyNodes(body);
+  if (nodes.some((node) => node.type === 'yield')) return undefined;
+  const validUntil = receiverValidUntil(body, nodes, name);
+  if (validUntil === undefined) return undefined;
+  const aliases = receiverAliases(body, nodes, name, validUntil);
+  const origins = new Set(
+    nodes
+      .filter((node) => node.type === 'return_statement')
+      .map((node) => returnOrigin(node, fnNode, receiver, aliases)),
+  );
+  const origin = origins.size === 1 ? origins.values().next().value : undefined;
+  if (origin !== 'declaring-type') return origin;
+  const owner = findEnclosingClassDefinition(fnNode);
+  return owner && ordinaryConstructor(owner, acceptsEmptyCall) ? origin : undefined;
 }
 
 /**

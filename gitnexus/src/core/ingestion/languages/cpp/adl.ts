@@ -734,6 +734,26 @@ function computeEnclosingNamespaceQName(
   return '';
 }
 
+/**
+ * Record the qualified namespace components that a class conversion can omit.
+ * For example, an inline audit::v1 exposes audit::v1::Event as audit::Event.
+ */
+export function cppInlineNamespaceNames(files: readonly ParsedFile[]): Set<string> {
+  const names = new Set<string>();
+  for (const file of files) {
+    const inline = file.scopes.filter(
+      (scope) => scope.kind === 'Namespace' && isCppInlineNamespaceScope(scope.id),
+    );
+    if (!inline.length) continue;
+    const scopes = new Map(file.scopes.map((scope) => [scope.id, scope]));
+    for (const scope of inline) {
+      const qualified = computeNamespaceQName(scope, scopes);
+      if (qualified) names.add(qualified);
+    }
+  }
+  return names;
+}
+
 /** Walk upward from a Namespace scope collecting each enclosing
  *  Namespace's simple name (innermost last). Returns the dot-joined
  *  qualified name (e.g., `outer.inner`). The namespace's own def lives
@@ -756,9 +776,8 @@ function computeNamespaceQName(
   let current:
     | { readonly parent: ScopeId | null; readonly ownedDefs: readonly SymbolDefinition[] }
     | undefined = nsScope;
-  // Outer guard against pathological cycles in malformed scope trees.
-  let safety = 64;
-  while (current !== undefined && safety-- > 0) {
+  const visited = new Set<ScopeId>();
+  while (current !== undefined) {
     const nsDef = findNamespaceDefInScope(current);
     if (nsDef === undefined) {
       // No name found — bail out. Returning a partial QName would risk
@@ -771,6 +790,8 @@ function computeNamespaceQName(
     let nextId: ScopeId | null = currentId;
     let nextNs: typeof current | undefined;
     while (nextId !== null) {
+      if (visited.has(nextId)) return '';
+      visited.add(nextId);
       const nx = scopesById.get(nextId);
       if (nx === undefined) break;
       if (nx.kind === 'Namespace') {

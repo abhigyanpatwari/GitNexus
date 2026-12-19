@@ -1,0 +1,792 @@
+/**
+ * TypeScript/JavaScript: value-position function references (#2437).
+ *
+ * Registration (`{ emitScopeCaptures: emitHook }`, shorthand `{ emitHook }`)
+ * emits a reference-class USES edge — a registration is not an invocation.
+ * Invocation is recovered by the field-based property-dispatch pass:
+ * member-call sites `x.emitScopeCaptures()` gain synthesized CALLS edges
+ * (reason `property-dispatch`, discounted confidence) to every function
+ * registered under that property name. Non-callable values emit nothing
+ * (resolution is MethodRegistry-gated), and promiscuous keys past the
+ * fan-out cap are dropped entirely.
+ */
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  afterAll,
+  getRelationships,
+  runPipelineFromRepo,
+  writeFixtureRepo,
+  useFixture,
+  type PipelineResult,
+  type RelEdge,
+} from '../../../support/fixtures.js';
+import path from 'path';
+import fs from 'node:fs';
+import os from 'node:os';
+import {
+  MAX_PROPERTY_DISPATCH_FANOUT,
+  PROPERTY_DISPATCH_CONFIDENCE,
+} from '../../../../../dist/core/ingestion/scope-resolution/passes/property-dispatch.js';
+import { _captureLogger, type PinoLogRecord } from '../../../../../dist/core/logger.js';
+import { registerReceiverAllocations } from '../../../../../test/helpers/value-refs.js';
+
+function edgesFrom(edges: RelEdge[], sourceFile: string): RelEdge[] {
+  return edges.filter((c) => c.sourceFilePath === sourceFile);
+}
+
+const VALUE_REF_REASON = 'scope-resolution: value-ref';
+const DISPATCH_REASON = 'property-dispatch';
+const HALF_CAP_PLUS_ONE = Math.floor(MAX_PROPERTY_DISPATCH_FANOUT / 2) + 1;
+
+describe('value-position function references (#2437)', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+  let calls: RelEdge[];
+  let uses: RelEdge[];
+  let logRecords: PinoLogRecord[];
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ts-value-refs-'));
+    const cappedFunctions = Array.from(
+      { length: MAX_PROPERTY_DISPATCH_FANOUT + 1 },
+      (_, i) =>
+        `export function capped${i}(): void {}\nexport const holder${i} = { common: capped${i} };`,
+    ).join('\n');
+    writeFixtureRepo(repoDir, {
+      // Same-file provider object: hook value, plain value, factory call.
+      'src/provider.ts': `
+export function emitHook(): void {}
+export const DEFAULT_PORT = 8080;
+export function createVisitor(): () => void {
+  return () => {};
+}
+export function targetCallback(): void {}
+export function invokeCallback(callback: () => void): void { callback(); }
+export const provider = {
+  emitScopeCaptures: emitHook,
+  runWithCallback: invokeCallback,
+  port: DEFAULT_PORT,
+  cfgVisitor: createVisitor(),
+};
+`,
+      // Dispatch through the property — the scope-extractor-bridge shape.
+      'src/bridge.ts': `
+import { provider, targetCallback } from './provider';
+export function runBridge(): void {
+  provider.emitScopeCaptures();
+  provider.runWithCallback(targetCallback);
+  provider.toString();
+}
+`,
+      // Cross-file registration: the c-cpp.ts shape.
+      'src/impl.ts': `
+export function emitCrossHook(): void {}
+`,
+      'src/registry.ts': `
+import { emitCrossHook } from './impl';
+export const registry = { emitScopeCaptures: emitCrossHook };
+`,
+      // Aliased import as pair value.
+      'src/alias-registry.ts': `
+import { emitCrossHook as hookImpl } from './impl';
+export const aliasRegistry = { emitScopeCaptures: hookImpl };
+`,
+      // Shorthand registration + dispatch through it.
+      'src/shorthand.ts': `
+import { emitCrossHook } from './impl';
+export const shorthandRegistry = { emitCrossHook };
+`,
+      'src/dispatch-shorthand.ts': `
+import { shorthandRegistry } from './shorthand';
+export function runShorthand(): void {
+  shorthandRegistry.emitCrossHook();
+}
+`,
+      // Destructuring shorthand must NOT produce a value-ref.
+      'src/destructure.ts': `
+export function pickHook(): void {}
+const holder = { pickHook };
+const { pickHook: picked } = holder;
+export const keep = picked;
+`,
+      // Fan-out cap: one key registered by MAX+1 distinct functions.
+      'src/capped.ts': `
+${cappedFunctions}
+`,
+      'src/dispatch-capped.ts': `
+import { holder0 } from './capped';
+export function runCap(): void {
+  holder0.common();
+}
+`,
+      // JavaScript twins (separate query file, same patterns).
+      'src/js/provider.js': `
+export function emitJsHook() {}
+export const DEFAULT_LIMIT = 5;
+export const jsProvider = { emitScopeCaptures: emitJsHook, limit: DEFAULT_LIMIT };
+`,
+      'src/js/shorthand.js': `
+import { emitJsHook } from './provider';
+export const jsShorthand = { emitJsHook };
+`,
+      'src/js/bridge.js': `
+import { jsProvider } from './provider';
+export function runJsBridge() {
+  jsProvider.emitScopeCaptures();
+}
+`,
+    });
+    const loggerCapture = _captureLogger();
+    try {
+      result = await runPipelineFromRepo(repoDir, () => {}, {});
+      logRecords = loggerCapture.records();
+    } finally {
+      loggerCapture.restore();
+    }
+    calls = getRelationships(result, 'CALLS');
+    uses = getRelationships(result, 'USES');
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  // ── Registration → USES ──────────────────────────────────────────────────
+
+  it('emits USES from the provider file to a same-file longhand hook value', () => {
+    const edge = edgesFrom(uses, 'src/provider.ts').find((c) => c.target === 'emitHook');
+    expect(edge).toBeDefined();
+    expect(edge!.sourceLabel).toBe('File');
+    expect(edge!.rel.reason).toBe(VALUE_REF_REASON);
+  });
+
+  it('does not emit CALLS at the registration site', () => {
+    expect(
+      edgesFrom(calls, 'src/provider.ts').find(
+        (c) => c.target === 'emitHook' && c.rel.reason === VALUE_REF_REASON,
+      ),
+    ).toBe(undefined);
+  });
+
+  it('emits nothing for a non-callable pair value', () => {
+    expect(edgesFrom(calls, 'src/provider.ts').find((c) => c.target === 'DEFAULT_PORT')).toBe(
+      undefined,
+    );
+    expect(
+      edgesFrom(uses, 'src/provider.ts').find(
+        (c) => c.target === 'DEFAULT_PORT' && c.rel.reason === VALUE_REF_REASON,
+      ),
+    ).toBe(undefined);
+  });
+
+  it('keeps a factory-call pair value as a single call-site CALLS edge', () => {
+    const factory = edgesFrom(calls, 'src/provider.ts').filter((c) => c.target === 'createVisitor');
+    expect(factory).toHaveLength(1);
+    expect(factory[0]!.rel.reason).not.toBe(DISPATCH_REASON);
+  });
+
+  it('emits USES across files for an imported hook (the c-cpp.ts shape)', () => {
+    const edge = edgesFrom(uses, 'src/registry.ts').find((c) => c.target === 'emitCrossHook');
+    expect(edge).toBeDefined();
+    expect(edge!.targetFilePath).toBe('src/impl.ts');
+    expect(edge!.rel.reason).toBe(VALUE_REF_REASON);
+  });
+
+  it('resolves an aliased import pair value to the original definition', () => {
+    const edge = edgesFrom(uses, 'src/alias-registry.ts').find((c) => c.target === 'emitCrossHook');
+    expect(edge).toBeDefined();
+    expect(edge!.targetFilePath).toBe('src/impl.ts');
+  });
+
+  it('emits USES for a shorthand property referencing an imported hook', () => {
+    const edge = edgesFrom(uses, 'src/shorthand.ts').find((c) => c.target === 'emitCrossHook');
+    expect(edge).toBeDefined();
+    expect(edge!.targetFilePath).toBe('src/impl.ts');
+  });
+
+  it('emits exactly one value-ref USES per site (object shorthand), none for destructuring', () => {
+    const destructure = edgesFrom(uses, 'src/destructure.ts').filter(
+      (c) => c.target === 'pickHook' && c.rel.reason === VALUE_REF_REASON,
+    );
+    expect(destructure).toHaveLength(1);
+  });
+
+  // ── Dispatch → synthesized CALLS ─────────────────────────────────────────
+
+  it('synthesizes CALLS from the dispatch site to the registered hook', () => {
+    const edge = calls.find(
+      (c) =>
+        c.source === 'runBridge' && c.target === 'emitHook' && c.rel.reason === DISPATCH_REASON,
+    );
+    expect(edge).toBeDefined();
+    expect(edge!.targetFilePath).toBe('src/provider.ts');
+    expect(edge!.rel.confidence).toBe(PROPERTY_DISPATCH_CONFIDENCE);
+  });
+
+  it('propagates a callback through a property-dispatched wrapper before indirect resolution', () => {
+    const edge = calls.find(
+      (candidate) =>
+        candidate.source === 'invokeCallback' &&
+        candidate.target === 'targetCallback' &&
+        candidate.rel.reason === 'callable-value-flow',
+    );
+    expect(edge).toBeDefined();
+    expect(edge!.sourceFilePath).toBe('src/provider.ts');
+    expect(edge!.targetFilePath).toBe('src/provider.ts');
+  });
+
+  it('dispatch fans out to every same-language registration of the property name', () => {
+    // `emitScopeCaptures` is registered in TypeScript by emitHook
+    // (provider.ts) and emitCrossHook (registry.ts + alias-registry.ts,
+    // deduped by def) — a TS call through the key reaches both. emitJsHook
+    // is NOT reached: scope resolution runs per language provider, so JS
+    // registrations are visible only to JS dispatch sites (see runJsBridge).
+    const targets = calls
+      .filter((c) => c.source === 'runBridge' && c.rel.reason === DISPATCH_REASON)
+      .map((c) => c.target)
+      .sort();
+    expect(targets).toEqual(['emitCrossHook', 'emitHook', 'invokeCallback']);
+  });
+
+  it('dispatches through a shorthand-registered key', () => {
+    const edge = calls.find(
+      (c) =>
+        c.source === 'runShorthand' &&
+        c.target === 'emitCrossHook' &&
+        c.rel.reason === DISPATCH_REASON,
+    );
+    expect(edge).toBeDefined();
+  });
+
+  it('does not synthesize CALLS for unregistered member calls', () => {
+    expect(calls.find((c) => c.target === 'toString' && c.rel.reason === DISPATCH_REASON)).toBe(
+      undefined,
+    );
+  });
+
+  it('drops keys past the fan-out cap entirely', () => {
+    const cappedDispatch = calls.filter(
+      (c) => c.rel.reason === DISPATCH_REASON && c.target.startsWith('capped'),
+    );
+    expect(cappedDispatch).toEqual([]);
+
+    const capWarnings = logRecords.filter(
+      (record) =>
+        record.msg ===
+        'property-dispatch: omitted candidate calls over the fan-out or per-key limit',
+    );
+    expect(capWarnings).toHaveLength(1);
+    expect(capWarnings[0]).toMatchObject({
+      level: 40,
+      lang: 'typescript',
+      skippedKeys: 1,
+      fanoutCap: MAX_PROPERTY_DISPATCH_FANOUT,
+    });
+  });
+
+  it('every property-dispatch edge targets a registered hook', () => {
+    const dispatchTargets = new Set(
+      calls.filter((c) => c.rel.reason === DISPATCH_REASON).map((c) => c.target),
+    );
+    expect([...dispatchTargets].sort()).toEqual([
+      'emitCrossHook',
+      'emitHook',
+      'emitJsHook',
+      'invokeCallback',
+    ]);
+  });
+
+  // ── JavaScript twins ─────────────────────────────────────────────────────
+
+  it('emits USES for JavaScript longhand and shorthand hook values', () => {
+    const longhand = edgesFrom(uses, 'src/js/provider.js').find((c) => c.target === 'emitJsHook');
+    expect(longhand).toBeDefined();
+    expect(longhand!.rel.reason).toBe(VALUE_REF_REASON);
+    const shorthand = edgesFrom(uses, 'src/js/shorthand.js').find((c) => c.target === 'emitJsHook');
+    expect(shorthand).toBeDefined();
+  });
+
+  it('synthesizes CALLS from a JavaScript dispatch site', () => {
+    const edge = calls.find(
+      (c) =>
+        c.source === 'runJsBridge' && c.target === 'emitJsHook' && c.rel.reason === DISPATCH_REASON,
+    );
+    expect(edge).toBeDefined();
+  });
+
+  it('emits nothing for a non-callable JavaScript pair value', () => {
+    expect(edgesFrom(calls, 'src/js/provider.js').find((c) => c.target === 'DEFAULT_LIMIT')).toBe(
+      undefined,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Declarator-named arrows: `const handler = () => {}` referenced as a pair
+// value. Pins whether the arrow def is callable-labeled (USES emitted) —
+// kept as its own suite so the pinned behavior is visible in isolation.
+// ---------------------------------------------------------------------------
+
+describe('value-position reference to a const-arrow handler (#2437)', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ts-value-refs-arrow-'));
+    writeFixtureRepo(repoDir, {
+      'src/arrow.ts': `
+const handler = (): void => {};
+export const arrowRegistry = { onEvent: handler };
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {}, {});
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('emits USES to the arrow function definition', () => {
+    const edge = getRelationships(result, 'USES').find(
+      (c) => c.sourceFilePath === 'src/arrow.ts' && c.target === 'handler',
+    );
+    expect(edge).toBeDefined();
+    expect(edge!.rel.reason).toBe(VALUE_REF_REASON);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Registration through property assignment (#70): `api.getUser = getUser`
+// registers the key the same way `{ getUser }` does, so `api.getUser()` in
+// another file dispatches to it.
+// ---------------------------------------------------------------------------
+
+describe('value-position reference through property assignment (#70)', () => {
+  let repoDir: string;
+  let calls: RelEdge[];
+  let uses: RelEdge[];
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ts-value-refs-assign-'));
+    writeFixtureRepo(repoDir, {
+      'src/impl.ts': `
+export function getImported(id: number): number { return id; }
+`,
+      'src/api.ts': `
+import { getImported } from './impl';
+function getLocal(id: number): number { return id; }
+export const DEFAULT_ID = 1;
+export const api: any = {};
+api.getLocal = getLocal;
+api.getImported = getImported;
+api.defaultId = DEFAULT_ID;
+`,
+      'src/use.ts': `
+import { api } from './api';
+export function useLocal() { return api.getLocal(1); }
+export function useImported() { return api.getImported(1); }
+`,
+      // Same key on two objects: each call reaches only its own object's
+      // function, and a receiver that is neither object reaches neither.
+      'src/collide/first.ts': `
+function first(): void {}
+export const a: any = {};
+a.execute = first;
+`,
+      'src/collide/second.ts': `
+function second(): void {}
+export const b: any = {};
+b.execute = second;
+`,
+      'src/collide/use.ts': `
+import { a } from './first';
+import { b } from './second';
+export function callA() { a.execute(); }
+export function callB() { b.execute(); }
+export function callOther(x: any) { x.execute(); }
+`,
+      'src/collide-js/first.js': `
+function jsFirst() {}
+export const ja = {};
+ja.run = jsFirst;
+`,
+      'src/collide-js/second.js': `
+function jsSecond() {}
+export const jb = {};
+jb.run = jsSecond;
+`,
+      'src/collide-js/use.js': `
+import { ja } from './first';
+import { jb } from './second';
+export function callJa() { ja.run(); }
+export function callJb() { jb.run(); }
+`,
+      'src/js/api.js': `
+function getJsLocal(id) { return id; }
+export const jsApi = {};
+jsApi.getJsLocal = getJsLocal;
+`,
+      'src/js/use.js': `
+import { jsApi } from './api';
+export function useJsLocal() { return jsApi.getJsLocal(1); }
+`,
+      // One object with more functions under one key than the fan-out cap.
+      'src/bulk.ts': [
+        ...Array.from(
+          { length: MAX_PROPERTY_DISPATCH_FANOUT + 1 },
+          (_, i) => `function bulk${i}(): void {}`,
+        ),
+        'export const bulk: any = {};',
+        ...Array.from(
+          { length: MAX_PROPERTY_DISPATCH_FANOUT + 1 },
+          (_, i) => `bulk.common = bulk${i};`,
+        ),
+      ].join('\n'),
+      'src/bulk-use.ts': `
+import { bulk } from './bulk';
+export function callBulk() { bulk.common(); }
+`,
+      // Object-literal and owner registrations under one key, each under the
+      // cap but over it together at the call.
+      'src/mixed.ts': [
+        ...Array.from(
+          { length: HALF_CAP_PLUS_ONE },
+          (_, i) => `function lit${i}(): void {}\nexport const lit${i}Holder = { mixed: lit${i} };`,
+        ),
+        ...Array.from({ length: HALF_CAP_PLUS_ONE }, (_, i) => `function own${i}(): void {}`),
+        'export const combo: any = {};',
+        ...Array.from({ length: HALF_CAP_PLUS_ONE }, (_, i) => `combo.mixed = own${i};`),
+      ].join('\n'),
+      'src/mixed-use.ts': `
+import { combo } from './mixed';
+export function callMixed() { combo.mixed(); }
+`,
+      // Assignment order. A later assignment reaches an earlier call only
+      // through a loop, or through another run of a function writing an
+      // object it does not declare.
+      'src/order.ts': `
+function orderFirst(): void {}
+function orderSecond(): void {}
+export function runOrdered() {
+  const steps: any = {};
+  steps.run = orderFirst;
+  steps.run();
+  steps.run = orderSecond;
+}
+function loopFirst(): void {}
+function loopSecond(): void {}
+export function runLooped(n: number) {
+  const steps: any = {};
+  steps.go = loopFirst;
+  for (let i = 0; i < n; i++) {
+    steps.go();
+    steps.go = loopSecond;
+  }
+}
+function sharedFirst(): void {}
+function sharedSecond(): void {}
+const shared: any = {};
+export function runShared() {
+  shared.exec = sharedFirst;
+  shared.exec();
+  shared.exec = sharedSecond;
+}
+function aliasFirst(): void {}
+function aliasSecond(): void {}
+const outer: any = {};
+export function runAliased() {
+  const steps = outer;
+  steps.hop = aliasFirst;
+  steps.hop();
+  steps.hop = aliasSecond;
+}
+function letFirst(): void {}
+function letSecond(): void {}
+export function runLet() {
+  let steps: any = {};
+  steps.jump = letFirst;
+  steps.jump();
+  steps.jump = letSecond;
+}
+function constructorTarget(): void {}
+const previouslyReturned: any = {};
+class CachedReceiver { constructor() { return previouslyReturned; } }
+export function runReturnedObject(ready: boolean) {
+  const receiver = new CachedReceiver();
+  if (ready) receiver.hop();
+  receiver.hop = constructorTarget;
+}
+function castFirst(): void {}
+function castSecond(): void {}
+export function runCast() {
+  const steps = {} as any;
+  steps.cast = castFirst;
+  steps.cast();
+  steps.cast = castSecond;
+}
+`,
+      'src/order-top.ts': `
+function topFirst(): void {}
+function topSecond(): void {}
+export const top: any = {};
+top.start = topFirst;
+top.start();
+top.start = topSecond;
+export function callTopLater() { top.start(); }
+`,
+      'src/collide-js/order.js': `
+function jsOrderFirst() {}
+function jsOrderSecond() {}
+export function runJsOrdered() {
+  const steps = {};
+  steps.run = jsOrderFirst;
+  steps.run();
+  steps.run = jsOrderSecond;
+}
+`,
+    });
+    const result = await runPipelineFromRepo(repoDir, () => {}, {});
+    calls = getRelationships(result, 'CALLS');
+    uses = getRelationships(result, 'USES');
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('emits USES at the assignment for local and imported functions', () => {
+    for (const target of ['getLocal', 'getImported']) {
+      const edge = edgesFrom(uses, 'src/api.ts').find((c) => c.target === target);
+      expect(edge, target).toBeDefined();
+      expect(edge!.rel.reason).toBe(VALUE_REF_REASON);
+    }
+  });
+
+  it('dispatches each call only to the function assigned on its receiver', () => {
+    const pairs = calls
+      .filter((c) => c.rel.reason === DISPATCH_REASON)
+      .map((c) => `${c.source}->${c.target}`)
+      .sort();
+    expect(pairs).toEqual([
+      'callA->first',
+      'callB->second',
+      'callJa->jsFirst',
+      'callJb->jsSecond',
+      'callTopLater->topFirst',
+      'callTopLater->topSecond',
+      'order-top.ts->topFirst',
+      'runAliased->aliasFirst',
+      'runCast->castFirst',
+      'runJsOrdered->jsOrderFirst',
+      'runLet->letFirst',
+      'runLooped->loopFirst',
+      'runLooped->loopSecond',
+      'runOrdered->orderFirst',
+      'runReturnedObject->constructorTarget',
+      'runShared->sharedFirst',
+      'useImported->getImported',
+      'useJsLocal->getJsLocal',
+      'useLocal->getLocal',
+    ]);
+  });
+
+  it('dispatches no call to a function assigned after it in the same run', () => {
+    const later = new Set([
+      'runShared->sharedSecond',
+      'runAliased->aliasSecond',
+      'runOrdered->orderSecond',
+      'runLet->letSecond',
+      'runCast->castSecond',
+      'order-top.ts->topSecond',
+      'runJsOrdered->jsOrderSecond',
+    ]);
+    const dispatched = calls.filter((c) => later.has(`${c.source}->${c.target}`));
+    expect(dispatched).toEqual([]);
+  });
+
+  it('applies the fan-out cap to one owner with too many functions under a key', () => {
+    expect(calls.filter((c) => c.source === 'callBulk')).toEqual([]);
+  });
+
+  it('applies the fan-out cap to object-literal and owner registrations combined', () => {
+    expect(calls.filter((c) => c.source === 'callMixed')).toEqual([]);
+  });
+
+  it('emits nothing for a non-callable assigned value', () => {
+    expect(uses.find((c) => c.target === 'DEFAULT_ID')).toBeUndefined();
+  });
+});
+
+describe('ordered and bounded assignment dispatch', () => {
+  let repoDir: string;
+  let calls: RelEdge[];
+  let uses: RelEdge[];
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ordered-value-refs-'));
+    const half = Math.floor(MAX_PROPERTY_DISPATCH_FANOUT / 2) + 1;
+    writeFixtureRepo(repoDir, {
+      'src/ordered.ts': `
+function first() {}
+function second() {}
+export const api: any = {};
+api.action = first; api.action = second;
+export function nested() { api.action(); }
+const variable: any = {};
+variable.item = first;
+export function earlier() { variable.item(); }
+earlier();
+variable.item = second;
+export function ordered() {
+  const local: any = {};
+  local.run = first; local.run = second; local.run();
+}
+export function beforeWrite() {
+  const owner: any = {}; owner.work(); owner.work = first;
+}
+export function conditional(flag: boolean) {
+  const owner: any = {}; owner.maybe = first; if (flag) owner.maybe = second; owner.maybe();
+}
+export function beforeConditional(flag: boolean) {
+  const owner: any = {}; owner.maybe = first; const value = owner.maybe();
+  if (flag) owner.maybe = second; return value;
+}
+export function finalUnconditional(flag: boolean) {
+  const owner: any = {}; if (flag) owner.maybe = first;
+  owner.maybe = second; return owner.maybe();
+}
+export function obsoleteBeforeConditional(flag: boolean) {
+  const owner: any = {}; owner.maybe = first; owner.maybe = second;
+  if (flag) owner.maybe = third; return owner.maybe();
+}
+function third() {}
+export function freeBlock() {
+  const owner: any = {}; owner.block = first; { { owner.block = second; } } return owner.block();
+}
+export function lexicalBlock() {
+  const owner: any = {}; owner.block = first; { const inner = 1; owner.block = second; } return owner.block();
+}
+export function guardedBlock(flag: boolean) {
+  const owner: any = {}; owner.block = first; if (flag) { const inner = 1; { owner.block = second; } } return owner.block();
+}
+export function wrappedValue() { const owner: any = {}; owner.wrap = ((second as any)); return owner.wrap(); }
+const singleton: any = {};
+export function overwriteShared() { singleton.last = first; singleton.last = second; singleton.last(); }
+export function forInitializer(n:number) { for(const target:any={};n-->0;) { if(target.fromInit) target.fromInit(); target.fromInit=first; } }
+export function sharedAlias(flag:boolean) { const target = singleton; if (flag) target.once(); target.once = first; }
+export function sharedParameter(target:any, flag:boolean) { if(flag) target.using(); target.using = second; }
+export function otherParameter(target:any) { target.using(); }
+export function freshEachLoop(n:number) { for(let i=0;i<n;i++) {const target:any={}; if(target.once) target.once(); target.once=first;} }
+export function nestedFresh(n:number) { for(let i=0;i<n;i++) {const target:any={}; for(let j=0;j<n;j++){if(target.once) target.once(); target.once=first;} } }
+export function duringRightHandSide() { const owner: any = {}; owner.update = first; owner.update = owner.update(); }
+export function repeated(flag: boolean) {
+  const owner: any = {}; owner.repeat = first; while(flag) { owner.repeat(); owner.repeat = second; }
+}
+export function afterLoop(flag: boolean) {
+  const owner: any = {}; while(flag) { owner.repeat = first; } owner.repeat = second; return owner.repeat();
+}
+export function clear() {
+  const owner: any = {}; const disabled = false;
+  owner.optional = first; owner.optional = disabled; owner.optional();
+}
+export function clearLiteral() { const owner: any = {}; owner.literal = first; owner.literal = null; owner.literal(); }
+export function clearExpression(x: any) { const owner: any = {}; owner.expr = first; owner.expr = x.lookup(); owner.expr(); }
+export function wrapped() { const owner: any = {}; (owner as any).wrapped = second; (owner as any).wrapped(); }
+export function dynamic(source: () => any) { source().loose = first; }
+export function unrelated(owner: any) { owner.loose(); }
+`,
+      'src/consumer.ts': `import { api as named } from './ordered'; export function consumer() { named.action(); }`,
+      'src/start.ts': `import { duringBoot } from './reader';
+export function booting() {} export function ready() {}
+export const service: any = {}; service.boot = booting; duringBoot(); service.boot = ready;`,
+      'src/reader.ts': `import { service } from './start'; export function duringBoot() { service.boot(); }`,
+      'src/ordered.js': `
+function jsOne() {} function jsTwo() {}
+export function insideJs() { const box = {}; (box).runJs = jsOne; box.runJs = jsTwo; (box).runJs(); }
+`,
+      'src/mixed.ts': [
+        ...Array.from(
+          { length: half },
+          (_, i) =>
+            `export function plain${i}() {} export const holder${i} = { mixed: plain${i} };`,
+        ),
+        'export const mixedOwner: any = {};',
+        ...Array.from(
+          { length: half },
+          (_, i) =>
+            `export function assigned${i}() {} export function install${i}() { mixedOwner.mixed = assigned${i}; }`,
+        ),
+        'export function combined() { mixedOwner.mixed(); }',
+        ...Array.from(
+          { length: MAX_PROPERTY_DISPATCH_FANOUT + 1 },
+          (_, i) =>
+            `export function many${i}() {} export const table${i} = { genericFull: many${i} }; mixedOwner.ownerFull = many${i};`,
+        ),
+        'export function lone() {} export const singleton = { ownerFull: lone }; mixedOwner.genericFull = lone;',
+        'export function genericOver() { mixedOwner.genericFull(); } export function ownedOver() { mixedOwner.ownerFull(); }',
+      ].join('\n'),
+    });
+    const result = await runPipelineFromRepo(repoDir, () => {}, {});
+    calls = getRelationships(result, 'CALLS').filter((edge) => edge.rel.reason === DISPATCH_REASON);
+    uses = getRelationships(result, 'USES').filter((edge) => edge.rel.reason === VALUE_REF_REASON);
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['ordered', ['second']],
+    ['beforeWrite', []],
+    ['conditional', ['first', 'second']],
+    ['beforeConditional', ['first']],
+    ['finalUnconditional', ['second']],
+    ['obsoleteBeforeConditional', ['second', 'third']],
+    ['wrappedValue', ['second']],
+    ['freeBlock', ['second']],
+    ['lexicalBlock', ['second']],
+    ['guardedBlock', ['first', 'second']],
+    ['sharedAlias', ['first']],
+    ['overwriteShared', ['second']],
+    ['forInitializer', ['first']],
+    ['sharedParameter', ['second']],
+    ['otherParameter', []],
+    ['freshEachLoop', []],
+    ['nestedFresh', ['first']],
+    ['duringRightHandSide', ['first']],
+    ['repeated', ['first', 'second']],
+    ['afterLoop', ['second']],
+    ['duringBoot', ['booting', 'ready']],
+    ['clear', []],
+    ['clearLiteral', []],
+    ['clearExpression', []],
+    ['nested', ['second']],
+    ['earlier', ['first', 'second']],
+    ['consumer', ['second']],
+    ['wrapped', ['second']],
+    ['insideJs', ['jsTwo']],
+    ['unrelated', []],
+    ['combined', []],
+    ['genericOver', []],
+    ['ownedOver', []],
+  ] as const)('selects reaching assignments for %s', (caller, expected) => {
+    expect(
+      calls
+        .filter((edge) => edge.source === caller)
+        .map((edge) => edge.target)
+        .sort(),
+    ).toEqual(expected);
+  });
+
+  it('retains the registration reference for a dynamic owner', () => {
+    expect(uses.some((edge) => edge.source === 'dynamic' && edge.target === 'first')).toBe(true);
+  });
+});
+
+registerReceiverAllocations(
+  { describe, expect, useFixture, register: ({ title, run }) => it(title, run) },
+  'ts',
+);
