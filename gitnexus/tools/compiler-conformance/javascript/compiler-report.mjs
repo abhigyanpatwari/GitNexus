@@ -7,31 +7,26 @@ import { createVirtualFileSystem } from 'typescript/unstable/fs';
 import { API } from 'typescript/unstable/sync';
 import { checkProjects, readProjects } from '../native/projects.mjs';
 import { compilerReport } from '../native/report.mjs';
+import {
+  diagnosticKey,
+  position,
+  programDiagnostics,
+  relative,
+  sourceRange,
+} from '../native/typescript.mjs';
 
 export const projects = readProjects(new URL('./fixtures.json', import.meta.url), ['.js']);
 
-function position(source, offset) {
-  const { line, character } = source.getLineAndCharacterOfPosition(offset);
-  return line + 1 + ':' + character;
-}
-
 function collect(project, { root, files, names }) {
   const { program, checker } = project;
-  const relative = (source) => path.relative(root, source.fileName).split(path.sep).join('/');
   function address(node) {
     const source = node.getSourceFile();
-    return relative(source) + '#' + position(source, node.getStart());
+    return relative(root, source) + '#' + position(source, node.getStart());
   }
-  const diagnostics = [
-    ...program.getConfigFileParsingDiagnostics(),
-    ...program.getProgramDiagnostics(),
-    ...program.getGlobalDiagnostics(),
-    ...program.getSyntacticDiagnostics(),
-    ...program.getSemanticDiagnostics(),
-  ].map((error) => {
+  const diagnostics = programDiagnostics(program).map((error) => {
     const source = error.fileName && program.getSourceFile(error.fileName);
     assert.ok(source, error.text);
-    return relative(source) + ':' + position(source, error.pos) + ' TS' + error.code;
+    return diagnosticKey(root, source, error);
   });
 
   const definitions = new Map();
@@ -45,10 +40,7 @@ function collect(project, { root, files, names }) {
         ? '[' + key.getText() + ']'
         : key.getText();
     if (!names.has(name)) return;
-    const source = node.getSourceFile();
-    const file = relative(source);
-    const start = position(source, node.getStart());
-    const end = position(source, node.end);
+    const { file, start, end } = sourceRange(root, node);
     const target = checker.getResolvedSignature(node)?.declaration?.resolve(project);
     if (target) {
       calls.push({ file, start, end, name, from, id: address(target) });
@@ -56,7 +48,10 @@ function collect(project, { root, files, names }) {
     }
     // A missing signature alone is inconclusive. The checker must reject the
     // member at this exact position, even for nested calls with the same start.
-    const diagnostic = file + ':' + position(source, key.getStart()) + ' TS2339';
+    const diagnostic = diagnosticKey(root, node.getSourceFile(), {
+      pos: key.getStart(),
+      code: 2339,
+    });
     assert.ok(diagnostics.includes(diagnostic), 'Missing checker evidence for ' + diagnostic);
     rejected.push({ file, start, end, name, status: 'rejected' });
   }

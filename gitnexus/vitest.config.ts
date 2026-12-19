@@ -43,8 +43,6 @@ const LBUG_DB_TESTS = [
   'test/integration/incremental-method-integrity.test.ts',
   incrementalFetchRoutesTest,
   'test/integration/fetch-url-base-incremental.test.ts',
-  'test/integration/r-namespace-edit-incremental.test.ts',
-  'test/integration/r-virtual-placeholder-incremental.test.ts',
   'test/integration/server-route-hook-config.test.ts',
   'test/integration/query-symbol-integrity.test.ts',
   'test/integration/mcp-index-generation.test.ts',

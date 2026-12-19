@@ -109,11 +109,6 @@ function isCompanionInvoke(member: SyntaxNode): boolean {
   return modifiers?.namedChildren.some((modifier) => modifier.text === 'operator') ?? false;
 }
 
-export function kotlinCompanionReturnType(fn: SyntaxNode) {
-  if (fn.parent?.parent?.type === 'companion_object' && isCompanionInvoke(fn))
-    return kotlinMethodConfig.extractReturnType?.(fn);
-}
-
 function companionArities(body: SyntaxNode | undefined): ConstructorArity[] | undefined {
   const companion = body?.namedChildren.find((child) => child.type === 'companion_object');
   // Inherited or delegated invoke signatures need information from other classes.

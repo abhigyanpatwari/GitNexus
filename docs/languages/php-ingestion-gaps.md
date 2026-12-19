@@ -51,10 +51,15 @@ Typed return annotations make the plain/deep/nullsafe chains resolve. `indexElem
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:php` from a built `gitnexus/` checkout.
+
+The [first-class callable tests](../../gitnexus/tools/compiler-conformance/php/test/resolution/callable-value-flow.test.ts) follow `target(...)` through a variable
+copy and a function parameter to the eventual invocation of `$callback()`.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/php/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/php/scope-resolver.ts).
-- [php-qualified-factory-review.test.ts](../../gitnexus/test/integration/php-qualified-factory-review.test.ts).
-- [php-coverage.test.ts](../../gitnexus/test/integration/resolvers/php-coverage.test.ts).
+- [php-qualified-factory-review.test.ts](../../gitnexus/tools/compiler-conformance/php/test/resolution/php-qualified-factory-review.test.ts).
+- [php-coverage.test.ts](../../gitnexus/tools/compiler-conformance/php/test/resolution/php-coverage.test.ts).
 - [php-scope-capture-tripwire.test.ts](../../gitnexus/test/integration/php-scope-capture-tripwire.test.ts).
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) and

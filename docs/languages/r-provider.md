@@ -199,7 +199,9 @@ R has no inline type annotations, so the "Type Annotations" column of the langua
 
 ## Tests
 
-Unit tests are under `gitnexus/test/unit/` (`r-*.test.ts`, `type-env-r.test.ts` and `scope-resolution/r/`) and integration tests under `gitnexus/test/integration/resolvers/` (`r*.test.ts`), with `r-*` fixture projects in `gitnexus/test/fixtures/lang-resolution/`. They cover:
+Run `npm run build` and `npm run test:conformance:r` from `gitnexus/` with R 4.3 or newer. This compares [R's runtime dispatch](../../gitnexus/tools/compiler-conformance/r/report.R) with the packaged worker and runs the [resolution suites](../../gitnexus/tools/compiler-conformance/r/test/resolution/) against the `r-*` projects in `gitnexus/test/fixtures/lang-resolution/`.
+
+Unit tests remain under `gitnexus/test/unit/` (`r-*.test.ts`, `type-env-r.test.ts` and `scope-resolution/r/`). Together the suites cover these behaviors.
 
 - definitions, owners and the naming-argument rules (`r-definition-anchors`, `r-owner-hooks`, `r-post-parse-owners`, `r-scope-naming-argument`, `r-s4-anchors`, `r-s4-formals`, `r-scope-args`);
 - NAMESPACE parsing, exports and `exportPattern()` safety and scale (`r-namespace-parser`, `r-namespace-exports`, `r-export-pattern*`, `r-export-status-*`);

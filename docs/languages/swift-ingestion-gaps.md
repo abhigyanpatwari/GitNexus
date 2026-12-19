@@ -40,8 +40,8 @@ argument-label or generic-aware overload completeness.
 
 `swiftElementType` reads the element out of array sugar (`[User]`, also through
 `?[` / `![` on an optional array) and declines dictionaries and every other
-spelling. Argument-aware inherited-overload selection and associated/generic type
-handling remain bounded follow-up work.
+spelling. The overload checks below cover written argument types. Associated types
+and generic substitutions remain follow-up work.
 
 An index on a type the program declares (SWIFT-06) reads that type's own
 `subscript` instead: `l[0].save()` on `l: Array<User>`, where the module declares
@@ -49,26 +49,49 @@ An index on a type the program declares (SWIFT-06) reads that type's own
 
 Sources: [receiver baseline](../../gitnexus/bench/receiver-resolution/BASELINE.md),
 [Swift resolver](../../gitnexus/src/core/ingestion/languages/swift/scope-resolver.ts),
-[override replay tests](../../gitnexus/test/integration/swift-parameterized-override-replay.test.ts).
+[override replay tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-parameterized-override-replay.test.ts).
 
 ## Planning candidates
 
 | ID       | Evidence           | Gap or boundary                                                                                                          | Next planning step and acceptance                                                                                                           |
 | -------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| SWIFT-01 | Fixed              | `indexElement` was visible but Swift had no elementTypeOf hook. `swiftElementType` now answers array sugar; the [walker spelling rows](../../gitnexus/test/integration/resolvers/receiver-chain-walker-spellings.test.ts) assert exact `User.save` / `Address.save` owners and keep dictionary and partial `[[User]]` indexes unresolved. Only a single integer-literal operand counts as an element: ranges (inline, grouped or held in a variable) and other operands (`repos[i]`) mint no receiver chain and stay unresolved. | Done. |
+| SWIFT-01 | Fixed              | `indexElement` was visible but Swift had no elementTypeOf hook. `swiftElementType` now answers array sugar; the [walker spelling rows](../../gitnexus/tools/compiler-conformance/swift/test/resolution/receiver-chain-walker-spellings.test.ts) assert exact `User.save` / `Address.save` owners and keep dictionary and partial `[[User]]` indexes unresolved. Only a single integer-literal operand counts as an element: ranges (inline, grouped or held in a variable) and other operands (`repos[i]`) mint no receiver chain and stay unresolved. | Done. |
 | SWIFT-04 | Fixed | A named array parameter supplies its element after Swift name lookup establishes the standard array in the declaring scope. The resolver checks local and imported declarations, package and file access, and re-exports. Variadics retain their outer array. Optional containers and elements require a valid unwrap at the index or member access. A rebound name, generic parameter, or ambiguous array declaration can leave the call unresolved. | Done. |
 | SWIFT-05 | Fixed              | `holder.users[0].save()` on a `[User]` field stayed unresolved: a property typed with array sugar produced no type binding at all, so the field step had no spelling to hand the index step. The property query now binds `[T]` and `[T]?` annotations (fields and locals) with their written spelling; walker rows assert `User.save`, an `[Address]` decoy, an optional field and a local, and a range on a field stays unresolved. `Array<T>` properties still bind only `Array` (follow-up once SWIFT-04's written spelling lands). | Done. |
-| SWIFT-06 | Fixed (#4461)      | An index on a module-declared type that shares a standard container's name read the element off the spelling. Captures now record each `subscript` one plain operand can select (an instance subscript callable with one unlabeled argument, including defaulted and variadic parameters, in a class, struct, enum, actor or extension body; never a protocol requirement) as a `subscript` method with its concrete element type, an extension subscript is stamped onto the extended type so it counts as an overload, and `indexedTypeName` sends the index step to it whenever `Array` names a type the file can see (same module, or an imported one). Rows in [swift-shadowed-container-subscript.test.ts](../../gitnexus/test/integration/resolvers/swift-shadowed-container-subscript.test.ts). | Generic or aliased results, unknown access or isolation, effectful getters, conditions and ambiguous overloads can leave the call unresolved. The Swift resolver checks integer-literal fit and preference. Each viable result is looked up in its declaration's scope, including for inherited overloads. An extension subscript is stamped onto the unique type its extension can name: in its own module first, otherwise among the modules its file imports and what they `@_exported import` (an extension in a dependent target still counts; a namesake in a module the file does not import is no candidate), with the written header choosing between `extension Bar`, `extension Foo.Bar` and `extension Coll.Array`. A nested declaration under an extension takes its enclosing path from that extension’s header. If multiple visible declarations still match the full name, the extension stays ownerless. Escaped names in extension headers and owner declarations use the same canonical spelling. A one-file or non-importable module counts as potentially visible, since discovery may have missed what imports it. An extension with uncertain import visibility can still prevent the body subscript from answering. |
-| SWIFT-02 | Recorded boundary  | Inherited overload selection is bounded; fixed/variadic positives do not prove argument-label or generic-aware dispatch. | Specify one callable identity rule at a time and retain the current override replay positives and owner-mismatch negatives.                 |
+| SWIFT-06 | Fixed (#4461)      | An index on a module-declared type that shares a standard container's name read the element off the spelling. Captures now record each `subscript` one plain operand can select (an instance subscript callable with one unlabeled argument, including defaulted and variadic parameters, in a class, struct, enum, actor or extension body; never a protocol requirement) as a `subscript` method with its concrete element type, an extension subscript is stamped onto the extended type so it counts as an overload, and `indexedTypeName` sends the index step to it whenever `Array` names a type the file can see (same module, or an imported one). Rows in [swift-shadowed-container-subscript.test.ts](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-shadowed-container-subscript.test.ts). | Generic or aliased results, unknown access or isolation, effectful getters, conditions and ambiguous overloads can leave the call unresolved. The Swift resolver checks integer-literal fit and preference. Each viable result is looked up in its declaration's scope, including for inherited overloads. An extension subscript is stamped onto the unique type its extension can name: in its own module first, otherwise among the modules its file imports and what they `@_exported import` (an extension in a dependent target still counts; a namesake in a module the file does not import is no candidate), with the written header choosing between `extension Bar`, `extension Foo.Bar` and `extension Coll.Array`. A nested declaration under an extension takes its enclosing path from that extension’s header. If multiple visible declarations still match the full name, the extension stays ownerless. Escaped names in extension headers and owner declarations use the same canonical spelling. A one-file or non-importable module counts as potentially visible, since discovery may have missed what imports it. An extension with uncertain import visibility can still prevent the body subscript from answering. |
+| SWIFT-02 | Partially covered | Unqualified lookup considers inherited methods. Written argument types can distinguish some same-label member overloads. | Keep ambiguous calls unresolved until the resolver can prove visibility, generic substitutions and associated types. |
 | SWIFT-03 | Historical reports | The extraction, inheritance and module items below have not all been revalidated.                                        | Reproduce each item on a pinned base before assigning implementation priority. Record both reference resolution and extraction evidence.    |
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:swift` from a built `gitnexus/` checkout.
+
+The [label fixture](../../gitnexus/test/fixtures/compiler-conformance/swift-inherited-labels/) checks that `step(base:)` reaches
+the parent and `step(child:)` reaches the child in both type bodies and extensions
+(#4664). In the [inherited overload tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-inherited-overloads.test.ts),
+both `choose("x")` and `chooser.choose("x")` stay ambiguous when the resolver
+lacks the argument types to distinguish an inherited `String` parameter from
+a local `Any`. When the labels and parameter types match, the override wins.
+
+For [member calls with matching labels and arity](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-overload-argument-types.test.ts),
+written argument types can identify one visible overload (#4688). An inherited
+method with different labels does not compete. Multiple visible owners with
+matching labels or ambiguous type names can still prevent selection.
+The [top-level overload tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-top-level-overloads.test.ts)
+distinguish uppercase functions under `#if` from initializers and check argument
+labels across files. Import paths and compilation conditions do not declare
+types. For example, `import Foundation` leaves a project type named `Foundation`
+available to distinguish overloads.
+The [identifier tests](../../gitnexus/test/unit/scope-resolution/swift/overload-type-facts.test.ts)
+check those declaration counts and the first Unicode code point of a name,
+including lowercase `ß`, uppercase `ẞ` and backtick-escaped names.
+The [callback tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/callable-value-flow.test.ts) cover a copied function passed to `invoke`.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/swift/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/swift/scope-resolver.ts).
-- [swift-hoisted-return-ownership.test.ts](../../gitnexus/test/integration/swift-hoisted-return-ownership.test.ts).
-- [swift-parameterized-override-replay.test.ts](../../gitnexus/test/integration/swift-parameterized-override-replay.test.ts).
-- [swift.test.ts](../../gitnexus/test/integration/resolvers/swift.test.ts).
+- [swift-hoisted-return-ownership.test.ts](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-hoisted-return-ownership.test.ts).
+- [swift-parameterized-override-replay.test.ts](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-parameterized-override-replay.test.ts).
+- [swift.test.ts](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift.test.ts).
 
 ## Historical reports requiring revalidation
 

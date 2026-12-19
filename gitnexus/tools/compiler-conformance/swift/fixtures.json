@@ -6,10 +6,22 @@
     "edges": 21
   },
   {
+    "project": "swift-inherited-labels",
+    "families": ["step", "make", "only", "pick"],
+    "sites": 8,
+    "edges": 8
+  },
+  {
     "project": "swift-written-bindings",
     "families": ["save"],
     "sites": 4,
     "edges": 4
+  },
+  {
+    "project": "swift-argument-types",
+    "families": ["project", "take"],
+    "sites": 5,
+    "edges": 5
   },
   {
     "project": "swift-overloads",

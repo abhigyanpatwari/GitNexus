@@ -1,17 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runResolutionChecks } from '../check-resolution.mjs';
 import { diagnosticForCall, sourcePositions } from '../native/positions.mjs';
-import { checkProjects, readProjects } from '../native/projects.mjs';
+import { runNativeChecks } from '../native/runner.mjs';
 import { compilerReport } from '../native/report.mjs';
 import { compilerPath } from '../toolchain.mjs';
 import { objectiveCGraphReport } from './graph.mjs';
-
-const projects = readProjects(new URL('./fixtures.json', import.meta.url), ['.h', '.m', '.mm']);
 
 function buildReporter(temp) {
   const clang = compilerPath('clang');
@@ -35,7 +31,7 @@ function buildReporter(temp) {
     ],
     { timeout: 60_000 },
   );
-  return reporter;
+  return (project) => objectiveCReport(reporter, project);
 }
 
 // A diagnostic belongs to the innermost send, even if the outer selector
@@ -134,15 +130,8 @@ function parseClangOutput(output, positions, names) {
   return { symbols, declarations, messages, errors };
 }
 
-const temp = mkdtempSync(path.join(tmpdir(), 'gitnexus-objc-'));
-try {
-  const reporter = buildReporter(temp);
-  await checkProjects(
-    projects,
-    (project) => objectiveCReport(reporter, project),
-    objectiveCGraphReport,
-  );
-} finally {
-  rmSync(temp, { recursive: true, force: true });
-}
-runResolutionChecks(import.meta.url);
+await runNativeChecks(import.meta.url, {
+  extensions: ['.h', '.m', '.mm'],
+  build: buildReporter,
+  observe: objectiveCGraphReport,
+});

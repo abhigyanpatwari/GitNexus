@@ -1,5 +1,7 @@
+import { getLanguageFromFilename } from 'gitnexus-shared';
 import { getProviderForFile, providers } from '../ingestion/languages/index.js';
 import type { LanguageProvider } from '../ingestion/language-provider.js';
+import { propertyDispatchBudget } from '../ingestion/scope-resolution/property-dispatch-budget.js';
 
 const configReaders: readonly { id: string; reads: (filePath: string) => boolean }[] =
   Object.values(providers).flatMap((provider: LanguageProvider) =>
@@ -66,17 +68,31 @@ export function collectResolutionGroupFiles(
   // A changed config file can re-target any import of the providers reading
   // it, so all of their files are candidates (row digests bound the rewrite).
   const configChanged = providersOfChangedConfig(changedFiles);
+  const budgeted = propertyDispatchBudget() !== null;
+  // Calls in unchanged context files can cross the threshold after a site
+  // is added or removed elsewhere. Row digests still bound the writes.
+  const recheckSources = budgeted && changedFiles.some(affectsDispatchBudget);
   for (const filePath of changedFiles) {
     const key = resolutionGroupKey(filePath);
     if (key !== undefined) changedGroups.add(key);
   }
 
   const affected = new Set<string>();
-  if (changedGroups.size === 0 && configChanged.size === 0) return affected;
+  if (!recheckSources && changedGroups.size === 0 && configChanged.size === 0) return affected;
   for (const filePath of currentFiles) {
-    if (isAffectedFile(filePath, changedGroups, configChanged)) affected.add(filePath);
+    if (
+      (recheckSources && affectsDispatchBudget(filePath)) ||
+      isAffectedFile(filePath, changedGroups, configChanged)
+    )
+      affected.add(filePath);
   }
   return affected;
+}
+
+function affectsDispatchBudget(filePath: string): boolean {
+  // Context files and extensionless sources can be recognized by the
+  // language registry even when a provider does not own the extension.
+  return getProviderForFile(filePath) !== null || getLanguageFromFilename(filePath) !== null;
 }
 
 /** The provider and group a file belongs to, as one key; undefined outside every group. */
@@ -130,6 +146,7 @@ export function collectResolutionConfigReadFiles(
  * configuration a resolver reads. Repositories with neither never pay for
  * per-file row digests. */
 export function hasResolutionGroups(currentFiles: readonly string[]): boolean {
+  if (propertyDispatchBudget() !== null && currentFiles.some(affectsDispatchBudget)) return true;
   return currentFiles.some((filePath) => {
     if (configReaders.some((reader) => reader.reads(filePath))) return true;
     const provider = getProviderForFile(filePath);
