@@ -121,10 +121,9 @@ function alignedScore(fetchParts: string[], routeParts: string[], allowLiteral: 
   let direct = 0;
   let omitted = -Infinity;
   for (const [i, route] of routeParts.entries()) {
-    if (canOmit) {
-      if (omitted >= 0) omitted += segmentScore(fetchParts[i - 1], route, allowLiteral);
-      if (route.startsWith(':') && route.endsWith('?') && isPathParam(route))
-        omitted = Math.max(omitted, direct);
+    if (omitted >= 0) omitted += segmentScore(fetchParts[i - 1], route, allowLiteral);
+    if (canOmit && route.startsWith(':') && route.endsWith('?') && isPathParam(route)) {
+      omitted = Math.max(omitted, direct);
     }
     if (direct >= 0) direct += segmentScore(fetchParts[i], route, allowLiteral);
     if (direct < 0 && omitted < 0) break;

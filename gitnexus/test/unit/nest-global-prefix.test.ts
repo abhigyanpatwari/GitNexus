@@ -2215,7 +2215,8 @@ describe('NestJS URI versioning', () => {
       ).toEqual(['GET /api/v3/dogs/x', 'GET /cats/x']);
     });
 
-    it('for a VERSION_NEUTRAL the bootstrap declares itself, and only where it applies', () => {
+    it('for a local VERSION_NEUTRAL that shadows the import inside bootstrap()', () => {
+      // versioned() places the setup inside bootstrap() and the import at module scope.
       expect(
         served(
           versioned(
