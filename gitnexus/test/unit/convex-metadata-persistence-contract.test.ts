@@ -68,8 +68,10 @@ describe('Convex endpoint metadata persistence contract', () => {
     expect(CONST_SCHEMA).toContain('convexEndpointFactory STRING');
     expect(FUNCTION_SCHEMA).toContain('convexEndpointFactory STRING');
     expect(CONST_SCHEMA).not.toContain('isExported BOOLEAN');
-    expect(copyQuery).toContain('content, description, convexEndpointFactory');
-    expect(functionCopyQuery).toContain('isExported, content, description, convexEndpointFactory');
+    expect(copyQuery).toContain('content, description, nameTerms, convexEndpointFactory');
+    expect(functionCopyQuery).toContain(
+      'isExported, content, description, nameTerms, convexEndpointFactory',
+    );
     expect(copyQuery).not.toContain('isExported');
   });
 
@@ -84,6 +86,7 @@ describe('Convex endpoint metadata persistence contract', () => {
 
     const createQuery = queries.find((query) => query.startsWith('CREATE (n:Const'));
     expect(createQuery).toContain("convexEndpointFactory: 'query'");
+    expect(createQuery).toContain("nameTerms: 'get User'");
     expect(createQuery).not.toContain('isExported');
 
     await expect(
@@ -95,6 +98,7 @@ describe('Convex endpoint metadata persistence contract', () => {
     ).resolves.toBe(true);
     const functionQuery = queries.find((query) => query.startsWith('CREATE (n:Function'));
     expect(functionQuery).toContain("convexEndpointFactory: 'query'");
+    expect(functionQuery).toContain("nameTerms: 'get User'");
     expect(functionQuery).toContain('isExported: true');
   });
 
@@ -109,6 +113,7 @@ describe('Convex endpoint metadata persistence contract', () => {
 
     const mergeQuery = queries.find((query) => query.startsWith('MERGE (n:Const'));
     expect(mergeQuery).toContain("n.convexEndpointFactory = 'query'");
+    expect(mergeQuery).toContain("n.nameTerms = 'get User'");
     expect(mergeQuery).not.toContain('isExported');
 
     await expect(
@@ -124,6 +129,7 @@ describe('Convex endpoint metadata persistence contract', () => {
     ).resolves.toEqual({ inserted: 1, failed: 0 });
     const functionQuery = queries.find((query) => query.startsWith('MERGE (n:Function'));
     expect(functionQuery).toContain("n.convexEndpointFactory = 'query'");
+    expect(functionQuery).toContain("n.nameTerms = 'get User'");
     expect(functionQuery).toContain('n.isExported = true');
   });
 });

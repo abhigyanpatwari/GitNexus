@@ -94,8 +94,8 @@ describe('loadGraphToLbug overlap error paths (#2226 F1)', () => {
           const csvPath = path.join(dir, 'function.csv');
           await fs.writeFile(
             csvPath,
-            'id,name,filePath,startLine,endLine,isExported,content,description,convexEndpointFactory\n' +
-              '"Function:bad.ts:copy","copy","bad.ts",bad,2,false,"","",""\n',
+            'id,name,filePath,startLine,endLine,isExported,content,description,nameTerms,convexEndpointFactory\n' +
+              '"Function:bad.ts:copy","copy","bad.ts",bad,2,false,"","","",""\n',
           );
           const nodeFiles = new Map([['Function', { csvPath, rows: 1 }]]) as NodeFiles;
           onNodes?.(nodeFiles);

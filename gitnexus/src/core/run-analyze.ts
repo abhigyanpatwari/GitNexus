@@ -145,6 +145,7 @@ import {
   verifySearchFTSIndexes,
 } from './search/fts-indexes.js';
 import { getFtsIndexes } from './search/fts-schema.js';
+import { findMissingFtsColumns } from './search/fts-table-state.js';
 import {
   applyContentRetention,
   contentRetentionFromEnvironment,
@@ -2226,7 +2227,20 @@ async function runFullAnalysisInner(
     });
     options = { ...options, repairFts: false };
   }
-  if (options.repairFts) {
+  // An index from another schema can lack a column the current FTS indexes
+  // cover (`nameTerms`, #549): repair would drop each index, then fail to
+  // recreate it. The schema gate below forces the rebuild instead. Only git
+  // repos stamp a fingerprint, so a missing one is evidence only there; the
+  // repair below reads the tables of a store this check cannot judge.
+  if (
+    options.repairFts &&
+    existingMeta &&
+    (repoHasGit || existingMeta.schemaFingerprint !== undefined) &&
+    schemaFingerprintMismatch(existingMeta.schemaFingerprint)
+  ) {
+    options = { ...options, repairFts: false };
+  }
+  ftsRepair: if (options.repairFts) {
     if (!existingMeta) {
       throw new Error(
         'Cannot repair FTS indexes because this repository has not been analyzed yet. ' +
@@ -2340,6 +2354,29 @@ async function runFullAnalysisInner(
             (ftsReason ? ` — ${ftsReason}` : '') +
             remedyTail,
         );
+      }
+      // A store that predates a column the FTS indexes cover (`nameTerms`,
+      // #549) would lose each index to the drop and never get it back. Non-git
+      // repos record no fingerprint for the check above, so ask the tables
+      // here, before anything is dropped, and rebuild instead. A check that
+      // cannot answer stops the repair while every index is still intact.
+      let missingFtsColumns: string[];
+      try {
+        missingFtsColumns = await findMissingFtsColumns(executeQuery, ftsIndexes);
+      } catch (error) {
+        throw new Error(
+          'Cannot repair FTS indexes: the tables they cover could not be checked' +
+            ` (${error instanceof Error ? error.message : String(error)}), so no index was dropped. ` +
+            'Run `gitnexus analyze --force` to perform a full graph+FTS rebuild.',
+        );
+      }
+      if (missingFtsColumns.length > 0) {
+        collector.add({
+          key: 'schema-fingerprint',
+          text: 'the index predates columns its search indexes cover — the database is rebuilt before its search indexes.',
+        });
+        options = { ...options, repairFts: false };
+        break ftsRepair;
       }
       progress('fts', 85, 'Repairing search indexes...');
       // Restamp before CREATE so a second native abort still has in-place

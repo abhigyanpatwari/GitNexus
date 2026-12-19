@@ -6,6 +6,7 @@ All notable changes to GitNexus will be documented in this file.
 
 ### Added
 
+- **Keyword search reaches camelCase identifiers by their words** — symbol tables gain an FTS-only `nameTerms` column holding the split words of `name` (`parseJSONBody` → `parse JSON Body`, `HTTPServer` → `HTTP Server`), so natural-language queries such as "parse json body" or "replication" match `parseJSONBody` and `ReplicationManager`. The column changes the schema fingerprint, so existing indexes take one full rebuild, and `--repair-fts` on such an index rebuilds it rather than dropping search indexes it cannot recreate (#549).
 - **R language support (experimental)** — `.r` and `.R` files are indexed with the `@eagleoutice/tree-sitter-r` grammar and resolved through the scope-resolution pipeline: functions, S4, R6 and RefClass classes and members, `library()` / `source()` / NAMESPACE imports and exports, `pkg::fn` calls, typed `obj$method()` and `self$method()` receivers, plus a fail-closed `rename` provider. Boundaries and known wrong or lost results are inventoried in `docs/languages/r-ingestion-gaps.md` (#3513)
 
 ### Changed
