@@ -143,6 +143,22 @@
     "moduleTypeBindings": 20999,
     "typeBindings": 42997
   },
+  "lua/100/20": {
+    "fingerprint": "8960ab3469c52a4d2bfe159b9ed897bff0efa53e45316f2160c02d6b6d0028c6",
+    "nodes": 2299,
+    "edges": 4496,
+    "crossFileCalls": 198,
+    "moduleTypeBindings": 0,
+    "typeBindings": 2099
+  },
+  "lua/1000/20": {
+    "fingerprint": "d809d982ba6c236893bcf37daa175d2be13bdd3fa73c1ff5f7684d54e2921f94",
+    "nodes": 22999,
+    "edges": 44996,
+    "crossFileCalls": 1998,
+    "moduleTypeBindings": 0,
+    "typeBindings": 20999
+  },
   "objective-c/100/20": {
     "fingerprint": "3cebcee9eac578cfde569eef48e45ac4427f822f5a3b3e7291cb4ee40d894e48",
     "nodes": 4996,

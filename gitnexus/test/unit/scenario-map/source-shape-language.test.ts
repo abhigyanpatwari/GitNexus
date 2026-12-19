@@ -34,6 +34,34 @@ describe('source-shape language detection: R', () => {
   });
 });
 
+describe('source-shape language detection: Lua', () => {
+  it.each(['parse(Lua, src)', 'parse(src, Lua)'])('names the grammar in %s', (call) => {
+    expect(languageOf(call, 'test/unit/x.test.ts', [])).toBe(SupportedLanguages.Lua);
+  });
+
+  it('names Lua from a SupportedLanguages reference', () => {
+    expect(languageOf('run(SupportedLanguages.Lua, src)', 'test/unit/x.test.ts', [])).toBe(
+      SupportedLanguages.Lua,
+    );
+  });
+
+  it('names Lua from a file-name literal', () => {
+    expect(languageOf('write(f)', 'test/unit/x.test.ts', ['src/mod.lua'])).toBe(
+      SupportedLanguages.Lua,
+    );
+    expect(EXT_LANG.get('lua')).toBe(SupportedLanguages.Lua);
+  });
+
+  it('names Lua from the test path', () => {
+    expect(languageOf('run()', 'gitnexus/test/unit/lua-provider.test.ts', [])).toBe(
+      SupportedLanguages.Lua,
+    );
+    expect(languageOf('run()', 'gitnexus/test/integration/resolvers/lua.test.ts', [])).toBe(
+      SupportedLanguages.Lua,
+    );
+  });
+});
+
 describe('source-shape type-declaration node types', () => {
   it('admits declaration nodes of the supported grammars', () => {
     for (const type of [

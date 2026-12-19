@@ -74,11 +74,12 @@ describe('COMPATIBLE_ABI gate', () => {
 });
 
 describe('GRAMMARS registry', () => {
-  it('covers all seven vendored grammars, including Objective-C and Zig', () => {
+  it('covers all eight vendored grammars, including Objective-C, Zig, and Lua', () => {
     expect(Object.keys(mod.GRAMMARS).sort()).toEqual([
       'c',
       'dart',
       'kotlin',
+      'lua',
       'objc',
       'proto',
       'swift',
@@ -87,6 +88,7 @@ describe('GRAMMARS registry', () => {
     expect(mod.GRAMMARS.swift.npm).toBe('tree-sitter-swift');
     expect(mod.GRAMMARS.dart.github).toContain('tree-sitter-dart');
     expect(mod.GRAMMARS.zig.github).toBe('tree-sitter-grammars/tree-sitter-zig');
+    expect(mod.GRAMMARS.lua.github).toBe('tree-sitter-grammars/tree-sitter-lua');
   });
 
   it('holds Swift recovery regressions and tracks upstream source for the other vendors', () => {
@@ -94,7 +96,7 @@ describe('GRAMMARS registry', () => {
     expect(mod.GRAMMARS.objc.github).toBe('tree-sitter-grammars/tree-sitter-objc');
     expect(mod.GRAMMARS.kotlin.github).toBe('fwcd/tree-sitter-kotlin');
     expect(mod.GRAMMARS.swift.hold).toContain('declaration-ownership');
-    for (const k of ['c', 'objc', 'kotlin', 'dart', 'proto', 'zig']) {
+    for (const k of ['c', 'objc', 'kotlin', 'dart', 'proto', 'zig', 'lua']) {
       expect(mod.GRAMMARS[k].hold).toBeUndefined();
     }
   });

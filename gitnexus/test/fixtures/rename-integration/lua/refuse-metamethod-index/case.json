@@ -1,0 +1,8 @@
+{
+  "language": "lua",
+  "description": "Refuse renaming Lua metamethod '__index'.",
+  "categories": ["metamethod", "negative", "unchanged-on-error"],
+  "target": { "name": "__index", "kind": "Method", "file": "model.lua", "startLine": 1 },
+  "newName": "lookup",
+  "expect": { "status": "error", "code": "unsupported_symbol_family", "planningStatus": "unsupported" }
+}

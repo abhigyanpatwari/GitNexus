@@ -443,6 +443,17 @@ const CASES: ReadonlyMap<SupportedLanguages, ConformanceCase> = new Map([
       reachesDecoy: 'Foundation.h',
     },
   ],
+  [
+    SupportedLanguages.Lua,
+    {
+      files: ['src/main.lua', 'vendor/cjson.lua'],
+      fromFile: 'src/main.lua',
+      resolutionConfig: undefined,
+      external: 'cjson',
+      decoy: 'vendor/cjson.lua',
+      reachesDecoy: 'vendor.cjson',
+    },
+  ],
 ]);
 
 /**

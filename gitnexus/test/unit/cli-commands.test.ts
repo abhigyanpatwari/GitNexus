@@ -120,6 +120,8 @@ describe('CLI commands', () => {
       expect(optional['tree-sitter-swift']).toBeUndefined();
       expect(optional['tree-sitter-zig']).toBeUndefined();
       expect(optional['@tree-sitter-grammars/tree-sitter-zig']).toBeUndefined();
+      expect(optional['tree-sitter-lua']).toBeUndefined();
+      expect(optional['@tree-sitter-grammars/tree-sitter-lua']).toBeUndefined();
       // #2111: the grammars MUST NOT be copied into node_modules at install — an
       // undeclared node_modules package is "extraneous" to every subsequent
       // npm/npx reify, which prunes/relocates it (Windows EPERM symlink + silent
@@ -226,6 +228,27 @@ describe('CLI commands', () => {
         (zigPkg.default as { dependencies?: Record<string, string> }).dependencies,
       ).toBeUndefined();
       expect(zigPkg.default.peerDependencies['tree-sitter']).toBe('0.25.1');
+    });
+
+    it('vendors tree-sitter-lua instead of an npm optionalDependency', async () => {
+      const pkg = await import('../../package.json', { with: { type: 'json' } });
+      const luaPkg = await import('../../vendor/tree-sitter-lua/package.json', {
+        with: { type: 'json' },
+      });
+      const optional =
+        (pkg.default as { optionalDependencies?: Record<string, string> }).optionalDependencies ??
+        {};
+      expect(optional['tree-sitter-lua']).toBeUndefined();
+      expect(optional['@tree-sitter-grammars/tree-sitter-lua']).toBeUndefined();
+      expect(pkg.default.scripts.postinstall).toContain('build-tree-sitter-grammars.cjs');
+      expect(luaPkg.default.version).toBe('0.4.1-g816840c');
+      expect(
+        (luaPkg.default as { scripts?: Record<string, string> }).scripts?.install,
+      ).toBeUndefined();
+      expect(
+        (luaPkg.default as { dependencies?: Record<string, string> }).dependencies,
+      ).toBeUndefined();
+      expect(luaPkg.default.peerDependencies['tree-sitter']).toBe('0.25.1');
     });
 
     it('vendors tree-sitter-c at the tested upstream snapshot instead of an npm dependency (#2116/#1242)', async () => {

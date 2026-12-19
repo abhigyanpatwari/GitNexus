@@ -1,0 +1,15 @@
+{
+  "language": "lua",
+  "description": "Rename a single-function module return while keeping the caller namespace handle untouched via empty rewrite.",
+  "categories": ["return-single-fn", "namespace-import", "cross-file"],
+  "target": { "name": "singleFn", "kind": "Function", "file": "s.lua", "startLine": 0 },
+  "newName": "answer",
+  "expect": { "status": "success", "edits": 2 },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": { "name": "run", "kind": "Function", "file": "caller.lua", "startLine": 1 },
+      "to": { "name": "singleFn", "kind": "Function", "file": "s.lua", "startLine": 0 }
+    }
+  ]
+}

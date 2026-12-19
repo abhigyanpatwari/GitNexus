@@ -1,0 +1,15 @@
+{
+  "language": "lua",
+  "description": "Rename a factory self:Tick method across factory definition and caller instance via matchesGraphIdentity.",
+  "categories": ["factory-self", "cross-file", "call-graph"],
+  "target": { "name": "Tick", "kind": "Method", "file": "mod.lua", "startLine": 3 },
+  "newName": "Step",
+  "expect": { "status": "success", "edits": 2 },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": { "name": "run", "kind": "Function", "file": "caller.lua", "startLine": 1 },
+      "to": { "name": "Tick", "kind": "Method", "file": "mod.lua", "startLine": 3 }
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "language": "lua",
+  "description": "Rename a local Lua function and its call site while leaving comments unchanged.",
+  "categories": ["local-function", "call-graph"],
+  "target": { "name": "target", "kind": "Function", "file": "model.lua", "startLine": 0 },
+  "newName": "renamed",
+  "expect": { "status": "success", "edits": 2 },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": { "name": "caller", "kind": "Function", "file": "model.lua", "startLine": 3 },
+      "to": { "name": "target", "kind": "Function", "file": "model.lua", "startLine": 0 }
+    }
+  ]
+}

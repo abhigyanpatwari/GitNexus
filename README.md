@@ -112,7 +112,7 @@ For Docker, hosted deployments, image verification, or a local frontend, see
 
 ## Supported languages
 
-C, C++, C#, COBOL, Dart, Go, Java, JavaScript, Kotlin, Objective-C, PHP, Python,
+C, C++, C#, COBOL, Dart, Go, Java, JavaScript, Kotlin, Lua (experimental), Objective-C, PHP, Python,
 Ruby, Rust, Swift, TypeScript, Vue and Zig have registered providers. Support
 varies by construct; see the [language inventories](docs/languages/README.md)
 for measured behavior, exclusions and remaining gaps.
@@ -128,6 +128,17 @@ builds a control-flow graph (control dependence only, no reaching definitions),
 and `rename` handles plain functions while refusing classes, members, S3 methods,
 exported package functions and names spelled as strings. See
 [docs/languages/r-provider.md](docs/languages/r-provider.md) for coverage and limits.
+
+Lua (experimental) also has a registered provider (`.lua`, parsed with the
+vendored `tree-sitter-lua` grammar): free/local/nested functions, module and
+factory `self` tables, `setmetatable`/`__index` and LuaLS `---@class`
+inheritance, `require`/`dofile`/`loadfile` imports with `.luarc.json` and
+`*.rockspec` support, LuaLS `@param`/`@return`/`@type`/`@field` typing
+(including `T[]` and `A|B` unions), `pcall`/`xpcall` callable-value flow, full
+`--pdg` CFG/CDG/reaching-defs and taint analysis, and graph-backed semantic
+rename. Luau (`.luau`), OpenResty/Lapis HTTP route extraction, and top-level
+chunk CFG outside functions are not supported. See
+[docs/languages/lua-provider.md](docs/languages/lua-provider.md) for coverage and limits.
 
 ## Documentation
 

@@ -32,6 +32,7 @@ const SAMPLES = {
   kotlin: 'class A {\n  fun m() {}\n}\n',
   zig: 'pub fn main() void {}\n',
   r: 'f <- function(x) x\n',
+  lua: 'local function main() return 1 end\n',
 };
 
 async function check(installedDir) {

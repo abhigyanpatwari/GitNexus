@@ -1,0 +1,15 @@
+{
+  "language": "lua",
+  "description": "Rename a function literally named 'default' in a file with an unresolved external require('cjson') using '#default' sentinel.",
+  "categories": ["default-sentinel", "external-import"],
+  "target": { "name": "default", "kind": "Function", "file": "model.lua", "startLine": 1 },
+  "newName": "fallback",
+  "expect": { "status": "success", "edits": 2 },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": { "name": "run", "kind": "Function", "file": "model.lua", "startLine": 4 },
+      "to": { "name": "default", "kind": "Function", "file": "model.lua", "startLine": 1 }
+    }
+  ]
+}

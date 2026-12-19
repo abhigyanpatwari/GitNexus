@@ -1,0 +1,8 @@
+{
+  "language": "lua",
+  "description": "Refuse renaming a symbol exported through a literal return table when another file imports it.",
+  "categories": ["literal-return-export", "cross-file", "negative", "unchanged-on-error"],
+  "target": { "name": "helper", "kind": "Function", "file": "mod.lua", "startLine": 0 },
+  "newName": "renamed",
+  "expect": { "status": "error", "code": "unsupported_occurrence", "planningStatus": "unsupported" }
+}

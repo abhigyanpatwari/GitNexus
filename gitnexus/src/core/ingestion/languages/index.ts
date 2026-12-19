@@ -32,6 +32,7 @@ import { vueProvider } from './vue.js';
 import { rProvider } from './r.js';
 import { cobolProvider } from './cobol.js';
 import { zigProvider } from './zig.js';
+import { luaProvider } from './lua.js';
 
 // Register framework-specific DI without exposing provider paths to the pipeline.
 export { symfonyDiResolver } from './php/symfony.js';
@@ -57,6 +58,7 @@ export const providers = {
   [SupportedLanguages.R]: rProvider,
   [SupportedLanguages.Cobol]: cobolProvider,
   [SupportedLanguages.Zig]: zigProvider,
+  [SupportedLanguages.Lua]: luaProvider,
 } satisfies Record<SupportedLanguages, LanguageProvider>;
 
 /** Get provider by language enum (always succeeds for SupportedLanguages). */
