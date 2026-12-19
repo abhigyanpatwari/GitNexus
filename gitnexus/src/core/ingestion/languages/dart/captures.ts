@@ -1548,7 +1548,33 @@ function implementedInteger(extension: SyntaxNode): Capture | undefined {
   }
 }
 
+/** Record a declared integer subscript's result on its owner. Reuse the
+ * existing body capture so its parameters and locals have exactly one scope.
+ * Qualified, nullable and compound signatures need richer type evidence. */
+function captureDartSubscript(
+  signature: SyntaxNode,
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+) {
+  const [result, keyword, name, parameters] = signature.children;
+  if (result?.type !== 'type_identifier' || keyword?.type !== 'operator' || name?.type !== '[]')
+    return;
+  const key = parameters?.firstNamedChild;
+  if (
+    key?.type !== 'formal_parameter' ||
+    key.namedChildCount !== 2 ||
+    key.firstNamedChild?.text !== 'int'
+  )
+    return;
+  nodes['@declaration.method'] = signature;
+  grouped['@declaration.method'] = nodeToCapture('@declaration.method', signature);
+  grouped['@declaration.name'] = nodeToCapture('@declaration.name', name);
+  grouped['@declaration.return-type'] = nodeToCapture('@declaration.return-type', result);
+}
+
 function captureDartIndexType(grouped: Record<string, Capture>, nodes: Record<string, SyntaxNode>) {
+  const body = nodes['@dart.callable-body'];
+  if (body?.type === 'operator_signature') return captureDartSubscript(body, grouped, nodes);
   const alias = nodes['@declaration.type_alias'];
   const extension = nodes['@declaration.class'];
   let target: Capture | undefined;

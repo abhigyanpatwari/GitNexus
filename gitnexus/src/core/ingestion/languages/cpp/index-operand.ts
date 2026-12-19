@@ -26,6 +26,7 @@ import {
   cppLexicalOperand,
   registerCppIndexDeclarations,
   resetCppIndexDeclarations,
+  shadowsCppIndexContainer,
 } from './index-declarations.js';
 
 const NON_ARITHMETIC_EXPRESSIONS = new Set([
@@ -665,6 +666,12 @@ export function cppIndexValidationElementType(
   if (written.endsWith('*')) return written.slice(0, -1).trim();
   const declared = cppDeclaredIndexResult(type, via);
   if (declared) return declared;
+  if (shadowsCppIndexContainer(written, via)) {
+    // An unselected workspace subscript cannot justify a spelling-based
+    // member read, even when there is only one matching method name.
+    via.markMemberlessElement?.();
+    return undefined;
+  }
   const collection = CPP_STANDARD_INDEX_CONTAINER.exec(written)?.[1];
   if (!collection || mayUseCustomOperator(collection, written, via)) return undefined;
   const elements = typeApplicationArguments(written);

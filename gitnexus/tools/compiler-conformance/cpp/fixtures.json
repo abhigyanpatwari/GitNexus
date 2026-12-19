@@ -1,5 +1,19 @@
 [
   {
+    "project": "cpp-constraint-order",
+    "families": ["pick", "cross", "nested", "away", "adlpick", "enabled", "variable"],
+    "sites": 11,
+    "edges": 9,
+    "diagnostics": ["ambiguous", "ambiguous"]
+  },
+  {
+    "project": "cpp-deduced-traits",
+    "families": ["byValue", "qualifierOnly"],
+    "sites": 5,
+    "edges": 3,
+    "diagnostics": ["no matching function", "no matching function"]
+  },
+  {
     "project": "cpp-allocated-ctad",
     "families": ["mark"],
     "sites": 4,
@@ -95,5 +109,11 @@
     "families": ["save"],
     "sites": 2,
     "edges": 2
+  },
+  {
+    "project": "cpp-shadowed-vector",
+    "families": ["save"],
+    "sites": 3,
+    "edges": 3
   }
 ]

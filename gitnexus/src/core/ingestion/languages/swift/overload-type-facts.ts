@@ -155,8 +155,11 @@ export interface SwiftOverloadTypeFacts {
   /** For a file with a parse error, every name it mentions: it may declare
    *  any of them, as a member of any type. */
   readonly hidden?: readonly string[];
-  /** Functions and initializers with parameters, by declaration start. */
+  /** Callables with written parameters or a written result, by declaration start. */
   readonly declarations: Readonly<Record<string, SwiftDeclarationFact>>;
+  /** Result required by a direct return or typed initializer, by full call range.
+   * A nested call can share the start of a chain without sharing its result. */
+  readonly expectedResults?: Readonly<Record<string, string>>;
   /** Single-name value declarations, by declaration start. */
   readonly values: Readonly<Record<string, SwiftValueFact>>;
   /** The same declarations by declaration end. A local that shadows a
@@ -684,6 +687,7 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
   const failable = new Set<string>();
   const open = new Set<string>();
   const declarations: Record<string, SwiftDeclarationFact> = {};
+  const expectedResults: Record<string, string> = {};
   const values: Record<string, SwiftValueFact> = {};
   const shadows: Record<string, SwiftValueFact> = {};
   const pending: (MemberCall & {
@@ -830,13 +834,35 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     aliases.push([alias, ...[...targets].sort(compareCodeUnits)]);
   };
 
+  function expectResult(expression: SyntaxNode | null | undefined, result: string) {
+    if (expression?.type === 'call_expression')
+      expectedResults[`${startKey(expression)}-${endKey(expression)}`] = result;
+  }
+
+  // Inspect just the immediate body. Do not propagate its result into a
+  // closure, an argument, a discarded value, a throw, or an inner call.
+  function returnedCalls(node: SyntaxNode, result: string) {
+    const body = node.childForFieldName('body');
+    const block = body?.namedChildren.find((child) => child.type === 'statements');
+    if (!block) return;
+    const statements = block.namedChildren.filter((child) => !child.isExtra);
+    if (statements.length === 1) expectResult(statements[0], result);
+    for (const statement of statements) {
+      if (
+        statement.type === 'control_transfer_statement' &&
+        statement.firstChild?.type === 'return'
+      )
+        expectResult(statement.childForFieldName('result'), result);
+    }
+  }
+
   const recordDeclaration = (
     node: SyntaxNode,
     frame: Frame | undefined,
     parent: string,
     signature: Signature,
   ): void => {
-    if (signature.parameters.length === 0) return;
+    if (signature.parameters.length === 0 && !signature.result) return;
     const parameterNames: string[] = [];
     const types: string[] = [];
     for (const parameter of signature.parameters) {
@@ -852,12 +878,13 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     const modifiers = signature.modifiers?.namedChildren ?? [];
     const opaque =
       node.type !== 'function_declaration' ||
-      !member ||
-      frame.generic ||
-      frame.opaque ||
+      (!member && parent !== 'source_file') ||
+      frame?.generic ||
+      frame?.opaque ||
       signature.typeParameters ||
       signature.opaque ||
       modifiers.some(isRankingModifier);
+    if (!opaque && signature.result) returnedCalls(node, signature.result);
     const mutating = modifiers.some(
       (child) => child.type === 'mutation_modifier' && child.text === 'mutating',
     );
@@ -1001,6 +1028,7 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     } else if (parent !== 'source_file' && !MEMBER_BODIES.has(parent)) return;
     const fact = valueFact(node, frame?.context, visible);
     if (fact !== undefined) {
+      if (fact.type) expectResult(node.childForFieldName('value'), fact.type);
       values[startKey(node)] = fact;
       shadows[endKey(node)] = fact;
     }
@@ -1177,6 +1205,7 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     imports,
     ...(hidden.size > 0 ? { hidden: [...hidden].sort(compareCodeUnits) } : {}),
     declarations,
+    ...(Object.keys(expectedResults).length > 0 ? { expectedResults } : {}),
     values,
     shadows,
     calls,

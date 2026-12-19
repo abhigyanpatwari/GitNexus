@@ -16,21 +16,68 @@ import { runFullAnalysis } from '../../../../../dist/core/run-analyze.js';
 import { commitAll } from '../../../../../test/helpers/temp-git-repo.js';
 import { readCallTargets } from '../../../../../test/helpers/incremental-test-repo.js';
 import { createTempDir } from '../../../../../test/helpers/test-db.js';
+
+const installed = 'node_modules/@scope/config/base.json';
+const aliases = (root: string, lib: string) =>
+  JSON.stringify({
+    compilerOptions: { paths: { '@lib/*': [root + '/' + lib + '/*'] } },
+  }) + '\n';
+const lock = (version: string) =>
+  JSON.stringify({ lockfileVersion: 3, packages: { 'node_modules/@scope/config': { version } } }) +
+  '\n';
+
+const aliasedProject = {
+  'libA/work.ts': 'export function work() { return 1; }\n',
+  'libB/work.ts': 'export function work() { return 2; }\n',
+  'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+};
+const targets = {
+  importsFrom: 'app.ts',
+  caller: 'Function:app.ts:main',
+  before: ['Function:libA/work.ts:work'],
+  after: ['Function:libB/work.ts:work'],
+};
+
 const CASES: ConfigCase[] = [
+  ...[false, true].map(
+    (sameHead): ConfigCase => ({
+      name: `installed config base with ${sameHead ? 'unchanged HEAD' : 'a lockfile update'}`,
+      files: {
+        ...aliasedProject,
+        '.gitignore': '.gitnexus/\nnode_modules/\n',
+        'tsconfig.json': '{"extends":"@scope/config/base.json"}\n',
+        'package-lock.json': lock('1.0.0'),
+        [installed]: aliases('../../..', 'libA'),
+      },
+      edit: {
+        [installed]: aliases('../../..', 'libB'),
+        ...(!sameHead && { 'package-lock.json': lock('2.0.0') }),
+      },
+      sameHead,
+      ...targets,
+    }),
+  ),
+  {
+    name: 'ignored local config base',
+    files: {
+      ...aliasedProject,
+      '.gitnexusignore': 'settings/aliases.json\n',
+      'tsconfig.json': '{"extends":"./settings/aliases.json"}\n',
+      'settings/aliases.json': aliases('..', 'libA'),
+    },
+    edit: { 'settings/aliases.json': aliases('..', 'libB') },
+    ...targets,
+  },
   {
     name: 'tsconfig paths alias',
     files: {
       'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libA/*"]}}}\n',
-      'libA/work.ts': 'export function work() { return 1; }\n',
-      'libB/work.ts': 'export function work() { return 2; }\n',
-      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+      ...aliasedProject,
     },
     edit: {
       'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libB/*"]}}}\n',
     },
-    caller: 'Function:app.ts:main',
-    before: ['Function:libA/work.ts:work'],
-    after: ['Function:libB/work.ts:work'],
+    ...targets,
   },
   {
     name: 'tsconfig deleted',
@@ -49,16 +96,12 @@ const CASES: ConfigCase[] = [
     files: {
       'tsconfig.base.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libA/*"]}}}\n',
       'tsconfig.json': '{"extends":"./tsconfig.base.json"}\n',
-      'libA/work.ts': 'export function work() { return 1; }\n',
-      'libB/work.ts': 'export function work() { return 2; }\n',
-      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+      ...aliasedProject,
     },
     edit: {
       'tsconfig.base.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libB/*"]}}}\n',
     },
-    caller: 'Function:app.ts:main',
-    before: ['Function:libA/work.ts:work'],
-    after: ['Function:libB/work.ts:work'],
+    ...targets,
   },
   {
     name: 'tsconfig base reached through extends under an arbitrary name',
@@ -66,17 +109,13 @@ const CASES: ConfigCase[] = [
       'tsconfig.json': '{"extends":"./settings/aliases.json"}\n',
       'settings/aliases.json':
         '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libA/*"]}}}\n',
-      'libA/work.ts': 'export function work() { return 1; }\n',
-      'libB/work.ts': 'export function work() { return 2; }\n',
-      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+      ...aliasedProject,
     },
     edit: {
       'settings/aliases.json':
         '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libB/*"]}}}\n',
     },
-    caller: 'Function:app.ts:main',
-    before: ['Function:libA/work.ts:work'],
-    after: ['Function:libB/work.ts:work'],
+    ...targets,
   },
   {
     name: 'tsconfig base reached through a chain of extends, edited at the far end',
@@ -84,16 +123,12 @@ const CASES: ConfigCase[] = [
       'tsconfig.json': '{"extends":"./settings/middle"}\n',
       'settings/middle.json': '{"extends":"../shared/aliases.cfg"}\n',
       'shared/aliases.cfg': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libA/*"]}}}\n',
-      'libA/work.ts': 'export function work() { return 1; }\n',
-      'libB/work.ts': 'export function work() { return 2; }\n',
-      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+      ...aliasedProject,
     },
     edit: {
       'shared/aliases.cfg': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libB/*"]}}}\n',
     },
-    caller: 'Function:app.ts:main',
-    before: ['Function:libA/work.ts:work'],
-    after: ['Function:libB/work.ts:work'],
+    ...targets,
   },
   {
     // `extends` reads any existing file as JSON, whatever its extension says it is.
@@ -101,16 +136,12 @@ const CASES: ConfigCase[] = [
     files: {
       'tsconfig.json': '{"extends":"./settings/base.ts"}\n',
       'settings/base.ts': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libA/*"]}}}\n',
-      'libA/work.ts': 'export function work() { return 1; }\n',
-      'libB/work.ts': 'export function work() { return 2; }\n',
-      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+      ...aliasedProject,
     },
     edit: {
       'settings/base.ts': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libB/*"]}}}\n',
     },
-    caller: 'Function:app.ts:main',
-    before: ['Function:libA/work.ts:work'],
-    after: ['Function:libB/work.ts:work'],
+    ...targets,
   },
   {
     // `go.mod` is a configuration file by name, but only to the Go provider.
@@ -118,16 +149,12 @@ const CASES: ConfigCase[] = [
     files: {
       'tsconfig.json': '{"extends":"./settings/go.mod"}\n',
       'settings/go.mod': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libA/*"]}}}\n',
-      'libA/work.ts': 'export function work() { return 1; }\n',
-      'libB/work.ts': 'export function work() { return 2; }\n',
-      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+      ...aliasedProject,
     },
     edit: {
       'settings/go.mod': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libB/*"]}}}\n',
     },
-    caller: 'Function:app.ts:main',
-    before: ['Function:libA/work.ts:work'],
-    after: ['Function:libB/work.ts:work'],
+    ...targets,
   },
   {
     name: 'tsconfig base deleted',
@@ -151,22 +178,25 @@ const CASES: ConfigCase[] = [
       'tsconfig.json': '{"files":[],"references":[{"path":"./app.project.json"}]}\n',
       'app.project.json':
         '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libA/*"]}},"include":["app.ts","libA","libB"]}\n',
-      'libA/work.ts': 'export function work() { return 1; }\n',
-      'libB/work.ts': 'export function work() { return 2; }\n',
-      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+      ...aliasedProject,
     },
     edit: {
       'app.project.json':
         '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libB/*"]}},"include":["app.ts","libA","libB"]}\n',
     },
-    caller: 'Function:app.ts:main',
-    before: ['Function:libA/work.ts:work'],
-    after: ['Function:libB/work.ts:work'],
+    ...targets,
   },
-  ...['vite.config.ts', 'vite.config.mjs', 'vite.config.cts'].map(
-    (config): ConfigCase => ({
-      name: `${config} library entry`,
+  ...[
+    { config: 'vite.config.ts' },
+    { config: 'vite.config.mjs' },
+    { config: 'vite.config.cts' },
+    { config: 'vite.config.ts', sameHead: true },
+  ].map(
+    ({ config, sameHead }): ConfigCase => ({
+      name: `${sameHead ? 'ignored ' : ''}${config} library entry`,
+      sameHead,
       files: {
+        ...(sameHead && { '.gitignore': `packages/lib/${config}\n` }),
         'package.json': '{"name":"root","private":true,"workspaces":["packages/*"]}\n',
         'packages/lib/package.json': '{"name":"@acme/lib","main":"./dist/bundle.js"}\n',
         [`packages/lib/${config}`]:
@@ -181,6 +211,7 @@ const CASES: ConfigCase[] = [
         [`packages/lib/${config}`]:
           "export default { build: { lib: { entry: 'src/second.ts' } } };\n",
       },
+      importsFrom: 'packages/app/main.ts',
       caller: 'Function:packages/app/main.ts:main',
       before: ['Function:packages/lib/src/first.ts:work'],
       after: ['Function:packages/lib/src/second.ts:work'],
@@ -202,6 +233,7 @@ const CASES: ConfigCase[] = [
       'packages/a/package.json': '{"name":"@acme/legacy","main":"index.ts"}\n',
       'packages/b/package.json': '{"name":"@acme/utils","main":"index.ts"}\n',
     },
+    importsFrom: 'packages/app/main.ts',
     caller: 'Function:packages/app/main.ts:main',
     before: ['Function:packages/a/index.ts:work'],
     after: ['Function:packages/b/index.ts:work'],
@@ -209,7 +241,7 @@ const CASES: ConfigCase[] = [
 ];
 describe('incremental analyze re-resolves unchanged files when build configuration changes', () => {
   it.each(CASES)(
-    '$name: a config-only commit matches a cold rebuild',
+    '$name matches a cold rebuild',
     registerIncrementalCases({ runFullAnalysis, closeLbug, expect, stubEnv, restoreEnv }),
     180_000,
   );

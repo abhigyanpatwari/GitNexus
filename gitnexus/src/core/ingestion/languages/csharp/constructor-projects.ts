@@ -446,6 +446,11 @@ async function projectsIn(
 const unmodelledUsingFiles = new Set(['Directory.Packages.props', 'Directory.Build.rsp']);
 const responseFile = 'Directory.Build.rsp';
 const propsFiles = ['Directory.Build.props', 'Directory.Build.targets', ...unmodelledUsingFiles];
+
+export function isCsharpResolutionConfigFile(filePath: string): boolean {
+  const name = path.win32.basename(filePath);
+  return name.endsWith('.csproj') || propsFiles.includes(name);
+}
 // `ProjectReference` also matches DisableTransitiveProjectReferences and item-definition metadata.
 const importedCompileInputs = /Compile|EnableDefault|ProjectReference|<Import\b/;
 

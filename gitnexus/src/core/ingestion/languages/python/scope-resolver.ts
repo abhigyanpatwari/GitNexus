@@ -19,6 +19,7 @@ import {
   pythonInvocationRejection,
   registerInvocationFacts,
   resolvePythonPropertyInvocation,
+  resolvePythonSubscript,
 } from './invocation.js';
 import { isValueDefinitionLabel } from '../../utils/ast-helpers.js';
 import { buildMro, c3LinearizeStrategy } from '../../scope-resolution/passes/mro.js';
@@ -33,6 +34,7 @@ import {
   pythonNamedIndexValidation,
 } from './index-declarations.js';
 import { pythonProvider } from '../python.js';
+import { MAPPING_CONTAINERS, SINGLE_ARG_CONTAINERS } from './interpret.js';
 import { expandPythonWildcardNames, pythonModuleExports } from './expand-wildcards.js';
 import { pythonUnionClasses } from './union-receiver.js';
 import {
@@ -53,6 +55,16 @@ import {
 } from './subtype-dispatch.js';
 import { applyPythonCaptureSideChannel } from './module-accessors.js';
 import { createPythonReceiverNamespaceResolver } from './module-accessor-resolution.js';
+
+const INDEXED_CONTAINERS = new Set([
+  ...SINGLE_ARG_CONTAINERS,
+  ...MAPPING_CONTAINERS,
+  'MutableSequence',
+  'deque',
+  'Deque',
+  'defaultdict',
+  'ChainMap',
+]);
 
 /**
  * Python subtype dispatch is deliberately limited to instance receiver facts.
@@ -166,6 +178,7 @@ const pythonScopeResolver: ScopeResolver = {
     text.startsWith('super') && text.endsWith(')') && stripTrailingCallSuffix(text) === 'super',
 
   resolveReceiverMember(owner, name, site, scopes, model, excludeMember) {
+    if (site.callForm === 'index') return resolvePythonSubscript(owner, name, scopes, model);
     return (
       resolvePythonPropertyInvocation(owner, name, site, scopes, model) ??
       resolvePythonChainedMember(owner, name, site, scopes, model, excludeMember)
@@ -205,6 +218,20 @@ const pythonScopeResolver: ScopeResolver = {
   // resolving.
   elementTypeOf: pythonIndexedElement,
   indexValidationElementType: pythonNamedIndexValidation,
+  indexedTypeName(spelling) {
+    const open = spelling.indexOf('[');
+    if (open < 1) return;
+    const name = spelling.slice(0, open).trim();
+    return INDEXED_CONTAINERS.has(name) ? name : undefined;
+  },
+  subscriptMemberName: '__getitem__',
+  // A class in another module cannot shadow a built-in by name alone.
+  // Explicit imports have already been considered by lexical lookup.
+  isGlobalNameFallbackPlausible({ site, candidate, callerParsed }) {
+    if (candidate.type !== 'Class' || site.rawQualifiedName || !INDEXED_CONTAINERS.has(site.name))
+      return true;
+    return candidate.filePath === callerParsed.filePath;
+  },
 
   // `server: AsyncServer | SyncServer` names two classes. The receiver pass
   // binds a member call on it only when both arms reach the same declaration.

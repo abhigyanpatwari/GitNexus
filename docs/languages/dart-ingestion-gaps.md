@@ -27,7 +27,10 @@ and no same-named call to a different owner. WRONG-TARGET records incorrect edge
 | `decoratedFieldType`    | RESOLVES       | `this.repo?.save();`                    |
 
 Dart preserves `List<T>` through parameter, field, local and return bindings. The
-index step selects `T`. A null assertion preserves the owner, and explicit method
+index step selects `T` for the SDK list. When a local `List<T>` declares a
+simple `operator [](int)`, the result comes from that declaration instead
+(#4461). Qualified and nullable operator result types remain unresolved.
+A null assertion preserves the owner, and explicit method
 type arguments leave the number of value arguments unchanged. See the
 [analyzer comparisons](../../gitnexus/tools/compiler-conformance/dart/fixtures.json)
 and [postfix receiver tests](../../gitnexus/tools/compiler-conformance/dart/test/resolution/dart-postfix-receivers.test.ts).

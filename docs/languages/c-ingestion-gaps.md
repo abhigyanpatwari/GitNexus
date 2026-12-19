@@ -39,6 +39,11 @@ All receiver-shape cells are N/A. The benchmark calls through function-pointer f
 
 Run `npm run test:conformance:c` from a built `gitnexus/` checkout.
 
+The [configuration tests](../../gitnexus/tools/compiler-conformance/c/test/resolution/incremental-resolution-config.test.ts)
+exercise a `compile_flags.txt` search-path edit with two same-named headers.
+An unchanged `#include` must follow the new directory in both the incremental
+and rebuilt graph, even when Git ignores the flags file (#4544).
+
 The [function pointer tests](../../gitnexus/tools/compiler-conformance/c/test/resolution/callable-value-flow.test.ts) follow copies and pointer-to-pointer loads.
 A cross-file call must reach the definition behind the prototype and exclude
 a file-local function with the same name.

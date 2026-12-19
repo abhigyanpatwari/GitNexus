@@ -307,6 +307,12 @@ export function markGuardedDartIndex(
   );
 }
 
+/** Only an unqualified List can shadow dart:core's List. */
+export function dartIndexedTypeName(spelling: string): string | undefined {
+  const match = listType.exec(spelling);
+  return match && !match[1] && !spelling.endsWith('?') ? 'List' : undefined;
+}
+
 export function dartElementTypeOf(
   containerType: string,
   via: ElementAccessRoute,
@@ -314,11 +320,13 @@ export function dartElementTypeOf(
   if (via.kind === 'await') return dartAwaitedType(containerType);
   if (via.kind !== 'index') return;
   const list = coreListType(containerType, via);
-  if (!list) return;
+  // The declaration path models only integer operators. Validate those keys
+  // too, without borrowing the SDK element type from a shadowing List.
+  if (!list && !dartIndexedTypeName(containerType)) return;
   const at = via.declarationContext?.useSite.atRange;
   const guards = at && guardedDartIndexSites.get(at);
   if (invalidIndexOperand(via, !!via.selectedMember && guards?.key)) return via.rejectOperand?.();
-  return listElement(list, via, guards);
+  if (list) return listElement(list, via, guards);
 }
 
 function coreListType(type: string, via: IndexRoute): string | undefined {

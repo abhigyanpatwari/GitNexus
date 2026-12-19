@@ -1,5 +1,6 @@
 import {
   closedRustKey,
+  declaredRustIndexOutput,
   dynIndexShape,
   rejectsDeclaredRustIndex,
   rejectsLocalRustBorrow,
@@ -566,20 +567,22 @@ function dynIndexResult(type: string, via: IndexRoute): string | undefined {
   if (value === shape.key || (shape.key === 'usize' && value === '<integer>')) return shape.output;
 }
 
+function rustIndexProjection(type: string, via: IndexRoute): string | null | undefined {
+  const intrinsic = dynIndexResult(type, via) ?? rustSequenceProjection(type, via);
+  if (intrinsic) return intrinsic;
+  const written = rustReferent(type.trim());
+  const match = STANDARD_COLLECTION.exec(written);
+  if (!match || match[1] || isStandardCollection(match, via)) return;
+  const actual = via.operand && rustKeyType(via.operand, via);
+  return declaredRustIndexOutput(match[2], written, actual, via);
+}
+
 export function rustElementType(type: string, via: ElementAccessRoute): string | undefined {
-  if (via.kind === 'index') via = rustOperandRoute(via);
-  if (via.kind === 'index' && !via.operandChecked && incompatibleRustKey(type, via)) {
-    return via.rejectOperand?.();
-  }
-  if (via.kind === 'index') {
-    const target = dynIndexResult(type, via);
-    if (target) return target;
-  }
-  if (via.kind === 'index') {
-    const element = rustSequenceProjection(type, via);
-    if (element) return element;
-  }
-  return indexOnlyElementType(type, via);
+  if (via.kind !== 'index') return undefined;
+  via = rustOperandRoute(via);
+  if (!via.operandChecked && incompatibleRustKey(type, via)) return via.rejectOperand?.();
+  const result = rustIndexProjection(type, via);
+  return result === undefined ? indexOnlyElementType(type, via) : (result ?? undefined);
 }
 
 function rustArrayElement(written: string): string {
@@ -638,10 +641,9 @@ export function rustIndexValidationElementType(
   via = rustOperandRoute(via);
   checkRangeMember(type, via);
   if (incompatibleRustKey(type, via)) return via.rejectOperand?.();
-  const target = dynIndexResult(type, via);
-  if (target) return target;
-  const element = rustSequenceProjection(type, via);
-  if (element) return element;
+  const element = rustIndexProjection(type, via);
+  if (element === null) via.markMemberlessElement?.();
+  if (element !== undefined) return element ?? undefined;
   if (!selectsSequenceElement(via)) return undefined;
   const written = rustReferent(type.trim());
   const match = STANDARD_COLLECTION.exec(written);

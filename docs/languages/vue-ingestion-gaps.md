@@ -38,6 +38,11 @@ The row now runs a real `<script lang="ts">` SFC against the same typed declarat
 
 ## Code and regression entry points
 
+The [incremental checks](../../gitnexus/test/unit/incremental-resolution-groups.test.ts)
+cover Vue consumers of shared project settings (#4544). A changed path alias
+in an installed preset can invalidate an unchanged component even when Git
+reports a clean checkout.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/vue/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/vue/scope-resolver.ts).
 - [vue-scope.test.ts](../../gitnexus/test/integration/resolvers/vue-scope.test.ts).

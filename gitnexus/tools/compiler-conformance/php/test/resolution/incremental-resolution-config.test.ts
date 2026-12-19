@@ -1,15 +1,18 @@
-import {
-  registerIncrementalCases,
-  type ConfigCase,
-} from '../../../../../test/helpers/incremental-resolution.js';
-import { describe, it, expect, stubEnv, restoreEnv } from '../../../support/fixtures.js';
-import { closeLbug } from '../../../../../dist/core/lbug/lbug-adapter.js';
-import { runFullAnalysis } from '../../../../../dist/core/run-analyze.js';
-const CASES: ConfigCase[] = [
-  {
-    name: 'composer PSR-4 map',
+import type { ConfigCase } from '../../../../../test/helpers/incremental-resolution.js';
+import { checkConfigChanges } from '../../../support/incremental.js';
+
+function composerCase(kind: 'tracked' | 'ignored' | 'oversized' | 'untracked'): ConfigCase {
+  const manifest = (directory: string) =>
+    JSON.stringify({
+      autoload: { 'psr-4': { 'Lib\\': directory + '/' } },
+      ...(kind === 'oversized' ? { description: 'x'.repeat(2_400_000) } : {}),
+    }) + '\n';
+  return {
+    name: `composer PSR-4 map (${kind})`,
     files: {
-      'composer.json': '{"autoload":{"psr-4":{"Lib\\\\":"libA/"}}}\n',
+      ...(kind === 'ignored' ? { '.gitnexusignore': 'composer.json\n' } : {}),
+      ...(kind === 'untracked' ? { '.gitignore': '.gitnexus/\ncomposer.json\n' } : {}),
+      'composer.json': manifest('libA'),
       'libA/Helper.php':
         '<?php\nnamespace Lib;\nclass Helper { public static function go() { return 1; } }\n',
       'libB/Helper.php':
@@ -18,22 +21,18 @@ const CASES: ConfigCase[] = [
         '<?php\nnamespace App;\nuse Lib\\Helper;\n' +
         'class Client { public function run() { return Helper::go(); } }\n',
     },
-    edit: { 'composer.json': '{"autoload":{"psr-4":{"Lib\\\\":"libB/"}}}\n' },
+    edit: { 'composer.json': manifest('libB') },
+    sameHead: kind === 'untracked',
+    importsFrom: 'app/Client.php',
     caller: 'Method:app/Client.php:Client.run#0',
     before: ['Method:libA/Helper.php:Helper.go#0'],
     after: ['Method:libB/Helper.php:Helper.go#0'],
-  },
-];
-describe('incremental analyze re-resolves unchanged files when build configuration changes', () => {
-  it.each(CASES)(
-    '$name: a config-only commit matches a cold rebuild',
-    registerIncrementalCases({
-      runFullAnalysis,
-      closeLbug,
-      expect,
-      stubEnv,
-      restoreEnv,
-    }),
-    180_000,
-  );
-});
+  };
+}
+
+checkConfigChanges([
+  composerCase('tracked'),
+  composerCase('ignored'),
+  composerCase('oversized'),
+  composerCase('untracked'),
+]);

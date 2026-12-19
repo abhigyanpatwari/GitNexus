@@ -18,28 +18,42 @@ function callee(node) {
     return { name: expression.name, id: expression.referencedMemberDecl };
 }
 
+// System headers such as <type_traits> also contain definitions. Only
+// fixture files can contribute callers or linkage targets.
+function isProjectDefinition(node, source, state) {
+  return state.positions.has(source) && node.inner?.some((child) => child.kind === 'CompoundStmt');
+}
+
 // Clang prints a file name only when it changes. Use its source offsets
 // for header prototypes as well as definitions and count each declaration
 // once even when the header occurs in several translation units.
-function declaration(node, source, positions, state) {
-  const position = positions.get(source);
+function declaration(node, source, state, isTemplate) {
+  const position = state.positions.get(source);
   assert.ok(position, 'Declaration outside the project in ' + source);
   const at = source + '#' + position(node.range.begin.offset);
   const { mangledName, name } = node;
-  assert.ok(mangledName, 'No linkage name for ' + name);
-  const local = node.kind === 'FunctionDecl' && node.storageClass === 'static';
-  const linkage = JSON.stringify([local ? source : '', mangledName]);
   const entry = { name, at };
   if (state.declarations.has(at)) assert.deepEqual(state.declarations.get(at), entry);
   state.declarations.set(at, entry);
-  if (node.inner?.some((child) => child.kind === 'CompoundStmt')) {
+  // Clang gives a primary function template no linker symbol. Its instances
+  // point to the same source declaration, even when none is instantiated.
+  if (isTemplate && !mangledName) return { at };
+  assert.ok(mangledName, 'No linkage name for ' + name);
+  const local = node.kind === 'FunctionDecl' && node.storageClass === 'static';
+  const linkage = JSON.stringify([local ? source : '', mangledName]);
+  if (isProjectDefinition(node, source, state)) {
     assert.ok(!state.definitions.has(linkage), 'Duplicate definition for ' + linkage);
     state.definitions.set(linkage, at);
   }
   return { at, linkage };
 }
 
-const supportedErrors = ['too few arguments', 'too many arguments', 'ambiguous'];
+const supportedErrors = [
+  'too few arguments',
+  'too many arguments',
+  'ambiguous',
+  'no matching function',
+];
 
 function compilerTree(root, file, compiler, flags) {
   return readCompilerTree(
@@ -77,12 +91,12 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
   const pending = [];
   let source = file;
 
-  function visit(node, from) {
+  function visit(node, from, isTemplate = false) {
     if (node.loc?.file) source = normalize(node.loc.file);
     if (functions.has(node.kind) && !node.isImplicit) {
       if (project.names.has(node.name))
-        symbols.set(node.id, declaration(node, source, state.positions, state));
-      if (node.inner?.some((child) => child.kind === 'CompoundStmt')) {
+        symbols.set(node.id, declaration(node, source, state, isTemplate));
+      if (isProjectDefinition(node, source, state)) {
         assert.equal(source, file, 'Put fixture definitions in source files');
         from = file + '#' + position(node.range.begin.offset);
       }
@@ -105,7 +119,7 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
         });
       }
     }
-    for (const child of node.inner ?? []) visit(child, from);
+    for (const child of node.inner ?? []) visit(child, from, node.kind === 'FunctionTemplateDecl');
   }
 
   visit(ast);

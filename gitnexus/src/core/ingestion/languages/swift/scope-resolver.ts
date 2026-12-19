@@ -116,11 +116,12 @@ import { swiftCallableAccess, swiftIsCallableVisibleFromCaller } from './callabl
 import { resolveSwiftFreeFunctionCall } from './free-function-call.js';
 import {
   indexSwiftOverloadTypeFacts,
+  selectSwiftOverloadByResult,
   selectSwiftOverloadByWrittenTypes,
+  swiftCallLabels,
 } from './argument-types.js';
 import {
   indexSwiftOverloadLabels,
-  swiftArgumentLabels,
   swiftLabelsMatch,
   swiftParameterLabels,
 } from './overload-labels.js';
@@ -638,7 +639,7 @@ const resolveSwiftLabeledMember: NonNullable<ScopeResolver['resolveReceiverMembe
   if (site.kind !== 'call' || site.callForm === 'index') return;
   const caller = indexes.scopeTree.getScope(site.inScope);
   if (!caller) return;
-  const labels = swiftArgumentLabels(indexes, caller.filePath, site.atRange);
+  const labels = swiftCallLabels(indexes, caller.filePath, site);
   if (!labels) return;
   const hierarchy = new Set([owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]);
   const levels: SymbolDefinition[][] = [];
@@ -713,7 +714,7 @@ function swiftExtensionCandidates(
   // A type method and an instance method can share a base name and arity.
   // The Swift capture pass binds `self` only in instance method bodies.
   const instanceCaller = scope.typeBindings.get('self')?.source === 'self';
-  const labels = swiftArgumentLabels(indexes, scope.filePath, site.atRange);
+  const labels = swiftCallLabels(indexes, scope.filePath, site);
   const matchingReceiver: SymbolDefinition[] = [];
   const rejectedLabels: string[] = [];
   const rejectedVisibility: string[] = [];
@@ -864,12 +865,26 @@ function resolveAcrossSwiftLevels(
       }
     }
   }
-  if (overloadSet.length === nearest.length && !answersNearest) return undefined;
+  // An arity-only fallback can select an arbitrary result overload even
+  // inside the nominal body. Keep that tie here, just as in an extension.
+  if (
+    overloadSet.length === nearest.length &&
+    !answersNearest &&
+    !nearest.some(
+      (def) =>
+        def.returnType !== nearest[0].returnType &&
+        sameSwiftParameterTypes(indexes, nearest[0], def),
+    )
+  )
+    return undefined;
   const candidates = narrowOverloadCandidates(overloadSet, site.arity, site.argumentTypes, {
     argumentTypeClasses: site.argumentTypeClasses,
   });
   if (candidates.length > 1) {
-    const selected = levels.length === 1 ? selectOnOneLevel?.(candidates) : undefined;
+    const selected =
+      levels.length === 1
+        ? (selectSwiftOverloadByResult(candidates, site, indexes) ?? selectOnOneLevel?.(candidates))
+        : undefined;
     if (selected) return { kind: 'resolved', definition: selected };
     return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
   }

@@ -1,0 +1,26 @@
+import { checkConfigChanges } from '../../../support/incremental.js';
+
+const manifest = (path: string) => `// swift-tools-version:5.9
+import PackageDescription
+let package = Package(name: "Example", targets: [
+    .target(name: "Lib", path: "${path}"),
+    .target(name: "Client", dependencies: ["Lib"], path: "app")
+])
+`;
+
+checkConfigChanges([
+  {
+    name: 'Package.swift target directory',
+    files: {
+      'Package.swift': manifest('libA'),
+      'libA/Helper.swift': 'public enum Worker { public static func work() -> Int { 1 } }\n',
+      'libB/Helper.swift': 'public enum Worker { public static func work() -> Int { 2 } }\n',
+      'app/main.swift': 'import Lib\nfunc main() -> Int { Worker.work() }\n',
+    },
+    edit: { 'Package.swift': manifest('libB') },
+    relation: 'IMPORTS',
+    caller: 'File:app/main.swift',
+    before: ['File:libA/Helper.swift'],
+    after: ['File:libB/Helper.swift'],
+  },
+]);

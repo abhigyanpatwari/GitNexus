@@ -54,7 +54,12 @@ import {
   recordDartLocalCallables,
 } from './name-fallback-visibility.js';
 import { captureDartPackageConfig, loadDartPackageConfig } from './package-config.js';
-import { dartElementTypeOf, markGuardedDartIndex, resolveDartIndexedType } from './interpret.js';
+import {
+  dartElementTypeOf,
+  dartIndexedTypeName,
+  markGuardedDartIndex,
+  resolveDartIndexedType,
+} from './interpret.js';
 import { dartTypeExcludesNull } from './built-ins.js';
 import { emitDartPackageDependencies } from './package-dependencies.js';
 import {
@@ -386,6 +391,8 @@ export const dartScopeResolver: ScopeResolver = {
 
   // Share await and List indexing rules with the parse-side chain walk.
   elementTypeOf: dartElementTypeOf,
+  indexedTypeName: dartIndexedTypeName,
+  subscriptMemberName: '[]',
   receiverCallSite: (site) => indexedCalls.get(site),
   suppressReceiverLookup: (type, { site, scopes }) => {
     if (type.source !== 'return-annotation' || !site.receiverChain) return false;
@@ -420,6 +427,13 @@ export const dartScopeResolver: ScopeResolver = {
   // No `new`: bare `Foo()` resolves to the type; with cross-file imports the
   // callee is reachable workspace-wide.
   allowGlobalFreeCallFallback: true,
-  isGlobalNameFallbackPlausible: dartIsGlobalNameFallbackPlausible,
+  isGlobalNameFallbackPlausible(ctx) {
+    // Lexical lookup already considers explicit imports. A public List in a
+    // different library cannot replace dart:core just by sharing its name.
+    if (ctx.site.name === 'List' && ctx.candidate.type === 'Class') {
+      return ctx.callerParsed.filePath === ctx.candidate.filePath;
+    }
+    return dartIsGlobalNameFallbackPlausible(ctx);
+  },
   constructorCallTargetsClass: true,
 };

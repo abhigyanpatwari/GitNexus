@@ -39,6 +39,8 @@ import {
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
 import { isSemanticModelValidatorEnabled } from '../../utils/env.js';
 import { CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES, cppConversionRank } from './conversion-rank.js';
+import { preferCppConstraint } from './constraint-order.js';
+import { cppConstraintCompatibility } from './constraint-filter.js';
 
 interface RangeKey {
   readonly startLine: number;
@@ -321,6 +323,20 @@ function bucketOwnMembers(scope: NsScope): ReadonlyMap<string, readonly SymbolDe
     }
     arr.push(def);
   }
+  // A definition with a body can own its symbol in a nested Function
+  // scope. Use the namespace's local bindings for template overload sets.
+  // Keep ordinary prototype lookup unchanged, including header factories.
+  for (const [name, bindings] of scope.bindings ?? []) {
+    if (!bindings.some((b) => b.origin === 'local' && b.def.templateConstraints)) continue;
+    const overloads = new Map(members?.get(name)?.map((def) => [def.nodeId, def]));
+    for (const { origin, def } of bindings) {
+      if (origin === 'local' && def.type === 'Function' && !def.ownerId)
+        overloads.set(def.nodeId, def);
+    }
+    if (!overloads.size) continue;
+    members ??= new Map();
+    members.set(name, [...overloads.values()]);
+  }
   return members ?? NO_MEMBERS;
 }
 
@@ -423,6 +439,7 @@ function qualifiedNsMemberIndex(parsedFiles: readonly ParsedFile[]): QualifiedNs
  *  the literal is not reallocated at every multi-candidate call site. */
 const CPP_NARROWING_HOOKS: OverloadNarrowingHookCtx = {
   conversionRankFn: cppConversionRank,
+  constraintCompatibility: cppConstraintCompatibility,
   conversionOnlyArgTypePrefixes: CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES,
 };
 
@@ -455,7 +472,7 @@ export function resolveCppQualifiedNamespaceMember(
   memberName: string,
   parsedFiles: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
-  callsite?: Callsite,
+  callsite?: Callsite & Pick<OverloadNarrowingHookCtx, 'argumentTypeClasses'>,
   callerScope?: ScopeId,
 ): SymbolDefinition | 'ambiguous' | undefined {
   const index = qualifiedNsMemberIndex(parsedFiles);
@@ -502,16 +519,22 @@ export function resolveCppQualifiedNamespaceMember(
   if (allHits.length === 1) return allHits[0];
 
   // A tie or an unresolved conversion must suppress the qualified fallback.
+  // The string argument type can collapse long long to int. Preserve the
+  // original argument shape for constrained calls, as member lookup does.
+  const hooks =
+    callsite?.argumentTypeClasses && allHits.some((def) => def.templateConstraints)
+      ? { ...CPP_NARROWING_HOOKS, argumentTypeClasses: callsite.argumentTypeClasses }
+      : CPP_NARROWING_HOOKS;
   const narrowed = narrowOverloadCandidatesOrUnknown(
     allHits,
     callsite?.arity,
     callsite?.argumentTypes,
-    callsite !== undefined ? CPP_NARROWING_HOOKS : undefined,
+    callsite !== undefined ? hooks : undefined,
   );
   if (narrowed === undefined) return 'ambiguous';
   if (narrowed.length === 1) return narrowed[0];
   if (narrowed.length === 0) return undefined;
-  return 'ambiguous';
+  return (callsite && preferCppConstraint(narrowed, callsite)) ?? 'ambiguous';
 }
 
 /**

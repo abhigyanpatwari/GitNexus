@@ -19,6 +19,43 @@ import {
 const cases: readonly IndexCase[] = [
   {
     language: SupportedLanguages.Rust,
+    file: 'Output.rs',
+    owner: 'Address',
+    source: `use std::ops::Index;
+struct User { score: i32 }
+impl User { fn save(&self) -> i32 { self.score } }
+struct Address { score: i32 }
+impl Address { fn save(&self) -> i32 { self.score } }
+struct Vec<T>(T, Address);
+impl<T> std::ops::Index<usize> for Vec<T> {
+    type Output = Address;
+    fn index(&self, _: usize) -> &Self::Output { &self.1 }
+}
+struct HashMap<K, V>(K, V);
+impl<A, B> Index<bool> for HashMap<A, B> {
+    type Output = A;
+    fn index(&self, _: bool) -> &A { &self.0 }
+}
+fn shadow(xs: Vec<User>) -> i32 { xs[0].save() }
+fn first_parameter(xs: HashMap<Address, User>) -> i32 { xs[true].save() }
+fn read(xs: &Vec<User>) -> i32 { xs[0].score }
+fn standard(xs: std::vec::Vec<User>) -> i32 { xs[0].score }
+fn wrong_key(xs: Vec<User>) -> i32 { xs[0u32].save() }
+fn computed(xs: Vec<User>, i: usize) -> i32 { xs[i + 1].save() }
+`,
+    calls: ['shadow', 'first_parameter'],
+    readMembers: ['save', 'score'],
+    reads: {
+      shadow: ['Address.save'],
+      first_parameter: ['Address.save'],
+      read: ['Address.score'],
+      standard: ['User.score'],
+      wrong_key: [],
+      computed: [],
+    },
+  },
+  {
+    language: SupportedLanguages.Rust,
     file: 'Main.rs',
     source: `use std::collections::HashMap;
 use std::ops::Index;
@@ -194,6 +231,13 @@ registerCollectionCases(
   },
   cases,
   [
+    {
+      file: 'Output.rs',
+      resolver: rustScopeResolver,
+      callers: ['shadow', 'first_parameter', 'wrong_key'],
+      expected: ['Address', 'Address', undefined],
+      withoutFacts: [undefined, undefined, undefined],
+    },
     {
       file: 'Main.rs',
       resolver: rustScopeResolver,

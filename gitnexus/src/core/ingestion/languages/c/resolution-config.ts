@@ -319,6 +319,25 @@ export function loadCFamilyResolutionConfig(
   };
 }
 
+/** A build tree can contain a database even when the scan ignores the tree.
+ * Stream the effective paths in lookup order, leaving header contents to
+ * the file scan. The two providers differ only in their header inventory. */
+function* includePathSettings(config: CFamilyResolutionConfig) {
+  if (config.headerSearchPaths.length || config.userHeaderSearchPaths.length)
+    yield ['roots', config.headerSearchPaths, config.userHeaderSearchPaths];
+  for (const [path, roots] of config.directoryScopes) yield ['directory', path, roots];
+  for (const [path, roots] of config.translationUnits) yield ['unit', path, roots];
+  for (const [path, roots] of config.cmakeLinkHeaders ?? []) yield ['target', path, roots];
+}
+
+export function readCFamilyResolutionInputs(repoPath: string, loaded?: unknown) {
+  const config =
+    loaded === undefined
+      ? loadCFamilyResolutionConfig(repoPath, new Set())
+      : coerceCFamilyResolutionConfig(loaded);
+  return { configFiles: [], settings: config ? includePathSettings(config) : [] };
+}
+
 /** The scope of the deepest directory at or above `path`'s directory. */
 export function nearestScope<T>(scopes: ReadonlyMap<string, T>, path: string): T | undefined {
   let dir = parentDirectory(normalizeRepoPath(path));
@@ -360,6 +379,14 @@ const CONFIG_FILE_NAMES = new Set([
   'CMakeLists.txt',
 ]);
 const DATABASE_DIRECTORY_NAMES = new Set(['.vscode', 'build', 'out', 'debug', 'release']);
+
+/** Both C and C++ load these inputs when resolving header search paths. */
+export function isCFamilyResolutionConfigFile(filePath: string): boolean {
+  const name = filePath.slice(Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\')) + 1);
+  return (
+    CONFIG_FILE_NAMES.has(name) || /(?:^|[\\/])\.vscode[\\/]c_cpp_properties\.json$/.test(filePath)
+  );
+}
 
 function walk(
   dir: string,

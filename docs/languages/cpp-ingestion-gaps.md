@@ -42,13 +42,53 @@ The canonical `plainChain` now executes `svc->getUser()->save()` and resolves to
 
 Run `npm run test:conformance:cpp` from a built `gitnexus/` checkout.
 
+The [configuration tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/incremental-resolution-config.test.ts)
+verify the published `IMPORTS` edge when `compile_flags.txt` redirects an
+unchanged include to a same-named header in another directory (#4544).
+The analyzer compares effective search paths even when Git ignores the
+flags file or the compilation database lives under `build/`.
+
+The [shadowed vector fixture](../../gitnexus/test/fixtures/compiler-conformance/cpp-shadowed-vector/)
+checks a workspace `vector<User>` whose `operator[]` returns `Address` (#4461).
+Lookup starts where the container type was written. An exact subscript can
+return a known class or one of the template arguments. Private operators,
+specializations and keys with unknown types may leave the receiver unresolved.
+The [operand tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/collection-index-operands.test.ts)
+also check member reads and `using std::vector`.
+
 The [function pointer tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/callable-value-flow.test.ts) use a written signature to select an overload
 and leave untyped overload sets unresolved. The [C++20 tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-trailing-requires.test.ts)
 keep declarations with different trailing `requires` clauses distinct (#4691).
 The identity includes namespace qualifiers and argument tokens even for known
 predicates. `alpha::enabled_v<T>`, `beta::enabled_v<T>` and `alpha::enabled_v<T*>`
 stay distinct. Spacing and comments between tokens do not affect the identity.
-The resolver does not evaluate those constraints. CPP-01 and CPP-03 remain open.
+An opaque trailing predicate still carries no satisfaction verdict.
+
+The [Clang fixture](../../gitnexus/test/fixtures/compiler-conformance/cpp-constraint-order/)
+checks the conservative ordering rule from #1897 for free functions,
+argument-dependent lookup, qualified calls and member templates. For otherwise equivalent
+parameter shapes, one combination of named concepts must strictly imply
+every alternative. The [ordering tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-constrained-overloads.test.ts)
+cover conjunction, disjunction and incomparable candidates. Dependent defaults
+and simple, type, compound and nested requirements retain their identity.
+Before ordering, a false concept can rule out a declaration. The provider
+recognizes preceding unary concepts in enclosing scopes defined by a boolean literal,
+a known standard type trait or a direct comparison of `sizeof(T)` with an
+integer. Deducing `T` from `T&` or `T*` retains the scalar width. The size of
+`long`, a pointer or a class remains undecided and cannot break a tie.
+For a single by-value parameter `T`, deduction drops references and top-level
+`const` and `volatile`. A parameter `T&` preserves the qualifiers. The
+[trait fixture](../../gitnexus/test/fixtures/compiler-conformance/cpp-deduced-traits/Traits.cpp)
+checks deduced and explicit template arguments and two rejected calls against Clang.
+A requirement which cannot be evaluated must be common to every alternative
+unless another branch proves the winning constraint. For example, `A<T>`
+subsumes `A<T> || B<T>`, but a call might satisfy only `B<T>`.
+Repeating a boolean variable template does not imply subsumption.
+Local variable templates can shadow standard
+trait names. Explicit specializations leave the predicate undecided.
+The provider skips general concept expansion, arbitrary substitution
+and ordering beyond the normalization limits.
+CPP-01 and CPP-03 remain open.
 
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/cpp/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/cpp/scope-resolver.ts).

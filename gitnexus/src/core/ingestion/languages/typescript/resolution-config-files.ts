@@ -7,8 +7,13 @@
  * project reference, can have any name: `jsResolutionConfigFilesRead` lists the
  * files the loader actually followed.
  */
-import { loadTsconfigIndex } from './tsconfig.js';
-import { VITE_CONFIG_FILES, WORKSPACE_DECLARATION_FILES } from './workspace-packages.js';
+import { loadTsconfigIndex, tsconfigResolutionSettings, type TsconfigIndex } from './tsconfig.js';
+import {
+  loadNodeWorkspacePackages,
+  type NodeWorkspacePackages,
+  VITE_CONFIG_FILES,
+  WORKSPACE_DECLARATION_FILES,
+} from './workspace-packages.js';
 
 const TS_CONFIG = /^(ts|js)config(\..+)?\.json$/;
 const CONFIG_FILE_NAMES: ReadonlySet<string> = new Set([
@@ -25,4 +30,29 @@ export function isJsResolutionConfigFile(filePath: string): boolean {
 /** Repo-relative files the tsconfig loader read or tried, whatever they are called. */
 export async function jsResolutionConfigFilesRead(repoPath: string): Promise<readonly string[]> {
   return (await loadTsconfigIndex(repoPath))?.configFiles ?? [];
+}
+
+interface JsResolutionInputs {
+  readonly tsconfigs: TsconfigIndex | null;
+  readonly nodeWorkspacePackages: NodeWorkspacePackages | null;
+}
+
+/** Source entries include choices made by Vite configuration files.
+ * Preserve entry precedence and the package's resolved subpath tables. */
+function* jsSettings({ tsconfigs, nodeWorkspacePackages }: JsResolutionInputs) {
+  if (tsconfigs) yield tsconfigResolutionSettings(tsconfigs);
+  for (const [name, pkg] of nodeWorkspacePackages?.byName ?? []) {
+    yield [name, pkg.dir, pkg.entries, [...pkg.subpathExports], [...pkg.subpathImports]];
+  }
+}
+
+export async function readJsResolutionInputs(repoPath: string, loaded?: unknown) {
+  const config =
+    loaded === undefined
+      ? {
+          tsconfigs: await loadTsconfigIndex(repoPath),
+          nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, { fresh: true }),
+        }
+      : (loaded as JsResolutionInputs);
+  return { configFiles: config.tsconfigs?.configFiles ?? [], settings: jsSettings(config) };
 }

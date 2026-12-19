@@ -11,6 +11,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { findClassBindingInScope, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { swiftUnavailableLines } from './conditional-directive-preprocess.js';
 import { SWIFT_TYPE_IDENT, startsUppercase } from './identifiers.js';
+import { swiftArgumentLabels, swiftParameterLabels } from './overload-labels.js';
 import {
   swiftPositionKey,
   swiftRangeKey,
@@ -681,6 +682,82 @@ function isStableSpelling(index: SwiftTypeIndex, spelling: string): boolean {
 
 const sameStrings = (a: readonly string[], b: readonly string[]): boolean =>
   a.length === b.length && a.every((value, i) => value === b[i]);
+
+function directResult(index: SwiftTypeIndex, file: string, site: ReferenceSite) {
+  return index.files.get(file)?.expectedResults?.[swiftRangeKey(site.atRange)];
+}
+
+/** Empty argument lists usually need no label lookup. They do participate in
+ * result-only overloads, but only the exact call span has that evidence. */
+export function swiftCallLabels(
+  indexes: ScopeResolutionIndexes,
+  file: string,
+  site: ReferenceSite,
+) {
+  if (site.arity !== 0) return swiftArgumentLabels(indexes, file, site.atRange);
+  const index = typeIndexes.get(indexes);
+  return index && directResult(index, file, site) ? [] : undefined;
+}
+
+function stableResult(index: SwiftTypeIndex, type: string): boolean {
+  if (!PLAIN_TYPE.test(type) || index.hidden.has(type)) return false;
+  if (!index.counts.has(type)) return type !== 'Self' && type !== 'Never';
+  const nominal = uniqueNominal(index, type);
+  return nominal !== undefined && RANKED_OWNERS.has(nominal.kind);
+}
+
+function sameResultOverloadShape(
+  first: SwiftDeclarationFact,
+  other: SwiftDeclarationFact,
+): boolean {
+  return (
+    other.owner === first.owner &&
+    other.isStatic === first.isStatic &&
+    other.mutating === first.mutating &&
+    other.throws === first.throws &&
+    sameStrings(other.types, first.types)
+  );
+}
+
+/** Swift allows overloads with identical inputs but different results. Only
+ * compare those declarations after lexical lookup, access and label checks.
+ * An alias, a missing fact or a second exact match cannot break the tie. */
+export function selectSwiftOverloadByResult(
+  candidates: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const index = typeIndexes.get(indexes);
+  const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
+  if (!index || !file || isConditional(index, file, site.atRange.startLine)) return;
+  const result = directResult(index, file, site);
+  const labels = swiftCallLabels(indexes, file, site);
+  const first = declarationOf(index, candidates[0]);
+  if (!result || !labels || !first || !stableResult(index, result)) return;
+  if (!first.types.every((type) => type && isStableSpelling(index, type))) return;
+  let selected: SymbolDefinition | undefined;
+  for (const def of candidates) {
+    const declaration = declarationOf(index, def);
+    if (
+      !declaration ||
+      declaration.opaque ||
+      !stableResult(index, declaration.result) ||
+      !sameResultOverloadShape(first, declaration) ||
+      def.ownerId !== candidates[0].ownerId ||
+      declaration.types.length !== labels.length ||
+      def.requiredParameterCount !== labels.length ||
+      !sameStrings(swiftParameterLabels(indexes, def) ?? [], labels) ||
+      !swiftCanAccessFile(file, def.filePath, indexes, 'module') ||
+      index.imports.get(file) !== index.imports.get(def.filePath)
+    )
+      return;
+    if (declaration.result !== result) continue;
+    if (selected) return;
+    selected = def;
+  }
+  if (selected?.ownerId && !hasOwnNode(index, selected, candidates)) return;
+  return selected;
+}
 
 /** What the graph's node id for a method adds after its name. */
 function graphSuffix(index: SwiftTypeIndex, def: SymbolDefinition): string | undefined {

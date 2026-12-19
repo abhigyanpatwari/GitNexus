@@ -1266,13 +1266,26 @@ void prefixed(_models.List<Item> items) { items[0].save(); }`,
     );
   }, 120_000);
 
-  const run = useFixture('dart-shadow-list', {
-    'app.dart':
-      'class User { void save() {} }\nclass Other { void save() {} }\nclass List<T> { Other operator [](int i) => Other(); }\nvoid run(List<User> xs) { xs[0].save(); }',
-  });
-  it('never assumes the SDK index operation applies', () => {
-    expect(getRelationships(run(), 'CALLS').filter((e) => e.target === 'save')).toEqual([]);
-  });
+  it('keeps a shadowing List operator on its class across replay (#4461)', async () => {
+    await assertCachedCalls(
+      {
+        'app.dart': `import 'dart:core';
+import 'dart:core' as sdk;
+class User { void save() {} }
+class Other { void save() {} }
+class List<T> { Other operator [](int i) => throw 1; }
+class Decoy { User operator [](int i) => throw 2; }
+void run(List<User> xs) { xs[0].save(); }
+void qualified(sdk.List<User> xs) { xs[0].save(); }
+void badKey(List<User> xs) { xs["wrong"].save(); }
+void nullable(List<User>? xs) { xs[0].save(); }`,
+      },
+      [
+        'Function:app.dart:run -> Method:app.dart:Other.save#0',
+        'Function:app.dart:qualified -> Method:app.dart:User.save#0',
+      ],
+    );
+  }, 120_000);
 
   it('keeps the SDK prefix through a cache replay beside a shadowing class', async () => {
     await assertCachedCalls(

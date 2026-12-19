@@ -170,6 +170,16 @@ func make() -> String { text() }
 func select(_ x: Int) -> Int { number() }
 func select(_ x: Int) -> String { text() }
 func ambiguous() { _ = choose(by: 0) }
+func explicitResult() -> Int { return choose(by: 0) }
+func shorthand() -> String { select(3) }
+func typedValue() -> String { let value: String = mixed(by: 1); return value }
+func emptyArguments() -> String { make() }
+func nested() -> String { let fn = { choose(by: 1) }; return "?" }
+func argument() -> String { identity(choose(by: 1)) }
+func identity<T>(_ value: T) -> T { value }
+func consume() -> String { _ = make(); return "?" }
+typealias Alias = String
+func unprovenAlias() -> Alias { choose(by: 0) }
 `,
   });
 
@@ -190,5 +200,22 @@ func ambiguous() { _ = choose(by: 0) }
     }
     expect(graph.getNode('Function:main.swift:mixed#1~Int~labels:with')).toBeDefined();
     expect(calls.filter((edge) => edge.sourceId === 'Function:main.swift:ambiguous#0')).toEqual([]);
+  });
+
+  it('uses only a result type written directly on the call or its enclosing function', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((call) =>
+      ['choose', 'mixed', 'make', 'select'].includes(call.target),
+    );
+    const targets = (source: string) =>
+      calls.filter((call) => call.source === source).map((call) => call.rel.targetId);
+    for (const [source, signature] of [
+      ['explicitResult', 'choose#1~Int~returns:Int'],
+      ['shorthand', 'select#1~Int~returns:String'],
+      ['typedValue', 'mixed#1~Int~labels:by~returns:String'],
+      ['emptyArguments', 'make#0~returns:String'],
+    ])
+      expect(targets(source), source).toEqual([`Function:main.swift:${signature}`]);
+    for (const source of ['ambiguous', 'nested', 'argument', 'consume', 'unprovenAlias'])
+      expect(targets(source), source).toEqual([]);
   });
 });
