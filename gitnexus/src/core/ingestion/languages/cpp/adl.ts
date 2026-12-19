@@ -73,6 +73,7 @@ import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { normalizeCppParamType } from './arity-metadata.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
+import { collapseCppRedeclarations } from './callable-bindings.js';
 
 /**
  * Per-argument shape information collected at capture time. ADL fires for
@@ -636,8 +637,9 @@ export function pickCppAdlCandidates(
   //     transparency), AND
   //   - hidden-friend / class-member callables of associated classes
   //     (`friendCandidates`, ISO C++ `[basic.lookup.argdep]` §2).
-  // Dedup by nodeId and sort by visitation sequence so the candidate list is
-  // byte-for-byte identical to the legacy file-major scan order.
+  // Dedup by nodeId and sort by visitation sequence. Prototype and definition
+  // pairs are then collapsed to one callable, so the returned list can be
+  // shorter than the legacy file-major scan.
   const bySeq = new Map<number, SymbolDefinition>();
   const seenKey = new Set<string>();
   const collectFrom = (buckets: Map<string, Map<string, SymbolDefinition[]>>): void => {
@@ -658,7 +660,10 @@ export function pickCppAdlCandidates(
   collectFrom(idx.nsCandidates);
   collectFrom(idx.friendCandidates);
   if (bySeq.size === 0) return undefined;
-  return [...bySeq.entries()].sort((a, b) => a[0] - b[0]).map(([, def]) => def);
+  return collapseCppRedeclarations(
+    [...bySeq.entries()].sort((a, b) => a[0] - b[0]).map(([, def]) => def),
+    scopes,
+  );
 }
 
 function collectAssociatedNamespacesForAdlArg(

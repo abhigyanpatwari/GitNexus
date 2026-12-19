@@ -181,6 +181,10 @@ export function emitFreeCallFallback(
     readonly isNamespaceMemberVisible?: ScopeResolver['isNamespaceMemberVisible'];
     readonly invocationRejection?: ScopeResolver['invocationRejection'];
     readonly resolveOrdinaryCallables?: ScopeResolver['resolveOrdinaryCallables'];
+    readonly collapseCallableRedeclarations?: (
+      defs: readonly SymbolDefinition[],
+      scopes: ScopeResolutionIndexes,
+    ) => readonly SymbolDefinition[];
     readonly resolveAdlCandidates?: (
       site: {
         readonly name: string;
@@ -939,6 +943,8 @@ export function emitFreeCallFallback(
               seenIds.add(def.nodeId);
               return true;
             });
+            if (options.collapseCallableRedeclarations)
+              lookup = options.collapseCallableRedeclarations(lookup, scopes);
           }
           const canNarrow =
             hasAdl ||
