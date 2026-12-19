@@ -45,6 +45,7 @@ import type { GraphNode, NodeLabel, ParameterTypeClass, RelationshipType } from 
 import type { KnowledgeGraph } from '../graph/types.js';
 import type { MutableSemanticModel } from './model/semantic-model.js';
 import type { ExtractedRoute } from './route-extractors/laravel.js';
+import type { RequestLocations } from './route-extractors/request-site.js';
 import type { SharedSpringType } from './route-extractors/spring-shared.js';
 import type {
   ModuleConstants,
@@ -886,13 +887,13 @@ interface LanguageProviderConfig {
   ) => ExtractedDecoratorRoute[];
 
   /** JSON-safe provider-owned facts captured from the existing AST and lexical
-   * identities. For embedded sources, mapRow converts zero-based AST rows to
-   * file rows using the same mapping as client request sites. */
+   * identities. Use the worker's client request locations when reporting
+   * registrations from embedded sources. */
   readonly extractRouteFacts?: (
     tree: Parser.Tree,
     parsedFile: ParsedFile,
     lineOffset: number,
-    mapRow?: (row: number) => number,
+    locations?: RequestLocations,
   ) => unknown;
 
   /** Resolve project-wide provider facts before route winner selection. The

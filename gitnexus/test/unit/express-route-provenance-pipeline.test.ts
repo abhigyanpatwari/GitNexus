@@ -50,9 +50,18 @@ describe('framework receiver provenance through ingestion', () => {
         app.head('/status', () => {});
         </script>`,
       );
+      // Both verbs appear at column four of their script row on source line two.
+      fs.writeFileSync(
+        path.join(root, 'Inline.vue'),
+        `<script lang="ts">import { app } from './server'; import api from 'axios';
+app.head('/inline', () => {});</script><script setup lang="ts">api.head('/ping');</script>`,
+      );
       const result = await runPipelineFromRepo(root, () => {});
       const clients = getRelationships(result, 'FETCHES');
-      expect(clients).toHaveLength(2);
+      expect(clients).toHaveLength(3);
+      const inline = clients.find((edge) => edge.sourceFilePath === 'Inline.vue');
+      expect(inline?.rel.targetId).toBe('Route:HEAD /ping');
+      expect(inline?.rel.reason).toContain('|site:2:67:HEAD:');
       const request = (target: string) =>
         clients.find((edge) => edge.sourceFilePath === 'Mixed.vue' && edge.rel.targetId === target);
       expect(request('Route:HEAD /ping')?.rel.reason).toContain('|site:12:46:HEAD:');

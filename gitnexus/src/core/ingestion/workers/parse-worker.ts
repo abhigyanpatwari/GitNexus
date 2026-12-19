@@ -135,6 +135,7 @@ import {
   persistDurableParsedFileShardSync,
 } from '../../../storage/parsedfile-store.js';
 import { extractLaravelRoutes, type ExtractedRoute } from '../route-extractors/laravel.js';
+import { requestLocations } from '../route-extractors/request-site.js';
 import type { SharedSpringType } from '../route-extractors/spring-shared.js';
 import {
   collectFunctionCfgs,
@@ -1702,6 +1703,7 @@ const processFileGroupFiles = (
     let scriptLanguage: string | undefined;
     let lineOffset = 0;
     let sourceLineMap: readonly number[] | undefined;
+    let sourceColumnOffsets: ReadonlyMap<number, number> | undefined;
     let isVueSetup = false;
     let notebookSegments: readonly NotebookLineSegment[] | undefined;
     const mapRow = (row: number): number =>
@@ -1715,6 +1717,7 @@ const processFileGroupFiles = (
       scopeSourceKind = 'pre-extracted-script';
       lineOffset = extracted.lineOffset;
       sourceLineMap = extracted.sourceLineMap;
+      sourceColumnOffsets = extracted.sourceColumnOffsets;
       scriptLanguage = extracted.lang;
       isVueSetup = extracted.isSetup;
     } else if (language === SupportedLanguages.Python && isNotebookPath(file.path)) {
@@ -1724,6 +1727,8 @@ const processFileGroupFiles = (
       scopeSourceKind = 'pre-extracted-script';
       notebookSegments = extracted.segments;
     }
+
+    const locations = requestLocations(mapRow, sourceColumnOffsets);
 
     // Per-language source-text transform (e.g., UE macro stripping for C++).
     // Length-preserving — see LanguageProvider.preprocessSource contract.
@@ -2167,7 +2172,7 @@ const processFileGroupFiles = (
           }),
           lineNumber: mapRow(captureMap['route.fetch'].startPosition.row),
           enclosingId: fetchEnclosingId,
-          requestSite: `${mapRow(captureMap['route.fetch'].startPosition.row) + 1}:${captureMap['route.fetch'].startPosition.column}`,
+          requestSite: locations.site(captureMap['route.fetch'].startPosition),
         });
         continue;
       }
@@ -2187,7 +2192,7 @@ const processFileGroupFiles = (
             // Resolve ambiguous server registrations across files before linking requests.
             ...(sharedVerb && {
               httpMethod: method.toUpperCase(),
-              requestSite: `${mapRow(property.startPosition.row) + 1}:${property.startPosition.column}`,
+              requestSite: locations.site(property.startPosition),
             }),
             lineNumber: mapRow(captureMap['http_client'].startPosition.row),
             enclosingId: clientEnclosingId,
@@ -3365,7 +3370,7 @@ const processFileGroupFiles = (
       try {
         const calls = provider.extractFetchWrapperCalls?.(tree, parsedFile, lineOffset);
         const reexports = provider.extractFetchWrapperReexports?.(tree, parsedFile, lineOffset);
-        const routeFacts = provider.extractRouteFacts?.(tree, parsedFile, lineOffset, mapRow);
+        const routeFacts = provider.extractRouteFacts?.(tree, parsedFile, lineOffset, locations);
         // Every hook runs before anything is recorded: one that throws leaves
         // none of the file's facts behind.
         const urlConstants = provider.extractFetchUrlConstants?.(tree, parsedFile, lineOffset);

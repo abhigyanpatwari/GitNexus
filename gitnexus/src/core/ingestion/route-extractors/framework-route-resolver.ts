@@ -9,6 +9,7 @@ import type {
   ResolvedFrameworkRoutes,
 } from './framework-route-types.js';
 import type { ExtractedFetchCall } from '../workers/parse-worker.js';
+import { registrationSiteKey } from './request-site.js';
 
 const VERBS = new Set(['get', 'head', 'options', 'post', 'put', 'delete', 'patch', 'all']);
 const EXPRESS_FACTORY_NAMES = new Set(['default', '*', 'require']);
@@ -24,13 +25,14 @@ export function servesHeadViaGet(source: string): boolean {
   );
 }
 
-/** Server registrations and clients can use the same method at different columns on one line. */
+/** Both captures use the same source coordinates, even across embedded script blocks. */
 export function withoutRouteRegistrations(
   calls: readonly ExtractedFetchCall[],
   registrations: ReadonlySet<string>,
 ): ExtractedFetchCall[] {
   return calls.filter(
-    (call) => !call.requestSite || !registrations.has(`${call.filePath}:${call.requestSite}`),
+    (call) =>
+      !call.requestSite || !registrations.has(registrationSiteKey(call.filePath, call.requestSite)),
   );
 }
 

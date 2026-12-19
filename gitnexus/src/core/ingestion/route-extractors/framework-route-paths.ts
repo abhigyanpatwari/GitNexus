@@ -1,5 +1,6 @@
 import type { LanguageProvider } from '../language-provider.js';
 import { resolveFrameworkRouteFacts } from './framework-route-resolver.js';
+import { registrationSiteKey } from './request-site.js';
 import { normalizeExtractedRoutePath } from './route-path.js';
 import type {
   FrameworkImportResolver,
@@ -136,7 +137,7 @@ export function resolveFrameworkRoutePaths(
   if (registrationSites) {
     for (const { route } of resolved.registrations) {
       const site = route.frameworkCall?.methodSite;
-      if (site) registrationSites.add(`${route.filePath}:${site}`);
+      if (site) registrationSites.add(registrationSiteKey(route.filePath, site));
     }
   }
   return composeFrameworkRoutePaths(resolved);
