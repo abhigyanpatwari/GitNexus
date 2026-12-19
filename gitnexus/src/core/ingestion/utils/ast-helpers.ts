@@ -1104,7 +1104,13 @@ export const findEnclosingClassInfo = (
     // enum constant, and every C# `object_creation_expression`), so the
     // walk continues unchanged for those — including on to
     // `enum_declaration`, which sits in CLASS_CONTAINER_TYPES below.
-    if (isJavaAnonymousBodyNode(current) || JAVA_ANON_HOST_TYPES.has(current.type)) {
+    // The synthetic body owns its members. The declaration's own name
+    // still belongs to the surrounding type.
+    if (
+      JAVA_ANON_HOST_TYPES.has(current.type) ||
+      (isJavaAnonymousBodyNode(current) &&
+        current.childForFieldName?.('name')?.startIndex !== node.startIndex)
+    ) {
       const identity = synthesizeJavaTypeIdentity(current);
       if (identity !== undefined) {
         return {

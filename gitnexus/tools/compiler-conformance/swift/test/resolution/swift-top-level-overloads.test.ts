@@ -3,6 +3,7 @@ import {
   describe,
   expect,
   FIXTURES,
+  getRelationships,
   it,
   useFixture,
   useProject,
@@ -80,6 +81,52 @@ func useSwift() -> Int {
     expect(callsFrom('Function:s.swift:f#2~Int,Int')).toEqual([
       'Function:s.swift:swiftHelperTwo#0',
     ]);
+  });
+});
+
+describe('Swift uppercase call targets', () => {
+  const result = useFixture('swift-uppercase-callees', {
+    'Main.swift': `func useLocal() { 𐐀act() }
+func useSibling() { 𐐀other() }
+func useType() { _ = 𐐀Model() }
+func useFrom() { 𐐀choose(from: 1) }
+func useTo() { 𐐀choose(to: 1) }
+#if true
+func 𐐀act() {}
+#endif
+class 𐐀Model {}
+`,
+    'Sibling.swift': `func 𐐀other() {}
+func 𐐀choose(from value: Int) { first() }
+func 𐐀choose(to value: Int) { second() }
+func first() {}
+func second() {}
+`,
+  });
+
+  it('resolves uppercase free functions and keeps nominal initializers', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((edge) =>
+      ['useLocal', 'useSibling', 'useType'].includes(edge.source),
+    );
+    calls.sort((a, b) => a.source.localeCompare(b.source));
+    expect(calls.map((edge) => [edge.source, edge.rel.targetId])).toEqual([
+      ['useLocal', 'Function:Main.swift:𐐀act#0'],
+      ['useSibling', 'Function:Sibling.swift:𐐀other#0'],
+      ['useType', 'Class:Main.swift:𐐀Model'],
+    ]);
+  });
+
+  it('preserves argument labels for uppercase overloads in another file', () => {
+    const calls = getRelationships(result(), 'CALLS');
+    const chosen = (source: string) => {
+      const targets = calls.filter((edge) => edge.source === source);
+      expect(targets).toHaveLength(1);
+      return calls
+        .filter((edge) => edge.rel.sourceId === targets[0].rel.targetId)
+        .map((edge) => edge.target);
+    };
+    expect(chosen('useFrom')).toEqual(['first']);
+    expect(chosen('useTo')).toEqual(['second']);
   });
 });
 

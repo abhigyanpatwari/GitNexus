@@ -191,6 +191,21 @@ export function swiftArgumentNames(
   return labelsByIndex.get(indexes)?.get(filePath)?.argumentNamesByPosition?.[positionKey(range)];
 }
 
+/**
+ * External argument labels of a declaration, one per parameter, with `_` as
+ * an empty string (see `swiftExternalParameterLabel`). `undefined` when the
+ * declaration has no parameters or its labels were not captured.
+ */
+export function swiftParameterLabels(
+  indexes: ScopeResolutionIndexes,
+  def: SymbolDefinition,
+): readonly string[] | undefined {
+  if (!def.declarationRange) return undefined;
+  return labelsByIndex.get(indexes)?.get(def.filePath)?.parametersByPosition[
+    positionKey(def.declarationRange)
+  ];
+}
+
 export function swiftSpecializedTypes(indexes: ScopeResolutionIndexes, def: SymbolDefinition) {
   if (!def.declarationRange) return undefined;
   return labelsByIndex.get(indexes)?.get(def.filePath)?.specializedTypesByPosition?.[

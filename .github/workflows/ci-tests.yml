@@ -36,6 +36,8 @@ jobs:
           - { provider: objective-c, label: Objective-C }
           - { provider: javascript, label: JavaScript }
           - { provider: php, label: PHP }
+          - { provider: ruby, label: Ruby }
+          - { provider: r, label: R }
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -86,6 +88,18 @@ jobs:
       - name: Select the installed PHP CLI
         if: matrix.provider == 'php'
         run: echo "PHP_BIN=$(command -v php)" >> "$GITHUB_ENV"
+      - name: Install Ruby
+        if: matrix.provider == 'ruby'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ruby
+          echo "RUBY_BIN=/usr/bin/ruby" >> "$GITHUB_ENV"
+      - name: Install Rscript
+        if: matrix.provider == 'r'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends r-base-core
+          echo "RSCRIPT_BIN=/usr/bin/Rscript" >> "$GITHUB_ENV"
       - name: Select the installed Go compiler
         if: matrix.provider == 'go'
         run: echo "GO=$(command -v go)" >> "$GITHUB_ENV"
@@ -630,7 +644,7 @@ jobs:
     env:
       GITNEXUS_REQUIRE_FTS: '1'
       # Mirrors .github/scripts/conformance-providers.cjs; a pin test keeps them equal.
-      CONFORMANCE_PROVIDERS: go java typescript python c cpp csharp swift rust kotlin dart objective-c javascript php
+      CONFORMANCE_PROVIDERS: go java typescript python c cpp csharp swift rust kotlin dart objective-c javascript php ruby r
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -800,6 +814,20 @@ jobs:
         with:
           name: php-conformance-coverage
           path: ${{ runner.temp }}/php-conformance-coverage
+      - name: Download Ruby conformance coverage
+        id: ruby-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: ruby-conformance-coverage
+          path: ${{ runner.temp }}/ruby-conformance-coverage
+      - name: Download R conformance coverage
+        id: r-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: r-conformance-coverage
+          path: ${{ runner.temp }}/r-conformance-coverage
       - name: Add compiler conformance to the CLI LCOV report
         id: conformance-lcov
         if: >-
@@ -817,7 +845,9 @@ jobs:
               steps.dart-lcov-download.outcome == 'success' &&
               steps.objective-c-lcov-download.outcome == 'success' &&
               steps.javascript-lcov-download.outcome == 'success' &&
-              steps.php-lcov-download.outcome == 'success' }}
+              steps.php-lcov-download.outcome == 'success' &&
+              steps.ruby-lcov-download.outcome == 'success' &&
+              steps.r-lcov-download.outcome == 'success' }}
         working-directory: gitnexus
         run: |
           test -s coverage/lcov.info

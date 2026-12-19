@@ -38,11 +38,19 @@ Every applicable shape resolves, including the bounded Box/Rc/Arc field case and
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:rust` from a built `gitnexus/` checkout.
+
+The [manifest tests](../../gitnexus/tools/compiler-conformance/rust/test/resolution/incremental-resolution-config.test.ts) compare incremental
+and fresh graphs after changing only `Cargo.toml` (#4686). A renamed dependency,
+path change, workspace dependency or library path can redirect a call in an
+unchanged source file. The [callable tests](../../gitnexus/tools/compiler-conformance/rust/test/resolution/callable-value-flow.test.ts) also check that a unit enum
+variant cannot supply a function target.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/rust/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/rust/scope-resolver.ts).
-- [rust-pointer-expansion-dispatch.test.ts](../../gitnexus/test/integration/rust-pointer-expansion-dispatch.test.ts).
-- [rust-pointer-opaque-dispatch.test.ts](../../gitnexus/test/integration/rust-pointer-opaque-dispatch.test.ts).
-- [rust-qualified-factory-boundaries.test.ts](../../gitnexus/test/integration/rust-qualified-factory-boundaries.test.ts).
+- [pointer-expansion-dispatch.ts](../../gitnexus/tools/compiler-conformance/rust/product/pointer-expansion-dispatch.ts).
+- [pointer-opaque-dispatch.ts](../../gitnexus/tools/compiler-conformance/rust/product/pointer-opaque-dispatch.ts).
+- [qualified-factory-boundaries.ts](../../gitnexus/tools/compiler-conformance/rust/product/qualified-factory-boundaries.ts).
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) and
 [current roadmap](../../type-resolution-roadmap.md#current-backlog).

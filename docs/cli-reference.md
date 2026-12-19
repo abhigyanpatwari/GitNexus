@@ -238,6 +238,10 @@ Notes:
 | --- | --- | --- | --- |
 | `GITNEXUS_DISK_SCOPE_INDEX` | Unset or blank (automatic) | Any language that builds a PDG can spill lexical scopes to a backing store at 70% or more of the V8 heap limit. Full-scope debug output and resolved-file callbacks keep scopes resident in automatic mode. `1`, `true`, or `yes` forces disk storage. Other nonblank values, including `0`, keep scopes resident. | Use `0` to avoid shard I/O or `1` to explicitly select disk-backed resolution. |
 
+| Property dispatch variable | Default | Effect | When to tune |
+| --- | --- | --- | --- |
+| `GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY` | Unlimited | A positive safe integer limits candidate pairs per property key. Each eligible member call counts its distinct registered targets, including assignments to that receiver. If the total exceeds the limit, the whole key loses its synthesized `CALLS`. Direct calls and registration `USES` remain. Warnings report dropped keys and pair counts. Invalid or unset values leave only the existing fan-out cap. | Use `GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY=8192 gitnexus analyze --index-only` when limiting dispatch expansion is worth incomplete call coverage. Changing or removing the effective limit rebuilds the graph and preserves valid parse caches. While enabled, source edits recheck all source rows and rewrite only changed rows. |
+
 | HTTP embedding variable | Default | Effect | When to tune |
 | --- | --- | --- | --- |
 | `GITNEXUS_EMBEDDING_CONCURRENCY` | `4` | Concurrent provider requests, integer `1`–`64`. HTTP providers only; local models and injected providers stay at `1`. A window holds at most 256 rows, so with the default sub-batch size of 8, values above 32 cannot increase concurrency. Byte limits may reduce the window further. | Set `1` for strictly serial or rate-limited endpoints, or set `GITNEXUS_EMBEDDING_MIN_INTERVAL_MS` to pace request starts. Concurrent retries can exhaust their attempt budget on an endpoint returning `429` even when serial requests succeed. |

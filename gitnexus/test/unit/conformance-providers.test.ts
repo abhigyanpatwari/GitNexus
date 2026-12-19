@@ -67,7 +67,7 @@ it('matches the compiler-conformance matrix to the provider list', () => {
 
 it('runs each compiler once and selects its own SDK', () => {
   const ids = conformance.strategy?.matrix?.include?.map(({ provider }) => provider) ?? [];
-  expect(ids).toEqual(expect.arrayContaining(['kotlin', 'dart', 'objective-c']));
+  expect(ids).toEqual(expect.arrayContaining(['kotlin', 'dart', 'objective-c', 'ruby', 'r']));
   expect(new Set(ids).size).toBe(ids.length);
 
   const java = conformance.steps.find((step) => step.uses?.startsWith('actions/setup-java@'));
@@ -82,6 +82,15 @@ it('runs each compiler once and selects its own SDK', () => {
   }
   const objc = conformance.steps.find((step) => step.if === "matrix.provider == 'objective-c'");
   expect(objc?.run).toContain('libclang');
+  for (const [id, dependency, variable, executable] of [
+    ['ruby', 'ruby', 'RUBY_BIN', 'ruby'],
+    ['r', 'r-base-core', 'RSCRIPT_BIN', 'Rscript'],
+  ]) {
+    const setup = conformance.steps.find((step) => step.if === `matrix.provider == '${id}'`);
+    expect(setup?.run).toContain(`--no-install-recommends ${dependency}`);
+    expect(setup?.run).toContain(`${variable}=/usr/bin/${executable}`);
+    expect(setup?.run).toContain('GITHUB_ENV');
+  }
 });
 
 it('downloads each provider coverage artifact in the coverage job', () => {

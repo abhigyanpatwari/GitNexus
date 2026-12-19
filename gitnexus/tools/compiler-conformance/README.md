@@ -66,6 +66,8 @@ Providers that launch a compiler use the `compilerPath` helper in [toolchain.mjs
 | TypeScript | The CLI comes from the same installed `typescript` package as the compiler API. |
 | JavaScript | The installed TypeScript compiler runs with `allowJs`, `checkJs` and `strict` enabled. |
 | PHP | `PHP_BIN` or `php` on `PATH` (PHP CLI 8.2 or newer) |
+| Ruby | `RUBY_BIN` or `ruby` on `PATH` (Ruby 3.2 or newer) |
+| R | `RSCRIPT_BIN` or `Rscript` on `PATH` (R 4.3 or newer) |
 | Python | `PYTHON_BIN` or `python3` |
 | Go | `GO` or `go` |
 | Rust | `RUSTC_BIN` or `rustc`, and `CARGO` or `cargo` |
@@ -76,14 +78,24 @@ Providers that launch a compiler use the `compilerPath` helper in [toolchain.mjs
 | Dart | Dart SDK 3.10.7 on `PATH`. The reporter locks `analyzer` to 8.4.1. |
 | Objective-C | `clang` on `PATH` and the matching libclang headers and library under the same LLVM prefix |
 
-Use an absolute path for a trusted installation outside the checkout. Go, Rust, PHP and Python also accept an executable name on `PATH`. Automatic lookup skips relative directories, `node_modules` and, on Unix, world-writable tool directories and executables. Explicit paths allow hosted SDKs with permissive file modes. Both lookup modes check the launcher and its resolved symlink target and preserve the requested driver name, which matters for `clang++`, `swiftc` and Rustup. Run `node --test tools/compiler-conformance/toolchain.test.mjs` from `gitnexus/` to verify selection without installing every compiler.
+Use an absolute path for a trusted installation outside the checkout. Go, Rust, PHP, Ruby, R and Python also accept an executable name on `PATH`. Automatic lookup skips relative directories, `node_modules` and, on Unix, world-writable tool directories and executables. Explicit paths allow hosted SDKs with permissive file modes. Both lookup modes check the launcher and its resolved symlink target and preserve the requested driver name, which matters for `clang++`, `swiftc` and Rustup. Run `node --test tools/compiler-conformance/toolchain.test.mjs` from `gitnexus/` to verify selection without installing every compiler.
+
+## Adding a provider
+
+Keep compiler flags, runtime startup options, diagnostic rules and source coordinates in the provider. Register the driver in [toolchain.mjs](toolchain.mjs) and choose the parts of the harness it needs.
+
+- [The native runner](native/runner.mjs) reads the fixture manifest, compares reports and runs resolution tests. Supply a `report(project)` callback for a compiler invocation per project or a `build(directory)` callback that returns a reporter for the suite. The runner removes the temporary build directory even if compilation or comparison fails.
+- [The LLVM helper](native/llvm.mjs) reads a JSON syntax tree and the original source bytes. Clang and Swift each supply their own diagnostic parser.
+- [The TypeScript helper](native/typescript.mjs) collects compiler diagnostics and formats source ranges for TypeScript and JavaScript with `checkJs`. Each provider decides which diagnostics explain a rejected call.
+- [The dispatch helper](native/dispatch.mjs) compares calls observed by a runtime on fixed, checked-in examples. Ruby and R each own the trace script and the rules for locating declarations and calls.
+- [The Node test runner](test-runner.mjs) runs selected product and resolution files and checks that each actually ran tests. Pass a fixed list to `productFiles` for platform jobs. A full run discovers all product and provider tests.
 
 ## Resolution suites
 
 Build the CLI with `npm run build` from `gitnexus/`, then run `npm run test:conformance:<provider>`. Each command owns its compiler comparisons and its GitNexus resolution regressions. Compiler comparisons establish which declaration the compiler selects. The accompanying graph tests check evidence such as emitted edges, refusal reasons, worker parity and incremental results.
 
 - Add a compiler-comparable project to the provider's fixture manifest. Keep diagnostics and ambiguous or invalid calls explicit.
-- For C, C++, C#, Swift, Rust, Go, TypeScript, JavaScript, PHP, Kotlin, Dart and Objective-C, put graph regressions in `tools/compiler-conformance/<provider>/test/resolution/*.test.ts`. The [shared runner](check-resolution.mjs) discovers them on a full provider run and checks that every file executes tests. Use [the fixture helpers](support/fixtures.ts) to run the built CLI. Java uses [its resolution runner](java/check-resolution.mjs) and Python uses [its product checks](python/check-products.mjs).
+- For C, C++, C#, Swift, Rust, Go, TypeScript, JavaScript, PHP, Ruby, R, Kotlin, Dart and Objective-C, put graph regressions in `tools/compiler-conformance/<provider>/test/resolution/*.test.ts`. The [shared runner](check-resolution.mjs) discovers them on a full provider run and checks that every file executes tests. Use [the fixture helpers](support/fixtures.ts) to run the built CLI. Java uses [its resolution runner](java/check-resolution.mjs) and Python uses [its product checks](python/check-products.mjs).
 - For a cross-language matrix, share the assertions under `test/helpers/` and register each provider's rows once in its own job. Keep rows for languages without a compiler job in Vitest. Independent API, storage and framework integration tests can still use application files.
 
 To run one graph suite during development and then check fixture ownership, use these commands from `gitnexus/`.
@@ -249,6 +261,19 @@ Add a `javascript-*` folder under [compiler-conformance](../../test/fixtures/com
 Run `npm run test:conformance:php` with PHP CLI 8.2 or newer. The runner checks [Dispatch.php](../../test/fixtures/compiler-conformance/php-dispatch/Dispatch.php) with `php -n -l`. PHP determines the selected implementation at runtime. The [reporter](php/report.php) loads only this checked-in program under `php -n`, records calls with `debug_backtrace`, and uses reflection to locate the caller and the declaring method. It also records the engine error for the rejected chain. GitNexus independently indexes the fixture with the bundled worker. The comparison checks declaration locations, call ranges, edges and the unresolved receiver.
 
 When extending the dispatch fixture, call `observe()` inside each measured method. Keep a single chain of zero-argument calls per line and each method name unique within the chain so the reporter can recover columns from the trace. Update the [manifest](php/fixtures.json) and the fixed driver in `php/report.php` together. For graph-only cases such as Symfony service aliases, add a [resolution test](php/test/resolution/) instead.
+
+## Ruby and R fixtures
+
+Run either command from a built `gitnexus/` checkout. Each launches only its own interpreter and then runs its resolution suites.
+
+| Command | What the runtime observes |
+| --- | --- |
+| `npm run test:conformance:ruby` | [TracePoint](ruby/report.rb) identifies the defining class of each method invoked by [dispatch.rb](../../test/fixtures/compiler-conformance/ruby-dispatch/dispatch.rb), including overrides and inherited methods. |
+| `npm run test:conformance:r` | [Rscript](r/report.R) reads source references from the entered closure, caller and call expression in [dispatch.R](../../test/fixtures/compiler-conformance/r-dispatch/dispatch.R). A nested function and the top-level function share a name. |
+
+Only these two fixed programs execute. The other projects are static inputs. The [comparison](native/dispatch.mjs) checks each call's source range and target, the published caller and callee pairs, and the declarations, including an unused same-name definition. It compares observed calls on this input. An unexecuted branch supplies no evidence of a rejected call.
+
+When extending either fixture, keep one zero-argument call per line and put each declaration on its own line. In R, call `observe()` inside each measured function and keep source references enabled. Update the [Ruby](ruby/fixtures.json) or [R](r/fixtures.json) manifest with the selected names, call sites and distinct edge count. For graph-only regressions, add a [Ruby](ruby/test/resolution/) or [R](r/test/resolution/) test.
 
 ## Go fixtures
 

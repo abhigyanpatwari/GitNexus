@@ -920,6 +920,21 @@
       }
     ]
   },
+  "inline/callable-copy": {
+    "entry": "import main",
+    "sites": 2,
+    "edges": 2
+  },
+  "inline/callable-nested-block": {
+    "entry": "from main import entry\nentry(True)",
+    "sites": 1,
+    "edges": 1
+  },
+  "inline/callable-source-spans": {
+    "entry": "from main import caller, Service\ncaller(Service())",
+    "sites": 1,
+    "edges": 1
+  },
   "inline/classmethod-alias": {
     "driver": "inline-classmethod-alias.py",
     "sites": 2,
