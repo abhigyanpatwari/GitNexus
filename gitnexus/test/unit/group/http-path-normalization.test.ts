@@ -12,12 +12,13 @@ describe('normalizeHttpPath', () => {
     expect(normalizeHttpPath('')).toBe('/');
   });
 
-  it('handles long interior slash runs within a generous time budget', () => {
-    const input = `/api/${'/'.repeat(200_000)}x`;
+  it('preserves a long interior slash run while trimming the trailing run', () => {
+    const expected = `/api/${'/'.repeat(200_000)}x`;
+    const input = expected + '/'.repeat(100_000);
     const start = performance.now();
-    expect(normalizeHttpPath(input)).toBe(input);
-    // A quadratic trailing-slash scan takes seconds for this input; linear
-    // normalization takes milliseconds. Leave ample room for a loaded CI host.
+    expect(normalizeHttpPath(input)).toBe(expected);
+    // The old end-anchored regex retried at every slash before the x.
+    // Leave ample room for a loaded CI host.
     expect(performance.now() - start).toBeLessThan(3_000);
   }, 30_000);
 });

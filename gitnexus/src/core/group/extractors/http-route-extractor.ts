@@ -365,7 +365,7 @@ function resolveFileSymbolByNameUnique(
 export function normalizeHttpPath(p: string): string {
   let s = p.trim().split('?')[0].toLowerCase();
   let end = s.length;
-  while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
+  while (end > 0 && s[end - 1] === '/') end--;
   s = s.slice(0, end);
   s = s.replace(/:\w+/g, '{param}');
   s = s.replace(/\{[^}]+\}/g, '{param}');

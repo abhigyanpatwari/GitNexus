@@ -105,6 +105,8 @@ describe('FETCHES consumer attribution (#3644)', () => {
     const routes = new Map([
       ['/users/me', ['GET /users/me']],
       ['/users/:id', ['GET /users/:id']],
+      // A catch-all path converter must not tie with a single-segment parameter.
+      ['/users/{full_path:path}', ['GET /users/{full_path:path}']],
       ['/api/[...slug]', ['/api/[...slug]']],
       ['/api/users/:id', ['GET /api/users/:id']],
       ['/pages/[id]', ['/pages/[id]']],

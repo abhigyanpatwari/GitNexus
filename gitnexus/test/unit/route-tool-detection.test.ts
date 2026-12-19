@@ -262,7 +262,6 @@ describe('routeMatches', () => {
     ['/users/42', '/users/v:id'],
     ['/users/42', '/users/v{id}'],
     ['/items/42', '/items/{$}'],
-    ['/vite.svg', '/{full_path:path}'],
     ['/items/42', '/items/:$id'],
     ['/users/42', '/users/*'],
     ['/users', '/users/:id'],

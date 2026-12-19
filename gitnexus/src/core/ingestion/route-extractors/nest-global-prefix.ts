@@ -243,6 +243,7 @@ function indexControllers(files: readonly NestFile[]) {
 
 /** Where an application serves its controllers, as far as its facts prove it. */
 function mountOf({ globalPrefix, versioning }: NestApplicationFacts): Mount {
+  // For a version-only bootstrap, boundMount supplies { prefix: '', exclude: [] }.
   if (!globalPrefix) return null;
   return versioning ? { ...globalPrefix, versioning } : globalPrefix;
 }
