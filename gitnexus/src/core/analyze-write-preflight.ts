@@ -485,7 +485,7 @@ function environmentReasons(
     processDetection: existingMeta.processDetection,
     processGraphGeneration: existingMeta.processGraphGeneration,
     graphGeneration: existingMeta.graphGeneration,
-    analysisInProgress: existingMeta.incrementalInProgress !== undefined,
+    analysisInProgress: Boolean(existingMeta.incrementalInProgress),
   });
   if (
     processCoverage.status === 'unknown' ||

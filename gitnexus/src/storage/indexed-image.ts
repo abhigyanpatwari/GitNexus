@@ -58,12 +58,57 @@ export interface IndexedImages {
    * translated into HEAD's line space.
    */
   preImage: Map<FileDiff, DiffHunk[]>;
+  /** Staged destinations whose unstaged hunks map to an indexed HEAD path. */
+  stagedRenameSources: Map<string, string>;
   /**
    * Indexed files whose recorded hash matches neither side (a third revision,
    * a branch switch without re-analyzing) or could not be checked. Neither
    * side's ranges fit their graph rows, so no verdict on them can be trusted.
    */
   neither: FileDiff[];
+}
+
+interface StagedRename {
+  source: string;
+  headBlob: string;
+  stagedBlob: string;
+}
+
+/** An unstaged diff alone cannot name the source of a rename already in Git's index. */
+async function readStagedRenames(cwd: string): Promise<Map<string, StagedRename>> {
+  const renames = new Map<string, StagedRename>();
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      [
+        'diff',
+        '--cached',
+        '--no-ext-diff',
+        '--find-renames',
+        '--diff-filter=R',
+        '--raw',
+        '--no-abbrev',
+        '-z',
+        '--',
+      ],
+      { cwd, maxBuffer: 16 * 1024 * 1024, timeout: 30_000, windowsHide: true },
+    );
+    // Each raw rename record has three NUL-delimited fields, even for paths
+    // containing spaces, tabs or newlines. Keep both blob IDs for range mapping.
+    const fields = stdout.split('\0');
+    for (let i = 0; i + 2 < fields.length; i += 3) {
+      const header = /^:\d+ \d+ ([0-9a-f]+) ([0-9a-f]+) R\d+$/.exec(fields[i]);
+      if (!header) continue;
+      renames.set(fields[i + 2], {
+        source: fields[i + 1],
+        headBlob: header[1],
+        stagedBlob: header[2],
+      });
+    }
+  } catch {
+    // No verified aliases. Leave unindexed destinations to the unmapped-file check.
+  }
+  return renames;
 }
 
 /**
@@ -90,20 +135,37 @@ export async function classifyIndexedImages(
     Object.hasOwn(fileHashes, filePath) && typeof fileHashes[filePath] === 'string'
       ? fileHashes[filePath]
       : undefined;
-  const result: IndexedImages = { preImage: new Map(), neither: [] };
-  const candidates: { file: FileDiff; hunks: DiffHunk[]; oldBlob: string; newBlob: string }[] = [];
+  const result: IndexedImages = {
+    preImage: new Map(),
+    stagedRenameSources: new Map(),
+    neither: [],
+  };
+  const candidates: {
+    file: FileDiff;
+    hunks: DiffHunk[];
+    oldBlob: string;
+    newBlob: string;
+    rename?: StagedRename;
+  }[] = [];
+  let renames: Map<string, StagedRename> | undefined;
   for (const file of files) {
     const { hunks, oldBlob, newBlob } = preImages.get(file) ?? {};
     if (!hunks || !oldBlob || !newBlob || file.hunks.length === 0) continue;
     if (NULL_BLOB.test(oldBlob) || NULL_BLOB.test(newBlob)) continue;
-    const oldPath = file.oldFilePath ?? file.filePath;
-    if (recorded(file.filePath) === undefined && recorded(oldPath) === undefined) continue;
-    candidates.push({ file, hunks, oldBlob, newBlob });
+    let rename: StagedRename | undefined;
+    const indexedNew = recorded(file.filePath);
+    if (scope === 'unstaged' && !file.oldFilePath && indexedNew === undefined) {
+      renames ??= await readStagedRenames(cwd);
+      rename = renames.get(file.filePath);
+    }
+    const original = rename?.source ?? file.oldFilePath ?? file.filePath;
+    if (indexedNew === undefined && recorded(original) === undefined) continue;
+    candidates.push({ file, hunks, oldBlob, newBlob, rename });
   }
 
   const sides = await mapConcurrent(
     candidates,
-    async ({ file, hunks, oldBlob, newBlob }): Promise<'post' | 'neither' | DiffHunk[]> => {
+    async ({ file, hunks, oldBlob, newBlob, rename }): Promise<'post' | 'neither' | DiffHunk[]> => {
       const indexedNew = recorded(file.filePath);
       if (indexedNew !== undefined) {
         const newHash =
@@ -112,29 +174,30 @@ export async function classifyIndexedImages(
             : await computeFileHash(path.join(cwd, file.filePath));
         if (newHash === indexedNew) return 'post';
       }
-      const oldPath = file.oldFilePath ?? file.filePath;
+      const oldPath = rename?.source ?? file.oldFilePath ?? file.filePath;
       const indexedOld = recorded(oldPath);
       if (indexedOld === undefined) return 'neither';
-      if ((await hashCheckedOutBlob(cwd, oldBlob, oldPath)) === indexedOld) return hunks;
-      // Analyze, stage part of the work, keep editing: the unstaged diff's old
-      // side is the staged blob, but the index still holds HEAD. Carry the
-      // ranges back through the staged diff into HEAD's line space.
-      if (
-        scope === 'unstaged' &&
-        (await hashCheckedOutBlob(cwd, `HEAD:${oldPath}`, oldPath)) === indexedOld
-      ) {
-        const staged = await stagedHunkHeaders(cwd, oldPath);
-        if (staged) return hunks.map((hunk) => stagedRangeToHead(hunk, staged));
-      }
-      return 'neither';
+      // The staging area may have changed since the unstaged diff was read.
+      if (rename && !rename.stagedBlob.startsWith(oldBlob)) return 'neither';
+      if (!rename && (await hashCheckedOutBlob(cwd, oldBlob, oldPath)) === indexedOld) return hunks;
+      // Git compares unstaged edits to the staged blob. If GitNexus indexed
+      // HEAD, carry those ranges back through the staged diff at the old path.
+      if (scope !== 'unstaged') return 'neither';
+      const headBlob = rename?.headBlob ?? `HEAD:${oldPath}`;
+      if ((await hashCheckedOutBlob(cwd, headBlob, oldPath)) !== indexedOld) return 'neither';
+      if (rename?.stagedBlob === headBlob) return hunks;
+      const staged = await stagedHunkHeaders(cwd, oldPath, rename);
+      return staged ? hunks.map((hunk) => stagedRangeToHead(hunk, staged)) : 'neither';
     },
     { concurrency: HASH_CONCURRENCY },
   );
 
-  candidates.forEach(({ file }, i) => {
+  candidates.forEach(({ file, rename }, i) => {
     const side = sides[i] ?? 'neither';
-    if (Array.isArray(side)) result.preImage.set(file, side);
-    else if (side === 'neither') result.neither.push(file);
+    if (Array.isArray(side)) {
+      result.preImage.set(file, side);
+      if (rename) result.stagedRenameSources.set(file.filePath, rename.source);
+    } else if (side === 'neither') result.neither.push(file);
   });
   return result;
 }
@@ -150,15 +213,22 @@ export interface HunkHeader {
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
 /** The `HEAD`-to-index hunks of one file, in order. `null` when git fails. */
-async function stagedHunkHeaders(cwd: string, filePath: string): Promise<HunkHeader[] | null> {
+async function stagedHunkHeaders(
+  cwd: string,
+  filePath: string,
+  rename?: StagedRename,
+): Promise<HunkHeader[] | null> {
   try {
+    // A single-path diff would see a staged rename as a deletion or addition.
+    const range = rename
+      ? [rename.headBlob, rename.stagedBlob, '--']
+      : ['--cached', '--', filePath];
     const { stdout } = await execFileAsync(
       'git',
       [
         // The path is a file name, not a pattern (`:` magic, `*` globs).
         '--literal-pathspecs',
         'diff',
-        '--cached',
         // Match the unstaged diff so a CRLF conversion does not widen its hunks.
         '--ignore-cr-at-eol',
         '--no-ext-diff',
@@ -166,8 +236,7 @@ async function stagedHunkHeaders(cwd: string, filePath: string): Promise<HunkHea
         '--color=never',
         '--inter-hunk-context=0',
         '-U0',
-        '--',
-        filePath,
+        ...range,
       ],
       { cwd, maxBuffer: 256 * 1024 * 1024, timeout: 30_000, windowsHide: true },
     );

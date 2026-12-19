@@ -55,6 +55,7 @@ vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => {
 
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { listRegisteredRepos, type RegistryEntry } from '../../src/storage/repo-manager.js';
+import type { RepoMeta } from '../../src/storage/repo-meta.js';
 import {
   coalesceHunks,
   coalesceHunksByPath,
@@ -167,6 +168,7 @@ function writeProcessCoverageMeta(
     calleesDropped: number;
     processesDropped: number;
   },
+  incrementalInProgress?: boolean | RepoMeta['incrementalInProgress'],
 ): void {
   const generation = 'a'.repeat(32);
   writeFileSync(
@@ -175,6 +177,7 @@ function writeProcessCoverageMeta(
       repoPath: repoDir,
       lastCommit: 'abc1234',
       indexedAt: '2026-08-11T00:00:00Z',
+      incrementalInProgress,
       processDetection: {
         maxProcesses: null,
         maxProcessBranching: 4,
@@ -229,6 +232,22 @@ describe('process coverage in detect_changes', () => {
     });
     expect(result.partial).toBeUndefined();
     expect(result.truncated).toBeUndefined();
+  });
+
+  it.each([
+    [false, { status: 'complete' }],
+    [true, { status: 'unknown', reason: 'analysis-in-progress' }],
+    [
+      { startedAt: 1, toWriteCount: 0 },
+      { status: 'unknown', reason: 'analysis-in-progress' },
+    ],
+  ] as const)('checks coverage with incrementalInProgress set to %j', async (marker, expected) => {
+    const repoDir = makeRepo(['code.py'], 1);
+    writeProcessCoverageMeta(repoDir, zeroTruncation, marker);
+    registerRepo(repoDir);
+
+    const result = await runDetectChanges('all');
+    expect(result.process_coverage).toMatchObject(expected);
   });
 
   it('returns actual counters and ceilings as incomplete process coverage', async () => {

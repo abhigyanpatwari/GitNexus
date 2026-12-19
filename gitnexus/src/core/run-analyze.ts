@@ -3039,7 +3039,7 @@ async function runFullAnalysisInner(
     processDetection: existingMeta?.processDetection,
     processGraphGeneration: existingMeta?.processGraphGeneration,
     graphGeneration: existingMeta?.graphGeneration,
-    analysisInProgress: existingMeta?.incrementalInProgress !== undefined,
+    analysisInProgress: Boolean(existingMeta?.incrementalInProgress),
   });
   const processDetectionMismatch =
     processCoverage.status === 'unknown' ||

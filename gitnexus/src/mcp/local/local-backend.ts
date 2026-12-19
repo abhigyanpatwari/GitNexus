@@ -95,8 +95,6 @@ import {
   getCanonicalRepoRoot,
   getGitRoot,
   listUntrackedPaths,
-  type DiffHunk,
-  type FileDiff,
 } from '../../storage/git.js';
 import { realpathSync } from 'fs';
 import { parseGrepQuery, GREP_TIME_BUDGET_MS } from '../../server/grep-params.js';
@@ -7269,6 +7267,10 @@ export class LocalBackend {
   ): Promise<any> {
     const selection = resolveDetectChangesScope(params.scope, params.base_ref);
     if ('error' in selection) return selection;
+    // Pool initialization hides metadata during an in-place write. Keep the
+    // marker so we can explain why coverage is unavailable, but read the
+    // coverage itself only from the snapshot bound to the opened graph.
+    const analysisInProgress = Boolean((await this.readToolMetadata(repo))?.incrementalInProgress);
     await this.ensureInitialized(repo);
 
     const processMeta = await this.readToolMetadata(repo);
@@ -7276,7 +7278,7 @@ export class LocalBackend {
       processDetection: processMeta?.processDetection,
       processGraphGeneration: processMeta?.processGraphGeneration,
       graphGeneration: processMeta?.graphGeneration,
-      analysisInProgress: processMeta?.incrementalInProgress !== undefined,
+      analysisInProgress,
     });
     const process_coverage =
       coverageStatus.status === 'unknown'
@@ -7422,16 +7424,16 @@ export class LocalBackend {
     const fileHashes = await loadIndexedFileHashes(repo.lbugPath);
     const indexedImages = fileHashes
       ? await classifyIndexedImages(diffCwd, selection.scope, fileHashes, fileDiffs, preImages)
-      : { preImage: new Map<FileDiff, DiffHunk[]>(), neither: [] };
+      : undefined;
     // An index that holds neither side (analyzed at a third revision) fits no
     // ranges: either side's lines would name a wrong, real symbol. Leave such a
     // file out of range mapping and withhold the verdict; other files still map.
-    const unmatched = new Set(indexedImages.neither);
+    const unmatched = new Set(indexedImages?.neither);
     if (unmatched.size > 0) queryDegraded = true;
     const rangeDiffs = fileDiffs
       .filter((fileDiff) => !unmatched.has(fileDiff))
       .map((fileDiff) => {
-        const hunks = indexedImages.preImage.get(fileDiff);
+        const hunks = indexedImages?.preImage.get(fileDiff);
         return hunks ? { ...fileDiff, hunks } : fileDiff;
       });
 
@@ -7447,11 +7449,17 @@ export class LocalBackend {
         : { failed: false };
     const checkersByPath = new Map<string, CallCompatibilityProvider>();
     const renamedSourcePaths = new Map<string, string>();
-    for (const { filePath, oldFilePath } of fileDiffs) {
+    for (const file of fileDiffs) {
+      const { filePath } = file;
+      const stagedSource = indexedImages?.stagedRenameSources.get(filePath);
+      const oldFilePath = stagedSource ?? file.oldFilePath;
       const provider = getQueryProviderForFile(filePath);
       if (provider?.callCompatibility) checkersByPath.set(filePath, provider.callCompatibility);
       const hunks = hunksByPath.get(filePath);
       if (hunks && oldFilePath) {
+        // Only the original path has a verified graph image. A suffix match
+        // on the staged destination could pick up an unrelated sibling.
+        if (stagedSource) hunksByPath.delete(filePath);
         if (!provider || provider !== getQueryProviderForFile(oldFilePath)) continue;
         renamedSourcePaths.set(oldFilePath, filePath);
         if (!hunksByPath.has(oldFilePath)) hunksByPath.set(oldFilePath, hunks);

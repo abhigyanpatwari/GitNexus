@@ -121,6 +121,53 @@ describe('classifyIndexedImages', () => {
     });
   });
 
+  it('uses the verified original path for an unstaged edit after a staged rename', async () => {
+    const dir = tempDirs.dir();
+    initRepo(dir);
+    execFileSync('git', ['config', 'diff.renames', 'false'], { cwd: dir });
+    writeFileSync(path.join(dir, 'old name.ts'), BEFORE);
+    commitAll(dir, 'init');
+    execFileSync('git', ['mv', 'old name.ts', 'new name.ts'], { cwd: dir });
+    writeFileSync(path.join(dir, 'new name.ts'), AFTER);
+
+    expect(await classify(dir, 'unstaged', { 'old name.ts': sha256(BEFORE) })).toEqual({
+      pre: ['new name.ts'],
+      neither: [],
+    });
+    expect(await classify(dir, 'unstaged', { 'old name.ts': sha256('stale') })).toEqual({
+      pre: [],
+      neither: ['new name.ts'],
+    });
+    // A graph built after the rename already knows the destination.
+    expect(await classify(dir, 'unstaged', { 'new name.ts': sha256(AFTER) })).toEqual({
+      pre: [],
+      neither: [],
+    });
+  });
+
+  it('withholds the mapping if the staged rename changes after the unstaged diff', async () => {
+    const dir = tempDirs.dir();
+    initRepo(dir);
+    writeFileSync(path.join(dir, 'old.ts'), BEFORE);
+    commitAll(dir, 'init');
+    execFileSync('git', ['mv', 'old.ts', 'new.ts'], { cwd: dir });
+    writeFileSync(path.join(dir, 'new.ts'), AFTER);
+    const diff = execFileSync('git', diffArgsFor('unstaged'), { cwd: dir, encoding: 'utf-8' });
+    const { files, preImages } = parseDiffWithPreImage(diff);
+    execFileSync('git', ['add', 'new.ts'], { cwd: dir });
+
+    const result = await classifyIndexedImages(
+      dir,
+      'unstaged',
+      { 'old.ts': sha256(BEFORE) },
+      files,
+      preImages,
+    );
+    expect(result.neither).toEqual(files);
+    expect(result.stagedRenameSources.size).toBe(0);
+    expect(result.preImage.size).toBe(0);
+  });
+
   it('compares the staged blob, not the working tree, for staged scope', async () => {
     const dir = editedRepo();
     execFileSync('git', ['add', 'f.ts'], { cwd: dir });
