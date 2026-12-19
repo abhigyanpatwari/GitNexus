@@ -207,8 +207,10 @@ export function validateGroupImpactParams(params: Record<string, unknown>):
   const direction = parseDirection(params.direction);
   if (!direction) return { ok: false, error: 'direction must be upstream or downstream' };
 
-  let maxDepth = typeof params.maxDepth === 'number' && params.maxDepth > 0 ? params.maxDepth : 3;
-  if (maxDepth > 32) maxDepth = 32;
+  const maxDepth =
+    typeof params.maxDepth === 'number' && Number.isInteger(params.maxDepth) && params.maxDepth > 0
+      ? Math.min(params.maxDepth, 32)
+      : 3;
 
   const { depth: crossDepth, warning: crossDepthWarning } = clampCrossDepth(params.crossDepth);
 
