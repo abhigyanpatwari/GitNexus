@@ -840,6 +840,7 @@ describe('direct CLI tool commands', () => {
         summary: { changed_files: 0, changed_count: 0, affected_count: 0, risk_level: 'LOW' },
         changed_symbols: [],
         affected_processes: [],
+        process_coverage: { status: 'complete' },
       });
       const { detectChangesCommand, traceCommand } = await import('../../src/cli/tool.js');
       await detectChangesCommand({ stalePolicy: 'error' });

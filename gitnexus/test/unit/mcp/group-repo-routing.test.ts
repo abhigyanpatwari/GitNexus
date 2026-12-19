@@ -80,6 +80,7 @@ repos:
 `,
     );
     vi.stubEnv('GITNEXUS_HOME', tmpDir);
+    lbugMocks.getLbugDbIdentity.mockReturnValue(null);
     groupSpyQuery = vi
       .spyOn(GroupService.prototype, 'groupQuery')
       .mockResolvedValue({ via: 'query' });
@@ -97,6 +98,7 @@ repos:
 
   afterEach(() => {
     vi.unstubAllEnvs();
+    lbugMocks.getLbugDbIdentity.mockReturnValue(null);
     vi.restoreAllMocks();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -129,7 +131,7 @@ repos:
     groupSpyContext.mockRestore();
     groupSpyQuery.mockRestore();
     const backend = new LocalBackend();
-    vi.spyOn(backend, 'resolveRepo').mockImplementation(async (name) => member(name!));
+    vi.spyOn(backend, 'resolveRepo').mockImplementation(async (name) => member(name ?? ''));
     const reads = backend as unknown as {
       context(repo: MemberHandle): Promise<unknown>;
       query(repo: MemberHandle): Promise<unknown>;
@@ -174,7 +176,7 @@ repos:
       ensureInitialized(repo: MemberHandle): Promise<void>;
     };
     vi.spyOn(local, 'refreshRepos').mockResolvedValue(undefined);
-    vi.spyOn(backend, 'resolveRepo').mockImplementation(async (name) => member(name!));
+    vi.spyOn(backend, 'resolveRepo').mockImplementation(async (name) => member(name ?? ''));
     local.repos.set(neighbor.id, neighbor);
     vi.spyOn(local, 'ensureInitialized').mockImplementation(async (repo) => {
       repo.poolIdentity = null;
@@ -209,7 +211,7 @@ repos:
       _runImpactBFS(repo: MemberHandle): Promise<unknown>;
     };
     vi.spyOn(local, 'refreshRepos').mockResolvedValue(undefined);
-    vi.spyOn(backend, 'resolveRepo').mockImplementation(async (name) => member(name!));
+    vi.spyOn(backend, 'resolveRepo').mockImplementation(async (name) => member(name ?? ''));
     local.repos.set(neighbor.id, neighbor);
     const opened = { ino: 1, mtimeMs: 1, size: 1 } as NonNullable<MemberHandle['poolIdentity']>;
     const republished = { ...opened, ino: 2 };
@@ -237,7 +239,6 @@ repos:
       { repo: '@g1', target: 'fn', direction: 'upstream' },
       { onIndexRead },
     );
-    lbugMocks.getLbugDbIdentity.mockReturnValue(null);
     expect(local._runImpactBFS).toHaveBeenCalledOnce();
     expect(onIndexRead).not.toHaveBeenCalled();
   });
