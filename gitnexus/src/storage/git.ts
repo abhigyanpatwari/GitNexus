@@ -1,3 +1,4 @@
+import { patchCoordinates } from '@mattbusel/throng-review/coordinates';
 import { execFileSync, execSync, spawnSync } from 'child_process';
 import {
   accessSync,
@@ -979,6 +980,7 @@ export interface DiffHunkParseResult {
 
 /** {@link DiffHunkParseResult} plus each parsed file's old side. */
 export interface DiffParseWithPreImage extends DiffHunkParseResult {
+  patches: Map<FileDiff, string>;
   preImages: Map<FileDiff, FileDiffPreImage>;
 }
 
@@ -1202,12 +1204,50 @@ export function parseDiffWithPreImage(diffOutput: string): DiffParseWithPreImage
     inHunk: false,
     currentFileDeleted: false,
   };
-  for (const line of diffOutput.split('\n')) applyDiffLine(state, line);
+  // Keep each patch paired with its decoded path. Only unmapped sources need
+  // a row scan, and the raw text must never be included in the tool result.
+  const patches = new Map<FileDiff, string>();
+  for (const patch of diffOutput.split(/(?<=\n)(?=diff --git )/)) {
+    for (const line of patch.split('\n')) applyDiffLine(state, line);
+    if (state.current) patches.set(state.current, patch);
+  }
   return {
+    patches,
     files: state.files,
     unparsedGitHeaders: state.unparsedGitHeaders,
     preImages: state.preImages,
   };
+}
+
+export interface UnmappedLocation {
+  filePath: string;
+  oldFilePath?: string;
+  firstAddedLine?: number;
+  firstRemovedLine?: number;
+}
+
+/** Actual rows, not deletion anchors, insertion gaps or context from hunk ranges. */
+export function unmappedLocations(
+  files: string[],
+  patches: Map<FileDiff, string>,
+): UnmappedLocation[] {
+  const preview = new Set(files.slice(0, 10));
+  const locations: UnmappedLocation[] = [];
+  for (const [{ filePath, oldFilePath }, patch] of patches) {
+    if (!preview.has(filePath)) continue;
+    const location: UnmappedLocation = { filePath };
+    for (const row of patchCoordinates(patch)) {
+      if (row.type === 'added') location.firstAddedLine ??= row.newLine;
+      if (row.type === 'removed') location.firstRemovedLine ??= row.oldLine;
+      if (location.firstAddedLine && location.firstRemovedLine) break;
+    }
+    if (!location.firstAddedLine && !location.firstRemovedLine) continue;
+    if (oldFilePath && location.firstRemovedLine) location.oldFilePath = oldFilePath;
+    locations.push(location);
+    preview.delete(filePath);
+    if (!preview.size) break;
+  }
+  return locations;
 }
 
 interface DiffParseState {

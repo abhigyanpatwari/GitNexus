@@ -3,7 +3,57 @@ import {
   parseDiffHunks,
   parseDiffHunksResult,
   parseDiffWithPreImage,
+  unmappedLocations,
 } from '../../src/storage/git.js';
+
+describe('unmappedLocations', () => {
+  it('bounds the preview and ignores diff-like text after a carriage return', () => {
+    const paths = Array.from({ length: 12 }, (_, i) => `file${i}.ts`);
+    const { patches, files } = parseDiffWithPreImage(
+      paths
+        .map(
+          (path) =>
+            `diff --git a/${path} b/${path}\n@@ -0,0 +1 @@\n+row\rdiff --git a/fake b/fake\n`,
+        )
+        .join(''),
+    );
+    expect(files.map((file) => file.filePath)).toEqual(paths);
+    expect(unmappedLocations(paths, patches).map((location) => location.filePath)).toEqual(
+      paths.slice(0, 10),
+    );
+  });
+
+  it('skips context, binary files and renames with no edits, and preserves old paths', () => {
+    const { patches } = parseDiffWithPreImage(
+      [
+        'diff --git a/old.ts b/new.ts',
+        'rename from old.ts',
+        'rename to new.ts',
+        '--- a/old.ts',
+        '+++ b/new.ts',
+        '@@ -2,3 +2,3 @@',
+        ' context',
+        '--- old',
+        '+++ new',
+        ' context',
+        'diff --git a/a.ts b/b.ts',
+        'rename from a.ts',
+        'rename to b.ts',
+        'diff --git a/c.ts b/c.ts',
+        'Binary files a/c.ts and b/c.ts differ',
+        'diff --git a/d.ts b/d.ts',
+        '--- /dev/null',
+        '+++ b/d.ts',
+        '@@ -0,0 +1 @@',
+        '+added',
+      ].join('\n'),
+    );
+    expect(unmappedLocations(['new.ts', 'b.ts', 'c.ts', 'd.ts'], patches)).toEqual([
+      { filePath: 'new.ts', oldFilePath: 'old.ts', firstAddedLine: 3, firstRemovedLine: 3 },
+      { filePath: 'd.ts', firstAddedLine: 1 },
+    ]);
+  });
+});
 
 describe('parseDiffHunks', () => {
   it('parses a single file with one hunk', () => {

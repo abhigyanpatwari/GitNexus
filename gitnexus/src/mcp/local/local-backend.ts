@@ -89,6 +89,7 @@ import { isWalCorruptionError, WAL_RECOVERY_SUGGESTION } from '../../core/lbug/l
 // import { isGitRepo, getCurrentCommit, getGitRoot } from '../../storage/git.js';
 import {
   parseDiffWithPreImage,
+  unmappedLocations,
   coalesceHunksByPath,
   hunksOverlapRange,
   findGitRootByDotGit,
@@ -7375,7 +7376,12 @@ export class LocalBackend {
       return { error: `Git diff failed: ${err.message}`, process_coverage };
     }
 
-    const { files: fileDiffs, unparsedGitHeaders, preImages } = parseDiffWithPreImage(diffOutput);
+    const {
+      files: fileDiffs,
+      unparsedGitHeaders,
+      preImages,
+      patches,
+    } = parseDiffWithPreImage(diffOutput);
 
     if (fileDiffs.length === 0) {
       // Git printed a diff but none of it parsed: no `diff --git` / `+++`
@@ -7898,7 +7904,10 @@ export class LocalBackend {
       affected_processes: Array.from(affectedProcesses.values()),
       process_coverage,
       ...(routeConsumers.length && { affected_route_consumers: routeConsumers }),
-      ...(unmappedFiles.length > 0 && { unmapped_files: unmappedFiles }),
+      ...(unmappedFiles.length > 0 && {
+        unmapped_files: unmappedFiles,
+        unmapped_locations: unmappedLocations(unmappedFiles, patches),
+      }),
       ...(untracked.sources?.length && {
         omitted_untracked_sources: untracked.sources,
         omitted_untracked_sources_count: untracked.total,
