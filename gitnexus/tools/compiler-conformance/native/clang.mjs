@@ -21,7 +21,10 @@ function callee(node) {
 // System headers such as <type_traits> also contain definitions. Only
 // fixture files can contribute callers or linkage targets.
 function isProjectDefinition(node, source, state) {
-  return state.positions.has(source) && node.inner?.some((child) => child.kind === 'CompoundStmt');
+  return (
+    state.positions.has(source) &&
+    node.inner?.some((child) => child.kind === 'CompoundStmt' || child.kind === 'CXXTryStmt')
+  );
 }
 
 // Clang prints a file name only when it changes. Use its source offsets

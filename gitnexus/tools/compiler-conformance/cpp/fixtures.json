@@ -1,9 +1,20 @@
 [
   {
     "project": "cpp-constraint-order",
-    "families": ["pick", "cross", "nested", "away", "adlpick", "enabled", "variable"],
-    "sites": 11,
-    "edges": 9,
+    "families": [
+      "pick",
+      "cross",
+      "nested",
+      "away",
+      "adlpick",
+      "enabled",
+      "variable",
+      "defaulted",
+      "visible",
+      "alternative"
+    ],
+    "sites": 14,
+    "edges": 12,
     "diagnostics": ["ambiguous", "ambiguous"]
   },
   {
@@ -113,7 +124,7 @@
   {
     "project": "cpp-shadowed-vector",
     "families": ["save"],
-    "sites": 3,
-    "edges": 3
+    "sites": 5,
+    "edges": 5
   }
 ]

@@ -1,5 +1,5 @@
-import type { ConfigCase } from '../../../../../test/helpers/incremental-resolution.js';
-import { checkConfigChanges } from '../../../support/incremental.js';
+import { it } from '../../../support/fixtures.js';
+import { checkConfigChanges, type ConfigCase } from '../../../support/incremental.js';
 
 function composerCase(kind: 'tracked' | 'ignored' | 'oversized' | 'untracked'): ConfigCase {
   const manifest = (directory: string) =>
@@ -30,9 +30,11 @@ function composerCase(kind: 'tracked' | 'ignored' | 'oversized' | 'untracked'): 
   };
 }
 
-checkConfigChanges([
+const cases: ConfigCase[] = [
   composerCase('tracked'),
   composerCase('ignored'),
   composerCase('oversized'),
   composerCase('untracked'),
-]);
+];
+
+it.each(cases)('$name matches a cold rebuild', checkConfigChanges, 180_000);

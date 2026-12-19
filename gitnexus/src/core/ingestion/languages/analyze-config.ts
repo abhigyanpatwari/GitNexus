@@ -8,10 +8,28 @@ export const providerAnalyzeConfig = {
   goHandlerWrappers: { target: 'routeHandlerWrappers', kind: 'string-array' },
 } as const;
 
-/** Resolution settings that may be read outside the source scan. Keep these
- * descriptors lazy so reading CLI options never initializes a resolver. A
- * language family shares the same loader and effective settings. */
-export const resolutionInputReaders = [
+/** The no-op probe uses the same source inventory as the workspace pass. */
+export interface ResolutionInputScan {
+  readonly files: readonly string[];
+  readonly providers: readonly SupportedLanguages[];
+}
+
+export interface ResolutionInputReader {
+  readonly providers: readonly SupportedLanguages[];
+  read(
+    root: string,
+    loaded?: unknown,
+    scan?: ResolutionInputScan,
+  ): Promise<{
+    readonly configFiles: readonly string[];
+    readonly settings: Iterable<unknown>;
+    /** Extend the family snapshot only for providers consuming extra settings. */
+    readonly settingsFor?: (provider: SupportedLanguages) => Iterable<unknown>;
+  }>;
+}
+
+/** Load one snapshot per language family without initializing resolvers at CLI startup. */
+export const resolutionInputReaders: readonly ResolutionInputReader[] = [
   {
     providers: [SupportedLanguages.C, SupportedLanguages.CPlusPlus],
     async read(root: string, loaded?: unknown) {
@@ -25,9 +43,9 @@ export const resolutionInputReaders = [
       SupportedLanguages.TypeScript,
       SupportedLanguages.Vue,
     ],
-    async read(root: string, loaded?: unknown) {
+    async read(root, loaded, scan) {
       const { readJsResolutionInputs } = await import('./typescript/resolution-config-files.js');
-      return readJsResolutionInputs(root, loaded);
+      return readJsResolutionInputs(root, loaded, scan);
     },
   },
   {
@@ -37,4 +55,4 @@ export const resolutionInputReaders = [
       return readPhpResolutionInputs(root, loaded);
     },
   },
-] as const;
+];

@@ -27,9 +27,17 @@ and no same-named call to a different owner. WRONG-TARGET records incorrect edge
 | `decoratedFieldType`    | RESOLVES       | `this.repo?.save();`                    |
 
 Dart preserves `List<T>` through parameter, field, local and return bindings. The
-index step selects `T` for the SDK list. When a local `List<T>` declares a
-simple `operator [](int)`, the result comes from that declaration instead
-(#4461). Qualified and nullable operator result types remain unresolved.
+index step selects `T` for the SDK list. For a workspace `List<T>`, the
+resolver checks that the operator's `int` parameter names the SDK type
+in the library that declared the operator (#4461). A library and its parts
+share declarations when `part` and `part of` agree by URI or library name.
+The [part fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/with_part.dart)
+selects `PartAddress.save` from the operator in `custom_list.dart`.
+A same-named class in an unrelated library leaves the SDK list intact.
+A null-aware index
+(`items?[0]`) or a null check on `items` preserves the declared result.
+Unguarded nullable receivers and qualified or nullable operator result
+types remain unresolved.
 A null assertion preserves the owner, and explicit method
 type arguments leave the number of value arguments unchanged. See the
 [analyzer comparisons](../../gitnexus/tools/compiler-conformance/dart/fixtures.json)

@@ -1,4 +1,5 @@
-import { checkConfigChanges } from '../../../support/incremental.js';
+import { it } from '../../../support/fixtures.js';
+import { checkConfigChanges, type ConfigCase } from '../../../support/incremental.js';
 
 const project = (reference = '') => `<Project Sdk="Microsoft.NET.Sdk">
 <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
@@ -12,7 +13,7 @@ const client = (version: string) =>
 const ticket = (ns: string) =>
   `namespace ${ns} { public class Ticket { public Ticket(int id) {} } }\n`;
 
-checkConfigChanges([
+const cases: ConfigCase[] = [
   {
     name: 'aliased ProjectReference',
     files: {
@@ -44,4 +45,6 @@ checkConfigChanges([
     before: ['Constructor:App/Legacy.cs:Ticket.Ticket#1'],
     after: [],
   },
-]);
+];
+
+it.each(cases)('$name matches a cold rebuild', checkConfigChanges, 180_000);

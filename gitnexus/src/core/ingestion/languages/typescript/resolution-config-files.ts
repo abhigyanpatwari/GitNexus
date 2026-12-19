@@ -7,6 +7,10 @@
  * project reference, can have any name: `jsResolutionConfigFilesRead` lists the
  * files the loader actually followed.
  */
+import { SupportedLanguages } from 'gitnexus-shared';
+import type { ResolutionInputScan } from '../analyze-config.js';
+import { keyedSettings } from '../resolution-settings.js';
+import { loadNuxtAutoImports, type NuxtAutoImportConfig } from './nuxt-auto-imports.js';
 import { loadTsconfigIndex, tsconfigResolutionSettings, type TsconfigIndex } from './tsconfig.js';
 import {
   loadNodeWorkspacePackages,
@@ -35,6 +39,7 @@ export async function jsResolutionConfigFilesRead(repoPath: string): Promise<rea
 interface JsResolutionInputs {
   readonly tsconfigs: TsconfigIndex | null;
   readonly nodeWorkspacePackages: NodeWorkspacePackages | null;
+  readonly nuxtAutoImports?: NuxtAutoImportConfig | null;
 }
 
 /** Source entries include choices made by Vite configuration files.
@@ -46,13 +51,38 @@ function* jsSettings({ tsconfigs, nodeWorkspacePackages }: JsResolutionInputs) {
   }
 }
 
-export async function readJsResolutionInputs(repoPath: string, loaded?: unknown) {
-  const config =
+/** Only the script providers bind module formats. The TypeScript resolver
+ * additionally binds client and server calls from separate Nuxt namespaces. */
+function* scriptSettings(config: JsResolutionInputs, provider: SupportedLanguages) {
+  if (provider === SupportedLanguages.Vue) return;
+  yield* keyedSettings('module', config.nodeWorkspacePackages?.packageModules);
+  yield* keyedSettings('express', config.nodeWorkspacePackages?.expressDirs);
+  if (provider !== SupportedLanguages.TypeScript) return;
+  yield* keyedSettings('client', config.nuxtAutoImports?.clientByLocalName);
+  yield* keyedSettings('server', config.nuxtAutoImports?.serverByLocalName);
+}
+
+export async function readJsResolutionInputs(
+  repoPath: string,
+  loaded?: unknown,
+  scan?: ResolutionInputScan,
+) {
+  const config: JsResolutionInputs =
     loaded === undefined
       ? {
           tsconfigs: await loadTsconfigIndex(repoPath),
-          nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, { fresh: true }),
+          nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, {
+            fresh: true,
+            filePaths: scan?.files,
+          }),
+          nuxtAutoImports: scan?.providers.includes(SupportedLanguages.TypeScript)
+            ? await loadNuxtAutoImports(repoPath)
+            : null,
         }
       : (loaded as JsResolutionInputs);
-  return { configFiles: config.tsconfigs?.configFiles ?? [], settings: jsSettings(config) };
+  return {
+    configFiles: config.tsconfigs?.configFiles ?? [],
+    settings: jsSettings(config),
+    settingsFor: (id: SupportedLanguages) => scriptSettings(config, id),
+  };
 }

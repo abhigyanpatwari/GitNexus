@@ -308,9 +308,7 @@ function buildQualifiedNsMemberIndex(parsedFiles: readonly ParsedFile[]): Qualif
   return { rootsByReceiver, membersByReceiver: new Map(), ownerScopeByDefId };
 }
 
-/** Bucket a namespace scope's own callable `ownedDefs` by member simple name.
- *  No descent: inline children are separate nodes reached by the walk. */
-function bucketOwnMembers(scope: NsScope): ReadonlyMap<string, readonly SymbolDefinition[]> {
+function ownNamespaceCallables(scope: NsScope) {
   let members: Map<string, SymbolDefinition[]> | undefined;
   for (const def of scope.ownedDefs) {
     if (!isOverloadableCallable(def.type)) continue;
@@ -323,9 +321,14 @@ function bucketOwnMembers(scope: NsScope): ReadonlyMap<string, readonly SymbolDe
     }
     arr.push(def);
   }
-  // A definition with a body can own its symbol in a nested Function
-  // scope. Use the namespace's local bindings for template overload sets.
-  // Keep ordinary prototype lookup unchanged, including header factories.
+  return members;
+}
+
+/** A definition with a body can own its symbol in a nested Function scope.
+ * Consult local bindings only for template overloads, leaving ordinary
+ * prototype lookup (including header factories) alone. */
+function bucketOwnMembers(scope: NsScope): ReadonlyMap<string, readonly SymbolDefinition[]> {
+  let members = ownNamespaceCallables(scope);
   for (const [name, bindings] of scope.bindings ?? []) {
     if (!bindings.some((b) => b.origin === 'local' && b.def.templateConstraints)) continue;
     const overloads = new Map(members?.get(name)?.map((def) => [def.nodeId, def]));

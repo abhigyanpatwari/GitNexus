@@ -1,12 +1,12 @@
 import { checkConfigChanges } from '../support/incremental.js';
 
-/** The same include-path edit must invalidate both C-family providers. */
 export function checkCompileFlags(language: 'c' | 'cpp') {
   const header = language === 'c' ? 'helper.h' : 'helper.hpp';
   const main = 'main.' + language;
-  checkConfigChanges(
-    [false, true].map((sameHead) => ({
-      name: `${sameHead ? 'ignored' : 'tracked'} compile_flags.txt include search path`,
+  return (mode: 'tracked' | 'ignored') => {
+    const sameHead = mode === 'ignored';
+    return checkConfigChanges({
+      name: `${mode} compile_flags.txt include search path`,
       sameHead,
       files: {
         ...(sameHead && { '.gitignore': 'compile_flags.txt\n' }),
@@ -16,10 +16,10 @@ export function checkCompileFlags(language: 'c' | 'cpp') {
         [main]: `#include <${header}>\nint run(void) { return work(); }\n`,
       },
       edit: { 'compile_flags.txt': '-IlibB\n' },
-      relation: 'IMPORTS' as const,
+      relation: 'IMPORTS',
       caller: 'File:' + main,
       before: ['File:libA/' + header],
       after: ['File:libB/' + header],
-    })),
-  );
+    });
+  };
 }

@@ -414,6 +414,24 @@ describe('C++ constraint ordering', () => {
     }
   });
 
+  it('classifies long by its integral base without guessing its width', () => {
+    const payload = requiredConstraints(`
+      template<class X> concept Integral = std::is_integral_v<X>;
+      template<class T> requires Integral<T> int consume(T);
+    `);
+    const shape: ParameterTypeClass = {
+      base: 'int',
+      typeIdentity: 'long',
+      indirection: 'value',
+      pointerDepth: 0,
+      cv: 'none',
+    };
+    expect(verdictFor(payload, 'long', shape)).toBe('compatible');
+    expect(verdictFor(payload, 'long', { ...shape, indirection: 'pointer', pointerDepth: 1 })).toBe(
+      'incompatible',
+    );
+  });
+
   it('preserves precise widths and declines target-dependent layouts', () => {
     const payload = requiredConstraints(`
       template<class X> concept Small = sizeof(X) <= 0x4;

@@ -1,4 +1,5 @@
-import { checkConfigChanges } from '../../../support/incremental.js';
+import { it } from '../../../support/fixtures.js';
+import { checkConfigChanges, type ConfigCase } from '../../../support/incremental.js';
 
 const manifest = (path: string) => `// swift-tools-version:5.9
 import PackageDescription
@@ -8,7 +9,7 @@ let package = Package(name: "Example", targets: [
 ])
 `;
 
-checkConfigChanges([
+const cases: ConfigCase[] = [
   {
     name: 'Package.swift target directory',
     files: {
@@ -23,4 +24,6 @@ checkConfigChanges([
     before: ['File:libA/Helper.swift'],
     after: ['File:libB/Helper.swift'],
   },
-]);
+];
+
+it.each(cases)('$name matches a cold rebuild', checkConfigChanges, 180_000);

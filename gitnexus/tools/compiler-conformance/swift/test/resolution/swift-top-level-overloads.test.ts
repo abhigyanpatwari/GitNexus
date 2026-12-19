@@ -202,7 +202,7 @@ func unprovenAlias() -> Alias { choose(by: 0) }
     expect(calls.filter((edge) => edge.sourceId === 'Function:main.swift:ambiguous#0')).toEqual([]);
   });
 
-  it('uses only a result type written directly on the call or its enclosing function', () => {
+  it('uses the expected type of a direct return or typed local initializer, excluding nested calls', () => {
     const calls = getRelationships(result(), 'CALLS').filter((call) =>
       ['choose', 'mixed', 'make', 'select'].includes(call.target),
     );

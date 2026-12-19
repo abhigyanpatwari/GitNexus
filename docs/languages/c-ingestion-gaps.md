@@ -43,6 +43,8 @@ The [configuration tests](../../gitnexus/tools/compiler-conformance/c/test/resol
 exercise a `compile_flags.txt` search-path edit with two same-named headers.
 An unchanged `#include` must follow the new directory in both the incremental
 and rebuilt graph, even when Git ignores the flags file (#4544).
+Directory traversal order does not affect the snapshot. Reordering the
+search paths within one translation unit still triggers a refresh.
 
 The [function pointer tests](../../gitnexus/tools/compiler-conformance/c/test/resolution/callable-value-flow.test.ts) follow copies and pointer-to-pointer loads.
 A cross-file call must reach the definition behind the prototype and exclude

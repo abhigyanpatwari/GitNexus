@@ -1,4 +1,5 @@
-import { checkConfigChanges } from '../../../support/incremental.js';
+import { it } from '../../../support/fixtures.js';
+import { checkConfigChanges, type ConfigCase } from '../../../support/incremental.js';
 
 const gem = (directory: string, version: number) => ({
   [directory + '/client.gemspec']: `Gem::Specification.new do |s|
@@ -18,7 +19,7 @@ end
 `,
 });
 
-checkConfigChanges([
+const cases: ConfigCase[] = [
   {
     name: 'Gemfile path dependency',
     files: {
@@ -33,4 +34,6 @@ checkConfigChanges([
     before: ['Method:libA/lib/client.rb:Client.work#0'],
     after: ['Method:libB/lib/client.rb:Client.work#0'],
   },
-]);
+];
+
+it.each(cases)('$name matches a cold rebuild', checkConfigChanges, 180_000);

@@ -310,7 +310,7 @@ export function markGuardedDartIndex(
 /** Only an unqualified List can shadow dart:core's List. */
 export function dartIndexedTypeName(spelling: string): string | undefined {
   const match = listType.exec(spelling);
-  return match && !match[1] && !spelling.endsWith('?') ? 'List' : undefined;
+  return match && !match[1] ? 'List' : undefined;
 }
 
 export function dartElementTypeOf(
@@ -325,6 +325,11 @@ export function dartElementTypeOf(
   if (!list && !dartIndexedTypeName(containerType)) return;
   const at = via.declarationContext?.useSite.atRange;
   const guards = at && guardedDartIndexSites.get(at);
+  // A nullable receiver needs a guard even when a workspace operator
+  // supplies the result and the fold ignores the SDK element spelling.
+  const checkedList = via.selectedMember ? guards?.container : guards?.precedingContainers;
+  if (via.declarationContext && containerType.endsWith('?') && !checkedList)
+    return via.rejectOperand?.();
   if (invalidIndexOperand(via, !!via.selectedMember && guards?.key)) return via.rejectOperand?.();
   if (list) return listElement(list, via, guards);
 }
@@ -355,11 +360,9 @@ function listElement(
   via: IndexRoute,
   guards?: DartIndexGuards,
 ): string | undefined {
-  const checkedList = via.selectedMember ? guards?.container : guards?.precedingContainers;
   const element = /^List<(.+)>\??$/.exec(containerType)?.[1];
   if (!element || element === 'dynamic' || element === 'void') return;
-  if (containerType.endsWith('?') && !checkedList) {
-    if (via.declarationContext) return via.rejectOperand?.();
+  if (containerType.endsWith('?') && !via.declarationContext) {
     // A nested-list lookahead has no use site. Keep the result nullable
     // until the actual subscript can supply its own guard.
     return element.endsWith('?') ? element : element + '?';

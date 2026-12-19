@@ -49,10 +49,12 @@ The analyzer compares effective search paths even when Git ignores the
 flags file or the compilation database lives under `build/`.
 
 The [shadowed vector fixture](../../gitnexus/test/fixtures/compiler-conformance/cpp-shadowed-vector/)
-checks a workspace `vector<User>` whose `operator[]` returns `Address` (#4461).
+checks a workspace `vector<User>` whose `constexpr operator[]` returns `Address` (#4461).
 Lookup starts where the container type was written. An exact subscript can
-return a known class or one of the template arguments. Private operators,
-specializations and keys with unknown types may leave the receiver unresolved.
+return a known class or one of the template arguments. Built-in `int`
+offsets such as `i + 1` retain the exact key when `i` is a direct function
+parameter. Private operators, specializations and keys with unknown types
+may leave the receiver unresolved.
 The [operand tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/collection-index-operands.test.ts)
 also check member reads and `using std::vector`.
 
@@ -69,13 +71,17 @@ checks the conservative ordering rule from #1897 for free functions,
 argument-dependent lookup, qualified calls and member templates. For otherwise equivalent
 parameter shapes, one combination of named concepts must strictly imply
 every alternative. The [ordering tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-constrained-overloads.test.ts)
-cover conjunction, disjunction and incomparable candidates. Dependent defaults
+cover conjunction, disjunction and incomparable candidates. A defaulted type
+parameter can participate when the arguments deduce it. Dependent defaults
 and simple, type, compound and nested requirements retain their identity.
 Before ordering, a false concept can rule out a declaration. The provider
 recognizes preceding unary concepts in enclosing scopes defined by a boolean literal,
 a known standard type trait or a direct comparison of `sizeof(T)` with an
-integer. Deducing `T` from `T&` or `T*` retains the scalar width. The size of
+integer. An inner declaration after the use leaves the outer concept visible.
+Deducing `T` from `T&` or `T*` retains the scalar width. The size of
 `long`, a pointer or a class remains undecided and cannot break a tie.
+For `Small<T> || Integral<T>`, a proven integral trait suffices even when
+the size of `T` is unknown.
 For a single by-value parameter `T`, deduction drops references and top-level
 `const` and `volatile`. A parameter `T&` preserves the qualifiers. The
 [trait fixture](../../gitnexus/test/fixtures/compiler-conformance/cpp-deduced-traits/Traits.cpp)

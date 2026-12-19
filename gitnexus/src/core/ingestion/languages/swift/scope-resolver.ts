@@ -865,17 +865,14 @@ function resolveAcrossSwiftLevels(
       }
     }
   }
-  // An arity-only fallback can select an arbitrary result overload even
-  // inside the nominal body. Keep that tie here, just as in an extension.
-  if (
-    overloadSet.length === nearest.length &&
-    !answersNearest &&
-    !nearest.some(
+  function hasResultOnlyTie() {
+    return nearest.some(
       (def) =>
         def.returnType !== nearest[0].returnType &&
         sameSwiftParameterTypes(indexes, nearest[0], def),
-    )
-  )
+    );
+  }
+  if (overloadSet.length === nearest.length && !answersNearest && !hasResultOnlyTie())
     return undefined;
   const candidates = narrowOverloadCandidates(overloadSet, site.arity, site.argumentTypes, {
     argumentTypeClasses: site.argumentTypeClasses,

@@ -329,6 +329,15 @@ const startKey = (node: SyntaxNode): string =>
 const endKey = (node: SyntaxNode): string =>
   swiftPositionKey(node.endPosition.row + 1, node.endPosition.column);
 
+function callRangeKey(node: SyntaxNode): string {
+  return swiftRangeKey({
+    startLine: node.startPosition.row + 1,
+    startCol: node.startPosition.column,
+    endLine: node.endPosition.row + 1,
+    endCol: node.endPosition.column,
+  });
+}
+
 const spaced = (text: string): string => text.replace(/\s+/g, ' ');
 
 /** The written text of the children after `token`, spacing normalized. */
@@ -454,6 +463,21 @@ function withBindings(
     ...(region === undefined ? {} : { region: region.range }),
     ...(call.in === undefined ? {} : { in: call.in }),
   };
+}
+
+function writtenParameters(signature: Signature) {
+  if (!signature.parameters.length && !signature.result) return;
+  const names: string[] = [];
+  const types: string[] = [];
+  for (const parameter of signature.parameters) {
+    const name = parameter.childForFieldName('name');
+    // The grammar places the default initializer beside the parameter.
+    const type = textAfter(parameter, ':');
+    if (name === null || name.isMissing || type === undefined) return;
+    names.push(canonicalName(name.text));
+    types.push(type);
+  }
+  return { names, types };
 }
 
 /** A `weak` variable holds an Optional, whatever its initializer builds. */
@@ -835,8 +859,7 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
   };
 
   function expectResult(expression: SyntaxNode | null | undefined, result: string) {
-    if (expression?.type === 'call_expression')
-      expectedResults[`${startKey(expression)}-${endKey(expression)}`] = result;
+    if (expression?.type === 'call_expression') expectedResults[callRangeKey(expression)] = result;
   }
 
   // Inspect just the immediate body. Do not propagate its result into a
@@ -862,18 +885,8 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     parent: string,
     signature: Signature,
   ): void => {
-    if (signature.parameters.length === 0 && !signature.result) return;
-    const parameterNames: string[] = [];
-    const types: string[] = [];
-    for (const parameter of signature.parameters) {
-      const name = parameter.childForFieldName('name');
-      // The grammar places the default initializer beside the parameter.
-      // Its expression is outside this node, even for a nested call.
-      const type = textAfter(parameter, ':');
-      if (name === null || name.isMissing || type === undefined) return;
-      parameterNames.push(canonicalName(name.text));
-      types.push(type);
-    }
+    const parameters = writtenParameters(signature);
+    if (!parameters) return;
     const member = TYPE_BODIES.has(parent) && frame?.kind === 'type';
     const modifiers = signature.modifiers?.namedChildren ?? [];
     const opaque =
@@ -889,8 +902,7 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
       (child) => child.type === 'mutation_modifier' && child.text === 'mutating',
     );
     declarations[startKey(node)] = {
-      names: parameterNames,
-      types,
+      ...parameters,
       result: signature.result,
       ...(member && frame.name !== undefined ? { owner: frame.name } : {}),
       ...(frame?.context === undefined ? {} : { in: frame.context }),
@@ -1063,12 +1075,7 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     if (call !== undefined)
       pending.push({
         ...call,
-        key: swiftRangeKey({
-          startLine: node.startPosition.row + 1,
-          startCol: node.startPosition.column,
-          endLine: node.endPosition.row + 1,
-          endCol: node.endPosition.column,
-        }),
+        key: callRangeKey(node),
         ...(frame?.context === undefined ? {} : { in: frame.context }),
         ...(region === undefined ? {} : { region }),
       });
@@ -1180,10 +1187,13 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     types[depth] = type;
   } while (advance());
 
-  // A freestanding macro in a body may declare a local that any call
-  // there reaches before the declarations the facts see.
-  const calls: Record<string, SwiftCallFact> = {};
-  if (!localMacros) for (const call of pending) calls[call.key] = withBindings(call);
+  function boundCalls() {
+    const calls: Record<string, SwiftCallFact> = {};
+    // A freestanding macro can introduce a shadowing local.
+    if (localMacros) return calls;
+    for (const call of pending) calls[call.key] = withBindings(call);
+    return calls;
+  }
   const byType = ([a]: readonly [string, unknown], [b]: readonly [string, unknown]): number =>
     compareCodeUnits(a, b);
   return {
@@ -1208,7 +1218,7 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
     ...(Object.keys(expectedResults).length > 0 ? { expectedResults } : {}),
     values,
     shadows,
-    calls,
+    calls: boundCalls(),
     nodes: incomplete ? {} : graphSuffixes(bodyMethods.values()),
     ...(incomplete ? { incomplete: true as const } : {}),
     ...(macros ? { macros: true as const } : {}),

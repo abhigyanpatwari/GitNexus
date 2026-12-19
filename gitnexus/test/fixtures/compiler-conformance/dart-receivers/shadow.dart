@@ -10,6 +10,14 @@ void shadowed(List<User> users) {
   users[0].save();
 }
 
+void nullAware(List<User>? users) {
+  users?[0].save();
+}
+
+void promoted(List<User>? users) {
+  if (users != null) users[0].save();
+}
+
 void parameter(sdk.List<User> users) {
   users[0].save();
 }

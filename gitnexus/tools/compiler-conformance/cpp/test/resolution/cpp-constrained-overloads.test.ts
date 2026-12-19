@@ -60,7 +60,12 @@ int unreachable(T) { return 2; }
 int checkOnly() { return only(3); }
 int checkBoth() { return both(3); }
 int checkCommon() { return common(3); }
-int checkUnreachable() { return unreachable(3); }`;
+int checkUnreachable() { return unreachable(3); }
+template<class T> concept Integral = std::is_integral_v<T>;
+template<class T> requires Enabled<T> int alternative(T) { return 1; }
+template<class T> requires Enabled<T> && (Small<T> || Integral<T>) int alternative(T) { return 2; }
+int knownTrait(long x) { return alternative(x); }
+int unknownSize(long x) { return sized(x); }`;
 
 describe('C++ associated constraints', () => {
   const fixture = useFixture('cpp-constrained-overloads', { 'choice.cpp': source });
@@ -97,6 +102,14 @@ describe('C++ associated constraints', () => {
       .split('\n')
       .findIndex((line) => line.includes('int common(T) { return 2;'));
     expect(targets('checkCommon', 'common')).toEqual([selected]);
+  });
+
+  it('accepts a proven trait even when the other disjunct depends on ABI width', () => {
+    const selected = source
+      .split('\n')
+      .findIndex((line) => line.includes('int alternative(T) { return 2;'));
+    expect(targets('knownTrait', 'alternative')).toEqual([selected]);
+    expect(targets('unknownSize', 'sized')).toEqual([]);
   });
 
   it('filters only traits supported by the argument evidence', () => {

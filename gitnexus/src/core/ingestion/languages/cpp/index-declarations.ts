@@ -115,7 +115,7 @@ function valueSubscript(member: SyntaxNode, key: string): Subscript | undefined 
       (n) =>
         n.type === 'delete_method_clause' ||
         n.type === 'storage_class_specifier' ||
-        n.type === 'type_qualifier',
+        (n.type === 'type_qualifier' && n.text !== 'constexpr'),
     )
   )
     return;
@@ -431,16 +431,15 @@ function indexTemplateBinding(head: string, via: Route) {
   const context = via.declarationContext;
   if (!context) return;
   const { scope, indexes, position } = context;
-  // Resolve the name where the container was written. An unrelated vector
-  // visible to the caller cannot change the type of a field in a header.
   return lookupNameClaim(scope, head, indexes, { purpose: 'type', position });
 }
 
 /** A blocked external using-declaration (e.g. using std::vector) has no
  * workspace definition. Only a real binding displaces the standard reading. */
 export function shadowsCppIndexContainer(type: string, via: Route): boolean {
-  if (!CPP_STANDARD_INDEX_CONTAINER.test('std::' + type)) return isCppIndexContainerLookalike(type);
-  const claim = indexTemplateBinding(type.slice(0, type.indexOf('<')).trimEnd(), via);
+  const head = CPP_STANDARD_INDEX_CONTAINER.exec('std::' + type)?.[1];
+  if (!head) return isCppIndexContainerLookalike(type);
+  const claim = indexTemplateBinding(head, via);
   return !!claim?.bindings.length || claim?.typeBinding !== undefined;
 }
 
@@ -467,8 +466,9 @@ export function cppIndexSubscripts(name: string, via: Route): readonly Subscript
   const site = templateIndexSite(head, via, indexes);
   const methods = site?.fact.subscripts;
   const parameters = site?.def.typeParameters;
+  if (!methods?.length || !parameters?.length) return;
   const args = typeApplicationArguments(name);
-  if (!methods || !parameters?.length || parameters.length !== args?.length) return;
+  if (parameters.length !== args?.length) return;
   const entries = byWorkspace.get(indexes)?.get(site.fact.name);
   if (entries?.some((entry) => entry.fact.kind === 'specialization')) return;
   const scope = cppClassScopeId(indexes, site.def.nodeId);

@@ -221,8 +221,11 @@ function classifyConstraintArg(
 
 function tokenForArg(ctx: ConstraintContext, argIdx: number): string | undefined {
   const shape = ctx.argumentTypeClasses?.[argIdx];
+  // Calls can retain a width spelling such as "long". Classify it by the
+  // normalized base and keep typeIdentity for equality and sizeof.
   if (shape?.base.startsWith('enum:')) return shape.base;
-  return ctx.argumentTypes?.[argIdx];
+  const token = ctx.argumentTypes?.[argIdx];
+  return token && shape?.base === 'int' && token === shape.typeIdentity ? shape.base : token;
 }
 
 function shapeForTemplateParam(
@@ -271,6 +274,9 @@ export function hasUnknownConceptGuard(
   ctx: ConstraintContext,
 ): boolean {
   const unknown = (expr: ConstraintExpr): boolean => {
+    // A proven alternative makes the other guards irrelevant, even inside
+    // a conjunction with a shared requirement we cannot evaluate.
+    if (expr.kind === 'or' && evaluate(expr, payload, ctx, def) === 'compatible') return false;
     if (expr.kind === 'and' || expr.kind === 'or') return expr.children.some(unknown);
     if (expr.kind !== 'atomic') return false;
     const kind = expr.condition?.kind;
@@ -279,16 +285,14 @@ export function hasUnknownConceptGuard(
   return unknown(payload.expr) || (!!payload.trailingClause && unknown(payload.trailingClause));
 }
 
-/** Normalization excludes unsupported clauses, so an empty leading clause
- * here means a trailing-only constraint. A disjunction can be proven even
- * when one of its branches requires substitution. */
+/** A disjunction can be proven even when one of its branches requires substitution. */
 export function provenCppConstraints(def: SymbolDefinition, ctx: ConstraintContext): boolean {
   const data = def.templateConstraints as CppConstraintPayload;
   if (!data.constraintOrder) return false;
+  const trailingOnly = data.expr.kind === 'unknown';
   const proven = (expr: ConstraintExpr) => evaluate(expr, data, ctx, def) === 'compatible';
   return (
-    (data.expr.kind === 'unknown' || proven(data.expr)) &&
-    (!data.trailingClause || proven(data.trailingClause))
+    (trailingOnly || proven(data.expr)) && (!data.trailingClause || proven(data.trailingClause))
   );
 }
 

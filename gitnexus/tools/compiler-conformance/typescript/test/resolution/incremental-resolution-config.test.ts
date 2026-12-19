@@ -39,6 +39,22 @@ const targets = {
 };
 
 const CASES: ConfigCase[] = [
+  {
+    name: 'Nuxt rewrites the generated auto-import map at unchanged HEAD',
+    files: {
+      '.gitignore': '.gitnexus/\n.nuxt/\n',
+      '.nuxt/imports.d.ts': "export { useThing } from '../libA/work'\n",
+      'libA/work.ts': 'export function useThing() { return 1; }\n',
+      'libB/work.ts': 'export function useThing() { return 2; }\n',
+      'app.ts': 'export function main() { return useThing(); }\n',
+    },
+    edit: { '.nuxt/imports.d.ts': "export { useThing } from '../libB/work'\n" },
+    sameHead: true,
+    importsFrom: 'app.ts',
+    caller: 'File:app.ts',
+    before: ['Function:libA/work.ts:useThing'],
+    after: ['Function:libB/work.ts:useThing'],
+  },
   ...[false, true].map(
     (sameHead): ConfigCase => ({
       name: `installed config base with ${sameHead ? 'unchanged HEAD' : 'a lockfile update'}`,

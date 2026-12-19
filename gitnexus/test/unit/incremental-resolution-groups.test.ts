@@ -15,6 +15,7 @@ import {
   createResolutionInputTracker,
 } from '../../src/core/incremental/resolution-inputs.js';
 import { loadTsconfigIndex } from '../../src/core/ingestion/languages/typescript/tsconfig.js';
+import { loadNuxtAutoImports } from '../../src/core/ingestion/languages/typescript/nuxt-auto-imports.js';
 
 beforeEach(() => {
   vi.stubEnv('GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY', undefined);
@@ -266,6 +267,75 @@ describe('incremental resolution groups', () => {
       expect(
         collectResolutionConfigReadFiles([], files, reordered.reads, reordered.changed),
       ).toEqual(new Set(['main.cpp', 'other.c']));
+    });
+
+    it.each(['directoryScopes', 'translationUnits', 'cmakeLinkHeaders'])(
+      'compares %s by key while preserving the order of include paths',
+      async (key) => {
+        const paths = (dirs: string[]) =>
+          key === 'cmakeLinkHeaders'
+            ? dirs
+            : { headerSearchPaths: dirs, userHeaderSearchPaths: [] };
+        const snapshot = async (files: string[], dirs: string[]) => {
+          const tracker = createResolutionInputTracker('.');
+          await tracker.onResolutionConfig(SupportedLanguages.CPlusPlus, {
+            headers: new Set(),
+            [key]: new Map(files.map((file) => [file, paths(dirs)])),
+          });
+          return tracker.digests[SupportedLanguages.CPlusPlus];
+        };
+        const first = await snapshot(['a', 'b'], ['include', 'other']);
+        expect(first).toBeDefined();
+        expect(await snapshot(['b', 'a'], ['include', 'other'])).toEqual(first);
+        expect(await snapshot(['a', 'b'], ['other', 'include'])).not.toEqual(first);
+      },
+    );
+
+    it('tracks client and server mappings only for the provider that loaded them', async () => {
+      const imports = '.nuxt/imports.d.ts';
+      const root = await makeRepo({
+        [imports]: "export { useThing } from '../lib/work'\n",
+        'lib/work.ts': 'export function useThing() {}',
+        'server/utils/auth.ts': 'export function verify() {}',
+      });
+      const before = await captureResolutionInputs(root, jsFamily);
+      const nuxtAutoImports = await loadNuxtAutoImports(root);
+      await fs.writeFile(
+        path.join(root, imports),
+        "export { useThing as renamed } from '../lib/work'\n",
+      );
+      const tracker = createResolutionInputTracker(root);
+      await tracker.onResolutionConfig(SupportedLanguages.TypeScript, { nuxtAutoImports });
+      expect(tracker.digests).toEqual(before.digests);
+      const renamed = await captureResolutionInputs(root, jsFamily, tracker.digests);
+      expect(renamed.changed).toEqual(new Set([SupportedLanguages.TypeScript]));
+      await fs.writeFile(
+        path.join(root, 'server/utils/auth.ts'),
+        'export function authenticate() {}',
+      );
+      const server = await captureResolutionInputs(root, jsFamily, renamed.digests);
+      expect(server.changed).toEqual(renamed.changed);
+      expect((await captureResolutionInputs(root, jsFamily, server.digests)).changed.size).toBe(0);
+    });
+
+    it('tracks package type overrides and Express versions even for unnamed packages', async () => {
+      const manifest = (type: string, express: string) =>
+        JSON.stringify({ type, dependencies: { express } });
+      const root = await makeRepo({
+        'package.json': '{"type":"module"}',
+        'web/package.json': manifest('commonjs', '^4.18.0'),
+      });
+      const before = await captureResolutionInputs(root, jsFamily);
+      const target = path.join(root, 'web/package.json');
+      await fs.writeFile(target, manifest('module', '^4.18.0'));
+      const module = await captureResolutionInputs(root, jsFamily, before.digests);
+      expect(module.changed).toEqual(
+        new Set([SupportedLanguages.JavaScript, SupportedLanguages.TypeScript]),
+      );
+      await fs.writeFile(target, manifest('module', '^5.0.0'));
+      expect((await captureResolutionInputs(root, jsFamily, module.digests)).changed).toEqual(
+        module.changed,
+      );
     });
 
     it('distinguishes an empty authoritative namespace set from the implicit default', async () => {

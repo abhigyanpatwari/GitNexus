@@ -15,7 +15,7 @@
  * See ARCHITECTURE.md for the full phase dependency diagram.
  */
 
-import type { SupportedLanguages } from 'gitnexus-shared';
+import type { PipelineProgress, SupportedLanguages } from 'gitnexus-shared';
 import { createKnowledgeGraph } from '../graph/graph.js';
 import { createRelationshipIntegrityCollector } from '../graph/relationship-integrity.js';
 import { getProviderForFile } from './languages/index.js';
@@ -23,7 +23,6 @@ import type { KnowledgeGraph } from '../graph/types.js';
 import type { RouteHookConfig } from './language-provider.js';
 import { GLOBAL_NAME_FALLBACK_REASON } from '../graph/edge-reasons.js';
 import { GraphEmitSink, type GraphEmitManifest } from '../lbug/graph-emit-sink.js';
-import { type PipelineProgress } from 'gitnexus-shared';
 import { PipelineResult } from '../../types/pipeline.js';
 import type { runScopeResolution } from './scope-resolution/pipeline/run.js';
 import {

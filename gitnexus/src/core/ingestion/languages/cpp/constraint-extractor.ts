@@ -38,7 +38,16 @@ export type ConstraintExpr =
   | { readonly kind: 'and'; readonly children: readonly ConstraintExpr[] }
   | { readonly kind: 'or'; readonly children: readonly ConstraintExpr[] }
   | { readonly kind: 'not'; readonly child: ConstraintExpr }
-  | { readonly kind: 'unknown' };
+  | {
+      readonly kind: 'unknown';
+      /** Substitution-dependent syntax distinguishes declarations without proving viability. */
+      readonly defaultType?: readonly string[];
+      readonly parameters?: readonly string[];
+      readonly requirements?: readonly {
+        readonly kind: string;
+        readonly tokens: readonly string[];
+      }[];
+    };
 
 export type CppTemplateParamUnwrap =
   | {
@@ -206,7 +215,7 @@ export function extractCppTemplateConstraints(
   const paramList = childOfType(templateDecl, 'template_parameter_list');
   if (paramList === null) return undefined;
 
-  const { templateParams, exprs } = templateParameterConstraints(paramList);
+  const { templateParams, exprs, typeParamsOnly } = templateParameterConstraints(paramList);
 
   // F4 — C++20 leading `requires` clause. Tree-sitter-cpp exposes it as a
   // `requires_clause` child of `template_declaration` (sibling of the
@@ -251,9 +260,6 @@ export function extractCppTemplateConstraints(
       ...trailing,
     };
   }
-  const typeParamsOnly = paramList.namedChildren.every(
-    (p) => p.isExtra || p.type === 'type_parameter_declaration',
-  );
   const clauses = trailing.trailingClause ? [...exprs, trailing.trailingClause] : exprs;
   const order = typeParamsOnly ? associatedConstraintOrder(templateParams, clauses) : {};
   return { templateParams, ...deductions, expr, ...trailing, ...order };
@@ -285,31 +291,32 @@ function trailingClauseTokens(clause: SyntaxNode): string[] {
   return tokens;
 }
 
+function recordTypeParameter(param: SyntaxNode, names: string[], exprs: ConstraintExpr[]): void {
+  // The first identifier in an unnamed default may be void_t, not a parameter.
+  const optional = param.type === 'optional_type_parameter_declaration';
+  const id = optional ? param.childForFieldName('name') : childOfType(param, 'type_identifier');
+  if (id !== null) names.push(id.text);
+  const defaultType = optional && param.childForFieldName('default_type');
+  if (!defaultType) return;
+  const tokens = trailingClauseTokens(defaultType);
+  if (tokens.some((token) => names.includes(token)))
+    exprs.push({ kind: 'unknown', defaultType: tokens });
+}
+
 function templateParameterConstraints(paramList: SyntaxNode) {
   const templateParams: string[] = [];
   const exprs: ConstraintExpr[] = [];
+  let typeParamsOnly = true;
 
   for (let i = 0; i < paramList.namedChildCount; i++) {
     const param = paramList.namedChild(i);
-    if (param === null) continue;
-    if (
+    if (!param || param.isExtra) continue;
+    const typeParameter =
       param.type === 'type_parameter_declaration' ||
-      param.type === 'optional_type_parameter_declaration' ||
-      param.type === 'variadic_type_parameter_declaration'
-    ) {
-      // The first identifier in an unnamed default may be void_t, not a
-      // template parameter. Keep the immediate context for node identity.
-      const optional = param.type === 'optional_type_parameter_declaration';
-      const id = optional ? param.childForFieldName('name') : childOfType(param, 'type_identifier');
-      if (id !== null) templateParams.push(id.text);
-      const defaultType = optional && param.childForFieldName('default_type');
-      if (defaultType) {
-        const tokens = trailingClauseTokens(defaultType);
-        if (tokens.some((token) => templateParams.includes(token))) {
-          const dependent = { kind: 'unknown', defaultType: tokens } as const;
-          exprs.push(dependent);
-        }
-      }
+      param.type === 'optional_type_parameter_declaration';
+    if (!typeParameter) typeParamsOnly = false;
+    if (typeParameter || param.type === 'variadic_type_parameter_declaration') {
+      recordTypeParameter(param, templateParams, exprs);
       continue;
     }
     // Non-type parameter — F1 / F2 default-value carries the enable_if
@@ -328,7 +335,7 @@ function templateParameterConstraints(paramList: SyntaxNode) {
       }
     }
   }
-  return { templateParams, exprs };
+  return { templateParams, exprs, typeParamsOnly };
 }
 
 /**
@@ -462,7 +469,7 @@ function parseAtomicOrBoolean(node: SyntaxNode): ConstraintExpr {
 
 /** Preserve order, parameter declarations, noexcept and return constraints.
  * The grammar emits the semicolon of a type requirement as a separate node. */
-function requirementIdentity(node: SyntaxNode) {
+function requirementIdentity(node: SyntaxNode): ConstraintExpr {
   const parameters = node.childForFieldName('parameters');
   const sequence = node.childForFieldName('requirements');
   const requirements = (sequence?.namedChildren ?? [])
@@ -472,7 +479,7 @@ function requirementIdentity(node: SyntaxNode) {
       tokens: trailingClauseTokens(item),
     }));
   return {
-    kind: 'unknown' as const,
+    kind: 'unknown',
     parameters: parameters ? trailingClauseTokens(parameters) : [],
     requirements,
   };

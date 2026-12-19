@@ -1548,9 +1548,9 @@ function implementedInteger(extension: SyntaxNode): Capture | undefined {
   }
 }
 
-/** Record a declared integer subscript's result on its owner. Reuse the
- * existing body capture so its parameters and locals have exactly one scope.
- * Qualified, nullable and compound signatures need richer type evidence. */
+/** Capture a candidate subscript on its owner. The resolver must bind the
+ * formal's spelling in this library before treating it as an SDK integer.
+ * Reuse the body capture so parameters and locals have exactly one scope. */
 function captureDartSubscript(
   signature: SyntaxNode,
   grouped: Record<string, Capture>,

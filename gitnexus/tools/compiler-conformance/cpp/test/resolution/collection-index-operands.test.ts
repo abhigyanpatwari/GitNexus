@@ -49,8 +49,11 @@ int hidden(array<User> xs) { return xs[0].save(); }
 int badKey(vector<User> xs) { return xs["key"].save(); }
 int wrongConst(const vector<User>& xs) { return xs[0].save(); }
 int computed(vector<User> xs, int i) { return xs[i + 1].save(); }
+struct Offset { const char* operator+(int); };
+int custom(vector<User> xs, Offset i) { return xs[i + 1].save(); }
+int shadowed(vector<User> xs, int i) { { Offset i; return xs[i + 1].save(); } }
 `,
-    calls: ['shadow', 'firstParameter'],
+    calls: ['shadow', 'firstParameter', 'computed'],
     readMembers: ['save', 'score'],
     reads: {
       shadow: ['Address.save'],
@@ -60,7 +63,9 @@ int computed(vector<User> xs, int i) { return xs[i + 1].save(); }
       hidden: [],
       badKey: [],
       wrongConst: [],
-      computed: [],
+      computed: ['Address.save'],
+      custom: [],
+      shadowed: [],
     },
   },
   {

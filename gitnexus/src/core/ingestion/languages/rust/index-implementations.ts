@@ -257,15 +257,13 @@ function inlineIndexModule(
   const module = body?.parent;
   if (!body || module?.type !== 'mod_item') return;
   const prefix = modulePrefix(module.startPosition.row + 1, module.startPosition.column);
-  if (!seen.has(module.id)) {
-    seen.add(module.id);
-    const members = body.namedChildren;
-    if (!members.some(opaqueRustItem)) {
-      for (const member of members) {
-        const nominal = nominalType(member);
-        if (nominal) types.push({ ...nominal, name: prefix + nominal.name });
-      }
-    }
+  if (seen.has(module.id)) return prefix;
+  seen.add(module.id);
+  const members = body.namedChildren;
+  if (members.some(opaqueRustItem)) return prefix;
+  for (const member of members) {
+    const nominal = nominalType(member);
+    if (nominal) types.push({ ...nominal, name: prefix + nominal.name });
   }
   return prefix;
 }
@@ -389,12 +387,15 @@ function visibleNominal(name: string, via: Route): Nominal | undefined {
   });
   const first = claim.bindings[0]?.def;
   if (!first || !claim.bindings.every((r) => r.def.nodeId === first.nodeId)) return;
-  return nominalDefinition(first, via);
+  return nominalDefinition(first, ctx);
 }
 
-function nominalDefinition(def: SymbolDefinition, via: Route, prefix = ''): Nominal | undefined {
-  const ctx = via.declarationContext;
-  if (!ctx || (def.type !== 'Struct' && def.type !== 'Enum')) return;
+function nominalDefinition(
+  def: SymbolDefinition,
+  ctx: IndexContext,
+  prefix = '',
+): Nominal | undefined {
+  if (def.type !== 'Struct' && def.type !== 'Enum') return;
   const data = registered.get(ctx.indexes.scopeTree);
   const name = def.qualifiedName?.split('.').at(-1);
   const fact = name && data?.files.get(def.filePath)?.nominal.get(prefix + name);
@@ -413,7 +414,7 @@ export function unitRustKey(name: string, via: Route): string | undefined {
   const first = claim.bindings[0]?.def;
   if (!first || claim.typeBinding || !claim.bindings.every((r) => r.def.nodeId === first.nodeId))
     return;
-  const fact = nominalDefinition(first, via);
+  const fact = nominalDefinition(first, ctx);
   if (fact?.unit) return '<unit>.' + fact.name;
 }
 
@@ -510,7 +511,6 @@ function standardTraitAtImpl(
 function uniqueRustOutput(
   type: string,
   file: FileFacts,
-  via: Route,
   ctx: IndexContext,
   prefix: string,
 ): string | null {
@@ -521,14 +521,14 @@ function uniqueRustOutput(
     position: ctx.position,
   });
   if (visible.bindings.length)
-    return visible.bindings.every(({ def }) => nominalDefinition(def, via, prefix) === nominal)
+    return visible.bindings.every(({ def }) => nominalDefinition(def, ctx, prefix) === nominal)
       ? type
       : null;
   // A caller can invoke a method on the output without importing its name.
   // The spelling-only route is safe here only for the same unique definition.
   const defs = ctx.indexes.qualifiedNames.get(type);
   const def = defs.length === 1 && ctx.indexes.defs.get(defs[0]);
-  return visible.status === 'absent' && def && nominalDefinition(def, via, prefix) === nominal
+  return visible.status === 'absent' && def && nominalDefinition(def, ctx, prefix) === nominal
     ? type
     : null;
 }
@@ -540,7 +540,7 @@ function selectRustIndex(
 ): Implementation['output'] {
   let selected: Implementation['output'];
   for (const { key, output } of impls) {
-    if (!key || !output || output.arity !== args.length) return;
+    if (!key || output?.arity !== args.length) return;
     const expected = key.parameter === undefined ? key.name : args[key.parameter];
     if (expected !== actual && !(actual === '<integer>' && integer.test(expected))) continue;
     if (selected) return;
@@ -573,7 +573,7 @@ export function declaredRustIndexOutput(
   if (!host || (host.kind !== 'Module' && host.kind !== 'Namespace')) return null;
   const prefix =
     host.kind === 'Module' ? '' : modulePrefix(host.range.startLine, host.range.startCol);
-  if (!nominalDefinition(owner, via, prefix)) return null;
+  if (!nominalDefinition(owner, ctx, prefix)) return null;
   const file = registered.get(ctx.indexes.scopeTree)?.files.get(owner.filePath);
   const args = typeApplicationArguments(written);
   const impls = file?.indexByOwner?.get(prefix + name);
@@ -582,7 +582,7 @@ export function declaredRustIndexOutput(
   if (!output || !standardTraitAtImpl(output.root, host.id, file, ctx)) return null;
   return typeof output.type === 'number'
     ? args[output.type]
-    : uniqueRustOutput(output.type, file, via, ctx, prefix);
+    : uniqueRustOutput(output.type, file, ctx, prefix);
 }
 
 function soleIndexKey(written: string, via: Route): string | undefined {

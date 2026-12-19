@@ -393,6 +393,24 @@ export const dartScopeResolver: ScopeResolver = {
   elementTypeOf: dartElementTypeOf,
   indexedTypeName: dartIndexedTypeName,
   subscriptMemberName: '[]',
+  resolveReceiverMember: (owner, name, site, scopes, model) => {
+    if (site.callForm !== 'index') return;
+    // The operand was checked at the use site. Resolve the operator's formal
+    // separately, since its library can shadow int even when the caller cannot.
+    for (const id of [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)]) {
+      const methods = model.methods.lookupAllByOwner(id, name);
+      if (!methods.length) continue;
+      if (methods.length !== 1) return;
+      const [definition] = methods;
+      const key = definition.parameterTypes?.[0];
+      const module = scopes.moduleScopes.get(definition.filePath);
+      if (!key || !module || scopes.defs.byId.get(id)?.typeParameters?.some((p) => p.name === key))
+        return;
+      if (resolveDartIndexedType(key, module, scopes, definition.nameRange, 'key') !== 'int')
+        return;
+      return { kind: 'resolved', definition };
+    }
+  },
   receiverCallSite: (site) => indexedCalls.get(site),
   suppressReceiverLookup: (type, { site, scopes }) => {
     if (type.source !== 'return-annotation' || !site.receiverChain) return false;
@@ -427,13 +445,6 @@ export const dartScopeResolver: ScopeResolver = {
   // No `new`: bare `Foo()` resolves to the type; with cross-file imports the
   // callee is reachable workspace-wide.
   allowGlobalFreeCallFallback: true,
-  isGlobalNameFallbackPlausible(ctx) {
-    // Lexical lookup already considers explicit imports. A public List in a
-    // different library cannot replace dart:core just by sharing its name.
-    if (ctx.site.name === 'List' && ctx.candidate.type === 'Class') {
-      return ctx.callerParsed.filePath === ctx.candidate.filePath;
-    }
-    return dartIsGlobalNameFallbackPlausible(ctx);
-  },
+  isGlobalNameFallbackPlausible: dartIsGlobalNameFallbackPlausible,
   constructorCallTargetsClass: true,
 };

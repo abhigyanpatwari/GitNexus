@@ -50,6 +50,9 @@ or Vite entry changes (#4544). An installed preset can change without a Git
 commit. The analyzer checks the effective project options, references and
 workspace source entries before reusing the graph. This includes inherited
 settings and the entry selected by an ignored Vite config.
+TypeScript also checks Nuxt client and Nitro server auto-imports separately.
+Regenerating `.nuxt/imports.d.ts` can redirect both `IMPORTS` and `CALLS`
+at the same commit, even when Git ignores the generated file.
 This check does not install packages or evaluate configuration scripts.
 
 The [solution fixture](../../gitnexus/test/fixtures/compiler-conformance/typescript-solution-sibling-projects/) checks that

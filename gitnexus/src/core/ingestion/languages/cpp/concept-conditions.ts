@@ -119,7 +119,7 @@ export function localConceptCondition(
     if (!entries.has(name)) continue;
     const entry = entries.get(name);
     if (!entry) return { kind: 'variable' };
-    return entry.at <= use.startIndex ? entry.condition : undefined;
+    if (entry.at <= use.startIndex) return entry.condition;
   }
 }
 

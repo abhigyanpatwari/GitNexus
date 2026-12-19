@@ -59,3 +59,27 @@ template<class T> constexpr bool Ready = true;
 template<class T> requires Ready<T> int variable(T) { return 1; }
 template<class T> requires Ready<T> && Small<T> int variable(T) { return 2; }
 int ambiguousVariable() { return variable(2); }
+
+template<class T, class N = void> requires Integral<T>
+constexpr int defaulted(T, N) { return 1; }
+template<class T, class N = void> requires Integral<T> && Small<N>
+constexpr int defaulted(T, N) { return 2; }
+constexpr int selectedDefault() try { return defaulted(4, 5); } catch (...) { return -1; }
+static_assert(selectedDefault() == 2);
+
+template<class T> concept Allowed = false;
+namespace inner {
+template<class T> requires Allowed<T> constexpr int visible(T) { return 1; }
+template<class T> constexpr int visible(T) { return 2; }
+template<class T> concept Allowed = true;
+constexpr int beforeDeclaration() { return visible(2); }
+}
+static_assert(inner::beforeDeclaration() == 2);
+
+template<class T> concept Always = true;
+template<class T> requires Integral<T>
+constexpr int alternative(T) { return 1; }
+template<class T> requires Integral<T> && (Small<T> || Always<T>)
+constexpr int alternative(T) { return 2; }
+constexpr int byLong(long n) { return alternative(n); }
+static_assert(byLong(1) == 2);

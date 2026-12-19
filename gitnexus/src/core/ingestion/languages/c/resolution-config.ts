@@ -17,6 +17,7 @@
 import { existsSync, readdirSync, readFileSync, type Dirent } from 'fs';
 import { isAbsolute, join, relative, resolve } from 'path';
 import { load as loadYaml } from 'js-yaml';
+import { keyedSettings } from '../resolution-settings.js';
 
 export const C_HEADER_EXTENSIONS: ReadonlySet<string> = new Set(['.h']);
 export const CPP_HEADER_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -325,9 +326,9 @@ export function loadCFamilyResolutionConfig(
 function* includePathSettings(config: CFamilyResolutionConfig) {
   if (config.headerSearchPaths.length || config.userHeaderSearchPaths.length)
     yield ['roots', config.headerSearchPaths, config.userHeaderSearchPaths];
-  for (const [path, roots] of config.directoryScopes) yield ['directory', path, roots];
-  for (const [path, roots] of config.translationUnits) yield ['unit', path, roots];
-  for (const [path, roots] of config.cmakeLinkHeaders ?? []) yield ['target', path, roots];
+  yield* keyedSettings('directory', config.directoryScopes);
+  yield* keyedSettings('unit', config.translationUnits);
+  yield* keyedSettings('target', config.cmakeLinkHeaders);
 }
 
 export function readCFamilyResolutionInputs(repoPath: string, loaded?: unknown) {
