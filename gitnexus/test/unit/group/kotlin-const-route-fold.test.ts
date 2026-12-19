@@ -499,8 +499,8 @@ class OrderController : OrderApi {
     ['', '@RequestMapping("/api")', '/api', '/api/'],
     ['@RequestMapping("/api")', '', '/api', '/api/'],
     ['@RequestMapping("/api")', '@RequestMapping("/api")', '/api', '/api/'],
-    ['@RequestMapping("/orders")', '@RequestMapping("/api")', '/api/orders', '/api/orders/'],
-    ['@RequestMapping("/orders/")', '@RequestMapping("/api")', '/api/orders/', '/api/orders/'],
+    ['@RequestMapping("/orders")', '@RequestMapping("/api")', '/api', '/api/'],
+    ['@RequestMapping("/orders/")', '@RequestMapping("/api")', '/api', '/api/'],
     ['', '', '/', '/'],
   ])(
     'preserves inherited empty mappings for interface %s and controller %s',

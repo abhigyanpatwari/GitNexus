@@ -63,26 +63,18 @@ const reasons = (graph: KnowledgeGraph): string[] =>
   [...graph.iterRelationshipsByType('FETCHES')].map((r) => r.reason);
 
 describe('FETCHES consumer attribution (#3644)', () => {
-  it('uses the default method only for mounted routes and respects an explicit GET everywhere', () => {
+  it('uses the request method for both ordinary and mounted routes', () => {
     const get = 'GET /api/repos';
     const post = 'POST /api/repos';
     const routes = new Map([['/api/repos', [get, post]]]);
-    const implicit = { ...site(3), httpMethod: 'GET', implicitHttpMethod: true as const };
+    const request = { ...site(3), httpMethod: 'GET' };
     const graph = createKnowledgeGraph();
-    processNextjsFetchRoutes(
-      graph,
-      [implicit, { ...site(4, 'explicit.ts'), httpMethod: 'GET' }],
-      routes,
-    );
-    expect(
-      [...graph.iterRelationshipsByType('FETCHES')].map((edge) => [edge.sourceId, edge.targetId]),
-    ).toEqual([
-      ['File:' + FILE, 'Route:' + get],
-      ['File:' + FILE, 'Route:' + post],
-      ['File:explicit.ts', 'Route:' + get],
+    processNextjsFetchRoutes(graph, [request], routes);
+    expect([...graph.iterRelationshipsByType('FETCHES')].map((edge) => edge.targetId)).toEqual([
+      'Route:' + get,
     ]);
     const mounted = createKnowledgeGraph();
-    processNextjsFetchRoutes(mounted, [implicit], routes, undefined, {
+    processNextjsFetchRoutes(mounted, [request], routes, undefined, {
       urls: routes,
       methods: new Map([
         [get, 'GET'],
@@ -105,6 +97,66 @@ describe('FETCHES consumer attribution (#3644)', () => {
 
     expect([...graph.iterRelationshipsByType('FETCHES')].map((edge) => edge.targetId)).toEqual([
       'Route:POST /api/[name]',
+    ]);
+  });
+
+  it('ranks a literal in a :id route: static first, above a catch-all, tied with [id]', () => {
+    const graph = createKnowledgeGraph();
+    const routes = new Map([
+      ['/users/me', ['GET /users/me']],
+      ['/users/:id', ['GET /users/:id']],
+      ['/api/[...slug]', ['/api/[...slug]']],
+      ['/api/users/:id', ['GET /api/users/:id']],
+      ['/pages/[id]', ['/pages/[id]']],
+      ['/pages/:id', ['GET /pages/:id']],
+    ]);
+    const requests = [
+      ['src/user.ts', '/users/42'],
+      ['src/me.ts', '/users/me'],
+      ['src/api.ts', '/api/users/42'],
+      ['src/page.ts', '/pages/42'],
+      ['src/page-template.ts', '`/pages/${id}`'],
+    ];
+    processNextjsFetchRoutes(
+      graph,
+      requests.map(([file, url]) => site(3, file, url)),
+      routes,
+    );
+
+    expect(
+      [...graph.iterRelationshipsByType('FETCHES')].map((edge) => [edge.sourceId, edge.targetId]),
+    ).toEqual([
+      ['File:src/user.ts', 'Route:GET /users/:id'],
+      ['File:src/me.ts', 'Route:GET /users/me'],
+      // The route that names the path beats the catch-all.
+      ['File:src/api.ts', 'Route:GET /api/users/:id'],
+      // `/pages/[id]` and `/pages/:id` tie for the literal as for the template: no edge.
+    ]);
+  });
+
+  it('ranks a request without the optional last param below the route it names exactly', () => {
+    const graph = createKnowledgeGraph();
+    const routes = new Map([
+      ['/teams', ['GET /teams']],
+      ['/teams/:id?', ['GET /teams/:id?']],
+      ['/orders/:id?', ['GET /orders/:id?']],
+    ]);
+    processNextjsFetchRoutes(
+      graph,
+      [
+        site(3, 'src/team.ts', '/teams'),
+        site(3, 'src/order.ts', '/orders'),
+        site(3, 'src/one.ts', '/teams/7'),
+      ],
+      routes,
+    );
+
+    expect(
+      [...graph.iterRelationshipsByType('FETCHES')].map((edge) => [edge.sourceId, edge.targetId]),
+    ).toEqual([
+      ['File:src/team.ts', 'Route:GET /teams'],
+      ['File:src/order.ts', 'Route:GET /orders/:id?'],
+      ['File:src/one.ts', 'Route:GET /teams/:id?'],
     ]);
   });
 
@@ -617,5 +669,100 @@ describe('FETCHES consumer attribution (#3644)', () => {
     processNextjsFetchRoutes(graph, [site(3)], REPOS);
 
     expect(reasons(graph)).toEqual(['fetch-url-match']);
+  });
+
+  it('filters ordinary route matches by HTTP method when known and keeps all verbs when unknown (#4569)', () => {
+    const cats = new Map([['/api/cats', ['GET /api/cats', 'POST /api/cats']]]);
+
+    const getGraph = createKnowledgeGraph();
+    processNextjsFetchRoutes(
+      getGraph,
+      [{ ...site(3, 'src/get.ts', '/api/cats'), httpMethod: 'GET' }],
+      cats,
+    );
+    expect([...getGraph.iterRelationships()].map((r) => r.targetId)).toEqual([
+      'Route:GET /api/cats',
+    ]);
+
+    const postGraph = createKnowledgeGraph();
+    processNextjsFetchRoutes(
+      postGraph,
+      [{ ...site(3, 'src/post.ts', '/api/cats'), httpMethod: 'POST' }],
+      cats,
+    );
+    expect([...postGraph.iterRelationships()].map((r) => r.targetId)).toEqual([
+      'Route:POST /api/cats',
+    ]);
+
+    const unknownGraph = createKnowledgeGraph();
+    processNextjsFetchRoutes(unknownGraph, [site(3, 'src/dyn.ts', '/api/cats')], cats);
+    expect([...unknownGraph.iterRelationships()].map((r) => r.targetId).sort()).toEqual([
+      'Route:GET /api/cats',
+      'Route:POST /api/cats',
+    ]);
+
+    const wildcard = new Map([['/api/any', ['/api/any']]]);
+    const wildcardGraph = createKnowledgeGraph();
+    processNextjsFetchRoutes(
+      wildcardGraph,
+      [{ ...site(3, 'src/any.ts', '/api/any'), httpMethod: 'DELETE' }],
+      wildcard,
+    );
+    expect([...wildcardGraph.iterRelationships()].map((r) => r.targetId)).toEqual([
+      'Route:/api/any',
+    ]);
+  });
+
+  it('preserves Express HEAD->GET fallback unless an explicit HEAD route exists (#4576)', () => {
+    const routes = new Map([
+      ['/headable', ['GET /headable']],
+      ['/explicit', ['GET /explicit', 'HEAD /explicit']],
+      ['/non-express', ['GET /non-express']],
+    ]);
+    const headFallback = new Set(['GET /headable', 'GET /explicit']);
+
+    const graph = createKnowledgeGraph();
+    processNextjsFetchRoutes(
+      graph,
+      [
+        { ...site(3, 'src/h1.ts', '/headable'), httpMethod: 'HEAD' },
+        { ...site(3, 'src/h2.ts', '/explicit'), httpMethod: 'HEAD' },
+        { ...site(3, 'src/h3.ts', '/non-express'), httpMethod: 'HEAD' },
+      ],
+      routes,
+      undefined,
+      undefined,
+      headFallback,
+    );
+
+    const byFile = (file: string) =>
+      [...graph.iterRelationships()]
+        .filter((r) => r.sourceId === `File:${file}`)
+        .map((r) => r.targetId);
+
+    expect(byFile('src/h1.ts')).toEqual(['Route:GET /headable']);
+    expect(byFile('src/h2.ts')).toEqual(['Route:HEAD /explicit']);
+    expect(byFile('src/h3.ts')).toEqual([]);
+  });
+
+  it('filters by HTTP method before URL specificity ranking when verb is known (#4576)', () => {
+    const items = new Map([
+      ['/items/old', ['GET /items/old']],
+      ['/items/new', ['POST /items/new']],
+    ]);
+
+    const getGraph = createKnowledgeGraph();
+    processNextjsFetchRoutes(
+      getGraph,
+      [{ ...site(3, 'src/get-item.ts', '/items/[param]'), httpMethod: 'GET' }],
+      items,
+    );
+    expect([...getGraph.iterRelationships()].map((r) => r.targetId)).toEqual([
+      'Route:GET /items/old',
+    ]);
+
+    const unknownGraph = createKnowledgeGraph();
+    processNextjsFetchRoutes(unknownGraph, [site(3, 'src/dyn-item.ts', '/items/[param]')], items);
+    expect([...unknownGraph.iterRelationships()]).toEqual([]);
   });
 });

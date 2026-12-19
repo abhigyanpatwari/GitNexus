@@ -334,37 +334,6 @@ export function springProviderPath(prefix: string, methodPath: string): string {
 }
 
 /**
- * Join a controller's own class prefix with a route inherited from an interface
- * (interface-based controllers, #1743). Apply the interface's prefix here so
- * an empty method path stays distinguishable from an explicit slash. When the
- * controller repeats the interface prefix, do not prepend it twice (#2057).
- */
-export function joinInheritedSpringPath(
-  controllerPrefix: string,
-  methodPath: string,
-  inheritedOwnerPrefix = '',
-): string {
-  if (methodPath === '' && (!controllerPrefix || !inheritedOwnerPrefix)) {
-    return springProviderPath(controllerPrefix || inheritedOwnerPrefix, methodPath);
-  }
-  const inheritedPath = inheritedOwnerPrefix
-    ? springProviderPath(inheritedOwnerPrefix, methodPath)
-    : methodPath;
-  const joined = joinPath(controllerPrefix, inheritedPath);
-  const cleanPrefix = controllerPrefix.replace(/^\/+/, '').replace(/\/+$/, '');
-  const cleanOwnerPrefix = inheritedOwnerPrefix.replace(/^\/+/, '').replace(/\/+$/, '');
-  const cleanInherited = inheritedPath.replace(/^\/+/, '');
-  if (!cleanPrefix) return joined;
-  if (
-    cleanPrefix === cleanOwnerPrefix &&
-    (cleanInherited === cleanPrefix || cleanInherited.startsWith(`${cleanPrefix}/`))
-  ) {
-    return `/${cleanInherited}`;
-  }
-  return joined;
-}
-
-/**
  * Language-agnostic view of a Spring class/interface that each extractor's
  * grammar-specific collector produces. The interface-based-controller
  * inheritance algorithm (`resolveInheritedSpringRoutes`) operates only on this
@@ -416,8 +385,8 @@ interface InheritedSpringRoute {
 }
 
 /**
- * An interface route with its method path still separate. `ownerPrefix`
- * records that prefix so the controller side avoids doubling it (#2057).
+ * An interface route with its method path still separate from `ownerPrefix`, the
+ * interface's class prefix, which a controller with its own mapping does not use.
  */
 interface IntermediateRoute {
   method: string;
@@ -478,9 +447,13 @@ function indexInterfaceRoutes(types: readonly SharedSpringType[], foldPath?: Fol
 function inheritedRoutesForMethod(
   controller: SharedSpringType,
   methodName: string,
-  controllerPrefixes: readonly string[],
   interfaceRoutes: ReturnType<typeof indexInterfaceRoutes>,
 ) {
+  // Spring reads one type-level mapping per handler, the controller's own before
+  // the interface's, and never joins the two (#4541).
+  const ownPrefixes = controller.classPrefixes.length ? controller.classPrefixes : [''];
+  const hasOwnMapping =
+    controller.classPrefixes.length > 0 || controller.emptyFoldPrefix === 'resolved';
   return controller.implementedInterfaces.flatMap((iface) => {
     const routeMap = interfaceRoutes.get(iface);
     if (!routeMap) return [];
@@ -491,13 +464,10 @@ function inheritedRoutesForMethod(
         (controller.emptyFoldPrefix ?? route.emptyFoldPrefix) === 'unresolved'
       )
         return [];
-      // With an empty method constant Spring uses the controller's own
-      // mapping, even an explicit root, ahead of the interface mapping.
-      const ownerPrefix =
-        route.emptyFoldPrefix && controller.emptyFoldPrefix === 'resolved' ? '' : route.ownerPrefix;
-      return controllerPrefixes.map((controllerPrefix) => ({
+      const prefixes = hasOwnMapping ? ownPrefixes : [route.ownerPrefix];
+      return prefixes.map((prefix) => ({
         method: route.method,
-        path: joinInheritedSpringPath(controllerPrefix, route.path, ownerPrefix),
+        path: springProviderPath(prefix, route.path),
       }));
     });
   });
@@ -508,18 +478,9 @@ function inheritedControllerRoutes(
   interfaceRoutes: ReturnType<typeof indexInterfaceRoutes>,
 ) {
   const out: InheritedSpringRoute[] = [];
-  // Cross-product the controller's own class prefixes with each inherited
-  // route; `['']` keeps the common no-prefix controller emitting the
-  // interface path unchanged.
-  const controllerPrefixes = type.classPrefixes.length ? type.classPrefixes : [''];
   for (const method of type.methods) {
     if (method.routes.length > 0) continue; // own @*Mapping → already a provider
-    const inherited = inheritedRoutesForMethod(
-      type,
-      method.name,
-      controllerPrefixes,
-      interfaceRoutes,
-    );
+    const inherited = inheritedRoutesForMethod(type, method.name, interfaceRoutes);
     const seen = new Set<string>();
     for (const route of inherited) {
       const key = `${route.method} ${route.path}`;
@@ -544,9 +505,9 @@ function inheritedControllerRoutes(
  * three emit the same inherited routes.
  *
  * An interface name that resolves to two distinct interfaces is ambiguous and
- * its routes are dropped (the `null` marker). The controller's own class
- * prefix(es) cross-product the inherited routes; `joinInheritedSpringPath`
- * avoids doubling a prefix the interface already baked in (#2057). Duplicate
+ * its routes are dropped (the `null` marker). A controller with its own
+ * class-level mapping publishes the inherited routes under that mapping only;
+ * the interface's prefix applies when the controller has none (#4541). Duplicate
  * `(method, path)` results per controller method are de-duped.
  */
 export function resolveInheritedSpringRoutes(

@@ -363,7 +363,10 @@ function resolveFileSymbolByNameUnique(
  *   - collapse `:id`, `{id}`, `[id]` path params into a single `{param}`
  */
 export function normalizeHttpPath(p: string): string {
-  let s = p.trim().split('?')[0].toLowerCase().replace(/\/+$/, '');
+  let s = p.trim().split('?')[0].toLowerCase();
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
+  s = s.slice(0, end);
   s = s.replace(/:\w+/g, '{param}');
   s = s.replace(/\{[^}]+\}/g, '{param}');
   s = s.replace(/\[[^\]]+\]/g, '{param}');
@@ -421,7 +424,7 @@ export function normalizeConsumerPath(url: string): string | null {
     .split('/')
     .filter(Boolean)
     .map((segment) => (/^\d+$/.test(segment) ? '{param}' : segment));
-  return `/${segments.join('/')}`.replace(/\/+$/, '') || '/';
+  return `/${segments.join('/')}`;
 }
 
 /**

@@ -25,7 +25,11 @@ import type { ExtractedRoute, ExtractedFetchCall } from './workers/parse-worker.
 import type { ExtractedDecoratorRoute } from './workers/parse-worker.js';
 import type { LanguageProvider, RouteHookConfig } from './language-provider.js';
 import { getProviderForFile } from './languages/index.js';
-import { normalizeFetchURL, routeMatches } from './route-extractors/nextjs.js';
+import {
+  normalizeFetchURL,
+  omitsOptionalRouteParam,
+  routeMatches,
+} from './route-extractors/nextjs.js';
 import {
   isTestRouteFile,
   normalizeExtractedRoutePath,
@@ -871,6 +875,22 @@ const matchSpecificity = (fetchURL: string, routeURL: string): number => {
     ).length;
 };
 
+/** A URL-only key serves every verb. An explicit HEAD at this URL wins over GET fallback. */
+function compatibleRouteKeys(
+  keys: string[],
+  method?: string,
+  headFallbackKeys?: ReadonlySet<string>,
+): string[] {
+  if (!method) return keys;
+  const fallback = method === 'HEAD' && !keys.some((key) => key.startsWith('HEAD '));
+  return keys.filter(
+    (key) =>
+      key.startsWith('/') ||
+      key.startsWith(method + ' ') ||
+      (fallback && headFallbackKeys?.has(key)),
+  );
+}
+
 /**
  * The route node keys a normalized fetch URL links to. `[param]` matches any
  * route segment, so `/api/analyze/[param]` matches both `/api/analyze/upload`
@@ -882,6 +902,8 @@ export const matchFetchRouteKeys = (
   normalized: string,
   routeUrlToKeys: Map<string, string[]>,
   httpMethod?: string,
+  headFallbackKeys?: ReadonlySet<string>,
+  include?: (key: string) => boolean,
 ): string[] | undefined => {
   let best: string[] | undefined;
   let bestScore = -1;
@@ -889,11 +911,16 @@ export const matchFetchRouteKeys = (
   for (const [routeURL, routeKeys] of routeUrlToKeys) {
     if (!routeMatches(normalized, routeURL)) continue;
     // Rank only compatible routes. A more specific path can serve a different verb.
-    const candidates = httpMethod
-      ? routeKeys.filter((key) => key.startsWith('/') || key.startsWith(httpMethod + ' '))
-      : routeKeys;
+    const candidates = compatibleRouteKeys(
+      include ? routeKeys.filter(include) : routeKeys,
+      httpMethod,
+      headFallbackKeys,
+    );
     if (!candidates.length) continue;
-    const score = matchSpecificity(normalized, routeURL);
+    // Half a segment below a route of the request's own length: `/users` keeps `/users` over `/users/:id?`.
+    const score =
+      matchSpecificity(normalized, routeURL) -
+      (omitsOptionalRouteParam(normalized, routeURL) ? 0.5 : 0);
     tied = score === bestScore || (tied && score < bestScore);
     if (score > bestScore) [best, bestScore] = [candidates, score];
   }
@@ -913,10 +940,8 @@ export interface MountedFetchRoutes {
   ordinary: ReadonlySet<string>;
 }
 
-/** The default method of a transport verifies mounts but leaves ordinary URLs verb-less (#2289). */
-function ordinaryRequestMethod(call: ExtractedFetchCall): string | undefined {
-  if (call.underBase) return underBaseMethod(call);
-  return call.implicitHttpMethod ? undefined : call.httpMethod;
+function isOrdinaryRoute(key: string, mounts: MountedFetchRoutes): boolean {
+  return !mounts.methods.has(key) || mounts.ordinary.has(key);
 }
 
 /** A relocated route needs a compatible request method and, when known, the actual base. */
@@ -925,48 +950,52 @@ export function requestRouteKeys(
   normalized: string,
   served: Map<string, string[]>,
   mounts?: MountedFetchRoutes,
+  headFallbackKeys?: ReadonlySet<string>,
 ): string[] {
-  const ordinaryVerb = ordinaryRequestMethod(call);
-  const servedKeys = matchFetchRouteKeys(normalized, served, ordinaryVerb) ?? [];
-  if (!mounts) return servedKeys;
-  const keys = new Set(
-    servedKeys.filter((key) => !mounts.methods.has(key) || mounts.ordinary.has(key)),
+  const method = call.underBase ? underBaseMethod(call) : call.httpMethod;
+  // Rank ordinary and mounted paths together when the request names its served URL.
+  const hasBase = call.mountedFetchURL !== undefined || call.hasOmittedBase;
+  if (!mounts || (method && !hasBase))
+    return matchFetchRouteKeys(normalized, served, method, headFallbackKeys) ?? [];
+
+  const ordinary =
+    matchFetchRouteKeys(normalized, served, method, headFallbackKeys, (key) =>
+      isOrdinaryRoute(key, mounts),
+    ) ?? [];
+  if (!method) return ordinary;
+
+  // Only a known method can reach a relocated route through its actual base or an alias.
+  const actual = call.mountedFetchURL;
+  const path = actual === undefined ? normalized : actual && normalizeFetchURL(actual);
+  if (!path) return ordinary;
+  const mounted = matchFetchRouteKeys(
+    path,
+    actual === undefined ? mounts.urls : served,
+    method,
+    headFallbackKeys,
+    (key) => mounts.methods.has(key),
   );
-  const verb = ordinaryVerb ?? call.httpMethod;
-  let relocated = servedKeys;
-  if (call.mountedFetchURL !== undefined) {
-    const actual = call.mountedFetchURL && normalizeFetchURL(call.mountedFetchURL);
-    relocated = actual ? (matchFetchRouteKeys(actual, served, verb) ?? []) : [];
-  } else if (call.hasOmittedBase)
-    relocated = matchFetchRouteKeys(normalized, mounts.urls, verb) ?? [];
-  else if (ordinaryVerb !== verb) relocated = matchFetchRouteKeys(normalized, served, verb) ?? [];
-  for (const key of relocated) {
-    if (!mounts.methods.has(key)) continue;
-    const method = mounts.methods.get(key);
-    if (call.httpMethod && (!method || method === '*' || method === call.httpMethod)) keys.add(key);
-  }
-  return [...keys];
+  return mounted ? [...new Set([...ordinary, ...mounted])] : ordinary;
 }
 
 /**
  * A request that reaches routes and links none still contributes to the file's historical
  * request count. A request under a base counts for a match of any kind, a method-mounted route
  * included, for the method it is sent with may be the one reason nothing links; a plain request
- * counts only for an ordinary route, as before.
+ * counts only for a compatible ordinary route.
  */
 function matchesCountedRoute(
   call: ExtractedFetchCall,
   normalized: string,
   served: Map<string, string[]>,
   mounts?: MountedFetchRoutes,
+  headFallbackKeys?: ReadonlySet<string>,
 ): boolean {
   for (const [url, keys] of served) {
-    if (
-      routeMatches(normalized, url) &&
-      (call.underBase !== undefined ||
-        keys.some((key) => !mounts?.methods.has(key) || mounts.ordinary.has(key)))
-    )
-      return true;
+    if (!routeMatches(normalized, url)) continue;
+    if (call.underBase !== undefined) return true;
+    const ordinary = mounts ? keys.filter((key) => isOrdinaryRoute(key, mounts)) : keys;
+    if (compatibleRouteKeys(ordinary, call.httpMethod, headFallbackKeys).length) return true;
   }
   return false;
 }
@@ -979,19 +1008,6 @@ function underBaseMethod(call: ExtractedFetchCall): string | undefined {
 /** The URL a route key names: `GET /x` and `POST /x` are two keys of the URL `/x`. */
 function routeKeyUrl(key: string): string {
   return key.startsWith('/') ? key : key.slice(key.indexOf(' ') + 1);
-}
-
-/** The routes a request links: those its mounts allow, and under a base the ones its method reaches. */
-function routeKeysForRequest(
-  call: ExtractedFetchCall,
-  normalized: string,
-  routes: Map<string, string[]>,
-  mounts?: MountedFetchRoutes,
-): string[] {
-  const keys = requestRouteKeys(call, normalized, routes, mounts);
-  const method = call.underBase && underBaseMethod(call);
-  if (!method) return keys;
-  return keys.filter((key) => key.startsWith('/') || key.startsWith(`${method} `));
 }
 
 function recordFetchSite(
@@ -1030,7 +1046,8 @@ function appendFetchSites(reason: string, edge: FetchEdgeEvidence): string {
  * When consumerContents is provided, extracts property access patterns from
  * consumer files and encodes them in the edge reason field.
  *
- * Requests with no explicit method match every ordinary verb at a shared URL (#2289).
+ * Known methods include transport defaults. Only requests with an unknown method
+ * match every ordinary verb at a shared URL (#4569).
  * For relocated routes, the provider supplies the request method
  * and any known base so a new edge identifies a compatible route.
  *
@@ -1057,6 +1074,7 @@ export const processNextjsFetchRoutes = (
   routeUrlToKeys: Map<string, string[]>, // routeURL → route node keys at that URL
   consumerContents?: Map<string, string>, // filePath → file content
   mounts?: MountedFetchRoutes,
+  headFallbackKeys?: ReadonlySet<string>,
 ) => {
   const keysByCall = new Map<ExtractedFetchCall, string[]>();
   // Pre-count how many route URLs each consumer file matches (for confidence
@@ -1069,7 +1087,7 @@ export const processNextjsFetchRoutes = (
   // link one URL (every verb served there is one), twice when they link two,
   // which leaves the accessed keys with two candidate routes as two requests
   // would. Readings that match routes and
-  // link none, a tie or a method no route there serves, count once as a call
+  // link none, a tie or a method mismatch under a base, count once as a call
   // without a site does; readings that match no route count for nothing. A
   // reading under a base matches a route of any kind; any other reading
   // matches ordinary routes only, so a method-mounted route it does not reach
@@ -1081,9 +1099,13 @@ export const processNextjsFetchRoutes = (
   for (const call of fetchCalls) {
     const normalized = normalizeFetchURL(call.fetchURL);
     if (!normalized) continue;
-    const keys = routeKeysForRequest(call, normalized, routeUrlToKeys, mounts);
+    const keys = requestRouteKeys(call, normalized, routeUrlToKeys, mounts, headFallbackKeys);
     keysByCall.set(call, keys);
-    if (!keys.length && !matchesCountedRoute(call, normalized, routeUrlToKeys, mounts)) continue;
+    if (
+      !keys.length &&
+      !matchesCountedRoute(call, normalized, routeUrlToKeys, mounts, headFallbackKeys)
+    )
+      continue;
     if (call.site === undefined) {
       count(call.filePath, 1);
       continue;

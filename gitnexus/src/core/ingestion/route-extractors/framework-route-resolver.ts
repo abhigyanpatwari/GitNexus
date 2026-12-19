@@ -5,13 +5,35 @@ import type {
   FrameworkImportResolver,
   FrameworkMount,
   FrameworkPaths,
+  FrameworkRoute,
   FrameworkRouteFacts,
   ResolvedFrameworkRoutes,
 } from './framework-route-types.js';
+import type { ExtractedFetchCall } from '../workers/parse-worker.js';
 
-const VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'all']);
+const VERBS = new Set(['get', 'head', 'post', 'put', 'delete', 'patch', 'all']);
 const EXPRESS_FACTORY_NAMES = new Set(['default', '*', 'require']);
 const NAMESPACE_NAMES = new Set(['*', 'require']);
+
+/** Express applications and routers serve HEAD through GET in the absence of a HEAD handler. */
+export function servesHeadViaGet(source: string): boolean {
+  return source === 'decorator-express.get' || source === 'decorator-router.get';
+}
+
+/** Both `app.head` and `axios.head` look like clients until the receiver is resolved. */
+export function withoutRouteRegistrations(
+  calls: readonly ExtractedFetchCall[],
+  routes: readonly FrameworkRoute[],
+): ExtractedFetchCall[] {
+  const registrations = new Set<string>();
+  for (const route of routes) {
+    const site = route.frameworkCall?.methodSite;
+    if (site) registrations.add(`${route.filePath}:${site}`);
+  }
+  return calls.filter(
+    (call) => !call.requestSite || !registrations.has(`${call.filePath}:${call.requestSite}`),
+  );
+}
 
 function externalFrameworkImport(
   source: string,

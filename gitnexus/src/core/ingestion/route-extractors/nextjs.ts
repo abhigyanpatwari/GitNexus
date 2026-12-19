@@ -71,9 +71,10 @@ export function normalizeFetchURL(rawURL: string): string | null {
   return url;
 }
 
-// Check whether a (normalised) fetch URL matches a Next.js route pattern.
+// Check whether a (normalised) fetch URL matches a route pattern.
 // Dynamic segments on either side (e.g. [param], [slug]) are treated as
-// wildcards that match any single path segment.
+// wildcards that match any single path segment; a literal also fills a
+// `:id` or `{id}` route parameter under the rule of `segmentsMatch`.
 export function routeMatches(fetchURL: string, routeURL: string): boolean {
   const fetchParts = fetchURL.split('/').filter(Boolean);
   const routeParts = routeURL.split('/').filter(Boolean);
@@ -92,10 +93,74 @@ export function routeMatches(fetchURL: string, routeURL: string): boolean {
     });
   }
 
+  if (omitsOptionalParam(fetchParts, routeParts)) {
+    return segmentsMatch(fetchParts, routeParts.slice(0, -1));
+  }
   if (fetchParts.length !== routeParts.length) return false;
 
-  return fetchParts.every((part, i) => {
-    if (isDynamicFetchSegment(part) || isDynamicRouteSegment(routeParts[i])) return true;
-    return part === routeParts[i];
-  });
+  return segmentsMatch(fetchParts, routeParts);
+}
+
+/**
+ * The request leaves out the route's optional last parameter: Express 4 serves
+ * `/users` from `/users/:id?`. `matchFetchRouteKeys` ranks such a match below a
+ * route of the request's own length, so `/users` keeps an exact `/users`.
+ */
+export function omitsOptionalRouteParam(fetchURL: string, routeURL: string): boolean {
+  return omitsOptionalParam(
+    fetchURL.split('/').filter(Boolean),
+    routeURL.split('/').filter(Boolean),
+  );
+}
+
+function omitsOptionalParam(fetchParts: string[], routeParts: string[]): boolean {
+  const last = routeParts.at(-1);
+  return (
+    fetchParts.length === routeParts.length - 1 &&
+    last !== undefined &&
+    last.startsWith(':') &&
+    last.endsWith('?') &&
+    isPathParam(last)
+  );
+}
+
+/**
+ * A whole route segment that names one path parameter: `:id`, Express 4's
+ * optional `:id?` and a constrained `:id(\d+)` (Express 4, NestJS), `{id}` and
+ * a constrained `{id:int}` (FastAPI, Spring, ASP.NET). The constraint itself
+ * is not checked against the literal.
+ */
+function isPathParam(segment: string): boolean {
+  // Starlette's `{name:path}` spans segments: a catch-all, not one parameter.
+  if (segment.startsWith('{'))
+    return /^\{[A-Za-z_]\w*(?::[^{}]*)?\}$/.test(segment) && !segment.endsWith(':path}');
+  const name = /^:[A-Za-z_]\w*/.exec(segment)?.[0];
+  if (name === undefined) return false;
+  const rest = segment.slice(name.length);
+  const constraint = rest.endsWith('?') ? rest.slice(0, -1) : rest;
+  return constraint === '' || (constraint.startsWith('(') && constraint.endsWith(')'));
+}
+
+/**
+ * Segments of equal count match pairwise: a dynamic segment on either side
+ * (`[param]`, `[slug]`) matches any segment, and a literal fills a `:id` or
+ * `{id}` route parameter only when the request spells every static segment of
+ * the route (a request's `[param]` spells none): `/users/42` reaches
+ * `/users/:id`, while `/[param]/42` does not, since its `[param]` would stand
+ * for `users`.
+ */
+function segmentsMatch(fetchParts: string[], routeParts: string[]): boolean {
+  let fillsParam = false;
+  let staticUnspelled = false;
+  for (const [i, part] of fetchParts.entries()) {
+    const route = routeParts[i];
+    if (part === route || route.startsWith('[')) continue;
+    if (part.startsWith('[')) {
+      staticUnspelled ||= !isPathParam(route);
+      continue;
+    }
+    if (!isPathParam(route)) return false;
+    fillsParam = true;
+  }
+  return !fillsParam || !staticUnspelled;
 }

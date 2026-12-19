@@ -233,6 +233,50 @@ describe('routeMatches', () => {
     expect(routeMatches('/api/docs/a/b', '/api/[[...slug]]')).toBe(true);
     expect(routeMatches('/api/proxy/x', '/api/[[...slug]]')).toBe(true);
   });
+
+  it.each([
+    ['/users/42', '/users/:id'],
+    ['/users/42', '/users/{id}'],
+    ['/api/users/me/avatar', '/api/users/:userId/avatar'],
+    ['/api/a/b', '/api/:first/:second'],
+    ['/api/[param]/files/7', '/api/:repo/files/:file'],
+    ['/v2/items/x', '/v2/items/{item_id}'],
+    ['/users/42', '/users/:id?'],
+    ['/users/42', '/users/:id(\\d+)'],
+    ['/users/42', '/users/:id(\\d+)?'],
+    ['/users/42', '/users/{id:int}'],
+    ['/42', '/:id'],
+    ['/42/sessions', '/:projectId/sessions'],
+    ['/users', '/users/:id?'],
+    ['/users', '/users/:id(\\d+)?'],
+  ])('the literal %s fills a param of %s', (fetchURL, routeURL) => {
+    expect(routeMatches(fetchURL, routeURL)).toBe(true);
+  });
+
+  it.each([
+    ['/[param]/42', '/users/:id'],
+    ['/users/42/posts', '/users/:id/comments'],
+    ['/users/42', '/users/:id.json'],
+    ['/files/a', '/files/:name(\\w+).json'],
+    ['/users/42', '/users/{id}.json'],
+    ['/users/42', '/users/v:id'],
+    ['/users/42', '/users/v{id}'],
+    ['/items/42', '/items/{$}'],
+    ['/vite.svg', '/{full_path:path}'],
+    ['/items/42', '/items/:$id'],
+    ['/users/42', '/users/*'],
+    ['/users', '/users/:id'],
+    ['/users', '/users/{id}'],
+    ['/users', '/users/:id?/posts'],
+  ])('the literal %s leaves alone %s', (fetchURL, routeURL) => {
+    expect(routeMatches(fetchURL, routeURL)).toBe(false);
+  });
+
+  it('keeps a request param matching any segment when no literal fills a param', () => {
+    expect(routeMatches('/[param]/sessions', '/:projectId/sessions')).toBe(true);
+    expect(routeMatches('/users/[param]', '/users/{id}')).toBe(true);
+    expect(routeMatches('/api/[param]/grants', '/api/orgs/grants')).toBe(true);
+  });
 });
 
 // ---------------------------------------------------------------------------

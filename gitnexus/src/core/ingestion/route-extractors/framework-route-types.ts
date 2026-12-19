@@ -41,6 +41,8 @@ export interface FrameworkCallFact {
   arguments: FrameworkExpression[];
   paths: FrameworkPaths | null;
   lineNumber: number;
+  /** Source position of a method also captured as a possible HTTP client request. */
+  methodSite?: string;
   handlerName?: string;
 }
 

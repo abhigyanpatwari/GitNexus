@@ -6,15 +6,15 @@
  * each carrying its own verb + resolved handler. Filesystem routes
  * (Next.js/Expo/PHP) have no structural verb, so they keep their URL-only id —
  * byte-identical to the pre-#2289 behavior — and coexist with a same-URL
- * decorator route as a separate node. A verb-less `fetch()` consumer matches by
- * URL and connects to EVERY Route node at that URL.
+ * decorator route as a separate node. A plain `fetch()` uses GET and can
+ * reach both GET and method-agnostic nodes at that URL.
  *
  * Fixture: `test/fixtures/java/multi-verb-route-app/`
  *   - ItemController.java: GET /api/items, POST /api/items, GET /api/widgets
  *   - app/api/widgets/route.ts: Next.js filesystem route → /api/widgets
  *   - api/widgetsController.ts: NestJS `@All` → method-agnostic /api/widgets,
  *     plus `@Get('gadgets')` → GET /api/gadgets (the non-colliding witness)
- *   - web/itemsClient.ts: verb-less fetch() consumers of both URLs
+ *   - web/itemsClient.ts: default GET, explicit POST and dynamic consumers
  */
 import assert from 'node:assert/strict';
 import { describe, it, before } from 'node:test';
@@ -140,7 +140,7 @@ describe('Multi-verb Route node identity (#2289)', () => {
     assert.equal(String(handler?.properties.name), 'getWidgets');
   });
 
-  it('connects a verb-less fetch() consumer to every Route node at the URL', () => {
+  it('links each fetch to its own verb and any method-agnostic route at that URL', () => {
     const file = 'web/itemsClient.ts';
     const consumerFileId = generateId('File', file);
     const edges = result.graph.relationships.filter(
@@ -154,11 +154,12 @@ describe('Multi-verb Route node identity (#2289)', () => {
         edges.filter((edge) => edge.reason?.split('|').includes(via)).map((edge) => edge.targetId),
       );
     }
+    assert.deepEqual(targetsFrom('loadItems'), new Set([routeId('GET', '/api/items')]));
+    assert.deepEqual(targetsFrom('addItem'), new Set([routeId('POST', '/api/items')]));
     assert.deepEqual(
-      targetsFrom('loadItems'),
+      targetsFrom('requestItems'),
       new Set([routeId('GET', '/api/items'), routeId('POST', '/api/items')]),
     );
-    assert.deepEqual(targetsFrom('addItem'), new Set([routeId('POST', '/api/items')]));
     assert.deepEqual(
       targetsFrom('loadWidgets'),
       new Set([generateId('Route', '/api/widgets'), routeId('GET', '/api/widgets')]),
