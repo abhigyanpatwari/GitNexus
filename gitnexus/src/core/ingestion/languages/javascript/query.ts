@@ -132,6 +132,12 @@ ${unboundCallableQuery('declaration.function')}
 (field_definition
   property: (private_property_identifier) @declaration.name) @declaration.property
 
+;; A field holding an arrow / function expression is also a callable — see the
+;; matching rule in \`languages/typescript/query.ts\`.
+(field_definition
+  property: [(property_identifier) (private_property_identifier)] @declaration.name
+  value: [(arrow_function) (function_expression)] @declaration.method)
+
 ;; Object-literal keys of a NAMED object (A1/A5) — the scope-resolution half of
 ;; the same rule in TYPESCRIPT/JAVASCRIPT_QUERIES. The parse query mints the
 ;; Property NODE; this mints the DEF the resolver can point a read/write at.

@@ -663,6 +663,14 @@ export function isStaticClassFieldBinding(
   return hasKeyword(anchorNode, 'static');
 }
 
+/** A class field holding a function is declared by the `@declaration.method` match
+ *  on that function; keeping the property match would define the member twice. */
+export function isClosureField(property: SyntaxNode | undefined): boolean {
+  if (property?.parent?.type !== 'class_body') return false;
+  const value = property.childForFieldName('value')?.type;
+  return value === 'arrow_function' || value === 'function_expression';
+}
+
 function propertyOwnerName(node: SyntaxNode): string | undefined {
   const value = propertyValueNode(node);
   return value?.type === 'identifier' ? canonicalTypeScriptName(value.text) : undefined;
@@ -1025,6 +1033,7 @@ export function emitTsScopeCaptures(
     if (Object.keys(grouped).length === 0 || !classifyMemberAccess(grouped, groupedNodes)) continue;
     indexSignatures = recordIndexSignature(groupedNodes, indexSignatures);
     recordIndexedInvocationMember(indexedInvocations, groupedNodes);
+    if (isClosureField(groupedNodes['@declaration.property'])) continue;
     const enumeration = groupedNodes['@declaration.enum'];
     if (enumeration) {
       const values = enumConstants(enumeration);

@@ -92,7 +92,9 @@ export function recordIndexedInvocationMember(
 ): void {
   const member = nodes['@declaration.property'] ?? nodes['@declaration.method'];
   if (!member) return;
-  const shape = invocationShape(member);
+  // A closure-valued field is declared at its function; the field holds the written type.
+  const field = functionNodes.has(member.type) ? member.parent : undefined;
+  const shape = invocationShape(field ?? member);
   if (shape !== undefined)
     facts.members[`${member.startPosition.row + 1}:${member.startPosition.column}`] = shape;
 }
