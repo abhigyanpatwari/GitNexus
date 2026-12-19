@@ -1,4 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { checkStalenessAsyncMock } = vi.hoisted(() => ({
+  checkStalenessAsyncMock: vi.fn(),
+}));
+
+vi.mock('../../src/core/git-staleness.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/core/git-staleness.js')>();
+  return { ...actual, checkStalenessAsync: checkStalenessAsyncMock };
+});
 import {
   applyStalePolicy,
   applyStalePolicyProbed,
@@ -100,6 +109,14 @@ describe('applyStalePolicy', () => {
 describe('multi-repository results', () => {
   const group = { per_repo: [unknown, behind, diverged] };
 
+  beforeEach(() => {
+    checkStalenessAsyncMock.mockReset();
+  });
+
+  afterEach(() => {
+    checkStalenessAsyncMock.mockReset();
+  });
+
   it('fails on a confirmed stale member and preserves the complete result', async () => {
     const outcome = await applyStalePolicyProbed(group, 'error');
     expect(outcome.result).toBe(group);
@@ -107,8 +124,15 @@ describe('multi-repository results', () => {
   });
 
   it('keeps an existing partial-result failure without issuing another repository probe', async () => {
+    checkStalenessAsyncMock.mockResolvedValue({
+      isStale: true,
+      commitsBehind: 2,
+      status: 'behind',
+    });
     const result = { partial: true, warnings: ['Only part of the result was available'] };
-    expect(await applyStalePolicyProbed(result, 'error')).toEqual({ result });
+    const indexes = [{ repoPath: '/repo', lastCommit: 'abc123' }];
+    expect(await applyStalePolicyProbed(result, 'error', indexes)).toEqual({ result });
+    expect(checkStalenessAsyncMock).not.toHaveBeenCalled();
   });
 
   it('keeps unknown or missing member freshness non-blocking', async () => {
