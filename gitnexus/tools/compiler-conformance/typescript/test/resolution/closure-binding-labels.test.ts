@@ -1,5 +1,6 @@
 import { labelsFor, callTargetsFor, callEdgeIdsFor } from '../../../support/worker.js';
 import { describe, expect, it } from '../../../support/fixtures.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 describe('closure bindings emit a single Function node in every language', () => {
   it('TypeScript: a NON-closure class field stays a Property', async () => {
     // The closure rule must key on the initializer, not the field syntax —
@@ -32,6 +33,15 @@ describe('closure bindings resolve in the remaining languages (#2693)', () => {
     const targets = await callTargetsFor(
       'Box.ts',
       'export class Box {\n  handler = (x: number) => x;\n  caller(): number { return this.handler(1); }\n}\n',
+    );
+
+    expect(targets).toEqual(['Method:Box.ts:Box.handler']);
+  });
+
+  it('TypeScript: a class-field arrow is called with the arity of its written type', async () => {
+    const targets = await callTargetsFor(
+      'Box.ts',
+      'export class Box {\n  handler: (x: number) => void = () => {};\n  caller() { this.handler(1); }\n}\n',
     );
 
     expect(targets).toEqual(['Method:Box.ts:Box.handler']);
@@ -98,5 +108,69 @@ describe('a value binding is never aliased onto a same-named callable', () => {
     );
 
     expect(targets).toEqual(['Function:shadow.ts:other']);
+  });
+});
+
+describe('a closure-valued class field as a call SOURCE', () => {
+  it('keeps the private field signature on the callable through cache replay', async () => {
+    await assertCachedCalls(
+      {
+        'box.ts': `function submit() {}
+class Box {
+  #send: (value: number) => void = (() => submit());
+  accept(xs: Box[]) { xs[0].#send(1); }
+  reject(xs: Box[]) { xs[0].#send(1, 2); }
+}`,
+      },
+      [
+        'Method:box.ts:Box.accept#1 -> Method:box.ts:Box.#send',
+        'Method:box.ts:Box.#send -> Function:box.ts:submit',
+      ],
+    );
+  }, 120_000);
+
+  it.each(['Form.ts', 'Form.vue'])(
+    '%s resolves a computed field under a type assertion',
+    async (file) => {
+      const source = `function save() {}
+class Form {
+  ["submit"] = (() => save()) as () => void;
+  send() { this.submit(); }
+}`;
+      const script = file.endsWith('.vue') ? `<script lang="ts">\n${source}\n</script>` : source;
+      const send = file.endsWith('.vue') ? 'send' : 'send#0';
+      await assertCachedCalls({ [file]: script }, [
+        `Method:${file}:Form.${send} -> Method:${file}:Form.submit`,
+        `Method:${file}:Form.submit -> Function:${file}:save`,
+      ]);
+    },
+  );
+
+  it('TypeScript: calls in the field body belong to the field, not to the class', async () => {
+    const edges = await callEdgeIdsFor(
+      'form.ts',
+      'export function target(): void {}\n' +
+        'export class Form {\n' +
+        '  submit = async () => { target(); };\n' +
+        '  #cancel = function () { target(); };\n' +
+        '  reset =\n    () => {\n      target();\n    };\n' +
+        '}\n',
+    );
+
+    expect(edges).toEqual([
+      'rel:CALLS:Method:form.ts:Form.#cancel->Function:form.ts:target',
+      'rel:CALLS:Method:form.ts:Form.reset->Function:form.ts:target',
+      'rel:CALLS:Method:form.ts:Form.submit->Function:form.ts:target',
+    ]);
+  });
+
+  it('TypeScript: a call reaches the receiver class field, not a same-named one above it', async () => {
+    const targets = await callTargetsFor(
+      'save.ts',
+      'export class First {\n  save = () => 1;\n}\n' +
+        'export class Second {\n  save = () => 2;\n  run() { return this.save(); }\n}\n',
+    );
+
+    expect(targets).toEqual(['Method:save.ts:Second.save']);
   });
 });

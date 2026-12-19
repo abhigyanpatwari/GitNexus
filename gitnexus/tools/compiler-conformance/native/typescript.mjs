@@ -1,4 +1,23 @@
 import path from 'node:path';
+import { SyntaxKind } from 'typescript/unstable/ast';
+
+// The compiler binds a call to the function expression. Publication identifies
+// its class member separately, without moving the selected signature's range.
+export function callableClassField(node) {
+  if (node.kind !== SyntaxKind.ArrowFunction && node.kind !== SyntaxKind.FunctionExpression) return;
+  let value = node;
+  while (
+    [
+      SyntaxKind.ParenthesizedExpression,
+      SyntaxKind.AsExpression,
+      SyntaxKind.SatisfiesExpression,
+      SyntaxKind.NonNullExpression,
+    ].includes(value.parent?.kind)
+  )
+    value = value.parent;
+  const field = value.parent;
+  if (field?.kind === SyntaxKind.PropertyDeclaration && field.initializer === value) return field;
+}
 
 export function relative(root, source) {
   return path.relative(root, source.fileName).split(path.sep).join('/');

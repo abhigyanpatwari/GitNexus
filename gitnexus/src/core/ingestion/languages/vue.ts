@@ -103,6 +103,14 @@ export const vueProvider = defineLanguage({
   exportChecker: tsExportChecker,
   callExtractor: createCallExtractor(typescriptCallConfig),
   fieldExtractor: typescriptFieldExtractor,
+  // Script fields use TypeScript literal keys. Leave signature extraction
+  // to the scope pass so existing Vue method IDs keep their original form.
+  methodExtractor: {
+    language: SupportedLanguages.Vue,
+    isTypeDeclaration: () => false,
+    extract: () => null,
+    extractFunctionName: typescriptProvider.methodExtractor?.extractFunctionName,
+  },
   variableExtractor: createVariableExtractor(typescriptVariableConfig),
   shouldSkipDefinitionCapture: typescriptProvider.shouldSkipDefinitionCapture,
   classExtractor: vueClassExtractor,

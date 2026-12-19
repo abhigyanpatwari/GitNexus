@@ -2,7 +2,13 @@ import { compilerPath } from '../toolchain.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { compareCodeUnits } from '../compare.mjs';
-import { diagnosticKey, programDiagnostics, relative, sourceRange } from '../native/typescript.mjs';
+import {
+  callableClassField,
+  diagnosticKey,
+  programDiagnostics,
+  relative,
+  sourceRange,
+} from '../native/typescript.mjs';
 import { compilerImportTrace } from './import-trace.mjs';
 import { withWorkspacePackages } from './workspace.mjs';
 import { existsSync, globSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -112,24 +118,30 @@ function identity(root, node) {
 function graphIdentity(root, node, project) {
   if (node.kind === SyntaxKind.Constructor)
     return JSON.stringify([identity(root, node.parent), false, 'constructor']);
-  if (node.kind === SyntaxKind.MethodDeclaration || node.kind === SyntaxKind.MethodSignature) {
+  const field = callableClassField(node);
+  if (
+    field ||
+    node.kind === SyntaxKind.MethodDeclaration ||
+    node.kind === SyntaxKind.MethodSignature
+  ) {
+    const member = field ?? node;
     // A merged interface or an object literal identifies a method by its declaration.
     if (
-      node.parent.kind === SyntaxKind.InterfaceDeclaration ||
-      node.parent.kind === SyntaxKind.ObjectLiteralExpression
+      member.parent.kind === SyntaxKind.InterfaceDeclaration ||
+      member.parent.kind === SyntaxKind.ObjectLiteralExpression
     )
       return identity(root, node);
     const owner =
-      node.parent.kind === SyntaxKind.TypeLiteral &&
-      node.parent.parent.kind === SyntaxKind.TypeAliasDeclaration
-        ? node.parent.parent
-        : node.parent;
+      member.parent.kind === SyntaxKind.TypeLiteral &&
+      member.parent.parent.kind === SyntaxKind.TypeAliasDeclaration
+        ? member.parent.parent
+        : member.parent;
     const isStatic =
-      node.modifiers?.some((modifier) => modifier.kind === SyntaxKind.StaticKeyword) ?? false;
+      member.modifiers?.some((modifier) => modifier.kind === SyntaxKind.StaticKeyword) ?? false;
     return JSON.stringify([
       identity(root, owner),
       isStatic,
-      declarationName(node, project.checker),
+      declarationName(member, project.checker),
     ]);
   }
   // Nested functions carry positional graph identities for each declaration.

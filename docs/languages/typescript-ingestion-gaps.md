@@ -38,6 +38,19 @@ Every applicable shape resolves, including four-hop chains, indexed receivers an
 
 ## Code and regression entry points
 
+The [class field tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/closure-binding-labels.test.ts)
+check that a call in a function-valued field belongs to the field's
+`Method` (#4709). The name may be private or a computed literal.
+For an indexed receiver, the written field type still determines how many
+arguments the caller may pass, including on cache replay. An ordinary
+initializer such as `title = load()` runs on the class.
+
+The [compiler fixture](../../gitnexus/test/fixtures/compiler-conformance/typescript-callable-fields/)
+checks both directions of the call graph for a computed field with
+`satisfies`, a private function expression and two classes with a
+same-named field. The compiler's selected signature supplies the binding
+position. The owning class and field name identify the published method.
+
 Run `npm run test:conformance:typescript` from a built `gitnexus/` checkout.
 
 The [index signature tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/typed-subscript-operands.test.ts)

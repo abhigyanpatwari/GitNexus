@@ -38,6 +38,17 @@ JSDoc supplies the types in the passing plain, deep, optional, awaited and index
 
 ## Code and regression entry points
 
+The [class field tests](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/closure-binding-labels.test.ts)
+check calls into and out of a field initialized with an arrow, function
+expression or generator (#4709). A literal computed key supplies a stable
+name. A parenthesized function keeps the field as its caller. An arbitrary
+factory call around a callback provides no such guarantee.
+
+The [checkJs fixture](../../gitnexus/test/fixtures/compiler-conformance/javascript-callable-fields/)
+compares the function positions selected by the TypeScript compiler with
+the published method positions. It covers both the caller and the callee
+for computed, generator and private fields.
+
 Run `npm run test:conformance:javascript` from a built `gitnexus/` checkout.
 
 JavaScript shares the project configuration loader with TypeScript and Vue.

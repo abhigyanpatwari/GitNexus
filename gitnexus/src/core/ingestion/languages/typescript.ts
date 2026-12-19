@@ -286,9 +286,11 @@ const tsExtractFunctionName = (
   if (
     node.type === 'method_definition' ||
     node.type === 'method_signature' ||
-    node.type === 'abstract_method_signature'
+    node.type === 'abstract_method_signature' ||
+    node.type === 'public_field_definition' ||
+    node.type === 'field_definition'
   ) {
-    const nameNode = node.childForFieldName('name');
+    const nameNode = node.childForFieldName('name') ?? node.childForFieldName('property');
     const funcName = methodPropertyName(nameNode, filePath);
     return funcName === undefined ? null : { funcName, label: 'Method' };
   }

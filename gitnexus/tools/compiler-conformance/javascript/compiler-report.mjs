@@ -8,6 +8,7 @@ import { API } from 'typescript/unstable/sync';
 import { checkProjects, readProjects } from '../native/projects.mjs';
 import { compilerReport } from '../native/report.mjs';
 import {
+  callableClassField,
   diagnosticKey,
   position,
   programDiagnostics,
@@ -57,11 +58,17 @@ function collect(project, { root, files, names }) {
   }
 
   function visit(node, from) {
+    const field = callableClassField(node);
     if (
+      field ||
       node.kind === SyntaxKind.FunctionDeclaration ||
       node.kind === SyntaxKind.MethodDeclaration
     ) {
-      const name = node.name.getText();
+      const key = (field ?? node).name;
+      const name =
+        field && key.kind === SyntaxKind.ComputedPropertyName
+          ? checker.getSymbolAtLocation(key)?.name
+          : key.getText();
       from = address(node);
       if (names.has(name)) definitions.set(from, { name, at: from });
     }

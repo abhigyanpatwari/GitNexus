@@ -104,7 +104,7 @@ describe('an arrow inherits `this`; every other function form binds it', () => {
 
   it('a class-field arrow still resolves', async () => {
     // `m = () => {}` is lexically bound to the instance, so it keeps its edge.
-    // The caller is the class itself: a field initializer has no method scope.
+    // The caller is the field: the graph holds it as a Method, not as class code.
     expect(
       await callEdgesFor(
         'g.ts',
@@ -112,7 +112,7 @@ describe('an arrow inherits `this`; every other function form binds it', () => {
           '\n',
         ),
       ),
-    ).toEqual(['Class:g.ts:G -> Method:g.ts:G.m#0']);
+    ).toEqual(['Method:g.ts:G.field -> Method:g.ts:G.m#0']);
   });
 
   it('a generator `function` is a boundary too', async () => {

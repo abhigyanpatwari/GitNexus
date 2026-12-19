@@ -2512,14 +2512,13 @@ const processFileGroupFiles = (
         }
       }
 
-      // #2735: for a bound callable the graph-node capture sits on the OUTER
-      // wrapper while scope-resolution anchors on the INNER expression. The
-      // position join is line-only, so `startLine` must follow the initializer
-      // (ids still use `definitionNode` via `localIdentity`).
+      // #2735: the graph ID uses the binding wrapper, but the source position
+      // follows the callable inside it. A decoded literal is still a named method.
+      // Anonymous functions with inferred names keep their own expression position.
       const startPosition =
         definitionNode &&
-        !inferredFunctionName &&
-        (nodeLabel === 'Function' || nodeLabel === 'Method' || nodeLabel === 'Constructor')
+        isOverloadableCallable(nodeLabel) &&
+        (!inferredFunctionName || literalMethod)
           ? boundCallableStartPosition(
               definitionNode,
               nodeName,

@@ -5,6 +5,7 @@ import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js'
 import type { CallEvidence } from './argument-evidence.js';
 import { expandedSpreadArity } from './call-arguments.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
+import { closureFieldInitializer, enclosingCallableField } from './callable-fields.js';
 import { receiverTypeIsOutOfScope } from './global-declarations.js';
 import { declarationScope } from './module-kind.js';
 
@@ -83,16 +84,18 @@ function invocationShape(member: SyntaxNode): Shape | undefined {
   const value = member.childForFieldName('value');
   if (!value) return;
   if (primitiveInitializers.has(value.type)) return 'primitive';
-  if (functionNodes.has(value.type)) return maximumParameters(value);
+  const initializer = closureFieldInitializer(member);
+  if (initializer) return maximumParameters(initializer);
 }
 
 export function recordIndexedInvocationMember(
   facts: IndexedInvocations,
   nodes: Readonly<Record<string, SyntaxNode>>,
 ): void {
-  const member = nodes['@declaration.property'] ?? nodes['@declaration.method'];
+  const member = nodes['@declaration.method'] ?? nodes['@declaration.property'];
   if (!member) return;
-  const shape = invocationShape(member);
+  // A closure-valued field is declared at its function; the field holds the written type.
+  const shape = invocationShape(enclosingCallableField(member) ?? member);
   if (shape !== undefined)
     facts.members[`${member.startPosition.row + 1}:${member.startPosition.column}`] = shape;
 }

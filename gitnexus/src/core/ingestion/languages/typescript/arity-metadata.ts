@@ -54,6 +54,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ParameterInfo } from '../../method-types.js';
 import { typescriptMethodConfig } from '../../method-extractors/configs/typescript-javascript.js';
 import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
+import { enclosingCallableField } from './callable-fields.js';
 
 interface TsArityMetadata {
   readonly parameterCount: number | undefined;
@@ -75,6 +76,15 @@ export function computeTsArityMetadata(
   fnNode: SyntaxNode,
   isOverloadSignature = false,
 ): TsArityMetadata {
+  // A class field has no overloads to narrow, and the function assigned to it may list
+  // fewer parameters than the field's written type or its JavaScript callers pass.
+  if (enclosingCallableField(fnNode)) {
+    return {
+      parameterCount: undefined,
+      requiredParameterCount: undefined,
+      parameterTypes: undefined,
+    };
+  }
   const params = typescriptMethodConfig.extractParameters?.(fnNode) ?? [];
 
   let hasRest = false;
@@ -98,8 +108,9 @@ export function computeTsArityMetadata(
   const markedTypes = hasRest ? [...types, 'params'] : types;
 
   const total = params.length;
-  const parameterCount = hasRest ? undefined : total;
-  const requiredParameterCount = hasRest ? undefined : total - optionalCount;
+  const counts = hasRest
+    ? { parameterCount: undefined, requiredParameterCount: undefined }
+    : { parameterCount: total, requiredParameterCount: total - optionalCount };
 
   // Only emit parameterTypes when at least one param carries a non-
   // empty type name. An array of all empty strings adds noise to the
@@ -109,8 +120,7 @@ export function computeTsArityMetadata(
   const parameterTypes = hasAnyType || hasRest ? markedTypes : undefined;
 
   return {
-    parameterCount,
-    requiredParameterCount,
+    ...counts,
     parameterTypes,
     ...(isOverloadSignature && (needsWrittenTypes || hasRest)
       ? { declaredParameterTypes: params.map(overloadParameterType) }

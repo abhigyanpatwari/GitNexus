@@ -81,6 +81,7 @@ import {
   type IndexedInvocations,
 } from './indexed-invocations.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
+import { closureFieldInitializer } from './callable-fields.js';
 import { isArrayMethodCallbackArrow } from './array-callback.js';
 import {
   cjsExportedName,
@@ -1022,7 +1023,12 @@ export function emitTsScopeCaptures(
       grouped[tag] = nodeToCapture(tag, c.node);
       groupedNodes[tag] = c.node;
     }
-    if (Object.keys(grouped).length === 0 || !classifyMemberAccess(grouped, groupedNodes)) continue;
+    if (
+      Object.keys(grouped).length === 0 ||
+      closureFieldInitializer(groupedNodes['@declaration.property']) ||
+      !classifyMemberAccess(grouped, groupedNodes)
+    )
+      continue;
     indexSignatures = recordIndexSignature(groupedNodes, indexSignatures);
     recordIndexedInvocationMember(indexedInvocations, groupedNodes);
     const enumeration = groupedNodes['@declaration.enum'];

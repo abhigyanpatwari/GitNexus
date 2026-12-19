@@ -38,6 +38,11 @@ The row now runs a real `<script lang="ts">` SFC against the same typed declarat
 
 ## Code and regression entry points
 
+The [class field tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/closure-binding-labels.test.ts)
+exercise a Vue script whose class field has a computed literal name and
+a type assertion (#4709). Calls from the field body belong to its method.
+This coverage is limited to the script block.
+
 The [incremental checks](../../gitnexus/test/unit/incremental-resolution-groups.test.ts)
 cover Vue consumers of shared project settings (#4544). A changed path alias
 in an installed preset can invalidate an unchanged component even when Git

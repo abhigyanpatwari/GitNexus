@@ -1,5 +1,11 @@
 [
   {
+    "project": "javascript-callable-fields",
+    "families": ["save", "submit", "changes", "#cancel"],
+    "sites": 6,
+    "edges": 6
+  },
+  {
     "project": "javascript-dispatch",
     "families": ["heading", "print", "label"],
     "sites": 5,
