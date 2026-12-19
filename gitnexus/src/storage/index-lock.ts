@@ -758,7 +758,7 @@ class SocketLockUnavailable extends Error {
  * realpaths to itself, so the common (non-aliased) case is unchanged — a holder
  * that used the old resolved name is never orphaned.
  */
-const canonicalizeDir = (p: string): string => {
+export const canonicalizeLockDir = (p: string): string => {
   const resolved = path.resolve(p);
   const tail: string[] = [];
   let dir = resolved;
@@ -784,7 +784,7 @@ const canonicalizeDir = (p: string): string => {
  * and is unaffected by a read-only index mount.
  */
 const socketLockName = (lockDir: string): string => {
-  const resolved = canonicalizeDir(lockDir);
+  const resolved = canonicalizeLockDir(lockDir);
   const key = createHash('sha256')
     .update(process.platform === 'win32' ? resolved.toLowerCase() : resolved)
     .digest('hex')

@@ -388,7 +388,10 @@ export const commitDistanceToHead = (repoPath: string, ancestor: string): number
   }
 };
 
-export const getCurrentCommit = (repoPath: string): string => {
+export const getCurrentCommit = (
+  repoPath: string,
+  options?: { scrubLocalEnv?: boolean },
+): string => {
   try {
     return execSync('git rev-parse HEAD', {
       cwd: repoPath,
@@ -399,6 +402,7 @@ export const getCurrentCommit = (repoPath: string): string => {
       // terminal even though the error is caught here (#1172).
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
+      ...(options?.scrubLocalEnv ? { env: scrubbedGitEnv() } : {}),
     })
       .toString()
       .trim();
@@ -499,7 +503,10 @@ export const getRemoteUrl = (repoPath: string): string | undefined => {
 /**
  * Find the git repository root from any path inside the repo
  */
-export const getGitRoot = (fromPath: string): string | null => {
+export const getGitRoot = (
+  fromPath: string,
+  options?: { scrubLocalEnv?: boolean },
+): string | null => {
   const resolved = path.resolve(fromPath);
   // Avoid git rev-parse --show-toplevel trimming trailing spaces from the
   // repository root on Windows; callers that need identity keys canonicalize
@@ -513,6 +520,7 @@ export const getGitRoot = (fromPath: string): string | null => {
         // Suppress stderr -- see getCurrentCommit comment and #1172.
         stdio: ['ignore', 'pipe', 'ignore'],
         windowsHide: true,
+        ...(options?.scrubLocalEnv ? { env: scrubbedGitEnv() } : {}),
       }),
     );
     // On Windows, git returns /d/Projects/Foo — path.resolve normalizes to D:\Projects\Foo
@@ -800,13 +808,17 @@ export const getDefaultBranch = (repoPath: string): string | null => {
  * flat/default index rather than ever creating a branch literally named
  * "HEAD" (#2106).
  */
-export const getCurrentBranch = (repoPath: string): string | null => {
+export const getCurrentBranch = (
+  repoPath: string,
+  options?: { scrubLocalEnv?: boolean },
+): string | null => {
   try {
     const branch = execSync('git rev-parse --abbrev-ref HEAD', {
       cwd: repoPath,
       // Suppress stderr -- see getCurrentCommit comment and #1172.
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
+      ...(options?.scrubLocalEnv ? { env: scrubbedGitEnv() } : {}),
     })
       .toString()
       .trim();
@@ -818,14 +830,19 @@ export const getCurrentBranch = (repoPath: string): string | null => {
 };
 
 /** Read HEAD and its branch together; callers must refresh after waiting for a lock. */
-export const getCurrentCheckout = (repoPath: string): { commit: string; branch: string | null } => {
+export const getCurrentCheckout = (
+  repoPath: string,
+  options?: { scrubLocalEnv?: boolean },
+): { commit: string; branch: string | null } => {
+  const execOpts = {
+    cwd: repoPath,
+    encoding: 'utf8' as const,
+    stdio: ['ignore', 'pipe', 'ignore'] as ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+    ...(options?.scrubLocalEnv ? { env: scrubbedGitEnv() } : {}),
+  };
   try {
-    const lines = execFileSync('git', ['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD'], {
-      cwd: repoPath,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-    })
+    const lines = execFileSync('git', ['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD'], execOpts)
       .trim()
       .split(/\r?\n/);
     if (lines.length === 2 && lines[0] && lines[1]) {
@@ -834,7 +851,37 @@ export const getCurrentCheckout = (repoPath: string): { commit: string; branch: 
   } catch {
     // Preserve independent results if Git can resolve only one of the values.
   }
-  return { commit: getCurrentCommit(repoPath), branch: getCurrentBranch(repoPath) };
+  return {
+    commit: getCurrentCommit(repoPath, options),
+    branch: getCurrentBranch(repoPath, options),
+  };
+};
+
+const GIT_LOCAL_ENV_VARS = [
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_COMMON_DIR',
+  'GIT_CONFIG_COUNT',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_DIR',
+  'GIT_GRAFT_FILE',
+  'GIT_IMPLICIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_NAMESPACE',
+  'GIT_NO_REPLACE_OBJECTS',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_PREFIX',
+  'GIT_QUARANTINE_PATH',
+  'GIT_REPLACE_REF_BASE',
+  'GIT_SHALLOW_FILE',
+  'GIT_WORK_TREE',
+] as const;
+
+const scrubbedGitEnv = (): NodeJS.ProcessEnv => {
+  const env = { ...process.env };
+  for (const key of GIT_LOCAL_ENV_VARS) {
+    delete env[key];
+  }
+  return env;
 };
 
 /**
@@ -842,11 +889,15 @@ export const getCurrentCheckout = (repoPath: string): { commit: string; branch: 
  * worktree or git cannot run. An empty array means the listing succeeded
  * and there are no local heads — that is not a listing failure (#3331).
  */
-export const listLocalHeads = (repoPath: string): string[] | null => {
+export const listLocalHeads = (
+  repoPath: string,
+  options?: { scrubLocalEnv?: boolean },
+): string[] | null => {
   try {
     const result = spawnSync('git', ['for-each-ref', '--format=%(refname)', 'refs/heads'], {
       cwd: repoPath,
       windowsHide: true,
+      ...(options?.scrubLocalEnv ? { env: scrubbedGitEnv() } : {}),
       ...gitPathListExec,
     });
     if (result.error || result.status !== 0) return null;
