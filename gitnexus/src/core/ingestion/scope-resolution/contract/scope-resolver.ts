@@ -1930,6 +1930,16 @@ export interface ScopeResolver {
   };
 
   /**
+   * After ordinary lookup and ADL are merged, drop extra declarations of
+   * the same function. C++ prototypes and definitions, including those that
+   * differ only by top-level parameter cv, are one callable.
+   */
+  readonly collapseCallableRedeclarations?: (
+    defs: readonly SymbolDefinition[],
+    scopes: ScopeResolutionIndexes,
+  ) => readonly SymbolDefinition[];
+
+  /**
    * Optional resolver for a module-qualified FREE call — a call written with
    * an explicit path but no value receiver (Rust `tools::dispatch(...)`, where
    * `tools` names a module, not a variable or a type).

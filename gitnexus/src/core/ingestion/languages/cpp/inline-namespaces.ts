@@ -39,6 +39,7 @@ import {
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
 import { isSemanticModelValidatorEnabled } from '../../utils/env.js';
 import { CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES, cppConversionRank } from './conversion-rank.js';
+import { collapseCppRedeclarations } from './callable-bindings.js';
 
 interface RangeKey {
   readonly startLine: number;
@@ -499,6 +500,7 @@ export function resolveCppQualifiedNamespaceMember(
     });
   }
   if (allHits.length === 0) return undefined;
+  allHits = collapseCppRedeclarations(allHits, scopes);
   if (allHits.length === 1) return allHits[0];
 
   // A tie or an unresolved conversion must suppress the qualified fallback.

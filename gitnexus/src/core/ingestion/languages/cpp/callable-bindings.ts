@@ -132,7 +132,7 @@ export function findCallableBindingsAndAdlBlocker(
     }
   }
   return {
-    callables: [...callables.values()],
+    callables: collapseCppRedeclarations([...callables.values()], scopes),
     nonCallableFound:
       claim.status === 'blocked' || claim.bindings.some((binding) => !isCallable(binding)),
     // Imported functions introduced by using declarations do not suppress ADL.
@@ -156,27 +156,8 @@ function normalizeIncludedCallableDeclarations(
   scopes: ScopeResolutionIndexes,
 ): readonly BindingRef[] {
   if (!bindings.some((binding) => binding.via?.kind === 'wildcard-expanded')) return bindings;
-  let definitions = callableDefinitionScopes.get(scopes.scopeTree);
-  if (definitions === undefined) {
-    const files = new Set<string>();
-    const anchors = new Set<string>();
-    for (const scope of scopes.scopeTree.byId.values()) {
-      files.add(scope.filePath);
-      if (scope.kind === 'Function') {
-        anchors.add(`${scope.filePath}\0${scope.range.startLine}\0${scope.range.startCol}`);
-      }
-    }
-    definitions = { files, anchors };
-    callableDefinitionScopes.set(scopes.scopeTree, definitions);
-  }
-  const definitionIndex = definitions;
-  const hasBody = (def: SymbolDefinition): boolean => {
-    const position = definitionIdPosition(def.nodeId, def.filePath);
-    return (
-      position !== undefined &&
-      definitionIndex.anchors.has(`${def.filePath}\0${position.line}\0${position.column}`)
-    );
-  };
+  const definitionIndex = callableDefinitionIndex(scopes);
+  const hasBody = (def: SymbolDefinition): boolean => callableHasBody(def, scopes);
   const localBySignature = new Map<string, Set<string>>();
   for (const binding of bindings) {
     if (binding.origin !== 'local' || !hasBody(binding.def)) continue;
@@ -218,4 +199,82 @@ function callableRedeclarationSignature(def: SymbolDefinition): string | undefin
     def.parameterTypes,
     def.parameterTypeClasses,
   ]);
+}
+
+function callableDefinitionIndex(scopes: ScopeResolutionIndexes) {
+  let definitions = callableDefinitionScopes.get(scopes.scopeTree);
+  if (definitions === undefined) {
+    const files = new Set<string>();
+    const anchors = new Set<string>();
+    for (const scope of scopes.scopeTree.byId.values()) {
+      files.add(scope.filePath);
+      if (scope.kind === 'Function') {
+        anchors.add(`${scope.filePath}\0${scope.range.startLine}\0${scope.range.startCol}`);
+      }
+    }
+    definitions = { files, anchors };
+    callableDefinitionScopes.set(scopes.scopeTree, definitions);
+  }
+  return definitions;
+}
+
+function callableHasBody(def: SymbolDefinition, scopes: ScopeResolutionIndexes): boolean {
+  const position = definitionIdPosition(def.nodeId, def.filePath);
+  return (
+    position !== undefined &&
+    callableDefinitionIndex(scopes).anchors.has(
+      `${def.filePath}\0${position.line}\0${position.column}`,
+    )
+  );
+}
+
+/** Same function identity: top-level cv is already absent from the signature. */
+function cppFunctionIdentity(def: SymbolDefinition): string | undefined {
+  if (
+    def.type !== 'Function' ||
+    def.ownerId !== undefined ||
+    def.qualifiedName === undefined ||
+    def.parameterCount === undefined ||
+    def.parameterTypes === undefined ||
+    def.parameterTypes.length !== def.parameterCount ||
+    def.parameterTypes.some((type) => type === '')
+  )
+    return undefined;
+  return JSON.stringify([
+    def.namespacePrefix ?? '',
+    def.qualifiedName,
+    def.parameterCount,
+    def.parameterTypes,
+    def.parameterTypeClasses ?? null,
+    def.typeParameters ?? null,
+    def.templateConstraints ?? null,
+  ]);
+}
+
+/** A prototype and its definition are one function, including top-level const. */
+export function collapseCppRedeclarations(
+  defs: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition[] {
+  const groups = new Map<string, SymbolDefinition[]>();
+  const collapsed: SymbolDefinition[] = [];
+  for (const def of defs) {
+    const key = cppFunctionIdentity(def);
+    if (key === undefined) {
+      collapsed.push(def);
+      continue;
+    }
+    const group = groups.get(key);
+    if (group) group.push(def);
+    else groups.set(key, [def]);
+  }
+  for (const group of groups.values()) {
+    if (group.length === 1) {
+      collapsed.push(group[0]!);
+      continue;
+    }
+    const bodies = group.filter((def) => callableHasBody(def, scopes));
+    collapsed.push(bodies.length === 1 ? bodies[0]! : group[0]!);
+  }
+  return collapsed;
 }

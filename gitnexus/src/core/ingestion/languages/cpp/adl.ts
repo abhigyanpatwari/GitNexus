@@ -73,6 +73,7 @@ import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { normalizeCppParamType } from './arity-metadata.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
+import { collapseCppRedeclarations } from './callable-bindings.js';
 
 /**
  * Per-argument shape information collected at capture time. ADL fires for
@@ -658,7 +659,10 @@ export function pickCppAdlCandidates(
   collectFrom(idx.nsCandidates);
   collectFrom(idx.friendCandidates);
   if (bySeq.size === 0) return undefined;
-  return [...bySeq.entries()].sort((a, b) => a[0] - b[0]).map(([, def]) => def);
+  return collapseCppRedeclarations(
+    [...bySeq.entries()].sort((a, b) => a[0] - b[0]).map(([, def]) => def),
+    scopes,
+  );
 }
 
 function collectAssociatedNamespacesForAdlArg(
