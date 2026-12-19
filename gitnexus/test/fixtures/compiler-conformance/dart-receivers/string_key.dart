@@ -1,7 +1,7 @@
 import 'models.dart';
 
 class List<T> {
-  Address operator [](String key) => Address();
+  Address operator [](String? key) => Address();
 }
 
 void literalName(List<User> users) {
@@ -10,4 +10,12 @@ void literalName(List<User> users) {
 
 void byName(List<User> users, String key) {
   users[key].save();
+}
+
+void nullableName(List<User> users, String? key) {
+  users[key].save();
+}
+
+void nullName(List<User> users) {
+  users[null].save();
 }

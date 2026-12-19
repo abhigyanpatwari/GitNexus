@@ -12,7 +12,7 @@ export type ConceptCondition =
   | { readonly kind: 'size'; readonly operator: string; readonly bytes: number };
 
 type Definition = { readonly at: number; readonly condition: ConceptCondition };
-type Declarations = Map<string, Definition | undefined>;
+type Declarations = Map<string, Definition>;
 type Tokens = (node: SyntaxNode) => readonly string[];
 const byTree = new WeakMap<SyntaxNode['tree'], Map<number, Declarations>>();
 
@@ -91,10 +91,13 @@ function definitions(scope: SyntaxNode, tokens: Tokens): Declarations {
     if (declaration.type !== 'template_declaration') continue;
     const entry = definitionOf(declaration, tokens);
     if (!entry?.name) continue;
-    result.set(
-      entry.name,
-      result.has(entry.name) ? undefined : { at: declaration.endIndex, condition: entry.condition },
-    );
+    // A specialization invalidates the value, but cannot move the point
+    // at which the primary starts hiding an enclosing declaration.
+    const first = result.get(entry.name);
+    result.set(entry.name, {
+      at: first?.at ?? declaration.endIndex,
+      condition: first ? { kind: 'variable' } : entry.condition,
+    });
   }
   scopes.set(scope.id, result);
   return result;
@@ -115,11 +118,8 @@ export function localConceptCondition(
       scope.type !== 'field_declaration_list'
     )
       continue;
-    const entries = definitions(scope, tokens);
-    if (!entries.has(name)) continue;
-    const entry = entries.get(name);
-    if (!entry) return { kind: 'variable' };
-    if (entry.at <= use.startIndex) return entry.condition;
+    const entry = definitions(scope, tokens).get(name);
+    if (entry && entry.at <= use.startIndex) return entry.condition;
   }
 }
 

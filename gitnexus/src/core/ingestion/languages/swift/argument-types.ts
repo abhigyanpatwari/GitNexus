@@ -11,6 +11,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { findClassBindingInScope, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { swiftUnavailableLines } from './conditional-directive-preprocess.js';
 import { SWIFT_TYPE_IDENT, startsUppercase } from './identifiers.js';
+import { LITERAL_TYPES } from './name-facts.js';
 import { swiftArgumentLabels, swiftParameterLabels } from './overload-labels.js';
 import {
   swiftPositionKey,
@@ -619,7 +620,12 @@ function rankedByTypes(
   declaration: SwiftDeclarationFact | undefined,
   arity: number,
 ): declaration is SwiftDeclarationFact {
-  if (declaration === undefined || declaration.opaque || declaration.types.length !== arity)
+  if (
+    declaration === undefined ||
+    declaration.opaque ||
+    declaration.async ||
+    declaration.types.length !== arity
+  )
     return false;
   const owner =
     declaration.owner === undefined ? undefined : uniqueNominal(index, declaration.owner);
@@ -684,7 +690,8 @@ const sameStrings = (a: readonly string[], b: readonly string[]): boolean =>
   a.length === b.length && a.every((value, i) => value === b[i]);
 
 function directResult(index: SwiftTypeIndex, file: string, site: ReferenceSite) {
-  return index.files.get(file)?.expectedResults?.[swiftRangeKey(site.atRange)];
+  const context = index.files.get(file)?.expectedResults?.[swiftRangeKey(site.atRange)];
+  return typeof context === 'string' ? { type: context } : context;
 }
 
 /** Empty argument lists usually need no label lookup. They do participate in
@@ -709,26 +716,66 @@ function stableResult(index: SwiftTypeIndex, type: string): boolean {
 function sameResultOverloadShape(
   first: SwiftDeclarationFact,
   other: SwiftDeclarationFact,
-  allowDifferentInputs: boolean,
 ): boolean {
   return (
     other.owner === first.owner &&
     other.isStatic === first.isStatic &&
     other.mutating === first.mutating &&
     other.throws === first.throws &&
-    (allowDifferentInputs || sameStrings(other.types, first.types))
+    other.async === first.async &&
+    sameStrings(other.types, first.types)
   );
 }
 
-// A different input list can coexist with a result-only pair. In that
-// case only compare disjoint value results. A protocol, superclass or
-// alias could accept more than one result even with one exact spelling.
-const STANDARD_VALUE_RESULTS = new Set(['Bool', 'Int', 'UInt', 'String', 'Double', 'Float']);
+// A literal can rule out a standard scalar input only when the project
+// neither shadows the type nor adds conformances to it. Keep all plausible
+// types (e.g. Int and Double for 3) so the result cannot choose between them.
+const STANDARD_LITERAL_INPUTS = new Set(['Bool', 'Int', 'UInt', 'String', 'Double', 'Float']);
 
-function distinctValueResult(index: SwiftTypeIndex, name: string): boolean {
-  if (!index.counts.has(name)) return STANDARD_VALUE_RESULTS.has(name);
-  const kind = uniqueNominal(index, name)?.kind;
-  return kind === 'struct' || kind === 'enum';
+function knownLiteralInput(index: SwiftTypeIndex, type: string): boolean {
+  return (
+    STANDARD_LITERAL_INPUTS.has(type) &&
+    !index.counts.has(type) &&
+    !index.hidden.has(type) &&
+    !index.open.has(type) &&
+    !index.extensionInherits.get(type)?.length
+  );
+}
+
+function matchingLiteralInputs(
+  index: SwiftTypeIndex,
+  candidates: readonly SymbolDefinition[],
+  literals: readonly string[],
+) {
+  const matches: SymbolDefinition[] = [];
+  for (const def of candidates) {
+    const decl = declarationOf(index, def);
+    if (
+      !decl ||
+      decl.opaque ||
+      decl.types.length !== literals.length ||
+      def.requiredParameterCount !== literals.length ||
+      !decl.types.every((type) => knownLiteralInput(index, type))
+    )
+      return candidates;
+    if (decl.types.every((type, i) => LITERAL_TYPES[literals[i]]?.includes(type)))
+      matches.push(def);
+  }
+  return matches;
+}
+
+function resultInputGroup(
+  index: SwiftTypeIndex,
+  candidates: readonly SymbolDefinition[],
+  awaited: boolean,
+  literals?: readonly string[],
+) {
+  const inputs = literals ? matchingLiteralInputs(index, candidates, literals) : candidates;
+  if (!inputs.length) return;
+  const first = declarationOf(index, inputs[0]);
+  if (!first || (first.async && !awaited)) return;
+  if (!first.types.every((type) => type && isStableSpelling(index, type))) return;
+  return { first, inputs };
 }
 
 /** Swift allows overloads with identical inputs but different results. Only
@@ -743,30 +790,26 @@ export function selectSwiftOverloadByResult(
   const index = typeIndexes.get(indexes);
   const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
   if (!index || !file || isConditional(index, file, site.atRange.startLine)) return;
-  const result = directResult(index, file, site);
+  const context = directResult(index, file, site);
   const labels = swiftCallLabels(indexes, file, site);
-  const first = declarationOf(index, candidates[0]);
-  if (!result || !labels || !first || !stableResult(index, result)) return;
-  if (!first.types.every((type) => type && isStableSpelling(index, type))) return;
-  const allowDifferentInputs =
-    hasResultOnlyPair &&
-    candidates.every((def) => {
-      const declaration = declarationOf(index, def);
-      return (
-        declaration &&
-        distinctValueResult(index, declaration.result) &&
-        declaration.types.every((type) => type && isStableSpelling(index, type))
-      );
-    });
+  if (!context || !labels || !stableResult(index, context.type)) return;
+  const group = resultInputGroup(
+    index,
+    candidates,
+    !!context.awaited,
+    hasResultOnlyPair ? context.literals : undefined,
+  );
+  if (!group) return;
+  const { first, inputs } = group;
   let selected: SymbolDefinition | undefined;
-  for (const def of candidates) {
+  for (const def of inputs) {
     const declaration = declarationOf(index, def);
     if (
       !declaration ||
       declaration.opaque ||
       !stableResult(index, declaration.result) ||
-      !sameResultOverloadShape(first, declaration, allowDifferentInputs) ||
-      def.ownerId !== candidates[0].ownerId ||
+      !sameResultOverloadShape(first, declaration) ||
+      def.ownerId !== inputs[0].ownerId ||
       declaration.types.length !== labels.length ||
       def.requiredParameterCount !== labels.length ||
       !sameStrings(swiftParameterLabels(indexes, def) ?? [], labels) ||
@@ -774,7 +817,7 @@ export function selectSwiftOverloadByResult(
       index.imports.get(file) !== index.imports.get(def.filePath)
     )
       return;
-    if (declaration.result !== result) continue;
+    if (declaration.result !== context.type) continue;
     if (selected) return;
     selected = def;
   }

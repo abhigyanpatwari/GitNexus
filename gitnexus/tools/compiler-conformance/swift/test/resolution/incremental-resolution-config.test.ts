@@ -1,5 +1,7 @@
-import { it } from '../../../support/fixtures.js';
+import { describe, it } from '../../../support/fixtures.js';
 import { checkConfigChanges, type ConfigCase } from '../../../support/incremental.js';
+import { isLanguageAvailable } from '../../../../../dist/core/tree-sitter/parser-loader.js';
+import { SupportedLanguages } from '../../../../../dist/config/supported-languages.js';
 
 const manifest = (path: string) => `// swift-tools-version:5.9
 import PackageDescription
@@ -26,4 +28,9 @@ const cases: ConfigCase[] = [
   },
 ];
 
-it.each(cases)('$name matches a cold rebuild', checkConfigChanges, 180_000);
+describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
+  'Swift configuration changes',
+  () => {
+    it.each(cases)('$name matches a cold rebuild', checkConfigChanges, 180_000);
+  },
+);

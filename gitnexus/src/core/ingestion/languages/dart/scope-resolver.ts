@@ -402,11 +402,12 @@ export const dartScopeResolver: ScopeResolver = {
       if (!methods.length) continue;
       if (methods.length !== 1) return;
       const [definition] = methods;
-      const key = definition.parameterTypes?.[0];
+      const key = (definition.declaredParameterTypes ?? definition.parameterTypes)?.[0];
       const module = scopes.moduleScopes.get(definition.filePath);
-      if (!key || !module || scopes.defs.byId.get(id)?.typeParameters?.some((p) => p.name === key))
-        return;
-      const formal = resolveDartIndexedType(key, module, scopes, definition.nameRange, 'key');
+      if (!key || !module) return;
+      const parameters = scopes.defs.byId.get(id)?.typeParameters;
+      if (parameters?.some((p) => key.split(/[<>,?]/).includes(p.name))) return;
+      const formal = { spelling: key, scope: module, position: definition.nameRange };
       if (!acceptsDartSubscriptKey(formal, site, scopes)) return;
       return { kind: 'resolved', definition };
     }

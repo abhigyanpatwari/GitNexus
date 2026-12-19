@@ -42,7 +42,7 @@ import type { ParameterInfo } from '../../method-types.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { swiftDeclaredAccess } from './declared-access.js';
 import { canonicalName, startsUppercase } from './identifiers.js';
-import { isStaticMember } from './name-facts.js';
+import { isStaticMember, LITERAL_TYPES } from './name-facts.js';
 
 export type SwiftNominalKind = 'class' | 'struct' | 'enum' | 'actor' | 'protocol';
 
@@ -78,8 +78,9 @@ export interface SwiftDeclarationFact {
   readonly mutating?: true;
   /** `throws`, `rethrows` or a typed `throws(E)`, as written. */
   readonly throws?: string;
+  readonly async?: true;
   /** Swift may rank it by something these facts do not model: generic parameters,
-   *  `async`, an attribute or modifier, or a generic, constrained, protocol or
+   *  an attribute or modifier, or a generic, constrained, protocol or
    *  local context. */
   readonly opaque?: true;
 }
@@ -114,6 +115,13 @@ export interface SwiftCallFact {
   readonly region?: readonly [number, number, number, number];
   /** The innermost type, or extended type, whose body holds it. */
   readonly in?: string;
+}
+
+export interface SwiftResultContext {
+  readonly type: string;
+  readonly awaited?: true;
+  /** Syntax kinds only, recorded when every argument is a literal. */
+  readonly literals?: readonly string[];
 }
 
 export interface SwiftOverloadTypeFacts {
@@ -159,7 +167,7 @@ export interface SwiftOverloadTypeFacts {
   readonly declarations: Readonly<Record<string, SwiftDeclarationFact>>;
   /** Result required by a direct return or typed initializer, by full call range.
    * A nested call can share the start of a chain without sharing its result. */
-  readonly expectedResults?: Readonly<Record<string, string>>;
+  readonly expectedResults?: Readonly<Record<string, string | SwiftResultContext>>;
   /** Single-name value declarations, by declaration start. */
   readonly values: Readonly<Record<string, SwiftValueFact>>;
   /** The same declarations by declaration end. A local that shadows a
@@ -303,7 +311,8 @@ interface Signature {
   readonly throws?: string;
   readonly result: string;
   readonly typeParameters: boolean;
-  /** `async`, a `where` clause, or an attribute outside `modifiers`, such as
+  readonly async: boolean;
+  /** A `where` clause or an attribute outside `modifiers`, such as
    *  a property wrapper on a parameter (`@W _ x: T`). */
   readonly opaque: boolean;
   /** `init?` or `init!`. */
@@ -423,15 +432,20 @@ interface MemberCall {
   readonly receiver?: string;
 }
 
+function callArguments(suffix: SyntaxNode | null | undefined) {
+  if (suffix?.type !== 'call_suffix' || suffix.hasError) return undefined;
+  const parts = suffix.namedChildren.filter((child) => !child.isExtra);
+  if (parts.length !== 1 || parts[0]?.type !== 'value_arguments') return undefined;
+  return parts[0].namedChildren.filter((child) => child.type === 'value_argument');
+}
+
 /** Labels as `captureSwiftArgumentLabels` reads them, the receiver when it is
  *  a plain name, and each argument's evidence. */
 function memberCall(call: SyntaxNode): MemberCall | undefined {
   const [callee, suffix] = call.namedChildren;
-  if (callee?.type !== 'navigation_expression' || suffix?.type !== 'call_suffix') return undefined;
-  if (suffix.hasError) return undefined;
-  const parts = suffix.namedChildren.filter((child) => !child.isExtra);
-  if (parts.length !== 1 || parts[0]?.type !== 'value_arguments') return undefined;
-  const values = parts[0].namedChildren.filter((child) => child.type === 'value_argument');
+  if (callee?.type !== 'navigation_expression') return undefined;
+  const values = callArguments(suffix);
+  if (!values) return undefined;
   const args = values.map((arg) => argumentFact(arg.childForFieldName('value')));
   if (!args.some((arg) => arg.name !== undefined || arg.constructs !== undefined)) return undefined;
   const labels = values.map((arg) => canonicalName(arg.childForFieldName('name')?.text ?? ''));
@@ -551,6 +565,7 @@ function readSignature(declaration: SyntaxNode): Signature {
   let throws: string | undefined;
   let result = '';
   let typeParameters = false;
+  let async = false;
   let opaque = false;
   let failable = false;
   let afterArrow = false;
@@ -576,8 +591,10 @@ function readSignature(declaration: SyntaxNode): Signature {
       case 'type_parameters':
         typeParameters = true;
         break;
-      case 'type_constraints':
       case 'async':
+        async = true;
+        break;
+      case 'type_constraints':
       case 'attribute':
         opaque = true;
         break;
@@ -590,7 +607,7 @@ function readSignature(declaration: SyntaxNode): Signature {
         break;
     }
   }
-  return { parameters, modifiers, throws, result, typeParameters, opaque, failable };
+  return { parameters, modifiers, throws, result, typeParameters, async, opaque, failable };
 }
 
 // The facts of the file captured last, read back right after its capture
@@ -711,7 +728,7 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
   const failable = new Set<string>();
   const open = new Set<string>();
   const declarations: Record<string, SwiftDeclarationFact> = {};
-  const expectedResults: Record<string, string> = {};
+  const expectedResults: Record<string, string | SwiftResultContext> = {};
   const values: Record<string, SwiftValueFact> = {};
   const shadows: Record<string, SwiftValueFact> = {};
   const pending: (MemberCall & {
@@ -859,7 +876,24 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
   };
 
   function expectResult(expression: SyntaxNode | null | undefined, result: string) {
-    if (expression?.type === 'call_expression') expectedResults[callRangeKey(expression)] = result;
+    let call = expression;
+    let awaited = false;
+    while (call?.type === 'try_expression' || call?.type === 'await_expression') {
+      // try? changes the result's optionality. try, try! and await preserve it.
+      if (call.type === 'await_expression') awaited = true;
+      else if (call.firstNamedChild?.text === 'try?') return;
+      call = call.childForFieldName('expr');
+    }
+    if (call?.type !== 'call_expression') return;
+    const kinds = callArguments(call.lastNamedChild)?.map(
+      (arg) => arg.childForFieldName('value')?.type ?? '',
+    );
+    const literals =
+      kinds?.length && kinds.every((kind) => LITERAL_TYPES[kind]) ? kinds : undefined;
+    expectedResults[callRangeKey(call)] =
+      awaited || literals
+        ? { type: result, ...(awaited ? { awaited: true } : {}), ...(literals ? { literals } : {}) }
+        : result;
   }
 
   // Inspect just the immediate body. Do not propagate its result into a
@@ -910,6 +944,7 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
       ...(isStaticMember(node) ? { isStatic: true as const } : {}),
       ...(mutating ? { mutating: true as const } : {}),
       ...(signature.throws === undefined ? {} : { throws: signature.throws }),
+      ...(signature.async ? { async: true as const } : {}),
       ...(opaque ? { opaque: true as const } : {}),
     };
   };

@@ -9,10 +9,13 @@
       "assertCorrect",
       "value",
       "score",
-      "token"
+      "token",
+      "request",
+      "fetch",
+      "load"
     ],
-    "sites": 14,
-    "edges": 14
+    "sites": 20,
+    "edges": 20
   },
   {
     "project": "swift-shadowed-loop-owners",

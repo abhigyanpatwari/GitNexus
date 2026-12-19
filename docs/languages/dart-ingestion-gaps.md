@@ -30,10 +30,14 @@ Dart preserves `List<T>` through parameter, field, local and return bindings. Th
 index step selects `T` for the SDK list. For a workspace `List<T>`, the
 resolver checks the operator's parameter in the declaring library and
 the key at the call site (#4461). The [string-key fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/string_key.dart)
-checks that both a literal and a typed key select `Address.save`.
+checks that a literal, a nullable binding and `null` select `Address.save`
+for a `String?` parameter. The [map-key fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/map_key.dart)
+checks a `Map<String, int>` key with and without a library prefix.
 The [cache tests](../../gitnexus/tools/compiler-conformance/dart/test/resolution/dart-postfix-receivers.test.ts)
-also check aliases, a null assertion and a local class named `String`.
-Generic key substitution and arbitrary expression types remain limited.
+also check aliases, a null assertion, mismatched arguments and a local
+class named `String`. The resolver compares nominal arguments in their own
+libraries. Substitution of the container's type parameters, general subtype
+conversions and arbitrary index expressions remain limited.
 A library and its parts
 share declarations when `part` and `part of` agree by URI or library name.
 The [part fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/with_part.dart)

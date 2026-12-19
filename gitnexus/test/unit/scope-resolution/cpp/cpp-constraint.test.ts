@@ -442,6 +442,18 @@ describe('C++ constraint ordering', () => {
     }
   });
 
+  it('looks past later variable templates and their specializations to a visible outer concept', () => {
+    const outer = 'template<class T> concept Allowed = false;';
+    const use = 'template<class T> requires Allowed<T> int consume(T);';
+    const inner = 'template<class T> constexpr bool Allowed = true;';
+    const specialization = 'template<> constexpr bool Allowed<int> = false;';
+    const check = (source: string) =>
+      verdictFor(requiredConstraints(outer + 'namespace ns {' + source + '}'), 'int');
+    expect(check(use + inner)).toBe('incompatible');
+    expect(check(use + inner + specialization)).toBe('incompatible');
+    expect(check(inner + specialization + use)).toBe('unknown');
+  });
+
   it('classifies long by its integral base without guessing its width', () => {
     const payload = requiredConstraints(`
       template<class X> concept Integral = std::is_integral_v<X>;

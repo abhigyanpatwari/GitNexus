@@ -48,14 +48,12 @@ const SKIP_DIRECTORIES = new Set([
   'buck-out',
 ]);
 
-/** clangd's well-known locations. One file each — the build tree is not walked. */
+/** Probe the current directory first, then these locations in insertion
+ * order. The walk and the change detector use the same directory set. */
+const DATABASE_DIRECTORY_NAMES = new Set(['.vscode', 'build', 'out', 'debug', 'release']);
 const COMPILE_COMMANDS_CANDIDATES = [
   'compile_commands.json',
-  '.vscode/compile_commands.json',
-  'build/compile_commands.json',
-  'out/compile_commands.json',
-  'debug/compile_commands.json',
-  'release/compile_commands.json',
+  ...Array.from(DATABASE_DIRECTORY_NAMES, (dir) => `${dir}/compile_commands.json`),
 ];
 
 /** Include roots for one translation unit, or for files with no database entry. */
@@ -379,7 +377,6 @@ const CONFIG_FILE_NAMES = new Set([
   '.clangd',
   'CMakeLists.txt',
 ]);
-const DATABASE_DIRECTORY_NAMES = new Set(['.vscode', 'build', 'out', 'debug', 'release']);
 
 /** Both C and C++ load these inputs when resolving header search paths. */
 export function isCFamilyResolutionConfigFile(filePath: string): boolean {
@@ -394,7 +391,8 @@ export function isCFamilyResolutionConfigFile(filePath: string): boolean {
   // descending into them. Explicitly redirected databases are covered by
   // the effective configuration snapshot, even outside the file inventory.
   const parent = directories.at(-1);
-  if (parent && COMPILE_COMMANDS_CANDIDATES.includes(parent + '/' + name)) directories.pop();
+  if (name === 'compile_commands.json' && parent && DATABASE_DIRECTORY_NAMES.has(parent))
+    directories.pop();
   return !directories.some(shouldSkipDirectory);
 }
 

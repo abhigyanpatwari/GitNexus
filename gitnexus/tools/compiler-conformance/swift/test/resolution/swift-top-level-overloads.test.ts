@@ -164,6 +164,9 @@ describe('Swift implicit calls with a result-only pair after another overload', 
   func other() -> Bool { make("abc") }
   func unconstrained() { _ = make(3) }
   func erased() -> Any { make(3) }
+  func unknown(_ input: Any) -> Bool { make(input) }
+  func wrongLiteral() -> Bool { make(3) }
+  func unsupported() -> String { make(true) }
 }`,
     'Int.swift': 'extension Factory { func make(_ x: Int) -> Int { 1 } }',
     'Text.swift': 'extension Factory { func make(_ x: Int) -> String { "result" } }',
@@ -186,6 +189,38 @@ describe('Swift implicit calls with a result-only pair after another overload', 
   it('declines a discarded result and an existential that admits either return type', () => {
     const calls = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'make');
     expect(calls.filter(({ source }) => ['unconstrained', 'erased'].includes(source))).toEqual([]);
+  });
+
+  it('never uses the result to bypass an unknown or incompatible argument', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'make');
+    expect(
+      calls.filter(({ source }) => ['unknown', 'wrongLiteral', 'unsupported'].includes(source)),
+    ).toEqual([]);
+  });
+});
+
+describe('Swift result ties with unresolved literal conversions', () => {
+  const result = useFixture('swift-uncertain-literals', {
+    'Mixer.swift': `struct Token {}
+struct Mixer {
+  func convert(_ x: Double) -> Bool { true }
+  func opaque(_ x: Token) -> Bool { true }
+  func numeric() -> Bool { convert(3) }
+  func unknown() -> Bool { opaque(true) }
+}`,
+    'Int.swift': `extension Mixer {
+  func convert(_ x: Int) -> Int { 1 }
+  func opaque(_ x: Int) -> Int { 1 }
+}`,
+    'Text.swift': `extension Mixer {
+  func convert(_ x: Int) -> String { "int" }
+  func opaque(_ x: Int) -> String { "int" }
+}`,
+  });
+
+  it('does not rank two numeric conversions or assume a custom literal conformance', () => {
+    const calls = getRelationships(result(), 'CALLS');
+    expect(calls.filter(({ target }) => ['convert', 'opaque'].includes(target))).toEqual([]);
   });
 });
 

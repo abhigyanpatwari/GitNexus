@@ -12,6 +12,7 @@ template<class T> requires Integral<T>
 int cross(T) { return 1; }
 template<class T> requires Small<T>
 int cross(T) { return 2; }
+// First of two expected Clang ambiguities in cpp/fixtures.json. Neither concept subsumes the other.
 int ambiguous() { return cross(42); }
 
 namespace lib {
@@ -58,6 +59,7 @@ static_assert(qualifiedWide(3) == 1 && memberWide({}, 3) == 1);
 template<class T> constexpr bool Ready = true;
 template<class T> requires Ready<T> int variable(T) { return 1; }
 template<class T> requires Ready<T> && Small<T> int variable(T) { return 2; }
+// Second expected ambiguity. The graph must omit both rejected calls.
 int ambiguousVariable() { return variable(2); }
 
 template<class T, class N = void> requires Integral<T>
@@ -71,7 +73,9 @@ template<class T> concept Allowed = false;
 namespace inner {
 template<class T> requires Allowed<T> constexpr int visible(T) { return 1; }
 template<class T> constexpr int visible(T) { return 2; }
-template<class T> concept Allowed = true;
+// Both declarations follow the requires clause, where only the outer concept is visible.
+template<class T> constexpr bool Allowed = true;
+template<> constexpr bool Allowed<int> = false;
 constexpr int beforeDeclaration() { return visible(2); }
 }
 static_assert(inner::beforeDeclaration() == 2);

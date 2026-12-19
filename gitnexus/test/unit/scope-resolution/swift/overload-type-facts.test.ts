@@ -213,7 +213,8 @@ class Other { func 𐐀Model() {} }
       mutating: true,
     });
     expect(declaration('plain')?.opaque).toBeUndefined();
-    for (const name of ['pick', 'soft', 'wait']) expect(declaration(name)?.opaque, name).toBe(true);
+    for (const name of ['pick', 'soft']) expect(declaration(name)?.opaque, name).toBe(true);
+    expect(declaration('wait')?.async).toBe(true);
     for (const name of ['free', 'use']) expect(declaration(name)?.opaque, name).toBeUndefined();
     expect(declaration('free')?.owner).toBeUndefined();
     expect(functions('Mark')).toHaveLength(1);
@@ -234,6 +235,18 @@ func chained() -> String { read().text() }`;
       '4:11-4:29': 'String',
       '6:21-6:27': 'Int',
       '7:27-7:40': 'String',
+    });
+  });
+
+  it('keeps effects on the wrapped call without passing through try? or an outer call', () => {
+    const source = `func run() async throws -> String {
+    let n: Int = try await read()
+    return try /* comment */ await wrap(read())
+}
+func optional() -> Int? { try? read() }`;
+    expect(factsOf(source).expectedResults).toEqual({
+      '2:27-2:33': { type: 'Int', awaited: true },
+      '3:35-3:47': { type: 'String', awaited: true },
     });
   });
 

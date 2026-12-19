@@ -69,12 +69,17 @@ int unknownSize(long x) { return sized(x); }`;
 
 describe('C++ associated constraints', () => {
   const fixture = useFixture('cpp-constrained-overloads', { 'choice.cpp': source });
+  const lines = source.split('\n');
 
   function targets(caller: string, name: string) {
     const result = fixture();
     return getRelationships(result, 'CALLS')
       .filter((edge) => edge.source === caller && edge.target === name)
-      .map((edge) => result.graph.getNode(edge.rel.targetId)?.properties.startLine);
+      .map((edge) => {
+        // Graph rows, like tree-sitter startPosition.row, are zero-based.
+        const row = result.graph.getNode(edge.rel.targetId)?.properties.startLine;
+        return row === undefined ? undefined : lines[row];
+      });
   }
 
   it('preserves distinct requirements without asserting satisfaction', () => {
@@ -83,8 +88,12 @@ describe('C++ associated constraints', () => {
   });
 
   it('orders named concepts across disjunction and a trailing clause', () => {
-    expect(targets('unionCall', 'either')).toEqual([8]);
-    expect(targets('trailingCall', 'tail')).toEqual([10]);
+    expect(targets('unionCall', 'either')).toEqual([
+      expect.stringContaining('int either(U) { return 2;'),
+    ]);
+    expect(targets('trailingCall', 'tail')).toEqual([
+      expect.stringContaining('int tail(T) requires (Number<T> && Small<T>)'),
+    ]);
   });
 
   it('requires a single strict winner against every viable declaration', () => {
@@ -98,24 +107,25 @@ describe('C++ associated constraints', () => {
     expect(targets('checkOnly', 'only')).toEqual([]);
     expect(targets('checkBoth', 'both')).toEqual([]);
     expect(targets('checkUnreachable', 'unreachable')).toEqual([]);
-    const selected = source
-      .split('\n')
-      .findIndex((line) => line.includes('int common(T) { return 2;'));
-    expect(targets('checkCommon', 'common')).toEqual([selected]);
+    expect(targets('checkCommon', 'common')).toEqual([
+      expect.stringContaining('int common(T) { return 2;'),
+    ]);
   });
 
   it('accepts a proven trait even when the other disjunct depends on ABI width', () => {
-    const selected = source
-      .split('\n')
-      .findIndex((line) => line.includes('int alternative(T) { return 2;'));
-    expect(targets('knownTrait', 'alternative')).toEqual([selected]);
+    expect(targets('knownTrait', 'alternative')).toEqual([
+      expect.stringContaining('int alternative(T) { return 2;'),
+    ]);
     expect(targets('unknownSize', 'sized')).toEqual([]);
   });
 
   it('filters only traits supported by the argument evidence', () => {
-    expect(targets('integerCall', 'classify')).toEqual([16]);
-    expect(targets('referenced', 'classify')).toEqual([16]);
-    expect(targets('pointerCall', 'classify')).toEqual([17]);
+    const scalar = expect.stringContaining('is_fundamental_v<T> int classify');
+    expect(targets('integerCall', 'classify')).toEqual([scalar]);
+    expect(targets('referenced', 'classify')).toEqual([scalar]);
+    expect(targets('pointerCall', 'classify')).toEqual([
+      expect.stringContaining('is_compound_v<T> int classify'),
+    ]);
     expect(targets('unknownCall', 'guarded')).toEqual([]);
     expect(targets('unknownRequirement', 'render')).toEqual([]);
     expect(targets('unknownLayout', 'sized')).toEqual([]);

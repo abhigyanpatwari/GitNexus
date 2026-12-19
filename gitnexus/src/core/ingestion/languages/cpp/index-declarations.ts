@@ -437,7 +437,8 @@ function indexTemplateBinding(head: string, via: Route) {
 /** A blocked external using-declaration (e.g. using std::vector) has no
  * workspace definition. Only a real binding displaces the standard reading. */
 export function shadowsCppIndexContainer(type: string, via: Route): boolean {
-  const head = CPP_STANDARD_INDEX_CONTAINER.exec('std::' + type)?.[1];
+  const qualified = 'std::' + type;
+  const head = CPP_STANDARD_INDEX_CONTAINER.exec(qualified)?.[1];
   if (!head) return isCppIndexContainerLookalike(type);
   const claim = indexTemplateBinding(head, via);
   return !!claim?.bindings.length || claim?.typeBinding !== undefined;

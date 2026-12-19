@@ -27,7 +27,12 @@ import type {
   SourcePosition,
 } from 'gitnexus-shared';
 import { dartNominalType } from './nullable-heritage.js';
-import { invalidDartListIndex, listType, nonIntegerIndexShape } from './built-ins.js';
+import {
+  dartTypeExcludesNull,
+  invalidDartListIndex,
+  listType,
+  nonIntegerIndexShape,
+} from './built-ins.js';
 import type { DartIndexGuards } from './language-version.js';
 import { HERITAGE_MARKER_PREFIX } from '../../utils/heritage-marker.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
@@ -146,11 +151,12 @@ export function dartAwaitedType(text: string): string | undefined {
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 type IndexedType = string | SymbolDefinition | undefined;
+type IndexScopes = NonNullable<IndexRoute['declarationContext']>['indexes'];
 
 function prefixedIndexType(
   imports: readonly ImportEdge[],
   name: string,
-  scopes: NonNullable<IndexRoute['declarationContext']>['indexes'],
+  scopes: IndexScopes,
 ): IndexedType {
   if (imports.length !== 1) return;
   const [entry] = imports;
@@ -164,7 +170,7 @@ function claimedIndexType(
   claim: NameClaimResult,
   root: string,
   member: string | undefined,
-  scopes: NonNullable<IndexRoute['declarationContext']>['indexes'],
+  scopes: IndexScopes,
 ): IndexedType {
   if (member) return prefixedIndexType(claim.imports, member, scopes);
   if (claim.status === 'absent') return root;
@@ -175,16 +181,18 @@ function indexAliasTarget(via: IndexRoute, name: string, asserted: boolean): Ind
   const context = via.declarationContext;
   const binding = context?.operandBinding;
   if (!context || !binding) return;
-  return resolveDartIndexedType(
-    name,
-    binding.declaredAtScope,
+  return indexedTarget(
+    operandSpelling(binding, name),
     context.indexes,
-    binding.lookupPosition,
     asserted ? 'asserted-key' : 'key',
-  );
+  )?.type;
 }
 
-type IndexedTypeUse = 'key' | 'asserted-key' | 'literal' | 'null';
+function operandSpelling(binding: TypeRef, spelling: string): IndexedSpelling {
+  return { spelling, scope: binding.declaredAtScope, position: binding.lookupPosition };
+}
+
+type IndexedTypeUse = 'key' | 'asserted-key' | 'literal' | 'null' | 'subscript';
 
 interface IndexedSpelling {
   readonly spelling: string;
@@ -195,7 +203,7 @@ interface IndexedSpelling {
 
 function indexedTypeInLibrary(
   site: IndexedSpelling,
-  scopes: NonNullable<IndexRoute['declarationContext']>['indexes'],
+  scopes: IndexScopes,
   use: IndexedTypeUse,
   active: Set<string>,
 ): IndexedType | IndexedSpelling {
@@ -222,51 +230,74 @@ function indexedTypeInLibrary(
   return def;
 }
 
-// A null assertion applies to every alias in the chain. Preserve the
-// nullable suffix when checking an ordinary key or a null argument.
+// The SDK list and null checks inspect the suffix itself. Other lookups
+// resolve the underlying type, retaining nullability on the target.
 function indexedSpelling(site: IndexedSpelling, use: IndexedTypeUse): IndexedSpelling {
-  if ((use === 'asserted-key' || use === 'literal') && site.spelling.endsWith('?')) {
-    return { ...site, spelling: site.spelling.slice(0, -1) };
-  }
-  return site;
+  if (use === 'key' || use === 'null' || !site.spelling.endsWith('?')) return site;
+  return { ...site, spelling: site.spelling.slice(0, -1) };
 }
 
 /** Resolve a list key or a selected method's formal in its declaring library. */
 export function resolveDartIndexedType(
   name: string,
   from: TypeRef['declaredAtScope'],
-  scopes: NonNullable<IndexRoute['declarationContext']>['indexes'],
+  scopes: IndexScopes,
   position: SourcePosition | undefined,
   use: IndexedTypeUse,
 ): IndexedType {
-  let extension: SymbolDefinition | undefined;
-  let site: IndexedSpelling = { spelling: name, scope: from, position };
+  return indexedTarget({ spelling: name, scope: from, position }, scopes, use)?.type;
+}
+
+interface IndexedTarget {
+  readonly type: NonNullable<IndexedType>;
+  readonly site: IndexedSpelling;
+  readonly nullable: boolean;
+}
+
+function indexedAliasSite(
+  def: SymbolDefinition,
+  caller: IndexedSpelling,
+  scopes: IndexScopes,
+  seen: Set<string>,
+): IndexedSpelling | undefined {
+  const scope = scopes.moduleScopes.get(def.filePath);
+  if (!def.declaredType || !scope || seen.has(def.nodeId)) return;
+  seen.add(def.nodeId);
+  return { spelling: def.declaredType, scope, position: def.nameRange, alias: { def, caller } };
+}
+
+// Preserve the library and type arguments at the end of an alias chain.
+// A subscript compares nominal identities, including a nullable alias.
+function indexedTarget(
+  initial: IndexedSpelling,
+  scopes: IndexScopes,
+  use: IndexedTypeUse,
+): IndexedTarget | undefined {
+  let site: IndexedSpelling | undefined = initial;
+  let extension: IndexedTarget | undefined;
+  let nullable = false;
   const seen = new Set<string>();
   // Resolve each spelling in the library that wrote it. A user's int alias
   // can shadow the core type, and an imported alias can hide its own helpers.
-  for (;;) {
+  while (site) {
+    nullable ||= site.spelling.endsWith('?');
     site = indexedSpelling(site, use);
     const def = indexedTypeInLibrary(site, scopes, use, seen);
-    if (!def) return extension;
-    if (typeof def === 'string') return def === 'int' ? def : (extension ?? def);
+    if (!def) break;
+    if (typeof def === 'string')
+      return extension && def !== 'int' ? extension : { type: def, site, nullable };
     if ('spelling' in def) {
       site = def;
       continue;
     }
     // A single implemented interface is not evidence of int until its
     // alias chain leads to the SDK type. Keep the owner on an unknown path.
-    if (def.type === 'Class') extension = def;
-    else if (def.type !== 'TypeAlias') return def;
-    const scope = scopes.moduleScopes.get(def.filePath);
-    if (!def.declaredType || !scope || seen.has(def.nodeId)) return extension;
-    seen.add(def.nodeId);
-    site = {
-      spelling: def.declaredType,
-      scope,
-      position: def.nameRange,
-      alias: { def, caller: site },
-    };
+    const target = { type: def, site, nullable };
+    if (def.type === 'Class' && use !== 'subscript') extension = target;
+    else if (def.type !== 'TypeAlias') return target;
+    site = indexedAliasSite(def, site, scopes, seen);
   }
+  return extension;
 }
 
 function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
@@ -293,14 +324,54 @@ function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
 // cache replay. The same spelling in another file must not inherit a guard.
 const guardedDartIndexSites = new WeakMap<SourcePosition, DartIndexGuards>();
 
+function sameKeyName(formal: IndexedTarget, actual: IndexedTarget): boolean {
+  if (typeof formal.type === 'object')
+    return typeof actual.type === 'object' && formal.type.nodeId === actual.type.nodeId;
+  // A failed workspace lookup alone is not proof that two spellings in
+  // different libraries denote the same type.
+  return formal.type === actual.type && dartTypeExcludesNull(formal.type);
+}
+
+// Resolve each argument in the library that supplied it, including through
+// typedefs. Bound the full expansion so a recursive alias cannot loop.
+function sameKeyApplication(
+  formal: IndexedTarget,
+  actual: IndexedTarget,
+  scopes: IndexScopes,
+): boolean {
+  const pairs = [{ formal, actual }];
+  for (const pair of pairs) {
+    if (!sameKeyName(pair.formal, pair.actual)) return false;
+    const left = pair.formal.site;
+    const right = pair.actual.site;
+    const expected = typeApplicationArguments(left.spelling) ?? [];
+    const given = typeApplicationArguments(right.spelling) ?? [];
+    if (expected.length !== given.length || pairs.length + expected.length > 64) return false;
+    for (const [i, spelling] of expected.entries()) {
+      const a = indexedTarget({ ...left, spelling }, scopes, 'subscript');
+      const b = indexedTarget({ ...right, spelling: given[i] }, scopes, 'subscript');
+      if (!a || !b || (b.nullable && !a.nullable)) return false;
+      pairs.push({ formal: a, actual: b });
+    }
+  }
+  return true;
+}
+
+function acceptsScalarKey(formal: IndexedTarget, actual: IndexedTarget['type'], literal: boolean) {
+  if (formal.type === 'num') return actual === 'int' || actual === 'double' || actual === 'num';
+  if (formal.type === 'double' && literal && actual === 'int') return true;
+  return literal && formal.type === actual;
+}
+
 /** The operator and its operand can be written in different libraries.
  * Rebind the matching subscript, including aliases and local null checks,
  * without taking the type argument of the workspace List as its result. */
 export function acceptsDartSubscriptKey(
-  formal: IndexedType,
+  parameter: IndexedSpelling,
   site: ReferenceSite,
-  scopes: NonNullable<IndexRoute['declarationContext']>['indexes'],
+  scopes: IndexScopes,
 ): boolean {
+  const formal = indexedTarget(parameter, scopes, 'subscript');
   if (!formal) return false;
   const steps = decodeReceiverChain(site.receiverChain)?.steps.filter(
     (step) => step.kind === 'index',
@@ -310,16 +381,17 @@ export function acceptsDartSubscriptKey(
     declaredAtScope: site.lookupScope,
   });
   const asserted = steps?.length === ordinal + 1 && !!guardedDartIndexSites.get(site.atRange)?.key;
-  if (formal === 'int') return !invalidIndexOperand(route, asserted);
   const operand = route.operand;
-  if (!operand) return false;
-  const literal = operand.kind === 'literal';
-  const actual = literal ? operand.value : indexAliasTarget(route, operand.value, asserted);
-  if (typeof formal === 'object')
-    return typeof actual === 'object' && actual.nodeId === formal.nodeId;
-  if (formal === 'num') return actual === 'int' || actual === 'double' || actual === 'num';
-  if (formal === 'double' && literal && actual === 'int') return true;
-  return actual === formal && (formal === 'String' || formal === 'bool' || formal === 'double');
+  if (operand?.kind === 'literal' && operand.value === 'Null')
+    return formal.nullable || formal.type === 'Null';
+  if (formal.type === 'int') return !invalidIndexOperand(route, asserted || formal.nullable);
+  if (operand?.kind === 'literal') return acceptsScalarKey(formal, operand.value, true);
+  const binding = route.declarationContext?.operandBinding;
+  const spelling = operand && dartNominalType(operand.value);
+  if (!binding || !spelling) return false;
+  const actual = indexedTarget(operandSpelling(binding, spelling), scopes, 'subscript');
+  if (!actual || (actual.nullable && !formal.nullable && !asserted)) return false;
+  return acceptsScalarKey(formal, actual.type, false) || sameKeyApplication(formal, actual, scopes);
 }
 
 export function markGuardedDartIndex(

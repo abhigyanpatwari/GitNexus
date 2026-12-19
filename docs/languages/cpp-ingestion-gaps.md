@@ -82,7 +82,8 @@ and simple, type, compound and nested requirements retain their identity.
 Before ordering, a false concept can rule out a declaration. The provider
 recognizes preceding unary concepts in enclosing scopes defined by a boolean literal,
 a known standard type trait or a direct comparison of `sizeof(T)` with an
-integer. An inner declaration after the use leaves the outer concept visible.
+integer. An inner variable template and its specializations hide an outer
+concept only after the primary declaration, even if the call comes later.
 Deducing `T` from `T&` or `T*` retains the scalar width. The size of
 `long`, a pointer or a class remains undecided and cannot break a tie.
 For `Small<T> || Integral<T>`, a proven integral trait suffices even when
