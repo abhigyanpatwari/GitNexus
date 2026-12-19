@@ -130,6 +130,19 @@ const BUILT_INS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Does an annotation argument list hold a dotted name (`@GetMapping(Consts.X)`,
+ * `@DeleteMapping(value = {Consts.X, Consts.X + "/y"})`)? A cheap gate, so it
+ * may be wider than what folds (a dotted string literal matches too), never
+ * narrower. Two linear patterns rather than one with overlapping quantifiers.
+ */
+function hasQualifiedAnnotationArgument(content: string): boolean {
+  for (const match of content.matchAll(/@[\w$.]+\s*\(([^)]*)/g)) {
+    if (/[\w$]\.[A-Za-z_$]/.test(match[1])) return true;
+  }
+  return false;
+}
+
+/**
  * The platform's reserved package root, for both program-boundary hooks:
  * `java.util.Optional.of(...)` spelled out in full, and `import java.util.List`
  * — an import the workspace can never resolve. The JVM refuses to define a
@@ -285,8 +298,15 @@ export const javaProvider = defineLanguage({
     isJavaConstantFile(content) ||
     // Class imports and static (including on-demand) imports can bind a
     // constant ref. Ordinary `import a.b.*;` is not a Java type import and is
-    // not expanded by extractJavaModuleConstants, so it must not harvest.
-    /\bimport\s+(?:static\s+[\w.]+(?:\.\*)?|[\w.]+)\s*;/.test(content),
+    // not expanded by extractJavaModuleConstants, so on its own it must not
+    // harvest.
+    /\bimport\s+(?:static\s+[\w.]+(?:\.\*)?|[\w.]+)\s*;/.test(content) ||
+    // …unless an annotation argument names a qualified reference. A controller
+    // whose only imports are on demand (`import org.springframework.web.bind.annotation.*;`)
+    // still needs its entry for its declared package: `@GetMapping(Consts.X)`
+    // beside `Consts.java` resolves through the package, not an import (#4541).
+    // The group extractor already overlays such a file.
+    (/\bimport\s+[\w.]+\.\*\s*;/.test(content) && hasQualifiedAnnotationArgument(content)),
   prepareRouteConstants: prepareJavaRouteConstants,
   foldRoutePathOperands: foldJavaOperands,
   // Async messaging facts for the `springDestinations` phase. Both stores are

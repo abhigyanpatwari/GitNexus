@@ -62,6 +62,52 @@ export type {
 export interface JavaModuleConstants extends ModuleConstants {
   /** Declaration keys whose initializer exists but cannot be folded. */
   readonly unfoldableDeclarations: ReadonlySet<string>;
+  /** The file's declared `package`, or `''` when it declares none (the default package). */
+  readonly javaPackage: string;
+  /** Simple names of the file's top-level types: the members it adds to its package. */
+  readonly javaTopLevelTypes: ReadonlySet<string>;
+  /** Simple names of every type declared in the file, at any depth. */
+  readonly javaDeclaredTypes: ReadonlySet<string>;
+}
+
+const JAVA_TYPE_DECLARATIONS = new Set([
+  'class_declaration',
+  'interface_declaration',
+  'enum_declaration',
+  'record_declaration',
+  'annotation_type_declaration',
+]);
+
+/**
+ * The package and the types a file declares, which same-package resolution
+ * needs: a top-level type is a member of the package, and any type declared
+ * in the file shadows a same-package type of the same simple name (JLS 6.4.1).
+ */
+interface JavaDeclarations {
+  javaPackage: string;
+  readonly javaTopLevelTypes: Set<string>;
+  readonly javaDeclaredTypes: Set<string>;
+}
+
+function newJavaDeclarations(): JavaDeclarations {
+  return { javaPackage: '', javaTopLevelTypes: new Set(), javaDeclaredTypes: new Set() };
+}
+
+/** Record `node` if it is the file's package declaration or a type declaration. */
+function recordJavaDeclaration(node: Parser.SyntaxNode, into: JavaDeclarations): void {
+  const atTopLevel = node.parent?.type === 'program';
+  if (node.type === 'package_declaration') {
+    const id = node.namedChildren.find(
+      (c) => c.type === 'scoped_identifier' || c.type === 'identifier',
+    );
+    if (atTopLevel && id) into.javaPackage = id.text;
+    return;
+  }
+  if (!JAVA_TYPE_DECLARATIONS.has(node.type)) return;
+  const typeName = node.childForFieldName('name')?.text;
+  if (!typeName) return;
+  into.javaDeclaredTypes.add(typeName);
+  if (atTopLevel) into.javaTopLevelTypes.add(typeName);
 }
 
 /**
@@ -288,8 +334,11 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
   // by expandJavaWildcardStaticImports below.
   const wildcardImports: string[] = [];
 
-  // Pass 1: imports (both shapes).
+  const declarations = newJavaDeclarations();
+
+  // Pass 1: imports (both shapes), the package, and declared type names.
   const walkImports = (node: Parser.SyntaxNode): void => {
+    recordJavaDeclaration(node, declarations);
     if (node.type === 'import_declaration') {
       // import a.b.C;  |  import static a.b.C;  |  import static a.b.C.F;
       // import static a.b.C.*;  — asterisk is a sibling of scoped_identifier
@@ -484,6 +533,9 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
     imports: imports as Map<string, ImportBinding>,
     wildcardImports,
     unfoldableDeclarations,
+    javaPackage: declarations.javaPackage,
+    javaTopLevelTypes: declarations.javaTopLevelTypes,
+    javaDeclaredTypes: declarations.javaDeclaredTypes,
   };
 }
 
@@ -514,6 +566,8 @@ interface JavaFoldState {
   readonly constantKeys: ReadonlySet<string>;
   readonly visited: Set<string>;
   readonly memo: Map<string, string>;
+  /** Built on first use by {@link samePackageTypeFile}; most folds never need it. */
+  packageTypes?: ReadonlyMap<string, ReadonlyMap<string, string | null>>;
 }
 
 function newFoldState(repo: RepoConstants): JavaFoldState {
@@ -522,6 +576,138 @@ function newFoldState(repo: RepoConstants): JavaFoldState {
     if (mc.literals.size > 0 || mc.exprs.size > 0) constantKeys.add(key);
   }
   return { repo, constantKeys, visited: new Set(), memo: new Map() };
+}
+
+/**
+ * The entry as Java declaration facts, or null when it does not carry them
+ * (another language's producer, an older cache record). Missing facts mean
+ * "unknown", never "the default package". The field names are Java-specific on
+ * purpose: the Kotlin binding reads `packageName` and `topLevelDeclarations`
+ * from any entry, so sharing those names would put Java files into Kotlin's
+ * same-package projection.
+ */
+function javaDeclarationsOf(mc: ModuleConstants | undefined): JavaModuleConstants | null {
+  const facts = mc as Partial<JavaModuleConstants> | undefined;
+  if (
+    typeof facts?.javaPackage !== 'string' ||
+    !(facts.javaTopLevelTypes instanceof Set) ||
+    !(facts.javaDeclaredTypes instanceof Set)
+  ) {
+    return null;
+  }
+  return facts as JavaModuleConstants;
+}
+
+/**
+ * Package → top-level type simple name → its declaring file, or null when two
+ * files declare it (separate modules that reuse a package). Built over the
+ * same constant-defining candidate set as {@link resolveJavaImport}, so the
+ * ingestion and group maps measure ambiguity alike.
+ */
+function packageTypesOf(
+  state: JavaFoldState,
+): ReadonlyMap<string, ReadonlyMap<string, string | null>> {
+  if (state.packageTypes) return state.packageTypes;
+  const byPackage = new Map<string, Map<string, string | null>>();
+  for (const key of state.constantKeys) {
+    const facts = javaDeclarationsOf(state.repo.get(key));
+    if (!facts || facts.javaPackage === '') continue;
+    let types = byPackage.get(facts.javaPackage);
+    if (!types) {
+      types = new Map();
+      byPackage.set(facts.javaPackage, types);
+    }
+    for (const typeName of facts.javaTopLevelTypes) {
+      types.set(typeName, types.has(typeName) ? null : key);
+    }
+  }
+  state.packageTypes = byPackage;
+  return byPackage;
+}
+
+/**
+ * The file declaring `typeName` as a top-level type of `fileKey`'s own package,
+ * which Java makes visible without an import (JLS 7.4.1, 6.4.1).
+ *
+ * `undefined`: the rule does not apply, so the caller keeps its other lookups.
+ * That covers an unknown or default package, a name declared in this file (a
+ * same-file type shadows the package member) or naming one of its constants,
+ * and a package that does not declare the name. `null`: the package declares
+ * it in two files, so the reference cannot be pinned and must not fall
+ * through to a weaker reading.
+ *
+ * The match is on the DECLARED package and the declared type, not on the path:
+ * `other/probe7/Consts.java` declaring `package other.probe7` is never taken
+ * for `probe7.Consts`.
+ */
+function samePackageTypeFile(
+  fileKey: string,
+  typeName: string,
+  state: JavaFoldState,
+): string | null | undefined {
+  const mc = state.repo.get(fileKey);
+  const facts = javaDeclarationsOf(mc);
+  if (!mc || !facts || facts.javaPackage === '') return undefined;
+  // A same-file type, or a field that obscures the type name (JLS 6.4.2).
+  if (
+    facts.javaDeclaredTypes.has(typeName) ||
+    mc.literals.has(typeName) ||
+    mc.exprs.has(typeName) ||
+    unfoldableDeclarationsOf(mc).has(typeName)
+  ) {
+    return undefined;
+  }
+  const declaring = packageTypesOf(state).get(facts.javaPackage);
+  if (!declaring?.has(typeName)) return undefined;
+  return declaring.get(typeName) ?? null;
+}
+
+/**
+ * Fold `head.tail` where `head` is a type `fileKey` imports by name.
+ * `undefined` when no import binds `head`; otherwise the folded value or null
+ * (an imported head never falls through to a weaker reading). The tail is
+ * read in the target first as the class-qualified alias `Head.TAIL` (what
+ * extractJavaModuleConstants records), then as a bare `TAIL` (same-file
+ * nested/interface constant).
+ */
+function resolveImportedMember(
+  fileKey: string,
+  head: string,
+  tail: string,
+  state: JavaFoldState,
+  depth: number,
+): string | null | undefined {
+  const imp = state.repo.get(fileKey)?.imports.get(head);
+  if (!imp) return undefined;
+  const targetFile = resolveJavaImport(fileKey, imp.module, state.constantKeys);
+  if (targetFile === null) return null;
+  return (
+    resolveWithState(targetFile, `${head}.${tail}`, state, depth + 1) ??
+    resolveWithState(targetFile, tail, state, depth + 1)
+  );
+}
+
+/**
+ * Fold `head.tail` where `head` is a top-level type of `fileKey`'s own package
+ * (`Consts.X` beside `Consts.java`, no import). `undefined` when the
+ * same-package rule does not apply; otherwise the folded value or null.
+ *
+ * Only `Head.TAIL` is read in the target, never a bare `TAIL`, which could
+ * belong to a sibling type of that file. A tail that names a nested type
+ * (`Paths.Api.X`) is recorded under its own declaring class, `Api.X`.
+ */
+function resolveSamePackageMember(
+  fileKey: string,
+  head: string,
+  tail: string,
+  state: JavaFoldState,
+  depth: number,
+): string | null | undefined {
+  const target = samePackageTypeFile(fileKey, head, state);
+  if (target === undefined || target === null) return target;
+  const member = resolveWithState(target, `${head}.${tail}`, state, depth + 1);
+  if (member !== null || !tail.includes('.')) return member;
+  return resolveWithState(target, tail, state, depth + 1);
 }
 
 /**
@@ -580,17 +766,15 @@ function computeJavaFold(
   if (dot > 0) {
     const head = name.slice(0, dot);
     const tail = name.slice(dot + 1);
-    const imp = repo.get(fileKey)?.imports.get(head);
-    if (imp) {
-      const targetFile = resolveJavaImport(fileKey, imp.module, constantKeys);
-      if (targetFile !== null) {
-        const qualified = resolveWithState(targetFile, `${head}.${tail}`, state, depth + 1);
-        if (qualified !== null) return qualified;
-        const bare = resolveWithState(targetFile, tail, state, depth + 1);
-        if (bare !== null) return bare;
-      }
-      return null;
-    }
+    // The head as a type in scope: an imported type, then a type of this
+    // file's own package, which needs no import. Both outrank the FQN reading
+    // below: a simple name in scope as a type wins over a package of that
+    // name (JLS 6.5.2).
+    // `undefined` means "not this reading"; a null from the import is final.
+    const imported = resolveImportedMember(fileKey, head, tail, state, depth);
+    if (imported !== undefined) return imported;
+    const samePackage = resolveSamePackageMember(fileKey, head, tail, state, depth);
+    if (samePackage !== undefined) return samePackage;
     // Un-imported qualified name (FQN form `com.a.b.C.FIELD`): try resolving
     // the longest dotted prefix as a class import target.
     const parts = name.split('.');
