@@ -2107,6 +2107,7 @@ export function runScopeResolution(
           isNamespaceMemberVisible: provider.isNamespaceMemberVisible,
           resolveAdlCandidates: provider.resolveAdlCandidates,
           resolveOrdinaryCallables: provider.resolveOrdinaryCallables,
+          collapseCallableRedeclarations: provider.collapseCallableRedeclarations,
           resolveQualifiedFreeCall: provider.resolveQualifiedFreeCall,
           qualifiedFreeCallOutranksNameClaim: provider.qualifiedFreeCallOutranksNameClaim,
           resolveUnqualifiedCall: provider.resolveUnqualifiedCall,

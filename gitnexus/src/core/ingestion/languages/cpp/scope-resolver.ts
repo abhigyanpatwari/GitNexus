@@ -36,6 +36,7 @@ import {
 } from './two-phase-lookup.js';
 import { populateCppAssociatedNamespaces, clearCppAdlState, pickCppAdlCandidates } from './adl.js';
 import {
+  collapseCppRedeclarations,
   findCallableBindingsAndAdlBlocker,
   populateCppIncludedOverloads,
 } from './callable-bindings.js';
@@ -433,6 +434,7 @@ export const cppScopeResolver: ScopeResolver = {
   // excluded.
   resolveAdlCandidates: pickCppAdlCandidates,
   resolveOrdinaryCallables: findCallableBindingsAndAdlBlocker,
+  collapseCallableRedeclarations: collapseCppRedeclarations,
 
   // C++ qualified namespace-member resolution (U5 of plan 2026-05-13-001).
   // Handles `outer::foo()` where `outer` is a namespace (not a class).

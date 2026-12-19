@@ -182,6 +182,7 @@ export function emitFreeCallFallback(
     readonly invocationRejection?: ScopeResolver['invocationRejection'];
     readonly resolveOrdinaryCallables?: ScopeResolver['resolveOrdinaryCallables'];
     readonly selectMostConstrained?: ScopeResolver['selectMostConstrained'];
+    readonly collapseCallableRedeclarations?: ScopeResolver['collapseCallableRedeclarations'];
     readonly resolveAdlCandidates?: (
       site: {
         readonly name: string;
@@ -940,6 +941,7 @@ export function emitFreeCallFallback(
               seenIds.add(def.nodeId);
               return true;
             });
+            lookup = options.collapseCallableRedeclarations?.(lookup, scopes) ?? lookup;
           }
           const canNarrow =
             hasAdl ||

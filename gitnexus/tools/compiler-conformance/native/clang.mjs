@@ -94,16 +94,20 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
   const pending = [];
   let source = file;
 
+  function recordFunction(node, from, isTemplate) {
+    // Clang can repeat an instantiation by ID alone under a redeclared template.
+    // Require an earlier declaration with a real location in this translation unit.
+    if (isTemplate && !node.range && symbols.has(node.id)) return from;
+    if (project.names.has(node.name))
+      symbols.set(node.id, declaration(node, source, state, isTemplate));
+    if (!isProjectDefinition(node, source, state)) return from;
+    assert.equal(source, file, 'Put fixture definitions in source files');
+    return file + '#' + position(node.range.begin.offset);
+  }
+
   function visit(node, from, isTemplate = false) {
     if (node.loc?.file) source = normalize(node.loc.file);
-    if (functions.has(node.kind) && !node.isImplicit) {
-      if (project.names.has(node.name))
-        symbols.set(node.id, declaration(node, source, state, isTemplate));
-      if (isProjectDefinition(node, source, state)) {
-        assert.equal(source, file, 'Put fixture definitions in source files');
-        from = file + '#' + position(node.range.begin.offset);
-      }
-    }
+    if (functions.has(node.kind) && !node.isImplicit) from = recordFunction(node, from, isTemplate);
     if (node.kind === 'RecoveryExpr') {
       const site = rejectedCall(node, file, project.names, position, diagnostics);
       if (site) state.rejected.push(site);

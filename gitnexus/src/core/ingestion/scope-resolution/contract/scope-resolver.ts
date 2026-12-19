@@ -1938,6 +1938,16 @@ export interface ScopeResolver {
   };
 
   /**
+   * After merging ordinary and argument-dependent lookup, let the provider
+   * combine declarations it can prove refer to one callable. Preserve
+   * overloads and ambiguous definitions for the normal narrowing pass.
+   */
+  readonly collapseCallableRedeclarations?: (
+    defs: readonly SymbolDefinition[],
+    scopes: ScopeResolutionIndexes,
+  ) => readonly SymbolDefinition[];
+
+  /**
    * Optional resolver for a module-qualified FREE call — a call written with
    * an explicit path but no value receiver (Rust `tools::dispatch(...)`, where
    * `tools` names a module, not a variable or a type).

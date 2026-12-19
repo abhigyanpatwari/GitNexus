@@ -459,7 +459,14 @@ export const cppProvider = defineLanguage({
     },
   ] satisfies AstFrameworkPatternConfig[],
   treeSitterQueries: CPP_QUERIES,
-  declaratorName: conversionDeclaratorName,
+  declaratorName(declarator) {
+    if (declarator.parent?.type !== 'function_declarator')
+      return conversionDeclaratorName(declarator);
+    const name = unwrapCppQualifiedNameNode(declarator);
+    return name && ['identifier', 'operator_name', 'destructor_name'].includes(name.type)
+      ? name
+      : null;
+  },
   preprocessSource: stripUeMacros,
   typeConfig: cCppConfig,
   exportChecker: cCppExportChecker,

@@ -3,6 +3,8 @@ import type { BindingRef, NameLookupOptions, ScopeId, SymbolDefinition } from 'g
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupBindingsAt, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
+import type { CppConstraintPayload } from './constraint-extractor.js';
+import { isFileLocal } from './file-local-linkage.js';
 
 /** A literal include exposes every overload declared in the header's module scope. */
 export function populateCppIncludedOverloads(indexes: ScopeResolutionIndexes): void {
@@ -104,7 +106,9 @@ export function findCallableBindingsAndAdlBlocker(
     (allowMethodBindings && binding.def.type === 'Method') ||
     binding.def.type === 'Constructor';
   const callables = new Map<string, SymbolDefinition>();
-  for (const binding of normalizeIncludedCallableDeclarations(claim.bindings, scopes)) {
+  // A visible prototype may supply defaults the body omits. Keep it until
+  // all candidates are available, including declarations from headers.
+  for (const binding of claim.bindings) {
     if (isCallable(binding)) callables.set(binding.def.nodeId, binding.def);
   }
   // C++ constructor-form calls share the class spelling. Local class lookup
@@ -132,7 +136,7 @@ export function findCallableBindingsAndAdlBlocker(
     }
   }
   return {
-    callables: [...callables.values()],
+    callables: collapseCppRedeclarations([...callables.values()], scopes),
     nonCallableFound:
       claim.status === 'blocked' || claim.bindings.some((binding) => !isCallable(binding)),
     // Imported functions introduced by using declarations do not suppress ADL.
@@ -150,12 +154,7 @@ const callableDefinitionScopes = new WeakMap<
   }
 >();
 
-/** Coalesce a literal-include prototype with its unique local definition. */
-function normalizeIncludedCallableDeclarations(
-  bindings: readonly BindingRef[],
-  scopes: ScopeResolutionIndexes,
-): readonly BindingRef[] {
-  if (!bindings.some((binding) => binding.via?.kind === 'wildcard-expanded')) return bindings;
+function callableDefinitionIndex(scopes: ScopeResolutionIndexes) {
   let definitions = callableDefinitionScopes.get(scopes.scopeTree);
   if (definitions === undefined) {
     const files = new Set<string>();
@@ -169,53 +168,102 @@ function normalizeIncludedCallableDeclarations(
     definitions = { files, anchors };
     callableDefinitionScopes.set(scopes.scopeTree, definitions);
   }
-  const definitionIndex = definitions;
-  const hasBody = (def: SymbolDefinition): boolean => {
-    const position = definitionIdPosition(def.nodeId, def.filePath);
-    return (
-      position !== undefined &&
-      definitionIndex.anchors.has(`${def.filePath}\0${position.line}\0${position.column}`)
-    );
-  };
-  const localBySignature = new Map<string, Set<string>>();
-  for (const binding of bindings) {
-    if (binding.origin !== 'local' || !hasBody(binding.def)) continue;
-    const signature = callableRedeclarationSignature(binding.def);
-    if (signature === undefined) continue;
-    const ids = localBySignature.get(signature) ?? new Set<string>();
-    ids.add(binding.def.nodeId);
-    localBySignature.set(signature, ids);
-  }
-  return bindings.filter((binding) => {
-    if (
-      binding.via?.kind !== 'wildcard-expanded' ||
-      !definitionIndex.files.has(binding.def.filePath) ||
-      hasBody(binding.def)
-    )
-      return true;
-    const signature = callableRedeclarationSignature(binding.def);
-    return signature === undefined || localBySignature.get(signature)?.size !== 1;
-  });
+  return definitions;
 }
 
+/** Parameter names can differ between a template prototype and its body.
+ * Only rebind direct type slots. Keep richer substitution evidence intact. */
+function callableParameters(def: SymbolDefinition, types: readonly string[]) {
+  const template = def.templateConstraints as CppConstraintPayload | undefined;
+  if (
+    !template?.templateParams?.length ||
+    template.expr?.kind !== 'unknown' ||
+    template.paramUnwraps ||
+    template.emptyPackNeedsSelection !== undefined ||
+    template.deducedPackSource !== undefined ||
+    def.typeParameters?.some((p) => Object.keys(p).length !== 1)
+  )
+    return [types, def.parameterTypeClasses, def.typeParameters, template];
+  const slots = new Map(template.templateParams.map((name, i) => [name, i]));
+  const canonical = (token: string) => slots.get(token) ?? token;
+  return [
+    types.map(canonical),
+    def.parameterTypeClasses?.map((shape) => ({ ...shape, base: canonical(shape.base) })),
+    template.templateParams.length,
+    template.expr,
+    template.constraintOrder,
+    template.trailingClause?.tokens.map(canonical),
+  ];
+}
+
+/** Top-level parameter cv is already absent. Pointee cv, namespace,
+ * internal linkage and associated constraints still distinguish candidates. */
 function callableRedeclarationSignature(def: SymbolDefinition): string | undefined {
+  const types = def.parameterTypes;
   if (
     def.type !== 'Function' ||
     def.ownerId !== undefined ||
     def.qualifiedName === undefined ||
-    def.parameterCount === undefined ||
-    def.parameterTypes === undefined ||
-    def.parameterTypes.length !== def.parameterCount ||
-    def.parameterTypes.some((type) => type === '') ||
-    (def.typeParameters?.length ?? 0) > 0 ||
-    def.templateConstraints !== undefined
+    !types ||
+    types.length !== def.parameterCount ||
+    types.includes('')
   )
     return undefined;
+  const name = def.qualifiedName.split('.').at(-1) ?? def.qualifiedName;
   return JSON.stringify([
+    isFileLocal(def.filePath, name) ? def.filePath : null,
     def.namespacePrefix ?? '',
     def.qualifiedName,
-    def.parameterCount,
-    def.parameterTypes,
-    def.parameterTypeClasses,
+    callableParameters(def, types),
   ]);
+}
+
+/** Accumulate defaults from visible declarations without mutating shared definitions. */
+function withMergedDefaultArguments(
+  chosen: SymbolDefinition,
+  group: readonly SymbolDefinition[],
+): SymbolDefinition {
+  let required = chosen.requiredParameterCount;
+  for (const def of group) {
+    if (def.requiredParameterCount === undefined) continue;
+    required = Math.min(required ?? def.requiredParameterCount, def.requiredParameterCount);
+  }
+  return required === chosen.requiredParameterCount
+    ? chosen
+    : { ...chosen, requiredParameterCount: required };
+}
+
+function mergeRedeclarations(
+  group: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+): readonly SymbolDefinition[] {
+  if (group.length === 1) return group;
+  const index = callableDefinitionIndex(scopes);
+  let definition: SymbolDefinition | undefined;
+  for (const def of group) {
+    const anchor = definitionIdPosition(def.nodeId, def.filePath);
+    if (!anchor || !index.files.has(def.filePath)) return group;
+    if (!index.anchors.has(`${def.filePath}\0${anchor.line}\0${anchor.column}`)) continue;
+    // Multiple bodies are distinct evidence. Never choose one by visit order.
+    if (definition) return group;
+    definition = def;
+  }
+  if (!definition && group.some((def) => def.filePath !== group[0].filePath)) return group;
+  return [withMergedDefaultArguments(definition ?? group[0], group)];
+}
+
+/** Combine a prototype with its unique definition before overload ranking. */
+export function collapseCppRedeclarations(
+  defs: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition[] {
+  if (defs.length < 2) return [...defs];
+  const groups = new Map<string | SymbolDefinition, SymbolDefinition[]>();
+  for (const def of defs) {
+    const key = callableRedeclarationSignature(def) ?? def;
+    const group = groups.get(key);
+    if (group) group.push(def);
+    else groups.set(key, [def]);
+  }
+  return [...groups.values()].flatMap((group) => mergeRedeclarations(group, scopes));
 }

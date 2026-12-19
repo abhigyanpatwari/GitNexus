@@ -201,20 +201,35 @@ describe('tree-sitter queries', () => {
   });
 
   describe('C++ queries', () => {
-    it('captures the full definition of a deeply qualified conversion method', () => {
-      const declaration = 'A::B::C::D::E::Converter::operator double() const { return 1; }';
-      const source = `namespace A::B::C::D::E { struct Converter { operator double() const; }; }
-${declaration}`;
+    it.each(['A', 'A::B', 'A::B::C::D::E'])('captures each method in %s exactly once', (ns) => {
+      const owner = ns + '::Converter::';
+      const definitions = [
+        ['void ' + owner + 'save() {}', 'save'],
+        ['int* ' + owner + 'ptr() { return nullptr; }', 'ptr'],
+        ['int** ' + owner + 'table() { return nullptr; }', 'table'],
+        ['int& ' + owner + 'ref() { static int n; return n; }', 'ref'],
+        [owner + '~Converter() {}', '~Converter'],
+        [owner + 'operator double() const { return 1; }', 'operator double() const'],
+        ['int ' + owner + 'operator+(int n) { return n; }', 'operator+'],
+      ];
+      const source = [
+        `namespace ${ns} { struct Converter {
+          void save(); int* ptr(); int** table(); int& ref(); ~Converter();
+          operator double() const; int operator+(int);
+        }; }`,
+        ...definitions.map(([text]) => text),
+      ].join('\n');
       const language = Cpp as Parameters<Parser['setLanguage']>[0];
       const parser = new Parser();
       parser.setLanguage(language);
       const query = new Parser.Query(language, CPP_QUERIES);
-      const method = query
+      const methods = query
         .matches(parser.parse(source).rootNode)
         .map((match) => definitionCaptureMap(match, cppProvider))
-        .find((captures) => captures['definition.method']?.text === declaration);
+        .filter((captures) => captures['definition.method']?.type === 'function_definition')
+        .map((captures) => [captures['definition.method'].text, captures.name?.text]);
       // The grammar's operator_cast node spans the type, its parameter list and the qualifier.
-      expect(method?.name?.text).toBe('operator double() const');
+      expect(methods).toEqual(definitions);
     });
 
     it('captures class, struct, namespace', () => {

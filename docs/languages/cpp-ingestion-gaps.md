@@ -66,6 +66,22 @@ predicates. `alpha::enabled_v<T>`, `beta::enabled_v<T>` and `alpha::enabled_v<T*
 stay distinct. Spacing and comments between tokens do not affect the identity.
 An opaque trailing predicate still carries no satisfaction verdict.
 
+The [redeclaration fixture](../../gitnexus/test/fixtures/compiler-conformance/cpp-redeclarations/)
+checks that a visible prototype and its definition contribute one candidate
+(#4500). The definition keeps defaults from the header. Top-level `const`
+on a by-value argument or on a pointer leaves the signature unchanged.
+The pointee's `const` still distinguishes overloads. Ordinary, qualified and
+argument-dependent lookup use the same rule. Multiple bodies and separate
+file-local functions remain distinct. A qualified factory call targets the
+body, while its return type can use a declaration in a visible header,
+including one reached through a forwarding header.
+
+The [C++ query tests](../../gitnexus/test/unit/tree-sitter-queries.test.ts)
+check out-of-line member definitions at different namespace depths (#4500).
+The provider reads the terminal name from the qualified declarator. The
+tests cover destructors, conversion and arithmetic operators, and methods
+returning pointers or references.
+
 The [Clang fixture](../../gitnexus/test/fixtures/compiler-conformance/cpp-constraint-order/)
 checks the conservative ordering rule from #1897 for free functions,
 argument-dependent lookup, qualified calls and member templates. For otherwise equivalent

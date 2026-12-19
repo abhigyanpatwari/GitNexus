@@ -41,6 +41,8 @@ import { isSemanticModelValidatorEnabled } from '../../utils/env.js';
 import { CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES, cppConversionRank } from './conversion-rank.js';
 import { preferCppConstraint } from './constraint-order.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
+import { collapseCppRedeclarations } from './callable-bindings.js';
+import { cppIncludeClosure } from './include-closure.js';
 
 interface RangeKey {
   readonly startLine: number;
@@ -324,13 +326,11 @@ function ownNamespaceCallables(scope: NsScope) {
   return members;
 }
 
-/** A definition with a body can own its symbol in a nested Function scope.
- * Consult local bindings only for template overloads, leaving ordinary
- * prototype lookup (including header factories) alone. */
+/** A function body owns its symbol in a nested scope. Collect its lexical
+ * binding too, so qualified calls can choose the body over a prototype. */
 function bucketOwnMembers(scope: NsScope): ReadonlyMap<string, readonly SymbolDefinition[]> {
   let members = ownNamespaceCallables(scope);
   for (const [name, bindings] of scope.bindings ?? []) {
-    if (!bindings.some((b) => b.origin === 'local' && b.def.templateConstraints)) continue;
     const overloads = new Map(members?.get(name)?.map((def) => [def.nodeId, def]));
     for (const { origin, def } of bindings) {
       if (origin === 'local' && def.type === 'Function' && !def.ownerId)
@@ -446,30 +446,74 @@ const CPP_NARROWING_HOOKS: OverloadNarrowingHookCtx = {
   conversionOnlyArgTypePrefixes: CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES,
 };
 
-/**
- * Find the Namespace scopes whose simple name matches `receiverName` and
- * return their callable members matching `memberName`, transitively
- * including inline-namespace children (since they're members of the
- * enclosing namespace under ISO C++). Served from a per-pipeline index
- * ({@link QualifiedNsMemberIndex}), not a per-call-site workspace scan.
- *
- * Returns the most specific (innermost) match — for `outer::foo()`
- * where `inline namespace v1` declares `foo`, returns `v1::foo`. When
- * multiple inline-namespace children declare the same name, ISO C++
- * leaves the call ambiguous; returns `'ambiguous'` so the caller
- * suppresses edge emission rather than picking arbitrarily (#1564).
- *
- * Two production call sites, both in `scope-resolver.ts`:
- *   - `resolveQualifiedReceiverMember` — the `outer::foo()` qualified-receiver
- *     hook. Passes `callsite`, so a multi-candidate set can be narrowed by
- *     arity and argument types.
- *   - `resolveAdlCandidates` — resolving a `using ns::name;` named import back
- *     to its namespace member, for template-class method bodies where the
- *     lexical walk misses that visibility. Passes NO `callsite`, which makes
- *     the narrowing filters below pass-throughs: on that path any receiver
- *     whose member has more than one candidate returns `'ambiguous'` (and the
- *     caller then skips it) rather than being disambiguated.
- */
+/** The call targets the body, but a factory's return annotation can depend on
+ * names visible only in its header. Use the caller's unique visible declaration
+ * for type lookup after proving the candidates denote the same function. */
+function visibleReturnDeclaration(
+  declarations: readonly SymbolDefinition[],
+  selected: SymbolDefinition,
+  caller: ScopeId | undefined,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition {
+  if (caller === undefined || declarations.length < 2) return selected;
+  const file = scopes.scopeTree.getScope(caller)?.filePath;
+  if (file === undefined) return selected;
+  const visible = cppIncludeClosure(scopes)(file);
+  const available = declarations.filter((def) => visible.has(def.filePath));
+  return available.length === 1 ? available[0] : selected;
+}
+
+function enclosingNamespaces(
+  scopes: ScopeResolutionIndexes,
+  start: ScopeId | undefined,
+  mode: 'lexical' | 'transparent',
+): string[] {
+  const names: string[] = [];
+  const seen = new Set<ScopeId>();
+  let id = start;
+  while (id !== undefined && !seen.has(id)) {
+    seen.add(id);
+    const scope = scopes.scopeTree.getScope(id);
+    if (scope === undefined) break;
+    if (scope.kind === 'Namespace' && (mode === 'lexical' || !isCppInlineNamespaceScope(id))) {
+      const definition = findNamespaceDefInScope(scope);
+      if (definition !== undefined) names.unshift(simpleNameOf(definition));
+    }
+    id = scope.parent ?? undefined;
+  }
+  return names;
+}
+
+/** Match the written namespace and its lexical prefixes. An inline child
+ * also contributes its declarations under the enclosing namespace's name. */
+function qualifiedDeclarations(
+  receiverName: string,
+  memberName: string,
+  index: QualifiedNsMemberIndex,
+  scopes: ScopeResolutionIndexes,
+  callerScope?: ScopeId,
+) {
+  const qualifier = receiverName.replace(/^::/, '').replaceAll('::', '.');
+  const receiver = qualifier.slice(qualifier.lastIndexOf('.') + 1);
+  const declarations = qualifiedNsMembers(index, receiver, memberName);
+  if (!receiverName.includes('::')) return declarations;
+
+  const keys = new Set([qualifier]);
+  if (!receiverName.startsWith('::')) {
+    const prefixes = enclosingNamespaces(scopes, callerScope, 'lexical');
+    for (let length = prefixes.length; length > 0; length--)
+      keys.add([...prefixes.slice(0, length), qualifier].join('.'));
+  }
+  return declarations.filter((definition) => {
+    if (definition.namespacePrefix !== undefined && keys.has(definition.namespacePrefix))
+      return true;
+    const owner = index.ownerScopeByDefId.get(definition.nodeId);
+    return keys.has(enclosingNamespaces(scopes, owner, 'transparent').join('.'));
+  });
+}
+
+/** Qualified calls rank viable overloads. Return-type lookup has no argument
+ * evidence and can only use a single callable after merging redeclarations. */
 export function resolveCppQualifiedNamespaceMember(
   receiverName: string,
   memberName: string,
@@ -479,47 +523,14 @@ export function resolveCppQualifiedNamespaceMember(
   callerScope?: ScopeId,
 ): SymbolDefinition | 'ambiguous' | undefined {
   const index = qualifiedNsMemberIndex(parsedFiles);
-  const qualifier = receiverName.replace(/^::/, '').replace(/::/g, '.');
-  const qualified = receiverName.includes('::');
-  const receiver = qualifier.slice(qualifier.lastIndexOf('.') + 1);
-  let allHits = qualifiedNsMembers(index, receiver, memberName);
-  if (qualified) {
-    const prefixes: string[] = [];
-    let cursor = callerScope === undefined ? undefined : scopes.scopeTree.getScope(callerScope);
-    const visited = new Set<ScopeId>();
-    while (cursor !== undefined && !visited.has(cursor.id)) {
-      visited.add(cursor.id);
-      if (cursor.kind === 'Namespace') {
-        const definition = findNamespaceDefInScope(cursor);
-        if (definition !== undefined) prefixes.unshift(simpleNameOf(definition));
-      }
-      cursor = cursor.parent === null ? undefined : scopes.scopeTree.getScope(cursor.parent);
-    }
-    const keys = new Set([qualifier]);
-    if (!receiverName.startsWith('::'))
-      for (let length = prefixes.length; length > 0; length--)
-        keys.add([...prefixes.slice(0, length), qualifier].join('.'));
-    allHits = allHits.filter((definition) => {
-      if (definition.namespacePrefix !== undefined && keys.has(definition.namespacePrefix))
-        return true;
-      const transparent: string[] = [];
-      let id = index.ownerScopeByDefId.get(definition.nodeId);
-      const seen = new Set<ScopeId>();
-      while (id !== undefined && !seen.has(id)) {
-        seen.add(id);
-        const scope = scopes.scopeTree.getScope(id);
-        if (scope === undefined) break;
-        if (scope.kind === 'Namespace' && !isCppInlineNamespaceScope(id)) {
-          const namespace = findNamespaceDefInScope(scope);
-          if (namespace !== undefined) transparent.unshift(simpleNameOf(namespace));
-        }
-        id = scope.parent ?? undefined;
-      }
-      return keys.has(transparent.join('.'));
-    });
+  const declarations = qualifiedDeclarations(receiverName, memberName, index, scopes, callerScope);
+  if (declarations.length === 0) return undefined;
+  const allHits = collapseCppRedeclarations(declarations, scopes);
+  if (allHits.length === 1) {
+    return callsite === undefined
+      ? visibleReturnDeclaration(declarations, allHits[0], callerScope, scopes)
+      : allHits[0];
   }
-  if (allHits.length === 0) return undefined;
-  if (allHits.length === 1) return allHits[0];
 
   // A tie or an unresolved conversion must suppress the qualified fallback.
   // The string argument type can collapse long long to int. Preserve the

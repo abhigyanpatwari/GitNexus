@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { BindingRef, Scope, SymbolDefinition } from 'gitnexus-shared';
 import { cppScopeResolver } from '../../../../src/core/ingestion/languages/cpp/scope-resolver.js';
+import {
+  clearFileLocalNames,
+  markFileLocal,
+} from '../../../../src/core/ingestion/languages/cpp/file-local-linkage.js';
 import { lookupNameClaim } from '../../../../src/core/ingestion/scope-resolution/scope/walkers.js';
 import type { ScopeResolutionIndexes } from '../../../../src/core/ingestion/model/scope-resolution-indexes.js';
 import { createEagerImportVisibility } from 'gitnexus-shared';
@@ -98,6 +102,36 @@ describe('C++ ordinary callable lookup provider boundary', () => {
     expect(
       cppScopeResolver.resolveOrdinaryCallables?.(module.id, 'choose', state).callables,
     ).toEqual(headerHasBody ? [local, header] : [local]);
+  });
+
+  it('keeps a file-local prototype separate from a matching body in another file', () => {
+    const body = definition('main.cpp', 'int');
+    const prototype = definition('other.hpp', 'int');
+    const state = indexes(
+      [scope('body', { kind: 'Function' }), scope('header', { filePath: prototype.filePath })],
+      [],
+    );
+    markFileLocal(prototype.filePath, 'choose');
+    try {
+      const candidates = [body, prototype];
+      expect(cppScopeResolver.collapseCallableRedeclarations?.(candidates, state)).toEqual(
+        candidates,
+      );
+    } finally {
+      clearFileLocalNames();
+    }
+  });
+
+  it('applies defaults only where the declaration supplying them is visible', () => {
+    const body = { ...definition('main.cpp', 'int'), requiredParameterCount: 1 };
+    const prototype = { ...definition('other.hpp', 'int'), requiredParameterCount: 0 };
+    const state = indexes(
+      [scope('body', { kind: 'Function' }), scope('header', { filePath: prototype.filePath })],
+      [],
+    );
+    const collapse = cppScopeResolver.collapseCallableRedeclarations;
+    expect(collapse?.([prototype, body], state)).toEqual([{ ...body, requiredParameterCount: 0 }]);
+    expect(collapse?.([body], state)?.[0].requiredParameterCount).toBe(1);
   });
 
   it('recovers only constructors owned by the selected class', () => {
