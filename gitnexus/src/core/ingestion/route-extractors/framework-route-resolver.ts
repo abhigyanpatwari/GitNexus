@@ -134,6 +134,7 @@ export function resolveFrameworkRouteFacts(
   files: readonly FrameworkRouteFacts[],
   resolveImportTargets: FrameworkImportResolver,
   acceptsOptionalParameters?: (importer: string) => boolean,
+  registrationSites?: Set<string>,
 ): ResolvedFrameworkRoutes {
   const byFile = new Map(files.map((file) => [file.filePath, file]));
   const builders = new Map<
@@ -628,6 +629,8 @@ export function resolveFrameworkRouteFacts(
     const builder = receiver.kind === 'builder';
     if (receiver.kind !== 'instance' && !builder) return;
     if (call.arguments.length < (builder ? 1 : 2)) return;
+    // A server registration stays a registration even if its path or mount is withheld.
+    if (call.methodSite) registrationSites?.add(registrationSiteKey(filePath, call.methodSite));
     const paths = builder ? receiver.paths : pathsFor(callPaths, receiver.allocation);
     if (!paths) return;
     const framework =
@@ -651,8 +654,13 @@ export function resolveFrameworkRouteFacts(
         : undefined;
     const receiverId = builder ? receiver.receiverId : receiver.allocation.id;
     const site = builder ? builders.get(receiver.id) : { filePath, position: call.position };
+    // A saved builder reserves its slot on creation, but the verb may be guarded separately.
     const headOrder =
-      framework === 'express' && (call.method === 'get' || call.method === 'head') && site?.position
+      framework === 'express' &&
+      (call.method === 'get' || call.method === 'head') &&
+      call.position &&
+      site?.filePath === filePath &&
+      site.position?.block === call.position.block
         ? {
             stack: `${receiverId}\0${site.filePath}\0${site.position.block}`,
             offset: site.position.offset,

@@ -252,12 +252,13 @@ The `FETCHES` matcher filters by known method before ranking paths. A plain
 `fetch()` defaults to GET. Dynamic options can leave the method unknown, in
 which case ordinary routes match by URL. Spring and Express GET handlers can
 serve HEAD. An explicit HEAD takes priority unless a separate Express GET
-was registered earlier on the same router in the same block. An Express
+was registered earlier on the same router in the same sequence of statements.
+The matcher cannot infer order across conditional branches. An Express
 `route()` builder occupies one position and prefers its own HEAD handler.
 The resolver excludes proven server registrations from client calls even
-when a dynamic mount hides the route. In Vue components, both kinds of
-calls use the original source rows and columns, even when `<script setup>`
-appears first or two script blocks share a line.
+when it withholds the path or a dynamic mount hides it. In Vue components,
+both kinds of calls use the original source rows and columns, even when
+`<script setup>` appears first or two script blocks share a line.
 
 A literal can fill a `:name` or `{name}` segment when the request spells every
 static segment of the route. Each optional Express 4 parameter can be omitted

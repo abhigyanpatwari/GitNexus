@@ -56,13 +56,29 @@ const children = (node: Node | null | undefined): Node[] =>
   node?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
 const args = (node: Node): Node[] => children(node.childForFieldName('arguments'));
 
-// Only compare statements in one execution context. In particular, source order
-// between two helpers says nothing about which one the application calls first.
+// Follow a fluent chain or a saved builder to its statement. Crossing a guard
+// (including an unbraced if or a short-circuit expression) loses that ordering.
+const ORDERED_REGISTRATION_PARENTS = new Set([
+  ...TRANSPARENT_EXPRESSION_TYPES,
+  'member_expression',
+  'call_expression',
+  'assignment_expression',
+  'unary_expression',
+  'sequence_expression',
+  'await_expression',
+  'expression_statement',
+  'return_statement',
+  'variable_declarator',
+  'lexical_declaration',
+  'variable_declaration',
+  'export_statement',
+]);
+
 function registrationPosition(call: Node, property: Node, method: string) {
   if (method !== 'get' && method !== 'head' && method !== 'route') return undefined;
   let scope = call.parent;
   while (scope && scope.type !== 'program' && scope.type !== 'statement_block') {
-    if (LEXICAL_FUNCTION_TYPES.has(scope.type)) return undefined;
+    if (!ORDERED_REGISTRATION_PARENTS.has(scope.type)) return undefined;
     scope = scope.parent;
   }
   if (!scope) return undefined;
