@@ -22,7 +22,7 @@ import { execSync } from 'child_process';
 import { mkdir, stat } from 'fs/promises';
 import path from 'path';
 import { pathToFileURL } from 'url';
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
   EMBEDDING_DIMS,
   SCHEMA_FINGERPRINT,
@@ -39,6 +39,7 @@ import {
   type RepoMeta,
 } from '../../src/storage/repo-manager.js';
 import { createTempDir, type TestDBHandle } from '../helpers/test-db.js';
+import { processCoverageFor } from '../helpers/process-coverage.js';
 
 const CURRENT_ANALYSIS_FEATURES = {
   [CLASS_FRAMEWORK_ANNOTATIONS_FEATURE.id]: CLASS_FRAMEWORK_ANNOTATIONS_FEATURE.version,
@@ -142,6 +143,7 @@ async function seedIndexedRepo(
       analysisFeatures: CURRENT_ANALYSIS_FEATURES,
       runnerIdentity: resolveAnalyzerRunnerIdentity(runAnalyzeUrl),
       parseCacheIdentity: { base: parseIdentity.identity.base },
+      ...processCoverageFor(),
       embeddingDims,
       graphCompaction: {
         version: 1,
@@ -158,16 +160,24 @@ async function seedIndexedRepo(
 }
 
 describe('run-analyze embedding-dims guard (#2798)', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
   it.each([
     // Matching: the width this build embeds at is the width the table was
     // created at, so the fast path must survive.
     { label: 'a matching embeddingDims stamp', embeddingDims: EMBEDDING_DIMS },
+    {
+      label: 'a matching embeddingDims stamp with a process limit override',
+      embeddingDims: EMBEDDING_DIMS,
+      maxProcesses: 37,
+    },
     // Absent: the grandfathering decision, asserted at the guard and not just
     // at the comparator.
     { label: 'an absent embeddingDims stamp', embeddingDims: undefined },
   ])(
     '$label leaves the already-up-to-date fast path intact',
-    async ({ embeddingDims }) => {
+    async ({ embeddingDims, maxProcesses }) => {
+      if (maxProcesses !== undefined) vi.stubEnv('GITNEXUS_MAX_PROCESSES', String(maxProcesses));
       const { repo, home, storagePath } = await seedIndexedRepo(
         'gitnexus-embedding-dims-keep-',
         embeddingDims,
@@ -184,7 +194,14 @@ describe('run-analyze embedding-dims guard (#2798)', () => {
         expect(result.alreadyUpToDate).toBe(true);
         // The fast path does not rebuild, so it must not invent a stamp either:
         // the seeded value is exactly what remains on disk.
-        expect((await loadMeta(storagePath))?.embeddingDims).toBe(embeddingDims);
+        const stored = await loadMeta(storagePath);
+        expect(stored?.embeddingDims).toBe(embeddingDims);
+        if (maxProcesses !== undefined) {
+          expect(stored?.processDetection?.maxProcesses).toBe(maxProcesses);
+          expect(stored?.processDetection?.coverage?.effectiveLimits.maxProcesses).toBe(
+            maxProcesses,
+          );
+        }
       } finally {
         if (savedHome === undefined) delete process.env.GITNEXUS_HOME;
         else process.env.GITNEXUS_HOME = savedHome;

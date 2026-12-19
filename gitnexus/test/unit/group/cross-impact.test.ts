@@ -63,6 +63,24 @@ describe('cross-impact', () => {
     if (r.ok === false) expect(r.error).toContain('direction');
   });
 
+  it.each([
+    [32.5, 3],
+    [1.5, 3],
+    [Infinity, 3],
+    [33, 32],
+    [4, 4],
+  ])('validates maxDepth %s before clamping it to %s', (maxDepth, expected) => {
+    expect(
+      validateGroupImpactParams({
+        name: 'g',
+        repo: 'a',
+        target: 't',
+        direction: 'upstream',
+        maxDepth,
+      }),
+    ).toMatchObject({ ok: true, maxDepth: expected });
+  });
+
   it('test_validateGroupImpactParams_clamps_crossDepth_and_warns', () => {
     const r = validateGroupImpactParams({
       name: 'g',

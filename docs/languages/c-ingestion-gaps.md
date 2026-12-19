@@ -37,9 +37,15 @@ All receiver-shape cells are N/A. The benchmark calls through function-pointer f
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:c` from a built `gitnexus/` checkout.
+
+The [function pointer tests](../../gitnexus/tools/compiler-conformance/c/test/resolution/callable-value-flow.test.ts) follow copies and pointer-to-pointer loads.
+A cross-file call must reach the definition behind the prototype and exclude
+a file-local function with the same name.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/c/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/c/scope-resolver.ts).
-- [c-coverage.test.ts](../../gitnexus/test/integration/resolvers/c-coverage.test.ts).
+- [c-coverage.test.ts](../../gitnexus/tools/compiler-conformance/c/test/resolution/c-coverage.test.ts).
 - [c-header-scan.test.ts](../../gitnexus/test/unit/scope-resolution/c/c-header-scan.test.ts).
 - [c-static-linkage-side-channel.test.ts](../../gitnexus/test/unit/c-static-linkage-side-channel.test.ts).
 

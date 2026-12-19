@@ -37,6 +37,7 @@ import {
 } from './swift/index.js';
 import { preprocessSwiftConditionalDirectives } from './swift/conditional-directive-preprocess.js';
 import { collectSwiftOverloadLabels } from './swift/overload-labels.js';
+import { collectSwiftOverloadTypeFacts } from './swift/overload-type-facts.js';
 import { collectSwiftCaptureSideChannel } from './swift/name-facts.js';
 import { assertCloneable } from '../workers/clone-safety.js';
 
@@ -267,8 +268,10 @@ export const swiftProvider = defineLanguage({
   collectCaptureSideChannel: (filePath) => {
     const facts = collectSwiftCaptureSideChannel(filePath);
     const labels = collectSwiftOverloadLabels(filePath);
-    if (facts === undefined && labels === undefined) return undefined;
-    return assertCloneable({ ...facts, ...labels });
+    const overloadTypes = collectSwiftOverloadTypeFacts(filePath);
+    if (facts === undefined && labels === undefined && overloadTypes === undefined)
+      return undefined;
+    return assertCloneable({ ...facts, ...labels, ...(overloadTypes && { overloadTypes }) });
   },
   cfgVisitor: createSwiftCfgVisitor(),
   interpretImport: interpretSwiftImport,

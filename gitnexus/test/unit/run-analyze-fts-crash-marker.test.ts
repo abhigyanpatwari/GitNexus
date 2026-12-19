@@ -17,6 +17,7 @@ import {
   type RepoMeta,
 } from '../../src/storage/repo-manager.js';
 import { createTempDir } from '../helpers/test-db.js';
+import { emptyProcessResult, processCoverageFor } from '../helpers/process-coverage.js';
 import { computeFileHash } from '../../src/storage/file-hash.js';
 import { ANALYSIS_FEATURES } from '../../src/core/analysis-feature-registry.js';
 import { resolveAnalysisFeatureVersions } from '../../src/core/analysis-features.js';
@@ -27,6 +28,8 @@ import { EMBEDDING_DIMS, SCHEMA_FINGERPRINT } from '../../src/core/lbug/schema.j
 import {
   PROCESS_DETECTION_BUDGET_DEFAULTS,
   PROCESS_DETECTION_ENV,
+  processDetectionCoverageStatus,
+  resolveProcessDetectionBudget,
 } from '../../src/core/ingestion/process-detection-budget.js';
 import { getSearchFTSCjkSegmentation } from '../../src/core/search/cjk-segmentation.js';
 import { RebuildReasonCollector } from '../../src/core/rebuild-reasons.js';
@@ -78,6 +81,7 @@ const incrementalMeta = (repoPath: string): RepoMeta => {
     lastCommit: 'stale-not-head',
     indexedAt: new Date().toISOString(),
     stats: {},
+    ...processCoverageFor(),
     graphCompaction: { version: 1, compactBytes: 7, incrementalWrites: 0 },
     fileHashes: { [REL_FILE]: 'stale-hash' },
     schemaFingerprint: SCHEMA_FINGERPRINT,
@@ -396,6 +400,7 @@ describe('runFullAnalysis FTS crash marker', () => {
       runPipelineFromRepo: vi.fn(async (repoPath: string) => ({
         repoPath,
         graph: fileGraph(),
+        processResult: emptyProcessResult(),
       })),
     }));
     vi.doMock('../../src/storage/repo-manager.js', async (importActual) => {
@@ -468,6 +473,7 @@ describe('runFullAnalysis FTS crash marker', () => {
       runPipelineFromRepo: vi.fn(async (repoPath: string) => ({
         repoPath,
         graph: fileGraph(),
+        processResult: emptyProcessResult(resolveProcessDetectionBudget({ maxProcesses: 25 }, {})),
       })),
     }));
     vi.doMock('../../src/storage/repo-manager.js', async (importActual) => {
@@ -509,6 +515,7 @@ describe('runFullAnalysis FTS crash marker', () => {
       const finalMeta = await loadMeta(storagePath);
       expect(finalMeta?.processDetection?.uncertified).toBeUndefined();
       expect(finalMeta?.processDetection?.maxProcesses).toBe(25);
+      expect(processDetectionCoverageStatus(finalMeta ?? {}).status).toBe('complete');
     } finally {
       await tmpRepo.cleanup();
     }
@@ -1159,10 +1166,16 @@ describe('runFullAnalysis FTS crash marker', () => {
 
   it('re-detects flows after FTS park when processDetection is uncertified', async () => {
     const wipeLbugDbFiles = vi.fn(async () => undefined);
-    const runDeferredDerivedPhases = vi.fn(async () => undefined);
+    let detected: ReturnType<typeof emptyProcessResult> | undefined;
+    const runDeferredDerivedPhases = vi.fn(async () => {
+      detected = emptyProcessResult();
+    });
     const runPipelineFromRepo = vi.fn(async (repoPath: string) => ({
       repoPath,
       graph: fileGraph(),
+      get processResult() {
+        return detected;
+      },
       runDeferredDerivedPhases,
     }));
     vi.doMock('../../src/core/lbug/lbug-adapter.js', async () => ({
@@ -1214,6 +1227,7 @@ describe('runFullAnalysis FTS crash marker', () => {
       );
       const finalMeta = await loadMeta(storagePath);
       expect(finalMeta?.processDetection?.uncertified).toBeUndefined();
+      expect(processDetectionCoverageStatus(finalMeta ?? {}).status).toBe('complete');
     } finally {
       await tmpRepo.cleanup();
     }
