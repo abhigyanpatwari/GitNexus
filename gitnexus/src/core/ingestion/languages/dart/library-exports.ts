@@ -31,6 +31,22 @@ type Exports = ReadonlyMap<string, SymbolDefinition>;
 type NameFilters = ParsedImport['nameFilters'];
 type BindingTable = ReadonlyMap<string, readonly BindingRef[]>;
 
+const PARTS_NAMESPACE = 'dart-parts:';
+
+/** Imports with a prefix belong to the root, even for a declaration in a part.
+ * The library's own declarations form the first lookup tier for every member. */
+export function dartLibraryModule(
+  path: string,
+  indexes: ScopeResolutionIndexes,
+): ScopeId | undefined {
+  const module = indexes.moduleScopes.get(path);
+  if (!module) return;
+  const local = indexes.accessibleNamespacesByScope.get(module)?.[0];
+  return local?.startsWith(PARTS_NAMESPACE)
+    ? indexes.moduleScopes.get(local.slice(PARTS_NAMESPACE.length))
+    : module;
+}
+
 /** One plain (unprefixed) import whose target is an indexed library. */
 interface PlainImport {
   /** File path of the imported library. */
@@ -266,15 +282,18 @@ export function populateDartLibraryExports(
   const exportsOf = (path: string): Exports | undefined => closures.get(path) ?? locals.get(path);
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
-    const exports = exportsOf(file.filePath);
-    if (exports === undefined) continue;
-    const exporter = exporters.has(file.filePath);
+    // A part sees the library's imports and must also know which names
+    // the root only re-exports. Such names cannot answer bare calls here.
     const parts = partsByPath.get(file.filePath);
+    const root = parts?.root ?? file.filePath;
+    const exports = exportsOf(root);
+    if (exports === undefined) continue;
+    const exporter = exporters.has(root);
     const imports: PlainImport[] = [];
     const unresolved: string[] = [];
     for (const imp of parts?.imports ?? file.parsedImports) {
       if (imp.exportsOnly === true || imp.kind !== 'wildcard') continue;
-      const library = targetOf(parts?.root ?? file.filePath, imp);
+      const library = targetOf(root, imp);
       const libraryExports = library === undefined ? undefined : exportsOf(library);
       if (library !== undefined && libraryExports !== undefined) {
         imports.push({ library, exports: libraryExports, filters: imp.nameFilters });
@@ -422,7 +441,7 @@ export function populateDartImportNamespaces(
     // The library's declarations, including private ones, shadow imports.
     // Share a single table between the root and all of its parts.
     if (facts.parts) {
-      const key = 'dart-parts:' + facts.parts.root;
+      const key = PARTS_NAMESPACE + facts.parts.root;
       tables.set(key, facts.parts.bindings);
       lookup.push([key]);
     }

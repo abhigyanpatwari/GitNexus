@@ -324,6 +324,20 @@ function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
 // cache replay. The same spelling in another file must not inherit a guard.
 const guardedDartIndexSites = new WeakMap<SourcePosition, DartIndexGuards>();
 
+/** The captured key and element guards apply to the final subscript alone. */
+function dartSubscriptAt(site: ReferenceSite, scopes: IndexScopes) {
+  const steps = decodeReceiverChain(site.receiverChain)?.steps.filter(
+    (step) => step.kind === 'index',
+  );
+  const ordinal = site.indexOrdinal ?? 0;
+  const route = indexAccessRoute(steps?.[ordinal]?.operand, site, scopes, {
+    declaredAtScope: site.lookupScope,
+  });
+  const guards =
+    steps?.length === ordinal + 1 ? guardedDartIndexSites.get(site.atRange) : undefined;
+  return { route, guards };
+}
+
 function sameKeyName(formal: IndexedTarget, actual: IndexedTarget): boolean {
   if (typeof formal.type === 'object')
     return typeof actual.type === 'object' && formal.type.nodeId === actual.type.nodeId;
@@ -370,17 +384,13 @@ export function acceptsDartSubscriptKey(
   parameter: IndexedSpelling,
   site: ReferenceSite,
   scopes: IndexScopes,
+  nullableResult: boolean,
 ): boolean {
   const formal = indexedTarget(parameter, scopes, 'subscript');
   if (!formal) return false;
-  const steps = decodeReceiverChain(site.receiverChain)?.steps.filter(
-    (step) => step.kind === 'index',
-  );
-  const ordinal = site.indexOrdinal ?? 0;
-  const route = indexAccessRoute(steps?.[ordinal]?.operand, site, scopes, {
-    declaredAtScope: site.lookupScope,
-  });
-  const asserted = steps?.length === ordinal + 1 && !!guardedDartIndexSites.get(site.atRange)?.key;
+  const { route, guards } = dartSubscriptAt(site, scopes);
+  if (nullableResult && !guards?.element) return false;
+  const asserted = !!guards?.key;
   const operand = route.operand;
   if (operand?.kind === 'literal' && operand.value === 'Null')
     return formal.nullable || formal.type === 'Null';

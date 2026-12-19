@@ -1556,9 +1556,20 @@ function captureDartSubscript(
   grouped: Record<string, Capture>,
   nodes: Record<string, SyntaxNode>,
 ) {
-  const [result, keyword, name, parameters] = signature.children;
-  if (result?.type !== 'type_identifier' || keyword?.type !== 'operator' || name?.type !== '[]')
-    return;
+  const children = signature.children.filter((child) => !child.isExtra);
+  const keyword = children.findIndex((child) => child.type === 'operator');
+  const name = children[keyword + 1];
+  if (keyword < 1 || name?.type !== '[]') return;
+  // The grammar separates a prefix, type arguments and the nullable
+  // suffix from the result name. Preserve them through cache replay.
+  const result = dartNominalType(
+    children
+      .slice(0, keyword)
+      .map((child) => child.text)
+      .join(' '),
+  );
+  if (!result) return;
+  const parameters = children[keyword + 2];
   // Nullability, a library prefix and type arguments add children to one
   // formal. Let the shared Dart parameter reader interpret that spelling.
   const formals = parameters?.namedChildren.filter((child) => !child.isExtra);
@@ -1566,7 +1577,11 @@ function captureDartSubscript(
   nodes['@declaration.method'] = signature;
   grouped['@declaration.method'] = nodeToCapture('@declaration.method', signature);
   grouped['@declaration.name'] = nodeToCapture('@declaration.name', name);
-  grouped['@declaration.return-type'] = nodeToCapture('@declaration.return-type', result);
+  grouped['@declaration.return-type'] = syntheticCapture(
+    '@declaration.return-type',
+    children[0],
+    result,
+  );
 }
 
 function captureDartIndexType(grouped: Record<string, Capture>, nodes: Record<string, SyntaxNode>) {

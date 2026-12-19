@@ -131,7 +131,7 @@ describe('extractCppTemplateConstraints — AST shapes', () => {
     tokens: 'requires std :: is_floating_point_v < T >'.split(' '),
   };
 
-  it('F5 — a trailing requires-clause is recorded and not evaluated', () => {
+  it('F5 — raw trailing trait names preserve identity without establishing a verdict', () => {
     const [prototype, definition, twin, negated] = templateConstraintsOf(
       `
       #include <type_traits>
@@ -157,7 +157,7 @@ describe('extractCppTemplateConstraints — AST shapes', () => {
       child: integral,
       tokens: 'requires ( ! std :: is_integral_v < T > )'.split(' '),
     });
-    // The clause proves nothing yet: a double argument does not reject the integral overload.
+    // The normalized atomic name alone cannot establish the trait's namespace.
     expect(verdictFor(prototype, 'double')).toBe('unknown');
     expect(verdictFor(prototype, 'int')).toBe('unknown');
   });
@@ -452,6 +452,21 @@ describe('C++ constraint ordering', () => {
     expect(check(use + inner)).toBe('incompatible');
     expect(check(use + inner + specialization)).toBe('incompatible');
     expect(check(inner + specialization + use)).toBe('unknown');
+  });
+
+  it('checks known local trailing guards even when a non-type parameter prevents ordering', () => {
+    const constraint = (trailing: string) =>
+      requiredConstraints(`
+        template<class T> concept Disabled = false;
+        template<class T> concept Enabled = true;
+        template<class T, int N = 0> int mixed(T value) requires ${trailing};
+      `);
+    const disabled = constraint('Disabled<T>');
+    expect(disabled.constraintOrder).toBeUndefined();
+    expect(verdictFor(disabled, 'int')).toBe('incompatible');
+    expect(verdictFor(constraint('(Unknown<T> && Disabled<T>)'), 'int')).toBe('incompatible');
+    expect(verdictFor(constraint('(Unknown<T> || Disabled<T>)'), 'int')).toBe('unknown');
+    expect(verdictFor(constraint('(!Enabled<T>)'), 'int')).toBe('incompatible');
   });
 
   it('classifies long by its integral base without guessing its width', () => {

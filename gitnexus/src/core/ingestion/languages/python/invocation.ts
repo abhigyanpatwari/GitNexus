@@ -440,8 +440,11 @@ export function resolvePythonSubscript(
   const definition = methodInHierarchy(owner.nodeId, name, scopes, model);
   if (!definition) return;
   const signature = signatureOf(definition, scopes);
-  if (signature?.receiver !== 'instance' || !accepts(signature, { positional: 1, keywords: [] }, 1))
-    return;
+  if (!signature || signature.receiver === 'property') return;
+  // __getitem__ is looked up on the type. A staticmethod gets only the
+  // key. Instance and class descriptors each bind one extra argument.
+  const injected = signature.receiver === 'none' ? 0 : 1;
+  if (!accepts(signature, { positional: 1, keywords: [] }, injected)) return;
   const result = producerTypeRef(definition.nodeId, scopes);
   if (result?.source !== 'return-annotation') return;
   return {

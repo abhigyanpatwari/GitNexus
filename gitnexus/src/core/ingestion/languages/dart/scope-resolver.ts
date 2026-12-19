@@ -64,6 +64,7 @@ import {
 import { dartTypeExcludesNull } from './built-ins.js';
 import { emitDartPackageDependencies } from './package-dependencies.js';
 import {
+  dartLibraryModule,
   dartModuleExports,
   populateDartImportNamespaces,
   populateDartLibraryExports,
@@ -403,13 +404,19 @@ export const dartScopeResolver: ScopeResolver = {
       if (methods.length !== 1) return;
       const [definition] = methods;
       const key = (definition.declaredParameterTypes ?? definition.parameterTypes)?.[0];
-      const module = scopes.moduleScopes.get(definition.filePath);
-      if (!key || !module) return;
+      const module = dartLibraryModule(definition.filePath, scopes);
+      const result = definition.returnType;
+      if (!key || !module || !result) return;
       const parameters = scopes.defs.byId.get(id)?.typeParameters;
       if (parameters?.some((p) => key.split(/[<>,?]/).includes(p.name))) return;
       const formal = { spelling: key, scope: module, position: definition.nameRange };
-      if (!acceptsDartSubscriptKey(formal, site, scopes)) return;
-      return { kind: 'resolved', definition };
+      const nullable = result.endsWith('?');
+      if (!acceptsDartSubscriptKey(formal, site, scopes, nullable)) return;
+      return {
+        kind: 'resolved',
+        definition,
+        resultType: { spelling: nullable ? result.slice(0, -1) : result, scope: module },
+      };
     }
   },
   receiverCallSite: (site) => indexedCalls.get(site),

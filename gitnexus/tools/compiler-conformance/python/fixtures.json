@@ -1,8 +1,20 @@
 {
   "compiler-conformance/python-shadowed-list": {
-    "entry": "import shadow, ordinary, imported\nusers = [shadow.User()]\nassert shadow.local(shadow.list()) == imported.imported(shadow.list()) == shadow.upper(shadow.List()) == 2\nassert shadow.ordered(shadow.OrderedDict()) == shadow.inherited(shadow.DefaultDict()) == 2\nassert shadow.qualified(users) == ordinary.ordinary(users) == ordinary.annotated(users) == 1",
-    "sites": 11,
-    "edges": 11
+    "entry": "import shadow, ordinary, imported, descriptors\nusers = [shadow.User()]\nassert shadow.local(shadow.list()) == imported.imported(shadow.list()) == shadow.upper(shadow.List()) == 2\nassert shadow.ordered(shadow.OrderedDict()) == shadow.inherited(shadow.DefaultDict()) == 2\nassert shadow.qualified(users) == ordinary.ordinary(users) == ordinary.annotated(users) == 1\nassert descriptors.static_key(descriptors.list()) == descriptors.class_key(descriptors.List()) == 2\ntry:\n    descriptors.wrong_arity(descriptors.OrderedDict())\nexcept TypeError:\n    pass\nelse:\n    raise AssertionError",
+    "sites": 15,
+    "edges": 15,
+    "negativeSites": [
+      { "file": "descriptors.py", "start": "5:4", "end": "5:17", "status": "external" },
+      { "file": "descriptors.py", "start": "11:4", "end": "11:16", "status": "external" },
+      { "file": "descriptors.py", "start": "25:4", "end": "25:17", "status": "external" },
+      {
+        "file": "descriptors.py",
+        "start": "31:11",
+        "end": "31:23",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ]
   },
   "compiler-conformance/python-descriptor-binding": {
     "driver": "descriptor-binding.py",

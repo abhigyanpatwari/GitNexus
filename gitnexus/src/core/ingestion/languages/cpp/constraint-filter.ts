@@ -255,12 +255,12 @@ export function cppConstraintCompatibility(
 ): ArityVerdict {
   const payload = def.templateConstraints as CppConstraintPayload | undefined;
   if (payload === undefined) return 'unknown';
-  // Ordering uses both leading and trailing clauses. Do not promote a
-  // stricter declaration whose associated concepts already disprove it.
+  // A false local concept rejects a candidate even when a non-type
+  // parameter prevents ordering. Raw trailing trait names lose their
+  // qualifiers in the payload and cannot establish a verdict by name.
   if (
-    payload.constraintOrder &&
     payload.trailingClause &&
-    evaluate(payload.trailingClause, payload, ctx, def) === 'incompatible'
+    evaluate(payload.trailingClause, payload, ctx, def, 'local') === 'incompatible'
   )
     return 'incompatible';
   return evaluate(payload.expr, payload, ctx, def);
@@ -308,11 +308,32 @@ function evaluateConceptCondition(
   return result ? 'compatible' : 'incompatible';
 }
 
+/** Short-circuit on decisive evidence, even if another operand is unknown. */
+function evaluateLogical(
+  expr: Extract<ConstraintExpr, { kind: 'and' | 'or' | 'not' }>,
+  verdict: (child: ConstraintExpr) => ArityVerdict,
+): ArityVerdict {
+  if (expr.kind === 'not') {
+    const value = verdict(expr.child);
+    if (value === 'unknown') return 'unknown';
+    return value === 'compatible' ? 'incompatible' : 'compatible';
+  }
+  const decisive = expr.kind === 'and' ? 'incompatible' : 'compatible';
+  let result: ArityVerdict = expr.kind === 'and' ? 'compatible' : 'incompatible';
+  for (const child of expr.children) {
+    const value = verdict(child);
+    if (value === decisive) return decisive;
+    if (value === 'unknown') result = 'unknown';
+  }
+  return result;
+}
+
 function evaluate(
   expr: ConstraintExpr,
   payload: CppConstraintPayload,
   ctx: ConstraintContext,
   def?: SymbolDefinition,
+  predicates: 'all' | 'local' = 'all',
 ): ArityVerdict {
   switch (expr.kind) {
     case 'unknown':
@@ -322,37 +343,17 @@ function evaluate(
         const arg = resolveTemplateParamConstraintArg(expr.args[0], payload, ctx, def);
         return evaluateConceptCondition(expr.condition, arg);
       }
-      const evaluator = REGISTRY.get(expr.name);
+      const evaluator = predicates === 'all' ? REGISTRY.get(expr.name) : undefined;
       if (evaluator === undefined) return 'unknown';
       const classes = expr.args.map((paramName) =>
         resolveTemplateParamConstraintArg(paramName, payload, ctx, def),
       );
       return evaluator(classes);
     }
-    case 'and': {
-      let result: ArityVerdict = 'compatible';
-      for (const child of expr.children) {
-        const v = evaluate(child, payload, ctx, def);
-        if (v === 'incompatible') return 'incompatible';
-        if (v === 'unknown') result = 'unknown';
-      }
-      return result;
-    }
-    case 'or': {
-      let result: ArityVerdict = 'incompatible';
-      for (const child of expr.children) {
-        const v = evaluate(child, payload, ctx, def);
-        if (v === 'compatible') return 'compatible';
-        if (v === 'unknown') result = 'unknown';
-      }
-      return result;
-    }
-    case 'not': {
-      const v = evaluate(expr.child, payload, ctx, def);
-      if (v === 'compatible') return 'incompatible';
-      if (v === 'incompatible') return 'compatible';
-      return 'unknown';
-    }
+    case 'and':
+    case 'or':
+    case 'not':
+      return evaluateLogical(expr, (child) => evaluate(child, payload, ctx, def, predicates));
   }
 }
 

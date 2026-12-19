@@ -51,6 +51,12 @@ template<class T> constexpr int enabled(T) requires Integral<T> { return 1; }
 template<class T> constexpr int enabled(T) requires Integral<T> && Disabled<T> { return 2; }
 constexpr int available() { return enabled(2); }
 static_assert(available() == 1);
+// The non-type parameter prevents ordering, but the false concept still
+// makes this candidate ineligible.
+template<class T, int N = 0> constexpr int mixed(T) requires Disabled<T> { return 1; }
+template<class T> constexpr int mixed(T) { return 2; }
+constexpr int mixedCall() { return mixed(3); }
+static_assert(mixedCall() == 2);
 constexpr int qualifiedWide(long long n) { return lib::nested(n); }
 constexpr int memberWide(Box box, long long n) { return box.away(n); }
 static_assert(qualifiedWide(3) == 1 && memberWide({}, 3) == 1);

@@ -38,15 +38,19 @@ also check aliases, a null assertion, mismatched arguments and a local
 class named `String`. The resolver compares nominal arguments in their own
 libraries. Substitution of the container's type parameters, general subtype
 conversions and arbitrary index expressions remain limited.
-A library and its parts
-share declarations when `part` and `part of` agree by URI or library name.
+A library and its parts share declarations when `part` and `part of`
+agree by URI or library name. An `export` alone makes a name visible
+to clients. Both the root and its parts need an import to call that name.
 The [part fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/with_part.dart)
 selects `PartAddress.save` from the operator in `custom_list.dart`.
 A same-named class in an unrelated library leaves the SDK list intact.
 A null-aware index
 (`items?[0]`) or a null check on `items` preserves the declared result.
-Unguarded nullable receivers and qualified or nullable operator result
-types remain unresolved.
+The [nullable result fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/nullable_result.dart)
+checks `users[key]?.save()` and `users[key]!.save()` for an operator returning
+`Address?`. The cache tests resolve `model.Address?` in a part using the
+prefix imported in the library root.
+A guard on just the container or key leaves the nullable result unresolved.
 A null assertion preserves the owner, and explicit method
 type arguments leave the number of value arguments unchanged. See the
 [analyzer comparisons](../../gitnexus/tools/compiler-conformance/dart/fixtures.json)

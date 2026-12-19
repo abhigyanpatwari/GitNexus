@@ -8,6 +8,7 @@
       "away",
       "adlpick",
       "enabled",
+      "mixed",
       "variable",
       "defaulted",
       "visible",
@@ -15,8 +16,8 @@
       "compact",
       "packed"
     ],
-    "sites": 20,
-    "edges": 18,
+    "sites": 21,
+    "edges": 19,
     "diagnostics": ["ambiguous", "ambiguous"]
   },
   {

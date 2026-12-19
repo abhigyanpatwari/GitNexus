@@ -72,8 +72,12 @@ Run `npm run test:conformance:python` from a built `gitnexus/` checkout.
 The [shadowed list fixture](../../gitnexus/test/fixtures/compiler-conformance/python-shadowed-list/)
 compares local and imported `list` classes with `builtins.list` and `typing.List`
 under CPython (#4461). It also checks a local `OrderedDict` and a subclass
-that inherits its indexer. For a workspace class, indexing uses the return annotation
-of an applicable instance `__getitem__` in its declaration scope. A class in
+that inherits its indexer. For a workspace class, indexing uses the return
+annotation of an applicable `__getitem__` in its declaration scope.
+The [descriptor fixture](../../gitnexus/test/fixtures/compiler-conformance/python-shadowed-list/descriptors.py)
+checks the key alone for a static method and the bound class plus key for
+a class method. CPython raises `TypeError` for a static method requiring
+an extra argument, so the chained call has no target. A class in
 an unrelated module cannot shadow the built-in by name alone.
 
 The [callback tests](../../gitnexus/tools/compiler-conformance/python/product/callable-value-flow.ts) cover local copies, assignments

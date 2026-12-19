@@ -1255,6 +1255,31 @@ void denied(List<User> xs, Bad<int> key) { xs[key].save(); }`,
 }, 120_000);
 
 describe('a local class named List', () => {
+  it('requires a guard on a nullable operator result, independently of the container and key', async () => {
+    await assertCachedCalls(
+      {
+        'models.dart': 'class Address { void save() {} }',
+        'data.dart': `import 'models.dart' as model;
+part 'src/list.dart';`,
+        'src/list.dart': `part of '../data.dart';
+class List<T> { model.Address? operator [](String key) => throw 0; }`,
+        'client.dart': `import 'data.dart' show List;
+class User { void save() {} }
+class Address { void save() {} }
+void optional(List<User> xs) { xs['ok']?.save(); }
+void asserted(List<User> xs) { xs['ok']!.save(); }
+void bare(List<User> xs) { xs['ok'].save(); }
+void container(List<User>? xs) { xs?['ok'].save(); }
+void key(List<User> xs, String? name) { xs[name!].save(); }
+void wrong(List<User> xs) { xs[0]?.save(); }`,
+      },
+      [
+        'Function:client.dart:asserted -> Method:models.dart:Address.save#0',
+        'Function:client.dart:optional -> Method:models.dart:Address.save#0',
+      ],
+    );
+  }, 120_000);
+
   it('keeps nullability and every nominal key argument when replaying operator []', async () => {
     await assertCachedCalls(
       {

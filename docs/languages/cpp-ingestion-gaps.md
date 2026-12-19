@@ -79,7 +79,10 @@ on pack elements and fold expressions still require substitution.
 A defaulted type
 parameter can participate when the arguments deduce it. Dependent defaults
 and simple, type, compound and nested requirements retain their identity.
-Before ordering, a false concept can rule out a declaration. The provider
+Before ordering, a false concept can rule out a declaration. In the Clang
+fixture, a non-type parameter prevents ordering, yet the trailing
+`requires Disabled<T>` still rules out one overload of `mixed`. An unknown
+alternative in a disjunction keeps the declaration in play. The provider
 recognizes preceding unary concepts in enclosing scopes defined by a boolean literal,
 a known standard type trait or a direct comparison of `sizeof(T)` with an
 integer. An inner variable template and its specializations hide an outer
