@@ -277,6 +277,7 @@ import {
 import {
   formatInvalidProcessDetectionOverride,
   processDetectionBudgetMismatch,
+  processDetectionCoverageStatus,
   resolveProcessDetectionBudget,
   toProcessDetectionStamp,
   uncertifyProcessDetectionStamp,
@@ -3038,10 +3039,15 @@ async function runFullAnalysisInner(
       log(formatInvalidProcessDetectionOverride(knob, raw));
     },
   );
-  const processDetectionMismatch = processDetectionBudgetMismatch(
-    existingMeta?.processDetection,
-    processDetectionBudget,
-  );
+  const processCoverage = processDetectionCoverageStatus({
+    processDetection: existingMeta?.processDetection,
+    processGraphGeneration: existingMeta?.processGraphGeneration,
+    graphGeneration: existingMeta?.graphGeneration,
+    analysisInProgress: Boolean(existingMeta?.incrementalInProgress),
+  });
+  const processDetectionMismatch =
+    processCoverage.status === 'unknown' ||
+    processDetectionBudgetMismatch(existingMeta?.processDetection, processDetectionBudget);
 
   // A shared-store slot (#3352) can record HEAD with no graph behind it: a
   // publish interrupted between its renames, or a commit graph reclaimed from
@@ -6043,6 +6049,27 @@ async function runFullAnalysisInner(
     );
     logNameFallbackSummary(nameFallbackSummary);
 
+    const processDetection = toProcessDetectionStamp(processDetectionBudget);
+    if (pipelineResult.processResult) {
+      processDetection.coverage = {
+        version: 1,
+        generation: randomUUID().replaceAll('-', ''),
+        truncation: pipelineResult.processResult.stats.truncation,
+        effectiveLimits: pipelineResult.processResult.effectiveLimits,
+      };
+    } else if (
+      preserveDerivedLayer &&
+      existingMeta?.processDetection?.coverage &&
+      existingMeta.processGraphGeneration?.id
+    ) {
+      processDetection.coverage = {
+        ...existingMeta.processDetection.coverage,
+        generation: existingMeta.processGraphGeneration.id,
+      };
+    } else {
+      processDetection.uncertified = true;
+    }
+
     // Annotated so the capabilities stamp below is compile-checked against
     // RepoMeta's status unions (tri-review 4669518496 P1/U3) — an unannotated
     // literal widens the vectorSearch.status ternary to `string` and the
@@ -6276,7 +6303,10 @@ async function runFullAnalysisInner(
       // stamp after an on→off flip; the next pdgModeMismatch then compares
       // off==off and incremental eligibility is restored.
       pdg: resolvePdgConfig(options),
-      processDetection: toProcessDetectionStamp(processDetectionBudget),
+      processGraphGeneration: processDetection.coverage
+        ? { version: 1, id: processDetection.coverage.generation }
+        : undefined,
+      processDetection,
     };
     // Re-resolve at the commit boundary. Long analyses can overlap an npm
     // upgrade, rebuilt dist tree, or native dependency replacement; stamping
@@ -6454,6 +6484,16 @@ async function runFullAnalysisInner(
         )
       : false;
     if (!options.graphPublication && useAtomicSwap && builtDbExists) {
+      const liveMeta = (await loadMeta(metaDir)) ?? existingMeta;
+      if (liveMeta) {
+        // The new graph is not metadata-certified until the later save. If a
+        // reader or crash lands between the swap and that save, it must not
+        // reuse counters from the previous graph generation.
+        await saveMeta(metaDir, {
+          ...liveMeta,
+          processDetection: uncertifyProcessDetectionStamp(liveMeta.processDetection),
+        });
+      }
       await assertLbugPublicationReady(buildPath);
       const releaseInitLock = await acquireInitLock(lbugPath);
       try {
