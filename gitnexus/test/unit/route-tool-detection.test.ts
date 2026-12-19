@@ -200,6 +200,22 @@ describe('routeMatches', () => {
     expect(routeMatches('/api/orgs/[param]/grants', '/api/orgs/[slug]/grants')).toBe(true);
   });
 
+  it('can omit an Express 4 parameter before a required segment', () => {
+    expect(routeMatches('/users/posts', '/users/:id?/posts')).toBe(true);
+    expect(routeMatches('/users/posts', '/users/:id(\\d+)?/posts')).toBe(true);
+    expect(routeMatches('/users/42/posts', '/users/:id?/posts')).toBe(true);
+    expect(routeMatches('/users/replies', '/users/:id?/posts')).toBe(false);
+    expect(routeMatches('/users/posts', '/users/:id/posts')).toBe(false);
+    expect(routeMatches('/users/posts', '/users/:id.json?/posts')).toBe(false);
+    expect(routeMatches('/[param]/posts/42', '/users/:id?/posts/:post')).toBe(false);
+  });
+
+  it('keeps the alignment that spells the static segment when either parameter can be omitted', () => {
+    expect(routeMatches('/users/[param]', '/:team?/users/:id?')).toBe(true);
+    expect(routeMatches('/[param]/users', '/:team?/users/:id?')).toBe(true);
+    expect(routeMatches('/other/[param]', '/:team?/users/:id?')).toBe(false);
+  });
+
   it('matches Axum colon dynamic segments against concrete and normalized fetches', () => {
     expect(
       routeMatches(

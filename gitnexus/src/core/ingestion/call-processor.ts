@@ -25,11 +25,7 @@ import type { ExtractedRoute, ExtractedFetchCall } from './workers/parse-worker.
 import type { ExtractedDecoratorRoute } from './workers/parse-worker.js';
 import type { LanguageProvider, RouteHookConfig } from './language-provider.js';
 import { getProviderForFile } from './languages/index.js';
-import {
-  normalizeFetchURL,
-  omitsOptionalRouteParam,
-  routeMatches,
-} from './route-extractors/nextjs.js';
+import { normalizeFetchURL, routeMatchScore, routeMatches } from './route-extractors/nextjs.js';
 import {
   isTestRouteFile,
   normalizeExtractedRoutePath,
@@ -863,31 +859,32 @@ export const extractConsumerAccessedKeys = (content: string): string[] => {
   return [...keys];
 };
 
-/** Segments of a matching route that match the fetch URL by kind: static to static, dynamic to param. */
-const matchSpecificity = (fetchURL: string, routeURL: string): number => {
-  const fetchParts = fetchURL.split('/').filter(Boolean);
-  return routeURL
-    .split('/')
-    .filter(Boolean)
-    .filter(
-      (part, i) =>
-        part === fetchParts[i] || (/^[[:{]/.test(part) && fetchParts[i]?.startsWith('[')),
-    ).length;
-};
+// Equivalent paths can have different parameter names, so check all eligible
+// HEAD registrations before allowing an Express GET to serve the request.
+function hasMatchingHead(
+  normalized: string,
+  routes: Map<string, string[]>,
+  include?: (key: string) => boolean,
+): boolean {
+  for (const [url, keys] of routes) {
+    const hasHead = keys.some((key) => key.startsWith('HEAD ') && (!include || include(key)));
+    if (hasHead && routeMatches(normalized, url)) return true;
+  }
+  return false;
+}
 
-/** A URL-only key serves every verb. An explicit HEAD at this URL wins over GET fallback. */
+/** A URL-only key serves every verb. */
 function compatibleRouteKeys(
   keys: string[],
   method?: string,
   headFallbackKeys?: ReadonlySet<string>,
 ): string[] {
   if (!method) return keys;
-  const fallback = method === 'HEAD' && !keys.some((key) => key.startsWith('HEAD '));
   return keys.filter(
     (key) =>
       key.startsWith('/') ||
       key.startsWith(method + ' ') ||
-      (fallback && headFallbackKeys?.has(key)),
+      (method === 'HEAD' && headFallbackKeys?.has(key)),
   );
 }
 
@@ -908,19 +905,22 @@ export const matchFetchRouteKeys = (
   let best: string[] | undefined;
   let bestScore = -1;
   let tied = false;
+  const fallback =
+    httpMethod === 'HEAD' &&
+    headFallbackKeys?.size &&
+    !hasMatchingHead(normalized, routeUrlToKeys, include)
+      ? headFallbackKeys
+      : undefined;
   for (const [routeURL, routeKeys] of routeUrlToKeys) {
-    if (!routeMatches(normalized, routeURL)) continue;
+    const score = routeMatchScore(normalized, routeURL);
+    if (score === undefined) continue;
     // Rank only compatible routes. A more specific path can serve a different verb.
     const candidates = compatibleRouteKeys(
       include ? routeKeys.filter(include) : routeKeys,
       httpMethod,
-      headFallbackKeys,
+      fallback,
     );
     if (!candidates.length) continue;
-    // Half a segment below a route of the request's own length: `/users` keeps `/users` over `/users/:id?`.
-    const score =
-      matchSpecificity(normalized, routeURL) -
-      (omitsOptionalRouteParam(normalized, routeURL) ? 0.5 : 0);
     tied = score === bestScore || (tied && score < bestScore);
     if (score > bestScore) [best, bestScore] = [candidates, score];
   }

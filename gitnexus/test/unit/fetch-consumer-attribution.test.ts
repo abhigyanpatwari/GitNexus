@@ -9,7 +9,10 @@ import type { NodeLabel } from 'gitnexus-shared';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import { compareCodeUnits } from '../../src/lib/utils.js';
 import type { KnowledgeGraph } from '../../src/core/graph/types.js';
-import { processNextjsFetchRoutes } from '../../src/core/ingestion/call-processor.js';
+import {
+  matchFetchRouteKeys,
+  processNextjsFetchRoutes,
+} from '../../src/core/ingestion/call-processor.js';
 import { linkMiniProgramCalls } from '../../src/core/ingestion/languages/typescript/mini-program.js';
 import type { ExtractedFetchCall } from '../../src/core/ingestion/workers/parse-worker.js';
 
@@ -159,6 +162,25 @@ describe('FETCHES consumer attribution (#3644)', () => {
       ['File:src/team.ts', 'Route:GET /teams'],
       ['File:src/order.ts', 'Route:GET /orders/:id?'],
       ['File:src/one.ts', 'Route:GET /teams/:id?'],
+    ]);
+  });
+
+  it('ranks static segments after an omitted parameter at their aligned positions', () => {
+    const graph = createKnowledgeGraph();
+    const routes = new Map([
+      ['/users/:id?/posts', ['GET /users/:id?/posts']],
+      ['/users/:section', ['GET /users/:section']],
+      ['/teams/:id?/posts', ['GET /teams/:id?/posts']],
+      ['/teams/posts', ['GET /teams/posts']],
+    ]);
+    processNextjsFetchRoutes(
+      graph,
+      [site(3, 'src/user.ts', '/users/posts'), site(3, 'src/team.ts', '/teams/posts')],
+      routes,
+    );
+    expect([...graph.iterRelationshipsByType('FETCHES')].map((edge) => edge.targetId)).toEqual([
+      'Route:GET /users/:id?/posts',
+      'Route:GET /teams/posts',
     ]);
   });
 
@@ -745,6 +767,25 @@ describe('FETCHES consumer attribution (#3644)', () => {
     expect(byFile('src/h1.ts')).toEqual(['Route:GET /headable']);
     expect(byFile('src/h2.ts')).toEqual(['Route:HEAD /explicit']);
     expect(byFile('src/h3.ts')).toEqual([]);
+  });
+
+  it('resolves HEAD across matching patterns before considering an Express GET fallback', () => {
+    const routes = new Map([
+      ['/users/:id', ['GET /users/:id']],
+      ['/users/:userId', ['HEAD /users/:userId']],
+    ]);
+    const fallback = new Set(['GET /users/:id']);
+    for (const ordered of [routes, new Map([...routes].reverse())]) {
+      expect(matchFetchRouteKeys('/users/42', ordered, 'HEAD', fallback)).toEqual([
+        'HEAD /users/:userId',
+      ]);
+    }
+    // A HEAD registration outside the current mount cannot suppress a usable fallback.
+    expect(
+      matchFetchRouteKeys('/users/42', routes, 'HEAD', fallback, (key) => fallback.has(key)),
+    ).toEqual(['GET /users/:id']);
+    routes.set('/users/:name', ['HEAD /users/:name']);
+    expect(matchFetchRouteKeys('/users/42', routes, 'HEAD', fallback)).toBeUndefined();
   });
 
   it('filters by HTTP method before URL specificity ranking when verb is known (#4576)', () => {

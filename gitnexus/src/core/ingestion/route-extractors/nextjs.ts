@@ -71,57 +71,77 @@ export function normalizeFetchURL(rawURL: string): string | null {
   return url;
 }
 
-// Check whether a (normalised) fetch URL matches a route pattern.
-// Dynamic segments on either side (e.g. [param], [slug]) are treated as
-// wildcards that match any single path segment; a literal also fills a
-// `:id` or `{id}` route parameter under the rule of `segmentsMatch`.
+// A literal can fill a ":name" or "{name}" segment only if every static
+// segment is spelled out. A template can instead match a static segment
+// when no literal is used as a parameter.
 export function routeMatches(fetchURL: string, routeURL: string): boolean {
+  return routeMatchScore(fetchURL, routeURL) !== undefined;
+}
+
+/** Count aligned segments of the same kind. Zero is a match with no literal evidence. */
+export function routeMatchScore(fetchURL: string, routeURL: string): number | undefined {
   const fetchParts = fetchURL.split('/').filter(Boolean);
   const routeParts = routeURL.split('/').filter(Boolean);
-
-  const isDynamicRouteSegment = (part: string) => part.startsWith('[') || part.startsWith(':');
-  const isDynamicFetchSegment = (part: string) => part.startsWith('[');
-
-  // Check for catch-all route: [...param] or optional catch-all [[...param]]
-  const lastRoutePart = routeParts[routeParts.length - 1];
-  if (lastRoutePart?.startsWith('[...') || lastRoutePart?.startsWith('[[...')) {
-    // Catch-all: match if fetch has at least as many segments as route (minus catch-all)
-    if (fetchParts.length < routeParts.length - 1) return false;
-    return routeParts.slice(0, -1).every((part, i) => {
-      if (isDynamicRouteSegment(part) || isDynamicFetchSegment(fetchParts[i])) return true;
-      return part === fetchParts[i];
-    });
+  const last = routeParts.at(-1);
+  if (last?.startsWith('[...') || last?.startsWith('[[...')) {
+    // Keep Next.js catch-all matching independent of optional route parameters.
+    if (fetchParts.length < routeParts.length - 1) return undefined;
+    const prefixMatches = routeParts
+      .slice(0, -1)
+      .every(
+        (part, i) =>
+          part.startsWith('[') ||
+          part.startsWith(':') ||
+          fetchParts[i].startsWith('[') ||
+          part === fetchParts[i],
+      );
+    if (!prefixMatches) return undefined;
+    return routeParts.filter(
+      (part, i) =>
+        part === fetchParts[i] || (/^[[:{]/.test(part) && fetchParts[i]?.startsWith('[')),
+    ).length;
   }
 
-  if (omitsOptionalParam(fetchParts, routeParts)) {
-    return segmentsMatch(fetchParts, routeParts.slice(0, -1));
-  }
-  if (fetchParts.length !== routeParts.length) return false;
-
-  return segmentsMatch(fetchParts, routeParts);
+  const missing = routeParts.length - fetchParts.length;
+  if (missing !== 0 && (missing !== 1 || !routeURL.includes('?'))) return undefined;
+  const literal = alignedScore(fetchParts, routeParts, true);
+  const best = fetchURL.includes('[')
+    ? Math.max(literal, alignedScore(fetchParts, routeParts, false))
+    : literal;
+  return best === -Infinity ? undefined : best;
 }
 
 /**
- * The request leaves out the route's optional last parameter: Express 4 serves
- * `/users` from `/users/:id?`. `matchFetchRouteKeys` ranks such a match below a
- * route of the request's own length, so `/users` keeps an exact `/users`.
+ * Express 4 can omit one parameter anywhere, including /users/:id?/posts.
+ * Keep the best prefix with and without an omission. Each segment advances
+ * both scores once, even when several parameters could have been omitted.
  */
-export function omitsOptionalRouteParam(fetchURL: string, routeURL: string): boolean {
-  return omitsOptionalParam(
-    fetchURL.split('/').filter(Boolean),
-    routeURL.split('/').filter(Boolean),
-  );
+function alignedScore(fetchParts: string[], routeParts: string[], allowLiteral: boolean): number {
+  const canOmit = routeParts.length > fetchParts.length;
+  let direct = 0;
+  let omitted = -Infinity;
+  for (const [i, route] of routeParts.entries()) {
+    if (canOmit) {
+      if (omitted >= 0) omitted += segmentScore(fetchParts[i - 1], route, allowLiteral);
+      if (route.startsWith(':') && route.endsWith('?') && isPathParam(route))
+        omitted = Math.max(omitted, direct);
+    }
+    if (direct >= 0) direct += segmentScore(fetchParts[i], route, allowLiteral);
+    if (direct < 0 && omitted < 0) break;
+  }
+  // An exact path wins over an otherwise equal match omitting a parameter.
+  return canOmit ? omitted - 0.5 : direct;
 }
 
-function omitsOptionalParam(fetchParts: string[], routeParts: string[]): boolean {
-  const last = routeParts.at(-1);
-  return (
-    fetchParts.length === routeParts.length - 1 &&
-    last !== undefined &&
-    last.startsWith(':') &&
-    last.endsWith('?') &&
-    isPathParam(last)
-  );
+function segmentScore(part: string | undefined, route: string, allowLiteral: boolean): number {
+  if (part === undefined) return -Infinity;
+  if (part === route) return 1;
+  if (route.startsWith('[')) return part.startsWith('[') ? 1 : 0;
+  if (part.startsWith('[')) {
+    if (allowLiteral && !isPathParam(route)) return -Infinity;
+    return route.startsWith(':') || route.startsWith('{') ? 1 : 0;
+  }
+  return allowLiteral && isPathParam(route) ? 0 : -Infinity;
 }
 
 /**
@@ -139,28 +159,4 @@ function isPathParam(segment: string): boolean {
   const rest = segment.slice(name.length);
   const constraint = rest.endsWith('?') ? rest.slice(0, -1) : rest;
   return constraint === '' || (constraint.startsWith('(') && constraint.endsWith(')'));
-}
-
-/**
- * Segments of equal count match pairwise: a dynamic segment on either side
- * (`[param]`, `[slug]`) matches any segment, and a literal fills a `:id` or
- * `{id}` route parameter only when the request spells every static segment of
- * the route (a request's `[param]` spells none): `/users/42` reaches
- * `/users/:id`, while `/[param]/42` does not, since its `[param]` would stand
- * for `users`.
- */
-function segmentsMatch(fetchParts: string[], routeParts: string[]): boolean {
-  let fillsParam = false;
-  let staticUnspelled = false;
-  for (const [i, part] of fetchParts.entries()) {
-    const route = routeParts[i];
-    if (part === route || route.startsWith('[')) continue;
-    if (part.startsWith('[')) {
-      staticUnspelled ||= !isPathParam(route);
-      continue;
-    }
-    if (!isPathParam(route)) return false;
-    fillsParam = true;
-  }
-  return !fillsParam || !staticUnspelled;
 }

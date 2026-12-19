@@ -13,6 +13,8 @@ describe('HTTP methods on FETCHES edges (#4569)', () => {
       app.post('/api/cats', handle);
       app.head('/explicit', handle); axios.head('/api/cats');
       app.get('/explicit', handle);
+      app.head('/people/:personId', handle);
+      app.get('/people/:id', handle);
       app.get('/items/old', handle);
       app.post('/items/new', handle);
       router.get('/status', handle);
@@ -24,6 +26,7 @@ describe('HTTP methods on FETCHES edges (#4569)', () => {
       'spread.js': "export const load = opts => fetch('/api/cats', { ...opts });",
       'head.js': "fetch('/api/cats', { method: 'HEAD' });",
       'explicit.js': "fetch('/explicit', { method: 'HEAD' });",
+      'person.js': "fetch('/people/42', { method: 'HEAD' });",
       'mounted.js': "fetch('/service/status', { method: 'HEAD' });",
       'template.js': 'export const get = id => fetch(`/items/${id}`);',
       'unknown.js': 'export const get = (id, opts) => fetch(`/items/${id}`, opts);',
@@ -47,6 +50,7 @@ describe('HTTP methods on FETCHES edges (#4569)', () => {
   it('uses Express GET for HEAD only when the application or router has no HEAD handler', () => {
     expect(targets('head.js')).toEqual(['Route:GET /api/cats']);
     expect(targets('explicit.js')).toEqual(['Route:HEAD /explicit']);
+    expect(targets('person.js')).toEqual(['Route:HEAD /people/:personId']);
     expect(targets('mounted.js')).toEqual(['Route:GET /service/status']);
     // Keep the client on the same line as the HEAD registration.
     expect(targets('server.js')).toEqual(['Route:GET /api/cats']);

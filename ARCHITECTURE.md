@@ -248,9 +248,11 @@ the request or its bound wrapper.
 The `FETCHES` matcher filters by known method before ranking paths. A plain
 `fetch()` defaults to GET. Dynamic options can leave the method unknown, in
 which case ordinary routes match by URL. Express GET handlers also accept HEAD
-when the URL has no explicit HEAD handler. A literal can fill a `:name` or
-`{name}` segment when the request spells every static segment of the route.
-An exact path wins over one with an omitted trailing optional parameter.
+when no eligible HEAD pattern matches the URL, even if the patterns use different
+parameter names. A literal can fill a `:name` or `{name}` segment when the
+request spells every static segment of the route. The matcher can omit one
+optional Express 4 parameter anywhere in the path. An exact path wins over an
+otherwise equal match with an omission.
 
 Express receiver facts reuse the existing AST and `ParsedFile` lexical identities.
 They follow explicit ESM/CommonJS imports and exports through the configured
