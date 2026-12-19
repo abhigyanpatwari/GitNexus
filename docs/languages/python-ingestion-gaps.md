@@ -56,7 +56,7 @@ so receiver calls on it resolve only through a declared annotation.
 An imported module variable assigned more than once, including through a
 `global` write, still does not resolve. Same-file reads of that reassigned
 variable still resolve.
-[Value-reference regressions](../../gitnexus/test/integration/resolvers/python-value-references.test.ts)
+[Value-reference regressions](../../gitnexus/tools/compiler-conformance/python/product/value-references.ts)
 cover these limits, scope ownership, shadowing and callable arguments.
 
 ## Planning candidates
@@ -67,11 +67,18 @@ cover these limits, scope ownership, shadowing and callable arguments.
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:python` from a built `gitnexus/` checkout.
+
+The [callback tests](../../gitnexus/tools/compiler-conformance/python/product/callable-value-flow.ts) cover local copies, assignments
+inside nested blocks and call spans in the original source. A `CALLS` edge belongs
+to the invocation of the parameter. The bare-name `USES` rules above still apply
+at the argument site.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/python/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/python/scope-resolver.ts).
-- [python-constructor-field-receiver.test.ts](../../gitnexus/test/integration/resolvers/python-constructor-field-receiver.test.ts).
-- [python-namespace-semantics.test.ts](../../gitnexus/test/integration/resolvers/python-namespace-semantics.test.ts).
-- [python-module-accessors.test.ts](../../gitnexus/test/integration/resolvers/python-module-accessors.test.ts).
+- [constructor-field-receiver.ts](../../gitnexus/tools/compiler-conformance/python/product/constructor-field-receiver.ts).
+- [namespace-semantics.ts](../../gitnexus/tools/compiler-conformance/python/product/namespace-semantics.ts).
+- [python-module-accessors.test.ts](../../gitnexus/test/unit/scope-resolution/python/python-module-accessors.test.ts).
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) and
 [current roadmap](../../type-resolution-roadmap.md#current-backlog).

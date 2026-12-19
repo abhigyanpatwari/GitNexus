@@ -103,6 +103,11 @@ Each of these trades a correct edge for a recorded drop; none produces a wrong o
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:dart` from a built `gitnexus/` checkout.
+
+The [tear-off tests](../../gitnexus/tools/compiler-conformance/dart/test/resolution/callable-value-flow.test.ts) follow a top-level function through a local copy
+to the invocation of a `void Function()` parameter.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/dart/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/dart/scope-resolver.ts).
 - [dart-coverage.test.ts](../../gitnexus/tools/compiler-conformance/dart/test/resolution/dart-coverage.test.ts).

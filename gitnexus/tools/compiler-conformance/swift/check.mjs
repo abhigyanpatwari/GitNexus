@@ -1,21 +1,21 @@
-import { runResolutionChecks } from '../check-resolution.mjs';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compareCodeUnits } from '../compare.mjs';
-import { compilerDiagnostics, diagnosticForCall, sourcePositions } from '../native/positions.mjs';
-import { checkProjects, readProjects } from '../native/projects.mjs';
+import { diagnosticForCall, sourcePositions } from '../native/positions.mjs';
+import { readCompilerTree } from '../native/llvm.mjs';
+import { runNativeChecks } from '../native/runner.mjs';
 import { compilerReport } from '../native/report.mjs';
-import { compilerPath } from '../toolchain.mjs';
+import { compilerPath, compilerVersion } from '../toolchain.mjs';
 
 const swiftc = compilerPath('swiftc');
 
 function parseTree(root, files, file, flags) {
   // -primary-file typechecks against all the other sources and only reports
   // the selected file. Byte offsets are relative to that file.
-  const output = spawnSync(
+  const output = readCompilerTree(
     swiftc,
     [
       '-frontend',
@@ -31,16 +31,11 @@ function parseTree(root, files, file, flags) {
       file,
       ...files.filter((other) => other !== file),
     ],
-    { cwd: root, encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
+    { root, file, identify: diagnosticName },
   );
-  if (output.error) throw output.error;
-  const bytes = readFileSync(join(root, file));
-  const diagnostics = compilerDiagnostics(output.stderr, file, bytes, diagnosticName);
-  assert.equal(output.status, diagnostics.length ? 1 : 0, output.stderr);
-  const tree = JSON.parse(output.stdout);
-  assert.equal(tree._kind, 'source_file');
-  assert.equal(tree.filename, file);
-  return { file, tree, bytes, diagnostics };
+  assert.equal(output.tree._kind, 'source_file');
+  assert.equal(output.tree.filename, file);
+  return output;
 }
 
 // Compile only the explicitly listed source modules in dependency order.
@@ -180,9 +175,5 @@ function swiftReport(project) {
   return { ...report, sites: [...report.sites, ...state.rejected], diagnostics: state.errors };
 }
 
-console.log(execFileSync(swiftc, ['--version'], { encoding: 'utf8' }).trim());
-await checkProjects(
-  readProjects(new URL('./fixtures.json', import.meta.url), ['.swift']),
-  swiftReport,
-);
-runResolutionChecks(import.meta.url);
+console.log(compilerVersion(swiftc).trim());
+await runNativeChecks(import.meta.url, { extensions: ['.swift'], report: swiftReport });

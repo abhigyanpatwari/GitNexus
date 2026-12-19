@@ -28,4 +28,6 @@ module.exports = [
   { id: 'objective-c', label: 'Objective-C' },
   { id: 'javascript', label: 'JavaScript' },
   { id: 'php', label: 'PHP' },
+  { id: 'ruby', label: 'Ruby' },
+  { id: 'r', label: 'R' },
 ];

@@ -42,6 +42,7 @@ import {
   erasedTypeApplication,
   matchingOpenParen,
   stripTemplateArguments,
+  typeApplicationArguments,
 } from '../../utils/template-arguments.js';
 import { indexAccessRoute, IndexOperandCheck } from './index-access.js';
 import {
@@ -172,11 +173,14 @@ interface ResolveCompoundReceiverOptions {
     site: ReferenceSite,
   ) => ReceiverMemberResolution | undefined;
   readonly subscriptSite?: ReferenceSite;
-  /** Whether a type the workspace-wide unique-name lookup found for an index
-   *  step's container name is one the code at `fromScope` can see, by the
-   *  language's own visibility rule (`ScopeResolver.isGlobalNameFallbackPlausible`).
-   *  Absent ⇒ that lookup is not used, and only a scope binding counts. */
-  readonly indexedTypeVisible?: (fromScope: ScopeId, candidate: SymbolDefinition) => boolean;
+  /** Whether this container or result type is visible under its written
+   *  name. A declaration's own name can differ from an import alias. Without
+   *  a visibility hook, only a scope binding counts. */
+  readonly indexedTypeVisible?: (
+    fromScope: ScopeId,
+    candidate: SymbolDefinition,
+    spelling: string,
+  ) => boolean;
   /** Walk up from the class scope to ancestor (Module) scopes when
    *  looking up a method's return-type typeBinding. Only enable for
    *  languages that hoist return-type bindings to Module scope (C#);
@@ -1161,6 +1165,7 @@ function elementFromSpelling(
  *  `Array`) that the language lets this file see. */
 function visibleDeclaredTypeElement(
   typeName: string,
+  declared: string,
   declaredAtScope: ScopeId,
   scopes: ScopeResolutionIndexes,
   index: WorkspaceResolutionIndex,
@@ -1174,12 +1179,12 @@ function visibleDeclaredTypeElement(
         candidate !== undefined &&
         isClassLike(candidate.type) &&
         reachesNestedType(candidate, declaredAtScope, scopes, index) &&
-        (visible === undefined || visible(declaredAtScope, candidate)),
+        (visible === undefined || visible(declaredAtScope, candidate, typeName)),
     );
   const [only] = declaredTypes;
   if (only === undefined) return STANDARD_READING;
   return declaredTypes.length === 1 && visible !== undefined
-    ? subscriptElement(only, declaredAtScope, scopes, index, options)
+    ? subscriptElement(only, declaredAtScope, scopes, index, options, declared)
     : undefined;
 }
 
@@ -1219,7 +1224,7 @@ function namedTypeElement(
   if (qualified !== undefined) {
     return qualified === null
       ? undefined
-      : subscriptElement(qualified, declaredAtScope, scopes, index, options);
+      : subscriptElement(qualified, declaredAtScope, scopes, index, options, declared);
   }
   const bound = findClassBindingInScope(declaredAtScope, typeName, scopes, undefined, {
     purpose: 'type',
@@ -1228,11 +1233,11 @@ function namedTypeElement(
   });
   if (bound !== undefined) {
     return reachesNestedType(bound, declaredAtScope, scopes, index)
-      ? subscriptElement(bound, declaredAtScope, scopes, index, options)
+      ? subscriptElement(bound, declaredAtScope, scopes, index, options, declared)
       : undefined;
   }
   if (typeName.includes('.')) return undefined;
-  return visibleDeclaredTypeElement(typeName, declaredAtScope, scopes, index, options);
+  return visibleDeclaredTypeElement(typeName, declared, declaredAtScope, scopes, index, options);
 }
 
 /**
@@ -1273,6 +1278,11 @@ export function elementOfIndexStep(
 ): IndexedElement | undefined {
   const typeName = options.indexedTypeName?.(declared);
   if (typeName !== undefined) {
+    // `elementTypeOf` still runs its index-key checks (declared operator
+    // parameters, standard container keys). Only the rejectOperand side
+    // effect matters here — the peeled spelling is ignored when a program
+    // type supplies the element via its subscript (#4461).
+    options.elementTypeOf?.(declared, options.indexRoute ?? { kind: 'index' });
     const named = namedTypeElement(
       typeName,
       declared,
@@ -1312,6 +1322,36 @@ function reachesNestedType(
   return false;
 }
 
+/**
+ * When a program-declared container's subscript returns one of the owner's
+ * type parameters (`get(): T` on `List<T>`), instantiate it from the
+ * container spelling at the use site (`List<User>` → `User`). That is still
+ * reading the subscript's return type — not peeling an argument off the
+ * spelling while ignoring what the subscript produces (#4461). Return only
+ * substitutions so a concrete result keeps its own declaration scope.
+ */
+function instantiateSubscriptReturn(
+  returnSpelling: string | undefined,
+  owner: SymbolDefinition,
+  containerDeclared: string | undefined,
+): string | undefined {
+  if (returnSpelling === undefined) return undefined;
+  const params = owner.typeParameters;
+  const args =
+    containerDeclared === undefined ? undefined : typeApplicationArguments(containerDeclared);
+  if (!params?.length || !args?.length) return undefined;
+  let nullable = '';
+  let head = returnSpelling.trim();
+  while (head.endsWith('?')) {
+    nullable += '?';
+    head = head.slice(0, -1).trim();
+  }
+  const slot = params.findIndex((parameter) => parameter.name === head);
+  if (slot < 0) return undefined;
+  const argument = args[slot]?.trim();
+  return argument ? argument + nullable : undefined;
+}
+
 /** Resolve every viable return where it was declared. Identical spellings
  *  can denote different nested classes in two members of an overload set. */
 function subscriptElement(
@@ -1328,6 +1368,7 @@ function subscriptElement(
     | 'indexOrdinal'
     | 'indexedTypeVisible'
   >,
+  containerDeclared?: string,
 ): IndexedElement | undefined {
   const name = options.subscriptMemberName;
   const lookup = options.lookupOwnedMethods;
@@ -1355,19 +1396,46 @@ function subscriptElement(
           indexOrdinal: options.indexOrdinal,
         });
   if (options.resolveIndexedMember !== undefined && selected?.kind !== 'resolved') return undefined;
-  if (selected?.kind === 'resolved' && selected.resultType) {
-    const { spelling, scope } = selected.resultType;
-    return resolveIndexedResult(spelling, scope, scopes, index, options.indexedTypeVisible);
+  // The type argument belongs to the scope that supplied the container spelling.
+  // A concrete return belongs to the operator, even if the spelling is identical.
+  function resultType(spelling: string | undefined, scope: ScopeId | undefined) {
+    const substituted = instantiateSubscriptReturn(spelling, owner, containerDeclared);
+    if (substituted !== undefined) return { spelling: substituted, scope: declaredAt };
+    return spelling !== undefined && scope !== undefined ? { spelling, scope } : undefined;
+  }
+  if (selected?.kind === 'resolved') {
+    // Prefer an explicit resultType from the language's index resolver; otherwise
+    // the selected declaration's return type (including extension `get` that is
+    // not in `lookupOwnedMethods`). Instantiate owner type parameters from the
+    // container spelling (`List<User>` + `get(): T` → `User`).
+    const rawSpelling = selected.resultType?.spelling ?? selected.definition.returnType;
+    const scope =
+      selected.resultType?.scope ??
+      (selected.definition.ownerId !== undefined
+        ? index.classScopeByDefId.get(selected.definition.ownerId)?.id
+        : undefined) ??
+      index.classScopeByDefId.get(owner.nodeId)?.id;
+    const type = resultType(rawSpelling, scope);
+    if (type) {
+      return resolveIndexedResult(
+        type.spelling,
+        type.scope,
+        scopes,
+        index,
+        options.indexedTypeVisible,
+      );
+    }
   }
   const results = members.map((declaration) => {
-    const resultSpelling = declaration.returnType;
     const scope =
       declaration.ownerId === undefined
         ? undefined
         : index.classScopeByDefId.get(declaration.ownerId)?.id;
-    return resultSpelling === undefined || scope === undefined
-      ? undefined
-      : resolveIndexedResult(resultSpelling, scope, scopes, index, options.indexedTypeVisible);
+    const type = resultType(declaration.returnType, scope);
+    return (
+      type &&
+      resolveIndexedResult(type.spelling, type.scope, scopes, index, options.indexedTypeVisible)
+    );
   });
   const first = results[0];
   if (
@@ -1400,13 +1468,14 @@ function resolveIndexedResult(
     const candidates = [...scopes.qualifiedNames.get(spelling)]
       .map((id) => scopes.defs.get(id))
       .filter(
-        (d): d is SymbolDefinition => d !== undefined && isClassLike(d.type) && visible(scope, d),
+        (d): d is SymbolDefinition =>
+          d !== undefined && isClassLike(d.type) && visible(scope, d, spelling),
       );
     if (candidates.length === 1) definition = candidates[0];
   }
   if (
     definition === undefined ||
-    visible?.(scope, definition) === false ||
+    visible?.(scope, definition, spelling) === false ||
     (!spelling.includes('.') && !reachesNestedType(definition, scope, scopes, index))
   )
     return undefined;

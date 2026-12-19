@@ -59,10 +59,20 @@ class Cases {
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:java` from a built `gitnexus/` checkout.
+
+The [graph observations](../../gitnexus/test/fixtures/java-products/observations.json)
+require `invoke` to reach `target` through a copied method reference. An ordinary
+`run()` method alone does not establish a callable value.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/java/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/java/scope-resolver.ts).
 - [Receiver alias fixture](../../gitnexus/test/fixtures/compiler-conformance/java-receiver-alias/).
 - [Local class naming fixture](../../gitnexus/test/fixtures/lang-resolution/java-local-class-naming/).
+- The [enum constant fixture](../../gitnexus/test/fixtures/lang-resolution/java-constant-enum-access/)
+  checks that both `Enum.CONST` and `Enum.CONST.method()` read a `Property` of
+  the enum via `ACCESSES` (#4590). Methods declared inside the constant’s body
+  belong to its anonymous class, `ViewCommEnum$1` in this fixture.
 - [Java compiler and graph checks](../../gitnexus/tools/compiler-conformance/README.md).
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) and

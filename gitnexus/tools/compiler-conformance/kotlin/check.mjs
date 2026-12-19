@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runResolutionChecks } from '../check-resolution.mjs';
-import { checkProjects, readProjects } from '../native/projects.mjs';
+import { runNativeChecks } from '../native/runner.mjs';
 import { compilerReport } from '../native/report.mjs';
 import { compilerPath } from '../toolchain.mjs';
 
@@ -103,11 +101,4 @@ function kotlinReport({ root, files, names }, cwd, { stdout, stderr }) {
   return report;
 }
 
-const projects = readProjects(new URL('./fixtures.json', import.meta.url), ['.kt']);
-const temp = mkdtempSync(path.join(tmpdir(), 'gitnexus-kotlin-'));
-try {
-  await checkProjects(projects, buildReporter(temp));
-} finally {
-  rmSync(temp, { recursive: true, force: true });
-}
-runResolutionChecks(import.meta.url);
+await runNativeChecks(import.meta.url, { extensions: ['.kt'], build: buildReporter });
