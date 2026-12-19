@@ -241,18 +241,28 @@ versions, doubled slashes in a version segment or prefix, and `RouterModule`
 paths retain the controller-relative URL.
 If another application's membership is incomplete, a known mounted controller
 also keeps its relative URL. A request template with an omitted leading base can
-match a mounted route through its original path. A literal base supplies its
-actual path. Newly mounted consumer edges require a matching HTTP method from
-the request or its bound wrapper.
+match a mounted route through its original path. A served path hides that
+alias only for methods it accepts. A literal base supplies the full URL, so
+mounted routes and prefix exclusions compete on the same path. Newly mounted
+consumer edges require a matching method from the request or its bound wrapper.
+A bootstrap change can swap handlers without moving a URL. Incremental indexing
+compares the handler ID as well as the URL, verb and owning file.
 
 The `FETCHES` matcher filters by known method before ranking paths. A plain
 `fetch()` defaults to GET. Dynamic options can leave the method unknown, in
-which case ordinary routes match by URL. Express GET handlers also accept HEAD
-when no eligible HEAD pattern matches the URL, even if the patterns use different
-parameter names. A literal can fill a `:name` or `{name}` segment when the
-request spells every static segment of the route. The matcher can omit one
-optional Express 4 parameter anywhere in the path. An exact path wins over an
-otherwise equal match with an omission.
+which case ordinary routes match by URL. Spring and Express GET handlers can
+serve HEAD. An explicit HEAD takes priority unless a separate Express GET
+was registered earlier on the same router in the same block. An Express
+`route()` builder occupies one position and prefers its own HEAD handler.
+The resolver excludes proven server registrations from client calls even
+when a dynamic mount hides the route.
+
+A literal can fill a `:name` or `{name}` segment when the request spells every
+static segment of the route. The matcher can omit one optional Express 4
+parameter anywhere in the path. An exact path wins over an otherwise equal
+match with an omission. For HEAD, OPTIONS and requests whose paths differ
+from the matched pattern, `FETCHES` records the request site, verb and caller
+so HTTP contracts can identify the client.
 
 Express receiver facts reuse the existing AST and `ParsedFile` lexical identities.
 They follow explicit ESM/CommonJS imports and exports through the configured

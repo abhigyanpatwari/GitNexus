@@ -216,6 +216,16 @@ describe('routeMatches', () => {
     expect(routeMatches('/other/[param]', '/:team?/users/:id?')).toBe(false);
   });
 
+  it('only omits a segment made of one optional parameter with a complete constraint', () => {
+    expect(routeMatches('/trains', '/trains/:from([A-Z]+)-:to([A-Z]+)?')).toBe(false);
+    expect(routeMatches('/trains', '/trains/:from(a)(b)?')).toBe(false);
+    expect(routeMatches('/trains', '/trains/:from((a)?')).toBe(false);
+    expect(routeMatches('/trains', '/trains/:from([()A-Z]+)?')).toBe(true);
+    expect(routeMatches('/trains', '/trains/:from([)A-Z]+)?')).toBe(true);
+    expect(routeMatches('/trains', '/trains/:from(a\\)b)?')).toBe(true);
+    expect(routeMatches('/trains', '/trains/:from((?:AB|CD)+)?')).toBe(true);
+  });
+
   it('matches Axum colon dynamic segments against concrete and normalized fetches', () => {
     expect(
       routeMatches(

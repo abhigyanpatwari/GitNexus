@@ -66,6 +66,40 @@ const reasons = (graph: KnowledgeGraph): string[] =>
   [...graph.iterRelationshipsByType('FETCHES')].map((r) => r.reason);
 
 describe('FETCHES consumer attribution (#3644)', () => {
+  it.each([
+    ['/users/alice', '/users/{id}'],
+    ['/orders', '/orders/:id?'],
+  ])('records the method and owner when %s reaches a differently spelled route', (url, route) => {
+    const graph = createKnowledgeGraph();
+    const owner = 'Function:src/client.ts:create';
+    addCallable(graph, owner, 2, 6);
+    processNextjsFetchRoutes(
+      graph,
+      [{ ...site(3, FILE, url), httpMethod: 'POST', requestSite: '4:9' }],
+      new Map([[route, ['POST ' + route]]]),
+    );
+    expect(reasons(graph)).toEqual([`fetch-url-match|via:${owner}|site:4:9:POST:${owner}`]);
+  });
+
+  it.each([
+    ['HEAD', 'GET'],
+    ['HEAD', 'HEAD'],
+    ['OPTIONS', 'OPTIONS'],
+  ])('keeps the client method %s and caller on an exact %s path', (method, handler) => {
+    const graph = createKnowledgeGraph();
+    const owner = 'Function:src/client.ts:check';
+    addCallable(graph, owner, 2, 6);
+    processNextjsFetchRoutes(
+      graph,
+      [{ ...site(3, FILE, '/items'), httpMethod: method, requestSite: '4:9' }],
+      new Map([['/items', [handler + ' /items']]]),
+      undefined,
+      undefined,
+      new Set(['GET /items']),
+    );
+    expect(reasons(graph)).toEqual([`fetch-url-match|via:${owner}|site:4:9:${method}:${owner}`]);
+  });
+
   it('uses the request method for both ordinary and mounted routes', () => {
     const get = 'GET /api/repos';
     const post = 'POST /api/repos';
@@ -786,6 +820,25 @@ describe('FETCHES consumer attribution (#3644)', () => {
     ).toEqual(['GET /users/:id']);
     routes.set('/users/:name', ['HEAD /users/:name']);
     expect(matchFetchRouteKeys('/users/42', routes, 'HEAD', fallback)).toBeUndefined();
+  });
+
+  it('compares separate HEAD and GET registrations only on the same router and block', () => {
+    const get = 'GET /orders/:id';
+    const head = 'HEAD /orders/active';
+    const routes = new Map([
+      ['/orders/active', [head]],
+      ['/orders/:id', [get]],
+    ]);
+    const registrations = new Map([
+      [get, { stack: 'a', offset: 1 }],
+      [head, { stack: 'b', offset: 2 }],
+    ]);
+    const targets = () => matchFetchRouteKeys('/orders/active', routes, 'HEAD', registrations);
+    expect(targets()).toEqual([head]);
+    registrations.set(head, { stack: 'a', offset: 2 });
+    expect(targets()).toEqual([get]);
+    registrations.set(head, { stack: 'a', offset: 1 });
+    expect(targets()).toEqual([head]);
   });
 
   it('filters by HTTP method before URL specificity ranking when verb is known (#4576)', () => {

@@ -39,10 +39,36 @@ const FUNCTION_TYPES = [
   'generator_function',
   'generator_function_declaration',
 ];
-const METHODS = new Set(['get', 'head', 'post', 'put', 'delete', 'patch', 'all', 'route', 'use']);
+const METHODS = new Set([
+  'get',
+  'head',
+  'options',
+  'post',
+  'put',
+  'delete',
+  'patch',
+  'all',
+  'route',
+  'use',
+]);
 const children = (node: Node | null | undefined): Node[] =>
   node?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
 const args = (node: Node): Node[] => children(node.childForFieldName('arguments'));
+
+// Only compare statements in one execution context. In particular, source order
+// between two helpers says nothing about which one the application calls first.
+function registrationPosition(call: Node, property: Node, method: string) {
+  if (method !== 'get' && method !== 'head' && method !== 'route') return undefined;
+  let scope = call.parent;
+  while (scope && scope.type !== 'program' && scope.type !== 'statement_block') {
+    if (LEXICAL_FUNCTION_TYPES.has(scope.type)) return undefined;
+    scope = scope.parent;
+  }
+  if (!scope) return undefined;
+  // A route builder is identified by the call expression's start index.
+  // Separate verb registrations in a chain instead run in property order.
+  return { block: scope.startIndex, offset: (method === 'route' ? call : property).startIndex };
+}
 
 function literalPaths(node: Node | undefined): string[] | null {
   if (!node) return null;
@@ -450,12 +476,16 @@ export function extractFrameworkRouteFacts(
           arguments: arguments_.map((argument) => expression(argument)),
           paths: callPaths(method, arguments_),
           lineNumber: node.startPosition.row + lineOffset,
-          ...(method === 'head' && {
+          position: registrationPosition(node, property, method),
+          ...((method === 'head' || method === 'options') && {
             methodSite: `${property.startPosition.row + lineOffset + 1}:${property.startPosition.column}`,
           }),
           ...(handlerName ? { handlerName } : {}),
         });
-      } else if (
+      }
+      // A namespace export can itself be named after a verb. Keep both readings
+      // until the resolver knows whether the receiver is a module or a router.
+      if (
         callee?.type === 'identifier' ||
         (callee?.type === 'member_expression' &&
           importedNames.has(callee.childForFieldName('object')?.text ?? ''))

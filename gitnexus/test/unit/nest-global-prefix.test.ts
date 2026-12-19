@@ -1511,6 +1511,56 @@ function versioned(setup: string, controllers: string, names: string, extra: Sou
 }
 
 describe('NestJS URI versioning', () => {
+  it('keeps distinct versions of the same path through several imported classes and aliases', () => {
+    const sources = versioned(
+      'app.enableVersioning({ type: VersioningType.URI });',
+      `import { Controller, Get, Version } from '@nestjs/common';
+       import { Parent } from './base';
+       @Controller(['cats', 'kittens'])
+       export class Cats extends Parent {
+         @Version([]) @Get('list') disabled() {}
+         @Version('3') @Get('item') current() {}
+       }`,
+      'Cats',
+      {
+        'base.ts': `import { Get, Version } from '@nestjs/common';
+          class Base {
+            @Version('1') @Get('list') legacy() {}
+            @Version('1') @Get('item') first() {}
+          }
+          export class Parent extends Base {
+            @Version('2') @Get('item') second() {}
+          }`,
+      },
+    );
+    expect(
+      mountedRoutes(sources)
+        .map((r) => [url(r), r.handlerName])
+        .sort(),
+    ).toEqual([
+      ['GET /v1/cats/item', 'first'],
+      ['GET /v1/cats/list', 'legacy'],
+      ['GET /v1/kittens/item', 'first'],
+      ['GET /v1/kittens/list', 'legacy'],
+      ['GET /v2/cats/item', 'second'],
+      ['GET /v2/kittens/item', 'second'],
+      ['GET /v3/cats/item', 'current'],
+      ['GET /v3/kittens/item', 'current'],
+    ]);
+  });
+
+  it('serves no default versions even when a wildcard exclusion cannot be evaluated', () => {
+    const sources = versioned(
+      `app.enableVersioning({ type: VersioningType.URI, defaultVersion: [] });
+       app.setGlobalPrefix('api', { exclude: ['cats/{*rest}'] });`,
+      `import { Controller, Get } from '@nestjs/common';
+       @Controller(['cats', 'kittens'])
+       export class Cats { @Get('x') x() {} }`,
+      'Cats',
+    );
+    expect(served(sources)).toEqual([]);
+  });
+
   // Every expected list below was checked against a running NestJS 12.5.0
   // application: each URL answers, and the URL without the version does not.
   const CATS_AND_DOGS = `

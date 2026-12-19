@@ -157,5 +157,24 @@ function isPathParam(segment: string): boolean {
   if (name === undefined) return false;
   const rest = segment.slice(name.length);
   const constraint = rest.endsWith('?') ? rest.slice(0, -1) : rest;
-  return constraint === '' || (constraint.startsWith('(') && constraint.endsWith(')'));
+  return constraint === '' || isSingleConstraint(constraint);
+}
+
+/** The outer group must occupy the entire suffix. In `:a(x)-:b(y)?` only b is optional. */
+function isSingleConstraint(text: string): boolean {
+  if (!text.startsWith('(') || !text.endsWith(')')) return false;
+  let depth = 1;
+  let inClass = false;
+  for (let i = 1; i < text.length; i++) {
+    const char = text[i];
+    if (char === '\\') i++;
+    else if (inClass) inClass = char !== ']';
+    else if (char === '[') inClass = true;
+    else if (char === '(') depth++;
+    else if (char === ')') {
+      depth--;
+      if (depth === 0) return i === text.length - 1;
+    }
+  }
+  return false;
 }

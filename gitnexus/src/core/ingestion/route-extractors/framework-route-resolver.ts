@@ -5,31 +5,30 @@ import type {
   FrameworkImportResolver,
   FrameworkMount,
   FrameworkPaths,
-  FrameworkRoute,
   FrameworkRouteFacts,
   ResolvedFrameworkRoutes,
 } from './framework-route-types.js';
 import type { ExtractedFetchCall } from '../workers/parse-worker.js';
 
-const VERBS = new Set(['get', 'head', 'post', 'put', 'delete', 'patch', 'all']);
+const VERBS = new Set(['get', 'head', 'options', 'post', 'put', 'delete', 'patch', 'all']);
 const EXPRESS_FACTORY_NAMES = new Set(['default', '*', 'require']);
 const NAMESPACE_NAMES = new Set(['*', 'require']);
 
-/** Express applications and routers serve HEAD through GET in the absence of a HEAD handler. */
+/** GET handlers that can serve HEAD when no explicit HEAD mapping takes priority. */
 export function servesHeadViaGet(source: string): boolean {
-  return source === 'decorator-express.get' || source === 'decorator-router.get';
+  return (
+    source === 'decorator-express.get' ||
+    source === 'decorator-router.get' ||
+    source === 'decorator-GetMapping' ||
+    source === 'decorator-RequestMapping'
+  );
 }
 
-/** Both `app.head` and `axios.head` look like clients until the receiver is resolved. */
+/** Server registrations and clients can use the same method at different columns on one line. */
 export function withoutRouteRegistrations(
   calls: readonly ExtractedFetchCall[],
-  routes: readonly FrameworkRoute[],
+  registrations: ReadonlySet<string>,
 ): ExtractedFetchCall[] {
-  const registrations = new Set<string>();
-  for (const route of routes) {
-    const site = route.frameworkCall?.methodSite;
-    if (site) registrations.add(`${route.filePath}:${site}`);
-  }
   return calls.filter(
     (call) => !call.requestSite || !registrations.has(`${call.filePath}:${call.requestSite}`),
   );
@@ -79,7 +78,7 @@ type Value =
   | { kind: 'factory'; framework: 'express' | 'router' | 'hono'; optionalParameters?: true }
   | { kind: 'module'; filePath: string }
   | { kind: 'instance'; allocation: FrameworkAllocation }
-  | { kind: 'builder'; receiverId: string; paths: string[] }
+  | { kind: 'builder'; receiverId: string; id: string; paths: string[] }
   | { kind: 'array'; elements: (Value | undefined)[] }
   | { kind: 'handler'; fn?: string };
 
@@ -120,7 +119,7 @@ const keyOf = (value: Value): string => {
     case 'instance':
       return `instance:${value.allocation.id}`;
     case 'builder':
-      return `builder:${value.receiverId}:${JSON.stringify(value.paths)}`;
+      return `builder:${value.id}`;
     case 'array':
       return `array:${value.elements.map((element) => element && keyOf(element)).join(',')}`;
     case 'handler':
@@ -135,6 +134,16 @@ export function resolveFrameworkRouteFacts(
   acceptsOptionalParameters?: (importer: string) => boolean,
 ): ResolvedFrameworkRoutes {
   const byFile = new Map(files.map((file) => [file.filePath, file]));
+  const builders = new Map<
+    string,
+    { filePath: string; position: NonNullable<FrameworkCallFact['position']> }
+  >();
+  for (const file of files) {
+    for (const { method, position } of file.calls) {
+      if (method === 'route' && position)
+        builders.set(`${file.filePath}:${position.offset}`, { filePath: file.filePath, position });
+    }
+  }
   const bindings = new Map<string, { filePath: string; values: FrameworkExpression[] }>();
   const invalidBindings = new Set(files.flatMap((file) => file.invalidBindings));
   for (const file of files)
@@ -400,6 +409,7 @@ export function resolveFrameworkRouteFacts(
           ) {
             value = {
               kind: 'builder',
+              id: expression.id,
               receiverId: receiver.allocation.id,
               paths,
             };
@@ -637,12 +647,22 @@ export function resolveFrameworkRouteFacts(
           evaluate(handler, filePath)?.kind === 'handler'))
         ? call.handlerName
         : undefined;
+    const receiverId = builder ? receiver.receiverId : receiver.allocation.id;
+    const site = builder ? builders.get(receiver.id) : { filePath, position: call.position };
+    const headOrder =
+      framework === 'express' && (call.method === 'get' || call.method === 'head') && site?.position
+        ? {
+            stack: `${receiverId}\0${site.filePath}\0${site.position.block}`,
+            offset: site.position.offset,
+          }
+        : undefined;
     for (const routePath of paths)
       result.registrations.push({
-        receiverId: builder ? receiver.receiverId : receiver.allocation.id,
+        receiverId,
         framework,
         route: {
           frameworkCall: call,
+          ...(headOrder && { headOrder }),
           filePath,
           routePath,
           httpMethod: call.method === 'all' ? '*' : call.method.toUpperCase(),

@@ -88,11 +88,12 @@ import {
 } from '../../route-extractors/lexical-bindings.js';
 import type { ExtractedDecoratorRoute } from '../../workers/parse-worker.js';
 import { plainString } from '../../route-extractors/data-route-table.js';
-import type {
-  NestBaseRef,
-  NestClassFacts,
-  NestInheritanceFacts,
-  NestOpenController,
+import {
+  nestRouteClaim,
+  type NestBaseRef,
+  type NestClassFacts,
+  type NestInheritanceFacts,
+  type NestOpenController,
 } from '../../route-extractors/nest-inherited-routes.js';
 import { normalizeExtractedRoutePath } from '../../route-extractors/route-path.js';
 import {
@@ -1075,10 +1076,10 @@ function openControllers(
   }
   const inherited = inheritedRoutesInFile(controllers, () => byName, filePath, lineOffset, imports);
   for (const { node, prefix } of controllers) {
-    const emitted: ExtractedDecoratorRoute[] = [];
+    const emitted: NestDecoratorRoute[] = [];
     const open = inherited(node, prefix, emitted);
     if (!open) continue;
-    const own: ExtractedDecoratorRoute[] = [];
+    const own: NestDecoratorRoute[] = [];
     collectClassRoutes(node, prefix, filePath, lineOffset, own);
     out.push({
       prefix,
@@ -1089,9 +1090,12 @@ function openControllers(
       redeclared: [...open.redeclared],
       claimed: [
         ...new Set(
-          [...own, ...emitted].map(
-            (route) =>
-              `${route.httpMethod} ${normalizeExtractedRoutePath(route.routePath, route.prefix ?? null)}`,
+          [...own, ...emitted].map((route) =>
+            nestRouteClaim(
+              route.httpMethod,
+              normalizeExtractedRoutePath(route.routePath, route.prefix ?? null),
+              route.nestVersions,
+            ),
           ),
         ),
       ],

@@ -155,6 +155,7 @@ describe('Multi-verb Route node identity (#2289)', () => {
       );
     }
     assert.deepEqual(targetsFrom('loadItems'), new Set([routeId('GET', '/api/items')]));
+    assert.deepEqual(targetsFrom('checkItems'), new Set([routeId('GET', '/api/items')]));
     assert.deepEqual(targetsFrom('addItem'), new Set([routeId('POST', '/api/items')]));
     assert.deepEqual(
       targetsFrom('requestItems'),

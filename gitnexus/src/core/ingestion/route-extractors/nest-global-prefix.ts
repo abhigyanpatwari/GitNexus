@@ -391,13 +391,16 @@ function urlsUnder(
   mount: NonNullable<Mount>,
   controllerVersions: NestVersions | undefined,
 ): Map<string, ExtractedDecoratorRoute> | undefined {
+  const segments = versionSegments(route, mount.versioning, controllerVersions);
+  if (segments === undefined) return undefined;
+  const byUrl = new Map<string, ExtractedDecoratorRoute>();
+  // An empty list serves nothing, regardless of which prefix would apply.
+  if (!segments.length) return byUrl;
   const own = route.prefix ?? null;
   const url = (prefix: string | null) => normalizeExtractedRoutePath(route.routePath, prefix);
   // The exclusions are matched against the path without its version.
   const excluded = isExcluded(mount.exclude, url(own).toLowerCase(), route.httpMethod);
-  const segments = versionSegments(route, mount.versioning, controllerVersions);
-  if (excluded === undefined || segments === undefined) return undefined;
-  const byUrl = new Map<string, ExtractedDecoratorRoute>();
+  if (excluded === undefined) return undefined;
   for (const segment of segments) {
     // The join collapses the slashes, so an empty prefix or `/` adds nothing.
     const base = normalizeExtractedRoutePath(segment, excluded ? '' : mount.prefix);

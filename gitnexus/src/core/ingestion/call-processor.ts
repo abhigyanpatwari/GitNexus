@@ -35,6 +35,8 @@ import {
 import { extractReturnTypeName } from './type-extractors/shared.js';
 import { DATA_ROUTE_TABLE_SOURCE } from './route-extractors/data-route-table.js';
 import { reconcileDispatchGuardRoutes } from './route-extractors/dispatch-guard.js';
+import { precedesOnStack } from './route-extractors/framework-route-paths.js';
+import type { FrameworkRoute } from './route-extractors/framework-route-types.js';
 import { toZeroBasedLine } from './utils/line-base.js';
 import { EnclosingCallableIndex } from './enclosing-callable.js';
 
@@ -433,6 +435,27 @@ function mountedCollisionRecorder(
     rememberMountedCollision(collisions, key, previous, next);
 }
 
+/** Compare declarations only after the verb and served URL agree. */
+function preferRouteClaim(previous: RouteDeclaration, next: RouteDeclaration): boolean {
+  const previousTest = isTestRouteFile(previous.filePath);
+  if (previousTest !== isTestRouteFile(next.filePath)) return previousTest;
+  if (!('decoratorName' in previous) || !('decoratorName' in next)) return false;
+
+  // A saved builder reserves its slot before the calls that add its handlers.
+  if (precedesOnStack(next, previous)) return true;
+
+  // Imported handlers can arrive first. A local method takes only the
+  // overlapping versions of the inherited declaration.
+  return (
+    previous.handlerFilePath !== undefined &&
+    next.handlerFilePath === undefined &&
+    previous.filePath === next.filePath &&
+    previous.prefix === next.prefix &&
+    previous.routePath === next.routePath &&
+    previous.decoratorName === next.decoratorName
+  );
+}
+
 /**
  * Resolve each route's handler to a real symbol UID, keyed by the route's
  * `(method, url)` identity (`routeNodeKey` — the same key the routes phase uses
@@ -448,8 +471,9 @@ function mountedCollisionRecorder(
  *     `handlerName` (the decorated method, captured at extraction); resolve it
  *     directly in the route's own file.
  *
- * Production declarations take precedence over test declarations; equal-priority
- * candidates remain first-writer-wins. The selected declaration reserves its key **even when its
+ * Production declarations take precedence over test declarations. Within a
+ * tier the first declaration wins unless registration order or a local
+ * override takes precedence. The selected declaration reserves its key **even when its
  * handler is unresolvable**, so a losing route can never donate its handler.
  * When supplied, `selectedRoutes` receives the admitted winners for the routes
  * phase, keeping node provenance and handler provenance identical.
@@ -600,15 +624,15 @@ export function resolveRouteHandlerSymbols(
     const url = normalizeExtractedRoutePath(route.routePath, route.prefix ?? null);
     const key = routeNodeKey(normalizeRouteMethod(route.httpMethod), url);
     const previous = claimed.get(key);
-    if (previous)
+    if (previous) {
       recordMountedCollision?.(
         key,
         { route: previous, symbolId: out.get(key) },
         { route, symbolId },
       );
-    if (previous && (!isTestRouteFile(previous.filePath) || isTestRouteFile(route.filePath)))
-      return;
-    if (previous) selectedRoutes?.delete(previous);
+      if (!preferRouteClaim(previous, route)) return;
+      selectedRoutes?.delete(previous);
+    }
     claimed.set(key, route);
     selectedRoutes?.add(route);
     out.delete(key);
@@ -859,25 +883,54 @@ export const extractConsumerAccessedKeys = (content: string): string[] => {
   return [...keys];
 };
 
-// Equivalent paths can have different parameter names, so check all eligible
-// HEAD registrations before allowing an Express GET to serve the request.
-function hasMatchingHead(
+/** GET fallbacks, optionally carrying the order of both GET and HEAD registrations. */
+export type HeadRoutes = ReadonlySet<string> | ReadonlyMap<string, FrameworkRoute['headOrder']>;
+
+// A separate GET can end a HEAD request before a later HEAD registration runs.
+// A shared builder occupies one slot, in which the explicit HEAD wins.
+function firstHeadRegistration(keys: string[], registrations: HeadRoutes): string | undefined {
+  if (!('get' in registrations)) return undefined;
+  let first = keys[0];
+  let order = registrations.get(first);
+  if (!order) return undefined;
+  for (const key of keys) {
+    const next = registrations.get(key);
+    if (next?.stack !== order.stack) return undefined;
+    if (next.offset < order.offset || (next.offset === order.offset && key.startsWith('HEAD '))) {
+      first = key;
+      order = next;
+    }
+  }
+  return first;
+}
+
+// Equivalent patterns can spell their parameters differently. Establish HEAD
+// priority across all eligible patterns before ranking the request's URL.
+function headChoices(
   normalized: string,
   routes: Map<string, string[]>,
+  registrations: HeadRoutes,
   include?: (key: string) => boolean,
-): boolean {
+): ReadonlySet<string> | undefined {
+  const matches: string[] = [];
+  const acceptsHead = (key: string) => key.startsWith('HEAD ') || registrations.has(key);
   for (const [url, keys] of routes) {
-    const hasHead = keys.some((key) => key.startsWith('HEAD ') && (!include || include(key)));
-    if (hasHead && routeMatches(normalized, url)) return true;
+    if (!keys.some(acceptsHead) || !routeMatches(normalized, url)) continue;
+    for (const key of keys) {
+      if (acceptsHead(key) && (!include || include(key))) matches.push(key);
+    }
   }
-  return false;
+  const explicit = matches.filter((key) => key.startsWith('HEAD '));
+  if (!explicit.length) return undefined;
+  const first = !normalized.includes('[param]') && firstHeadRegistration(matches, registrations);
+  return new Set(first ? [first] : explicit);
 }
 
 /** A URL-only key serves every verb. */
 function compatibleRouteKeys(
   keys: string[],
   method?: string,
-  headFallbackKeys?: ReadonlySet<string>,
+  headFallbackKeys?: HeadRoutes,
 ): string[] {
   if (!method) return keys;
   return keys.filter(
@@ -899,27 +952,27 @@ export const matchFetchRouteKeys = (
   normalized: string,
   routeUrlToKeys: Map<string, string[]>,
   httpMethod?: string,
-  headFallbackKeys?: ReadonlySet<string>,
+  headFallbackKeys?: HeadRoutes,
   include?: (key: string) => boolean,
 ): string[] | undefined => {
   let best: string[] | undefined;
   let bestScore = -1;
   let tied = false;
-  const fallback =
-    httpMethod === 'HEAD' &&
-    headFallbackKeys?.size &&
-    !hasMatchingHead(normalized, routeUrlToKeys, include)
-      ? headFallbackKeys
+  const heads =
+    httpMethod === 'HEAD' && headFallbackKeys?.size
+      ? headChoices(normalized, routeUrlToKeys, headFallbackKeys, include)
       : undefined;
   for (const [routeURL, routeKeys] of routeUrlToKeys) {
     const score = routeMatchScore(normalized, routeURL);
     if (score === undefined) continue;
-    // Rank only compatible routes. A more specific path can serve a different verb.
-    const candidates = compatibleRouteKeys(
-      include ? routeKeys.filter(include) : routeKeys,
-      httpMethod,
-      fallback,
-    );
+    // An omitted base may leave a mounted alias at a served URL. Only a route that
+    // accepts this method can take precedence over that alias.
+    const matching = heads
+      ? routeKeys.filter((key) => key.startsWith('/') || heads.has(key))
+      : compatibleRouteKeys(routeKeys, httpMethod, headFallbackKeys);
+    const served = matching.length > 1 && matching.filter((key) => routeKeyUrl(key) === routeURL);
+    const eligible = served && served.length ? served : matching;
+    const candidates = include ? eligible.filter(include) : eligible;
     if (!candidates.length) continue;
     tied = score === bestScore || (tied && score < bestScore);
     if (score > bestScore) [best, bestScore] = [candidates, score];
@@ -930,6 +983,7 @@ export const matchFetchRouteKeys = (
 interface FetchEdgeEvidence {
   via: Set<string>;
   bases: Set<string>;
+  needsSites: boolean;
   /** Each request identity, with the sends that made it: the readings of one send are one send. */
   requests: Map<string, Set<number | ExtractedFetchCall>>;
 }
@@ -950,12 +1004,12 @@ export function requestRouteKeys(
   normalized: string,
   served: Map<string, string[]>,
   mounts?: MountedFetchRoutes,
-  headFallbackKeys?: ReadonlySet<string>,
+  headFallbackKeys?: HeadRoutes,
 ): string[] {
   const method = call.underBase ? underBaseMethod(call) : call.httpMethod;
   // Rank ordinary and mounted paths together when the request names its served URL.
   const hasBase = call.mountedFetchURL !== undefined || call.hasOmittedBase;
-  if (!mounts || (method && !hasBase))
+  if (!mounts || (method && (!hasBase || call.underBase)))
     return matchFetchRouteKeys(normalized, served, method, headFallbackKeys) ?? [];
 
   const ordinary =
@@ -968,13 +1022,15 @@ export function requestRouteKeys(
   const actual = call.mountedFetchURL;
   const path = actual === undefined ? normalized : actual && normalizeFetchURL(actual);
   if (!path) return ordinary;
-  const mounted = matchFetchRouteKeys(
-    path,
-    actual === undefined ? mounts.urls : served,
-    method,
-    headFallbackKeys,
-    (key) => mounts.methods.has(key),
-  );
+  if (actual !== undefined && path === normalized)
+    return matchFetchRouteKeys(path, served, method, headFallbackKeys) ?? [];
+  // A known full URL competes with every served route, including exact paths
+  // excluded from a mount. Only the winning mounted paths add a second reading.
+  const isMounted = (key: string) => mounts.methods.has(key);
+  const mounted =
+    actual === undefined
+      ? matchFetchRouteKeys(path, mounts.urls, method, headFallbackKeys, isMounted)
+      : matchFetchRouteKeys(path, served, method, headFallbackKeys)?.filter(isMounted);
   return mounted ? [...new Set([...ordinary, ...mounted])] : ordinary;
 }
 
@@ -989,7 +1045,7 @@ function matchesCountedRoute(
   normalized: string,
   served: Map<string, string[]>,
   mounts?: MountedFetchRoutes,
-  headFallbackKeys?: ReadonlySet<string>,
+  headFallbackKeys?: HeadRoutes,
 ): boolean {
   for (const [url, keys] of served) {
     if (!routeMatches(normalized, url)) continue;
@@ -1018,9 +1074,13 @@ function recordFetchSite(
   const owner = callable?.includes('|') ? undefined : callable;
   if (owner !== undefined) edge.via.add(owner);
   if (call.requestSite) {
-    const method = call.underBase && underBaseMethod(call);
+    const method = call.underBase ? underBaseMethod(call) : call.httpMethod;
+    // The contract scanner cannot infer these client methods from a server URL,
+    // even on an exact path. A GET handler can also receive a HEAD request.
+    if (method === 'HEAD' || method === 'OPTIONS') edge.needsSites = true;
     const siteOwner = owner || (call.enclosingId === null ? '-' : '');
-    const identity = `${call.requestSite}:${method || ''}:${siteOwner}`;
+    const verb = method && /^[A-Z]+$/.test(method) ? method : '';
+    const identity = `${call.requestSite}:${verb}:${siteOwner}`;
     // The readings of one send share its `site`; two sends of one URL from one wrapper at one
     // caller location differ by it, and a call that carries none is a send of its own.
     const sends = edge.requests.get(identity) ?? new Set<number | ExtractedFetchCall>();
@@ -1031,7 +1091,7 @@ function recordFetchSite(
 }
 
 function appendFetchSites(reason: string, edge: FetchEdgeEvidence): string {
-  if (edge.bases.size > 0) {
+  if (edge.needsSites || edge.bases.size > 0) {
     // One field per send, so the reader of the edge counts two sends of one URL as two requests.
     for (const request of [...edge.requests.keys()].sort(compareCodeUnits)) {
       reason += `|site:${request}`.repeat(edge.requests.get(request)?.size ?? 1);
@@ -1064,7 +1124,8 @@ function appendFetchSites(reason: string, edge: FetchEdgeEvidence): string {
  * name holds, `|base:API_BASE=/api` for `${API_BASE}/users` linked to
  * `/api/users`. The route's path is then not the path the request is written
  * with, and the field lets a reader of the edge find that request in the file.
- * Such an edge also lists its sends, one `|site:<row>:<column>:<method>:<owner>`
+ * A base, a path differing from the route pattern, or a HEAD or OPTIONS request
+ * lists its sends, one `|site:<row>:<column>:<method>:<owner>`
  * field each: a wrapper that sends one URL twice from one caller location lists
  * the field twice, and the readings of one send are one send.
  */
@@ -1074,9 +1135,9 @@ export const processNextjsFetchRoutes = (
   routeUrlToKeys: Map<string, string[]>, // routeURL → route node keys at that URL
   consumerContents?: Map<string, string>, // filePath → file content
   mounts?: MountedFetchRoutes,
-  headFallbackKeys?: ReadonlySet<string>,
+  headFallbackKeys?: HeadRoutes,
 ) => {
-  const keysByCall = new Map<ExtractedFetchCall, string[]>();
+  const matched: { call: ExtractedFetchCall; normalized: string; routeKeys: string[] }[] = [];
   // Pre-count how many route URLs each consumer file matches (for confidence
   // attribution). A call without a site counts once when it matches any URL —
   // independent of how many verbs share that URL — so the multi-fetch heuristic
@@ -1100,7 +1161,7 @@ export const processNextjsFetchRoutes = (
     const normalized = normalizeFetchURL(call.fetchURL);
     if (!normalized) continue;
     const keys = requestRouteKeys(call, normalized, routeUrlToKeys, mounts, headFallbackKeys);
-    keysByCall.set(call, keys);
+    if (keys.length) matched.push({ call, normalized, routeKeys: keys });
     if (
       !keys.length &&
       !matchesCountedRoute(call, normalized, routeUrlToKeys, mounts, headFallbackKeys)
@@ -1130,9 +1191,7 @@ export const processNextjsFetchRoutes = (
     string,
     FetchEdgeEvidence & { sourceId: string; targetId: string; filePath: string }
   >();
-  for (const call of fetchCalls) {
-    const routeKeys = keysByCall.get(call);
-    if (!routeKeys?.length) continue;
+  for (const { call, normalized, routeKeys } of matched) {
     const sourceId = generateId('File', call.filePath);
     const callable = callables.of(call);
     // ownerLine and callable spans use zero-based syntax rows. Only lineNumber is one-based.
@@ -1151,10 +1210,14 @@ export const processNextjsFetchRoutes = (
           filePath: call.filePath,
           via: new Set<string>(),
           bases: new Set<string>(),
+          needsSites: false,
           requests: new Map(),
         };
         edges.set(id, edge);
       }
+      // A literal or omitted parameter cannot be recovered by comparing the
+      // source URL with the route pattern in the HTTP contract extractor.
+      if (routeKeyUrl(routeKey) !== normalized) edge.needsSites = true;
       recordFetchSite(edge, call, callable);
       if (owner && !owner.includes('|')) edge.via.add(owner);
     }
@@ -1180,7 +1243,6 @@ export const processNextjsFetchRoutes = (
     for (const via of [...edge.via].sort(compareCodeUnits)) {
       reason = `${reason}|via:${via}`;
     }
-    // A based edge may include several distinct requests with the same spelling.
     reason = appendFetchSites(reason, edge);
 
     graph.addRelationship({

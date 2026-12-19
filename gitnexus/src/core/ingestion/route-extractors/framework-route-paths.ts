@@ -11,6 +11,13 @@ import type {
 /** Each connected mount component either finishes or contributes no routes. */
 export const FRAMEWORK_MOUNT_EXPANSION_LIMIT = 10_000;
 
+/** Compare registrations only when they share a router and a lexical block. */
+export function precedesOnStack(first: FrameworkRoute, second: FrameworkRoute): boolean {
+  const a = first.headOrder;
+  const b = second.headOrder;
+  return a !== undefined && a.stack === b?.stack && a.offset < b.offset;
+}
+
 export function composeFrameworkRoutePaths(
   resolved: ResolvedFrameworkRoutes,
   expansionLimit = FRAMEWORK_MOUNT_EXPANSION_LIMIT,
@@ -98,7 +105,9 @@ export function composeFrameworkRoutePaths(
         route.routePath,
         route.handlerName,
       ]);
-      routes.set(key, route);
+      // Identical calls on the same line can occupy different router slots.
+      const previous = routes.get(key);
+      if (!previous || !precedesOnStack(previous, route)) routes.set(key, route);
     }
   }
   return [...routes.values()].sort(
@@ -115,21 +124,36 @@ export function resolveFrameworkRoutePaths(
   files: readonly FrameworkRouteFacts[],
   resolveImportTargets: FrameworkImportResolver,
   acceptsOptionalParameters?: (importer: string) => boolean,
+  registrationSites?: Set<string>,
 ): FrameworkRoute[] {
-  return composeFrameworkRoutePaths(
-    resolveFrameworkRouteFacts(files, resolveImportTargets, acceptsOptionalParameters),
+  const resolved = resolveFrameworkRouteFacts(
+    files,
+    resolveImportTargets,
+    acceptsOptionalParameters,
   );
+  // A dynamic mount can withhold every URL without changing a call's identity as a registration.
+  if (registrationSites) {
+    for (const { route } of resolved.registrations) {
+      const site = route.frameworkCall?.methodSite;
+      if (site) registrationSites.add(`${route.filePath}:${site}`);
+    }
+  }
+  return composeFrameworkRoutePaths(resolved);
 }
 
-/** The same function identity intentionally groups JS/TS/TSX facts together. */
 type RouteFactInputs = Parameters<NonNullable<LanguageProvider['resolveRouteFacts']>>;
+/** The parse pass can collect registration sites independently of the URLs a provider returns. */
+export type RouteFactContext = RouteFactInputs[1] & { readonly registrationSites?: Set<string> };
+
+/** The same function identity intentionally groups JS/TS/TSX facts together. */
 export const resolveProjectFrameworkRouteFacts = (
   files: RouteFactInputs[0],
-  context: RouteFactInputs[1],
+  context: RouteFactContext,
   acceptsOptionalParameters?: (importer: string) => boolean,
 ) =>
   resolveFrameworkRoutePaths(
     files.map(({ facts }) => facts as FrameworkRouteFacts),
     context.resolveImportTargets,
     acceptsOptionalParameters,
+    context.registrationSites,
   );

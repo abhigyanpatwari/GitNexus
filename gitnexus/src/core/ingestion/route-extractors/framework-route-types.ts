@@ -43,6 +43,8 @@ export interface FrameworkCallFact {
   lineNumber: number;
   /** Source position of a method also captured as a possible HTTP client request. */
   methodSite?: string;
+  /** Calls in the same block can be ordered, including multiple calls on one line. */
+  position?: { block: number; offset: number };
   handlerName?: string;
 }
 
@@ -76,6 +78,8 @@ export interface FrameworkAllocation {
 /** Source registration identity survives mount expansion for provider adapters. */
 export interface FrameworkRoute extends ExtractedDecoratorRoute {
   frameworkCall?: FrameworkCallFact;
+  /** Registrations on one route builder share the position where the builder was created. */
+  headOrder?: { stack: string; offset: number };
 }
 
 export interface FrameworkRegistration {

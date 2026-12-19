@@ -1521,7 +1521,7 @@ const processBatch = (
 };
 
 // Client methods with no corresponding capture in the framework route resolver.
-const HTTP_CLIENT_ONLY_METHODS = new Set(['options', 'request', 'ajax']);
+const HTTP_CLIENT_ONLY_METHODS = new Set(['request', 'ajax']);
 
 // Decorator names that indicate HTTP route handlers (NestJS, Flask, FastAPI, Spring)
 const ROUTE_DECORATOR_NAMES = new Set([
@@ -2178,19 +2178,15 @@ const processFileGroupFiles = (
         const property = captureMap['http_client.method'];
         const method = property?.text;
         const url = captureMap['http_client.url'].text;
-        if (
-          method &&
-          (method === 'head' || HTTP_CLIENT_ONLY_METHODS.has(method)) &&
-          url.startsWith('/')
-        ) {
+        const sharedVerb = method === 'head' || method === 'options';
+        if (method && (sharedVerb || HTTP_CLIENT_ONLY_METHODS.has(method)) && url.startsWith('/')) {
           const clientEnclosingId = requestEnclosingId(captureMap['http_client']);
           result.fetchCalls.push({
             filePath: file.path,
             fetchURL: url,
-            // HEAD is also a server registration. The routes phase can identify
-            // the exact site after resolving the receiver across files.
-            ...(method === 'head' && {
-              httpMethod: 'HEAD',
+            // Resolve ambiguous server registrations across files before linking requests.
+            ...(sharedVerb && {
+              httpMethod: method.toUpperCase(),
               requestSite: `${mapRow(property.startPosition.row) + 1}:${property.startPosition.column}`,
             }),
             lineNumber: mapRow(captureMap['http_client'].startPosition.row),

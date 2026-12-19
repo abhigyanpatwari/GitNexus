@@ -15,6 +15,24 @@ describe('HTTP methods on FETCHES edges (#4569)', () => {
       app.get('/explicit', handle);
       app.head('/people/:personId', handle);
       app.get('/people/:id', handle);
+      app.get('/first', handle); app.head('/first', handle);
+      app.get('/earlier/:id', handle);
+      app.head('/earlier/:userId', handle);
+      app.route('/shared').get(handle).head(handle);
+      const saved = app.route('/saved');
+      app.head('/saved', handle);
+      saved.get(handle);
+      const both = app.route('/both');
+      app.head('/both', handle);
+      function fromBuilder(req, res) { res.end(); }
+      both.get(handle).head(fromBuilder);
+      app.route('/same-line').get(handle).head(handle); app.head('/same-line', handle);
+      const hidden = express.Router();
+      hidden.head('/status', handle);
+      hidden.options('/config', handle);
+      app.use(process.env.MOUNT, hidden);
+      app.head('/status', handle);
+      app.options('/config', handle);
       app.get('/items/old', handle);
       app.post('/items/new', handle);
       router.get('/status', handle);
@@ -27,6 +45,20 @@ describe('HTTP methods on FETCHES edges (#4569)', () => {
       'head.js': "fetch('/api/cats', { method: 'HEAD' });",
       'explicit.js': "fetch('/explicit', { method: 'HEAD' });",
       'person.js': "fetch('/people/42', { method: 'HEAD' });",
+      'first.js': "fetch('/first', { method: 'HEAD' });",
+      'earlier.js': "fetch('/earlier/42', { method: 'HEAD' });",
+      'shared.js': "fetch('/shared', { method: 'HEAD' });",
+      'saved.js': "fetch('/saved', { method: 'HEAD' });",
+      'both.js': "fetch('/both', { method: 'HEAD' });",
+      'same-line.js': "fetch('/same-line', { method: 'HEAD' });",
+      'check.js':
+        "const axios = require('axios'); axios.head('/status'); axios.options('/config');",
+      'install.js': `import express from 'express';
+        import * as registrations from './registrations.js';
+        const app = express();
+        registrations.head(app);`,
+      'registrations.js': "export function head(app) { app.get('/health', () => {}); }",
+      'health.js': "fetch('/health');",
       'mounted.js': "fetch('/service/status', { method: 'HEAD' });",
       'template.js': 'export const get = id => fetch(`/items/${id}`);',
       'unknown.js': 'export const get = (id, opts) => fetch(`/items/${id}`, opts);',
@@ -47,13 +79,33 @@ describe('HTTP methods on FETCHES edges (#4569)', () => {
     expect(targets('spread.js')).toEqual(['Route:GET /api/cats', 'Route:POST /api/cats']);
   });
 
-  it('uses Express GET for HEAD only when the application or router has no HEAD handler', () => {
+  it('uses a GET for HEAD when the application or router has no earlier HEAD handler', () => {
     expect(targets('head.js')).toEqual(['Route:GET /api/cats']);
     expect(targets('explicit.js')).toEqual(['Route:HEAD /explicit']);
     expect(targets('person.js')).toEqual(['Route:HEAD /people/:personId']);
     expect(targets('mounted.js')).toEqual(['Route:GET /service/status']);
+  });
+
+  it('follows separate registrations in order but prefers HEAD on the same route builder', () => {
+    expect(targets('first.js')).toEqual(['Route:GET /first']);
+    expect(targets('earlier.js')).toEqual(['Route:GET /earlier/:id']);
+    expect(targets('shared.js')).toEqual(['Route:HEAD /shared']);
+    expect(targets('saved.js')).toEqual(['Route:GET /saved']);
+    expect(targets('both.js')).toEqual(['Route:HEAD /both']);
+    expect(result().graph.getNode('Route:HEAD /both')?.properties.handlerSymbolId).toBe(
+      'Function:server.js:fromBuilder',
+    );
+    expect(targets('same-line.js')).toEqual(['Route:HEAD /same-line']);
+  });
+
+  it('excludes registrations on dynamically mounted routers while retaining Axios calls', () => {
     // Keep the client on the same line as the HEAD registration.
     expect(targets('server.js')).toEqual(['Route:GET /api/cats']);
+    expect(targets('check.js')).toEqual(['Route:HEAD /status', 'Route:OPTIONS /config']);
+  });
+
+  it('resolves a namespace helper even when its export is named like a verb', () => {
+    expect(targets('health.js')).toEqual(['Route:GET /health']);
   });
 
   it('filters by method before resolving a tie between template paths', () => {

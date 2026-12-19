@@ -5363,7 +5363,7 @@ async def standalone():
       expect(consumers[0].symbolUid).toBe('uid-fn-fetch');
     });
 
-    describe('an edge linked under a base path', () => {
+    describe('requests identified by the evidence on a FETCHES edge', () => {
       // The ingestion links `${API_BASE}/orders` to `/api/orders` when the base
       // holds `/api`, and names the base on the edge: `|base:API_BASE=/api`.
       const contractsOf = async (
@@ -5405,6 +5405,31 @@ async def standalone():
           )
           .sort();
       };
+
+      it('uses the recorded method and owner when a literal or omitted id changes the path', async () => {
+        const source = [
+          "function save() { return fetch('/users/alice', { method: 'POST' }); }",
+          "function order() { return fetch('/orders', { method: 'POST' }); }",
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'parameter-sites',
+            source,
+            [
+              ['/users/{id}', 'fetch-url-match|via:save-id|site:1:25:POST:save-id'],
+              ['/orders/:id?', 'fetch-url-match|via:order-id|site:2:26:POST:order-id'],
+            ],
+            [
+              ['save-id', 'save', 0, 0],
+              ['order-id', 'order', 1, 1],
+            ],
+            true,
+          ),
+        ).toEqual([
+          ['http::POST::/orders/{param}', 'order', 'order-id'],
+          ['http::POST::/users/{param}', 'save', 'save-id'],
+        ]);
+      });
 
       it('gives the contract the method and the function of its request', async () => {
         const source = [

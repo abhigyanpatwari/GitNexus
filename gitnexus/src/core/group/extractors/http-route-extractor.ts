@@ -494,7 +494,7 @@ function requestsForFetchContract(
   }
   const bySite = new Map(consumers.map((d) => [d.requestSite, d]));
   const requests: FetchRequest[] = [];
-  // One request is listed once per reading, and only a reading under a base proves the method.
+  // Older edges may prove a send's method only on the reading under its base.
   const provedAt = new Map(sites.filter((s) => s[2]).map((s) => [s[1], s[2]]));
   for (const [, site, , owner] of sites) {
     const detection = bySite.get(site);
