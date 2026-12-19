@@ -437,8 +437,8 @@ fun callAfterGuard(b: Base) {
     if (b !is LogA) return
     Smart.s(b)
 }
-// make() is untyped: only m(Base, Long) accepts a Base, so the Int slot
-// must not decide the call.
+// make() returns Base, so only m(Base, Long) accepts the call. The Int
+// literal then takes the Long slot of that remaining overload.
 fun callMixedUnknown() = Mixed.m(make(), 5)
 fun callSameCallback() = Callbacks.same({}, 5)
 fun callExtraArgument() = Callbacks.same({ n: Int -> println(n) }, 5)
@@ -569,7 +569,11 @@ const ROWS: readonly Row[] = [
   { source: 'callBeforeCheck', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
   { source: 'callAfterCheck', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
   { source: 'callAfterGuard', member: 's', targets: ['Method:Targets.kt:Smart.s#1~LogA'] },
-  { source: 'callMixedUnknown', member: 'm', targets: [] },
+  {
+    source: 'callMixedUnknown',
+    member: 'm',
+    targets: ['Method:Targets.kt:Mixed.m#2~Base,Long'],
+  },
   {
     source: 'callSameCallback',
     member: 'same',
@@ -874,6 +878,142 @@ fun invalid() = g(b = 2, 3)`,
       'Function:Named.kt:order#2~Int,String -> Function:Named.kt:f#2~Int,String',
       'Function:Named.kt:skipped#0 -> Function:Named.kt:g#3~Int,Int,Int',
       'Function:Named.kt:str#0 -> Function:Named.kt:f#2~String,Int',
+    ],
+  );
+}, 120_000);
+
+it('rules out an unrelated nullable class when the argument matches the other overload', async () => {
+  await assertCachedCalls(
+    {
+      'Targets.kt': `package fx
+
+class LogA
+class ListB
+
+object Nullable {
+    fun project(log: LogA?, tick: Long): Int = 0
+    fun project(items: ListB?, tick: Long): Int = 1
+}
+
+object NonNull {
+    fun project(log: LogA, tick: Long): Int = 0
+    fun project(items: ListB, tick: Long): Int = 1
+}
+
+object OneArg {
+    fun project(log: LogA): Int = 0
+    fun project(items: ListB): Int = 1
+}
+`,
+      'Callers.kt': `package fx
+
+fun aParamOneArg(log: LogA): Int = OneArg.project(log)
+fun aParamLongLit(log: LogA): Int = NonNull.project(log, 5L)
+fun bCtorOneArg(): Int = OneArg.project(LogA())
+fun bCtorLongLit(): Int = NonNull.project(LogA(), 5L)
+fun bCtorIntLit(): Int = NonNull.project(LogA(), 5)
+fun cNullableLongLit(): Int = Nullable.project(LogA(), 5L)
+fun cNullableIntLit(): Int = Nullable.project(LogA(), 5)
+`,
+    },
+    [
+      'Function:Callers.kt:aParamLongLit#1~LogA -> Method:Targets.kt:NonNull.project#2~LogA,Long',
+      'Function:Callers.kt:aParamOneArg#1~LogA -> Method:Targets.kt:OneArg.project#1~LogA',
+      'Function:Callers.kt:bCtorIntLit#0 -> Class:Targets.kt:LogA',
+      'Function:Callers.kt:bCtorIntLit#0 -> Method:Targets.kt:NonNull.project#2~LogA,Long',
+      'Function:Callers.kt:bCtorLongLit#0 -> Class:Targets.kt:LogA',
+      'Function:Callers.kt:bCtorLongLit#0 -> Method:Targets.kt:NonNull.project#2~LogA,Long',
+      'Function:Callers.kt:bCtorOneArg#0 -> Class:Targets.kt:LogA',
+      'Function:Callers.kt:bCtorOneArg#0 -> Method:Targets.kt:OneArg.project#1~LogA',
+      'Function:Callers.kt:cNullableIntLit#0 -> Class:Targets.kt:LogA',
+      'Function:Callers.kt:cNullableIntLit#0 -> Method:Targets.kt:Nullable.project#2~LogA?,Long',
+      'Function:Callers.kt:cNullableLongLit#0 -> Class:Targets.kt:LogA',
+      'Function:Callers.kt:cNullableLongLit#0 -> Method:Targets.kt:Nullable.project#2~LogA?,Long',
+    ],
+  );
+}, 120_000);
+
+it('keeps a subclass argument applicable to a nullable ancestor overload', async () => {
+  await assertCachedCalls(
+    {
+      'Main.kt': `package fx
+open class Base
+class LogA : Base()
+class ListB
+interface Marker
+class Tagged : Marker
+object Pick {
+    fun choose(log: LogA?): Int = 0
+    fun choose(base: Base?): Int = 1
+    fun onlyBase(base: Base?): Int = 2
+    fun unrelated(log: LogA?): Int = 0
+    fun unrelated(items: ListB?): Int = 1
+    fun asMarker(marker: Marker?): Int = 3
+}
+fun specific(): Int = Pick.choose(LogA())
+fun ancestor(): Int = Pick.onlyBase(LogA())
+fun disjoint(): Int = Pick.unrelated(LogA())
+fun iface(): Int = Pick.asMarker(Tagged())
+`,
+    },
+    [
+      'Function:Main.kt:ancestor#0 -> Class:Main.kt:LogA',
+      'Function:Main.kt:ancestor#0 -> Method:Main.kt:Pick.onlyBase#1',
+      'Function:Main.kt:disjoint#0 -> Class:Main.kt:LogA',
+      'Function:Main.kt:disjoint#0 -> Method:Main.kt:Pick.unrelated#1~LogA?',
+      'Function:Main.kt:iface#0 -> Class:Main.kt:Tagged',
+      'Function:Main.kt:iface#0 -> Method:Main.kt:Pick.asMarker#1',
+      'Function:Main.kt:specific#0 -> Class:Main.kt:LogA',
+      'Function:Main.kt:specific#0 -> Method:Main.kt:Pick.choose#1~LogA?',
+    ],
+  );
+}, 120_000);
+
+it('ranks class overloads for implicit members, aliases and nested types', async () => {
+  await assertCachedCalls(
+    {
+      'lib/Types.kt': `package lib
+class LogA
+class ListB
+object Nullable {
+    fun project(log: LogA?, tick: Long): Int = 0
+    fun project(items: ListB?, tick: Long): Int = 1
+}
+`,
+      'app/Call.kt': `package app
+import lib.LogA
+import lib.Nullable
+fun imported(log: LogA): Int = Nullable.project(log, 5L)
+`,
+      'app/Alias.kt': `package app
+import lib.LogA as Row
+import lib.Nullable
+fun aliased(row: Row): Int = Nullable.project(row, 5L)
+`,
+      'Host.kt': `package fx
+class LogA
+class ListB
+class Host {
+    fun pick(x: LogA?): Int = 0
+    fun pick(x: ListB?): Int = 1
+    fun call(log: LogA): Int = pick(log)
+}
+class Outer {
+    class LogA
+    class ListB
+    fun pick(x: LogA?): Int = 0
+    fun pick(x: ListB?): Int = 1
+    fun call(log: LogA): Int = pick(log)
+}
+fun nested(o: Outer, log: Outer.LogA): Int = o.pick(log)
+`,
+    },
+    [
+      'Function:app/Call.kt:imported#1~LogA -> Method:lib/Types.kt:Nullable.project#2~LogA?,Long',
+      'Function:app/Alias.kt:aliased#1~Row -> Method:lib/Types.kt:Nullable.project#2~LogA?,Long',
+      'Method:Host.kt:Host.call#1 -> Method:Host.kt:Host.pick#1~LogA?',
+      'Method:Host.kt:Outer.call#1 -> Method:Host.kt:Outer.pick#1~LogA?',
+      'Function:Host.kt:nested#2~Outer,Outer -> Method:Host.kt:Outer.pick#1~LogA?',
     ],
   );
 }, 120_000);

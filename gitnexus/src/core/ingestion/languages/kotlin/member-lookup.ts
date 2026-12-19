@@ -26,10 +26,10 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { SemanticModel } from '../../model/semantic-model.js';
 import {
   BASIC_TYPES,
-  isKotlinLambda,
   kotlinCallRank,
   kotlinNamedArgumentTypes,
   kotlinOverloadArguments,
+  kotlinRankedOverloadView,
 } from './conversion-rank.js';
 import {
   kotlinClassifierCall,
@@ -57,17 +57,23 @@ import { kotlinQualifiedTypeLookupSpelling } from './qualified-callee.js';
 function select(
   methods: readonly SymbolDefinition[],
   site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
   rank?: ConversionRankFn,
 ): ReceiverMemberResolution {
-  const named = kotlinNamedArgumentTypes(site);
-  const args = kotlinOverloadArguments(methods, site, named);
-  const { candidates, unresolved } = narrowOverloads(methods, site.arity, args, {
-    providerArity: (def) => kotlinArityCompatibility(def, site),
-    conversionRankFn: rank ?? kotlinCallRank(site, named !== undefined),
+  const view = kotlinRankedOverloadView(methods, site, kotlinNamedArgumentTypes(site), scopes);
+  const args = kotlinOverloadArguments(view.methods, view.site, view.named);
+  const { candidates, unresolved } = narrowOverloads(view.methods, view.site.arity, args, {
+    providerArity: (def) => kotlinArityCompatibility(def, view.site),
+    conversionRankFn: rank ?? kotlinCallRank(view.site, view.named !== undefined, scopes),
     incompatibleConversionsAreFinal: true,
   });
-  if (candidates.length === 1 && !unresolved) {
-    return { kind: 'resolved', definition: candidates[0] };
+  // A sole member still has to reject a known incompatible argument. An
+  // untyped slot cannot choose among overloads, but it also cannot hide
+  // the only declaration, matching shared dispatch's sole-receiver skip.
+  const opaqueArguments = Boolean(args?.length) && args.every((type) => type === '');
+  if (candidates.length === 1 && (!unresolved || (methods.length === 1 && opaqueArguments))) {
+    const chosen = methods.find((def) => def.nodeId === candidates[0]?.nodeId) ?? candidates[0];
+    return { kind: 'resolved', definition: chosen };
   }
   const kind = candidates.length ? 'ambiguous' : 'inapplicable';
   return {
@@ -290,6 +296,7 @@ function standardName(name: string) {
 // both spell User while denoting different classes.
 function argumentIdentity(name: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
   const base = name.replace(/\?$/, '');
+  if (isClassLike(scopes.defs.get(base)?.type)) return name;
   const owner = classifier(base, scope, scopes);
   const identity =
     owner?.nodeId ?? standardName(base) ?? scopes.scopeTree.getScope(scope)?.filePath + '#' + base;
@@ -480,7 +487,7 @@ function selectApplicableExtension(
   const best =
     site.callForm === 'index'
       ? selectIndexOverloads(overloads, site, scopes)
-      : select(overloads, site);
+      : select(overloads, site, scopes);
   if (best.kind !== 'ambiguous') return best;
   const tied = new Set(best.candidateIds);
   const concrete = overloads.filter((def) => tied.has(def.nodeId) && !def.typeParameters?.length);
@@ -706,21 +713,21 @@ export const resolveKotlinExternalMember: NonNullable<
 function selectOrdinaryMember(
   methods: readonly SymbolDefinition[],
   site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
   inherited: boolean,
   excludedExtensions: boolean,
 ): ReceiverMemberResolution | undefined {
-  const result = select(methods, site);
+  const result = select(methods, site, scopes);
+  // A resolved member already beat the competing overloads. Returning it
+  // keeps that choice; deferring would re-rank with the unscoped fallback.
+  if (result.kind === 'resolved') return result;
   // Shared dispatch would consider the member extensions again.
   if (excludedExtensions || result.kind === 'inapplicable') return result;
   if (inherited) return;
   // An implicit extension receiver has no lexical class to dispatch
   // through. Named arguments and lambdas also depend on this overload set.
   const explicit = site.explicitReceiver || site.receiverChain;
-  const contextual =
-    methods.length > 1 &&
-    result.kind === 'resolved' &&
-    (kotlinNamedArgumentTypes(site) !== undefined || site.argumentTypes?.some(isKotlinLambda));
-  return explicit && !contextual ? undefined : result;
+  return explicit ? undefined : result;
 }
 
 // An index is a synthetic call. Its operand belongs to the matching step
@@ -798,8 +805,8 @@ function selectIndexOverloads(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
 ) {
-  if (!site.argumentTypes?.length) return select(methods, site);
-  const rank = kotlinCallRank(site);
+  if (!site.argumentTypes?.length) return select(methods, site, scopes);
+  const rank = kotlinCallRank(site, false, scopes);
   const indexConversionRank = Object.assign(
     (arg: string, parameter: string) => {
       const ordinary = rank(arg, parameter);
@@ -817,7 +824,7 @@ function selectIndexOverloads(
       },
     },
   );
-  return select(methods, site, indexConversionRank);
+  return select(methods, site, scopes, indexConversionRank);
 }
 
 // Applicable members win over extensions. Resolve the declared receiver
@@ -884,7 +891,13 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
   for (const id of owners) {
     const { candidates, inherited, stop } = level(id);
     if (candidates.length) {
-      const result = selectOrdinaryMember(candidates, site, inherited, extensions.length > 0);
+      const result = selectOrdinaryMember(
+        candidates,
+        site,
+        scopes,
+        inherited,
+        extensions.length > 0,
+      );
       if (result?.kind !== 'inapplicable') return result;
       rejection ??= result;
     }
@@ -949,13 +962,19 @@ export function resolveKotlinExtensionCall(
   if (!receiver) return;
   const parent = scopes.scopeTree.getParent(scope.id);
   if (parent?.kind === 'Class') {
-    // Leave ordinary implicit class calls to the shared dispatch path.
-    if (
-      !importedExtensions(site, site.name, scopes) &&
-      !memberExtensions(site, site.name, scopes).length &&
-      !visibleExtensions(site, site.name, scopes).some((def) => extensionReceiver(def, scopes))
-    )
-      return;
+    const extensions =
+      importedExtensions(site, site.name, scopes) ||
+      memberExtensions(site, site.name, scopes).length > 0 ||
+      visibleExtensions(site, site.name, scopes).some((def) => extensionReceiver(def, scopes));
+    // Ordinary implicit members still need scoped class ranking. Shared
+    // dispatch only has the unscoped numeric ranker.
+    if (!extensions) {
+      if (!model) return;
+      const { definition: owner } = extensionOwner(receiver, scopes);
+      return owner
+        ? resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly)
+        : undefined;
+    }
   } else if (parent?.kind !== 'Module') return;
   const { definition: owner, key } = extensionOwner(receiver, scopes);
   const nullableOnly = receiver.declaredSpelling?.endsWith('?') === true;
@@ -1081,12 +1100,13 @@ function selectFreeFunctions(
   )
     return;
   const choice: ReceiverMemberResolution = free.length
-    ? select(free, site)
+    ? select(free, site, scopes)
     : { kind: 'inapplicable', candidateIds: functions.map((def) => def.nodeId) };
   if (stars?.length && choice.kind === 'inapplicable')
     return select(
       stars.map(({ def }) => def),
       site,
+      scopes,
     );
   if (skippedLocal || stars?.length || functions.length > 1 || choice.kind === 'inapplicable')
     return choice;
