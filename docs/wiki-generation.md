@@ -14,9 +14,10 @@ gitnexus wiki --api-key <key>  # or pass the key on the command line
 gitnexus wiki --model gpt-4o
 gitnexus wiki --base-url https://api.anthropic.com/v1
 gitnexus wiki --provider anthropic  # Anthropic Messages API (default model: claude-opus-5-5)
+gitnexus wiki --provider copilot    # local GitHub Copilot CLI (uses your Copilot login)
 gitnexus wiki --provider grok   # local Grok Build CLI (uses `grok login`, no API key)
 # Providers: minimax, anthropic, openai, openrouter, azure, custom,
-# and the local agent CLIs cursor, claude, codex, opencode and grok
+# and the local agent CLIs cursor, claude, codex, opencode, copilot and grok
 
 # Azure OpenAI with a legacy deployment URL also needs an api-version
 gitnexus wiki --provider azure --api-version 2024-10-21 \
@@ -74,6 +75,8 @@ are saved to `~/.gitnexus/config.json`, so later runs reuse them without the fla
 key is stored there as plain text. Switching to another `--provider` clears the saved key,
 base URL, model, api-version and reasoning setting. `--api-version` is appended to requests
 only for Azure: `--provider azure` or an Azure OpenAI base URL.
+
+To use Copilot, install the [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli), sign in, and make sure `copilot` is on your PATH. GitNexus sends the wiki prompt to Copilot CLI over stdin and uses the CLI's default model unless you pass `--model`. No GitNexus API key is needed.
 
 `--review` stops after modules are grouped. It prints the module tree, saves it as
 `module_tree.json` in the wiki output folder, and asks whether to continue. Answer `edit` to

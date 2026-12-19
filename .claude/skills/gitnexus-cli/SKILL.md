@@ -107,12 +107,12 @@ node .gitnexus/run.cjs wiki
 
 > **Side effect:** writes wiki output under the repo's **index storage** path (`<storage>/wiki`, default `<repo>/.gitnexus/wiki`, or the configured `GITNEXUS_STORAGE_PATH` / `GITNEXUS_STORAGE_ROOT` slot — not necessarily the checkout root), and may save the LLM API key to `~/.gitnexus/config.json` on first HTTP-provider use.
 
-Generates repository documentation from the knowledge graph using an LLM. HTTP providers require an API key (saved to `~/.gitnexus/config.json` on first use). Local CLI providers (`--provider cursor|claude|codex|opencode|grok`) use your existing CLI login.
+Generates repository documentation from the knowledge graph using an LLM. HTTP providers require an API key (saved to `~/.gitnexus/config.json` on first use). Local CLI providers (`--provider cursor|claude|codex|opencode|copilot|grok`) use your existing CLI login.
 
 | Flag                | Effect                                    |
 | ------------------- | ----------------------------------------- |
 | `--force`           | Force full regeneration: group the files into modules again (an edited `module_tree.json` is kept) and rewrite every page. Also required to re-generate an existing wiki in a different language |
-| `--provider <name>` | LLM provider: minimax, anthropic, openai, openrouter, azure, custom, cursor, claude, codex, opencode, or grok (default: minimax). Local CLIs (`cursor`, `claude`, `codex`, `opencode`, `grok`) use your existing CLI login and skip `--api-key`. `anthropic` calls the Anthropic Messages API with `ANTHROPIC_API_KEY` (or `GITNEXUS_API_KEY` / `--api-key`); default model `claude-opus-5-5`. |
+| `--provider <name>` | LLM provider: minimax, anthropic, openai, openrouter, azure, custom, cursor, claude, codex, opencode, copilot, or grok (default: minimax). Local CLIs (`cursor`, `claude`, `codex`, `opencode`, `copilot`, `grok`) use your existing CLI login and skip `--api-key`. `anthropic` calls the Anthropic Messages API with `ANTHROPIC_API_KEY` (or `GITNEXUS_API_KEY` / `--api-key`); default model `claude-opus-5-5`. |
 | `--model <model>`   | LLM model (default: MiniMax-M3)           |
 | `--base-url <url>`  | LLM API base URL                          |
 | `--api-key <key>`   | LLM API key                               |
