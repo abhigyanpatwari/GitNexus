@@ -251,6 +251,24 @@ function cppFunctionIdentity(def: SymbolDefinition): string | undefined {
   ]);
 }
 
+/** Defaults belong to the first declaration; the definition often omits them. */
+function withMergedDefaultArguments(
+  chosen: SymbolDefinition,
+  group: readonly SymbolDefinition[],
+): SymbolDefinition {
+  let required = chosen.requiredParameterCount;
+  for (const def of group) {
+    if (def.requiredParameterCount === undefined) continue;
+    required =
+      required === undefined
+        ? def.requiredParameterCount
+        : Math.min(required, def.requiredParameterCount);
+  }
+  return required === undefined || required === chosen.requiredParameterCount
+    ? chosen
+    : { ...chosen, requiredParameterCount: required };
+}
+
 /** A prototype and its definition are one function, including top-level const. */
 export function collapseCppRedeclarations(
   defs: readonly SymbolDefinition[],
@@ -274,7 +292,7 @@ export function collapseCppRedeclarations(
       continue;
     }
     const bodies = group.filter((def) => callableHasBody(def, scopes));
-    collapsed.push(bodies.length === 1 ? bodies[0]! : group[0]!);
+    collapsed.push(withMergedDefaultArguments(bodies.length === 1 ? bodies[0]! : group[0]!, group));
   }
   return collapsed;
 }

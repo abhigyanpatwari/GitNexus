@@ -20,6 +20,14 @@ void pick(int x) {}
 void pick(double);
 void pick(double x) {}
 void callPick() { pick(1); }
+void defaults(int x = 1);
+void defaults(int x) {}
+void callDefault() { defaults(); }
+void callDefaultArg() { defaults(2); }
+void pair(int a, int b = 1);
+void pair(int a, int b) {}
+void callPair() { pair(1); }
+void callPairBoth() { pair(1, 2); }
 `;
 
 describe('C++ prototype and definition identity', () => {
@@ -30,6 +38,10 @@ describe('C++ prototype and definition identity', () => {
     ['callValue', 'value', 'Function:main.cpp:value#1~int'],
     ['callPointer', 'pointer', 'Function:main.cpp:pointer#1~int~shape:int:none:pointer:1'],
     ['callPick', 'pick', 'Function:main.cpp:pick#1~int'],
+    ['callDefault', 'defaults', 'Function:main.cpp:defaults#1~int'],
+    ['callDefaultArg', 'defaults', 'Function:main.cpp:defaults#1~int'],
+    ['callPair', 'pair', 'Function:main.cpp:pair#2~int,int'],
+    ['callPairBoth', 'pair', 'Function:main.cpp:pair#2~int,int'],
   ])('links %s to the unique %s function', (caller, _name, target) => {
     const result = fixture();
     const calls = getRelationships(result, 'CALLS').filter((edge) => edge.source === caller);

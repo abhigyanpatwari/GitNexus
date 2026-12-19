@@ -637,8 +637,9 @@ export function pickCppAdlCandidates(
   //     transparency), AND
   //   - hidden-friend / class-member callables of associated classes
   //     (`friendCandidates`, ISO C++ `[basic.lookup.argdep]` §2).
-  // Dedup by nodeId and sort by visitation sequence so the candidate list is
-  // byte-for-byte identical to the legacy file-major scan order.
+  // Dedup by nodeId and sort by visitation sequence. Prototype and definition
+  // pairs are then collapsed to one callable, so the returned list can be
+  // shorter than the legacy file-major scan.
   const bySeq = new Map<number, SymbolDefinition>();
   const seenKey = new Set<string>();
   const collectFrom = (buckets: Map<string, Map<string, SymbolDefinition[]>>): void => {
