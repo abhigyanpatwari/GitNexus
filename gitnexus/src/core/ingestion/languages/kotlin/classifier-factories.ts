@@ -362,6 +362,7 @@ export function resolveKotlinClassifierFactory(
   return selectFactory(
     candidates.map((ref) => ref.def),
     site,
+    scopes,
   );
 }
 
@@ -375,7 +376,7 @@ export function resolveKotlinCompanionCall(
   if (!invokes) return;
   if (!invokes.length)
     return { kind: 'inapplicable', candidateIds: bindings.map(({ def }) => def.nodeId) };
-  const selected = selectFactory(invokes, site);
+  const selected = selectFactory(invokes, site, scopes);
   if (selected.kind !== 'resolved') return selected;
   // The written name denotes the classifier, even when invoke runs.
   return {
@@ -435,7 +436,7 @@ export function kotlinNestedResult(
   if (shapes.some((shape) => !shape.invokeAt)) return def;
   const methods = companionMethods(def, shapes, scopes);
   if (!methods?.length) return;
-  const choice = selectFactory(methods, call);
+  const choice = selectFactory(methods, call, scopes);
   if (choice.kind !== 'resolved') return;
   const { filePath, declarationRange: range } = choice.definition;
   if (!range) return;
@@ -451,6 +452,7 @@ export function kotlinNestedResult(
 export function selectFactory(
   candidates: readonly SymbolDefinition[],
   site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
 ): UnqualifiedCallResolution {
   const arity = (def: SymbolDefinition) => kotlinArityCompatibility(def, site);
   const eligible = candidates.filter((def) => arity(def) !== 'incompatible');
@@ -458,7 +460,7 @@ export function selectFactory(
   const args = kotlinOverloadArguments(eligible, site, named);
   const { candidates: narrowed, unresolved } = narrowOverloads(eligible, site.arity, args, {
     providerArity: arity,
-    conversionRankFn: kotlinCallRank(site, named !== undefined),
+    conversionRankFn: kotlinCallRank(site, named !== undefined, scopes),
     incompatibleConversionsAreFinal: true,
   });
   // An opaque slot cannot decide an overload. Arity alone may already

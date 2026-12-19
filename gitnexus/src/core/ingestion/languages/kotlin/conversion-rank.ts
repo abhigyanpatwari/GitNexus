@@ -8,19 +8,25 @@
  *   - 0: identity
  *   - 1: T to T?, or a nullable type to `Any?`
  *   - 2, 3: an `Int` literal to `Long` or `Long?`, behind even `Int?`
- *   - Infinity: disjoint basic types or a nullable value to a non-null type
- *   - undefined: anything else (class types, `Any`, `Number`, a literal to
- *     `Short` or `Byte`, which depends on its value)
+ *   - 2: a class argument to a nullable or non-null ancestor parameter
+ *   - Infinity: disjoint basic types, a nullable value to a non-null type,
+ *     or two resolved classes with no subtype relation
+ *   - undefined: anything else (`Any`, `Number`, a literal to `Short` or
+ *     `Byte`, which depends on its value, or a class whose declaration is
+ *     not in scope)
  */
 
 import type { ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   candidatesByArity,
   type ConversionRankFn,
 } from '../../scope-resolution/passes/overload-narrowing.js';
+import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js';
 import { KOTLIN_LAMBDA, KOTLIN_UINT_LITERAL } from './argument-types.js';
 import { integerParameterTypes } from './integer-types.js';
 import { kotlinArityCompatibility } from './arity.js';
+import { kotlinNominalType } from './nullable-heritage.js';
 
 // Keep the original reference as the key so rename and call resolution
 // see the same site after named arguments have been linked.
@@ -95,6 +101,28 @@ function rankKotlinConversion(argType: string, paramType: string): number | unde
   if (argType === 'Int' || argType === KOTLIN_UINT_LITERAL)
     return integerConstantRank(argType === KOTLIN_UINT_LITERAL, paramType);
   return BASIC_TYPES.has(argument) && BASIC_TYPES.has(parameter) ? Infinity : undefined;
+}
+
+// Class arguments convert to a matching nullable parameter. A different
+// class is inapplicable once both names resolve and neither is an ancestor.
+function kotlinNominalConversion(
+  argType: string,
+  paramType: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): number | undefined {
+  const argument = kotlinNominalType(argType.replace(/\?$/, ''));
+  const parameter = kotlinNominalType(paramType.replace(/\?$/, ''));
+  if (!argument || !parameter || argument === parameter) return;
+  if (BASIC_TYPES.has(argument) || BASIC_TYPES.has(parameter)) return;
+  if (argument === 'Any' || parameter === 'Any') return;
+  const lookup = { purpose: 'type' as const, uniqueQualifiedNameFallback: false };
+  const argClass = findClassBindingInScope(site.inScope, argument, scopes, undefined, lookup);
+  const paramClass = findClassBindingInScope(site.inScope, parameter, scopes, undefined, lookup);
+  if (!argClass || !paramClass) return;
+  if (argClass.nodeId === paramClass.nodeId) return 1;
+  if (scopes.methodDispatch.mroFor(argClass.nodeId).includes(paramClass.nodeId)) return 2;
+  return Infinity;
 }
 
 // Check the arity of simple callback types without inferring a result
@@ -261,9 +289,17 @@ export function kotlinParameterRank(arg: string, param: string) {
   return rankKotlinConversion(arg, param);
 }
 
-function conversionRank(trailingLambda: boolean, named?: ReferenceSite): ConversionRankFn {
-  const rank = (arg: string, param: string) =>
-    named ? kotlinParameterRank(arg, param) : rankKotlinConversion(arg, param);
+function conversionRank(
+  trailingLambda: boolean,
+  named?: ReferenceSite,
+  site?: ReferenceSite,
+  scopes?: ScopeResolutionIndexes,
+): ConversionRankFn {
+  const rank = (arg: string, param: string) => {
+    const base = named ? kotlinParameterRank(arg, param) : rankKotlinConversion(arg, param);
+    if (base !== undefined || site === undefined || scopes === undefined) return base;
+    return kotlinNominalConversion(arg, param, site, scopes) ?? base;
+  };
   return Object.assign(rank, {
     ranksDeclaredParameterTypes: true,
     unknownArgumentsAreOpaque: true,
@@ -279,7 +315,13 @@ function conversionRank(trailingLambda: boolean, named?: ReferenceSite): Convers
 export const kotlinConversionRank = conversionRank(false);
 const trailingLambdaRank = conversionRank(true);
 
-export function kotlinCallRank(site: ReferenceSite, named = false): ConversionRankFn {
+export function kotlinCallRank(
+  site: ReferenceSite,
+  named = false,
+  scopes?: ScopeResolutionIndexes,
+): ConversionRankFn {
+  if (scopes)
+    return conversionRank(site.hasTrailingLambda === true, named ? site : undefined, site, scopes);
   if (named) return conversionRank(false, site);
   return site.hasTrailingLambda ? trailingLambdaRank : kotlinConversionRank;
 }
