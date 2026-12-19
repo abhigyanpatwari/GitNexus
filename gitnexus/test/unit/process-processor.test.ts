@@ -1198,6 +1198,13 @@ describe('truncation is reported, not swallowed (W2-3)', () => {
       maxProcesses: 50,
     });
     expect(result.processes.length).toBeGreaterThan(0);
+    expect(result.effectiveLimits).toEqual({
+      maxProcesses: 50,
+      maxProcessBranching: 4,
+      maxProcessTraceDepth: 10,
+      maxEntryPointCandidates: 200,
+      maxProcessTraces: 100,
+    });
     expect(result.stats.truncation.truncated).toBe(false);
     expect(result.stats.truncation).toMatchObject({
       entryPointsUnexplored: 0,
@@ -1205,6 +1212,25 @@ describe('truncation is reported, not swallowed (W2-3)', () => {
       tracesDepthCapped: 0,
       calleesDropped: 0,
       processesDropped: 0,
+    });
+  });
+
+  it('records the actual effective limits used by the traversal', async () => {
+    const graph = createKnowledgeGraph();
+    addChain(graph, 'limits', 4);
+    const result = await processProcesses(graph, [], undefined, {
+      maxProcesses: 3,
+      maxBranching: 2,
+      maxTraceDepth: 4,
+      maxEntryPointCandidates: 7,
+    });
+
+    expect(result.effectiveLimits).toEqual({
+      maxProcesses: 3,
+      maxProcessBranching: 2,
+      maxProcessTraceDepth: 4,
+      maxEntryPointCandidates: 7,
+      maxProcessTraces: 6,
     });
   });
 
