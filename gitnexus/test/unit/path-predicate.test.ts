@@ -60,6 +60,15 @@ describe('repoRelativeHint', () => {
     });
   });
 
+  it('keeps boundary whitespace that belongs to the filename', () => {
+    expect(repoRelativeHint(path.join(root, 'a.ts '), inside)).toEqual({
+      path: 'a.ts ',
+      match: 'exact',
+    });
+    expect(repoRelativeHint('./a.ts ', inside)).toEqual({ path: 'a.ts ', match: 'suffix' });
+    expect(repoRelativeHint(' a.ts', inside)).toEqual({ path: ' a.ts', match: 'part' });
+  });
+
   it('matches a path outside the repository and the root itself as a part, and keeps a blank hint', () => {
     const outside = path.join(path.resolve('/work/other'), 'helper.ts');
     expect(repoRelativeHint(outside, inside)).toEqual({
@@ -122,6 +131,17 @@ describe('pathInsideRepo', () => {
     const expected = path.join('src', 'a.ts');
     expect(pathInsideRepo(real, path.join(link, 'src', 'a.ts'), real)).toBe(expected);
     expect(pathInsideRepo(link, path.join(real, 'src', 'a.ts'), link)).toBe(expected);
+  });
+
+  it('prefers the nested worktree under both spellings of a symlinked parent', () => {
+    const repo = path.join(link, 'src');
+    const physical = fs.realpathSync.native(repo);
+    const worktree = path.join(physical, 'worktrees', 'feature');
+    const alias = path.join(repo, 'worktrees', 'feature');
+    const file = path.join('lib', 'helper.ts');
+    expect(pathInsideRepo(repo, path.join(worktree, file), worktree)).toBe(file);
+    expect(pathInsideRepo(repo, path.join(alias, file), worktree)).toBe(file);
+    expect(pathInsideRepo(repo, path.join(worktree, file), alias)).toBe(file);
   });
 
   it('places nothing outside the repository', () => {

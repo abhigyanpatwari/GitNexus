@@ -20,7 +20,7 @@ import { promisify } from 'node:util';
 import { mapConcurrent } from '../lib/utils.js';
 import { computeFileHash } from './file-hash.js';
 import type { DiffHunk, FileDiff, FileDiffPreImage } from './git.js';
-import { loadMeta } from './repo-meta.js';
+import { loadMeta, type RepoMeta } from './repo-meta.js';
 import { metadataMatchesGraph } from './vector-generation.js';
 
 const execFileAsync = promisify(execFile);
@@ -72,6 +72,20 @@ interface StagedRename {
   source: string;
   headBlob: string;
   stagedBlob: string;
+}
+
+/** Pin the HEAD object before hashing it so a later checkout cannot change the diff. */
+async function headBlobAt(cwd: string, filePath: string): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['rev-parse', '--verify', '--end-of-options', `HEAD:${filePath}`],
+      { cwd, timeout: 30_000, windowsHide: true },
+    );
+    return stdout.trim();
+  } catch {
+    return null;
+  }
 }
 
 /** An empty map certifies no staged renames. A failed probe cannot do that. */
@@ -191,11 +205,12 @@ export async function classifyIndexedImages(
       // Git compares unstaged edits to the staged blob. If GitNexus indexed
       // HEAD, carry those ranges back through the staged diff at the old path.
       if (scope !== 'unstaged') return 'neither';
-      const headBlob = rename?.headBlob ?? `HEAD:${oldPath}`;
-      if ((await hashCheckedOutBlob(cwd, headBlob, oldPath)) !== indexedOld) return 'neither';
+      const headBlob = rename?.headBlob ?? (await headBlobAt(cwd, oldPath));
+      if (!headBlob || (await hashCheckedOutBlob(cwd, headBlob, oldPath)) !== indexedOld)
+        return 'neither';
       if (rename?.stagedBlob === headBlob) return hunks;
-      const staged = await stagedHunkHeaders(cwd, oldPath, rename);
-      return staged ? hunks.map((hunk) => stagedRangeToHead(hunk, staged)) : 'neither';
+      const staged = await stagedHunkHeaders(cwd, headBlob, rename?.stagedBlob ?? oldBlob);
+      return staged ? stagedHunksToHead(hunks, staged) : 'neither';
     },
     { concurrency: HASH_CONCURRENCY },
   );
@@ -223,19 +238,15 @@ const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 /** The `HEAD`-to-index hunks of one file, in order. `null` when git fails. */
 async function stagedHunkHeaders(
   cwd: string,
-  filePath: string,
-  rename?: StagedRename,
+  headBlob: string,
+  stagedBlob: string,
 ): Promise<HunkHeader[] | null> {
   try {
-    // A single-path diff would see a staged rename as a deletion or addition.
-    const range = rename
-      ? [rename.headBlob, rename.stagedBlob, '--']
-      : ['--cached', '--', filePath];
+    // The live index may have changed since Git produced the unstaged hunks.
+    // Comparing the captured objects also works across a staged rename.
     const { stdout } = await execFileAsync(
       'git',
       [
-        // The path is a file name, not a pattern (`:` magic, `*` globs).
-        '--literal-pathspecs',
         'diff',
         // Match the unstaged diff so a CRLF conversion does not widen its hunks.
         '--ignore-cr-at-eol',
@@ -244,7 +255,9 @@ async function stagedHunkHeaders(
         '--color=never',
         '--inter-hunk-context=0',
         '-U0',
-        ...range,
+        headBlob,
+        stagedBlob,
+        '--',
       ],
       { cwd, maxBuffer: 256 * 1024 * 1024, timeout: 30_000, windowsHide: true },
     );
@@ -304,24 +317,39 @@ export function stagedRangeToHead(range: DiffHunk, staged: readonly HunkHeader[]
   return { startLine, endLine };
 }
 
+/** An unstaged hunk can cross lines removed only in the staging area. */
+function stagedHunksToHead(hunks: readonly DiffHunk[], staged: readonly HunkHeader[]): DiffHunk[] {
+  const result: DiffHunk[] = [];
+  for (const hunk of hunks) {
+    const mapped = stagedRangeToHead(hunk, staged);
+    // As in applyHunkHeader, there is no symbol before HEAD line one. A
+    // zero-based conversion would clamp both ends of [1, 0] onto that line.
+    if (mapped.endLine === 0) continue;
+    for (const gap of staged) {
+      if (gap.newStart >= hunk.endLine) break;
+      if (gap.newCount !== 0 || gap.newStart < hunk.startLine) continue;
+      result.push({ startLine: mapped.startLine, endLine: gap.oldStart - 1 });
+      mapped.startLine = gap.oldStart + gap.oldCount;
+    }
+    result.push(mapped);
+  }
+  return result;
+}
+
 /**
  * The per-file hashes recorded for the graph at `lbugPath`, or `undefined` when
- * there are none or they belong to a different graph generation.
+ * there are none or they belong to a different graph generation. Reuse the
+ * metadata already checked for coverage when the caller has a snapshot.
  */
 export async function loadIndexedFileHashes(
   lbugPath: string,
+  snapshot?: RepoMeta,
 ): Promise<Readonly<Record<string, string>> | undefined> {
-  const metaDir = path.dirname(lbugPath);
-  let meta: Awaited<ReturnType<typeof loadMeta>>;
-  try {
-    meta = await loadMeta(metaDir);
-  } catch {
-    return undefined;
-  }
+  const meta = snapshot ?? (await loadMeta(path.dirname(lbugPath)).catch(() => null));
   if (!meta?.fileHashes) return undefined;
   if (
     (meta.graphPath !== undefined || meta.graphGeneration) &&
-    !metadataMatchesGraph(metaDir, meta, lbugPath)
+    !metadataMatchesGraph(path.dirname(lbugPath), meta, lbugPath)
   ) {
     return undefined;
   }

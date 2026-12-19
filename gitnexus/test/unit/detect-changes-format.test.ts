@@ -304,6 +304,37 @@ describe('formatDetectChangesResult — zero-symbol honesty (#3131)', () => {
     expect(text).toContain('Could not list untracked sources (git status failed).');
   });
 
+  it('shows nonzero process counters with the effective limits even on an empty diff', () => {
+    const text = formatDetectChangesResult({
+      process_coverage: {
+        status: 'incomplete',
+        truncation: {
+          truncated: true,
+          entryPointCandidatesDropped: 23,
+          entryPointsUnexplored: 2,
+          tracesDepthCapped: 3,
+          walksCutByBudget: 4,
+          calleesDropped: 1,
+          processesDropped: 0,
+        },
+        effective_limits: {
+          maxEntryPointCandidates: 200,
+          maxProcesses: 20,
+          maxProcessTraces: 40,
+          maxProcessTraceDepth: 10,
+          maxProcessBranching: 5,
+        },
+      },
+      summary: { changed_count: 0, changed_files: 0, affected_count: 0, risk_level: 'none' },
+    });
+    expect(text).toContain('entryPointCandidatesDropped=23 (maxEntryPointCandidates=200)');
+    expect(text).toContain('entryPointsUnexplored=2 (maxProcessTraces=40');
+    expect(text).toContain('tracesDepthCapped=3 (maxProcessTraceDepth=10)');
+    expect(text).toContain('walksCutByBudget=4 (maxProcessBranching=5)');
+    expect(text).toContain('calleesDropped=1 (maxProcessBranching=5)');
+    expect(text).not.toContain('processesDropped');
+  });
+
   it.each([
     ['complete', 'Process coverage: complete'],
     ['incomplete', 'PROCESS COVERAGE INCOMPLETE'],

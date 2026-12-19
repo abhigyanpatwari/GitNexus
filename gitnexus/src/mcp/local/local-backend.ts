@@ -1474,7 +1474,16 @@ export function pathInsideRepo(
   absolutePath: string,
   worktreeRoot: string = worktreeRootOf(repoPath),
 ): string | undefined {
-  const roots = [repoPath, tryRealpath(repoPath), worktreeRoot];
+  const realRepo = tryRealpath(repoPath);
+  const roots = [repoPath, realRepo, worktreeRoot];
+  // A nested worktree may have been discovered through either spelling of
+  // the checkout. Try its equivalent root without opening the supplied path.
+  if (realRepo !== repoPath && worktreeRoot !== repoPath) {
+    const physical = pathInside(realRepo, worktreeRoot);
+    const alias = pathInside(repoPath, worktreeRoot);
+    if (physical) roots.push(path.join(repoPath, physical));
+    if (alias) roots.push(path.join(realRepo, alias));
+  }
   const deepest = (target: string) => {
     let best: string | undefined;
     for (const root of roots) {
@@ -1671,7 +1680,8 @@ function detectChangesDiffArgs(selection: DetectChangesSelection): string[] {
     case 'compare':
       return [...args, '-U0', '--end-of-options', selection.baseRef, '--'];
     case 'unstaged':
-      return [...args, '-U0'];
+      // Preserve the exact staged blob for line mapping even if the index moves.
+      return [...args, '--full-index', '-U0'];
   }
 }
 
@@ -7275,12 +7285,22 @@ export class LocalBackend {
     const analysisInProgress = Boolean((await this.readToolMetadata(repo))?.incrementalInProgress);
     await this.ensureInitialized(repo);
 
+    // The first open can race a rebuild at the same path. The bound metadata
+    // may have been cached at repo selection, before the new graph appeared.
+    // Compare it with a fresh read and use that same read for the file hashes.
     const processMeta = await this.readToolMetadata(repo);
+    const published = await loadOptionalMeta(path.dirname(repo.lbugPath));
+    const sameGraph =
+      !repo.generationUnknown &&
+      published !== null &&
+      processMeta?.graphPath === published.graphPath &&
+      processMeta?.processGraphGeneration?.id === published.processGraphGeneration?.id &&
+      processMeta?.graphGeneration?.id === published.graphGeneration?.id;
     const coverageStatus = processDetectionCoverageStatus({
       processDetection: processMeta?.processDetection,
-      processGraphGeneration: processMeta?.processGraphGeneration,
+      processGraphGeneration: sameGraph ? processMeta?.processGraphGeneration : undefined,
       graphGeneration: processMeta?.graphGeneration,
-      analysisInProgress,
+      analysisInProgress: analysisInProgress || Boolean(published?.incrementalInProgress),
     });
     const process_coverage =
       coverageStatus.status === 'unknown'
@@ -7423,7 +7443,9 @@ export class LocalBackend {
     // Map each file with the side of the diff the index holds (#4136). After
     // analyze-then-edit that is the OLD side: the post-image ranges would land
     // every hunk below an inserted or removed line on the wrong symbol.
-    const fileHashes = await loadIndexedFileHashes(repo.lbugPath);
+    const fileHashes = sameGraph
+      ? await loadIndexedFileHashes(repo.lbugPath, published)
+      : undefined;
     const indexedImages = fileHashes
       ? await classifyIndexedImages(diffCwd, selection.scope, fileHashes, fileDiffs, preImages)
       : undefined;

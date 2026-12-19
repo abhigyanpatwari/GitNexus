@@ -45,9 +45,8 @@ export function repoRelativeHint(
   hint: string,
   insideRepo: (absolutePath: string) => string | undefined,
 ): { path: string; match: FileHintMatch } {
-  const written = hint.trim();
-  if (!written) return { path: hint, match: 'part' };
-  const slashed = written.replaceAll('\\', '/');
+  // Leading and trailing spaces can be part of a filename.
+  const slashed = hint.replaceAll('\\', '/');
   // win32 recognizes both slash-rooted and drive-qualified absolute paths.
   if (path.win32.isAbsolute(slashed)) {
     const inside = insideRepo(slashed);

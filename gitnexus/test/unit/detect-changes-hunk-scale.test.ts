@@ -169,8 +169,8 @@ function writeProcessCoverageMeta(
     processesDropped: number;
   },
   incrementalInProgress?: boolean | RepoMeta['incrementalInProgress'],
+  generation = 'a'.repeat(32),
 ): void {
-  const generation = 'a'.repeat(32);
   writeFileSync(
     path.join(repoDir, '.gitnexus', 'meta.json'),
     JSON.stringify({
@@ -248,6 +248,29 @@ describe('process coverage in detect_changes', () => {
 
     const result = await runDetectChanges('all');
     expect(result.process_coverage).toMatchObject(expected);
+  });
+
+  it('withholds a clean receipt if publication replaces the graph before its first open', async () => {
+    const repoDir = makeRepo(['code.py'], 1);
+    writeProcessCoverageMeta(repoDir, zeroTruncation);
+    registerRepo(repoDir);
+    lbugMocks.initLbug.mockImplementationOnce(async () => {
+      writeProcessCoverageMeta(
+        repoDir,
+        { ...zeroTruncation, truncated: true, calleesDropped: 1 },
+        undefined,
+        'b'.repeat(32),
+      );
+    });
+
+    expect((await runDetectChanges()).process_coverage).toEqual({
+      status: 'unknown',
+      reason: 'generation-mismatch',
+    });
+    expect((await runDetectChanges()).process_coverage).toMatchObject({
+      status: 'incomplete',
+      truncation: { calleesDropped: 1 },
+    });
   });
 
   it('returns actual counters and ceilings as incomplete process coverage', async () => {

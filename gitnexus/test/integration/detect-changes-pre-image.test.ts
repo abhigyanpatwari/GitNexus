@@ -21,7 +21,8 @@ import { withTestLbugDB } from '../helpers/test-indexed-db.js';
 import { createTempDirPool } from '../helpers/temp-dir-pool.js';
 import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
 
-vi.mock('../../src/storage/repo-manager.js', () => ({
+vi.mock('../../src/storage/repo-manager.js', async () => ({
+  loadMeta: (await import('../../src/storage/repo-meta.js')).loadMeta,
   listRegisteredRepos: vi.fn().mockResolvedValue([]),
   cleanupOldKuzuFiles: vi.fn().mockResolvedValue({ found: false, needsReindex: false }),
   findSiblingClones: vi.fn().mockResolvedValue([]),
@@ -191,6 +192,46 @@ withTestLbugDB(
         } finally {
           if (renamed) git('mv', destination, 'util.ts');
           git('checkout', '-q', 'HEAD', '--', 'util.ts');
+        }
+      },
+    );
+
+    it.each([
+      {
+        change: 'edits on either side of a staged deletion',
+        staged: UTIL.split('\n')
+          .filter((line) => !line.includes('function second'))
+          .join('\n'),
+        edit: (text: string) =>
+          text.replace('return 1', 'return 11').replace('helper(3)', 'helper(33)'),
+        names: ['helper', 'third'],
+      },
+      {
+        change: 'an edit to a new first line',
+        staged: 'export function added() { return 8; }\n' + UTIL,
+        edit: (text: string) => text.replace('return 8', 'return 88'),
+        names: [],
+      },
+    ])(
+      'limits unstaged matches to the actual HEAD symbols for $change',
+      async ({ staged, edit, names }) => {
+        const file = path.join(repoDir, 'util.ts');
+        try {
+          writeFileSync(file, staged);
+          execFileSync('git', ['add', 'util.ts'], { cwd: repoDir });
+          writeFileSync(file, edit(staged));
+          const result = (await backend.callTool('detect_changes', {
+            scope: 'unstaged',
+          })) as DetectChangesResult;
+          expect(result.error).toBeUndefined();
+          expect(result.changed_symbols.map((symbol) => symbol.name).sort()).toEqual(names);
+          expect(result.affected_processes).toEqual([]);
+          // A new first line has no HEAD counterpart. Preserve the unmapped
+          // source warning instead of giving an empty diff a clean verdict.
+          expect(result.unmapped_files).toEqual(names.length ? undefined : ['util.ts']);
+          expect(result.partial).toBe(names.length ? undefined : true);
+        } finally {
+          execFileSync('git', ['checkout', '-q', 'HEAD', '--', 'util.ts'], { cwd: repoDir });
         }
       },
     );

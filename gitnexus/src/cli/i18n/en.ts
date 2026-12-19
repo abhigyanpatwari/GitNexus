@@ -158,7 +158,7 @@ export const en = {
   'tool.detectChanges.processCoverageComplete':
     'Process coverage: complete (all recorded process-detection truncation counters are zero).',
   'tool.detectChanges.processCoverageIncomplete':
-    'PROCESS COVERAGE INCOMPLETE: process detection hit one or more limits; inspect process_coverage.truncation and effective_limits.',
+    'PROCESS COVERAGE INCOMPLETE: process detection hit one or more limits.',
   'tool.detectChanges.processCoverageUnknown':
     'PROCESS COVERAGE UNKNOWN. Wait for any active analysis to finish and retry. If coverage remains unknown, run gitnexus analyze again.',
   'tool.detectChanges.changesSummary': 'Changes: {{files}} files, {{symbols}} symbols',

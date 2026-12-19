@@ -236,6 +236,30 @@ describe('classifyIndexedImages', () => {
     });
   });
 
+  it('uses the captured blob even when the staged deletion has since been unstaged', async () => {
+    const dir = tempDirs.dir();
+    initRepo(dir);
+    const file = path.join(dir, 'f.ts');
+    writeFileSync(file, BEFORE);
+    commitAll(dir, 'init');
+    writeFileSync(file, 'b\nc\n');
+    execFileSync('git', ['add', 'f.ts'], { cwd: dir });
+    writeFileSync(file, 'b\nC\n');
+    const diff = execFileSync('git', diffArgsFor('unstaged'), { cwd: dir, encoding: 'utf-8' });
+    const { files, preImages } = parseDiffWithPreImage(diff);
+    execFileSync('git', ['restore', '--staged', 'f.ts'], { cwd: dir });
+
+    const result = await classifyIndexedImages(
+      dir,
+      'unstaged',
+      { 'f.ts': sha256(BEFORE) },
+      files,
+      preImages,
+    );
+    expect(result.neither).toEqual([]);
+    expect(result.preImage.get(files[0])).toEqual([{ startLine: 3, endLine: 3 }]);
+  });
+
   it('hashes the checked-out bytes under core.autocrlf, as analyze read them', async () => {
     const dir = editedRepo((d) =>
       execFileSync('git', ['config', 'core.autocrlf', 'true'], { cwd: d }),
