@@ -600,6 +600,21 @@ describe('#2915 detect_changes hunk scaling', () => {
     expect(result).toHaveProperty('unmapped_files', ['code.py']);
   });
 
+  it('points reviewers at actual edits in unmapped sources, not synthetic anchors', async () => {
+    const result = await detectChangesForCodePy('line 1\n++ b/fake\nline 3\nline 4', [], 4);
+    expect(result).toMatchObject({
+      partial: true,
+      summary: { risk_level: 'unknown' },
+      unmapped_files: ['code.py'],
+      unmapped_locations: [{ filePath: 'code.py', firstAddedLine: 2, firstRemovedLine: 2 }],
+    });
+
+    const deletion = await detectChangesForCodePy('line 1\n', [], 3);
+    expect(deletion).toHaveProperty('unmapped_locations', [
+      { filePath: 'code.py', firstRemovedLine: 2 },
+    ]);
+  });
+
   it('keeps Markdown sections in docs-only reviews and counts them separately beside code', async () => {
     const dir = makeRepo(['README.MD', 'guide.Mdx', 'code.ts'], 1);
     registerRepo(dir);

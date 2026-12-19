@@ -38,6 +38,7 @@ type DetectChangesResult = {
   affected_processes?: AffectedProcess[];
   affected_route_consumers?: import('../mcp/local/changed-route-consumers.js').ChangedRouteConsumer[];
   unmapped_files?: string[];
+  unmapped_locations?: import('../storage/git.js').UnmappedLocation[];
   omitted_untracked_sources?: string[];
   omitted_untracked_sources_count?: number;
   untracked_probe_failed?: boolean;
@@ -90,6 +91,14 @@ export function formatDetectChangesResult(result: unknown): string {
         files: payload.unmapped_files.map(formatPathForTerminal).join(', '),
       }),
     );
+    for (const location of payload.unmapped_locations ?? []) {
+      const { filePath, oldFilePath, firstAddedLine, firstRemovedLine } = location;
+      const refs: string[] = [];
+      if (firstRemovedLine)
+        refs.push(`-${formatPathForTerminal(oldFilePath ?? filePath)}:${firstRemovedLine}`);
+      if (firstAddedLine) refs.push(`+${formatPathForTerminal(filePath)}:${firstAddedLine}`);
+      if (refs.length) notes.push(`  ${refs.join('  ')}`);
+    }
   }
   // Scope `all` is tracked-vs-HEAD. Name untracked indexed sources outside that
   // diff whether tracked changes exist or not; cap the preview at 10 while
