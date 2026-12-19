@@ -285,7 +285,7 @@ describe('SonarQube Cloud analysis in GitHub Actions', () => {
   });
 });
 
-describe.skipIf(process.platform === 'win32')('links in the analysed checkout', () => {
+describe.skipIf(process.platform === 'win32')('Dart package map for the scanner', () => {
   it('only writes the trusted package map to a fresh reporter directory', () => {
     const temp = tempDir('gitnexus-sonar-dart-');
     const checkout = path.join(temp, 'checkout');
@@ -312,7 +312,11 @@ describe.skipIf(process.platform === 'win32')('links in the analysed checkout', 
     expect(readFileSync(path.join(dest, 'package_config.json'), 'utf8')).toBe('trusted');
     expect(supply()).not.toBe(0);
   });
+});
 
+// The step runs on ubuntu-latest and resolves links with GNU `realpath -m`,
+// which the BSD realpath on macOS rejects as an illegal option.
+describe.skipIf(process.platform !== 'linux')('links in the analysed checkout', () => {
   function check(setup: (dir: string) => void) {
     const temp = tempDir('gitnexus-sonar-links-');
     const checkout = path.join(temp, 'checkout');
