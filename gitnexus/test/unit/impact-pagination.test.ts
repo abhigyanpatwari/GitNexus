@@ -50,7 +50,7 @@ function makeBackend() {
 // #1907 U3), so the caller rows come back through executeParameterizedMock
 // (matched on `r.type IN`) rather than executeQueryMock. Symbol resolution and
 // the label-enrichment UNION still fall through to the default symbol row.
-function setupMultiDepthHub(d1Count: number, d2Count: number) {
+function setupMultiDepthHub(...callersByDepth: number[]) {
   let depth = 0;
   executeParameterizedMock.mockImplementation(async (...args: any[]) => {
     const query = typeof args[1] === 'string' ? args[1] : String(args[0] ?? '');
@@ -64,7 +64,7 @@ function setupMultiDepthHub(d1Count: number, d2Count: number) {
     if (query.includes('iface')) return [];
     if (query.includes('r.type IN')) {
       depth++;
-      const count = depth === 1 ? d1Count : depth === 2 ? d2Count : 0;
+      const count = callersByDepth[depth - 1] ?? 0;
       const res: any[] = [];
       for (let i = 0; i < count; i++) {
         res.push({
@@ -306,6 +306,26 @@ describe('impact: pagination and summaryOnly (#414)', () => {
       limit: -5,
     });
     expect(resNeg.byDepth[1].length).toBe(1);
+  });
+
+  it.each([
+    [-1, 3],
+    [0.5, 3],
+    [1000, 32],
+  ])('maxDepth %s stops after %s hops', async (maxDepth, expectedDepth) => {
+    const { backend, repoHandle } = makeBackend();
+    // Provide a caller one hop beyond the limit so an overlong walk also fails.
+    setupMultiDepthHub(...Array<number>(expectedDepth + 1).fill(1));
+
+    const res = await backend['_impactImpl'](repoHandle, {
+      target: 'HubSymbol',
+      direction: 'upstream',
+      maxDepth,
+    });
+
+    expect(res.impactedCount).toBe(expectedDepth);
+    expect(res.byDepthCounts[expectedDepth]).toBe(1);
+    expect(res.byDepthCounts[expectedDepth + 1]).toBeUndefined();
   });
 
   it('multi-depth: each depth paginates independently', async () => {

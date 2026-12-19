@@ -17,6 +17,7 @@
 
 import { createHash, randomUUID } from 'crypto';
 import { graphCompactionReason } from './incremental/compaction-policy.js';
+import { processDetectionCoverageStatus } from './ingestion/process-detection-budget.js';
 import { existsSync, constants as fsConstants } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
@@ -108,6 +109,16 @@ export const featureKeyOf = (meta: RepoMeta): string => {
   const kept: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(meta)) {
     if (!FEATURE_KEY_EXCLUDED.has(k)) kept[k] = v;
+  }
+  // Each analysis assigns a fresh ID, including a compaction of the same graph.
+  // Only normalize matching, certified IDs. Keep the limits and counters in the key.
+  const coverage = meta.processDetection?.coverage;
+  if (coverage && processDetectionCoverageStatus(meta).status !== 'unknown') {
+    kept.processGraphGeneration = { ...meta.processGraphGeneration, id: undefined };
+    kept.processDetection = {
+      ...meta.processDetection,
+      coverage: { ...coverage, generation: undefined },
+    };
   }
   if (hasSeparateGraphGeneration(meta)) {
     // Logical IDs and separate vector work do not change the graph's facts.

@@ -448,13 +448,13 @@ ${HOT_READ_STALENESS_NOTE}`,
   },
   {
     name: 'detect_changes',
-    description: `Map git diff hunks to indexed symbols and affected processes before committing or reviewing a PR. Inspect high-risk symbols with context() and full traces at gitnexus://repo/{name}/process/{name}.
+    description: `Before committing or reviewing a PR, map git diff hunks to symbols and affected processes. Inspect risk with context() and gitnexus://repo/{name}/process/{name}. GitNexus automatically detects the current worktree. Pass worktree to review another checkout.
 
-GIT WORKTREE SUPPORT: The server automatically detects its linked git worktree. Pass worktree to review another checkout.
+Markdown sections count separately. incompatible_calls lists verified calls using removed keywords. summary.incompatible_call_count includes matches beyond 1000 rows. If summary.incompatible_calls_checked is false, see incompatible_call_skips for gaps such as unresolved argument expansions. Confirmed high/critical risk is retained.
 
-Mixed diffs count Markdown sections separately. incompatible_calls lists call sites whose language provider verified a removed keyword. summary.incompatible_call_count includes sites beyond the 1000-row limit. When checked, summary.incompatible_calls_checked records coverage. False means partial: incompatible_call_skips explains why and proven high/critical risk is retained. Providers report unresolved argument expansions as coverage limits.
-- partial: true — symbol mapping, process lookup, or keyword checking was incomplete. Failed symbol queries and unparseable diffs can affect both counts and risk. A failed process lookup alone leaves changed_count intact but can undercount affected processes and affect risk. unmapped_files lists supported source files with no mapped symbols, including source renames without hunks. For the first 10 paths, unmapped_locations shows the first actual addition (firstAddedLine, new file) and removal (firstRemovedLine, oldFilePath if renamed), 1-based where available. Rebuild the index and inspect the diff. A zero count with partial:true is inconclusive.
-- truncated: true — a listing was capped. Summary counts include every result observed and may be lower bounds when partial:true.`,
+- partial: true means incomplete diff, symbol, process or keyword checks. Zero is inconclusive. Process lookup failures preserve changed_count but can understate affected processes and risk. Check unmapped_files for sources without mapped symbols, including renames without hunks. For the first 10 paths, unmapped_locations shows the first actual addition (firstAddedLine, new file) and removal (firstRemovedLine, oldFilePath if renamed), 1-based where available. Reindex and inspect the diff.
+- truncated: true caps listings. Counts include all observed results and may be lower bounds if partial.
+- process_coverage is independent. A complete result means all six truncation counters are zero. For incomplete, inspect truncation and effective_limits. For unknown, wait for analysis or reindex. The CLI exits 1 for incomplete or unknown coverage.`,
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: 'object',

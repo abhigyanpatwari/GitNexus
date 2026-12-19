@@ -32,10 +32,16 @@ const { lbugMocks } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('../../src/core/lbug/pool-adapter.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/core/lbug/pool-adapter.js')>();
-  return { ...actual, ...lbugMocks };
-});
+vi.mock('../../src/core/lbug/pool-adapter.js', () => ({
+  ...lbugMocks,
+  ensureVectorExtension: vi.fn().mockResolvedValue(false),
+  statDbIdentity: vi.fn().mockResolvedValue(null),
+  dbIdentityChanged: vi.fn().mockReturnValue(false),
+  getLbugDbIdentity: vi.fn().mockReturnValue(null),
+  pinRepo: vi.fn(),
+}));
+
+vi.mock('@ladybugdb/core', () => ({ default: { Database: class {} } }));
 
 vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/storage/repo-manager.js')>();
@@ -49,6 +55,7 @@ vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => {
 
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { listRegisteredRepos, type RegistryEntry } from '../../src/storage/repo-manager.js';
+import type { RepoMeta } from '../../src/storage/repo-meta.js';
 import {
   coalesceHunks,
   coalesceHunksByPath,
@@ -130,6 +137,12 @@ interface DetectChangesResult {
   summary: { changed_count: number; changed_files: number; risk_level: string };
   changed_symbols: { name?: string; type?: string }[];
   affected_processes?: unknown[];
+  process_coverage?: {
+    status: 'complete' | 'incomplete' | 'unknown';
+    reason?: string;
+    truncation?: Record<string, number | boolean>;
+    effective_limits?: Record<string, number>;
+  };
   unmapped_files?: string[];
   truncated?: boolean;
   partial?: boolean;
@@ -143,6 +156,167 @@ async function runDetectChanges(scope = 'unstaged'): Promise<DetectChangesResult
     repo: 'hunk-scale-repo',
   })) as DetectChangesResult;
 }
+
+function writeProcessCoverageMeta(
+  repoDir: string,
+  truncation: {
+    truncated: boolean;
+    entryPointCandidatesDropped: number;
+    entryPointsUnexplored: number;
+    walksCutByBudget: number;
+    tracesDepthCapped: number;
+    calleesDropped: number;
+    processesDropped: number;
+  },
+  incrementalInProgress?: boolean | RepoMeta['incrementalInProgress'],
+  generation = 'a'.repeat(32),
+): void {
+  writeFileSync(
+    path.join(repoDir, '.gitnexus', 'meta.json'),
+    JSON.stringify({
+      repoPath: repoDir,
+      lastCommit: 'abc1234',
+      indexedAt: '2026-08-11T00:00:00Z',
+      incrementalInProgress,
+      processDetection: {
+        maxProcesses: null,
+        maxProcessBranching: 4,
+        maxProcessTraceDepth: 10,
+        maxEntryPointCandidates: 200,
+        coverage: {
+          version: 1,
+          generation,
+          truncation,
+          effectiveLimits: {
+            maxProcesses: 20,
+            maxProcessBranching: 4,
+            maxProcessTraceDepth: 10,
+            maxEntryPointCandidates: 200,
+            maxProcessTraces: 40,
+          },
+        },
+      },
+      processGraphGeneration: { version: 1, id: generation },
+    }),
+  );
+}
+
+describe('process coverage in detect_changes', () => {
+  const zeroTruncation = {
+    truncated: false,
+    entryPointCandidatesDropped: 0,
+    entryPointsUnexplored: 0,
+    walksCutByBudget: 0,
+    tracesDepthCapped: 0,
+    calleesDropped: 0,
+    processesDropped: 0,
+  };
+
+  it('returns certified zero-counter coverage without changing partial/truncated', async () => {
+    const repoDir = makeRepo(['code.py'], 1);
+    writeProcessCoverageMeta(repoDir, zeroTruncation);
+    registerRepo(repoDir);
+
+    const result = await runDetectChanges('all');
+
+    expect(result.process_coverage).toMatchObject({
+      status: 'complete',
+      truncation: zeroTruncation,
+    });
+    expect(result.process_coverage?.effective_limits).toEqual({
+      maxProcesses: 20,
+      maxProcessBranching: 4,
+      maxProcessTraceDepth: 10,
+      maxEntryPointCandidates: 200,
+      maxProcessTraces: 40,
+    });
+    expect(result.partial).toBeUndefined();
+    expect(result.truncated).toBeUndefined();
+  });
+
+  it.each([
+    [false, { status: 'complete' }],
+    [true, { status: 'unknown', reason: 'analysis-in-progress' }],
+    [
+      { startedAt: 1, toWriteCount: 0 },
+      { status: 'unknown', reason: 'analysis-in-progress' },
+    ],
+  ] as const)('checks coverage with incrementalInProgress set to %j', async (marker, expected) => {
+    const repoDir = makeRepo(['code.py'], 1);
+    writeProcessCoverageMeta(repoDir, zeroTruncation, marker);
+    registerRepo(repoDir);
+
+    const result = await runDetectChanges('all');
+    expect(result.process_coverage).toMatchObject(expected);
+  });
+
+  it('withholds a clean receipt if publication replaces the graph before its first open', async () => {
+    const repoDir = makeRepo(['code.py'], 1);
+    writeProcessCoverageMeta(repoDir, zeroTruncation);
+    registerRepo(repoDir);
+    lbugMocks.initLbug.mockImplementationOnce(async () => {
+      writeProcessCoverageMeta(
+        repoDir,
+        { ...zeroTruncation, truncated: true, calleesDropped: 1 },
+        undefined,
+        'b'.repeat(32),
+      );
+    });
+
+    expect((await runDetectChanges()).process_coverage).toEqual({
+      status: 'unknown',
+      reason: 'generation-mismatch',
+    });
+    expect((await runDetectChanges()).process_coverage).toMatchObject({
+      status: 'incomplete',
+      truncation: { calleesDropped: 1 },
+    });
+  });
+
+  it('returns actual counters and ceilings as incomplete process coverage', async () => {
+    const repoDir = makeRepo(['code.py'], 1);
+    writeProcessCoverageMeta(repoDir, {
+      ...zeroTruncation,
+      truncated: true,
+      tracesDepthCapped: 2,
+    });
+    registerRepo(repoDir);
+
+    const result = await runDetectChanges('all');
+
+    expect(result.process_coverage).toMatchObject({
+      status: 'incomplete',
+      truncation: { ...zeroTruncation, truncated: true, tracesDepthCapped: 2 },
+      effective_limits: { maxProcessTraceDepth: 10 },
+    });
+    expect(result.partial).toBeUndefined();
+    expect(result.truncated).toBeUndefined();
+  });
+
+  it('keeps the untracked source warning alongside process coverage on an empty diff', async () => {
+    const repoDir = makeRepo(['code.py'], 1);
+    registerRepo(repoDir);
+    writeFileSync(path.join(repoDir, 'extra.ts'), 'export const extra = 1;\n');
+
+    const result = await runDetectChanges('all');
+
+    expect(result).toMatchObject({
+      omitted_untracked_sources: ['extra.ts'],
+      omitted_untracked_sources_count: 1,
+      process_coverage: { status: 'unknown', reason: 'missing' },
+    });
+    expect(result.partial).toBeUndefined();
+  });
+
+  it('reports legacy process metadata as unknown', async () => {
+    const repoDir = makeRepo(['code.py'], 1);
+    registerRepo(repoDir);
+
+    const result = await runDetectChanges('all');
+
+    expect(result.process_coverage).toEqual({ status: 'unknown', reason: 'missing' });
+  });
+});
 
 /** The label the mocked engine reports for every node it returns. */
 const NODE_LABEL = 'Function';
