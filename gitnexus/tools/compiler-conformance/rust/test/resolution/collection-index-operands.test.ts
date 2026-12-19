@@ -27,6 +27,10 @@ impl User { fn save(&self) -> i32 { self.score } }
 struct Address { score: i32 }
 impl Address { fn save(&self) -> i32 { self.score } }
 struct Vec<T>(T, Address);
+impl<T> std::ops::Index<bool> for Vec<T> {
+    type Output = [T];
+    fn index(&self, _: bool) -> &Self::Output { std::slice::from_ref(&self.0) }
+}
 impl<T> std::ops::Index<usize> for Vec<T> {
     type Output = Address;
     fn index(&self, _: usize) -> &Self::Output { &self.1 }
@@ -36,21 +40,39 @@ impl<A, B> Index<bool> for HashMap<A, B> {
     type Output = A;
     fn index(&self, _: bool) -> &A { &self.0 }
 }
+impl<A, B> Index<usize> for HashMap<A, B> {
+    type Output = A;
+    fn index(&self, _: usize) -> &A { &self.0 }
+}
+impl<A, B> Index<i32> for HashMap<A, B> {
+    type Output = [B];
+    fn index(&self, _: i32) -> &Self::Output { std::slice::from_ref(&self.1) }
+}
 fn shadow(xs: Vec<User>) -> i32 { xs[0].save() }
 fn first_parameter(xs: HashMap<Address, User>) -> i32 { xs[true].save() }
+fn exact_key(xs: HashMap<Address, User>) -> i32 { xs[0usize].save() }
+fn inferred_key(xs: HashMap<Address, User>) -> i32 { xs[0].save() }
+fn inside(xs: [Address; 1]) -> i32 { xs[0usize].score }
+fn outside(xs: [Address; 1]) -> i32 { xs[1usize].score }
 fn read(xs: &Vec<User>) -> i32 { xs[0].score }
 fn standard(xs: std::vec::Vec<User>) -> i32 { xs[0].score }
 fn wrong_key(xs: Vec<User>) -> i32 { xs[0u32].save() }
+fn slice_result(xs: Vec<User>) -> i32 { xs[true].save() }
 fn computed(xs: Vec<User>, i: usize) -> i32 { xs[i + 1].save() }
 `,
-    calls: ['shadow', 'first_parameter'],
+    calls: ['shadow', 'first_parameter', 'exact_key'],
     readMembers: ['save', 'score'],
     reads: {
       shadow: ['Address.save'],
       first_parameter: ['Address.save'],
+      exact_key: ['Address.save'],
+      inferred_key: [],
+      inside: ['Address.score'],
+      outside: [],
       read: ['Address.score'],
       standard: ['User.score'],
       wrong_key: [],
+      slice_result: [],
       computed: [],
     },
   },
@@ -234,9 +256,9 @@ registerCollectionCases(
     {
       file: 'Output.rs',
       resolver: rustScopeResolver,
-      callers: ['shadow', 'first_parameter', 'wrong_key'],
-      expected: ['Address', 'Address', undefined],
-      withoutFacts: [undefined, undefined, undefined],
+      callers: ['shadow', 'first_parameter', 'exact_key', 'inferred_key', 'wrong_key'],
+      expected: ['Address', 'Address', 'Address', undefined, undefined],
+      withoutFacts: [undefined, undefined, undefined, undefined, undefined],
     },
     {
       file: 'Main.rs',

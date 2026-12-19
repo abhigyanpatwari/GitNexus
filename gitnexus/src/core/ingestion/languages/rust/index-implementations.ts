@@ -533,6 +533,14 @@ function uniqueRustOutput(
     : null;
 }
 
+function matchesRustIndexKey(key: Key | undefined, args: readonly string[], actual: string) {
+  // Coherence rules out a second implementation for a concrete key.
+  // An unsuffixed literal can still infer a different integer type.
+  if (!key) return actual === '<integer>' ? undefined : false;
+  const expected = key.parameter === undefined ? key.name : args[key.parameter];
+  return expected === actual || (actual === '<integer>' && integer.test(expected));
+}
+
 function selectRustIndex(
   impls: readonly Implementation[],
   args: readonly string[],
@@ -540,10 +548,10 @@ function selectRustIndex(
 ): Implementation['output'] {
   let selected: Implementation['output'];
   for (const { key, output } of impls) {
-    if (!key || output?.arity !== args.length) return;
-    const expected = key.parameter === undefined ? key.name : args[key.parameter];
-    if (expected !== actual && !(actual === '<integer>' && integer.test(expected))) continue;
-    if (selected) return;
+    if (output && output.arity !== args.length) continue;
+    const matches = matchesRustIndexKey(key, args, actual);
+    if (matches === false) continue;
+    if (!matches || !output || selected) return;
     selected = output;
   }
   return selected;

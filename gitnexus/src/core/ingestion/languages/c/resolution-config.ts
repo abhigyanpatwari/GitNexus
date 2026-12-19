@@ -384,9 +384,18 @@ const DATABASE_DIRECTORY_NAMES = new Set(['.vscode', 'build', 'out', 'debug', 'r
 /** Both C and C++ load these inputs when resolving header search paths. */
 export function isCFamilyResolutionConfigFile(filePath: string): boolean {
   const name = filePath.slice(Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\')) + 1);
-  return (
-    CONFIG_FILE_NAMES.has(name) || /(?:^|[\\/])\.vscode[\\/]c_cpp_properties\.json$/.test(filePath)
-  );
+  if (
+    !CONFIG_FILE_NAMES.has(name) &&
+    !/(?:^|[\\/])\.vscode[\\/]c_cpp_properties\.json$/.test(filePath)
+  )
+    return false;
+  const directories = filePath.split(/[\\/]/).slice(0, -1);
+  // A walked directory also probes a few database locations without
+  // descending into them. Explicitly redirected databases are covered by
+  // the effective configuration snapshot, even outside the file inventory.
+  const parent = directories.at(-1);
+  if (parent && COMPILE_COMMANDS_CANDIDATES.includes(parent + '/' + name)) directories.pop();
+  return !directories.some(shouldSkipDirectory);
 }
 
 function walk(

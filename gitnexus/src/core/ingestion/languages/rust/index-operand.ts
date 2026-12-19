@@ -124,7 +124,11 @@ function integerIndex(node: SyntaxNode): string {
   if (value > MAX_USIZE)
     return permitsIndexLint(node, 'overflowing_literals') ? inferred : '<overflow>';
   // With the default unconditional_panic lint an out-of-bounds constant is an error.
-  return permitsIndexLint(node, 'unconditional_panic') ? inferred : '<ordinal>.' + value;
+  // Preserve the explicit key type as well as the magnitude. Bounds checks
+  // strip the suffix, but Index<usize> and Index<i32> can have different outputs.
+  return permitsIndexLint(node, 'unconditional_panic')
+    ? inferred
+    : '<ordinal>.' + value + (suffix ?? '');
 }
 
 function borrowedOperand(node: SyntaxNode): string | undefined {
@@ -486,7 +490,7 @@ function rustExpressionType(type: string, via: IndexRoute): string | undefined {
 
 function rustKeyType(key: NonNullable<IndexRoute['operand']>, via: IndexRoute): string | undefined {
   const type = key.value.trim();
-  if (type.startsWith('<ordinal>.')) return '<integer>';
+  if (type.startsWith('<ordinal>.')) return type.endsWith('usize') ? 'usize' : '<integer>';
   if (type.startsWith('<parameter>.') || (key.kind === 'type' && rustKeyTypeParameter(type, via)))
     return '<non-index>';
   if (type.startsWith('<standard>.') || type.startsWith('<neg>.'))

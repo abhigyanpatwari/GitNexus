@@ -55,6 +55,7 @@ import {
 } from './name-fallback-visibility.js';
 import { captureDartPackageConfig, loadDartPackageConfig } from './package-config.js';
 import {
+  acceptsDartSubscriptKey,
   dartElementTypeOf,
   dartIndexedTypeName,
   markGuardedDartIndex,
@@ -395,8 +396,7 @@ export const dartScopeResolver: ScopeResolver = {
   subscriptMemberName: '[]',
   resolveReceiverMember: (owner, name, site, scopes, model) => {
     if (site.callForm !== 'index') return;
-    // The operand was checked at the use site. Resolve the operator's formal
-    // separately, since its library can shadow int even when the caller cannot.
+    // Resolve the formal in the operator's library, the operand at the call.
     for (const id of [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)]) {
       const methods = model.methods.lookupAllByOwner(id, name);
       if (!methods.length) continue;
@@ -406,8 +406,8 @@ export const dartScopeResolver: ScopeResolver = {
       const module = scopes.moduleScopes.get(definition.filePath);
       if (!key || !module || scopes.defs.byId.get(id)?.typeParameters?.some((p) => p.name === key))
         return;
-      if (resolveDartIndexedType(key, module, scopes, definition.nameRange, 'key') !== 'int')
-        return;
+      const formal = resolveDartIndexedType(key, module, scopes, definition.nameRange, 'key');
+      if (!acceptsDartSubscriptKey(formal, site, scopes)) return;
       return { kind: 'resolved', definition };
     }
   },

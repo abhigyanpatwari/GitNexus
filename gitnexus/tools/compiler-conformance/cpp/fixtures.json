@@ -11,10 +11,12 @@
       "variable",
       "defaulted",
       "visible",
-      "alternative"
+      "alternative",
+      "compact",
+      "packed"
     ],
-    "sites": 14,
-    "edges": 12,
+    "sites": 20,
+    "edges": 18,
     "diagnostics": ["ambiguous", "ambiguous"]
   },
   {

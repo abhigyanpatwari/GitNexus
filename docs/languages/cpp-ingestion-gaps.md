@@ -71,7 +71,12 @@ checks the conservative ordering rule from #1897 for free functions,
 argument-dependent lookup, qualified calls and member templates. For otherwise equivalent
 parameter shapes, one combination of named concepts must strictly imply
 every alternative. The [ordering tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-constrained-overloads.test.ts)
-cover conjunction, disjunction and incomparable candidates. A defaulted type
+cover conjunction, disjunction and incomparable candidates. The Clang fixture
+also checks a named concept ending in `_v` with signed integer spellings.
+Templates with the same plain trailing type pack can compare constraints on
+the fixed arguments, even if the pack is empty or heterogeneous. Constraints
+on pack elements and fold expressions still require substitution.
+A defaulted type
 parameter can participate when the arguments deduce it. Dependent defaults
 and simple, type, compound and nested requirements retain their identity.
 Before ordering, a false concept can rule out a declaration. The provider

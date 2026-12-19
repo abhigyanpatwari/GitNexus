@@ -119,7 +119,10 @@ export function dartLibraryScopes(
   for (const [part, root] of owners) {
     if (!root) continue;
     let members = groups.get(root);
-    if (!members) groups.set(root, (members = new Set([root])));
+    if (!members) {
+      members = new Set([root]);
+      groups.set(root, members);
+    }
     members.add(part);
   }
   const scopes = new Map<string, DartLibraryScope>();

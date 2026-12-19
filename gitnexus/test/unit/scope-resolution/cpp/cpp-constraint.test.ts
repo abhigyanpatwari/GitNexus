@@ -396,6 +396,34 @@ describe('extractCppTemplateConstraints — AST shapes', () => {
 });
 
 describe('C++ constraint ordering', () => {
+  it('distinguishes a declared concept ending in _v from a variable or an unknown trait', () => {
+    const use = 'template<class T> requires Compact_v<T> int pick(T);';
+    const concept = 'template<class X> concept Compact_v = sizeof(X) <= 4;';
+    const variable = 'template<class X> constexpr bool Compact_v = true;';
+    expect(requiredConstraints(concept + use).constraintOrder).toBeDefined();
+    expect(requiredConstraints(variable + use).constraintOrder).toBeUndefined();
+    expect(requiredConstraints(use).constraintOrder).toBeUndefined();
+  });
+
+  it('orders only the fixed arguments before a plain deduced trailing pack', () => {
+    const prefix = 'template<class T, class... Rest> ';
+    for (const declaration of [
+      'requires A<T> int pick(T, Rest...);',
+      'int pick(T, Rest... rest) requires A<T>;',
+    ]) {
+      const data = requiredConstraints(prefix + declaration);
+      expect(data.constraintOrder).toBeDefined();
+      expect(data.emptyPackNeedsSelection).toBe(true);
+    }
+    for (const declaration of [
+      'requires A<T> int pick(T, const Rest&... rest);',
+      'requires A<T> int pick(Rest..., T);',
+      'requires (A<Rest> && ...) int pick(T, Rest...);',
+    ]) {
+      expect(requiredConstraints(prefix + declaration).constraintOrder).toBeUndefined();
+    }
+  });
+
   it('checks a local concept only when its definition and argument are known', () => {
     const predicate = 'template<typename X> concept Numeric = std::is_integral_v<X>;';
     const consume = 'template<class T> requires Numeric<T> int consume(T);';

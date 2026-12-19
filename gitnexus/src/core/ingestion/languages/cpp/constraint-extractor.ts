@@ -245,24 +245,54 @@ export function extractCppTemplateConstraints(
         ? exprs[0]
         : { kind: 'and', children: exprs };
 
+  const clauses = trailing.trailingClause ? [...exprs, trailing.trailingClause] : exprs;
   const parameters = funcDeclarator?.childForFieldName('parameters');
   if (parameters?.namedChildren.some((param) => param.type === 'variadic_parameter_declaration')) {
-    const params = paramList.namedChildren;
+    const params = paramList.namedChildren.filter((param) => !param.isExtra);
     const deduced = deducedPackSource(params, parameters);
     const acceptsEmptyPack = params.every((p) => p === deduced || acceptsEmptyTemplatePack(p));
+    const fixed = fixedParametersBeforePack(params, parameters, templateParams);
     return {
       templateParams,
       ...deductions,
       expr,
+      ...associatedConstraintOrder(fixed, clauses),
       ...(deduced && { deducedPackSource: true }),
       emptyPackNeedsSelection:
         !acceptsEmptyPack || requiresClause !== null || trailingNode !== null,
       ...trailing,
     };
   }
-  const clauses = trailing.trailingClause ? [...exprs, trailing.trailingClause] : exprs;
   const order = typeParamsOnly ? associatedConstraintOrder(templateParams, clauses) : {};
   return { templateParams, ...deductions, expr, ...trailing, ...order };
+}
+
+/** Two bare, trailing type packs have the same deduction pattern for
+ * any number of arguments. Only the fixed prefix may occur in the
+ * constraint formula. Pattern packs and folds require pack substitution. */
+function fixedParametersBeforePack(
+  params: readonly SyntaxNode[],
+  parameters: SyntaxNode,
+  names: readonly string[],
+): readonly string[] {
+  const args = parameters.namedChildren.filter((param) => !param.isExtra);
+  const pack = args.at(-1);
+  if (
+    params.length !== names.length ||
+    args.length !== names.length ||
+    params.at(-1)?.type !== 'variadic_type_parameter_declaration' ||
+    !params.slice(0, -1).every((param) => param.type === 'type_parameter_declaration') ||
+    pack?.type !== 'variadic_parameter_declaration'
+  )
+    return [];
+  const [type, dots, identifier, extra] = trailingClauseTokens(pack);
+  if (type !== names.at(-1) || dots !== '...' || extra !== undefined) return [];
+  if (
+    identifier !== undefined &&
+    pack.childForFieldName('declarator')?.firstNamedChild?.type !== 'identifier'
+  )
+    return [];
+  return names.slice(0, -1);
 }
 
 function trailingClauseField(

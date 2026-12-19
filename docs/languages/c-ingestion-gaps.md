@@ -45,6 +45,10 @@ An unchanged `#include` must follow the new directory in both the incremental
 and rebuilt graph, even when Git ignores the flags file (#4544).
 Directory traversal order does not affect the snapshot. Reordering the
 search paths within one translation unit still triggers a refresh.
+Config changes below skipped directories such as `vendor/` do not by
+themselves invalidate every C and C++ file. The loader still probes
+`build/compile_commands.json` and its other direct database locations
+under each directory it walks.
 
 The [function pointer tests](../../gitnexus/tools/compiler-conformance/c/test/resolution/callable-value-flow.test.ts) follow copies and pointer-to-pointer loads.
 A cross-file call must reach the definition behind the prototype and exclude

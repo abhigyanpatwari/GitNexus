@@ -75,7 +75,13 @@ checks helpers on a concrete enum and a test suite across files (#3426).
 After owner and argument-label lookup, a direct return or a typed initializer
 can distinguish overloads with the same inputs and different results. Only
 the whole expression receives that expected type. Nested calls, generic
-substitutions and unproven aliases can still leave a tie.
+substitutions and unproven aliases can still leave a tie. The
+[implicit call tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-top-level-overloads.test.ts)
+place an unrelated overload before the pair to check that registration
+order cannot hide a result-only tie.
+With different input lists in the same set, this check requires a unique
+result among known value types. It does not rank conversions to protocols
+or superclasses.
 
 The [label fixture](../../gitnexus/test/fixtures/compiler-conformance/swift-inherited-labels/) checks that `step(base:)` reaches
 the parent and `step(child:)` reaches the child in both type bodies and extensions

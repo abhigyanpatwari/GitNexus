@@ -10,6 +10,7 @@ import {
   hasResolutionGroups,
 } from '../../src/core/incremental/resolution-groups.js';
 import { VITE_CONFIG_FILES } from '../../src/core/ingestion/languages/typescript/workspace-packages.js';
+import { isCsharpResolutionConfigFile } from '../../src/core/ingestion/languages/csharp/constructor-projects.js';
 import {
   captureResolutionInputs,
   createResolutionInputTracker,
@@ -151,6 +152,8 @@ describe('incremental resolution groups', () => {
       ['src/.ccls', cFamily],
       ['src/.clangd', cFamily],
       ['build/compile_commands.json', cFamily],
+      ['lib\\out\\compile_commands.json', cFamily],
+      ['lib/release/compile_commands.json', cFamily],
       ['CMakeLists.txt', cFamily],
       ['.vscode/c_cpp_properties.json', cFamily],
       // `cargo-targets.ts` reads workspace members and other manifests alike.
@@ -161,6 +164,37 @@ describe('incremental resolution groups', () => {
       ...VITE_CONFIG_FILES.map((name): [string, string[]] => [`packages/ui/${name}`, jsFamily]),
     ])('makes every file of the reading providers a candidate when %s changes', (config, files) => {
       expect(collectResolutionGroupFiles([config], repo)).toEqual(new Set(files));
+    });
+
+    it('only matches a database at the direct build locations the C-family loader probes', () => {
+      expect(
+        collectResolutionGroupFiles(
+          [
+            'vendor/CMakeLists.txt',
+            'lib\\vendor\\.clangd',
+            'build/compile_flags.txt',
+            'lib/cmake-build-fast/.ccls',
+            'vendor/build/compile_commands.json',
+            'out/nested/compile_commands.json',
+            'dist/.vscode/c_cpp_properties.json',
+          ],
+          repo,
+        ),
+      ).toEqual(new Set());
+    });
+
+    it('follows the C# project reader’s Windows path comparison for MSBuild inputs', () => {
+      for (const name of [
+        'src\\APP.CSPROJ',
+        'src/directory.build.PROPS',
+        'DIRECTORY.BUILD.targets',
+        'directory.packages.props',
+        'directory.build.rsp',
+      ]) {
+        expect(isCsharpResolutionConfigFile(name, 'win32')).toBe(true);
+        expect(isCsharpResolutionConfigFile(name, 'linux')).toBe(false);
+      }
+      expect(isCsharpResolutionConfigFile('DIRECTORY.BUILD.props.bak', 'win32')).toBe(false);
     });
 
     it('treats a deleted config file like a changed one', () => {

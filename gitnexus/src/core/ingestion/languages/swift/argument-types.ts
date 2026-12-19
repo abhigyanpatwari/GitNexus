@@ -709,14 +709,26 @@ function stableResult(index: SwiftTypeIndex, type: string): boolean {
 function sameResultOverloadShape(
   first: SwiftDeclarationFact,
   other: SwiftDeclarationFact,
+  allowDifferentInputs: boolean,
 ): boolean {
   return (
     other.owner === first.owner &&
     other.isStatic === first.isStatic &&
     other.mutating === first.mutating &&
     other.throws === first.throws &&
-    sameStrings(other.types, first.types)
+    (allowDifferentInputs || sameStrings(other.types, first.types))
   );
+}
+
+// A different input list can coexist with a result-only pair. In that
+// case only compare disjoint value results. A protocol, superclass or
+// alias could accept more than one result even with one exact spelling.
+const STANDARD_VALUE_RESULTS = new Set(['Bool', 'Int', 'UInt', 'String', 'Double', 'Float']);
+
+function distinctValueResult(index: SwiftTypeIndex, name: string): boolean {
+  if (!index.counts.has(name)) return STANDARD_VALUE_RESULTS.has(name);
+  const kind = uniqueNominal(index, name)?.kind;
+  return kind === 'struct' || kind === 'enum';
 }
 
 /** Swift allows overloads with identical inputs but different results. Only
@@ -726,6 +738,7 @@ export function selectSwiftOverloadByResult(
   candidates: readonly SymbolDefinition[],
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
+  hasResultOnlyPair = false,
 ): SymbolDefinition | undefined {
   const index = typeIndexes.get(indexes);
   const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
@@ -735,6 +748,16 @@ export function selectSwiftOverloadByResult(
   const first = declarationOf(index, candidates[0]);
   if (!result || !labels || !first || !stableResult(index, result)) return;
   if (!first.types.every((type) => type && isStableSpelling(index, type))) return;
+  const allowDifferentInputs =
+    hasResultOnlyPair &&
+    candidates.every((def) => {
+      const declaration = declarationOf(index, def);
+      return (
+        declaration &&
+        distinctValueResult(index, declaration.result) &&
+        declaration.types.every((type) => type && isStableSpelling(index, type))
+      );
+    });
   let selected: SymbolDefinition | undefined;
   for (const def of candidates) {
     const declaration = declarationOf(index, def);
@@ -742,7 +765,7 @@ export function selectSwiftOverloadByResult(
       !declaration ||
       declaration.opaque ||
       !stableResult(index, declaration.result) ||
-      !sameResultOverloadShape(first, declaration) ||
+      !sameResultOverloadShape(first, declaration, allowDifferentInputs) ||
       def.ownerId !== candidates[0].ownerId ||
       declaration.types.length !== labels.length ||
       def.requiredParameterCount !== labels.length ||

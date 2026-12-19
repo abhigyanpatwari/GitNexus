@@ -155,6 +155,40 @@ describe('Swift overloads with the same erased parameter type', () => {
   });
 });
 
+describe('Swift implicit calls with a result-only pair after another overload', () => {
+  const result = useFixture('swift-result-pair', {
+    'Factory.swift': `struct Factory {
+  func make(_ x: String) -> Bool { true }
+  func stringValue() -> String { make(3) }
+  func numberValue() -> Int { make(3) }
+  func other() -> Bool { make("abc") }
+  func unconstrained() { _ = make(3) }
+  func erased() -> Any { make(3) }
+}`,
+    'Int.swift': 'extension Factory { func make(_ x: Int) -> Int { 1 } }',
+    'Text.swift': 'extension Factory { func make(_ x: Int) -> String { "result" } }',
+  });
+
+  it('uses the argument and result even when the first registered method has different inputs', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'make');
+    for (const [source, file] of [
+      ['stringValue', 'Text.swift'],
+      ['numberValue', 'Int.swift'],
+      ['other', 'Factory.swift'],
+    ]) {
+      const targets = calls
+        .filter((edge) => edge.source === source)
+        .map((edge) => edge.rel.targetId);
+      expect(targets, source).toEqual([`Function:${file}:Factory.make#1`]);
+    }
+  });
+
+  it('declines a discarded result and an existential that admits either return type', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'make');
+    expect(calls.filter(({ source }) => ['unconstrained', 'erased'].includes(source))).toEqual([]);
+  });
+});
+
 // Swift accepts each declaration and rejects an unconstrained choose(by:) as ambiguous.
 describe('Swift free functions overloaded only by result type', () => {
   const result = useFixture('swift-result-overloads', {

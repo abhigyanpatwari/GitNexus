@@ -1255,6 +1255,36 @@ void denied(List<User> xs, Bad<int> key) { xs[key].save(); }`,
 }, 120_000);
 
 describe('a local class named List', () => {
+  it('matches declared subscript keys in their own libraries on replay', async () => {
+    await assertCachedCalls(
+      {
+        'custom.dart': `typedef Name = String;
+class Address { void save() {} }
+class List<T> { Address operator [](Name key) => throw 0; }`,
+        'app.dart': `import 'custom.dart';
+import 'dart:core' as sdk;
+import 'dart:core' hide List;
+class User { void save() {} }
+void literal(List<User> xs) { xs["key"].save(); }
+void byName(List<User> xs, String key) { xs[key].save(); }
+void checked(List<User> xs, String? key) { xs[key!].save(); }
+void wrong(List<User> xs) { xs[0].save(); }
+void wrongBinding(List<User> xs, bool key) { xs[key].save(); }
+void nullable(List<User> xs, String? key) { xs[key].save(); }
+void standard(sdk.List<User> xs) { xs["key"].save(); }`,
+        'shadow.dart': `import 'custom.dart' show List;
+class String {}
+class User { void save() {} }
+void shadow(List<User> xs, String key) { xs[key].save(); }`,
+      },
+      [
+        'Function:app.dart:literal -> Method:custom.dart:Address.save#0',
+        'Function:app.dart:byName -> Method:custom.dart:Address.save#0',
+        'Function:app.dart:checked -> Method:custom.dart:Address.save#0',
+      ],
+    );
+  }, 120_000);
+
   it('keeps an underscore prefix on dart:core through a cache replay', async () => {
     await assertCachedCalls(
       {

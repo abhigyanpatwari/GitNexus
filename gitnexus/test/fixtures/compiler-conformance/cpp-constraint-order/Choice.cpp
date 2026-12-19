@@ -83,3 +83,22 @@ template<class T> requires Integral<T> && (Small<T> || Always<T>)
 constexpr int alternative(T) { return 2; }
 constexpr int byLong(long n) { return alternative(n); }
 static_assert(byLong(1) == 2);
+
+template<class T> concept Compact_v = sizeof(T) <= 4;
+template<class T> requires Always<T>
+constexpr int compact(T) { return 1; }
+template<class T> requires Always<T> && Compact_v<T>
+constexpr int compact(T) { return 2; }
+constexpr int signedInt(signed int n) { return compact(n); }
+constexpr int signedShort(signed short n) { return compact(n); }
+constexpr int signedWide(signed long long int n) { return compact(n); }
+static_assert(signedInt(1) == 2 && signedShort(2) == 2 && signedWide(3) == 1);
+
+template<class T, class... Args> requires Always<T>
+constexpr int packed(T, Args...) { return 1; }
+template<class U, class... Rest> requires Always<U> && Small<U>
+constexpr int packed(U, Rest... rest) { return 2; }
+constexpr int noRest() { return packed(1); }
+constexpr int oneRest() { return packed(2, true); }
+constexpr int mixedRest() { return packed(3, 1.5, false); }
+static_assert(noRest() == 2 && oneRest() == 2 && mixedRest() == 2);

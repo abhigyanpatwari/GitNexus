@@ -1548,8 +1548,8 @@ function implementedInteger(extension: SyntaxNode): Capture | undefined {
   }
 }
 
-/** Capture a candidate subscript on its owner. The resolver must bind the
- * formal's spelling in this library before treating it as an SDK integer.
+/** Capture a candidate subscript on its owner. The resolver binds the
+ * formal's spelling in this library before comparing it with the key.
  * Reuse the body capture so parameters and locals have exactly one scope. */
 function captureDartSubscript(
   signature: SyntaxNode,
@@ -1563,7 +1563,7 @@ function captureDartSubscript(
   if (
     key?.type !== 'formal_parameter' ||
     key.namedChildCount !== 2 ||
-    key.firstNamedChild?.text !== 'int'
+    key.firstNamedChild?.type !== 'type_identifier'
   )
     return;
   nodes['@declaration.method'] = signature;

@@ -21,6 +21,7 @@ import type {
   NameClaimResult,
   ParsedImport,
   ParsedTypeBinding,
+  ReferenceSite,
   SymbolDefinition,
   TypeRef,
   SourcePosition,
@@ -30,6 +31,8 @@ import { invalidDartListIndex, listType, nonIntegerIndexShape } from './built-in
 import type { DartIndexGuards } from './language-version.js';
 import { HERITAGE_MARKER_PREFIX } from '../../utils/heritage-marker.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 
@@ -168,25 +171,17 @@ function claimedIndexType(
   if (claim.status === 'resolved' && claim.bindings.length === 1) return claim.bindings[0].def;
 }
 
-// A concrete class or enum cannot implement the SDK's final int. An unknown name
-// may still denote an integer alias, so keep it distinct from a known mismatch.
-function indexAliasTarget(
-  via: IndexRoute,
-  name: string,
-  asserted: boolean,
-): string | false | undefined {
+function indexAliasTarget(via: IndexRoute, name: string, asserted: boolean): IndexedType {
   const context = via.declarationContext;
   const binding = context?.operandBinding;
   if (!context || !binding) return;
-  const target = resolveDartIndexedType(
+  return resolveDartIndexedType(
     name,
     binding.declaredAtScope,
     context.indexes,
     binding.lookupPosition,
     asserted ? 'asserted-key' : 'key',
   );
-  if (typeof target === 'string') return target;
-  if (target?.type === 'Class' || target?.type === 'Enum') return false;
 }
 
 type IndexedTypeUse = 'key' | 'asserted-key' | 'literal' | 'null';
@@ -284,7 +279,8 @@ function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
   // as an SDK collection. Its type arguments do not belong to the name.
   const name = type.split('<', 1)[0];
   const target = indexAliasTarget(via, type, asserted);
-  if (target === false) return true;
+  // A concrete class or enum cannot implement the SDK's final int.
+  if (typeof target === 'object') return target.type === 'Class' || target.type === 'Enum';
   if (target === 'int') return false;
   return (
     listType.test(type) ||
@@ -296,6 +292,35 @@ function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
 // The index fold receives the use site's original position, including on
 // cache replay. The same spelling in another file must not inherit a guard.
 const guardedDartIndexSites = new WeakMap<SourcePosition, DartIndexGuards>();
+
+/** The operator and its operand can be written in different libraries.
+ * Rebind the matching subscript, including aliases and local null checks,
+ * without taking the type argument of the workspace List as its result. */
+export function acceptsDartSubscriptKey(
+  formal: IndexedType,
+  site: ReferenceSite,
+  scopes: NonNullable<IndexRoute['declarationContext']>['indexes'],
+): boolean {
+  if (!formal) return false;
+  const steps = decodeReceiverChain(site.receiverChain)?.steps.filter(
+    (step) => step.kind === 'index',
+  );
+  const ordinal = site.indexOrdinal ?? 0;
+  const route = indexAccessRoute(steps?.[ordinal]?.operand, site, scopes, {
+    declaredAtScope: site.lookupScope,
+  });
+  const asserted = steps?.length === ordinal + 1 && !!guardedDartIndexSites.get(site.atRange)?.key;
+  if (formal === 'int') return !invalidIndexOperand(route, asserted);
+  const operand = route.operand;
+  if (!operand) return false;
+  const literal = operand.kind === 'literal';
+  const actual = literal ? operand.value : indexAliasTarget(route, operand.value, asserted);
+  if (typeof formal === 'object')
+    return typeof actual === 'object' && actual.nodeId === formal.nodeId;
+  if (formal === 'num') return actual === 'int' || actual === 'double' || actual === 'num';
+  if (formal === 'double' && literal && actual === 'int') return true;
+  return actual === formal && (formal === 'String' || formal === 'bool' || formal === 'double');
+}
 
 export function markGuardedDartIndex(
   position: SourcePosition,
@@ -320,8 +345,7 @@ export function dartElementTypeOf(
   if (via.kind === 'await') return dartAwaitedType(containerType);
   if (via.kind !== 'index') return;
   const list = coreListType(containerType, via);
-  // The declaration path models only integer operators. Validate those keys
-  // too, without borrowing the SDK element type from a shadowing List.
+  // Workspace operators supply their own key type and result.
   if (!list && !dartIndexedTypeName(containerType)) return;
   const at = via.declarationContext?.useSite.atRange;
   const guards = at && guardedDartIndexSites.get(at);
@@ -330,8 +354,9 @@ export function dartElementTypeOf(
   const checkedList = via.selectedMember ? guards?.container : guards?.precedingContainers;
   if (via.declarationContext && containerType.endsWith('?') && !checkedList)
     return via.rejectOperand?.();
+  if (!list) return;
   if (invalidIndexOperand(via, !!via.selectedMember && guards?.key)) return via.rejectOperand?.();
-  if (list) return listElement(list, via, guards);
+  return listElement(list, via, guards);
 }
 
 function coreListType(type: string, via: IndexRoute): string | undefined {

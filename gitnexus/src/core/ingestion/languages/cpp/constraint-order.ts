@@ -24,7 +24,8 @@ function product(left: Formula, right: Formula): Formula | undefined {
 function atomKey(expr: Extract<ConstraintExpr, { kind: 'atomic' }>, parameters: readonly string[]) {
   // A variable template is not a concept. Compound argument forms cannot
   // establish that the two template-parameter mappings are equivalent.
-  if (expr.name.endsWith('_v') || !expr.args.length || expr.condition?.kind === 'variable') return;
+  if (!expr.args.length || expr.condition?.kind === 'variable') return;
+  if (expr.name.endsWith('_v') && !expr.condition) return;
   const slots = expr.args.map((arg) => parameters.indexOf(arg));
   if (slots.includes(-1)) return;
   const key = JSON.stringify([expr.name, ...slots]);
@@ -82,17 +83,22 @@ function sharedRequirements(winner: Formula, alternatives: readonly Formula[]): 
 
 function comparable(def: SymbolDefinition, ctx: ConstraintContext) {
   const data = def.templateConstraints as CppConstraintPayload | undefined;
-  if (!data?.constraintOrder || data.templateParams.length !== def.parameterCount) return;
+  if (!data?.constraintOrder) return;
+  // The extractor permits a pack only for a bare trailing expansion.
+  // Its slot has no single argument class and cannot bind a concept atom.
+  const pack = def.parameterCount === undefined && def.parameterTypes?.at(-1) === '...';
+  const fixed = pack ? data.templateParams.slice(0, -1) : data.templateParams;
+  if (fixed.length !== (pack ? def.requiredParameterCount : def.parameterCount)) return;
   if (hasUnknownConceptGuard(def, data, ctx)) return;
   const signature = [];
-  for (const param of data.templateParams) {
+  for (const param of fixed) {
     if (!Object.hasOwn(data.paramArgIndex, param)) return;
     const index = data.paramArgIndex[param];
     const shape = def.parameterTypeClasses?.[index];
     if (shape?.base !== param || shape.indirection === 'unknown') return;
     signature.push([index, shape.indirection, shape.pointerDepth, shape.cv]);
   }
-  return { signature: JSON.stringify(signature), formula: data.constraintOrder };
+  return { signature: JSON.stringify([pack, signature]), formula: data.constraintOrder };
 }
 
 /** Syntactic subsumption for otherwise tied templates. A unique strict winner
