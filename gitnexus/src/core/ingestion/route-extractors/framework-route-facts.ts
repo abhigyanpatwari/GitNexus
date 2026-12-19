@@ -92,6 +92,7 @@ export function extractFrameworkRouteFacts(
   lexical: LexicalBindings = createLexicalBindings(parsedFile, lineOffset, tree.rootNode),
   constantPaths?: (node: Node) => FrameworkPaths | null,
   rejectsLiteral?: (path: string) => boolean,
+  mapRow: (row: number) => number = (row) => row + lineOffset,
 ): FrameworkRouteFacts {
   const filePath = parsedFile.filePath;
   const facts: FrameworkRouteFacts = {
@@ -475,10 +476,10 @@ export function extractFrameworkRouteFacts(
           method,
           arguments: arguments_.map((argument) => expression(argument)),
           paths: callPaths(method, arguments_),
-          lineNumber: node.startPosition.row + lineOffset,
+          lineNumber: mapRow(node.startPosition.row),
           position: registrationPosition(node, property, method),
           ...((method === 'head' || method === 'options') && {
-            methodSite: `${property.startPosition.row + lineOffset + 1}:${property.startPosition.column}`,
+            methodSite: `${mapRow(property.startPosition.row) + 1}:${property.startPosition.column}`,
           }),
           ...(handlerName ? { handlerName } : {}),
         });

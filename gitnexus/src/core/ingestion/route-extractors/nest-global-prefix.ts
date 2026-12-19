@@ -66,13 +66,15 @@ export interface NestGlobalPrefix {
  */
 export type NestVersion = string | null;
 
+/** A possible version override blocks falling back to the controller or application. */
+export const UNREADABLE_NEST_VERSIONS = false;
+
 /**
  * What a `@Version()`, a controller's `version` option or a `defaultVersion`
  * declares: one entry per version, none for an empty list, which Nest serves
- * nowhere, or `false` when the value is there but this module cannot read it:
- * not a literal, or a list that holds an empty string.
+ * nowhere, or `false` when the decorator's identity or its value is uncertain.
  */
-export type NestVersions = readonly NestVersion[] | false;
+export type NestVersions = readonly NestVersion[] | typeof UNREADABLE_NEST_VERSIONS;
 
 /** Only a Nest handler can override the version of its mounting controller. */
 export interface NestDecoratorRoute extends ExtractedDecoratorRoute {
@@ -373,7 +375,7 @@ function versionSegments(
   if (!versioning) return [''];
   const versions = route.nestVersions ?? controllerVersions ?? versioning.defaultVersions;
   if (versions === undefined) return [''];
-  if (versions === false) return undefined;
+  if (versions === UNREADABLE_NEST_VERSIONS) return undefined;
   const segments = versions.map((version) =>
     version === null ? '' : `/${versioning.prefix}${version}`,
   );

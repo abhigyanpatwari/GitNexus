@@ -43,6 +43,7 @@ import {
   resolveTsImportTarget,
 } from './typescript/index.js';
 import { emitVueScopeCaptures } from './vue/captures.js';
+import { extractFrameworkRouteFacts } from './typescript/framework-constant-paths.js';
 import { getTsParser } from './typescript/query.js';
 import { createTypeScriptCfgVisitor } from '../cfg/visitors/typescript.js';
 import { vueRenameProvider } from './vue/rename.js';
@@ -98,6 +99,12 @@ export const vueProvider = defineLanguage({
   entryPointPatterns: [],
   astFrameworkPatterns: [],
   treeSitterQueries: TYPESCRIPT_QUERIES,
+  // Bind imports in the combined script. Only published sites use SFC rows,
+  // since the normal script can follow the setup block in the source file.
+  extractRouteFacts: (tree, file, lineOffset, mapRow = (row) => row + lineOffset) =>
+    extractFrameworkRouteFacts(tree, file, 0, undefined, mapRow),
+  resolveRouteFacts: typescriptProvider.resolveRouteFacts,
+  resolveRouteMounts: typescriptProvider.resolveRouteMounts,
   mroStrategy: typescriptProvider.mroStrategy,
   typeConfig: typescriptConfig,
   exportChecker: tsExportChecker,

@@ -255,7 +255,9 @@ serve HEAD. An explicit HEAD takes priority unless a separate Express GET
 was registered earlier on the same router in the same block. An Express
 `route()` builder occupies one position and prefers its own HEAD handler.
 The resolver excludes proven server registrations from client calls even
-when a dynamic mount hides the route.
+when a dynamic mount hides the route. In Vue components, both kinds of
+calls use the original source rows, including when `<script setup>`
+appears before `<script>`.
 
 A literal can fill a `:name` or `{name}` segment when the request spells every
 static segment of the route. Each optional Express 4 parameter can be omitted

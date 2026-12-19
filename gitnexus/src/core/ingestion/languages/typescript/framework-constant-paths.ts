@@ -542,6 +542,7 @@ export function extractFrameworkRouteFacts(
   parsed: ParsedFile,
   lineOffset = 0,
   lexical: LexicalBindings = createLexicalBindings(parsed, lineOffset, tree.rootNode),
+  mapRow?: (row: number) => number,
 ): FrameworkRouteFacts {
   // Literal routes and non-registration Map reads pay no module scan.
   let constants: ModuleConstants | undefined;
@@ -558,5 +559,5 @@ export function extractFrameworkRouteFacts(
     const path = foldString(operands, expression, available);
     return path?.startsWith('/') ? frameworkPathsOf(path) : null;
   };
-  return collectFacts(tree, parsed, lineOffset, lexical, constantPaths, expressFiveRejects);
+  return collectFacts(tree, parsed, lineOffset, lexical, constantPaths, expressFiveRejects, mapRow);
 }

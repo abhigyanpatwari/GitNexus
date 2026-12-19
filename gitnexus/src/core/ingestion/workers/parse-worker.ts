@@ -3365,7 +3365,7 @@ const processFileGroupFiles = (
       try {
         const calls = provider.extractFetchWrapperCalls?.(tree, parsedFile, lineOffset);
         const reexports = provider.extractFetchWrapperReexports?.(tree, parsedFile, lineOffset);
-        const routeFacts = provider.extractRouteFacts?.(tree, parsedFile, lineOffset);
+        const routeFacts = provider.extractRouteFacts?.(tree, parsedFile, lineOffset, mapRow);
         // Every hook runs before anything is recorded: one that throws leaves
         // none of the file's facts behind.
         const urlConstants = provider.extractFetchUrlConstants?.(tree, parsedFile, lineOffset);

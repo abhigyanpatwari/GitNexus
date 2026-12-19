@@ -9,6 +9,60 @@ import {
 } from '../integration/resolvers/helpers.js';
 
 describe('framework receiver provenance through ingestion', () => {
+  it('distinguishes Vue registrations from same-line clients across reordered script blocks', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-vue-route-sites-'));
+    try {
+      fs.writeFileSync(
+        path.join(root, 'server.ts'),
+        `
+        import express from 'express';
+        export const app = express();
+        function handle() {}
+        app.head('/status', handle);
+        app.options('/settings', handle);
+        app.head('/ping', handle);
+        app.options('/check', handle);
+      `,
+      );
+      fs.writeFileSync(
+        path.join(root, 'Mixed.vue'),
+        `<script setup lang="ts">
+        router.options('/settings', handle); axios.options('/check');
+        app.head('/component', handle);
+        </script>
+        <template><main /></template>
+        <script lang="ts">
+        import express from 'express';
+        import axios from 'axios';
+        import { app } from './server';
+        const router = express.Router();
+        function handle() {}
+        router.head('/status', handle); axios.head('/ping');
+        app.use(process.env.MOUNT, router);
+        </script>`,
+      );
+      fs.writeFileSync(
+        path.join(root, 'Single.vue'),
+        `<template><main /></template>
+        <script lang="js">
+        import express from 'express';
+        const app = express();
+        app.head('/status', () => {});
+        </script>`,
+      );
+      const result = await runPipelineFromRepo(root, () => {});
+      const clients = getRelationships(result, 'FETCHES');
+      expect(clients).toHaveLength(2);
+      const request = (target: string) =>
+        clients.find((edge) => edge.sourceFilePath === 'Mixed.vue' && edge.rel.targetId === target);
+      expect(request('Route:HEAD /ping')?.rel.reason).toContain('|site:12:46:HEAD:');
+      expect(request('Route:OPTIONS /check')?.rel.reason).toContain('|site:2:51:OPTIONS:');
+      expect(getNodesByLabel(result, 'Route')).toContain('/component');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 60000);
+
   it('does not attribute a shadowing handler parameter to a global function', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-route-handler-shadow-'));
     try {

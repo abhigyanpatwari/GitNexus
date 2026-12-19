@@ -35,14 +35,15 @@ import {
   TRANSPARENT_EXPRESSION_TYPES,
   type LexicalBindings,
 } from '../../route-extractors/lexical-bindings.js';
-import type {
-  NestApplicationFacts,
-  NestGlobalPrefix,
-  NestModuleFacts,
-  NestPrefixExclusion,
-  NestUriVersioning,
-  NestVersion,
-  NestVersions,
+import {
+  UNREADABLE_NEST_VERSIONS,
+  type NestApplicationFacts,
+  type NestGlobalPrefix,
+  type NestModuleFacts,
+  type NestPrefixExclusion,
+  type NestUriVersioning,
+  type NestVersion,
+  type NestVersions,
 } from '../../route-extractors/nest-global-prefix.js';
 import type { NestBaseRef } from '../../route-extractors/nest-inherited-routes.js';
 
@@ -312,7 +313,7 @@ export function literalVersions(node: Node, isNeutral: (node: Node) => boolean):
   };
   const values = node.type === 'array' ? parts(node) : [node];
   const versions = values.map((value) => one(value));
-  return versions.every((v) => v !== undefined) ? versions : false;
+  return versions.every((v) => v !== undefined) ? versions : UNREADABLE_NEST_VERSIONS;
 }
 
 /** The kinds of `VersioningType`; only `URI` changes a URL. */

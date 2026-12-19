@@ -886,11 +886,13 @@ interface LanguageProviderConfig {
   ) => ExtractedDecoratorRoute[];
 
   /** JSON-safe provider-owned facts captured from the existing AST and lexical
-   * identities. Shared parsing transports these without interpreting them. */
+   * identities. For embedded sources, mapRow converts zero-based AST rows to
+   * file rows using the same mapping as client request sites. */
   readonly extractRouteFacts?: (
     tree: Parser.Tree,
     parsedFile: ParsedFile,
     lineOffset: number,
+    mapRow?: (row: number) => number,
   ) => unknown;
 
   /** Resolve project-wide provider facts before route winner selection. The

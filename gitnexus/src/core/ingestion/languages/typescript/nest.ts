@@ -106,9 +106,10 @@ import {
   type NestApplicationScope,
   type NestFileScope,
 } from './nest-application.js';
-import type {
-  NestDecoratorRoute,
-  NestVersions,
+import {
+  UNREADABLE_NEST_VERSIONS,
+  type NestDecoratorRoute,
+  type NestVersions,
 } from '../../route-extractors/nest-global-prefix.js';
 import { isDev } from '../../utils/env.js';
 import { logger } from '../../../logger.js';
@@ -529,7 +530,7 @@ function methodVersions(decorators: readonly Parser.SyntaxNode[]): NestVersions 
     const call = decorator.namedChild(0);
     if (call?.type !== 'call_expression') continue;
     if (!isNestVersion(call)) {
-      if (mayBeVersion(call)) return false;
+      if (mayBeVersion(call)) return UNREADABLE_NEST_VERSIONS;
       continue;
     }
     const first = call

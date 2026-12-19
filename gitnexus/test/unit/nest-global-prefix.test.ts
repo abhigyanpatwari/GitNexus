@@ -2217,6 +2217,23 @@ describe('NestJS URI versioning', () => {
       expect(served(sources)).toEqual(['GET /cats/x']);
     });
 
+    it('records an ambiguous decorator as an unreadable version before mounting', () => {
+      const file = 'cats.controller.ts';
+      const { tree } = parse(
+        file,
+        `import { Controller, Get } from '@nestjs/common';
+         import * as other from './other';
+         @Controller({ path: 'cats', version: '1' })
+         export class CatsController {
+           @other.Version('5') @Get('a') a() {}
+           @Get('b') b() {}
+         }`,
+      );
+      const [ambiguous, inherited] = extractNestRoutes(tree, file);
+      expect(ambiguous).toMatchObject({ handlerName: 'a', nestVersions: false });
+      expect(inherited).not.toHaveProperty('nestVersions');
+    });
+
     it.each([
       ['a handler version held in a constant', `@Version(V2) @Get('a') a() {}`, ['GET /cats/a']],
       [
