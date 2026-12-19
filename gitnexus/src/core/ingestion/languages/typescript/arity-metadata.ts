@@ -75,6 +75,15 @@ export function computeTsArityMetadata(
   fnNode: SyntaxNode,
   isOverloadSignature = false,
 ): TsArityMetadata {
+  // A class field has no overloads to narrow, and the function assigned to it may list
+  // fewer parameters than the field's written type or its JavaScript callers pass.
+  if (fnNode.parent?.parent?.type === 'class_body') {
+    return {
+      parameterCount: undefined,
+      requiredParameterCount: undefined,
+      parameterTypes: undefined,
+    };
+  }
   const params = typescriptMethodConfig.extractParameters?.(fnNode) ?? [];
 
   let hasRest = false;

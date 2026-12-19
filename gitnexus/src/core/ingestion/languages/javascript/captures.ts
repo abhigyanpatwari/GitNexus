@@ -72,6 +72,7 @@ import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
 import {
   findSelfOrAncestorOfType,
   findSelfOrAncestorOfTypes,
+  isClosureField,
   isStaticClassFieldBinding,
   synthesizeForOfMapTupleBindings,
   capturePropertyOwner,
@@ -1469,6 +1470,7 @@ export function emitJsScopeCaptures(
         );
       }
     }
+    if (isClosureField(groupedNodes['@declaration.property'])) continue;
     if (!synthesizeTsJsClassIdentity(grouped, groupedNodes)) continue;
     if (Object.keys(grouped).length === 0) continue;
 

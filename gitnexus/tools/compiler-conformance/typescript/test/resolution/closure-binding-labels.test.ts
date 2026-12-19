@@ -37,6 +37,15 @@ describe('closure bindings resolve in the remaining languages (#2693)', () => {
     expect(targets).toEqual(['Method:Box.ts:Box.handler']);
   });
 
+  it('TypeScript: a class-field arrow is called with the arity of its written type', async () => {
+    const targets = await callTargetsFor(
+      'Box.ts',
+      'export class Box {\n  handler: (x: number) => void = () => {};\n  caller() { this.handler(1); }\n}\n',
+    );
+
+    expect(targets).toEqual(['Method:Box.ts:Box.handler']);
+  });
+
   it('TypeScript: a generator EXPRESSION binding is a Function, like the other forms', async () => {
     // `function*` as an expression is its own grammar node, matched by none of
     // the closure-binding definition rules — so the binding emitted a `Const`
@@ -98,5 +107,35 @@ describe('a value binding is never aliased onto a same-named callable', () => {
     );
 
     expect(targets).toEqual(['Function:shadow.ts:other']);
+  });
+});
+
+describe('a closure-valued class field as a call SOURCE', () => {
+  it('TypeScript: calls in the field body belong to the field, not to the class', async () => {
+    const edges = await callEdgeIdsFor(
+      'form.ts',
+      'export function target(): void {}\n' +
+        'export class Form {\n' +
+        '  submit = async () => { target(); };\n' +
+        '  #cancel = function () { target(); };\n' +
+        '  reset =\n    () => {\n      target();\n    };\n' +
+        '}\n',
+    );
+
+    expect(edges).toEqual([
+      'rel:CALLS:Method:form.ts:Form.#cancel->Function:form.ts:target',
+      'rel:CALLS:Method:form.ts:Form.reset->Function:form.ts:target',
+      'rel:CALLS:Method:form.ts:Form.submit->Function:form.ts:target',
+    ]);
+  });
+
+  it('TypeScript: a call reaches the receiver class field, not a same-named one above it', async () => {
+    const targets = await callTargetsFor(
+      'save.ts',
+      'export class First {\n  save = () => 1;\n}\n' +
+        'export class Second {\n  save = () => 2;\n  run() { return this.save(); }\n}\n',
+    );
+
+    expect(targets).toEqual(['Method:save.ts:Second.save']);
   });
 });

@@ -10,6 +10,15 @@ describe('closure bindings resolve in the remaining languages (#2693)', () => {
     expect(targets).toEqual(['Method:C.js:C.handler']);
   });
 
+  it('JavaScript: a class-field arrow accepts arguments it does not list', async () => {
+    const targets = await callTargetsFor(
+      'C.js',
+      'export class C {\n  handler = () => 1;\n  caller(event) { return this.handler(event); }\n}\n',
+    );
+
+    expect(targets).toEqual(['Method:C.js:C.handler']);
+  });
+
   it('JavaScript: a `var` closure binding is a Function, like const/let', async () => {
     // `var` is a different grammar node than const/let, so it kept a Variable
     // label — and the CALLS edge that resolved through the declaration route
@@ -42,5 +51,18 @@ describe('a closure binding as a call SOURCE (#2699 part B)', () => {
     );
 
     expect(targets).toEqual(['rel:CALLS:Function:c.js:handler->Function:c.js:target']);
+  });
+
+  it('JavaScript: a class-field arrow IS the caller anchor', async () => {
+    const edges = await callEdgeIdsFor(
+      'C.js',
+      'export function target() {}\n' +
+        'export class C {\n  onClick = () => { target(); };\n  #load = async () => { target(); };\n}\n',
+    );
+
+    expect(edges).toEqual([
+      'rel:CALLS:Method:C.js:C.#load->Function:C.js:target',
+      'rel:CALLS:Method:C.js:C.onClick->Function:C.js:target',
+    ]);
   });
 });

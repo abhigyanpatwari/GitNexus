@@ -664,6 +664,13 @@ ${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@declarati
 (public_field_definition
   name: (private_property_identifier) @declaration.name) @declaration.property
 
+;; A field holding an arrow / function expression is also a callable, anchored
+;; on the INNER function so the calls in its body are owned by the field and
+;; not by the class (same anchor discipline as the \`pair\` rules above).
+(public_field_definition
+  name: [(property_identifier) (private_property_identifier)] @declaration.name
+  value: [(arrow_function) (function_expression)] @declaration.method)
+
 ;; Enum members: enum Color { Red, Green = 1, Blue }.
 ;; Bare members (no value): Red, Blue — property_identifier inside enum_body.
 ;; Members with value: Green = 1 — enum_assignment with name field.
