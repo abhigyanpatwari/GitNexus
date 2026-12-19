@@ -147,6 +147,13 @@ describe('goIsNamespaceMemberVisible follows the Go export rule', () => {
     expect(goIsNamespaceMemberVisible({ member: def('def:x', qualifiedName) })).toBe(expected);
   });
 
+  it.each(['Method', 'Property'] as const)(
+    'rejects a receiver %s even with an uppercase name',
+    (type) => {
+      expect(goIsNamespaceMemberVisible({ member: def('def:x', 'Open', type) })).toBe(false);
+    },
+  );
+
   it('does not refuse a declaration that carries no identifier to read', () => {
     expect(
       goIsNamespaceMemberVisible({

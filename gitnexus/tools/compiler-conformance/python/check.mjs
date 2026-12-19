@@ -7,6 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getNodeValue, parseTree } from 'jsonc-parser';
 import { compareCodeUnits } from '../compare.mjs';
+import { fixturesRoot } from '../fixture-projects.mjs';
+import { runFixtureOwnership, runNode } from '../test-runner.mjs';
 import { ordered } from './support/ordered.mjs';
 import {
   comparePythonReports,
@@ -14,8 +16,6 @@ import {
   verifyDriverCoverage,
 } from './python-comparison.mjs';
 
-const packageRoot = fileURLToPath(new URL('../../../', import.meta.url));
-const fixturesRoot = path.join(packageRoot, 'test', 'fixtures');
 const script = (name) => fileURLToPath(new URL(name, import.meta.url));
 const text = (value) => typeof value === 'string' && value.trim().length > 0;
 
@@ -100,10 +100,6 @@ export function checkInlinePythonProject(id, dir, pipeline) {
     writeFileSync(path.join(receipts, encodeURIComponent(id)), String(config.sites ?? 0));
 }
 
-function runNode(args, env = process.env) {
-  execFileSync(process.execPath, args, { cwd: packageRoot, stdio: 'inherit', env });
-}
-
 async function checkFixture([name, config], runPipelineFromRepo) {
   const dir = path.join(fixturesRoot, name);
   try {
@@ -125,8 +121,7 @@ function checkProductFixtures(entries) {
   const receipts = mkdtempSync(path.join(tmpdir(), 'gitnexus-python-receipts-'));
   try {
     runNode([script('./check-products.mjs')], {
-      ...process.env,
-      GITNEXUS_PYTHON_CONFORMANCE_RECEIPTS: receipts,
+      env: { ...process.env, GITNEXUS_PYTHON_CONFORMANCE_RECEIPTS: receipts },
     });
     const expected = entries.filter(([name]) => name.startsWith('inline/')).map(([name]) => name);
     const completed = ordered(readdirSync(receipts).map(decodeURIComponent));
@@ -139,7 +134,7 @@ function checkProductFixtures(entries) {
 
 async function main() {
   runNode(['--test', script('./python-report.test.mjs'), script('./fixture-ownership.test.mjs')]);
-  runNode([script('../check-fixture-ownership.mjs'), 'python']);
+  runFixtureOwnership(import.meta.url);
   const entries = fixtureEntries(manifest());
   const names = new Set(entries.map(([name]) => name));
   for (const dir of globSync('lang-resolution/python-*', { cwd: fixturesRoot })) {

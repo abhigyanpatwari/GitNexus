@@ -43,7 +43,7 @@ function conformanceFixture(file) {
   if (!file.startsWith('test/fixtures/')) return false;
   const project = file.slice('test/fixtures/'.length);
   return (
-    /^(?:cross-file-binding|lang-resolution)\/(?:ts|tsx|js|rs|py)-/.test(project) ||
+    /^(?:cross-file-binding|lang-resolution)\/(?:ts|tsx|js|rs|py|rb)-/.test(project) ||
     conformanceFixtureRoots.some((root) => project.startsWith(root))
   );
 }
