@@ -188,9 +188,9 @@ converging on the routes phase's `(method, url)` registry:
 | Filesystem convention | path → URL, no parsing | Next.js `app/`, Expo, PHP |
 | Single-file framework route | `isRouteFile` + worker extraction | Laravel `routes/*.php` |
 | Cross-file framework route | `discoverRootRouteFiles` + `extractRoutes` | Django `urlpatterns` |
-| AST-level route in a normal file | `extractDecoratorRoutes` | Spring, FastAPI, NestJS (`@Controller` + `@Get`/`@Post`/…, including the handlers a controller inherits from a base class declared in the same file; URLs are controller-relative at this step — a global prefix is joined across files, and URI versioning and `RouterModule` paths are not applied), **JS/TS dispatch guards and static data route tables** |
+| AST-level route in a normal file | `extractDecoratorRoutes` | Spring, FastAPI, NestJS (`@Controller` + `@Get`/`@Post`/…, including the handlers a controller inherits from a base class declared in the same file; URLs are controller-relative at this step — a global prefix and the URI version segment are joined across files, and `RouterModule` paths are not applied), **JS/TS dispatch guards and static data route tables** |
 | Cross-file AST route facts | `extractRouteFacts` + `resolveRouteFacts` | Express apps/routers and their mount paths; directly proven Hono registrations; the handlers a NestJS controller inherits from a base class imported from another file |
-| Cross-file mount of routes a file already emitted | `extractRouteFacts` + `resolveRouteMounts` | The global prefix of a NestJS application, joined to the controllers its root module reaches |
+| Cross-file mount of routes a file already emitted | `extractRouteFacts` + `resolveRouteMounts` | NestJS global prefix and URI versioning for controllers reachable from the root module |
 
 The AST-level route hook is the one whose name undersells it. A route is DECLARED by a
 decorator, but it can also be **inferred** from a raw `node:http` server's own
@@ -221,17 +221,52 @@ both receivers are proven Express instances, mounting a router joins the literal
 prefix to its registered paths before handler selection. Nested and repeated
 mounts, literal path arrays, and middleware arrays share this composition.
 
-A NestJS `app.setGlobalPrefix()` joins its literal prefix to the controllers
-reachable from the application's root `@Module()`. A direct prefix statement
-must follow the application binding and precede any startup or alternate exit.
-Method exclusions use the lexically bound `RequestMethod` import. URI versioning,
-`RouterModule` paths and prefixes with repeated slashes retain the controller-relative
-URL. A private array literal used only in spreads can enumerate module members.
+For a Spring handler declared on an interface, a controller's own class-level
+`@RequestMapping` takes precedence, including an explicit root mapping. The
+interface supplies the prefix only when the controller has no mapping.
+
+For NestJS, each literal controller path combines with each method path.
+`app.setGlobalPrefix()` and `app.enableVersioning()` apply to the controllers
+reachable from the application's root `@Module()`. Each call must follow
+the application binding and precede any startup or alternate exit. A private
+array literal used only in spreads can enumerate module members.
+
+URI versioning inserts `/v<version>` before the controller path, after any
+global prefix. Without a global prefix, the version is the first segment.
+The `prefix` option replaces the `v`. The handler's `@Version()` takes
+precedence over the controller's `version`, followed by the application's
+`defaultVersion`. An empty version list drops the route. `VERSION_NEUTRAL` adds
+no segment. Other versioning types leave URLs unchanged. Global prefix exclusions
+keep the version and use the lexically bound `RequestMethod` import. Unreadable
+versions, doubled slashes in a version segment or prefix, and `RouterModule`
+paths retain the controller-relative URL.
 If another application's membership is incomplete, a known mounted controller
 also keeps its relative URL. A request template with an omitted leading base can
-match a mounted route through its original path. A literal base supplies its
-actual path. Newly mounted consumer edges require a matching HTTP method from
-the request or its bound wrapper. Ordinary routes match requests by URL.
+match a mounted route through its original path. A served path hides that
+alias only for methods it accepts. A literal base supplies the full URL, so
+mounted routes and prefix exclusions compete on the same path. Newly mounted
+consumer edges require a matching method from the request or its bound wrapper.
+A bootstrap change can swap handlers without moving a URL. Incremental indexing
+compares the handler ID as well as the URL, verb and owning file.
+
+The `FETCHES` matcher filters by known method before ranking paths. A plain
+`fetch()` defaults to GET. Dynamic options can leave the method unknown, in
+which case ordinary routes match by URL. Spring and Express GET handlers can
+serve HEAD. An explicit HEAD takes priority unless a separate Express GET
+was registered earlier on the same router in the same sequence of statements.
+The matcher cannot infer order across conditional branches. An Express
+`route()` builder occupies one position and prefers its own HEAD handler.
+The resolver excludes proven server registrations from client calls even
+when it withholds the path or a dynamic mount hides it. In Vue components,
+both kinds of calls use the original source rows and columns, even when
+`<script setup>` appears first or two script blocks share a line.
+
+A literal can fill a `:name` or `{name}` segment when the request spells every
+static segment of the route. Each optional Express 4 parameter can be omitted
+independently, including between required segments. An exact path wins over
+an otherwise equal match with omissions. For HEAD, OPTIONS and requests whose
+paths differ from the matched pattern, `FETCHES` records the request site,
+verb and caller so HTTP contracts can identify the client.
 
 Express receiver facts reuse the existing AST and `ParsedFile` lexical identities.
 They follow explicit ESM/CommonJS imports and exports through the configured
@@ -369,7 +404,7 @@ definition or kind uses `statementsAt`, which lists each group of a module
 import as one statement edge, with its files from `importEdgeFiles` (`edgesAt`
 leaves groups out), and asks `importEdgeNamesFiles` rather than `targetFile`.
 A reader that follows these rules answers the same for both storage forms; the
-reader-parity harness (`test/integration/resolvers/import-reader-parity.test.ts`)
+reader-parity harness (`tools/compiler-conformance/swift/test/resolution/import-reader-parity.test.ts`)
 checks the scope-resolution readers over both, and
 `test/unit/rename-swift-module-import.test.ts` checks semantic rename, because
 a wrong answer need not show in the graph.
@@ -570,6 +605,8 @@ Single interface a language implements to plug into the pipeline. Contract fully
 | `propagatesReturnTypesAcrossImports?`                   | Opt out of cross-file return-type propagation (default on)                                                                                                                                                                                                      |
 | `fieldFallbackOnMethodLookup?`                          | Statically-typed languages turn this OFF — the heuristic over-connects (default on)                                                                                                                                                                             |
 | `elementTypeOf?`                                        | `(containerType, via: {kind:'index'} \| {kind:'accessor',name}) → elementType \| undefined` — element type of a container, reached by subscript (`repos[0]`) or by a property-style collection view (`data.Values`). ONE hook for both routes (it replaced the split `unwrapCollectionAccessor` / `unwrapCollectionElement`, where implementing one silently answered nothing for the other). Consulted only where the source actually performed the access — never as a general type-name normalizer |
+| `indexedTypeName?`                                      | `(containerType) → typeName \| undefined` — the type a container spelling names (`Array<User>` → `Array`), so an index step first checks whether the program declares that type itself (#4461). If the name binds in scope (a nested type only from inside its owner), or exactly one type declared under that name is one the language's `isGlobalNameFallbackPlausible` lets the file see, the element is that type's subscript return type or nothing; several visible declarations decline; the spelling is read only when none is visible. `undefined` for sugar no declaration can take over (`[User]`). Default off: every index reads the spelling |
+| `subscriptMemberName?`                                  | Member name under which the provider records instance subscripts that accept one unlabeled operand. The receiver walker gathers declarations on the owner and its ancestors, asks `resolveReceiverMember` about applicability at the index, and resolves result types in each declaration’s scope. An ambiguous call or an unproven result leaves the receiver unresolved. |
 | `unionMembersOf?` | `(typeSpelling, context) → { arms, acceptsMember } \| undefined`. The provider resolves class alternatives at the annotation and checks that the call can enter the selected method. The receiver pass binds a call only when the known method order on every arm reaches that declaration. Reads and writes use their usual resolution. Default off. |
 | `stripTypePreservingDecoration?`                        | `(typeName) → strippedName \| undefined` — strip ONE layer of TYPE-PRESERVING decoration (pointer, reference, `const`, nullable, borrow, sigil) so a receiver declared `*Host` still finds the `Host` binding (#2766). Never a container: unwrapping `Repo[]` here would fold `repos.find(x)` to `Repo.find` — that is `elementTypeOf`'s job, and only after a real subscript. Consulted only after every undecorated lookup fails, and only by receiver-chain base/step resolution — default off |
 | `qualifiedTypeLookupSpelling?`                          | `(typeRef, scopes?) → 'pkg.Type' \| null \| undefined` — the namespace-qualified spelling of a declared type whose qualifier capture cut from `rawName` (`*models.User` stored as `User`), recovered from `declaredSpelling`. Receiver typing tries it first, grounded on the qualifier's import (no unique-name guess). A failed written-qualified lookup stops instead of falling back to a bare type name. The optional scope indexes also let a provider expand a visible namespace alias; `null` refuses the written lookup and its fallback. The binding is not rewritten — default off |

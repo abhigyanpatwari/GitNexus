@@ -17,6 +17,7 @@
  * generalization plan.
  */
 
+import { skipsReferenceSite } from '../reference-site-skip.js';
 import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
 import type {
   DefId,
@@ -34,7 +35,11 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
-import type { ScopeResolver, UnqualifiedCallResolution } from '../contract/scope-resolver.js';
+import type {
+  QualifiedConstructorResult,
+  ScopeResolver,
+  UnqualifiedCallResolution,
+} from '../contract/scope-resolver.js';
 import {
   callSuppressionIdentities,
   providerCallOutcome,
@@ -53,6 +58,7 @@ import type { CalleeIdSink } from '../graph-bridge/callee-id-sink.js';
 import {
   sourceBindingForDefinition,
   type SourceBindingRecorder,
+  type SourceBindingResolution,
 } from '../source-binding-resolution.js';
 import {
   lookupNameClaim,
@@ -66,10 +72,11 @@ import {
   type CallableBindingCandidate,
 } from '../scope/walkers.js';
 import {
-  isOverloadAmbiguousAfterNormalization,
   narrowOverloads,
   narrowOverloadCandidatesOrUnknown,
+  suppressionReasonForOverload,
   type ConversionRankFn,
+  type OverloadNarrowingHookCtx,
 } from './overload-narrowing.js';
 
 export interface PublishedFreeCallSite {
@@ -77,6 +84,58 @@ export interface PublishedFreeCallSite {
   readonly range: ReferenceSite['atRange'];
   readonly callerId: string;
   readonly targetId: string;
+}
+
+/** Undefined keeps the selected function. Null means the provider ruled it out
+ * and no unique enclosing function applies. A replacement keeps its source claim. */
+export function applicableFunctionFallback(
+  selected: SymbolDefinition | undefined,
+  site: ReferenceSite,
+  parsed: ParsedFile,
+  claim: NameClaimResult,
+  scopes: ScopeResolutionIndexes,
+  hooks: OverloadNarrowingHookCtx,
+) {
+  if (!selected || hooks.providerArity?.(selected) !== 'incompatible') return;
+  if (selected.filePath !== parsed.filePath) return null;
+  // An enclosing declaration is a new candidate. A proven mismatch cannot
+  // fall back to its arity alone, even when there is no other overload.
+  const fallbackHooks = { ...hooks, incompatibleConversionsAreFinal: true };
+  const narrow = (bindings: NameClaimResult['bindings']) => {
+    const byId = new Map(bindings.map(({ def }) => [def.nodeId, def]));
+    const { candidates, unresolved } = narrowOverloads(
+      [...byId.values()],
+      site.arity,
+      site.argumentTypes,
+      fallbackHooks,
+    );
+    if (unresolved) return null;
+    if (candidates.length === 0) return;
+    return candidates.length === 1 ? { candidates, claim } : null;
+  };
+  const lookup = { position: site.atRange, purpose: 'value' as const, callee: true };
+  const visited = new Set<ScopeId>();
+  while (claim.scope?.parent && claim.scope.id !== parsed.moduleScope) {
+    if (visited.has(claim.scope.id)) return null;
+    visited.add(claim.scope.id);
+    claim = lookupNameClaim(claim.scope.parent, site.name, scopes, lookup);
+    if (claim.status !== 'resolved' || !claim.scope) return null;
+    // The finalized module bucket also contains nested declarations.
+    const lexical = new Set(claim.scope.bindings.get(site.name)?.map(({ def }) => def.nodeId));
+    const bindings = claim.bindings.filter(
+      (ref) => ref.origin !== 'local' || lexical.has(ref.def.nodeId),
+    );
+    if (bindings.some(({ def }) => def.type !== 'Function')) return null;
+    const match = narrow(bindings);
+    if (match !== undefined) return match;
+  }
+  if (claim.scope?.id !== parsed.moduleScope) return null;
+  const siblings = scopes.bindingAugmentations.get(parsed.moduleScope)?.get(site.name) ?? [];
+  return (
+    narrow(
+      siblings.filter(({ origin, def }) => origin === 'namespace' && def.type === 'Function'),
+    ) ?? null
+  );
 }
 
 export function emitFreeCallFallback(
@@ -92,6 +151,7 @@ export function emitFreeCallFallback(
   workspaceIndex: WorkspaceResolutionIndex,
   options: {
     readonly allowGlobalFallback?: boolean;
+    readonly crossFileFunctionArity?: ScopeResolver['arityCompatibility'];
     /** Language whose pass this is, carried onto the fallback outcome records
      *  so the analyze summary can report guesses/refusals PER LANGUAGE. A
      *  repo-wide total hides which language's rules are the loose ones. */
@@ -121,6 +181,8 @@ export function emitFreeCallFallback(
     readonly isNamespaceMemberVisible?: ScopeResolver['isNamespaceMemberVisible'];
     readonly invocationRejection?: ScopeResolver['invocationRejection'];
     readonly resolveOrdinaryCallables?: ScopeResolver['resolveOrdinaryCallables'];
+    readonly selectMostConstrained?: ScopeResolver['selectMostConstrained'];
+    readonly collapseCallableRedeclarations?: ScopeResolver['collapseCallableRedeclarations'];
     readonly resolveAdlCandidates?: (
       site: {
         readonly name: string;
@@ -316,7 +378,7 @@ export function emitFreeCallFallback(
     for (const site of parsed.referenceSites) {
       if (site.kind !== 'call') continue;
       if (site.explicitReceiver !== undefined) continue;
-      if (options.skipSites?.has(siteKey(parsed.filePath, site)) === true) continue;
+      if (skipsReferenceSite(options.skipSites, siteKey(parsed.filePath, site), site)) continue;
       options.recordSourceBinding?.(site, {
         status: 'unresolved',
         targetDefIds: [],
@@ -327,7 +389,7 @@ export function emitFreeCallFallback(
         purpose: 'value' as const,
         callee: true,
       };
-      const nameClaim = lookupNameClaim(site.inScope, site.name, scopes, lookupOptions);
+      let nameClaim = lookupNameClaim(site.inScope, site.name, scopes, lookupOptions);
       const strictClaim = hasExplicitNameClaim(nameClaim, site.name);
       const qualifier =
         site.callForm === 'constructor' ? site.rawQualifiedName?.split(/[.:]/, 1)[0] : undefined;
@@ -368,18 +430,27 @@ export function emitFreeCallFallback(
         site.rawQualifiedName !== undefined
           ? options.resolveQualifiedFreeCall(site, parsed, scopes, workspaceIndex, allFilePaths())
           : undefined;
-      const constructorTypes =
-        site.callForm === 'constructor' && site.rawQualifiedName !== undefined
+      const constructorLookup =
+        site.callForm === 'constructor'
           ? options.resolveQualifiedConstructor?.({
               callerParsed: parsed,
               callerScope: site.inScope,
+              call: {
+                site,
+                scopes,
+                constructorsOf: (owner) => explicitConstructors(owner, workspaceIndex, scopes),
+              },
               workspaceParsedFiles: parsedFiles,
-              rawQualifiedName: site.rawQualifiedName,
+              rawQualifiedName: site.rawQualifiedName ?? site.name,
               resolutionConfig: options.resolutionConfig,
             })
           : undefined;
       // The first selected type drives the usual construction path below; the others, bound by
       // other compilations of the same file, each get their own edge.
+      const decision =
+        constructorLookup && 'resolution' in constructorLookup ? constructorLookup : undefined;
+      const constructorTypes =
+        constructorLookup && !('resolution' in constructorLookup) ? constructorLookup : undefined;
       const constructorOwners = constructorTypes?.[0];
       if (constructorTypes?.length === 0) {
         options.recordSourceBinding?.(site, {
@@ -390,7 +461,12 @@ export function emitFreeCallFallback(
         handledSites.add(siteKey(parsed.filePath, site));
         continue;
       }
-      if (blocksCall && qualifiedFnDef === undefined && constructorOwners === undefined) {
+      if (
+        blocksCall &&
+        !decision &&
+        qualifiedFnDef === undefined &&
+        constructorOwners === undefined
+      ) {
         options.recordSourceBinding?.(site, {
           status: 'blocked',
           targetDefIds: [],
@@ -453,7 +529,10 @@ export function emitFreeCallFallback(
       let globalFallbackVetoTarget: SymbolDefinition | undefined;
       let invisibleConstructor = false;
       let resolution: UnqualifiedCallResolution | undefined;
-      if (site.callForm === 'constructor') {
+      if (decision) {
+        // The common provider branch assigns the selected constructor to fnDef for CALLS emission.
+        resolution = decision.resolution;
+      } else if (site.callForm === 'constructor') {
         // `ns.Type{}` names its type through a namespace import: a type the
         // language will not let that qualifier reach is not found, rather than
         // rediscovered below by its simple name (`namespaceMemberVisible`).
@@ -562,14 +641,13 @@ export function emitFreeCallFallback(
                     explicitConstructors(owner, workspaceIndex, scopes),
                   )
                 : explicitConstructors(classDef, workspaceIndex, scopes);
-            if (constructors.length > 0)
-              resolution = options.resolveConstructorCall?.(
-                classDef,
-                constructors,
-                site,
-                scopes,
-                model,
-              );
+            resolution = options.resolveConstructorCall?.(
+              classDef,
+              constructors,
+              site,
+              scopes,
+              model,
+            );
             if (!resolution) fnDef = pickConstructorOrClass(classDef, constructors, site.arity);
           }
         }
@@ -673,7 +751,6 @@ export function emitFreeCallFallback(
               scopes,
               lookupOptions,
             );
-            fnDef = sourceCandidates[0];
           } else {
             eligibleBindingCandidates = bindingCandidates.filter((candidate) => {
               const def = candidate.def;
@@ -690,9 +767,8 @@ export function emitFreeCallFallback(
               );
               return ownerReachable || staticallyImported;
             });
-            fnDef = eligibleBindingCandidates[0]?.def;
             sourceCandidates = eligibleBindingCandidates.map((candidate) => candidate.def);
-            if (fnDef === undefined && bindingCandidates.length > 0) {
+            if (sourceCandidates.length === 0 && bindingCandidates.length > 0) {
               recordSuppressed({
                 recordSourceBinding: options.recordSourceBinding,
                 site,
@@ -705,6 +781,14 @@ export function emitFreeCallFallback(
               });
             }
           }
+          const arityCompatibility = options.crossFileFunctionArity;
+          // A local function takes precedence over imports only when the
+          // provider can bind the call or has insufficient arity evidence.
+          const functionArity =
+            arityCompatibility &&
+            ((definition: SymbolDefinition) =>
+              definition.type === 'Function' ? arityCompatibility(site, definition) : undefined);
+          fnDef = sourceCandidates[0];
           if (
             fnDef !== undefined &&
             options.isBuiltInName?.(site.name) === true &&
@@ -739,34 +823,37 @@ export function emitFreeCallFallback(
             // stopped resolving (verified via a scratch probe fixture).
             fnDef = undefined;
           }
+          // Enclosing and imported functions must satisfy the same conversions
+          // and constraints as the original lexical overloads.
+          const functionHooks: OverloadNarrowingHookCtx = {
+            providerArity: functionArity,
+            argumentTypeClasses: site.argumentTypeClasses,
+            conversionRankFn: options.conversionRankFn,
+            conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
+            constraintCompatibility: options.constraintCompatibility,
+          };
           if (
             fnDef !== undefined &&
             (options.conversionRankFn !== undefined || bindingCandidates !== undefined)
           ) {
-            const allCallables =
-              eligibleBindingCandidates === undefined
-                ? findAllCallableBindingsInScope(site.inScope, site.name, scopes, lookupOptions)
-                : eligibleBindingCandidates.map((candidate) => candidate.def);
+            const allCallables = sourceCandidates;
             if (allCallables.length > 1) {
               const { candidates: narrowed, unresolved } = narrowOverloads(
                 allCallables,
                 site.arity,
                 site.argumentTypes,
-                {
-                  argumentTypeClasses: site.argumentTypeClasses,
-                  conversionRankFn: options.conversionRankFn,
-                  conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
-                  constraintCompatibility: options.constraintCompatibility,
-                },
+                functionHooks,
               );
               if (!unresolved && narrowed.length === 1) {
                 fnDef = narrowed[0];
                 sourceCandidates = narrowed;
               } else if (
                 unresolved ||
-                (narrowed.length > 1 && narrowed.every((d) => d.filePath === narrowed[0]!.filePath))
+                (narrowed.length > 1 &&
+                  (narrowed.every((d) => d.filePath === narrowed[0]!.filePath) ||
+                    functionArity?.(fnDef) === 'incompatible'))
               ) {
-                // Cross-file shadowing keeps the first match only for known ranks.
+                // A rejected lexical candidate cannot break a tie across files.
                 recordSuppressed({
                   recordSourceBinding: options.recordSourceBinding,
                   site,
@@ -789,6 +876,21 @@ export function emitFreeCallFallback(
               if (narrowed.length === 0) sourceCandidates = [];
             }
           }
+          const alternative =
+            functionArity &&
+            applicableFunctionFallback(fnDef, site, parsed, nameClaim, scopes, functionHooks);
+          if (fnDef && alternative === null) {
+            options.recordSourceBinding?.(site, {
+              status: 'unresolved',
+              targetDefIds: [fnDef.nodeId],
+              basis: 'free-call-incompatible',
+            });
+            handledSites.add(siteKey(parsed.filePath, site));
+            continue;
+          }
+          nameClaim = alternative?.claim ?? nameClaim;
+          fnDef = alternative?.candidates[0] ?? fnDef;
+          sourceCandidates = alternative?.candidates ?? sourceCandidates;
         } else {
           // The provider owns declaration normalization and lexical barriers
           // for its argument-dependent candidate tier.
@@ -839,6 +941,7 @@ export function emitFreeCallFallback(
               seenIds.add(def.nodeId);
               return true;
             });
+            lookup = options.collapseCallableRedeclarations?.(lookup, scopes) ?? lookup;
           }
           const canNarrow =
             hasAdl ||
@@ -848,7 +951,7 @@ export function emitFreeCallFallback(
             fnDef = ordinary[0];
             sourceCandidates = ordinary;
           } else {
-            const { candidates: narrowed, unresolved } = narrowOverloads(
+            const { candidates, unresolved } = narrowOverloads(
               lookup,
               site.arity,
               site.argumentTypes,
@@ -860,6 +963,11 @@ export function emitFreeCallFallback(
                 constraintCompatibility: options.constraintCompatibility,
               },
             );
+            const preferred =
+              !unresolved && candidates.length > 1
+                ? options.selectMostConstrained?.(candidates, site)
+                : undefined;
+            const narrowed = preferred && candidates.includes(preferred) ? [preferred] : candidates;
             if (unresolved || narrowed.length !== 1) {
               recordSuppressed({
                 recordSourceBinding: options.recordSourceBinding,
@@ -1043,13 +1151,18 @@ export function emitFreeCallFallback(
       }
       // Observe the source declaration BEFORE constructor retargeting, caller
       // mapping and edge collapse can discard or change its identity.
-      if (resolution?.kind === 'implementation') {
-        options.recordSourceBinding?.(site, {
-          status: 'unresolved',
-          targetDefIds: resolution.candidateIds,
-          basis: 'overload-unknown',
-        });
-      } else if (options.recordSourceBinding !== undefined) {
+      if (
+        options.recordSourceBinding !== undefined &&
+        !recordProviderCallBinding(
+          options.recordSourceBinding,
+          site,
+          resolution,
+          constructorLookup,
+          fnDef,
+          scopes,
+          nameClaim,
+        )
+      ) {
         const sourceDef = writtenDefinition ?? fnDef;
         const candidateIds = [
           ...new Set(sourceCandidates?.map((candidate) => candidate.nodeId) ?? [sourceDef.nodeId]),
@@ -1119,11 +1232,14 @@ export function emitFreeCallFallback(
           ),
         );
       }
-      const extraTargets = (constructorTypes?.slice(1) ?? []).flatMap((group) => {
-        const picked = constructionTargetOf(group, options, site, scopes, model, workspaceIndex);
-        return picked === undefined ? [] : [picked];
-      });
-      for (const target of new Set([fnDef, ...extraTargets])) {
+      const extraTargets =
+        decision?.additionalTargets ??
+        (constructorTypes?.slice(1) ?? []).flatMap((group) => {
+          const picked = constructionTargetOf(group, options, site, scopes, model, workspaceIndex);
+          return picked === undefined ? [] : [picked];
+        });
+      const selectedCallTargets = new Set([fnDef, ...extraTargets]);
+      for (const target of selectedCallTargets) {
         const tgtGraphId = resolveDefGraphId(target.filePath, target, nodeLookup);
         if (
           tgtGraphId === undefined ||
@@ -1248,6 +1364,51 @@ export function constructionSiteReason(
     : base;
 }
 
+/** A provider can distinguish an executable target from the declaration the caller wrote. */
+function recordProviderCallBinding(
+  record: SourceBindingRecorder,
+  site: ReferenceSite,
+  resolution: UnqualifiedCallResolution | undefined,
+  construction: QualifiedConstructorResult | undefined,
+  selected: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+  claim: NameClaimResult,
+): boolean {
+  if (resolution?.kind === 'implementation') {
+    record(site, {
+      status: 'unresolved',
+      targetDefIds: resolution.candidateIds,
+      basis: 'overload-unknown',
+    });
+    return true;
+  }
+  if (!construction) return false;
+  // The name denotes the type in each compilation. CALLS keeps the selected constructors.
+  const targets =
+    'resolution' in construction
+      ? [selected, ...(construction.additionalTargets ?? [])]
+      : construction.flatMap((parts) => parts.slice(0, 1));
+  record(site, constructionBinding(targets, scopes, claim));
+  return true;
+}
+
+function constructionBinding(
+  targets: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+  claim: NameClaimResult,
+): SourceBindingResolution {
+  const types = new Map<string, SymbolDefinition>();
+  for (const target of targets) {
+    const type = target.type === 'Constructor' ? scopes.defs.get(target.ownerId ?? '') : target;
+    if (!type) return { status: 'unresolved', targetDefIds: [], basis: 'construction' };
+    types.set(type.nodeId, type);
+  }
+  const [type] = types.values();
+  if (types.size === 1)
+    return sourceBindingForDefinition(type, 'construction', claim.bindings, claim.scope?.id);
+  return { status: 'ambiguous', targetDefIds: [...types.keys()], basis: 'construction' };
+}
+
 /** The distinct class-like definitions among a name claim's bindings. */
 function classBindingsOf(bindings: NameClaimResult['bindings']): SymbolDefinition[] {
   return [
@@ -1271,30 +1432,6 @@ function siteKey(
   },
 ): string {
   return `${filePath}:${site.atRange.startLine}:${site.atRange.startCol}`;
-}
-
-function suppressionReasonForOverload(
-  candidates: readonly SymbolDefinition[],
-  arity: number | undefined,
-  ctx: {
-    readonly unresolved: boolean;
-    readonly conversionRankFn?: ConversionRankFn;
-    readonly argumentTypes?: readonly string[];
-  },
-): ResolutionSuppressionReason {
-  if (ctx.unresolved) return 'overload-unknown';
-  if (!candidates.length) return 'overload-inapplicable';
-  if (isOverloadAmbiguousAfterNormalization(candidates, arity)) {
-    return 'overload-ambiguous-normalization';
-  }
-  if (
-    ctx.conversionRankFn !== undefined &&
-    ctx.argumentTypes !== undefined &&
-    ctx.argumentTypes.length > 0
-  ) {
-    return 'conversion-rank-tied';
-  }
-  return 'overload-ambiguous';
 }
 
 function recordSuppressedOutcome(
@@ -1580,10 +1717,7 @@ function constructionTargetOf(
   const constructors = group.flatMap((owner) =>
     explicitConstructors(owner, workspaceIndex, scopes),
   );
-  const resolution =
-    constructors.length > 0
-      ? options.resolveConstructorCall?.(classDef, constructors, site, scopes, model)
-      : undefined;
+  const resolution = options.resolveConstructorCall?.(classDef, constructors, site, scopes, model);
   if (resolution === undefined) return pickConstructorOrClass(classDef, constructors, site.arity);
   return resolution.kind === 'resolved' ? resolution.definition : undefined;
 }

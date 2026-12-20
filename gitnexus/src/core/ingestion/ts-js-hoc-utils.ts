@@ -204,13 +204,17 @@ export const DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE =
  */
 export const TS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
   ['parenthesized_expression'],
-  ...['as_expression', 'satisfies_expression', 'non_null_expression'].flatMap((assertion) => [
+  ...['as_expression', 'satisfies_expression', 'non_null_expression'].flatMap(assertionChains),
+];
+
+export function assertionChains(assertion: string) {
+  return [
     [assertion],
     [assertion, 'parenthesized_expression'],
     ['parenthesized_expression', assertion],
     ['parenthesized_expression', assertion, 'parenthesized_expression'],
-  ]),
-];
+  ];
+}
 export const JS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
   ['parenthesized_expression'],
 ];

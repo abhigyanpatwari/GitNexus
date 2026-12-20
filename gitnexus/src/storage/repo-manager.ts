@@ -21,6 +21,7 @@ import path from 'path';
 import {
   getGitRoot,
   getInferredRepoName,
+  hasGitDir,
   resolveRepoIdentityRoot,
   stripUrlCredentials,
 } from './git.js';
@@ -1667,6 +1668,18 @@ export class RegistryAmbiguousTargetError extends Error {
   }
 }
 
+function registrationCommand(repoPath: string): string {
+  // Match analyze's check for a checkout, including linked worktrees.
+  const command = hasGitDir(repoPath) ? 'gitnexus index' : 'gitnexus index --allow-non-git';
+  // Avoid shell expansion. A backslash is a literal filename character on
+  // POSIX, where it can escape the closing quote, and a separator on Windows.
+  if (/["$`!%\r\n]/.test(repoPath)) {
+    return `"${command}" with the repository path quoted for your shell`;
+  }
+  const target = path.sep === '/' ? repoPath.replaceAll('\\', '\\\\') : repoPath;
+  return `${command} "${target}"`;
+}
+
 /**
  * Thrown by {@link assertAnalysisFinalized} when a successful `analyze`
  * run did not actually persist the index metadata file or did not register
@@ -1694,12 +1707,19 @@ export class AnalysisNotFinalizedError extends Error {
       missing === 'meta'
         ? `${INDEX_METADATA_FILE} was not written to ${path.join(storagePath, INDEX_METADATA_FILE)}`
         : `registry entry for ${repoPath} was not added to ${registryPath}`;
-    super(
-      `Analysis did not finalize for ${repoPath}: ${detail}. ` +
-        `The on-disk index is incomplete and was not registered. ` +
-        `Re-run "gitnexus analyze" — if the problem persists, inspect ` +
-        `${storagePath} for a stale lbug.wal that signals an aborted write.`,
-    );
+    // With the metadata on disk, running the same command again on this
+    // checkout takes the up-to-date fast path, which does not register
+    // (run-analyze, #2264), and fails here again. `gitnexus index` registers the
+    // index as it is (read-only storage included); --force rebuilds it.
+    const remedy =
+      missing === 'meta'
+        ? `The on-disk index is incomplete and was not registered. ` +
+          `Re-run "gitnexus analyze" — if the problem persists, inspect ` +
+          `${storagePath} for a stale lbug.wal that signals an aborted write.`
+        : `The index metadata was written, but a normal retry will not register it. ` +
+          `Run ${registrationCommand(repoPath)} to register the existing index. ` +
+          `To rebuild it, repeat the original analyze command with --force.`;
+    super(`Analysis did not finalize for ${repoPath}: ${detail}. ${remedy}`);
     this.name = 'AnalysisNotFinalizedError';
   }
 }

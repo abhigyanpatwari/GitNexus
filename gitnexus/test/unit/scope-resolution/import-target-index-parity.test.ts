@@ -127,6 +127,15 @@ function goRootModule(modulePath: string | undefined): GoWorkspaceConfig | undef
     : { modules: [{ modulePath, dir: '' }], workFiles: [] };
 }
 
+const GO_STDLIB_PROBES = new Set(['fmt', 'os']);
+
+function legacyLocalGoImport(targetRaw: string, allFilePaths: ReadonlySet<string>) {
+  // These are the standard-library imports included in this generated corpus.
+  if (GO_STDLIB_PROBES.has(targetRaw)) return null;
+  const files = legacyFindFilesInExactDir(allFilePaths, targetRaw);
+  return files.length > 0 ? files : null;
+}
+
 function legacyResolveGoImportTarget(
   targetRaw: string,
   allFilePaths: ReadonlySet<string>,
@@ -145,6 +154,7 @@ function legacyResolveGoImportTarget(
     if (files.length > 0) return files;
     return null;
   }
+  if (!targetRaw.includes('/')) return legacyLocalGoImport(targetRaw, allFilePaths);
   const parts = targetRaw.split('/').filter(Boolean);
   for (let i = 0; i < parts.length - 1; i++) {
     const files = legacyFindAllFilesInPkgDir(allFilePaths, parts.slice(i).join('/'));

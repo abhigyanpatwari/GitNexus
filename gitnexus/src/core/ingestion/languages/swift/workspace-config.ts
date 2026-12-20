@@ -30,6 +30,7 @@ import {
 } from '../../language-config.js';
 import { swiftC99ModuleName } from './target-grouping.js';
 import { parseXcodeProject } from './xcode-project.js';
+import { keyedSettings } from '../resolution-settings.js';
 
 /** Bounds for the workspace walk, same as the Zig one. */
 const SWIFT_SCAN_MAX_DIRS = 20_000;
@@ -69,10 +70,13 @@ export async function loadSwiftWorkspaceConfig(
       const sources = filter?.sources?.map((rel) => rebase(dir, rel));
       const excluded = filter?.exclude?.map((rel) => rebase(dir, rel));
       modules.push({
-        key: dir === '' ? '.' : dir,
+        key: dir || '.',
         name: swiftC99ModuleName(name),
         dir,
         importable,
+        ...(config.origin === 'package.swift' && declared.has(name)
+          ? { packageRoot: packageDir || '.' }
+          : {}),
         ...(sources !== undefined ? { sources: sources.filter(isPath) } : {}),
         ...(excluded !== undefined ? { excluded: excluded.filter(isPath) } : {}),
       });
@@ -117,6 +121,15 @@ export async function loadSwiftWorkspaceConfig(
     modules,
     moduleNamesComplete: complete,
   };
+}
+
+/** Include explicit target membership and Xcode filters, not just the root package. */
+export function* swiftResolutionSettings(config: SwiftPackageConfig) {
+  yield [config.origin, config.moduleNamesComplete];
+  yield* keyedSettings('target', config.targets);
+  yield* keyedSettings('declared', config.declaredTargets);
+  yield* keyedSettings('filter', config.targetFilters);
+  yield* config.modules ?? [];
 }
 
 /**

@@ -1,8 +1,13 @@
+import { registerRustIndexDeclarations } from './index-implementations.js';
 import type { ParsedFile, Scope, TypeRef } from 'gitnexus-shared';
 import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
-import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import {
+  registerRustIndexImports,
+  rustElementType,
+  rustIndexValidationElementType,
+} from './index-operand.js';
 import { rustProvider } from '../rust.js';
 import {
   rustArityCompatibility,
@@ -15,12 +20,18 @@ import {
   rustWildcardItems,
   rustWildcardNames,
 } from './index.js';
-import { populateRustOwners, populateRustWorkspaceOwners } from './method-owners.js';
+import {
+  populateRustOwners,
+  populateRustWorkspaceOwners,
+  rustTypePathLookup,
+} from './method-owners.js';
+import { resolveRustMacroArguments, rustMacroReceiverCall } from './macro-references.js';
 import { populateRustMacroScopes } from './macro-scope.js';
 import {
   prepareRustQualifiedCalls,
   resolveRustQualifiedCallee,
   resolveRustQualifiedFreeCall,
+  rustTraitCallRejection,
 } from './qualified-call.js';
 import { populateRustRangeBindings } from './range-binding.js';
 import {
@@ -222,6 +233,9 @@ export const rustScopeResolver: ScopeResolver = {
   resolveQualifiedFreeCall: (site, callerParsed, scopes, workspaceIndex, allFilePaths) =>
     resolveRustQualifiedFreeCall(site, callerParsed, scopes, workspaceIndex, allFilePaths),
 
+  invocationRejection: (_definition, site, _filePath, scopes) =>
+    rustTraitCallRejection(site, scopes),
+
   resolveQualifiedCallee: resolveRustQualifiedCallee,
 
   // A qualified initializer may name either a module factory or an associated
@@ -230,9 +244,11 @@ export const rustScopeResolver: ScopeResolver = {
   // The owner was found as a type, so it is read as one: a fn of its name is
   // another namespace.
   populateNamespaceSiblings: (parsedFiles, scopes, { resolutionConfig }) => {
-    prepareRustQualifiedCalls(parsedFiles, scopes, resolutionConfig);
+    const workspace = prepareRustQualifiedCalls(parsedFiles, scopes, resolutionConfig);
+    registerRustIndexDeclarations(parsedFiles, scopes, rustTypePathLookup(workspace));
     populateRustMacroScopes(parsedFiles, scopes, resolutionConfig);
     for (const parsed of parsedFiles) {
+      registerRustIndexImports(parsed, scopes);
       for (const scope of parsed.scopes) restoreConstructorTypes(scope, scopes);
     }
   },
@@ -244,6 +260,8 @@ export const rustScopeResolver: ScopeResolver = {
 
   populateOwners: (parsed: ParsedFile) => populateRustOwners(parsed),
   populateWorkspaceOwners: populateRustWorkspaceOwners,
+  resolveDependentReferences: resolveRustMacroArguments,
+  receiverCallSite: rustMacroReceiverCall,
 
   isSuperReceiver: () => false,
 
@@ -255,7 +273,8 @@ export const rustScopeResolver: ScopeResolver = {
   // saw it. Returning `undefined` is the answer "not a container" and makes the
   // index step decline rather than fold onto the receiver's own class — an
   // `Index`-impl type would otherwise take its own members as the element's.
-  elementTypeOf: indexOnlyElementType,
+  elementTypeOf: rustElementType,
+  indexValidationElementType: rustIndexValidationElementType,
 
   populateRangeBindings: populateRustRangeBindings,
 

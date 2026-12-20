@@ -314,6 +314,10 @@ changed_symbols: [validateUser, AuthService, ...]
 affected_processes: [LoginFlow, RegistrationFlow, ...]
 ```
 
+When a changed symbol is a registered HTTP handler or its direct callee, `affected_route_consumers` lists matching requests. Each entry identifies the route, HTTP method, handler, changed symbol, requesting file and immediate caller files. Reindex to discover new routes and callers, including Go Kratos registrations and WeChat Mini Programs. A failed lookup sets `partial`. A shortened list sets `truncated`.
+
+`process_coverage` is independent of `partial` and `truncated`. A `complete` result means all six recorded process-detection counters are zero. An `incomplete` result includes the counters and `effective_limits`. Coverage is `unknown` while analysis is in progress or when the metadata is missing, invalid, uncertified, or from another graph generation. The CLI command `detect-changes` exits nonzero for both `incomplete` and `unknown`.
+
 ### Rename (Graph and Semantic Layer)
 
 ```js

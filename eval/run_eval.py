@@ -175,7 +175,11 @@ def _extract_submission(env, info: dict, run_id: str) -> str:
     """Pull the git diff patch from the container, falling back to the agent submission."""
     try:
         patch_output = env.execute({"command": "cd /testbed && git diff"})
-        return patch_output.get("output", "").strip()
+        if patch_output.get("returncode", 0) != 0:
+            logger.warning("[%s] git diff failed with exit code %s", run_id, patch_output["returncode"])
+            return info.get("submission", "")
+        # The final newline and any trailing hunk whitespace are part of the patch.
+        return patch_output.get("output", "")
     except Exception as patch_err:
         logger.warning(f"[{run_id}] Failed to extract patch: {patch_err}")
         return info.get("submission", "")

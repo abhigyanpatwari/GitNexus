@@ -1,4 +1,5 @@
 import { pythonFixtureRule } from './python/fixture-ownership.mjs';
+import { rustFixtureRule } from './rust/fixture-ownership.mjs';
 import { compareCodeUnits } from './compare.mjs';
 import { globSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -33,11 +34,208 @@ const projectReaders = new Set([
   'writeFixtureRepo',
 ]);
 const renameFixtureWriters = new Set(['fixture', 'expectRename']);
+// Only split resolution suites opt their remaining integration rows into these checks.
+// A graph API test can legitimately name e.g. a TypeScript file as metadata.
+const sharedResolutionSuites = new Set(
+  globSync('*/test/resolution/*.test.ts', { cwd: import.meta.dirname }).map((file) =>
+    path.basename(file),
+  ),
+);
+
+function resolutionFixtureRule(label, extensions, projectPaths, source, independentSuites) {
+  return {
+    label,
+    extensions,
+    projectPaths,
+    source,
+    independentSuites,
+    resolutionRows: true,
+    inlineSuites: /(?:^|\/)integration\/resolvers\//,
+    limitProjectMapsToInlineSuites: true,
+    integrationOnly: true,
+  };
+}
+
+const cDirective = /#\s*(?:include|define)\b/;
+const cProject = /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/c-[^/]+/;
+const cppProject = /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/cpp-[^/]+/;
+
+const objectiveCProject =
+  /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/(?:objective-c|objc)-[^/]+/;
+
+// Three providers accept .h. An explicit project or suite identifies its
+// owner. For a standalone header follow the shared language detector.
+function headerOwner(file, suite) {
+  const normalized = file.replaceAll('\\', '/');
+  if (cProject.test(normalized)) return 'c';
+  if (cppProject.test(normalized)) return 'cpp';
+  if (objectiveCProject.test(normalized) || /^(?:objective-c|objc)[.-]/.test(suite))
+    return 'objective-c';
+  return /^c[.-]/.test(suite) ? 'c' : 'cpp';
+}
+
 const rules = new Map([
+  [
+    'javascript',
+    resolutionFixtureRule(
+      'JavaScript',
+      ['.js', '.jsx', '.mjs', '.cjs'],
+      [
+        /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/(?:js|javascript)-[^/]+/,
+        /(?:^|\/)lang-resolution\/(?:member-call-producer|parameter-producer)(?:\/|$)/,
+      ],
+      /\b(?:import\s*["']|(?:class|import|export|let|const|var|function)\s+[\p{L}_$*{]|module\.exports\b|require\s*\()/u,
+      // Route tests exercise HTTP discovery. The worker recovery test injects
+      // a provider failure into the unbundled worker, outside compiler runs.
+      new Set([
+        'dangling-owner-edges.test.ts',
+        'express-routes.test.ts',
+        'fetch-wrapper-persistence.test.ts',
+        'sendbeacon-websocket-routes.test.ts',
+      ]),
+    ),
+  ],
+  [
+    'php',
+    resolutionFixtureRule(
+      'PHP',
+      ['.php'],
+      [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/php-[^/]+/],
+      /<\?php\b|\b(?:namespace|class|trait|interface|function|enum)\s+[\p{L}_]/u,
+    ),
+  ],
+  [
+    'ruby',
+    {
+      ...resolutionFixtureRule(
+        'Ruby',
+        ['.rb'],
+        [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/(?:ruby|rb)-[^/]+/],
+        [
+          /\b(?:class|module|def|require(?:_relative)?|include|attr_(?:reader|writer|accessor))\s+/,
+          /\b(?:lambda|proc)\s*[{(]/,
+          // A graph edge also contains ->. Look for a parameter list or a block.
+          /->[ \t]*(?:[{(]|do\b)/,
+          /->[ \t]*[\p{L}_*&][^#;{}\r\n>]*(?:\{|[ \t]do\b)/u,
+        ],
+      ),
+      inlineSuites: /(?:^|\/)integration\/(?:resolvers\/|field-info-worker-metadata\.test\.ts$)/,
+      captureMethod: 'emitRubyScopeCaptures',
+    },
+  ],
+  [
+    'r',
+    {
+      ...resolutionFixtureRule(
+        'R',
+        ['.R', '.r'],
+        [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/r-[^/]+/],
+        /<-|::|\b(?:function|library|require|source|setClass|setMethod|setRefClass|R6Class)\s*\(/,
+      ),
+      indirectProjects: new Set(
+        globSync('r-*', { cwd: new URL('../../test/fixtures/lang-resolution/', import.meta.url) }),
+      ),
+    },
+  ],
+  [
+    'typescript',
+    resolutionFixtureRule(
+      'TypeScript',
+      ['.ts', '.tsx', '.mts', '.cts'],
+      [
+        /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/(?:typescript|ts|tsx)-[^/]+/,
+        /(?:^|\/)lang-resolution\/nuxt-auto-imports(?:\/|$)/,
+      ],
+      /\b(?:import\s*["']|(?:class|type|interface|enum|import|export|let|const|var|function|namespace)\s+[\p{L}_$*{])/u,
+      // The application code supplies HTTP endpoints for these product tests.
+      new Set([
+        'express-routes.test.ts',
+        'fetch-wrapper-consumers.test.ts',
+        'sendbeacon-websocket-routes.test.ts',
+        'fetch-wrapper-persistence.test.ts',
+      ]),
+    ),
+  ],
+  [
+    'c',
+    resolutionFixtureRule(
+      'C',
+      ['.c', '.h'],
+      [cProject],
+      [cDirective, /\b(?:struct|union|typedef|int|void|static|extern|enum)\s+[\w*{]/],
+    ),
+  ],
+  [
+    'cpp',
+    resolutionFixtureRule(
+      'C++',
+      ['.cpp', '.cc', '.cxx', '.hpp', '.hh', '.hxx', '.h'],
+      [cppProject],
+      [
+        cDirective,
+        /\b(?:namespace|class|struct|union|typedef|using|auto|int|void|static|extern|enum)\s+[\w*{]|\btemplate\s*</,
+      ],
+    ),
+  ],
+  [
+    'csharp',
+    resolutionFixtureRule(
+      'C#',
+      ['.cs'],
+      [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/csharp-[^/]+/],
+      /\b(?:class|record|struct|enum|using|namespace|interface|delegate|static|void)\s+[\p{L}_@]/u,
+    ),
+  ],
+  [
+    'kotlin',
+    resolutionFixtureRule(
+      'Kotlin',
+      ['.kt', '.kts'],
+      [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/kotlin-[^/]+/],
+      /\b(?:package|import|fun|class|interface|object|val|var|typealias)\s+[\p{L}_`<]/u,
+    ),
+  ],
+  [
+    'dart',
+    resolutionFixtureRule(
+      'Dart',
+      ['.dart'],
+      [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/dart-[^/]+/],
+      [
+        /\b(?:class|enum|mixin|extension|typedef|library|import|export|part|void|final|var|const|external)\s+[\p{L}_$'"]/u,
+        // Return types vary. Recognize a body after a parameter list or getter name.
+        /(?:\)|\bget\s+[$_\p{ID_Start}][$\p{ID_Continue}]*)\s*(?:(?:async|sync)\*?\s*)?(?:=>|\{)/u,
+      ],
+    ),
+  ],
+  [
+    'objective-c',
+    resolutionFixtureRule(
+      'Objective-C',
+      ['.m', '.mm', '.h'],
+      [objectiveCProject],
+      [
+        cDirective,
+        /#\s*import\b|@(?:interface|implementation|class|protocol|property)\b|\b(?:struct|typedef|int|void)\s+[\w*{]/,
+        // A C-style function can be the only declaration in an Objective-C unit.
+        /\b[A-Za-z_]\w*[\s*]+[A-Za-z_]\w*\s*\([^(){};]*\)\s*[{;]/,
+      ],
+    ),
+  ],
+  [
+    'swift',
+    resolutionFixtureRule(
+      'Swift',
+      ['.swift'],
+      [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/swift-[^/]+/],
+      /\b(?:class|struct|func|protocol|extension|actor|let|var|enum|import)\s+[\p{L}_]/u,
+    ),
+  ],
   [
     'java',
     {
       label: 'Java',
+      resolutionRows: true,
       extension: '.java',
       mentionsFixture: /java|FIXTURES/i,
       projectPaths: [
@@ -47,7 +245,22 @@ const rules = new Map([
       source: /\b(?:class|interface|enum|record)\s+[\p{L}$_]|\b(?:package|import)\s+[\w.$]+\s*;/u,
     },
   ],
+  [
+    'go',
+    {
+      label: 'Go',
+      resolutionRows: true,
+      extension: '.go',
+      mentionsFixture: /\bgo\b|FIXTURES/i,
+      projectPaths: [
+        /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/go-[^/]+(?:\/|$)/,
+      ],
+      source: /\bpackage\s+[\p{L}_]/u,
+      inlineSuites: /(?:^|\/)integration\/(?:resolvers\/|go[-.])/,
+    },
+  ],
   ['python', pythonFixtureRule],
+  ['rust', rustFixtureRule],
 ]);
 const fixtureRoots = new Map([
   ['FIXTURES', 'fixtures/lang-resolution'],
@@ -121,29 +334,31 @@ function literal(node, bindings, seen = new Set()) {
   }
 }
 
-function sourceMapFixture(node, bindings, matchesFile, seen = new Set()) {
-  if (!node) return '';
+// Both source maps and parameterized project tables can wrap or spread local
+// objects. Resolve their keys in the binding's scope without evaluating values.
+function* fixtureKeys(node, bindings, seen = new Set()) {
+  if (!node) return;
   if (node.type === 'Identifier' && !seen.has(node.name)) {
     const init = bindingFor(bindings, node)?.path;
-    return init
-      ? sourceMapFixture(init.node, init.scope, matchesFile, new Set([...seen, node.name]))
-      : '';
+    if (init) yield* fixtureKeys(init.node, init.scope, new Set([...seen, node.name]));
+    return;
   }
-  if (node.type === 'TSAsExpression' || node.type === 'TSSatisfiesExpression')
-    return sourceMapFixture(node.expression, bindings, matchesFile, seen);
-  if (node.type !== 'ObjectExpression') return '';
+  if (node.type === 'TSAsExpression' || node.type === 'TSSatisfiesExpression') {
+    yield* fixtureKeys(node.expression, bindings, seen);
+    return;
+  }
+  if (node.type !== 'ObjectExpression') return;
   for (const property of node.properties) {
-    const match = sourceProperty(property, bindings, matchesFile, seen);
-    if (match) return match;
+    if (property.type === 'SpreadElement') yield* fixtureKeys(property.argument, bindings, seen);
+    else yield property.computed ? literal(property.key, bindings) : nameOf(property.key);
   }
-  return '';
 }
 
-function sourceProperty(property, bindings, matchesFile, seen) {
-  if (property.type === 'SpreadElement')
-    return sourceMapFixture(property.argument, bindings, matchesFile, seen);
-  const key = property.computed ? literal(property.key, bindings) : nameOf(property.key);
-  return matchesFile(key) ? key : '';
+function sourceMapFixture(node, bindings, matchesFile) {
+  for (const key of fixtureKeys(node, bindings)) {
+    if (matchesFile(key)) return key;
+  }
+  return '';
 }
 
 function requiredModule(node, scope) {
@@ -230,8 +445,27 @@ function bindingFor(scope, identifier) {
   const imported = id.properties.find((property) => nameOf(property.value) === name)?.key;
   if (!imported) return {};
   if (required && !required.imported) return { module: required.module, imported };
-  if (nameOf(init?.callee) === 'createRenameFixtureHelpers')
-    return { writesFixture: renameFixtureWriters.has(nameOf(imported)) };
+  return fixtureHelper(init, value.scope, nameOf(imported));
+}
+
+function callableFactory(node, scope, method) {
+  if (method !== 'runSource') return false;
+  if (node?.type !== 'CallExpression' || node.callee.type !== 'Identifier') return false;
+  const name = node.callee.name;
+  const declaration = scope.getBinding(name)?.path;
+  if (!declaration) return name === 'createCallableFixtures';
+  return (
+    declaration.isImportSpecifier() &&
+    nameOf(declaration.node.imported) === 'createCallableFixtures'
+  );
+}
+
+function fixtureHelper(init, scope, method) {
+  const factory = nameOf(init?.callee);
+  if (factory === 'createWorkerFixtures') return { writesFixture: true };
+  if (factory === 'createRenameFixtureHelpers')
+    return { writesFixture: renameFixtureWriters.has(method) };
+  if (callableFactory(init, scope, method)) return { writesSource: true };
   return {};
 }
 
@@ -263,8 +497,44 @@ function writesFiles(binding, mocked, seen = new Set()) {
   return writes;
 }
 
-function virtualSource(node, bindings, policy) {
+function fixtureRow(node, parent, bindings, policy) {
+  if (parent?.type !== 'ObjectExpression') return undefined;
+  const key = nameOf(node.key);
+  if (key !== 'file' && key !== 'path' && key !== 'extension') return undefined;
+  const value = literal(node.value, bindings);
+  const file = key === 'extension' ? 'main.' + value : value;
+  if (!policy.sourceFile(file)) return undefined;
+  const source = parent.properties.find(
+    (entry) => entry.type === 'ObjectProperty' && ['content', 'source'].includes(nameOf(entry.key)),
+  );
+  return source && policy.matchesSource(literal(source.value, bindings)) ? file : undefined;
+}
+
+function sourcePair(filename, source, bindings, policy, prefix = '') {
+  const file = prefix + literal(filename, bindings);
+  return policy.sourceFile(file) && policy.matchesSource(literal(source, bindings))
+    ? file
+    : undefined;
+}
+
+// Table-driven tests may build a file map with a computed key in the callback.
+// Check adjacent filename and source columns while both are still literals.
+function tupleFixture(elements, bindings, policy) {
+  for (let i = 0; i + 1 < elements.length; i++) {
+    const file = sourcePair(elements[i], elements[i + 1], bindings, policy);
+    if (file) return file;
+  }
+  return undefined;
+}
+
+function virtualSource(node, parent, bindings, policy) {
+  if (node.type === 'ArrayExpression' && policy.resolutionRows)
+    return tupleFixture(node.elements, bindings, policy);
   if (node.type !== 'ObjectProperty') return undefined;
+  const row =
+    (policy.resolutionRows || nameOf(node.key) === 'extension') &&
+    fixtureRow(node, parent, bindings, policy);
+  if (row) return row;
   const key = node.computed ? literal(node.key, bindings) : nameOf(node.key);
   const value = node.value;
   const languageRow =
@@ -273,7 +543,7 @@ function virtualSource(node, bindings, policy) {
     literal(value.elements[0], bindings) === policy.id;
   if (!languageRow && !policy.sourceFile(key)) return undefined;
   const source = literal(languageRow ? value.elements[1] : value, bindings);
-  return policy.source.test(source) ? key : undefined;
+  return policy.matchesSource(source) ? key : undefined;
 }
 
 function stubExports(node) {
@@ -358,27 +628,100 @@ function fixtureCall(node, bindings, mocked) {
   return { binding, method, identifier, actualFs, isProject, explicitProjectPath };
 }
 
-function fixtureArgument(
-  node,
-  bindings,
-  { method, actualFs, isProject, explicitProjectPath },
-  policy,
-) {
-  if ((actualFs && fsCalls.has(method)) || isProject || explicitProjectPath) {
-    const count = twoPathFsCalls.has(method) ? 2 : 1;
-    const paths = explicitProjectPath ? [node] : node.arguments.slice(0, count);
-    for (const arg of paths) {
-      const candidate = literal(arg, bindings).replaceAll('\\', '/');
-      if (policy.ownsProject(candidate) || (actualFs && policy.sourceFile(candidate)))
-        return candidate;
+function* projectFromTable(call, method, bindings) {
+  if (
+    nameOf(call?.callee?.object) === 'Object' &&
+    nameOf(call.callee.property) === method &&
+    !bindings.getBinding('Object')
+  ) {
+    yield* fixtureKeys(call.arguments[0], bindings);
+  }
+}
+
+function* projectFromArgument(reference) {
+  const call = reference.parent;
+  if (call.type !== 'CallExpression') return;
+  if (call.callee === reference.node) yield literal(call.arguments[0], reference.scope);
+  else if (nameOf(call.callee.property) === 'map' && call.arguments[0] === reference.node)
+    yield* projectFromTable(call.callee.object, 'keys', reference.scope);
+}
+
+// Trace the parameter in path.join(FIXTURES, name) back to the helper
+// argument or it.each table. A project name elsewhere can be graph metadata.
+function* indirectProject(node, bindings) {
+  const argument = node.arguments?.at(-1);
+  if (argument?.type !== 'Identifier') return;
+  const parameter = bindings.getBinding(argument.name);
+  const fn = parameter?.path.getFunctionParent();
+  if (!fn || fn.node.params[0] !== parameter.identifier) return;
+  const factory = fn.parent.callee;
+  if (nameOf(factory?.callee?.property) === 'each') {
+    yield* projectFromTable(factory.arguments[0], 'entries', fn.parentPath.scope);
+    return;
+  }
+  const name = fn.node.id?.name ?? fn.parent.id?.name;
+  const helper = name && fn.parentPath.scope.getBinding(name);
+  for (const reference of helper?.referencePaths ?? []) yield* projectFromArgument(reference);
+}
+
+function fixturePathArgument(paths, bindings, actualFs, policy) {
+  const matches = new Set();
+  for (const arg of paths) {
+    const candidate = literal(arg, bindings).replaceAll('\\', '/');
+    if (policy.ownsProject(candidate) || (actualFs && policy.sourceFile(candidate)))
+      matches.add(candidate);
+    if (policy.indirectProjects && candidate === 'fixtures/lang-resolution/*') {
+      for (const project of indirectProject(arg, bindings)) {
+        if (policy.indirectProjects.has(project))
+          matches.add('fixtures/lang-resolution/' + project);
+      }
     }
   }
-  if (isProject && (method === 'useFixture' || method === 'writeFixtureRepo'))
-    return sourceMapFixture(node.arguments[1], bindings, policy.projectFile);
+  return [...matches];
+}
+
+function resolutionArgument(method, args, bindings, policy) {
+  if (method === 'runFixture') {
+    const project = literal(args[0], bindings);
+    if (policy.ownsProject('lang-resolution/' + project)) return project;
+  }
+  if (method === 'parseAndExtractMethods') return sourcePair(args[3], args[1], bindings, policy);
+  if (policy.captureMethod && method === policy.captureMethod)
+    return sourcePair(args[1], args[0], bindings, policy);
+  if (method === 'resolveImportTarget') {
+    const from = literal(args[1], bindings);
+    if (policy.sourceFile(from)) return from;
+  }
   return '';
 }
 
-function writtenFixture(node, bindings, { identifier, binding }, mocked, policy) {
+function fixtureArgument(node, bindings, call, mocked, policy) {
+  const { method, actualFs, isProject, explicitProjectPath } = call;
+  if ((actualFs && fsCalls.has(method)) || isProject || explicitProjectPath) {
+    const count = twoPathFsCalls.has(method) ? 2 : 1;
+    const paths = explicitProjectPath ? [node] : node.arguments.slice(0, count);
+    const fixtures = fixturePathArgument(paths, bindings, actualFs, policy);
+    if (fixtures.length) return fixtures;
+  }
+  let match;
+  if (isProject && (method === 'useFixture' || method === 'writeFixtureRepo'))
+    match = sourceMapFixture(node.arguments[1], bindings, policy.projectFile);
+  else if (policy.resolutionRows)
+    match = resolutionArgument(method, node.arguments, bindings, policy);
+  match ||= writtenFixture(node, bindings, call, mocked, policy);
+  return match ? [match] : [];
+}
+
+function writesCallableSource(node, bindings, { identifier, binding, method }) {
+  if (identifier) return binding?.writesSource;
+  const owner = binding?.path;
+  return callableFactory(owner?.node ?? node.callee.object, owner?.scope ?? bindings, method);
+}
+
+function writtenFixture(node, bindings, call, mocked, policy) {
+  if (writesCallableSource(node, bindings, call))
+    return sourcePair(node.arguments[0], node.arguments[1], bindings, policy, 'main.');
+  const { identifier, binding } = call;
   if (!identifier || !binding) return '';
   for (const arg of node.arguments) {
     const candidate = (
@@ -393,19 +736,41 @@ function writtenFixture(node, bindings, { identifier, binding }, mocked, policy)
   return '';
 }
 
+function parseSuite(source, filename) {
+  return parse(source, {
+    sourceType: 'unambiguous',
+    plugins: ['typescript', ...(filename.endsWith('x') ? ['jsx'] : [])],
+  });
+}
+
 /** Check compiler-owned project paths throughout Vitest and source maps in the migrated suites. */
-export function fixtureUses(provider, source, filename = 'suite.test.ts') {
+export function fixtureUses(
+  provider,
+  source,
+  filename = 'suite.test.ts',
+  readTree = () => parseSuite(source, filename),
+) {
   const rule = rules.get(provider);
   if (!rule) throw new Error('Unknown fixture owner: ' + provider);
-  if (!rule.mentionsFixture.test(source)) return [];
   const suite = filename.replaceAll('\\', '/');
+  const basename = path.posix.basename(suite);
+  const integration = /(?:^|\/)integration\//.test(suite);
+  if (rule.integrationOnly && !integration) return [];
+  if (rule.mentionsFixture && !rule.mentionsFixture.test(source)) return [];
+  const sharedSuite = rule.resolutionRows && integration && sharedResolutionSuites.has(basename);
   const inspectInline =
-    (rule.inlineSuites?.test(suite) ?? true) &&
-    !rule.independentSuites?.has(path.posix.basename(suite));
-  const projectFile = (value) => typeof value === 'string' && value.endsWith(rule.extension);
+    ((rule.inlineSuites?.test(suite) ?? true) || sharedSuite) &&
+    !rule.independentSuites?.has(basename);
+  const extensions = rule.extensions ?? [rule.extension];
+  const projectFile = (value) =>
+    typeof value === 'string' &&
+    extensions.some((suffix) => value.endsWith(suffix)) &&
+    (!value.endsWith('.h') || headerOwner(value, basename) === provider);
   const sourceFile = (value) => inspectInline && projectFile(value);
+  const sources = [rule.source].flat();
   const policy = {
     ...rule,
+    matchesSource: (text) => sources.some((pattern) => pattern.test(text)),
     id: provider,
     ownsProject:
       rule.ownsProject ??
@@ -413,10 +778,7 @@ export function fixtureUses(provider, source, filename = 'suite.test.ts') {
     projectFile: rule.limitProjectMapsToInlineSuites ? sourceFile : projectFile,
     sourceFile,
   };
-  const tree = parse(source, {
-    sourceType: 'unambiguous',
-    plugins: ['typescript', ...(filename.endsWith('x') ? ['jsx'] : [])],
-  });
+  const tree = readTree();
   const findings = [];
   const inlineSources = [];
   const mocked = new Set();
@@ -433,8 +795,8 @@ export function fixtureUses(provider, source, filename = 'suite.test.ts') {
     for (const child of children(node)) findMocks(child);
   }
   findMocks(tree.program);
-  function visit({ node, scope: bindings }) {
-    const virtual = inspectInline && virtualSource(node, bindings, policy);
+  function visit({ node, parent, scope: bindings }) {
+    const virtual = inspectInline && virtualSource(node, parent, bindings, policy);
     if (virtual)
       inlineSources.push({
         line: node.loc.start.line,
@@ -443,31 +805,47 @@ export function fixtureUses(provider, source, filename = 'suite.test.ts') {
       });
     if (node.type !== 'CallExpression' && node.type !== 'NewExpression') return;
     const call = fixtureCall(node, bindings, mocked);
-    const match =
-      fixtureArgument(node, bindings, call, policy) ||
-      writtenFixture(node, bindings, call, mocked, policy);
-    if (match) findings.push({ line: node.loc.start.line, method: call.method, path: match });
+    for (const path of fixtureArgument(node, bindings, call, mocked, policy)) {
+      findings.push({ line: node.loc.start.line, method: call.method, path });
+    }
   }
-  traverse(tree, { 'ObjectProperty|CallExpression|NewExpression': visit });
+  traverse(tree, { 'ObjectProperty|ArrayExpression|CallExpression|NewExpression': visit });
   const reportedPaths = new Set(findings.map((issue) => issue.path));
   return [...findings, ...inlineSources.filter((issue) => !reportedPaths.has(issue.path))];
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const provider = process.argv[2];
-  const rule = rules.get(provider);
-  if (!rule) throw new Error('Specify a fixture owner: ' + [...rules.keys()].join(', '));
+function checkFixtures(owner) {
+  const providers = owner === '--all' ? [...rules.keys()] : [owner];
+  if (!providers.every((provider) => rules.has(provider)))
+    throw new Error('Specify a fixture owner: ' + [...rules.keys(), '--all'].join(', '));
   const root = fileURLToPath(new URL('../../test/', import.meta.url));
   const findings = [];
   for (const file of globSync('**/*.{test,spec}.{ts,tsx,js,jsx,mts,mjs,cts,cjs}', { cwd: root })) {
-    for (const issue of fixtureUses(provider, readFileSync(path.join(root, file), 'utf8'), file))
-      findings.push(file + ':' + issue.line + ' ' + issue.method + ' ' + issue.path);
+    const source = readFileSync(path.join(root, file), 'utf8');
+    // Share a single parse across owners and skip parsing when no rule applies.
+    let tree;
+    const readTree = () => (tree ??= parseSuite(source, file));
+    for (const provider of providers) {
+      for (const issue of fixtureUses(provider, source, file, readTree))
+        findings.push(
+          file +
+            ':' +
+            issue.line +
+            ' ' +
+            rules.get(provider).label +
+            ' ' +
+            issue.method +
+            ' ' +
+            issue.path,
+        );
+    }
   }
   if (findings.length) {
     findings.sort(compareCodeUnits);
-    console.error(
-      `Run ${rule.label} source fixtures in compiler conformance:\n` + findings.join('\n'),
-    );
+    console.error('Run source fixtures in compiler conformance:\n' + findings.join('\n'));
     process.exitCode = 1;
-  } else console.log(`${rule.label} fixture ownership passed`);
+  } else console.log(`${providers.join(', ')} fixture ownership passed`);
 }
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)
+  checkFixtures(process.argv[2]);

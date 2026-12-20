@@ -142,7 +142,12 @@ export const zhCN = {
     '列表已截断：一个或多个结果列表未完整显示。计数涵盖全部已观测结果。',
   'tool.detectChanges.truncatedDegraded':
     '列表已截断：一个或多个结果列表未完整显示。本次运行不完整，因此计数为下限。',
+  'tool.detectChanges.processCoverageComplete': '流程覆盖：完整（记录的流程检测截断计数均为零）。',
+  'tool.detectChanges.processCoverageIncomplete': '流程覆盖不完整：流程检测触发了一个或多个限制。',
+  'tool.detectChanges.processCoverageUnknown':
+    '流程覆盖未知。请等待正在进行的分析完成后再重试。如果覆盖情况仍然未知，请重新运行 gitnexus analyze。',
   'tool.detectChanges.changesSummary': '变更：{{files}} 个文件，{{symbols}} 个符号',
+  'tool.detectChanges.routeConsumers': '受影响的 HTTP 调用方',
   'tool.detectChanges.affectedProcesses': '受影响流程：{{count}}',
   'tool.detectChanges.riskLevel': '风险等级：{{risk}}',
   'tool.detectChanges.unknownRisk': '未知',

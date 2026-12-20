@@ -1,3 +1,4 @@
+import { ungroupedOffsets } from '../../utils/type-parameters.js';
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
 
 /**
@@ -37,6 +38,25 @@ export function interpretCppImport(captures: CaptureMatch): ParsedImport | null 
 
 /** Placeholder type specifiers: the declared type is deduced, never named. */
 const CPP_PLACEHOLDER_TYPES: ReadonlySet<string> = new Set(['auto', 'decltype(auto)']);
+
+export const CPP_STANDARD_INDEX_CONTAINER =
+  /^(?:::\s*)?std\s*::\s*(vector|deque|array|span|map|unordered_map|tuple)\s*</;
+
+function cppFieldSpelling(type: string, effectiveType: string): string | undefined {
+  if (type === effectiveType) return undefined;
+  // Specializations still use the bare lookup name. Indexing must also know
+  // whether the written owner was std::vector or a project-defined vector.
+  return CPP_STANDARD_INDEX_CONTAINER.test('std::' + effectiveType) ? type : effectiveType;
+}
+
+/** A qualified lookalike need not return any of its template arguments from operator[]. */
+export function isCppIndexContainerLookalike(type: string): boolean {
+  if (!type.includes('::') || !type.includes('<') || CPP_STANDARD_INDEX_CONTAINER.test(type)) {
+    return false;
+  }
+  const tail = cppQualifiedTail(type);
+  return tail !== type && CPP_STANDARD_INDEX_CONTAINER.test('std::' + tail);
+}
 
 /**
  * Interpret a C++ type-binding capture into a ParsedTypeBinding.
@@ -112,8 +132,8 @@ export function interpretCppTypeBinding(captures: CaptureMatch): ParsedTypeBindi
     captures['@type-binding.field'] !== undefined && type.includes('<')
       ? cppQualifiedTail(type)
       : type;
-  // The reduced spelling is also the AS-WRITTEN one, and saying so is load
-  // bearing. `collectTypeBindings` derives `TypeRef.declaredSpelling` from
+  // For other fields the reduced spelling is also the as-written one.
+  // `collectTypeBindings` derives `TypeRef.declaredSpelling` from
   // `@type-binding.type` whenever that text differs from `rawTypeName`, and it
   // now does for every qualified member. `declaredSpelling` exists to keep a
   // CONTAINER distinguishable from a class of the same name after capture
@@ -123,7 +143,8 @@ export function interpretCppTypeBinding(captures: CaptureMatch): ParsedTypeBindi
   // spelling it never sees for the bare form.
   const declaredSpelling =
     cppPointerSpelling(captures, effectiveType, name) ??
-    (effectiveType === type ? undefined : effectiveType);
+    captures['@type-binding.declared-spelling']?.text ??
+    cppFieldSpelling(type, effectiveType);
   return declaredSpelling === undefined
     ? { boundName: name, rawTypeName: normalizeCppTypeName(effectiveType), source }
     : {
@@ -173,6 +194,9 @@ const CPP_WHOLE_DECLARATION_ANCHORS = [
   '@type-binding.assignment',
 ] as const;
 
+export const CPP_FUNDAMENTAL_POINTEE =
+  /^(?:(?:signed|unsigned|short|long|char|wchar_t|char8_t|char16_t|char32_t|int|bool|float|double|void)(?:\s+|$))+$/;
+
 const squeezeWhitespace = (text: string): string => text.replace(/\s+/g, '');
 
 /**
@@ -186,11 +210,9 @@ const squeezeWhitespace = (text: string): string => text.replace(/\s+/g, '');
  * the pointer is reconstructed here — at the capture layer, from the anchor,
  * which spans the whole declaration.
  *
- * EXACT SHAPE ONLY: the declaration must be precisely `<type> * <name>` once
- * whitespace is removed. `const T*`, `T**`, an array declarator, a reference,
- * a function pointer — none match, and none get a spelling, so the index step
- * declines for them. A loose match would hand back container evidence that is
- * not there and re-mint the confidently wrong edge this exists to prevent.
+ * Match exactly `<type> * <name>` after removing whitespace and cv-qualifiers.
+ * The result preserves pointee qualifiers in `const T*` and `T const*`.
+ * Double pointers, arrays, references and function pointers still decline.
  */
 function cppPointerSpelling(
   captures: CaptureMatch,
@@ -208,12 +230,18 @@ function cppPointerSpelling(
     const text = captures[anchor]?.text;
     if (text === undefined || !text.includes('*')) continue;
     if (target === undefined) {
-      const type = squeezeWhitespace(typeText);
+      const type = squeezeWhitespace(typeText.replace(/\b(?:const|volatile)\b/g, ''));
       const name = squeezeWhitespace(nameText);
       if (type.length === 0 || name.length === 0) return undefined;
       target = `${type}*${name}`;
     }
-    if (squeezeWhitespace(text) === target) return `${typeText.trim()}*`;
+    // Keep the cv-qualification of the pointee as operand evidence. A
+    // const char* key cannot act as an offset into another built-in pointer.
+    const declaration = text.replace(/\b(?:const|volatile)\b/g, '');
+    if (squeezeWhitespace(declaration) === target) {
+      // Only qualifiers before the star qualify the pointee.
+      return `${text.slice(0, text.indexOf('*')).trim()}*`;
+    }
   }
   return undefined;
 }
@@ -241,17 +269,83 @@ export function stripCppSpecifiers(text: string): string {
  * by base-name fallback in resolveClassBindingForName.
  */
 export function normalizeCppTypeName(text: string): string {
-  let t = stripCppSpecifiers(text);
-  // Strip pointer stars
-  while (t.endsWith('*')) t = t.slice(0, -1).trim();
+  if (!text.includes('<')) {
+    let t = stripCppSpecifiers(text);
+    // Strip pointer stars
+    while (t.endsWith('*')) t = t.slice(0, -1).trim();
+    while (t.startsWith('*')) t = t.slice(1).trim();
+    // Strip reference markers
+    while (t.endsWith('&')) t = t.slice(0, -1).trim();
+    // Strip array brackets
+    t = stripArrayBounds(t).trim();
+    // Strip struct/union/enum/class prefixes
+    t = t.replace(/^(struct|union|enum|class)\s+/, '');
+    // Strip leading :: (global namespace qualifier)
+    t = t.replace(/^::/, '');
+    return t;
+  }
+
+  const cleaned = cleanTemplateSpelling(text);
+  if (cleaned === undefined) return stripCppSpecifiers(text);
+  let t = cleaned;
+  while (t.endsWith('*') || t.endsWith('&')) t = t.slice(0, -1).trim();
   while (t.startsWith('*')) t = t.slice(1).trim();
-  // Strip reference markers
-  while (t.endsWith('&')) t = t.slice(0, -1).trim();
-  // Strip array brackets
-  t = t.replace(/\[.*?\]/g, '').trim();
-  // Strip struct/union/enum/class prefixes
   t = t.replace(/^(struct|union|enum|class)\s+/, '');
-  // Strip leading :: (global namespace qualifier)
-  t = t.replace(/^::/, '');
+  t = t.replace(/^::/, '').trim();
   return t;
+}
+
+function cleanTemplateSpelling(text: string): string | undefined {
+  // Template-bearing spelling (`const S<const int*>&`, `Arr<int[4]>[2]`,
+  // `const Outer<const int*>::Inner*`): strip specifiers and array bounds ONLY
+  // outside `<...>` blocks so inner cv/array tokens survive for specialization
+  // selection while nested `::Inner` member-type suffixes are preserved (#1896).
+  const rebuilt: string[] = [];
+  let depth = 0;
+  let segStart = 0;
+  for (const i of ungroupedOffsets(text)) {
+    const ch = text[i];
+    if (ch === '<') {
+      if (depth === 0) {
+        rebuilt.push(cleanOuterTypeSegment(text.slice(segStart, i)));
+        segStart = i;
+      }
+      depth++;
+    } else if (ch === '>' && depth > 0) {
+      depth--;
+      if (depth === 0) {
+        rebuilt.push(text.slice(segStart, i + 1).trim());
+        segStart = i + 1;
+      }
+    }
+  }
+  if (depth !== 0) return undefined;
+  rebuilt.push(cleanOuterTypeSegment(text.slice(segStart)));
+  return rebuilt.join('').trim();
+}
+
+function cleanOuterTypeSegment(segment: string): string {
+  return stripArrayBounds(segment.replace(CPP_SPECIFIER_RE, ''));
+}
+
+// Scan once even if malformed type text contains many unmatched opening brackets.
+// A bound ends at the first closing bracket on the same line.
+function stripArrayBounds(text: string): string {
+  if (!text.includes('[')) return text;
+  const parts: string[] = [];
+  let start = 0;
+  let open = -1;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '[' && open < 0) open = i;
+    else if (ch === ']' && open >= 0) {
+      parts.push(text.slice(start, open));
+      start = i + 1;
+      open = -1;
+    } else if (ch === '\r' || ch === '\n' || ch === '\u2028' || ch === '\u2029') {
+      open = -1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts.join('');
 }

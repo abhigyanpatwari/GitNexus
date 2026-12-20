@@ -1,5 +1,14 @@
 /** Binding-aware HTTP evidence collected from the provider's existing AST. */
 import type Parser from 'tree-sitter';
+import {
+  isPlatformRequest,
+  forwardedOptions,
+  optionValue,
+  requestLiteral,
+  requestUrl,
+  resolveOption,
+} from './request-options.js';
+import { appMethodAt, miniProgramFacts, type MiniProgramFacts } from './mini-program.js';
 import { isBuiltin } from 'node:module';
 import { buildScopeTree, lookupLexicalName, type ParsedFile } from 'gitnexus-shared';
 import type {
@@ -48,6 +57,7 @@ import type { FetchUrlBase, FetchUrlConstant } from '../../route-extractors/fetc
 type Node = Parser.SyntaxNode;
 export interface FetchWrapperContext {
   bindings: LexicalBindings;
+  miniProgram(): MiniProgramFacts | undefined;
   requestEvidence(call: Node, argument: Node): FetchMountEvidence;
   facts(definition: Node, nameNode?: Node): FetchWrapperFacts | undefined;
   calls(): FetchWrapperCall[];
@@ -62,9 +72,19 @@ export interface FetchWrapperContext {
 const firstNamed = (node: Node | null | undefined): Node | null =>
   node ? transparentInner(node) : null;
 
-function calleeName(node: Parser.SyntaxNode | null): string | undefined {
-  // The TS grammar puts `await f<T>(...)` inside the call's function field.
-  while (node?.type === 'await_expression') node = firstNamed(node);
+// For generic calls the grammar includes the prefix of `void f<T>()` or
+// `await f<T>()` in the callee. A void expression in a value position still drops its operand.
+function callPrefixOperand(node: Node | null): Node | null {
+  while (
+    node?.type === 'await_expression' ||
+    (node?.type === 'unary_expression' && node.childForFieldName('operator')?.text === 'void')
+  )
+    node = firstNamed(node);
+  return node;
+}
+
+function calleeName(node: Node | null): string | undefined {
+  node = callPrefixOperand(node);
   // Unlike constant names, configured wrapper names may start with this/super.
   const parts: string[] = [];
   while (node?.type === 'member_expression') {
@@ -203,6 +223,7 @@ const MEMBER_WRITERS: ReadonlySet<string> = new Set([
   'Object.defineProperties',
   'Reflect.set',
   'Reflect.defineProperty',
+  'Reflect.deleteProperty',
 ]);
 const SKIPPED_TYPES: ReadonlySet<string> = new Set([
   'comment',
@@ -222,6 +243,7 @@ const INSPECTED_TYPES: ReadonlySet<string> = new Set([
   'assignment_expression',
   'augmented_assignment_expression',
   'update_expression',
+  'unary_expression',
   'for_in_statement',
   'export_statement',
   'export_specifier',
@@ -400,7 +422,7 @@ export function createFetchWrapperContext(
   lineOffset = 0,
   syntax?: {
     base(template: Node, valueOf: (identifier: Node) => Node | undefined): FetchMountEvidence;
-    method(call: Node): string | undefined;
+    method(call: Node): FetchMountEvidence;
   },
 ): FetchWrapperContext {
   const bindings = createLexicalBindings(parsedFile, lineOffset, tree.rootNode);
@@ -414,7 +436,7 @@ export function createFetchWrapperContext(
   // `atUse` is false for code that runs after the module body, where a later
   // declaration is already initialized.
   const targetOf = (callee: Node | null, atUse = true): CalleeTarget => {
-    const node = unwrap(callee);
+    const node = unwrap(callPrefixOperand(callee));
     if (!node) return { kind: 'blocked' };
     if (node.type === 'member_expression') return { kind: 'member' };
     if (node.type !== 'identifier') return { kind: 'blocked' };
@@ -694,6 +716,7 @@ export function createFetchWrapperContext(
   // `Object.assign(globalThis, { … })`. What such a name holds is partly the
   // file's own writing, a path as well as an origin.
   const writtenRoots = new Map<string, number>();
+  const mutatedOptions = new Set<string>();
   const firstWrite = (map: Map<string, number>, key: string, at: number) => {
     map.set(key, Math.min(at, map.get(key) ?? Infinity));
   };
@@ -745,6 +768,11 @@ export function createFetchWrapperContext(
     if (GLOBAL_OBJECTS.has(name)) writtenGlobals.add(key);
     else addMember(writtenMembers, name, key);
   };
+  const recordOptionWrite = (object: Node, key: string | undefined) => {
+    if (key !== '*' && key !== 'url' && key !== 'method') return;
+    const id = stableBinding(object, false);
+    if (id) mutatedOptions.add(id);
+  };
   const writtenThrough = (target: Node | null, eager: boolean, wholeObject = false) => {
     if (!target) return;
     // Deferred code can run on either side of a module-level destructure.
@@ -767,6 +795,7 @@ export function createFetchWrapperContext(
       object = unwrap(object.childForFieldName('object'));
     }
     if (object?.type === 'identifier') {
+      recordOptionWrite(object, key);
       recordNamedWrite(object.text, key, at);
       return;
     }
@@ -1204,6 +1233,10 @@ export function createFetchWrapperContext(
       case 'update_expression':
         visitWrite(node, frame.region === rootRegion);
         break;
+      case 'unary_expression':
+        if (node.childForFieldName('operator')?.text === 'delete')
+          writtenThrough(node.childForFieldName('argument'), frame.region === rootRegion);
+        break;
       case 'import_alias':
         visitImportAlias(node);
         break;
@@ -1383,6 +1416,19 @@ export function createFetchWrapperContext(
     seed: boolean;
   }
   const directSeeds = new Set<Region>();
+  const optionSinks = new Map<string, { region: Region; method?: string }[]>();
+  const literalInitializer = (identifier: Node) => {
+    const id = stableBinding(identifier);
+    return id && !invalid.has(id) ? bindingValues.get(id) : undefined;
+  };
+  // Propagate writes through direct aliases by lexical identity. Iterating the
+  // growing set visits each binding once, including aliases of aliases.
+  for (const id of mutatedOptions) {
+    const value = unwrap(bindingValues.get(id) ?? null);
+    if (value?.type !== 'identifier') continue;
+    const origin = stableBinding(value, false);
+    if (origin) mutatedOptions.add(origin);
+  }
   const parameterCalls = new Map<string, CallEvidence[]>();
   const indexRegionCall = (owner: Region, call: Node) => {
     const callee = unwrap(call.childForFieldName('function'));
@@ -1392,6 +1438,15 @@ export function createFetchWrapperContext(
     const alias = callee?.type === 'identifier' ? stableBinding(callee) : undefined;
     const seed = platformFetch(callee) || !!(alias && aliases.has(alias));
     if (seed) directSeeds.add(owner);
+    if (isPlatformRequest(callee, bindings)) {
+      const options = forwardedOptions(argument, literalInitializer);
+      const binding = options && stableBinding(options.receiver);
+      if (binding && !invalid.has(binding) && !mutatedOptions.has(binding)) {
+        const sinks = optionSinks.get(binding) ?? [];
+        sinks.push({ region: owner, method: options.method });
+        optionSinks.set(binding, sinks);
+      }
+    }
     const evidence = { region: owner, call, argument, callee, name, seed };
     for (const id of carried(argument)) {
       const bucket = parameterCalls.get(id);
@@ -1536,7 +1591,7 @@ export function createFetchWrapperContext(
       if (!name) return;
       const argument = readUrl(argumentNode);
       if (argument !== undefined && dependsOnParameter(argument)) {
-        const httpMethod = fetch ? requestMethod?.(call) : undefined;
+        const httpMethod = fetch ? requestMethod?.(call).httpMethod : undefined;
         urlArguments.push({
           callee: { callee: name, target: targetOf(callee) },
           argument,
@@ -1602,6 +1657,14 @@ export function createFetchWrapperContext(
       ]),
     ];
   };
+  const forwardedOptionFacts = (url: string | undefined, reaches: (region: Region) => boolean) => {
+    if (!url) return {};
+    const sinks = optionSinks.get(url)?.filter((sink) => reaches(sink.region));
+    if (!sinks?.length) return {};
+    const optionsMethod = sinks[0].method;
+    if (sinks.some((sink) => sink.method !== optionsMethod)) return {};
+    return { forwardsOptions: true, ...(optionsMethod !== undefined && { optionsMethod }) };
+  };
   const facts: FetchWrapperContext['facts'] = (definition, nameNode) => {
     const fn = findFunction(definition, nameNode);
     if (!fn) return undefined;
@@ -1636,6 +1699,7 @@ export function createFetchWrapperContext(
         inline.length > 0 ||
         (!!name && id === bindingKey(parsedFile.moduleScope, name.text)),
       exportedNames: exportedFunctionNames(fn, id, inline, defaultExport),
+      ...(!rebound && forwardedOptionFacts(url, reaches)),
       seed: seed && !rebound,
       forwardsUrl: forwardsUrl && !rebound,
       forwardsTo: rebound ? [] : [...forwardsTo.values()],
@@ -2006,9 +2070,8 @@ export function createFetchWrapperContext(
     for (const name of opaqueExports) result.push({ filePath, exportedName: name });
     return result;
   };
-  const literalInitializer = (identifier: Node) => {
-    const id = stableBinding(identifier);
-    return id && !invalid.has(id) ? bindingValues.get(id) : undefined;
+  const requestOption = (options: Node, key: string) => {
+    return resolveOption(optionValue(options, key), literalInitializer);
   };
   // Every value the binding can hold is fetch. A parameter default or a conditional with
   // another arm can call a different function with the same arguments.
@@ -2017,12 +2080,56 @@ export function createFetchWrapperContext(
   const requestEvidence = (call: Node, argument: Node): FetchMountEvidence => {
     if (!requestMethod) return {};
     const callee = unwrap(call.childForFieldName('function'));
-    const httpMethod =
+    const method =
       platformFetch(callee) || directFetchAlias(callee) ? requestMethod(call) : undefined;
-    return { ...syntax?.base(argument, literalInitializer), ...(httpMethod ? { httpMethod } : {}) };
+    return { ...syntax?.base(argument, literalInitializer), ...method };
+  };
+  const requestArgument = (call: Node) => {
+    const first = firstNamed(call.childForFieldName('arguments'));
+    const options = first?.type === 'object' ? first : undefined;
+    let argument = options ? requestOption(options, 'url') : first;
+    // Follow only bindings whose initializer is stable at the read. Bound the
+    // walk for cyclic or exceptionally long alias chains.
+    for (let hops = 0; argument?.type === 'identifier' && hops < 32; hops++) {
+      argument = unwrap(literalInitializer(argument) ?? null);
+    }
+    if (argument?.type !== 'string' && argument?.type !== 'template_string') return undefined;
+    const fetchURL = options ? requestUrl(argument) : argument.text.slice(1, -1);
+    if (!fetchURL || !stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) return undefined;
+    return { options, argument, fetchURL };
+  };
+  const wrapperCall = (call: Node): FetchWrapperCall | undefined => {
+    const request = requestArgument(call);
+    if (!request) return undefined;
+    const { options, argument, fetchURL } = request;
+    const callee = call.childForFieldName('function');
+    const functionName = calleeName(callee);
+    if (!functionName) return undefined;
+    const target: CalleeTarget = directFetchAlias(unwrap(callee))
+      ? { kind: 'fetch-alias' }
+      : targetOf(callee, !deferredCalls.has(call));
+    const base = urlBase(argument);
+    const owner = options && appMethodAt(call, bindings);
+    const method = options && requestOption(options, 'method');
+    return {
+      filePath,
+      functionName,
+      fetchURL,
+      ...requestEvidence(call, argument),
+      ...(owner && { ownerLine: owner.startPosition.row + lineOffset }),
+      ...(options && {
+        optionsCall: isPlatformRequest(callee, bindings) ? 'platform' : 'wrapper',
+        httpMethod: requestLiteral(method)?.toUpperCase(),
+      }),
+      lineNumber: call.startPosition.row + lineOffset + 1,
+      target,
+      callPosition: { row: call.startPosition.row, column: call.startPosition.column },
+      ...(base ? { urlBase: base } : {}),
+    };
   };
   return {
     bindings,
+    miniProgram: () => miniProgramFacts(allCalls, bindings, literalInitializer, lineOffset),
     requestEvidence,
     facts,
     urlBase,
@@ -2071,27 +2178,8 @@ export function createFetchWrapperContext(
     calls: () => {
       const calls: FetchWrapperCall[] = [];
       for (const call of allCalls) {
-        const argument = firstNamed(call.childForFieldName('arguments'));
-        if (argument?.type !== 'string' && argument?.type !== 'template_string') continue;
-        const fetchURL = argument.text.slice(1, -1);
-        if (!stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) continue;
-        const callee = call.childForFieldName('function');
-        const functionName = calleeName(callee);
-        if (!functionName) continue;
-        const target: CalleeTarget = directFetchAlias(unwrap(callee))
-          ? { kind: 'fetch-alias' }
-          : targetOf(callee, !deferredCalls.has(call));
-        const base = urlBase(argument);
-        calls.push({
-          filePath,
-          functionName,
-          fetchURL,
-          ...requestEvidence(call, argument),
-          lineNumber: call.startPosition.row + lineOffset + 1,
-          target,
-          callPosition: { row: call.startPosition.row, column: call.startPosition.column },
-          ...(base ? { urlBase: base } : {}),
-        });
+        const candidate = wrapperCall(call);
+        if (candidate) calls.push(candidate);
       }
       return calls;
     },

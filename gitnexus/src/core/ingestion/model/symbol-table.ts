@@ -175,6 +175,17 @@ export interface SymbolTableReader {
   lookupExactAll: (filePath: string, name: string) => readonly SymbolDefinition[];
 
   /**
+   * Find a unique method owned by `ownerId` under the caller's case-folding
+   * policy. Free functions and methods of other classes never match.
+   */
+  lookupExactUniqueCaseInsensitive: (
+    filePath: string,
+    name: string,
+    ownerId: string,
+    fold: (name: string) => string,
+  ) => SymbolDefinition | undefined;
+
+  /**
    * Look up callable symbols (Function, Macro, Delegate) by name.
    * O(1) via dedicated eagerly-populated index keyed by symbol name.
    * Returned array is a view into the live index — do not mutate.
@@ -255,6 +266,13 @@ export const createSymbolTable = (): InternalSymbolTable => {
   // Only Function, Method, Constructor, Macro, Delegate symbols are indexed.
   const callableByName = new Map<string, SymbolDefinition[]>();
 
+  // 3. Index a file's methods on first use. Rebuild when a symbol is added
+  // or a caller supplies a different case-folding policy for the same file.
+  const foldedMethodsByFile = new Map<
+    string,
+    { fold: (name: string) => string; index: Map<string, SymbolDefinition[]> }
+  >();
+
   const add = (
     filePath: string,
     name: string,
@@ -290,6 +308,8 @@ export const createSymbolTable = (): InternalSymbolTable => {
       ...(metadata?.ownerId !== undefined ? { ownerId: metadata.ownerId } : {}),
       ...(metadata?.isDeleted === true ? { isDeleted: true } : {}),
     };
+
+    foldedMethodsByFile.delete(filePath);
 
     // A. File Index — unconditional.
     if (!fileIndex.has(filePath)) {
@@ -342,6 +362,45 @@ export const createSymbolTable = (): InternalSymbolTable => {
     return fileIndex.get(filePath)?.get(name) ?? [];
   };
 
+  const foldedMethodIndex = (
+    filePath: string,
+    fold: (name: string) => string,
+  ): Map<string, SymbolDefinition[]> | undefined => {
+    const cached = foldedMethodsByFile.get(filePath);
+    if (cached?.fold === fold) return cached.index;
+    const fileMap = fileIndex.get(filePath);
+    if (!fileMap) return undefined;
+    const index = new Map<string, SymbolDefinition[]>();
+    for (const [symbolName, defs] of fileMap) {
+      for (const def of defs) {
+        if (def.type !== 'Method') continue;
+        const key = fold(symbolName);
+        const bucket = index.get(key);
+        if (bucket) bucket.push(def);
+        else index.set(key, [def]);
+      }
+    }
+    foldedMethodsByFile.set(filePath, { fold, index });
+    return index;
+  };
+
+  const lookupExactUniqueCaseInsensitive = (
+    filePath: string,
+    name: string,
+    ownerId: string,
+    fold: (name: string) => string,
+  ): SymbolDefinition | undefined => {
+    const candidates = foldedMethodIndex(filePath, fold)?.get(fold(name));
+    if (!candidates) return undefined;
+    let found: SymbolDefinition | undefined;
+    for (const def of candidates) {
+      if (def.ownerId !== ownerId) continue;
+      if (found) return undefined;
+      found = def;
+    }
+    return found;
+  };
+
   const lookupCallableByName = (name: string): SymbolDefinition[] => {
     return callableByName.get(name) ?? [];
   };
@@ -359,6 +418,7 @@ export const createSymbolTable = (): InternalSymbolTable => {
   const clear = () => {
     fileIndex.clear();
     callableByName.clear();
+    foldedMethodsByFile.clear();
   };
 
   return {
@@ -366,6 +426,7 @@ export const createSymbolTable = (): InternalSymbolTable => {
     lookupExact,
     lookupExactFull,
     lookupExactAll,
+    lookupExactUniqueCaseInsensitive,
     lookupCallableByName,
     getFiles,
     getStats,

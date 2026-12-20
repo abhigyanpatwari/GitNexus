@@ -33,7 +33,8 @@ function targetOf(node: SyntaxNode | null, operands: Operands): Target | undefin
   let root = unwrap(node);
   const path: (string | null)[] = [];
   while (root && isMember(root)) {
-    const key = root.childForFieldName('property') ?? root.childForFieldName('index');
+    const rawKey = root.childForFieldName('property') ?? root.childForFieldName('index');
+    const key = root.type === 'member_expression' ? rawKey : unwrap(rawKey);
     const literal = key && (root.type === 'member_expression' || key.type === 'string');
     path.push(literal ? (operands.key(key) ?? null) : null);
     root = unwrap(root.childForFieldName('object'));
@@ -867,11 +868,13 @@ function escapedKeys(statement: SyntaxNode, operands: Operands): [string, string
   const keys = new Map<string, string>();
   for (const escape of statement.descendantsOfType('escape_sequence')) {
     const literal = escape.parent;
-    const subscript = literal?.parent;
+    if (literal?.type !== 'string') continue;
+    let index: SyntaxNode = literal;
+    while (index.parent?.type === 'parenthesized_expression') index = index.parent;
+    const subscript = index.parent;
     if (
-      literal?.type !== 'string' ||
       subscript?.type !== 'subscript_expression' ||
-      subscript.childForFieldName('index')?.id !== literal.id
+      subscript.childForFieldName('index')?.id !== index.id
     )
       continue;
     const name = operands.key(literal);

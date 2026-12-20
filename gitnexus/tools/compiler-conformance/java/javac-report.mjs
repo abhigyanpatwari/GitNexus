@@ -1,6 +1,6 @@
+import { compilerPath } from '../toolchain.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 function appendJavacRecord(report, kind, read) {
@@ -81,9 +81,7 @@ function appendJavacRecord(report, kind, read) {
 
 /** Return one reference report per fixture, in input order, using one JVM. */
 export function javacReports(fixtures) {
-  const javaHome = process.env.JAVA_HOME;
-  assert.ok(javaHome && path.isAbsolute(javaHome), 'Set JAVA_HOME to an absolute JDK 21 path');
-  const java = path.join(javaHome, 'bin', process.platform === 'win32' ? 'java.exe' : 'java');
+  const java = compilerPath('java');
   const oracle = fileURLToPath(
     new URL('./org/gitnexus/conformance/OverloadOracle.java', import.meta.url),
   );

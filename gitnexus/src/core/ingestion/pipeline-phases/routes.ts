@@ -38,11 +38,14 @@ import {
 import {
   requestRouteKeys,
   processNextjsFetchRoutes,
+  type HeadRoutes,
   type MountedFetchRoutes,
   type MountedRouteCollision,
 } from '../call-processor.js';
 import { reconcileDispatchGuardRoutes } from '../route-extractors/dispatch-guard.js';
 import { DATA_ROUTE_TABLE_SOURCE } from '../route-extractors/data-route-table.js';
+import { servesHeadViaGet } from '../route-extractors/framework-route-resolver.js';
+import type { FrameworkRoute } from '../route-extractors/framework-route-types.js';
 import {
   normalizeExtractedRoutePath,
   normalizeRouteMethod,
@@ -63,6 +66,7 @@ const EXPO_NAV_PATTERNS = [
 export interface RouteEntry {
   filePath: string;
   source: string;
+  headOrder?: FrameworkRoute['headOrder'];
   /**
    * The route's URL path (leading-slash, prefix-joined). This is the Route
    * node's `name`. Stored explicitly because the registry is keyed by the
@@ -127,20 +131,20 @@ function mountedFetchRoutes(
   // A client often holds the mount in its base URL: `${API_URL}/venues` with
   // `API_URL` ending in `/api` reaches the route served at `/api/venues`, and
   // only `/venues` is left once the unknown base is stripped. Such a consumer
-  // matches the URL the route had before the mount. A route really served at
-  // that URL keeps it: the alias never competes with a served route.
+  // matches the URL the route had before the mount. Keep aliases alongside
+  // served routes until the request method is known.
   const mountedMethods = new Map<string, string | undefined>();
   let urlsIncludingMountAliases = routeUrlToKeys;
   for (const [routeKey, entry] of routeRegistry) {
     const alias = entry.unmountedUrl ?? collisions?.get(routeKey)?.alias;
     if (alias === undefined || preSeeded.has(routeKey)) continue;
     mountedMethods.set(routeKey, entry.method);
-    if (routeUrlToKeys.has(alias)) continue;
     if (urlsIncludingMountAliases === routeUrlToKeys)
       urlsIncludingMountAliases = new Map(routeUrlToKeys);
+    // Copy a served bucket once. A literal request must never see these aliases.
     const sharing = urlsIncludingMountAliases.get(alias);
-    if (sharing) sharing.push(routeKey);
-    else urlsIncludingMountAliases.set(alias, [routeKey]);
+    if (sharing && sharing !== routeUrlToKeys.get(alias)) sharing.push(routeKey);
+    else urlsIncludingMountAliases.set(alias, [...(sharing ?? []), routeKey]);
   }
   return mountedMethods.size
     ? {
@@ -199,24 +203,26 @@ function filesByRouteKey(
   calls: readonly ExtractedFetchCall[],
   routeUrlToKeys: Map<string, string[]>,
   mounts?: MountedFetchRoutes,
+  headFallbackKeys?: HeadRoutes,
 ): Map<string, Set<string>> {
   const out = new Map<string, Set<string>>();
   // Cache identical request evidence across call sites.
   const routeKeysByUrl = new Map<string, string[] | undefined>();
   for (const call of calls) {
-    const key = mounts
-      ? JSON.stringify({
-          url: call.fetchURL,
-          alias: call.hasOmittedBase,
-          actual: call.mountedFetchURL,
-          method: call.httpMethod,
-        })
-      : call.fetchURL;
+    const key = JSON.stringify({
+      url: call.fetchURL,
+      alias: call.hasOmittedBase,
+      actual: call.mountedFetchURL,
+      method: call.httpMethod,
+      baseMethod: call.underBase ? call.urlBase?.method : undefined,
+    });
     if (!routeKeysByUrl.has(key)) {
       const normalized = normalizeFetchURL(call.fetchURL);
       routeKeysByUrl.set(
         key,
-        normalized ? requestRouteKeys(call, normalized, routeUrlToKeys, mounts) : undefined,
+        normalized
+          ? requestRouteKeys(call, normalized, routeUrlToKeys, mounts, headFallbackKeys)
+          : undefined,
       );
     }
     for (const routeKey of routeKeysByUrl.get(key) ?? []) {
@@ -239,10 +245,11 @@ function markUnverifiedConsumers(
   provenCalls: readonly ExtractedFetchCall[],
   unprovenCalls: readonly ExtractedFetchCall[],
   mounts?: MountedFetchRoutes,
+  headFallbackKeys?: HeadRoutes,
 ): void {
-  const unproven = filesByRouteKey(unprovenCalls, routeUrlToKeys, mounts);
+  const unproven = filesByRouteKey(unprovenCalls, routeUrlToKeys, mounts, headFallbackKeys);
   if (unproven.size === 0) return;
-  const proven = filesByRouteKey(provenCalls, routeUrlToKeys, mounts);
+  const proven = filesByRouteKey(provenCalls, routeUrlToKeys, mounts, headFallbackKeys);
   for (const [routeKey, files] of unproven) {
     const route = graph.getNode(generateId('Route', routeKey));
     if (!route) continue;
@@ -540,7 +547,7 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
       routeRegistry.set(key, { ...entry, url });
     };
     for (const route of allExtractedRoutes) {
-      if (!route.routePath) continue;
+      if (route.routePath == null) continue;
       const routeUrl = normalizeExtractedRoutePath(route.routePath, route.prefix);
       if (!selectedRoutes || selectedRoutes.has(route)) {
         addRoute(routeUrl, {
@@ -566,6 +573,7 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
       // A data-table entry is only a provider route once its static handler has
       // been proven. Other route sources retain their historical fallback.
       if (dr.source === DATA_ROUTE_TABLE_SOURCE && !routeHandlerSymbols.has(routeKey)) continue;
+      const { headOrder }: FrameworkRoute = dr;
       addRoute(url, {
         filePath: dr.filePath,
         // A route extracted from a file's own AST is usually a decorator; a
@@ -573,6 +581,7 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
         // says so (`ExtractedDecoratorRoute.source`).
         source: dr.source ?? `decorator-${dr.decoratorName}`,
         method,
+        ...(headOrder && { headOrder }),
         ...(dr.handlerRange === undefined
           ? {}
           : { handlerFilePath: dr.handlerFilePath ?? dr.filePath, handlerRange: dr.handlerRange }),
@@ -814,19 +823,24 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
           () => sites++,
           based?.underBase ?? '',
         );
-        const httpMethod = call.httpMethod ?? wrappers.methodForCall(call);
+        const httpMethod =
+          call.optionsCall === 'wrapper'
+            ? (wrappers.methodForCall(call) ?? call.httpMethod)
+            : (call.httpMethod ?? wrappers.methodForCall(call));
         for (const { fetchURL, ...reading } of requests)
           allFetchCalls.push({ ...forwardedRequest(call, fetchURL, httpMethod), ...reading });
       }
     }
 
-    // url → [route node keys at that url] (one per verb). A verb-less fetch()
-    // consumer uses the ordinary URL-only behavior unless a route was relocated.
+    // Collect all verbs at each URL so a request can rank compatible routes together.
     const routeUrlToKeys = new Map<string, string[]>();
+    const headFallbackKeys = new Map<string, FrameworkRoute['headOrder']>();
     for (const [routeKey, entry] of routeRegistry) {
       const existing = routeUrlToKeys.get(entry.url);
       if (existing) existing.push(routeKey);
       else routeUrlToKeys.set(entry.url, [routeKey]);
+      if (entry.method === 'HEAD' || (entry.method === 'GET' && servesHeadViaGet(entry.source)))
+        headFallbackKeys.set(routeKey, entry.headOrder);
     }
     const mounts = mountedFetchRoutes(
       routeRegistry,
@@ -835,14 +849,28 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
       mountedRouteCollisions,
     );
     if (unprovenCalls.length > 0) {
-      markUnverifiedConsumers(ctx.graph, routeUrlToKeys, allFetchCalls, unprovenCalls, mounts);
+      markUnverifiedConsumers(
+        ctx.graph,
+        routeUrlToKeys,
+        allFetchCalls,
+        unprovenCalls,
+        mounts,
+        headFallbackKeys,
+      );
     }
 
     if (routeRegistry.size > 0 && allFetchCalls.length > 0) {
       const consumerPaths = [...new Set(allFetchCalls.map((c) => c.filePath))];
       const consumerContents = await readFileContents(ctx.repoPath, consumerPaths);
 
-      processNextjsFetchRoutes(ctx.graph, allFetchCalls, routeUrlToKeys, consumerContents, mounts);
+      processNextjsFetchRoutes(
+        ctx.graph,
+        allFetchCalls,
+        routeUrlToKeys,
+        consumerContents,
+        mounts,
+        headFallbackKeys,
+      );
       if (isDev) {
         logger.info(
           `🔗 Processed ${allFetchCalls.length} fetch() calls against ${routeRegistry.size} routes`,

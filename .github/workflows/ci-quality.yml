@@ -76,6 +76,11 @@ jobs:
       - name: Typecheck tests
         run: npm run typecheck:tests
         working-directory: gitnexus
+      # Test-only PRs can add resolver fixtures without running any compiler jobs.
+      - name: Check compiler fixture ownership
+        if: ${{ !fromJSON(inputs.plan).run.conformance }}
+        run: node tools/compiler-conformance/check-fixture-ownership.mjs --all
+        working-directory: gitnexus
 
   typecheck-web:
     if: fromJSON(inputs.plan).run.web

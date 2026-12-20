@@ -1,3 +1,5 @@
+import { skipBlockComment } from './comments.js';
+
 /**
  * A conditional-compilation directive occupying a whole line.
  *
@@ -215,6 +217,72 @@ function scanSwiftLine(line: string, state: SwiftPreprocessScanState): void {
  * Must stay pure and idempotent — see `LanguageProvider.preprocessSource`.
  */
 export function preprocessSwiftConditionalDirectives(sourceText: string): string {
+  return scanSwiftConditionalGroups(sourceText);
+}
+
+function literalCondition(directive: string): string | undefined {
+  let code = '';
+  for (let index = 0; index < directive.length; ) {
+    if (directive.startsWith('//', index)) break;
+    if (directive.startsWith('/*', index)) {
+      const end = skipBlockComment(directive, index);
+      if (end === undefined) break;
+      index = end;
+      code += ' ';
+    } else {
+      code += directive[index];
+      index++;
+    }
+  }
+  return /^\s*#(?:if|elseif)\s+(true|false)\s*$/.exec(code)?.[1];
+}
+
+function visitInactiveBranches(
+  parts: readonly string[],
+  group: DirectiveGroup,
+  visit: (firstLine: number, lastLine: number) => void,
+): void {
+  let taken = false;
+  for (const [i, first] of group.directiveLines.entries()) {
+    const last = group.directiveLines[i + 1];
+    if (last === undefined) break;
+    const literal = literalCondition(parts[first] ?? '');
+    if (taken || literal === 'false') visit(first / 2 + 2, last / 2);
+    if (literal === 'true') taken = true;
+  }
+}
+
+// A literal true (or else) is certain only if every earlier condition was false.
+// An unknown outer branch still marks the entire nested region as uncertain.
+function visitUncertainBranches(
+  parts: readonly string[],
+  group: DirectiveGroup,
+  visit: (firstLine: number, lastLine: number) => void,
+): void {
+  let earlierPossible = false;
+  for (const [i, first] of group.directiveLines.entries()) {
+    const last = group.directiveLines[i + 1];
+    if (last === undefined) break;
+    const directive = parts[first] ?? '';
+    const literal = literalCondition(directive);
+    if (literal === 'false') continue;
+    const fallback = literal === 'true' || /^\s*#else\b/.test(directive);
+    if (!fallback || earlierPossible) visit(first / 2 + 2, last / 2);
+    if (fallback) break;
+    earlierPossible = true;
+  }
+}
+
+/** Preserve every line's UTF-16 width and its original terminator. */
+function blankDirectiveLines(parts: string[], lines: readonly number[]): void {
+  for (const line of lines) parts[line] = ' '.repeat(parts[line]!.length);
+}
+
+function scanSwiftConditionalGroups(
+  sourceText: string,
+  visitGroup?: (firstLine: number, lastLine: number) => void,
+  visitInactive?: (firstLine: number, lastLine: number) => void,
+): string {
   if (!HAS_CONDITIONAL_DIRECTIVE_HINT.test(sourceText)) return sourceText;
 
   // Alternating [line, terminator, line, terminator, …, line]; joining it back
@@ -226,10 +294,54 @@ export function preprocessSwiftConditionalDirectives(sourceText: string): string
     braceDepth: 0,
   };
   const openGroups: DirectiveGroup[] = [];
+  const preprocessing = !visitGroup && !visitInactive;
   let blankedAny = false;
 
+  function classifyBranches(group: DirectiveGroup): void {
+    if (visitInactive) visitInactiveBranches(parts, group, visitInactive);
+    if (visitGroup) visitUncertainBranches(parts, group, visitGroup);
+  }
+
+  function visitDirective(
+    kind: string,
+    index: number,
+    braceDepthAtStart: number,
+    openGroup: DirectiveGroup | undefined,
+  ): readonly number[] | undefined {
+    // Directive lines are blanked as a unit, so their own braces (if any) never
+    // reach the parser and must not count toward a branch's balance.
+    if (kind === 'if') {
+      openGroups.push({
+        braceDepthAtStart,
+        directiveLines: [index],
+        totalDelta: 0,
+        allBranchesBalanced: true,
+        currentBranchDelta: 0,
+      });
+      return;
+    }
+    // A `#else`/`#endif` with no open `#if` is malformed source — leave it be.
+    if (openGroup === undefined) return;
+
+    openGroup.directiveLines.push(index);
+    openGroup.totalDelta += openGroup.currentBranchDelta;
+    openGroup.allBranchesBalanced &&= openGroup.currentBranchDelta === 0;
+    openGroup.currentBranchDelta = 0;
+    if (kind !== 'endif') return;
+
+    openGroups.pop();
+    classifyBranches(openGroup);
+    const parentGroup = openGroups[openGroups.length - 1];
+    // Every branch survives preprocessing, so the enclosing branch sees the sum
+    // — not one branch's delta.
+    if (parentGroup !== undefined) parentGroup.currentBranchDelta += openGroup.totalDelta;
+
+    if (openGroup.braceDepthAtStart > 0 && openGroup.allBranchesBalanced)
+      return openGroup.directiveLines;
+  }
+
   for (let index = 0; index < parts.length; index += 2) {
-    const text = parts[index]!;
+    const text = parts[index] ?? '';
     const insideLiteralOrComment =
       state.multilineStringPounds !== null || state.blockCommentDepth > 0;
     const match = insideLiteralOrComment ? null : SWIFT_CONDITIONAL_DIRECTIVE_RE.exec(text);
@@ -238,48 +350,63 @@ export function preprocessSwiftConditionalDirectives(sourceText: string): string
     scanSwiftLine(text, state);
     const braceDelta = state.braceDepth - braceDepthAtStart;
 
-    const openGroup = openGroups[openGroups.length - 1];
-    if (match === null) {
+    const openGroup = openGroups.at(-1);
+    const directive = match?.[1];
+    if (directive === undefined) {
       if (openGroup !== undefined) openGroup.currentBranchDelta += braceDelta;
       continue;
     }
 
-    // Directive lines are blanked as a unit, so their own braces (if any) never
-    // reach the parser and must not count toward a branch's balance.
-    if (match[1] === 'if') {
-      openGroups.push({
-        braceDepthAtStart,
-        directiveLines: [index],
-        totalDelta: 0,
-        allBranchesBalanced: true,
-        currentBranchDelta: 0,
-      });
-      continue;
-    }
-    // A `#else`/`#endif` with no open `#if` is malformed source — leave it be.
-    if (openGroup === undefined) continue;
-
-    openGroup.directiveLines.push(index);
-    openGroup.totalDelta += openGroup.currentBranchDelta;
-    openGroup.allBranchesBalanced &&= openGroup.currentBranchDelta === 0;
-    openGroup.currentBranchDelta = 0;
-    if (match[1] !== 'endif') continue;
-
-    openGroups.pop();
-    const parentGroup = openGroups[openGroups.length - 1];
-    // Every branch survives preprocessing, so the enclosing branch sees the sum
-    // — not one branch's delta.
-    if (parentGroup !== undefined) parentGroup.currentBranchDelta += openGroup.totalDelta;
-
-    if (openGroup.braceDepthAtStart > 0 && openGroup.allBranchesBalanced) {
-      // Safe to mutate in place: every line of this group has already been
-      // scanned, and the decision never reopens.
-      for (const line of openGroup.directiveLines) parts[line] = ' '.repeat(parts[line]!.length);
+    const lines = visitDirective(directive, index, braceDepthAtStart, openGroup);
+    if (preprocessing && lines) {
+      // Only a closed, balanced group inside braces can reach this point.
+      blankDirectiveLines(parts, lines);
       blankedAny = true;
     }
   }
 
+  // Classify the last branch of every unfinished group as if it ended
+  // at EOF. The source itself must keep the unbalanced directives.
+  for (const group of openGroups) {
+    group.directiveLines.push(parts.length + 1);
+    classifyBranches(group);
+  }
   return blankedAny ? parts.join('') : sourceText;
+}
+
+/** Groups close from the inside out. A literal exclusion takes precedence
+ * over an unknown condition, regardless of which group encloses the other. */
+export function swiftBranchLines(source: string) {
+  const conditional = new Set<number>();
+  const inactive = new Set<number>();
+  const collect = (lines: Set<number>) => (first: number, last: number) => {
+    for (let line = first; line <= last; line++) lines.add(line);
+  };
+  scanSwiftConditionalGroups(source, collect(conditional), collect(inactive));
+  for (const line of inactive) conditional.delete(line);
+  return { conditional, inactive };
+}
+
+/** Source lines whose inclusion still depends on the build configuration. */
+export function swiftConditionalLines(source: string): ReadonlySet<number> {
+  return swiftBranchLines(source).conditional;
+}
+
+/** Declarations in a literal-false branch, or after a literal-true branch,
+ * cannot take part in name lookup under any compiler configuration. */
+export function swiftInactiveLines(source: string): ReadonlySet<number> {
+  return swiftBranchLines(source).inactive;
+}
+
+/** A declaration must be available in every build before it can prove
+ * a unique nested type or subscript target. */
+export function swiftUnavailableLines(source: string): ReadonlySet<number> {
+  const lines = new Set<number>();
+  const add = (first: number, last: number) => {
+    for (let line = first; line <= last; line++) lines.add(line);
+  };
+  scanSwiftConditionalGroups(source, add, add);
+  return lines;
 }
 
 /** A conditional-compilation directive line and the string index it starts at. */

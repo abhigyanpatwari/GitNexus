@@ -14,7 +14,7 @@ exhaustively assessed. The supported behaviour is described in the [R provider g
 
 ## Receiver shape snapshot
 
-States below come from the [receiver corpus test](../../gitnexus/test/integration/resolvers/r-receiver-corpus.test.ts),
+States below come from the [receiver corpus test](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-receiver-corpus.test.ts),
 a table of call shapes, each with a caller, an exact expected target (or no edge) and the
 outcome recorded at the call. Its fixtures are `r-receiver-corpus/` (no `DESCRIPTION`, so
 the unique-name fallback is live; R6 `User` and `Address` both define `save`, and free
@@ -108,7 +108,7 @@ change.
 | R-22 | Recorded gap                        | Reaching definitions and taint: R has no def/use harvest, so the PDG layer reports `no-facts`, emits no `REACHING_DEF` edge and records no taint call site. An empty answer from `pdg_query` or `explain` for R means not analysed.                                                                                                                                                               | `unit/cfg/r-visitor.test.ts` and `integration/cfg/r-cfg-join.test.ts` (reaching definitions report `no-facts` for R)                                         | Harvest definitions and uses per function in the CFG visitor, then enable reaching definitions for R with the shared harness.                                                                                                     |
 | R-23 | Negative control / deliberate limit | `super$m()` and `private$m()` create no edge: nothing binds `super` or `private` to a class. Neither reaches the parent's method or a free function of that name.                                                                                                                                                                                                                                 | `r-self-binding.test.ts` (c6, c7); `r-receiver-corpus.test.ts` (`super$greet()`, `private$secret()`)                                                         | Bind `super` to the parent class and `private` to the enclosing class. Test an own and an inherited private method and keep free-function decoys unreached.                                                                       |
 | R-24 | Recorded boundary                   | Callable values: a function passed as a value (`lapply(x, f)`, `Map`, `pkg::f` as an argument), `do.call("f", ...)`, `match.fun()`, `get()` and registry dispatch (`handlers[["a"]]()`) create no `CALLS` edge.                                                                                                                                                                                   | `r-call-shapes.test.ts` (a function used other than as a callee creates no CALLS edge)                                                                       | Classify R in the cross-language callable-value analysis and decide which value references count as calls. Keep the string forms unresolved.                                                                                      |
-| R-25 | Recorded boundary (outside R)       | The shared free-call pass resolves a qualified site before it applies a lexical name claim only for a provider that opts in (`ScopeResolver.qualifiedFreeCallOutranksNameClaim`; R sets it). Rust and PHP implement the same hook but do not opt in, so they keep the original order and their graphs are unchanged. A Rust `let`, `for`, `match`, `if let` or `const` binding of `dispatch` beside `tools::dispatch()` has no edge to `tools.rs`, a gap of another pass. | `free-call-qualified-over-name-claim.test.ts` (fake hook); `rust-qualified-over-local.test.ts`; `php-qualified-over-local.test.ts`                           | Not an R item. Plan it under the Rust inventory: resolve a module-qualified call beside a local binding of the same name.                                                                                                         |
+| R-25 | Recorded boundary (outside R)       | The shared free-call pass resolves a qualified site before it applies a lexical name claim only for a provider that opts in (`ScopeResolver.qualifiedFreeCallOutranksNameClaim`; R sets it). Rust and PHP implement the same hook but do not opt in, so they keep the original order and their graphs are unchanged. A Rust `let`, `for`, `match`, `if let` or `const` binding of `dispatch` beside `tools::dispatch()` has no edge to `tools.rs`, a gap of another pass. | `free-call-qualified-over-name-claim.test.ts` (fake hook); `rust/product/qualified-over-local.ts`; `php-qualified-over-local.test.ts`                           | Not an R item. Plan it under the Rust inventory: resolve a module-qualified call beside a local binding of the same name.                                                                                                         |
 
 ## Further boundaries from the audit fixes
 
@@ -146,31 +146,43 @@ behaviour without a regression test.
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:r` from a built `gitnexus/` checkout.
+
+The [R report](../../gitnexus/tools/compiler-conformance/r/report.R) uses `sys.function()` to identify the executed
+definition in the [dispatch fixture](../../gitnexus/test/fixtures/compiler-conformance/r-dispatch/). Both `express` and its
+nested `dispatch` call the local `deliver`. `standard` calls the global definition.
+These observations cover the executed paths only.
+
+For shared workers, the [fixture ownership tests](../../gitnexus/tools/compiler-conformance/fixture-ownership.test.mjs)
+cover helpers called with several R project names, `Object.keys(...).map(helper)`
+and `it.each(Object.entries(...))`. Project names used only as labels do not
+count as fixture reads.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/r/) and its
   [scope resolver](../../gitnexus/src/core/ingestion/languages/r/scope-resolver.ts).
-- [Receiver corpus](../../gitnexus/test/integration/resolvers/r-receiver-corpus.test.ts)
+- [Receiver corpus](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-receiver-corpus.test.ts)
   with fixtures [`r-receiver-corpus/`](../../gitnexus/test/fixtures/lang-resolution/r-receiver-corpus/)
   and [`r-receiver-corpus-qualified/`](../../gitnexus/test/fixtures/lang-resolution/r-receiver-corpus-qualified/).
 - Receivers and `self`:
-  [r-self-binding.test.ts](../../gitnexus/test/integration/resolvers/r-self-binding.test.ts),
-  [r-chained-receivers.test.ts](../../gitnexus/test/integration/resolvers/r-chained-receivers.test.ts),
+  [r-self-binding.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-self-binding.test.ts),
+  [r-chained-receivers.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-chained-receivers.test.ts),
   [r-receiver-chain.test.ts](../../gitnexus/test/unit/scope-resolution/r/r-receiver-chain.test.ts),
-  [r-call-shapes.test.ts](../../gitnexus/test/integration/resolvers/r-call-shapes.test.ts),
-  [r-receiver-agreement.test.ts](../../gitnexus/test/integration/resolvers/r-receiver-agreement.test.ts),
-  [r-typed-receiver-members.test.ts](../../gitnexus/test/integration/resolvers/r-typed-receiver-members.test.ts).
+  [r-call-shapes.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-call-shapes.test.ts),
+  [r-receiver-agreement.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-receiver-agreement.test.ts),
+  [r-typed-receiver-members.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-typed-receiver-members.test.ts).
 - Locals and replacement calls:
-  [r-assignment-locals.test.ts](../../gitnexus/test/integration/resolvers/r-assignment-locals.test.ts),
-  [r-formal-shadows.test.ts](../../gitnexus/test/integration/resolvers/r-formal-shadows.test.ts),
-  [r-replacement-calls.test.ts](../../gitnexus/test/integration/resolvers/r-replacement-calls.test.ts),
+  [r-assignment-locals.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-assignment-locals.test.ts),
+  [r-formal-shadows.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-formal-shadows.test.ts),
+  [r-replacement-calls.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-replacement-calls.test.ts),
   [r-lexical-names.test.ts](../../gitnexus/test/unit/scope-resolution/r/r-lexical-names.test.ts),
-  [r-block-scopes.test.ts](../../gitnexus/test/integration/resolvers/r-block-scopes.test.ts).
+  [r-block-scopes.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-block-scopes.test.ts).
 - Qualified calls and exports:
-  [r-qualified-exports.test.ts](../../gitnexus/test/integration/resolvers/r-qualified-exports.test.ts),
-  [r-qualified-calls.test.ts](../../gitnexus/test/integration/resolvers/r-qualified-calls.test.ts),
+  [r-qualified-exports.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-qualified-exports.test.ts),
+  [r-qualified-calls.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-qualified-calls.test.ts),
   [r-qualified-visibility.test.ts](../../gitnexus/test/unit/scope-resolution/r/r-qualified-visibility.test.ts),
-  [r-package-visibility.test.ts](../../gitnexus/test/integration/resolvers/r-package-visibility.test.ts),
-  [r-s3method-registration.test.ts](../../gitnexus/test/integration/resolvers/r-s3method-registration.test.ts),
-  [r-s4-generator.test.ts](../../gitnexus/test/integration/resolvers/r-s4-generator.test.ts).
+  [r-package-visibility.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-package-visibility.test.ts),
+  [r-s3method-registration.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-s3method-registration.test.ts),
+  [r-s4-generator.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-s4-generator.test.ts).
 - Rename: [rename-provider-r.test.ts](../../gitnexus/test/integration/rename-provider-r.test.ts) and
   `rename-provider-r-part2.test.ts` to `rename-provider-r-part5.test.ts` (one fixture list dealt
   into five parts for the CI time budget; only part 1 is on the Windows and macOS list, the
@@ -180,11 +192,11 @@ behaviour without a regression test.
   with fixtures under `gitnexus/test/fixtures/rename-integration/r/`.
 - Work bounds:
   [r-replacement-scaling.test.ts](../../gitnexus/test/unit/scope-resolution/r/r-replacement-scaling.test.ts),
-  [r-pathological-inputs.test.ts](../../gitnexus/test/integration/resolvers/r-pathological-inputs.test.ts).
+  [r-pathological-inputs.test.ts](../../gitnexus/tools/compiler-conformance/r/test/resolution/r-pathological-inputs.test.ts).
 - Shared free-call ordering:
   [free-call-qualified-over-name-claim.test.ts](../../gitnexus/test/unit/scope-resolution/free-call-qualified-over-name-claim.test.ts),
-  [rust-qualified-over-local.test.ts](../../gitnexus/test/integration/resolvers/rust-qualified-over-local.test.ts),
-  [php-qualified-over-local.test.ts](../../gitnexus/test/integration/resolvers/php-qualified-over-local.test.ts).
+  [qualified-over-local.ts](../../gitnexus/tools/compiler-conformance/rust/product/qualified-over-local.ts),
+  [php-qualified-over-local.test.ts](../../gitnexus/tools/compiler-conformance/php/test/resolution/php-qualified-over-local.test.ts).
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) (no R row) and
 [current roadmap](../../type-resolution-roadmap.md#current-backlog).

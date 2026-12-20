@@ -19,8 +19,13 @@ import {
   lexicalHocDefinitionQuery,
   wrappedCallableDeclarationQueries,
 } from './ts-js-hoc-utils.js';
+import { browserRequestQuery } from './languages/typescript/browser-request.js';
+import { callableFieldQuery } from './languages/typescript/callable-fields.js';
 import { unboundCallableQuery } from './languages/typescript/unbound-callables.js';
-import { literalPropertyKeyQuery } from './languages/typescript/identifiers.js';
+import {
+  literalPropertyKeyQuery,
+  methodPropertyKeyQuery,
+} from './languages/typescript/identifiers.js';
 
 // An anonymous default class takes its ESM export name in both grammars.
 const anonymousDefaultClassQuery = `
@@ -108,9 +113,9 @@ ${anonymousDefaultClassQuery}
 
 ; Literal class and interface keys take their name from the provider so that
 ; escaped strings and different numeric spellings resolve to the same key.
-[(method_definition name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal)
- (method_signature name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal)
- (abstract_method_signature name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal)] @definition.method
+[(method_definition name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal)
+ (method_signature name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal)
+ (abstract_method_signature name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal)] @definition.method
 
 ; Abstract method signatures in abstract classes
 (abstract_method_signature
@@ -677,21 +682,7 @@ ${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@name', fn
 ; that convention for closure bindings in every language. Anchored on
 ; public_field_definition — the same node the property rules use — so the
 ; parse-worker dedup collapses the pair (callable ranks highest).
-(public_field_definition
-  name: (property_identifier) @name
-  value: (arrow_function)) @definition.method
-
-(public_field_definition
-  name: (property_identifier) @name
-  value: (function_expression)) @definition.method
-
-(public_field_definition
-  name: (private_property_identifier) @name
-  value: (arrow_function)) @definition.method
-
-(public_field_definition
-  name: (private_property_identifier) @name
-  value: (function_expression)) @definition.method
+${callableFieldQuery('public_field_definition', 'graph')}
 
 ; CJS property-assignment exports (#2723) — see JAVASCRIPT_QUERIES for the
 ; rationale and for why the receiver is pinned to \`exports\`/\`module.exports\`.
@@ -777,6 +768,8 @@ ${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@name', fn
   arguments: (arguments
     (string (string_fragment) @route.url))) @route.fetch
 
+${browserRequestQuery}
+
 ; axios.get/post/put/delete/patch('/path'), $.get/post/ajax({url:'/path'})
 (call_expression
   function: (member_expression
@@ -818,7 +811,7 @@ ${anonymousDefaultClassQuery}
   name: (property_identifier) @name) @definition.method
 
 (method_definition
-  name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal) @definition.method
+  name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal) @definition.method
 
 ; ES2022 #private methods
 (method_definition
@@ -1399,21 +1392,7 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@name', fn
 
 ; Closure-valued class fields (#2693) — see the TypeScript block for why these
 ; are Method rather than Property.
-(field_definition
-  property: (property_identifier) @name
-  value: (arrow_function)) @definition.method
-
-(field_definition
-  property: (property_identifier) @name
-  value: (function_expression)) @definition.method
-
-(field_definition
-  property: (private_property_identifier) @name
-  value: (arrow_function)) @definition.method
-
-(field_definition
-  property: (private_property_identifier) @name
-  value: (function_expression)) @definition.method
+${callableFieldQuery('field_definition', 'graph')}
 
 ; Write access: obj.field = value
 (assignment_expression
@@ -1448,6 +1427,8 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@name', fn
   function: (identifier) @_wrapper_fn (#match? @_wrapper_fn "^(api(Fetch|Get|Post|Put|Delete|Patch|Request)|fetch(API|JSON|Data|Endpoint|Resource|Url)|http(Fetch|Get|Post|Put|Delete|Patch|Request))$")
   arguments: (arguments
     (string (string_fragment) @route.url))) @route.fetch
+
+${browserRequestQuery}
 
 ; axios.get/post, $.get/post/ajax
 (call_expression
@@ -1598,6 +1579,9 @@ export const JAVA_QUERIES = `
   declarator: (variable_declarator
     name: (identifier) @name)) @definition.property
 
+; Enum constants are implicit static final fields of the enum
+(enum_constant name: (identifier) @name @definition.property)
+
 ; Imports - capture any import declaration child as source
 (import_declaration (_) @import.source) @import
 
@@ -1693,7 +1677,8 @@ export const GO_QUERIES = `
 ; Functions & Methods
 (function_declaration name: (identifier) @name) @definition.function
 (method_declaration name: (field_identifier) @name) @definition.method
-(method_elem name: (field_identifier) @name) @definition.method
+(type_spec type: (interface_type
+  (method_elem name: (field_identifier) @name) @definition.method))
 
 ; Types
 ;
@@ -1810,35 +1795,24 @@ export const CPP_QUERIES = `
 ; Functions & Methods (direct declarator)
 (function_definition declarator: (function_declarator declarator: (identifier) @name)) @definition.function
 (function_definition declarator: (function_declarator declarator: (operator_name) @name)) @definition.function
-(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (identifier) @name))) @definition.method
-(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (operator_name) @name))) @definition.method
 
 ; Functions/methods returning pointers (pointer_declarator wraps function_declarator)
 (function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name))) @definition.function
-(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier name: (identifier) @name)))) @definition.method
 
 ; Functions/methods returning double pointers (nested pointer_declarator)
 (function_definition declarator: (pointer_declarator declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name)))) @definition.function
-(function_definition declarator: (pointer_declarator declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier name: (identifier) @name))))) @definition.method
 
 ; Functions/methods returning references (reference_declarator wraps function_declarator)
 (function_definition declarator: (reference_declarator (function_declarator declarator: (identifier) @name))) @definition.function
 (function_definition declarator: (reference_declarator (function_declarator declarator: (operator_name) @name))) @definition.function
-(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (identifier) @name)))) @definition.method
-(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (operator_name) @name)))) @definition.method
 
-; Destructors (destructor_name is distinct from identifier in tree-sitter-cpp)
-(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (destructor_name) @name))) @definition.method
-
-; Resolve the terminal name from the full qualified declarator, at any depth.
+; Resolve the terminal method name at any namespace or class depth. Conversion
+; operators have no function_declarator wrapper in the C++ grammar.
 (function_definition declarator: (qualified_identifier) @name.declarator) @definition.method
-
-; Nested qualifiers (void N::Box::save() {}, Outer::Inner::~Inner()): the
-; provider's detached-owner hook derives the owner; the capture names the leaf.
-(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name) (destructor_name)] @name)))) @definition.method
-(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name) (destructor_name)] @name))))) @definition.method
-(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name)] @name))))) @definition.method
-(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name)] @name))))) @definition.method
+(function_definition declarator: (function_declarator declarator: (qualified_identifier) @name.declarator)) @definition.method
+(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier) @name.declarator))) @definition.method
+(function_definition declarator: (pointer_declarator declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier) @name.declarator)))) @definition.method
+(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier) @name.declarator))) @definition.method
 
 ; Function declarations / prototypes (common in headers)
 (declaration declarator: (function_declarator declarator: (identifier) @name)) @definition.function
@@ -1987,6 +1961,7 @@ export const CSHARP_QUERIES = `
 
 ; Primary constructors (C# 12): class User(string name, int age) { }
 (class_declaration name: (identifier) @name (parameter_list) @definition.constructor)
+(struct_declaration name: (identifier) @name (parameter_list) @definition.constructor)
 (record_declaration name: (identifier) @name (parameter_list) @definition.constructor)
 
 ; Using
