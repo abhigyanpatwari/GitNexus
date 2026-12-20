@@ -21,7 +21,7 @@ import { javaTypeConfig } from '../type-extractors/jvm.js';
 import { extractSpringRoutes, extractSpringTypes } from './java/spring-routes.js';
 import {
   extractJavaModuleConstants,
-  foldJavaOperands,
+  foldPreparedJavaOperands,
   isJavaConstantFile,
   prepareJavaRouteConstants,
 } from '../route-extractors/java-const-resolver.js';
@@ -128,48 +128,6 @@ const BUILT_INS: ReadonlySet<string> = new Set([
   'Collections',
   'Objects',
 ]);
-
-/**
- * Does an annotation argument list hold a dotted name (`@GetMapping(Consts.X)`,
- * `@DeleteMapping(value = {Consts.X, Consts.X + "/y"})`)? A cheap gate, so it
- * may be wider than what folds (a dotted string literal matches too), never
- * narrower.
- */
-function hasQualifiedAnnotationArgument(content: string): boolean {
-  const annotationOpen = /@[\w$.]+\s*\(/g;
-  while (annotationOpen.exec(content) !== null) {
-    const end = annotationArgumentsEnd(content, annotationOpen.lastIndex);
-    if (/[\w$]\.[A-Za-z_$]/.test(content.slice(annotationOpen.lastIndex, end))) return true;
-    // Resume after this list: a nested annotation inside it was already read.
-    annotationOpen.lastIndex = Math.max(end, annotationOpen.lastIndex);
-  }
-  return false;
-}
-
-/**
- * The index of the `)` that closes an annotation argument list starting at
- * `from` (or the end of `content`), skipping a `)` inside a string or char
- * literal: `@GetMapping(produces = ")", value = Consts.X)`. A backslash in a
- * literal escapes the next character, so `"\")"` stays one literal. Java
- * string and char literals end on their line, so a quote still open at a line
- * break (an apostrophe in a comment) stops counting as one. A single linear
- * pass, unlike a pattern that would rescan an unclosed literal.
- */
-function annotationArgumentsEnd(content: string, from: number): number {
-  let quote: string | null = null;
-  for (let i = from; i < content.length; i++) {
-    const ch = content[i];
-    if (quote === null) {
-      if (ch === ')') return i;
-      if (ch === '"' || ch === "'") quote = ch;
-    } else if (ch === '\\') {
-      i++;
-    } else if (ch === quote || ch === '\n') {
-      quote = null;
-    }
-  }
-  return content.length;
-}
 
 /**
  * The platform's reserved package root, for both program-boundary hooks:
@@ -318,26 +276,15 @@ export const javaProvider = defineLanguage({
   // classes are routinely named `ApiPaths`/`Routes`/`Paths`, which a
   // `*Constants`-style gate would silently drop (review round-2 High finding).
   extractModuleConstants: extractJavaModuleConstants,
-  // One gate, shared with the group side's `prepareRepo` pre-pass so the two
-  // subsystems cannot disagree about which files define constants (see
-  // JAVA_CONSTANT_FILE_RE — the previous divergence dropped constant
-  // INTERFACES on this side only, which cost the graph its Route nodes while
-  // the group still published the contract).
+  // Every named compilation unit can supply a competing top-level type, even
+  // an empty class. The worker already has a tree: read declarations directly
+  // instead of guessing where an annotation's arguments end from source text.
   moduleConstantHeuristic: (content) =>
+    /\bpackage\b/.test(content) ||
     isJavaConstantFile(content) ||
-    // Class imports and static (including on-demand) imports can bind a
-    // constant ref. Ordinary `import a.b.*;` is not a Java type import and is
-    // not expanded by extractJavaModuleConstants, so on its own it must not
-    // harvest.
-    /\bimport\s+(?:static\s+[\w.]+(?:\.\*)?|[\w.]+)\s*;/.test(content) ||
-    // …unless an annotation argument names a qualified reference. A controller
-    // whose only imports are on demand (`import org.springframework.web.bind.annotation.*;`)
-    // still needs its entry for its declared package: `@GetMapping(Consts.X)`
-    // beside `Consts.java` resolves through the package, not an import (#4541).
-    // The group extractor already overlays such a file.
-    (/\bimport\s+[\w.]+\.\*\s*;/.test(content) && hasQualifiedAnnotationArgument(content)),
+    /\bimport\s+(?:static\s+[\w.]+(?:\.\*)?|[\w.]+)\s*;/.test(content),
   prepareRouteConstants: prepareJavaRouteConstants,
-  foldRoutePathOperands: foldJavaOperands,
+  foldRoutePathOperands: foldPreparedJavaOperands,
   // Async messaging facts for the `springDestinations` phase. Both stores are
   // repopulated on the main thread by `applyJavaCaptureSideChannel`, so this
   // answers for cache hits and misses alike.

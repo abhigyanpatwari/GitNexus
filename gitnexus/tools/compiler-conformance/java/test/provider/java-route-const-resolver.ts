@@ -42,6 +42,7 @@ import {
   foldJavaOperands,
   isJavaConstantFile,
   parseJavaConstOperands,
+  prepareJavaRouteConstants,
   resolveJavaConstant,
   resolveJavaImport,
   type RepoConstants,
@@ -659,6 +660,18 @@ public class P { public static final java.lang.String SAVE = "/api/v1/save"; }`,
       `package com.x;
 public interface P { java.lang.String SAVE = "/api/v1/save"; }`,
     ],
+    [
+      'annotation arguments between modifiers',
+      `class P { public static @SuppressWarnings({"unused", "unchecked"}) final String SAVE = "/api/v1/save"; }`,
+    ],
+    [
+      'comments between field tokens',
+      `class P { static final String /* name */ SAVE /* value */ = "/api/v1/save"; }`,
+    ],
+    [
+      'an assignment after a blank final declarator',
+      `class P { static final String FIRST, SAVE = "/api/v1/save"; static { FIRST = ""; } }`,
+    ],
   ] as const;
 
   for (const example of shapes) {
@@ -1218,6 +1231,47 @@ interface Other {}`),
     assert.equal(extractJavaModuleConstants(parse('class C {}')).javaPackage, '');
   });
 
+  it('does not walk up from unrelated method expressions to classify declarations', (t) => {
+    const tree = parse(`package probe7;
+class Paths {
+  static final String X = "/x";
+  static class Nested {}
+  int sum(int n) { return ${Array(256).fill('n').join('+')}; }
+}`);
+    const proto: Parser.SyntaxNode = Reflect.get(Parser, 'SyntaxNode').prototype;
+    const parent = t.mock.getter(proto, 'parent');
+    const mc = extractJavaModuleConstants(tree);
+    assert.equal(mc.literals.get('Paths.X'), '/x');
+    assert.deepEqual([...mc.javaTopLevelTypes], ['Paths']);
+    assert.ok(parent.mock.callCount() < 10, `${parent.mock.callCount()} parent reads`);
+  });
+
+  it('binds initializer references in their declaring type regardless of member order', () => {
+    const api = 'static class Api { static final String X = BASE + "/public"; }';
+    const decoy = `static class Internal {
+      static final String BASE = "/wrong";
+      static class Api { static final String X = "/private"; }
+    }`;
+    for (const members of [api + decoy, decoy + api]) {
+      const repo = repoOf({
+        [CONSTS]: `package probe7; import other.Api;
+          class Consts {
+            static final String BASE = "/api";
+            static final String USERS = BASE + "/users";
+            static final String PUBLIC = Api.X;
+            ${members}
+          }`,
+        [CTL]: CTL_SRC,
+        'other/Api.java':
+          'package other; public class Api { public static final String X = "/imported"; }',
+      });
+      assert.equal(resolveJavaConstant(CTL, 'Consts.USERS', repo), '/api/users');
+      assert.equal(resolveJavaConstant(CTL, 'Consts.Api.X', repo), '/api/public');
+      assert.equal(resolveJavaConstant(CTL, 'Consts.PUBLIC', repo), '/api/public');
+      assert.equal(resolveJavaConstant(CTL, 'Consts.Internal.Api.X', repo), '/private');
+    }
+  });
+
   it('folds a qualified reference and a concatenation through the package', () => {
     const repo = repoOf({ [CONSTS]: CONSTS_SRC, [CTL]: CTL_SRC });
     assert.equal(resolveJavaConstant(CTL, 'Consts.X', repo), '/x');
@@ -1226,6 +1280,29 @@ interface Other {}`),
       foldJavaOperands(CTL, [ref('Consts.X'), { kind: 'literal', value: '/y' }], repo),
       '/x/y',
     );
+  });
+
+  it('sees newly competing declarations in a raw map and after another preparation', () => {
+    const repo = new Map(repoOf({ [CONSTS]: CONSTS_SRC, [CTL]: CTL_SRC }));
+    const duplicate = extractJavaModuleConstants(parse('package probe7; class Consts {}'));
+    for (const prepared of [false, true]) {
+      repo.delete('second/Other.java');
+      if (prepared) prepareJavaRouteConstants(repo);
+      assert.equal(resolveJavaConstant(CTL, 'Consts.X', repo), '/x');
+      repo.set('second/Other.java', duplicate);
+      if (prepared) prepareJavaRouteConstants(repo);
+      assert.equal(resolveJavaConstant(CTL, 'Consts.X', repo), null);
+      assert.equal(foldJavaOperands(CTL, [ref('Consts.X')], repo), null);
+    }
+  });
+
+  it('does not interpret a dot inside a directory name as a package separator', () => {
+    const repo = repoOf({
+      'src/lib.api/Consts.java': CONSTS_SRC,
+      [CTL]: 'package client; import lib.api.Consts; class B3 {}',
+    });
+    prepareJavaRouteConstants(repo);
+    assert.equal(resolveJavaConstant(CTL, 'Consts.X', repo), null);
   });
 
   it('finds the type by its declaration, not by its file name', () => {
@@ -1363,12 +1440,17 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 public class B3 { @GetMapping(Consts.X) public String single() { return "b"; } }`;
     assert.equal(javaProvider.moduleConstantHeuristic?.(wildcardController), true);
-    // A `)` or an escaped quote inside a string argument does not end the
-    // argument list before the qualified value.
+    // Argument syntax cannot hide a declaration in a named package.
     for (const args of [
       'produces = ")", value = Consts.X',
       'produces = "\\")", value = Consts.X',
       'produces = "a", value = { ")", Consts.X }',
+      'Consts . X',
+      'Consts /* gap */ .\n X',
+      'name = ("nested"), value = Consts.X',
+      'meta = @Meta("x"), value = Consts.X',
+      '/* ) */ value = Consts.X',
+      '// )\nvalue = Consts.X',
     ]) {
       assert.equal(
         javaProvider.moduleConstantHeuristic?.(
@@ -1378,11 +1460,13 @@ public class B3 { @GetMapping(Consts.X) public String single() { return "b"; } }
         args,
       );
     }
+    // This class can still compete with a p.C in a different module.
     assert.equal(
       javaProvider.moduleConstantHeuristic?.(
         'package p;\nimport a.b.*;\n@RestController class C { @GetMapping("/x") String x() { return ""; } }',
       ),
-      false,
+      true,
     );
+    assert.equal(javaProvider.moduleConstantHeuristic?.('import a.b.*; class C {}'), false);
   });
 });

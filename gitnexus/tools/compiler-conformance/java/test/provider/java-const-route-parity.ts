@@ -309,9 +309,8 @@ public class OrderController {
   });
 
   it('does not fold a type-qualified ref from a static wildcard alone', async () => {
-    // The controller sits in another package: in `com.example` itself the
-    // type `ApiPaths` is visible without any import (#4541), and Spring serves
-    // the route.
+    // Outside com.example, the static wildcard imports members of ApiPaths.
+    // The type name itself is out of scope, so this fixture cannot compile.
     const files = {
       [CONSTS]: CONSTS_SRC,
       [CTL]: `package com.example.web;
@@ -1494,6 +1493,123 @@ public class B3 {
     assert.deepEqual(await groupProviders(PROBE), SPRING);
     assert.deepEqual(ingestionRoutes(PROBE), SPRING);
   });
+
+  it('resolves each mapping in its own enclosing type', async () => {
+    const files = {
+      [CONSTS7]: PROBE[CONSTS7],
+      [B3]: `package probe7;
+import ${web}.*;
+class Holder { static class Consts { static final String X = "/other"; } }
+@RestController class B3 {
+  static final String BASE = "/here";
+  static class Helper { static final String BASE = "/elsewhere"; }
+  @GetMapping(Consts.X + BASE) public void sibling() {}
+}
+@RestController class Local {
+  static class Consts { static final String X = "/local"; }
+  @GetMapping(Consts.X) public void local() {}
+}
+@RestController class Shadow {
+  static class Consts {}
+  @PostMapping(Consts.X) public void missing() {}
+}`,
+    };
+    const expected = ['GET /local', 'GET /x/here'];
+    assert.deepEqual(await groupProviders(files), expected);
+    assert.deepEqual(ingestionRoutes(files), expected);
+  });
+
+  it('uses one package index for every mapping on a controller', async (t) => {
+    const files: Record<string, string> = {
+      [CONSTS7]: PROBE[CONSTS7],
+      [B3]: `package probe7; import ${web}.*;
+        @RestController class B3 {
+          ${Array.from({ length: 12 }, (_, i) => `@GetMapping(probe7.Consts.X + "/${i}") public void m${i}() {}`).join('\n')}
+        }`,
+    };
+    assert.ok(JAVA_HTTP_PLUGIN.prepareRepo);
+    const ctx = (await JAVA_HTTP_PLUGIN.prepareRepo({
+      repoPath: '/repo',
+      files: Object.keys(files),
+      parser: new Parser(),
+      readFile: (rel) => files[rel],
+      parseSource,
+    })) as { constants: Map<string, ReturnType<typeof extractJavaModuleConstants>> };
+    const types = ctx.constants.get(CONSTS7)?.javaTopLevelTypes;
+    assert.ok(types);
+    const visits = t.mock.method(types, Symbol.iterator);
+    const routes = JAVA_HTTP_PLUGIN.scan(parse(files[B3]), ctx, B3);
+    assert.equal(new Set(routes.map((r) => r.path)).size, 12);
+    assert.ok(visits.mock.callCount() <= 1, `${visits.mock.callCount()} package scans`);
+  });
+
+  it('keeps named package declarations and qualified arguments through the worker and group prepass', async () => {
+    const files = {
+      [CONSTS7]: `package probe7;
+class Consts {
+  static @SuppressWarnings("unused") final String BASE /* note */ = "/api";
+  static final String USERS = BASE + "/users";
+  static class Api { static final String X = "/public"; }
+  static class Internal {
+    static final String BASE = "/admin";
+    static class Api { static final String X = "/private"; }
+  }
+}`,
+      [B3]: `package probe7; import ${web}.*;
+@RestController class B3 {
+  @GetMapping(name = ("web"), /* ) */ value = {Consts . USERS, Consts /* gap */ . Api.X})
+  public void users() {}
+}`,
+      'app/Paths.java':
+        'package spaced /* gap */ . api; class Paths { static final String X = "/ok"; }',
+      'app/Fully.java': `package spaced.api;
+@${web}.RestController class Fully {
+  @${web}.GetMapping(Paths.X) public void ok() {}
+}
+@${web}.RestController class Hidden {
+  static class Paths { static final int X = 1; }
+  @${web}.PostMapping("/v" + Paths.X) public void ambiguous() {}
+}`,
+    };
+    await assertWorkerAndGroup(files, ['GET /api/users', 'GET /ok', 'GET /public']);
+  });
+
+  it('counts competing top-level declarations even in files with no string constants', async () => {
+    const files: Record<string, string> = {};
+    for (const [i, other] of [
+      'class Consts { static final int VERSION = 2; }',
+      'class Holder {} class Consts {}',
+      'import java.util.*; interface Consts {}',
+      'import java.util.List; record Consts() {}',
+      'class Consts { static @SuppressWarnings("unused") final String VERSION = "2"; }',
+    ].entries()) {
+      const pkg = `service${i}.web`;
+      files[`a/${i}/Consts.java`] =
+        `package ${pkg}; class Consts { static final String VERSION = "1"; }`;
+      files[`b/${i}/Other.java`] = `package service${i} . web; ${other}`;
+      files[`a/${i}/B3.java`] = `package ${pkg}; import ${web}.*;
+        @RestController class B3 {
+          @GetMapping("/v" + Consts.VERSION + "/orders${i}") public void orders() {}
+        }`;
+    }
+    await assertWorkerAndGroup(files, []);
+  });
+
+  async function assertWorkerAndGroup(files: Record<string, string>, expected: string[]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'java-route-ownership-'));
+    try {
+      writeFixtureRepo(root, files);
+      const { graph } = await runPipelineFromRepo(root, () => {}, { workerPoolSize: 1 });
+      const routes = [...graph.iterNodes()]
+        .filter((n) => n.label === 'Route')
+        .map((n) => `${n.properties.method} ${n.properties.name}`)
+        .sort(compareCodeUnits);
+      assert.deepEqual(routes, expected);
+      assert.deepEqual(await groupProviders(files), expected);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
 
   it('keeps controller-local and imported constants beside the same-package one', async () => {
     const files = {
