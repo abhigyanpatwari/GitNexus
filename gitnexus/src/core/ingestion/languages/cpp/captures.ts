@@ -2574,8 +2574,7 @@ function classifyAdlArg(argNode: SyntaxNode): CppAdlArgInfo {
   if (argNode.type === 'identifier') {
     const result = lookupAdlIdentifierType(argNode);
     if (result === null) {
-      // Not found in the local compound_statement scope — could be a
-      // free-function reference (unqualified name, namespace scope).
+      // An unbound identifier may refer to a namespace-scope function.
       return {
         simpleClassName: '',
         templateSimpleClassName: '',
@@ -2591,180 +2590,28 @@ function classifyAdlArg(argNode: SyntaxNode): CppAdlArgInfo {
   return EMPTY_ADL_ARG;
 }
 
-/**
- * Returns `true` when `varName` appears as a parameter name in the nearest
- * enclosing `function_definition` or `function_declarator` that contains
- * `identNode`. Parameters live in `parameter_list` (a sibling of the
- * `compound_statement`), so the `compound_statement`-local declaration scan
- * in `lookupAdlIdentifierType` would not find them — causing them to be
- * mistakenly classified as potential free-function references.
- *
- * In tree-sitter-cpp a `function_definition` does NOT expose `parameters`
- * as a direct named field; parameters live inside the nested
- * `function_declarator`. For `function_declarator` nodes the `parameters`
- * field IS direct. Both cases are handled below.
- */
-function isIdentifierAFunctionParameter(identNode: SyntaxNode, varName: string): boolean {
-  let node: SyntaxNode | null = identNode.parent;
-  let safety = 64;
-  while (node !== null && safety-- > 0) {
-    let params: SyntaxNode | null = null;
-    if (node.type === 'function_declarator') {
-      // parameters is a direct field on function_declarator.
-      params = node.childForFieldName('parameters');
-    } else if (node.type === 'function_definition') {
-      // function_definition carries parameters inside its `declarator` field
-      // (which is a function_declarator). Walk through it.
-      const decl = node.childForFieldName('declarator');
-      if (decl !== null && decl.type === 'function_declarator') {
-        params = decl.childForFieldName('parameters');
-      }
-    }
-    if (params !== null) {
-      for (let i = 0; i < params.namedChildCount; i++) {
-        const param = params.namedChild(i);
-        if (param === null) continue;
-        const declNode = param.childForFieldName('declarator');
-        if (declNode === null) continue;
-        const leafName = extractDeclaratorLeafName(declNode);
-        if (leafName === varName) return true;
-      }
-      // Only check the immediately enclosing function — do not climb further.
-      break;
-    }
-    if (node.type === 'translation_unit') break;
-    node = node.parent;
-  }
-  return false;
-}
-
+/** Use the same lexical lookup as argument typing, including parameters
+ * and shadowing locals. Only a function name contributes its signature. */
 function lookupAdlIdentifierType(identNode: SyntaxNode): CppAdlArgInfo | null {
-  const varName = identNode.text;
-  let scope: SyntaxNode | null = identNode.parent;
-  while (
-    scope !== null &&
-    scope.type !== 'compound_statement' &&
-    scope.type !== 'translation_unit'
-  ) {
-    scope = scope.parent;
+  const declarator = lookupCppVariableDeclarator(identNode);
+  const declaration = declarator?.parent;
+  if (!declarator || !declaration || declaration.type === 'function_definition') return null;
+  if (declarator.type === 'using_declaration') return null;
+  const name =
+    declarator.type === 'init_declarator' ? declarator.childForFieldName('declarator') : declarator;
+  if (!name) return EMPTY_ADL_ARG;
+  // A pointer variable or callback parameter must not contribute the
+  // return type as its own class, or fall through to a namesake function.
+  const fn = findFirstDescendantOfType(name, 'function_declarator');
+  if (fn) {
+    return declaration.type === 'declaration' &&
+      fn.childForFieldName('declarator')?.type === 'identifier'
+      ? null
+      : EMPTY_ADL_ARG;
   }
-  if (scope === null) return null;
-
-  // Function parameters live in the enclosing function's `parameter_list`,
-  // NOT inside the `compound_statement`, so the declaration scan below would
-  // never find them and would return `null` — incorrectly triggering the
-  // free-function-reference path. Check the parameter_list first.
-  if (isIdentifierAFunctionParameter(identNode, varName)) {
-    return EMPTY_ADL_ARG;
-  }
-
-  let foundAsLocalFunctionPointer = false;
-  for (let i = 0; i < scope.childCount; i++) {
-    const stmt = scope.child(i);
-    if (stmt === null || stmt.type !== 'declaration') continue;
-    const typeNode = stmt.childForFieldName('type');
-    if (typeNode === null) continue;
-    if (typeNode.type === 'placeholder_type_specifier') continue;
-
-    const declarator = stmt.childForFieldName('declarator');
-    if (declarator === null) continue;
-
-    // Unwrap declarator chain to find pointer/reference markers and the
-    // variable name. `init_declarator > pointer_declarator > identifier`
-    // means pointer-typed; repeated pointer wrappers still count as pointer
-    // typed; `init_declarator > reference_declarator > ...` (or
-    // `rvalue_reference_declarator`) means reference-typed; bare
-    // `init_declarator > identifier` is value.
-    // Function-pointer wrappers (`pointer_declarator > function_declarator`)
-    // must not contribute ADL associated namespaces.
-    let isFunctionPointer = false;
-    let inner: SyntaxNode = declarator;
-    let nameText: string | null = null;
-    let safety = 16; // bound walk depth defensively
-    while (safety-- > 0) {
-      if (inner.type === 'pointer_declarator') {
-        if (findFirstDescendantOfType(inner, 'function_declarator') !== null) {
-          isFunctionPointer = true;
-          // Extract the name from within the function-pointer declarator chain
-          // so `foundAsLocalFunctionPointer` can detect a matching declaration.
-          nameText = extractDeclaratorLeafName(inner);
-          break;
-        }
-        const next = inner.childForFieldName('declarator');
-        if (next === null) break;
-        inner = next;
-        continue;
-      }
-      if (inner.type === 'reference_declarator') {
-        // reference_declarator has a single child (the inner declarator).
-        let next: SyntaxNode | null = null;
-        for (let j = 0; j < inner.namedChildCount; j++) {
-          const c = inner.namedChild(j);
-          if (c !== null) {
-            next = c;
-            break;
-          }
-        }
-        if (next === null) break;
-        inner = next;
-        continue;
-      }
-      if (inner.type === 'init_declarator') {
-        const next = inner.childForFieldName('declarator');
-        if (next === null) break;
-        inner = next;
-        continue;
-      }
-      if (inner.type === 'function_declarator') {
-        isFunctionPointer = true;
-        // Extract the name from the inner declarator (e.g. `(*g)` in `void (*g)()`).
-        const innerDecl = inner.childForFieldName('declarator');
-        if (innerDecl !== null) nameText = extractDeclaratorLeafName(innerDecl);
-        break;
-      }
-      // Reached the leaf — usually `identifier`. Take its text.
-      nameText = inner.text;
-      break;
-    }
-    if (nameText === varName && isFunctionPointer) {
-      // Explicitly declared as a function-pointer variable — must not be
-      // treated as a free-function reference by the caller.
-      foundAsLocalFunctionPointer = true;
-      continue;
-    }
-    if (isFunctionPointer || nameText !== varName) continue;
-
-    const simpleClassName = extractAdlSimpleTypeName(typeNode);
-    const {
-      templateSimpleClassName,
-      templateNamespace,
-      templateArgClassNames,
-      templateArgNamespaces,
-    } = extractAdlTemplateInfo(typeNode);
-    return {
-      simpleClassName,
-      templateSimpleClassName,
-      templateNamespace,
-      templateArgClassNames,
-      templateArgNamespaces,
-    };
-  }
-  // If the identifier was found in local scope as a function-pointer variable,
-  // return EMPTY_ADL_ARG so the caller does NOT treat it as a free-function
-  // reference. Otherwise return null to indicate "not in local scope".
-  //
-  // Known limitation (Finding 4): variables whose type is a typedef/using alias
-  // for a function-pointer type are NOT detected here. For example:
-  //   using Callback = void (*)();
-  //   Callback g;
-  //   foo(g);  // `g`'s declarator is `identifier` with type `Callback`
-  // The declarator has no `pointer_declarator` wrapper, so `isFunctionPointer`
-  // stays false and `extractAdlSimpleTypeName` returns `"Callback"`. ADL then
-  // looks for a class named `Callback`; if none exists, this degrades to
-  // EMPTY_ADL_ARG (class not found → no namespace contributed). If a class
-  // named `Callback` does exist, a spurious namespace contribution could occur.
-  // Risk is low in practice; a future fix should resolve the typedef/alias chain.
-  return foundAsLocalFunctionPointer ? EMPTY_ADL_ARG : null;
+  const type = declaration.childForFieldName('type');
+  if (!type || type.type === 'placeholder_type_specifier') return EMPTY_ADL_ARG;
+  return { simpleClassName: extractAdlSimpleTypeName(type), ...extractAdlTemplateInfo(type) };
 }
 
 /** Extract the simple class-like type name from a `type:` field node.

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 import {
   describe,
   expect,
@@ -8,6 +9,33 @@ import {
   useFixture,
   useProject,
 } from '../../../support/fixtures.js';
+
+describe('Swift private access with an unmodelled macro', () => {
+  const files = {
+    'Macro.swift': '#CreateHelpers()\n',
+    'Picker.swift': `struct Picker {
+    private func hidden(_ value: Int) -> Int { value }
+    func inside(_ p: Picker) -> Int { p.hidden(1) }
+}
+extension Picker {
+    func extended(_ p: Picker) -> Int { p.hidden(2) }
+}
+private extension Picker {
+    func inherited(_ value: Int) -> Int { value }
+}
+func rejected(_ p: Picker) -> Int { p.hidden(3) }
+func fileVisible(_ p: Picker) -> Int { p.inherited(4) }
+`,
+  };
+
+  it('keeps private access on cache replay even without overload ranking', async () => {
+    await assertCachedCalls(files, [
+      'Function:Picker.swift:Picker.inside#1 -> Function:Picker.swift:Picker.hidden#1',
+      'Function:Picker.swift:Picker.extended#1 -> Function:Picker.swift:Picker.hidden#1',
+      'Function:Picker.swift:fileVisible#1~Picker -> Function:Picker.swift:Picker.inherited#1',
+    ]);
+  }, 120_000);
+});
 
 describe('Swift top-level function overloads (#4563)', () => {
   const result = useFixture('swift-overloads-4563', {

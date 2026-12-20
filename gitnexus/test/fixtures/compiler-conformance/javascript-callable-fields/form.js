@@ -6,6 +6,7 @@ class Form {
   #cancel = async () => save();
   [1] = () => save();
   [-1] = () => save();
+  [0x10] = () => save();
   ["confirm"] = () => save();
 
   send() {
@@ -14,6 +15,7 @@ class Form {
     this.#cancel();
     this[1]();
     this[-1]();
+    this[16]();
     this["confirm"]();
   }
 }

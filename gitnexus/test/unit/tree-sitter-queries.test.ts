@@ -70,6 +70,17 @@ describe('tree-sitter queries', () => {
         .filter((m) => m.captures.some((c) => c.name === 'definition.method'))
         .map((m) => m.captures.find((c) => c.name === 'name')?.node.text);
       expect(methods).toEqual(["['submit']"]);
+      const declarations = provider
+        .emitScopeCaptures?.(source, file)
+        .filter((match) => match['@declaration.method'] || match['@declaration.property'])
+        .map((match) => [
+          match['@declaration.name'].text,
+          match['@declaration.method'] ? 'Method' : 'Property',
+        ]);
+      expect(declarations).toEqual([
+        ['data', 'Property'],
+        ['submit', 'Method'],
+      ]);
     },
   );
 

@@ -89,9 +89,13 @@ checks that the declaring type and its extensions in the same file can call
 a private method. A free function or unrelated type in that file can only
 select an accessible overload. If both a base result and a subclass
 result can satisfy the context, the call can remain ambiguous.
-Explicit returns preserve the expected result
-inside conditions, loops and switch cases. Closures and nested functions
-have their own result contexts.
+An unrelated macro can disable overload ranking without changing an
+explicitly private method's visibility. A private extension still supplies
+a file-level default for its members.
+Explicit returns preserve the expected result inside conditions, loops
+and switch cases. When an `if` or `switch` supplies the value, its
+single-expression branches inherit that result. Conditions, switch subjects,
+closures and nested functions have their own contexts.
 
 When input lists differ, literal arguments can exclude incompatible
 standard scalar parameters. Unknown arguments, shadowed types, added

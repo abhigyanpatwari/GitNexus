@@ -1044,6 +1044,41 @@
       }
     ]
   },
+  "inline/iterable-subscript": {
+    "entry": "import views as v\nitems = [v.User()]\nv.sequence(items)\nfor call, xs in ((v.iterable, iter(items)), (v.iterator, iter(items)), (v.unique, set(items)), (v.generated, (x for x in items))):\n    try:\n        call(xs)\n    except TypeError:\n        continue\n    raise AssertionError(call.__name__)",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "views.py",
+        "start": "5:34",
+        "end": "5:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "6:34",
+        "end": "6:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "7:27",
+        "end": "7:39",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "8:36",
+        "end": "8:48",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ]
+  },
   "inline/concrete-slice-members": {
     "driver": "inline-concrete-slice-members.py",
     "sites": 11,

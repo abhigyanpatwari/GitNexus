@@ -123,10 +123,13 @@ function implKey(item: SyntaxNode, owner: SyntaxNode, trait: SyntaxNode): Key | 
  * directly. Order parameters by the owner, not by the impl's parameter list. */
 function indexOutput(item: SyntaxNode, owner: SyntaxNode, path: string) {
   if (item.parent?.type !== 'source_file' && item.parent?.parent?.type !== 'mod_item') return;
-  if (owner.childForFieldName('type')?.type !== 'type_identifier') return;
-  const args = owner.childForFieldName('type_arguments')?.namedChildren.filter((n) => !n.isExtra);
-  const params = item.childForFieldName('type_parameters')?.namedChildren;
-  if (!args || !params || args.length !== params.length) return;
+  const base = owner.type === 'generic_type' ? owner.childForFieldName('type') : owner;
+  if (base?.type !== 'type_identifier') return;
+  // A bare nominal owner is an application with zero substitution slots.
+  const args =
+    owner.childForFieldName('type_arguments')?.namedChildren.filter((n) => !n.isExtra) ?? [];
+  const params = item.childForFieldName('type_parameters')?.namedChildren ?? [];
+  if (args.length !== params.length) return;
   const remaining = new Set(params.map((p) => p.childForFieldName('name')?.text));
   if (args.some((arg) => !remaining.delete(arg.text))) return;
   const output = item
@@ -586,7 +589,7 @@ export function declaredRustIndexOutput(
   const nominal = nominalDefinition(owner, ctx, prefix);
   if (!nominal) return null;
   const file = registered.get(ctx.indexes.scopeTree)?.files.get(owner.filePath);
-  const args = typeApplicationArguments(written);
+  const args = written === name ? [] : typeApplicationArguments(written);
   // A use declaration can rename the type. The registered key includes
   // its declaring module and original name, never the caller's local alias.
   const impls = file?.indexByOwner?.get(nominal.name);
@@ -598,9 +601,13 @@ export function declaredRustIndexOutput(
     : uniqueRustOutput(output.type, file, ctx, prefix);
 }
 
+export function rustIndexOwnerName(written: string): string | undefined {
+  return /^(\w+)\s*(?:<|$)/.exec(written)?.[1];
+}
+
 function soleIndexKey(written: string, via: Route): string | undefined {
-  const ctx = via.declarationContext,
-    name = /^(\w+)\s*(?:<|$)/.exec(written)?.[1];
+  const ctx = via.declarationContext;
+  const name = rustIndexOwnerName(written);
   if (!name || !ctx) return;
   const data = registered.get(ctx.indexes.scopeTree);
   if (data?.opaque !== false || !data.impls.size || !importedRustIndex(via)) return;

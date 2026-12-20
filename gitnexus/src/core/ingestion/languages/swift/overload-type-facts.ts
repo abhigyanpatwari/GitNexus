@@ -281,6 +281,27 @@ const RETURN_BLOCKS = new Set([
   'catch_block',
 ]);
 
+/** A value-position branch passes its context only to single-expression arms.
+ * Conditions, switch subjects and patterns have their own expected types. */
+function branchValues(branch: SyntaxNode): SyntaxNode[] {
+  const children = branch.namedChildren;
+  const isIf = branch.type === 'if_statement';
+  if (isIf && !children.some((child) => child.type === 'else')) return [];
+  const arms = isIf
+    ? children
+    : children
+        .filter((child) => child.type === 'switch_entry')
+        .flatMap((entry) => entry.namedChildren);
+  const values: SyntaxNode[] = [];
+  for (const arm of arms) {
+    if (isIf && arm.type === 'if_statement') values.push(arm);
+    if (arm.type !== 'statements') continue;
+    const statements = arm.namedChildren.filter((child) => !child.isExtra);
+    if (statements.length === 1) values.push(statements[0]);
+  }
+  return values;
+}
+
 /** Bodies whose declarations are members of a type or extended type. A
  *  protocol body holds requirements, which a conforming type satisfies with
  *  members it declares or inherits. */
@@ -890,7 +911,17 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
   };
 
   function expectResult(expression: SyntaxNode | null | undefined, result: string) {
-    let call = expression;
+    if (!expression) return;
+    const pending = [expression];
+    for (let value = pending.pop(); value; value = pending.pop()) {
+      if (value.type === 'if_statement' || value.type === 'switch_statement')
+        pending.push(...branchValues(value));
+      else recordResultCall(value, result);
+    }
+  }
+
+  function recordResultCall(expression: SyntaxNode, result: string) {
+    let call: SyntaxNode | null = expression;
     let awaited = false;
     while (call?.type === 'try_expression' || call?.type === 'await_expression') {
       // try? changes the result's optionality. try, try! and await preserve it.

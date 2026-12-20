@@ -49,9 +49,10 @@ compares the function positions selected by the TypeScript compiler with
 the published method positions. It covers both the caller and the callee
 for computed, generator and private fields. Element calls such as
 `this[1]()`, `this[-1]()` and `this["confirm"]()` use the same literal keys
-as the fields.
+as the fields. A hexadecimal field key `[0x10]` matches `this[16]()`.
 The [parser tests](../../gitnexus/test/unit/tree-sitter-queries.test.ts)
-also check that a computed data field stays a property.
+check that scope extraction keeps one method for the callable field and
+one property for the computed data field.
 
 Run `npm run test:conformance:javascript` from a built `gitnexus/` checkout.
 

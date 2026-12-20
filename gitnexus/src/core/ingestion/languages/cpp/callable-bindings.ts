@@ -1,5 +1,11 @@
 /** Ordinary unqualified callable lookup and ADL barriers owned by C++. */
-import type { BindingRef, NameLookupOptions, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type {
+  BindingRef,
+  NameLookupOptions,
+  ScopeId,
+  SourcePosition,
+  SymbolDefinition,
+} from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupBindingsAt, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
@@ -136,7 +142,11 @@ export function findCallableBindingsAndAdlBlocker(
     }
   }
   return {
-    callables: collapseCppRedeclarations([...callables.values()], scopes),
+    callables: collapseCppRedeclarations(
+      [...callables.values()],
+      scopes,
+      claim.scope && { filePath: claim.scope.filePath, position: options?.position },
+    ),
     nonCallableFound:
       claim.status === 'blocked' || claim.bindings.some((binding) => !isCallable(binding)),
     // Imported functions introduced by using declarations do not suppress ADL.
@@ -224,19 +234,79 @@ function withMergedDefaultArguments(
   chosen: SymbolDefinition,
   group: readonly SymbolDefinition[],
 ): SymbolDefinition {
-  let required = chosen.requiredParameterCount;
+  let required: number | undefined;
   for (const def of group) {
     if (def.requiredParameterCount === undefined) continue;
     required = Math.min(required ?? def.requiredParameterCount, def.requiredParameterCount);
   }
-  return required === chosen.requiredParameterCount
+  return required === undefined || required === chosen.requiredParameterCount
     ? chosen
     : { ...chosen, requiredParameterCount: required };
+}
+
+type DeclarationStep = string | SymbolDefinition;
+interface LookupSite {
+  readonly filePath: string;
+  readonly position?: SourcePosition;
+}
+
+function comparePositions(a: SourcePosition, b: SourcePosition) {
+  return a.startLine - b.startLine || a.startCol - b.startCol;
+}
+
+/** The last visible prototype depends on include order in this translation
+ * unit. Follow literal includes at their source positions, including through
+ * forwarding headers. A body in another file cannot make a default visible. */
+function visiblePrototypes(
+  group: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+  caller: LookupSite,
+): SymbolDefinition[] {
+  const visible: SymbolDefinition[] = [];
+  const visited = new Set<string>();
+  const pending: DeclarationStep[] = [caller.filePath];
+  for (let step = pending.pop(); step !== undefined; step = pending.pop()) {
+    if (typeof step !== 'string') {
+      visible.push(step);
+      if (visible.length === group.length) break;
+      continue;
+    }
+    if (visited.has(step)) continue;
+    visited.add(step);
+    const end = step === caller.filePath ? caller.position : undefined;
+    const events = declarationsAndIncludes(step, group, scopes);
+    for (const { at, value } of events) {
+      if (!end || comparePositions(at, end) <= 0) pending.push(value);
+    }
+  }
+  return visible;
+}
+
+function declarationsAndIncludes(
+  file: string,
+  group: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+) {
+  const events: { at: SourcePosition; value: DeclarationStep }[] = [];
+  for (const def of group) {
+    if (def.filePath === file && def.declarationRange)
+      events.push({ at: def.declarationRange, value: def });
+  }
+  const scope = scopes.moduleScopes.byFilePath.get(file);
+  if (scope !== undefined) {
+    for (const edge of scopes.imports.edgesAt(scope) ?? []) {
+      if (edge.targetFile && edge.atRange && edge.linkStatus !== 'unresolved')
+        events.push({ at: edge.atRange, value: edge.targetFile });
+    }
+  }
+  // The pending stack consumes the earliest declaration first.
+  return events.sort((a, b) => comparePositions(b.at, a.at));
 }
 
 function mergeRedeclarations(
   group: readonly SymbolDefinition[],
   scopes: ScopeResolutionIndexes,
+  caller?: LookupSite,
 ): readonly SymbolDefinition[] {
   if (group.length === 1) return group;
   const index = callableDefinitionIndex(scopes);
@@ -249,14 +319,23 @@ function mergeRedeclarations(
     if (definition) return group;
     definition = def;
   }
-  if (!definition && group.some((def) => def.filePath !== group[0].filePath)) return group;
-  return [withMergedDefaultArguments(definition ?? group[0], group)];
+  if (
+    definition &&
+    group.every((def) => def.requiredParameterCount === group[0].requiredParameterCount)
+  )
+    return [definition];
+  const visible = caller ? visiblePrototypes(group, scopes, caller) : group;
+  if (definition) return [withMergedDefaultArguments(definition, visible)];
+  const chosen = visible.at(-1);
+  if (!chosen || (!caller && group.some((def) => def.filePath !== chosen.filePath))) return group;
+  return [withMergedDefaultArguments(chosen, visible)];
 }
 
-/** Combine a prototype with its unique definition before overload ranking. */
+/** Combine visible declarations of one callable before overload ranking. */
 export function collapseCppRedeclarations(
   defs: readonly SymbolDefinition[],
   scopes: ScopeResolutionIndexes,
+  caller?: LookupSite,
 ): SymbolDefinition[] {
   if (defs.length < 2) return [...defs];
   const groups = new Map<string | SymbolDefinition, SymbolDefinition[]>();
@@ -266,5 +345,6 @@ export function collapseCppRedeclarations(
     if (group) group.push(def);
     else groups.set(key, [def]);
   }
-  return [...groups.values()].flatMap((group) => mergeRedeclarations(group, scopes));
+  if (groups.size === defs.length) return [...defs];
+  return [...groups.values()].flatMap((group) => mergeRedeclarations(group, scopes, caller));
 }

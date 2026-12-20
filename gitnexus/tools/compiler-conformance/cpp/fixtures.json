@@ -1,9 +1,9 @@
 [
   {
     "project": "cpp-redeclarations",
-    "families": ["value", "pointer", "pick", "route", "work"],
-    "sites": 8,
-    "edges": 8
+    "families": ["value", "pointer", "pick", "route", "work", "external", "match"],
+    "sites": 15,
+    "edges": 15
   },
   {
     "project": "cpp-constraint-order",

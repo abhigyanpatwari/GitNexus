@@ -142,11 +142,46 @@ class Box {
     (() => submit());
   accept(xs: Box[]) { xs[0].#send(1); }
   reject(xs: Box[]) { xs[0].#send(1, 2); }
+  missing(xs: Box[]) { xs[0].#send(); }
+  direct() { this.#send(1); }
+  tooFew() { this.#send(); }
+  tooMany() { this.#send(1, 2); }
 }`,
       },
       [
         'Method:box.ts:Box.accept#1 -> Method:box.ts:Box.#send',
+        'Method:box.ts:Box.direct#0 -> Method:box.ts:Box.#send',
         'Method:box.ts:Box.#send -> Function:box.ts:submit',
+      ],
+    );
+  }, 120_000);
+
+  it('uses the public signature of a callable field before inferring from its body', async () => {
+    await assertCachedCalls(
+      {
+        'form.ts': `type Handler = (n: number) => void;
+class Form {
+  write: (n: number, text?: string) => void = () => {};
+  send = (n: number) => n;
+  notify = (() => {}) as Handler;
+  log = (n: number, ...rest: number[]) => n;
+  count = (() => {}) as (n: number) => void;
+  good() { this.write(1); this.send(2); this.notify(3); }
+  full() { this.write(1, 'value'); }
+  variadic() { this.log(1, 2, 3); this.count(1); }
+  missing() { this.write(); this.send(); this.log(); this.count(); }
+  extra() { this.write(1, 'value', 3); this.send(1, 2); }
+  indirect(xs: Form[]) { xs[0].notify(1); }
+}`,
+      },
+      [
+        'Method:form.ts:Form.good#0 -> Method:form.ts:Form.write',
+        'Method:form.ts:Form.good#0 -> Method:form.ts:Form.send',
+        'Method:form.ts:Form.good#0 -> Method:form.ts:Form.notify',
+        'Method:form.ts:Form.full#0 -> Method:form.ts:Form.write',
+        'Method:form.ts:Form.variadic#0 -> Method:form.ts:Form.log',
+        'Method:form.ts:Form.variadic#0 -> Method:form.ts:Form.count',
+        'Method:form.ts:Form.indirect#1 -> Method:form.ts:Form.notify',
       ],
     );
   }, 120_000);

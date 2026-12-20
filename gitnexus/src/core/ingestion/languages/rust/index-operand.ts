@@ -5,6 +5,7 @@ import {
   rejectsDeclaredRustIndex,
   rejectsLocalRustBorrow,
   rangeMemberIsUnrelated,
+  rustIndexOwnerName,
   rustKeyTypeParameter,
   rustVariantKey,
   unitRustKey,
@@ -583,9 +584,11 @@ function rustIndexProjection(type: string, via: IndexRoute): string | null | und
   if (intrinsic) return intrinsic;
   const written = rustReferent(type.trim());
   const match = STANDARD_COLLECTION.exec(written);
-  if (!match || match[1] || isStandardCollection(match, via)) return;
+  if (match && (match[1] || isStandardCollection(match, via))) return;
+  const owner = rustIndexOwnerName(written);
+  if (!owner) return;
   const actual = via.operand && rustKeyType(via.operand, via, 'declared');
-  return declaredRustIndexOutput(match[2], written, actual, via);
+  return declaredRustIndexOutput(owner, written, actual, via);
 }
 
 export function rustElementType(type: string, via: ElementAccessRoute): string | undefined {

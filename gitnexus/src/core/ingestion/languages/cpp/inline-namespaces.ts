@@ -42,6 +42,7 @@ import { CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES, cppConversionRank } from './conv
 import { preferCppConstraint } from './constraint-order.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
 import { collapseCppRedeclarations } from './callable-bindings.js';
+import { cppArityCompatibility } from './arity.js';
 import { cppIncludeClosure } from './include-closure.js';
 
 interface RangeKey {
@@ -525,11 +526,12 @@ export function resolveCppQualifiedNamespaceMember(
   const index = qualifiedNsMemberIndex(parsedFiles);
   const declarations = qualifiedDeclarations(receiverName, memberName, index, scopes, callerScope);
   if (declarations.length === 0) return undefined;
-  const allHits = collapseCppRedeclarations(declarations, scopes);
+  const caller = callerScope !== undefined ? scopes.scopeTree.getScope(callerScope) : undefined;
+  const allHits = collapseCppRedeclarations(declarations, scopes, caller);
   if (allHits.length === 1) {
-    return callsite === undefined
-      ? visibleReturnDeclaration(declarations, allHits[0], callerScope, scopes)
-      : allHits[0];
+    const [target] = allHits;
+    if (!callsite) return visibleReturnDeclaration(declarations, target, callerScope, scopes);
+    return cppArityCompatibility(target, callsite) === 'incompatible' ? undefined : target;
   }
 
   // A tie or an unresolved conversion must suppress the qualified fallback.

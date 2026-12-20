@@ -67,6 +67,35 @@ describe('C++ prototype and definition identity', () => {
   });
 });
 
+describe('C++ default arguments are local to the translation unit', () => {
+  const headers = {
+    'Hidden.hpp': 'namespace api { struct Tag; void match(Tag, int = 1); }\n',
+    'Bare.hpp': 'namespace api { struct Tag {}; void match(Tag, int); }\n',
+    'Test.cpp': `#include "Bare.hpp"
+void badAdl(api::Tag x) { match(x); }
+void badNs(api::Tag x) { api::match(x); }
+void goodAdl(api::Tag x) { match(x, 1); }
+void goodNs(api::Tag x) { api::match(x, 1); }
+`,
+  };
+  const prototypes = useFixture('cpp-hidden-default', headers);
+  const body = useFixture('cpp-hidden-default-body', {
+    ...headers,
+    'Impl.cpp': '#include "Bare.hpp"\nnamespace api { void match(Tag, int) {} }\n',
+  });
+
+  it('uses defaults only from included headers, even when the definition is indexed', () => {
+    for (const [fixture, file] of [
+      [prototypes, 'Bare.hpp'],
+      [body, 'Impl.cpp'],
+    ] as const) {
+      const calls = getRelationships(fixture(), 'CALLS').filter((edge) => edge.target === 'match');
+      expect(calls.map((edge) => edge.source).sort()).toEqual(['goodAdl', 'goodNs']);
+      for (const { rel } of calls) expect(rel.targetId).toBe(`Function:${file}:match#2~Tag,int`);
+    }
+  });
+});
+
 describe('qualified factory through a forwarding header', () => {
   const fixture = useFixture('cpp-forwarded-factory', {
     'mod.hpp': 'namespace rp { struct C { int m(){return 1;} }; C make(); }\n',

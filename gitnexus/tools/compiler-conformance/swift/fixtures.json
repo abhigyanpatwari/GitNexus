@@ -2,8 +2,8 @@
   {
     "project": "swift-return-visibility",
     "families": ["pick", "read", "score"],
-    "sites": 10,
-    "edges": 8,
+    "sites": 17,
+    "edges": 11,
     "diagnostics": ["ambiguous_decl_ref", "ambiguous_decl_ref"]
   },
   {

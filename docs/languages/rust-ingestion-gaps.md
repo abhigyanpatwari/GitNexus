@@ -45,6 +45,8 @@ compares `xs[0].save()` with rustc for a local `Vec<User>` and for
 `std::vec::Vec<User>` (#4461). The local type's `Index::Output` is `Address`
 even when the caller imports only `User` and `Vec`. The resolver requires an
 unconditional implementation alongside the type and one provable key match.
+For a non-generic `Slot`, the same comparison follows its declared
+`Index<usize>::Output` to `Address.save` without any type arguments.
 The [renamed import](../../gitnexus/test/fixtures/compiler-conformance/rust-shadowed-vec/src/renamed.rs)
 also verifies that `Store as Vec` uses the implementation for `Store` when
 the same module declares an unrelated `Vec`.

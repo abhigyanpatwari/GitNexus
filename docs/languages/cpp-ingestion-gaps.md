@@ -72,8 +72,15 @@ An opaque trailing predicate still carries no satisfaction verdict.
 
 The [redeclaration fixture](../../gitnexus/test/fixtures/compiler-conformance/cpp-redeclarations/)
 checks that a visible prototype and its definition contribute one candidate
-(#4500). The definition keeps defaults from the header. Top-level `const`
-on a by-value argument or on a pointer leaves the signature unchanged.
+(#4500). The definition keeps defaults from the header. With only prototypes,
+the fixture checks both header orders against Clang for ordinary calls,
+qualified names and argument-dependent lookup. The last visible declaration
+is the target. Defaults from earlier declarations remain available. A typed
+parameter contributes its namespace to lookup just like a local variable.
+The [default argument tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-toplevel-const-redeclarations.test.ts)
+exclude defaults from an unseen header, with and without an indexed body.
+Top-level `const` on a by-value argument or on a pointer leaves the
+signature unchanged.
 The pointee's `const` still distinguishes overloads. Ordinary, qualified and
 argument-dependent lookup use the same rule. Multiple bodies and separate
 file-local functions remain distinct. A qualified factory call targets the

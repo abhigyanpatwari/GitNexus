@@ -81,7 +81,9 @@ imported and module-qualified forms all return `Address` through
 their standard interpretation under an alias.
 The [indexed receiver tests](../../gitnexus/tools/compiler-conformance/python/product/indexed-receivers.ts)
 check that a missing class or a class without an indexer gives no evidence
-of a call on `User`.
+of a call on `User`. The CPython comparison also checks that `Sequence[User]`
+supports indexing. Iterables, iterators, generators and sets alone provide
+no such guarantee.
 
 The [descriptor fixture](../../gitnexus/test/fixtures/compiler-conformance/python-shadowed-list/descriptors.py)
 checks the key alone for a static method and the bound class plus key for

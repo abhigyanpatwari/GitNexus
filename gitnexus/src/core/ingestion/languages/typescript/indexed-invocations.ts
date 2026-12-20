@@ -5,7 +5,11 @@ import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js'
 import type { CallEvidence } from './argument-evidence.js';
 import { expandedSpreadArity } from './call-arguments.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
-import { closureFieldInitializer, enclosingCallableField } from './callable-fields.js';
+import {
+  callableFieldSignature,
+  closureFieldInitializer,
+  enclosingCallableField,
+} from './callable-fields.js';
 import { receiverTypeIsOutOfScope } from './global-declarations.js';
 import { declarationScope } from './module-kind.js';
 
@@ -74,7 +78,15 @@ function invocationShape(member: SyntaxNode): Shape | undefined {
     if (member.children.some((child) => child.type === 'set')) return;
     return maximumParameters(member);
   }
-  if (member.type !== 'public_field_definition') return;
+  if (member.type === 'public_field_definition') return fieldInvocationShape(member);
+}
+
+function fieldInvocationShape(member: SyntaxNode): Shape | undefined {
+  const initializer = closureFieldInitializer(member);
+  if (initializer) {
+    const signature = callableFieldSignature(member, initializer);
+    return signature && maximumParameters(signature);
+  }
   const annotation = member.childForFieldName('type')?.lastNamedChild;
   if (annotation) {
     if (primitiveTypes.has(annotation.text)) return 'primitive';
@@ -84,8 +96,6 @@ function invocationShape(member: SyntaxNode): Shape | undefined {
   const value = member.childForFieldName('value');
   if (!value) return;
   if (primitiveInitializers.has(value.type)) return 'primitive';
-  const initializer = closureFieldInitializer(member);
-  if (initializer) return maximumParameters(initializer);
 }
 
 export function recordIndexedInvocationMember(

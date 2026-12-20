@@ -663,6 +663,7 @@ export function pickCppAdlCandidates(
   return collapseCppRedeclarations(
     [...bySeq.entries()].sort((a, b) => a[0] - b[0]).map(([, def]) => def),
     scopes,
+    { filePath: callerParsed.filePath, position: site.atRange },
   );
 }
 

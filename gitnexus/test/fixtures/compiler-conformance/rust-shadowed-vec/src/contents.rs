@@ -6,6 +6,13 @@ impl User { pub fn save(&self) -> i32 { 1 } }
 pub struct Address;
 impl Address { pub fn save(&self) -> i32 { 2 } }
 
+pub struct Slot(Address);
+impl Index<usize> for Slot {
+    type Output = Address;
+    #[inline(always)]
+    fn index(&self, _: usize) -> &Address { &self.0 }
+}
+
 pub struct Vec<T>(T, Address);
 pub struct Store<T>(T, User);
 impl<T> Index<usize> for Store<T> {

@@ -39,7 +39,9 @@ export function callableFieldQuery(kind: FieldKind, phase: 'graph' | 'scope'): s
   const dataKey = '[(string) (number) (computed_property_name [(string) (number)])]';
   const values = [
     ...direct,
-    ...initializerChains(kind).map((chain) => chain.reduceRight(wrapInitializer, inner)),
+    ...initializerChains(kind).map((chain) =>
+      chain.reduceRight((value, wrapper) => wrapInitializer(value, wrapper), inner),
+    ),
   ];
   const pattern = (names: string) =>
     `(${kind} ${key}: ${names} value: [${values.join(' ')}])${outer}`;
@@ -79,4 +81,23 @@ export function enclosingCallableField(fn: SyntaxNode): SyntaxNode | undefined {
   while (parent && wrappers.has(parent.type)) parent = parent.parent;
   if (parent?.type === 'public_field_definition' || parent?.type === 'field_definition')
     return parent;
+}
+
+/** An assigned function may ignore arguments required by its field or assertion.
+ * An indirect type needs checker evidence. JavaScript accepts extra arguments. */
+export function callableFieldSignature(
+  field: SyntaxNode,
+  initializer: SyntaxNode,
+): SyntaxNode | undefined {
+  if (field.type !== 'public_field_definition') return;
+  const annotation = field.childForFieldName('type')?.lastNamedChild;
+  if (annotation) return annotation.type === 'function_type' ? annotation : undefined;
+  for (let node = initializer.parent; node && wrappers.has(node.type); node = node.parent) {
+    if (node.type === 'as_expression' || node.type === 'type_assertion') {
+      const type =
+        node.type === 'as_expression' ? node.lastNamedChild : node.firstNamedChild?.firstNamedChild;
+      return type?.type === 'function_type' ? type : undefined;
+    }
+  }
+  return initializer;
 }

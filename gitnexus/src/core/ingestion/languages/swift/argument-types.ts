@@ -12,7 +12,11 @@ import { findClassBindingInScope, lookupNameClaim } from '../../scope-resolution
 import { swiftUnavailableLines } from './conditional-directive-preprocess.js';
 import { SWIFT_TYPE_IDENT, startsUppercase } from './identifiers.js';
 import { LITERAL_TYPES } from './name-facts.js';
-import { swiftArgumentLabels, swiftParameterLabels } from './overload-labels.js';
+import {
+  swiftArgumentLabels,
+  swiftParameterLabels,
+  swiftRequiresPrivateOwner,
+} from './overload-labels.js';
 import {
   swiftPositionKey,
   swiftRangeKey,
@@ -623,8 +627,13 @@ export function swiftPrivateMemberVisible(
 ): boolean {
   const owner = candidate.ownerId;
   if (!owner) return true;
+  // A macro can disable type ranking, but the written access modifier still
+  // applies. Older parse caches carried that modifier only in the type facts.
   const index = typeIndexes.get(indexes);
-  if (!index || !declarationOf(index, candidate)?.private) return true;
+  const isPrivate =
+    swiftRequiresPrivateOwner(indexes, candidate) ??
+    (index && declarationOf(index, candidate)?.private);
+  if (!isPrivate) return true;
   if (caller.filePath !== candidate.filePath) return false;
   for (
     let scope: Scope | undefined = caller;

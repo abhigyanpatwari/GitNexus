@@ -3,11 +3,17 @@ import type { IndexOperand, ParsedFile, ScopeTree, SymbolDefinition } from 'gitn
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
-import { MAPPING_CONTAINERS, SINGLE_ARG_CONTAINERS } from './interpret.js';
+import { MAPPING_CONTAINERS } from './interpret.js';
 
+// Iteration alone cannot establish that xs[key] returns an element.
+// Workspace classes supply their own evidence through __getitem__.
 export const INDEXED_CONTAINERS: ReadonlySet<string> = new Set([
-  ...SINGLE_ARG_CONTAINERS,
   ...MAPPING_CONTAINERS,
+  'list',
+  'List',
+  'tuple',
+  'Tuple',
+  'Sequence',
   'MutableSequence',
   'deque',
   'Deque',

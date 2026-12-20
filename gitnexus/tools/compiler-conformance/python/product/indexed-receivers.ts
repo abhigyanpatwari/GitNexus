@@ -33,6 +33,32 @@ def unindexable(xs: Box[User]): xs[0].save()
   });
 });
 
+describe('Python iteration and subscripting', () => {
+  const fixture = useFixture(
+    'inline/iterable-subscript',
+    {
+      'views.py': `from collections.abc import Iterable, Iterator, Sequence, Generator
+class User:
+    def save(self): pass
+def sequence(xs: Sequence[User]): xs[0].save()
+def iterable(xs: Iterable[User]): xs[0].save()
+def iterator(xs: Iterator[User]): xs[0].save()
+def unique(xs: set[User]): xs[0].save()
+def generated(xs: Generator[User]): xs[0].save()
+`,
+    },
+    { workerPoolSize: 1, skipGraphPhases: true },
+  );
+
+  it('only follows the indexed element of a sequence', () => {
+    const calls = getRelationships(fixture(), 'CALLS');
+    assert.deepEqual(
+      calls.filter((edge) => edge.target === 'save').map((edge) => edge.source),
+      ['sequence'],
+    );
+  });
+});
+
 describe('Python slices of concrete collections', () => {
   const source = `class User:
     score: int = 73

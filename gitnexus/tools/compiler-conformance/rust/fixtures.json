@@ -6,8 +6,8 @@
   },
   "rust-shadowed-vec": {
     "path": "compiler-conformance/rust-shadowed-vec",
-    "edges": 5,
-    "declarations": 11
+    "edges": 6,
+    "declarations": 13
   },
   "rust-calls": {
     "path": "lang-resolution/rust-calls",

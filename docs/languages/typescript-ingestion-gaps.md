@@ -41,15 +41,18 @@ Every applicable shape resolves, including four-hop chains, indexed receivers an
 The [class field tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/closure-binding-labels.test.ts)
 check that a call in a function-valued field belongs to the field's
 `Method` (#4709). The name may be private or a computed literal.
-For an indexed receiver, the written field type still determines how many
-arguments the caller may pass, including on cache replay. An ordinary
-initializer such as `title = load()` runs on the class.
+Direct and indexed calls use the field's written function type for argument
+counts, even when the body ignores those arguments. Rest parameters allow
+extra arguments while preserving the required prefix. An unannotated field
+uses the initializer's signature. An unresolved type assertion keeps the
+bounds unknown. The tests repeat these checks after cache replay.
+An ordinary initializer such as `title = load()` runs on the class.
 
 The [compiler fixture](../../gitnexus/test/fixtures/compiler-conformance/typescript-callable-fields/)
 checks both directions of the call graph for a computed field with
 `satisfies`, a private function expression, an angle-bracket assertion
-and two classes with a same-named field. When a type alias supplies the
-signature, the checker-selected field initializer identifies the callable
+and two classes with a same-named field. When a type alias or callable
+interface supplies the signature, the field initializer identifies the callable
 body. The owning class and field name identify the published method.
 The [parser tests](../../gitnexus/test/unit/tree-sitter-queries.test.ts)
 check that an ordinary generic call or a JSX element stays a data initializer.

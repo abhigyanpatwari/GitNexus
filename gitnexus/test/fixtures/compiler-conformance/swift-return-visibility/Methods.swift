@@ -26,3 +26,15 @@ func choice(_ key: Int) -> String {
     default: return ""
     }
 }
+func valueIf(_ flag: Bool) -> Int {
+    if flag { score(kind: 5) } else { score(kind: 6) }
+}
+func returnedIf(_ a: Bool, _ b: Bool) -> String {
+    return if a { score(kind: 7) } else if b { score(kind: 8) } else { score(kind: 9) }
+}
+func valueSwitch(_ key: Int) -> Int {
+    return switch key {
+    case 0: score(kind: 10)
+    default: score(kind: 11)
+    }
+}

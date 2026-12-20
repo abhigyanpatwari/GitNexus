@@ -350,7 +350,9 @@ function reportProject(
       const key = property ? callee.name : callee.argumentExpression;
       const member = key && symbolDeclaration(checker.getSymbolAtLocation(key), project);
       const body =
-        selected?.kind === SyntaxKind.FunctionType ? callableFieldBody(member) : undefined;
+        selected?.kind === SyntaxKind.FunctionType || selected?.kind === SyntaxKind.CallSignature
+          ? callableFieldBody(member)
+          : undefined;
       if (!parameterSignature) edge('CALLS', caller, body ?? selected, node);
       if (
         property &&
