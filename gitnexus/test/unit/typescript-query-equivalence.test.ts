@@ -36,6 +36,28 @@ it.each([
   expect(typescriptProvider.compactTreeSitterQuery?.appliesTo(root)).toBe(false);
 });
 
+it('ignores a cached compact decision after an in-place tree edit', () => {
+  const before = 'const f = 1;';
+  const after = 'const f = (() => 1);';
+  const parser = getTsParser();
+  const tree = parser.parse(before);
+  const root = tree.rootNode;
+  const compact = typescriptProvider.compactTreeSitterQuery;
+  expect(compact?.appliesTo(root)).toBe(true);
+
+  tree.edit({
+    startIndex: 0,
+    oldEndIndex: before.length,
+    newEndIndex: after.length,
+    startPosition: { row: 0, column: 0 },
+    oldEndPosition: { row: 0, column: before.length },
+    newEndPosition: { row: 0, column: after.length },
+  });
+  expect(root.hasChanges).toBe(true);
+  expect(compact?.appliesTo(root)).toBe(false);
+  expect(compact?.appliesTo(parser.parse(after, tree).rootNode)).toBe(false);
+});
+
 it.each(['sample.ts', 'sample.tsx'])(
   'preserves ordered captures when %s first needs wrapped declarations',
   (file) => {
