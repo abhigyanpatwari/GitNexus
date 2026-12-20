@@ -7,6 +7,7 @@ import {
   hasRejectedIndexOperand,
 } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import { getRelationships, useFixture } from '../support/fixtures.js';
+import { ordered } from '../support/ordered.mjs';
 
 describe('Python generic subscript results', () => {
   const fixture = useFixture(
@@ -39,10 +40,7 @@ def standard_named(xs: Rows[Widget]): xs[0].save()
   it('requires a known container or an indexer before dispatching on the type argument', () => {
     const calls = getRelationships(fixture(), 'CALLS');
     assert.deepEqual(
-      calls
-        .filter((edge) => edge.target === 'save')
-        .map((edge) => edge.source)
-        .sort(),
+      ordered(calls.filter((edge) => edge.target === 'save').map((edge) => edge.source)),
       ['standard', 'standard_alias', 'standard_named'],
     );
   });
