@@ -81,6 +81,7 @@ import {
   type IndexedInvocations,
 } from './indexed-invocations.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
+import { closureFieldInitializer } from './callable-fields.js';
 import { isArrayMethodCallbackArrow } from './array-callback.js';
 import {
   cjsExportedName,
@@ -308,7 +309,8 @@ function namespaceExportEvidence(body: SyntaxNode, filePath: string) {
 }
 
 function memberNameCaptureTag(grouped: CaptureMatch) {
-  if (grouped['@declaration.method'] || grouped['@enum.member']) return '@declaration.name';
+  if (grouped['@declaration.method'] || grouped['@declaration.property'] || grouped['@enum.member'])
+    return '@declaration.name';
   if (grouped['@reference.call.member'] || grouped['@reference.literal-key'])
     return '@reference.name';
   if (grouped['@type-binding.return']) return '@type-binding.name';
@@ -1022,7 +1024,12 @@ export function emitTsScopeCaptures(
       grouped[tag] = nodeToCapture(tag, c.node);
       groupedNodes[tag] = c.node;
     }
-    if (Object.keys(grouped).length === 0 || !classifyMemberAccess(grouped, groupedNodes)) continue;
+    if (
+      Object.keys(grouped).length === 0 ||
+      closureFieldInitializer(groupedNodes['@declaration.property']) ||
+      !classifyMemberAccess(grouped, groupedNodes)
+    )
+      continue;
     indexSignatures = recordIndexSignature(groupedNodes, indexSignatures);
     recordIndexedInvocationMember(indexedInvocations, groupedNodes);
     const enumeration = groupedNodes['@declaration.enum'];

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 import {
   describe,
   expect,
@@ -8,6 +9,58 @@ import {
   useFixture,
   useProject,
 } from '../../../support/fixtures.js';
+
+describe('Swift private access with an unmodelled macro', () => {
+  const files = {
+    'Macro.swift': '#CreateHelpers()\n',
+    'Picker.swift': `struct Picker {
+    private func hidden(_ value: Int) -> Int { value }
+    func inside(_ p: Picker) -> Int { p.hidden(1) }
+}
+extension Picker {
+    func extended(_ p: Picker) -> Int { p.hidden(2) }
+}
+private extension Picker {
+    func inherited(_ value: Int) -> Int { value }
+}
+func rejected(_ p: Picker) -> Int { p.hidden(3) }
+func fileVisible(_ p: Picker) -> Int { p.inherited(4) }
+`,
+  };
+
+  it('keeps private access on cache replay even without overload ranking', async () => {
+    await assertCachedCalls(files, [
+      'Function:Picker.swift:Picker.inside#1 -> Function:Picker.swift:Picker.hidden#1',
+      'Function:Picker.swift:Picker.extended#1 -> Function:Picker.swift:Picker.hidden#1',
+      'Function:Picker.swift:fileVisible#1~Picker -> Function:Picker.swift:Picker.inherited#1',
+    ]);
+  }, 120_000);
+});
+
+it('keeps private implicit calls within their owner on cache replay', async () => {
+  await assertCachedCalls(
+    {
+      'Family.swift': `class Parent {
+    private func act(kind: Int) -> Int { kind }
+    func own() -> Int { act(kind: 1) }
+}
+class Child: Parent {
+    func fromChild() -> Int { act(kind: 2) }
+}
+extension Child {
+    func fromExtension() -> Int { act(kind: 3) }
+}
+extension Parent {
+    func sameFile() -> Int { act(kind: 4) }
+}
+`,
+    },
+    [
+      'Function:Family.swift:Parent.own#0 -> Function:Family.swift:Parent.act#1',
+      'Function:Family.swift:Parent.sameFile#0 -> Function:Family.swift:Parent.act#1',
+    ],
+  );
+}, 120_000);
 
 describe('Swift top-level function overloads (#4563)', () => {
   const result = useFixture('swift-overloads-4563', {
@@ -155,6 +208,75 @@ describe('Swift overloads with the same erased parameter type', () => {
   });
 });
 
+describe('Swift implicit calls with a result-only pair after another overload', () => {
+  const result = useFixture('swift-result-pair', {
+    'Factory.swift': `struct Factory {
+  func make(_ x: String) -> Bool { true }
+  func stringValue() -> String { make(3) }
+  func numberValue() -> Int { make(3) }
+  func other() -> Bool { make("abc") }
+  func unconstrained() { _ = make(3) }
+  func erased() -> Any { make(3) }
+  func unknown(_ input: Any) -> Bool { make(input) }
+  func wrongLiteral() -> Bool { make(3) }
+  func unsupported() -> String { make(true) }
+}`,
+    'Int.swift': 'extension Factory { func make(_ x: Int) -> Int { 1 } }',
+    'Text.swift': 'extension Factory { func make(_ x: Int) -> String { "result" } }',
+  });
+
+  it('uses the argument and result even when the first registered method has different inputs', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'make');
+    for (const [source, file] of [
+      ['stringValue', 'Text.swift'],
+      ['numberValue', 'Int.swift'],
+      ['other', 'Factory.swift'],
+    ]) {
+      const targets = calls
+        .filter((edge) => edge.source === source)
+        .map((edge) => edge.rel.targetId);
+      expect(targets, source).toEqual([`Function:${file}:Factory.make#1`]);
+    }
+  });
+
+  it('declines a discarded result and an existential that admits either return type', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'make');
+    expect(calls.filter(({ source }) => ['unconstrained', 'erased'].includes(source))).toEqual([]);
+  });
+
+  it('never uses the result to bypass an unknown or incompatible argument', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'make');
+    expect(
+      calls.filter(({ source }) => ['unknown', 'wrongLiteral', 'unsupported'].includes(source)),
+    ).toEqual([]);
+  });
+});
+
+describe('Swift result ties with unresolved literal conversions', () => {
+  const result = useFixture('swift-uncertain-literals', {
+    'Mixer.swift': `struct Token {}
+struct Mixer {
+  func convert(_ x: Double) -> Bool { true }
+  func opaque(_ x: Token) -> Bool { true }
+  func numeric() -> Bool { convert(3) }
+  func unknown() -> Bool { opaque(true) }
+}`,
+    'Int.swift': `extension Mixer {
+  func convert(_ x: Int) -> Int { 1 }
+  func opaque(_ x: Int) -> Int { 1 }
+}`,
+    'Text.swift': `extension Mixer {
+  func convert(_ x: Int) -> String { "int" }
+  func opaque(_ x: Int) -> String { "int" }
+}`,
+  });
+
+  it('does not rank two numeric conversions or assume a custom literal conformance', () => {
+    const calls = getRelationships(result(), 'CALLS');
+    expect(calls.filter(({ target }) => ['convert', 'opaque'].includes(target))).toEqual([]);
+  });
+});
+
 // Swift accepts each declaration and rejects an unconstrained choose(by:) as ambiguous.
 describe('Swift free functions overloaded only by result type', () => {
   const result = useFixture('swift-result-overloads', {
@@ -170,6 +292,26 @@ func make() -> String { text() }
 func select(_ x: Int) -> Int { number() }
 func select(_ x: Int) -> String { text() }
 func ambiguous() { _ = choose(by: 0) }
+func explicitResult() -> Int { return choose(by: 0) }
+func shorthand() -> String { select(3) }
+func typedValue() -> String { let value: String = mixed(by: 1); return value }
+func emptyArguments() -> String { make() }
+func nested() -> String { let fn = { choose(by: 1) }; return "?" }
+func argument() -> String { identity(choose(by: 1)) }
+func identity<T>(_ value: T) -> T { value }
+func consume() -> String { _ = make(); return "?" }
+typealias Alias = String
+func unprovenAlias() -> Alias { choose(by: 0) }
+struct Box<T> { let value: T }
+func unpack(_ x: Box<Int>) -> Int { x.value }
+func unpack(_ x: Box<String>) -> String { x.value }
+func valid(_ x: Box<String>) -> String { unpack(x) }
+func conflicting(_ x: Box<String>) -> Int { return unpack(x) }
+func localReturns(_ flag: Bool) -> Int {
+    func inner() -> String { return choose(by: 2) }
+    let f: () -> String = { if flag { return choose(by: 3) }; return "no" }
+    return 0
+}
 `,
   });
 
@@ -190,5 +332,33 @@ func ambiguous() { _ = choose(by: 0) }
     }
     expect(graph.getNode('Function:main.swift:mixed#1~Int~labels:with')).toBeDefined();
     expect(calls.filter((edge) => edge.sourceId === 'Function:main.swift:ambiguous#0')).toEqual([]);
+  });
+
+  it('never lets the result context override a specialized argument', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((call) => call.target === 'unpack');
+    const targets = (source: string) =>
+      calls.filter((call) => call.source === source).map((call) => call.rel.targetId);
+    expect(targets('valid')).toEqual(['Function:main.swift:unpack#1~Box~returns:String']);
+    // Swift rejects the conflicting return. It cannot justify a Box<Int> argument.
+    expect(targets('conflicting')).not.toContain('Function:main.swift:unpack#1~Box~returns:Int');
+  });
+
+  it('uses the expected type of a direct return or typed local initializer, excluding nested calls', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((call) =>
+      ['choose', 'mixed', 'make', 'select'].includes(call.target),
+    );
+    const targets = (source: string) =>
+      calls.filter((call) => call.source === source).map((call) => call.rel.targetId);
+    for (const [source, signature] of [
+      ['explicitResult', 'choose#1~Int~returns:Int'],
+      ['shorthand', 'select#1~Int~returns:String'],
+      ['typedValue', 'mixed#1~Int~labels:by~returns:String'],
+      ['emptyArguments', 'make#0~returns:String'],
+    ])
+      expect(targets(source), source).toEqual([`Function:main.swift:${signature}`]);
+    for (const source of ['ambiguous', 'nested', 'argument', 'consume', 'unprovenAlias'])
+      expect(targets(source), source).toEqual([]);
+    expect(targets('localReturns')).toEqual([]);
+    expect(targets('inner')).not.toContain('Function:main.swift:choose#1~Int~returns:Int');
   });
 });

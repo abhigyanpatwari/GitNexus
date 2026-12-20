@@ -19,6 +19,7 @@ import {
   pythonInvocationRejection,
   registerInvocationFacts,
   resolvePythonPropertyInvocation,
+  resolvePythonSubscript,
 } from './invocation.js';
 import { isValueDefinitionLabel } from '../../utils/ast-helpers.js';
 import { buildMro, c3LinearizeStrategy } from '../../scope-resolution/passes/mro.js';
@@ -29,7 +30,10 @@ import type {
 } from '../../scope-resolution/contract/scope-resolver.js';
 import {
   registerPythonKeyDefinitions,
+  INDEXED_CONTAINERS,
   pythonIndexedElement,
+  pythonStandardContainer,
+  pythonIndexedTypeName,
   pythonNamedIndexValidation,
 } from './index-declarations.js';
 import { pythonProvider } from '../python.js';
@@ -166,6 +170,7 @@ const pythonScopeResolver: ScopeResolver = {
     text.startsWith('super') && text.endsWith(')') && stripTrailingCallSuffix(text) === 'super',
 
   resolveReceiverMember(owner, name, site, scopes, model, excludeMember) {
+    if (site.callForm === 'index') return resolvePythonSubscript(owner, name, scopes, model);
     return (
       resolvePythonPropertyInvocation(owner, name, site, scopes, model) ??
       resolvePythonChainedMember(owner, name, site, scopes, model, excludeMember)
@@ -205,6 +210,25 @@ const pythonScopeResolver: ScopeResolver = {
   // resolving.
   elementTypeOf: pythonIndexedElement,
   indexValidationElementType: pythonNamedIndexValidation,
+  indexedTypeName: pythonIndexedTypeName,
+  qualifiedTypeLookupSpelling(ref, scopes) {
+    // Keep the full workspace path, including the local module alias. Only
+    // an unambiguous external import can establish a standard container.
+    if (!scopes || !ref.rawName.includes('.') || !ref.declaredSpelling?.includes('[')) return;
+    return pythonStandardContainer(ref.rawName, {
+      indexes: scopes,
+      scope: ref.declaredAtScope,
+      position: ref.lookupPosition,
+    });
+  },
+  subscriptMemberName: '__getitem__',
+  // A class in another module cannot shadow a built-in by name alone.
+  // Explicit imports have already been considered by lexical lookup.
+  isGlobalNameFallbackPlausible({ site, candidate, callerParsed }) {
+    if (candidate.type !== 'Class' || site.rawQualifiedName || !INDEXED_CONTAINERS.has(site.name))
+      return true;
+    return candidate.filePath === callerParsed.filePath;
+  },
 
   // `server: AsyncServer | SyncServer` names two classes. The receiver pass
   // binds a member call on it only when both arms reach the same declaration.

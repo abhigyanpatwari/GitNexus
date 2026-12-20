@@ -600,7 +600,10 @@ const SHARED_RESOLUTION_FILES = ['type-env.ts'];
 function resolutionLayerFiles(): { file: string; langs: SupportedLanguages[] }[] {
   const out: { file: string; langs: SupportedLanguages[] }[] = [];
   const langsDir = join(INGESTION_DIR, 'languages');
-  // Per-language registry resolution files → tagged to that one grammar.
+  // The two providers import the same field queries and initializer walk.
+  const sharedProviders = new Map([
+    [join(langsDir, 'typescript', 'callable-fields.ts'), BASENAME_LANGS['typescript-javascript']],
+  ]);
   if (existsSync(langsDir)) {
     for (const dir of readdirSync(langsDir)) {
       if (dir === 'cobol') continue;
@@ -611,7 +614,8 @@ function resolutionLayerFiles(): { file: string; langs: SupportedLanguages[] }[]
       const sub: string[] = [];
       walkTs(d, sub);
       for (const f of sub) {
-        if (!RES_SKIP.has(f.split('/').pop() ?? '')) out.push({ file: f, langs: [lang] });
+        if (!RES_SKIP.has(f.split('/').pop() ?? ''))
+          out.push({ file: f, langs: sharedProviders.get(f) ?? [lang] });
       }
     }
   }

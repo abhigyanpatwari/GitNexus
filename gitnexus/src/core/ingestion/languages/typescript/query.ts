@@ -53,6 +53,7 @@
 import Parser from 'tree-sitter';
 import { unboundCallableQuery } from './unbound-callables.js';
 import { methodPropertyKeyQuery } from './identifiers.js';
+import { callableFieldQuery } from './callable-fields.js';
 import { propertyAssignmentQuery } from './property-assignment-loop.js';
 import { nullTernaryQuery } from './null-ternary-query.js';
 import TS from 'tree-sitter-typescript';
@@ -663,6 +664,8 @@ ${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@declarati
 
 (public_field_definition
   name: (private_property_identifier) @declaration.name) @declaration.property
+
+${callableFieldQuery('public_field_definition', 'scope')}
 
 ;; Enum members: enum Color { Red, Green = 1, Blue }.
 ;; Bare members (no value): Red, Blue — property_identifier inside enum_body.

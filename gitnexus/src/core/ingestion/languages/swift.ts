@@ -7,6 +7,7 @@
 
 import { SupportedLanguages } from 'gitnexus-shared';
 import { swiftRenameProvider } from './swift/rename.js';
+import { SWIFT_VERSIONED_MANIFEST_RE } from '../language-config.js';
 import type { NodeLabel, SymbolDefinition } from 'gitnexus-shared';
 import { swiftClassExtractor } from '../class-extractors/configs/swift.js';
 import { defineLanguage } from '../language-provider.js';
@@ -189,6 +190,14 @@ export const swiftProvider = defineLanguage({
   overloadsFreeFunctions: true,
   rename: swiftRenameProvider,
   id: SupportedLanguages.Swift,
+  isResolutionConfigFile: (file) => {
+    const name = file.slice(Math.max(file.lastIndexOf('/'), file.lastIndexOf('\\')) + 1);
+    return (
+      name === 'Package.swift' ||
+      SWIFT_VERSIONED_MANIFEST_RE.test(name) ||
+      /\.xcodeproj[\\/]project\.pbxproj$/.test(file)
+    );
+  },
   extensions: ['.swift'],
   preprocessSource: preprocessSwiftConditionalDirectives,
   entryPointPatterns: [

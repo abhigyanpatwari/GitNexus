@@ -8,6 +8,9 @@ import { API } from 'typescript/unstable/sync';
 import { checkProjects, readProjects } from '../native/projects.mjs';
 import { compilerReport } from '../native/report.mjs';
 import {
+  callableClassField,
+  computedLiteralName,
+  declarationKey,
   diagnosticKey,
   position,
   programDiagnostics,
@@ -37,7 +40,7 @@ function collect(project, { root, files, names }) {
     const key = callee.argumentExpression ?? callee.name ?? callee;
     const name =
       callee.kind === SyntaxKind.ElementAccessExpression
-        ? '[' + key.getText() + ']'
+        ? (computedLiteralName(callee, checker) ?? '[' + key.getText() + ']')
         : key.getText();
     if (!names.has(name)) return;
     const { file, start, end } = sourceRange(root, node);
@@ -57,11 +60,13 @@ function collect(project, { root, files, names }) {
   }
 
   function visit(node, from) {
+    const field = callableClassField(node);
     if (
+      field ||
       node.kind === SyntaxKind.FunctionDeclaration ||
       node.kind === SyntaxKind.MethodDeclaration
     ) {
-      const name = node.name.getText();
+      const name = declarationKey((field ?? node).name, checker);
       from = address(node);
       if (names.has(name)) definitions.set(from, { name, at: from });
     }
