@@ -135,6 +135,7 @@ import {
   persistDurableParsedFileShardSync,
 } from '../../../storage/parsedfile-store.js';
 import { extractLaravelRoutes, type ExtractedRoute } from '../route-extractors/laravel.js';
+import { requestLocations } from '../route-extractors/request-site.js';
 import type { SharedSpringType } from '../route-extractors/spring-shared.js';
 import {
   collectFunctionCfgs,
@@ -305,8 +306,6 @@ export interface FetchMountEvidence {
   /** Concrete request path for a literal base, or null when it cannot identify a mounted path. */
   mountedFetchURL?: string | null;
   httpMethod?: string;
-  /** The transport default can verify a mount but does not narrow ordinary URL matches. */
-  implicitHttpMethod?: true;
 }
 
 /** Every fact the HTTP extraction hooks write onto a request site, and nothing else. */
@@ -324,7 +323,6 @@ const HTTP_FACT_KEYS: Record<keyof FetchHttpFacts, true> = {
   hasOmittedBase: true,
   mountedFetchURL: true,
   httpMethod: true,
-  implicitHttpMethod: true,
   urlBase: true,
 };
 const HTTP_FACT_FIELDS = Object.keys(HTTP_FACT_KEYS) as (keyof FetchHttpFacts)[];
@@ -1523,11 +1521,8 @@ const processBatch = (
   return result;
 };
 
-// HTTP client methods that are ONLY used by clients, not Express route registration.
-// Methods like get/post/put/delete/patch overlap with Express — those are captured by
-// provider route facts as registrations, not consumers. The fetch() global
-// function is captured separately by the route.fetch query.
-const HTTP_CLIENT_ONLY_METHODS = new Set(['head', 'options', 'request', 'ajax']);
+// Client methods with no corresponding capture in the framework route resolver.
+const HTTP_CLIENT_ONLY_METHODS = new Set(['request', 'ajax']);
 
 // Decorator names that indicate HTTP route handlers (NestJS, Flask, FastAPI, Spring)
 const ROUTE_DECORATOR_NAMES = new Set([
@@ -1708,6 +1703,7 @@ const processFileGroupFiles = (
     let scriptLanguage: string | undefined;
     let lineOffset = 0;
     let sourceLineMap: readonly number[] | undefined;
+    let sourceColumnOffsets: ReadonlyMap<number, number> | undefined;
     let isVueSetup = false;
     let notebookSegments: readonly NotebookLineSegment[] | undefined;
     const mapRow = (row: number): number =>
@@ -1721,6 +1717,7 @@ const processFileGroupFiles = (
       scopeSourceKind = 'pre-extracted-script';
       lineOffset = extracted.lineOffset;
       sourceLineMap = extracted.sourceLineMap;
+      sourceColumnOffsets = extracted.sourceColumnOffsets;
       scriptLanguage = extracted.lang;
       isVueSetup = extracted.isSetup;
     } else if (language === SupportedLanguages.Python && isNotebookPath(file.path)) {
@@ -1730,6 +1727,8 @@ const processFileGroupFiles = (
       scopeSourceKind = 'pre-extracted-script';
       notebookSegments = extracted.segments;
     }
+
+    const locations = requestLocations(mapRow, sourceColumnOffsets);
 
     // Per-language source-text transform (e.g., UE macro stripping for C++).
     // Length-preserving — see LanguageProvider.preprocessSource contract.
@@ -2173,7 +2172,7 @@ const processFileGroupFiles = (
           }),
           lineNumber: mapRow(captureMap['route.fetch'].startPosition.row),
           enclosingId: fetchEnclosingId,
-          requestSite: `${mapRow(captureMap['route.fetch'].startPosition.row) + 1}:${captureMap['route.fetch'].startPosition.column}`,
+          requestSite: locations.site(captureMap['route.fetch'].startPosition),
         });
         continue;
       }
@@ -2181,13 +2180,20 @@ const processFileGroupFiles = (
       // HTTP client calls: axios.get('/path'), $.post('/path'), requests.get('/path')
       // Verbs shared with provider registrations are handled by dedicated consumer captures.
       if (captureMap['http_client'] && captureMap['http_client.url']) {
-        const method = captureMap['http_client.method']?.text;
+        const property = captureMap['http_client.method'];
+        const method = property?.text;
         const url = captureMap['http_client.url'].text;
-        if (method && HTTP_CLIENT_ONLY_METHODS.has(method) && url.startsWith('/')) {
+        const sharedVerb = method === 'head' || method === 'options';
+        if (method && (sharedVerb || HTTP_CLIENT_ONLY_METHODS.has(method)) && url.startsWith('/')) {
           const clientEnclosingId = requestEnclosingId(captureMap['http_client']);
           result.fetchCalls.push({
             filePath: file.path,
             fetchURL: url,
+            // Resolve ambiguous server registrations across files before linking requests.
+            ...(sharedVerb && {
+              httpMethod: method.toUpperCase(),
+              requestSite: locations.site(property.startPosition),
+            }),
             lineNumber: mapRow(captureMap['http_client'].startPosition.row),
             enclosingId: clientEnclosingId,
           });
@@ -3363,7 +3369,7 @@ const processFileGroupFiles = (
       try {
         const calls = provider.extractFetchWrapperCalls?.(tree, parsedFile, lineOffset);
         const reexports = provider.extractFetchWrapperReexports?.(tree, parsedFile, lineOffset);
-        const routeFacts = provider.extractRouteFacts?.(tree, parsedFile, lineOffset);
+        const routeFacts = provider.extractRouteFacts?.(tree, parsedFile, lineOffset, locations);
         // Every hook runs before anything is recorded: one that throws leaves
         // none of the file's facts behind.
         const urlConstants = provider.extractFetchUrlConstants?.(tree, parsedFile, lineOffset);

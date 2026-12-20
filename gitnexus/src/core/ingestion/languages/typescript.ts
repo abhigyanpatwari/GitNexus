@@ -152,6 +152,7 @@ import {
 } from './typescript/fetch-wrapper.js';
 import { importsExpressFour } from './typescript/workspace-packages.js';
 import { extractFrameworkRouteFacts } from './typescript/framework-constant-paths.js';
+import type { RequestLocations } from '../route-extractors/request-site.js';
 import { resolveProjectFrameworkRouteFacts } from '../route-extractors/framework-route-paths.js';
 import { extractTrpcRoutes, shouldScanForTrpcRoutes } from '../route-extractors/trpc.js';
 import { extractConvexEndpointProperties } from './typescript/convex-endpoint-metadata.js';
@@ -619,9 +620,20 @@ const httpExtraction = {
     call: Parser.SyntaxNode,
     argument: Parser.SyntaxNode,
   ) => httpContext(tree, parsed, lineOffset).requestEvidence(call, argument),
-  extractRouteFacts: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) => {
+  extractRouteFacts: (
+    tree: Parser.Tree,
+    parsedFile: ParsedFile,
+    lineOffset: number,
+    locations?: RequestLocations,
+  ) => {
     const http = httpContext(tree, parsedFile, lineOffset);
-    const facts = extractFrameworkRouteFacts(tree, parsedFile, lineOffset, http.bindings);
+    const facts = extractFrameworkRouteFacts(
+      tree,
+      parsedFile,
+      lineOffset,
+      http.bindings,
+      locations,
+    );
     const nest = extractNestInheritanceFacts(
       tree,
       parsedFile.filePath,
