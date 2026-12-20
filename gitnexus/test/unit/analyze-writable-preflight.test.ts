@@ -24,10 +24,8 @@ import { resolveAnalysisFeatureVersions } from '../../src/core/analysis-features
 import { ANALYSIS_FEATURES } from '../../src/core/analysis-feature-registry.js';
 import { contentRetentionFromEnvironment } from '../../src/core/content-retention.js';
 import { getSearchFTSCjkSegmentation } from '../../src/core/search/cjk-segmentation.js';
-import {
-  resolveProcessDetectionBudget,
-  toProcessDetectionStamp,
-} from '../../src/core/ingestion/process-detection-budget.js';
+import { resolveProcessDetectionBudget } from '../../src/core/ingestion/process-detection-budget.js';
+import { processCoverageFor } from '../helpers/process-coverage.js';
 
 /** Whether a run may skip the writable probe: the evaluator's verdict is not a known write. */
 const shouldSkipWritablePreflight = (
@@ -53,6 +51,7 @@ const upToDateMeta = (overrides: Record<string, unknown> = {}) => ({
   lastCommit: 'abc123',
   schemaFingerprint: SCHEMA_FINGERPRINT,
   analysisFeatures: resolveAnalysisFeatureVersions(ANALYSIS_FEATURES, []),
+  ...processCoverageFor(),
   ...overrides,
 });
 
@@ -123,6 +122,21 @@ describe('shouldSkipWritablePreflight', () => {
 
   it('skips when commit matches AND schema fingerprint matches the current build', () => {
     expect(shouldSkipWritablePreflight(upToDateMeta(), 'abc123', { force: false })).toBe(true);
+  });
+
+  it('rebuilds legacy indexes with no certified process coverage', () => {
+    const legacy = {
+      ...upToDateMeta(),
+      processDetection: undefined,
+      processGraphGeneration: undefined,
+    };
+    expect(shouldSkipWritablePreflight(legacy, 'abc123', {})).toBe(false);
+
+    const stale = {
+      ...upToDateMeta(),
+      processGraphGeneration: { version: 1 as const, id: 'b'.repeat(32) },
+    };
+    expect(shouldSkipWritablePreflight(stale, 'abc123', {})).toBe(false);
   });
 
   it('probes when --pdg is enabled on a matching commit and schema', () => {
@@ -380,9 +394,7 @@ describe.skipIf(posixRoot)(
         const budget = resolveProcessDetectionBudget({ maxProcessTraceDepth: 4 }, {});
         await fs.writeFile(
           path.join(storageDir, 'gitnexus.json'),
-          JSON.stringify(
-            upToDateMeta({ lastCommit: head, processDetection: toProcessDetectionStamp(budget) }),
-          ),
+          JSON.stringify(upToDateMeta({ lastCommit: head, ...processCoverageFor(budget) })),
         );
         await makeReadOnly(storageDir);
         const preflight = (processDetectionBudget?: typeof budget) =>
@@ -409,10 +421,10 @@ describe.skipIf(posixRoot)(
         const storageDir = path.join(repo, '.gitnexus');
         await fs.mkdir(storageDir);
         const budget = resolveProcessDetectionBudget({}, {});
-        const stamp = toProcessDetectionStamp(budget);
+        const processCoverage = processCoverageFor(budget);
         await fs.writeFile(
           path.join(storageDir, 'gitnexus.json'),
-          JSON.stringify(upToDateMeta({ lastCommit: head, branch, processDetection: stamp })),
+          JSON.stringify(upToDateMeta({ lastCommit: head, branch, ...processCoverage })),
         );
         await makeReadOnly(storageDir);
         const preflight = (label: string) =>

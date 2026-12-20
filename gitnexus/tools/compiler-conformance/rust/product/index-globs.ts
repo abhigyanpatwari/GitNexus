@@ -61,3 +61,69 @@ describe('Rust indices in the presence of glob imports', () => {
     }
   });
 });
+
+// Both modules export Vec<T>. The same argument User yields a fixed type
+// in one and the supplied type parameter in the other.
+describe('Rust sibling modules with shadowing index owners', () => {
+  const result = useFixture(
+    'rust-sibling-index-owners',
+    {
+      'lib.rs': `pub struct User;
+impl User { pub fn save(&self) -> i32 { 1 } }
+mod one {
+  pub struct Address;
+  impl Address { pub fn save(&self) -> i32 { 2 } }
+  pub struct Vec<T>(T, Address);
+  impl<T> std::ops::Index<bool> for Vec<T> {
+    type Output = Address;
+    fn index(&self, _: bool) -> &Address { &self.1 }
+  }
+}
+mod two {
+  use std::ops::Index;
+  pub struct Vec<T>(T);
+  impl<T> Index<usize> for Vec<T> {
+    type Output = T;
+    fn index(&self, _: usize) -> &T { &self.0 }
+  }
+}
+mod unrelated {
+  use other::Index;
+  pub struct Vec<T>(T);
+  impl<T> Index<usize> for Vec<T> {
+    type Output = T;
+    fn index(&self, _: usize) -> &T { &self.0 }
+  }
+}
+mod a {
+  use super::{one::*,User};
+  pub fn first(xs: Vec<User>) -> i32 { xs[true].save() }
+}
+mod b {
+  use super::{two::*,User};
+  pub fn second(xs: Vec<User>) -> i32 { xs[0].save() }
+}
+mod c {
+  use super::{unrelated::*,User};
+  pub fn unproven(xs: Vec<User>) -> i32 { xs[0].save() }
+}
+pub fn standard(xs: Vec<User>) -> i32 { xs[0].save() }
+`,
+    },
+    { workerPoolSize: 1, skipGraphPhases: true },
+  );
+
+  it('pairs each glob with its own Index::Output and leaves the prelude visible outside', () => {
+    for (const kind of ['CALLS', 'ACCESSES'] as const) {
+      const targets = getRelationships(result(), kind)
+        .filter(({ target }) => target === 'save')
+        .map(({ source, rel }) => [source, rel.targetId])
+        .sort(([a], [b]) => a.localeCompare(b));
+      expect(targets).toEqual([
+        ['first', 'Function:lib.rs:one.Address.save#0'],
+        ['second', 'Function:lib.rs:User.save#0'],
+        ['standard', 'Function:lib.rs:User.save#0'],
+      ]);
+    }
+  });
+});

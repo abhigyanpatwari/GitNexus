@@ -11,6 +11,7 @@ import { isBuiltin } from 'node:module';
 import type Parser from 'tree-sitter';
 import { blockCallableIdentity, unboundCallableName } from './typescript/unbound-callables.js';
 import { methodPropertyName } from './typescript/identifiers.js';
+import { closureFieldInitializer } from './typescript/callable-fields.js';
 import { linkMiniProgramCalls } from './typescript/mini-program.js';
 import type { CaptureMatch, NodeLabel, ParsedFile } from 'gitnexus-shared';
 import { defineLanguage } from '../language-provider.js';
@@ -82,7 +83,12 @@ import { createTypeScriptCfgVisitor } from '../cfg/visitors/typescript.js';
 import { typeConfig as typescriptConfig } from '../type-extractors/typescript.js';
 import { tsExportChecker } from '../export-detection.js';
 import { browserRequest } from './typescript/browser-request.js';
-import { TYPESCRIPT_QUERIES, JAVASCRIPT_QUERIES } from '../tree-sitter-queries.js';
+import {
+  TYPESCRIPT_QUERIES,
+  TYPESCRIPT_QUERIES_WITHOUT_WRAPPED_CALLABLES,
+  JAVASCRIPT_QUERIES,
+} from '../tree-sitter-queries.js';
+import { canSkipWrappedCallables } from './typescript/query.js';
 import { typescriptFieldExtractor } from '../field-extractors/typescript.js';
 import { createFieldExtractor } from '../field-extractors/generic.js';
 import { javascriptConfig } from '../field-extractors/configs/typescript-javascript.js';
@@ -151,6 +157,7 @@ import {
 } from './typescript/fetch-wrapper.js';
 import { importsExpressFour } from './typescript/workspace-packages.js';
 import { extractFrameworkRouteFacts } from './typescript/framework-constant-paths.js';
+import type { RequestLocations } from '../route-extractors/request-site.js';
 import { resolveProjectFrameworkRouteFacts } from '../route-extractors/framework-route-paths.js';
 import { extractTrpcRoutes, shouldScanForTrpcRoutes } from '../route-extractors/trpc.js';
 import { extractConvexEndpointProperties } from './typescript/convex-endpoint-metadata.js';
@@ -286,9 +293,10 @@ const tsExtractFunctionName = (
   if (
     node.type === 'method_definition' ||
     node.type === 'method_signature' ||
-    node.type === 'abstract_method_signature'
+    node.type === 'abstract_method_signature' ||
+    closureFieldInitializer(node)
   ) {
-    const nameNode = node.childForFieldName('name');
+    const nameNode = node.childForFieldName('name') ?? node.childForFieldName('property');
     const funcName = methodPropertyName(nameNode, filePath);
     return funcName === undefined ? null : { funcName, label: 'Method' };
   }
@@ -417,6 +425,17 @@ const tsExtractFunctionName = (
 const skipRegistrationHandleFunction: NonNullable<
   LanguageProvider['shouldSkipDefinitionCapture']
 > = (captures, label) => label === 'Function' && isRegistrationHandle(captures.name?.parent);
+
+// The worker compares raw capture names during its pre-scan. A literal field
+// publishes a decoded name, so discard the property twin at the provider.
+const skipDuplicateDefinition: NonNullable<LanguageProvider['shouldSkipDefinitionCapture']> = (
+  captures,
+  label,
+) =>
+  skipRegistrationHandleFunction(captures, label) ||
+  (label === 'Property' &&
+    !!captures['name.literal'] &&
+    !!closureFieldInitializer(captures['definition.property']));
 
 export const BUILT_INS: ReadonlySet<string> = new Set([
   'console',
@@ -606,9 +625,20 @@ const httpExtraction = {
     call: Parser.SyntaxNode,
     argument: Parser.SyntaxNode,
   ) => httpContext(tree, parsed, lineOffset).requestEvidence(call, argument),
-  extractRouteFacts: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) => {
+  extractRouteFacts: (
+    tree: Parser.Tree,
+    parsedFile: ParsedFile,
+    lineOffset: number,
+    locations?: RequestLocations,
+  ) => {
     const http = httpContext(tree, parsedFile, lineOffset);
-    const facts = extractFrameworkRouteFacts(tree, parsedFile, lineOffset, http.bindings);
+    const facts = extractFrameworkRouteFacts(
+      tree,
+      parsedFile,
+      lineOffset,
+      http.bindings,
+      locations,
+    );
     const nest = extractNestInheritanceFacts(
       tree,
       parsedFile.filePath,
@@ -672,6 +702,10 @@ export const typescriptProvider = defineLanguage({
     },
   ] satisfies AstFrameworkPatternConfig[],
   treeSitterQueries: TYPESCRIPT_QUERIES,
+  compactTreeSitterQuery: {
+    source: TYPESCRIPT_QUERIES_WITHOUT_WRAPPED_CALLABLES,
+    appliesTo: canSkipWrappedCallables,
+  },
   mroStrategy: 'depth-first',
   separateStaticAndInstanceMethods: true,
   typeConfig: typescriptConfig,
@@ -687,7 +721,7 @@ export const typescriptProvider = defineLanguage({
     }),
   ),
   variableExtractor: createVariableExtractor(typescriptVariableConfig),
-  shouldSkipDefinitionCapture: skipRegistrationHandleFunction,
+  shouldSkipDefinitionCapture: skipDuplicateDefinition,
   definitionPropertiesExtractor: extractConvexEndpointProperties,
   classExtractor: createTsJsClassExtractor(typescriptClassConfig),
   resolveContainerTypeOwner: resolveTsJsEnclosingTypeOwner,
@@ -789,14 +823,16 @@ export const javascriptProvider = defineLanguage({
   scopeOwnsReceivers: tsScopeOwnsReceivers,
   exportChecker: tsExportChecker,
   callExtractor: createCallExtractor(javascriptCallConfig),
-  fieldExtractor: createFieldExtractor(javascriptConfig),
+  fieldExtractor: Object.assign(createFieldExtractor(javascriptConfig), {
+    extractLiteralName: typescriptFieldExtractor.extractLiteralName,
+  }),
   methodExtractor: createMethodExtractor({
     ...javascriptMethodConfig,
     ...tsJsMethodNames,
     extractFunctionName: tsExtractFunctionName,
   }),
   variableExtractor: createVariableExtractor(javascriptVariableConfig),
-  shouldSkipDefinitionCapture: skipRegistrationHandleFunction,
+  shouldSkipDefinitionCapture: skipDuplicateDefinition,
   definitionPropertiesExtractor: extractConvexEndpointProperties,
   classExtractor: createTsJsClassExtractor(javascriptClassConfig),
   resolveContainerTypeOwner: resolveTsJsEnclosingTypeOwner,

@@ -5,13 +5,9 @@
  * `constant-resolver.ts` needs — {@link resolveJavaImport} (import-specifier →
  * file, honoring JVM package/classpath rules) and
  * {@link extractJavaModuleConstants} (tree → {@link ModuleConstants}) — plus a
- * pre-bound {@link resolveJavaConstant} wrapper so callers stay
- * language-oblivious. The reusable fold, the cycle guard, and the depth cap
- * all live in the agnostic core.
- *
- * Java constant shape (one per type declaration; nested classes flatten into
- * the same file-level namespace, mirroring how `Outer.CONST` and a top-level
- * `CONST` are indistinguishable at the fold layer):
+ * pre-bound {@link resolveJavaConstant} wrapper. Java keeps a lexical owner for
+ * each field and route expression, so an initializer resolves names in the type
+ * that declared it even when a sibling or nested type declares the same name.
  *
  *   public class ApiPathConstants {
  *       public static final String DIAGNOSIS_SAVE_V1 = "/api/v1/diagnosis/add";
@@ -62,59 +58,83 @@ export type {
 export interface JavaModuleConstants extends ModuleConstants {
   /** Declaration keys whose initializer exists but cannot be folded. */
   readonly unfoldableDeclarations: ReadonlySet<string>;
+  /** The file's declared `package`, or `''` when it declares none (the default package). */
+  readonly javaPackage: string;
+  /** Simple names of the file's top-level types: the members it adds to its package. */
+  readonly javaTopLevelTypes: ReadonlySet<string>;
+  /** The worker retains declaration-only entries under this shared key. */
+  readonly topLevelDeclarations: ReadonlySet<string>;
+  /** Simple names for callers without a reference site. */
+  readonly javaDeclaredTypes: ReadonlySet<string>;
+  /** Full type path → fields. A non-constant field still shadows an outer field. */
+  readonly javaTypes: ReadonlyMap<string, ReadonlyMap<string, readonly Operand[] | null>>;
 }
 
-/**
- * Cheap content gate: can this Java file DEFINE a string constant that a route
- * annotation might reference?
- *
- * Exported so BOTH sides of the pipeline use the same predicate and cannot
- * disagree about which files carry constants — the ingestion provider
- * (`languages/java.ts`, as `moduleConstantHeuristic`) and the group extractor's
- * `prepareRepo` pre-pass (`group/extractors/http-patterns/java.ts`). They used
- * to spell it differently, and the two spellings disagreed on a constant
- * INTERFACE: the group admitted it and published a provider contract at the
- * folded path, while ingestion rejected the file and emitted no Route node for
- * it — an R4 parity break in the losing direction, since ingestion is the side
- * that drives the graph and `api_impact`.
- *
- * Arms:
- *  - a `static` … `String NAME =` declaration, with the modifier run matched as
- *    a span so every legal order works (`static public final String`,
- *    `public final static String`) and so `java.lang.String` — which the
- *    extractor accepts — is admitted too.
- *  - an `interface` declaration carrying a String assignment — interface fields
- *    are implicitly `public static final` (JLS 9.3), so a pure constant
- *    interface has neither keyword and no import. The assignment conjunct keeps
- *    a file whose PROSE merely mentions "interface " from costing a parse.
- */
-// `static` … `String NAME =` on one declaration. The modifier run is matched as
-// a span rather than as the adjacent pair `static final`, because the extractor
-// scans modifiers INDEPENDENTLY (`isStaticFinal`) and Java lets them appear in
-// any order — `static public final String`, `public final static String` — and
-// because the type may be written out as `java.lang.String`, which the
-// extractor also accepts. A gate narrower than the extractor it feeds is the
-// same defect class as the ingestion/group divergence this predicate exists to
-// prevent, just one layer down.
-//
-// The span excludes `;{}()` so it cannot jump a statement or block boundary: a
-// local `String s = "x"` inside `static void f() { … }` is not matched, because
-// reaching it from `static` crosses `(`, `)` and `{`. `final` is not required
-// even though the extractor requires it — the gate may be wider than the
-// extractor, never narrower.
-const STATIC_STRING_CONSTANT_RE = /\bstatic\b[^;{}()]{0,80}\bString\s+\w+\s*=/;
-const INTERFACE_DECL_RE = /\binterface\s+\w/;
-const STRING_ASSIGNMENT_RE = /\bString\s+\w+\s*=/;
+const JAVA_TYPE_DECLARATIONS = new Set([
+  'class_declaration',
+  'interface_declaration',
+  'enum_declaration',
+  'record_declaration',
+  'annotation_type_declaration',
+]);
 
+interface JavaDeclarations {
+  javaPackage: string;
+  readonly javaTopLevelTypes: Set<string>;
+  readonly javaDeclaredTypes: Set<string>;
+}
+
+function newJavaDeclarations(): JavaDeclarations {
+  return { javaPackage: '', javaTopLevelTypes: new Set(), javaDeclaredTypes: new Set() };
+}
+
+/** A package or import name consists only of identifier segments. Tree-sitter
+ * excludes comments and gaps around the dots from those segments. */
+function qualifiedName(node: Parser.SyntaxNode): string {
+  if (node.type !== 'scoped_identifier' && node.type !== 'scoped_type_identifier') return node.text;
+  return node
+    .descendantsOfType(['identifier', 'type_identifier'])
+    .map((part) => part.text)
+    .join('.');
+}
+
+/** Only declarations directly under the compilation unit contribute to its package. */
+function recordJavaDeclaration(
+  node: Parser.SyntaxNode,
+  into: JavaDeclarations,
+  atTopLevel: boolean,
+): string | undefined {
+  if (node.type === 'package_declaration') {
+    const id = node.namedChildren.find(
+      (c) => c.type === 'scoped_identifier' || c.type === 'identifier',
+    );
+    if (atTopLevel && id) into.javaPackage = qualifiedName(id);
+    return;
+  }
+  if (!JAVA_TYPE_DECLARATIONS.has(node.type)) return;
+  const typeName = node.childForFieldName('name')?.text;
+  if (!typeName) return;
+  into.javaDeclaredTypes.add(typeName);
+  if (atTopLevel) into.javaTopLevelTypes.add(typeName);
+  return typeName;
+}
+
+// Use Java's lexical whitespace. JavaScript's \s also matches U+FEFF, which
+// would let whitespace and identifier runs backtrack over the same character.
+const STRING_FIELD_RE =
+  /\bString(?:[ \t\r\n\f]+[\p{ID_Continue}\p{Sc}\p{Cf}]+[ \t\r\n\f]*[,=/[]|[ \t\r\n\f]*\/)/u;
+
+/**
+ * Cheap definition gate shared by the group prepass and ingestion. Annotations,
+ * comments and modifier order make adjacency unreliable. The tree checks the
+ * actual field, including implicit static final fields in interfaces.
+ */
 export function isJavaConstantFile(source: string): boolean {
-  if (STATIC_STRING_CONSTANT_RE.test(source)) return true;
-  // The interface arm is a bare word match, so on its own it admits any file
-  // whose PROSE mentions "interface " — and every admitted file costs the group
-  // side a full extra parse. Requiring a String assignment as well keeps every
-  // shape `extractJavaModuleConstants` accepts in an interface body (bare
-  // `String`, `java.lang.String`, no space before `=`, multi-declarator) while
-  // dropping the comment-only matches.
-  return INTERFACE_DECL_RE.test(source) && STRING_ASSIGNMENT_RE.test(source);
+  return (
+    source.includes('=') &&
+    STRING_FIELD_RE.test(source) &&
+    (/\binterface\b/.test(source) || (/\bstatic\b/.test(source) && /\bfinal\b/.test(source)))
+  );
 }
 
 /**
@@ -257,27 +277,26 @@ export function parseJavaConstOperands(
   return null;
 }
 
-/**
- * Extract the file-level string constants and import bindings of one parsed
- * Java file into the {@link ModuleConstants} shape the resolver consumes.
- *
- * Constants: every `static final String NAME = …` field of every type
- * declaration in the file (nested classes included — their simple names
- * would collide at the fold layer, but qualified refs carry the class name
- * so nesting only matters for same-name fields, which flatten last-wins).
- * Interface constants (`String NAME = "…"`) are implicitly static final and
- * are collected too.
- *
- * References to OTHER constants via qualified names (`ApiPathConstants.X`)
- * are stored as refs named `ApiPathConstants.X`; at the fold layer such a ref
- * resolves through the import map (`ApiPathConstants` → module) followed by
- * field lookup in the target file's OWN class-name-qualified namespace. To
- * support that, constant names are ALSO recorded under
- * `<DeclaringClass>.<FIELD>` (both spellings share one entry).
- *
- * Last-wins in source order; a non-foldable rebind (`X = compute()`) drops X
- * to unresolvable rather than keeping a stale literal.
- */
+/** A route crosses the parse-worker boundary before it is folded. Keep its
+ * enclosing type on references, without changing other languages' operands. */
+type JavaOperand = Operand & { readonly javaOwner?: string };
+
+export function parseJavaRouteOperands(node: Parser.SyntaxNode | undefined): JavaOperand[] | null {
+  const operands = parseJavaConstOperands(node);
+  if (!node || !operands?.some((op) => op.kind === 'ref')) return operands;
+  const names: string[] = [];
+  const types = [...JAVA_TYPE_DECLARATIONS];
+  for (let type = node.closest(types); type; type = type.closest(types)) {
+    const name = type.childForFieldName('name')?.text;
+    if (!name) return null;
+    names.push(name);
+  }
+  names.reverse();
+  const javaOwner = names.join('.');
+  return operands.map((op) => (op.kind === 'ref' ? { ...op, javaOwner } : op));
+}
+
+/** Retain both the public file-level aliases and the exact owner of each field. */
 export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstants {
   const literals = new Map<string, string>();
   const exprs = new Map<string, readonly Operand[]>();
@@ -288,7 +307,10 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
   // by expandJavaWildcardStaticImports below.
   const wildcardImports: string[] = [];
 
-  // Pass 1: imports (both shapes).
+  const declarations = newJavaDeclarations();
+  const javaTypes = new Map<string, Map<string, readonly Operand[] | null>>();
+
+  // Imports are direct children of the compilation unit.
   const walkImports = (node: Parser.SyntaxNode): void => {
     if (node.type === 'import_declaration') {
       // import a.b.C;  |  import static a.b.C;  |  import static a.b.C.F;
@@ -301,7 +323,7 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
         node.children.find((c) => c.type === 'scoped_identifier') ??
         node.children.find((c) => c.type === 'identifier');
       if (scoped) {
-        const text = scoped.text;
+        const text = qualifiedName(scoped);
         if (isStatic && isWildcard) {
           // Class FQN only — members are materialized post-map.
           if (text.length > 0 && !wildcardImports.includes(text)) {
@@ -328,9 +350,8 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
         }
       }
     }
-    for (const child of node.children ?? []) walkImports(child);
   };
-  walkImports(tree.rootNode);
+  for (const child of tree.rootNode.namedChildren) walkImports(child);
 
   // Pass 2: constants. A field declaration is a constant when it is
   // `static final` (explicit) or inside an interface (implicit).
@@ -346,144 +367,84 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
   };
 
   const collectFieldConstants = (
-    classBody: Parser.SyntaxNode,
-    insideInterface: boolean,
-    declaringClass: string | null,
+    member: Parser.SyntaxNode,
+    declaringClass: string,
+    fields: Map<string, readonly Operand[] | null>,
   ): void => {
-    for (const member of classBody.children ?? []) {
-      // tree-sitter-java: interface fields are `constant_declaration`, class
-      // fields are `field_declaration`. Both carry `variable_declarator`s.
-      if (member.type !== 'field_declaration' && member.type !== 'constant_declaration') continue;
-      const mods = member.children.find((c) => c.type === 'modifiers');
-      if (!insideInterface && !isStaticFinal(mods)) continue;
-      // Type must be String (java.lang.String is implicit-imported).
-      const typeNode = member.childForFieldName('type');
-      if (!typeNode) continue;
-      const typeText = typeNode.text;
-      if (typeText !== 'String' && typeText !== 'java.lang.String') continue;
+    const type = member.childForFieldName('type');
+    const typeName = type && qualifiedName(type);
+    const constant =
+      (typeName === 'String' || typeName === 'java.lang.String') &&
+      (member.type === 'constant_declaration' ||
+        isStaticFinal(member.children.find((c) => c.type === 'modifiers')));
+    for (const decl of member.namedChildren) {
+      if (decl.type !== 'variable_declarator') continue;
+      const name = decl.childForFieldName('name')?.text;
+      if (!name) continue;
+      const operands = constant ? parseJavaConstOperands(decl.childForFieldName('value')) : null;
+      fields.set(name, operands);
+      if (!constant) continue;
 
-      const declarators = member.children.filter((c) => c.type === 'variable_declarator');
-      for (const decl of declarators) {
-        const nameNode = decl.childForFieldName('name');
-        const valueNode = decl.childForFieldName('value');
-        if (!nameNode) continue;
-        const name = nameNode.text;
-        const operands = parseJavaConstOperands(valueNode);
-        // Same-name shadowing across nested types (legal Java, unlike
-        // same-class redeclaration): a later binding must REPLACE the earlier
-        // flattened simple-name entry — including dropping it to unresolvable
-        // when the new initializer is not foldable (`X = compute()`) — rather
-        // than leave the stale outer literal resolvable. Skip floor, mirroring
-        // Python #2391's rebind-drop. Qualified `Class.FIELD` aliases are
-        // per-type-keyed but same-named nested types can still collide, so
-        // they get the same replace/drop treatment.
-        const qname = declaringClass ? `${declaringClass}.${name}` : null;
-        if (operands === null) {
-          literals.delete(name);
-          exprs.delete(name);
-          unfoldableDeclarations.add(name);
-          // …and the static IMPORT of the same simple name. A local
-          // `static final String` shadows `import static a.b.C.PATH` inside
-          // that class (JLS 6.4.1), so the correct answer for a non-foldable
-          // rebind is "unresolvable" — leaving the import alive makes the fold
-          // fall through it (computeFold: literals → exprs → imports) and
-          // return the IMPORTED value, i.e. a wrong path where the skip floor
-          // is owed. #2393's Python defect, reproduced for Java.
-          //
-          // The delete is file-scoped because these maps are (see the header:
-          // nested types flatten into one file-level namespace). So a SIBLING
-          // top-level class in the same file that legitimately uses the import
-          // loses it too and floors to skip, where javac would resolve it.
-          // That direction is the acceptable one — a missing route, not a wrong
-          // one — and the shape (two top-level classes, one shadowing a static
-          // import with a non-foldable initializer) is vanishingly rare next to
-          // the wrong-value it prevents.
-          imports.delete(name);
-          if (qname) {
-            literals.delete(qname);
-            exprs.delete(qname);
-            unfoldableDeclarations.add(qname);
-          }
+      // Keep legacy aliases for file-level callers. The last declaration replaces
+      // both maps, including a non-foldable rebind that shadows a static import.
+      if (!operands) imports.delete(name);
+      for (const key of [name, `${declaringClass}.${name}`]) {
+        literals.delete(key);
+        exprs.delete(key);
+        if (!operands) {
+          unfoldableDeclarations.add(key);
           continue;
         }
-        unfoldableDeclarations.delete(name);
-        if (qname) unfoldableDeclarations.delete(qname);
-        const literalValue =
-          operands.length === 1 && operands[0].kind === 'literal'
-            ? (operands[0] as { value: string }).value
-            : null;
-        if (literalValue !== null) {
-          literals.set(name, literalValue);
-          exprs.delete(name);
+        unfoldableDeclarations.delete(key);
+        if (operands.length === 1 && operands[0].kind === 'literal') {
+          literals.set(key, operands[0].value);
         } else {
-          exprs.set(name, operands);
-          literals.delete(name);
-        }
-        // Qualified alias: `CONSTS.X` refs (folded refs carry the class name).
-        if (qname) {
-          if (literalValue !== null) {
-            literals.set(qname, literalValue);
-            exprs.delete(qname);
-          } else {
-            exprs.set(qname, operands);
-            literals.delete(qname);
-          }
+          exprs.set(key, operands);
         }
       }
     }
   };
 
-  const walkTypes = (node: Parser.SyntaxNode, insideInterface: boolean): void => {
-    for (const child of node.children ?? []) {
-      const isInterface = child.type === 'interface_declaration';
-      // Enums and records are ordinary type declarations for constant
-      // purposes — their fields need an explicit `static final` (JLS 8.9/8.10),
-      // unlike an interface's implicitly-constant ones. They used to be only
-      // RECURSED into, never collected, so a `static final String` declared
-      // directly in an enum or record was silently absent from the map.
-      const isTypeDecl =
-        isInterface ||
-        child.type === 'class_declaration' ||
-        child.type === 'enum_declaration' ||
-        child.type === 'record_declaration';
-      if (!isTypeDecl) {
-        walkTypes(child, insideInterface);
-        continue;
-      }
-      const className = child.childForFieldName('name')?.text ?? null;
-      const body = child.children.find(
-        (c) => c.type === 'class_body' || c.type === 'interface_body' || c.type === 'enum_body',
-      );
-      if (!body) continue;
-      // An enum's members hang one level deeper, under `enum_body_declarations`
-      // (the `enum_body` itself holds only the enum constants).
-      const memberBody = body.children.find((c) => c.type === 'enum_body_declarations') ?? body;
-      // Recompute implicit interface semantics at each type boundary: a
-      // class nested in an interface is a normal class whose fields need
-      // explicit `static final` (JLS 9.5 — only the interface's own fields
-      // are implicitly public static final). Propagating the outer
-      // `insideInterface` flag in would harvest mutable nested fields as
-      // constants and let a same-name nested field shadow a real interface
-      // constant with a stale value.
-      if (className) collectFieldConstants(memberBody, isInterface, className);
-      // Recurse over the WHOLE body, not just `memberBody`: an enum's constants
-      // are siblings of `enum_body_declarations`, so narrowing here dropped any
-      // type nested inside an enum-constant body whenever the enum also had
-      // member declarations. For a class/interface/record the two are the same
-      // node; for an enum `body` is a strict superset, and the extra visit to
-      // `enum_body_declarations` collects nothing twice (collectFieldConstants
-      // is still called on `memberBody` alone).
-      walkTypes(body, isInterface);
+  const walkEnumConstantBodies = (body: Parser.SyntaxNode, owner: string): void => {
+    for (const item of body.namedChildren) {
+      if (item.type !== 'enum_constant') continue;
+      const itemBody = item.childForFieldName('body');
+      if (itemBody) walkTypes(itemBody, `${owner}.${item.childForFieldName('name')?.text}`);
     }
   };
-  walkTypes(tree.rootNode, false);
+
+  // Only member types are visible through their enclosing type. Method-local
+  // classes cannot shadow another method's mapping, so skip method bodies.
+  const walkTypes = (node: Parser.SyntaxNode, enclosing: string): void => {
+    for (const child of node.namedChildren) {
+      const name = recordJavaDeclaration(child, declarations, !enclosing);
+      if (!name) continue;
+      const body = child.childForFieldName('body');
+      if (!body) continue;
+      const owner = enclosing ? `${enclosing}.${name}` : name;
+      const fields = new Map<string, readonly Operand[] | null>();
+      javaTypes.set(owner, fields);
+      const members = body.namedChildren.find((c) => c.type === 'enum_body_declarations') ?? body;
+      for (const member of members.namedChildren) {
+        if (member.type === 'field_declaration' || member.type === 'constant_declaration') {
+          collectFieldConstants(member, name, fields);
+        }
+      }
+      walkTypes(members, owner);
+      if (child.type === 'enum_declaration') walkEnumConstantBodies(body, owner);
+    }
+  };
+  walkTypes(tree.rootNode, '');
 
   return {
     literals,
     exprs,
-    imports: imports as Map<string, ImportBinding>,
+    imports,
     wildcardImports,
     unfoldableDeclarations,
+    ...declarations,
+    topLevelDeclarations: declarations.javaTopLevelTypes,
+    javaTypes,
   };
 }
 
@@ -502,26 +463,131 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
  *    branch can resolve on another), so caching it would be unsound.
  *  - `visited` is the ACTIVE resolution stack, popped on unwind, so diamonds
  *    fold instead of false-cycling while true cycles still terminate.
- *  - `constantKeys` is the candidate set import ambiguity is measured over:
- *    files that actually DEFINE a constant. Handing `resolveJavaImport` every
- *    repo key made the two subsystems disagree — ingestion's map also holds
- *    import-only files (its gate has an import arm), so a duplicate FQN that
- *    defines nothing was invisible to the group and made ingestion alone floor
- *    to skip. Hoisting it also stops rebuilding the set on every qualified ref.
+ *
+ * The repository index is shared. Only the recursion guards and successful
+ * values belong to this one expression.
  */
 interface JavaFoldState {
   readonly repo: RepoConstants;
-  readonly constantKeys: ReadonlySet<string>;
+  readonly index: JavaConstantIndex;
   readonly visited: Set<string>;
   readonly memo: Map<string, string>;
 }
 
-function newFoldState(repo: RepoConstants): JavaFoldState {
-  const constantKeys = new Set<string>();
-  for (const [key, mc] of repo) {
-    if (mc.literals.size > 0 || mc.exprs.size > 0) constantKeys.add(key);
+// An index belongs to one prepared snapshot. An unprepared map may still gain
+// competing declarations between calls, so keep those lookups fresh.
+const preparedIndexes = new WeakMap<RepoConstants, JavaConstantIndex>();
+
+function newFoldState(
+  repo: RepoConstants,
+  index = preparedIndexes.get(repo) ?? buildJavaConstantIndex(repo),
+): JavaFoldState {
+  return { repo, index, visited: new Set(), memo: new Map() };
+}
+
+/** Missing facts mean unknown. Kotlin requires its own `packageName` before
+ * indexing top-level declarations, so keep the package key Java-specific. */
+function javaDeclarationsOf(mc: ModuleConstants | undefined): JavaModuleConstants | null {
+  const facts = mc as Partial<JavaModuleConstants> | undefined;
+  if (
+    typeof facts?.javaPackage !== 'string' ||
+    !(facts.javaTopLevelTypes instanceof Set) ||
+    !(facts.javaDeclaredTypes instanceof Set) ||
+    !(facts.javaTypes instanceof Map)
+  ) {
+    return null;
   }
-  return { repo, constantKeys, visited: new Set(), memo: new Map() };
+  return facts as JavaModuleConstants;
+}
+
+/** Count declarations before looking at fields. Even an empty or int-only
+ * type can hide a string constant in another module. Null marks ambiguity. */
+function packageTypesOf(repo: RepoConstants): JavaConstantIndex['byPackage'] {
+  const byPackage = new Map<string, Map<string, string | null>>();
+  for (const [key, mc] of repo) {
+    const facts = javaDeclarationsOf(mc);
+    if (!facts || facts.javaPackage === '') continue;
+    let types = byPackage.get(facts.javaPackage);
+    if (!types) {
+      types = new Map();
+      byPackage.set(facts.javaPackage, types);
+    }
+    for (const typeName of facts.javaTopLevelTypes) {
+      types.set(typeName, types.has(typeName) ? null : key);
+    }
+  }
+  return byPackage;
+}
+
+/** Match a declared package and top-level name, independent of the source path. */
+function samePackageTypeFile(
+  fileKey: string,
+  typeName: string,
+  state: JavaFoldState,
+  owner: string | undefined,
+): string | null | undefined {
+  const mc = state.repo.get(fileKey);
+  const facts = javaDeclarationsOf(mc);
+  if (!mc || !facts || facts.javaPackage === '') return undefined;
+  // A caller without a lexical site cannot rule out a same-file shadow.
+  if (
+    owner === undefined &&
+    (facts.javaDeclaredTypes.has(typeName) ||
+      mc.literals.has(typeName) ||
+      mc.exprs.has(typeName) ||
+      unfoldableDeclarationsOf(mc).has(typeName))
+  )
+    return undefined;
+  return state.index.byPackage.get(facts.javaPackage)?.get(typeName);
+}
+
+/** An explicit import binds the head even when the member cannot be folded. */
+function resolveImportedMember(
+  fileKey: string,
+  head: string,
+  tail: string,
+  state: JavaFoldState,
+  depth: number,
+): string | null | undefined {
+  const imp = state.repo.get(fileKey)?.imports.get(head);
+  if (!imp) return undefined;
+  const targetFile = state.index.byModule.get(imp.module);
+  if (!targetFile) return null;
+  return resolveWithState(targetFile, `${head}.${tail}`, state, depth + 1);
+}
+
+/** Keep the complete owner: Paths.Api.X and Paths.Internal.Api.X are distinct. */
+function resolveSamePackageMember(
+  fileKey: string,
+  head: string,
+  tail: string,
+  state: JavaFoldState,
+  depth: number,
+  owner: string | undefined,
+): string | null | undefined {
+  const target = samePackageTypeFile(fileKey, head, state, owner);
+  if (target === undefined || target === null) return target;
+  return resolveWithState(target, `${head}.${tail}`, state, depth + 1);
+}
+
+/**
+ * Search from the innermost type out. A field can obscure a type name (null).
+ * Only an unbound name (undefined) can be looked up outside these scopes.
+ */
+function localFieldOwner(
+  facts: JavaModuleConstants,
+  owner: string | undefined,
+  name: string,
+): string | null | undefined {
+  const dot = name.indexOf('.');
+  const head = dot < 0 ? name : name.slice(0, dot);
+  const qualifier = name.slice(0, name.lastIndexOf('.'));
+  for (let scope = owner; scope; scope = scope.slice(0, Math.max(0, scope.lastIndexOf('.')))) {
+    if (facts.javaTypes.get(scope)?.has(head)) return dot < 0 ? scope : null;
+    if (dot > 0 && facts.javaTypes.has(`${scope}.${head}`)) return `${scope}.${qualifier}`;
+  }
+  if (dot > 0 && facts.javaTopLevelTypes.has(head)) return qualifier;
+  return undefined;
 }
 
 /**
@@ -547,15 +613,16 @@ function resolveWithState(
   name: string,
   state: JavaFoldState,
   depth: number,
+  owner?: string,
 ): string | null {
   if (depth > 32) return null;
-  const guard = `${fileKey}::${name}`;
+  const guard = `${fileKey}::${owner ?? ''}::${name}`;
   const memoized = state.memo.get(guard);
   if (memoized !== undefined) return memoized;
   if (state.visited.has(guard)) return null; // cycle: `name` is on the active stack
   state.visited.add(guard);
   try {
-    const result = computeJavaFold(fileKey, name, state, depth);
+    const result = computeJavaFold(fileKey, name, state, depth, owner);
     if (result !== null) state.memo.set(guard, result);
     return result;
   } finally {
@@ -568,72 +635,57 @@ function computeJavaFold(
   name: string,
   state: JavaFoldState,
   depth: number,
+  owner?: string,
 ): string | null {
-  const { repo, constantKeys } = state;
-  // Qualified ref (`ApiPathConstants.FIELD`): constants and imports are keyed by
-  // their IN-FILE name, so a dotted name never hits directly. Split head.tail:
-  // resolve the head through the importing file's class import, then look the
-  // tail up in the target file — first as the class-qualified alias `Head.TAIL`
-  // (what extractJavaModuleConstants records), then as a bare `TAIL` (same-file
-  // nested/interface constant).
+  const mc = state.repo.get(fileKey);
+  const facts = javaDeclarationsOf(mc);
+  if (facts) {
+    const declaring = localFieldOwner(facts, owner, name);
+    if (declaring === null) return null;
+    if (declaring !== undefined) {
+      const field = name.slice(name.lastIndexOf('.') + 1);
+      const operands = facts.javaTypes.get(declaring)?.get(field);
+      if (!operands) return null;
+      if (operands.length === 1 && operands[0].kind === 'literal') return operands[0].value;
+      return foldOperands(fileKey, operands, state, depth + 1, declaring);
+    }
+  }
+
   const dot = name.indexOf('.');
   if (dot > 0) {
     const head = name.slice(0, dot);
     const tail = name.slice(dot + 1);
-    const imp = repo.get(fileKey)?.imports.get(head);
-    if (imp) {
-      const targetFile = resolveJavaImport(fileKey, imp.module, constantKeys);
-      if (targetFile !== null) {
-        const qualified = resolveWithState(targetFile, `${head}.${tail}`, state, depth + 1);
-        if (qualified !== null) return qualified;
-        const bare = resolveWithState(targetFile, tail, state, depth + 1);
-        if (bare !== null) return bare;
-      }
-      return null;
-    }
-    // Un-imported qualified name (FQN form `com.a.b.C.FIELD`): try resolving
-    // the longest dotted prefix as a class import target.
+    const imported = resolveImportedMember(fileKey, head, tail, state, depth);
+    if (imported !== undefined) return imported;
+    const samePackage = resolveSamePackageMember(fileKey, head, tail, state, depth, owner);
+    if (samePackage !== undefined) return samePackage;
+
+    // Try the longest class prefix of a fully qualified reference.
     const parts = name.split('.');
     for (let cut = parts.length - 2; cut >= 1; cut--) {
       const fqn = parts.slice(0, cut + 1).join('.');
-      const targetFile = resolveJavaImport(fileKey, fqn, constantKeys);
-      if (targetFile !== null) {
-        const field = parts.slice(cut + 1).join('.');
-        const declaring = parts[cut];
-        const qualified = resolveWithState(targetFile, `${declaring}.${field}`, state, depth + 1);
-        if (qualified !== null) return qualified;
-        return resolveWithState(targetFile, field, state, depth + 1);
+      const target = state.index.byModule.get(fqn);
+      if (target === null) return null;
+      if (target !== undefined) {
+        return resolveWithState(target, parts.slice(cut).join('.'), state, depth + 1);
       }
     }
-    // No import bound the head and no FQN prefix resolved — fall through. A
-    // dotted name is ALSO a valid key in this file's own maps:
-    // `extractJavaModuleConstants` records every constant under
-    // `<DeclaringClass>.<FIELD>` as well as its simple name, so a same-file
-    // qualified reference (`ApiPaths.X` inside ApiPaths.java) resolves below.
   }
 
-  // Name lookup: literals, then same-file expressions, then the import chase.
-  // Reached for a bare name and for a dotted name that named no import.
-  // Expressions are folded HERE rather than handed to the agnostic core because
-  // an operand of a Java initializer may itself be a QUALIFIED ref
-  // (`X = BConsts.Y + "/tail"`) and the core only knows bare names: it looks
-  // `BConsts.Y` up in maps keyed by simple name, misses, and floors the whole
-  // chain to null. Recursing through this function gives every operand the same
-  // qualified treatment the entry-point name got.
-  const mc = repo.get(fileKey);
   if (!mc) return null;
-  const literal = mc.literals.get(name);
-  if (literal !== undefined) return literal;
-  const expr = mc.exprs.get(name);
-  if (expr !== undefined) return foldOperands(fileKey, expr, state, depth + 1);
-  if (unfoldableDeclarationsOf(mc).has(name)) return null;
-  const imp = mc.imports.get(name);
-  if (imp !== undefined) {
-    const targetFile = resolveJavaImport(fileKey, imp.module, constantKeys);
-    if (targetFile === null) return null;
-    return resolveWithState(targetFile, imp.originalName, state, depth + 1);
+  // File-level aliases can name a sibling's field. Use them only when the
+  // caller supplied no lexical site or the entry predates scope information.
+  if (owner === undefined || !facts) {
+    const literal = mc.literals.get(name);
+    if (literal !== undefined) return literal;
+    const expr = mc.exprs.get(name);
+    if (expr !== undefined) return foldOperands(fileKey, expr, state, depth + 1);
+    if (unfoldableDeclarationsOf(mc).has(name)) return null;
   }
-  return null;
+  const imp = mc.imports.get(name);
+  if (!imp) return null;
+  const target = state.index.byModule.get(imp.module);
+  return target ? resolveWithState(target, imp.originalName, state, depth + 1) : null;
 }
 
 /**
@@ -647,16 +699,17 @@ function computeJavaFold(
  */
 function foldOperands(
   fileKey: string,
-  operands: readonly Operand[],
+  operands: readonly JavaOperand[],
   state: JavaFoldState,
   depth: number,
+  owner?: string,
 ): string | null {
   let out = '';
   for (const op of operands) {
     if (op.kind === 'literal') {
       out += op.value;
     } else {
-      const piece = resolveWithState(fileKey, op.name, state, depth);
+      const piece = resolveWithState(fileKey, op.name, state, depth, op.javaOwner ?? owner);
       if (piece === null) return null;
       out += piece;
     }
@@ -675,9 +728,10 @@ export function foldJavaOperands(
   fileKey: string,
   operands: readonly Operand[],
   repo: RepoConstants,
+  index?: JavaConstantIndex,
 ): string | null {
   if (operands.length === 0) return null;
-  return foldOperands(fileKey, operands, newFoldState(repo), 0);
+  return foldOperands(fileKey, operands, newFoldState(repo, index), 0);
 }
 
 /**
@@ -710,6 +764,7 @@ function directJavaMembers(target: ModuleConstants, classSimple: string): Set<st
 
 export interface JavaConstantIndex {
   readonly keys: ReadonlySet<string>;
+  readonly byPackage: ReadonlyMap<string, ReadonlyMap<string, string | null>>;
   /** Every resolvable path suffix as a dotted module name; null means ambiguous. */
   readonly byModule: ReadonlyMap<string, string | null>;
   /** Direct members by constant-defining file, built once for all importers. */
@@ -731,14 +786,17 @@ export function buildJavaConstantIndex(repo: RepoConstants): JavaConstantIndex {
     const classSimple = segments[segments.length - 1];
     const constants = repo.get(key);
     if (constants) membersByFile.set(key, directJavaMembers(constants, classSimple));
-    for (let start = 0; start < segments.length; start++) {
+    // As with resolveJavaImport, every dot in a specifier denotes a path
+    // separator. A directory named `a.b` cannot satisfy `import a.b.C`.
+    for (let start = segments.length - 1; start >= 0; start--) {
+      if (segments[start].includes('.')) break;
       const moduleName = segments.slice(start).join('.');
       const existing = byModule.get(moduleName);
       if (existing === undefined) byModule.set(moduleName, key);
       else if (existing !== key) byModule.set(moduleName, null);
     }
   }
-  return { keys, byModule, membersByFile };
+  return { keys, byModule, membersByFile, byPackage: packageTypesOf(repo) };
 }
 
 export function expandJavaWildcardStaticImports(
@@ -785,9 +843,21 @@ export function expandJavaWildcardStaticImports(
   return mc;
 }
 
-/** Prepare every Java constants entry with one shared suffix index. */
+/** Ingestion prepares a language slice, then folds against a stable combined
+ * repository. Index that second view once for the entire parse pass. */
+export function foldPreparedJavaOperands(
+  fileKey: string,
+  operands: readonly Operand[],
+  repo: RepoConstants,
+): string | null {
+  if (!preparedIndexes.has(repo)) preparedIndexes.set(repo, buildJavaConstantIndex(repo));
+  return foldJavaOperands(fileKey, operands, repo);
+}
+
+/** Prepare or refresh every Java entry after assembling a repository. */
 export function prepareJavaRouteConstants(repo: RepoConstants): JavaConstantIndex {
   const index = buildJavaConstantIndex(repo);
+  preparedIndexes.set(repo, index);
   for (const [fileKey, mc] of repo) {
     expandJavaWildcardStaticImports(mc, fileKey, repo, index);
   }

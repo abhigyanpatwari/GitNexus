@@ -54,10 +54,17 @@ import {
   recordDartLocalCallables,
 } from './name-fallback-visibility.js';
 import { captureDartPackageConfig, loadDartPackageConfig } from './package-config.js';
-import { dartElementTypeOf, markGuardedDartIndex, resolveDartIndexedType } from './interpret.js';
+import {
+  acceptsDartSubscriptKey,
+  dartElementTypeOf,
+  dartIndexedTypeName,
+  markGuardedDartIndex,
+  resolveDartIndexedType,
+} from './interpret.js';
 import { dartTypeExcludesNull } from './built-ins.js';
 import { emitDartPackageDependencies } from './package-dependencies.js';
 import {
+  dartLibraryModule,
   dartModuleExports,
   populateDartImportNamespaces,
   populateDartLibraryExports,
@@ -386,6 +393,32 @@ export const dartScopeResolver: ScopeResolver = {
 
   // Share await and List indexing rules with the parse-side chain walk.
   elementTypeOf: dartElementTypeOf,
+  indexedTypeName: dartIndexedTypeName,
+  subscriptMemberName: '[]',
+  resolveReceiverMember: (owner, name, site, scopes, model) => {
+    if (site.callForm !== 'index') return;
+    // Resolve the formal in the operator's library, the operand at the call.
+    for (const id of [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)]) {
+      const methods = model.methods.lookupAllByOwner(id, name);
+      if (!methods.length) continue;
+      if (methods.length !== 1) return;
+      const [definition] = methods;
+      const key = (definition.declaredParameterTypes ?? definition.parameterTypes)?.[0];
+      const module = dartLibraryModule(definition.filePath, scopes);
+      const result = definition.returnType;
+      if (!key || !module || !result) return;
+      const parameters = scopes.defs.byId.get(id)?.typeParameters;
+      if (parameters?.some((p) => key.split(/[<>,?]/).includes(p.name))) return;
+      const formal = { spelling: key, scope: module, position: definition.nameRange };
+      const nullable = result.endsWith('?');
+      if (!acceptsDartSubscriptKey(formal, site, scopes, nullable)) return;
+      return {
+        kind: 'resolved',
+        definition,
+        resultType: { spelling: nullable ? result.slice(0, -1) : result, scope: module },
+      };
+    }
+  },
   receiverCallSite: (site) => indexedCalls.get(site),
   suppressReceiverLookup: (type, { site, scopes }) => {
     if (type.source !== 'return-annotation' || !site.receiverChain) return false;

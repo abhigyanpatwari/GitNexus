@@ -8,12 +8,8 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { findReceiverTypeBinding, lookupBindingsAt } from '../../scope-resolution/scope/walkers.js';
-import {
-  swiftArgumentLabels,
-  swiftArgumentNames,
-  swiftLabelsMatch,
-  swiftSpecializedTypes,
-} from './overload-labels.js';
+import { selectSwiftOverloadByResult, swiftCallLabels } from './argument-types.js';
+import { swiftArgumentNames, swiftLabelsMatch, swiftSpecializedTypes } from './overload-labels.js';
 import { swiftCallableAccess } from './callable-visibility.js';
 
 function swiftFreeFunctionCandidates(
@@ -93,7 +89,7 @@ export function resolveSwiftFreeFunctionCall(
 ): ReceiverMemberResolution | undefined {
   const caller = indexes.scopeTree.getScope(site.inScope);
   if (caller === undefined) return undefined;
-  const labels = swiftArgumentLabels(indexes, caller.filePath, site.atRange);
+  const labels = swiftCallLabels(indexes, caller.filePath, site);
   if (labels === undefined) return undefined;
   const candidates = swiftFreeFunctionCandidates(caller, site.name, indexes);
   if (
@@ -118,7 +114,9 @@ export function resolveSwiftFreeFunctionCall(
   if (narrowed.length === 0)
     return { kind: 'inapplicable', candidateIds: candidates.map((def) => def.nodeId) };
   if (narrowed.length > 1) {
-    const definition = exactSpecialization(narrowed, site, caller, indexes);
+    const definition =
+      selectSwiftOverloadByResult(narrowed, site, indexes) ??
+      exactSpecialization(narrowed, site, caller, indexes);
     if (definition) return { kind: 'resolved', definition };
     return { kind: 'ambiguous', candidateIds: narrowed.map((def) => def.nodeId) };
   }

@@ -258,6 +258,10 @@ import { shadowCandidatesFor } from './incremental/shadow-candidates.js';
 import { shouldEscalateIncrementalWrite } from './incremental/escalation-gate.js';
 import { computeFileRowDigests, nextFileRowDigests } from './incremental/file-row-digests.js';
 import {
+  captureResolutionInputs,
+  createResolutionInputTracker,
+} from './incremental/resolution-inputs.js';
+import {
   graphCompactionReason,
   incrementalMutationLimit,
   incrementalMutationRows,
@@ -273,6 +277,7 @@ import {
 import {
   formatInvalidProcessDetectionOverride,
   processDetectionBudgetMismatch,
+  processDetectionCoverageStatus,
   resolveProcessDetectionBudget,
   toProcessDetectionStamp,
   uncertifyProcessDetectionStamp,
@@ -3034,10 +3039,15 @@ async function runFullAnalysisInner(
       log(formatInvalidProcessDetectionOverride(knob, raw));
     },
   );
-  const processDetectionMismatch = processDetectionBudgetMismatch(
-    existingMeta?.processDetection,
-    processDetectionBudget,
-  );
+  const processCoverage = processDetectionCoverageStatus({
+    processDetection: existingMeta?.processDetection,
+    processGraphGeneration: existingMeta?.processGraphGeneration,
+    graphGeneration: existingMeta?.graphGeneration,
+    analysisInProgress: Boolean(existingMeta?.incrementalInProgress),
+  });
+  const processDetectionMismatch =
+    processCoverage.status === 'unknown' ||
+    processDetectionBudgetMismatch(existingMeta?.processDetection, processDetectionBudget);
 
   // A shared-store slot (#3352) can record HEAD with no graph behind it: a
   // publish interrupted between its renames, or a commit graph reclaimed from
@@ -3179,7 +3189,20 @@ async function runFullAnalysisInner(
       // re-analysis whenever an index authored where FTS was unavailable was
       // later read on a host where it loads — which is a legitimate, common
       // state, and the invariant `analyzer-identity-cli.test.ts` pins.
-      if (((!dirty && !indexedContentChanged) || dirtySnapshotMatches) && !healUnregistered) {
+      // HEAD and source hashes cannot see installed or ignored configuration.
+      // Only pay for this check when we would otherwise skip the pipeline.
+      if (
+        ((!dirty && !indexedContentChanged) || dirtySnapshotMatches) &&
+        !healUnregistered &&
+        (
+          await captureResolutionInputs(
+            repoPath,
+            Object.keys(existingMeta.fileHashes ?? {}),
+            existingMeta.resolutionInputDigests,
+            existingMeta.resolutionInputProviders,
+          )
+        ).changed.size === 0
+      ) {
         const processDetectionStamp =
           existingMeta.processDetection ?? toProcessDetectionStamp(processDetectionBudget);
         if (options.registryName) {
@@ -3654,6 +3677,10 @@ async function runFullAnalysisInner(
   let pipelineResult;
   let inputFileHashes: Map<string, string> | undefined;
   let inputScannedPathDigest: string | undefined;
+  const resolutionInputs = createResolutionInputTracker(
+    repoPath,
+    existingMeta?.resolutionInputDigests,
+  );
   const previouslyIndexedPaths = existingMeta?.fileHashes
     ? new Set(Object.keys(existingMeta.fileHashes))
     : undefined;
@@ -3732,6 +3759,7 @@ async function runFullAnalysisInner(
         routeHookConfig: options.routeHookConfig,
         skipDerivedGraphPhases,
         previouslyIndexedPaths,
+        onResolutionConfig: resolutionInputs.onResolutionConfig,
         springActuatorPath: options.springActuatorPath,
         asyncApiSpecPath: options.asyncApiSpecPath,
         springActuatorScanExclusions,
@@ -3769,7 +3797,10 @@ async function runFullAnalysisInner(
   // Used both to drive the incremental DB writeback (when eligible) and to
   // populate meta.json.fileHashes for the next run.
   const allFilePaths: string[] = [];
-  const freshRoutes = new Map<string, { owner: string; unverifiedConsumers: number }>();
+  const freshRoutes = new Map<
+    string,
+    { owner: string; handlerSymbolId: string; unverifiedConsumers: number }
+  >();
   let descriptionBytes = 0;
   pipelineResult.graph.forEachNode((n) => {
     const description = n.properties?.description;
@@ -3780,6 +3811,7 @@ async function runFullAnalysisInner(
     } else if (n.label === 'Route' && typeof n.properties.filePath === 'string') {
       freshRoutes.set(n.id, {
         owner: n.properties.filePath,
+        handlerSymbolId: String(n.properties.handlerSymbolId ?? ''),
         unverifiedConsumers: n.properties.unverifiedConsumers ?? 0,
       });
     }
@@ -3867,6 +3899,7 @@ async function runFullAnalysisInner(
     isIncremental &&
     !!hashDiff &&
     shouldPreservePersistedDerivedGraph(hashDiff) &&
+    resolutionInputs.changed.size === 0 &&
     !processDetectionMismatch;
   if (skipDerivedGraphPhases && !preserveDerivedLayer) {
     progress('communities', 58, 'Detecting code communities and flows...');
@@ -4180,7 +4213,9 @@ async function runFullAnalysisInner(
       hasResolutionGroups,
     } = await import('./incremental/resolution-groups.js');
     const currentRowDigests =
-      hasResolutionGroups(allFilePaths) || existingMeta?.fileRowDigests !== undefined
+      hasResolutionGroups(allFilePaths) ||
+      existingMeta?.fileRowDigests !== undefined ||
+      Object.keys(resolutionInputs.digests).length > 0
         ? computeFileRowDigests(pipelineResult.graph)
         : undefined;
     // The files whose rows a surgical write replaces; undefined on any run that
@@ -4226,10 +4261,19 @@ async function runFullAnalysisInner(
       // in the new graph differ from the rows recorded for it.
       const rewriteCandidates = new Set<string>();
       const changedConfigurationFiles = [...hashDiff.toWrite, ...hashDiff.deleted];
-      const configReads = await collectResolutionConfigReads(repoPath, changedConfigurationFiles);
+      const configReads = await collectResolutionConfigReads(
+        repoPath,
+        changedConfigurationFiles,
+        resolutionInputs.reads,
+      );
       for (const filePath of [
         ...collectResolutionGroupFiles(changedConfigurationFiles, allFilePaths),
-        ...collectResolutionConfigReadFiles(changedConfigurationFiles, allFilePaths, configReads),
+        ...collectResolutionConfigReadFiles(
+          changedConfigurationFiles,
+          allFilePaths,
+          configReads,
+          resolutionInputs.changed,
+        ),
       ]) {
         if (!writableFiles.has(filePath)) rewriteCandidates.add(filePath);
       }
@@ -4394,17 +4438,18 @@ async function runFullAnalysisInner(
       const routeCountChanges: { id: string; count: number }[] = [];
       const persistedRoutes = await executeQuery(
         'MATCH (r:Route) RETURN r.id AS id, r.filePath AS filePath, ' +
-          'r.unverifiedConsumers AS unverifiedConsumers',
+          'r.handlerSymbolId AS handlerSymbolId, r.unverifiedConsumers AS unverifiedConsumers',
       ).catch(async (error: unknown) => {
         // This read can trip a blocked checkpoint before write-set expansion is complete.
         await saveIncrementalDirtyState('effective-write-set', { importerExpansion });
         throw error;
       });
-      for (const { id, filePath, unverifiedConsumers } of persistedRoutes) {
+      for (const { id, filePath, handlerSymbolId, unverifiedConsumers } of persistedRoutes) {
         if (typeof id !== 'string' || typeof filePath !== 'string') continue;
         const fresh = freshRoutes.get(id);
-        // Matching a client elsewhere can change the count on an unchanged route.
-        if (fresh?.owner === filePath) {
+        // A version or mount change can swap handlers without moving either URL.
+        // Rewrite the owner's rows and HANDLES_ROUTE edges together in that case.
+        if (fresh?.owner === filePath && fresh.handlerSymbolId === (handlerSymbolId ?? '')) {
           if (fresh.unverifiedConsumers !== Number(unverifiedConsumers ?? 0)) {
             routeCountChanges.push({ id, count: fresh.unverifiedConsumers });
           }
@@ -6010,6 +6055,27 @@ async function runFullAnalysisInner(
     );
     logNameFallbackSummary(nameFallbackSummary);
 
+    const processDetection = toProcessDetectionStamp(processDetectionBudget);
+    if (pipelineResult.processResult) {
+      processDetection.coverage = {
+        version: 1,
+        generation: randomUUID().replaceAll('-', ''),
+        truncation: pipelineResult.processResult.stats.truncation,
+        effectiveLimits: pipelineResult.processResult.effectiveLimits,
+      };
+    } else if (
+      preserveDerivedLayer &&
+      existingMeta?.processDetection?.coverage &&
+      existingMeta.processGraphGeneration?.id
+    ) {
+      processDetection.coverage = {
+        ...existingMeta.processDetection.coverage,
+        generation: existingMeta.processGraphGeneration.id,
+      };
+    } else {
+      processDetection.uncertified = true;
+    }
+
     // Annotated so the capabilities stamp below is compile-checked against
     // RepoMeta's status unions (tri-review 4669518496 P1/U3) — an unannotated
     // literal widens the vectorSearch.status ternary to `string` and the
@@ -6192,6 +6258,10 @@ async function runFullAnalysisInner(
       // Embedding sync also needs snapshot identity for non-git checkouts.
       // Incremental DB eligibility still independently requires repoHasGit.
       fileHashes: newFileHashesRecord,
+      resolutionInputProviders: [...resolutionInputs.providers],
+      ...(Object.keys(resolutionInputs.digests).length
+        ? { resolutionInputDigests: resolutionInputs.digests }
+        : {}),
       ...(pipelineResult.fileParseContexts?.size
         ? { fileParseContexts: Object.fromEntries(pipelineResult.fileParseContexts) }
         : {}),
@@ -6240,7 +6310,10 @@ async function runFullAnalysisInner(
       // stamp after an on→off flip; the next pdgModeMismatch then compares
       // off==off and incremental eligibility is restored.
       pdg: resolvePdgConfig(options),
-      processDetection: toProcessDetectionStamp(processDetectionBudget),
+      processGraphGeneration: processDetection.coverage
+        ? { version: 1, id: processDetection.coverage.generation }
+        : undefined,
+      processDetection,
     };
     // Re-resolve at the commit boundary. Long analyses can overlap an npm
     // upgrade, rebuilt dist tree, or native dependency replacement; stamping
@@ -6418,6 +6491,16 @@ async function runFullAnalysisInner(
         )
       : false;
     if (!options.graphPublication && useAtomicSwap && builtDbExists) {
+      const liveMeta = (await loadMeta(metaDir)) ?? existingMeta;
+      if (liveMeta) {
+        // The new graph is not metadata-certified until the later save. If a
+        // reader or crash lands between the swap and that save, it must not
+        // reuse counters from the previous graph generation.
+        await saveMeta(metaDir, {
+          ...liveMeta,
+          processDetection: uncertifyProcessDetectionStamp(liveMeta.processDetection),
+        });
+      }
       await assertLbugPublicationReady(buildPath);
       const releaseInitLock = await acquireInitLock(lbugPath);
       try {
