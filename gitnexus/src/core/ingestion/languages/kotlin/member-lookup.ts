@@ -949,6 +949,28 @@ export const resolveKotlinNestedReceiver: NonNullable<
   if (result?.qualifiedName) return { def: result, declaredSpelling: result.qualifiedName };
 };
 
+function classHasVisibleExtension(site: ReferenceSite, scopes: ScopeResolutionIndexes): boolean {
+  return (
+    Boolean(importedExtensions(site, site.name, scopes)) ||
+    memberExtensions(site, site.name, scopes).length > 0 ||
+    visibleExtensions(site, site.name, scopes).some((def) => extensionReceiver(def, scopes))
+  );
+}
+
+// Ordinary implicit members still need scoped class ranking. Shared
+// dispatch only has the unscoped numeric ranker.
+function implicitClassMember(
+  receiver: TypeRef,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel | undefined,
+): ReceiverMemberResolution | undefined {
+  if (!model) return;
+  const { definition: owner } = extensionOwner(receiver, scopes);
+  if (!owner) return;
+  return resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly);
+}
+
 // Both class methods and top-level extensions have an implicit receiver.
 // Their applicable extensions take precedence over ordinary package functions.
 export function resolveKotlinExtensionCall(
@@ -961,21 +983,9 @@ export function resolveKotlinExtensionCall(
   const receiver = scope.typeBindings.get('this');
   if (!receiver) return;
   const parent = scopes.scopeTree.getParent(scope.id);
-  if (parent?.kind === 'Class') {
-    const extensions =
-      importedExtensions(site, site.name, scopes) ||
-      memberExtensions(site, site.name, scopes).length > 0 ||
-      visibleExtensions(site, site.name, scopes).some((def) => extensionReceiver(def, scopes));
-    // Ordinary implicit members still need scoped class ranking. Shared
-    // dispatch only has the unscoped numeric ranker.
-    if (!extensions) {
-      if (!model) return;
-      const { definition: owner } = extensionOwner(receiver, scopes);
-      return owner
-        ? resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly)
-        : undefined;
-    }
-  } else if (parent?.kind !== 'Module') return;
+  if (parent?.kind === 'Class' && !classHasVisibleExtension(site, scopes))
+    return implicitClassMember(receiver, site, scopes, model);
+  if (parent?.kind !== 'Class' && parent?.kind !== 'Module') return;
   const { definition: owner, key } = extensionOwner(receiver, scopes);
   const nullableOnly = receiver.declaredSpelling?.endsWith('?') === true;
   if (owner && nullableOnly)

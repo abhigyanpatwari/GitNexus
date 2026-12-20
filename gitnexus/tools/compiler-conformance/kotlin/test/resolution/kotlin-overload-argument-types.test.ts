@@ -1017,3 +1017,91 @@ fun nested(o: Outer, log: Outer.LogA): Int = o.pick(log)
     ],
   );
 }, 120_000);
+
+it('ranks a nullable ancestor ahead of Any?', async () => {
+  await assertCachedCalls(
+    {
+      'Main.kt': `package fx
+open class Base
+class Child : Base()
+object Pick {
+    fun choose(base: Base?): Int = 1
+    fun choose(any: Any?): Int = 2
+    fun onlyAny(any: Any?): Int = 3
+}
+fun ancestor(child: Child?): Int = Pick.choose(child)
+fun fallback(child: Child?): Int = Pick.onlyAny(child)
+`,
+    },
+    [
+      'Function:Main.kt:ancestor#1~Child -> Method:Main.kt:Pick.choose#1~Base?',
+      'Function:Main.kt:fallback#1~Child -> Method:Main.kt:Pick.onlyAny#1',
+    ],
+  );
+}, 120_000);
+
+it('keeps nullable class calls when the other parameter type is not imported', async () => {
+  await assertCachedCalls(
+    {
+      'lib/Types.kt': `package lib
+class LogA
+class ListB
+object Nullable {
+    fun project(log: LogA?, tick: Long): Int = 0
+    fun project(items: ListB?, tick: Long): Int = 1
+}
+`,
+      'app/Call.kt': `package app
+import lib.LogA
+import lib.Nullable
+fun longLit(): Int = Nullable.project(LogA(), 5L)
+fun intLit(): Int = Nullable.project(LogA(), 5)
+`,
+    },
+    [
+      'Function:app/Call.kt:intLit#0 -> Class:lib/Types.kt:LogA',
+      'Function:app/Call.kt:intLit#0 -> Method:lib/Types.kt:Nullable.project#2~LogA?,Long',
+      'Function:app/Call.kt:longLit#0 -> Class:lib/Types.kt:LogA',
+      'Function:app/Call.kt:longLit#0 -> Method:lib/Types.kt:Nullable.project#2~LogA?,Long',
+    ],
+  );
+}, 120_000);
+
+it('keeps spaces inside a qualified escaped type name', async () => {
+  await assertCachedCalls(
+    {
+      'lib/Types.kt': `package lib
+class \`Foo Bar\`
+class Other
+fun pick(value: \`Foo Bar\`): Int = 1
+fun pick(value: Other): Int = 2
+`,
+      'app/Call.kt': `package app
+import lib.pick
+fun call(value: lib.\`Foo Bar\`): Int = pick(value)
+`,
+    },
+    ['Function:app/Call.kt:call#1~lib -> Function:lib/Types.kt:pick#1~`Foo Bar`'],
+  );
+}, 120_000);
+
+it('does not bind a nested class to a same-spelled parameter when Int is shadowed', async () => {
+  await assertCachedCalls(
+    {
+      'Main.kt': `package fx
+class Int
+class Row
+class Other
+fun take(row: Row, n: Int): kotlin.Int = 1
+fun take(row: Other, n: Int): kotlin.Int = 2
+fun local(row: Row, n: Int): kotlin.Int = take(row = row, n = n)
+class Host {
+    class Row
+    fun named(row: Row, n: Int): kotlin.Int = take(row = row, n = n)
+    fun positional(row: Row, n: Int): kotlin.Int = take(row, n)
+}
+`,
+    },
+    ['Function:Main.kt:local#2~Row,Int -> Function:Main.kt:take#2~Row,Int'],
+  );
+}, 120_000);

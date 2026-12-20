@@ -19,6 +19,14 @@ export function inheritIntegerParameterTypes(from: SymbolDefinition, to: SymbolD
   if (view) parameterViews.set(to, view);
 }
 
+/** Keep a rewritten signature on the clone used for one overload ranking. */
+export function replaceIntegerParameterTypes(
+  def: SymbolDefinition,
+  types: readonly string[],
+): void {
+  parameterViews.set(def, types);
+}
+
 interface IntegerAlias {
   readonly visibility: ReturnType<typeof declarationVisibility>;
   readonly spelling?: string;

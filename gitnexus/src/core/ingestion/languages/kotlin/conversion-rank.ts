@@ -29,9 +29,14 @@ import {
 } from '../../scope-resolution/passes/overload-narrowing.js';
 import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { KOTLIN_LAMBDA, KOTLIN_UINT_LITERAL } from './argument-types.js';
-import { inheritIntegerParameterTypes, integerParameterTypes } from './integer-types.js';
+import {
+  inheritIntegerParameterTypes,
+  integerParameterTypes,
+  replaceIntegerParameterTypes,
+} from './integer-types.js';
 import { inheritLambdaTail } from './lambda-types.js';
 import { kotlinArityCompatibility } from './arity.js';
+import { canonicalName } from './identifiers.js';
 import { kotlinNominalType } from './nullable-heritage.js';
 
 // Keep the original reference as the key so rename and call resolution
@@ -64,7 +69,20 @@ export const BASIC_TYPES: ReadonlySet<string> = new Set([
 
 function nullableRank(argument: string, paramType: string): number | undefined {
   if (!paramType.endsWith('?')) return Infinity;
-  if (paramType === 'Any?') return 1;
+  if (paramType === 'Any?') {
+    const base = argument.slice(0, -1);
+    // A matching ancestor is more specific than Any?. Keep Any? behind
+    // that rank so Child? still selects choose(Base?) over choose(Any?).
+    if (
+      !BASIC_TYPES.has(base) &&
+      base !== 'Any' &&
+      base !== 'kotlin.Int' &&
+      !base.startsWith('(') &&
+      !base.startsWith('<')
+    )
+      return 4;
+    return 1;
+  }
   // Identity was checked first. Sharing null does not make two distinct
   // basic types substitutable, even when both parameters accept null.
   return BASIC_TYPES.has(argument.slice(0, -1)) && BASIC_TYPES.has(paramType.slice(0, -1))
@@ -123,7 +141,14 @@ function declarationTypeScope(
   return (local && scopes.scopeTree.getScope(local)?.id) ?? scopes.moduleScopes.get(def.filePath);
 }
 
-function kotlinClassBinding(
+function canonicalTypeName(name: string): string {
+  return name
+    .split('.')
+    .map((part) => canonicalName(part))
+    .join('.');
+}
+
+function lookupClassBinding(
   name: string,
   scope: ScopeId,
   scopes: ScopeResolutionIndexes,
@@ -135,6 +160,19 @@ function kotlinClassBinding(
     uniqueQualifiedNameFallback: name.includes('.'),
   });
   return found ?? nestedClassBinding(name, scope, scopes);
+}
+
+function kotlinClassBinding(
+  name: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const direct = lookupClassBinding(name, scope, scopes);
+  if (direct) return direct;
+  // Simple escaped names are stored without backticks. Qualified spellings
+  // can still resolve with the source backticks intact.
+  const lookup = canonicalTypeName(name);
+  return lookup === name ? undefined : lookupClassBinding(lookup, scope, scopes);
 }
 
 // Outer.LogA is a nested classifier. Package-style lookup does not walk
@@ -206,8 +244,10 @@ export function kotlinRankedOverloadView(
   const argumentTypes = (named ?? site.argumentTypes)?.map((type) =>
     kotlinClassIdentity(type, site.inScope, scopes),
   );
-  const rankedSite =
-    argumentTypes === undefined ? site : named ? { ...site } : { ...site, argumentTypes };
+  let rankedSite = site;
+  if (argumentTypes !== undefined) {
+    rankedSite = named ? { ...site } : { ...site, argumentTypes };
+  }
   if (named && argumentTypes) setKotlinNamedArgumentTypes(rankedSite, argumentTypes);
   return {
     methods: methods.map((def) => {
@@ -217,7 +257,10 @@ export function kotlinRankedOverloadView(
       const declaredParameterTypes = types.map((type) => kotlinClassIdentity(type, scope, scopes));
       if (declaredParameterTypes.every((type, index) => type === types[index])) return def;
       const ranked = { ...def, declaredParameterTypes };
-      inheritIntegerParameterTypes(def, ranked);
+      // Named and vararg views read the integer parameter list first.
+      // Copying the original spellings would drop declaration-scoped ids.
+      if (integerParameterTypes(def)) replaceIntegerParameterTypes(ranked, declaredParameterTypes);
+      else inheritIntegerParameterTypes(def, ranked);
       inheritLambdaTail(def, ranked);
       return ranked;
     }),

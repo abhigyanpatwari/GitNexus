@@ -244,6 +244,22 @@ function variableArgumentType(node: SyntaxNode, type: string): string {
   return hasLocalInt(node) ? KOTLIN_LOCAL_INT : KOTLIN_INT_REFERENCE;
 }
 
+// Backtick identifiers may contain spaces. Drop trivia only outside them.
+function typeTextWithoutTrivia(text: string): string {
+  let spelling = '';
+  let escaped = false;
+  for (const char of text) {
+    if (char === '`') {
+      escaped = !escaped;
+      spelling += char;
+      continue;
+    }
+    if (!escaped && /\s/.test(char)) continue;
+    spelling += char;
+  }
+  return spelling;
+}
+
 function variableTypeSpelling(typeNode: SyntaxNode | undefined): string {
   if (typeNode?.type === 'nullable_type') {
     const inner = typeChild(typeNode);
@@ -255,7 +271,7 @@ function variableTypeSpelling(typeNode: SyntaxNode | undefined): string {
   if (typeNode.namedChildCount !== 1) {
     const qualified = qualifiedKotlinInt(typeNode.text);
     if (qualified) return qualified;
-    const nominal = kotlinNominalType(typeNode.text.replace(/\s+/g, ''));
+    const nominal = kotlinNominalType(typeTextWithoutTrivia(typeNode.text));
     return nominal && !nominal.includes('<') ? nominal : '';
   }
   const name = typeNode.namedChild(0);
