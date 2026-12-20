@@ -1,5 +1,5 @@
 import Parser from 'tree-sitter';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { typescriptProvider } from '../../src/core/ingestion/languages/typescript.js';
 import {
   getTsParser,
@@ -56,6 +56,26 @@ it('ignores a cached compact decision after an in-place tree edit', () => {
   expect(root.hasChanges).toBe(true);
   expect(compact?.appliesTo(root)).toBe(false);
   expect(compact?.appliesTo(parser.parse(after, tree).rootNode)).toBe(false);
+});
+
+it.each(['sample.ts', 'sample.tsx'])('scans nested initializers only once in %s', (file) => {
+  const depth = 8;
+  const nested =
+    'const x = { m() {'.repeat(depth) + 'return [1, 2, 3];' + '} } as const;'.repeat(depth);
+  const root = getTsParser(file).parse(nested + 'const later = (() => 1);').rootNode;
+  expect(root.hasError).toBe(false);
+
+  let prototype = Object.getPrototypeOf(root);
+  while (!Object.hasOwn(prototype, 'descendantsOfType'))
+    prototype = Object.getPrototypeOf(prototype);
+  const scans = vi.spyOn(prototype, 'descendantsOfType');
+  try {
+    expect(typescriptProvider.compactTreeSitterQuery?.appliesTo(root)).toBe(false);
+    // One pass over the root, then just the outer initializer and the later sibling.
+    expect(scans.mock.calls.length).toBeLessThanOrEqual(3);
+  } finally {
+    scans.mockRestore();
+  }
 });
 
 it.each(['sample.ts', 'sample.tsx'])(

@@ -1470,7 +1470,7 @@ let _tsxQuery: Parser.Query | null = null;
 let compactTsQuery: Parser.Query | null = null;
 let compactTsxQuery: Parser.Query | null = null;
 const compactScopeQuery = TYPESCRIPT_SCOPE_QUERY.replace(wrappedDeclarations, '');
-const outerWrappers = new Set(TS_INITIALIZER_WRAPPERS.map(([outer]) => outer));
+const outerWrappers = [...new Set(TS_INITIALIZER_WRAPPERS.map(([outer]) => outer))];
 const callableExpressions = ['arrow_function', 'function_expression', 'generator_function'];
 const compactByRoot = new WeakMap<Parser.SyntaxNode, boolean>();
 
@@ -1483,13 +1483,14 @@ export function canSkipWrappedCallables(root: Parser.SyntaxNode): boolean {
   if (root.type !== 'program' || root.hasError !== false || root.hasChanges) return false;
   const cached = compactByRoot.get(root);
   if (cached !== undefined) return cached;
-  const canSkip = !root.descendantsOfType('variable_declarator').some((declaration) => {
-    const value = declaration.childForFieldName('value');
-    return (
-      value !== null &&
-      outerWrappers.has(value.type) &&
-      value.descendantsOfType(callableExpressions).length > 0
-    );
+  // Visit wrappers in source order. A negative search covers every nested
+  // initializer in that value, including declarations inside object methods.
+  let scannedUntil = 0;
+  const canSkip = !root.descendantsOfType(outerWrappers).some((value) => {
+    if (value.startIndex < scannedUntil || value.parent?.type !== 'variable_declarator')
+      return false;
+    scannedUntil = value.endIndex;
+    return value.descendantsOfType(callableExpressions).length > 0;
   });
   compactByRoot.set(root, canSkip);
   return canSkip;
