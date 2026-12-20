@@ -687,6 +687,11 @@ public interface P { java.lang.String SAVE = "/api/v1/save"; }`,
     });
   }
 
+  it('keeps U+FEFF inside Java identifiers when scanning for String fields', () => {
+    assert.equal(isJavaConstantFile('interface P { String PA\uFEFFTH = "/x"; }'), true);
+    assert.equal(isJavaConstantFile('interface P { int String\uFEFFVALUE = 1; }'), false);
+  });
+
   for (const example of [
     [
       'no constant-bearing syntax',

@@ -119,6 +119,11 @@ function recordJavaDeclaration(
   return typeName;
 }
 
+// Use Java's lexical whitespace. JavaScript's \s also matches U+FEFF, which
+// would let whitespace and identifier runs backtrack over the same character.
+const STRING_FIELD_RE =
+  /\bString(?:[ \t\r\n\f]+[\p{ID_Continue}\p{Sc}\p{Cf}]+[ \t\r\n\f]*[,=/[]|[ \t\r\n\f]*\/)/u;
+
 /**
  * Cheap definition gate shared by the group prepass and ingestion. Annotations,
  * comments and modifier order make adjacency unreliable. The tree checks the
@@ -127,7 +132,7 @@ function recordJavaDeclaration(
 export function isJavaConstantFile(source: string): boolean {
   return (
     source.includes('=') &&
-    /\bString(?:\s+[$\p{ID_Continue}\p{Sc}\p{Cf}]+\s*[,=/\[]|\s*\/)/u.test(source) &&
+    STRING_FIELD_RE.test(source) &&
     (/\binterface\b/.test(source) || (/\bstatic\b/.test(source) && /\bfinal\b/.test(source)))
   );
 }
@@ -278,7 +283,7 @@ type JavaOperand = Operand & { readonly javaOwner?: string };
 
 export function parseJavaRouteOperands(node: Parser.SyntaxNode | undefined): JavaOperand[] | null {
   const operands = parseJavaConstOperands(node);
-  if (!node || !operands || !operands.some((op) => op.kind === 'ref')) return operands;
+  if (!node || !operands?.some((op) => op.kind === 'ref')) return operands;
   const names: string[] = [];
   const types = [...JAVA_TYPE_DECLARATIONS];
   for (let type = node.closest(types); type; type = type.closest(types)) {
@@ -286,7 +291,8 @@ export function parseJavaRouteOperands(node: Parser.SyntaxNode | undefined): Jav
     if (!name) return null;
     names.push(name);
   }
-  const javaOwner = names.reverse().join('.');
+  names.reverse();
+  const javaOwner = names.join('.');
   return operands.map((op) => (op.kind === 'ref' ? { ...op, javaOwner } : op));
 }
 
@@ -399,6 +405,14 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
     }
   };
 
+  const walkEnumConstantBodies = (body: Parser.SyntaxNode, owner: string): void => {
+    for (const item of body.namedChildren) {
+      if (item.type !== 'enum_constant') continue;
+      const itemBody = item.childForFieldName('body');
+      if (itemBody) walkTypes(itemBody, `${owner}.${item.childForFieldName('name')?.text}`);
+    }
+  };
+
   // Only member types are visible through their enclosing type. Method-local
   // classes cannot shadow another method's mapping, so skip method bodies.
   const walkTypes = (node: Parser.SyntaxNode, enclosing: string): void => {
@@ -417,13 +431,7 @@ export function extractJavaModuleConstants(tree: Parser.Tree): JavaModuleConstan
         }
       }
       walkTypes(members, owner);
-      if (child.type === 'enum_declaration') {
-        for (const item of body.namedChildren) {
-          if (item.type !== 'enum_constant') continue;
-          const itemBody = item.childForFieldName('body');
-          if (itemBody) walkTypes(itemBody, `${owner}.${item.childForFieldName('name')?.text}`);
-        }
-      }
+      if (child.type === 'enum_declaration') walkEnumConstantBodies(body, owner);
     }
   };
   walkTypes(tree.rootNode, '');
