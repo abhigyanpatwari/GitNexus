@@ -1640,6 +1640,20 @@ function reportWarning(message: string): void {
 // multiple native grammars, so both grammar identity and query text matter.
 const compiledQueries = new WeakMap<object, Map<string, Parser.Query>>();
 
+function getCompiledQuery(grammar: Parser.Language, source: string): Parser.Query {
+  let queries = compiledQueries.get(grammar);
+  if (!queries) {
+    queries = new Map();
+    compiledQueries.set(grammar, queries);
+  }
+  let query = queries.get(source);
+  if (!query) {
+    query = new Parser.Query(grammar, source);
+    queries.set(source, query);
+  }
+  return query;
+}
+
 const processFileGroup = (
   files: ParseWorkerInput[],
   language: SupportedLanguages,
@@ -1664,21 +1678,22 @@ const processFileGroupFiles = (
   ownerEdgeGuard: OwnerEdgeGuard,
   onFileProcessed?: () => void,
 ): void => {
-  let query: Parser.Query;
-  try {
-    const lang = parser.getLanguage();
-    let queries = compiledQueries.get(lang);
-    if (!queries) {
-      queries = new Map();
-      compiledQueries.set(lang, queries);
-    }
-    const cached = queries.get(queryString);
-    query = cached ?? new Parser.Query(lang, queryString);
-    if (!cached) queries.set(queryString, query);
-  } catch (err) {
+  const provider = getProvider(language);
+  const compact = provider.compactTreeSitterQuery;
+  // Only providers with a tree-dependent subset defer a cold compilation.
+  const bindQuery = (grammar: Parser.Language) =>
+    compact
+      ? compiledQueries.get(grammar)?.get(queryString)
+      : getCompiledQuery(grammar, queryString);
+  const compilationFailed = (err: unknown) =>
     reportWarning(
       `Query compilation failed for ${language}: ${err instanceof Error ? err.message : String(err)}`,
     );
+  let query: Parser.Query | undefined;
+  try {
+    query = bindQuery(parser.getLanguage());
+  } catch (err) {
+    compilationFailed(err);
     return;
   }
 
@@ -1732,7 +1747,6 @@ const processFileGroupFiles = (
 
     // Per-language source-text transform (e.g., UE macro stripping for C++).
     // Length-preserving — see LanguageProvider.preprocessSource contract.
-    const provider = getProvider(language);
     const originalContent = parseContent;
     parseContent = provider.preprocessSource?.(parseContent, file.path) ?? parseContent;
 
@@ -1740,14 +1754,7 @@ const processFileGroupFiles = (
       scriptLanguage !== undefined ? provider.selectEmbeddedGrammar?.(scriptLanguage) : undefined;
     if (embeddedGrammar && parser.getLanguage() !== embeddedGrammar) {
       parser.setLanguage(embeddedGrammar);
-      let queries = compiledQueries.get(embeddedGrammar);
-      if (!queries) {
-        queries = new Map();
-        compiledQueries.set(embeddedGrammar, queries);
-      }
-      const cached = queries.get(queryString);
-      query = cached ?? new Parser.Query(embeddedGrammar, queryString);
-      if (!cached) queries.set(queryString, query);
+      query = bindQuery(embeddedGrammar);
     }
 
     clearCaches(); // Reset memoization before each new file
@@ -1771,13 +1778,26 @@ const processFileGroupFiles = (
       continue;
     }
 
+    let fileQuery = query;
+    if (!fileQuery) {
+      try {
+        const source = compact?.appliesTo(tree.rootNode) ? compact.source : queryString;
+        fileQuery = getCompiledQuery(parser.getLanguage(), source);
+        // A compact query is only valid for this tree. The full one can serve the rest of the group.
+        if (source === queryString) query = fileQuery;
+      } catch (err) {
+        compilationFailed(err);
+        return;
+      }
+    }
+
     if (file.parseContext !== undefined) setTreeParseContext(tree, file.parseContext);
     result.fileCount++;
     onFileProcessed?.();
 
     let matches;
     try {
-      matches = query.matches(tree.rootNode);
+      matches = fileQuery.matches(tree.rootNode);
     } catch (err) {
       reportWarning(
         `Query execution failed for ${file.path}: ${err instanceof Error ? err.message : String(err)}`,

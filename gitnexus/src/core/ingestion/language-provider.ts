@@ -420,6 +420,12 @@ interface LanguageProviderConfig {
   /** Tree-sitter query strings for definitions, imports, calls, heritage.
    *  Required for tree-sitter languages; empty string for standalone processors. */
   readonly treeSitterQueries: string;
+  /** Optional fixed subset for cold workers. Only opt in when the parsed root
+   * proves the omitted patterns cannot match. The full query always wins once cached. */
+  readonly compactTreeSitterQuery?: {
+    readonly source: string;
+    readonly appliesTo: (root: Parser.SyntaxNode) => boolean;
+  };
   /** Extract the terminal name from a nested `@name.declarator` in a definition query. */
   readonly declaratorName?: (declarator: SyntaxNode) => SyntaxNode | null;
 
