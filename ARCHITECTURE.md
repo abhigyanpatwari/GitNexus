@@ -227,12 +227,13 @@ interface supplies the prefix only when the controller has no mapping.
 
 For NestJS, each literal controller path combines with each method path.
 `app.setGlobalPrefix()` and `app.enableVersioning()` apply to the controllers
-reachable from the application's root `@Module()`. Both statements must follow
+reachable from the application's root `@Module()`. Each call must follow
 the application binding and precede any startup or alternate exit. A private
 array literal used only in spreads can enumerate module members.
 
-URI versioning inserts `/v<version>` between the global prefix and the controller
-path. The `prefix` option replaces the `v`. The handler's `@Version()` takes
+URI versioning inserts `/v<version>` before the controller path, after any
+global prefix. Without a global prefix, the version is the first segment.
+The `prefix` option replaces the `v`. The handler's `@Version()` takes
 precedence over the controller's `version`, followed by the application's
 `defaultVersion`. An empty version list drops the route. `VERSION_NEUTRAL` adds
 no segment. Other versioning types leave URLs unchanged. Global prefix exclusions

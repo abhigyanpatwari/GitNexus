@@ -1630,6 +1630,24 @@ describe('NestJS URI versioning', () => {
     ).toEqual(['GET /v1/np/x']);
   });
 
+  it('distinguishes an omitted global prefix from an unreadable one under URI versioning', () => {
+    const enable = `app.enableVersioning({ type: VersioningType.URI, defaultVersion: '2' });`;
+    const sources = versioned(enable, CATS, 'CatsController');
+    expect(factsOf('main.ts', sources['main.ts'])?.applications).toEqual([
+      {
+        root: { source: './app.module', name: 'AppModule' },
+        versioning: { prefix: 'v', defaultVersions: ['2'] },
+      },
+    ]);
+    expect(served(sources)).toEqual(['GET /v2/cats', 'GET /v2/cats/:id', 'POST /v2/cats']);
+    const dynamic = versioned(
+      `app.setGlobalPrefix(process.env.BASE); ${enable}`,
+      CATS,
+      'CatsController',
+    );
+    expect(served(dynamic)).toEqual(CATS_RELATIVE);
+  });
+
   it('reads empty versions as Nest does where they are written', () => {
     expect(
       served(

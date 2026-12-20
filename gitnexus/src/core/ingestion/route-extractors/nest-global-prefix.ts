@@ -20,7 +20,7 @@
  * controller declared in a spec file belongs to none of them.
  *
  * Whatever cannot be proved leaves the route where it is today, at its
- * controller-relative URL: an application without a readable prefix, a
+ * controller-relative URL: an application with an unreadable prefix, a
  * controller no root module reaches, an exclusion that may or may not match.
  * A missing prefix is the state every NestJS route was in before this module;
  * a prefix on a route the application serves without it would be an invented
@@ -94,15 +94,13 @@ export interface NestApplicationFacts {
   /** Absent for a factory call whose root is dynamic or locally shadowed. */
   readonly root?: NestBaseRef;
   /**
-   * The prefix every route of the application is served under. Absent when the
-   * file sets none, or sets one this module cannot vouch for; either way the
-   * application's routes keep their controller-relative URLs. Empty when the
-   * file enables versioning without setting a prefix.
+   * The application's explicit global prefix. If a configured prefix cannot
+   * be read, the extractor withholds both prefix and versioning.
    */
   readonly globalPrefix?: NestGlobalPrefix;
   /**
-   * URI versioning, set with the prefix by the same bootstrap. Header, media
-   * type and custom versioning leave URLs as they are and are not recorded.
+   * URI versioning applies even when the bootstrap sets no global prefix.
+   * Header, media type and custom versioning leave URLs unchanged.
    */
   readonly versioning?: NestUriVersioning;
   /**
@@ -245,9 +243,8 @@ function indexControllers(files: readonly NestFile[]) {
 
 /** Where an application serves its controllers, as far as its facts prove it. */
 function mountOf({ globalPrefix, versioning }: NestApplicationFacts): Mount {
-  // For a version-only bootstrap, boundMount supplies { prefix: '', exclude: [] }.
-  if (!globalPrefix) return null;
-  return versioning ? { ...globalPrefix, versioning } : globalPrefix;
+  if (!versioning) return globalPrefix ?? null;
+  return { ...(globalPrefix ?? { prefix: '', exclude: [] }), versioning };
 }
 
 /**

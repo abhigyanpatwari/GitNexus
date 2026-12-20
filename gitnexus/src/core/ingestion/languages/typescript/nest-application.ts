@@ -21,10 +21,8 @@
  * `app.enableVersioning()` is read under the same rules, as one more
  * statement of that block: its options must be literals, and it must come
  * before the application starts, since Nest builds every route path at
- * startup. URI versioning is recorded for `nest-global-prefix.ts` to put the
- * version segment in; the other kinds of versioning leave URLs as they are. An
- * application that enables versioning without setting a prefix is recorded
- * with an empty one.
+ * startup. URI versioning is recorded independently of a global prefix.
+ * Other kinds of versioning leave URLs as they are.
  */
 
 import type Parser from 'tree-sitter';
@@ -611,8 +609,8 @@ function unconditional(call: Node, use: ApplicationUse): boolean {
 
 /**
  * The prefix and the versioning of the freshly created application: at most
- * one direct, unconditional statement of each. Without a prefix statement the
- * prefix is empty, which is recorded only when versioning is enabled.
+ * one direct, unconditional statement of each. A missing setting is null.
+ * An unreadable setting is undefined and makes the whole mount uncertain.
  */
 function boundMount(
   use: ApplicationUse,
@@ -624,13 +622,11 @@ function boundMount(
   if (!calls.length || !calls.every((call) => unconditional(call, use))) return {};
   const [prefixCall] = use.prefixCalls;
   const [versioningCall] = use.versioningCalls;
-  const globalPrefix = prefixCall
-    ? literalPrefix(prefixCall, scope, atModule)
-    : { prefix: '', exclude: [] };
+  const globalPrefix = prefixCall ? literalPrefix(prefixCall, scope, atModule) : null;
   const versioning = versioningCall ? literalVersioning(versioningCall, scope, atModule) : null;
-  if (!globalPrefix || versioning === undefined) return {};
+  if (globalPrefix === undefined || versioning === undefined) return {};
   return {
-    globalPrefix,
+    ...(globalPrefix ? { globalPrefix } : {}),
     ...(versioning ? { versioning } : {}),
     ...(use.handedTo.size ? { handedTo: [...use.handedTo] } : {}),
   };
