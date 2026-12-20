@@ -9,6 +9,7 @@ import { checkProjects, readProjects } from '../native/projects.mjs';
 import { compilerReport } from '../native/report.mjs';
 import {
   callableClassField,
+  computedLiteralName,
   diagnosticKey,
   position,
   programDiagnostics,
@@ -38,7 +39,7 @@ function collect(project, { root, files, names }) {
     const key = callee.argumentExpression ?? callee.name ?? callee;
     const name =
       callee.kind === SyntaxKind.ElementAccessExpression
-        ? '[' + key.getText() + ']'
+        ? (computedLiteralName(callee, checker) ?? '[' + key.getText() + ']')
         : key.getText();
     if (!names.has(name)) return;
     const { file, start, end } = sourceRange(root, node);
@@ -67,7 +68,7 @@ function collect(project, { root, files, names }) {
       const key = (field ?? node).name;
       const name =
         field && key.kind === SyntaxKind.ComputedPropertyName
-          ? checker.getSymbolAtLocation(key)?.name
+          ? (computedLiteralName(key, checker) ?? checker.getSymbolAtLocation(key)?.name)
           : key.getText();
       from = address(node);
       if (names.has(name)) definitions.set(from, { name, at: from });

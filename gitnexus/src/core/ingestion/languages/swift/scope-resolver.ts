@@ -119,6 +119,7 @@ import {
   selectSwiftOverloadByResult,
   selectSwiftOverloadByWrittenTypes,
   swiftCallLabels,
+  swiftPrivateMemberVisible,
 } from './argument-types.js';
 import {
   indexSwiftOverloadLabels,
@@ -653,6 +654,7 @@ const resolveSwiftLabeledMember: NonNullable<ScopeResolver['resolveReceiverMembe
     const matches = methods.filter(
       (def) =>
         swiftLabelsMatch(indexes, def, labels) &&
+        swiftPrivateMemberVisible(caller, def, indexes) &&
         swiftCallableAccess(caller.filePath, def, indexes) !== false,
     );
     if (matches.length) {

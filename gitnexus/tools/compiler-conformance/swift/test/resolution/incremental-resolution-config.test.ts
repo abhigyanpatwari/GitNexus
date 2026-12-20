@@ -1,5 +1,9 @@
 import { describe, it } from '../../../support/fixtures.js';
-import { checkConfigChanges, type ConfigCase } from '../../../support/incremental.js';
+import {
+  checkConfigChanges,
+  withIgnoredConfig,
+  type ConfigCase,
+} from '../../../support/incremental.js';
 import { isLanguageAvailable } from '../../../../../dist/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../../../dist/config/supported-languages.js';
 
@@ -11,21 +15,27 @@ let package = Package(name: "Example", targets: [
 ])
 `;
 
-const cases: ConfigCase[] = [
-  {
-    name: 'Package.swift target directory',
+function targetCase(file: string): ConfigCase {
+  return {
+    name: file + ' target directory',
     files: {
-      'Package.swift': manifest('libA'),
+      ...(file === 'Package.swift' ? {} : { 'Package.swift': manifest('libA') }),
+      [file]: manifest('libA'),
       'libA/Helper.swift': 'public enum Worker { public static func work() -> Int { 1 } }\n',
       'libB/Helper.swift': 'public enum Worker { public static func work() -> Int { 2 } }\n',
       'app/main.swift': 'import Lib\nfunc main() -> Int { Worker.work() }\n',
     },
-    edit: { 'Package.swift': manifest('libB') },
+    edit: { [file]: manifest('libB') },
     relation: 'IMPORTS',
     caller: 'File:app/main.swift',
     before: ['File:libA/Helper.swift'],
     after: ['File:libB/Helper.swift'],
-  },
+  };
+}
+
+const cases = [
+  ...withIgnoredConfig(targetCase('Package.swift')),
+  targetCase('Package@swift-6.4.swift'),
 ];
 
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(

@@ -4,8 +4,11 @@ import { XMLParser } from 'fast-xml-parser';
 import type { CSharpProjectConfig } from './project-scan.js';
 import { readBuildUsings, type BuildUsing, type BuildUsings } from './msbuild-usings.js';
 import { mapConcurrent } from '../../../../lib/utils.js';
+import { sortedEntries } from '../resolution-settings.js';
 
 export interface CsharpConstructorProjects {
+  /** Effective project rules before any of the per-lookup caches are filled. */
+  resolutionSettings?(): Iterable<unknown>;
   /**
    * Repository-relative .csproj paths whose compilations certainly contain this file. A file is
    * compiled once per project that includes it, so the list is sorted by path; it is empty when no
@@ -723,6 +726,21 @@ export async function loadCsharpConstructorProjects(
   const usings = new Map<string, BuildUsings>();
   return {
     opaque,
+    *resolutionSettings() {
+      for (const [name, project] of sortedEntries(manifests)) {
+        yield [
+          'project',
+          name,
+          project.defaults,
+          project.opaque,
+          project.transitive,
+          project.usings,
+          project.references,
+          project.removed.map((pattern) => pattern.source),
+        ];
+        for (const [file, included] of project.files) yield ['compile', file, included];
+      }
+    },
     globalUsings(owner) {
       if (!usings.has(owner)) {
         const unknown = hasUnknownInputs(manifests, owner, true);

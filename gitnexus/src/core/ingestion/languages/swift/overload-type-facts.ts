@@ -266,6 +266,20 @@ const HEADERS: ReadonlySet<string> = new Set([
 
 /** The bodies of those declarations, which are not part of the header. */
 const HEADER_BODIES: ReadonlySet<string> = new Set(['computed_property', 'function_body']);
+// Only these blocks can contain a return from the current function.
+// Do not cross an expression, closure, accessor or nested declaration.
+const RETURN_BLOCKS = new Set([
+  'statements',
+  'if_statement',
+  'guard_statement',
+  'switch_statement',
+  'switch_entry',
+  'for_statement',
+  'while_statement',
+  'repeat_while_statement',
+  'do_statement',
+  'catch_block',
+]);
 
 /** Bodies whose declarations are members of a type or extended type. A
  *  protocol body holds requirements, which a conforming type satisfies with
@@ -896,20 +910,22 @@ export function swiftOverloadTypeFacts(root: SyntaxNode): SwiftOverloadTypeFacts
         : result;
   }
 
-  // Inspect just the immediate body. Do not propagate its result into a
-  // closure, an argument, a discarded value, a throw, or an inner call.
+  // Only a single expression in the function body can be an implicit
+  // return. Explicit returns also inherit the result inside control flow.
   function returnedCalls(node: SyntaxNode, result: string) {
     const body = node.childForFieldName('body');
     const block = body?.namedChildren.find((child) => child.type === 'statements');
     if (!block) return;
     const statements = block.namedChildren.filter((child) => !child.isExtra);
     if (statements.length === 1) expectResult(statements[0], result);
-    for (const statement of statements) {
+    for (let statement = statements.pop(); statement; statement = statements.pop()) {
       if (
         statement.type === 'control_transfer_statement' &&
         statement.firstChild?.type === 'return'
       )
         expectResult(statement.childForFieldName('result'), result);
+      else if (RETURN_BLOCKS.has(statement.type))
+        for (const child of statement.namedChildren) statements.push(child);
     }
   }
 

@@ -51,6 +51,9 @@ checks `users[key]?.save()` and `users[key]!.save()` for an operator returning
 `Address?`. The cache tests resolve `model.Address?` in a part using the
 prefix imported in the library root.
 A guard on just the container or key leaves the nullable result unresolved.
+The [nullable key fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/null_keys.dart)
+checks that an `int?` key accepts a variable typed `Null` or an alias of
+`Null`. An `int` key still rejects both.
 A null assertion preserves the owner, and explicit method
 type arguments leave the number of value arguments unchanged. See the
 [analyzer comparisons](../../gitnexus/tools/compiler-conformance/dart/fixtures.json)

@@ -288,6 +288,22 @@ describe('extractCppTemplateConstraints — AST shapes', () => {
     }
   });
 
+  it('only attaches non-type parameter identity to the function template that owns it', () => {
+    const source = `
+      template<int N> struct Fixed {
+        int plain();
+        template<long M> int select();
+      };
+      template<int N> int Fixed<N>::plain() { return N; }
+      template<int N> template<long M> int Fixed<N>::select() { return M; }
+    `;
+    expect(templateConstraintsOf(source, 'plain')).toEqual([]);
+    const overloads = templateConstraintsOf(source, 'select');
+    expect(overloads).toHaveLength(2);
+    expect(overloads[0].parameterListTokens).toEqual(['<', 'long', 'M', '>']);
+    expect(overloads[1]).toEqual(overloads[0]);
+  });
+
   it('F5 — the trailing clause alone gives non-type templates an identity', () => {
     const source = `
       #include <type_traits>
@@ -561,6 +577,9 @@ describe('C++ constraint ordering', () => {
 
   function candidate(clause: string, params = ['T']): SymbolDefinition {
     const source =
+      // Give the ordering tests independent proof of their extra requirements.
+      'template<class X> concept A = true; template<class X> concept B = true; ' +
+      'template<class X> concept C = true; ' +
       'template<' +
       params.map((p) => 'class ' + p).join(', ') +
       '> requires ' +
@@ -603,6 +622,8 @@ describe('C++ constraint ordering', () => {
       'A<T*> && B<T>',
       'A<T> && (!B<T>)',
       'A<T> && custom_v<T>',
+      'A<T> && undeclared::Drawable<T>',
+      'A<T> && External<T>',
       'A<T> && requires(T x) { x.draw(); }',
     ]) {
       const other = candidate(value);

@@ -1,5 +1,12 @@
 [
   {
+    "project": "swift-return-visibility",
+    "families": ["pick", "read", "score"],
+    "sites": 10,
+    "edges": 8,
+    "diagnostics": ["ambiguous_decl_ref", "ambiguous_decl_ref"]
+  },
+  {
     "project": "swift-result-context",
     "families": [
       "prepare",

@@ -392,9 +392,24 @@ export function stripCppReferences(type: string): string {
 /** Qualifiers of a template argument participate in key and pointee identity. */
 function indexContainer(spelling: string): string {
   const open = spelling.indexOf('<');
-  return open < 0
-    ? stripCppSpecifiers(spelling)
-    : stripCppSpecifiers(spelling.slice(0, open)) + spelling.slice(open);
+  if (open < 0) return stripCppSpecifiers(spelling);
+  const end = spelling.lastIndexOf('>') + 1;
+  if (end <= open) return spelling;
+  return (
+    stripCppSpecifiers(spelling.slice(0, open)) +
+    spelling.slice(open, end) +
+    stripCppSpecifiers(spelling.slice(end))
+  );
+}
+
+/** Only cv on the object participates in choosing a subscript member.
+ * Keep both prefix and suffix qualifiers outside the template arguments. */
+function indexObjectSpelling(container: string): string {
+  const open = container.indexOf('<');
+  const end = container.lastIndexOf('>');
+  return open < 0 || end <= open
+    ? container
+    : container.slice(0, open) + ' ' + container.slice(end + 1);
 }
 
 function fundamentalIdentity(type: string): string | undefined {
@@ -641,7 +656,8 @@ function cppRejectsTypedOperand(
  * for overloads whose object qualifiers or return type cannot be proved. */
 export function cppDeclaredIndexResult(container: string, via: CppIndexRoute): string | undefined {
   const name = stripCppReferences(indexContainer(container));
-  if (!via.operand || /\bvolatile\b/u.test(container) || /[*[\]]/u.test(name)) return;
+  const object = indexObjectSpelling(container);
+  if (!via.operand || /\bvolatile\b/u.test(object) || /[*[\]]/u.test(name)) return;
   const methods = cppIndexSubscripts(name, via);
   if (!methods) return;
   const spelling = via.operand.value;
@@ -653,11 +669,11 @@ export function cppDeclaredIndexResult(container: string, via: CppIndexRoute): s
   // For a mutable object a non-const member wins an otherwise equal
   // match. If it would need an argument conversion while a const member
   // has an exact key, neither candidate wins on both arguments.
-  const useConst = /\bconst\b/u.test(container) || methods.every((entry) => entry.isConst);
+  const useConst = /\bconst\b/u.test(object) || methods.every((entry) => entry.isConst);
   const matches = methods.filter((entry) => entry.isConst === useConst && entry.key === key);
   if (matches.length !== 1) return;
-  const method = matches[0];
-  if (cppIndexDeclaration(method.result, via)?.kind === 'class') return method.result;
+  const result = stripCppSpecifiers(matches[0].result);
+  if (cppIndexDeclaration(result, via)?.kind === 'class') return result;
 }
 
 export function incompatibleCppKey(

@@ -135,5 +135,11 @@
     "families": ["save"],
     "sites": 5,
     "edges": 5
+  },
+  {
+    "project": "cpp-subscript-qualifiers",
+    "families": ["save"],
+    "sites": 4,
+    "edges": 4
   }
 ]

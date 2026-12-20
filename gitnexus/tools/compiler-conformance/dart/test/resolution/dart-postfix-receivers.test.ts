@@ -1280,6 +1280,32 @@ void wrong(List<User> xs) { xs[0]?.save(); }`,
     );
   }, 120_000);
 
+  it('accepts a Null key or its alias only for a nullable index parameter', async () => {
+    await assertCachedCalls(
+      {
+        'nullable.dart': `typedef Missing = Null;
+class User { void save() {} }
+class Address { void save() {} }
+class List<T> { Address operator [](int? key) => Address(); }
+void direct(List<User> users, Null key) { users[key].save(); }
+void alias(List<User> users, Missing key) { users[key].save(); }
+void unrelated(List<User> users, String key) { users[key].save(); }`,
+        'strict.dart': `typedef Missing = Null;
+class User { void save() {} }
+class Address { void save() {} }
+class List<T> { Address operator [](int key) => Address(); }
+void rejected(List<User> users, Null key) { users[key].save(); }
+void rejectedAlias(List<User> users, Missing key) { users[key].save(); }
+void ordinary(List<User> users, int key) { users[key].save(); }`,
+      },
+      [
+        'Function:nullable.dart:alias -> Method:nullable.dart:Address.save#0',
+        'Function:nullable.dart:direct -> Method:nullable.dart:Address.save#0',
+        'Function:strict.dart:ordinary -> Method:strict.dart:Address.save#0',
+      ],
+    );
+  }, 120_000);
+
   it('keeps nullability and every nominal key argument when replaying operator []', async () => {
     await assertCachedCalls(
       {
@@ -1287,6 +1313,7 @@ void wrong(List<User> xs) { xs[0]?.save(); }`,
 class List<T> { Address operator [](String? key) => throw 0; }
 void maybe(List<int> xs, String? key) { xs[key].save(); }
 void absent(List<int> xs) { xs[null].save(); }
+void missing(List<int> xs, Null key) { xs[key].save(); }
 void wrong(List<int> xs, bool? key) { xs[key].save(); }`,
         'maps.dart': `class Entry { void save() {} }
 class List<T> { Entry operator [](Map<String, int> key) => throw 0; }`,
@@ -1312,6 +1339,7 @@ void shadow(List<int> xs, Map<String, int> key) { xs[key].save(); }`,
         'Function:app.dart:plain -> Method:maps.dart:Entry.save#0',
         'Function:names.dart:absent -> Method:names.dart:Address.save#0',
         'Function:names.dart:maybe -> Method:names.dart:Address.save#0',
+        'Function:names.dart:missing -> Method:names.dart:Address.save#0',
       ],
     );
   }, 120_000);

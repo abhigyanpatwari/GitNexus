@@ -29,7 +29,11 @@ function atomKey(expr: Extract<ConstraintExpr, { kind: 'atomic' }>, parameters: 
   const slots = expr.args.map((arg) => parameters.indexOf(arg));
   if (slots.includes(-1)) return;
   const key = JSON.stringify([expr.name, ...slots]);
-  return expr.condition?.kind === 'opaque' ? { key, opaque: true as const } : { key };
+  // A name alone proves identity, never satisfaction. This includes qualified
+  // concepts and declarations outside the local concept index.
+  return !expr.condition || expr.condition.kind === 'opaque'
+    ? { key, opaque: true as const }
+    : { key };
 }
 
 function normalize(

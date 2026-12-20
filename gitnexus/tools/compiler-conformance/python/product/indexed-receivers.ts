@@ -8,6 +8,31 @@ import {
 } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import { getRelationships, useFixture } from '../support/fixtures.js';
 
+describe('Python generic subscript results', () => {
+  const fixture = useFixture(
+    'inline/generic-subscript-result',
+    {
+      'views.py': `class User:
+    def save(self): pass
+class Box[T]: pass
+
+def standard(xs: list[User]): xs[0].save()
+def missing(xs: "Missing[User]"): xs[0].save()
+def unindexable(xs: Box[User]): xs[0].save()
+`,
+    },
+    { workerPoolSize: 1, skipGraphPhases: true },
+  );
+
+  it('requires a known container or an indexer before dispatching on the type argument', () => {
+    const calls = getRelationships(fixture(), 'CALLS');
+    assert.deepEqual(
+      calls.filter((edge) => edge.target === 'save').map((edge) => edge.source),
+      ['standard'],
+    );
+  });
+});
+
 describe('Python slices of concrete collections', () => {
   const source = `class User:
     score: int = 73

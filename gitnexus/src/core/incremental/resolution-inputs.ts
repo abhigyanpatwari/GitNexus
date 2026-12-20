@@ -7,7 +7,7 @@ import {
 import type { ResolutionConfigReads } from './resolution-groups.js';
 
 export interface ResolutionInputs {
-  /** Only these per-provider digests may be persisted. */
+  /** Persist the digests, never the raw settings or the paths we followed. */
   readonly digests: Record<string, string>;
   readonly reads: ResolutionConfigReads;
   readonly changed: ReadonlySet<string>;
@@ -34,6 +34,7 @@ export function createResolutionInputTracker(
   previous: Readonly<Record<string, string>> = {},
 ) {
   const digests: Record<string, string> = {};
+  const providers = new Set<SupportedLanguages>();
   const reads = new Map<string, ReadonlySet<string>>();
   const changed = new Set<string>();
   const record = async (
@@ -54,10 +55,13 @@ export function createResolutionInputTracker(
     }
   };
   const onResolutionConfig = async (language: SupportedLanguages, config: unknown) => {
+    providers.add(language);
     const reader = resolutionInputReaders.find(({ providers }) => providers.includes(language));
-    if (reader && config !== undefined) await record(reader, [language], config);
+    if (!reader) return;
+    if (config !== undefined) await record(reader, [language], config);
+    else if (previous[language] !== undefined) changed.add(language);
   };
-  return { digests, reads, changed, record, onResolutionConfig };
+  return { digests, providers, reads, changed, record, onResolutionConfig };
 }
 
 /** Before a no-op return, check only families with indexed sources. A single
@@ -66,8 +70,13 @@ export async function captureResolutionInputs(
   repoPath: string,
   files: readonly string[],
   previous?: Readonly<Record<string, string>>,
+  indexedProviders?: readonly string[],
 ): Promise<ResolutionInputs> {
-  const active = new Set(files.map((file) => getLanguageFromFilename(file)));
+  // Content classification can override the extension. Only older indexes
+  // need to reconstruct the provider inventory from filenames.
+  const active = new Set<string | null>(
+    indexedProviders ?? files.map((file) => getLanguageFromFilename(file)),
+  );
   const tracker = createResolutionInputTracker(repoPath, previous);
   for (const reader of resolutionInputReaders) {
     const ids = reader.providers.filter((id) => active.has(id));

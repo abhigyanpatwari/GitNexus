@@ -31,6 +31,7 @@ Objective-C is registered but has no row in this receiver benchmark. Its dedicat
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/objective-c/scope-resolver.ts).
 - [Clang message comparisons](../../gitnexus/tools/compiler-conformance/objective-c/fixtures.json) and [message resolution tests](../../gitnexus/tools/compiler-conformance/objective-c/test/resolution/objective-c-message-resolution.test.ts).
 - [Header classification and persistence tests](../../gitnexus/test/integration/objective-c-provider.test.ts).
+- [Incremental header checks](../../gitnexus/tools/compiler-conformance/objective-c/test/resolution/incremental-resolution-config.test.ts) verify index reuse with compiler flags in Objective-C and mixed C++ projects (#4544).
 - [objective-c-provider.test.ts](../../gitnexus/test/unit/objective-c-provider.test.ts).
 - [objective-c-pipeline-benchmark.test.ts](../../gitnexus/test/integration/objective-c-pipeline-benchmark.test.ts).
 

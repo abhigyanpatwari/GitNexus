@@ -1459,7 +1459,7 @@ export function emitJsScopeCaptures(
     if (literalKey) {
       const key = methodPropertyName(literalKey, filePath);
       if (key === undefined) continue;
-      const tag = grouped['@declaration.method'] ? '@declaration.name' : '@reference.name';
+      const tag = grouped['@declaration.name'] ? '@declaration.name' : '@reference.name';
       grouped[tag] = { ...grouped[tag], text: key };
       delete grouped['@literal.key'];
       if (tag === '@declaration.name' && key.includes('.')) {

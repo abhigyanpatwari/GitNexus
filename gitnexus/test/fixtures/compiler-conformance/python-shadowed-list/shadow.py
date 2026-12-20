@@ -11,6 +11,15 @@ class Address:
         return 2
 
 
+class Box[T]:
+    def __getitem__(self, key: str) -> Address:
+        return Address()
+
+
+def custom(xs: Box[User]):
+    return xs["ok"].save()
+
+
 class list[T]:
     def __getitem__(self, key: int) -> Address:
         return Address()

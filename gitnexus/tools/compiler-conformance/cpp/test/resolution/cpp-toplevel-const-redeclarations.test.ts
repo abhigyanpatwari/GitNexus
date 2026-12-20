@@ -4,7 +4,14 @@
  * Top-level const on a by-value parameter, including `int* const`, is not part
  * of the signature. `g++` links `f(1)` and `k(&n)` to those definitions.
  */
-import { describe, expect, it, getRelationships, useFixture } from '../../../support/fixtures.js';
+import {
+  describe,
+  expect,
+  getNodesByLabel,
+  getRelationships,
+  it,
+  useFixture,
+} from '../../../support/fixtures.js';
 
 const source = `void same(int);
 void same(int x) {}
@@ -32,6 +39,17 @@ void callPairBoth() { pair(1, 2); }
 
 describe('C++ prototype and definition identity', () => {
   const fixture = useFixture('cpp-toplevel-const-redeclarations', { 'main.cpp': source });
+
+  it('publishes one node per signature even if the declaration and definition differ in top-level const', () => {
+    const functions = getNodesByLabel(fixture(), 'Function');
+    for (const name of ['same', 'value', 'pointer', 'defaults', 'pair']) {
+      expect(
+        functions.filter((n) => n === name),
+        name,
+      ).toHaveLength(1);
+    }
+    expect(functions.filter((n) => n === 'pick')).toHaveLength(2);
+  });
 
   it.each([
     ['callSame', 'same', 'Function:main.cpp:same#1~int'],

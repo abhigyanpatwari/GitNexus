@@ -309,7 +309,8 @@ function namespaceExportEvidence(body: SyntaxNode, filePath: string) {
 }
 
 function memberNameCaptureTag(grouped: CaptureMatch) {
-  if (grouped['@declaration.method'] || grouped['@enum.member']) return '@declaration.name';
+  if (grouped['@declaration.method'] || grouped['@declaration.property'] || grouped['@enum.member'])
+    return '@declaration.name';
   if (grouped['@reference.call.member'] || grouped['@reference.literal-key'])
     return '@reference.name';
   if (grouped['@type-binding.return']) return '@type-binding.name';

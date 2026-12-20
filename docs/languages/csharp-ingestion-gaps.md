@@ -45,7 +45,7 @@ while `System.Collections.Generic.List<User>` still returns `User` (#4461).
 
 The [configuration tests](../../gitnexus/tools/compiler-conformance/csharp/test/resolution/incremental-resolution-config.test.ts)
 verify constructor targets after an aliased project reference switches
-libraries. They also check that removing a global using from
+libraries in a tracked or Git-ignored `.csproj`. They also check that removing a global using from
 `Directory.Build.props` removes the call that depended on it (#4544).
 On Windows the project scan and change detector both ignore case in
 project file extensions and the detector accepts the on-disk spelling

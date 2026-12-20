@@ -1,13 +1,25 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { JS_INITIALIZER_WRAPPERS, TS_INITIALIZER_WRAPPERS } from '../../ts-js-hoc-utils.js';
+import {
+  assertionChains,
+  JS_INITIALIZER_WRAPPERS,
+  TS_INITIALIZER_WRAPPERS,
+} from '../../ts-js-hoc-utils.js';
 import { methodPropertyKeyQuery } from './identifiers.js';
 
 type FieldKind = 'public_field_definition' | 'field_definition';
 const functions = new Set(['arrow_function', 'function_expression', 'generator_function']);
-const wrappers = new Set(TS_INITIALIZER_WRAPPERS.flat());
+const fieldChains = [...TS_INITIALIZER_WRAPPERS, ...assertionChains('type_assertion')];
+const wrappers = new Set(fieldChains.flat());
 
 function initializerChains(kind: FieldKind) {
-  return kind === 'field_definition' ? JS_INITIALIZER_WRAPPERS : TS_INITIALIZER_WRAPPERS;
+  return kind === 'field_definition' ? JS_INITIALIZER_WRAPPERS : fieldChains;
+}
+
+function wrapInitializer(value: string, wrapper: string) {
+  // TSX has no type_assertion kind. Its TypeScript counterpart has exactly
+  // two named children, the type arguments followed by the asserted value.
+  if (wrapper === 'type_assertion') return '(_ . (type_arguments) . ' + value + ' .)';
+  return '(' + wrapper + ' ' + value + ')';
 }
 
 /** Both passes match the same initializer. The graph uses the field's range
@@ -21,15 +33,18 @@ export function callableFieldQuery(kind: FieldKind, phase: 'graph' | 'scope'): s
   const direct = [...functions].map((type) => '(' + type + ')' + tag);
   const inner = '[' + direct.join(' ') + ']';
   const outer = phase === 'graph' ? ' @definition.method' : '';
+  const property = phase === 'graph' ? '@definition.property' : '@declaration.property';
+  // Data fields have no callable capture. Only direct literal keys give
+  // the property a stable name without evaluating a computed expression.
+  const dataKey = '[(string) (number) (computed_property_name [(string) (number)])]';
   const values = [
     ...direct,
-    ...initializerChains(kind).map((chain) =>
-      chain.reduceRight((value, wrapper) => '(' + wrapper + ' ' + value + ')', inner),
-    ),
+    ...initializerChains(kind).map((chain) => chain.reduceRight(wrapInitializer, inner)),
   ];
   const pattern = (names: string) =>
     `(${kind} ${key}: ${names} value: [${values.join(' ')}])${outer}`;
   return [
+    `(${kind} ${key}: ${dataKey} ${name}${literal}) ${property}`,
     pattern(`[(property_identifier) (private_property_identifier)] ${name}`),
     pattern(
       `[(string) (number) (computed_property_name ${methodPropertyKeyQuery})] ${name}${literal}`,
@@ -46,7 +61,9 @@ export function closureFieldInitializer(field: SyntaxNode | undefined): SyntaxNo
   const chain: string[] = [];
   while (value && wrappers.has(value.type)) {
     chain.push(value.type);
-    value = value.namedChildren.find((child) => !child.isExtra) ?? null;
+    value =
+      value.namedChildren.find((child) => !child.isExtra && child.type !== 'type_arguments') ??
+      null;
   }
   if (!value || !functions.has(value.type)) return;
   const matched = initializerChains(field.type).some(

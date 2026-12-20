@@ -5,18 +5,25 @@ struct User; impl User { fn save(&self)->i32 {1} }
 struct Other; impl Other { fn save(&self)->i32 {2} }
 #[derive(Hash,Eq,PartialEq)] struct Key;
 enum Mode { A }
+struct HashMap<K,V>(K,V);
+impl<K,V> Index<K> for HashMap<K,V> {
+    type Output=V;
+    fn index(&self,_:K)->&V {&self.1}
+}
 struct Bag<V>(V); impl<V> Index<bool> for Bag<V> { type Output=V; fn index(&self,_:bool)->&V {&self.0} }
 struct Generic<K,V>(std::marker::PhantomData<K>,V); impl<K,V> Index<K> for Generic<K,V> {type Output=V;fn index(&self,_:K)->&V{&self.1}}
 struct Special<V>(V); impl<V> Index<bool> for Special<V>{type Output=V;fn index(&self,_:bool)->&V{&self.0}}
 impl<V> Index<char> for Special<V>{type Output=V;fn index(&self,_:char)->&V{&self.0}}
 fn wrong_bag(xs:Bag<User>)->i32 {xs[1].save()}
 fn wrong_generic<K>(xs:Generic<K,User>)->i32 {xs[false].save()}
+fn wrong_map<K,L>(xs:HashMap<K,User>,k:L)->i32 {xs[k].save()}
 fn wrong_trait(xs:&dyn Index<usize,Output=User>)->i32 {xs[true].save()}
 fn wrong_unit(xs:Vec<User>)->i32 {xs[Key].save()}
 fn wrong_enum(xs:Vec<User>)->i32 {xs[Mode::A].save()}
 fn wrong_borrow(xs:std::collections::HashMap<Key,User>)->i32 {xs["key"].save()}
 fn good_bag(xs:Bag<User>)->i32 {xs[true].save()}
 fn good_generic<K>(xs:Generic<K,User>,k:K)->i32 {xs[k].save()}
+fn good_map<K>(xs:HashMap<K,User>,k:K)->i32 {xs[k].save()}
 fn good_trait(xs:&dyn Index<usize,Output=User>)->i32 {xs[0].save()}
 fn good_overload(xs:Special<User>)->i32 {xs['c'].save()}
 `;
@@ -31,6 +38,7 @@ it('checks declared index types and preserves an applicable competing implementa
   for (const name of [
     'wrong_bag',
     'wrong_generic',
+    'wrong_map',
     'wrong_trait',
     'wrong_unit',
     'wrong_enum',
@@ -48,7 +56,7 @@ it('checks declared index types and preserves an applicable competing implementa
       name,
     ).toBe(true);
   }
-  for (const name of ['good_bag', 'good_generic', 'good_overload', 'good_trait'])
+  for (const name of ['good_bag', 'good_generic', 'good_map', 'good_overload', 'good_trait'])
     expect(
       saves.some((e) => e.source === name),
       name,

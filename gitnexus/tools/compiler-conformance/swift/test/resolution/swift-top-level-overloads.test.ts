@@ -249,6 +249,16 @@ func identity<T>(_ value: T) -> T { value }
 func consume() -> String { _ = make(); return "?" }
 typealias Alias = String
 func unprovenAlias() -> Alias { choose(by: 0) }
+struct Box<T> { let value: T }
+func unpack(_ x: Box<Int>) -> Int { x.value }
+func unpack(_ x: Box<String>) -> String { x.value }
+func valid(_ x: Box<String>) -> String { unpack(x) }
+func conflicting(_ x: Box<String>) -> Int { return unpack(x) }
+func localReturns(_ flag: Bool) -> Int {
+    func inner() -> String { return choose(by: 2) }
+    let f: () -> String = { if flag { return choose(by: 3) }; return "no" }
+    return 0
+}
 `,
   });
 
@@ -271,6 +281,15 @@ func unprovenAlias() -> Alias { choose(by: 0) }
     expect(calls.filter((edge) => edge.sourceId === 'Function:main.swift:ambiguous#0')).toEqual([]);
   });
 
+  it('never lets the result context override a specialized argument', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((call) => call.target === 'unpack');
+    const targets = (source: string) =>
+      calls.filter((call) => call.source === source).map((call) => call.rel.targetId);
+    expect(targets('valid')).toEqual(['Function:main.swift:unpack#1~Box~returns:String']);
+    // Swift rejects the conflicting return. It cannot justify a Box<Int> argument.
+    expect(targets('conflicting')).not.toContain('Function:main.swift:unpack#1~Box~returns:Int');
+  });
+
   it('uses the expected type of a direct return or typed local initializer, excluding nested calls', () => {
     const calls = getRelationships(result(), 'CALLS').filter((call) =>
       ['choose', 'mixed', 'make', 'select'].includes(call.target),
@@ -286,5 +305,7 @@ func unprovenAlias() -> Alias { choose(by: 0) }
       expect(targets(source), source).toEqual([`Function:main.swift:${signature}`]);
     for (const source of ['ambiguous', 'nested', 'argument', 'consume', 'unprovenAlias'])
       expect(targets(source), source).toEqual([]);
+    expect(targets('localReturns')).toEqual([]);
+    expect(targets('inner')).not.toContain('Function:main.swift:choose#1~Int~returns:Int');
   });
 });

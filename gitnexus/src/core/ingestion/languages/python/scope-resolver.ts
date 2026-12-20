@@ -23,18 +23,22 @@ import {
 } from './invocation.js';
 import { isValueDefinitionLabel } from '../../utils/ast-helpers.js';
 import { buildMro, c3LinearizeStrategy } from '../../scope-resolution/passes/mro.js';
-import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
+import {
+  lookupNameClaim,
+  populateClassOwnedMembers,
+} from '../../scope-resolution/scope/walkers.js';
 import type {
   ArityVerdict,
   ScopeResolver,
 } from '../../scope-resolution/contract/scope-resolver.js';
 import {
   registerPythonKeyDefinitions,
+  INDEXED_CONTAINERS,
   pythonIndexedElement,
+  pythonIndexedTypeName,
   pythonNamedIndexValidation,
 } from './index-declarations.js';
 import { pythonProvider } from '../python.js';
-import { MAPPING_CONTAINERS, SINGLE_ARG_CONTAINERS } from './interpret.js';
 import { expandPythonWildcardNames, pythonModuleExports } from './expand-wildcards.js';
 import { pythonUnionClasses } from './union-receiver.js';
 import {
@@ -56,14 +60,12 @@ import {
 import { applyPythonCaptureSideChannel } from './module-accessors.js';
 import { createPythonReceiverNamespaceResolver } from './module-accessor-resolution.js';
 
-const INDEXED_CONTAINERS = new Set([
-  ...SINGLE_ARG_CONTAINERS,
-  ...MAPPING_CONTAINERS,
-  'MutableSequence',
-  'deque',
-  'Deque',
-  'defaultdict',
-  'ChainMap',
+const STANDARD_CONTAINER_MODULES = new Set([
+  'builtins',
+  'typing',
+  'typing_extensions',
+  'collections',
+  'collections.abc',
 ]);
 
 /**
@@ -218,11 +220,31 @@ const pythonScopeResolver: ScopeResolver = {
   // resolving.
   elementTypeOf: pythonIndexedElement,
   indexValidationElementType: pythonNamedIndexValidation,
-  indexedTypeName(spelling) {
-    const open = spelling.indexOf('[');
-    if (open < 1) return;
-    const name = spelling.slice(0, open).trim();
-    return INDEXED_CONTAINERS.has(name) ? name : undefined;
+  indexedTypeName: pythonIndexedTypeName,
+  qualifiedTypeLookupSpelling(ref, scopes) {
+    // Keep the full workspace path, including the local module alias. Only
+    // an unambiguous external import can establish a standard container.
+    const name = ref.rawName;
+    const dot = name.lastIndexOf('.');
+    if (!scopes || dot < 1 || !ref.declaredSpelling?.includes('[')) return;
+    const leaf = name.slice(dot + 1);
+    if (!INDEXED_CONTAINERS.has(leaf)) return;
+    const claim = lookupNameClaim(ref.declaredAtScope, name.split('.', 1)[0], scopes, {
+      position: ref.lookupPosition,
+      purpose: 'type',
+    });
+    const edge = claim.imports[0];
+    if (
+      claim.claims.length !== 1 ||
+      claim.claims[0].kind !== 'import' ||
+      claim.imports.length !== 1 ||
+      edge.kind !== 'namespace' ||
+      edge.targetFile !== null ||
+      !edge.targetExportedName
+    )
+      return;
+    const module = edge.targetExportedName + name.slice(name.indexOf('.'), dot);
+    if (STANDARD_CONTAINER_MODULES.has(module)) return module + '.' + leaf;
   },
   subscriptMemberName: '__getitem__',
   // A class in another module cannot shadow a built-in by name alone.

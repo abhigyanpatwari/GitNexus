@@ -4,6 +4,8 @@ import { execFileSync } from 'node:child_process';
 import { compareCodeUnits } from '../compare.mjs';
 import {
   callableClassField,
+  callableFieldBody,
+  computedLiteralName,
   diagnosticKey,
   programDiagnostics,
   relative,
@@ -75,20 +77,8 @@ function declarationName(node, checker) {
   if (node.name) {
     const name = node.name;
     if (name.kind === SyntaxKind.ComputedPropertyName) {
-      let key = name.expression;
-      while (key.kind === SyntaxKind.ParenthesizedExpression) key = key.expression;
-      if (
-        checker &&
-        key.kind === SyntaxKind.PrefixUnaryExpression &&
-        key.operand.kind === SyntaxKind.NumericLiteral
-      )
-        return checker.getSymbolAtLocation(name)?.name;
-      if (
-        key.kind === SyntaxKind.StringLiteral ||
-        key.kind === SyntaxKind.NumericLiteral ||
-        key.kind === SyntaxKind.NoSubstitutionTemplateLiteral
-      )
-        return key.text;
+      const literal = computedLiteralName(name, checker);
+      if (literal !== undefined) return literal;
     }
     return name.text ?? name.getText();
   }
@@ -356,15 +346,18 @@ function reportProject(
         parameter.type !== undefined &&
         selected.getStart() >= parameter.type.getStart() &&
         selected.end <= parameter.type.end;
-      if (!parameterSignature) edge('CALLS', caller, selected, node);
-      if (callee.kind === SyntaxKind.PropertyAccessExpression) {
-        const member = symbolDeclaration(checker.getSymbolAtLocation(callee.name), project);
-        if (
-          member?.kind === SyntaxKind.ShorthandPropertyAssignment ||
-          member?.kind === SyntaxKind.PropertyAssignment
-        )
-          edge('CALLABLE_PROPERTIES', caller, member, node);
-      }
+      const property = callee.kind === SyntaxKind.PropertyAccessExpression;
+      const key = property ? callee.name : callee.argumentExpression;
+      const member = key && symbolDeclaration(checker.getSymbolAtLocation(key), project);
+      const body =
+        selected?.kind === SyntaxKind.FunctionType ? callableFieldBody(member) : undefined;
+      if (!parameterSignature) edge('CALLS', caller, body ?? selected, node);
+      if (
+        property &&
+        (member?.kind === SyntaxKind.ShorthandPropertyAssignment ||
+          member?.kind === SyntaxKind.PropertyAssignment)
+      )
+        edge('CALLABLE_PROPERTIES', caller, member, node);
       return selected;
     }
 

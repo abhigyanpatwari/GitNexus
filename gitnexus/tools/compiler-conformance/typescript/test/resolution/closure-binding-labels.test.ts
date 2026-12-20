@@ -1,4 +1,9 @@
-import { labelsFor, callTargetsFor, callEdgeIdsFor } from '../../../support/worker.js';
+import {
+  labelsFor,
+  callTargetsFor,
+  callEdgeIdsFor,
+  nodeIdsContaining,
+} from '../../../support/worker.js';
 import { describe, expect, it } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 describe('closure bindings emit a single Function node in every language', () => {
@@ -11,6 +16,22 @@ describe('closure bindings emit a single Function node in every language', () =>
   });
 });
 describe('the declaration route does not double-emit (#2693)', () => {
+  it.each(['form.ts', 'form.tsx'])(
+    '%s separates computed data and callable fields',
+    async (file) => {
+      const data = file.endsWith('.tsx') ? '<Button />' : 'load<number>()';
+      const source = `class Form {
+  ['title'] = ${data};
+  ['submit'] = (() => 1) as Handler;
+  [getKey()] = 2;
+}`;
+      expect(await nodeIdsContaining(file, source, ':Form.')).toEqual([
+        `Method:${file}:Form.submit`,
+        `Property:${file}:Form.title`,
+      ]);
+    },
+  );
+
   it('TypeScript: one CALLS edge for one call site', async () => {
     expect(
       await callEdgeIdsFor(
@@ -117,7 +138,8 @@ describe('a closure-valued class field as a call SOURCE', () => {
       {
         'box.ts': `function submit() {}
 class Box {
-  #send: (value: number) => void = (() => submit());
+  #send: (value: number) => void =
+    (() => submit());
   accept(xs: Box[]) { xs[0].#send(1); }
   reject(xs: Box[]) { xs[0].#send(1, 2); }
 }`,

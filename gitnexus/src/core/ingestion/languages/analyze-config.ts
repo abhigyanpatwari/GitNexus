@@ -28,6 +28,21 @@ export interface ResolutionInputReader {
   }>;
 }
 
+/** Snapshot the exact config the resolver consumed. Only the no-op probe
+ * loads it from disk, including when the previous load found nothing. */
+async function readSettings<T>(
+  root: string,
+  loaded: unknown,
+  load: (root: string) => T | Promise<T>,
+  settings: (config: NonNullable<T>) => Iterable<unknown>,
+) {
+  const config = loaded === undefined ? await load(root) : (loaded as T);
+  return {
+    configFiles: [],
+    settings: config === null || config === undefined ? [] : settings(config),
+  };
+}
+
 /** Load one snapshot per language family without initializing resolvers at CLI startup. */
 export const resolutionInputReaders: readonly ResolutionInputReader[] = [
   {
@@ -53,6 +68,38 @@ export const resolutionInputReaders: readonly ResolutionInputReader[] = [
     async read(root: string, loaded?: unknown) {
       const { readPhpResolutionInputs } = await import('./php/resolution-config-files.js');
       return readPhpResolutionInputs(root, loaded);
+    },
+  },
+  {
+    providers: [SupportedLanguages.Ruby],
+    async read(root, loaded) {
+      const { loadRubyResolutionConfig, rubyResolutionSettings } =
+        await import('./ruby/resolution-config.js');
+      return readSettings(root, loaded, loadRubyResolutionConfig, rubyResolutionSettings);
+    },
+  },
+  {
+    providers: [SupportedLanguages.Swift],
+    async read(root, loaded) {
+      const { loadSwiftWorkspaceConfig, swiftResolutionSettings } =
+        await import('./swift/workspace-config.js');
+      return readSettings(root, loaded, loadSwiftWorkspaceConfig, swiftResolutionSettings);
+    },
+  },
+  {
+    providers: [SupportedLanguages.CSharp],
+    async read(root, loaded) {
+      const { loadCsharpResolutionConfig, csharpResolutionSettings } =
+        await import('./csharp/resolution-config.js');
+      return readSettings(root, loaded, loadCsharpResolutionConfig, csharpResolutionSettings);
+    },
+  },
+  {
+    providers: [SupportedLanguages.Rust],
+    async read(root, loaded) {
+      const { loadRustManifestConfig, rustResolutionSettings } =
+        await import('./rust/cargo-targets.js');
+      return readSettings(root, loaded, loadRustManifestConfig, rustResolutionSettings);
     },
   },
 ];

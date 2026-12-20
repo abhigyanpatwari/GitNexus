@@ -1,22 +1,58 @@
 import path from 'node:path';
 import { SyntaxKind } from 'typescript/unstable/ast';
 
-// The compiler binds a call to the function expression. Publication identifies
-// its class member separately, without moving the selected signature's range.
+const fieldWrappers = new Set([
+  SyntaxKind.ParenthesizedExpression,
+  SyntaxKind.AsExpression,
+  SyntaxKind.TypeAssertionExpression,
+  SyntaxKind.SatisfiesExpression,
+  SyntaxKind.NonNullExpression,
+]);
+
+function isFunctionValue(node) {
+  return node?.kind === SyntaxKind.ArrowFunction || node?.kind === SyntaxKind.FunctionExpression;
+}
+
+// A call in a field initializer belongs to the containing class member.
 export function callableClassField(node) {
-  if (node.kind !== SyntaxKind.ArrowFunction && node.kind !== SyntaxKind.FunctionExpression) return;
+  if (!isFunctionValue(node)) return;
   let value = node;
-  while (
-    [
-      SyntaxKind.ParenthesizedExpression,
-      SyntaxKind.AsExpression,
-      SyntaxKind.SatisfiesExpression,
-      SyntaxKind.NonNullExpression,
-    ].includes(value.parent?.kind)
-  )
-    value = value.parent;
+  while (fieldWrappers.has(value.parent?.kind)) value = value.parent;
   const field = value.parent;
   if (field?.kind === SyntaxKind.PropertyDeclaration && field.initializer === value) return field;
+}
+
+// A written function type can supply the signature. Only a checker-selected
+// class field with its own function initializer supplies an executable target.
+export function callableFieldBody(field) {
+  if (field?.kind !== SyntaxKind.PropertyDeclaration) return;
+  let value = field.initializer;
+  while (fieldWrappers.has(value?.kind)) value = value.expression;
+  if (isFunctionValue(value)) return value;
+}
+
+// A computed declaration and an element access use the same property key.
+// Keep arbitrary expressions distinct from string and number literals.
+export function computedLiteralName(node, checker) {
+  let key = node.argumentExpression ?? node.expression;
+  while (key.kind === SyntaxKind.ParenthesizedExpression) key = key.expression;
+  if (
+    key.kind === SyntaxKind.PrefixUnaryExpression &&
+    key.operand.kind === SyntaxKind.NumericLiteral
+  ) {
+    // The checker names a declaration, but can leave this[-1] without
+    // a symbol. Numeric literal text already has a normalized radix.
+    if (node.kind === SyntaxKind.ComputedPropertyName)
+      return checker?.getSymbolAtLocation(node)?.name;
+    if (key.operator === SyntaxKind.MinusToken) return String(-Number(key.operand.text));
+    if (key.operator === SyntaxKind.PlusToken) return key.operand.text;
+  }
+  if (
+    key.kind === SyntaxKind.NumericLiteral ||
+    key.kind === SyntaxKind.StringLiteral ||
+    key.kind === SyntaxKind.NoSubstitutionTemplateLiteral
+  )
+    return key.text;
 }
 
 export function relative(root, source) {

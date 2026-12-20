@@ -17,6 +17,10 @@ import {
 } from '../../src/core/incremental/resolution-inputs.js';
 import { loadTsconfigIndex } from '../../src/core/ingestion/languages/typescript/tsconfig.js';
 import { loadNuxtAutoImports } from '../../src/core/ingestion/languages/typescript/nuxt-auto-imports.js';
+import { loadRubyResolutionConfig } from '../../src/core/ingestion/languages/ruby/resolution-config.js';
+import { loadSwiftWorkspaceConfig } from '../../src/core/ingestion/languages/swift/workspace-config.js';
+import { loadCsharpResolutionConfig } from '../../src/core/ingestion/languages/csharp/resolution-config.js';
+import { loadRustResolutionConfig } from '../../src/core/ingestion/languages/rust/cargo-targets.js';
 
 beforeEach(() => {
   vi.stubEnv('GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY', undefined);
@@ -144,6 +148,9 @@ describe('incremental resolution groups', () => {
       ['Gemfile.lock', ['lib/main.rb']],
       ['gems/example.gemspec', ['lib/main.rb']],
       ['nested/Package.swift', ['Sources/App/Main.swift']],
+      ['nested/Package@swift-6.swift', ['Sources/App/Main.swift']],
+      ['Package@swift-6.4.swift', ['Sources/App/Main.swift']],
+      ['nested\\Package@swift-6.4.1.swift', ['Sources/App/Main.swift']],
       ['App.xcodeproj/project.pbxproj', ['Sources/App/Main.swift']],
       ['app/App.csproj', ['app/Client.cs']],
       ['app\\Directory.Build.props', ['app/Client.cs']],
@@ -164,6 +171,15 @@ describe('incremental resolution groups', () => {
       ...VITE_CONFIG_FILES.map((name): [string, string[]] => [`packages/ui/${name}`, jsFamily]),
     ])('makes every file of the reading providers a candidate when %s changes', (config, files) => {
       expect(collectResolutionGroupFiles([config], repo)).toEqual(new Set(files));
+    });
+
+    it('rechecks extensionless consumers for both tracked and ignored manifest edits', () => {
+      const sources = ['lib/main.rb', 'tools/Rakefile', 'Gemfile', 'main.cpp'];
+      const expected = new Set(sources.slice(0, 3));
+      expect(collectResolutionGroupFiles(['Gemfile'], sources)).toEqual(expected);
+      expect(collectResolutionConfigReadFiles([], sources, new Map(), new Set(['ruby']))).toEqual(
+        expected,
+      );
     });
 
     it('only matches a database at the direct build locations the C-family loader probes', () => {
@@ -282,6 +298,74 @@ describe('incremental resolution groups', () => {
     ];
     const readsOf = async (root: string, changed: string[]): Promise<string[]> =>
       listed(await collectResolutionConfigReads(root, changed));
+
+    it('uses recorded providers instead of guessing the owner of ambiguous headers', async () => {
+      const files = ['Foo.m', 'Foo.h'];
+      const root = await makeRepo({ 'compile_flags.txt': '-Iinc\n' });
+      const indexed = createResolutionInputTracker(root);
+      await indexed.onResolutionConfig(SupportedLanguages.ObjectiveC, undefined);
+      const observed = await captureResolutionInputs(root, files, indexed.digests, [
+        ...indexed.providers,
+      ]);
+      expect(observed.changed.size).toBe(0);
+      // Legacy indexes have no provider inventory and must still discover settings.
+      expect((await captureResolutionInputs(root, files)).changed).toContain(
+        SupportedLanguages.CPlusPlus,
+      );
+    });
+
+    it.each([
+      {
+        language: SupportedLanguages.Ruby,
+        source: 'Rakefile',
+        manifest: 'Gemfile',
+        before: 'gem "client", path: "./libA"',
+        after: 'gem "client", path: "./libB"',
+        load: loadRubyResolutionConfig,
+      },
+      {
+        language: SupportedLanguages.Swift,
+        source: 'main.swift',
+        manifest: 'Package.swift',
+        before: 'let package = Package(name: "Pkg", targets: [.target(name: "Lib", path: "libA")])',
+        after: 'let package = Package(name: "Pkg", targets: [.target(name: "Lib", path: "libB")])',
+        load: loadSwiftWorkspaceConfig,
+      },
+      {
+        language: SupportedLanguages.CSharp,
+        source: 'App.cs',
+        manifest: 'App.csproj',
+        before:
+          '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Remove="A.cs"/></ItemGroup></Project>',
+        after:
+          '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Remove="B.cs"/></ItemGroup></Project>',
+        load: loadCsharpResolutionConfig,
+      },
+      {
+        language: SupportedLanguages.Rust,
+        source: 'src/lib.rs',
+        manifest: 'Cargo.toml',
+        before: '[package]\nname = "pkg"\nversion = "1.0.0"\nedition = "2015"\n',
+        after: '[package]\nname = "pkg"\nversion = "1.0.0"\nedition = "2021"\n',
+        load: loadRustResolutionConfig,
+      },
+    ])(
+      'detects an unscanned $manifest edit using the settings consumed by the resolver',
+      async ({ language, source, manifest, before, after, load }) => {
+        const root = await makeRepo({ [source]: '', [manifest]: before });
+        const files = [source];
+        const first = await captureResolutionInputs(root, files);
+        expect(first.changed).toEqual(new Set([language]));
+        const loaded = await load(root);
+        await fs.writeFile(path.join(root, manifest), after);
+        const indexed = createResolutionInputTracker(root, first.digests);
+        await indexed.onResolutionConfig(language, loaded);
+        expect(indexed.digests).toEqual(first.digests);
+        const next = await captureResolutionInputs(root, files, indexed.digests);
+        expect(next.changed).toEqual(new Set([language]));
+        expect((await captureResolutionInputs(root, files, next.digests)).changed.size).toBe(0);
+      },
+    );
 
     it('detects reordered include paths in a build tree outside the source inventory', async () => {
       const database = 'build/compile_commands.json';

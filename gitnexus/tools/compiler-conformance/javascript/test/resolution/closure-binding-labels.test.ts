@@ -1,7 +1,21 @@
 import { describe, it, expect } from '../../../support/fixtures.js';
-import { callTargetsFor, callEdgeIdsFor } from '../../../support/worker.js';
+import { callTargetsFor, callEdgeIdsFor, nodeIdsContaining } from '../../../support/worker.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 describe('closure bindings resolve in the remaining languages (#2693)', () => {
+  it('keeps literal data fields separate from callable fields', async () => {
+    const source = `class Form {
+  [1] = 2;
+  ["title"] = load();
+  ["submit"] = () => save();
+  [getKey()] = 3;
+}`;
+    expect(await nodeIdsContaining('form.js', source, ':Form.')).toEqual([
+      'Method:form.js:Form.submit',
+      'Property:form.js:Form.1',
+      'Property:form.js:Form.title',
+    ]);
+  });
+
   it('keeps a generator and a parenthesized arrow as both call sources and targets', async () => {
     await assertCachedCalls(
       {

@@ -538,6 +538,8 @@ function matchesRustIndexKey(key: Key | undefined, args: readonly string[], actu
   // An unsuffixed literal can still infer a different integer type.
   if (!key) return actual === '<integer>' ? undefined : false;
   const expected = key.parameter === undefined ? key.name : args[key.parameter];
+  if (actual.startsWith('<parameter>.'))
+    return key.parameter !== undefined && expected === actual.slice('<parameter>.'.length);
   return expected === actual || (actual === '<integer>' && integer.test(expected));
 }
 
@@ -581,10 +583,13 @@ export function declaredRustIndexOutput(
   if (!host || (host.kind !== 'Module' && host.kind !== 'Namespace')) return null;
   const prefix =
     host.kind === 'Module' ? '' : modulePrefix(host.range.startLine, host.range.startCol);
-  if (!nominalDefinition(owner, ctx, prefix)) return null;
+  const nominal = nominalDefinition(owner, ctx, prefix);
+  if (!nominal) return null;
   const file = registered.get(ctx.indexes.scopeTree)?.files.get(owner.filePath);
   const args = typeApplicationArguments(written);
-  const impls = file?.indexByOwner?.get(prefix + name);
+  // A use declaration can rename the type. The registered key includes
+  // its declaring module and original name, never the caller's local alias.
+  const impls = file?.indexByOwner?.get(nominal.name);
   if (!file || !args || !impls) return null;
   const output = selectRustIndex(impls, args, actual);
   if (!output || !standardTraitAtImpl(output.root, host.id, file, ctx)) return null;
@@ -598,9 +603,10 @@ function soleIndexKey(written: string, via: Route): string | undefined {
     name = /^(\w+)\s*(?:<|$)/.exec(written)?.[1];
   if (!name || !ctx) return;
   const data = registered.get(ctx.indexes.scopeTree);
-  if (data?.opaque !== false || !data.impls.has(name)) return;
-  if (!visibleNominal(name, via) || !importedRustIndex(via)) return;
-  const implementations = data.impls.get(name) ?? [];
+  if (data?.opaque !== false || !data.impls.size || !importedRustIndex(via)) return;
+  const owner = visibleNominal(name, via);
+  if (!owner) return;
+  const implementations = data.impls.get(owner.name) ?? [];
   if (implementations.some((i) => i.trait !== 'Index')) return;
   const candidates = implementations.filter((i) => i.trait === 'Index');
   const key = candidates.length === 1 && candidates[0].key;

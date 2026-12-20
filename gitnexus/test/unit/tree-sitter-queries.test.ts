@@ -2,6 +2,10 @@ import { describe, it, expect } from 'vitest';
 import Parser from 'tree-sitter';
 import Cpp from 'tree-sitter-cpp';
 import { cppProvider } from '../../src/core/ingestion/languages/c-cpp.js';
+import {
+  javascriptProvider,
+  typescriptProvider,
+} from '../../src/core/ingestion/languages/typescript.js';
 import { definitionCaptureMap } from '../../src/core/ingestion/utils/ast-helpers.js';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
@@ -44,6 +48,31 @@ function capturedDefinitionFunctionNames(
 }
 
 describe('tree-sitter queries', () => {
+  it.each([
+    ['form.js', JavaScript, javascriptProvider, 'load()', '() => save()'],
+    ['form.ts', TypeScript.typescript, typescriptProvider, 'load<T>()', '<Handler>(() => save())'],
+    ['form.tsx', TypeScript.tsx, typescriptProvider, '<Button />', '(() => save()) as Handler'],
+  ] as const)(
+    'only names callable fields as methods in %s',
+    (file, grammar, provider, value, fn) => {
+      const parser = new Parser();
+      parser.setLanguage(grammar);
+      // Identifier names use the generic extractor. Literal names use the provider.
+      const source = `class Form { ['data'] = ${value}; ['submit'] = ${fn}; }`;
+      const root = parser.parse(source).rootNode;
+      expect(root.hasError).toBe(false);
+      const fields = root.namedChild(0)?.childForFieldName('body')?.namedChildren ?? [];
+      expect(
+        fields.map((field) => provider.methodExtractor?.extractFunctionName?.(field, file)),
+      ).toEqual([null, { funcName: 'submit', label: 'Method' }]);
+      const methods = new Parser.Query(grammar, provider.treeSitterQueries)
+        .matches(root)
+        .filter((m) => m.captures.some((c) => c.name === 'definition.method'))
+        .map((m) => m.captures.find((c) => c.name === 'name')?.node.text);
+      expect(methods).toEqual(["['submit']"]);
+    },
+  );
+
   describe('TypeScript queries', () => {
     it('captures class declarations', () => {
       expect(TYPESCRIPT_QUERIES).toContain('class_declaration');

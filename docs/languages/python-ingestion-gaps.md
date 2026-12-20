@@ -74,6 +74,15 @@ compares local and imported `list` classes with `builtins.list` and `typing.List
 under CPython (#4461). It also checks a local `OrderedDict` and a subclass
 that inherits its indexer. For a workspace class, indexing uses the return
 annotation of an applicable `__getitem__` in its declaration scope.
+The [qualified imports](../../gitnexus/test/fixtures/compiler-conformance/python-shadowed-list/qualified.py)
+cover `module.list[User]` and module aliases. For `Box[User]`, the local,
+imported and module-qualified forms all return `Address` through
+`Box.__getitem__`. External imports of `builtins` and `typing` keep
+their standard interpretation under an alias.
+The [indexed receiver tests](../../gitnexus/tools/compiler-conformance/python/product/indexed-receivers.ts)
+check that a missing class or a class without an indexer gives no evidence
+of a call on `User`.
+
 The [descriptor fixture](../../gitnexus/test/fixtures/compiler-conformance/python-shadowed-list/descriptors.py)
 checks the key alone for a static method and the bound class plus key for
 a class method. CPython raises `TypeError` for a static method requiring

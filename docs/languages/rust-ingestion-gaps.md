@@ -45,6 +45,12 @@ compares `xs[0].save()` with rustc for a local `Vec<User>` and for
 `std::vec::Vec<User>` (#4461). The local type's `Index::Output` is `Address`
 even when the caller imports only `User` and `Vec`. The resolver requires an
 unconditional implementation alongside the type and one provable key match.
+The [renamed import](../../gitnexus/test/fixtures/compiler-conformance/rust-shadowed-vec/src/renamed.rs)
+also verifies that `Store as Vec` uses the implementation for `Store` when
+the same module declares an unrelated `Vec`.
+For a local `HashMap<K, V>` implementing `Index<K>`, a key of type `K`
+selects `V`. The [declared key tests](../../gitnexus/tools/compiler-conformance/rust/product/declared-index-keys.ts)
+also check that an unrelated type parameter `L` leaves the call unresolved.
 An unsupported output such as `[T]` for a different key no longer blocks
 that match. The [key fixture](../../gitnexus/test/fixtures/compiler-conformance/rust-shadowed-vec/src/keys.rs)
 checks that `0usize` and `0i32` select different `Index` implementations
@@ -61,7 +67,8 @@ The prelude remains visible outside.
 The [manifest tests](../../gitnexus/tools/compiler-conformance/rust/test/resolution/incremental-resolution-config.test.ts) compare incremental
 and fresh graphs after changing only `Cargo.toml` (#4686). A renamed dependency,
 path change, workspace dependency or library path can redirect a call in an
-unchanged source file. The [callable tests](../../gitnexus/tools/compiler-conformance/rust/test/resolution/callable-value-flow.test.ts) also check that a unit enum
+unchanged source file. The renamed dependency case also covers an ignored
+manifest with no new commit (#4544). The [callable tests](../../gitnexus/tools/compiler-conformance/rust/test/resolution/callable-value-flow.test.ts) also check that a unit enum
 variant cannot supply a function target.
 
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/rust/).

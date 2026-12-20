@@ -67,8 +67,10 @@ Sources: [receiver baseline](../../gitnexus/bench/receiver-resolution/BASELINE.m
 Run `npm run test:conformance:swift` from a built `gitnexus/` checkout.
 
 The [configuration tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/incremental-resolution-config.test.ts)
-move a library target in `Package.swift`. The unchanged client imports the
-new target directory after an ordinary analysis, matching a fresh index (#4544).
+move a library target in a tracked or Git-ignored `Package.swift`. When
+`Package@swift-6.4.swift` overrides the base manifest, editing only the
+versioned file also redirects the unchanged client's import. Each case
+compares an ordinary analysis with a fresh index (#4544).
 
 The [result-context fixture](../../gitnexus/test/fixtures/compiler-conformance/swift-result-context/)
 checks helpers on a concrete enum and a test suite across files (#3426).
@@ -81,6 +83,16 @@ Nested calls, generic substitutions and unproven aliases can still leave a tie. 
 [implicit call tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-top-level-overloads.test.ts)
 place an unrelated overload before the pair to check that registration
 order cannot hide a result-only tie.
+
+The [visibility fixture](../../gitnexus/test/fixtures/compiler-conformance/swift-return-visibility/)
+checks that the declaring type and its extensions in the same file can call
+a private method. A free function or unrelated type in that file can only
+select an accessible overload. If both a base result and a subclass
+result can satisfy the context, the call can remain ambiguous.
+Explicit returns preserve the expected result
+inside conditions, loops and switch cases. Closures and nested functions
+have their own result contexts.
+
 When input lists differ, literal arguments can exclude incompatible
 standard scalar parameters. Unknown arguments, shadowed types, added
 conformances and competing literal conversions can leave several input
@@ -94,8 +106,10 @@ lacks the argument types to distinguish an inherited `String` parameter from
 a local `Any`. When the labels and parameter types match, the override wins.
 
 For [member calls with matching labels and arity](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-overload-argument-types.test.ts),
-written argument types can identify one visible overload (#4688). An inherited
-method with different labels does not compete. Multiple visible owners with
+written argument types can identify one visible overload (#4688). A nested
+type can call its enclosing type's private overload. In the same file, an
+unrelated type can only call the accessible overload taking the protocol.
+An inherited method with different labels does not compete. Multiple visible owners with
 matching labels or ambiguous type names can still prevent selection.
 The [top-level overload tests](../../gitnexus/tools/compiler-conformance/swift/test/resolution/swift-top-level-overloads.test.ts)
 distinguish uppercase functions under `#if` from initializers and check argument

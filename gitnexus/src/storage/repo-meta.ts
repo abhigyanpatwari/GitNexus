@@ -475,6 +475,8 @@ export interface RepoMeta {
   /** Effective resolver settings outside the source scan, hashed by language.
    * Older indexes recheck affected consumers on the first observed config. */
   resolutionInputDigests?: Record<string, string>;
+  /** Providers that ran, including those without settings. Absent on older indexes. */
+  resolutionInputProviders?: readonly string[];
   /**
    * Digest of the graph rows the index holds for each file, recorded only for
    * repositories with an incremental resolution group. A group member whose

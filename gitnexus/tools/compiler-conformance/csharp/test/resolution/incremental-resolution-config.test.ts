@@ -1,5 +1,9 @@
 import { it } from '../../../support/fixtures.js';
-import { checkConfigChanges, type ConfigCase } from '../../../support/incremental.js';
+import {
+  checkConfigChanges,
+  withIgnoredConfig,
+  type ConfigCase,
+} from '../../../support/incremental.js';
 
 const project = (reference = '') => `<Project Sdk="Microsoft.NET.Sdk">
 <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
@@ -14,7 +18,7 @@ const ticket = (ns: string) =>
   `namespace ${ns} { public class Ticket { public Ticket(int id) {} } }\n`;
 
 const cases: ConfigCase[] = [
-  {
+  ...withIgnoredConfig({
     name: 'aliased ProjectReference',
     files: {
       'Legacy/Legacy.csproj': project(),
@@ -29,7 +33,7 @@ const cases: ConfigCase[] = [
     caller: 'Method:App/Main.cs:Client.Activate#0',
     before: ['Constructor:Legacy/Ticket.cs:Ticket.Ticket#1'],
     after: ['Constructor:Modern/Ticket.cs:Ticket.Ticket#1'],
-  },
+  }),
   {
     name: 'Directory.Build.props removes a global using',
     files: {

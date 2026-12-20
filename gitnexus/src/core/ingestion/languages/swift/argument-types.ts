@@ -614,6 +614,28 @@ function declarationOf(
   ];
 }
 
+/** File access alone cannot expose an explicitly private method. Methods
+ * declared in same-file extensions carry the extended type's owner ID. */
+export function swiftPrivateMemberVisible(
+  caller: Scope,
+  candidate: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+): boolean {
+  const owner = candidate.ownerId;
+  if (!owner) return true;
+  const index = typeIndexes.get(indexes);
+  if (!index || !declarationOf(index, candidate)?.private) return true;
+  if (caller.filePath !== candidate.filePath) return false;
+  for (
+    let scope: Scope | undefined = caller;
+    scope;
+    scope = indexes.scopeTree.getParent(scope.id)
+  ) {
+    if (scope.ownedDefs.some((def) => def.nodeId === owner || def.ownerId === owner)) return true;
+  }
+  return false;
+}
+
 /** A method Swift ranks by its parameter types alone, in a concrete, non-generic type. */
 function rankedByTypes(
   index: SwiftTypeIndex,
@@ -808,6 +830,9 @@ export function selectSwiftOverloadByResult(
       !declaration ||
       declaration.opaque ||
       !stableResult(index, declaration.result) ||
+      // A subclass result can satisfy the same context. Swift can keep
+      // both overloads viable even when one spells the expected base.
+      supertypesOf(index, declaration.result).has(context.type) ||
       !sameResultOverloadShape(first, declaration) ||
       def.ownerId !== inputs[0].ownerId ||
       declaration.types.length !== labels.length ||
@@ -854,6 +879,7 @@ function hasOwnNode(
 }
 
 interface SwiftOverloadSet {
+  /** Label and access checks, including private visibility, already ran at lookup. */
   readonly candidates: readonly SymbolDefinition[];
   readonly declared: readonly SymbolDefinition[];
   readonly inaccessible: readonly SymbolDefinition[];
@@ -861,7 +887,7 @@ interface SwiftOverloadSet {
 
 /** All declarations must be accounted for and only parameter types can affect ranking. */
 function comparableDeclarations(
-  { index, call, file, site }: CallContext,
+  { index, call, site }: CallContext,
   { candidates, declared, inaccessible }: SwiftOverloadSet,
   receiver: KnownType & { readonly isType: boolean },
 ): SwiftDeclarationFact[] | undefined {
@@ -878,16 +904,12 @@ function comparableDeclarations(
     methodOwner === undefined ||
     !isStableSpelling(index, first.result) ||
     ranked.some(
-      (declaration, i) =>
+      (declaration) =>
         declaration.owner !== methodOwner ||
         declaration.result !== first.result ||
         (declaration.isStatic === true) !== receiver.isType ||
         declaration.mutating !== first.mutating ||
-        declaration.throws !== first.throws ||
-        // Only the owner's body and its extensions in that file see a
-        // `private` member.
-        (declaration.private === true &&
-          (candidates[i]?.filePath !== file || call.in !== methodOwner)),
+        declaration.throws !== first.throws,
     )
   )
     return undefined;
@@ -948,9 +970,8 @@ function comparableArguments(
  * declines when they could decide the call: generic, `async`, attributed or
  * protocol candidates; static, mutating, throwing or result differences;
  * failable initializers; and candidates in `#if` groups. It declines where
- * Swift may see other candidates: a `private` candidate called from outside
- * its type's body and that type's extensions in its file; an instance
- * method of the name on a type-name receiver, which can name it curried
+ * Swift may see other candidates, including an instance method of the
+ * name on a type-name receiver, which can name it curried
  * (`T.f(t)`); a member of the name other than the owner's own methods, on the
  * receiver's type, any type between it and the owner, a supertype or a
  * protocol; a member value whose name another member in that lookup shares,

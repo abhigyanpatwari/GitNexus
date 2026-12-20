@@ -47,9 +47,12 @@ initializer such as `title = load()` runs on the class.
 
 The [compiler fixture](../../gitnexus/test/fixtures/compiler-conformance/typescript-callable-fields/)
 checks both directions of the call graph for a computed field with
-`satisfies`, a private function expression and two classes with a
-same-named field. The compiler's selected signature supplies the binding
-position. The owning class and field name identify the published method.
+`satisfies`, a private function expression, an angle-bracket assertion
+and two classes with a same-named field. When a type alias supplies the
+signature, the checker-selected field initializer identifies the callable
+body. The owning class and field name identify the published method.
+The [parser tests](../../gitnexus/test/unit/tree-sitter-queries.test.ts)
+check that an ordinary generic call or a JSX element stays a data initializer.
 
 Run `npm run test:conformance:typescript` from a built `gitnexus/` checkout.
 

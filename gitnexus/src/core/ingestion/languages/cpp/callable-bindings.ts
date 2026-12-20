@@ -177,6 +177,7 @@ function callableParameters(def: SymbolDefinition, types: readonly string[]) {
   const template = def.templateConstraints as CppConstraintPayload | undefined;
   if (
     !template?.templateParams?.length ||
+    template.parameterListTokens ||
     template.expr?.kind !== 'unknown' ||
     template.paramUnwraps ||
     template.emptyPackNeedsSelection !== undefined ||

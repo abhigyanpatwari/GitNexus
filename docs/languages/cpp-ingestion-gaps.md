@@ -58,6 +58,10 @@ may leave the receiver unresolved.
 The [operand tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/collection-index-operands.test.ts)
 also check member reads and `using std::vector`.
 
+The [subscript qualifier fixture](../../gitnexus/test/fixtures/compiler-conformance/cpp-subscript-qualifiers/)
+distinguishes a mutable container of `const User` from a const container of
+`User`. The object's own qualifiers determine which `operator[]` applies.
+
 The [function pointer tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/callable-value-flow.test.ts) use a written signature to select an overload
 and leave untyped overload sets unresolved. The [C++20 tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-trailing-requires.test.ts)
 keep declarations with different trailing `requires` clauses distinct (#4691).
@@ -85,10 +89,15 @@ returning pointers or references.
 The [Clang fixture](../../gitnexus/test/fixtures/compiler-conformance/cpp-constraint-order/)
 checks the conservative ordering rule from #1897 for free functions,
 argument-dependent lookup, qualified calls and member templates. For otherwise equivalent
-parameter shapes, one combination of named concepts must strictly imply
+parameter shapes, an extra qualified or externally defined concept needs
+evidence of satisfaction before it can break a tie. One combination of named concepts must strictly imply
 every alternative. The [ordering tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-constrained-overloads.test.ts)
-cover conjunction, disjunction and incomparable candidates. The Clang fixture
-also checks a named concept ending in `_v` with signed integer spellings.
+cover conjunction, disjunction and incomparable candidates. They also check
+that a member overload with an unproven extra concept cannot win.
+Templates with non-type parameters keep their parameter list in the
+declaration identity. For example, `int N` and `long N` distinguish two
+overloads even when both also take a type parameter. The Clang fixture
+checks a named concept ending in `_v` with signed integer spellings.
 Templates with the same plain trailing type pack can compare constraints on
 the fixed arguments, even if the pack is empty or heterogeneous. Constraints
 on pack elements and fold expressions still require substitution.

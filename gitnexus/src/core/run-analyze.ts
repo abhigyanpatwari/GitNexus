@@ -3199,6 +3199,7 @@ async function runFullAnalysisInner(
             repoPath,
             Object.keys(existingMeta.fileHashes ?? {}),
             existingMeta.resolutionInputDigests,
+            existingMeta.resolutionInputProviders,
           )
         ).changed.size === 0
       ) {
@@ -6252,6 +6253,7 @@ async function runFullAnalysisInner(
       // Embedding sync also needs snapshot identity for non-git checkouts.
       // Incremental DB eligibility still independently requires repoHasGit.
       fileHashes: newFileHashesRecord,
+      resolutionInputProviders: [...resolutionInputs.providers],
       ...(Object.keys(resolutionInputs.digests).length
         ? { resolutionInputDigests: resolutionInputs.digests }
         : {}),

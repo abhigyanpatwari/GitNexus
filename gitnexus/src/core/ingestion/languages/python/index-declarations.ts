@@ -3,6 +3,23 @@ import type { IndexOperand, ParsedFile, ScopeTree, SymbolDefinition } from 'gitn
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { MAPPING_CONTAINERS, SINGLE_ARG_CONTAINERS } from './interpret.js';
+
+export const INDEXED_CONTAINERS: ReadonlySet<string> = new Set([
+  ...SINGLE_ARG_CONTAINERS,
+  ...MAPPING_CONTAINERS,
+  'MutableSequence',
+  'deque',
+  'Deque',
+  'defaultdict',
+  'ChainMap',
+]);
+
+/** Any applied class can define __getitem__. Look it up before reading type arguments. */
+export function pythonIndexedTypeName(spelling: string): string | undefined {
+  const open = spelling.indexOf('[');
+  if (open > 0) return spelling.slice(0, open).trim() || undefined;
+}
 
 const LITERAL_MEMBER_VALUES = new Set(['integer', 'string', 'true', 'false']);
 
@@ -215,6 +232,9 @@ export function pythonIndexedElement(
   container: string,
   via: ElementAccessRoute,
 ): string | undefined {
+  // Without a declaration, only known containers have a positional element type.
+  const name = pythonIndexedTypeName(container);
+  if (name && !INDEXED_CONTAINERS.has(name.slice(name.lastIndexOf('.') + 1))) return;
   if (via.kind === 'index' && via.operand?.value === sequenceSliceOperand) {
     if (via.selectedMember) via.markMemberlessElement?.();
     return container;

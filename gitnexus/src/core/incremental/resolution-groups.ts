@@ -98,10 +98,14 @@ export function collectResolutionGroupFiles(
   return affected;
 }
 
-function affectsDispatchBudget(filePath: string): boolean {
+function sourceProviderId(filePath: string): string | null {
   // Context files and extensionless sources can be recognized by the
   // language registry even when a provider does not own the extension.
-  return getProviderForFile(filePath) !== null || getLanguageFromFilename(filePath) !== null;
+  return getProviderForFile(filePath)?.id ?? getLanguageFromFilename(filePath);
+}
+
+function affectsDispatchBudget(filePath: string): boolean {
+  return sourceProviderId(filePath) !== null;
 }
 
 /** The provider and group a file belongs to, as one key; undefined outside every group. */
@@ -125,9 +129,9 @@ function isAffectedFile(
   changedGroups: ReadonlySet<string>,
   configChanged: ReadonlySet<string>,
 ): boolean {
-  const provider = getProviderForFile(filePath);
-  if (!provider) return false;
-  if (configChanged.has(provider.id)) return true;
+  const id = sourceProviderId(filePath);
+  if (!id) return false;
+  if (configChanged.has(id)) return true;
   const key = resolutionGroupKey(filePath);
   return key !== undefined && changedGroups.has(key);
 }
@@ -150,8 +154,8 @@ export function collectResolutionConfigReadFiles(
   const affected = new Set<string>();
   if (!providerIds.size) return affected;
   for (const file of currentFiles) {
-    const provider = getProviderForFile(file);
-    if (provider && providerIds.has(provider.id)) affected.add(file);
+    const id = sourceProviderId(file);
+    if (id && providerIds.has(id)) affected.add(file);
   }
   return affected;
 }

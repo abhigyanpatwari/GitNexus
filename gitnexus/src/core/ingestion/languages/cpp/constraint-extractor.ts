@@ -68,6 +68,8 @@ export interface CppConstraintPayload {
   /** Ordered template parameter names (type-params only — non-type defaults
    *  carrying enable_if predicates are folded into `expr`). */
   readonly templateParams: readonly string[];
+  /** A type-only parameter list loses the type and position of non-type slots. */
+  readonly parameterListTokens?: readonly string[];
   /**
    * Mapping from each uniquely-deducible template parameter name to the
    * call-site argument index where its deduced type lives. Parameters with
@@ -202,8 +204,8 @@ function deducedPackSource(
  * template_declaration of the class OR of the method, whichever
  * directly precedes the function definition.
  *
- * Returns `undefined` when the template_declaration declares no
- * constraints worth tracking (no enable_if default, no requires clause).
+ * Returns `undefined` when the template declaration supplies neither
+ * parameter identity nor constraints.
  * Returns a payload whose `expr.kind === 'unknown'` when constraints are
  * present but the extractor cannot model them — monotonicity guarantees
  * the filter keeps the candidate in that case.
@@ -215,7 +217,8 @@ export function extractCppTemplateConstraints(
   const paramList = childOfType(templateDecl, 'template_parameter_list');
   if (paramList === null) return undefined;
 
-  const { templateParams, exprs, typeParamsOnly } = templateParameterConstraints(paramList);
+  const { templateParams, exprs, typeParamsOnly, parameterListTokens } =
+    templateParameterConstraints(paramList, funcDeclarator);
 
   // F4 — C++20 leading `requires` clause. Tree-sitter-cpp exposes it as a
   // `requires_clause` child of `template_declaration` (sibling of the
@@ -230,20 +233,23 @@ export function extractCppTemplateConstraints(
   const trailingNode = funcDeclarator && childOfType(funcDeclarator, 'requires_clause');
   const trailing = trailingClauseField(trailingNode);
 
-  if (templateParams.length === 0 && exprs.length === 0 && trailing.trailingClause === undefined) {
+  if (
+    !parameterListTokens &&
+    templateParams.length === 0 &&
+    exprs.length === 0 &&
+    trailing.trailingClause === undefined
+  ) {
     return undefined;
   }
 
   const { paramArgIndex, paramUnwraps } = buildParamDeductions(templateParams, funcDeclarator);
-  const deductions = Object.keys(paramUnwraps).length
-    ? { paramArgIndex, paramUnwraps }
-    : { paramArgIndex };
+  const deductions = {
+    paramArgIndex,
+    ...(Object.keys(paramUnwraps).length && { paramUnwraps }),
+    ...(parameterListTokens && { parameterListTokens }),
+  };
   const expr: ConstraintExpr =
-    exprs.length === 0
-      ? { kind: 'unknown' }
-      : exprs.length === 1
-        ? exprs[0]
-        : { kind: 'and', children: exprs };
+    exprs.length > 1 ? { kind: 'and', children: exprs } : (exprs[0] ?? { kind: 'unknown' });
 
   const clauses = trailing.trailingClause ? [...exprs, trailing.trailingClause] : exprs;
   const parameters = funcDeclarator?.childForFieldName('parameters');
@@ -333,10 +339,38 @@ function recordTypeParameter(param: SyntaxNode, names: string[], exprs: Constrai
     exprs.push({ kind: 'unknown', defaultType: tokens });
 }
 
-function templateParameterConstraints(paramList: SyntaxNode) {
+/** A plain member can see its class template's parameters. Only a function
+ * template uses its own parameter list to distinguish overloads. */
+function functionTemplateTokens(parameters: SyntaxNode, fn: SyntaxNode | null) {
+  const declaration = parameters.parent;
+  if (
+    !fn ||
+    !declaration?.namedChildren.some(
+      (child) => child.type === 'declaration' || child.type === 'function_definition',
+    )
+  )
+    return;
+
+  // In an out-of-class definition each templated owner consumes a template
+  // header. Fixed<N>::select<M> needs another header beyond Fixed's.
+  let outer = declaration.parent;
+  for (
+    let name = fn.childForFieldName('declarator');
+    name?.type === 'qualified_identifier';
+    name = name.childForFieldName('name')
+  ) {
+    if (name.childForFieldName('scope')?.type !== 'template_type') continue;
+    if (outer?.type !== 'template_declaration') return;
+    outer = outer.parent;
+  }
+  return trailingClauseTokens(parameters);
+}
+
+function templateParameterConstraints(paramList: SyntaxNode, fn: SyntaxNode | null) {
   const templateParams: string[] = [];
   const exprs: ConstraintExpr[] = [];
   let typeParamsOnly = true;
+  let hasNonType = false;
 
   for (let i = 0; i < paramList.namedChildCount; i++) {
     const param = paramList.namedChild(i);
@@ -349,6 +383,7 @@ function templateParameterConstraints(paramList: SyntaxNode) {
       recordTypeParameter(param, templateParams, exprs);
       continue;
     }
+    hasNonType = true;
     // Non-type parameter — F1 / F2 default-value carries the enable_if
     // predicate. Shape: `optional_parameter_declaration` with field
     // `default_value`, whose value is a `template_type` named
@@ -365,7 +400,10 @@ function templateParameterConstraints(paramList: SyntaxNode) {
       }
     }
   }
-  return { templateParams, exprs, typeParamsOnly };
+  // Preserve structural evidence through the worker and graph ID passes,
+  // including when no enable_if or requires clause was present.
+  const parameterListTokens = hasNonType ? functionTemplateTokens(paramList, fn) : undefined;
+  return { templateParams, exprs, typeParamsOnly, parameterListTokens };
 }
 
 /**

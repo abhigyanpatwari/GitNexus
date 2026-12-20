@@ -47,7 +47,11 @@ factory call around a callback provides no such guarantee.
 The [checkJs fixture](../../gitnexus/test/fixtures/compiler-conformance/javascript-callable-fields/)
 compares the function positions selected by the TypeScript compiler with
 the published method positions. It covers both the caller and the callee
-for computed, generator and private fields.
+for computed, generator and private fields. Element calls such as
+`this[1]()`, `this[-1]()` and `this["confirm"]()` use the same literal keys
+as the fields.
+The [parser tests](../../gitnexus/test/unit/tree-sitter-queries.test.ts)
+also check that a computed data field stays a property.
 
 Run `npm run test:conformance:javascript` from a built `gitnexus/` checkout.
 

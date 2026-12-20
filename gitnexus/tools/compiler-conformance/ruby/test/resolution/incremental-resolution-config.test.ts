@@ -1,5 +1,9 @@
 import { it } from '../../../support/fixtures.js';
-import { checkConfigChanges, type ConfigCase } from '../../../support/incremental.js';
+import {
+  checkConfigChanges,
+  withIgnoredConfig,
+  type ConfigCase,
+} from '../../../support/incremental.js';
 
 const gem = (directory: string, version: number) => ({
   [directory + '/client.gemspec']: `Gem::Specification.new do |s|
@@ -19,21 +23,23 @@ end
 `,
 });
 
-const cases: ConfigCase[] = [
-  {
-    name: 'Gemfile path dependency',
+function gemfileCase(caller: string): ConfigCase {
+  return {
+    name: 'Gemfile path dependency from ' + caller,
     files: {
       Gemfile: "gem 'client', path: 'libA'\n",
       ...gem('libA', 1),
       ...gem('libB', 2),
-      'main.rb': "require 'client'\ndef main\n  Client.work\nend\n",
+      [caller]: "require 'client'\ndef main\n  Client.work\nend\n",
     },
     edit: { Gemfile: "gem 'client', path: 'libB'\n" },
-    importsFrom: 'main.rb',
-    caller: 'Method:main.rb:main#0',
+    importsFrom: caller,
+    caller: 'Method:' + caller + ':main#0',
     before: ['Method:libA/lib/client.rb:Client.work#0'],
     after: ['Method:libB/lib/client.rb:Client.work#0'],
-  },
-];
+  };
+}
+
+const cases = [gemfileCase('main.rb'), ...withIgnoredConfig(gemfileCase('Rakefile'))];
 
 it.each(cases)('$name matches a cold rebuild', checkConfigChanges, 180_000);

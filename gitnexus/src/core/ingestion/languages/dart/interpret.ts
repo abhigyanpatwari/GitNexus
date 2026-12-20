@@ -300,16 +300,17 @@ function indexedTarget(
   return extension;
 }
 
-function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
+function invalidIndexOperand(via: IndexRoute, asserted = false, nullable = false): boolean {
   const key = via.operand;
   if (!key) return false;
   if (key.kind === 'literal') return invalidDartListIndex(key.value);
-  const type = asserted ? key.value.replace(/\?$/, '') : key.value;
+  const type = asserted || nullable ? key.value.replace(/\?$/, '') : key.value;
   if (nonIntegerIndexShape(type)) return true;
   // Resolve the declared name before treating a spelling such as List<T>
   // as an SDK collection. Its type arguments do not belong to the name.
   const name = type.split('<', 1)[0];
-  const target = indexAliasTarget(via, type, asserted);
+  const target = indexAliasTarget(via, type, asserted || nullable);
+  if (target === 'Null') return !nullable;
   // A concrete class or enum cannot implement the SDK's final int.
   if (typeof target === 'object') return target.type === 'Class' || target.type === 'Enum';
   if (target === 'int') return false;
@@ -372,6 +373,7 @@ function sameKeyApplication(
 }
 
 function acceptsScalarKey(formal: IndexedTarget, actual: IndexedTarget['type'], literal: boolean) {
+  if (actual === 'Null') return formal.nullable || formal.type === 'Null';
   if (formal.type === 'num') return actual === 'int' || actual === 'double' || actual === 'num';
   if (formal.type === 'double' && literal && actual === 'int') return true;
   return literal && formal.type === actual;
@@ -392,10 +394,8 @@ export function acceptsDartSubscriptKey(
   if (nullableResult && !guards?.element) return false;
   const asserted = !!guards?.key;
   const operand = route.operand;
-  if (operand?.kind === 'literal' && operand.value === 'Null')
-    return formal.nullable || formal.type === 'Null';
-  if (formal.type === 'int') return !invalidIndexOperand(route, asserted || formal.nullable);
   if (operand?.kind === 'literal') return acceptsScalarKey(formal, operand.value, true);
+  if (formal.type === 'int') return !invalidIndexOperand(route, asserted, formal.nullable);
   const binding = route.declarationContext?.operandBinding;
   const spelling = operand && dartNominalType(operand.value);
   if (!binding || !spelling) return false;

@@ -488,11 +488,18 @@ function rustExpressionType(type: string, via: IndexRoute): string | undefined {
   return standardValueVisible(root, via) ? '<non-index>' : undefined;
 }
 
-function rustKeyType(key: NonNullable<IndexRoute['operand']>, via: IndexRoute): string | undefined {
+function rustKeyType(
+  key: NonNullable<IndexRoute['operand']>,
+  via: IndexRoute,
+  use: 'builtin' | 'declared' = 'builtin',
+): string | undefined {
   const type = key.value.trim();
   if (type.startsWith('<ordinal>.')) return INTEGER_SUFFIX.exec(type)?.[0] ?? '<integer>';
-  if (type.startsWith('<parameter>.') || (key.kind === 'type' && rustKeyTypeParameter(type, via)))
-    return '<non-index>';
+  // An unbounded K is not a built-in sequence index. A workspace Index<K>
+  // implementation can still require that same generic parameter.
+  if (type.startsWith('<parameter>.')) return use === 'declared' ? type : '<non-index>';
+  if (key.kind === 'type' && rustKeyTypeParameter(type, via))
+    return use === 'declared' ? '<parameter>.' + type : '<non-index>';
   if (type.startsWith('<standard>.') || type.startsWith('<neg>.'))
     return rustExpressionType(type, via);
   if (type.startsWith('<call>.')) return rustFunctionKey(type.slice('<call>.'.length), via, true);
@@ -577,7 +584,7 @@ function rustIndexProjection(type: string, via: IndexRoute): string | null | und
   const written = rustReferent(type.trim());
   const match = STANDARD_COLLECTION.exec(written);
   if (!match || match[1] || isStandardCollection(match, via)) return;
-  const actual = via.operand && rustKeyType(via.operand, via);
+  const actual = via.operand && rustKeyType(via.operand, via, 'declared');
   return declaredRustIndexOutput(match[2], written, actual, via);
 }
 

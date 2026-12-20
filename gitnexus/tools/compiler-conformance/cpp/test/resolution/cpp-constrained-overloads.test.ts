@@ -65,7 +65,36 @@ template<class T> concept Integral = std::is_integral_v<T>;
 template<class T> requires Enabled<T> int alternative(T) { return 1; }
 template<class T> requires Enabled<T> && (Small<T> || Integral<T>) int alternative(T) { return 2; }
 int knownTrait(long x) { return alternative(x); }
-int unknownSize(long x) { return sized(x); }`;
+int unknownSize(long x) { return sized(x); }
+
+namespace gate {
+template<class T> concept Enabled = true;
+template<class T> concept Drawable = requires(T x) { x.draw(); };
+}
+template<class T> requires gate::Enabled<T> constexpr int choose(T) { return 1; }
+template<class T> requires gate::Enabled<T> && gate::Drawable<T> constexpr int choose(T) { return 2; }
+static_assert(choose(3) == 1);
+int qualifiedGuard() { return choose(3); }
+
+namespace A { template<class T> concept C = true; }
+namespace B { template<class T> concept C = true; }
+template<class T> requires (A::C<T> && Enabled<T>) int pick(T) { return 1; }
+template<class T> requires B::C<T> int pick(T) { return 2; }
+int differentConcepts() { return pick(3); }
+
+template<class T, int N> void mixed(T);
+template<class T, long N> void mixed(T);
+template<class T, int N> void renamed(T);
+template<class U, long N> void renamed(U);
+template<int N> void numeric(int);
+template<long N> void numeric(int);
+void ambiguousValue() { mixed<int, 1>(3); renamed<int, 1>(3); numeric<1>(3); }
+
+struct Renderer {
+  template<class T> requires gate::Enabled<T> int paint(T) { return 1; }
+  template<class T> requires gate::Enabled<T> && gate::Drawable<T> int paint(T) { return 2; }
+};
+int qualifiedMember(Renderer& r) { return r.paint(3); }`;
 
 describe('C++ associated constraints', () => {
   const fixture = useFixture('cpp-constrained-overloads', { 'choice.cpp': source });
@@ -117,6 +146,26 @@ describe('C++ associated constraints', () => {
       expect.stringContaining('int alternative(T) { return 2;'),
     ]);
     expect(targets('unknownSize', 'sized')).toEqual([]);
+  });
+
+  it('does not promote a qualified concept without proof that it holds', () => {
+    expect(targets('qualifiedGuard', 'choose')).toEqual([]);
+    expect(targets('qualifiedMember', 'paint')).toEqual([]);
+  });
+
+  it('preserves non-type parameter types when normalizing template names', () => {
+    const functions = getNodesByLabelFull(fixture(), 'Function');
+    for (const name of ['mixed', 'renamed', 'numeric']) {
+      expect(
+        functions.filter((fn) => fn.name === name),
+        name,
+      ).toHaveLength(2);
+      expect(targets('ambiguousValue', name)).toEqual([]);
+    }
+  });
+
+  it('keeps same-named concepts in different namespaces incomparable', () => {
+    expect(targets('differentConcepts', 'pick')).toEqual([]);
   });
 
   it('filters only traits supported by the argument evidence', () => {
