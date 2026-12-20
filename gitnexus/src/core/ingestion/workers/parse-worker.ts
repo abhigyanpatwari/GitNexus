@@ -1685,10 +1685,11 @@ const processFileGroupFiles = (
     compact
       ? compiledQueries.get(grammar)?.get(queryString)
       : getCompiledQuery(grammar, queryString);
-  const compilationFailed = (err: unknown) =>
-    reportWarning(
-      `Query compilation failed for ${language}: ${err instanceof Error ? err.message : String(err)}`,
-    );
+  const compilationFailed = (err: unknown) => {
+    const detail = typeof err === 'object' && err !== null && 'message' in err ? err.message : err;
+    const suffix = typeof detail === 'string' || typeof detail === 'number' ? `: ${detail}` : '';
+    reportWarning(`Query compilation failed for ${language}${suffix}`);
+  };
   let query: Parser.Query | undefined;
   try {
     query = bindQuery(parser.getLanguage());

@@ -1548,12 +1548,11 @@ export function getTsScopeQueryForTree(filePath: string, root: Parser.SyntaxNode
   if (full) return full;
   if (!canSkipWrappedCallables(root)) return getTsScopeQuery(filePath);
   if (tsx) {
-    return (compactTsxQuery ??= new Parser.Query(
-      TSX_GRAMMAR,
-      compactScopeQuery + TSX_JSX_QUERY_SUFFIX,
-    ));
+    compactTsxQuery ??= new Parser.Query(TSX_GRAMMAR, compactScopeQuery + TSX_JSX_QUERY_SUFFIX);
+    return compactTsxQuery;
   }
-  return (compactTsQuery ??= new Parser.Query(TS_GRAMMAR, compactScopeQuery));
+  compactTsQuery ??= new Parser.Query(TS_GRAMMAR, compactScopeQuery);
+  return compactTsQuery;
 }
 
 /**
