@@ -57,7 +57,7 @@ import {
   recordEsmDefault,
 } from '../../ts-js-export-marker.js';
 import { splitImportStatement } from './import-decomposer.js';
-import { getTsParser, getTsScopeQuery, tsCachedTreeMatchesGrammar } from './query.js';
+import { getTsParser, getTsScopeQueryForTree, tsCachedTreeMatchesGrammar } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { synthesizeTsReceiverBinding } from './receiver-binding.js';
 import {
@@ -986,7 +986,7 @@ export function emitTsScopeCaptures(
   const propertyLoops = new Map<number, PropertyLoopContext | null>();
   const previousStatements = new Map<number, SyntaxNode | null>();
   const definiteBodies = new Map<number, boolean>();
-  const rawMatches = getTsScopeQuery(grammarPath).matches(tree.rootNode);
+  const rawMatches = getTsScopeQueryForTree(grammarPath, tree.rootNode).matches(tree.rootNode);
   // Export evidence, read once per file (see `ts-js-export-marker.ts`).
   const exportEvidence = collectEsmExportEvidence(
     tree.rootNode,

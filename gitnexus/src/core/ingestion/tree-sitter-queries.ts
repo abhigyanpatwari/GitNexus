@@ -33,6 +33,13 @@ const anonymousDefaultClassQuery = `
 (parenthesized_expression (class !name) @definition.class)
 `;
 
+const wrappedDefinitions = wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, {
+  name: '@name',
+  fn: '',
+  definition: ' @definition.function',
+  exportVariants: true,
+});
+
 // TypeScript queries - works with tree-sitter-typescript
 export const TYPESCRIPT_QUERIES = `
 ${unboundCallableQuery('definition.function')}
@@ -505,7 +512,7 @@ ${lexicalHocDefinitionQuery}
 ; \`fn satisfies T\`, \`((p) => ...) as FC\`, \`forwardRef((p, r) => ...) as FC\`.
 ; The shapes of the plain and HOC-wrapped rules above under one wrapper
 ; chain (\`TS_INITIALIZER_WRAPPERS\`), with the same anchors.
-${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@name', fn: '', definition: ' @definition.function', exportVariants: true })}
+${wrappedDefinitions}
 
 ; HOC-wrapped default exports: \`export default defineEventHandler(async (e) => { ... })\`.
 ; The worker rewrites the wrapper-derived @name to a file-derived symbol name
@@ -790,6 +797,11 @@ ${browserRequestQuery}
   arguments: (arguments
     (string (string_fragment) @express_route.path))) @express_route
 `;
+
+export const TYPESCRIPT_QUERIES_WITHOUT_WRAPPED_CALLABLES = TYPESCRIPT_QUERIES.replace(
+  wrappedDefinitions,
+  '',
+);
 
 // JavaScript queries - works with tree-sitter-javascript
 export const JAVASCRIPT_QUERIES = `
