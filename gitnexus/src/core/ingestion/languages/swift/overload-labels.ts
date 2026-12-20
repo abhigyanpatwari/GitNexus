@@ -18,6 +18,9 @@ interface SwiftOverloadLabels {
   readonly parametersByPosition: Record<string, readonly string[]>;
   readonly kindsByPosition: Record<string, readonly ParameterKind[]>;
   readonly memberAccessByPosition?: Record<string, SwiftMemberAccess>;
+  /** Explicit private members require an enclosing owner. A private
+   * extension only supplies a file-level access default to its members. */
+  readonly ownerPrivateByPosition?: Record<string, true>;
 }
 
 type SwiftMemberAccess = 'private' | 'fileprivate' | 'internal' | 'package' | 'public' | 'open';
@@ -34,6 +37,7 @@ export function beginSwiftOverloadLabelCapture(filePath: string): SwiftOverloadL
     parametersByPosition: {},
     kindsByPosition: {},
     memberAccessByPosition: {},
+    ownerPrivateByPosition: {},
   };
   currentCapture = { filePath, labels };
   return labels;
@@ -78,10 +82,13 @@ export function captureSwiftParameterLabels(
   declaration: SyntaxNode,
   range: Range,
 ): void {
-  const access = swiftMemberAccess(declaration);
+  const declared = explicitSwiftAccess(declaration);
+  const access = swiftMemberAccess(declaration, declared);
   if (access !== undefined && labels.memberAccessByPosition !== undefined) {
     labels.memberAccessByPosition[positionKey(range)] = access;
   }
+  if (labels.ownerPrivateByPosition && declared === 'private')
+    labels.ownerPrivateByPosition[positionKey(range)] = true;
   const parameters: string[] = [];
   const kinds: ParameterKind[] = [];
   for (const node of declaration.namedChildren) {
@@ -96,16 +103,17 @@ export function captureSwiftParameterLabels(
   if (parameters.length > 0) labels.parametersByPosition[positionKey(range)] = parameters;
 }
 
-function swiftMemberAccess(declaration: SyntaxNode): SwiftMemberAccess | undefined {
+function swiftMemberAccess(
+  declaration: SyntaxNode,
+  memberAccess: SwiftMemberAccess | undefined,
+): SwiftMemberAccess | undefined {
   if (declaration.hasError) return undefined;
   const enclosing = declaration.parent?.parent;
-  if (declaration.parent?.type === 'source_file')
-    return explicitSwiftAccess(declaration) ?? 'internal';
+  if (declaration.parent?.type === 'source_file') return memberAccess ?? 'internal';
   if (enclosing?.type !== 'class_declaration') return undefined;
-  const memberAccess = explicitSwiftAccess(declaration);
+  if (memberAccess !== undefined) return memberAccess;
   const enclosingAccess = explicitSwiftAccess(enclosing);
   const isExtension = enclosing.children.some((child) => child.type === 'extension');
-  if (memberAccess !== undefined) return memberAccess;
   if (isExtension && enclosingAccess !== undefined) return enclosingAccess;
   if (enclosingAccess === 'private' || enclosingAccess === 'fileprivate') return enclosingAccess;
   // Members of public types are internal by default; public extensions can
@@ -211,6 +219,16 @@ export function swiftSpecializedTypes(indexes: ScopeResolutionIndexes, def: Symb
   return labelsByIndex.get(indexes)?.get(def.filePath)?.specializedTypesByPosition?.[
     positionKey(def.declarationRange)
   ];
+}
+
+export function swiftRequiresPrivateOwner(
+  indexes: ScopeResolutionIndexes,
+  candidate: SymbolDefinition,
+): boolean | undefined {
+  const range = candidate.declarationRange;
+  const owners = labelsByIndex.get(indexes)?.get(candidate.filePath)?.ownerPrivateByPosition;
+  if (!range || !owners) return;
+  return owners[positionKey(range)] === true;
 }
 
 export function swiftMemberAccessOf(

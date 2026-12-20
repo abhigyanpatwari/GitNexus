@@ -21,6 +21,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
 import { cppInlineNamespaceNames } from './adl.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
+import { preferCppConstraint } from './constraint-order.js';
 import {
   clearCppImplicitObjects,
   cppCallObject,
@@ -579,8 +580,8 @@ function chooseOverload(
   if (unresolved)
     return { kind: 'unknown', candidateIds: explicit.map((candidate) => candidate.nodeId) };
   const narrowed = rankTiedMemberObjects(explicit, receiver, callsite);
-  if (narrowed.length === 1) {
-    const selected = narrowed[0]!;
+  const selected = narrowed.length === 1 ? narrowed[0] : preferCppConstraint(narrowed, callsite);
+  if (selected) {
     return confirmSelectedMember(selected, eligible, receiver, acceptsArguments);
   }
   if (narrowed.length === 0)

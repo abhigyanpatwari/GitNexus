@@ -1,5 +1,23 @@
 [
   {
+    "project": "javascript-callable-fields",
+    "families": [
+      "save",
+      "submit",
+      "changes",
+      "#cancel",
+      "1",
+      "-1",
+      "16",
+      "confirm",
+      "run",
+      "32",
+      "48"
+    ],
+    "sites": 20,
+    "edges": 20
+  },
+  {
     "project": "javascript-dispatch",
     "families": ["heading", "print", "label"],
     "sites": 5,

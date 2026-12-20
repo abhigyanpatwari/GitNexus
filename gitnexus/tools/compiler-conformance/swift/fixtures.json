@@ -1,5 +1,30 @@
 [
   {
+    "project": "swift-return-visibility",
+    "families": ["pick", "read", "score", "load"],
+    "sites": 19,
+    "edges": 13,
+    "diagnostics": ["ambiguous_decl_ref", "ambiguous_decl_ref"]
+  },
+  {
+    "project": "swift-result-context",
+    "families": [
+      "prepare",
+      "format",
+      "finish",
+      "answer",
+      "assertCorrect",
+      "value",
+      "score",
+      "token",
+      "request",
+      "fetch",
+      "load"
+    ],
+    "sites": 20,
+    "edges": 20
+  },
+  {
     "project": "swift-shadowed-loop-owners",
     "families": ["mark"],
     "sites": 23,

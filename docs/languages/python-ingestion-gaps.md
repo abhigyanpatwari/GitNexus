@@ -69,6 +69,30 @@ cover these limits, scope ownership, shadowing and callable arguments.
 
 Run `npm run test:conformance:python` from a built `gitnexus/` checkout.
 
+The [shadowed list fixture](../../gitnexus/test/fixtures/compiler-conformance/python-shadowed-list/)
+compares local and imported `list` classes with `builtins.list` and `typing.List`
+under CPython (#4461). It also checks a local `OrderedDict` and a subclass
+that inherits its indexer. For a workspace class, indexing uses the return
+annotation of an applicable `__getitem__` in its declaration scope.
+The [qualified imports](../../gitnexus/test/fixtures/compiler-conformance/python-shadowed-list/qualified.py)
+cover `module.list[User]` and module aliases. For `Box[User]`, the local,
+imported and module-qualified forms all return `Address` through
+`Box.__getitem__`. External imports of `builtins` and `typing` keep
+their standard interpretation under an alias, including `from typing import List as Rows`.
+An unknown module's `List` or an unrelated imported `Sequence` supplies no
+evidence about the indexed result.
+The [indexed receiver tests](../../gitnexus/tools/compiler-conformance/python/product/indexed-receivers.ts)
+check that a missing class or a class without an indexer gives no evidence
+of a call on `User`. The CPython comparison also checks that `Sequence[User]`
+supports indexing. Iterables, iterators, generators and sets alone provide
+no such guarantee.
+
+The [descriptor fixture](../../gitnexus/test/fixtures/compiler-conformance/python-shadowed-list/descriptors.py)
+checks the key alone for a static method and the bound class plus key for
+a class method. CPython raises `TypeError` for a static method requiring
+an extra argument, so the chained call has no target. A class in
+an unrelated module cannot shadow the built-in by name alone.
+
 The [callback tests](../../gitnexus/tools/compiler-conformance/python/product/callable-value-flow.ts) cover local copies, assignments
 inside nested blocks and call spans in the original source. A `CALLS` edge belongs
 to the invocation of the parameter. The bare-name `USES` rules above still apply

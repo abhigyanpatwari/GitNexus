@@ -58,6 +58,28 @@ function merged(v: Merged<User>) { v['label'].save() }
 function inherited(v: Inherited<User>) { v['label'].save() }
 `;
 
+describe('Array shadowed by a local type (#4461)', () => {
+  const result = useFixture('ts-shadow-array', {
+    'shadow.ts': `export {};
+class User{ save(){return 1;} }
+class Address{ save(){return 2;} }
+interface Array<T> { [key:number]: Address; }
+function shadow(xs:Array<User>){return xs[0].save();}
+function normal(xs:User[]){return xs[0].save();}`,
+  });
+
+  it('uses the declared index result and keeps the standard element type', () => {
+    const calls = getRelationships(result(), 'CALLS')
+      .filter((edge) => edge.target === 'save')
+      .map((edge) => [edge.source, edge.rel.targetId])
+      .sort(([a], [b]) => compareCodeUnits(a, b));
+    expect(calls).toEqual([
+      ['normal', 'Method:shadow.ts:User.save#0'],
+      ['shadow', 'Method:shadow.ts:Address.save#0'],
+    ]);
+  });
+});
+
 describe('TypeScript index operands', () => {
   const result = useFixture('ts-index-operands', { 'main.ts': ts });
   it('resolves only the supported element calls', () => {

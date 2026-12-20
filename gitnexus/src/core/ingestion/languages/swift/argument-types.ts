@@ -11,6 +11,12 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { findClassBindingInScope, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { swiftUnavailableLines } from './conditional-directive-preprocess.js';
 import { SWIFT_TYPE_IDENT, startsUppercase } from './identifiers.js';
+import { LITERAL_TYPES } from './name-facts.js';
+import {
+  swiftArgumentLabels,
+  swiftParameterLabels,
+  swiftRequiresPrivateOwner,
+} from './overload-labels.js';
 import {
   swiftPositionKey,
   swiftRangeKey,
@@ -612,13 +618,45 @@ function declarationOf(
   ];
 }
 
+/** File access alone cannot expose an explicitly private method. Methods
+ * declared in same-file extensions carry the extended type's owner ID. */
+export function swiftPrivateMemberVisible(
+  caller: Scope,
+  candidate: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+): boolean {
+  const owner = candidate.ownerId;
+  if (!owner) return true;
+  // A macro can disable type ranking, but the written access modifier still
+  // applies. Older parse caches carried that modifier only in the type facts.
+  const index = typeIndexes.get(indexes);
+  const isPrivate =
+    swiftRequiresPrivateOwner(indexes, candidate) ??
+    (index && declarationOf(index, candidate)?.private);
+  if (!isPrivate) return true;
+  if (caller.filePath !== candidate.filePath) return false;
+  for (
+    let scope: Scope | undefined = caller;
+    scope;
+    scope = indexes.scopeTree.getParent(scope.id)
+  ) {
+    if (scope.ownedDefs.some((def) => def.nodeId === owner || def.ownerId === owner)) return true;
+  }
+  return false;
+}
+
 /** A method Swift ranks by its parameter types alone, in a concrete, non-generic type. */
 function rankedByTypes(
   index: SwiftTypeIndex,
   declaration: SwiftDeclarationFact | undefined,
   arity: number,
 ): declaration is SwiftDeclarationFact {
-  if (declaration === undefined || declaration.opaque || declaration.types.length !== arity)
+  if (
+    declaration === undefined ||
+    declaration.opaque ||
+    declaration.async ||
+    declaration.types.length !== arity
+  )
     return false;
   const owner =
     declaration.owner === undefined ? undefined : uniqueNominal(index, declaration.owner);
@@ -682,6 +720,145 @@ function isStableSpelling(index: SwiftTypeIndex, spelling: string): boolean {
 const sameStrings = (a: readonly string[], b: readonly string[]): boolean =>
   a.length === b.length && a.every((value, i) => value === b[i]);
 
+function directResult(index: SwiftTypeIndex, file: string, site: ReferenceSite) {
+  const context = index.files.get(file)?.expectedResults?.[swiftRangeKey(site.atRange)];
+  return typeof context === 'string' ? { type: context } : context;
+}
+
+/** Empty argument lists usually need no label lookup. They do participate in
+ * result-only overloads, but only the exact call span has that evidence. */
+export function swiftCallLabels(
+  indexes: ScopeResolutionIndexes,
+  file: string,
+  site: ReferenceSite,
+) {
+  if (site.arity !== 0) return swiftArgumentLabels(indexes, file, site.atRange);
+  const index = typeIndexes.get(indexes);
+  return index && directResult(index, file, site) ? [] : undefined;
+}
+
+function stableResult(index: SwiftTypeIndex, type: string): boolean {
+  if (!PLAIN_TYPE.test(type) || index.hidden.has(type)) return false;
+  if (!index.counts.has(type)) return type !== 'Self' && type !== 'Never';
+  const nominal = uniqueNominal(index, type);
+  return nominal !== undefined && RANKED_OWNERS.has(nominal.kind);
+}
+
+function sameResultOverloadShape(
+  first: SwiftDeclarationFact,
+  other: SwiftDeclarationFact,
+): boolean {
+  return (
+    other.owner === first.owner &&
+    other.isStatic === first.isStatic &&
+    other.mutating === first.mutating &&
+    other.throws === first.throws &&
+    other.async === first.async &&
+    sameStrings(other.types, first.types)
+  );
+}
+
+// A literal can rule out a standard scalar input only when the project
+// neither shadows the type nor adds conformances to it. Keep all plausible
+// types (e.g. Int and Double for 3) so the result cannot choose between them.
+const STANDARD_LITERAL_INPUTS = new Set(['Bool', 'Int', 'UInt', 'String', 'Double', 'Float']);
+
+function knownLiteralInput(index: SwiftTypeIndex, type: string): boolean {
+  return (
+    STANDARD_LITERAL_INPUTS.has(type) &&
+    !index.counts.has(type) &&
+    !index.hidden.has(type) &&
+    !index.open.has(type) &&
+    !index.extensionInherits.get(type)?.length
+  );
+}
+
+function matchingLiteralInputs(
+  index: SwiftTypeIndex,
+  candidates: readonly SymbolDefinition[],
+  literals: readonly string[],
+) {
+  const matches: SymbolDefinition[] = [];
+  for (const def of candidates) {
+    const decl = declarationOf(index, def);
+    if (
+      !decl ||
+      decl.opaque ||
+      decl.types.length !== literals.length ||
+      def.requiredParameterCount !== literals.length ||
+      !decl.types.every((type) => knownLiteralInput(index, type))
+    )
+      return candidates;
+    if (decl.types.every((type, i) => LITERAL_TYPES[literals[i]]?.includes(type)))
+      matches.push(def);
+  }
+  return matches;
+}
+
+function resultInputGroup(
+  index: SwiftTypeIndex,
+  candidates: readonly SymbolDefinition[],
+  awaited: boolean,
+  literals?: readonly string[],
+) {
+  const inputs = literals ? matchingLiteralInputs(index, candidates, literals) : candidates;
+  if (!inputs.length) return;
+  const first = declarationOf(index, inputs[0]);
+  if (!first || (first.async && !awaited)) return;
+  if (!first.types.every((type) => type && isStableSpelling(index, type))) return;
+  return { first, inputs };
+}
+
+/** Swift allows overloads with identical inputs but different results. Only
+ * compare those declarations after lexical lookup, access and label checks.
+ * An alias, a missing fact or a second exact match cannot break the tie. */
+export function selectSwiftOverloadByResult(
+  candidates: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  hasResultOnlyPair = false,
+): SymbolDefinition | undefined {
+  const index = typeIndexes.get(indexes);
+  const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
+  if (!index || !file || isConditional(index, file, site.atRange.startLine)) return;
+  const context = directResult(index, file, site);
+  const labels = swiftCallLabels(indexes, file, site);
+  if (!context || !labels || !stableResult(index, context.type)) return;
+  const group = resultInputGroup(
+    index,
+    candidates,
+    !!context.awaited,
+    hasResultOnlyPair ? context.literals : undefined,
+  );
+  if (!group) return;
+  const { first, inputs } = group;
+  let selected: SymbolDefinition | undefined;
+  for (const def of inputs) {
+    const declaration = declarationOf(index, def);
+    if (
+      !declaration ||
+      declaration.opaque ||
+      !stableResult(index, declaration.result) ||
+      // A subclass result can satisfy the same context. Swift can keep
+      // both overloads viable even when one spells the expected base.
+      supertypesOf(index, declaration.result).has(context.type) ||
+      !sameResultOverloadShape(first, declaration) ||
+      def.ownerId !== inputs[0].ownerId ||
+      declaration.types.length !== labels.length ||
+      def.requiredParameterCount !== labels.length ||
+      !sameStrings(swiftParameterLabels(indexes, def) ?? [], labels) ||
+      !swiftCanAccessFile(file, def.filePath, indexes, 'module') ||
+      index.imports.get(file) !== index.imports.get(def.filePath)
+    )
+      return;
+    if (declaration.result !== context.type) continue;
+    if (selected) return;
+    selected = def;
+  }
+  if (selected?.ownerId && !hasOwnNode(index, selected, candidates)) return;
+  return selected;
+}
+
 /** What the graph's node id for a method adds after its name. */
 function graphSuffix(index: SwiftTypeIndex, def: SymbolDefinition): string | undefined {
   const range = def.declarationRange;
@@ -711,6 +888,7 @@ function hasOwnNode(
 }
 
 interface SwiftOverloadSet {
+  /** Label and access checks, including private visibility, already ran at lookup. */
   readonly candidates: readonly SymbolDefinition[];
   readonly declared: readonly SymbolDefinition[];
   readonly inaccessible: readonly SymbolDefinition[];
@@ -718,7 +896,7 @@ interface SwiftOverloadSet {
 
 /** All declarations must be accounted for and only parameter types can affect ranking. */
 function comparableDeclarations(
-  { index, call, file, site }: CallContext,
+  { index, call, site }: CallContext,
   { candidates, declared, inaccessible }: SwiftOverloadSet,
   receiver: KnownType & { readonly isType: boolean },
 ): SwiftDeclarationFact[] | undefined {
@@ -735,16 +913,12 @@ function comparableDeclarations(
     methodOwner === undefined ||
     !isStableSpelling(index, first.result) ||
     ranked.some(
-      (declaration, i) =>
+      (declaration) =>
         declaration.owner !== methodOwner ||
         declaration.result !== first.result ||
         (declaration.isStatic === true) !== receiver.isType ||
         declaration.mutating !== first.mutating ||
-        declaration.throws !== first.throws ||
-        // Only the owner's body and its extensions in that file see a
-        // `private` member.
-        (declaration.private === true &&
-          (candidates[i]?.filePath !== file || call.in !== methodOwner)),
+        declaration.throws !== first.throws,
     )
   )
     return undefined;
@@ -805,9 +979,8 @@ function comparableArguments(
  * declines when they could decide the call: generic, `async`, attributed or
  * protocol candidates; static, mutating, throwing or result differences;
  * failable initializers; and candidates in `#if` groups. It declines where
- * Swift may see other candidates: a `private` candidate called from outside
- * its type's body and that type's extensions in its file; an instance
- * method of the name on a type-name receiver, which can name it curried
+ * Swift may see other candidates, including an instance method of the
+ * name on a type-name receiver, which can name it curried
  * (`T.f(t)`); a member of the name other than the owner's own methods, on the
  * receiver's type, any type between it and the owner, a supertype or a
  * protocol; a member value whose name another member in that lookup shares,

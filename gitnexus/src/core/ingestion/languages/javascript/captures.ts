@@ -47,6 +47,7 @@ import { collectEsmExportEvidence, addEsmExportMarkerCaptures } from '../../ts-j
 import { splitImportStatement } from '../typescript/import-decomposer.js';
 import { getJsParser, getJsScopeQuery, jsCachedTreeMatchesGrammar } from './query.js';
 import { computeTsArityMetadata } from '../typescript/arity-metadata.js';
+import { closureFieldInitializer } from '../typescript/callable-fields.js';
 import { synthesizeTsReceiverBinding } from '../typescript/receiver-binding.js';
 import {
   JS_IDENT_PART,
@@ -1458,7 +1459,7 @@ export function emitJsScopeCaptures(
     if (literalKey) {
       const key = methodPropertyName(literalKey, filePath);
       if (key === undefined) continue;
-      const tag = grouped['@declaration.method'] ? '@declaration.name' : '@reference.name';
+      const tag = grouped['@declaration.name'] ? '@declaration.name' : '@reference.name';
       grouped[tag] = { ...grouped[tag], text: key };
       delete grouped['@literal.key'];
       if (tag === '@declaration.name' && key.includes('.')) {
@@ -1469,7 +1470,11 @@ export function emitJsScopeCaptures(
         );
       }
     }
-    if (!synthesizeTsJsClassIdentity(grouped, groupedNodes)) continue;
+    if (
+      closureFieldInitializer(groupedNodes['@declaration.property']) ||
+      !synthesizeTsJsClassIdentity(grouped, groupedNodes)
+    )
+      continue;
     if (Object.keys(grouped).length === 0) continue;
 
     // Decompose ESM import_statement / re-export export_statement.

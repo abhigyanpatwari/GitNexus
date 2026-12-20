@@ -4,8 +4,11 @@ import { XMLParser } from 'fast-xml-parser';
 import type { CSharpProjectConfig } from './project-scan.js';
 import { readBuildUsings, type BuildUsing, type BuildUsings } from './msbuild-usings.js';
 import { mapConcurrent } from '../../../../lib/utils.js';
+import { sortedEntries } from '../resolution-settings.js';
 
 export interface CsharpConstructorProjects {
+  /** Effective project rules before any of the per-lookup caches are filled. */
+  resolutionSettings?(): Iterable<unknown>;
   /**
    * Repository-relative .csproj paths whose compilations certainly contain this file. A file is
    * compiled once per project that includes it, so the list is sorted by path; it is empty when no
@@ -430,7 +433,7 @@ async function projectsIn(
 ): Promise<{ projects: string[]; complete: boolean }> {
   try {
     const entries = await fs.readdir(path.join(root, dir), { withFileTypes: true });
-    const manifests = entries.filter((entry) => entry.name.endsWith('.csproj'));
+    const manifests = entries.filter((entry) => isProjectFile(entry.name, process.platform));
     const files = manifests.filter((entry) => entry.isFile());
     return {
       projects: files.map((entry) => repoPath(root, path.posix.join(dir, entry.name))),
@@ -446,6 +449,22 @@ async function projectsIn(
 const unmodelledUsingFiles = new Set(['Directory.Packages.props', 'Directory.Build.rsp']);
 const responseFile = 'Directory.Build.rsp';
 const propsFiles = ['Directory.Build.props', 'Directory.Build.targets', ...unmodelledUsingFiles];
+const windowsPropsFiles = new Set(propsFiles.map((name) => name.toLowerCase()));
+
+function isProjectFile(name: string, platform: NodeJS.Platform): boolean {
+  return (platform === 'win32' ? name.toLowerCase() : name).endsWith('.csproj');
+}
+
+export function isCsharpResolutionConfigFile(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const name = path.win32.basename(filePath);
+  return (
+    isProjectFile(name, platform) ||
+    (platform === 'win32' ? windowsPropsFiles.has(name.toLowerCase()) : propsFiles.includes(name))
+  );
+}
 // `ProjectReference` also matches DisableTransitiveProjectReferences and item-definition metadata.
 const importedCompileInputs = /Compile|EnableDefault|ProjectReference|<Import\b/;
 
@@ -707,6 +726,21 @@ export async function loadCsharpConstructorProjects(
   const usings = new Map<string, BuildUsings>();
   return {
     opaque,
+    *resolutionSettings() {
+      for (const [name, project] of sortedEntries(manifests)) {
+        yield [
+          'project',
+          name,
+          project.defaults,
+          project.opaque,
+          project.transitive,
+          project.usings,
+          project.references,
+          project.removed.map((pattern) => pattern.source),
+        ];
+        for (const [file, included] of project.files) yield ['compile', file, included];
+      }
+    },
     globalUsings(owner) {
       if (!usings.has(owner)) {
         const unknown = hasUnknownInputs(manifests, owner, true);

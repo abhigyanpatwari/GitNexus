@@ -30,6 +30,7 @@ import { csharpMethodConfig } from '../method-extractors/configs/csharp.js';
 import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { csharpVariableConfig } from '../variable-extractors/configs/csharp.js';
 import { collectCsharpIndexerBases } from './csharp/indexer-bases.js';
+import { isCsharpResolutionConfigFile } from './csharp/constructor-projects.js';
 import { createCsharpCfgVisitor } from '../cfg/visitors/csharp.js';
 import {
   emitCsharpScopeCaptures,
@@ -169,6 +170,7 @@ export const csharpProvider = defineLanguage({
   overrideSignature: csharpTupleOverride,
   rename: csharpRenameProvider,
   id: SupportedLanguages.CSharp,
+  isResolutionConfigFile: isCsharpResolutionConfigFile,
   extensions: ['.cs'],
   // Same-namespace types are visible without a `using`, so no IMPORTS edge
   // leads the incremental importer walk to a caller whose binding changes

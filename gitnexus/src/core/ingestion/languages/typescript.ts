@@ -11,6 +11,7 @@ import { isBuiltin } from 'node:module';
 import type Parser from 'tree-sitter';
 import { blockCallableIdentity, unboundCallableName } from './typescript/unbound-callables.js';
 import { methodPropertyName } from './typescript/identifiers.js';
+import { closureFieldInitializer } from './typescript/callable-fields.js';
 import { linkMiniProgramCalls } from './typescript/mini-program.js';
 import type { CaptureMatch, NodeLabel, ParsedFile } from 'gitnexus-shared';
 import { defineLanguage } from '../language-provider.js';
@@ -287,9 +288,10 @@ const tsExtractFunctionName = (
   if (
     node.type === 'method_definition' ||
     node.type === 'method_signature' ||
-    node.type === 'abstract_method_signature'
+    node.type === 'abstract_method_signature' ||
+    closureFieldInitializer(node)
   ) {
-    const nameNode = node.childForFieldName('name');
+    const nameNode = node.childForFieldName('name') ?? node.childForFieldName('property');
     const funcName = methodPropertyName(nameNode, filePath);
     return funcName === undefined ? null : { funcName, label: 'Method' };
   }
@@ -418,6 +420,17 @@ const tsExtractFunctionName = (
 const skipRegistrationHandleFunction: NonNullable<
   LanguageProvider['shouldSkipDefinitionCapture']
 > = (captures, label) => label === 'Function' && isRegistrationHandle(captures.name?.parent);
+
+// The worker compares raw capture names during its pre-scan. A literal field
+// publishes a decoded name, so discard the property twin at the provider.
+const skipDuplicateDefinition: NonNullable<LanguageProvider['shouldSkipDefinitionCapture']> = (
+  captures,
+  label,
+) =>
+  skipRegistrationHandleFunction(captures, label) ||
+  (label === 'Property' &&
+    !!captures['name.literal'] &&
+    !!closureFieldInitializer(captures['definition.property']));
 
 export const BUILT_INS: ReadonlySet<string> = new Set([
   'console',
@@ -699,7 +712,7 @@ export const typescriptProvider = defineLanguage({
     }),
   ),
   variableExtractor: createVariableExtractor(typescriptVariableConfig),
-  shouldSkipDefinitionCapture: skipRegistrationHandleFunction,
+  shouldSkipDefinitionCapture: skipDuplicateDefinition,
   definitionPropertiesExtractor: extractConvexEndpointProperties,
   classExtractor: createTsJsClassExtractor(typescriptClassConfig),
   resolveContainerTypeOwner: resolveTsJsEnclosingTypeOwner,
@@ -801,14 +814,16 @@ export const javascriptProvider = defineLanguage({
   scopeOwnsReceivers: tsScopeOwnsReceivers,
   exportChecker: tsExportChecker,
   callExtractor: createCallExtractor(javascriptCallConfig),
-  fieldExtractor: createFieldExtractor(javascriptConfig),
+  fieldExtractor: Object.assign(createFieldExtractor(javascriptConfig), {
+    extractLiteralName: typescriptFieldExtractor.extractLiteralName,
+  }),
   methodExtractor: createMethodExtractor({
     ...javascriptMethodConfig,
     ...tsJsMethodNames,
     extractFunctionName: tsExtractFunctionName,
   }),
   variableExtractor: createVariableExtractor(javascriptVariableConfig),
-  shouldSkipDefinitionCapture: skipRegistrationHandleFunction,
+  shouldSkipDefinitionCapture: skipDuplicateDefinition,
   definitionPropertiesExtractor: extractConvexEndpointProperties,
   classExtractor: createTsJsClassExtractor(javascriptClassConfig),
   resolveContainerTypeOwner: resolveTsJsEnclosingTypeOwner,
