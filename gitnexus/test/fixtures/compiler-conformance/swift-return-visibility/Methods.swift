@@ -1,3 +1,7 @@
+extension Parent {
+    func load(_ value: Int) -> Derived { Derived() }
+}
+
 extension Picker {
     func pick(_ value: Int) -> Derived { Derived() }
     func read(_ value: Int) -> String { "one" }

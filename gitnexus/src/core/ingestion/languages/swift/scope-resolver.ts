@@ -721,7 +721,10 @@ function swiftExtensionCandidates(
   const rejectedLabels: string[] = [];
   const rejectedVisibility: string[] = [];
   for (const candidate of methods) {
-    if (!swiftCallableAccess(scope.filePath, candidate, indexes)) {
+    if (
+      !swiftPrivateMemberVisible(scope, candidate, indexes) ||
+      !swiftCallableAccess(scope.filePath, candidate, indexes)
+    ) {
       rejectedVisibility.push(candidate.nodeId);
       continue;
     }
@@ -771,7 +774,7 @@ function hasSwiftModuleFunction(
  * An extension method has no other implicit owner, so this hook answers for
  * it. A type declaration's members are already reached by the shared
  * implicit-this walk, which matches on arity only; this hook takes over there
- * only when argument labels ruled out a candidate that walk could pick, or
+ * only when labels or access ruled out a candidate that walk could pick, or
  * when an inherited overload competes with the nearer ones, or when
  * otherwise identical overloads differ by result type.
  */
@@ -793,11 +796,11 @@ function resolveSwiftExtensionCall(
       site,
       indexes,
       levels,
-      inExtension || rejectedLabels.length > 0,
+      inExtension || rejectedLabels.length > 0 || rejectedVisibility.length > 0,
     );
   }
   const rejected = [...rejectedLabels, ...rejectedVisibility];
-  if (rejected.length === 0 || (!inExtension && rejectedLabels.length === 0)) return undefined;
+  if (rejected.length === 0) return undefined;
   // Defer to ordinary namespace lookup only when a file-level function
   // could answer the call.
   if (hasSwiftModuleFunction(scope.filePath, site.name, indexes)) return undefined;

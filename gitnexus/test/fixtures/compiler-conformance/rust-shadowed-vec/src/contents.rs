@@ -14,6 +14,18 @@ impl Index<usize> for Slot {
 }
 
 pub struct Vec<T>(T, Address);
+pub struct Row(Address);
+mod indexing {
+    use super::{Address, Row};
+    use std::ops::Index;
+
+    impl Index<usize> for Row {
+        type Output = Address;
+        #[inline(always)]
+        fn index(&self, _: usize) -> &Address { &self.0 }
+    }
+}
+
 pub struct Store<T>(T, User);
 impl<T> Index<usize> for Store<T> {
     type Output = User;

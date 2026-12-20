@@ -33,7 +33,12 @@ import {
 } from './arity-metadata.js';
 import { markCppAnonymousNamespaceRange, markFileLocal } from './file-local-linkage.js';
 import { markCppDependentBase, markCppDependentPackBase } from './two-phase-lookup.js';
-import { markCppAdlSiteArgs, markCppAdlSiteNoAdl, type CppAdlArgInfo } from './adl.js';
+import {
+  markCppAdlSiteArgs,
+  markCppAdlSiteNoAdl,
+  setCppHeaderCallbacks,
+  type CppAdlArgInfo,
+} from './adl.js';
 import { markCppInlineNamespaceRange } from './inline-namespaces.js';
 import { extractCppTemplateConstraints } from './constraint-extractor.js';
 import { captureCppMemberLookupFacts } from './member-lookup.js';
@@ -934,6 +939,7 @@ export function emitCppScopeCaptures(
   // and the resolver can suppress unqualified-call binding to those
   // bases per ISO C++ two-phase lookup.
   detectCppDependentBases(tree.rootNode, filePath);
+  setCppHeaderCallbacks(filePath, fileCallbackTypes(tree.rootNode, sourceText));
   setCppImplicitObjects(filePath, objectFacts);
   captureCppMemberLookupFacts(tree.rootNode, filePath);
   captureCppCtadFacts(ctad, filePath, lookupFullTypeSpellingForIdentifier, cppNumberLiteralClass);
@@ -2181,14 +2187,15 @@ function completeStringArrayBound(shape: ParameterTypeClass, declarator: SyntaxN
 function lookupDeclaredTypeClassForIdentifier(identNode: SyntaxNode): ParameterTypeClass {
   const declarator = lookupCppVariableDeclarator(identNode);
   const declaration = declarator?.parent;
-  if (
-    !declarator ||
-    !declaration ||
-    declaration.childForFieldName('type')?.type === 'placeholder_type_specifier'
-  ) {
+  const type = declaration?.childForFieldName('type');
+  if (!declarator || !declaration || !type || type.type === 'placeholder_type_specifier') {
     return unknownTypeClass('unknown');
   }
   const typeClass = classifyCppDeclaredType(declaration, declarator);
+  if (typeClass.indirection === 'value') {
+    const callback = visibleCallbackType(type);
+    if (callback) return callback;
+  }
   completeStringArrayBound(typeClass, declarator);
   if (!typeClass.templateArguments) {
     const deduced = localTemplateArguments(declarator);
@@ -2286,6 +2293,7 @@ function normalizeCppTypeText(text: string): string {
 }
 
 interface CppTypeNames {
+  callbackAliases: Map<string, { at: number; shape: ParameterTypeClass }>;
   enumNames: Set<string>;
   enums: Map<string, { at: number; kind: 'scoped' | 'unscoped' }>;
   classNames: Set<string>;
@@ -2374,6 +2382,52 @@ function recordOrdinaryDeclarators(node: SyntaxNode, scope: string, names: CppTy
   }
 }
 
+function recordCallbackAlias(
+  node: SyntaxNode,
+  scope: string,
+  aliases: CppTypeNames['callbackAliases'],
+): void {
+  const record = (name: string, type: SyntaxNode, declarator: SyntaxNode) => {
+    const key = scope + name;
+    const at = declarator.startIndex;
+    if ((aliases.get(key)?.at ?? Infinity) <= at) return;
+    const shape = classifyCppDeclaredType(type, declarator);
+    if (shape.pointeeKind === 'function') aliases.set(key, { at, shape });
+  };
+  if (node.type === 'alias_declaration') {
+    const type = node.childForFieldName('type');
+    const target = type?.childForFieldName('declarator');
+    const name = node.childForFieldName('name');
+    if (type && target?.type === 'abstract_function_declarator' && name)
+      record(name.text, type, target);
+    return;
+  }
+  for (const decl of node.childrenForFieldName('declarator')) {
+    if (decl?.type !== 'function_declarator') continue;
+    const name = extractDeclaratorLeafName(decl);
+    if (name) record(name, node, decl);
+  }
+}
+
+/** Headers with no calls may never have needed a local type lookup. Read
+ * just the alias declarations in that case. Only file-scope names pass
+ * through an include as bare type names. */
+function fileCallbackTypes(root: SyntaxNode, source: string): [string, ParameterTypeClass][] {
+  if (!source.includes('typedef') && !source.includes('using')) return [];
+  const aliases: CppTypeNames['callbackAliases'] =
+    fileLookupIndex.typeNames?.callbackAliases ?? new Map();
+  if (!fileLookupIndex.typeNames) {
+    for (const node of root.descendantsOfType(['alias_declaration', 'type_definition'])) {
+      if (enclosingCppTypeScopeParts(node).length === 0) recordCallbackAlias(node, '', aliases);
+    }
+  }
+  const callbacks: [string, ParameterTypeClass][] = [];
+  for (const [name, { shape }] of aliases) {
+    if (!name.includes('::')) callbacks.push([name, shape]);
+  }
+  return callbacks;
+}
+
 function collectNodeTypeNames(node: SyntaxNode, scope: string, names: CppTypeNames): void {
   const nameNode = node.childForFieldName('name');
   if (node.type === 'enum_specifier' && nameNode) recordEnumName(node, nameNode, scope, names);
@@ -2383,6 +2437,8 @@ function collectNodeTypeNames(node: SyntaxNode, scope: string, names: CppTypeNam
     recordFirstDeclaration(names.classes, scope + name, nameNode.startIndex);
   }
   if (ordinaryDeclarations.has(node.type)) recordOrdinaryDeclarators(node, scope, names);
+  if (node.type === 'alias_declaration' || node.type === 'type_definition')
+    recordCallbackAlias(node, scope, names.callbackAliases);
 }
 
 const ordinaryDeclarations = new Set(['declaration', 'field_declaration', 'function_definition']);
@@ -2399,6 +2455,7 @@ function recordScopeParameters(node: SyntaxNode, scope: string, names: CppTypeNa
 function ensureTypeNamesIndexed(node: SyntaxNode): CppTypeNames {
   if (fileLookupIndex.typeNames) return fileLookupIndex.typeNames;
   const names: CppTypeNames = {
+    callbackAliases: new Map(),
     enumNames: new Set(),
     enums: new Map(),
     classNames: new Set(),
@@ -2590,6 +2647,26 @@ function classifyAdlArg(argNode: SyntaxNode): CppAdlArgInfo {
   return EMPTY_ADL_ARG;
 }
 
+/** An alias of a function pointer contributes no class by its written name.
+ * Respect scope and declaration order before looking up classes by leaf name. */
+function visibleCallbackType(type: SyntaxNode): ParameterTypeClass | undefined {
+  if (type.type !== 'type_identifier' && type.type !== 'qualified_identifier') return;
+  const names = ensureTypeNamesIndexed(type);
+  if (names.callbackAliases.size === 0) return;
+  const spelling = type.type === 'type_identifier' ? type.text : normalizeCppParamType(type.text);
+  const absolute = spelling.startsWith('::');
+  const name = absolute ? spelling.slice(2) : spelling;
+  const positions = cppScopeVisibility(type);
+  const prefixes = absolute ? [''] : [...positions.keys()].reverse();
+  for (const prefix of prefixes) {
+    const key = prefix + name;
+    const at = positions.get(prefix) ?? type.startIndex;
+    const alias = names.callbackAliases.get(key);
+    if (alias && alias.at <= at) return alias.shape;
+    if ((names.classes.get(key) ?? Infinity) <= at) return;
+  }
+}
+
 /** Use the same lexical lookup as argument typing, including parameters
  * and shadowing locals. Only a function name contributes its signature. */
 function lookupAdlIdentifierType(identNode: SyntaxNode): CppAdlArgInfo | null {
@@ -2610,8 +2687,23 @@ function lookupAdlIdentifierType(identNode: SyntaxNode): CppAdlArgInfo | null {
       : EMPTY_ADL_ARG;
   }
   const type = declaration.childForFieldName('type');
-  if (!type || type.type === 'placeholder_type_specifier') return EMPTY_ADL_ARG;
-  return { simpleClassName: extractAdlSimpleTypeName(type), ...extractAdlTemplateInfo(type) };
+  if (!type || type.type === 'placeholder_type_specifier' || visibleCallbackType(type))
+    return EMPTY_ADL_ARG;
+  const simpleClassName = extractAdlSimpleTypeName(type);
+  const arg = { simpleClassName, ...extractAdlTemplateInfo(type) };
+  if (!unresolvedFileType(type, simpleClassName)) return arg;
+  return { ...arg, unresolvedTypeLine: type.startPosition.row + 1 };
+}
+
+/** A file-scope alias can be written as Callback or ::Callback. A
+ * namespace-qualified name cannot refer to that same declaration. */
+function unresolvedFileType(type: SyntaxNode, name: string): boolean {
+  if (type.type === 'type_identifier') return !isKnownQualifiedClassName(type, name);
+  if (type.type !== 'qualified_identifier' || type.childForFieldName('scope')) return false;
+  return (
+    type.childForFieldName('name')?.type === 'type_identifier' &&
+    !isKnownQualifiedClassName(type, '::' + name)
+  );
 }
 
 /** Extract the simple class-like type name from a `type:` field node.

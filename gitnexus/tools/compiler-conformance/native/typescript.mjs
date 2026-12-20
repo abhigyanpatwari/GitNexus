@@ -55,6 +55,14 @@ export function computedLiteralName(node, checker) {
     return key.text;
 }
 
+// The TypeScript and checkJs reports identify the same property whether
+// it declares a method or a function-valued class field.
+export function declarationKey(key, checker) {
+  if (key?.kind === SyntaxKind.ComputedPropertyName)
+    return computedLiteralName(key, checker) ?? key.getText();
+  return key?.text ?? key?.getText();
+}
+
 export function relative(root, source) {
   return path.relative(root, source.fileName).split(path.sep).join('/');
 }

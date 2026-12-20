@@ -4,6 +4,7 @@
  * Top-level const on a by-value parameter, including `int* const`, is not part
  * of the signature. `g++` links `f(1)` and `k(&n)` to those definitions.
  */
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 import {
   describe,
   expect,
@@ -95,6 +96,80 @@ void goodNs(api::Tag x) { api::match(x, 1); }
     }
   });
 });
+
+describe('C++ associated namespaces of parameter types', () => {
+  const fixture = useFixture('cpp-adl-callback-alias', {
+    'callback.cpp': `namespace api {
+struct Callback {};
+struct Handler {};
+void invoke(Callback) {}
+void handle(Handler) {}
+inline namespace v3 { void receive(void (*)()) {} }
+void start() {}
+struct Task { void resume(); };
+void kickoff();
+}
+using Callback = void (*)();
+typedef void (*Handler)(int);
+void alias(Callback cb) { invoke(cb); }
+void pointer(Handler cb) { handle(cb); }
+void qualified(api::Callback cb) { invoke(cb); }
+void nested(api::Handler cb) { handle(cb); }
+void imported(Callback cb) { using api::receive; receive(cb); }
+void incompatible(Handler cb) { using api::receive; receive(cb); }
+void invisible(Callback cb) { receive(cb); }
+void api::Task::resume() { start(); }
+void api::kickoff() { start(); }
+namespace api { namespace detail { void reopened() { start(); } } }`,
+  });
+
+  it('keeps callback aliases separate from same-named classes', () => {
+    const calls = getRelationships(fixture(), 'CALLS');
+    const pairs = calls.map((edge) => [edge.source, edge.target]);
+    expect(pairs.sort(([a], [b]) => a.localeCompare(b))).toEqual([
+      ['imported', 'receive'],
+      ['kickoff', 'start'],
+      ['nested', 'handle'],
+      ['qualified', 'invoke'],
+      ['reopened', 'start'],
+      ['resume', 'start'],
+    ]);
+  });
+});
+
+it('replays callback declarations from included headers without adding a namesake class', async () => {
+  await assertCachedCalls(
+    {
+      'callbacks.hpp': `#pragma once
+namespace api {
+struct Callback {};
+struct Handler {};
+void invoke(Callback cb) {}
+void handle(Handler cb) {}
+inline namespace v3 { void take(void (*f)()) {} }
+}
+using Callback = void (*)();
+typedef void (*Handler)(int);
+`,
+      'entry.hpp': '#include "callbacks.hpp"\n',
+      'caller.cpp': `namespace api { void early(void (*cb)()) { take(cb); } }
+#include "entry.hpp"
+void wrong(Callback cb) { invoke(cb); }
+void mismatch(Handler cb) { using api::take; take(cb); }
+void hidden(Handler cb) { handle(cb); }
+void invisible(Callback cb) { take(cb); }
+void right(api::Callback cb) { invoke(cb); }
+void valid(Callback cb) { using api::take; take(cb); }
+namespace api { void reopened(::Callback cb) { take(cb); } }
+`,
+    },
+    [
+      'Function:caller.cpp:reopened#1~Callback -> Function:callbacks.hpp:take#1~void~shape:void:none:pointer:1:void()',
+      'Function:caller.cpp:right#1~Callback -> Function:callbacks.hpp:invoke#1~Callback',
+      'Function:caller.cpp:valid#1~Callback -> Function:callbacks.hpp:take#1~void~shape:void:none:pointer:1:void()',
+    ],
+  );
+}, 120_000);
 
 describe('qualified factory through a forwarding header', () => {
   const fixture = useFixture('cpp-forwarded-factory', {

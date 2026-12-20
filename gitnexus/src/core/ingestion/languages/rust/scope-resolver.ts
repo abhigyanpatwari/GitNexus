@@ -20,7 +20,11 @@ import {
   rustWildcardItems,
   rustWildcardNames,
 } from './index.js';
-import { populateRustOwners, populateRustWorkspaceOwners } from './method-owners.js';
+import {
+  populateRustOwners,
+  populateRustWorkspaceOwners,
+  rustTypePathLookup,
+} from './method-owners.js';
 import { resolveRustMacroArguments, rustMacroReceiverCall } from './macro-references.js';
 import { populateRustMacroScopes } from './macro-scope.js';
 import {
@@ -240,8 +244,8 @@ export const rustScopeResolver: ScopeResolver = {
   // The owner was found as a type, so it is read as one: a fn of its name is
   // another namespace.
   populateNamespaceSiblings: (parsedFiles, scopes, { resolutionConfig }) => {
-    registerRustIndexDeclarations(parsedFiles, scopes.scopeTree);
-    prepareRustQualifiedCalls(parsedFiles, scopes, resolutionConfig);
+    const workspace = prepareRustQualifiedCalls(parsedFiles, scopes, resolutionConfig);
+    registerRustIndexDeclarations(parsedFiles, scopes, rustTypePathLookup(workspace));
     populateRustMacroScopes(parsedFiles, scopes, resolutionConfig);
     for (const parsed of parsedFiles) {
       registerRustIndexImports(parsed, scopes);

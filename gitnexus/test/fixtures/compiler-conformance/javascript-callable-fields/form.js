@@ -8,6 +8,8 @@ class Form {
   [-1] = () => save();
   [0x10] = () => save();
   ["confirm"] = () => save();
+  ["run"]() { save(); }
+  [0x20]() { save(); }
 
   send() {
     this.submit();
@@ -17,5 +19,7 @@ class Form {
     this[-1]();
     this[16]();
     this["confirm"]();
+    this["run"]();
+    this[32]();
   }
 }

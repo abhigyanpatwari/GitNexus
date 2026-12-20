@@ -10,7 +10,13 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { lookupBindingsAt, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
 import type { CppConstraintPayload } from './constraint-extractor.js';
-import { isFileLocal } from './file-local-linkage.js';
+import {
+  cppCallableNamespace,
+  cppUnqualifiedFunctionVisible,
+  isFileLocal,
+} from './file-local-linkage.js';
+import { enclosingNamespaces } from './inline-namespaces.js';
+import { cppHeaderVisibleBefore } from './include-closure.js';
 
 /** A literal include exposes every overload declared in the header's module scope. */
 export function populateCppIncludedOverloads(indexes: ScopeResolutionIndexes): void {
@@ -65,6 +71,39 @@ export function populateCppIncludedOverloads(indexes: ScopeResolutionIndexes): v
   }
 }
 
+/** A header can declare a function in a namespace reopened in the caller.
+ * Its members are deliberately absent from the header's global exports. */
+function includedNamespaceFunctions(
+  caller: ScopeId,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  position: SourcePosition,
+) {
+  const ids = scopes.qualifiedNames.get(name);
+  if (!ids.length) return [];
+  const path = enclosingNamespaces(scopes, caller, 'callable').join('.');
+  const filePath = scopes.scopeTree.getScope(caller)?.filePath;
+  if (!path || !filePath) return [];
+  const candidates: SymbolDefinition[] = [];
+  let nearest = 0;
+  for (const id of ids) {
+    const def = scopes.defs.get(id);
+    if (def?.type !== 'Function' || def.filePath === filePath || def.ownerId) continue;
+    const owner = cppCallableNamespace(def, scopes);
+    if (!owner || (path !== owner && !path.startsWith(owner + '.'))) continue;
+    if (
+      owner.length < nearest ||
+      !cppHeaderVisibleBefore(scopes, filePath, position.startLine, def.filePath)
+    )
+      continue;
+    // Every matching owner is a prefix of the same caller path.
+    if (owner.length > nearest) candidates.length = 0;
+    nearest = owner.length;
+    candidates.push(def);
+  }
+  return candidates;
+}
+
 /**
  * ISO C++ `[basic.lookup.unqual]` §7: ADL is suppressed when ordinary
  * unqualified lookup finds:
@@ -111,41 +150,28 @@ export function findCallableBindingsAndAdlBlocker(
     binding.def.type === 'Function' ||
     (allowMethodBindings && binding.def.type === 'Method') ||
     binding.def.type === 'Constructor';
+  const isVisible = (binding: BindingRef) =>
+    claim.scope?.kind !== 'Module' ||
+    binding.origin !== 'local' ||
+    cppUnqualifiedFunctionVisible(binding.def, startScope, scopes);
   const callables = new Map<string, SymbolDefinition>();
   // A visible prototype may supply defaults the body omits. Keep it until
   // all candidates are available, including declarations from headers.
   for (const binding of claim.bindings) {
-    if (isCallable(binding)) callables.set(binding.def.nodeId, binding.def);
+    if (isCallable(binding) && isVisible(binding)) callables.set(binding.def.nodeId, binding.def);
   }
-  // C++ constructor-form calls share the class spelling. Local class lookup
-  // takes precedence over include refs, but its own constructor compatibility
-  // refs still belong to that selected entity. Defaulted C++ constructors can
-  // retain the parser's Function label; exact class ownership is authoritative.
-  const classOwners = new Set(
-    claim.bindings
-      .filter(
-        (binding) =>
-          binding.def.type === 'Class' ||
-          binding.def.type === 'Struct' ||
-          binding.def.type === 'Record',
-      )
-      .map((binding) => binding.def.nodeId),
-  );
-  if (claim.status === 'resolved' && claim.scope !== undefined && classOwners.size > 0) {
-    for (const { def } of lookupBindingsAt(claim.scope.id, name, scopes)) {
-      if (
-        (def.type === 'Constructor' || def.type === 'Method' || def.type === 'Function') &&
-        def.ownerId !== undefined &&
-        classOwners.has(def.ownerId)
-      )
-        callables.set(def.nodeId, def);
+  if (claim.status === 'absent' && options?.position) {
+    for (const def of includedNamespaceFunctions(startScope, name, scopes, options.position)) {
+      callables.set(def.nodeId, def);
     }
   }
+  addClaimedConstructors(claim, name, scopes, callables);
+  const caller = claim.scope ?? scopes.scopeTree.getScope(startScope);
   return {
     callables: collapseCppRedeclarations(
       [...callables.values()],
       scopes,
-      claim.scope && { filePath: claim.scope.filePath, position: options?.position },
+      caller && { filePath: caller.filePath, position: options?.position },
     ),
     nonCallableFound:
       claim.status === 'blocked' || claim.bindings.some((binding) => !isCallable(binding)),
@@ -154,6 +180,32 @@ export function findCallableBindingsAndAdlBlocker(
       (claim.scope?.kind === 'Function' || claim.scope?.kind === 'Block') &&
       claim.bindings.some((binding) => binding.origin === 'local' && isCallable(binding)),
   };
+}
+
+/** A constructor shares the class spelling. Keep compatibility bindings
+ * belonging to the selected class, including defaulted constructors that
+ * retain the parser's Function label. */
+function addClaimedConstructors(
+  claim: ReturnType<typeof lookupNameClaim>,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  callables: Map<string, SymbolDefinition>,
+) {
+  if (claim.status !== 'resolved' || !claim.scope) return;
+  const owners = new Set<string>();
+  for (const { def } of claim.bindings) {
+    if (def.type === 'Class' || def.type === 'Struct' || def.type === 'Record')
+      owners.add(def.nodeId);
+  }
+  if (!owners.size) return;
+  for (const { def } of lookupBindingsAt(claim.scope.id, name, scopes)) {
+    if (
+      (def.type === 'Constructor' || def.type === 'Method' || def.type === 'Function') &&
+      def.ownerId !== undefined &&
+      owners.has(def.ownerId)
+    )
+      callables.set(def.nodeId, def);
+  }
 }
 
 const callableDefinitionScopes = new WeakMap<

@@ -10,6 +10,7 @@ import { compilerReport } from '../native/report.mjs';
 import {
   callableClassField,
   computedLiteralName,
+  declarationKey,
   diagnosticKey,
   position,
   programDiagnostics,
@@ -65,11 +66,7 @@ function collect(project, { root, files, names }) {
       node.kind === SyntaxKind.FunctionDeclaration ||
       node.kind === SyntaxKind.MethodDeclaration
     ) {
-      const key = (field ?? node).name;
-      const name =
-        field && key.kind === SyntaxKind.ComputedPropertyName
-          ? (computedLiteralName(key, checker) ?? checker.getSymbolAtLocation(key)?.name)
-          : key.getText();
+      const name = declarationKey((field ?? node).name, checker);
       from = address(node);
       if (names.has(name)) definitions.set(from, { name, at: from });
     }

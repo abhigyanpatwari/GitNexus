@@ -163,11 +163,16 @@ class Box {
 class Form {
   write: (n: number, text?: string) => void = () => {};
   send = (n: number) => n;
+  single = (n => n) satisfies (n: number) => number;
+  pair = (n: number, m: number) => n + m;
   notify = (() => {}) as Handler;
   log = (n: number, ...rest: number[]) => n;
   count = (() => {}) as (n: number) => void;
   good() { this.write(1); this.send(2); this.notify(3); }
   full() { this.write(1, 'value'); }
+  exact() { this.single(1); this.pair(1, 2); }
+  incomplete() { this.single(); this.pair(1); }
+  surplus() { this.single(1, 2); this.pair(1, 2, 3); }
   variadic() { this.log(1, 2, 3); this.count(1); }
   missing() { this.write(); this.send(); this.log(); this.count(); }
   extra() { this.write(1, 'value', 3); this.send(1, 2); }
@@ -179,6 +184,8 @@ class Form {
         'Method:form.ts:Form.good#0 -> Method:form.ts:Form.send',
         'Method:form.ts:Form.good#0 -> Method:form.ts:Form.notify',
         'Method:form.ts:Form.full#0 -> Method:form.ts:Form.write',
+        'Method:form.ts:Form.exact#0 -> Method:form.ts:Form.single',
+        'Method:form.ts:Form.exact#0 -> Method:form.ts:Form.pair',
         'Method:form.ts:Form.variadic#0 -> Method:form.ts:Form.log',
         'Method:form.ts:Form.variadic#0 -> Method:form.ts:Form.count',
         'Method:form.ts:Form.indirect#1 -> Method:form.ts:Form.notify',

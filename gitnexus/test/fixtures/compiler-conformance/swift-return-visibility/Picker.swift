@@ -17,3 +17,13 @@ func unrelated(_ p: Picker) -> Base { p.pick(3) }
 struct Other {
     func outside(_ p: Picker) -> Base { p.pick(4) }
 }
+
+class Parent {
+    private func load(_ value: Int) -> Base { Base() }
+}
+class Child: Parent {
+    func fromChild() -> Base { load(1) }
+}
+extension Child {
+    func fromExtension() -> Base { load(2) }
+}

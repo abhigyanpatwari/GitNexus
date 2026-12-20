@@ -94,7 +94,13 @@ struct Renderer {
   template<class T> requires gate::Enabled<T> int paint(T) { return 1; }
   template<class T> requires gate::Enabled<T> && gate::Drawable<T> int paint(T) { return 2; }
 };
-int qualifiedMember(Renderer& r) { return r.paint(3); }`;
+int qualifiedMember(Renderer& r) { return r.paint(3); }
+
+namespace api {
+template<class T> requires std::is_integral_v<T> int store(T) { return 1; }
+}
+int qualifiedValid() { return api::store(1); }
+int qualifiedInvalid() { return api::store(1.5); }`;
 
 describe('C++ associated constraints', () => {
   const fixture = useFixture('cpp-constrained-overloads', { 'choice.cpp': source });
@@ -166,6 +172,11 @@ describe('C++ associated constraints', () => {
 
   it('keeps same-named concepts in different namespaces incomparable', () => {
     expect(targets('differentConcepts', 'pick')).toEqual([]);
+  });
+
+  it('checks the constraints of a single qualified candidate', () => {
+    expect(targets('qualifiedValid', 'store')).toEqual([expect.stringContaining('int store(T)')]);
+    expect(targets('qualifiedInvalid', 'store')).toEqual([]);
   });
 
   it('filters only traits supported by the argument evidence', () => {

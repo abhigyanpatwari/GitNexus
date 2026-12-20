@@ -46,6 +46,8 @@ counts, even when the body ignores those arguments. Rest parameters allow
 extra arguments while preserving the required prefix. An unannotated field
 uses the initializer's signature. An unresolved type assertion keeps the
 bounds unknown. The tests repeat these checks after cache replay.
+They also distinguish the single bare parameter in `n => n` from a
+parenthesized list such as `(n: number, m: number) => n + m`.
 An ordinary initializer such as `title = load()` runs on the class.
 
 The [compiler fixture](../../gitnexus/test/fixtures/compiler-conformance/typescript-callable-fields/)
@@ -53,7 +55,9 @@ checks both directions of the call graph for a computed field with
 `satisfies`, a private function expression, an angle-bracket assertion
 and two classes with a same-named field. When a type alias or callable
 interface supplies the signature, the field initializer identifies the callable
-body. The owning class and field name identify the published method.
+body. For a generator field, `this.changes()` targets the field and
+`yield save()` records a call from that field. The owning class and field
+name identify the published method.
 The [parser tests](../../gitnexus/test/unit/tree-sitter-queries.test.ts)
 check that an ordinary generic call or a JSX element stays a data initializer.
 

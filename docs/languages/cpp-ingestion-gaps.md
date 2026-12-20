@@ -77,6 +77,21 @@ the fixture checks both header orders against Clang for ordinary calls,
 qualified names and argument-dependent lookup. The last visible declaration
 is the target. Defaults from earlier declarations remain available. A typed
 parameter contributes its namespace to lookup just like a local variable.
+The name of a function pointer declared with `using` or `typedef` does
+not associate an unrelated class of the same name. A namespace function
+can still be reached through a using declaration or a reopened namespace.
+The [callback tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-toplevel-const-redeclarations.test.ts)
+also distinguish pointer aliases for `void()` and `void(int)` when the
+visible function takes a callback. They repeat the check with an alias
+from a forwarding header on both a fresh parse and a cache hit.
+If `api::v3` is inline, a caller in a reopened `api` can use `take`
+after including the header that declares it. A call before the include
+or outside `api` still needs its own visible declaration. A member
+defined outside its class retains access to its enclosing namespace.
+The [dependent-base fixture](../../gitnexus/test/fixtures/lang-resolution/cpp-two-phase-dependent-base-ns/derived.h)
+checks that `compute()` finds the free function in the included namespace.
+An explicit `this->compute()` selects the base method. A bare call to a
+member found only in the dependent base stays unresolved.
 The [default argument tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-toplevel-const-redeclarations.test.ts)
 exclude defaults from an unseen header, with and without an indexed body.
 Top-level `const` on a by-value argument or on a pointer leaves the
@@ -101,6 +116,9 @@ evidence of satisfaction before it can break a tie. One combination of named con
 every alternative. The [ordering tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-constrained-overloads.test.ts)
 cover conjunction, disjunction and incomparable candidates. They also check
 that a member overload with an unproven extra concept cannot win.
+A qualified call with a single constrained candidate still checks the
+requirements. For instance, a floating-point argument rules out a template
+that requires an integral type.
 Templates with non-type parameters keep their parameter list in the
 declaration identity. For example, `int N` and `long N` distinguish two
 overloads even when both also take a type parameter. The Clang fixture

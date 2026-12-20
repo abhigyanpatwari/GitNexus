@@ -87,7 +87,10 @@ order cannot hide a result-only tie.
 The [visibility fixture](../../gitnexus/test/fixtures/compiler-conformance/swift-return-visibility/)
 checks that the declaring type and its extensions in the same file can call
 a private method. A free function or unrelated type in that file can only
-select an accessible overload. If both a base result and a subclass
+select an accessible overload. This also applies to an implicit call in a
+subclass or its extension. The compiler can select an accessible method
+returning a subtype even when a private method returns the exact expected
+type. If both a base result and a subclass
 result can satisfy the context, the call can remain ambiguous.
 An unrelated macro can disable overload ranking without changing an
 explicitly private method's visibility. A private extension still supplies

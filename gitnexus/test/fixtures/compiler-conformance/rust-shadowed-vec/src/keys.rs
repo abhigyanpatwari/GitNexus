@@ -17,3 +17,5 @@ impl<K, V> Index<i32> for HashMap<K, V> {
 
 pub fn native(xs: &HashMap<Address, User>) -> i32 { xs[0usize].save() }
 pub fn signed(xs: &HashMap<Address, User>) -> i32 { xs[0i32].save() }
+pub fn rooted(xs: &crate::keys::HashMap<Address, User>) -> i32 { xs[0usize].save() }
+pub fn current(xs: &self::HashMap<Address, User>) -> i32 { xs[0usize].save() }

@@ -43,8 +43,11 @@ Run `npm run test:conformance:rust` from a built `gitnexus/` checkout.
 The [shadowed Vec fixture](../../gitnexus/test/fixtures/compiler-conformance/rust-shadowed-vec/)
 compares `xs[0].save()` with rustc for a local `Vec<User>` and for
 `std::vec::Vec<User>` (#4461). The local type's `Index::Output` is `Address`
-even when the caller imports only `User` and `Vec`. The resolver requires an
-unconditional implementation alongside the type and one provable key match.
+even when the caller imports only `User` and `Vec`. The resolver pairs an
+unconditional implementation with the declaration of its receiver and
+requires one provable key match. In the same fixture, a child module
+imports `Row` and implements `Index` for it. The type of `xs[0]` comes
+from the associated output in that module.
 For a non-generic `Slot`, the same comparison follows its declared
 `Index<usize>::Output` to `Address.save` without any type arguments.
 The [renamed import](../../gitnexus/test/fixtures/compiler-conformance/rust-shadowed-vec/src/renamed.rs)
@@ -56,7 +59,10 @@ also check that an unrelated type parameter `L` leaves the call unresolved.
 An unsupported output such as `[T]` for a different key no longer blocks
 that match. The [key fixture](../../gitnexus/test/fixtures/compiler-conformance/rust-shadowed-vec/src/keys.rs)
 checks that `0usize` and `0i32` select different `Index` implementations
-on the same local `HashMap`. An unsuffixed integer can still match several integer keys.
+on the same local `HashMap`. Both `crate::keys::HashMap` and
+`self::HashMap` select the first type argument for `0usize`. An unresolved
+qualified path cannot justify using the last argument as the output.
+An unsuffixed integer can still match several integer keys.
 The [subscript tests](../../gitnexus/tools/compiler-conformance/rust/test/resolution/collection-index-operands.test.ts)
 distinguish `0usize` from `0` on replay while retaining the value for array
 bounds checks.

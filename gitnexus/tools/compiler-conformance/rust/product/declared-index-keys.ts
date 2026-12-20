@@ -12,11 +12,28 @@ impl<K,V> Index<K> for HashMap<K,V> {
 }
 struct Bag<V>(V); impl<V> Index<bool> for Bag<V> { type Output=V; fn index(&self,_:bool)->&V {&self.0} }
 struct Foo(User); impl Index<usize> for Foo { type Output=User; fn index(&self,_:usize)->&User {&self.0} }
+struct Container<V,K>(V,K);
+mod indexing {
+    use super::Container as Table;
+    use std::ops::Index;
+    impl<V,K> Index<usize> for Table<V,K> {
+        type Output=V;
+        fn index(&self,_:usize)->&V {&self.0}
+    }
+}
+mod unrelated {
+    pub struct Container<V,K>(V,K);
+}
 struct Generic<K,V>(std::marker::PhantomData<K>,V); impl<K,V> Index<K> for Generic<K,V> {type Output=V;fn index(&self,_:K)->&V{&self.1}}
 struct Special<V>(V); impl<V> Index<bool> for Special<V>{type Output=V;fn index(&self,_:bool)->&V{&self.0}}
 impl<V> Index<char> for Special<V>{type Output=V;fn index(&self,_:char)->&V{&self.0}}
 fn wrong_bag(xs:Bag<User>)->i32 {xs[1].save()}
 fn wrong_concrete(xs:&Foo)->i32 {xs[false].save()}
+fn wrong_qualified(xs:&crate::Container<Other,User>)->i32 {xs[false].save()}
+fn wrong_module(xs:&unrelated::Container<Other,User>)->i32 {xs[0].save()}
+fn unresolved_external(xs:&::foreign::Container<Other,User>)->i32 {xs[0].save()}
+fn current(xs:&self::Container<Other,User>)->i32 {xs[0].save()}
+fn rooted(xs:&crate::Container<Other,User>)->i32 {xs[0].save()}
 fn wrong_generic<K>(xs:Generic<K,User>)->i32 {xs[false].save()}
 fn wrong_map<K,L>(xs:HashMap<K,User>,k:L)->i32 {xs[k].save()}
 fn wrong_trait(xs:&dyn Index<usize,Output=User>)->i32 {xs[true].save()}
@@ -41,6 +58,9 @@ it('checks declared index types and preserves an applicable competing implementa
   for (const name of [
     'wrong_bag',
     'wrong_concrete',
+    'wrong_qualified',
+    'wrong_module',
+    'unresolved_external',
     'wrong_generic',
     'wrong_map',
     'wrong_trait',
@@ -73,6 +93,20 @@ it('checks declared index types and preserves an applicable competing implementa
       name,
     ).toBe(true);
 });
+
+it('uses the declared output across a renamed import in the implementation module', () => {
+  for (const kind of ['CALLS', 'ACCESSES'] as const) {
+    const targets = getRelationships(fixture(), kind)
+      .filter(({ source }) => source === 'current' || source === 'rooted')
+      .map(({ source, rel }) => [source, rel.targetId])
+      .sort(([a], [b]) => a.localeCompare(b));
+    expect(targets).toEqual([
+      ['current', 'Function:lib.rs:Other.save#0'],
+      ['rooted', 'Function:lib.rs:Other.save#0'],
+    ]);
+  }
+});
+
 const override = useFixture(
   'rust-local-index-on-vector',
   {

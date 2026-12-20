@@ -464,10 +464,16 @@ function visibleReturnDeclaration(
   return available.length === 1 ? available[0] : selected;
 }
 
-function enclosingNamespaces(
+function detachedQualifier(scope: NsScope): string | undefined {
+  if (scope.kind !== 'Function') return;
+  const name = scope.ownedDefs.find((def) => def.type === 'Method')?.qualifiedName;
+  if (name?.includes('.')) return name.slice(0, name.lastIndexOf('.'));
+}
+
+export function enclosingNamespaces(
   scopes: ScopeResolutionIndexes,
   start: ScopeId | undefined,
-  mode: 'lexical' | 'transparent',
+  mode: 'lexical' | 'transparent' | 'callable',
 ): string[] {
   const names: string[] = [];
   const seen = new Set<ScopeId>();
@@ -476,7 +482,11 @@ function enclosingNamespaces(
     seen.add(id);
     const scope = scopes.scopeTree.getScope(id);
     if (scope === undefined) break;
-    if (scope.kind === 'Namespace' && (mode === 'lexical' || !isCppInlineNamespaceScope(id))) {
+    // In void api::Task::resume() the body sees api even if the definition
+    // is written at file scope. A lambda may sit between the call and resume.
+    const owner = mode === 'callable' && detachedQualifier(scope);
+    if (owner) names.unshift(owner);
+    if (scope.kind === 'Namespace' && (mode !== 'transparent' || !isCppInlineNamespaceScope(id))) {
       const definition = findNamespaceDefInScope(scope);
       if (definition !== undefined) names.unshift(simpleNameOf(definition));
     }
@@ -528,29 +538,36 @@ export function resolveCppQualifiedNamespaceMember(
   if (declarations.length === 0) return undefined;
   const caller = callerScope !== undefined ? scopes.scopeTree.getScope(callerScope) : undefined;
   const allHits = collapseCppRedeclarations(declarations, scopes, caller);
+  if (!callsite) {
+    return allHits.length === 1
+      ? visibleReturnDeclaration(declarations, allHits[0], callerScope, scopes)
+      : 'ambiguous';
+  }
   if (allHits.length === 1) {
     const [target] = allHits;
-    if (!callsite) return visibleReturnDeclaration(declarations, target, callerScope, scopes);
-    return cppArityCompatibility(target, callsite) === 'incompatible' ? undefined : target;
+    if (cppArityCompatibility(target, callsite) === 'incompatible') return undefined;
+    // A single template must still satisfy its requirements. Use the same
+    // argument evidence and constraint filter as an overload set below.
+    if (!target.templateConstraints) return target;
   }
 
   // A tie or an unresolved conversion must suppress the qualified fallback.
   // The string argument type can collapse long long to int. Preserve the
   // original argument shape for constrained calls, as member lookup does.
   const hooks =
-    callsite?.argumentTypeClasses && allHits.some((def) => def.templateConstraints)
+    callsite.argumentTypeClasses && allHits.some((def) => def.templateConstraints)
       ? { ...CPP_NARROWING_HOOKS, argumentTypeClasses: callsite.argumentTypeClasses }
       : CPP_NARROWING_HOOKS;
   const narrowed = narrowOverloadCandidatesOrUnknown(
     allHits,
-    callsite?.arity,
-    callsite?.argumentTypes,
-    callsite !== undefined ? hooks : undefined,
+    callsite.arity,
+    callsite.argumentTypes,
+    hooks,
   );
   if (narrowed === undefined) return 'ambiguous';
   if (narrowed.length === 1) return narrowed[0];
   if (narrowed.length === 0) return undefined;
-  return (callsite && preferCppConstraint(narrowed, callsite)) ?? 'ambiguous';
+  return preferCppConstraint(narrowed, callsite) ?? 'ambiguous';
 }
 
 /**

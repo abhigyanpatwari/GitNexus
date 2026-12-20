@@ -5,7 +5,7 @@ import { compareCodeUnits } from '../compare.mjs';
 import {
   callableClassField,
   callableFieldBody,
-  computedLiteralName,
+  declarationKey,
   diagnosticKey,
   programDiagnostics,
   relative,
@@ -74,14 +74,7 @@ function startOfDeclaration(node) {
 }
 
 function declarationName(node, checker) {
-  if (node.name) {
-    const name = node.name;
-    if (name.kind === SyntaxKind.ComputedPropertyName) {
-      const literal = computedLiteralName(name, checker);
-      if (literal !== undefined) return literal;
-    }
-    return name.text ?? name.getText();
-  }
+  if (node.name) return declarationKey(node.name, checker);
   if (node.modifiers?.some((modifier) => modifier.kind === SyntaxKind.DefaultKeyword))
     return 'default';
 }

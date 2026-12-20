@@ -37,6 +37,31 @@ func fileVisible(_ p: Picker) -> Int { p.inherited(4) }
   }, 120_000);
 });
 
+it('keeps private implicit calls within their owner on cache replay', async () => {
+  await assertCachedCalls(
+    {
+      'Family.swift': `class Parent {
+    private func act(kind: Int) -> Int { kind }
+    func own() -> Int { act(kind: 1) }
+}
+class Child: Parent {
+    func fromChild() -> Int { act(kind: 2) }
+}
+extension Child {
+    func fromExtension() -> Int { act(kind: 3) }
+}
+extension Parent {
+    func sameFile() -> Int { act(kind: 4) }
+}
+`,
+    },
+    [
+      'Function:Family.swift:Parent.own#0 -> Function:Family.swift:Parent.act#1',
+      'Function:Family.swift:Parent.sameFile#0 -> Function:Family.swift:Parent.act#1',
+    ],
+  );
+}, 120_000);
+
 describe('Swift top-level function overloads (#4563)', () => {
   const result = useFixture('swift-overloads-4563', {
     's.swift': `func swiftHelperOne() -> Int { return 10 }

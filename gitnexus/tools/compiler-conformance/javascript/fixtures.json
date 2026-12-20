@@ -1,9 +1,9 @@
 [
   {
     "project": "javascript-callable-fields",
-    "families": ["save", "submit", "changes", "#cancel", "1", "-1", "16", "confirm"],
-    "sites": 14,
-    "edges": 14
+    "families": ["save", "submit", "changes", "#cancel", "1", "-1", "16", "confirm", "run", "32"],
+    "sites": 18,
+    "edges": 18
   },
   {
     "project": "javascript-dispatch",

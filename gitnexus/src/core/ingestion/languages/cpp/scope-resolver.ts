@@ -27,6 +27,7 @@ import {
   clearFileLocalNames,
   populateCppAnonymousNamespaceScopes,
   populateCppNonGloballyVisible,
+  cppUnqualifiedFunctionVisible,
   isCppDefGloballyVisible,
 } from './file-local-linkage.js';
 import {
@@ -34,7 +35,12 @@ import {
   clearCppDependentBases,
   isCppDependentBaseMember,
 } from './two-phase-lookup.js';
-import { populateCppAssociatedNamespaces, clearCppAdlState, pickCppAdlCandidates } from './adl.js';
+import {
+  populateCppAssociatedNamespaces,
+  clearCppAdlState,
+  pickCppAdlCandidates,
+  refineCppImportedCallbacks,
+} from './adl.js';
 import {
   collapseCppRedeclarations,
   findCallableBindingsAndAdlBlocker,
@@ -233,6 +239,8 @@ export const cppScopeResolver: ScopeResolver = {
     populateCppDependentBases(parsedFiles);
   },
 
+  refineImportedReferences: refineCppImportedCallbacks,
+
   populateWorkspaceReferences: (parsedFiles, context) => {
     const allFilePaths = new Set(parsedFiles.map((parsed) => parsed.filePath));
     populateCppIncludedUsingClaims(parsedFiles, (parsed, imported) =>
@@ -356,6 +364,11 @@ export const cppScopeResolver: ScopeResolver = {
   propagatesReturnTypesAcrossImports: true,
   // C++ #include brings in all symbols — enable global free call fallback
   allowGlobalFreeCallFallback: true,
+  // Do not reintroduce an unrelated same-file namespace function after
+  // neither ordinary lookup nor ADL found a visible declaration.
+  isGlobalNameFallbackPlausible: ({ candidate, site, scopes }) =>
+    site.rawQualifiedName !== undefined ||
+    cppUnqualifiedFunctionVisible(candidate, site.inScope, scopes),
   // C++ standard-conversion-sequence ranking for overload resolution (#1578).
   // Disambiguates `f(int)` vs `f(double)` called with `f(2.5)` by scoring
   // each candidate's conversion cost; exact match wins over standard conversion.

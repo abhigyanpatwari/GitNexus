@@ -2793,11 +2793,8 @@ describe('C++ two-phase template lookup — dependent-base sibling-namespace sup
 });
 
 // ---------------------------------------------------------------------------
-// U3 cross-file namespace variant: Base lives in a different file AND
-// inside a namespace. The fixture also contains a free function with the
-// same name inside the namespace — that candidate has no ownerId, so the
-// class-owned filter does NOT apply to it; it is instead suppressed by the
-// namespace-nesting filter. Both candidates must still yield zero edges.
+// A dependent base and a free function share a name in an included
+// namespace. Clang and GCC bind the bare call at template definition time.
 // ---------------------------------------------------------------------------
 
 describe('C++ two-phase template lookup — cross-file namespace variant', () => {
@@ -2810,10 +2807,15 @@ describe('C++ two-phase template lookup — cross-file namespace variant', () =>
     );
   }, 60000);
 
-  it('geom::Derived<T>::g() -> compute() does NOT bind to geom::Base<T>::compute (cross-file dependent base, class-owned)', () => {
+  it('binds compute() to the free declaration and this->compute() to the base method', () => {
     const calls = getRelationships(result, 'CALLS');
-    const leaks = calls.filter((c) => c.source === 'g' && c.target === 'compute');
-    expect(leaks.length).toBe(0);
+    const targets = (source: string) =>
+      calls.filter((edge) => edge.source === source).map((edge) => edge.rel.targetId);
+    expect(targets('g')).toEqual(['Function:base.h:compute#0']);
+    expect(targets('qualified')).toEqual([
+      expect.stringMatching(/^Method:base\.h:geom\.Base\.compute#0/),
+    ]);
+    expect(targets('missing')).toEqual([]);
   });
 
   it('geom::Derived<T>::h() -> area does NOT bind to geom::Base<T>::area (cross-file dependent base, class-owned)', () => {

@@ -39,3 +39,21 @@ export function cppIncludeClosure(indexes: ScopeResolutionIndexes) {
   }
   return visibleFiles;
 }
+
+/** A declaration in a forwarding header is visible only after the
+ * corresponding include in the caller. Reuse the resolved closure. */
+export function cppHeaderVisibleBefore(
+  scopes: ScopeResolutionIndexes,
+  file: string,
+  line: number,
+  header: string,
+): boolean {
+  const scope = scopes.moduleScopes.byFilePath.get(file);
+  if (!scope || file === header) return false;
+  const includes = cppIncludeClosure(scopes);
+  for (const edge of scopes.imports.edgesAt(scope) ?? []) {
+    if (!edge.targetFile || edge.linkStatus === 'unresolved' || !edge.atRange) continue;
+    if (edge.atRange.startLine < line && includes(edge.targetFile).has(header)) return true;
+  }
+  return false;
+}

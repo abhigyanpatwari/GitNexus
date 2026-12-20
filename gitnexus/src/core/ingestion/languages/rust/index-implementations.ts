@@ -1,14 +1,10 @@
-import {
-  makeScopeId,
-  type ParsedFile,
-  type ScopeId,
-  type ScopeTree,
-  type SymbolDefinition,
-} from 'gitnexus-shared';
+import type { ParsedFile, Scope, ScopeId, ScopeTree, SymbolDefinition } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { canonicalRustIdent } from './visibility.js';
 
 const BUILTIN_ATTRIBUTES = new Set([
   'allow',
@@ -35,7 +31,9 @@ interface Nominal {
 }
 interface Implementation {
   readonly owner: string;
-  readonly module?: string;
+  readonly ownerPath?: string;
+  /** Absent at file scope, null when macros can change the module's bindings. */
+  readonly module?: string | null;
   readonly trait: string;
   readonly key?: Key;
   /** Bare associated type, or the position of a parameter of the implemented type. */
@@ -57,9 +55,13 @@ interface FileFacts {
   readonly nominal: Map<string, Nominal>;
   readonly params: ReadonlyMap<string, readonly string[]>;
   readonly indexImports?: ReadonlySet<ScopeId>;
-  readonly indexByOwner?: ReadonlyMap<string, readonly Implementation[]>;
+}
+interface BoundIndex extends Implementation {
+  readonly scope: Scope;
 }
 interface Workspace {
+  readonly resolvePath: (path: string, from: Scope) => SymbolDefinition | undefined;
+  readonly indexByOwner: Map<string, BoundIndex[]>;
   readonly files: Map<string, FileFacts>;
   readonly methods: Map<string, Set<string>>;
   readonly nominalTraits: Map<string, boolean>;
@@ -124,7 +126,7 @@ function implKey(item: SyntaxNode, owner: SyntaxNode, trait: SyntaxNode): Key | 
 function indexOutput(item: SyntaxNode, owner: SyntaxNode, path: string) {
   if (item.parent?.type !== 'source_file' && item.parent?.parent?.type !== 'mod_item') return;
   const base = owner.type === 'generic_type' ? owner.childForFieldName('type') : owner;
-  if (base?.type !== 'type_identifier') return;
+  if (base?.type !== 'type_identifier' && base?.type !== 'scoped_type_identifier') return;
   // A bare nominal owner is an application with zero substitution slots.
   const args =
     owner.childForFieldName('type_arguments')?.namedChildren.filter((n) => !n.isExtra) ?? [];
@@ -138,7 +140,7 @@ function indexOutput(item: SyntaxNode, owner: SyntaxNode, path: string) {
       (n) => n.type === 'type_item' && n.childForFieldName('name')?.text === 'Output',
     )
     ?.childForFieldName('type');
-  if (output?.type !== 'type_identifier') return;
+  if (output?.type !== 'type_identifier' && output?.type !== 'scoped_type_identifier') return;
   const slot = args.findIndex((arg) => arg.text === output.text);
   const root = path === 'Index' ? undefined : path.split('::').find(Boolean);
   return { type: slot < 0 ? output.text : slot, arity: args.length, root };
@@ -154,8 +156,10 @@ function implementation(item: SyntaxNode): Implementation | undefined {
   const path = trait.type === 'generic_type' ? trait.childForFieldName('type')?.text : trait.text;
   const index = head === 'Index' && (path === 'Index' || standardIndex.test(path ?? ''));
   const key = index ? implKey(item, owner, trait) : undefined;
+  const base = owner.type === 'generic_type' ? owner.childForFieldName('type') : owner;
   return {
     owner: name,
+    ownerPath: index && base?.type === 'scoped_type_identifier' ? base.text : undefined,
     trait: head,
     key,
     output: key && path ? indexOutput(item, owner, path) : undefined,
@@ -249,26 +253,21 @@ function modulePrefix(line: number, column: number): string {
   return `${line}:${column}/`;
 }
 
-/** Only enumerate inline modules which actually own an Index impl, once each.
- * A glob can import a Vec from either of two sibling modules in one file. */
+/** Inspect the enclosing module once, even if it implements several index keys. */
 function inlineIndexModule(
   item: SyntaxNode,
-  types: Nominal[],
-  seen: Set<number>,
-): string | undefined {
+  modules: Map<number, string | null>,
+): string | null | undefined {
   const body = item.parent;
   const module = body?.parent;
   if (!body || module?.type !== 'mod_item') return;
-  const prefix = modulePrefix(module.startPosition.row + 1, module.startPosition.column);
-  if (seen.has(module.id)) return prefix;
-  seen.add(module.id);
-  const members = body.namedChildren;
-  if (members.some(opaqueRustItem)) return prefix;
-  for (const member of members) {
-    const nominal = nominalType(member);
-    if (nominal) types.push({ ...nominal, name: prefix + nominal.name });
+  if (!modules.has(module.id)) {
+    const id = body.namedChildren.some(opaqueRustItem)
+      ? null
+      : modulePrefix(module.startPosition.row + 1, module.startPosition.column);
+    modules.set(module.id, id);
   }
-  return prefix;
+  return modules.get(module.id);
 }
 
 export function rustIndexDeclarations(root: SyntaxNode): RustIndexDeclarations | undefined {
@@ -279,12 +278,12 @@ export function rustIndexDeclarations(root: SyntaxNode): RustIndexDeclarations |
     if (type) types.push(type);
   }
   const names = new Set(types.map((t) => t.name));
-  const modules = new Set<number>();
+  const modules = new Map<number, string | null>();
   let opaque = root.namedChildren.some(opaqueRustItem);
   for (const item of root.descendantsOfType('impl_item')) {
     const fact = implementation(item);
     if (fact) {
-      const module = fact.trait === 'Index' ? inlineIndexModule(item, types, modules) : undefined;
+      const module = fact.trait === 'Index' ? inlineIndexModule(item, modules) : undefined;
       impls.push({ ...fact, module, concreteOwner: isConcreteOwner(item, fact, names) });
     } else if (item.childForFieldName('trait')) opaque = true;
   }
@@ -294,18 +293,17 @@ export function rustIndexDeclarations(root: SyntaxNode): RustIndexDeclarations |
     return { types, impls, opaque, functionParams, methods };
 }
 
-function addImplementation(
-  groups: Map<string, Implementation[]>,
-  impl: Implementation,
-  prefix = '',
+function addImplementation<T extends Implementation>(
+  groups: Map<string, T[]>,
+  impl: T,
+  key = impl.owner,
 ) {
-  const key = prefix + impl.owner;
   const group = groups.get(key);
   if (group) group.push(impl);
   else groups.set(key, [impl]);
 }
 
-function addFile(parsed: ParsedFile, data: Workspace): void {
+function addFile(parsed: ParsedFile, data: Workspace, indexes: ScopeResolutionIndexes): void {
   const facts = (
     parsed.captureSideChannel as { indexDeclarations?: RustIndexDeclarations } | undefined
   )?.indexDeclarations;
@@ -317,15 +315,8 @@ function addFile(parsed: ParsedFile, data: Workspace): void {
       indexImports.add(item.declaredAtScope);
     }
   }
-  // A nominal type and an unconditional implementation declared alongside
-  // it can be paired without borrowing an impl from a namesake in another file.
-  const indexByOwner =
-    !facts?.opaque && facts?.impls.some((impl) => impl.trait === 'Index')
-      ? new Map<string, Implementation[]>()
-      : undefined;
   data.files.set(parsed.filePath, {
     indexImports,
-    indexByOwner,
     params: new Map(facts?.functionParams),
     nominal: new Map(facts?.types.map((n) => [n.name, n])),
   });
@@ -342,20 +333,50 @@ function addFile(parsed: ParsedFile, data: Workspace): void {
       impl.concreteOwner === true && data.nominalTraits.get(impl.trait) !== false,
     );
     addImplementation(data.impls, impl);
-    if (indexByOwner && impl.trait === 'Index') addImplementation(indexByOwner, impl, impl.module);
+  }
+  if (!facts.opaque && facts.impls.some((impl) => impl.trait === 'Index'))
+    bindIndexOwners(facts.impls, parsed, data, indexes);
+}
+
+/** The receiver belongs to its declaration, while the trait and associated
+ * type are spelled in the impl's module. Those modules can differ. */
+function bindIndexOwners(
+  impls: readonly Implementation[],
+  parsed: ParsedFile,
+  data: Workspace,
+  indexes: ScopeResolutionIndexes,
+) {
+  const modules = new Map<string, Scope>();
+  for (const scope of parsed.scopes) {
+    if (scope.kind === 'Module') modules.set('', scope);
+    if (scope.kind === 'Namespace')
+      modules.set(modulePrefix(scope.range.startLine, scope.range.startCol), scope);
+  }
+  for (const impl of impls) {
+    if (impl.trait !== 'Index' || impl.module === null) continue;
+    const scope = modules.get(impl.module ?? '');
+    if (!scope) continue;
+    const owner = indexType(impl.ownerPath ?? impl.owner, scope.id, indexes, data);
+    if (owner) addImplementation(data.indexByOwner, { ...impl, scope }, owner.nodeId);
   }
 }
 
-export function registerRustIndexDeclarations(files: readonly ParsedFile[], tree: ScopeTree): void {
+export function registerRustIndexDeclarations(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+  resolvePath: Workspace['resolvePath'],
+): void {
   const data: Workspace = {
+    resolvePath,
+    indexByOwner: new Map(),
     files: new Map(),
     impls: new Map(),
     methods: new Map(),
     nominalTraits: new Map(),
     opaque: false,
   };
-  for (const file of files) addFile(file, data);
-  registered.set(tree, data);
+  for (const file of files) addFile(file, data, indexes);
+  registered.set(indexes.scopeTree, data);
 }
 
 /** Standard range indexing returns a slice or str. An inherent method defined on the
@@ -393,15 +414,11 @@ function visibleNominal(name: string, via: Route): Nominal | undefined {
   return nominalDefinition(first, ctx);
 }
 
-function nominalDefinition(
-  def: SymbolDefinition,
-  ctx: IndexContext,
-  prefix = '',
-): Nominal | undefined {
+function nominalDefinition(def: SymbolDefinition, ctx: IndexContext): Nominal | undefined {
   if (def.type !== 'Struct' && def.type !== 'Enum') return;
   const data = registered.get(ctx.indexes.scopeTree);
   const name = def.qualifiedName?.split('.').at(-1);
-  const fact = name && data?.files.get(def.filePath)?.nominal.get(prefix + name);
+  const fact = name && data?.files.get(def.filePath)?.nominal.get(name);
   const range = def.declarationRange;
   if (fact && fact.line === range?.startLine && fact.column === range.startCol) return fact;
 }
@@ -497,6 +514,32 @@ export function rustKeyTypeParameter(name: string, via: Route): boolean {
 
 type IndexContext = NonNullable<Route['declarationContext']>;
 
+/** Never treat the tail of a written module path as a lexical name. A
+ * qualified path we cannot follow has no proven generic projection. */
+function indexType(
+  name: string,
+  scope: ScopeId,
+  indexes: ScopeResolutionIndexes,
+  data: Workspace,
+  position?: IndexContext['position'],
+): SymbolDefinition | null | undefined {
+  if (name.includes('::')) {
+    if (name.startsWith('::')) return null;
+    let at = indexes.scopeTree.getScope(scope);
+    while (at && at.kind !== 'Namespace' && at.kind !== 'Module')
+      at = indexes.scopeTree.getParent(at.id);
+    return at ? (data.resolvePath(name, at) ?? null) : null;
+  }
+  const claim = lookupNameClaim(scope, name, indexes, { purpose: 'type', position });
+  const first = claim.bindings[0]?.def;
+  if (!first) return;
+  // A bare type in an impl must be declared or imported in that module.
+  if (indexes.scopeTree.getScope(scope)?.kind === 'Namespace' && claim.scope?.id !== scope)
+    return null;
+  if (claim.bindings.some(({ def }) => def.nodeId !== first.nodeId)) return null;
+  return first.type === 'Struct' || first.type === 'Enum' ? first : null;
+}
+
 /** The trait is named at the impl, which need not be in the caller's file. */
 function standardTraitAtImpl(
   root: string | undefined,
@@ -513,26 +556,24 @@ function standardTraitAtImpl(
 
 function uniqueRustOutput(
   type: string,
-  file: FileFacts,
+  scope: ScopeId,
   ctx: IndexContext,
-  prefix: string,
+  data: Workspace,
 ): string | null {
-  const nominal = file.nominal.get(prefix + type);
-  if (!nominal) return null;
-  const visible = lookupNameClaim(ctx.scope, type, ctx.indexes, {
+  const output = indexType(type, scope, ctx.indexes, data);
+  const name = output?.qualifiedName?.split('.').at(-1);
+  if (!output || !name) return null;
+  const visible = lookupNameClaim(ctx.scope, name, ctx.indexes, {
     purpose: 'type',
     position: ctx.position,
   });
   if (visible.bindings.length)
-    return visible.bindings.every(({ def }) => nominalDefinition(def, ctx, prefix) === nominal)
-      ? type
-      : null;
+    return visible.bindings.every(({ def }) => def.nodeId === output.nodeId) ? name : null;
   // A caller can invoke a method on the output without importing its name.
   // The spelling-only route is safe here only for the same unique definition.
-  const defs = ctx.indexes.qualifiedNames.get(type);
-  const def = defs.length === 1 && ctx.indexes.defs.get(defs[0]);
-  return visible.status === 'absent' && def && nominalDefinition(def, ctx, prefix) === nominal
-    ? type
+  const defs = ctx.indexes.qualifiedNames.get(name);
+  return visible.status === 'absent' && defs.length === 1 && defs[0] === output.nodeId
+    ? name
     : null;
 }
 
@@ -547,17 +588,18 @@ function matchesRustIndexKey(key: Key | undefined, args: readonly string[], actu
 }
 
 function selectRustIndex(
-  impls: readonly Implementation[],
+  impls: readonly BoundIndex[],
   args: readonly string[],
   actual: string,
-): Implementation['output'] {
-  let selected: Implementation['output'];
-  for (const { key, output } of impls) {
+): BoundIndex | undefined {
+  let selected: BoundIndex | undefined;
+  for (const impl of impls) {
+    const { key, output } = impl;
     if (output && output.arity !== args.length) continue;
     const matches = matchesRustIndexKey(key, args, actual);
     if (matches === false) continue;
     if (!matches || !output || selected) return;
-    selected = output;
+    selected = impl;
   }
   return selected;
 }
@@ -572,37 +614,35 @@ export function declaredRustIndexOutput(
 ): string | null | undefined {
   const ctx = via.declarationContext;
   if (!ctx) return;
-  const { bindings: owners } = lookupNameClaim(ctx.scope, name, ctx.indexes, {
-    purpose: 'type',
-    position: ctx.position,
-  });
-  const owner = owners[0]?.def;
-  if (!owner) return;
-  if (!actual || !owner.declarationRange || owners.some(({ def }) => def.nodeId !== owner.nodeId))
-    return null;
-  const host = ctx.indexes.scopeTree.getParent(
-    makeScopeId({ filePath: owner.filePath, kind: 'Class', range: owner.declarationRange }),
-  );
-  if (!host || (host.kind !== 'Module' && host.kind !== 'Namespace')) return null;
-  const prefix =
-    host.kind === 'Module' ? '' : modulePrefix(host.range.startLine, host.range.startCol);
-  const nominal = nominalDefinition(owner, ctx, prefix);
-  if (!nominal) return null;
-  const file = registered.get(ctx.indexes.scopeTree)?.files.get(owner.filePath);
-  const args = written === name ? [] : typeApplicationArguments(written);
-  // A use declaration can rename the type. The registered key includes
-  // its declaring module and original name, never the caller's local alias.
-  const impls = file?.indexByOwner?.get(nominal.name);
-  if (!file || !args || !impls) return null;
-  const output = selectRustIndex(impls, args, actual);
-  if (!output || !standardTraitAtImpl(output.root, host.id, file, ctx)) return null;
+  const data = registered.get(ctx.indexes.scopeTree);
+  if (!data) return;
+  const owner = indexType(name, ctx.scope, ctx.indexes, data, ctx.position);
+  if (owner === undefined) return;
+  if (!owner) return null;
+  const args = written.includes('<') ? typeApplicationArguments(written) : [];
+  const impls = data.indexByOwner.get(owner.nodeId);
+  if (!actual || !args || !impls) return null;
+  const selected = selectRustIndex(impls, args, actual);
+  if (!selected?.output) return null;
+  const { output, scope } = selected;
+  const file = data.files.get(scope.filePath);
+  if (!file || !standardTraitAtImpl(output.root, scope.id, file, ctx)) return null;
   return typeof output.type === 'number'
     ? args[output.type]
-    : uniqueRustOutput(output.type, file, ctx, prefix);
+    : uniqueRustOutput(output.type, scope.id, ctx, data);
 }
 
 export function rustIndexOwnerName(written: string): string | undefined {
-  return /^(\w+)\s*(?:<|$)/.exec(written)?.[1];
+  const [base] = written.split('<', 1);
+  const path = base.split('::').map((part) => canonicalRustIdent(part.trim()));
+  // Preserve a leading :: so an extern crate cannot become a local module.
+  if (
+    path.every(
+      (part, i) =>
+        (i === 0 && !part && path.length > 1) || /^[_\p{XID_Start}]\p{XID_Continue}*$/u.test(part),
+    )
+  )
+    return path.join('::');
 }
 
 function soleIndexKey(written: string, via: Route): string | undefined {

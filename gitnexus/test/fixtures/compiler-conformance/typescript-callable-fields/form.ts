@@ -11,11 +11,15 @@ class Form {
   notify: Callback = () => save();
   ['submit'] = (() => save()) satisfies () => void;
   #cancel = function () { save(); };
+  changes = function* () { yield save(); };
+  combine = (left: number, right: number) => left + right;
 
   send() {
     this.confirm();
     this.notify();
     this.submit();
     this.#cancel();
+    this.changes();
+    this.combine(1, 2);
   }
 }
