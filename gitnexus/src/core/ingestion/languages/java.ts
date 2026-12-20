@@ -133,13 +133,42 @@ const BUILT_INS: ReadonlySet<string> = new Set([
  * Does an annotation argument list hold a dotted name (`@GetMapping(Consts.X)`,
  * `@DeleteMapping(value = {Consts.X, Consts.X + "/y"})`)? A cheap gate, so it
  * may be wider than what folds (a dotted string literal matches too), never
- * narrower. Two linear patterns rather than one with overlapping quantifiers.
+ * narrower.
  */
 function hasQualifiedAnnotationArgument(content: string): boolean {
-  for (const match of content.matchAll(/@[\w$.]+\s*\(([^)]*)/g)) {
-    if (/[\w$]\.[A-Za-z_$]/.test(match[1])) return true;
+  const annotationOpen = /@[\w$.]+\s*\(/g;
+  while (annotationOpen.exec(content) !== null) {
+    const end = annotationArgumentsEnd(content, annotationOpen.lastIndex);
+    if (/[\w$]\.[A-Za-z_$]/.test(content.slice(annotationOpen.lastIndex, end))) return true;
+    // Resume after this list: a nested annotation inside it was already read.
+    annotationOpen.lastIndex = Math.max(end, annotationOpen.lastIndex);
   }
   return false;
+}
+
+/**
+ * The index of the `)` that closes an annotation argument list starting at
+ * `from` (or the end of `content`), skipping a `)` inside a string or char
+ * literal: `@GetMapping(produces = ")", value = Consts.X)`. A backslash in a
+ * literal escapes the next character, so `"\")"` stays one literal. Java
+ * string and char literals end on their line, so a quote still open at a line
+ * break (an apostrophe in a comment) stops counting as one. A single linear
+ * pass, unlike a pattern that would rescan an unclosed literal.
+ */
+function annotationArgumentsEnd(content: string, from: number): number {
+  let quote: string | null = null;
+  for (let i = from; i < content.length; i++) {
+    const ch = content[i];
+    if (quote === null) {
+      if (ch === ')') return i;
+      if (ch === '"' || ch === "'") quote = ch;
+    } else if (ch === '\\') {
+      i++;
+    } else if (ch === quote || ch === '\n') {
+      quote = null;
+    }
+  }
+  return content.length;
 }
 
 /**

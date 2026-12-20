@@ -1548,6 +1548,23 @@ public class B3 {
     assert.deepEqual(ingestionRoutes(files), []);
   });
 
+  it('records no route when another module declares the type with only a non-constant member', async () => {
+    // svc-b's `probe7.Consts` defines no foldable constant, but it is still a
+    // second declaration of the type; the reference cannot be pinned to svc-a's.
+    for (const imports of ['', 'import java.util.Objects;\n']) {
+      const files = {
+        'svc-a/src/main/java/probe7/Consts.java': PROBE[CONSTS7],
+        'svc-b/src/main/java/probe7/Consts.java': `package probe7;
+${imports}public class Consts {
+    static final String X = System.getProperty("x");
+}`,
+        'svc-a/src/main/java/probe7/B3.java': PROBE[B3],
+      };
+      assert.deepEqual(await groupProviders(files), [], imports);
+      assert.deepEqual(ingestionRoutes(files), [], imports);
+    }
+  });
+
   it('still records nothing under a class prefix written through a same-package constant', async () => {
     // Spring registers GET /api/x. Neither side folds a class-level prefix
     // constant yet (a separate part of #4541), so both decline rather than
@@ -1586,6 +1603,35 @@ public class Consts { static final String X = "/wrong"; }`,
         .map((n) => `${n.properties.method} ${n.properties.name}`)
         .sort(compareCodeUnits);
       assert.deepEqual(routes, SPRING);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('admits a controller whose string argument holds a closing parenthesis', async () => {
+    // The harvest gate must not stop reading the annotation at the `)` inside
+    // `produces = ")"`, or the controller's package is never recorded.
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'java-same-package-paren-'));
+    try {
+      writeFixtureRepo(root, {
+        [CONSTS7]: PROBE[CONSTS7],
+        [B3]: `package probe7;
+import ${web}.*;
+@RestController
+public class B3 {
+    @GetMapping(produces = ")", value = Consts.X)
+    public String single() { return "b"; }
+
+    @GetMapping(produces = "\\")", value = Consts.X + "/escaped")
+    public String escaped() { return "b"; }
+}`,
+      });
+      const result = await runPipelineFromRepo(root, () => {}, { workerPoolSize: 1 });
+      const routes = [...result.graph.iterNodes()]
+        .filter((n) => n.label === 'Route')
+        .map((n) => `${n.properties.method} ${n.properties.name}`)
+        .sort(compareCodeUnits);
+      assert.deepEqual(routes, ['GET /x', 'GET /x/escaped']);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

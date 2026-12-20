@@ -1286,6 +1286,29 @@ public class Consts { static final String X = "/b"; }`,
     assert.equal(resolveJavaConstant('svc-a/src/main/java/probe7/B3.java', 'Consts.X', repo), null);
   });
 
+  it('floors to skip when the other module declares the type with only a non-constant member', () => {
+    // svc-b's `Consts` folds nothing (its X is computed at run time), yet it is
+    // still a second `probe7.Consts`: which one the controller binds is a
+    // classpath question, so the reference cannot be pinned to svc-a's.
+    const svcA = `package probe7;
+public class Consts { static final String X = "/a"; }`;
+    const ctl = 'svc-a/src/main/java/probe7/B3.java';
+    for (const svcB of [
+      `package probe7;
+public class Consts { static final String X = System.getProperty("x"); }`,
+      `package probe7;
+import java.util.Objects;
+public class Consts { static final String X = Objects.toString(null); }`,
+    ]) {
+      const repo = repoOf({
+        'svc-a/src/main/java/probe7/Consts.java': svcA,
+        'svc-b/src/main/java/probe7/Consts.java': svcB,
+        [ctl]: CTL_SRC,
+      });
+      assert.equal(resolveJavaConstant(ctl, 'Consts.X', repo), null);
+    }
+  });
+
   it('lets a type declared in the referring file shadow the package type', () => {
     const shadowing = (field: string) =>
       repoOf({
@@ -1340,6 +1363,21 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 public class B3 { @GetMapping(Consts.X) public String single() { return "b"; } }`;
     assert.equal(javaProvider.moduleConstantHeuristic?.(wildcardController), true);
+    // A `)` or an escaped quote inside a string argument does not end the
+    // argument list before the qualified value.
+    for (const args of [
+      'produces = ")", value = Consts.X',
+      'produces = "\\")", value = Consts.X',
+      'produces = "a", value = { ")", Consts.X }',
+    ]) {
+      assert.equal(
+        javaProvider.moduleConstantHeuristic?.(
+          `package probe7;\nimport org.springframework.web.bind.annotation.*;\n@RestController public class B3 { @GetMapping(${args}) public String x() { return ""; } }`,
+        ),
+        true,
+        args,
+      );
+    }
     assert.equal(
       javaProvider.moduleConstantHeuristic?.(
         'package p;\nimport a.b.*;\n@RestController class C { @GetMapping("/x") String x() { return ""; } }',

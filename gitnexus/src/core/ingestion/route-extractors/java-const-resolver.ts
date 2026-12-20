@@ -600,17 +600,24 @@ function javaDeclarationsOf(mc: ModuleConstants | undefined): JavaModuleConstant
 
 /**
  * Package → top-level type simple name → its declaring file, or null when two
- * files declare it (separate modules that reuse a package). Built over the
- * same constant-defining candidate set as {@link resolveJavaImport}, so the
- * ingestion and group maps measure ambiguity alike.
+ * files declare it (separate modules that reuse a package).
+ *
+ * The candidates are files that declare a string constant, foldable or not.
+ * {@link JavaFoldState.constantKeys} alone is too narrow here: a second
+ * `p.Consts` whose only constant is computed at run time defines no foldable
+ * value, yet it is still a declaration the reference may bind to, so leaving
+ * it out would pin the reference to the other module. Both maps hold every
+ * such file (the ingestion gate and the group prepass share
+ * `isJavaConstantFile`), so they measure ambiguity alike.
  */
 function packageTypesOf(
   state: JavaFoldState,
 ): ReadonlyMap<string, ReadonlyMap<string, string | null>> {
   if (state.packageTypes) return state.packageTypes;
   const byPackage = new Map<string, Map<string, string | null>>();
-  for (const key of state.constantKeys) {
-    const facts = javaDeclarationsOf(state.repo.get(key));
+  for (const [key, mc] of state.repo) {
+    if (!state.constantKeys.has(key) && unfoldableDeclarationsOf(mc).size === 0) continue;
+    const facts = javaDeclarationsOf(mc);
     if (!facts || facts.javaPackage === '') continue;
     let types = byPackage.get(facts.javaPackage);
     if (!types) {

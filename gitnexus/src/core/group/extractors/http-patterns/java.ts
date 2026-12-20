@@ -5,7 +5,10 @@ import {
 import { inSeries } from '../../../../lib/utils.js';
 import Parser from 'tree-sitter';
 import { springRouteSyntax, springProjectSources } from './jvm.js';
-import type { Operand } from '../../../ingestion/route-extractors/constant-resolver.js';
+import {
+  type Operand,
+  unfoldableDeclarationsOf,
+} from '../../../ingestion/route-extractors/constant-resolver.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
 import {
   compilePatterns,
@@ -1094,11 +1097,15 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
         // The context outlives this file; the clone copies the strings sliced
         // from its source, so they do not keep the whole source alive.
         const mc = structuredClone(extractJavaModuleConstants(tree));
+        // A file whose only string constants are unfoldable is kept too, as
+        // ingestion keeps it: it still declares its type, and a same-package
+        // reference must see that declaration to detect a duplicate (#4541).
         if (
           mc.literals.size > 0 ||
           mc.exprs.size > 0 ||
           mc.imports.size > 0 ||
-          (mc.wildcardImports?.length ?? 0) > 0
+          (mc.wildcardImports?.length ?? 0) > 0 ||
+          unfoldableDeclarationsOf(mc).size > 0
         ) {
           constants.set(rel, mc);
         }
