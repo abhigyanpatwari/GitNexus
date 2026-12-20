@@ -1,6 +1,7 @@
 import type Parser from 'tree-sitter';
 import type { ParsedFile, ParsedImport } from 'gitnexus-shared';
 import { plainString } from './data-route-table.js';
+import { requestLocations } from './request-site.js';
 import { unboundCallableName } from '../languages/typescript/unbound-callables.js';
 import type {
   FrameworkExpression,
@@ -39,10 +40,52 @@ const FUNCTION_TYPES = [
   'generator_function',
   'generator_function_declaration',
 ];
-const METHODS = new Set(['get', 'post', 'put', 'delete', 'patch', 'all', 'route', 'use']);
+const METHODS = new Set([
+  'get',
+  'head',
+  'options',
+  'post',
+  'put',
+  'delete',
+  'patch',
+  'all',
+  'route',
+  'use',
+]);
 const children = (node: Node | null | undefined): Node[] =>
   node?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
 const args = (node: Node): Node[] => children(node.childForFieldName('arguments'));
+
+// Follow a fluent chain or a saved builder to its statement. Crossing a guard
+// (including an unbraced if or a short-circuit expression) loses that ordering.
+const ORDERED_REGISTRATION_PARENTS = new Set([
+  ...TRANSPARENT_EXPRESSION_TYPES,
+  'member_expression',
+  'call_expression',
+  'assignment_expression',
+  'unary_expression',
+  'sequence_expression',
+  'await_expression',
+  'expression_statement',
+  'return_statement',
+  'variable_declarator',
+  'lexical_declaration',
+  'variable_declaration',
+  'export_statement',
+]);
+
+function registrationPosition(call: Node, property: Node, method: string) {
+  if (method !== 'get' && method !== 'head' && method !== 'route') return undefined;
+  let scope = call.parent;
+  while (scope && scope.type !== 'program' && scope.type !== 'statement_block') {
+    if (!ORDERED_REGISTRATION_PARENTS.has(scope.type)) return undefined;
+    scope = scope.parent;
+  }
+  if (!scope) return undefined;
+  // A route builder is identified by the call expression's start index.
+  // Separate verb registrations in a chain instead run in property order.
+  return { block: scope.startIndex, offset: (method === 'route' ? call : property).startIndex };
+}
 
 function literalPaths(node: Node | undefined): string[] | null {
   if (!node) return null;
@@ -66,6 +109,7 @@ export function extractFrameworkRouteFacts(
   lexical: LexicalBindings = createLexicalBindings(parsedFile, lineOffset, tree.rootNode),
   constantPaths?: (node: Node) => FrameworkPaths | null,
   rejectsLiteral?: (path: string) => boolean,
+  locations = requestLocations((row) => row + lineOffset),
 ): FrameworkRouteFacts {
   const filePath = parsedFile.filePath;
   const facts: FrameworkRouteFacts = {
@@ -435,8 +479,9 @@ export function extractFrameworkRouteFacts(
       }
     } else if (type === 'call_expression') {
       const callee = node.childForFieldName('function');
-      const method = callee?.childForFieldName('property')?.text;
-      if (callee?.type === 'member_expression' && method && METHODS.has(method)) {
+      const property = callee?.childForFieldName('property');
+      const method = property?.text;
+      if (callee?.type === 'member_expression' && property && method && METHODS.has(method)) {
         const arguments_ = args(node);
         const handler = arguments_.at(-1);
         // An inline handler has no binding; its Function node carries the
@@ -448,10 +493,17 @@ export function extractFrameworkRouteFacts(
           method,
           arguments: arguments_.map((argument) => expression(argument)),
           paths: callPaths(method, arguments_),
-          lineNumber: node.startPosition.row + lineOffset,
+          lineNumber: locations.mapRow(node.startPosition.row),
+          position: registrationPosition(node, property, method),
+          ...((method === 'head' || method === 'options') && {
+            methodSite: locations.site(property.startPosition),
+          }),
           ...(handlerName ? { handlerName } : {}),
         });
-      } else if (
+      }
+      // A namespace export can itself be named after a verb. Keep both readings
+      // until the resolver knows whether the receiver is a module or a router.
+      if (
         callee?.type === 'identifier' ||
         (callee?.type === 'member_expression' &&
           importedNames.has(callee.childForFieldName('object')?.text ?? ''))
