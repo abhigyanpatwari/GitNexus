@@ -1,10 +1,9 @@
 import {
-  registerIncrementalCases,
+  checkConfigChanges,
+  withIgnoredConfig,
   type ConfigCase,
-} from '../../../../../test/helpers/incremental-resolution.js';
-import { describe, expect, it, stubEnv, restoreEnv } from '../../../support/fixtures.js';
-import { closeLbug } from '../../../../../dist/core/lbug/lbug-adapter.js';
-import { runFullAnalysis } from '../../../../../dist/core/run-analyze.js';
+} from '../../../support/incremental.js';
+import { describe, it } from '../../../support/fixtures.js';
 
 // #4544: `cargo-targets.ts` maps a dependency name to a library root from every
 // Cargo.toml in the repository. In each case cargo 1.99 runs the `work` of the
@@ -19,7 +18,7 @@ const MAIN =
 const CALLER = 'Function:app/src/main.rs:run';
 
 const CASES: ConfigCase[] = [
-  {
+  ...withIgnoredConfig({
     name: 'renamed path dependency',
     files: {
       'app/Cargo.toml': app('{ path = "../liba", package = "liba" }'),
@@ -33,7 +32,7 @@ const CASES: ConfigCase[] = [
     caller: CALLER,
     before: ['Function:liba/src/lib.rs:work'],
     after: ['Function:libb/src/lib.rs:work'],
-  },
+  }),
   {
     name: 'path dependency to another copy of the package',
     files: {
@@ -88,9 +87,5 @@ const CASES: ConfigCase[] = [
 ];
 
 describe('incremental analyze re-resolves unchanged files when build configuration changes', () => {
-  it.each(CASES)(
-    '$name: a config-only commit matches a cold rebuild',
-    registerIncrementalCases({ runFullAnalysis, closeLbug, expect, stubEnv, restoreEnv }),
-    180_000,
-  );
+  it.each(CASES)('$name matches a cold rebuild', checkConfigChanges, 180_000);
 });

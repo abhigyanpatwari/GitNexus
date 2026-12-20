@@ -38,7 +38,47 @@ Every applicable shape resolves, including four-hop chains, indexed receivers an
 
 ## Code and regression entry points
 
+The [class field tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/closure-binding-labels.test.ts)
+check that a call in a function-valued field belongs to the field's
+`Method` (#4709). The name may be private or a computed literal.
+Direct and indexed calls use the field's written function type for argument
+counts, even when the body ignores those arguments. Parentheses around
+a function type in a field annotation or an `as` assertion preserve its
+signature. Rest parameters allow
+extra arguments while preserving the required prefix. An unannotated field
+uses the initializer's signature. An unresolved type assertion keeps the
+bounds unknown. The tests repeat these checks after cache replay.
+They also distinguish the single bare parameter in `n => n` from a
+parenthesized list such as `(n: number, m: number) => n + m`.
+An ordinary initializer such as `title = load()` runs on the class.
+
+The [compiler fixture](../../gitnexus/test/fixtures/compiler-conformance/typescript-callable-fields/)
+checks both directions of the call graph for a computed field with
+`satisfies`, a private function expression, an angle-bracket assertion
+and two classes with a same-named field. When a type alias or callable
+interface supplies the signature, the field initializer identifies the callable
+body. For a generator field, `this.changes()` targets the field and
+`yield save()` records a call from that field. The owning class and field
+name identify the published method.
+The [parser tests](../../gitnexus/test/unit/tree-sitter-queries.test.ts)
+check that an ordinary generic call or a JSX element stays a data initializer.
+
 Run `npm run test:conformance:typescript` from a built `gitnexus/` checkout.
+
+The [index signature tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/typed-subscript-operands.test.ts)
+compare an `Array<User>` declared inside a module with a native `User[]`.
+Only the module's own index signature returns `Address` (#4461).
+
+The [configuration tests](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/incremental-resolution-config.test.ts)
+compare persisted imports and calls with a fresh index after a project, alias
+or Vite entry changes (#4544). An installed preset can change without a Git
+commit. The analyzer checks the effective project options, references and
+workspace source entries before reusing the graph. This includes inherited
+settings and the entry selected by an ignored Vite config.
+TypeScript also checks Nuxt client and Nitro server auto-imports separately.
+Regenerating `.nuxt/imports.d.ts` can redirect both `IMPORTS` and `CALLS`
+at the same commit, even when Git ignores the generated file.
+This check does not install packages or evaluate configuration scripts.
 
 The [solution fixture](../../gitnexus/test/fixtures/compiler-conformance/typescript-solution-sibling-projects/) checks that
 `@/lib/format` uses the project that includes the importing file (#4617).

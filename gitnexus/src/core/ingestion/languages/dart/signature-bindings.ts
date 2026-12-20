@@ -99,6 +99,10 @@ export function synthesizeDartSignatureBindings(
 ): CaptureMatch[] {
   const out = bodyNode === null ? [] : synthesizeDartParameterBindings(declNode, bodyNode);
 
+  // The [] return belongs to the operator declaration. A file-wide binding
+  // would conflate operators from different classes.
+  if (declNode.type === 'operator_signature') return out;
+
   const returnType = dartMethodConfig.extractReturnType?.(declNode);
   const funcName = dartMethodConfig.extractName?.(declNode);
   if (

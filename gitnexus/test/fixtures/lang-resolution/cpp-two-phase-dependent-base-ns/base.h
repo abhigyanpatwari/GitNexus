@@ -5,15 +5,11 @@ namespace geom {
 template<class T>
 struct Base {
   void compute();
+  void memberOnly();
   int area;
 };
 
-// Free function inside the same namespace — no ownerId, so the
-// class-owned filter does NOT apply to this candidate.  It is instead
-// suppressed by the namespace-nesting filter (isCppDefGloballyVisible).
-// The test therefore exercises a candidate path that is orthogonal to
-// the class-owned filter, proving the overall suppression stack is
-// robust even when ownerId-based blocking is absent.
+// Unqualified lookup in a reopened geom can find this free function.
 void compute();
 
 } // namespace geom

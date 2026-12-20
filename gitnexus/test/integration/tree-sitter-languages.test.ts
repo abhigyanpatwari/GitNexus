@@ -9,6 +9,7 @@ import {
 } from '../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages, getLanguageFromFilename } from 'gitnexus-shared';
 import { getProvider } from '../../src/core/ingestion/languages/index.js';
+import { definitionCaptureMap } from '../../src/core/ingestion/utils/ast-helpers.js';
 import Parser from 'tree-sitter';
 import { vendoredGrammarDir } from '../../src/core/tree-sitter/vendored-grammars.js';
 
@@ -222,6 +223,16 @@ describe('Tree-sitter multi-language parsing', () => {
   });
 
   describe('C++', () => {
+    function cppFunctionNames(code: string) {
+      const provider = getProvider(SupportedLanguages.CPlusPlus);
+      const { matches } = parseAndQuery(parser, code, provider.treeSitterQueries);
+      // Qualified names need the same declarator walk as the parser worker.
+      return matches
+        .map((match) => definitionCaptureMap(match, provider))
+        .filter((captures) => captures['definition.function'] || captures['definition.method'])
+        .map((captures) => captures.name?.text);
+    }
+
     it('parses class, function, and namespace declarations', async () => {
       await loadLanguage(SupportedLanguages.CPlusPlus);
       const content = readFixture('simple.cpp');
@@ -240,10 +251,7 @@ describe('Tree-sitter multi-language parsing', () => {
     it('captures pointer-returning methods and functions', async () => {
       await loadLanguage(SupportedLanguages.CPlusPlus);
       const code = `int* Factory::create() { return nullptr; }\nchar** getNames() { return 0; }`;
-      const provider = getProvider(SupportedLanguages.CPlusPlus);
-      const { matches } = parseAndQuery(parser, code, provider.treeSitterQueries);
-      const defs = extractDefinitions(matches);
-      const names = defs.map((d) => d.name);
+      const names = cppFunctionNames(code);
       expect(names).toContain('create');
       expect(names).toContain('getNames');
     });
@@ -251,21 +259,13 @@ describe('Tree-sitter multi-language parsing', () => {
     it('captures reference-returning functions', async () => {
       await loadLanguage(SupportedLanguages.CPlusPlus);
       const code = `int& Container::at(int i) { static int x; return x; }`;
-      const provider = getProvider(SupportedLanguages.CPlusPlus);
-      const { matches } = parseAndQuery(parser, code, provider.treeSitterQueries);
-      const defs = extractDefinitions(matches);
-      const names = defs.map((d) => d.name);
-      expect(names).toContain('at');
+      expect(cppFunctionNames(code)).toContain('at');
     });
 
     it('captures destructor definitions', async () => {
       await loadLanguage(SupportedLanguages.CPlusPlus);
       const code = `MyClass::~MyClass() { cleanup(); }`;
-      const provider = getProvider(SupportedLanguages.CPlusPlus);
-      const { matches } = parseAndQuery(parser, code, provider.treeSitterQueries);
-      const defs = extractDefinitions(matches);
-      const names = defs.map((d) => d.name);
-      expect(names).toContain('~MyClass');
+      expect(cppFunctionNames(code)).toContain('~MyClass');
     });
 
     it('captures template declarations', async () => {

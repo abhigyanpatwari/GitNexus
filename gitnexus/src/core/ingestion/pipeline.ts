@@ -15,6 +15,7 @@
  * See ARCHITECTURE.md for the full phase dependency diagram.
  */
 
+import type { PipelineProgress, SupportedLanguages } from 'gitnexus-shared';
 import { createKnowledgeGraph } from '../graph/graph.js';
 import { createRelationshipIntegrityCollector } from '../graph/relationship-integrity.js';
 import { getProviderForFile } from './languages/index.js';
@@ -22,7 +23,6 @@ import type { KnowledgeGraph } from '../graph/types.js';
 import type { RouteHookConfig } from './language-provider.js';
 import { GLOBAL_NAME_FALLBACK_REASON } from '../graph/edge-reasons.js';
 import { GraphEmitSink, type GraphEmitManifest } from '../lbug/graph-emit-sink.js';
-import { type PipelineProgress } from 'gitnexus-shared';
 import { PipelineResult } from '../../types/pipeline.js';
 import type { runScopeResolution } from './scope-resolution/pipeline/run.js';
 import {
@@ -64,6 +64,8 @@ import {
 export interface PipelineOptions {
   /** Protect these previously indexed paths from deletion after an incomplete stat scan. */
   previouslyIndexedPaths?: ReadonlySet<string>;
+  /** Observe the exact configuration supplied to each scope resolver. */
+  onResolutionConfig?: (language: SupportedLanguages, config: unknown) => Promise<void>;
   /** Receive each source site's binding after the scope-resolution phase emits graph edges. */
   onScopeResolved?: Parameters<typeof runScopeResolution>[0]['onResolved'];
   /** Opt in to the source range and graph endpoints of each accepted free call,

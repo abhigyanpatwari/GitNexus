@@ -40,10 +40,45 @@ Every applicable shape resolves, including the bounded Box/Rc/Arc field case and
 
 Run `npm run test:conformance:rust` from a built `gitnexus/` checkout.
 
+The [shadowed Vec fixture](../../gitnexus/test/fixtures/compiler-conformance/rust-shadowed-vec/)
+compares `xs[0].save()` with rustc for a local `Vec<User>` and for
+`std::vec::Vec<User>` (#4461). The local type's `Index::Output` is `Address`
+even when the caller imports only `User` and `Vec`. The resolver pairs an
+unconditional implementation with the declaration of its receiver and
+requires one provable key match. In the same fixture, a child module
+imports `Row` and implements `Index` for it. The type of `xs[0]` comes
+from the associated output in that module.
+For a non-generic `Slot`, the same comparison follows its declared
+`Index<usize>::Output` to `Address.save` without any type arguments.
+The [renamed import](../../gitnexus/test/fixtures/compiler-conformance/rust-shadowed-vec/src/renamed.rs)
+also verifies that `Store as Vec` uses the implementation for `Store` when
+the same module declares an unrelated `Vec`.
+For a local `HashMap<K, V>` implementing `Index<K>`, a key of type `K`
+selects `V`. The [declared key tests](../../gitnexus/tools/compiler-conformance/rust/product/declared-index-keys.ts)
+also check that an unrelated type parameter `L` leaves the call unresolved.
+An unsupported output such as `[T]` for a different key no longer blocks
+that match. When the selected implementation returns a slice, the resolver
+does not infer a method of `T` from the container's type argument.
+The [key fixture](../../gitnexus/test/fixtures/compiler-conformance/rust-shadowed-vec/src/keys.rs)
+checks that `0usize` and `0i32` select different `Index` implementations
+on the same local `HashMap`. Both `crate::keys::HashMap` and
+`self::HashMap` select the first type argument for `0usize`. An unresolved
+qualified path cannot justify using the last argument as the output.
+An unsuffixed integer can still match several integer keys.
+The [subscript tests](../../gitnexus/tools/compiler-conformance/rust/test/resolution/collection-index-operands.test.ts)
+distinguish `0usize` from `0` on replay while retaining the value for array
+bounds checks.
+An unknown key or a conflicting output name can leave the call unresolved.
+The [glob tests](../../gitnexus/tools/compiler-conformance/rust/product/index-globs.ts)
+check sibling modules exporting their own `Vec`. Importing `std::ops::Index`
+in one module does not establish which trait another module implements.
+The prelude remains visible outside.
+
 The [manifest tests](../../gitnexus/tools/compiler-conformance/rust/test/resolution/incremental-resolution-config.test.ts) compare incremental
 and fresh graphs after changing only `Cargo.toml` (#4686). A renamed dependency,
 path change, workspace dependency or library path can redirect a call in an
-unchanged source file. The [callable tests](../../gitnexus/tools/compiler-conformance/rust/test/resolution/callable-value-flow.test.ts) also check that a unit enum
+unchanged source file. The renamed dependency case also covers an ignored
+manifest with no new commit (#4544). The [callable tests](../../gitnexus/tools/compiler-conformance/rust/test/resolution/callable-value-flow.test.ts) also check that a unit enum
 variant cannot supply a function target.
 
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/rust/).

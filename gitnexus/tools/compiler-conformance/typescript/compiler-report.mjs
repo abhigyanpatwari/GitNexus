@@ -2,7 +2,15 @@ import { compilerPath } from '../toolchain.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { compareCodeUnits } from '../compare.mjs';
-import { diagnosticKey, programDiagnostics, relative, sourceRange } from '../native/typescript.mjs';
+import {
+  callableClassField,
+  callableFieldBody,
+  declarationKey,
+  diagnosticKey,
+  programDiagnostics,
+  relative,
+  sourceRange,
+} from '../native/typescript.mjs';
 import { compilerImportTrace } from './import-trace.mjs';
 import { withWorkspacePackages } from './workspace.mjs';
 import { existsSync, globSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -66,26 +74,7 @@ function startOfDeclaration(node) {
 }
 
 function declarationName(node, checker) {
-  if (node.name) {
-    const name = node.name;
-    if (name.kind === SyntaxKind.ComputedPropertyName) {
-      let key = name.expression;
-      while (key.kind === SyntaxKind.ParenthesizedExpression) key = key.expression;
-      if (
-        checker &&
-        key.kind === SyntaxKind.PrefixUnaryExpression &&
-        key.operand.kind === SyntaxKind.NumericLiteral
-      )
-        return checker.getSymbolAtLocation(name)?.name;
-      if (
-        key.kind === SyntaxKind.StringLiteral ||
-        key.kind === SyntaxKind.NumericLiteral ||
-        key.kind === SyntaxKind.NoSubstitutionTemplateLiteral
-      )
-        return key.text;
-    }
-    return name.text ?? name.getText();
-  }
+  if (node.name) return declarationKey(node.name, checker);
   if (node.modifiers?.some((modifier) => modifier.kind === SyntaxKind.DefaultKeyword))
     return 'default';
 }
@@ -112,24 +101,30 @@ function identity(root, node) {
 function graphIdentity(root, node, project) {
   if (node.kind === SyntaxKind.Constructor)
     return JSON.stringify([identity(root, node.parent), false, 'constructor']);
-  if (node.kind === SyntaxKind.MethodDeclaration || node.kind === SyntaxKind.MethodSignature) {
+  const field = callableClassField(node);
+  if (
+    field ||
+    node.kind === SyntaxKind.MethodDeclaration ||
+    node.kind === SyntaxKind.MethodSignature
+  ) {
+    const member = field ?? node;
     // A merged interface or an object literal identifies a method by its declaration.
     if (
-      node.parent.kind === SyntaxKind.InterfaceDeclaration ||
-      node.parent.kind === SyntaxKind.ObjectLiteralExpression
+      member.parent.kind === SyntaxKind.InterfaceDeclaration ||
+      member.parent.kind === SyntaxKind.ObjectLiteralExpression
     )
       return identity(root, node);
     const owner =
-      node.parent.kind === SyntaxKind.TypeLiteral &&
-      node.parent.parent.kind === SyntaxKind.TypeAliasDeclaration
-        ? node.parent.parent
-        : node.parent;
+      member.parent.kind === SyntaxKind.TypeLiteral &&
+      member.parent.parent.kind === SyntaxKind.TypeAliasDeclaration
+        ? member.parent.parent
+        : member.parent;
     const isStatic =
-      node.modifiers?.some((modifier) => modifier.kind === SyntaxKind.StaticKeyword) ?? false;
+      member.modifiers?.some((modifier) => modifier.kind === SyntaxKind.StaticKeyword) ?? false;
     return JSON.stringify([
       identity(root, owner),
       isStatic,
-      declarationName(node, project.checker),
+      declarationName(member, project.checker),
     ]);
   }
   // Nested functions carry positional graph identities for each declaration.
@@ -344,15 +339,20 @@ function reportProject(
         parameter.type !== undefined &&
         selected.getStart() >= parameter.type.getStart() &&
         selected.end <= parameter.type.end;
-      if (!parameterSignature) edge('CALLS', caller, selected, node);
-      if (callee.kind === SyntaxKind.PropertyAccessExpression) {
-        const member = symbolDeclaration(checker.getSymbolAtLocation(callee.name), project);
-        if (
-          member?.kind === SyntaxKind.ShorthandPropertyAssignment ||
-          member?.kind === SyntaxKind.PropertyAssignment
-        )
-          edge('CALLABLE_PROPERTIES', caller, member, node);
-      }
+      const property = callee.kind === SyntaxKind.PropertyAccessExpression;
+      const key = property ? callee.name : callee.argumentExpression;
+      const member = key && symbolDeclaration(checker.getSymbolAtLocation(key), project);
+      const body =
+        selected?.kind === SyntaxKind.FunctionType || selected?.kind === SyntaxKind.CallSignature
+          ? callableFieldBody(member)
+          : undefined;
+      if (!parameterSignature) edge('CALLS', caller, body ?? selected, node);
+      if (
+        property &&
+        (member?.kind === SyntaxKind.ShorthandPropertyAssignment ||
+          member?.kind === SyntaxKind.PropertyAssignment)
+      )
+        edge('CALLABLE_PROPERTIES', caller, member, node);
       return selected;
     }
 

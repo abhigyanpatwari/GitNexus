@@ -48,6 +48,7 @@
 
 import Parser from 'tree-sitter';
 import { methodPropertyKeyQuery } from '../typescript/identifiers.js';
+import { callableFieldQuery } from '../typescript/callable-fields.js';
 import { unboundCallableQuery } from '../typescript/unbound-callables.js';
 import { propertyAssignmentQuery } from '../typescript/property-assignment-loop.js';
 import { nullTernaryQuery } from '../typescript/null-ternary-query.js';
@@ -131,6 +132,8 @@ ${unboundCallableQuery('declaration.function')}
 
 (field_definition
   property: (private_property_identifier) @declaration.name) @declaration.property
+
+${callableFieldQuery('field_definition', 'scope')}
 
 ;; Object-literal keys of a NAMED object (A1/A5) — the scope-resolution half of
 ;; the same rule in TYPESCRIPT/JAVASCRIPT_QUERIES. The parse query mints the
