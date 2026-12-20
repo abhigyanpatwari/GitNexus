@@ -7,5 +7,8 @@ import org.springframework.web.bind.annotation.*;
 @RequestMapping("/open")
 public class DataReleaseFacadeImpl implements DataReleaseApi {
     @Override
+    public Object root() { return null; }
+
+    @Override
     public Object query() { return null; }
 }
