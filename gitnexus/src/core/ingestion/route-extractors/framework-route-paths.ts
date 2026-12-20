@@ -2,6 +2,7 @@ import type { LanguageProvider } from '../language-provider.js';
 import { resolveFrameworkRouteFacts } from './framework-route-resolver.js';
 import { normalizeExtractedRoutePath } from './route-path.js';
 import type {
+  FrameworkExpression,
   FrameworkImportResolver,
   FrameworkRoute,
   FrameworkRouteFacts,
@@ -17,6 +18,39 @@ export function precedesOnStack(first: FrameworkRoute, second: FrameworkRoute): 
   const b = second.headOrder;
   if (!a || !b) return false;
   return a.stack === b.stack && a.offset < b.offset;
+}
+
+function sameBinding(a: FrameworkExpression | undefined, b: FrameworkExpression | undefined) {
+  return a?.kind === 'binding' && b?.kind === 'binding' && a.id === b.id;
+}
+
+/** Break ties between registrations for the same method and served URL. */
+export function preferFrameworkRegistration(
+  next: FrameworkRoute,
+  previous: FrameworkRoute,
+): boolean {
+  if (precedesOnStack(next, previous)) return true;
+  // A conditional duplicate cannot erase a known GET fallback. Keep the first
+  // explicit HEAD unless an earlier slot on its own stack is proven.
+  if (!next.headOrder || next.httpMethod !== 'GET' || next.filePath !== previous.filePath)
+    return false;
+  if (!next.frameworkReceiverId || next.frameworkReceiverId !== previous.frameworkReceiverId)
+    return false;
+  const candidate = next.frameworkCall;
+  const current = previous.frameworkCall;
+  if (
+    !candidate?.position ||
+    !current ||
+    !sameBinding(candidate.arguments.at(-1), current.arguments.at(-1))
+  )
+    return false;
+  if (!previous.headOrder) return true;
+  // A later call whose block started before the nested block is outside that guard.
+  return (
+    !!current.position &&
+    candidate.position.block < current.position.block &&
+    candidate.position.offset > current.position.offset
+  );
 }
 
 export function composeFrameworkRoutePaths(
@@ -97,6 +131,7 @@ export function composeFrameworkRoutePaths(
     for (const prefix of paths) {
       const route = {
         ...registration.route,
+        frameworkReceiverId: registration.receiverId,
         routePath: normalizeExtractedRoutePath(registration.route.routePath, prefix),
       };
       const key = JSON.stringify([
@@ -107,8 +142,14 @@ export function composeFrameworkRoutePaths(
         route.handlerName,
       ]);
       // Identical calls on the same line can occupy different router slots.
+      // Keep the existing last-write behavior when neither carries an order.
       const previous = routes.get(key);
-      if (!previous || !precedesOnStack(previous, route)) routes.set(key, route);
+      if (
+        !previous ||
+        (!previous.headOrder && !route.headOrder) ||
+        preferFrameworkRegistration(route, previous)
+      )
+        routes.set(key, route);
     }
   }
   return [...routes.values()].sort(

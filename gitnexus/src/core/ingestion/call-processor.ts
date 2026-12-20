@@ -35,7 +35,7 @@ import {
 import { extractReturnTypeName } from './type-extractors/shared.js';
 import { DATA_ROUTE_TABLE_SOURCE } from './route-extractors/data-route-table.js';
 import { reconcileDispatchGuardRoutes } from './route-extractors/dispatch-guard.js';
-import { precedesOnStack } from './route-extractors/framework-route-paths.js';
+import { preferFrameworkRegistration } from './route-extractors/framework-route-paths.js';
 import type { FrameworkRoute } from './route-extractors/framework-route-types.js';
 import { toZeroBasedLine } from './utils/line-base.js';
 import { EnclosingCallableIndex } from './enclosing-callable.js';
@@ -441,8 +441,7 @@ function preferRouteClaim(previous: RouteDeclaration, next: RouteDeclaration): b
   if (previousTest !== isTestRouteFile(next.filePath)) return previousTest;
   if (!('decoratorName' in previous) || !('decoratorName' in next)) return false;
 
-  // A saved builder reserves its slot before the calls that add its handlers.
-  if (precedesOnStack(next, previous)) return true;
+  if (preferFrameworkRegistration(next, previous)) return true;
 
   // Imported handlers can arrive first. A local method takes only the
   // overlapping versions of the inherited declaration.

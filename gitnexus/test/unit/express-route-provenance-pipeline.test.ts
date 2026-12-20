@@ -9,6 +9,58 @@ import {
 } from '../integration/resolvers/helpers.js';
 
 describe('framework receiver provenance through ingestion', () => {
+  it('keeps GET ordering for duplicate registrations on the same router and handler', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-duplicate-routes-'));
+    try {
+      fs.writeFileSync(
+        path.join(root, 'server.ts'),
+        `
+        import express from 'express';
+        const app = express();
+        const other = express();
+        const enabled = process.env.FEATURE;
+        function handle() {}
+        function different() {}
+        if (enabled) app.get('/split', handle);
+        app.get('/split', handle);
+        app.head('/split', handle);
+        if (enabled) { app.get('/nested', handle); }
+        app.get('/nested', handle);
+        app.head('/nested', handle);
+        const saved = app.route('/saved');
+        app.head('/saved', handle);
+        if (enabled) app.get('/saved', handle);
+        saved.get(handle);
+        if (enabled) other.get('/router', handle);
+        app.get('/router', handle);
+        app.head('/router', handle);
+        if (enabled) app.get('/handler', different);
+        app.get('/handler', handle);
+        app.head('/handler', handle);
+        if (enabled) app.head('/explicit', handle); app.get('/explicit', handle); app.head('/explicit', handle);
+      `,
+      );
+      fs.writeFileSync(
+        path.join(root, 'client.ts'),
+        ['split', 'nested', 'saved', 'router', 'handler', 'explicit']
+          .map((name) => `fetch('/${name}', { method: 'HEAD' });`)
+          .join('\n'),
+      );
+      const result = await runPipelineFromRepo(root, () => {});
+      const targets = getRelationships(result, 'FETCHES').map((edge) => edge.rel.targetId);
+      expect(targets.sort()).toEqual([
+        'Route:GET /nested',
+        'Route:GET /saved',
+        'Route:GET /split',
+        'Route:HEAD /explicit',
+        'Route:HEAD /handler',
+        'Route:HEAD /router',
+      ]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 60000);
+
   it('distinguishes Vue registrations from same-line clients across reordered script blocks', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-vue-route-sites-'));
     try {

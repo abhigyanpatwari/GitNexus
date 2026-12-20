@@ -78,6 +78,8 @@ export interface FrameworkAllocation {
 /** Source registration identity survives mount expansion for provider adapters. */
 export interface FrameworkRoute extends ExtractedDecoratorRoute {
   frameworkCall?: FrameworkCallFact;
+  /** A saved builder and a direct call can register on the same router. */
+  frameworkReceiverId?: string;
   /** Registrations on one route builder share the position where the builder was created. */
   headOrder?: { stack: string; offset: number };
 }

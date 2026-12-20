@@ -31,6 +31,10 @@ describe('HTTP methods on FETCHES edges (#4569)', () => {
       app.head('/conditional-builder', handle);
       if (enabled) { app.get('/together', handle); app.head('/together', handle); }
       app.get('/fluent', handle).head('/fluent', handle);
+      app.get('/duplicate', handle); if (enabled) app.get('/duplicate', handle);
+      app.head('/duplicate', handle);
+      if (enabled) app.get('/reverse', handle); app.get('/reverse', handle);
+      app.head('/reverse', handle);
       app.get('/earlier/:id', handle);
       app.head('/earlier/:userId', handle);
       app.route('/shared').get(handle).head(handle);
@@ -70,6 +74,8 @@ describe('HTTP methods on FETCHES edges (#4569)', () => {
       'conditional-builder.js': "fetch('/conditional-builder', { method: 'HEAD' });",
       'together.js': "fetch('/together', { method: 'HEAD' });",
       'fluent.js': "fetch('/fluent', { method: 'HEAD' });",
+      'duplicate.js': "fetch('/duplicate', { method: 'HEAD' });",
+      'reverse.js': "fetch('/reverse', { method: 'HEAD' });",
       'earlier.js': "fetch('/earlier/42', { method: 'HEAD' });",
       'shared.js': "fetch('/shared', { method: 'HEAD' });",
       'saved.js': "fetch('/saved', { method: 'HEAD' });",
@@ -137,6 +143,11 @@ describe('HTTP methods on FETCHES edges (#4569)', () => {
     expect(targets('conditional-builder.js')).toEqual(['Route:HEAD /conditional-builder']);
     expect(targets('together.js')).toEqual(['Route:GET /together']);
     expect(targets('fluent.js')).toEqual(['Route:GET /fluent']);
+  });
+
+  it('retains the ordered GET when a conditional duplicate shares its source line', () => {
+    expect(targets('duplicate.js')).toEqual(['Route:GET /duplicate']);
+    expect(targets('reverse.js')).toEqual(['Route:GET /reverse']);
   });
 
   it('excludes registrations on dynamically mounted routers while retaining Axios calls', () => {
