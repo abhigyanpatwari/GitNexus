@@ -1690,6 +1690,7 @@ const processFileGroupFiles = (
     const suffix = typeof detail === 'string' || typeof detail === 'number' ? `: ${detail}` : '';
     reportWarning(`Query compilation failed for ${language}${suffix}`);
   };
+  // Only the full query can be shared by every file of the current grammar.
   let query: Parser.Query | undefined;
   try {
     query = bindQuery(parser.getLanguage());
@@ -1782,10 +1783,13 @@ const processFileGroupFiles = (
     let fileQuery = query;
     if (!fileQuery) {
       try {
-        const source = compact?.appliesTo(tree.rootNode) ? compact.source : queryString;
-        fileQuery = getCompiledQuery(parser.getLanguage(), source);
-        // A compact query is only valid for this tree. The full one can serve the rest of the group.
-        if (source === queryString) query = fileQuery;
+        const grammar = parser.getLanguage();
+        if (compact?.appliesTo(tree.rootNode)) {
+          fileQuery = getCompiledQuery(grammar, compact.source);
+        } else {
+          query = getCompiledQuery(grammar, queryString);
+          fileQuery = query;
+        }
       } catch (err) {
         compilationFailed(err);
         return;

@@ -1007,7 +1007,7 @@ describe('worker pool integration', () => {
           [queries.TYPESCRIPT_QUERIES, 'full'],
         ]);
         const compiled = [];
-        let matched;
+        let matched = [];
         let queryCompilations = 0;
         Parser.Query = new Proxy(Parser.Query, {
           construct(target, args, newTarget) {
@@ -1019,7 +1019,7 @@ describe('worker pool integration', () => {
               compiled.push(key);
               const matches = query.matches.bind(query);
               query.matches = (...params) => {
-                matched = key;
+                matched.push(key);
                 return matches(...params);
               };
             }
@@ -1030,20 +1030,23 @@ describe('worker pool integration', () => {
         parentPort.postMessage = (message, ...args) => {
           if (message.type === 'result') {
             Object.assign(message.data, { queryCompilations, compiled, matched });
-            matched = undefined;
+            matched = [];
           }
           return send(message, ...args);
         };
         import(${JSON.stringify(pathToFileURL(DIST_WORKER).href)});
       `,
       );
-      pool = createWorkerPool(pathToFileURL(workerPath), 1, { workerReadyTimeoutMs: 30_000 });
+      pool = createWorkerPool(pathToFileURL(workerPath), 1, {
+        subBatchSize: 3,
+        workerReadyTimeoutMs: 30_000,
+      });
       type QueryResult = {
         queryCompilations: number;
         compiled: string[];
-        matched: string;
+        matched: string[];
         fileCount: number;
-        nodes: Array<{ properties: { name: string } }>;
+        nodes: Array<{ label: string; properties: { name: string } }>;
       };
       try {
         const counts: number[] = [];
@@ -1067,11 +1070,21 @@ describe('worker pool integration', () => {
               ? `export const ${name} = (() => ${value});`
               : `export function ${name}() { return ${value}; }`,
           };
-          const [result] = await pool.dispatch<typeof file, QueryResult>([file]);
-          expect(result.fileCount).toBe(1);
-          expect(result.nodes.map((node) => node.properties.name)).toContain(name);
+          // Exercise promotion inside one grammar group as well as across jobs.
+          const files = wrapped
+            ? [
+                { path: `before.${extension}`, content: 'export function before() {}' },
+                file,
+                { path: `trailing.${extension}`, content: 'export function trailing() {}' },
+              ]
+            : [file];
+          const [result] = await pool.dispatch<typeof file, QueryResult>(files);
+          expect(result.fileCount).toBe(files.length);
+          const functions = result.nodes.filter((node) => node.label === 'Function');
+          expect(functions.map((node) => node.properties.name)).toContain(name);
           expectedCompilations.add(expected);
-          expect(result.matched).toBe(expected);
+          const compact = extension === 'tsx' ? 'tsx:compact' : 'typescript:compact';
+          expect(result.matched).toEqual(wrapped ? [compact, expected, expected] : [expected]);
           expect(result.compiled).toEqual([...expectedCompilations]);
           counts.push(result.queryCompilations);
         }
