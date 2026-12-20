@@ -104,7 +104,7 @@
     "@babel/parser": "^8.0.0",
     "@eagleoutice/tree-sitter-r": "1.1.2",
     "@ladybugdb/core": "0.22.0",
-    "@mattbusel/throng-review": "git+https://github.com/Mattbusel/throng.git#fd6da3d9f99a845a6fd16a3b29255f2c13b6d314",
+    "@mattbusel/throng-coordinates": "https://codeload.github.com/Mattbusel/throng/tar.gz/a9bbc65757b756d0736dbc6ef39f8e29d1a997b4",
     "@modelcontextprotocol/sdk": "^1.0.0",
     "@scarf/scarf": "^1.4.0",
     "busboy": "^1.6.0",

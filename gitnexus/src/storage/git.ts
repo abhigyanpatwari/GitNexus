@@ -1,4 +1,4 @@
-import { patchCoordinates } from '@mattbusel/throng-review/coordinates';
+import { patchCoordinates } from '@mattbusel/throng-coordinates';
 import { execFileSync, execSync, spawnSync } from 'child_process';
 import {
   accessSync,
