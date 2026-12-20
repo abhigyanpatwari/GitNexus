@@ -23,10 +23,7 @@ import {
 } from './invocation.js';
 import { isValueDefinitionLabel } from '../../utils/ast-helpers.js';
 import { buildMro, c3LinearizeStrategy } from '../../scope-resolution/passes/mro.js';
-import {
-  lookupNameClaim,
-  populateClassOwnedMembers,
-} from '../../scope-resolution/scope/walkers.js';
+import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type {
   ArityVerdict,
   ScopeResolver,
@@ -35,6 +32,7 @@ import {
   registerPythonKeyDefinitions,
   INDEXED_CONTAINERS,
   pythonIndexedElement,
+  pythonStandardContainer,
   pythonIndexedTypeName,
   pythonNamedIndexValidation,
 } from './index-declarations.js';
@@ -59,14 +57,6 @@ import {
 } from './subtype-dispatch.js';
 import { applyPythonCaptureSideChannel } from './module-accessors.js';
 import { createPythonReceiverNamespaceResolver } from './module-accessor-resolution.js';
-
-const STANDARD_CONTAINER_MODULES = new Set([
-  'builtins',
-  'typing',
-  'typing_extensions',
-  'collections',
-  'collections.abc',
-]);
 
 /**
  * Python subtype dispatch is deliberately limited to instance receiver facts.
@@ -224,27 +214,12 @@ const pythonScopeResolver: ScopeResolver = {
   qualifiedTypeLookupSpelling(ref, scopes) {
     // Keep the full workspace path, including the local module alias. Only
     // an unambiguous external import can establish a standard container.
-    const name = ref.rawName;
-    const dot = name.lastIndexOf('.');
-    if (!scopes || dot < 1 || !ref.declaredSpelling?.includes('[')) return;
-    const leaf = name.slice(dot + 1);
-    if (!INDEXED_CONTAINERS.has(leaf)) return;
-    const claim = lookupNameClaim(ref.declaredAtScope, name.split('.', 1)[0], scopes, {
+    if (!scopes || !ref.rawName.includes('.') || !ref.declaredSpelling?.includes('[')) return;
+    return pythonStandardContainer(ref.rawName, {
+      indexes: scopes,
+      scope: ref.declaredAtScope,
       position: ref.lookupPosition,
-      purpose: 'type',
     });
-    const edge = claim.imports[0];
-    if (
-      claim.claims.length !== 1 ||
-      claim.claims[0].kind !== 'import' ||
-      claim.imports.length !== 1 ||
-      edge.kind !== 'namespace' ||
-      edge.targetFile !== null ||
-      !edge.targetExportedName
-    )
-      return;
-    const module = edge.targetExportedName + name.slice(name.indexOf('.'), dot);
-    if (STANDARD_CONTAINER_MODULES.has(module)) return module + '.' + leaf;
   },
   subscriptMemberName: '__getitem__',
   // A class in another module cannot shadow a built-in by name alone.

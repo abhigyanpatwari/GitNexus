@@ -83,6 +83,13 @@ export function enclosingCallableField(fn: SyntaxNode): SyntaxNode | undefined {
     return parent;
 }
 
+function writtenFunctionType(type: SyntaxNode | null | undefined): SyntaxNode | undefined {
+  while (type?.type === 'parenthesized_type') {
+    type = type.namedChildren.find((child) => child && !child.isExtra);
+  }
+  return type?.type === 'function_type' ? type : undefined;
+}
+
 /** An assigned function may ignore arguments required by its field or assertion.
  * An indirect type needs checker evidence. JavaScript accepts extra arguments. */
 export function callableFieldSignature(
@@ -91,12 +98,12 @@ export function callableFieldSignature(
 ): SyntaxNode | undefined {
   if (field.type !== 'public_field_definition') return;
   const annotation = field.childForFieldName('type')?.lastNamedChild;
-  if (annotation) return annotation.type === 'function_type' ? annotation : undefined;
+  if (annotation) return writtenFunctionType(annotation);
   for (let node = initializer.parent; node && wrappers.has(node.type); node = node.parent) {
     if (node.type === 'as_expression' || node.type === 'type_assertion') {
       const type =
         node.type === 'as_expression' ? node.lastNamedChild : node.firstNamedChild?.firstNamedChild;
-      return type?.type === 'function_type' ? type : undefined;
+      return writtenFunctionType(type);
     }
   }
   return initializer;

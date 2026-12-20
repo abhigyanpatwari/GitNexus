@@ -9,6 +9,7 @@ import {
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 
+import { formatMemberOrParamSpelling } from './ctad.js';
 import { hasExplicitSpecifier } from './explicit-specifier.js';
 import {
   CPP_FUNDAMENTAL_POINTEE,
@@ -62,6 +63,17 @@ export function cppIndexDeclarations(file: string): readonly CppIndexDeclaration
   return byFile.get(file) ?? [];
 }
 
+/** Retain the pointee's qualifiers for exact string-literal matches. A
+ * nested pointer, function or array declarator needs a richer key shape. */
+function pointerIndexParameter(parameter: SyntaxNode, type: SyntaxNode): string {
+  const decl = parameter.childForFieldName('declarator');
+  if (decl?.type !== 'pointer_declarator' && decl?.type !== 'abstract_pointer_declarator')
+    return '';
+  if (!CPP_FUNDAMENTAL_POINTEE.test(type.text)) return '';
+  if (decl.namedChildren.some((child) => !child.isExtra && child.type !== 'identifier')) return '';
+  return formatMemberOrParamSpelling(parameter, type, decl);
+}
+
 function singleIndexParameter(member: SyntaxNode): string | undefined {
   let decl = member.childForFieldName('declarator');
   while (decl?.type === 'pointer_declarator' || decl?.type === 'reference_declarator')
@@ -71,8 +83,9 @@ function singleIndexParameter(member: SyntaxNode): string | undefined {
   if (name?.type !== 'operator_name' || name.text.replaceAll(/\s/g, '') !== 'operator[]') return;
   const params = decl.childForFieldName('parameters')?.namedChildren.filter((p) => !p.isExtra);
   if (params?.length !== 1) return '';
-  const key = params[0].childForFieldName('type')?.text;
-  return key && /^\w+$/.test(key) && !params[0].text.includes('*') ? key : '';
+  const type = params[0].childForFieldName('type');
+  if (!type || !/^\w+$/.test(type.text)) return '';
+  return params[0].text.includes('*') ? pointerIndexParameter(params[0], type) : type.text;
 }
 
 function declaredKey(node: SyntaxNode, key: string): string | number | undefined {
@@ -108,8 +121,10 @@ function valueSubscript(member: SyntaxNode, key: string): Subscript | undefined 
   if (fn?.type !== 'function_declarator' || result?.type !== 'type_identifier') return;
   const parameter = fn.childForFieldName('parameters')?.namedChildren.find((n) => !n.isExtra);
   const declarator = parameter?.childForFieldName('declarator');
-  if (!parameter || (declarator && declarator.type !== 'identifier')) return;
-  if (!CPP_FUNDAMENTAL_POINTEE.test(key)) return;
+  if (!key.endsWith('*')) {
+    if (!parameter || (declarator && declarator.type !== 'identifier')) return;
+    if (!CPP_FUNDAMENTAL_POINTEE.test(key)) return;
+  }
   if (
     member.namedChildren.some(
       (n) =>
@@ -446,7 +461,7 @@ export function shadowsCppIndexContainer(type: string, via: Route): boolean {
 
 function templateIndexSite(head: string, via: Route, indexes: ScopeResolutionIndexes) {
   if (head.includes('::')) return qualifiedIndexSite(head, via);
-  if (!CPP_STANDARD_INDEX_CONTAINER.test('std::' + head + '<')) return;
+  if (!byWorkspace.get(indexes)?.has(head)) return;
   const bindings = indexTemplateBinding(head, via)?.bindings;
   const def = bindings?.[0]?.def;
   if (!def || bindings?.some((entry) => entry.def.nodeId !== def.nodeId)) return;

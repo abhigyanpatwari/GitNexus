@@ -1024,10 +1024,24 @@
     ]
   },
   "inline/generic-subscript-result": {
-    "entry": "import views as v\nv.standard([v.User()])\nfor call in (v.missing, v.unindexable):\n    try:\n        call(v.Box())\n    except TypeError:\n        continue\n    raise AssertionError(call.__name__)",
-    "sites": 1,
-    "edges": 1,
+    "entry": "import ast\nimport views as v\nimport imports as i\nv.standard([v.User()])\ni.standard_alias([i.Widget()])\ni.standard_named([i.Widget()])\nfor call, arg in ((v.missing, v.Box()), (v.unindexable, v.Box()), (i.custom, ast.List()), (i.unrelated, ast.List())):\n    try:\n        call(arg)\n    except TypeError:\n        continue\n    raise AssertionError(call.__name__)",
+    "sites": 3,
+    "edges": 3,
     "negativeSites": [
+      {
+        "file": "imports.py",
+        "start": "8:34",
+        "end": "8:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "imports.py",
+        "start": "9:33",
+        "end": "9:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
       {
         "file": "views.py",
         "start": "6:34",

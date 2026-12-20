@@ -196,6 +196,10 @@ describe('Dart typed postfix receivers', () => {
     expect(saves(fn)).toEqual(['Method:app.dart:User.save#0']);
   });
 
+  it('uses the operator result Other for Box<User>', () => {
+    expect(saves('custom')).toEqual(['Method:app.dart:Other.save#0']);
+  });
+
   it('keeps both cascade sections on the indexed element', () => {
     expect(saves('cascade')).toEqual([
       'Method:app.dart:User.save#0',
@@ -258,7 +262,6 @@ describe('Dart typed postfix receivers', () => {
     'rawContainer',
     'wrongTypeArg',
     'untyped',
-    'custom',
   ])('does not claim a save method for %s', (fn) => {
     expect(saves(fn)).toEqual([]);
   });
@@ -1302,6 +1305,36 @@ void ordinary(List<User> users, int key) { users[key].save(); }`,
         'Function:nullable.dart:alias -> Method:nullable.dart:Address.save#0',
         'Function:nullable.dart:direct -> Method:nullable.dart:Address.save#0',
         'Function:strict.dart:ordinary -> Method:strict.dart:Address.save#0',
+      ],
+    );
+  }, 120_000);
+
+  it('checks Object and nominal supertypes without erasing nullable or generic keys on replay', async () => {
+    await assertCachedCalls(
+      {
+        'keys.dart': `class Entry { void save() {} }
+class Key {}
+class Named implements Key {}
+class Unrelated {}
+class Box { Entry operator [](Object key) => Entry(); }
+class Table { Entry operator [](Key key) => Entry(); }
+class Parent<T> {}
+class Child extends Parent<String> {}
+class Generic { Entry operator [](Parent<int> key) => Entry(); }
+void literal(Box b) { b['name'].save(); }
+void value(Box b, Key key) { b[key].save(); }
+void absent(Box b) { b[null].save(); }
+void nullable(Box b, String? key) { b[key].save(); }
+void subtype(Table t, Named key) { t[key].save(); }
+void asserted(Table t, Named? key) { t[key!].save(); }
+void unrelated(Table t, Unrelated key) { t[key].save(); }
+void mismatch(Generic g, Child key) { g[key].save(); }`,
+      },
+      [
+        'Function:keys.dart:asserted -> Method:keys.dart:Entry.save#0',
+        'Function:keys.dart:literal -> Method:keys.dart:Entry.save#0',
+        'Function:keys.dart:subtype -> Method:keys.dart:Entry.save#0',
+        'Function:keys.dart:value -> Method:keys.dart:Entry.save#0',
       ],
     );
   }, 120_000);

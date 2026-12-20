@@ -78,7 +78,9 @@ The [qualified imports](../../gitnexus/test/fixtures/compiler-conformance/python
 cover `module.list[User]` and module aliases. For `Box[User]`, the local,
 imported and module-qualified forms all return `Address` through
 `Box.__getitem__`. External imports of `builtins` and `typing` keep
-their standard interpretation under an alias.
+their standard interpretation under an alias, including `from typing import List as Rows`.
+An unknown module's `List` or an unrelated imported `Sequence` supplies no
+evidence about the indexed result.
 The [indexed receiver tests](../../gitnexus/tools/compiler-conformance/python/product/indexed-receivers.ts)
 check that a missing class or a class without an indexer gives no evidence
 of a call on `User`. The CPython comparison also checks that `Sequence[User]`

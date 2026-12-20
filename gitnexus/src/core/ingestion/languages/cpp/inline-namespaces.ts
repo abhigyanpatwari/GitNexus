@@ -29,7 +29,14 @@
  * declaration transparently.
  */
 
-import type { Callsite, ParsedFile, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
+import type {
+  Callsite,
+  ParsedFile,
+  ReferenceSite,
+  ScopeId,
+  SymbolDefinition,
+  TypeRef,
+} from 'gitnexus-shared';
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
@@ -43,7 +50,7 @@ import { preferCppConstraint } from './constraint-order.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
 import { collapseCppRedeclarations } from './callable-bindings.js';
 import { cppArityCompatibility } from './arity.js';
-import { cppIncludeClosure } from './include-closure.js';
+import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
 
 interface RangeKey {
   readonly startLine: number;
@@ -192,6 +199,7 @@ interface QualifiedNsMemberIndex {
 
 /** One `Namespace` scope as the qualified-lookup walk sees it. */
 interface QualifiedNsNode {
+  readonly scope: NsScope;
   /** This scope's OWN callable defs bucketed by member simple name, in
    *  `ownedDefs` order. Computed once at build time, so a namespace with many
    *  members costs one pass no matter how many distinct members are queried. */
@@ -284,7 +292,11 @@ function buildQualifiedNsMemberIndex(parsedFiles: readonly ParsedFile[]): Qualif
     const namespaces: [NsScope, MutableNsNode][] = [];
     for (const sc of parsed.scopes) {
       if (sc.kind !== 'Namespace') continue;
-      const node: MutableNsNode = { ownMembers: bucketOwnMembers(sc), inlineChildren: [] };
+      const node: MutableNsNode = {
+        scope: sc,
+        ownMembers: bucketOwnMembers(sc),
+        inlineChildren: [],
+      };
       for (const definitions of node.ownMembers.values())
         for (const definition of definitions) ownerScopeByDefId.set(definition.nodeId, sc.id);
       nodesByScope.set(sc.id, node);
@@ -495,31 +507,67 @@ export function enclosingNamespaces(
   return names;
 }
 
-/** Match the written namespace and its lexical prefixes. An inline child
- * also contributes its declarations under the enclosing namespace's name. */
+function namespaceVisibleAt(scope: NsScope, from: NsScope, scopes: ScopeResolutionIndexes) {
+  if (scope.filePath !== from.filePath)
+    return cppHeaderVisibleBefore(scopes, from.filePath, from.range.startLine, scope.filePath);
+  return (
+    scope.range.startLine < from.range.startLine ||
+    (scope.range.startLine === from.range.startLine && scope.range.startCol <= from.range.startCol)
+  );
+}
+
+/** Bind the first component before looking for the function. A nearer
+ * namespace hides the global one even if it has no matching member. */
+function namespaceLookupPath(
+  qualifier: string,
+  index: QualifiedNsMemberIndex,
+  scopes: ScopeResolutionIndexes,
+  callerScope: ScopeId,
+): string {
+  const root = qualifier.split('.', 1)[0];
+  const from = scopes.scopeTree.getScope(callerScope);
+  const caller = enclosingNamespaces(scopes, callerScope, 'callable').join('.');
+  if (!from || !caller) return qualifier;
+  let nearest = '';
+  for (const { scope } of index.rootsByReceiver.get(root) ?? []) {
+    if (!namespaceVisibleAt(scope, from, scopes)) continue;
+    for (const mode of ['lexical', 'transparent'] as const) {
+      const path = enclosingNamespaces(scopes, scope.parent ?? undefined, mode).join('.');
+      if (path.length > nearest.length && (caller === path || caller.startsWith(path + '.')))
+        nearest = path;
+    }
+  }
+  return nearest ? nearest + '.' + qualifier : qualifier;
+}
+
+/** An inline child also contributes its declarations under the enclosing namespace's name. */
 function qualifiedDeclarations(
   receiverName: string,
   memberName: string,
   index: QualifiedNsMemberIndex,
   scopes: ScopeResolutionIndexes,
   callerScope?: ScopeId,
+  rawQualifiedName?: string,
 ) {
-  const qualifier = receiverName.replace(/^::/, '').replaceAll('::', '.');
+  const written = rawQualifiedName ? splitCppQualifiedCallee(rawQualifiedName) : undefined;
+  if (written?.member === memberName) receiverName = written.receiver;
+  const qualifier = receiverName
+    .replace(/^::/, '')
+    .split('::')
+    .map((part) => part.trim())
+    .join('.');
   const receiver = qualifier.slice(qualifier.lastIndexOf('.') + 1);
   const declarations = qualifiedNsMembers(index, receiver, memberName);
-  if (!receiverName.includes('::')) return declarations;
-
-  const keys = new Set([qualifier]);
-  if (!receiverName.startsWith('::')) {
-    const prefixes = enclosingNamespaces(scopes, callerScope, 'lexical');
-    for (let length = prefixes.length; length > 0; length--)
-      keys.add([...prefixes.slice(0, length), qualifier].join('.'));
-  }
+  if (!declarations.length || (callerScope === undefined && !receiverName.includes('::')))
+    return declarations;
+  const path =
+    callerScope !== undefined && !receiverName.startsWith('::')
+      ? namespaceLookupPath(qualifier, index, scopes, callerScope)
+      : qualifier;
   return declarations.filter((definition) => {
-    if (definition.namespacePrefix !== undefined && keys.has(definition.namespacePrefix))
-      return true;
+    if (definition.namespacePrefix === path) return true;
     const owner = index.ownerScopeByDefId.get(definition.nodeId);
-    return keys.has(enclosingNamespaces(scopes, owner, 'transparent').join('.'));
+    return enclosingNamespaces(scopes, owner, 'transparent').join('.') === path;
   });
 }
 
@@ -530,11 +578,20 @@ export function resolveCppQualifiedNamespaceMember(
   memberName: string,
   parsedFiles: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
-  callsite?: Callsite & Pick<OverloadNarrowingHookCtx, 'argumentTypeClasses'>,
+  callsite?: Callsite &
+    Pick<OverloadNarrowingHookCtx, 'argumentTypeClasses'> &
+    Pick<ReferenceSite, 'rawQualifiedName'>,
   callerScope?: ScopeId,
 ): SymbolDefinition | 'ambiguous' | undefined {
   const index = qualifiedNsMemberIndex(parsedFiles);
-  const declarations = qualifiedDeclarations(receiverName, memberName, index, scopes, callerScope);
+  const declarations = qualifiedDeclarations(
+    receiverName,
+    memberName,
+    index,
+    scopes,
+    callerScope,
+    callsite?.rawQualifiedName,
+  );
   if (declarations.length === 0) return undefined;
   const caller = callerScope !== undefined ? scopes.scopeTree.getScope(callerScope) : undefined;
   const allHits = collapseCppRedeclarations(declarations, scopes, caller);

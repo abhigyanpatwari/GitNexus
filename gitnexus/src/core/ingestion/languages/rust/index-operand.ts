@@ -588,7 +588,11 @@ function rustIndexProjection(type: string, via: IndexRoute): string | null | und
   const owner = rustIndexOwnerName(written);
   if (!owner) return;
   const actual = via.operand && rustKeyType(via.operand, via, 'declared');
-  return declaredRustIndexOutput(owner, written, actual, via);
+  const output = declaredRustIndexOutput(owner, written, actual, via);
+  // A known workspace owner with no provable Output must not fall back
+  // to a member of its first type argument in either projection path.
+  if (output === null) via.markMemberlessElement?.();
+  return output;
 }
 
 export function rustElementType(type: string, via: ElementAccessRoute): string | undefined {
@@ -656,7 +660,6 @@ export function rustIndexValidationElementType(
   checkRangeMember(type, via);
   if (incompatibleRustKey(type, via)) return via.rejectOperand?.();
   const element = rustIndexProjection(type, via);
-  if (element === null) via.markMemberlessElement?.();
   if (element !== undefined) return element ?? undefined;
   if (!selectsSequenceElement(via)) return undefined;
   const written = rustReferent(type.trim());

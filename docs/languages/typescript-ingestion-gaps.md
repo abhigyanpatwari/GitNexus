@@ -42,7 +42,9 @@ The [class field tests](../../gitnexus/tools/compiler-conformance/typescript/tes
 check that a call in a function-valued field belongs to the field's
 `Method` (#4709). The name may be private or a computed literal.
 Direct and indexed calls use the field's written function type for argument
-counts, even when the body ignores those arguments. Rest parameters allow
+counts, even when the body ignores those arguments. Parentheses around
+a function type in a field annotation or an `as` assertion preserve its
+signature. Rest parameters allow
 extra arguments while preserving the required prefix. An unannotated field
 uses the initializer's signature. An unresolved type assertion keeps the
 bounds unknown. The tests repeat these checks after cache replay.

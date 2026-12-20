@@ -18,6 +18,7 @@ import {
   stripCppSpecifiers,
 } from './interpret.js';
 import type { CppCaptureSideChannel } from './capture-side-channel.js';
+import { recordCppSubscriptObject } from './implicit-object.js';
 import {
   cppDeclaredIndexKey,
   cppExpressionOperand,
@@ -664,7 +665,7 @@ export function cppDeclaredIndexResult(container: string, via: CppIndexRoute): s
   const type = spelling.startsWith('<zero>')
     ? (spelling.slice(7) || 'int').replaceAll('.', ' ')
     : cppOperandType(spelling, via);
-  const key = type && fundamentalIdentity(type);
+  const key = type?.endsWith('*') ? type : type && fundamentalIdentity(type);
   if (!key) return;
   // For a mutable object a non-const member wins an otherwise equal
   // match. If it would need an argument conversion while a const member
@@ -672,8 +673,14 @@ export function cppDeclaredIndexResult(container: string, via: CppIndexRoute): s
   const useConst = /\bconst\b/u.test(object) || methods.every((entry) => entry.isConst);
   const matches = methods.filter((entry) => entry.isConst === useConst && entry.key === key);
   if (matches.length !== 1) return;
-  const result = stripCppSpecifiers(matches[0].result);
-  if (cppIndexDeclaration(result, via)?.kind === 'class') return result;
+  const written = matches[0].result;
+  const result = indexContainer(written);
+  if (cppIndexDeclaration(result, via)?.kind !== 'class') return;
+  // valueSubscript accepts only by-value results. Class lookup needs the
+  // unqualified name, but the implicit argument keeps its own cv qualifiers.
+  const at = via.declarationContext?.useSite.atRange;
+  if (at && via.selectedMember) recordCppSubscriptObject(at, indexObjectSpelling(written));
+  return result;
 }
 
 export function incompatibleCppKey(

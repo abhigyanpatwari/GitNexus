@@ -317,6 +317,43 @@ function bindCppPointerChain(
   return true;
 }
 
+/** Keep the written path for namespace lookup and the terminal receiver
+ * for class and base lookup. Definitions keep their whole owning scope. */
+function captureCppQualifiedName(
+  nodeMap: Record<string, SyntaxNode>,
+  grouped: Record<string, Capture>,
+): boolean {
+  const callee = nodeMap['@reference.qualified-name'];
+  if (callee) {
+    const name = unwrapCppQualifiedNameNode(callee);
+    if (name?.type !== 'identifier') return false;
+    const receiver = name.parent?.childForFieldName('scope');
+    if (!receiver) return false;
+    nodeMap['@reference.name'] = name;
+    nodeMap['@reference.receiver'] = receiver;
+    grouped['@reference.name'] = nodeToCapture('@reference.name', name);
+    grouped['@reference.receiver'] = nodeToCapture('@reference.receiver', receiver);
+  }
+  const candidate = nodeMap['@declaration.qualified-candidate'];
+  if (!candidate) return true;
+  const owner = resolveCppDetachedOwnerName(candidate);
+  if (!owner) return false;
+  const qualified = findCppOutOfLineQualifiedDeclarator(candidate);
+  if (!qualified) return false;
+  const name = unwrapCppQualifiedNameNode(qualified);
+  if (!name) return false;
+  nodeMap['@declaration.method'] = candidate;
+  nodeMap['@declaration.name'] = name;
+  grouped['@declaration.method'] = nodeToCapture('@declaration.method', candidate);
+  grouped['@declaration.name'] = nodeToCapture('@declaration.name', name);
+  grouped['@declaration.qualified_name'] = syntheticCapture(
+    '@declaration.qualified_name',
+    qualified,
+    owner + '.' + name.text,
+  );
+  return true;
+}
+
 export function emitCppScopeCaptures(
   sourceText: string,
   filePath: string,
@@ -386,26 +423,7 @@ export function emitCppScopeCaptures(
     }
     recordCppIndexDeclaration(nodeMap, filePath);
     recordCppIndexSpecialization(nodeMap['@scope.class'], filePath);
-    const candidate = nodeMap['@declaration.qualified-candidate'];
-    if (candidate) {
-      // A::B::f has nested qualified_identifier nodes. Capture its terminal
-      // name at any depth and keep the entire definition as the owning scope.
-      const owner = resolveCppDetachedOwnerName(candidate);
-      if (!owner) continue;
-      const qualified = findCppOutOfLineQualifiedDeclarator(candidate);
-      if (!qualified) continue;
-      const name = unwrapCppQualifiedNameNode(qualified);
-      if (!name) continue;
-      nodeMap['@declaration.method'] = candidate;
-      nodeMap['@declaration.name'] = name;
-      grouped['@declaration.method'] = nodeToCapture('@declaration.method', candidate);
-      grouped['@declaration.name'] = nodeToCapture('@declaration.name', name);
-      grouped['@declaration.qualified_name'] = syntheticCapture(
-        '@declaration.qualified_name',
-        qualified,
-        owner + '.' + name.text,
-      );
-    }
+    if (!captureCppQualifiedName(nodeMap, grouped)) continue;
 
     if (Object.keys(grouped).length === 0) continue;
 
@@ -1026,12 +1044,9 @@ function inferCppMemberObject(receiver: SyntaxNode): CppImplicitObject | undefin
  * typed by its own rule in query.ts), an operator or a destructor.
  */
 function isCppQualifiedCallee(node: SyntaxNode): boolean {
-  if (node.type !== 'qualified_identifier') return false;
-  let name = node.childForFieldName('name');
-  while (name !== null && name.type === 'qualified_identifier') {
-    name = name.childForFieldName('name');
-  }
-  return name !== null && name.type === 'identifier';
+  return (
+    node.type === 'qualified_identifier' && unwrapCppQualifiedNameNode(node)?.type === 'identifier'
+  );
 }
 
 /** Nodes a namespace-scope declaration may sit inside without leaving namespace

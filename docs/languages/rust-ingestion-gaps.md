@@ -57,7 +57,9 @@ For a local `HashMap<K, V>` implementing `Index<K>`, a key of type `K`
 selects `V`. The [declared key tests](../../gitnexus/tools/compiler-conformance/rust/product/declared-index-keys.ts)
 also check that an unrelated type parameter `L` leaves the call unresolved.
 An unsupported output such as `[T]` for a different key no longer blocks
-that match. The [key fixture](../../gitnexus/test/fixtures/compiler-conformance/rust-shadowed-vec/src/keys.rs)
+that match. When the selected implementation returns a slice, the resolver
+does not infer a method of `T` from the container's type argument.
+The [key fixture](../../gitnexus/test/fixtures/compiler-conformance/rust-shadowed-vec/src/keys.rs)
 checks that `0usize` and `0i32` select different `Index` implementations
 on the same local `HashMap`. Both `crate::keys::HashMap` and
 `self::HashMap` select the first type argument for `0usize`. An unresolved

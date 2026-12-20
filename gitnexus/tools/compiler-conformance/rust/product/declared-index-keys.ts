@@ -27,6 +27,11 @@ mod unrelated {
 struct Generic<K,V>(std::marker::PhantomData<K>,V); impl<K,V> Index<K> for Generic<K,V> {type Output=V;fn index(&self,_:K)->&V{&self.1}}
 struct Special<V>(V); impl<V> Index<bool> for Special<V>{type Output=V;fn index(&self,_:bool)->&V{&self.0}}
 impl<V> Index<char> for Special<V>{type Output=V;fn index(&self,_:char)->&V{&self.0}}
+impl<V> Index<usize> for Special<V> {
+    type Output=[V];
+    fn index(&self,_:usize)->&[V] {std::slice::from_ref(&self.0)}
+}
+fn wrong_output(xs:Special<User>)->i32 {xs[0usize].save()}
 fn wrong_bag(xs:Bag<User>)->i32 {xs[1].save()}
 fn wrong_concrete(xs:&Foo)->i32 {xs[false].save()}
 fn wrong_qualified(xs:&crate::Container<Other,User>)->i32 {xs[false].save()}
@@ -56,6 +61,7 @@ it('checks declared index types and preserves an applicable competing implementa
   const g = fixture();
   const saves = getRelationships(g, 'CALLS').filter((e) => e.target === 'save');
   for (const name of [
+    'wrong_output',
     'wrong_bag',
     'wrong_concrete',
     'wrong_qualified',

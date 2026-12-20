@@ -10,6 +10,7 @@ class Form {
   ["confirm"] = () => save();
   ["run"]() { save(); }
   [0x20]() { save(); }
+  [48]() { save(); }
 
   send() {
     this.submit();
@@ -21,5 +22,6 @@ class Form {
     this["confirm"]();
     this["run"]();
     this[32]();
+    this[0x30]();
   }
 }

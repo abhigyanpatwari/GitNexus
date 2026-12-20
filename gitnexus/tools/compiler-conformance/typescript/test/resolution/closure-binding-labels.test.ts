@@ -156,6 +156,29 @@ class Box {
     );
   }, 120_000);
 
+  it('checks parenthesized field and assertion signatures on direct and indexed calls', async () => {
+    await assertCachedCalls(
+      {
+        'box.ts': `class Box {
+  field: ((value: number) => void) = () => {};
+  asserted = (() => {}) as (((value: number) => void));
+  good(xs: Box[]) { xs[0].field(1); xs[0].asserted(1); }
+  few(xs: Box[]) { xs[0].field(); xs[0].asserted(); }
+  many(xs: Box[]) { xs[0].field(1, 2); xs[0].asserted(1, 2); }
+  direct() { this.field(1); this.asserted(1); }
+  missing() { this.field(); this.asserted(); }
+  extra() { this.field(1, 2); this.asserted(1, 2); }
+}`,
+      },
+      [
+        'Method:box.ts:Box.good#1 -> Method:box.ts:Box.field',
+        'Method:box.ts:Box.good#1 -> Method:box.ts:Box.asserted',
+        'Method:box.ts:Box.direct#0 -> Method:box.ts:Box.field',
+        'Method:box.ts:Box.direct#0 -> Method:box.ts:Box.asserted',
+      ],
+    );
+  }, 120_000);
+
   it('uses the public signature of a callable field before inferring from its body', async () => {
     await assertCachedCalls(
       {

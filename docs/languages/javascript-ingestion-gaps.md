@@ -51,7 +51,8 @@ for computed, generator and private fields. Element calls such as
 `this[1]()`, `this[-1]()` and `this["confirm"]()` use the same literal keys
 as the fields. A hexadecimal field key `[0x10]` matches `this[16]()`.
 Ordinary methods follow the same rule. The checker pairs `["run"]()`
-with `this["run"]()` and `[0x20]()` with `this[32]()`. A computed
+with `this["run"]()`, `[0x20]()` with `this[32]()` and `[48]()` with
+`this[0x30]()`. A computed
 symbol such as `[Symbol.iterator]` keeps its expression spelling.
 The [parser tests](../../gitnexus/test/unit/tree-sitter-queries.test.ts)
 check that scope extraction keeps one method for the callable field and

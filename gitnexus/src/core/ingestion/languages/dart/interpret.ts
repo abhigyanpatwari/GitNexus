@@ -374,6 +374,7 @@ function sameKeyApplication(
 
 function acceptsScalarKey(formal: IndexedTarget, actual: IndexedTarget['type'], literal: boolean) {
   if (actual === 'Null') return formal.nullable || formal.type === 'Null';
+  if (formal.type === 'Object') return typeof actual !== 'string' || dartTypeExcludesNull(actual);
   if (formal.type === 'num') return actual === 'int' || actual === 'double' || actual === 'num';
   if (formal.type === 'double' && literal && actual === 'int') return true;
   return literal && formal.type === actual;
@@ -401,6 +402,15 @@ export function acceptsDartSubscriptKey(
   if (!binding || !spelling) return false;
   const actual = indexedTarget(operandSpelling(binding, spelling), scopes, 'subscript');
   if (!actual || (actual.nullable && !formal.nullable && !asserted)) return false;
+  // An ancestor proves a nominal supertype, but its identity alone cannot
+  // establish the arguments of a parameterized supertype.
+  if (
+    typeof formal.type === 'object' &&
+    typeof actual.type === 'object' &&
+    !formal.site.spelling.includes('<') &&
+    scopes.methodDispatch.mroFor(actual.type.nodeId).includes(formal.type.nodeId)
+  )
+    return true;
   return acceptsScalarKey(formal, actual.type, false) || sameKeyApplication(formal, actual, scopes);
 }
 
@@ -414,10 +424,11 @@ export function markGuardedDartIndex(
   );
 }
 
-/** Only an unqualified List can shadow dart:core's List. */
+/** Look up a workspace operator before applying the SDK list rules. A
+ * prefixed SDK List needs its library binding, so leave it to coreListType. */
 export function dartIndexedTypeName(spelling: string): string | undefined {
-  const match = listType.exec(spelling);
-  return match && !match[1] ? 'List' : undefined;
+  const name = dartNominalType(spelling)?.split(/[<?]/u, 1)[0];
+  return name?.includes('.') ? undefined : name;
 }
 
 export function dartElementTypeOf(

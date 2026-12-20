@@ -164,7 +164,8 @@ int shadowedArray(User xs[2]) { { Lookup xs; return xs["valid"].save(); } }
 int nestedVector(std::vector<std::vector<User>> xs) { return xs[0][0].save(); }
 int rejectedNestedVector(std::vector<std::vector<User>> xs) { return xs[0]["bad"].save(); }
 `,
-    calls: ['acceptedCall'],
+    // The inner Lookup accepts a string key even though the outer array does not.
+    calls: ['acceptedCall', 'shadowedArray'],
     reads: {
       directField: ['User.score'],
       indexedField: ['User.score'],

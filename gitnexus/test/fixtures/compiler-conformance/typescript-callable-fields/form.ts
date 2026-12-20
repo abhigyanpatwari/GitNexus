@@ -13,6 +13,7 @@ class Form {
   #cancel = function () { save(); };
   changes = function* () { yield save(); };
   combine = (left: number, right: number) => left + right;
+  commit: ((value: number) => void) = () => save();
 
   send() {
     this.confirm();
@@ -21,5 +22,6 @@ class Form {
     this.#cancel();
     this.changes();
     this.combine(1, 2);
+    this.commit(1);
   }
 }

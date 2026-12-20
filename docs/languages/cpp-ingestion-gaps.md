@@ -60,7 +60,16 @@ also check member reads and `using std::vector`.
 
 The [subscript qualifier fixture](../../gitnexus/test/fixtures/compiler-conformance/cpp-subscript-qualifiers/)
 distinguishes a mutable container of `const User` from a const container of
-`User`. The object's own qualifiers determine which `operator[]` applies.
+`User`. The container's qualifiers determine which `operator[]` applies.
+The returned object's qualifiers and value category then determine which
+method it can call. For example, `xs[0].save()` selects the const overload
+when a by-value subscript returns `T` and `T` is `User const`.
+The fixture also distinguishes `const char*` and `const wchar_t*` keys
+when the two operators return different classes.
+
+The [namespace tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-namespace-order-boundaries.test.ts)
+check that `detail::run()` inside an out-of-line `api::Task::resume()`
+finds `api::detail` first, while `::detail::run()` starts at global scope.
 
 The [function pointer tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/callable-value-flow.test.ts) use a written signature to select an overload
 and leave untyped overload sets unresolved. The [C++20 tests](../../gitnexus/tools/compiler-conformance/cpp/test/resolution/cpp-trailing-requires.test.ts)

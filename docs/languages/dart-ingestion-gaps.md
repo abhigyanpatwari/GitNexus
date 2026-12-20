@@ -36,8 +36,11 @@ checks a `Map<String, int>` key with and without a library prefix.
 The [cache tests](../../gitnexus/tools/compiler-conformance/dart/test/resolution/dart-postfix-receivers.test.ts)
 also check aliases, a null assertion, mismatched arguments and a local
 class named `String`. The resolver compares nominal arguments in their own
-libraries. Substitution of the container's type parameters, general subtype
-conversions and arbitrary index expressions remain limited.
+libraries. The [object-key fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/object_key.dart)
+also checks a string passed to `operator [](Object key)` and a subclass
+passed to an operator expecting its base class. A nullable key still
+requires a guard for a non-nullable parameter. Inferring type arguments
+through generic ancestors and arbitrary index expressions remains limited.
 A library and its parts share declarations when `part` and `part of`
 agree by URI or library name. An `export` alone makes a name visible
 to clients. Both the root and its parts need an import to call that name.
