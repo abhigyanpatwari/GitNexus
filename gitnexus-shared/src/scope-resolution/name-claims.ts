@@ -155,12 +155,9 @@ function ownsImportOrBinding(
   visibleImports: readonly ImportEdge[],
   purpose: NameLookupOptions['purpose'] = 'value',
 ): boolean {
+  if (visibleImports.length > 0) return true;
   if (imports.length === 0 && bindings.length === 0) return selected.status === 'selected';
-  if (
-    visibleImports.length > 0 ||
-    imports.some((edge) => edge.ambiguousNamespaces?.includes(purpose))
-  )
-    return true;
+  if (imports.some((edge) => edge.ambiguousNamespaces?.includes(purpose))) return true;
   if (selected.status === 'selected' && selected.claims.some((claim) => claim.kind !== 'import'))
     return true;
   return bindings.some(

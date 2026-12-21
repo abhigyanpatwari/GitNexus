@@ -41,6 +41,7 @@ const SPEC = {
 };
 
 function corpus(kind, n) {
+  const loopAction = kind === 'guarded' ? 'exec(key);\n    break;' : 'exec(key);';
   const parts = [
     String.raw`function isValidHostName(h: string) { return /^[a-z0-9.-]+(?![\s\S])/i.test(h); }`,
     // Value-vouching key check (not proto-only — those are excluded from barriers).
@@ -62,7 +63,7 @@ function set${i}(req: any) {
   const keys = String(path).split(".");
   for (const key of keys) {
     if (!isValidKey(key)) continue;
-    exec(key);${kind === 'guarded' ? '\n    break;' : ''}
+    ${loopAction}
   }
 }
 function write${i}(req: any) {

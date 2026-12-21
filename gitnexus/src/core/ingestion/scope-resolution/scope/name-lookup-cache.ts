@@ -193,13 +193,17 @@ export function cachedNameLookupStart(
       scopes.namespaceLookupTiersByScope?.has(id)
     )
       break;
-    (path ??= new Set()).add(id);
+    path ??= new Set();
+    path.add(id);
     id = scope.parent;
   }
   // Terminal scopes need no shortcut. Avoid retaining an empty map for each
   // distinct spelling when every lookup already starts at such a scope.
   if (path === undefined) return id;
-  if (byScope === undefined) cache.byName.set(name, (byScope = new Map()));
+  if (byScope === undefined) {
+    byScope = new Map();
+    cache.byName.set(name, byScope);
+  }
   for (const skipped of path) {
     if (cache.entries >= cache.limit) break;
     byScope.set(skipped, id);

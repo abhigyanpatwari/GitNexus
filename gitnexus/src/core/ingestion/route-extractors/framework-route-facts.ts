@@ -297,8 +297,11 @@ export function extractFrameworkRouteFacts(
     }
     // Declarations can overwrite a parameter of the enclosing function.
     // Only their children see the new function as the innermost scope.
-    while (functions.length && start >= functions[functions.length - 1].endIndex) functions.pop();
-    const enclosingFunction = functions.at(-1);
+    let enclosingFunction = functions.at(-1);
+    while (enclosingFunction && start >= enclosingFunction.endIndex) {
+      functions.pop();
+      enclosingFunction = functions.at(-1);
+    }
     if (LEXICAL_FUNCTION_TYPES.has(type)) functions.push(node);
     if (type === 'import_statement') {
       // ESM decomposition already carries precise aliases/type-only flags. CJS

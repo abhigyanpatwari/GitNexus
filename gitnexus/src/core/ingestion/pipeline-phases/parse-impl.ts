@@ -1231,7 +1231,7 @@ export async function runChunkedParseAndResolve(
       };
       // Only the final round tells us how many misses remain. Earlier rounds
       // keep full capacity for any additional files queued later.
-      const finalRound = entries[entries.length - 1].chunkIdx === numChunks - 1;
+      const finalRound = entries.at(-1)?.chunkIdx === numChunks - 1;
       const activeWorkerPool = getOrCreateWorkerPool(
         finalRound ? Math.min(effectivePoolSize, roundFiles) : effectivePoolSize,
       );

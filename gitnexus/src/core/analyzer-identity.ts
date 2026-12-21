@@ -2424,8 +2424,8 @@ function snapshotCacheGuards(
   packageRoot: string,
   buildRoot: string,
 ): CacheGuardResult[] {
-  if (requests.length < 128) return requests.map(snapshotCacheGuardDirect);
   if (
+    requests.length < 128 ||
     parseTruthyEnv(process.env.GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS) ||
     installTreeUnwritable(packageRoot, buildRoot)
   ) {
@@ -2443,15 +2443,14 @@ function snapshotCacheGuards(
         windowsHide: true,
       },
     );
-    if (probe.status === 0 && !probe.error) {
-      const parsed = JSON.parse(probe.stdout) as unknown;
-      if (Array.isArray(parsed) && parsed.length === requests.length) {
-        for (const result of parsed) {
-          if (result?.type === 'readable-file' && result.state.target === undefined)
-            result.state.target = result.state.link;
+    const parsed: unknown = probe.status === 0 && !probe.error ? JSON.parse(probe.stdout) : null;
+    if (Array.isArray(parsed) && parsed.length === requests.length) {
+      for (const result of parsed) {
+        if (result?.type === 'readable-file' && result.state.target === undefined) {
+          result.state.target = result.state.link;
         }
-        return parsed as CacheGuardResult[];
       }
+      return parsed as CacheGuardResult[];
     }
   } catch {
     /* fall through to the slower in-process validator */
