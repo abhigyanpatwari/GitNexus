@@ -89,6 +89,7 @@ The token may be set in the shell, `.env.local`, or `.env` in the working direct
 gitnexus analyze --force         # Full graph + FTS rebuild (reuses unchanged parser output)
 gitnexus analyze --no-parse-cache # Full rebuild that re-parses every source file
 gitnexus analyze --repair-fts    # Fast path: rebuild/verify only FTS indexes on existing index data
+gitnexus analyze --index-commits # Also index commit messages for MCP search_commits
 gitnexus analyze --skip-fts      # Index graph/embeddings without loading FTS or building keyword indexes
 gitnexus analyze --skills        # Generate repo-specific skill files from detected communities
 gitnexus analyze --skip-embeddings  # Skip embedding generation (faster)
@@ -114,6 +115,22 @@ gitnexus analyze --wal-checkpoint-threshold 67108864  # LadybugDB WAL auto-check
 ```
 
 Pass `--max-file-size` as a positive whole number of KiB: use `1024`, not `1MB`. An invalid flag value stops analysis; `0` does not disable the limit. Above 32768 KiB, one-shot analysis clamps the threshold but `--watch` rejects the flag value. When using `GITNEXUS_MAX_FILE_SIZE` instead, an invalid value such as `1MB` produces a warning and falls back to 512 KiB.
+
+Pass `--index-commits` on each analyze that should sync the optional commit-message index,
+including an otherwise up-to-date run. Watch mode rejects `--index-commits`,
+so run a separate `gitnexus analyze --index-commits` to refresh history.
+The index covers locally reachable commits at the indexed revision.
+A shallow clone has partial history. The first run populates
+`commit-history.sqlite` beside the slot metadata. Subsequent runs apply the
+difference in reachable commits, rebuilding the history if the old tip disappears
+or shallow boundaries change. This SQLite FTS5 index is independent of the code
+graph and its `--skip-fts` setting. History failures are reported separately.
+
+Opt in only if storing commit subjects and searchable body text locally and exposing
+matching subjects to authorized MCP clients is acceptable. Code content retention
+settings do not redact commit messages. Omission skips sync and keeps existing
+history. To remove it, stop readers and writers and delete the slot's
+`commit-history.sqlite`. See [commit search](mcp-reference.md#commit-search).
 
 `--skip-fts` (or `GITNEXUS_SKIP_FTS=1`) disables FTS extension loading and keyword-index construction for this analysis. Graph queries, communities, processes, and existing embeddings remain available. Status and search report "FTS disabled for this index". Remove both the flag and environment setting and run `analyze` again to restore keyword search, even at the same commit. Only the exact environment value `1` enables the opt-out; the flag takes precedence. It cannot be combined with `--repair-fts`. Disabling an existing FTS index may require one graph-store rebuild to avoid unsafe writes through native indexes.
 

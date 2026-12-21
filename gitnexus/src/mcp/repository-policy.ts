@@ -223,8 +223,10 @@ export class McpRepositoryPolicy {
     params: Record<string, unknown> | undefined,
     ...context: [McpToolCallContext?]
   ): Promise<unknown> {
-    if (Array.isArray(params?.repo) && method !== 'query' && method !== 'search') {
-      throw new Error('Repository arrays are supported only by query (and legacy search).');
+    if (Array.isArray(params?.repo) && !['query', 'search', 'search_commits'].includes(method)) {
+      throw new Error(
+        'Repository arrays are supported only by query, search_commits and legacy search.',
+      );
     }
     if (!this.configured) return backend.callTool(method, params, ...context);
     if (method === 'list_repos') return backend.listReposPage(params, this.listingVisibility());
@@ -308,7 +310,7 @@ export class McpRepositoryPolicy {
     const repo = properties.repo;
     if (repo && typeof repo === 'object') {
       const description = this.restricted
-        ? tool.name === 'query'
+        ? tool.name === 'query' || tool.name === 'search_commits'
           ? 'Allowed indexed repository name or path, or a list of allowed repositories. Group-mode values are unavailable.'
           : 'Allowed indexed repository name or path. Group-mode values are unavailable.'
         : repo.description;

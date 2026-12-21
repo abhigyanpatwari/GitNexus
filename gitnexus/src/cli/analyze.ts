@@ -2009,6 +2009,17 @@ const analyzeCommandImpl = async (
       preparedMessage = projectCliPreparedAnalysis(result, repoPath, t0, selfCommitSafety);
     }
 
+    // Run only after publication, including first opt-in on an unchanged graph.
+    if (options.indexCommits && !preparedMessage && !options.repairFts) {
+      const { indexCommitMessages } = await import('../core/history/commit-history.js');
+      await indexCommitMessages(
+        result.storagePath,
+        repoPath,
+        result.isPrimaryBranch === false ? options.branch : undefined,
+        barLog,
+      );
+    }
+
     if (result.alreadyUpToDate) {
       // Even the fast path must prove the repo is discoverable. A prior
       // run can write meta.json and then fail before registerRepo(); in

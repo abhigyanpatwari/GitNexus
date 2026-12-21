@@ -3557,8 +3557,10 @@ export class LocalBackend {
   }
 
   async callTool(method: string, params: any, context: McpToolCallContext = {}): Promise<any> {
-    if (Array.isArray(params?.repo) && method !== 'query' && method !== 'search') {
-      return { error: 'Repository arrays are supported only by query (and legacy search).' };
+    if (Array.isArray(params?.repo) && !['query', 'search', 'search_commits'].includes(method)) {
+      return {
+        error: 'Repository arrays are supported only by query, search_commits and legacy search.',
+      };
     }
     if (method === 'list_repos') {
       // Paginated tool surface (#2119). `listRepos()` is unchanged for internal
@@ -3575,6 +3577,10 @@ export class LocalBackend {
     if ('error' in normalized) return { error: normalized.error };
     const p = normalized.params;
 
+    if (method === 'search_commits') {
+      const { searchCommits } = await import('./search-commits.js');
+      return searchCommits(this, p);
+    }
     if (Array.isArray(p.repo)) return this.queryRepositories(p);
 
     // #2175: Claude Code drops a tool-call argument named exactly "query", so the

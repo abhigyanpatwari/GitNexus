@@ -277,6 +277,7 @@ describe('watch path selection', () => {
     ]);
 
     const unsupportedCliOptions: Array<[Parameters<typeof resolveWatchOptions>[1], string]> = [
+      [{ indexCommits: true }, '--index-commits'],
       [{ embeddings: true }, '--embeddings'],
       [{ defaultBranch: 'develop' }, '--default-branch'],
       [{ skipAgentsMd: true }, '--skip-agents-md'],
