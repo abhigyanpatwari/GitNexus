@@ -629,7 +629,9 @@ function resolveNodeProject(
     resolveImportTargets,
     (file) => importsExpressFour(file, context?.resolutionConfig),
     undefined,
-    frameworkModuleClassifier(() => context?.resolutionConfig),
+    // Without the repo's context its aliases and workspace packages are unknown, so no
+    // unresolved specifier is known to be external.
+    context ? frameworkModuleClassifier(() => context.resolutionConfig) : undefined,
   );
   const detections = new Map<string, HttpDetection[]>();
   const detect = (filePath: string, detection: HttpDetection): void => {
