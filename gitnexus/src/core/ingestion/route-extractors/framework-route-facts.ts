@@ -59,7 +59,7 @@ const args = (node: Node): Node[] => children(node.childForFieldName('arguments'
 /** A `const` declarator written directly at module scope (optionally exported). */
 function isModuleConst(declarator: Node): boolean {
   const declaration = declarator.parent;
-  if (declaration?.type !== 'lexical_declaration' || declaration.children[0]?.type !== 'const')
+  if (declaration?.type !== 'lexical_declaration' || declaration.child(0)?.type !== 'const')
     return false;
   const owner = declaration.parent;
   return (
@@ -158,6 +158,8 @@ export function extractFrameworkRouteFacts(
   constantPaths?: (node: Node) => FrameworkPaths | null,
   rejectsLiteral?: (path: string) => boolean,
   locations = requestLocations((row) => row + lineOffset),
+  /** Whether a name has another spelling in the file (`U` and `\u0055`) that may shadow it. */
+  conflictingSpelling?: (name: Node) => boolean,
 ): FrameworkRouteFacts {
   const filePath = parsedFile.filePath;
   const facts: FrameworkRouteFacts = {
@@ -172,7 +174,21 @@ export function extractFrameworkRouteFacts(
   };
   const { bindingId, isGlobal, ambiguous } = lexical;
   const moduleSources = new Set<string>();
+  const constants: string[] = [];
   let dynamicLoads = false;
+  let exportsEscape = false;
+  /**
+   * A path argument read from a name another file may declare: an identifier or a namespace
+   * member, unless another spelling of its name may shadow it.
+   */
+  const pathName = (node: Node | undefined): Node | undefined => {
+    const root = node?.type === 'member_expression' ? node.childForFieldName('object') : node;
+    return root?.type === 'identifier' ? root : undefined;
+  };
+  const spellingConflicts = (node: Node | undefined): boolean => {
+    const name = pathName(node);
+    return !!name && !!conflictingSpelling?.(name);
+  };
   const loadsModule = (specifier: string): void => {
     moduleSources.add(specifier);
     // `createRequire` from `module` loads modules no specifier names, however `module` is loaded.
@@ -294,13 +310,24 @@ export function extractFrameworkRouteFacts(
       ) {
         value = { kind: 'import', source, name: 'require' };
       } else {
+        const method = callee?.childForFieldName('property')?.text;
+        const paths = callPaths(method, arguments_);
+        const readsName =
+          !paths &&
+          method !== undefined &&
+          method !== 'route' &&
+          METHODS.has(method) &&
+          arguments_.length >= 2 &&
+          pathName(arguments_[0]) !== undefined &&
+          !spellingConflicts(arguments_[0]);
         value = {
           kind: 'call',
           id: `${filePath}:${node.startIndex}`,
           callee: expression(callee, depth + 1),
           construct: node.type === 'new_expression',
           argumentCount: arguments_.length,
-          paths: callPaths(callee?.childForFieldName('property')?.text, arguments_),
+          paths,
+          ...(readsName && { pathArgument: expression(arguments_[0], depth + 1) }),
         };
       }
     }
@@ -343,8 +370,22 @@ export function extractFrameworkRouteFacts(
     const childFunction = LEXICAL_FUNCTION_TYPES.has(type) ? node : enclosingFunction;
     for (const child of children(node).reverse())
       nodes.push({ node: child, enclosingFunction: childFunction });
-    if ((type === 'identifier' || type === 'shorthand_property_identifier') && !plainRead(node))
+    if ((type === 'identifier' || type === 'shorthand_property_identifier') && !plainRead(node)) {
       escapingReads.push(node);
+      // Compiled to CommonJS, `exports` (or `module`) handed to code such as
+      // `Object.assign(exports, …)` can rewrite what the module exports.
+      if ((node.text === 'exports' || node.text === 'module') && isGlobal(node, node.text))
+        exportsEscape = true;
+    }
+    if (
+      type === 'member_expression' &&
+      node.childForFieldName('property')?.text === 'exports' &&
+      node.childForFieldName('object')?.text === 'module' &&
+      !plainRead(node)
+    ) {
+      const object = node.childForFieldName('object');
+      if (object && isGlobal(object, 'module')) exportsEscape = true;
+    }
     if (type === 'import_statement' && !typeOnlyStatement(node)) {
       const source =
         node.childForFieldName('source') ??
@@ -382,8 +423,10 @@ export function extractFrameworkRouteFacts(
       )
         dynamicLoads = true;
       else if (
-        callee?.type === 'member_expression' &&
-        callee.childForFieldName('property')?.text === 'require'
+        (callee?.type === 'member_expression' &&
+          callee.childForFieldName('property')?.text === 'require') ||
+        (callee?.type === 'subscript_expression' &&
+          plainString(callee.childForFieldName('index') ?? callee) === 'require')
       ) {
         // `module.require('./x')` loads like `require`, and `module` can be reached under any
         // name. So a `.require` call with a literal specifier is followed as a load whose result
@@ -442,10 +485,12 @@ export function extractFrameworkRouteFacts(
       }
       // Only a named function can be called by name, so only it carries the
       // identity and parameters call-site forwarding needs.
-      const paths =
-        name?.type === 'identifier' && !enclosingFunction && isModuleConst(node)
-          ? constPathOf(value)
-          : null;
+      const moduleConst = name?.type === 'identifier' && !enclosingFunction && isModuleConst(node);
+      if (moduleConst) {
+        const id = bindingId(name);
+        if (id && !ambiguous(id)) constants.push(id);
+      }
+      const paths = moduleConst ? constPathOf(value) : null;
       if (name)
         bind(
           name,
@@ -634,6 +679,8 @@ export function extractFrameworkRouteFacts(
           method,
           arguments: arguments_.map((argument) => expression(argument)),
           paths: callPaths(method, arguments_),
+          ...(enclosingFunction && { deferred: true as const }),
+          ...(spellingConflicts(arguments_[0]) && { pathAmbiguous: true as const }),
           lineNumber: locations.mapRow(node.startPosition.row),
           position: registrationPosition(node, property, method),
           ...((method === 'head' || method === 'options') && {
@@ -681,9 +728,11 @@ export function extractFrameworkRouteFacts(
     cjsShortcutExports.length > 0 ||
     cjsExports.length > 0 ||
     cjsUnknownWrite ||
-    cjsShortcutDetached
+    cjsShortcutDetached ||
+    exportsEscape
   )
     facts.commonJsExports = true;
+  if (constants.length) facts.constants = constants;
   // Only an imported value can carry another module's namespace out of this file.
   const importIds = new Set(
     facts.bindings.filter(({ value }) => value.kind === 'import').map(({ id }) => id),

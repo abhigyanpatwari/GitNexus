@@ -1372,6 +1372,30 @@ def create_item():
   });
 
   describe('provider extraction — source-scan fallback (Strategy B)', () => {
+    it('reads an Express path from a constant another file declares, and ends a chain it throws in', async () => {
+      const dir = path.join(tmpDir, 'express-imported-constants');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/paths.ts'),
+        "export const USERS = '/api/users'; export const OPTIONAL = '/api/:id?';",
+      );
+      fs.writeFileSync(
+        path.join(dir, 'src/server.ts'),
+        `import express from 'express';
+import { USERS, OPTIONAL } from './paths';
+const app = express();
+app.get(USERS, (req, res) => res.end());
+app.get(OPTIONAL, (req, res) => res.end()).get('/api/after', (req, res) => res.end());
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const ids = contracts.filter((c) => c.role === 'provider').map((c) => c.contractId);
+      expect(ids).toContain('http::GET::/api/users');
+      // Express 5 throws on `/api/:id?`, so the registration chained after it never runs.
+      expect(ids).not.toContain('http::GET::/api/after');
+    });
+
     // ─── #1834 follow-up — Spring on Kotlin ──────────────────────────
     // The same positional / named-argument distinction applies to
     // Kotlin Spring Boot controllers. The Kotlin tree-sitter grammar

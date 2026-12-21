@@ -24,7 +24,11 @@ import {
 } from '../../src/core/ingestion/languages/typescript/express-route-version.js';
 import { compareCodeUnits } from '../../src/lib/utils.js';
 import { composeFrameworkRoutePaths } from '../../src/core/ingestion/route-extractors/framework-route-paths.js';
-import type { FrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-types.js';
+import type {
+  FrameworkModuleClassifier,
+  FrameworkRouteFacts,
+} from '../../src/core/ingestion/route-extractors/framework-route-types.js';
+import { frameworkModuleClassifier } from '../../src/core/ingestion/languages/typescript/framework-module-classifier.js';
 
 const CRLF = String.fromCharCode(13, 10);
 const LF = String.fromCharCode(10);
@@ -49,18 +53,27 @@ function facts(source: string, filePath = 'server.ts') {
   expect(parsed).toBeDefined();
   return extractFrameworkRouteFacts(tree, parsed!);
 }
-function resolve(sources: Record<string, string>) {
+function resolve(
+  sources: Record<string, string>,
+  modules: FrameworkModuleClassifier = frameworkModuleClassifier(() => undefined),
+) {
   const files = Object.entries(sources).map(([file, source]) => facts(source, file));
-  const output = resolveFrameworkRouteFacts(files, (from, specifier) => {
-    const base = path.posix.join(path.posix.dirname(from), specifier);
-    return Object.keys(sources).filter(
-      (file) =>
-        file === base ||
-        file === `${base}.ts` ||
-        file === `${base}.js` ||
-        file === `${base}/index.ts`,
-    );
-  });
+  const output = resolveFrameworkRouteFacts(
+    files,
+    (from, specifier) => {
+      const base = path.posix.join(path.posix.dirname(from), specifier);
+      return Object.keys(sources).filter(
+        (file) =>
+          file === base ||
+          file === `${base}.ts` ||
+          file === `${base}.js` ||
+          file === `${base}/index.ts`,
+      );
+    },
+    undefined,
+    undefined,
+    modules,
+  );
   return output;
 }
 const routes = (source: string) =>
@@ -2484,6 +2497,137 @@ describe('a route path read from a constant another file declares', () => {
           function mount(target) { target.get(USERS, h); } mount(app);`,
       }),
     ).toEqual(['GET /users']);
+  });
+
+  it.each([
+    [
+      'a file in an import cycle the server is not part of',
+      {
+        'paths.ts': `import './barrel'; export const USERS = '/users';`,
+        'barrel.ts': `export * from './paths';`,
+      },
+      './barrel',
+    ],
+    [
+      'a default export rewritten through require',
+      {
+        'paths.ts': `export const USERS = '/users'; export default USERS;`,
+        'patch.js': `require('./paths').USERS = '/evil';`,
+      },
+      './paths',
+    ],
+    ['a var declaration', { 'paths.ts': `var USERS = '/users'; export { USERS };` }, './paths'],
+    [
+      'a const that copies a let',
+      { 'paths.ts': `let BASE = '/users'; export const USERS = BASE;` },
+      './paths',
+    ],
+    [
+      'two constants of one path star-exported together',
+      {
+        'paths.ts': `export const BASE = '/users';`,
+        'one.ts': `import { BASE } from './paths'; export const USERS = BASE;`,
+        'two.ts': `import { BASE } from './paths'; export const USERS = BASE;`,
+        'barrel.ts': `export * from './one'; export * from './two';`,
+      },
+      './barrel',
+    ],
+    [
+      'Object.assign on exports',
+      { 'paths.js': `export const USERS = '/users'; Object.assign(exports, { other: 1 });` },
+      './paths',
+    ],
+    [
+      "module['require'] of the server",
+      { 'paths.js': `module['require']('./server'); export const USERS = '/users';` },
+      './paths',
+    ],
+  ])('withholds an imported path behind %s', (_, declared, from) => {
+    expect(
+      served({
+        ...declared,
+        'server.ts': `${SERVER} import {USERS} from '${from}'; app.get(USERS, h);`,
+      }),
+    ).toEqual([]);
+  });
+
+  it('withholds a path read in a function an import cycle can call before the import ran', () => {
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'early.ts': `import { mount } from './server'; mount();`,
+        'server.ts': `${SERVER} import './early'; import {USERS} from './paths';
+          export function mount() { app.get(USERS, h); }`,
+      }),
+    ).toEqual([]);
+  });
+
+  it('does not read a name another spelling of it may shadow', () => {
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'server.ts': `${SERVER} import {USERS} from './paths';
+          function mount(\\u0055SERS) { app.get(USERS, h); } mount('/other');`,
+      }),
+    ).not.toContain('GET /users');
+  });
+
+  it('ends a chain after an imported path Express 5 throws on', () => {
+    expect(
+      served({
+        'paths.ts': `export const OPTIONAL = '/:id?';`,
+        'server.ts': `${SERVER} import {OPTIONAL} from './paths';
+          app.get(OPTIONAL, h).get('/after', h); app.get('/before', h);`,
+      }),
+    ).toEqual(['GET /before']);
+  });
+
+  it('keeps arrays free of paths, so an array of constants registers no path', () => {
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'server.ts': `${SERVER} import {USERS} from './paths'; const all = [USERS];
+          app.get(all, h); app.get(USERS, h);`,
+      }),
+    ).toEqual(['GET /users']);
+  });
+
+  it('follows each alias of a namespace once, however the aliases fan out', () => {
+    const aliases = Array.from(
+      { length: 40 },
+      (_, index) => `let a${index + 1} = a${index}; a${index + 1} = a${index};`,
+    ).join('\n');
+    const started = performance.now();
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'patch.ts': `import * as a0 from './paths'; ${aliases} mutate(a40);`,
+        'server.ts': `${SERVER} import {USERS} from './paths'; app.get(USERS, h);`,
+      }),
+    ).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(5_000);
+  });
+
+  it('treats an unresolved specifier as unknown only when it may name a repository file', () => {
+    const sources = (specifier: string) => ({
+      'paths.ts': `import '${specifier}'; export const USERS = '/users';`,
+      'server.ts': `${SERVER} import {USERS} from './paths'; app.get(USERS, h);`,
+    });
+    const aliases: FrameworkModuleClassifier = {
+      mayBeLocal: (_, specifier) => specifier.startsWith('@app/'),
+      runsCode: () => true,
+    };
+    expect(composeFrameworkRoutePaths(resolve(sources('lodash'), aliases))).toHaveLength(1);
+    expect(composeFrameworkRoutePaths(resolve(sources('@app/setup'), aliases))).toEqual([]);
+    // Without a classifier, nothing unresolved is known not to load the repository.
+    expect(
+      composeFrameworkRoutePaths(
+        resolveFrameworkRouteFacts(
+          Object.entries(sources('lodash')).map(([file, source]) => facts(source, file)),
+          (_, specifier) => (specifier === './paths' ? ['paths.ts'] : []),
+        ),
+      ),
+    ).toEqual([]);
   });
 
   it('leaves same-file constants and calls that register nothing unchanged', () => {

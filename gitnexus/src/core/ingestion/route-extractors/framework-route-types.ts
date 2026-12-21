@@ -39,6 +39,11 @@ export type FrameworkExpression =
       construct: boolean;
       argumentCount: number;
       paths: FrameworkPaths | null;
+      /**
+       * The path argument of a `use` or verb call whose path is not folded in this file, so a
+       * chain can be judged by a constant another file declares.
+       */
+      pathArgument?: FrameworkExpression;
     };
 
 export interface FrameworkCallFact {
@@ -46,6 +51,10 @@ export interface FrameworkCallFact {
   method: string;
   arguments: FrameworkExpression[];
   paths: FrameworkPaths | null;
+  /** The call sits in a function, so it may run while its module graph is still loading. */
+  deferred?: true;
+  /** The path argument's name has another spelling in this file that may shadow it (`\u0055`). */
+  pathAmbiguous?: true;
   lineNumber: number;
   /** Source position of a method also captured as a possible HTTP client request. */
   methodSite?: string;
@@ -89,6 +98,18 @@ export interface FrameworkRouteFacts {
    * by code the resolver cannot see (transpiled CommonJS namespaces are writable).
    */
   escapes?: FrameworkExpression[];
+  /** Bindings declared by a module-scope `const`: the only declarations a path flows through. */
+  constants?: string[];
+}
+
+/**
+ * How the provider classifies a module the resolver cannot see: whether an unresolved specifier
+ * may name a file of the repository, and whether a file without facts runs code when loaded.
+ * Without it, every unresolved specifier and every such file is treated as unknown.
+ */
+export interface FrameworkModuleClassifier {
+  mayBeLocal: (importer: string, specifier: string) => boolean;
+  runsCode: (filePath: string) => boolean;
 }
 
 export interface FrameworkAllocation {

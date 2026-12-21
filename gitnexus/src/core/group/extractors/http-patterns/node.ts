@@ -22,6 +22,7 @@ import { extractParsedFile } from '../../../ingestion/scope-extractor-bridge.js'
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
 import { importsExpressFour } from '../../../ingestion/languages/typescript/workspace-packages.js';
 import { extractFrameworkRouteFacts } from '../../../ingestion/languages/typescript/framework-constant-paths.js';
+import { frameworkModuleClassifier } from '../../../ingestion/languages/typescript/framework-module-classifier.js';
 import { resolveFrameworkRoutePaths } from '../../../ingestion/route-extractors/framework-route-paths.js';
 import type {
   FrameworkRoute,
@@ -623,8 +624,12 @@ function resolveNodeProject(
     );
     return typeof target === 'string' ? [target] : (target ?? []);
   };
-  const routes = resolveFrameworkRoutePaths([...facts.values()], resolveImportTargets, (file) =>
-    importsExpressFour(file, context?.resolutionConfig),
+  const routes = resolveFrameworkRoutePaths(
+    [...facts.values()],
+    resolveImportTargets,
+    (file) => importsExpressFour(file, context?.resolutionConfig),
+    undefined,
+    frameworkModuleClassifier(() => context?.resolutionConfig),
   );
   const detections = new Map<string, HttpDetection[]>();
   const detect = (filePath: string, detection: HttpDetection): void => {

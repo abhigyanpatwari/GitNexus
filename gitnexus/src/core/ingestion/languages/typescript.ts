@@ -157,6 +157,7 @@ import {
 } from './typescript/fetch-wrapper.js';
 import { importsExpressFour } from './typescript/workspace-packages.js';
 import { extractFrameworkRouteFacts } from './typescript/framework-constant-paths.js';
+import { frameworkModuleClassifier } from './typescript/framework-module-classifier.js';
 import type { RequestLocations } from '../route-extractors/request-site.js';
 import { resolveProjectFrameworkRouteFacts } from '../route-extractors/framework-route-paths.js';
 import { extractTrpcRoutes, shouldScanForTrpcRoutes } from '../route-extractors/trpc.js';
@@ -186,8 +187,11 @@ const resolveJsTsRouteFacts: NonNullable<LanguageProvider['resolveRouteFacts']> 
   if (context.graph) linkMiniProgramCalls(context.graph, files);
   const nest = nestProject(files, context.resolveImportTargets);
   return [
-    ...resolveProjectFrameworkRouteFacts(files, context, (file) =>
-      importsExpressFour(file, context.resolutionConfigFor?.(file)),
+    ...resolveProjectFrameworkRouteFacts(
+      files,
+      context,
+      (file) => importsExpressFour(file, context.resolutionConfigFor?.(file)),
+      frameworkModuleClassifier((file) => context.resolutionConfigFor?.(file)),
     ),
     ...resolveNestInheritedRoutes(nest.files, context.resolveImportTargets, nest.lookup),
   ];
