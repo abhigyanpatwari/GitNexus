@@ -242,40 +242,56 @@ export async function reclaimDeferredSnapshots(
           );
         continue;
       }
-      let retainLock = false;
-      try {
-        try {
-          const owner = (await readEmbeddingJobRecord(snapshot, 'snapshot.json')) as {
-            version: number;
-            generation: string;
-            stagingId: string;
-          };
-          if (owner.version !== 1 || (owner.stagingId !== id && owner.generation !== id))
-            throw new Error('Unverified deferred snapshot owner');
-        } catch (error) {
-          if (requireAll)
-            throw new Error('Cannot verify deferred snapshot owner; artifacts retained', {
-              cause: error,
-            });
-          logger.warn(
-            { err: error, snapshot },
-            'Retaining a deferred snapshot without a verified owner',
-          );
-          continue;
-        }
-        if (requireAll) {
-          verified.push({ snapshot, lock });
-          retainLock = true;
-        } else {
-          await removeDeferredSnapshotDir(snapshot);
-        }
-      } finally {
-        if (!retainLock) lock.release();
+      // Verify ownership – helper returns true when verified, false when GC should
+      // skip the snapshot (and logs a warning), or throws if requireAll demands it.
+      const ownerValid = await verifySnapshotOwner(snapshot, id, requireAll);
+      if (!ownerValid) continue; // already logged/ thrown inside verifySnapshotOwner
+
+      if (requireAll) {
+        verified.push({ snapshot, lock });
+      } else {
+        await removeDeferredSnapshotDir(snapshot);
+        lock.release();
       }
     }
     for (const { snapshot } of verified) await removeDeferredSnapshotDir(snapshot);
   } finally {
     for (const { lock } of verified) lock.release();
+  }
+}
+
+/** Check the snapshot's embedded‑job record owns the expected generation/id.
+ *  - `requireAll === true`  → throw so that an explicit drop fails fast.
+ *  - `requireAll === false` → log a warning and return false (skip the snapshot). */
+async function verifySnapshotOwner(
+  snapshot: string,
+  id: string,
+  requireAll: boolean,
+): Promise<boolean> {
+  try {
+    const owner = (await readEmbeddingJobRecord(snapshot, 'snapshot.json')) as {
+      version: number;
+      generation: string;
+      stagingId: string;
+    };
+    if (owner.version !== 1 || (owner.stagingId !== id && owner.generation !== id)) {
+      throw new Error('Unverified deferred snapshot owner');
+    }
+    return true; // ownership confirmed
+  } catch (error) {
+    if (requireAll) {
+      // Explicit drop must surface the problem immediately.
+      throw new Error(
+        'Cannot verify deferred snapshot owner; artifacts retained',
+        { cause: error },
+      );
+    }
+    // Ordinary GC: keep the snapshot for a later sweep and emit a warning.
+    logger.warn(
+      { err: error, snapshot },
+      'Retaining a deferred snapshot without a verified owner',
+    );
+    return false;
   }
 }
 

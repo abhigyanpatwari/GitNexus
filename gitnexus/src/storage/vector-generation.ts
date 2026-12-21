@@ -183,12 +183,12 @@ export async function deferredFailure(
       value.vectorIdentity === metadata.deferredVectorIdentity &&
       value.state === 'failed'
     ) {
-      const escapedQuote = String.raw`'\''`;
-      const quote = (value: string) => `'${value.replaceAll("'", escapedQuote)}'`;
+      const escapedQuote = String.fromCharCode(39, 92, 39);
+      const quote = (value: string) => "'" + value.replaceAll("'", escapedQuote) + "'";
       const parts = ['gitnexus', 'embeddings', 'sync', quote(metadata.repoPath || '.')];
       if (metadata.branch) parts.push('--branch', quote(metadata.branch));
       parts.push('--generation', metadata.graphGeneration.id);
-      return `Deferred embedding attempt failed. Run: ${parts.join(' ')}`;
+      return 'Deferred embedding attempt failed. Run: ' + parts.join(' ');
     }
   } catch {
     // Missing, corrupt or retired receipts never make a usable graph unavailable.
