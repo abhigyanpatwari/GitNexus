@@ -665,7 +665,11 @@ export function resolveFrameworkRouteFacts(
   ): FrameworkPaths | null => {
     if (!readsEsImport(argument) || (deferred && !runsAfterImports(filePath))) return null;
     const value = read();
-    return value?.kind === 'path' && value.files.every((file) => settledBefore(file, filePath))
+    // `files` starts with the declaring file. A file that imports its own constant reads it
+    // before its declaration has run, which throws.
+    return value?.kind === 'path' &&
+      value.files[0] !== filePath &&
+      value.files.every((file) => settledBefore(file, filePath))
       ? value.paths
       : null;
   };

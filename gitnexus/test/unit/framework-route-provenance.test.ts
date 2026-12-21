@@ -2582,6 +2582,63 @@ describe('a route path read from a constant another file declares', () => {
     ).toEqual(['GET /before']);
   });
 
+  it('mounts a required router whose module also default-exports a path', () => {
+    expect(
+      served({
+        'routes.js': `const { Router } = require('express'); const router = Router();
+          router.get('/users', h); const P = '/v1'; export default P; export { router };`,
+        'server.js': `${SERVER} const { router } = require('./routes'); app.use('/api', router);`,
+      }),
+    ).toEqual(['GET /api/users']);
+  });
+
+  it('withholds a router an array mutation removed, with a path in the array', () => {
+    expect(
+      served({
+        'server.ts': `${SERVER} const router = express.Router(); router.get('/users', h);
+          const P = '/v1'; const stack = [pass, router, P]; stack.length = 1;
+          app.use('/api', stack);`,
+      }),
+    ).not.toContain('GET /api/users');
+  });
+
+  it('withholds a path read by a helper an earlier import calls during the cycle', () => {
+    expect(
+      served({
+        'paths.js': `export const P = '/users';`,
+        'early.js': `import { install } from './server'; import express from 'express';
+          install(express());`,
+        'server.js': `import './early'; import { P } from './paths';
+          export function install(app) { app.get(P, h); }`,
+      }),
+    ).toEqual([]);
+  });
+
+  it('withholds a var declared in a block, and a const shadowed by another spelling', () => {
+    expect(
+      served({
+        'paths.ts': `const path = '/users'; if (enabled) { var USERS = path; } export { USERS };`,
+        'server.ts': `${SERVER} import {USERS} from './paths'; app.get(USERS, h);`,
+      }),
+    ).toEqual([]);
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'server.ts': `${SERVER} import {USERS as U} from './paths';
+          { const \\u0055 = '/inner'; app.get(U, h); }`,
+      }),
+    ).not.toContain('GET /users');
+  });
+
+  it('withholds a path the registration file imports from itself before declaring it', () => {
+    expect(
+      served({
+        'server.ts': `${SERVER} import { PATH as P } from './server'; app.get(P, h);
+          export const PATH = '/users';`,
+      }),
+    ).toEqual([]);
+  });
+
   it('reads an imported path in a route builder', () => {
     const paths = { 'paths.ts': `export const USERS = '/users'; export const OPTIONAL = '/:id?';` };
     expect(
