@@ -292,7 +292,7 @@ async function verifySnapshotOwner(
       generation: string;
       stagingId: string;
     };
-    if (owner.version !== 1 || (owner.stagingId !== id && owner.generation !== id)) {
+    if (owner.version !== 1 || owner.stagingId !== id || owner.generation !== id) {
       throw new Error('Unverified deferred snapshot owner');
     }
     return true; // ownership confirmed
