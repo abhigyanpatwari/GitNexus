@@ -133,7 +133,8 @@ export function interpretCsharpTypeBinding(captures: CaptureMatch): ParsedTypeBi
 /** Keep the written namespace when the return capture has already unwrapped a task. */
 export function qualifiedAwaitedResult(ref: TypeRef): string | undefined {
   if (ref.source !== 'return-annotation' || !ref.declaredSpelling) return undefined;
-  const spelling = stripNullable(ref.declaredSpelling.trim());
+  // Normalize the task wrapper only. Its result may have its own global:: qualifier.
+  const spelling = stripNullable(ref.declaredSpelling.trim()).replace(/^global::/, '');
   if (!/(?:^|\.)(?:Value)?Task</.test(spelling)) return undefined;
   const result = stripGeneric(spelling);
   // The binding key is canonical (Row), but the written result may be Vendor.@Row.

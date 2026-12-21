@@ -24,6 +24,8 @@ public class Caller {
     public async Task Inline(Table t) { (await t.Load()).Render(); }
     public async Task Local(Table t) { var row = await t.Load(); row.Render(); }
     public async Task Escaped(Table t) { (await t.Find()).Render(); }
+    public async Task Global(Table t) { (await t.LoadGlobal()).Render(); }
+    public async Task GlobalLocal(Table t) { var row = await t.FindGlobal(); row.Render(); }
     public async Task Alias(Table t) { (await t.Fetch()).Render(); }
     public async Task Missing(Table t) { (await t.Absent()).Render(); }
     public async Task MissingLocal(Table t) { var row = await t.Absent(); row.Render(); }
@@ -37,6 +39,8 @@ using Models = Vendor;
 public class Table {
     public Task<Vendor.Row> Load() => null;
     public ValueTask<Models.@Row> Find() => default;
+    public global::System.Threading.Tasks.Task<Vendor.Row> LoadGlobal() => null;
+    public global::System.Threading.Tasks.ValueTask<Vendor.Row> FindGlobal() => default;
     public Task<Models.Row> Fetch() => null;
     public Task<Missing.Row> Absent() => null;
     public Task<Vendor.Row> Choose(int key) => null;
@@ -58,7 +62,7 @@ public class Table {
           .map((edge) => [edge.sourceId, edge.targetId])
           .sort();
         expect(calls).toEqual(
-          ['Alias', 'Escaped', 'Inline', 'Local'].map((caller) => [
+          ['Alias', 'Escaped', 'Global', 'GlobalLocal', 'Inline', 'Local'].map((caller) => [
             `Method:Entry.cs:Caller.${caller}#1`,
             'Method:Vendor.cs:Row.Render#0',
           ]),
