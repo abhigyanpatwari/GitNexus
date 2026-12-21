@@ -2334,8 +2334,9 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             const lbugPath = resolveGraphPath(storagePath);
             await assertReadOnlyFtsCrashSafe(lbugPath);
             await requireRegisteredStoragePath(entry, STATUS_STORAGE_REQUIREMENTS);
-            const { runAnalysisEmbeddingPhase } =
-              await import('../core/analysis-embedding-phase.js');
+            const { runAnalysisEmbeddingPhase } = await import(
+              '../core/analysis-embedding-phase.js'
+            );
             const phaseOptions: Omit<
               AnalysisEmbeddingPhaseOptions,
               'metadataDirectory' | 'graphPath'
@@ -2381,8 +2382,9 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
                 throw new Error(
                   'Deferred embedding graph is no longer available; run gitnexus analyze first.',
                 );
-              const { syncDeferredVectors } =
-                await import('../core/embeddings/deferred-vector-publication.js');
+              const { syncDeferredVectors } = await import(
+                '../core/embeddings/deferred-vector-publication.js'
+              );
               await syncDeferredVectors(
                 storagePath,
                 currentMeta,

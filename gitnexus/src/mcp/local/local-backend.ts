@@ -5108,8 +5108,9 @@ export class LocalBackend {
         { distance: number; chunkIndex: number; startLine: number; endLine: number }
       >();
       if (selection.kind === 'ready') {
-        const { searchVectorGeneration } =
-          await import('../../core/embeddings/vector-generation-search.js');
+        const { searchVectorGeneration } = await import(
+          '../../core/embeddings/vector-generation-search.js'
+        );
         const chunks = await searchVectorGeneration(
           { metadataDirectory, metadata, graphPath: repo.lbugPath },
           async () => {
@@ -5136,10 +5137,12 @@ export class LocalBackend {
         }
         // Only now are there legacy vectors to refuse: a never-embedded index
         // keeps the keyword-only notice above. Still before any model load.
-        const { resolveEmbeddingIdentity } =
-          await import('../../core/embeddings/embedding-identity.js');
-        const { legacyVectorsServable } =
-          await import('../../core/embeddings/embedding-job-identity.js');
+        const { resolveEmbeddingIdentity } = await import(
+          '../../core/embeddings/embedding-identity.js'
+        );
+        const { legacyVectorsServable } = await import(
+          '../../core/embeddings/embedding-job-identity.js'
+        );
         if (!legacyVectorsServable(resolveEmbeddingIdentity())) {
           if (degraded)
             degraded.reason =
@@ -7750,8 +7753,9 @@ export class LocalBackend {
     if (targetsByChecker.size) {
       try {
         const unavailable = await this.fullSourceUnavailable(repo);
-        const { checkCallCompatibility } =
-          await import('../../core/analysis/call-compatibility.js');
+        const { checkCallCompatibility } = await import(
+          '../../core/analysis/call-compatibility.js'
+        );
         keywordCheck = await checkCallCompatibility(
           repo.lbugPath,
           { directory: diffCwd, scope: selection.scope, base: params.base_ref, files: fileDiffs },

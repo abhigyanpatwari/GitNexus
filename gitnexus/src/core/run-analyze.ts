@@ -1419,8 +1419,9 @@ async function recoverPreparedGraph(
       verify: async (file, meta) => {
         if (meta.repoPath !== repoPath)
           throw new Error('Prepared graph belongs to another checkout');
-        const { drainEmbeddingSidecarForAnalysis } =
-          await import('./embeddings/embedding-sidecar-client.js');
+        const { drainEmbeddingSidecarForAnalysis } = await import(
+          './embeddings/embedding-sidecar-client.js'
+        );
         await drainEmbeddingSidecarForAnalysis();
         await drainAnalysisNativeResources();
         const { verifyPublishedAnalysisGraph } = await import('./analysis-graph-verification.js');
@@ -1518,8 +1519,9 @@ export async function continuePreparedAnalysis(
     resolveTarget,
     saveMetadata: (meta) => saveMeta(target.metaDir, meta),
     verify: async (file, meta) => {
-      const { drainEmbeddingSidecarForAnalysis } =
-        await import('./embeddings/embedding-sidecar-client.js');
+      const { drainEmbeddingSidecarForAnalysis } = await import(
+        './embeddings/embedding-sidecar-client.js'
+      );
       await drainEmbeddingSidecarForAnalysis();
       await drainAnalysisNativeResources();
       const { verifyPublishedAnalysisGraph } = await import('./analysis-graph-verification.js');
@@ -1603,8 +1605,8 @@ function shouldRunEmbeddingContinuation(options: AnalyzeOptions, metadata: RepoM
         !deriveEmbeddingCap(metadata.stats?.nodes ?? 0, options.embeddingsNodeLimit).skipForCap)) &&
     Boolean(
       metadata.embeddingJob ||
-      metadata.embeddingCheckpoint ||
-      _deriveEmbeddingMode(options, metadata.stats?.embeddings ?? 0).shouldGenerateEmbeddings,
+        metadata.embeddingCheckpoint ||
+        _deriveEmbeddingMode(options, metadata.stats?.embeddings ?? 0).shouldGenerateEmbeddings,
     )
   );
 }
@@ -1773,12 +1775,12 @@ export async function runFullAnalysis(
         const prior = await loadMeta(writeTarget.metaDir);
         const separate = Boolean(
           options.sourceWorktree ||
-          options.deferEmbeddings ||
-          (await retainsPreparedGraph(writeTarget.metaDir)) ||
-          prior?.graphGeneration ||
-          prior?.embeddingJob ||
-          (!options.dropEmbeddings && prior?.embeddingCheckpoint) ||
-          _deriveEmbeddingMode(options, prior?.stats?.embeddings ?? 0).shouldGenerateEmbeddings,
+            options.deferEmbeddings ||
+            (await retainsPreparedGraph(writeTarget.metaDir)) ||
+            prior?.graphGeneration ||
+            prior?.embeddingJob ||
+            (!options.dropEmbeddings && prior?.embeddingCheckpoint) ||
+            _deriveEmbeddingMode(options, prior?.stats?.embeddings ?? 0).shouldGenerateEmbeddings,
         );
         options = {
           ...options,
@@ -1822,8 +1824,9 @@ export async function runFullAnalysis(
       if (options.dropEmbeddings) {
         const prior = await loadMeta(writeTarget.metaDir);
         if (prior) {
-          const { reclaimAnalysisArtifacts } =
-            await import('../storage/analysis-artifact-cleanup.js');
+          const { reclaimAnalysisArtifacts } = await import(
+            '../storage/analysis-artifact-cleanup.js'
+          );
           await reclaimAnalysisArtifacts(writeTarget.metaDir, prior, undefined, log, true);
         }
         // The rebuild this implies is a collected `drop-embeddings` reason in
@@ -2154,8 +2157,9 @@ async function runFullAnalysisInner(
     if (graphResourcesAdmitted) return;
     if (options.graphPublication === 'after-exit') await callbacks.onGraphWork?.();
     if (!options.resources) return;
-    const { drainEmbeddingSidecarForAnalysis } =
-      await import('./embeddings/embedding-sidecar-client.js');
+    const { drainEmbeddingSidecarForAnalysis } = await import(
+      './embeddings/embedding-sidecar-client.js'
+    );
     await drainEmbeddingSidecarForAnalysis();
     await drainAnalysisNativeResources();
     graphResourcesAdmitted = true;
@@ -3691,8 +3695,9 @@ async function runFullAnalysisInner(
       }
       let recovered: CachedEmbeddingsSnapshot | undefined;
       try {
-        const { recoverStagedEmbeddings, mergeRecoveredEmbeddings } =
-          await import('./embeddings/staged-embedding-recovery.js');
+        const { recoverStagedEmbeddings, mergeRecoveredEmbeddings } = await import(
+          './embeddings/staged-embedding-recovery.js'
+        );
         recovered = await recoverStagedEmbeddings(stagedRecovery.dbPath, {
           dimensions: embeddingIdentityForRun.dimensions,
           excludedNodeIds: stagedRecovery.unsafeNodeIds,
@@ -5444,8 +5449,9 @@ async function runFullAnalysisInner(
         );
         discardCachedEmbeddings();
       } else {
-        const { batchInsertEmbeddings: batchInsert } =
-          await import('./embeddings/embedding-pipeline.js');
+        const { batchInsertEmbeddings: batchInsert } = await import(
+          './embeddings/embedding-pipeline.js'
+        );
         // (1) Live-graph filter — the FULL pipeline graph (always produced),
         // NOT the incremental subgraph, or unchanged files' rows would be
         // dropped from the restore set.

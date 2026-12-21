@@ -100,8 +100,9 @@ async function salvagePreviousSnapshotReuse(
     const candidate = path.join(slot, entry.name);
     try {
       const { loadMeta } = await import('../../storage/repo-manager.js');
-      const { acquireIndexLock, requireExclusiveIndexLock } =
-        await import('../../storage/index-lock.js');
+      const { acquireIndexLock, requireExclusiveIndexLock } = await import(
+        '../../storage/index-lock.js'
+      );
       const lock = await acquireIndexLock(candidate, { sweep: false, timeoutMs: 1 });
       try {
         requireExclusiveIndexLock(lock, 'Cannot lock deferred snapshot for salvage');

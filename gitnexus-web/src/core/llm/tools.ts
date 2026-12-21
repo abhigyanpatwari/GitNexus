@@ -117,7 +117,8 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         const detail = vectorError ? `: ${vectorError}` : '';
         statusNote = `Semantic embeddings failed for this graph${detail}. Results may be keyword-only.`;
       } else if (vectorStatus === 'skipped') {
-        statusNote = 'Semantic embeddings were skipped for this graph; results may be keyword-only.';
+        statusNote =
+          'Semantic embeddings were skipped for this graph; results may be keyword-only.';
       }
       const combinedWarning = [warning, statusNote].filter(Boolean).join(' ');
 
