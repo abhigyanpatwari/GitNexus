@@ -29,6 +29,11 @@ import { embeddingVectorIdentity } from './embedding-job-identity.js';
 import { isDeepStrictEqual } from 'node:util';
 import { prepareSnapshotReuse } from './deferred-vector-reuse.js';
 import { resolveEmbeddingIdentity } from './embedding-identity.js';
+import {
+  decideEmbeddingResume,
+  embeddingIdentityDiffers,
+  type EmbeddingRunIdentity,
+} from '../embedding-checkpoint.js';
 
 export function requireGraphGeneration(expected: string, actual: string | undefined): void {
   if (actual !== expected)
@@ -51,7 +56,19 @@ export async function syncDeferredVectors(
 ): Promise<RepoMeta> {
   const generation = meta.graphGeneration?.id;
   if (!generation) throw new Error('Deferred embeddings require a published graph');
-  const identity = embeddingVectorIdentity(resolveEmbeddingIdentity());
+  const runIdentity = resolveEmbeddingIdentity();
+  if (meta.embeddingCheckpoint) {
+    const checkpoint = meta.embeddingCheckpoint;
+    if (Object.hasOwn(checkpoint, 'recovery'))
+      throw new Error('The checkpoint references staged embeddings; run gitnexus analyze first.');
+    const decision = decideEmbeddingResume(checkpoint, runIdentity as EmbeddingRunIdentity);
+    if (decision.action === 'abort') throw new Error(decision.error);
+    if (embeddingIdentityDiffers(checkpoint, runIdentity))
+      throw new Error(
+        'Deferred embedding checkpoint has a different provider, model, width or runtime validation.',
+      );
+  }
+  const identity = embeddingVectorIdentity(runIdentity);
   if (meta.deferredVectorIdentity && identity !== meta.deferredVectorIdentity)
     throw new Error('Deferred embedding model identity mismatch');
   const snapshot = deferredSnapshotPath(slot, generation);
@@ -145,7 +162,7 @@ export async function syncDeferredVectors(
       requireGraphGeneration(generation, prepared?.id ?? current?.graphGeneration?.id);
       if (!current || current.incrementalInProgress || current.graphWriteCollapsed || prepared)
         throw new Error('Cannot publish vectors to an incomplete graph');
-      if ('failure' in outcome) {
+      const recordFailureIfOwned = async () => {
         if (
           !signal?.aborted &&
           current.embeddingDeferred &&
@@ -153,62 +170,68 @@ export async function syncDeferredVectors(
           current.deferredVectorIdentity === identity &&
           isDeepStrictEqual(current.embeddingJob, meta.embeddingJob)
         ) {
-          // The failure belongs only to this still-current generation. Do not
-          // expose raw provider errors or mask the actual worker exception if
-          // the optional status receipt cannot be persisted.
           try {
             await recordAttempt('failed');
           } catch {
             logger.warn('Could not persist deferred embedding attempt status');
           }
         }
+      };
+      if ('failure' in outcome) {
+        await recordFailureIfOwned();
         throw outcome.failure;
       }
-      const completed = outcome.completed;
-      const vector = completed?.vectorGeneration;
-      if (
-        !completed?.capabilities ||
-        !vector ||
-        vector.graphGeneration !== generation ||
-        vector.vectorIdentity !== identity ||
-        !isDeepStrictEqual(current.embeddingJob, meta.embeddingJob)
-      )
-        throw new Error(
-          'Deferred vector publication no longer matches the graph or model identity',
-        );
-      if (!current.embeddingDeferred) {
-        if (current.vectorGeneration?.identity === vector.identity) return current;
-        throw new Error('Deferred vector publication has been replaced');
+      try {
+        const completed = outcome.completed;
+        const vector = completed?.vectorGeneration;
+        if (
+          !completed?.capabilities ||
+          !vector ||
+          vector.graphGeneration !== generation ||
+          vector.vectorIdentity !== identity ||
+          !isDeepStrictEqual(current.embeddingJob, meta.embeddingJob)
+        )
+          throw new Error(
+            'Deferred vector publication no longer matches the graph or model identity',
+          );
+        if (!current.embeddingDeferred) {
+          if (current.vectorGeneration?.identity === vector.identity) return current;
+          throw new Error('Deferred vector publication has been replaced');
+        }
+        if (current.deferredVectorIdentity !== identity)
+          throw new Error(
+            'Deferred vector publication no longer matches the graph or model identity',
+          );
+        // The private phase has closed and verified the sealed native database.
+        // Retain it durably before changing the online metadata pointer.
+        await retainSharedVectorArtifact(snapshot, slot, vector);
+        const published: RepoMeta = {
+          ...current,
+          vectorGeneration: vector,
+          embeddingDims: vector.dimensions,
+          legacyVectorSource:
+            completed.legacyVectorSource ||
+            current.legacyVectorSource !== meta.legacyVectorSource
+              ? current.legacyVectorSource
+              : undefined,
+          embeddingDeferred: undefined,
+          deferredVectorIdentity: undefined,
+          embeddingJob: undefined,
+          embeddingCheckpoint: undefined,
+          capabilities: {
+            ...completed.capabilities,
+            ...current.capabilities,
+            vectorSearch: completed.capabilities.vectorSearch,
+          },
+          stats: { ...current.stats, embeddings: vector.chunks },
+        };
+        await saveMeta(slot, published);
+        await syncPublishedMetadata(slot, published);
+        return published;
+      } catch (error) {
+        await recordFailureIfOwned();
+        throw error;
       }
-      if (current.deferredVectorIdentity !== identity)
-        throw new Error(
-          'Deferred vector publication no longer matches the graph or model identity',
-        );
-      // The private phase has closed and verified the sealed native database.
-      // Retain it durably before changing the online metadata pointer.
-      await retainSharedVectorArtifact(snapshot, slot, vector);
-      const published: RepoMeta = {
-        ...current,
-        vectorGeneration: vector,
-        embeddingDims: vector.dimensions,
-        legacyVectorSource:
-          completed.legacyVectorSource || current.legacyVectorSource !== meta.legacyVectorSource
-            ? current.legacyVectorSource
-            : undefined,
-        embeddingDeferred: undefined,
-        deferredVectorIdentity: undefined,
-        embeddingJob: undefined,
-        embeddingCheckpoint: undefined,
-        capabilities: {
-          ...completed.capabilities,
-          ...current.capabilities,
-          vectorSearch: completed.capabilities.vectorSearch,
-        },
-        stats: { ...current.stats, embeddings: vector.chunks },
-      };
-      await saveMeta(slot, published);
-      await syncPublishedMetadata(slot, published);
-      return published;
     } finally {
       lease.release();
       try {

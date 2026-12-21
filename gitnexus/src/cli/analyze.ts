@@ -62,6 +62,7 @@ import {
 import { AnalysisSupervisorRequired } from '../core/analysis-supervision.js';
 import {
   analysisMayEmbed,
+  analysisMayExportLegacyVectors,
   analysisSupervisorReservation,
   resolveHostAnalysisResources,
 } from '../core/analysis-host-resources.js';
@@ -1591,6 +1592,10 @@ const analyzeCommandImpl = async (
         embeddings: embeddingsEnabled,
         force: options.force,
         deferEmbeddings: options.deferEmbeddings,
+        dropEmbeddings: options.dropEmbeddings,
+        branch: cliOptions?.branch,
+      }),
+      includeVectorExport: await analysisMayExportLegacyVectors(repoPath, {
         dropEmbeddings: options.dropEmbeddings,
         branch: cliOptions?.branch,
       }),

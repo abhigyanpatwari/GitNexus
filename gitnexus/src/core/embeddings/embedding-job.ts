@@ -55,6 +55,8 @@ export interface PublishedEmbeddingJobOptions {
   metadataDirectory: string;
   /** Already resolved/owned graph, pinned for the entire job by the index lock. */
   graphPath: string;
+  /** Source checkout for reading file-backed content; defaults to metadata.repoPath. */
+  sourceRoot?: string;
   resources: AnalysisResourceBudget['embedding'];
   config?: Partial<EmbeddingConfig>;
   signal?: AbortSignal;
@@ -566,7 +568,7 @@ export async function runPublishedEmbeddingJob(
         repoPath:
           metadata.embeddingDeferred && metadata.deferredVectorIdentity
             ? deferredSnapshotSourcePath(root, graph.id)
-            : metadata.repoPath,
+            : (options.sourceRoot ?? metadata.repoPath),
         fileHashes: metadata.fileHashes,
         contentRetention: contentRetentionFromMeta(metadata),
       },

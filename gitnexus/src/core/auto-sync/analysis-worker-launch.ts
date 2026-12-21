@@ -11,6 +11,7 @@ import type {
 } from '../../server/analyze-worker-protocol.js';
 import {
   analysisMayEmbed,
+  analysisMayExportLegacyVectors,
   analysisSupervisorReservation,
   resolveHostAnalysisResources,
 } from '../analysis-host-resources.js';
@@ -307,9 +308,14 @@ export function createAutoSyncAnalysisRunner(
         let resources = options.resources;
         if (!resources) {
           const includeEmbeddings = await analysisMayEmbed(repoPath, options);
+          const includeVectorExport = await analysisMayExportLegacyVectors(repoPath, {
+            dropEmbeddings: options.dropEmbeddings,
+            branch: options.branch,
+          });
           if (settled) return;
           resources = resolveHostAnalysisResources({
             includeEmbeddings,
+            includeVectorExport,
             deferEmbeddings: options.deferEmbeddings,
             supervisorBytes: Math.ceil(analysisSupervisorReservation() / (concurrency ?? 1)),
             concurrency,

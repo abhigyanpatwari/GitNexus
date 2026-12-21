@@ -1997,7 +1997,8 @@ async function findPublishedBranch(entry: RegistryEntry): Promise<DiscoveryStora
         meta.incrementalInProgress ||
         meta.graphWriteCollapsed ||
         !/^[a-f0-9]{32}$/.test(meta.graphGeneration.id) ||
-        meta.graphPath !== 'lbug.generation.' + meta.graphGeneration.id
+        typeof meta.graphPath !== 'string' ||
+        !/^lbug\.generation\.[a-f0-9]{32}$/.test(meta.graphPath)
       )
         continue;
       const file = await fs.lstat(resolveGraphPath(dir, meta));

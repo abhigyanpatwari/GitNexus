@@ -32,6 +32,8 @@ export interface HostAnalysisResourceOptions {
   includeParsing?: boolean;
   /** Whether this invocation needs embedding or legacy vector-export capacity. */
   includeEmbeddings: boolean;
+  /** Admit only the legacy native vector-export pool for graph-only runs. */
+  includeVectorExport?: boolean;
   /** Deferred runs admit only the native export pools when needed. */
   deferEmbeddings?: boolean;
   supervisorBytes?: number;
@@ -65,7 +67,9 @@ export function resolveHostAnalysisResources(
     preferredWorkers: 16,
     includeParsing: options.includeParsing,
     includeEmbeddings,
-    includeVectorExport: options.includeEmbeddings && options.deferEmbeddings === true,
+    includeVectorExport:
+      options.includeVectorExport === true ||
+      (options.includeEmbeddings && options.deferEmbeddings === true),
     workerHeapCapEnforced: options.workerHeapCapEnforced ?? workerHeapCapEnforceable(),
     graphPoolBytes: positiveEnvironment('GITNEXUS_LBUG_BUFFER_POOL_SIZE'),
     graphPoolGranuleRatio: granuleRatio(),
@@ -107,4 +111,19 @@ export async function analysisMayEmbed(
     meta?.embeddingCheckpoint ||
     (options.force && (meta?.stats?.embeddings ?? 0) > 0),
   );
+}
+
+/** Legacy schemas must export in-graph vectors before publication, even when
+ * this run does not generate embeddings. Reserve only the native export pool. */
+export async function analysisMayExportLegacyVectors(
+  repoPath: string,
+  options: { dropEmbeddings?: boolean; branch?: string } = {},
+): Promise<boolean> {
+  if (options.dropEmbeddings) return false;
+  const { getStoragePaths, loadMeta } = await import('../storage/repo-manager.js');
+  const { resolveBranchPlacement } = await import('../storage/branch-index.js');
+  const placement = await resolveBranchPlacement(repoPath, options.branch ?? null);
+  const directory = path.dirname(getStoragePaths(repoPath, placement.branch).metaPath);
+  const meta = await loadMeta(directory);
+  return Boolean(meta && !meta.graphGeneration && !meta.legacyVectorSource);
 }

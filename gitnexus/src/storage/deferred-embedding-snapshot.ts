@@ -191,6 +191,23 @@ export async function hasActiveDeferredWorker(slot: string): Promise<boolean> {
   return false;
 }
 
+async function removeDeferredSnapshotDir(snapshot: string): Promise<void> {
+  await fs.rm(path.join(snapshot, 'source'), { recursive: true, force: true });
+  let entries: string[] = [];
+  try {
+    entries = await fs.readdir(snapshot);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  for (const entry of entries) {
+    if (entry === 'snapshot.json') continue;
+    await fs.rm(path.join(snapshot, entry), { recursive: true, force: true });
+  }
+  await fs.rm(path.join(snapshot, 'snapshot.json'), { force: true });
+  await fs.rm(snapshot, { recursive: true, force: true });
+}
+
 /** Ordinary GC skips busy/unverified snapshots. Explicit dropping must
  * acquire and verify every candidate before removing any snapshot. */
 export async function reclaimDeferredSnapshots(
@@ -235,13 +252,13 @@ export async function reclaimDeferredSnapshots(
           verified.push({ snapshot, lock });
           retainLock = true;
         } else {
-          await fs.rm(snapshot, { recursive: true, force: true });
+          await removeDeferredSnapshotDir(snapshot);
         }
       } finally {
         if (!retainLock) lock.release();
       }
     }
-    for (const { snapshot } of verified) await fs.rm(snapshot, { recursive: true, force: true });
+    for (const { snapshot } of verified) await removeDeferredSnapshotDir(snapshot);
   } finally {
     for (const { lock } of verified) lock.release();
   }

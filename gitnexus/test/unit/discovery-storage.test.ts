@@ -160,6 +160,37 @@ it('routes a cold mirror through the published branch graph that validates it', 
   ]);
 });
 
+it('accepts an in-place branch generation whose filename predates its logical id', async () => {
+  vi.stubEnv('GITNEXUS_HOME', repo);
+  const branch = 'feature/in-place';
+  const branchDir = path.join(slot, BRANCHES_DIR, branchSlug(branch));
+  const graphPath = path.join(branchDir, generation);
+  await writeMetadata(primary);
+  await fs.unlink(path.join(slot, 'lbug'));
+  await fs.mkdir(branchDir, { recursive: true });
+  await fs.writeFile(graphPath, 'published graph');
+  await writeMetadata(path.join(branchDir, 'gitnexus.json'), {
+    branch,
+    graphGeneration: { version: 1, id: 'b'.repeat(32), coveredContent: 'b'.repeat(64) },
+    graphPath: generation,
+    contentRetention: 'symbol',
+  });
+  const entry = {
+    name: 'example',
+    path: repo,
+    storagePath: slot,
+    indexedAt: '2026-09-05T00:00:00.000Z',
+    lastCommit: 'abc1234',
+    branches: [{ branch, indexedAt: '2026-09-05T00:00:00.000Z', lastCommit: 'abc1234' }],
+  };
+  await fs.writeFile(path.join(repo, 'registry.json'), JSON.stringify([entry]));
+
+  const expected = { graphPath, contentRetention: 'symbol' };
+  await expect(listRegisteredRepos({ validate: true, discovery: cache })).resolves.toMatchObject([
+    { ...entry, discovery: expected },
+  ]);
+});
+
 it('a later page reads the replacement while the older metadata parse is pending', async () => {
   await writeMetadata(primary, { contentRetention: 'full' });
   const replacement = path.join(slot, 'replacement');

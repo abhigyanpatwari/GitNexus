@@ -182,8 +182,12 @@ export async function deferredFailure(
       value.graphGeneration === metadata.graphGeneration.id &&
       value.vectorIdentity === metadata.deferredVectorIdentity &&
       value.state === 'failed'
-    )
-      return 'Deferred embedding attempt failed. Run gitnexus embeddings sync to resume.';
+    ) {
+      const parts = ['gitnexus', 'embeddings', 'sync', metadata.repoPath || '.'];
+      if (metadata.branch) parts.push('--branch', metadata.branch);
+      parts.push('--generation', metadata.graphGeneration.id);
+      return `Deferred embedding attempt failed. Run: ${parts.join(' ')}`;
+    }
   } catch {
     // Missing, corrupt or retired receipts never make a usable graph unavailable.
   }

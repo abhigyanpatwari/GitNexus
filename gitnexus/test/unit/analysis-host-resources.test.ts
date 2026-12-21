@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
   analysisMayEmbed,
+  analysisMayExportLegacyVectors,
   resolveHostAnalysisResources,
 } from '../../src/core/analysis-host-resources.js';
 
@@ -181,6 +182,32 @@ it.each([
     expect(mocks.loadMeta).toHaveBeenCalledWith('/repo/index/release');
   },
 );
+
+it('admits only the native export pool for a plain legacy refresh without embeddings', async () => {
+  mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 1 } });
+  const includeEmbeddings = await analysisMayEmbed('/repo', {});
+  expect(includeEmbeddings).toBe(false);
+  const includeVectorExport = await analysisMayExportLegacyVectors('/repo', {});
+  expect(includeVectorExport).toBe(true);
+  vi.stubEnv('GITNEXUS_EMBEDDING_THREADS', 'not-a-number');
+  const budget = resolveHostAnalysisResources({ includeEmbeddings, includeVectorExport });
+  expect(budget.embedding.vectorPoolBytes).toBeGreaterThan(0);
+  expect(budget.embedding.modelBytes).toBe(0);
+  expect(budget.embedding.queueBytes).toBe(0);
+  expect(budget.embedding.reservedBytes).toBeGreaterThan(0);
+
+  mocks.loadMeta.mockResolvedValue({ graphGeneration: { id: 'a'.repeat(32) } });
+  expect(await analysisMayExportLegacyVectors('/repo', {})).toBe(false);
+  mocks.loadMeta.mockResolvedValue({
+    stats: { embeddings: 1 },
+    legacyVectorSource: { path: 'vectors' },
+  });
+  expect(await analysisMayExportLegacyVectors('/repo', {})).toBe(false);
+  mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 1 } });
+  expect(await analysisMayExportLegacyVectors('/repo', { dropEmbeddings: true })).toBe(false);
+  mocks.loadMeta.mockResolvedValue(null);
+  expect(await analysisMayExportLegacyVectors('/repo', {})).toBe(false);
+});
 
 it('keeps plain preservation free of model work and lets explicit drop abandon retries', async () => {
   mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 100 } });

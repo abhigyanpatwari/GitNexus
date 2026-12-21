@@ -1575,6 +1575,7 @@ export async function continuePreparedAnalysis(
       metadata = await runAnalysisEmbeddingPhase({
         metadataDirectory: target.metaDir,
         graphPath: resolveGraphPath(target.metaDir),
+        sourceRoot: options.sourceWorktree ?? handoff.repoPath,
         resources,
         callbacks,
         nodeLimit: options.embeddingsNodeLimit,
@@ -1876,6 +1877,7 @@ export async function runFullAnalysis(
           const metadata = await runAnalysisEmbeddingPhase({
             metadataDirectory: writeTarget.metaDir,
             graphPath: resolveGraphPath(writeTarget.metaDir, published),
+            sourceRoot: options.sourceWorktree ?? repoPath,
             resources: options.resources!,
             callbacks,
             nodeLimit: options.embeddingsNodeLimit,

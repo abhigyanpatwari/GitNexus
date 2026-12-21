@@ -144,7 +144,11 @@ import {
   embeddingDimsMismatch,
 } from '../../core/lbug/schema.js';
 import { getExactScanLimit } from '../../core/platform/capabilities.js';
-import { metadataMatchesGraph, selectVectorGeneration } from '../../storage/vector-generation.js';
+import {
+  metadataMatchesGraph,
+  selectVectorGeneration,
+  deferredFailure,
+} from '../../storage/vector-generation.js';
 import { classifyIndexedImages, loadIndexedFileHashes } from '../../storage/indexed-image.js';
 import { PhaseTimer } from '../../core/search/phase-timer.js';
 import { ftsDegradedWarning, ftsQueryFailedWarning } from '../../core/search/fts-indexes.js';
@@ -5081,11 +5085,17 @@ export class LocalBackend {
         getExactScanLimit(),
       );
       if (selection.kind === 'unavailable') {
-        if (degraded && selection.reason === 'embedding-pending')
-          degraded.reason = metadata?.embeddingDeferred
-            ? 'Embeddings are pending for this graph. Graph and keyword search remain available.'
-            : 'Semantic search is unavailable while embeddings are pending. Run gitnexus analyze to resume; graph and keyword search remain available.';
-        else if (degraded && selection.reason !== 'embeddings-unavailable')
+        if (degraded && selection.reason === 'embedding-pending') {
+          const failure =
+            metadata?.embeddingDeferred && metadata
+              ? await deferredFailure(metadataDirectory, metadata)
+              : undefined;
+          degraded.reason = failure
+            ? `${failure} Graph and keyword search remain available.`
+            : metadata?.embeddingDeferred
+              ? 'Embeddings are pending for this graph. Graph and keyword search remain available.'
+              : 'Semantic search is unavailable while embeddings are pending. Run gitnexus analyze to resume; graph and keyword search remain available.';
+        } else if (degraded && selection.reason !== 'embeddings-unavailable')
           degraded.reason = `Semantic search is unavailable (${selection.reason}). Run gitnexus analyze; graph and keyword search remain available.`;
         return [];
       }

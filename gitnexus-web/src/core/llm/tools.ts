@@ -94,8 +94,15 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
       // Step 1: Enriched search via backend (connections, cluster, processes pre-joined)
       let searchResults: EnrichedSearchResult[];
       let warning: string | undefined;
+      let vectorStatus: 'pending' | 'failed' | 'skipped' | undefined;
+      let vectorError: string | undefined;
       try {
-        ({ results: searchResults, warning } = await backendSearch(query, {
+        ({
+          results: searchResults,
+          warning,
+          vectorStatus,
+          vectorError,
+        } = await backendSearch(query, {
           limit: k,
           enrich: true,
         }));
@@ -103,10 +110,20 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         return 'Search is not available. Please load a repository first.';
       }
 
+      const statusNote =
+        vectorStatus === 'pending'
+          ? 'Semantic embeddings are pending for this graph; results may be keyword-only.'
+          : vectorStatus === 'failed'
+            ? `Semantic embeddings failed for this graph${vectorError ? `: ${vectorError}` : ''}. Results may be keyword-only.`
+            : vectorStatus === 'skipped'
+              ? 'Semantic embeddings were skipped for this graph; results may be keyword-only.'
+              : undefined;
+      const combinedWarning = [warning, statusNote].filter(Boolean).join(' ');
+
       if (searchResults.length === 0) {
         return withSearchWarning(
           `No code found matching "${query}". Try different terms or use grep for exact patterns.`,
-          warning,
+          combinedWarning || undefined,
         );
       }
 
@@ -241,7 +258,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         lines.push('');
       }
 
-      return withSearchWarning(lines.join('\n').trim(), warning);
+      return withSearchWarning(lines.join('\n').trim(), combinedWarning || undefined);
     },
     {
       name: 'search',

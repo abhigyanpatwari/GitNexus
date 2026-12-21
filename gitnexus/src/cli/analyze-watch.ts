@@ -29,6 +29,7 @@ import { cliError, cliInfo, cliWarn } from './cli-message.js';
 import { parseIntegerOption } from './int-option.js';
 import {
   analysisMayEmbed,
+  analysisMayExportLegacyVectors,
   analysisSupervisorReservation,
   resolveHostAnalysisResources,
 } from '../core/analysis-host-resources.js';
@@ -215,6 +216,7 @@ export async function resolveWatchOptions(
       Math.ceil(getHeapStatistics().heap_size_limit / 1024 ** 2),
     workers: workerPoolSize,
     includeEmbeddings: await analysisMayEmbed(repoPath, { branch }),
+    includeVectorExport: await analysisMayExportLegacyVectors(repoPath, { branch }),
     supervisorBytes:
       process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES === undefined
         ? analysisSupervisorReservation()
@@ -540,6 +542,9 @@ export async function watchCommandWithRunnerIdentity(
         mainHeapLimitMb: manual.mainHeapLimitMb,
         workers: positiveInteger(cliOptions.workers, '--workers'),
         includeEmbeddings: await analysisMayEmbed(repoPath, { branch: cliOptions.branch }),
+        includeVectorExport: await analysisMayExportLegacyVectors(repoPath, {
+          branch: cliOptions.branch,
+        }),
         supervisorBytes:
           process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES === undefined
             ? analysisSupervisorReservation()

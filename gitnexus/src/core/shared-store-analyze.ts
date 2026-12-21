@@ -829,6 +829,12 @@ export const leaveSharedStore = async (
   const lock = await acquireIndexLock(previousSlot);
   try {
     requireExclusiveIndexLock(lock, `Cannot acquire the index lock at ${previousSlot}.`);
+    const { hasActiveDeferredWorker } = await import('../storage/deferred-embedding-snapshot.js');
+    if (await hasActiveDeferredWorker(previousSlot)) {
+      throw new Error(
+        'Deferred embedding worker is still active for this slot; retry --no-share after it finishes.',
+      );
+    }
     await registerLeftStore(repoPath, newStoragePath);
     await removeSharedStorePointer(repoPath);
     // Last: the file lock backend keeps its lock file inside this directory.

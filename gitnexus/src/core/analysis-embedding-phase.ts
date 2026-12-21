@@ -153,6 +153,8 @@ export async function promoteLegacyGraph(
 export interface AnalysisEmbeddingPhaseOptions {
   metadataDirectory: string;
   graphPath: string;
+  /** Source checkout for reading file-backed content; defaults to metadata.repoPath. */
+  sourceRoot?: string;
   resources: AnalysisResourceBudget;
   callbacks: AnalyzeCallbacks;
   nodeLimit?: number;
@@ -226,6 +228,7 @@ export async function runAnalysisEmbeddingPhase(
     const result = await runPublishedEmbeddingJob({
       metadataDirectory,
       graphPath,
+      sourceRoot: options.sourceRoot,
       resources: resources.embedding,
       beforeProviderBatch: options.beforeProviderBatch,
       signal,

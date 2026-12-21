@@ -1530,18 +1530,24 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         return;
       }
 
-      const entry = await resolveRepo(requestedRepo(req));
-      if (!entry) {
-        res.status(404).json({ error: 'Repository not found' });
-        return;
-      }
-      if (respondIfAnalysisPending(entry, res)) return;
       const rawBranch = req.query.branch ?? req.body.branch;
       const branch =
         rawBranch === undefined
           ? undefined
           : validateBranchName(assertString(rawBranch, 'branch'), 'branch');
+      const entry = await resolveRepo(requestedRepo(req), false, req, {
+        validateStorage: branch === undefined,
+      });
+      if (!entry) {
+        res.status(404).json({ error: 'Repository not found' });
+        return;
+      }
+      if (branch === undefined && respondIfAnalysisPending(entry, res)) return;
       const scoped = branch ? await backend.resolveRepo(entry.path, branch) : undefined;
+      if (branch && !scoped) {
+        res.status(404).json({ error: `Branch not indexed: ${branch}` });
+        return;
+      }
       const storagePath = scoped?.storagePath ?? entry.storagePath;
       const lbugPath = scoped?.lbugPath ?? resolveGraphPath(storagePath);
       const graphDirectory = path.dirname(lbugPath);
@@ -2229,6 +2235,15 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     requireTrustedOrigin,
     async (req, res) => {
       try {
+        const rawBranch = req.query.branch ?? req.body.branch;
+        const rawGeneration = req.query.generation ?? req.body.generation;
+        if (rawBranch !== undefined || rawGeneration !== undefined) {
+          res.status(400).json({
+            error:
+              'POST /api/embed does not support branch or generation targeting. Use `gitnexus embeddings sync <repo> --branch <branch> --generation <id>` for a specific graph.',
+          });
+          return;
+        }
         const entry = await resolveRepo(requestedRepo(req));
         if (!entry) {
           res.status(404).json({ error: 'Repository not found' });
@@ -2295,6 +2310,12 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             );
             embedController.signal.throwIfAborted();
             const metadata = await loadMeta(storagePath);
+            if (metadata?.embeddingSkipped) {
+              const { nodeCount, nodeLimit } = metadata.embeddingSkipped;
+              throw new Error(
+                `Embeddings skipped: ${nodeCount} graph nodes exceed the ${nodeLimit}-node limit. Re-run analyze with a higher limit or --embeddings 0.`,
+              );
+            }
             if (
               metadata?.embeddingCheckpoint &&
               Object.hasOwn(metadata.embeddingCheckpoint, 'recovery')
