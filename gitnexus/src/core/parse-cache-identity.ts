@@ -468,13 +468,11 @@ class ParseArtifactInventory {
     }
   }
 
-  /** Expose digests only after all the snapshots that guard them still match. */
-  verify(): ReadonlyMap<string, string> {
+  verify(): void {
     for (const [label, guard] of this.guards) {
       if (!isDeepStrictEqual(guard.state, guard.snapshot()))
         throw new Error(`Parser artifact changed during identity capture: ${label}`);
     }
-    return this.fileDigests;
   }
 }
 
@@ -593,9 +591,10 @@ export function resolveParseCacheIdentity(
     const previous = identityMemo.get(memoKey);
     if (previous) {
       try {
-        // Check the selected worker once after verifying all inputs on a memo hit.
-        const inputs = previous.inventory.verify();
-        const worker = resolveParseWorkerUrl(implUrl, options.workerUrlForTest, inputs);
+        previous.inventory.verify();
+        // A rebuild can replace a worker input while we check later packages.
+        // Select the worker from the current files after verifying the inventory.
+        const worker = resolveParseWorkerUrl(implUrl, options.workerUrlForTest);
         if (worker.href !== previous.workerUrl.href)
           throw new Error('Parser worker selection changed during identity capture');
         return {
@@ -651,8 +650,8 @@ export function resolveParseCacheIdentity(
           .map(({ frame }) => frame),
       ]);
     const identity = { base: componentHash('base'), pdg: componentHash('pdg') };
-    const inputs = inventory.verify();
-    if (resolveParseWorkerUrl(implUrl, options.workerUrlForTest, inputs).href !== workerUrl.href)
+    inventory.verify();
+    if (resolveParseWorkerUrl(implUrl, options.workerUrlForTest).href !== workerUrl.href)
       throw new Error('Parser worker selection changed during identity capture');
     identityMemo.set(memoKey, { inventory, identity, workerUrl });
     if (identityMemo.size > 4) identityMemo.delete(identityMemo.keys().next().value!);

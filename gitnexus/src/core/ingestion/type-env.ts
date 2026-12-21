@@ -903,11 +903,11 @@ function walkMatchingTypeNodes(
   visit: TypeNodeVisitor,
 ): void {
   const cursor = root.walk();
-  const scopes = [FILE_SCOPE];
+  const scopes: string[] = [];
   for (;;) {
     const type = cursor.nodeType;
     if (!SKIP_SUBTREE_TYPES.has(type)) {
-      const scope = scopes[scopes.length - 1];
+      const scope = scopes.at(-1) ?? FILE_SCOPE;
       const childScope = visitedTypes.has(type) ? visit(cursor.currentNode, scope) : scope;
       if (cursor.gotoFirstChild()) {
         scopes.push(childScope);
@@ -1198,123 +1198,85 @@ export const buildTypeEnv = (
     }
   };
 
+  const bindingsForScope = (scope: string): Map<string, string> => {
+    let scopeEnv = env.get(scope);
+    if (!scopeEnv) {
+      scopeEnv = new Map();
+      env.set(scope, scopeEnv);
+    }
+    return scopeEnv;
+  };
+
+  const collectPatternBinding = (node: SyntaxNode, scope: string): void => {
+    if (!config.extractPatternBinding) return;
+    if (config.patternBindingNodeTypes && !config.patternBindingNodeTypes.has(node.type)) return;
+
+    const scopeEnv = bindingsForScope(scope);
+    const binding = config.extractPatternBinding(node, scopeEnv, declarationTypeNodes, scope);
+    if (!binding) return;
+
+    const { varName, typeName, narrowingRange } = binding;
+    const overwrite = config.allowPatternBindingOverwrite;
+    const range = narrowingRange ?? (overwrite ? findNarrowingBranchScope(node) : undefined);
+    if (range) {
+      let overrides = patternOverrides.get(scope);
+      if (!overrides) {
+        overrides = new Map();
+        patternOverrides.set(scope, overrides);
+      }
+      const override = { rangeStart: range.startIndex, rangeEnd: range.endIndex, typeName };
+      const previous = overrides.get(varName);
+      if (previous) previous.push(override);
+      else overrides.set(varName, [override]);
+    }
+
+    // An explicit range only narrows inside that range. Smart casts also keep
+    // the last arm as a fallback for callers without a source position.
+    if (narrowingRange) return;
+    if (overwrite || !scopeEnv.has(varName)) scopeEnv.set(varName, typeName);
+  };
+
+  const collectPendingAssignments = (node: SyntaxNode, scope: string): void => {
+    if (!config.extractPendingAssignment || !config.declarationNodeTypes.has(node.type)) return;
+    const scopeEnv = env.get(scope);
+    if (!scopeEnv) return;
+    const pending = config.extractPendingAssignment(node, scopeEnv);
+    if (!pending) return;
+
+    // Destructuring can produce one assignment per field.
+    for (const item of Array.isArray(pending) ? pending : [pending]) {
+      const resolved = substituteThisReceiver(item, node, config.thisBoundaryNodeTypes);
+      pendingItems.push({ scope, ...resolved });
+    }
+  };
+
   const processNode = (node: SyntaxNode, currentScope: string): string => {
-    // Collect class/struct names as we encounter them (used by extractInitializer
-    // to distinguish constructor calls from function calls, e.g. C++ `User()` vs `getUser()`)
-    // Currently only C++ uses this locally; other languages rely on the SymbolTable path.
     if (CLASS_CONTAINER_TYPES.has(node.type)) {
-      // Most languages use 'name' field; Kotlin uses a type_identifier child instead
       const nameNode = node.childForFieldName('name') ?? findTypeIdentifierChild(node);
       if (nameNode) localClassNames.add(nameNode.text);
     }
 
-    // Detect scope boundaries (function/method definitions)
     let scope = currentScope;
     if (FUNCTION_NODE_TYPES.has(node.type)) {
       const funcName = extractFuncNameHook?.(node)?.funcName ?? genericFuncName(node);
       if (funcName) scope = `${funcName}@${node.startIndex}`;
     }
 
-    // Only create scope map and call extractTypeBinding for interesting node types.
-    // Single Set.has() replaces 3 separate checks inside extractTypeBinding.
+    // Patterns and pending assignments need the declaration's type first.
     if (interestingNodeTypes.has(node.type)) {
-      if (!env.has(scope)) env.set(scope, new Map());
-      const scopeEnv = env.get(scope)!;
-      extractTypeBinding(node, scopeEnv, scope);
+      extractTypeBinding(node, bindingsForScope(scope), scope);
     }
+    collectPatternBinding(node, scope);
+    collectPendingAssignments(node, scope);
 
-    // Pattern binding extraction: handles constructs that introduce NEW typed variables
-    // via pattern matching (e.g. `if let Some(x) = opt`, `x instanceof T t`)
-    // or narrow existing variables within a branch (null-check narrowing).
-    // Runs after Tier 0/1 so scopeEnv already contains the source variable's type.
-    // Conservative: extractor returns undefined when source type is unknown.
-    if (
-      config.extractPatternBinding &&
-      (!config.patternBindingNodeTypes || config.patternBindingNodeTypes.has(node.type))
-    ) {
-      // Ensure scopeEnv exists for pattern binding reads/writes
-      if (!env.has(scope)) env.set(scope, new Map());
-      const scopeEnv = env.get(scope)!;
-      const patternBinding = config.extractPatternBinding(
-        node,
-        scopeEnv,
-        declarationTypeNodes,
-        scope,
-      );
-      if (patternBinding) {
-        if (patternBinding.narrowingRange) {
-          // Explicit narrowing range (null-check narrowing): always store in patternOverrides
-          // using the extractor-provided range (typically the if-body block).
-          if (!patternOverrides.has(scope)) patternOverrides.set(scope, new Map());
-          const varMap = patternOverrides.get(scope)!;
-          if (!varMap.has(patternBinding.varName)) varMap.set(patternBinding.varName, []);
-          varMap.get(patternBinding.varName)!.push({
-            rangeStart: patternBinding.narrowingRange.startIndex,
-            rangeEnd: patternBinding.narrowingRange.endIndex,
-            typeName: patternBinding.typeName,
-          });
-        } else if (config.allowPatternBindingOverwrite) {
-          // Position-indexed: store per-branch binding for smart-cast narrowing.
-          // Each when arm / switch case gets its own type for the variable,
-          // preventing cross-arm contamination (e.g., Kotlin when/is).
-          const branchNode = findNarrowingBranchScope(node);
-          if (branchNode) {
-            if (!patternOverrides.has(scope)) patternOverrides.set(scope, new Map());
-            const varMap = patternOverrides.get(scope)!;
-            if (!varMap.has(patternBinding.varName)) varMap.set(patternBinding.varName, []);
-            varMap.get(patternBinding.varName)!.push({
-              rangeStart: branchNode.startIndex,
-              rangeEnd: branchNode.endIndex,
-              typeName: patternBinding.typeName,
-            });
-          }
-          // Also store in flat scopeEnv as fallback (last arm wins — same as before
-          // for code that doesn't use position-indexed lookup).
-          scopeEnv.set(patternBinding.varName, patternBinding.typeName);
-        } else if (!scopeEnv.has(patternBinding.varName)) {
-          // First-writer-wins for languages without smart-cast overwrite (Java instanceof, etc.)
-          scopeEnv.set(patternBinding.varName, patternBinding.typeName);
-        }
-      }
-    }
-
-    // Tier 2: collect plain-identifier RHS assignments for post-walk propagation.
-    // Delegates to per-language extractPendingAssignment — AST shapes differ widely
-    // (JS uses variable_declarator/name/value, Rust uses let_declaration/pattern/value,
-    // Python uses assignment/left/right, Go uses short_var_declaration/expression_list).
-    // May return a single item or an array (for destructuring: N fieldAccess items).
-    if (config.extractPendingAssignment && config.declarationNodeTypes.has(node.type)) {
-      // scopeEnv is guaranteed to exist here because declarationNodeTypes is a subset
-      // of interestingNodeTypes, so extractTypeBinding already created the scope map above.
-      const scopeEnv = env.get(scope);
-      if (scopeEnv) {
-        const pending = config.extractPendingAssignment(node, scopeEnv);
-        if (pending) {
-          const items = Array.isArray(pending) ? pending : [pending];
-          for (const item of items) {
-            // Substitute this/self/$this/Me receivers with enclosing class name
-            const resolved = substituteThisReceiver(item, node, config.thisBoundaryNodeTypes);
-            pendingItems.push({ scope, ...resolved });
-          }
-        }
-      }
-    }
-
-    // Scan for constructor bindings that couldn't be resolved locally.
-    // Only collect if TypeEnv didn't already resolve this binding.
+    // Only defer constructors that the local walk couldn't resolve.
     if (
       config.scanConstructorBinding &&
       (!config.constructorBindingNodeTypes || config.constructorBindingNodeTypes.has(node.type))
     ) {
       const result = config.scanConstructorBinding(node);
-      if (result) {
-        const scopeEnv = env.get(scope);
-        if (!scopeEnv?.has(result.varName)) {
-          bindings.push({ scope, ...result });
-        }
-      }
+      if (result && !env.get(scope)?.has(result.varName)) bindings.push({ scope, ...result });
     }
-
     return scope;
   };
 

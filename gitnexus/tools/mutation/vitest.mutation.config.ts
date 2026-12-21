@@ -57,9 +57,17 @@ export default defineConfig({
   },
   test: {
     ...rootTest,
-    // The mutation and scenario runners prepend setup that must run before the project hooks.
-    sequence: { ...rootTest.sequence, setupFiles: 'list' },
     dangerouslyIgnoreUnhandledErrors: false,
-    projects: [{ extends: true, test: { name: 'mutation', include: scope.testFiles } }],
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'mutation',
+          include: scope.testFiles,
+          // The runners prepend setup that must finish before the project hooks.
+          sequence: { setupFiles: 'list' },
+        },
+      },
+    ],
   },
 });

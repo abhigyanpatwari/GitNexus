@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SupportedLanguages } from 'gitnexus-shared';
 import {
   _clearAnalyzerIdentityProcessCacheForTests,
+  analyzerIdentityArtifacts,
   resolveAnalyzerRunnerIdentity,
 } from '../../src/core/analyzer-identity.js';
 import { finalizeParseCacheIdentity } from '../../src/core/parse-cache-identity.js';
@@ -218,7 +219,7 @@ describe('parse cache artifact identity', () => {
     expect(reads).toBe(0);
   });
 
-  it('rechecks bundled inputs inside and outside the parser inventory on a warm lookup', () => {
+  function bundledFixture() {
     const f = fixture('distribution');
     const worker = 'core/ingestion/workers/parse-worker.js';
     const extra = 'storage/bundle-input.js';
@@ -233,6 +234,11 @@ describe('parse cache artifact identity', () => {
       'dist/core/ingestion/workers/parse-worker.bundled.js',
       `${code}// gitnexus-worker-receipt ${JSON.stringify(receipt)}\n`,
     );
+    return { f, worker, extra };
+  }
+
+  it('rechecks bundled inputs inside and outside the parser inventory on a warm lookup', () => {
+    const { f, worker, extra } = bundledFixture();
     const selected = () => {
       const result = f.resolve();
       if (result.ok === false) throw new Error(result.reason);
@@ -249,6 +255,31 @@ describe('parse cache artifact identity', () => {
     expect(selected()).toBe('parse-worker.js');
     f.write(`dist/${worker}`, 'entry');
     expect(selected()).toBe('parse-worker.bundled.js');
+  });
+
+  it('refuses publication when a rebuild changes a worker input during verification', () => {
+    const { f, worker } = bundledFixture();
+    const started = f.identity();
+    const snapshot = analyzerIdentityArtifacts.snapshotReadableFile;
+    let rebuilt = false;
+    const spy = vi
+      .spyOn(analyzerIdentityArtifacts, 'snapshotReadableFile')
+      .mockImplementation((file) => {
+        // The parser files have already been checked when the package walk starts.
+        if (!rebuilt && file.includes(`${path.sep}node_modules${path.sep}`)) {
+          rebuilt = true;
+          f.write(`dist/${worker}`, 'rebuilt');
+        }
+        return snapshot(file);
+      });
+    try {
+      expect(() => finalizeParseCacheIdentity(f.moduleUrl, started, f.options)).toThrow(
+        /changed during analysis/,
+      );
+      expect(rebuilt).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('reuses verified build and dependency bytes and rehashes each after a change', () => {

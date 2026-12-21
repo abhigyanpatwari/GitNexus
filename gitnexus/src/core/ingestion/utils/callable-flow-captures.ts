@@ -1507,9 +1507,13 @@ function wrappedExpression(node: SyntaxNode): SyntaxNode | null {
 }
 
 function unaryOperator(node: SyntaxNode): string | undefined {
-  // Avoid materializing child nodes when neither operator occurs in this span.
+  // For short operands, skip child wrappers when no operator is present.
+  // Scanning entire nested arguments at every level would be quadratic.
   const raw = node.text;
-  if (!raw.includes('&') && !raw.includes('*')) return undefined;
+  if (raw.length <= 64) {
+    if (countOperandNodeVisits) operatorScanLength += raw.length;
+    if (!raw.includes('&') && !raw.includes('*')) return undefined;
+  }
   for (const child of node.children) {
     const text = child.text;
     if (text === '&' || text === '*') return text;
@@ -1581,16 +1585,21 @@ function bindingIdentifier(
 
 /** Operation count for the depth-linearity test (test hook). */
 let operandNodeVisits = 0;
+let operatorScanLength = 0;
 let countOperandNodeVisits = false;
 
-/** Subtree nodes the operand search has entered since the last reset. */
-export function getCallableFlowCaptureStats(): { operandNodeVisits: number } {
-  return { operandNodeVisits };
+/** Nodes visited and total length of the spans searched for unary operators. */
+export function getCallableFlowCaptureStats(): {
+  operandNodeVisits: number;
+  operatorScanLength: number;
+} {
+  return { operandNodeVisits, operatorScanLength };
 }
 
 /** Clear counters; tests opt in with `true` and disable again in `finally`. */
 export function resetCallableFlowCaptureStats(enabled = false): void {
   operandNodeVisits = 0;
+  operatorScanLength = 0;
   countOperandNodeVisits = enabled;
 }
 

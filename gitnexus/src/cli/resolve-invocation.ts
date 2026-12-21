@@ -12,7 +12,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
@@ -57,21 +57,35 @@ if (
 
 export { NPX_REF };
 
+function readNpmManifest(manifest: string): string | null {
+  // Check the same file we read, even if the installation changes during startup.
+  const fd = openSync(manifest, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > 64 * 1024) return null;
+    const bytes = Buffer.alloc(stat.size);
+    return readSync(fd, bytes) === stat.size ? bytes.toString('utf8') : null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 // A direct npm launcher reports its own package version. Shims, Windows
 // command files and unrecognized layouts still need the actual command.
 function directNpmMajorVersion(): number | null {
   if (process.platform === 'win32') return null;
-  // An empty PATH component makes exec search the working directory.
-  if (!process.env.PATH || process.env.PATH.split(':').includes('')) return null;
+  // exec searches the working directory for empty entries and resolves ".."
+  // on disk. The PATH helper skips empty entries and normalizes paths first.
+  const dirs = process.env.PATH?.split(path.delimiter);
+  if (!dirs || dirs.some((dir) => !dir || dir.split(path.sep).includes('..'))) return null;
   try {
     const npm = resolveOnPath('npm');
     if (!npm) return null;
     const cli = realpathSync.native(npm);
     if (!cli.endsWith('/npm/bin/npm-cli.js')) return null;
-    const manifest = path.resolve(path.dirname(cli), '../package.json');
-    const stat = lstatSync(manifest);
-    if (!stat.isFile() || stat.size > 64 * 1024) return null;
-    const pkg = JSON.parse(readFileSync(manifest, 'utf8'));
+    const manifest = readNpmManifest(path.resolve(path.dirname(cli), '../package.json'));
+    if (!manifest) return null;
+    const pkg = JSON.parse(manifest);
     if (pkg?.name !== 'npm' || pkg.bin?.npm !== 'bin/npm-cli.js' || typeof pkg.version !== 'string')
       return null;
     const major = /^(\d+)\.\d+\.\d+(?:[-+].*)?$/.exec(pkg.version);

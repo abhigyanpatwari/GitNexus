@@ -415,16 +415,27 @@ describe('warnIfNpm11NpxRisk (#1939 npm-11 nudge)', () => {
         expect(getNpmMajorVersion()).toBe(12);
         expect(mockedExec).not.toHaveBeenCalled();
 
+        // The OS cannot enter the missing directory, even though path.join would remove it.
+        vi.stubEnv('PATH', `${dir}/missing/../npm-bin`);
+        expect(getNpmMajorVersion()).toBe(10);
+        vi.stubEnv('PATH', bin);
+
         for (const invalid of [
           '{',
           JSON.stringify({ ...pkg, name: 'shim' }),
           JSON.stringify({ ...pkg, version: 'unknown' }),
+          JSON.stringify({ ...pkg, description: 'x'.repeat(64 * 1024) }),
         ]) {
           writeFileSync(manifest, invalid);
           expect(getNpmMajorVersion()).toBe(10);
         }
         rmSync(manifest);
         expect(getNpmMajorVersion()).toBe(10);
+        const linkedManifest = path.join(dir, 'linked.json');
+        writeFileSync(linkedManifest, JSON.stringify(pkg));
+        symlinkSync(linkedManifest, manifest);
+        expect(getNpmMajorVersion()).toBe(10);
+        rmSync(manifest);
         const shim = path.join(dir, 'shims');
         mkdirSync(shim);
         writeFileSync(path.join(shim, 'npm'), '#!/bin/sh\n', { mode: 0o755 });

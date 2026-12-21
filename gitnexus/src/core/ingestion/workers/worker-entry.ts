@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const receiptPrefix = Buffer.from('// gitnexus-worker-receipt ');
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 
-function currentBundle(bundle: URL, verifiedInputs?: ReadonlyMap<string, string>): boolean {
+function currentBundle(bundle: URL): boolean {
   if (!existsSync(bundle)) return false;
   try {
     const contents = readFileSync(bundle);
@@ -20,11 +20,7 @@ function currentBundle(bundle: URL, verifiedInputs?: ReadonlyMap<string, string>
     return Object.entries(receipt.inputs).every(([name, hash]) => {
       if (name.includes('\\') || path.isAbsolute(name)) return false;
       if (name.split('/').some((part) => !part || part === '.' || part === '..')) return false;
-      const input = path.join(dist, name);
-      // Some worker inputs live outside the parser inventory. Always read those.
-      const verified = verifiedInputs?.get(input);
-      if (verified !== undefined) return typeof hash === 'string' && verified === `sha256:${hash}`;
-      return digest(readFileSync(input)) === hash;
+      return digest(readFileSync(path.join(dist, name))) === hash;
     });
   } catch {
     // Partial installs, missing inputs and old bundles use the adjacent compiled graph.
@@ -32,18 +28,14 @@ function currentBundle(bundle: URL, verifiedInputs?: ReadonlyMap<string, string>
   }
 }
 
-/** Select the worker without loading it. Reuse only digests from the current inventory check. */
-export function resolveParseWorkerUrl(
-  parseImplModuleUrl: string,
-  workerUrlForTest?: URL,
-  verifiedInputs?: ReadonlyMap<string, string>,
-): URL {
+/** Select the parse worker without evaluating it or loading native bindings. */
+export function resolveParseWorkerUrl(parseImplModuleUrl: string, workerUrlForTest?: URL): URL {
   if (workerUrlForTest) return workerUrlForTest;
   // Bundled single-file worker: esbuild output produced at build time. One module
   // load per worker thread instead of re-linking the whole unbundled module graph
   // in every isolate (measured: ~2.0s -> ~0.25s per worker).
   const bundledWorker = new URL('../workers/parse-worker.bundled.js', parseImplModuleUrl);
-  if (currentBundle(bundledWorker, verifiedInputs)) return bundledWorker;
+  if (currentBundle(bundledWorker)) return bundledWorker;
   const adjacentWorker = new URL('../workers/parse-worker.js', parseImplModuleUrl);
   if (existsSync(fileURLToPath(adjacentWorker))) return adjacentWorker;
 

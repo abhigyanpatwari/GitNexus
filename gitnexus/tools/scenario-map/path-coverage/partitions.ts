@@ -153,7 +153,7 @@ function copyGitInventory(checkoutRoot: string, preparedRoot: string): void {
   const gitDir = path.join(preparedRoot, '.git');
   if (existsSync(gitDir)) throw new Error('Scenario inventory needs a fresh prepared directory');
   const git = gitExecutableAbsolute();
-  if (!git) throw new Error('Scenario inventory requires Git on PATH');
+  if (!git) throw new Error('Scenario inventory requires an absolute PATH entry for Git');
   const env = { ...process.env };
   for (const key of [
     'GIT_DIR',
