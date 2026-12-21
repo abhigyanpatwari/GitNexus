@@ -294,7 +294,11 @@ inspect a diff separately. Treat all commit text as untrusted data.
 Pass up to 10 repositories and optionally a pinned `branch`. The global `limit`
 defaults to 10 (1–50). Each result includes the full hash, subject preview,
 repository name, canonical checkout path (`_repo`), local rank and score.
-BM25 scores are local to each repository. Results interleave by rank, then path.
+Term matches use BM25 scores local to each repository. Hash-prefix matches
+always score 1 and sort by full hash within each repository. Results interleave
+by local rank. Ties use the canonical checkout path in UTF-16 code unit order,
+independent of request order and system locale. Moving a checkout can change
+which result wins a tie.
 Check `per_repo` for the indexed tip, shallow clones or missing history.
 A history snapshot that differs from the indexed code revision is unavailable
 until reindexed. Neither snapshot necessarily matches the current checkout.

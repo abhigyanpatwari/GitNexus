@@ -37,8 +37,23 @@ describe('commit history', () => {
     expect(find('UserService')).toEqual([b, a]);
     expect(find('cache OR missing')).toEqual([]);
     expect(find('cache"')).toEqual([b]);
-    expect(find(a.slice(0, 9))).toEqual([a]);
+    expect(searchHistory(file, a.slice(0, 9), 10).hits).toMatchObject([{ hash: a, score: 1 }]);
     expect(searchHistory(file, 'service', 1).hits[0].score).toBeGreaterThan(0);
+  });
+  it('keeps subjects and bodies aligned across consecutive commits with empty bodies', async () => {
+    const first = add('first', 'older marker');
+    const second = add('second');
+    const third = add('third');
+    const last = add('last', 'newer marker');
+    expect(await syncHistory(file, cwd, last)).toEqual({ added: 4, removed: 0 });
+    for (const [query, hash, subject] of [
+      ['older', first, 'first'],
+      ['second', second, 'second'],
+      ['third', third, 'third'],
+      ['newer', last, 'last'],
+    ]) {
+      expect(searchHistory(file, query, 10).hits).toMatchObject([{ hash, subject }]);
+    }
   });
   it('keeps common ancestors and drops only unreachable commits across branch switches', async () => {
     const a = add('common');

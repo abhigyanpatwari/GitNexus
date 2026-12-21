@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { HISTORY_FILE, runHistoryJob } from '../../core/history/commit-history.js';
+import { compareCodeUnits } from '../../lib/utils.js';
 import { mapPool } from '../../storage/map-pool.js';
 import {
   canonicalizePath,
@@ -97,7 +98,7 @@ export async function searchCommits(
         rank: index + 1,
       })),
     )
-    .sort((a, b) => a.rank - b.rank || a._repo.localeCompare(b._repo))
+    .sort((a, b) => a.rank - b.rank || compareCodeUnits(a._repo, b._repo))
     .slice(0, limit);
   const per_repo = members.map(({ hits, ...info }) => ({ ...info, candidates: hits.length }));
   const partial = members.some((m) => 'error' in m || m.shallow);
