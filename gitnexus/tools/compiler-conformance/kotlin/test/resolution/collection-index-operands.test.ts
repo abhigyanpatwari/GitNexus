@@ -145,9 +145,9 @@ fun rejectedNestedMethod(xs: List<List<User>>): () -> Int = xs[0]["bad"]::save
     file: 'Custom.kt',
     source: `class User(val score: Int = 73) { fun save(): Int = score }
 class Declared(val items: List<User>)
-class ByName { operator fun get(key: String) = User() }
+class ByName { operator fun get(key: String): User = User() }
 class Actual(val items: ByName = ByName())
-class Bag<T> { operator fun get(index: Int) = Actual() }
+class Bag<T> { operator fun get(index: Int): Actual = Actual() }
 fun customCall(xs: Bag<Declared>) = xs[0].items["key"].save()
 fun customRead(xs: Bag<Declared>) = xs[0].items["key"].score
 fun customReference(xs: Bag<Declared>) = xs[0].items["key"]::save
@@ -164,10 +164,10 @@ fun customReference(xs: Bag<Declared>) = xs[0].items["key"]::save
     file: 'ExtensionReads.kt',
     source: `class User(val score: Int = 73) { fun save(): Int = score }
 class Declared(val items: List<User>)
-class ByName { operator fun get(key: String) = User() }
+class ByName { operator fun get(key: String): User = User() }
 class Actual(val items: ByName = ByName())
 class Bag<T>
-operator fun <T> Bag<T>.get(index: Int) = Actual()
+operator fun <T> Bag<T>.get(index: Int): Actual = Actual()
 fun extensionCall(xs: Bag<Declared>) = xs[0].items["key"].save()
 fun extensionRead(xs: Bag<Declared>) = xs[0].items["key"].score
 fun extensionReference(xs: Bag<Declared>) = xs[0].items["key"]::save

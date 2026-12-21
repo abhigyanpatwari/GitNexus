@@ -46,7 +46,7 @@ function optionName(member: Node): string | null {
   return key.type === 'property_identifier' ? canonicalTypeScriptName(key.text) : plainString(key);
 }
 
-/** Keep an omitted RequestInit.method distinct from an explicit GET. */
+/** Fetch defaults to GET only when the options cannot supply an unknown method. */
 export function fetchRequestMethod(call: Node): FetchMountEvidence {
   const args = call
     .childForFieldName('arguments')
@@ -65,5 +65,5 @@ export function fetchRequestMethod(call: Node): FetchMountEvidence {
     if (!literal) return {};
     httpMethod = literal.toUpperCase();
   }
-  return httpMethod ? { httpMethod } : { httpMethod: 'GET', implicitHttpMethod: true };
+  return { httpMethod: httpMethod ?? 'GET' };
 }

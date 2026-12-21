@@ -29,7 +29,11 @@ import {
 } from './identifiers.js';
 import type { CsharpResolutionConfig } from './resolution-config.js';
 
-import { expressionEvidence, type ExpressionEvidence } from './expression-evidence.js';
+import {
+  expressionEvidence,
+  integerArgumentConstant,
+  type ExpressionEvidence,
+} from './expression-evidence.js';
 
 export interface ExtensionArgument {
   evidence?: ExpressionEvidence;
@@ -417,7 +421,11 @@ export function recordExtensionCall(
     if (variable) applyLocalArgument(value, variable, localReference);
     if (expr?.type === 'declaration_expression' && mode?.type === 'out')
       applyOutDeclaration(value, expr);
-    if (expr?.type === 'integer_literal') value.integer = expr.text;
+    const constant = integerArgumentConstant(expr);
+    if (constant) {
+      value.integer = constant.integer;
+      if (!value.type) value.type = constant.type;
+    }
     if (expr?.type === 'default_expression' && expr.text === 'default') value.type = 'default';
     return value;
   });

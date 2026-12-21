@@ -27,7 +27,37 @@ and no same-named call to a different owner. WRONG-TARGET records incorrect edge
 | `decoratedFieldType`    | RESOLVES       | `this.repo?.save();`                    |
 
 Dart preserves `List<T>` through parameter, field, local and return bindings. The
-index step selects `T`. A null assertion preserves the owner, and explicit method
+index step selects `T` for the SDK list. For a workspace `List<T>`, the
+resolver checks the operator's parameter in the declaring library and
+the key at the call site (#4461). The [string-key fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/string_key.dart)
+checks that a literal, a nullable binding and `null` select `Address.save`
+for a `String?` parameter. The [map-key fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/map_key.dart)
+checks a `Map<String, int>` key with and without a library prefix.
+The [cache tests](../../gitnexus/tools/compiler-conformance/dart/test/resolution/dart-postfix-receivers.test.ts)
+also check aliases, a null assertion, mismatched arguments and a local
+class named `String`. The resolver compares nominal arguments in their own
+libraries. The [object-key fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/object_key.dart)
+also checks a string passed to `operator [](Object key)` and a subclass
+passed to an operator expecting its base class. A nullable key still
+requires a guard for a non-nullable parameter. Inferring type arguments
+through generic ancestors and arbitrary index expressions remains limited.
+A library and its parts share declarations when `part` and `part of`
+agree by URI or library name. An `export` alone makes a name visible
+to clients. Both the root and its parts need an import to call that name.
+The [part fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/with_part.dart)
+selects `PartAddress.save` from the operator in `custom_list.dart`.
+A same-named class in an unrelated library leaves the SDK list intact.
+A null-aware index
+(`items?[0]`) or a null check on `items` preserves the declared result.
+The [nullable result fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/nullable_result.dart)
+checks `users[key]?.save()` and `users[key]!.save()` for an operator returning
+`Address?`. The cache tests resolve `model.Address?` in a part using the
+prefix imported in the library root.
+A guard on just the container or key leaves the nullable result unresolved.
+The [nullable key fixture](../../gitnexus/test/fixtures/compiler-conformance/dart-receivers/null_keys.dart)
+checks that an `int?` key accepts a variable typed `Null` or an alias of
+`Null`. An `int` key still rejects both.
+A null assertion preserves the owner, and explicit method
 type arguments leave the number of value arguments unchanged. See the
 [analyzer comparisons](../../gitnexus/tools/compiler-conformance/dart/fixtures.json)
 and [postfix receiver tests](../../gitnexus/tools/compiler-conformance/dart/test/resolution/dart-postfix-receivers.test.ts).
@@ -102,6 +132,11 @@ Each of these trades a correct edge for a recorded drop; none produces a wrong o
    behaves like its uncommented twin. Before DART-10 neither body had a scope to carry the mask.
 
 ## Code and regression entry points
+
+Run `npm run test:conformance:dart` from a built `gitnexus/` checkout.
+
+The [tear-off tests](../../gitnexus/tools/compiler-conformance/dart/test/resolution/callable-value-flow.test.ts) follow a top-level function through a local copy
+to the invocation of a `void Function()` parameter.
 
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/dart/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/dart/scope-resolver.ts).

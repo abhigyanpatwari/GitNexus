@@ -41,7 +41,7 @@ Measured on a 5-core host with 3 indexed repos, 5 concurrent clients issuing the
 query: shared `--http` ran the batch in 7.7 s at a flat 517 MB, versus 30.0 s and
 +514 MB (~103 MB per extra client) for per-client stdio — with identical results.
 
-You can also query the graph directly from the terminal — `gitnexus query`, `context`, `impact`, `trace`, `cypher`, `detect-changes`, and `check` mirror the MCP tools of the same names, and `gitnexus doctor` prints runtime platform capabilities.
+You can also query the graph directly from the terminal — `gitnexus query`, `context`, `impact`, `trace`, `cypher`, `detect-changes`, and `check` mirror the MCP tools of the same names, and `gitnexus doctor` prints runtime platform capabilities. `detect-changes` reports process coverage separately from listing truncation and exits nonzero when coverage is unknown or incomplete.
 
 `gitnexus impact <symbol> --max-tokens 1000` budgets compact JSON at four UTF-8 bytes per token. Single-repo callgraph results retain the nearest dependants first. Counts and risk remain complete; `pagination.trimmedForBudget` describes omitted symbols. Group and PDG results must fit intact. If required content cannot fit, the command returns a JSON error and exits nonzero. Extremely small budgets return JSON `null` with the same failure status. Budgeted output is compact even on a terminal; other direct tool output is compact when piped and indented on a terminal.
 
@@ -100,6 +100,7 @@ gitnexus analyze --skip-skills      # Skip installing standard skill files under
 gitnexus analyze --skip-git         # Index folders that are not Git repositories
 gitnexus analyze --default-branch develop  # Branch used in the generated regression-compare example (base_ref)
 gitnexus analyze --verbose       # Log skipped files when parsers are unavailable
+gitnexus analyze --max-file-size 1024  # Skip files larger than 1 MiB (default: 512 KiB)
 gitnexus analyze --worker-timeout 60  # Increase worker idle timeout for slow parses
 gitnexus analyze --workers <n>   # Parse worker pool size (>=1; default: cores-1, capped at 16,
                                  # auto-sized to the repo). 0 is rejected — there is no sequential mode.
@@ -112,6 +113,8 @@ gitnexus analyze --memory-budget 3000  # Main-thread V8 heap in MB (>= 200); ove
 gitnexus analyze --wal-checkpoint-threshold 67108864  # LadybugDB WAL auto-checkpoint threshold in bytes
                                  # (default 67108864 = 64 MiB; -1 keeps Ladybug stock ~16 MiB)
 ```
+
+Pass `--max-file-size` as a positive whole number of KiB: use `1024`, not `1MB`. An invalid flag value stops analysis; `0` does not disable the limit. Above 32768 KiB, one-shot analysis clamps the threshold but `--watch` rejects the flag value. When using `GITNEXUS_MAX_FILE_SIZE` instead, an invalid value such as `1MB` produces a warning and falls back to 512 KiB.
 
 Pass `--index-commits` on each analyze that should sync the optional commit-message index,
 including an otherwise up-to-date run. It indexes locally reachable commits at the
@@ -252,6 +255,10 @@ Notes:
 | Scope index variable | Default | Effect | When to tune |
 | --- | --- | --- | --- |
 | `GITNEXUS_DISK_SCOPE_INDEX` | Unset or blank (automatic) | Any language that builds a PDG can spill lexical scopes to a backing store at 70% or more of the V8 heap limit. Full-scope debug output and resolved-file callbacks keep scopes resident in automatic mode. `1`, `true`, or `yes` forces disk storage. Other nonblank values, including `0`, keep scopes resident. | Use `0` to avoid shard I/O or `1` to explicitly select disk-backed resolution. |
+
+| Property dispatch variable | Default | Effect | When to tune |
+| --- | --- | --- | --- |
+| `GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY` | Unlimited | A positive safe integer limits candidate pairs per property key. Each eligible member call counts its distinct registered targets, including assignments to that receiver. If the total exceeds the limit, the whole key loses its synthesized `CALLS`. Direct calls and registration `USES` remain. Warnings report dropped keys and pair counts. Invalid or unset values leave only the existing fan-out cap. | Use `GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY=8192 gitnexus analyze --index-only` when limiting dispatch expansion is worth incomplete call coverage. Changing or removing the effective limit rebuilds the graph and preserves valid parse caches. While enabled, source edits recheck all source rows and rewrite only changed rows. |
 
 | HTTP embedding variable | Default | Effect | When to tune |
 | --- | --- | --- | --- |

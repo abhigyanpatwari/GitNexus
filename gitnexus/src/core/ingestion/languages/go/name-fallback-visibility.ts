@@ -20,7 +20,9 @@
  * the name was unique in the repo, and the resulting edge was published as
  * `import-resolved` — a caller Go itself would reject.
  *
- * Methods require a receiver and never qualify for this bare-name tier.
+ * Methods require a receiver and never qualify for this bare-name tier. Nor does
+ * a function literal bound to a local variable: a call that can use the variable
+ * finds it through its own scopes, before any name is guessed.
  */
 
 import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
@@ -28,6 +30,7 @@ import {
   modulePathReaches,
   directoryOf,
 } from '../../scope-resolution/utils/name-fallback-visibility.js';
+import { isGoFunctionLocal } from './function-local.js';
 import { inferGoPackageName } from './package-clause.js';
 
 /**
@@ -68,12 +71,15 @@ export function goSimpleName(candidate: SymbolDefinition): string {
   return dot === -1 ? qualified : qualified.slice(dot + 1);
 }
 
-export function goIsGlobalNameFallbackPlausible(ctx: {
-  readonly sourceTextOf?: (filePath: string) => string | undefined;
-  readonly callerParsed: ParsedFile;
-  readonly candidate: SymbolDefinition;
-  readonly site?: { readonly rawQualifiedName?: string };
-}): boolean {
+export function goIsGlobalNameFallbackPlausible(
+  ctx: {
+    readonly sourceTextOf?: (filePath: string) => string | undefined;
+    readonly callerParsed: ParsedFile;
+    readonly candidate: SymbolDefinition;
+    readonly site?: { readonly rawQualifiedName?: string };
+  },
+  declaring?: ParsedFile,
+): boolean {
   // A PATH-QUALIFIED call (`pkg.Export()`) reached this tier because the
   // qualifier could not be followed. Qualification removes the bare-name
   // "only a dot import introduces this identifier" rule — not export or
@@ -81,6 +87,7 @@ export function goIsGlobalNameFallbackPlausible(ctx: {
   const isPackageQualified = ctx.site?.rawQualifiedName !== undefined;
   // Methods require a receiver, even within their own package or a dot import.
   if (ctx.candidate.type === 'Method' || ctx.candidate.qualifiedName?.includes('.')) return false;
+  if (declaring !== undefined && isGoFunctionLocal(declaring, ctx.candidate)) return false;
   const callerDir = directoryOf(ctx.callerParsed.filePath);
   const candidateDir = directoryOf(ctx.candidate.filePath);
   // Same directory is NOT the same package (rule 1, refined): a `_test.go`

@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { commitAll, initGitRepo } from './temp-git-repo.js';
-import { readCallTargets } from './incremental-test-repo.js';
+import { readRelationTargets } from './incremental-test-repo.js';
 import { createTempDir } from './test-db.js';
 
 import type { runFullAnalysis } from '../../src/core/run-analyze.js';
@@ -26,6 +26,12 @@ export interface ConfigCase {
   files: Record<string, string>;
   /** New contents per path; null deletes the file. */
   edit: Record<string, string | null>;
+  /** Also compare the persisted imports of this file against a cold rebuild. */
+  importsFrom?: string;
+  /** A dependency installation can change the input without touching Git. */
+  sameHead?: boolean;
+  /** Use a File ID for a language whose include has no callable target. */
+  relation?: 'IMPORTS' | 'CALLS';
   caller: string;
   before: string[];
   after: string[];
@@ -104,9 +110,16 @@ export function registerIncrementalCases({
           { ...options, force: true, useParseCache: false },
           callbacks,
         );
-        const cold = await readCallTargets(coldRepo, c.caller);
+        const relation = ('relation' in c && c.relation) || 'CALLS';
+        const cold = await readRelationTargets(coldRepo, c.caller, relation);
         expect(cold).toEqual(expected);
-        expect(await readCallTargets(repo, c.caller)).toEqual(cold);
+        expect(await readRelationTargets(repo, c.caller, relation)).toEqual(cold);
+        if ('importsFrom' in c && c.importsFrom) {
+          const source = 'File:' + c.importsFrom;
+          const imports = await readRelationTargets(coldRepo, source, 'IMPORTS');
+          expect(imports.length > 0).toEqual(true);
+          expect(await readRelationTargets(repo, source, 'IMPORTS')).toEqual(imports);
+        }
       };
 
       await runFullAnalysis(repo, options, callbacks);
@@ -143,11 +156,15 @@ export function registerIncrementalCases({
         // Only configuration changes; the caller and both targets are untouched.
         for (const target of [repo, coldRepo]) {
           await writeFiles(target, c.edit);
-          commitAll(target, 'edit build configuration');
+          if (!c.sameHead) commitAll(target, 'edit build configuration');
         }
         const edited = await runFullAnalysis(repo, options, callbacks);
         expect(edited.incrementalStats).toMatchObject({ writeMode: 'incremental' });
         await expectColdParity(c.after);
+        if (c.sameHead) {
+          const unchanged = await runFullAnalysis(repo, options, callbacks);
+          expect(unchanged.alreadyUpToDate).toEqual(true);
+        }
       }
     } finally {
       await closeLbug();

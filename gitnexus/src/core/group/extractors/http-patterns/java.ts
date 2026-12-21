@@ -552,7 +552,7 @@ function capturedMethodPath(captures: CaptureMap): MethodPath | undefined {
   const literal = captures.value && capturedLiteral(captures.value);
   if (literal != null) return { rawPath: literal };
   // Only a constant expression that the repository can subsequently fold supplies a path.
-  const pathOperands = parseJavaConstOperands(captures.value_expr);
+  const pathOperands = springRouteSyntax.parseRouteOperands(captures.value_expr);
   return pathOperands === null ? undefined : { rawPath: '', pathOperands };
 }
 
@@ -750,10 +750,9 @@ function fileRouteConstants(
     if (!fileRel || javaCtx.constants.has(fileRel)) return foldConstants;
     try {
       const mc = extractJavaModuleConstants(tree);
-      // A file carrying ONLY wildcard static imports has an empty import
-      // table pre-expansion — overlay it too, then materialize the promised
-      // bindings against the repo map before it becomes a fold target.
-      if (mc.imports.size > 0 || (mc.wildcardImports?.length ?? 0) > 0) {
+      // A fully qualified Spring annotation needs no import. The controller's
+      // package and lexically visible types still determine what its path means.
+      if (mc.javaTopLevelTypes.size || mc.imports.size || mc.wildcardImports?.length) {
         const merged = new Map(javaCtx.constants);
         expandJavaWildcardStaticImports(mc, fileRel, merged, javaCtx.constantIndex);
         merged.set(fileRel, mc);
@@ -855,7 +854,7 @@ const JAVA_PROJECT_SCAN: HttpProjectScan<JavaInheritanceFacts> = {
     const deferred = facts.filter((file) => file.module && !repo.constants.has(file.filePath));
     if (!deferred.length)
       return scanSpringInheritanceProject(types, (file, operands) =>
-        foldJavaOperands(file, operands, repo.constants),
+        foldJavaOperands(file, operands, repo.constants, repo.constantIndex),
       );
     const constants = new Map(repo.constants);
     for (const { filePath, module } of deferred) {
@@ -865,7 +864,7 @@ const JAVA_PROJECT_SCAN: HttpProjectScan<JavaInheritanceFacts> = {
       constants.set(filePath, local);
     }
     return scanSpringInheritanceProject(types, (file, operands) =>
-      foldJavaOperands(file, operands, constants),
+      foldJavaOperands(file, operands, constants, repo.constantIndex),
     );
   },
 };
@@ -1046,10 +1045,6 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     );
   },
   async prepareRepo(args) {
-    // Build the repo-wide Java string-constant map once per extract() run
-    // (mirrors the Python binding's cost-gated pre-pass). A cheap content
-    // gate keeps literal-only repos at zero parses: only files containing a
-    // `static final String` declaration are parsed for constants.
     try {
       // The orchestrator hands over a bare Parser (no language set yet);
       // bind Java explicitly — Python's prepareRepo does the same — otherwise
@@ -1059,61 +1054,59 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       // fall through: a parser that rejects binding cannot produce a constant
       // map; per-file try/catch below then skips everything harmlessly.
     }
-    const constants = new Map<
-      string,
-      import('../../../ingestion/route-extractors/constant-resolver.js').ModuleConstants
-    >();
+    const constants = new Map<string, ReturnType<typeof extractJavaModuleConstants>>();
+    const candidates = new Map<string | undefined, string[]>();
     const annotations = new SpringAnnotationProject();
     const releaseTrees = args.releaseTrees ?? createTreeReleaser();
-    await inSeries(args.files, async (rel) => {
-      if (!rel.endsWith('.java')) return;
+    const collect = async (rel: string, checkDeclaration: boolean) => {
+      if (!springProjectSources.java.isSource(rel)) return;
       try {
         const src = args.readFile(rel);
-        // Cheap content gate: only constant-DEFINITION candidates get parsed
-        // here (~hundreds of files). Import-only files (every controller)
-        // are deliberately NOT parsed in this pass — scan() lazily extracts
-        // the importing file's own import table from the tree it already
-        // holds when a constant-referencing route actually needs the fold.
-        // A gate that also matched `import ...;` would parse the entire
-        // repository here (tens of thousands of files) just to build import
-        // tables the fold can derive per-file on demand.
-        //
-        // The predicate is the SHARED one the ingestion provider uses, so the
-        // two subsystems agree on which files define constants. Its previous
-        // local spelling missed `final static String` and lowercase interface
-        // names, and admitted an interface that ingestion's gate rejected.
         if (!src) return;
-        const hasConstants = isJavaConstantFile(src);
-        if (!hasConstants && !springProjectSources.java.mayDefine(src)) return;
-        // Lets the previous iterations' dropped trees be freed.
+        if (
+          !checkDeclaration &&
+          !isJavaConstantFile(src) &&
+          !springProjectSources.java.mayDefine(src)
+        ) {
+          // Most controllers need no extra parse. Remember just the names that
+          // might compete with a constants file, including package-private types.
+          for (const name of springProjectSources.java.possibleTypeNames(src)) {
+            const paths = candidates.get(name);
+            if (paths) paths.push(rel);
+            else candidates.set(name, [rel]);
+          }
+          return;
+        }
         await releaseTrees();
         const tree = args.parseSource(args.parser, src);
         if (!tree) return;
-        annotations.add(rel, structuredClone(springProjectSources.java.facts(tree.rootNode)));
-        if (!hasConstants) return;
-        // The context outlives this file; the clone copies the strings sliced
-        // from its source, so they do not keep the whole source alive.
-        const mc = structuredClone(extractJavaModuleConstants(tree));
-        if (
-          mc.literals.size > 0 ||
-          mc.exprs.size > 0 ||
-          mc.imports.size > 0 ||
-          (mc.wildcardImports?.length ?? 0) > 0
-        ) {
-          constants.set(rel, mc);
+        if (!checkDeclaration) {
+          annotations.add(rel, structuredClone(springProjectSources.java.facts(tree.rootNode)));
         }
+        // Copy strings sliced from this source so the context cannot retain it.
+        const mc = structuredClone(extractJavaModuleConstants(tree));
+        if (mc.javaTopLevelTypes.size) constants.set(rel, mc);
       } catch {
-        // Per-file resilience: one unreadable/oversized/ill-formed file must
-        // not forfeit the whole repo's constant map (a missing constants
-        // class only degrades refs that pointed at it).
+        // An unreadable or unparseable file must not forfeit the entire repo.
       }
-    });
-    // On-demand static imports (`import static a.b.C.*`) were recorded as
-    // pending class FQNs during extraction; materialize their bare-name
-    // bindings now that the whole map exists. A wildcard's target is itself
-    // a constants file, so it is necessarily a map entry — anything else
-    // degrades to the fold's skip floor. In-place: each entry is owned by
-    // this map, and every file is expanded exactly once.
+    };
+    await inSeries(args.files, (rel) => collect(rel, false));
+
+    // Only the AST can distinguish top-level types from a nested class or a
+    // mention in a comment. Confirm potential collisions regardless of file order.
+    const check = new Set<string>();
+    for (const mc of constants.values()) {
+      if (!mc.javaPackage || (!mc.literals.size && !mc.exprs.size)) continue;
+      for (const type of mc.javaTopLevelTypes) {
+        for (const path of candidates.get(type) ?? []) check.add(path);
+        candidates.delete(type);
+      }
+    }
+    if (constants.size) {
+      for (const path of candidates.get(undefined) ?? []) check.add(path);
+    }
+    await inSeries([...check], (rel) => collect(rel, true));
+
     const constantIndex = prepareJavaRouteConstants(constants);
     return { constants, constantIndex, annotations };
   },
@@ -1251,7 +1244,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
         const literal = constants.get(effectiveFileRel)?.literals.get(operands[0].name);
         if (literal && literal.length > MAX_JAVA_HTTP_PATH_LENGTH) return literal;
       }
-      return foldJavaOperands(effectiveFileRel, operands, constants);
+      return foldJavaOperands(effectiveFileRel, operands, constants, javaCtx?.constantIndex);
     };
 
     const resolveReference = (
@@ -1308,7 +1301,14 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       let path = route.rawPath;
       if (route.pathOperands) {
         if (!javaCtx || !fileRel) continue;
-        const resolved = foldJavaOperands(fileRel, route.pathOperands, getFoldConstants()!);
+        const constants = getFoldConstants();
+        if (!constants) continue;
+        const resolved = foldJavaOperands(
+          fileRel,
+          route.pathOperands,
+          constants,
+          javaCtx.constantIndex,
+        );
         if (resolved === null) continue;
         path = resolved;
       }

@@ -13,6 +13,7 @@ import type {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
+import { cppIncludeClosure, createIncludeClosure } from './include-closure.js';
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
 
 /** Namespace lookup facts, deliberately distinct from preprocessor file imports. */
@@ -267,24 +268,6 @@ function resolveUsingMembers(
     }
   }
   return { target, members };
-}
-
-function createIncludeClosure(targetsOf: (filePath: string) => readonly string[]) {
-  const visibleByFile = new Map<string, Set<string>>();
-  return (filePath: string): Set<string> => {
-    const cached = visibleByFile.get(filePath);
-    if (cached !== undefined) return cached;
-    const visible = new Set<string>();
-    const pending = [filePath];
-    while (pending.length > 0) {
-      const file = pending.pop()!;
-      if (visible.has(file)) continue;
-      visible.add(file);
-      pending.push(...targetsOf(file));
-    }
-    visibleByFile.set(filePath, visible);
-    return visible;
-  };
 }
 
 /** Preserve unresolved header declarations in the ordinary pre-finalize scope facts. */
@@ -561,13 +544,7 @@ export function populateCppUsingBindings(
     bucket.set(name, value);
   };
   const byFile = new Map(parsedFiles.map((parsed) => [parsed.filePath, parsed]));
-  const visibleFiles = createIncludeClosure((filePath) => {
-    const parsed = byFile.get(filePath);
-    if (parsed === undefined) return [];
-    return (indexes.imports.edgesAt(parsed.moduleScope) ?? []).flatMap((edge) =>
-      edge.targetFile !== null && edge.linkStatus !== 'unresolved' ? [edge.targetFile] : [],
-    );
-  });
+  const visibleFiles = cppIncludeClosure(indexes);
   const consumersByHeader = new Map<
     string,
     Map<ScopeId, Pick<Range, 'startLine' | 'startCol'> | undefined>

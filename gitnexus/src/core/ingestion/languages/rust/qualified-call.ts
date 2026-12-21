@@ -318,17 +318,19 @@ export function prepareRustQualifiedCalls(
   parsedFiles: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
   resolutionConfig: unknown,
-): void {
+): ImportResolutionWorkspace {
+  const workspace = {
+    parsedFiles,
+    allFilePaths: new Set(parsedFiles.map((file) => file.filePath)),
+    resolutionConfig,
+  };
   qualifiedFacts.set(scopes.defs, {
-    workspace: {
-      parsedFiles,
-      allFilePaths: new Set(parsedFiles.map((file) => file.filePath)),
-      resolutionConfig,
-    },
+    workspace,
     declaredModules: new Map(),
     typeClaims: new Set(),
     unresolvedTraitCalls: new WeakSet(),
   });
+  return workspace;
 }
 
 /** The inputs of import resolution the pipeline gave the provider for this workspace. */

@@ -17,6 +17,8 @@
 
 import type { FetchWrapperCall, FetchWrapperReexport } from '../route-extractors/fetch-wrapper.js';
 import { resolveFetchWrapperTargets } from '../route-extractors/fetch-wrapper-index.js';
+import type { RouteFactContext } from '../route-extractors/framework-route-paths.js';
+import { withoutRouteRegistrations } from '../route-extractors/framework-route-resolver.js';
 import {
   reentrantExports,
   resolveFetchUrlBases,
@@ -1718,9 +1720,11 @@ export async function runChunkedParseAndResolve(
   >();
   const replacedRoutes = new Map<string, readonly SharedSpringType[]>();
   const retainFirstPass = new Map<string, RouteRetention>();
+  const registrationSites = new Set<string>();
   for (const [resolve, files] of routeFactGroups) {
-    for (const route of resolve(files, {
+    const context: RouteFactContext = {
       graph,
+      registrationSites,
       resolveImportTargets: resolveRouteModuleTargets,
       readRouteSource: (file) => {
         try {
@@ -1738,7 +1742,8 @@ export async function runChunkedParseAndResolve(
         return language ? routeResolutionConfigs.get(language) : undefined;
       },
       routeHookConfig,
-    })) {
+    };
+    for (const route of resolve(files, context)) {
       const routes = resolvedRoutesByFile.get(route.filePath) ?? [];
       routes.push(route);
       resolvedRoutesByFile.set(route.filePath, routes);
@@ -1747,6 +1752,9 @@ export async function runChunkedParseAndResolve(
       resolveImportTargets: resolveRouteModuleTargets,
     });
     if (remount) remounts.set(resolve, remount);
+  }
+  if (registrationSites.size) {
+    allFetchCalls = withoutRouteRegistrations(allFetchCalls, registrationSites);
   }
   // Preserve the capture slot across sub-batch, chunk and cache boundaries.
   // Insert before path expansion can change the decorator array's positions.

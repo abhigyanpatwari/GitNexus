@@ -1,0 +1,110 @@
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  assertionChains,
+  JS_INITIALIZER_WRAPPERS,
+  TS_INITIALIZER_WRAPPERS,
+} from '../../ts-js-hoc-utils.js';
+import { methodPropertyKeyQuery } from './identifiers.js';
+
+type FieldKind = 'public_field_definition' | 'field_definition';
+const functions = new Set(['arrow_function', 'function_expression', 'generator_function']);
+const fieldChains = [...TS_INITIALIZER_WRAPPERS, ...assertionChains('type_assertion')];
+const wrappers = new Set(fieldChains.flat());
+
+function initializerChains(kind: FieldKind) {
+  return kind === 'field_definition' ? JS_INITIALIZER_WRAPPERS : fieldChains;
+}
+
+function wrapInitializer(value: string, wrapper: string) {
+  // TSX has no type_assertion kind. Its TypeScript counterpart has exactly
+  // two named children, the type arguments followed by the asserted value.
+  if (wrapper === 'type_assertion') return '(_ . (type_arguments) . ' + value + ' .)';
+  return '(' + wrapper + ' ' + value + ')';
+}
+
+/** Both passes match the same initializer. The graph uses the field's range
+ * to deduplicate its Property, and the scope pass binds the function body. */
+export function callableFieldQuery(kind: FieldKind, phase: 'graph' | 'scope'): string {
+  const key = kind === 'field_definition' ? 'property' : 'name';
+  const name = phase === 'graph' ? '@name' : '@declaration.name';
+  const literalKey = kind === 'field_definition' ? ' @literal.key' : '';
+  const literal = phase === 'graph' ? ' @name.literal' : literalKey;
+  const tag = phase === 'scope' ? ' @declaration.method' : '';
+  const direct = [...functions].map((type) => '(' + type + ')' + tag);
+  const inner = '[' + direct.join(' ') + ']';
+  const outer = phase === 'graph' ? ' @definition.method' : '';
+  const property = phase === 'graph' ? '@definition.property' : '@declaration.property';
+  // Data fields have no callable capture. Only direct literal keys give
+  // the property a stable name without evaluating a computed expression.
+  const dataKey = '[(string) (number) (computed_property_name [(string) (number)])]';
+  const values = [
+    ...direct,
+    ...initializerChains(kind).map((chain) =>
+      chain.reduceRight((value, wrapper) => wrapInitializer(value, wrapper), inner),
+    ),
+  ];
+  const pattern = (names: string) =>
+    `(${kind} ${key}: ${names} value: [${values.join(' ')}])${outer}`;
+  return [
+    `(${kind} ${key}: ${dataKey} ${name}${literal}) ${property}`,
+    pattern(`[(property_identifier) (private_property_identifier)] ${name}`),
+    pattern(
+      `[(string) (number) (computed_property_name ${methodPropertyKeyQuery})] ${name}${literal}`,
+    ),
+  ].join('\n');
+}
+
+/** Drop the property twin only for a wrapper chain declared by the query. */
+export function closureFieldInitializer(field: SyntaxNode | undefined): SyntaxNode | undefined {
+  if (field?.type !== 'public_field_definition' && field?.type !== 'field_definition') return;
+  let value = field.childForFieldName('value');
+  if (!value) return;
+  if (functions.has(value.type)) return value;
+  const chain: string[] = [];
+  while (value && wrappers.has(value.type)) {
+    chain.push(value.type);
+    value =
+      value.namedChildren.find((child) => !child.isExtra && child.type !== 'type_arguments') ??
+      null;
+  }
+  if (!value || !functions.has(value.type)) return;
+  const matched = initializerChains(field.type).some(
+    (steps) => steps.length === chain.length && steps.every((step, index) => step === chain[index]),
+  );
+  return matched ? value : undefined;
+}
+
+/** The field carries its written signature even when the body is parenthesized. */
+export function enclosingCallableField(fn: SyntaxNode): SyntaxNode | undefined {
+  if (!functions.has(fn.type)) return;
+  let parent = fn.parent;
+  while (parent && wrappers.has(parent.type)) parent = parent.parent;
+  if (parent?.type === 'public_field_definition' || parent?.type === 'field_definition')
+    return parent;
+}
+
+function writtenFunctionType(type: SyntaxNode | null | undefined): SyntaxNode | undefined {
+  while (type?.type === 'parenthesized_type') {
+    type = type.namedChildren.find((child) => child && !child.isExtra);
+  }
+  return type?.type === 'function_type' ? type : undefined;
+}
+
+/** An assigned function may ignore arguments required by its field or assertion.
+ * An indirect type needs checker evidence. JavaScript accepts extra arguments. */
+export function callableFieldSignature(
+  field: SyntaxNode,
+  initializer: SyntaxNode,
+): SyntaxNode | undefined {
+  if (field.type !== 'public_field_definition') return;
+  const annotation = field.childForFieldName('type')?.lastNamedChild;
+  if (annotation) return writtenFunctionType(annotation);
+  for (let node = initializer.parent; node && wrappers.has(node.type); node = node.parent) {
+    if (node.type === 'as_expression' || node.type === 'type_assertion') {
+      const type =
+        node.type === 'as_expression' ? node.lastNamedChild : node.firstNamedChild?.firstNamedChild;
+      return writtenFunctionType(type);
+    }
+  }
+  return initializer;
+}

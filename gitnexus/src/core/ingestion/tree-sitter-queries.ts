@@ -20,6 +20,7 @@ import {
   wrappedCallableDeclarationQueries,
 } from './ts-js-hoc-utils.js';
 import { browserRequestQuery } from './languages/typescript/browser-request.js';
+import { callableFieldQuery } from './languages/typescript/callable-fields.js';
 import { unboundCallableQuery } from './languages/typescript/unbound-callables.js';
 import {
   literalPropertyKeyQuery,
@@ -31,6 +32,13 @@ const anonymousDefaultClassQuery = `
 (export_statement "default" @name value: (class !name) @definition.class)
 (parenthesized_expression (class !name) @definition.class)
 `;
+
+const wrappedDefinitions = wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, {
+  name: '@name',
+  fn: '',
+  definition: ' @definition.function',
+  exportVariants: true,
+});
 
 // TypeScript queries - works with tree-sitter-typescript
 export const TYPESCRIPT_QUERIES = `
@@ -504,7 +512,7 @@ ${lexicalHocDefinitionQuery}
 ; \`fn satisfies T\`, \`((p) => ...) as FC\`, \`forwardRef((p, r) => ...) as FC\`.
 ; The shapes of the plain and HOC-wrapped rules above under one wrapper
 ; chain (\`TS_INITIALIZER_WRAPPERS\`), with the same anchors.
-${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@name', fn: '', definition: ' @definition.function', exportVariants: true })}
+${wrappedDefinitions}
 
 ; HOC-wrapped default exports: \`export default defineEventHandler(async (e) => { ... })\`.
 ; The worker rewrites the wrapper-derived @name to a file-derived symbol name
@@ -681,21 +689,7 @@ ${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@name', fn
 ; that convention for closure bindings in every language. Anchored on
 ; public_field_definition — the same node the property rules use — so the
 ; parse-worker dedup collapses the pair (callable ranks highest).
-(public_field_definition
-  name: (property_identifier) @name
-  value: (arrow_function)) @definition.method
-
-(public_field_definition
-  name: (property_identifier) @name
-  value: (function_expression)) @definition.method
-
-(public_field_definition
-  name: (private_property_identifier) @name
-  value: (arrow_function)) @definition.method
-
-(public_field_definition
-  name: (private_property_identifier) @name
-  value: (function_expression)) @definition.method
+${callableFieldQuery('public_field_definition', 'graph')}
 
 ; CJS property-assignment exports (#2723) — see JAVASCRIPT_QUERIES for the
 ; rationale and for why the receiver is pinned to \`exports\`/\`module.exports\`.
@@ -803,6 +797,11 @@ ${browserRequestQuery}
   arguments: (arguments
     (string (string_fragment) @express_route.path))) @express_route
 `;
+
+export const TYPESCRIPT_QUERIES_WITHOUT_WRAPPED_CALLABLES = TYPESCRIPT_QUERIES.replace(
+  wrappedDefinitions,
+  '',
+);
 
 // JavaScript queries - works with tree-sitter-javascript
 export const JAVASCRIPT_QUERIES = `
@@ -1405,21 +1404,7 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@name', fn
 
 ; Closure-valued class fields (#2693) — see the TypeScript block for why these
 ; are Method rather than Property.
-(field_definition
-  property: (property_identifier) @name
-  value: (arrow_function)) @definition.method
-
-(field_definition
-  property: (property_identifier) @name
-  value: (function_expression)) @definition.method
-
-(field_definition
-  property: (private_property_identifier) @name
-  value: (arrow_function)) @definition.method
-
-(field_definition
-  property: (private_property_identifier) @name
-  value: (function_expression)) @definition.method
+${callableFieldQuery('field_definition', 'graph')}
 
 ; Write access: obj.field = value
 (assignment_expression
@@ -1605,6 +1590,9 @@ export const JAVA_QUERIES = `
 (field_declaration
   declarator: (variable_declarator
     name: (identifier) @name)) @definition.property
+
+; Enum constants are implicit static final fields of the enum
+(enum_constant name: (identifier) @name @definition.property)
 
 ; Imports - capture any import declaration child as source
 (import_declaration (_) @import.source) @import
@@ -1819,35 +1807,24 @@ export const CPP_QUERIES = `
 ; Functions & Methods (direct declarator)
 (function_definition declarator: (function_declarator declarator: (identifier) @name)) @definition.function
 (function_definition declarator: (function_declarator declarator: (operator_name) @name)) @definition.function
-(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (identifier) @name))) @definition.method
-(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (operator_name) @name))) @definition.method
 
 ; Functions/methods returning pointers (pointer_declarator wraps function_declarator)
 (function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name))) @definition.function
-(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier name: (identifier) @name)))) @definition.method
 
 ; Functions/methods returning double pointers (nested pointer_declarator)
 (function_definition declarator: (pointer_declarator declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name)))) @definition.function
-(function_definition declarator: (pointer_declarator declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier name: (identifier) @name))))) @definition.method
 
 ; Functions/methods returning references (reference_declarator wraps function_declarator)
 (function_definition declarator: (reference_declarator (function_declarator declarator: (identifier) @name))) @definition.function
 (function_definition declarator: (reference_declarator (function_declarator declarator: (operator_name) @name))) @definition.function
-(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (identifier) @name)))) @definition.method
-(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (operator_name) @name)))) @definition.method
 
-; Destructors (destructor_name is distinct from identifier in tree-sitter-cpp)
-(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (destructor_name) @name))) @definition.method
-
-; Resolve the terminal name from the full qualified declarator, at any depth.
+; Resolve the terminal method name at any namespace or class depth. Conversion
+; operators have no function_declarator wrapper in the C++ grammar.
 (function_definition declarator: (qualified_identifier) @name.declarator) @definition.method
-
-; Nested qualifiers (void N::Box::save() {}, Outer::Inner::~Inner()): the
-; provider's detached-owner hook derives the owner; the capture names the leaf.
-(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name) (destructor_name)] @name)))) @definition.method
-(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name) (destructor_name)] @name))))) @definition.method
-(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name)] @name))))) @definition.method
-(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name)] @name))))) @definition.method
+(function_definition declarator: (function_declarator declarator: (qualified_identifier) @name.declarator)) @definition.method
+(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier) @name.declarator))) @definition.method
+(function_definition declarator: (pointer_declarator declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier) @name.declarator)))) @definition.method
+(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier) @name.declarator))) @definition.method
 
 ; Function declarations / prototypes (common in headers)
 (declaration declarator: (function_declarator declarator: (identifier) @name)) @definition.function

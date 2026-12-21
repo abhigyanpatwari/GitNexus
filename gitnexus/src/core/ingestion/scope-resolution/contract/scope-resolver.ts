@@ -803,6 +803,14 @@ export interface ScopeResolver {
     ctx: ConstraintContext,
   ) => ArityVerdict;
 
+  /** Break a tie only after ordinary and argument-dependent lookup have
+   * combined their candidates and conversion ranking has completed.
+   * Return a member of this set, or undefined to preserve ambiguity. */
+  readonly selectMostConstrained?: (
+    candidates: readonly SymbolDefinition[],
+    ctx: ConstraintContext,
+  ) => SymbolDefinition | undefined;
+
   /**
    * Optional per-language specialization selector for parameterized class
    * lookups (`resolveClassBindingForName`). Receives candidate definitions of
@@ -1928,6 +1936,16 @@ export interface ScopeResolver {
     readonly nonCallableFound: boolean;
     readonly blockScopeDeclFound: boolean;
   };
+
+  /**
+   * After merging ordinary and argument-dependent lookup, let the provider
+   * combine declarations it can prove refer to one callable. Preserve
+   * overloads and ambiguous definitions for the normal narrowing pass.
+   */
+  readonly collapseCallableRedeclarations?: (
+    defs: readonly SymbolDefinition[],
+    scopes: ScopeResolutionIndexes,
+  ) => readonly SymbolDefinition[];
 
   /**
    * Optional resolver for a module-qualified FREE call — a call written with
