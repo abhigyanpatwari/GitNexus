@@ -32,6 +32,7 @@ import {
   type EmbeddingRunIdentity,
 } from '../core/embedding-checkpoint.js';
 import { EMBEDDING_DIMS, embeddingDimsMismatch } from '../core/lbug/schema.js';
+import type { RepoMeta } from '../storage/repo-manager.js';
 import { isHttpMode } from '../core/embeddings/http-client.js';
 import {
   ANALYZE_EMBEDDING_INSTALL_TIMEOUT_MS,
@@ -48,6 +49,61 @@ const providerLabel = (identity: EmbeddingRunIdentity): string =>
   identity.runtimeVersion === undefined
     ? identity.provider
     : `${identity.provider}, validation ${identity.runtimeVersion}`;
+
+/** Run the embedding computation phase for a sync command. */
+async function runEmbeddingComputationPhase(
+  metadataDirectory: string,
+  graphPath: string,
+  resources: ReturnType<typeof resolveHostAnalysisResources>,
+  repoPath: string,
+  expectedGeneration: string | undefined,
+  beforeProviderBatch?: () => Promise<void>,
+  cliInfoFn: (msg: string) => void = () => {},
+): Promise<RepoMeta> {
+  if (!isHttpMode()) {
+    const assessment = assessLocalEmbeddingRuntime();
+    if (assessment.status === 'blocked' || assessment.status === 'prefix-unloadable') {
+      throw new Error(assessment.message);
+    }
+    if (assessment.status === 'needs-install') {
+      cliInfoFn(`Local embedding runtime is not installed.`);
+      cliInfoFn(`Downloading it now from your npm registry into ${getEmbeddingRuntimeDir()} …`);
+      try {
+        await installEmbeddingRuntime(
+          {},
+          getEmbeddingInstallTimeoutMs(ANALYZE_EMBEDDING_INSTALL_TIMEOUT_MS),
+        );
+      } catch (err) {
+        throw new Error(
+          `Could not install the embedding runtime: ${err instanceof Error ? err.message : String(err)}\n\n` +
+            localEmbeddingStackMissingMessage(),
+        );
+      }
+    }
+  }
+
+  cliInfoFn(`Embedding ${repoPath}`);
+  let lastPercent = -1;
+  const { runAnalysisEmbeddingPhase } = await import('../core/analysis-embedding-phase.js');
+  return runAnalysisEmbeddingPhase({
+    metadataDirectory,
+    graphPath,
+    resources,
+    nodeLimit: 0,
+    beforeProviderBatch,
+    expectedGeneration,
+    callbacks: {
+      onLog: cliInfoFn,
+      onProgress: (_phase, percent, message) => {
+        const rounded = Math.floor(percent);
+        if (rounded !== lastPercent) {
+          lastPercent = rounded;
+          cliInfoFn(`  ${rounded}% — ${message}`);
+        }
+      },
+    },
+  });
+}
 
 /** Add missing embeddings directly to a healthy index, checkpointing periodically. */
 export const embeddingsSyncCommand = async (
@@ -78,9 +134,6 @@ export const embeddingsSyncCommand = async (
       includeParsing: false,
       includeEmbeddings: true,
     });
-  // Preserve the early preflight for ordinary sync. A pinned node-limit run
-  // can instead be a metadata-only skip or an already completed generation;
-  // decide that under slot ownership before reserving a model.
   const preflightResources = nodeLimit === undefined ? reserveEmbeddingResources() : undefined;
   const lock = await acquireAnalysisSlotLock(metaDir, { sweep: false });
   try {
@@ -202,59 +255,32 @@ export const embeddingsSyncCommand = async (
           `but this run embeds at ${EMBEDDING_DIMS} dimensions. Run gitnexus analyze --embeddings --force.`,
       );
 
-    const compute = async (
-      metadataDirectory: string,
-      graphPath: string,
-      beforeProviderBatch?: () => Promise<void>,
-    ) => {
-      if (!isHttpMode()) {
-        const assessment = assessLocalEmbeddingRuntime();
-        if (assessment.status === 'blocked' || assessment.status === 'prefix-unloadable') {
-          throw new Error(assessment.message);
-        }
-        if (assessment.status === 'needs-install') {
-          cliInfo(`Local embedding runtime is not installed.`);
-          cliInfo(`Downloading it now from your npm registry into ${getEmbeddingRuntimeDir()} …`);
-          try {
-            await installEmbeddingRuntime(
-              {},
-              getEmbeddingInstallTimeoutMs(ANALYZE_EMBEDDING_INSTALL_TIMEOUT_MS),
-            );
-          } catch (err) {
-            throw new Error(
-              `Could not install the embedding runtime: ${err instanceof Error ? err.message : String(err)}\n\n` +
-                localEmbeddingStackMissingMessage(),
-            );
-          }
-        }
-      }
-
-      cliInfo(`Embedding ${repoPath}`);
-      let lastPercent = -1;
-      const { runAnalysisEmbeddingPhase } = await import('../core/analysis-embedding-phase.js');
-      return runAnalysisEmbeddingPhase({
-        metadataDirectory,
-        graphPath,
-        resources,
-        nodeLimit: 0,
-        beforeProviderBatch,
-        expectedGeneration: meta.graphGeneration?.id,
-        callbacks: {
-          onLog: cliInfo,
-          onProgress: (_phase, percent, message) => {
-            const rounded = Math.floor(percent);
-            if (rounded !== lastPercent) {
-              lastPercent = rounded;
-              cliInfo(`  ${rounded}% — ${message}`);
-            }
-          },
-        },
-      });
-    };
     const deferred = Boolean(meta.graphGeneration && meta.embeddingDeferred);
     const completed = deferred
-      ? await syncDeferredVectors(metaDir, meta, lbugPath, lock, compute)
-      : await compute(metaDir, lbugPath);
+      ? await syncDeferredVectors(metaDir, meta, lbugPath, lock, async (
+          metadataDirectory: string,
+          graphPath: string,
+          beforeProviderBatch?: () => Promise<void>,
+        ): Promise<RepoMeta> => {
+          return runEmbeddingComputationPhase(
+            metadataDirectory,
+            graphPath,
+            resources,
+            repoPath,
+            meta.graphGeneration?.id,
+            beforeProviderBatch,
+            cliInfo,
+          );
+        })
+      : await runEmbeddingComputationPhase(
+          metaDir,
+          lbugPath,
+          resources,
+          repoPath,
+          meta.graphGeneration?.id,
+          undefined,  // beforeProviderBatch is undefined here since it's not needed for non-deferred
+          cliInfo,
+        );
     // Deferred computation releases the online lock. Only publish from the
     // flat shared checkout slot, after rechecking its current generation.
     const storeRoot = storeRootOfCheckoutSlot(metaDir);

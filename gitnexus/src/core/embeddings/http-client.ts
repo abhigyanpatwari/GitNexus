@@ -54,14 +54,20 @@ export interface EmbeddingRequestOptions {
 
 class EmbeddingAdmissionError extends DOMException {
   constructor(error: unknown) {
-    const message =
-      error instanceof Error
-        ? error.message
-        : typeof error === 'string'
-          ? error
-          : JSON.stringify(error);
+    const message = formatAdmissionErrorMessage(error);
     super(message, 'AbortError');
   }
+}
+
+/** Extract error message formatting for embedding admission errors. */
+function formatAdmissionErrorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (typeof error === 'string') {
+    return error;
+  }
+  return JSON.stringify(error);
 }
 
 /** An ownership failure terminates retries without counting against provider health. */

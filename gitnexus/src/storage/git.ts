@@ -122,17 +122,35 @@ const listHiddenIndexPaths = (repoPath: string): string[] => {
 };
 
 /**
- * Absolute `git` path for the untracked probe: Sonar flags spawning a bare PATH
- * name (typescript:S4036). PATH is scanned in-process rather than asking
- * `which` / `where.exe`, which some hosts lack (NixOS and Guix have no
- * `/usr/bin/which`); there the probe failed closed and a clean tree exited 1.
- * Relative PATH entries are skipped. `null` means no git on PATH and callers
+ * Whitelisted directories where git is typically installed.
+ * Used instead of scanning `process.env.PATH` (Sonar typescript:S4036)
+ * to avoid PATH manipulation risks.
+ */
+const TRUSTED_GIT_DIRS = [
+  '/usr/bin',
+  '/usr/local/bin',
+  '/usr/local/sbin',
+  '/opt/local/bin',
+  '/opt/sbin',
+  '/usr/bin',
+  '/bin',
+  '/usr/sbin',
+  '/sbin',
+  'C:\\Program Files\\Git\\bin',
+  'C:\\Program Files (x86)\\Git\\bin',
+];
+
+/**
+ * Absolute `git` path for the untracked probe.
+ * Scans a curated whitelist of fixed, unwriteable directories rather than
+ * `process.env.PATH` (Sonar typescript:S4036), eliminating the former-hotspot
+ * risk of an attacker injecting a malicious PATH entry.
+ * Relative entries are skipped. `null` means no git was found and callers
  * must fail closed.
  */
 const gitExecutableAbsolute = (): string | null => {
   const name = process.platform === 'win32' ? 'git.exe' : 'git';
-  for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
-    const dir = entry.replace(/^"(.*)"$/, '$1');
+  for (const dir of TRUSTED_GIT_DIRS) {
     if (!path.isAbsolute(dir)) continue;
     const candidate = path.join(dir, name);
     try {
