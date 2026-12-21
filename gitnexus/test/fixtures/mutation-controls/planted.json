@@ -22,7 +22,8 @@
     "maxKillers": 3,
     "maxNonKillers": 3,
     "selectedFrom": [
-      "A"
+      "A",
+      "B"
     ]
   },
   "scopes": [
@@ -38,7 +39,7 @@
         ]
       },
       "mutants": 199,
-      "tests": 143,
+      "tests": 128,
       "controls": [
         {
           "id": "gitnexus/src/core/ingestion/type-extractors/shared.ts@02e17f5524a110b2:849:23-849:43:Regex:5e06ba59d5c022fc",
@@ -90,7 +91,7 @@
               "test/unit/shared-type-extractors.test.ts#extractReturnTypeName > strips nullable union: User | null → User"
             ],
             "notRun": [
-              "test/unit/shared-type-extractors.test.ts#extractElementTypeFromString > returns undefined for just brackets: []",
+              "test/unit/extract-element-type-from-string.test.ts#extractElementTypeFromString > cross-bracket nesting (bracket depth fix) > Dict[str, List[int]] → undefined (default: last arg is nested generic)",
               "test/unit/shared-type-extractors.test.ts#extractReturnTypeName > returns undefined for primitive \"void\"",
               "test/unit/shared-type-extractors.test.ts#extractReturnTypeName > skips Rust lifetime parameters in Result: Result<'_, User, Error> is unusual but lifetime in first pos is skipped"
             ]

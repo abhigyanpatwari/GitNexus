@@ -174,6 +174,24 @@ describe('read-only name lookup navigation', () => {
     expect(f.reads()).toBeGreaterThan(before);
   });
 
+  it('shares implicit and explicit defaults but keeps type lookups separate', () => {
+    const f = fixture(4);
+    withCachedNameLookups(f.indexes, () => {
+      const expected = lookupNameClaim('scope4', 'items', f.indexes);
+      const reads = f.reads();
+      const value = lookupNameClaim('scope4', 'items', f.indexes, {
+        purpose: 'value',
+        callee: false,
+        preservePosition: false,
+        skipEnclosingClasses: false,
+      });
+      expect(value).toEqual(expected);
+      expect(f.reads()).toBe(reads);
+      lookupNameClaim('scope4', 'items', f.indexes, { purpose: 'type' });
+      expect(f.reads()).toBeGreaterThan(reads);
+    });
+  });
+
   it('reuses interleaved lookups without mixing callees and values', () => {
     const f = fixture(4);
     const read = (callee: boolean) =>

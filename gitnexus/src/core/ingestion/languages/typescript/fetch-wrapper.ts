@@ -2128,7 +2128,11 @@ export function createFetchWrapperContext(
   };
   return {
     bindings,
-    miniProgram: () => miniProgramFacts(allCalls, bindings, literalInitializer, lineOffset),
+    // Both App and getApp contain "App" unless an identifier uses a Unicode escape.
+    miniProgram: () =>
+      /App|\\u/.test(rootNode.text)
+        ? miniProgramFacts(allCalls, bindings, literalInitializer, lineOffset)
+        : undefined,
     requestEvidence,
     facts,
     urlBase,

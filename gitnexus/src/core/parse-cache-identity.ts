@@ -563,7 +563,6 @@ export function resolveParseCacheIdentity(
         build.kind === 'source' ? 'parse-impl.ts' : 'parse-impl.js',
       ),
     ).href;
-    const workerUrl = resolveParseWorkerUrl(implUrl, options.workerUrlForTest);
     const { executablePath, ...runtime } = artifacts.resolveRuntimeVariant();
     const nativePaths = options.nativeRuntimePathsForTest ?? {
       executable: executablePath,
@@ -582,7 +581,7 @@ export function resolveParseCacheIdentity(
       .map((name) => [name, process.env[name]]);
     const memoKey = JSON.stringify([
       modulePath,
-      workerUrl.href,
+      options.workerUrlForTest?.href,
       options.traversalLimits ?? {},
       runtime,
       environment,
@@ -593,7 +592,10 @@ export function resolveParseCacheIdentity(
     if (previous) {
       try {
         previous.inventory.verify();
-        if (resolveParseWorkerUrl(implUrl, options.workerUrlForTest).href !== workerUrl.href)
+        // A rebuild can replace a worker input while we check later packages.
+        // Select the worker from the current files after verifying the inventory.
+        const worker = resolveParseWorkerUrl(implUrl, options.workerUrlForTest);
+        if (worker.href !== previous.workerUrl.href)
           throw new Error('Parser worker selection changed during identity capture');
         return {
           ok: true,
@@ -604,6 +606,7 @@ export function resolveParseCacheIdentity(
         identityMemo.delete(memoKey); // Changed or unverifiable inputs must be resolved again, never reused.
       }
     }
+    const workerUrl = resolveParseWorkerUrl(implUrl, options.workerUrlForTest);
     // node-gyp-build falls back here if the package has no matching binary.
     // Keep its entire candidate tree under a location-independent logical name;
     // absence is guarded too, so a later fallback cannot reuse an old receipt.

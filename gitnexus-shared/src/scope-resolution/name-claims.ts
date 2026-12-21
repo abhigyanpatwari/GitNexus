@@ -120,7 +120,6 @@ function availableBindings(
   all: readonly BindingRef[],
   position: SourcePosition | undefined,
 ): readonly BindingRef[] {
-  if (all.length === 0) return NO_BINDINGS;
   const facts = frozenFacts(all);
   if (facts !== undefined && (position === undefined || !facts.anyAvailableFrom)) return all;
   return all.filter(
@@ -156,7 +155,6 @@ function ownsImportOrBinding(
   purpose: NameLookupOptions['purpose'] = 'value',
 ): boolean {
   if (visibleImports.length > 0) return true;
-  if (imports.length === 0 && bindings.length === 0) return selected.status === 'selected';
   if (imports.some((edge) => edge.ambiguousNamespaces?.includes(purpose))) return true;
   if (selected.status === 'selected' && selected.claims.some((claim) => claim.kind !== 'import'))
     return true;
@@ -172,8 +170,7 @@ function usableImports(
   imports: readonly ImportEdge[],
   purpose: NonNullable<NameLookupOptions['purpose']> = 'value',
 ): readonly ImportEdge[] {
-  if (imports.length === 0 || !imports.some((edge) => edge.bindingNamespaces !== undefined))
-    return imports;
+  if (!imports.some((edge) => edge.bindingNamespaces !== undefined)) return imports;
   return imports.filter((edge) => edge.bindingNamespaces?.includes(purpose) ?? true);
 }
 
@@ -346,6 +343,44 @@ function blockedLexicalClaim(
   return result;
 }
 
+function bindingsForSelection(
+  bindings: readonly BindingRef[],
+  selected: ScopeClaimSelection,
+  nameClaims: readonly NameClaim[],
+): readonly BindingRef[] {
+  if (bindings.length === 0) return bindings;
+  if (selected.status === 'selected') {
+    return bindings.filter((binding) =>
+      selected.claims.some((claim) =>
+        claim.kind === 'import'
+          ? binding.via !== undefined && matchesClaim(binding.via.atRange, claim)
+          : claim.kind === 'binding' &&
+            (binding.origin === 'local' || binding.declarationRange !== undefined) &&
+            matchesBindingClaim(binding.declarationRange, claim),
+      ),
+    );
+  }
+  if (nameClaims.length === 0) return bindings;
+  // An inactive declaration must not reappear through the legacy bindings.
+  return bindings.filter(
+    ({ availableFrom, declarationRange }) =>
+      availableFrom !== undefined &&
+      declarationRange !== undefined &&
+      !nameClaims.some((claim) => rangesOverlap(claim.range, declarationRange)),
+  );
+}
+
+function importsForSelection(
+  imports: readonly ImportEdge[],
+  selected: ScopeClaimSelection,
+  hasClaimsForName: boolean,
+): readonly ImportEdge[] {
+  if (selected.status !== 'selected') return hasClaimsForName ? NO_IMPORTS : imports;
+  return imports.filter((edge) =>
+    selected.claims.some((claim) => claim.kind === 'import' && matchesClaim(edge.atRange, claim)),
+  );
+}
+
 export function lookupLexicalName(
   startScope: ScopeId,
   name: string,
@@ -374,11 +409,14 @@ export function lookupLexicalName(
     // Visibility depends on the callee flag. Source position affects the
     // selection within this group, so ownership can reuse the same group.
     const nameClaims = visibleClaims(scope, name, options);
-    const selected: ScopeClaimSelection =
-      forcedClaims === undefined
-        ? selectVisibleClaims(nameClaims, position, options.purpose)
-        : { status: 'selected', claims: forcedClaims };
-    forcedClaims = undefined;
+    const hasClaimsForName = nameClaims.length > 0;
+    let selected: ScopeClaimSelection = NO_SELECTION;
+    if (forcedClaims !== undefined) {
+      selected = { status: 'selected', claims: forcedClaims };
+      forcedClaims = undefined;
+    } else if (hasClaimsForName) {
+      selected = selectVisibleClaims(nameClaims, position, options.purpose);
+    }
     const redirected =
       selected.claims.length === 0
         ? undefined
@@ -411,41 +449,17 @@ export function lookupLexicalName(
     }
     if (selected.status === 'blocked')
       return blockedLexicalClaim(scope, name, position, selected.claims);
-    const hasClaimsForName = nameClaims.length > 0;
     const allBindings =
       sources.bindingsAt?.(scope, name) ?? scope.bindings.get(name) ?? NO_BINDINGS;
     const allImports = importsFor(sources.importsAt?.(scope) ?? scope.imports ?? NO_IMPORTS, name);
-    let bindings = availableBindings(allBindings, position);
-    let imports = allImports;
-    if (selected.status === 'selected') {
-      if (bindings.length > 0)
-        bindings = bindings.filter((b) =>
-          selected.claims.some((c) =>
-            c.kind === 'import'
-              ? b.via !== undefined && matchesClaim(b.via.atRange, c)
-              : c.kind === 'binding' &&
-                (b.origin === 'local' || b.declarationRange !== undefined) &&
-                matchesBindingClaim(b.declarationRange, c),
-          ),
-        );
-      imports =
-        allImports.length === 0
-          ? NO_IMPORTS
-          : allImports.filter((e) =>
-              selected.claims.some((c) => c.kind === 'import' && matchesClaim(e.atRange, c)),
-            );
-    } else if (hasClaimsForName) {
-      // A declaration in another namespace, or a not-yet-visible declaration,
-      // must not sneak back through the unfiltered legacy binding channels.
-      if (bindings.length > 0)
-        bindings = bindings.filter(
-          (b) =>
-            b.availableFrom !== undefined &&
-            b.declarationRange !== undefined &&
-            !nameClaims.some((c) => rangesOverlap(c.range, b.declarationRange!)),
-        );
-      imports = NO_IMPORTS;
-    }
+    const bindings =
+      allBindings.length === 0
+        ? NO_BINDINGS
+        : bindingsForSelection(availableBindings(allBindings, position), selected, nameClaims);
+    const imports =
+      allImports.length === 0
+        ? NO_IMPORTS
+        : importsForSelection(allImports, selected, hasClaimsForName);
     // A later declaration can take over a parameter's name in the
     // parameter's own scope from its position on (#4483). Read it at the
     // lookup's current position, which a redirect or a deferred parent clears.
@@ -459,9 +473,13 @@ export function lookupLexicalName(
       ownType !== undefined
         ? !(scope.lookupPolicy?.nameClaimsComplete && isInferredWrite(ownType.source))
         : takeover !== undefined && scope.lookupPolicy?.nameClaimsComplete !== true;
-    const visibleImports = usableImports(imports, options.purpose);
+    const visibleImports = imports.length === 0 ? imports : usableImports(imports, options.purpose);
+    const ownsDeclaration =
+      bindings.length === 0 && imports.length === 0
+        ? selected.status === 'selected'
+        : ownsImportOrBinding(selected, bindings, imports, visibleImports, options.purpose);
     const owns =
-      ownsImportOrBinding(selected, bindings, imports, visibleImports, options.purpose) ||
+      ownsDeclaration ||
       scope.ownsReceivers?.has(name) === true ||
       (!hasClaimsForName && (scope.lexicalNames?.has(name) === true || typeFactOwnsName));
     if (owns) {

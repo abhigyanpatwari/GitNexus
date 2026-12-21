@@ -13,7 +13,7 @@
  * delete and re-extract them on every run, whatever the write set is.
  */
 
-import { createHash } from 'node:crypto';
+import { hash as hashRow } from 'node:crypto';
 import type { GraphNode, GraphRelationship } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../graph/types.js';
 import { isGraphWideNode, isGraphWideRelationship } from './subgraph-extract.js';
@@ -26,7 +26,7 @@ export function computeFileRowDigests(graph: KnowledgeGraph): Map<string, string
   const sums = new Map<string, Uint32Array>();
   const fileOf = new Map<string, string>();
   const add = (file: string, row: string): void => {
-    const hash = createHash('sha1').update(row).digest();
+    const hash = hashRow('sha1', row, 'buffer');
     let sum = sums.get(file);
     if (sum === undefined) {
       sum = new Uint32Array(WORDS + 1);
