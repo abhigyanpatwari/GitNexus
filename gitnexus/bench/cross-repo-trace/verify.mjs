@@ -163,8 +163,8 @@ export async function createUserReq(data: { name: string }) {
   fs.rmSync(home, { recursive: true, force: true });
 }
 
-// ── Scenario 2: anonymous handler — destination reports endpoint by route ──
-line('\n## Scenario: anonymous handler — destination trace');
+// ── Scenario 2: inline function vs. dynamically selected handler ──
+line('\n## Scenario: inline and dynamic handlers — destination trace');
 {
   const { sync, backend, home } = await setup(
     'anon',
@@ -173,6 +173,10 @@ line('\n## Scenario: anonymous handler — destination trace');
         'src/routes.ts': `import { Router } from 'express';
 const router = Router();
 router.get('/api/ping', (req: unknown, res: { json: (v: unknown) => void }) => { res.json({ ok: true }); });
+function answer() { return 'ok'; }
+const handlers = { default: answer };
+declare const key: keyof typeof handlers;
+router.get('/api/dynamic', handlers[key]);
 export default router;
 `,
         'package.json': '{ "name": "anon-backend", "version": "1.0.0" }',
@@ -182,6 +186,9 @@ export default router;
   const r = await fetch('/api/ping');
   return r.json();
 }
+export async function dynamic() {
+  return fetch('/api/dynamic');
+}
 `,
         'package.json': '{ "name": "anon-frontend", "version": "1.0.0" }',
       },
@@ -190,20 +197,43 @@ export default router;
     { 'app/backend': 'anon-backend', 'app/frontend': 'anon-frontend' },
   );
 
-  const provider = sync.contracts.find((c) => c.role === 'provider');
+  const provider = sync.contracts.find(
+    (c) => c.role === 'provider' && c.contractId === 'http::GET::/api/ping',
+  );
   check(
-    provider !== undefined && !provider.symbolUid,
-    'anonymous provider has an empty symbolUid (no named symbol to resolve)',
+    provider?.symbolUid === 'Function:src/routes.ts:fn@2:24',
+    'inline handler resolves to its function at the registration site',
     `uid=${provider?.symbolUid || 'empty'}`,
   );
 
   const dest = await backend.callTool('trace', { repo: '@anon-group', from: 'ping' });
   check(
     dest.status === 'ok' &&
-      dest.to?.name === '<http::GET::/api/ping handler>' &&
-      hasNote(dest, 'anonymous'),
-    'destination trace reaches the anonymous handler, reported by route + anonymous note',
+      crossingId(dest) === 'http::GET::/api/ping' &&
+      dest.to?.name === provider?.symbolName &&
+      !hasNote(dest, 'anonymous'),
+    'destination trace reaches the indexed inline function',
     `to=${dest.to?.name}`,
+  );
+
+  const unresolved = sync.contracts.find(
+    (c) => c.role === 'provider' && c.contractId === 'http::GET::/api/dynamic',
+  );
+  check(unresolved?.symbolUid === '', 'dynamic handler has no resolved symbol');
+  const from = { repo: '@anon-group', from: 'dynamic' };
+  const endpoint = await backend.callTool('trace', from);
+  check(
+    endpoint.status === 'ok' &&
+      endpoint.to?.name === '<http::GET::/api/dynamic handler>' &&
+      hasNote(endpoint, 'anonymous'),
+    'destination trace reports the unresolved handler by route with an anonymous note',
+  );
+  const fallback = await backend.callTool('trace', { ...from, to: 'answer' });
+  check(
+    fallback.status === 'ok' &&
+      crossingId(fallback) === 'http::GET::/api/dynamic' &&
+      hasNote(fallback, 'FILE'),
+    'provider boundary uses the file-level fallback when the provider has no uid',
   );
 
   fs.rmSync(home, { recursive: true, force: true });
@@ -256,12 +286,11 @@ def fetch_items():
     'Python cross-repo trace stitches fetch_items -> list_items',
     `status=${tr.status} crossing=${crossingId(tr) ?? tr.role}`,
   );
-  // The Flask provider resolves no symbol here, so the provider boundary is
-  // anchored by the contract FILE (to=list_items lives in the provider file).
-  // This exercises the file-level fallback path end-to-end.
   check(
-    hasNote(tr, 'FILE'),
-    'provider boundary uses the file-level fallback when the provider has no uid',
+    sync.contracts.some(
+      (c) => c.role === 'provider' && c.symbolName === 'list_items' && c.symbolUid,
+    ) && !hasNote(tr, 'FILE'),
+    'Flask provider resolves to list_items without file-level fallback',
     `notes=${(tr.notes ?? []).length}`,
   );
 

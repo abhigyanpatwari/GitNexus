@@ -1,11 +1,11 @@
 /** Parser compatibility is a content identity, independent of analyzer freshness and wire formats. */
 import {
+  type BigIntStats,
   closeSync,
   fstatSync,
   lstatSync,
   openSync,
   readSync,
-  readdirSync,
   realpathSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -113,13 +113,9 @@ const compare = (left: string, right: string) =>
   Buffer.compare(Buffer.from(left), Buffer.from(right));
 const slash = (value: string) => value.split(path.sep).join('/');
 
-function optionalStat(candidate: string): ReturnType<typeof lstatSync> | null {
-  try {
-    return lstatSync(candidate);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error; // EACCES, ELOOP and inspection failures are not optional absence.
-  }
+function optionalStat(candidate: string): BigIntStats | null {
+  // Missing paths are optional. Permission and traversal errors still throw.
+  return lstatSync(candidate, { bigint: true, throwIfNoEntry: false }) ?? null;
 }
 
 /** Node export conditions can select different loaders from the same package payload. */
@@ -224,21 +220,18 @@ class ParseArtifactInventory {
     }
   }
 
-  private guard(key: string, snapshot: () => unknown): unknown {
-    const state = snapshot();
+  private guard(key: string, snapshot: () => unknown, state = snapshot()): void {
     const previous = this.guards.get(key);
     if (previous && !isDeepStrictEqual(previous.state, state))
       throw new Error(`Parser artifact changed during identity capture: ${key}`);
     if (!previous) this.guards.set(key, { snapshot, state });
-    return state;
   }
 
-  inspect(candidate: string): ReturnType<typeof lstatSync> | null {
-    // Bigint nanosecond timestamps and link targets guard path resolution too.
-    this.guard(`path:${candidate}`, () => {
-      const stat = optionalStat(candidate);
-      if (!stat) return null;
-      const state = lstatSync(candidate, { bigint: true });
+  inspect(candidate: string): BigIntStats | null {
+    // Classify the exact stat recorded by the guard. A subsequent verification
+    // takes a fresh snapshot, including the resolved path and nanosecond times.
+    const snapshot = (state = optionalStat(candidate)) => {
+      if (!state) return null;
       return [
         realpathSync.native(candidate),
         state.dev,
@@ -249,8 +242,10 @@ class ParseArtifactInventory {
         state.mtimeNs,
         state.ctimeNs,
       ];
-    });
-    return optionalStat(candidate);
+    };
+    const stat = optionalStat(candidate);
+    this.guard(`path:${candidate}`, snapshot, snapshot(stat));
+    return stat;
   }
 
   private fileDigest(candidate: string): string {
@@ -304,11 +299,13 @@ class ParseArtifactInventory {
     const pending = [{ directory: root, depth: 0 }];
     while (pending.length) {
       const { directory, depth } = pending.pop()!;
-      this.guard(`directory:${directory}`, () => artifacts.snapshotDirectoryInventory(directory));
-      const entries = readdirSync(directory, { withFileTypes: true }).sort((a, b) =>
-        compare(a.name, b.name),
+      const { entries, inventory } = artifacts.readDirectoryInventory(directory);
+      this.guard(
+        `directory:${directory}`,
+        () => artifacts.snapshotDirectoryInventory(directory),
+        inventory,
       );
-      for (const entry of entries) {
+      for (const { entry } of entries) {
         if (entry.name === 'node_modules') {
           if (!packagePayload)
             throw new Error(

@@ -220,6 +220,47 @@ describe('parse-impl worker pool lazy startup', () => {
     expect(Array.from(graph.nodes.values()).some((n) => n.properties.name === 'cached')).toBe(true);
   });
 
+  it('starts just one worker for the only uncached file in the final round', async () => {
+    const files = ['a.ts', 'b.ts', 'c.ts'];
+    const parseCache = emptyParseCache(TEST_PARSE_IDENTITY);
+    const worker = path.join(tempDir, 'file-result.cjs');
+    writeFileResultWorker(worker, path.join(tempDir, 'ready'));
+    const markerDir = path.join(tempDir, 'started');
+    fs.mkdirSync(markerDir);
+    const entry = path.join(tempDir, 'count-workers.cjs');
+    fs.writeFileSync(
+      entry,
+      `
+      const { threadId } = require('node:worker_threads');
+      require('node:fs').writeFileSync(require('node:path').join(${JSON.stringify(markerDir)}, String(threadId)), '');
+      require(${JSON.stringify(worker)});
+    `,
+    );
+    const run = async (revision: number) => {
+      const scanned = files.map((file, i) => {
+        const content = `export function f${i}() { return ${i === 0 ? revision : i}; }`;
+        fs.writeFileSync(path.join(repoDir, file), content);
+        return { path: file, size: content.length };
+      });
+      return runChunkedParseAndResolve(
+        createKnowledgeGraph(),
+        scanned,
+        files,
+        files.length,
+        repoDir,
+        Date.now(),
+        () => {},
+        { workerUrlForTest: pathToFileURL(entry), workerPoolSize: 3, parseCache },
+      );
+    };
+    expect((await run(0)).reparsedFileCount).toBe(3);
+    expect(fs.readdirSync(markerDir)).toHaveLength(3);
+    const edited = await run(1);
+    expect(edited.parseCacheHitFileCount).toBe(2);
+    expect(edited.reparsedFileCount).toBe(1);
+    expect(fs.readdirSync(markerDir)).toHaveLength(4);
+  });
+
   it('spawns the parse worker lazily on the first cache miss and stores complete file results', async () => {
     const rel = 'src/miss.ts';
     const content = 'export function miss() { return 1; }\n';

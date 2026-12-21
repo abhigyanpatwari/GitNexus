@@ -466,7 +466,9 @@ describe('runEmbeddingPipeline incremental filter', () => {
     return vi
       .fn()
       .mockImplementation(async (cypher: string, params: Array<Record<string, unknown>>) => {
-        stmtCalls.push({ cypher, params });
+        // Keep row assertions independent of the number of rows bound to CREATE.
+        const records = cypher.startsWith('UNWIND [') ? params.flatMap(Object.values) : params;
+        stmtCalls.push({ cypher, params: records });
         if (options && cypher.includes(options.failOn)) throw options.error();
       });
   };
@@ -866,12 +868,12 @@ describe('runEmbeddingPipeline incremental filter', () => {
     );
 
     const rowDeleteIndex = stmtCalls.findIndex(
-      (c) => c.cypher.includes('{id: $id}') && c.cypher.includes('DELETE'),
+      (c) => c.cypher.includes('UNWIND $ids AS id') && c.cypher.includes('{id: id}) DELETE'),
     );
     const createIndex = stmtCalls.findIndex((c) => c.cypher.includes('CREATE'));
     expect(rowDeleteIndex).toBeGreaterThanOrEqual(0);
     expect(createIndex).toBeGreaterThan(rowDeleteIndex);
-    expect(stmtCalls[rowDeleteIndex].params).toContainEqual({ id: `${node.id}:0` });
+    expect(stmtCalls[rowDeleteIndex].params).toEqual([{ ids: [`${node.id}:0`] }]);
   });
 
   it('maps positional query rows with description/isExported columns correctly', async () => {
@@ -1775,7 +1777,7 @@ describe('runEmbeddingPipeline incremental filter', () => {
     const createdRows = () =>
       stmtCalls.filter((c) => c.cypher.includes('CREATE')).flatMap((c) => c.params);
     // The per-nodeId DELETE (`{nodeId: $nodeId}`), i.e. "drop every row this node
-    // has" — distinct from batchInsertEmbeddings' per-row `{id: $id}` DELETE.
+    // has" — distinct from replacing a list of exact chunk IDs.
     const nodeIdDeletes = () => stmtCalls.filter((c) => c.cypher.includes('{nodeId: $nodeId}'));
 
     it('survives a failing sub-batch and reports the dropped nodes', async () => {
