@@ -322,7 +322,6 @@ import {
   type CachedEmbeddingsSnapshot,
 } from './embeddings/embedding-restore-spill.js';
 import { assertUniqueEmbeddingKeys, EmbeddingIntegrityError } from './embeddings/embedding-keys.js';
-import { generateAIContextFiles, hasInstructionBlock } from '../cli/ai-context.js';
 import { formatRejectedBranchForLog, sanitizeDetectedBranch } from './git-ref.js';
 import {
   EMBEDDING_TABLE_NAME,
@@ -1328,6 +1327,17 @@ async function retainsPreparedGraph(metadataDirectory: string): Promise<boolean>
     () => true,
     (error: NodeJS.ErrnoException) => error.code !== 'ENOENT',
   );
+}
+
+/** Keep the Markdown parser off the unchanged path unless instructions need inspection. */
+async function needsInstructionRefresh(
+  repoPath: string,
+  options: AnalyzeOptions,
+): Promise<boolean> {
+  if (options.registryName) return true;
+  if (!options.instructionFile || options.skipAgentsMd) return false;
+  const { hasInstructionBlock } = await import('../cli/ai-context.js');
+  return !(await hasInstructionBlock(path.join(repoPath, options.instructionFile)));
 }
 
 /** Preview the registry's existing name precedence without advancing freshness.
@@ -3215,14 +3225,9 @@ async function runFullAnalysisInner(
             storagePath,
           });
         }
-        if (
-          !placement.branch &&
-          (options.registryName ||
-            (options.instructionFile &&
-              !options.skipAgentsMd &&
-              !(await hasInstructionBlock(path.join(repoPath, options.instructionFile)))))
-        ) {
+        if (!placement.branch && (await needsInstructionRefresh(repoPath, options))) {
           try {
+            const { generateAIContextFiles } = await import('../cli/ai-context.js');
             await generateAIContextFiles(
               repoPath,
               storagePath,
@@ -6597,6 +6602,7 @@ async function runFullAnalysisInner(
     // must not churn the repo's committed AGENTS.md with branch-specific stats.
     if (!placement.branch) {
       try {
+        const { generateAIContextFiles } = await import('../cli/ai-context.js');
         await generateAIContextFiles(
           repoPath,
           storagePath,

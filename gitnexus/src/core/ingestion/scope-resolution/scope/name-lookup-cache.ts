@@ -1,7 +1,25 @@
-import { nameClaimsFor, scopeImportsForName, type ScopeId } from 'gitnexus-shared';
+import {
+  nameClaimsFor,
+  scopeImportsForName,
+  type NameClaimResult,
+  type NameLookupOptions,
+  type ScopeId,
+} from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 
+// Receiver and argument lookups interleave at one call site. Keep a small
+// window independent of the number of names in the project.
+const RECENT_CLAIM_LIMIT = 8;
+type CachedClaim = Omit<NameLookupOptions, 'position'> & {
+  start: ScopeId;
+  name: string;
+  line?: number;
+  column?: number;
+  result: NameClaimResult;
+};
+
 interface LookupCache {
+  recent?: CachedClaim[];
   readonly byName: Map<string, Map<ScopeId, ScopeId>>;
   readonly callerStarts: Map<ScopeId, ScopeId>;
   readonly callerChildren: Map<ScopeId, readonly ScopeId[]>;
@@ -10,7 +28,7 @@ interface LookupCache {
 }
 const caches = new WeakMap<ScopeResolutionIndexes, LookupCache>();
 
-/** Cache navigation only for this synchronous read-only pass. Keep the index
+/** Cache lookups only for this synchronous read-only pass. Keep the index
  * identity: provider-specific lookup state can be keyed by the same object.
  * The callback, including provider and recorder hooks, must not write scope,
  * binding, import or namespace indexes while the cache is installed. */
@@ -29,6 +47,51 @@ export function withCachedNameLookups<T>(scopes: ScopeResolutionIndexes, read: (
     if (previous === undefined) caches.delete(scopes);
     else caches.set(scopes, previous);
   }
+}
+
+/** Copy coordinates because a caller can move its cursor. Provider callbacks
+ * bypass this cache so each lookup still consults the caller's own state. */
+export function cachedNameClaim(
+  scopes: ScopeResolutionIndexes,
+  start: ScopeId,
+  name: string,
+  options: NameLookupOptions,
+  lookup: () => NameClaimResult,
+): NameClaimResult {
+  const cache = caches.get(scopes);
+  if (!cache) return lookup();
+  const recent = (cache.recent ??= []);
+  const { purpose, callee, preservePosition, skipEnclosingClasses, position } = options;
+  const line = position?.startLine;
+  const column = position?.startCol;
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const entry = recent[i];
+    if (
+      entry.start === start &&
+      entry.name === name &&
+      entry.line === line &&
+      entry.column === column &&
+      entry.purpose === purpose &&
+      entry.callee === callee &&
+      entry.preservePosition === preservePosition &&
+      entry.skipEnclosingClasses === skipEnclosingClasses
+    )
+      return entry.result;
+  }
+  const result = lookup();
+  if (recent.length === RECENT_CLAIM_LIMIT) recent.shift();
+  recent.push({
+    start,
+    name,
+    line,
+    column,
+    purpose,
+    callee,
+    preservePosition,
+    skipEnclosingClasses,
+    result,
+  });
+  return result;
 }
 
 /** Position checks only inspect children that own a definition. Cache that
@@ -101,8 +164,8 @@ export function cachedNameLookupStart(
   const known = byScope?.get(start);
   if (known !== undefined) return known;
   if (cache.entries >= cache.limit) return start;
-  const path: ScopeId[] = [];
-  const seen = new Set<ScopeId>();
+  // The skipped path also detects cycles. Most lookups skip no scopes.
+  let path: Set<ScopeId> | undefined;
   let id = start;
   while (true) {
     const cached = byScope?.get(id);
@@ -110,8 +173,7 @@ export function cachedNameLookupStart(
       id = cached;
       break;
     }
-    if (seen.has(id)) return start;
-    seen.add(id);
+    if (path?.has(id)) return start;
     const scope = scopes.scopeTree.getScope(id);
     if (scope === undefined || scope.kind === 'Object' || scope.lookupPolicy !== undefined)
       return start;
@@ -131,12 +193,12 @@ export function cachedNameLookupStart(
       scopes.namespaceLookupTiersByScope?.has(id)
     )
       break;
-    path.push(id);
+    (path ??= new Set()).add(id);
     id = scope.parent;
   }
   // Terminal scopes need no shortcut. Avoid retaining an empty map for each
   // distinct spelling when every lookup already starts at such a scope.
-  if (path.length === 0) return id;
+  if (path === undefined) return id;
   if (byScope === undefined) cache.byName.set(name, (byScope = new Map()));
   for (const skipped of path) {
     if (cache.entries >= cache.limit) break;

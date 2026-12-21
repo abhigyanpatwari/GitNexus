@@ -2028,7 +2028,7 @@ const analyzeCommandImpl = async (
       // in-pipeline `if (!placement.branch)` gate around generateAIContextFiles.
       let baseRefRefreshed: string[] = [];
       let statsRefreshed: string[] = [];
-      if (result.isPrimaryBranch !== false) {
+      if (!skipAgentsMd && result.isPrimaryBranch !== false) {
         try {
           const { refreshBaseRefLine, refreshStatsLine } = await import('./ai-context.js');
           baseRefRefreshed = (

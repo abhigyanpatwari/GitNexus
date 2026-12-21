@@ -242,6 +242,23 @@ describe('reconcileOwnership', () => {
     expect(registered[0].isDeleted).toBe(true);
   });
 
+  it('skips name extraction for ordinary definitions without an owner', () => {
+    const readName = vi.fn(() => 'helper');
+    const filePath = 'helpers.ts';
+    const defs = (['Function', 'Const', 'Class'] as const).map((type) => ({
+      type,
+      filePath,
+      nodeId: `${type}:${filePath}:helper`,
+      get qualifiedName() {
+        return readName();
+      },
+    }));
+
+    reconcileOwnership([mkFile(filePath, defs)], createSemanticModel());
+
+    expect(readName).not.toHaveBeenCalled();
+  });
+
   it('preserves deleted metadata for unowned free-function overloads', () => {
     const model = createSemanticModel();
     model.symbols.add('helpers.cpp', 'choose', 'Function:helpers.cpp:choose#int', 'Function', {

@@ -8,7 +8,8 @@
  */
 import { generateId } from '../src/lib/utils.js';
 import { createKnowledgeGraph } from '../src/core/graph/graph.js';
-import { runScopeResolution } from '../src/core/ingestion/scope-resolution/index.js';
+import { createSemanticModel } from '../src/core/ingestion/model/semantic-model.js';
+import { runScopeResolution } from '../src/core/ingestion/scope-resolution/pipeline/run.js';
 import { pythonScopeResolver } from '../src/core/ingestion/languages/python/scope-resolver.js';
 
 const N_CLASSES = Number(process.env.BENCH_CLASSES ?? '60');
@@ -106,14 +107,15 @@ async function main() {
   // Warmup
   for (let i = 0; i < 2; i++) {
     const graph = buildGraph(files);
-    runScopeResolution({ graph, files, onWarn: () => {} }, pythonScopeResolver);
+    runScopeResolution({ graph, files, model: createSemanticModel() }, pythonScopeResolver);
   }
 
   const samples: number[] = [];
   for (let i = 0; i < ITERS; i++) {
     const graph = buildGraph(files);
+    const model = createSemanticModel();
     const start = process.hrtime.bigint();
-    runScopeResolution({ graph, files, onWarn: () => {} }, pythonScopeResolver);
+    runScopeResolution({ graph, files, model }, pythonScopeResolver);
     const end = process.hrtime.bigint();
     const ms = Number(end - start) / 1_000_000;
     samples.push(ms);

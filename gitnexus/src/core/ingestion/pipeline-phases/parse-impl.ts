@@ -795,7 +795,7 @@ export async function runChunkedParseAndResolve(
   // env=0 / `skipWorkers`) threw above, so for any repo with parseable files
   // the pool is always the parse path.
   let workerPool: WorkerPool | undefined;
-  const getOrCreateWorkerPool = (): WorkerPool => {
+  const getOrCreateWorkerPool = (size: number): WorkerPool => {
     if (workerPool) return workerPool;
     try {
       // Reuse the exact entry captured before cache lookup. Direct pipeline
@@ -808,7 +808,7 @@ export async function runChunkedParseAndResolve(
       // declared below but this closure only runs from inside the chunk loop,
       // after it is initialized; `undefined` drives the worker no-store
       // fallback (return ParsedFiles in the result).
-      workerPool = createWorkerPool(workerUrl, effectivePoolSize, {
+      workerPool = createWorkerPool(workerUrl, size, {
         ...(workerResources
           ? { heapLimitMb: workerResources.workerHeapMb, requireDrain: true }
           : {}),
@@ -1229,7 +1229,12 @@ export async function runChunkedParseAndResolve(
           filePath,
         );
       };
-      const activeWorkerPool = getOrCreateWorkerPool();
+      // Only the final round tells us how many misses remain. Earlier rounds
+      // keep full capacity for any additional files queued later.
+      const finalRound = entries[entries.length - 1].chunkIdx === numChunks - 1;
+      const activeWorkerPool = getOrCreateWorkerPool(
+        finalRound ? Math.min(effectivePoolSize, roundFiles) : effectivePoolSize,
+      );
       if (verboseThroughputLog) {
         logger.info(
           `🚚 round: ${misses.length} chunk(s) ${firstIdx + 1}-${lastIdx + 1}/${numChunks}, ` +

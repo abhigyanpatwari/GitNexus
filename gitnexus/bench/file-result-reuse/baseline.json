@@ -2,6 +2,49 @@
   "schemaVersion": 1,
   "graphExpectations": [
     {
+      "_note": "For d02bbe64 the graph records 18,123 declaration columns, four iterators and enum members. It removes 26 timer handles misclassified as functions, corrects inheritance edges and drops unsupported property dispatch. All five phases match the reviewed graphs from release run 50672013637.",
+      "baselineSourceTrees": [
+        "4d44c393f50c0d1a71f2cda2381d769d59c19657",
+        "196f9344962250e43352d23bec6a81cdc739a257"
+      ],
+      "candidateSourceTrees": [
+        "4a18f6eff4c47cf5d6abe15f5369bb992de1fb08",
+        "27d71ce5c4c6c70b61eb076b841f8545f3dd6e3d"
+      ],
+      "sourceDigest": "f4c1b2e125f6ec2768dbd9b6ca44843e68d1caa4d09a141cc5c2abbd0e240f11",
+      "sourceFiles": 1204,
+      "baseline": {
+        "cold": ["5a74848af521f1e6eae4e72ec9d3fbf89d6dfced1ce9f1dd9a5c12581bf34da4", 38024, 107953],
+        "warm": ["5a74848af521f1e6eae4e72ec9d3fbf89d6dfced1ce9f1dd9a5c12581bf34da4", 38024, 107953],
+        "edit": ["c5e175a112066981a3a5b0fb7f2cc65391df25dad7e63601ad7c4da1a3e1453a", 38025, 107954],
+        "two-edits": [
+          "78647f23ce8137a1fe2b28f66cc17f63af1311dd491c22e271acf03cb4cc1828",
+          38027,
+          107956
+        ],
+        "repack": [
+          "78647f23ce8137a1fe2b28f66cc17f63af1311dd491c22e271acf03cb4cc1828",
+          38027,
+          107956
+        ]
+      },
+      "candidate": {
+        "cold": ["41a385d65bbedb8ee9cb3dd3afc81a29ca7557536c88e4bc1cd42c7d05bc88ff", 38009, 111484],
+        "warm": ["41a385d65bbedb8ee9cb3dd3afc81a29ca7557536c88e4bc1cd42c7d05bc88ff", 38009, 111484],
+        "edit": ["679ebe3bfb6914375f67ff56b3a4b045c7a9eb96a38caa814b22ceb1594e7bad", 38010, 111485],
+        "two-edits": [
+          "4c8370d40c9f5ac1318da2ee292de2ba101b0132d6f2f9d9252aadea828cd1ad",
+          38012,
+          111487
+        ],
+        "repack": [
+          "4c8370d40c9f5ac1318da2ee292de2ba101b0132d6f2f9d9252aadea828cd1ad",
+          38012,
+          111487
+        ]
+      }
+    },
+    {
       "_note": "#4084. TypeScript 7.0.2 confirms that 26 timer bindings have type Timeout and zero call signatures. Across all five phases 21 calls and ten accesses retain their targets under enclosing callables. One caller-target pair already exists. The graph drops one value reference aimed at a former timer Function. A nested callback keeps its original source location under its anonymous enclosing callback.",
       "baselineSourceTrees": [
         "d074cc6b389fb3afba9334994b53437a450c2a30",

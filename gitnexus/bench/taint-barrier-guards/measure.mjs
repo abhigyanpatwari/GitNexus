@@ -2,7 +2,7 @@
  * Build-free barrier-guard scaling bench (#3913).
  *
  * Prepares site safety, matching, and reaching-defs off the clock, then times
- * `computeTaintFlows` only over guarded vs unguarded synthetic corpora at two
+ * `computeTaintFlows` only over guarded, reentrant and unguarded corpora at two
  * sizes. Reports a scaling ratio `(t_large/t_small)/(N_large/N_small)` and an
  * order-independent finding-count fingerprint so `--check` gates both cost and
  * correctness (guarded corpus stays clean; unguarded keeps findings).
@@ -47,7 +47,10 @@ function corpus(kind, n) {
     String.raw`function isValidKey(key: string) { return /^[a-z0-9._-]+(?![\s\S])/i.test(key); }`,
   ];
   for (let i = 0; i < n; i++) {
-    if (kind === 'guarded') {
+    if (kind === 'guarded' || kind === 'reentrant') {
+      // Keep the original reentrant loop. A call inside it may have effects
+      // before a later iteration (#4424). The first-match loop cannot reenter
+      // after the call, so it also exercises the clean continue guard.
       parts.push(`
 function handler${i}(req: any) {
   const hostname = req.body;
@@ -59,7 +62,7 @@ function set${i}(req: any) {
   const keys = String(path).split(".");
   for (const key of keys) {
     if (!isValidKey(key)) continue;
-    exec(key);
+    exec(key);${kind === 'guarded' ? '\n    break;' : ''}
   }
 }
 function write${i}(req: any) {
@@ -166,7 +169,7 @@ function measureArm(kind, n) {
 
 function run() {
   const report = {};
-  for (const kind of ['guarded', 'unguarded']) {
+  for (const kind of ['guarded', 'reentrant', 'unguarded']) {
     const small = measureArm(kind, SMALL);
     const large = measureArm(kind, LARGE);
     report[kind] = {
@@ -207,6 +210,8 @@ if (process.argv.includes('--check')) {
   // Correctness: guarded stays clean; unguarded keeps findings.
   assert.equal(report.guarded.small.findings, 0);
   assert.equal(report.guarded.large.findings, 0);
+  assert.equal(report.reentrant.small.findings, SMALL);
+  assert.equal(report.reentrant.large.findings, LARGE);
   assert.ok(report.unguarded.small.findings > 0);
   assert.ok(report.unguarded.large.findings > 0);
 }
