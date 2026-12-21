@@ -101,13 +101,15 @@ async function salvagePreviousSnapshotReuse(
     const candidate = path.join(slot, entry.name);
     try {
       const { loadMeta } = await import('../../storage/repo-manager.js');
-      const { acquireIndexLock, requireExclusiveIndexLock } = await import('../../storage/index-lock.js');
+      const { acquireIndexLock, requireExclusiveIndexLock } =
+        await import('../../storage/index-lock.js');
       const lock = await acquireIndexLock(candidate, { sweep: false, timeoutMs: 1 });
       try {
         requireExclusiveIndexLock(lock, 'Cannot lock deferred snapshot for salvage');
         const previous = await loadMeta(candidate);
         if (!previous?.embeddingJob) continue;
-        if (previous.deferredVectorIdentity && previous.deferredVectorIdentity !== identity) continue;
+        if (previous.deferredVectorIdentity && previous.deferredVectorIdentity !== identity)
+          continue;
         const reused = await copyArtifactReuse(candidate, snapshot, previous.embeddingJob);
         if (reused.snapshotReuse) return reused;
       } finally {
@@ -132,7 +134,8 @@ export async function prepareSnapshotReuse(
     legacyVectorSource = await recordLegacyEmbeddingSource(snapshot, legacy, legacy.excludedIds());
   }
   const job = meta.embeddingJob;
-  if (!job) return { legacyVectorSource, ...(await salvagePreviousSnapshotReuse(slot, snapshot, meta)) };
+  if (!job)
+    return { legacyVectorSource, ...(await salvagePreviousSnapshotReuse(slot, snapshot, meta)) };
   const artifact = job.artifactIdentity ?? job.identity;
   if (job.spaceKey) {
     if (!/^[a-f0-9]{64}$/.test(job.spaceKey)) throw new Error('Invalid embedding space identity');

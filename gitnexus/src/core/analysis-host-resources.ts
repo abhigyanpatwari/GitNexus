@@ -61,9 +61,10 @@ export function resolveHostAnalysisResources(
     mainHeapLimitMb: options.mainHeapLimitMb,
     workers: options.workers ?? positiveEnvironment('GITNEXUS_WORKER_POOL_SIZE'),
     workerHeapMb: positiveEnvironment('GITNEXUS_WORKER_HEAP_MB'),
-    embeddingThreads: options.includeEmbeddings && !options.deferEmbeddings
-      ? positiveEnvironment('GITNEXUS_EMBEDDING_THREADS')
-      : undefined,
+    embeddingThreads:
+      options.includeEmbeddings && !options.deferEmbeddings
+        ? positiveEnvironment('GITNEXUS_EMBEDDING_THREADS')
+        : undefined,
     preferredWorkers: 16,
     includeParsing: options.includeParsing,
     includeEmbeddings,
@@ -129,8 +130,8 @@ export async function analysisMayExportLegacyVectors(
   const mayHaveVectors = embeddings === undefined ? true : embeddings > 0;
   return Boolean(
     meta &&
-      !meta.graphGeneration &&
-      !meta.legacyVectorSource &&
-      (mayHaveVectors || !!meta.embeddingJob || !!meta.embeddingCheckpoint),
+    !meta.graphGeneration &&
+    !meta.legacyVectorSource &&
+    (mayHaveVectors || !!meta.embeddingJob || !!meta.embeddingCheckpoint),
   );
 }
