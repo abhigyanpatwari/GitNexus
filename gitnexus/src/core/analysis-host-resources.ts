@@ -30,7 +30,7 @@ export interface HostAnalysisResourceOptions {
   mainHeapLimitMb?: number;
   workers?: number;
   includeParsing?: boolean;
-  /** Whether this invocation needs embedding or legacy vector-export capacity. */
+  /** Whether this invocation needs embedding/model capacity. */
   includeEmbeddings: boolean;
   /** Admit only the legacy native vector-export pool for graph-only runs. */
   includeVectorExport?: boolean;
@@ -125,5 +125,12 @@ export async function analysisMayExportLegacyVectors(
   const placement = await resolveBranchPlacement(repoPath, options.branch ?? null);
   const directory = path.dirname(getStoragePaths(repoPath, placement.branch).metaPath);
   const meta = await loadMeta(directory);
-  return Boolean(meta && !meta.graphGeneration && !meta.legacyVectorSource);
+  const embeddings = meta?.stats?.embeddings;
+  const mayHaveVectors = embeddings === undefined ? true : embeddings > 0;
+  return Boolean(
+    meta &&
+      !meta.graphGeneration &&
+      !meta.legacyVectorSource &&
+      (mayHaveVectors || !!meta.embeddingJob || !!meta.embeddingCheckpoint),
+  );
 }

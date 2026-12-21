@@ -101,12 +101,20 @@ async function salvagePreviousSnapshotReuse(
     const candidate = path.join(slot, entry.name);
     try {
       const { loadMeta } = await import('../../storage/repo-manager.js');
-      const previous = await loadMeta(candidate);
-      if (!previous?.embeddingJob) continue;
-      if (previous.deferredVectorIdentity && previous.deferredVectorIdentity !== identity) continue;
-      return await copyArtifactReuse(candidate, snapshot, previous.embeddingJob);
+      const { acquireIndexLock, requireExclusiveIndexLock } = await import('../../storage/index-lock.js');
+      const lock = await acquireIndexLock(candidate, { sweep: false, timeoutMs: 1 });
+      try {
+        requireExclusiveIndexLock(lock, 'Cannot lock deferred snapshot for salvage');
+        const previous = await loadMeta(candidate);
+        if (!previous?.embeddingJob) continue;
+        if (previous.deferredVectorIdentity && previous.deferredVectorIdentity !== identity) continue;
+        const reused = await copyArtifactReuse(candidate, snapshot, previous.embeddingJob);
+        if (reused.snapshotReuse) return reused;
+      } finally {
+        lock.release();
+      }
     } catch {
-      // Best-effort salvage; incompatible or unreadable snapshots are ignored.
+      // Best-effort salvage; busy, incompatible or unreadable snapshots are ignored.
     }
   }
   return {};

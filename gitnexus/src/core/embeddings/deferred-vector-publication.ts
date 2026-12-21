@@ -210,10 +210,10 @@ export async function syncDeferredVectors(
           vectorGeneration: vector,
           embeddingDims: vector.dimensions,
           legacyVectorSource:
-            completed.legacyVectorSource ||
-            current.legacyVectorSource !== meta.legacyVectorSource
+            completed.legacyVectorSource ??
+            (current.legacyVectorSource !== meta.legacyVectorSource
               ? current.legacyVectorSource
-              : undefined,
+              : undefined),
           embeddingDeferred: undefined,
           deferredVectorIdentity: undefined,
           embeddingJob: undefined,

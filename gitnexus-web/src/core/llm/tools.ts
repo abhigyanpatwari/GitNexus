@@ -200,7 +200,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
       if (!shouldGroup) {
         return withSearchWarning(
           `Found ${searchResults.length} matches:\n\n${results.map((r) => formatResult(r)).join('\n\n')}`,
-          warning,
+          combinedWarning || undefined,
         );
       }
 
