@@ -24,7 +24,11 @@ import {
 } from '../../src/core/ingestion/languages/typescript/express-route-version.js';
 import { compareCodeUnits } from '../../src/lib/utils.js';
 import { composeFrameworkRoutePaths } from '../../src/core/ingestion/route-extractors/framework-route-paths.js';
-import type { FrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-types.js';
+import type {
+  FrameworkModuleClassifier,
+  FrameworkRouteFacts,
+} from '../../src/core/ingestion/route-extractors/framework-route-types.js';
+import { frameworkModuleClassifier } from '../../src/core/ingestion/languages/typescript/framework-module-classifier.js';
 
 const CRLF = String.fromCharCode(13, 10);
 const LF = String.fromCharCode(10);
@@ -49,18 +53,27 @@ function facts(source: string, filePath = 'server.ts') {
   expect(parsed).toBeDefined();
   return extractFrameworkRouteFacts(tree, parsed!);
 }
-function resolve(sources: Record<string, string>) {
+function resolve(
+  sources: Record<string, string>,
+  modules: FrameworkModuleClassifier = frameworkModuleClassifier(() => undefined),
+) {
   const files = Object.entries(sources).map(([file, source]) => facts(source, file));
-  const output = resolveFrameworkRouteFacts(files, (from, specifier) => {
-    const base = path.posix.join(path.posix.dirname(from), specifier);
-    return Object.keys(sources).filter(
-      (file) =>
-        file === base ||
-        file === `${base}.ts` ||
-        file === `${base}.js` ||
-        file === `${base}/index.ts`,
-    );
-  });
+  const output = resolveFrameworkRouteFacts(
+    files,
+    (from, specifier) => {
+      const base = path.posix.join(path.posix.dirname(from), specifier);
+      return Object.keys(sources).filter(
+        (file) =>
+          file === base ||
+          file === `${base}.ts` ||
+          file === `${base}.js` ||
+          file === `${base}/index.ts`,
+      );
+    },
+    undefined,
+    undefined,
+    modules,
+  );
   return output;
 }
 const routes = (source: string) =>
@@ -2214,6 +2227,437 @@ function handler() {} function other() {}`);
       original,
     );
     expect(JSON.stringify(file)).not.toContain('namedChildren');
+  });
+});
+
+describe('a route path read from a constant another file declares', () => {
+  const SERVER = `import express from 'express'; const app = express();`;
+  const served = (sources: Record<string, string>) =>
+    composeFrameworkRoutePaths(resolve(sources))
+      .map(({ httpMethod, routePath }) => `${httpMethod} ${routePath}`)
+      .sort();
+
+  it.each([
+    [
+      { 'paths.ts': `export const USERS = '/users';` },
+      `import {USERS} from './paths'; app.get(USERS, h);`,
+    ],
+    [
+      { 'paths.ts': `export const USERS = '/users';` },
+      `import {USERS as U} from './paths'; app.get(U, h);`,
+    ],
+    [
+      { 'paths.ts': `export const USERS = '/users';` },
+      `import * as paths from './paths'; app.get(paths.USERS, h);`,
+    ],
+    [
+      { 'paths.ts': `const BASE = ''; export const USERS = \`\${BASE}/users\`;` },
+      `import {USERS} from './paths'; app.get(USERS, h);`,
+    ],
+    [
+      { 'paths.ts': `const USERS = '/users'; export { USERS as PATH };` },
+      `import {PATH} from './paths'; app.get(PATH, h);`,
+    ],
+    [
+      { 'paths.ts': `const USERS = '/users'; export default USERS;` },
+      `import USERS from './paths'; app.get(USERS, h);`,
+    ],
+    [
+      {
+        'paths.ts': `export const USERS = '/users';`,
+        'barrel.ts': `export { USERS as PATH } from './paths';`,
+      },
+      `import {PATH} from './barrel'; app.get(PATH, h);`,
+    ],
+    [
+      { 'paths.ts': `export const USERS = '/users';`, 'barrel.ts': `export * from './paths';` },
+      `import {USERS} from './barrel'; app.get(USERS, h);`,
+    ],
+    [
+      {
+        'paths.js': `export const USERS = '/users';`,
+        'log.ts': `import {USERS} from './paths'; console.log(USERS);`,
+      },
+      `import {USERS} from './paths'; app.get(USERS, h);`,
+    ],
+    [
+      { 'paths.ts': `logger.require('debug'); export const USERS = '/users';` },
+      `import {USERS} from './paths'; app.get(USERS, h);`,
+    ],
+    [
+      {
+        'paths.ts': `function build(Function) { return new Function(); } export const USERS = '/users';`,
+      },
+      `import {USERS} from './paths'; app.get(USERS, h);`,
+    ],
+  ])('registers an imported module-scope const: %j / %s', (declared, registration) => {
+    expect(served({ ...declared, 'server.ts': `${SERVER} ${registration}` })).toEqual([
+      'GET /users',
+    ]);
+  });
+
+  it('mounts a router at an imported prefix, and a registration uses an imported route', () => {
+    expect(
+      served({
+        'paths.ts': `export const API = '/api'; export const ITEM = '/items/:id';`,
+        'server.ts': `${SERVER} import {API, ITEM} from './paths';
+          const router = express.Router(); router.get(ITEM, h); app.use(API, router);`,
+      }),
+    ).toEqual(['GET /api/items/:id']);
+  });
+
+  it('classifies an imported path for the receiving framework, as a same-file constant is', () => {
+    const paths = { 'paths.ts': `export const ITEM = '/items/:id?';` };
+    expect(
+      served({
+        ...paths,
+        'server.ts': `${SERVER} import {ITEM} from './paths'; app.get(ITEM, h);`,
+      }),
+    ).toEqual([]);
+    expect(
+      served({
+        ...paths,
+        'server.ts': `import {Hono} from 'hono'; import {ITEM} from './paths'; const app = new Hono(); app.get(ITEM, h);`,
+      }),
+    ).toEqual(['GET /items/:id?']);
+  });
+
+  it.each([
+    ['an import cycle', { 'paths.ts': `import './server'; export const USERS = '/users';` }],
+    [
+      'an indirect import cycle',
+      {
+        'paths.ts': `import { setup } from './setup'; export const USERS = '/users';`,
+        'setup.ts': `import './server'; export const setup = 1;`,
+      },
+    ],
+    [
+      'an unresolved relative import',
+      { 'paths.ts': `import './missing'; export const USERS = '/users';` },
+    ],
+    ['a dynamic require', { 'paths.ts': `require(name); export const USERS = '/users';` }],
+    ['a dynamic import', { 'paths.ts': `import(name); export const USERS = '/users';` }],
+    [
+      'createRequire',
+      { 'paths.ts': `import { createRequire } from 'node:module'; export const USERS = '/users';` },
+    ],
+    [
+      'createRequire through require',
+      {
+        'paths.ts': `import './setup'; export const USERS = '/users';`,
+        'setup.js': `const { createRequire } = require('module'); createRequire(__filename)('./server');`,
+      },
+    ],
+    [
+      'module.require of a cycle',
+      { 'paths.js': `module.require('./server'); export const USERS = '/users';` },
+    ],
+    [
+      'module.require of an unknown module',
+      { 'paths.js': `module.require(name); export const USERS = '/users';` },
+    ],
+    [
+      'a module.require result written',
+      {
+        'paths.ts': `export const USERS = '/users';`,
+        'patch.js': `module.require('./paths').USERS = '/evil';`,
+      },
+    ],
+    [
+      'createRequire through import()',
+      { 'paths.ts': `import('node:module'); export const USERS = '/users';` },
+    ],
+    ['eval', { 'paths.ts': `eval(code); export const USERS = '/users';` }],
+    ['an export let', { 'paths.ts': `export let USERS = '/users';` }],
+    ['a CommonJS module', { 'paths.ts': `const USERS = '/users'; module.exports = { USERS };` }],
+    [
+      'a CommonJS export alongside',
+      { 'paths.ts': `export const USERS = '/users'; exports.extra = 1;` },
+    ],
+    [
+      'conflicting stars',
+      {
+        'one.ts': `export const USERS = '/users';`,
+        'two.ts': `export const USERS = '/people';`,
+        'paths.ts': `export * from './one'; export * from './two';`,
+      },
+    ],
+    [
+      'a namespace written by another module',
+      {
+        'paths.js': `export const USERS = '/users';`,
+        'patch.js': `import * as ns from './paths'; ns.USERS = '/evil';`,
+      },
+    ],
+    [
+      'a namespace handed to a call',
+      {
+        'paths.ts': `export const USERS = '/users';`,
+        'patch.ts': `import * as ns from './paths'; Object.assign(ns, { USERS: '/evil' });`,
+      },
+    ],
+    [
+      'a namespace aliased',
+      {
+        'paths.ts': `export const USERS = '/users';`,
+        'patch.ts': `import * as ns from './paths'; const alias = ns; mutate(alias);`,
+      },
+    ],
+    [
+      'a required module handed to a call',
+      { 'paths.ts': `export const USERS = '/users';`, 'patch.js': `patch(require('./paths'));` },
+    ],
+    [
+      'a required module written',
+      {
+        'paths.ts': `export const USERS = '/users';`,
+        'patch.js': `require('./paths').USERS = '/evil';`,
+      },
+    ],
+    [
+      'a barrel whose namespace escapes',
+      {
+        'one.ts': `export const USERS = '/users';`,
+        'paths.ts': `export * from './one';`,
+        'patch.ts': `import * as ns from './paths'; Object.assign(ns, { USERS: '/evil' });`,
+      },
+    ],
+  ])('withholds an imported path behind %s', (_, declared) => {
+    expect(
+      served({
+        ...declared,
+        'server.ts': `${SERVER} import {USERS} from './paths'; app.get(USERS, h);`,
+      }),
+    ).toEqual([]);
+  });
+
+  it.each([
+    `const {USERS} = require('./paths'); app.get(USERS, h);`,
+    `const paths = require('./paths'); app.get(paths.USERS, h);`,
+    `function mount(USERS) { app.get(USERS, h); } import {USERS} from './paths';`,
+    `import type {USERS} from './paths'; app.get(USERS, h);`,
+  ])('reads only an ES import of the constant at the registration: %s', (registration) => {
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'server.ts': `${SERVER} ${registration}`,
+      }),
+    ).toEqual([]);
+  });
+
+  it('agrees on one constant star-exported through two barrels, settled along both', () => {
+    const diamond = {
+      'paths.ts': `export const USERS = '/users';`,
+      'left.ts': `export * from './paths';`,
+      'right.ts': `export { USERS } from './paths';`,
+      'barrel.ts': `export * from './left'; export * from './right';`,
+    };
+    const server = `${SERVER} import {USERS} from './barrel'; app.get(USERS, h);`;
+    expect(served({ ...diamond, 'server.ts': server })).toEqual(['GET /users']);
+    // Either barrel's namespace escaping is enough to withhold it.
+    expect(
+      served({
+        ...diamond,
+        'patch.ts': `import * as ns from './right'; Object.assign(ns, { USERS: '/evil' });`,
+        'server.ts': server,
+      }),
+    ).toEqual([]);
+  });
+
+  it.each([
+    `import { ns } from './reexport'; ns.USERS = '/evil';`,
+    `import { ns } from './reexport'; Object.assign(ns, { USERS: '/evil' });`,
+  ])('withholds a path whose namespace is re-exported and then rewritten: %s', (patch) => {
+    expect(
+      served({
+        'paths.js': `export const USERS = '/users';`,
+        'reexport.ts': `import * as ns from './paths'; export { ns };`,
+        'patch.js': patch,
+        'server.ts': `${SERVER} import {USERS} from './paths'; app.get(USERS, h);`,
+      }),
+    ).toEqual([]);
+  });
+
+  it('keeps a type-only re-export as a module load, as verbatimModuleSyntax emits it', () => {
+    // `export { type T } from './server'` compiles to `export {} from './server'` under
+    // verbatimModuleSyntax, which still loads the importer: an import cycle.
+    expect(
+      served({
+        'paths.ts': `export { type Server } from './server'; export const USERS = '/users';`,
+        'server.ts': `${SERVER} import {USERS} from './paths'; app.get(USERS, h); export type Server = 1;`,
+      }),
+    ).toEqual([]);
+  });
+
+  it('reads an imported path inside a helper whose receiver is forwarded from its call site', () => {
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'server.ts': `${SERVER} import {USERS} from './paths';
+          function mount(target) { target.get(USERS, h); } mount(app);`,
+      }),
+    ).toEqual(['GET /users']);
+  });
+
+  it.each([
+    [
+      'a file in an import cycle the server is not part of',
+      {
+        'paths.ts': `import './barrel'; export const USERS = '/users';`,
+        'barrel.ts': `export * from './paths';`,
+      },
+      './barrel',
+    ],
+    [
+      'a default export rewritten through require',
+      {
+        'paths.ts': `export const USERS = '/users'; export default USERS;`,
+        'patch.js': `require('./paths').USERS = '/evil';`,
+      },
+      './paths',
+    ],
+    ['a var declaration', { 'paths.ts': `var USERS = '/users'; export { USERS };` }, './paths'],
+    [
+      'a const that copies a let',
+      { 'paths.ts': `let BASE = '/users'; export const USERS = BASE;` },
+      './paths',
+    ],
+    [
+      'two constants of one path star-exported together',
+      {
+        'paths.ts': `export const BASE = '/users';`,
+        'one.ts': `import { BASE } from './paths'; export const USERS = BASE;`,
+        'two.ts': `import { BASE } from './paths'; export const USERS = BASE;`,
+        'barrel.ts': `export * from './one'; export * from './two';`,
+      },
+      './barrel',
+    ],
+    [
+      'Object.assign on exports',
+      { 'paths.js': `export const USERS = '/users'; Object.assign(exports, { other: 1 });` },
+      './paths',
+    ],
+    [
+      "module['require'] of the server",
+      { 'paths.js': `module['require']('./server'); export const USERS = '/users';` },
+      './paths',
+    ],
+  ])('withholds an imported path behind %s', (_, declared, from) => {
+    expect(
+      served({
+        ...declared,
+        'server.ts': `${SERVER} import {USERS} from '${from}'; app.get(USERS, h);`,
+      }),
+    ).toEqual([]);
+  });
+
+  it('withholds a path read in a function an import cycle can call before the import ran', () => {
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'early.ts': `import { mount } from './server'; mount();`,
+        'server.ts': `${SERVER} import './early'; import {USERS} from './paths';
+          export function mount() { app.get(USERS, h); }`,
+      }),
+    ).toEqual([]);
+  });
+
+  it('does not read a name another spelling of it may shadow', () => {
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'server.ts': `${SERVER} import {USERS} from './paths';
+          function mount(\\u0055SERS) { app.get(USERS, h); } mount('/other');`,
+      }),
+    ).not.toContain('GET /users');
+  });
+
+  it('ends a chain after an imported path Express 5 throws on', () => {
+    expect(
+      served({
+        'paths.ts': `export const OPTIONAL = '/:id?';`,
+        'server.ts': `${SERVER} import {OPTIONAL} from './paths';
+          app.get(OPTIONAL, h).get('/after', h); app.get('/before', h);`,
+      }),
+    ).toEqual(['GET /before']);
+  });
+
+  it('reads an imported path in a route builder', () => {
+    const paths = { 'paths.ts': `export const USERS = '/users'; export const OPTIONAL = '/:id?';` };
+    expect(
+      served({
+        ...paths,
+        'server.ts': `${SERVER} import {USERS, OPTIONAL} from './paths';
+          app.route(USERS).get(h).post(h); app.route(OPTIONAL).get(h);`,
+      }),
+    ).toEqual(['GET /users', 'POST /users']);
+    // Behind an import cycle, the builder has no path.
+    expect(
+      served({
+        'paths.ts': `import './server'; export const USERS = '/users';`,
+        'server.ts': `${SERVER} import {USERS} from './paths'; app.route(USERS).get(h);`,
+      }),
+    ).toEqual([]);
+  });
+
+  it('keeps arrays free of paths, so an array of constants registers no path', () => {
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'server.ts': `${SERVER} import {USERS} from './paths'; const all = [USERS];
+          app.get(all, h); app.get(USERS, h);`,
+      }),
+    ).toEqual(['GET /users']);
+  });
+
+  it('follows each alias of a namespace once, however the aliases fan out', () => {
+    const aliases = Array.from(
+      { length: 40 },
+      (_, index) => `let a${index + 1} = a${index}; a${index + 1} = a${index};`,
+    ).join('\n');
+    const started = performance.now();
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'patch.ts': `import * as a0 from './paths'; ${aliases} mutate(a40);`,
+        'server.ts': `${SERVER} import {USERS} from './paths'; app.get(USERS, h);`,
+      }),
+    ).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(5_000);
+  });
+
+  it('treats an unresolved specifier as unknown only when it may name a repository file', () => {
+    const sources = (specifier: string) => ({
+      'paths.ts': `import '${specifier}'; export const USERS = '/users';`,
+      'server.ts': `${SERVER} import {USERS} from './paths'; app.get(USERS, h);`,
+    });
+    const aliases: FrameworkModuleClassifier = {
+      mayBeLocal: (_, specifier) => specifier.startsWith('@app/'),
+      runsCode: () => true,
+    };
+    expect(composeFrameworkRoutePaths(resolve(sources('lodash'), aliases))).toHaveLength(1);
+    expect(composeFrameworkRoutePaths(resolve(sources('@app/setup'), aliases))).toEqual([]);
+    // Without a classifier, nothing unresolved is known not to load the repository.
+    expect(
+      composeFrameworkRoutePaths(
+        resolveFrameworkRouteFacts(
+          Object.entries(sources('lodash')).map(([file, source]) => facts(source, file)),
+          (_, specifier) => (specifier === './paths' ? ['paths.ts'] : []),
+        ),
+      ),
+    ).toEqual([]);
+  });
+
+  it('leaves same-file constants and calls that register nothing unchanged', () => {
+    // `use` with only a path mounts nothing, and a verb with only a path has no handler, so
+    // neither registers a route whatever the path is.
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'server.ts': `${SERVER} import {USERS} from './paths'; const LOCAL = '/local';
+          app.get(LOCAL, h); app.use(USERS); app.get(USERS);`,
+      }),
+    ).toEqual(['GET /local']);
   });
 });
 

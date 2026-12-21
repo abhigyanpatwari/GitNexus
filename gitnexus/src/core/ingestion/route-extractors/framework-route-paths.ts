@@ -4,6 +4,7 @@ import { normalizeExtractedRoutePath } from './route-path.js';
 import type {
   FrameworkExpression,
   FrameworkImportResolver,
+  FrameworkModuleClassifier,
   FrameworkRoute,
   FrameworkRouteFacts,
   ResolvedFrameworkRoutes,
@@ -167,12 +168,14 @@ export function resolveFrameworkRoutePaths(
   resolveImportTargets: FrameworkImportResolver,
   acceptsOptionalParameters?: (importer: string) => boolean,
   registrationSites?: Set<string>,
+  modules?: FrameworkModuleClassifier,
 ): FrameworkRoute[] {
   const resolved = resolveFrameworkRouteFacts(
     files,
     resolveImportTargets,
     acceptsOptionalParameters,
     registrationSites,
+    modules,
   );
   return composeFrameworkRoutePaths(resolved);
 }
@@ -186,10 +189,12 @@ export const resolveProjectFrameworkRouteFacts = (
   files: RouteFactInputs[0],
   context: RouteFactContext,
   acceptsOptionalParameters?: (importer: string) => boolean,
+  modules?: FrameworkModuleClassifier,
 ) =>
   resolveFrameworkRoutePaths(
     files.map(({ facts }) => facts as FrameworkRouteFacts),
     context.resolveImportTargets,
     acceptsOptionalParameters,
     context.registrationSites,
+    modules,
   );

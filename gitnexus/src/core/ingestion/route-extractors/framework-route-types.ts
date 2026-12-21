@@ -26,6 +26,12 @@ export type FrameworkExpression =
   | { kind: 'binding'; id: string }
   | { kind: 'import'; source: string; name: string }
   | { kind: 'member'; object: FrameworkExpression; name: string }
+  /**
+   * A module-scope `const` whose value the provider folds to a route path,
+   * classified exactly as a registration reading the same constant in its own file would be. It
+   * only ever reaches a registration in another file through an import (#4111 follow-up).
+   */
+  | { kind: 'path'; paths: FrameworkPaths }
   | {
       kind: 'call';
       id: string;
@@ -33,6 +39,11 @@ export type FrameworkExpression =
       construct: boolean;
       argumentCount: number;
       paths: FrameworkPaths | null;
+      /**
+       * The path argument of a `use` or verb call whose path is not folded in this file, so a
+       * chain can be judged by a constant another file declares.
+       */
+      pathArgument?: FrameworkExpression;
     };
 
 export interface FrameworkCallFact {
@@ -40,6 +51,10 @@ export interface FrameworkCallFact {
   method: string;
   arguments: FrameworkExpression[];
   paths: FrameworkPaths | null;
+  /** The call sits in a function, so it may run while its module graph is still loading. */
+  deferred?: true;
+  /** The path argument's name has another spelling in this file that may shadow it (`\u0055`). */
+  pathAmbiguous?: true;
   lineNumber: number;
   /** Source position of a method also captured as a possible HTTP client request. */
   methodSite?: string;
@@ -67,6 +82,34 @@ export interface FrameworkRouteFacts {
   mutations: FrameworkExpression[];
   calls: FrameworkCallFact[];
   invocations: FrameworkInvocationFact[];
+  /**
+   * Every module the file loads at runtime: static imports (side-effect ones included), re-exports,
+   * `require('…')` and `import('…')` with a literal specifier. Absent (facts from an older
+   * extractor) means the file's dependencies are unknown.
+   */
+  moduleSources?: string[];
+  /** The file can load a module the specifiers above do not name (`require(x)`, `eval`, …). */
+  dynamicLoads?: true;
+  /** The file publishes through CommonJS (`module.exports`, `exports.x`), whose values importers can rewrite. */
+  commonJsExports?: true;
+  /**
+   * Imported values (and `require`/`import()` results) that leave a plain read: passed to a call,
+   * aliased, spread or exported as a value. A module namespace that escapes this way may be rewritten
+   * by code the resolver cannot see (transpiled CommonJS namespaces are writable).
+   */
+  escapes?: FrameworkExpression[];
+  /** Bindings declared by a module-scope `const`: the only declarations a path flows through. */
+  constants?: string[];
+}
+
+/**
+ * How the provider classifies a module the resolver cannot see: whether an unresolved specifier
+ * may name a file of the repository, and whether a file without facts runs code when loaded.
+ * Without it, every unresolved specifier and every such file is treated as unknown.
+ */
+export interface FrameworkModuleClassifier {
+  mayBeLocal: (importer: string, specifier: string) => boolean;
+  runsCode: (filePath: string) => boolean;
 }
 
 export interface FrameworkAllocation {

@@ -560,6 +560,13 @@ export function extractFrameworkRouteFacts(
     const path = foldString(operands, expression, available);
     return path?.startsWith('/') ? frameworkPathsOf(path) : null;
   };
+  // A path read from another file is matched to its import by name; another spelling of the
+  // same name (`\u0055` for `U`) may declare a shadow the parsed scopes do not connect.
+  let spellings: ReadonlyMap<string, string | null> | undefined;
+  const conflictingSpelling = (name: Node): boolean => {
+    spellings ??= bindingSpellings(parsed);
+    return spellings.get(decodeIdentifierEscapes(name.text)) === null;
+  };
   return collectFacts(
     tree,
     parsed,
@@ -568,5 +575,6 @@ export function extractFrameworkRouteFacts(
     constantPaths,
     expressFiveRejects,
     locations,
+    conflictingSpelling,
   );
 }
