@@ -1,6 +1,6 @@
 import { builtinModules } from 'node:module';
 import type { FrameworkModuleClassifier } from '../../route-extractors/framework-route-types.js';
-import type { TsconfigIndex } from './tsconfig.js';
+import { projectTsconfigFor, sameResolutionOptions, type TsconfigIndex } from './tsconfig.js';
 import type { NodeWorkspacePackages } from './workspace-packages.js';
 
 /** The part of the TypeScript resolution config that says which specifiers can name repo files. */
@@ -47,15 +47,10 @@ export function frameworkModuleClassifier(
       if (specifier.startsWith('node:') || BUILTINS.has(packageName(specifier))) return false;
       const config = configFor(importer) as ModuleResolutionConfig | undefined;
       if (config?.nodeWorkspacePackages?.byName.has(packageName(specifier))) return true;
-      const tsconfigs = config?.tsconfigs;
-      const scopes = [
-        ...(tsconfigs?.scopes ?? []),
-        ...(tsconfigs?.programs ?? []),
-        ...(tsconfigs?.standalonePrograms ?? []),
-      ];
-      return scopes.some((scope) =>
-        scope.paths.some((mapping) => matchesPathPattern(mapping.pattern, specifier)),
-      );
+      // Only the config that governs the importer, as module resolution picks it: an alias another
+      // project declares does not apply here.
+      const scope = projectTsconfigFor(config?.tsconfigs ?? null, importer, sameResolutionOptions);
+      return !!scope?.paths.some((mapping) => matchesPathPattern(mapping.pattern, specifier));
     },
     runsCode: (filePath) => SCRIPT_FILE.test(filePath),
   };

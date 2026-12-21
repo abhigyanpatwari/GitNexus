@@ -315,9 +315,9 @@ export function extractFrameworkRouteFacts(
         const readsName =
           !paths &&
           method !== undefined &&
-          method !== 'route' &&
           METHODS.has(method) &&
-          arguments_.length >= 2 &&
+          // `route(path)` takes only the path; a verb or `use` with a path also takes a handler.
+          arguments_.length >= (method === 'route' ? 1 : 2) &&
           pathName(arguments_[0]) !== undefined &&
           !spellingConflicts(arguments_[0]);
         value = {

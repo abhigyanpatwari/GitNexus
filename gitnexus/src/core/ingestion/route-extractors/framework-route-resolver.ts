@@ -479,7 +479,11 @@ export function resolveFrameworkRouteFacts(
           if (!invalidValues.has(keyOf(value))) allocations.set(allocation.id, allocation);
         } else if (memberCallee && !expression.construct) {
           const method = memberCallee.name;
-          const paths = instanceCallPaths(receiver, expression.paths);
+          const paths = instanceCallPaths(
+            receiver,
+            expression.paths ??
+              (method === 'route' ? chainPaths(expression, filePath, visiting, depth) : null),
+          );
           if (
             receiver?.kind === 'instance' &&
             receiver.allocation.kind !== 'hono' &&

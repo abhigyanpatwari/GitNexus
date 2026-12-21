@@ -2582,6 +2582,24 @@ describe('a route path read from a constant another file declares', () => {
     ).toEqual(['GET /before']);
   });
 
+  it('reads an imported path in a route builder', () => {
+    const paths = { 'paths.ts': `export const USERS = '/users'; export const OPTIONAL = '/:id?';` };
+    expect(
+      served({
+        ...paths,
+        'server.ts': `${SERVER} import {USERS, OPTIONAL} from './paths';
+          app.route(USERS).get(h).post(h); app.route(OPTIONAL).get(h);`,
+      }),
+    ).toEqual(['GET /users', 'POST /users']);
+    // Behind an import cycle, the builder has no path.
+    expect(
+      served({
+        'paths.ts': `import './server'; export const USERS = '/users';`,
+        'server.ts': `${SERVER} import {USERS} from './paths'; app.route(USERS).get(h);`,
+      }),
+    ).toEqual([]);
+  });
+
   it('keeps arrays free of paths, so an array of constants registers no path', () => {
     expect(
       served({
