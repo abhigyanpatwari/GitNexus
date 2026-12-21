@@ -87,7 +87,9 @@ export async function captureDeferredSources(
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
   const stagingId = randomUUID().replaceAll('-', '');
-  const staging = deferredSnapshotPath(slot, stagingId);
+  // Keep staging outside the embedding-snapshot.* scan so GC/drop cannot
+  // reclaim a live capture by matching its temporary directory name.
+  const staging = path.join(slot, '.tmp-embedding-snapshot.' + stagingId);
   await fs.mkdir(staging, { mode: 0o700 });
   try {
     await writeEmbeddingJobRecord(staging, 'snapshot.json', { version: 1, generation, stagingId });
@@ -129,7 +131,20 @@ export async function captureDeferredSources(
     }
     for (const directory of directories) await syncEmbeddingJobDirectory(directory);
     await syncEmbeddingJobDirectory(staging);
-    await fs.rename(staging, snapshot);
+    try {
+      await fs.rename(staging, snapshot);
+    } catch (error) {
+      // Another capture may have published the same generation first.
+      try {
+        const owner = (await readEmbeddingJobRecord(snapshot, 'snapshot.json')) as {
+          generation: string;
+        };
+        if (owner.generation === generation) return;
+      } catch {
+        /* fall through to the original rename error */
+      }
+      throw error;
+    }
     await syncEmbeddingJobDirectory(slot);
   } finally {
     await fs.rm(staging, { recursive: true, force: true });
