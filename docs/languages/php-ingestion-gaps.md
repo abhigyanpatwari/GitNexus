@@ -51,10 +51,22 @@ Typed return annotations make the plain/deep/nullsafe chains resolve. `indexElem
 
 ## Code and regression entry points
 
+Run `npm run test:conformance:php` from a built `gitnexus/` checkout.
+
+The [Composer tests](../../gitnexus/tools/compiler-conformance/php/test/resolution/incremental-resolution-config.test.ts)
+move a PSR-4 prefix between two directories that define the same class (#4544).
+An ordinary analysis must update both the import and the method call, even if
+the manifest exceeds the size limit or an ignore rule excludes it. The index
+records a digest of the effective autoload settings. Ignored manifests stay
+outside the graph.
+
+The [first-class callable tests](../../gitnexus/tools/compiler-conformance/php/test/resolution/callable-value-flow.test.ts) follow `target(...)` through a variable
+copy and a function parameter to the eventual invocation of `$callback()`.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/php/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/php/scope-resolver.ts).
-- [php-qualified-factory-review.test.ts](../../gitnexus/test/integration/php-qualified-factory-review.test.ts).
-- [php-coverage.test.ts](../../gitnexus/test/integration/resolvers/php-coverage.test.ts).
+- [php-qualified-factory-review.test.ts](../../gitnexus/tools/compiler-conformance/php/test/resolution/php-qualified-factory-review.test.ts).
+- [php-coverage.test.ts](../../gitnexus/tools/compiler-conformance/php/test/resolution/php-coverage.test.ts).
 - [php-scope-capture-tripwire.test.ts](../../gitnexus/test/integration/php-scope-capture-tripwire.test.ts).
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) and

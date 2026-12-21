@@ -81,6 +81,11 @@ export interface Capture {
   readonly range: Range;
   /** The captured source text. */
   readonly text: string;
+  /** Provider facts attached to the declaration this capture anchors. */
+  readonly declaration?: Pick<
+    SymbolDefinition,
+    'untypedReturnKind' | 'returnType' | 'restrictedVisibility' | 'qualifiedName'
+  >;
 }
 
 /**
@@ -524,6 +529,19 @@ export interface ScopeLookup {
 export interface Callsite {
   /** Number of arguments at the call site, if available. */
   readonly arity?: number;
+  /** Explicit argument labels, independent of whether their values are spreads. */
+  readonly namedArguments?: readonly string[];
+  /** Zero-based source positions of the labels in a mixed positional/named argument list. */
+  readonly namedArgumentPositions?: readonly number[];
+  /** A callable expression outside the direct argument list binds the final parameter. */
+  readonly hasTrailingLambda?: true;
+  /** Direct array spreads must bind a variadic parameter. Non-spread calls
+   * carry no sidecar. Names and positions retain the source binding evidence. */
+  readonly spreadArguments?: {
+    readonly count: number;
+    readonly firstPositional?: number;
+    readonly names?: readonly string[];
+  };
   /** Inferred argument types at the call site, one per argument.
    *  An empty string entry means the type was not inferred. */
   readonly argumentTypes?: readonly string[];

@@ -14,10 +14,12 @@
 
 import type { ParsedFile, ReferenceSite, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
+import { stripTrailingCallSuffix } from '../../utils/template-arguments.js';
 import {
   pythonInvocationRejection,
   registerInvocationFacts,
   resolvePythonPropertyInvocation,
+  resolvePythonSubscript,
 } from './invocation.js';
 import { isValueDefinitionLabel } from '../../utils/ast-helpers.js';
 import { buildMro, c3LinearizeStrategy } from '../../scope-resolution/passes/mro.js';
@@ -28,7 +30,10 @@ import type {
 } from '../../scope-resolution/contract/scope-resolver.js';
 import {
   registerPythonKeyDefinitions,
+  INDEXED_CONTAINERS,
   pythonIndexedElement,
+  pythonStandardContainer,
+  pythonIndexedTypeName,
   pythonNamedIndexValidation,
 } from './index-declarations.js';
 import { pythonProvider } from '../python.js';
@@ -46,6 +51,7 @@ import {
 import {
   registerPythonImplicitMethodResults,
   pythonCallBindsToMember,
+  resolvePythonChainedMember,
   pythonSubtypeCallPositionalCount,
   pythonSubtypePositionalCapacity,
 } from './subtype-dispatch.js';
@@ -159,9 +165,17 @@ const pythonScopeResolver: ScopeResolver = {
 
   applyCaptureSideChannel: applyPythonCaptureSideChannel,
 
-  isSuperReceiver: (text) => /^super\s*\(/.test(text),
+  // Only the first selector in super().build().run() dispatches on the parent.
+  isSuperReceiver: (text) =>
+    text.startsWith('super') && text.endsWith(')') && stripTrailingCallSuffix(text) === 'super',
 
-  resolveReceiverMember: resolvePythonPropertyInvocation,
+  resolveReceiverMember(owner, name, site, scopes, model, excludeMember) {
+    if (site.callForm === 'index') return resolvePythonSubscript(owner, name, scopes, model);
+    return (
+      resolvePythonPropertyInvocation(owner, name, site, scopes, model) ??
+      resolvePythonChainedMember(owner, name, site, scopes, model, excludeMember)
+    );
+  },
   receiverMemberLookupCoversAllCalls: true,
 
   // A variable or field identifies storage. Its callable value needs a
@@ -196,6 +210,25 @@ const pythonScopeResolver: ScopeResolver = {
   // resolving.
   elementTypeOf: pythonIndexedElement,
   indexValidationElementType: pythonNamedIndexValidation,
+  indexedTypeName: pythonIndexedTypeName,
+  qualifiedTypeLookupSpelling(ref, scopes) {
+    // Keep the full workspace path, including the local module alias. Only
+    // an unambiguous external import can establish a standard container.
+    if (!scopes || !ref.rawName.includes('.') || !ref.declaredSpelling?.includes('[')) return;
+    return pythonStandardContainer(ref.rawName, {
+      indexes: scopes,
+      scope: ref.declaredAtScope,
+      position: ref.lookupPosition,
+    });
+  },
+  subscriptMemberName: '__getitem__',
+  // A class in another module cannot shadow a built-in by name alone.
+  // Explicit imports have already been considered by lexical lookup.
+  isGlobalNameFallbackPlausible({ site, candidate, callerParsed }) {
+    if (candidate.type !== 'Class' || site.rawQualifiedName || !INDEXED_CONTAINERS.has(site.name))
+      return true;
+    return candidate.filePath === callerParsed.filePath;
+  },
 
   // `server: AsyncServer | SyncServer` names two classes. The receiver pass
   // binds a member call on it only when both arms reach the same declaration.

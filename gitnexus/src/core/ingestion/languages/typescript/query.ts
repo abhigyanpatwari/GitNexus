@@ -52,7 +52,8 @@
 
 import Parser from 'tree-sitter';
 import { unboundCallableQuery } from './unbound-callables.js';
-import { literalPropertyKeyQuery } from './identifiers.js';
+import { methodPropertyKeyQuery } from './identifiers.js';
+import { callableFieldQuery } from './callable-fields.js';
 import { propertyAssignmentQuery } from './property-assignment-loop.js';
 import { nullTernaryQuery } from './null-ternary-query.js';
 import TS from 'tree-sitter-typescript';
@@ -118,9 +119,15 @@ const callablePairName = `[
   ]`;
 
 const methodNamePatterns = `(property_identifier) (string) (number)
-  (computed_property_name ${literalPropertyKeyQuery})`;
+  (computed_property_name ${methodPropertyKeyQuery})`;
 const returnTypePatterns = `(type_identifier) (nested_type_identifier) (generic_type)
   (array_type) (readonly_type) (union_type)`;
+
+const wrappedDeclarations = wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, {
+  name: '@declaration.name',
+  fn: ' @declaration.function',
+  definition: '',
+});
 
 export const TYPESCRIPT_SCOPE_QUERY = `
 ${unboundCallableQuery('declaration.function')}
@@ -567,7 +574,7 @@ ${unboundCallableQuery('declaration.function')}
 ;; \`fn satisfies T\`, \`((p) => ...) as FC\`, \`forwardRef((p, r) => ...) as FC\`.
 ;; The shapes of the plain and HOC-wrapped rules above under one wrapper
 ;; chain (\`TS_INITIALIZER_WRAPPERS\`), with the same anchors.
-${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@declaration.name', fn: ' @declaration.function', definition: '' })}
+${wrappedDeclarations}
 
 ;; HOC-wrapped default exports: \`export default defineEventHandler(async (e) => { ... })\`.
 ;; The emit phase rewrites @declaration.name to a file-derived name so
@@ -663,6 +670,8 @@ ${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@declarati
 
 (public_field_definition
   name: (private_property_identifier) @declaration.name) @declaration.property
+
+${callableFieldQuery('public_field_definition', 'scope')}
 
 ;; Enum members: enum Color { Red, Green = 1, Blue }.
 ;; Bare members (no value): Red, Blue — property_identifier inside enum_body.
@@ -1320,7 +1329,7 @@ ${nullTernaryQuery('typescript')}
 ;; A literal subscript names the same property as its declaration.
 (subscript_expression
   object: (_) @reference.receiver
-  index: ${literalPropertyKeyQuery} @reference.name @reference.literal-key) @reference.read.member
+  index: ${methodPropertyKeyQuery} @reference.name @reference.literal-key) @reference.read.member
 
 ;; References — value position (#2437): a function identifier assigned as an
 ;; object-literal property value (\`{ emitScopeCaptures: emitCppScopeCaptures }\`)
@@ -1458,6 +1467,34 @@ let _tsParser: Parser | null = null;
 let _tsxParser: Parser | null = null;
 let _tsQuery: Parser.Query | null = null;
 let _tsxQuery: Parser.Query | null = null;
+let compactTsQuery: Parser.Query | null = null;
+let compactTsxQuery: Parser.Query | null = null;
+const compactScopeQuery = TYPESCRIPT_SCOPE_QUERY.replace(wrappedDeclarations, '');
+const outerWrappers = [...new Set(TS_INITIALIZER_WRAPPERS.map(([outer]) => outer))];
+const callableExpressions = ['arrow_function', 'function_expression', 'generator_function'];
+const compactByRoot = new WeakMap<Parser.SyntaxNode, boolean>();
+
+/**
+ * Every omitted pattern needs a wrapped declarator value containing a callable.
+ * Leave the exact chain, HOC arguments and exclusions to the full native query.
+ * Definition and scope extraction normally share the same parsed root.
+ */
+export function canSkipWrappedCallables(root: Parser.SyntaxNode): boolean {
+  if (root.type !== 'program' || root.hasError !== false || root.hasChanges) return false;
+  const cached = compactByRoot.get(root);
+  if (cached !== undefined) return cached;
+  // Visit wrappers in source order. A negative search covers every nested
+  // initializer in that value, including declarations inside object methods.
+  let scannedUntil = 0;
+  const canSkip = !root.descendantsOfType(outerWrappers).some((value) => {
+    if (value.startIndex < scannedUntil || value.parent?.type !== 'variable_declarator')
+      return false;
+    scannedUntil = value.endIndex;
+    return value.descendantsOfType(callableExpressions).length > 0;
+  });
+  compactByRoot.set(root, canSkip);
+  return canSkip;
+}
 
 /**
  * Return the right tree-sitter parser for `filePath` (or the TS parser
@@ -1503,6 +1540,20 @@ export function getTsScopeQuery(filePath?: string): Parser.Query {
     _tsQuery = new Parser.Query(TS_GRAMMAR, TYPESCRIPT_SCOPE_QUERY);
   }
   return _tsQuery;
+}
+
+/** Once the full query exists for this grammar, no more tree scans are needed. */
+export function getTsScopeQueryForTree(filePath: string, root: Parser.SyntaxNode): Parser.Query {
+  const tsx = isTsxFile(filePath);
+  const full = tsx ? _tsxQuery : _tsQuery;
+  if (full) return full;
+  if (!canSkipWrappedCallables(root)) return getTsScopeQuery(filePath);
+  if (tsx) {
+    compactTsxQuery ??= new Parser.Query(TSX_GRAMMAR, compactScopeQuery + TSX_JSX_QUERY_SUFFIX);
+    return compactTsxQuery;
+  }
+  compactTsQuery ??= new Parser.Query(TS_GRAMMAR, compactScopeQuery);
+  return compactTsQuery;
 }
 
 /**

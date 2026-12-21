@@ -169,9 +169,8 @@ export const dartProvider = defineLanguage({
   // emit-side `ScopeResolver` lives in `dart/scope-resolver.ts`; the same
   // function references flow through both interfaces.
   emitScopeCaptures: emitDartScopeCaptures,
-  // Carries one capture-time fact past the worker boundary and the durable
-  // stores: whether a `_` parameter/local makes this file's capture depend on
-  // its package's language version (`dart/package-language-version.ts`).
+  // Keep package-version sensitivity and the calls that produce indexed
+  // receivers across worker serialization and durable cache replay.
   collectCaptureSideChannel: (filePath) => assertCloneable(collectDartCaptureSideChannel(filePath)),
   // Dart's `ownsReceivers` masks FIELD NAMES a member body rebinds, not `this`
   // (which Dart binds lexically in every closure form, so there is nothing to

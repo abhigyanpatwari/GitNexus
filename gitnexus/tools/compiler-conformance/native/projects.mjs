@@ -3,11 +3,10 @@ import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compareCodeUnits, compareReports } from '../compare.mjs';
+import { fixturesRoot } from '../fixture-projects.mjs';
 import { graphReport } from './graph.mjs';
 
-const fixtures = fileURLToPath(
-  new URL('../../../test/fixtures/compiler-conformance/', import.meta.url),
-);
+const fixtures = path.join(fixturesRoot, 'compiler-conformance');
 
 function namesOf(values, label) {
   assert.ok(
@@ -133,7 +132,7 @@ export function checkReports(project, reference, actual) {
   assert.deepEqual(locations(actual), locations(reference), label + ' call names and ranges');
 }
 
-export async function checkProjects(projects, produce) {
+export async function checkProjects(projects, produce, observe = graphReport) {
   let hits = 0;
   let edges = 0;
   const failures = [];
@@ -142,7 +141,7 @@ export async function checkProjects(projects, produce) {
   await Array.fromAsync(projects, async (project) => {
     try {
       const reference = await produce(project);
-      const actual = await graphReport(project.root, project.names);
+      const actual = await observe(project.root, project.names, project.files);
       checkReports(project, reference, actual);
       hits += reference.sites.length;
       edges += project.edges;
@@ -155,4 +154,17 @@ export async function checkProjects(projects, produce) {
     throw new AggregateError(failures, failures.length + ' conformance failures');
   assert.ok(hits > 0 && edges > 0, 'Expected both call sites and published edges');
   console.log(projects.length, 'projects,', hits, 'sites,', edges, 'edges');
+}
+
+export function verifyReportCompleteness(project, reference, duplicate = reference.sites[0]) {
+  const missing = { ...reference, sites: reference.sites.slice(1) };
+  assert.throws(() => checkReports(project, missing, missing), /compiler sites/);
+  const extra = { ...reference, sites: [...reference.sites, duplicate] };
+  assert.throws(() => checkReports(project, reference, extra), /GitNexus sites/);
+  const [edge] = reference.edges;
+  const dropped = reference.edges.filter((e) => e.from !== edge.from || e.to !== edge.to);
+  assert.throws(
+    () => checkReports(project, reference, { ...reference, edges: dropped }),
+    /Missing from .*edge/,
+  );
 }

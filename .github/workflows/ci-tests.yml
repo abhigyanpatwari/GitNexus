@@ -31,6 +31,13 @@ jobs:
           - { provider: csharp, label: C# }
           - { provider: swift, label: Swift }
           - { provider: rust, label: Rust }
+          - { provider: kotlin, label: Kotlin }
+          - { provider: dart, label: Dart }
+          - { provider: objective-c, label: Objective-C }
+          - { provider: javascript, label: JavaScript }
+          - { provider: php, label: PHP }
+          - { provider: ruby, label: Ruby }
+          - { provider: r, label: R }
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -50,10 +57,49 @@ jobs:
           go-version: '1.23'
           cache: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        if: matrix.provider == 'java'
+        if: matrix.provider == 'java' || matrix.provider == 'kotlin'
         with:
           distribution: temurin
           java-version: '21'
+      - name: Install Kotlin compiler 2.2.21
+        if: matrix.provider == 'kotlin'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --proto "=https" --fail --silent --show-error --location --retry 3 -o kotlin.zip \
+            https://github.com/JetBrains/kotlin/releases/download/v2.2.21/kotlin-compiler-2.2.21.zip
+          echo 'a623871f1cd9c938946948b70ef9170879f0758043885bbd30c32f024e511714  kotlin.zip' | sha256sum --check -
+          unzip -q kotlin.zip
+          echo "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
+      - name: Install Dart SDK 3.10.7
+        if: matrix.provider == 'dart'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --proto "=https" --fail --silent --show-error --location --retry 3 -o dart.zip \
+            https://storage.googleapis.com/dart-archive/channels/stable/release/3.10.7/sdk/dartsdk-linux-x64-release.zip
+          echo '8a4eeacf4d7690e03389d6328241bc69a1b61cb980f23d50f62ebacb5920ec74  dart.zip' | sha256sum --check -
+          unzip -q dart.zip
+          echo "$RUNNER_TEMP/dart-sdk/bin" >> "$GITHUB_PATH"
+      - name: Install Clang and libclang development files
+        if: matrix.provider == 'objective-c'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev
+          dirname "$(realpath /usr/bin/clang)" >> "$GITHUB_PATH"
+      - name: Select the installed PHP CLI
+        if: matrix.provider == 'php'
+        run: echo "PHP_BIN=$(command -v php)" >> "$GITHUB_ENV"
+      - name: Install Ruby
+        if: matrix.provider == 'ruby'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ruby
+          echo "RUBY_BIN=/usr/bin/ruby" >> "$GITHUB_ENV"
+      - name: Install Rscript
+        if: matrix.provider == 'r'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends r-base-core
+          echo "RSCRIPT_BIN=/usr/bin/Rscript" >> "$GITHUB_ENV"
       - name: Select the installed Go compiler
         if: matrix.provider == 'go'
         run: echo "GO=$(command -v go)" >> "$GITHUB_ENV"
@@ -598,7 +644,7 @@ jobs:
     env:
       GITNEXUS_REQUIRE_FTS: '1'
       # Mirrors .github/scripts/conformance-providers.cjs; a pin test keeps them equal.
-      CONFORMANCE_PROVIDERS: go java typescript python c cpp csharp swift rust
+      CONFORMANCE_PROVIDERS: go java typescript python c cpp csharp swift rust kotlin dart objective-c javascript php ruby r
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -733,6 +779,55 @@ jobs:
         with:
           name: rust-conformance-coverage
           path: ${{ runner.temp }}/rust-conformance-coverage
+      - name: Download Kotlin conformance coverage
+        id: kotlin-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: kotlin-conformance-coverage
+          path: ${{ runner.temp }}/kotlin-conformance-coverage
+      - name: Download Dart conformance coverage
+        id: dart-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: dart-conformance-coverage
+          path: ${{ runner.temp }}/dart-conformance-coverage
+      - name: Download Objective-C conformance coverage
+        id: objective-c-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: objective-c-conformance-coverage
+          path: ${{ runner.temp }}/objective-c-conformance-coverage
+      - name: Download JavaScript conformance coverage
+        id: javascript-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: javascript-conformance-coverage
+          path: ${{ runner.temp }}/javascript-conformance-coverage
+      - name: Download PHP conformance coverage
+        id: php-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: php-conformance-coverage
+          path: ${{ runner.temp }}/php-conformance-coverage
+      - name: Download Ruby conformance coverage
+        id: ruby-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: ruby-conformance-coverage
+          path: ${{ runner.temp }}/ruby-conformance-coverage
+      - name: Download R conformance coverage
+        id: r-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: r-conformance-coverage
+          path: ${{ runner.temp }}/r-conformance-coverage
       - name: Add compiler conformance to the CLI LCOV report
         id: conformance-lcov
         if: >-
@@ -745,7 +840,14 @@ jobs:
               steps.cpp-lcov-download.outcome == 'success' &&
               steps.csharp-lcov-download.outcome == 'success' &&
               steps.swift-lcov-download.outcome == 'success' &&
-              steps.rust-lcov-download.outcome == 'success' }}
+              steps.rust-lcov-download.outcome == 'success' &&
+              steps.kotlin-lcov-download.outcome == 'success' &&
+              steps.dart-lcov-download.outcome == 'success' &&
+              steps.objective-c-lcov-download.outcome == 'success' &&
+              steps.javascript-lcov-download.outcome == 'success' &&
+              steps.php-lcov-download.outcome == 'success' &&
+              steps.ruby-lcov-download.outcome == 'success' &&
+              steps.r-lcov-download.outcome == 'success' }}
         working-directory: gitnexus
         run: |
           test -s coverage/lcov.info

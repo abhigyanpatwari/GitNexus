@@ -23,6 +23,7 @@ import {
   walkNamedTree,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
+import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { splitImportStatement } from './import-decomposer.js';
 import { expandPythonScopeMatches, getPythonParser, pythonScopeQueryMatches } from './query.js';
 import {
@@ -32,6 +33,7 @@ import {
   type NotebookLineSegment,
 } from '../../ipynb-extractor.js';
 import {
+  isPythonDelegatedCall,
   synthesizeConstructorFieldTypeBindings,
   synthesizeReceiverTypeBinding,
 } from './receiver-binding.js';
@@ -51,6 +53,7 @@ import { pythonCallShapeOf } from './call-binding.js';
 import { isPythonTypeAnnotation, pythonAttributeAccessKinds } from './attribute-references.js';
 import {
   beginPythonSubtypeDispatchCapture,
+  recordPythonChainedArguments,
   recordPythonKeywordCall,
   recordPythonSimplePositionalCall,
   recordPythonSubtypeMethodShape,
@@ -96,6 +99,13 @@ const PYTHON_CALLABLE_CAPTURE_OPTIONS = {
       : undefined;
   },
 } as const;
+
+/** An unannotated override shadows the ancestor even when a bound result cannot be proven. */
+function methodDeclarationCapture(anchor: Capture, fnNode: SyntaxNode): Capture {
+  const method = { ...anchor, name: '@declaration.method' };
+  if (fnNode.childForFieldName('return_type') !== null) return method;
+  return { ...method, declaration: { ...method.declaration, untypedReturnKind: 'unknown' } };
+}
 
 export function emitPythonScopeCaptures(
   sourceText: string,
@@ -152,6 +162,7 @@ export function emitPythonScopeCaptures(
   const pythonSubscriptSelectsElement = pythonIndexOperandForFile(tree.rootNode);
   const out: CaptureMatch[] = [];
   const dependsCalleeSites = new Set<string>();
+  const resultCalls = resultProducingMembers(tree.rootNode);
 
   for (const captures of expandPythonScopeMatches(rawMatches)) {
     // Group captures by their tag name. Tree-sitter strips the leading
@@ -196,7 +207,7 @@ export function emitPythonScopeCaptures(
       continue;
     }
 
-    recordPythonSubtypeCallShape(grouped, nodeMap, filePath, subtypeLineMapper);
+    recordPythonSubtypeCallShape(grouped, nodeMap, resultCalls, filePath, subtypeLineMapper);
 
     const assignedNode = nodeMap['@declaration.variable'];
     if (assignedNode !== undefined) {
@@ -316,7 +327,7 @@ export function emitPythonScopeCaptures(
         recordInvocationDeclaration(filePath, fnNode, method, subtypeLineMapper);
         if (method) {
           delete grouped['@declaration.function'];
-          grouped['@declaration.method'] = { ...anchorCap, name: '@declaration.method' };
+          grouped['@declaration.method'] = methodDeclarationCapture(anchorCap, fnNode);
           recordPythonSubtypeMethodShape(filePath, fnNode, subtypeLineMapper);
         }
         const arity = computePythonArityMetadata(fnNode);
@@ -707,6 +718,7 @@ function remapCaptureMatch(
 function recordPythonSubtypeCallShape(
   grouped: Record<string, Capture>,
   nodeMap: Readonly<Record<string, SyntaxNode>>,
+  resultCalls: ReadonlySet<number>,
   filePath: string,
   mapLine?: (line: number) => number,
 ): void {
@@ -728,24 +740,47 @@ function recordPythonSubtypeCallShape(
   );
   recordInvocationArguments(filePath, callNode, nodeMap['@reference.name'], args, mapLine);
   if (args.some((arg) => arg.type === 'list_splat' || arg.type === 'dictionary_splat')) return;
+  const selector = callTag === '@reference.call.member' ? nodeMap['@reference.name'] : undefined;
+  if (selector && resultCalls.has(callNode.id)) {
+    recordPythonChainedArguments(filePath, selector, mapLine);
+  }
   if (args.some((arg) => arg.type === 'keyword_argument')) {
-    // Keywords stay out of the positional-only evidence; only union argument binding
-    // reads them, and only for a member call.
-    const selector = nodeMap['@reference.name'];
+    if (!selector) return;
     const shape = pythonCallShapeOf(callNode);
-    if (callTag === '@reference.call.member' && selector !== undefined && shape !== undefined) {
-      recordPythonKeywordCall(filePath, selector, shape, mapLine);
-    }
+    if (shape) recordPythonKeywordCall(filePath, selector, shape, mapLine);
     return;
   }
+  recordPythonSimplePositionalCall(filePath, callNode, args.length, mapLine, selector);
+}
 
-  recordPythonSimplePositionalCall(
-    filePath,
-    callNode,
-    args.length,
-    mapLine,
-    callTag === '@reference.call.member' ? nodeMap['@reference.name'] : undefined,
-  );
+/** A call receiver, an assigned value, or the expression in a return statement. */
+function resultExpression(context: SyntaxNode): SyntaxNode | null {
+  switch (context.type) {
+    case 'call': {
+      const callee = context.childForFieldName('function');
+      return callee?.type === 'attribute' ? callee.childForFieldName('object') : null;
+    }
+    case 'assignment':
+      return context.childForFieldName('left')?.type === 'identifier'
+        ? context.childForFieldName('right')
+        : null;
+    default:
+      return context.firstNamedChild;
+  }
+}
+
+/** Each `.parent` lookup walks from the root. Collect producer calls from their consumers
+ * once so a chain uses linear time even when it contains thousands of member calls. */
+function resultProducingMembers(root: SyntaxNode): ReadonlySet<number> {
+  const calls = new Set<number>();
+  for (const context of root.descendantsOfType(['call', 'assignment', 'return_statement'])) {
+    const value = resultExpression(context);
+    if (!value) continue;
+    const call = unwrapTransparentReceiver(value);
+    if (call.type !== 'call' || call.childForFieldName('function')?.type !== 'attribute') continue;
+    if (context.type !== 'return_statement' || isPythonDelegatedCall(call)) calls.add(call.id);
+  }
+  return calls;
 }
 
 /**

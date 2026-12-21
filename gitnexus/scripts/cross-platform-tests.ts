@@ -420,7 +420,6 @@ const WORKER_THREADS = [
   'test/unit/community-processor.test.ts',
   'test/integration/worker-pool.test.ts',
   'test/integration/worker-pool-admission.test.ts',
-  'test/integration/class-expression-owners.test.ts',
   'test/integration/parse-impl-quarantine-cache-skip.test.ts',
   // Fetch-wrapper facts and their resolution through workers and both stores.
   'test/integration/resolvers/fetch-wrapper-persistence.test.ts',
@@ -447,8 +446,6 @@ const FILESYSTEM = [
   'test/unit/storage-resolver.test.ts',
   // Dart package metadata is captured during the shared scan on every platform.
   'test/unit/dart-package-imports.test.ts',
-  // Verify the same capture is reused by native parsing and scope resolution.
-  'test/integration/resolvers/dart.test.ts',
   // Cargo membership uses path normalization, descriptor validation, symlinks,
   // and Rust native parsing (including long Windows source strings).
   'test/unit/scope-resolution/rust-cargo-targets.test.ts',

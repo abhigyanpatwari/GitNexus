@@ -22,6 +22,7 @@
 
 import fs from 'fs/promises';
 import path from 'path';
+import { Minimatch } from 'minimatch';
 
 import { isHardcodedIgnoredDirectoryAtPath } from '../../../../config/ignore-service.js';
 import { compareCodeUnits } from '../../../../lib/utils.js';
@@ -87,6 +88,12 @@ interface ConfigReads {
 }
 
 const nearestByIndex = new WeakMap<TsconfigIndex, Map<string, TsconfigScope>>();
+/** Per index: each solution-style scope and the scopes it references, in declaration order. */
+const solutionMembersByIndex = new WeakMap<
+  TsconfigIndex,
+  ReadonlyMap<TsconfigScope, readonly TsconfigScope[]>
+>();
+const selectionByScope = new WeakMap<TsconfigScope, (file: string) => boolean>();
 
 const SCAN_MAX_DIRS = 20_000;
 const SCAN_MAX_DEPTH = 24;
@@ -125,18 +132,118 @@ export function tsconfigFor(index: TsconfigIndex | null, filePath: string): Tsco
   return nearest.get('') ?? null;
 }
 
+/**
+ * The config whose module options apply to `filePath`: {@link tsconfigFor},
+ * except that a solution-style config defers to the projects it references.
+ *
+ * A solution-style `tsconfig.json` (`"files": []` plus `references`, the
+ * Vite/Angular default) owns no files; tsserver opens a file in the referenced
+ * project that includes it. When the referenced projects sit in the solution's
+ * own directory, the nearest-config rule would otherwise hand every file to the
+ * solution, which declares no `baseUrl` or `paths`. Several including projects
+ * must agree on the options the caller reads (`agree`, e.g.
+ * {@link sameResolutionOptions}); when they do not, the solution stays in
+ * charge, as it does when no referenced project includes the file.
+ */
+export function projectTsconfigFor(
+  index: TsconfigIndex | null,
+  filePath: string,
+  agree: (a: TsconfigScope, b: TsconfigScope) => boolean,
+): TsconfigScope | null {
+  const scope = tsconfigFor(index, filePath);
+  const members = scope && index ? solutionMembersByIndex.get(index)?.get(scope) : undefined;
+  if (!members) return scope;
+  const including = members.filter((member) => selectionOf(member)(filePath));
+  if (including.length === 0) return scope;
+  const [first, ...rest] = including;
+  return rest.every((other) => agree(first, other)) ? first : scope;
+}
+
+function selectionOf(scope: TsconfigScope): (file: string) => boolean {
+  let selected = selectionByScope.get(scope);
+  if (!selected) {
+    selected = fileSelection(scope);
+    selectionByScope.set(scope, selected);
+  }
+  return selected;
+}
+
+/** Whether two projects resolve a bare specifier alike: same `baseUrl` and `paths`, in order. */
+export function sameResolutionOptions(a: TsconfigScope, b: TsconfigScope): boolean {
+  return (
+    a.baseUrl === b.baseUrl &&
+    a.paths.length === b.paths.length &&
+    a.paths.every(
+      (mapping, i) =>
+        mapping.pattern === b.paths[i].pattern &&
+        mapping.targets.length === b.paths[i].targets.length &&
+        mapping.targets.every((target, j) => target === b.paths[i].targets[j]),
+    )
+  );
+}
+
+/** Whether two projects compile a file to the same `module` kind. */
+export function sameModuleKind(a: TsconfigScope, b: TsconfigScope): boolean {
+  return a.module === b.module;
+}
+
+/** Whether a repo-relative path is one of the files a config's `files`/`include`/`exclude` select. */
+export function fileSelection(scope: TsconfigScope) {
+  const descendants = (dir: string) => (dir ? `${dir}/**/*` : '**/*');
+  const compile = (pattern: string, exclude: boolean) => {
+    // TypeScript treats brackets, braces and parentheses literally. Only *, ** and ? are wildcards.
+    // Only a final segment with no dots or wildcards implies a directory.
+    // Like tsc, treat src/v1.0 literally. Use src/v1.0/**/* for its descendants.
+    const tail = pattern.slice(pattern.lastIndexOf('/') + 1);
+    const glob = /[.*?]/.test(tail) ? pattern : descendants(pattern);
+    return new Minimatch(glob.replace(/[[\]\\]/g, String.raw`\$&`), {
+      nobrace: true,
+      noext: true,
+      nonegate: true,
+      nocomment: true,
+      platform: 'linux',
+      nocase: process.platform === 'win32',
+      dot: exclude,
+    });
+  };
+  const files = new Set(scope.files);
+  // The default is recursive even when the project directory contains a dot.
+  const patterns = scope.include ?? (scope.files ? [] : [descendants(scope.dir)]);
+  const include = patterns.map((p) => compile(p, false));
+  const exclude = scope.exclude?.map((p) => compile(p, true)) ?? [];
+  return (file: string) => {
+    if (files.has(file)) return true;
+    if (!include.some((pattern) => pattern.match(file))) return false;
+    // An exclude matching a directory also excludes every descendant.
+    for (
+      let part = file;
+      part && exclude.length;
+      part = part.slice(0, Math.max(0, part.lastIndexOf('/')))
+    ) {
+      if (exclude.some((pattern) => pattern.match(part))) return false;
+    }
+    return true;
+  };
+}
+
 // Read lazily: a project can append previously unseen references to this same set.
 async function* readProjectConfigs(paths: ReadonlySet<string>, reads: ConfigReads) {
   for (const absPath of paths)
     yield readCompilerOptions(absPath, 0, reads).then((options) => ({ absPath, options }));
 }
 
-function repoRelativeFileSelection(repoRoot: string, options: ResolvedOptions) {
-  const selection: Pick<ResolvedOptions, 'files' | 'include' | 'exclude'> = {};
+function repoRelativeFileSelection(
+  repoRoot: string,
+  { outDir, declarationDir, ...options }: ResolvedOptions,
+) {
+  // Apply implicit exclusions only after merging the entire extends chain.
+  // An explicit exclude, even [], replaces them. Explicit files still win.
+  const outputs = [outDir, declarationDir].filter((dir) => dir !== undefined);
+  if (outputs.length) options.exclude ??= outputs;
   for (const key of ['files', 'include', 'exclude'] as const) {
-    if (options[key]) selection[key] = options[key].map((entry) => repoRelative(repoRoot, entry));
+    if (options[key]) options[key] = options[key].map((entry) => repoRelative(repoRoot, entry));
   }
-  return selection;
+  return options;
 }
 
 /** Load every tsconfig in the repo, resolving `extends` chains. */
@@ -164,8 +271,10 @@ export async function loadTsconfigIndex(repoRoot: string): Promise<TsconfigIndex
     // package lookups — silently inherited the repo root's aliases instead.
     // An empty scope is the accurate answer for such a file, and only a scope
     // can express it.
-    const selection = repoRelativeFileSelection(repoRoot, options);
-    const { references: declared = [], ...compilerOptions } = options;
+    const { references: declared = [], ...compilerOptions } = repoRelativeFileSelection(
+      repoRoot,
+      options,
+    );
     const targets = declared.filter((target) => {
       const relative = path.relative(repoRoot, target);
       return (
@@ -180,7 +289,6 @@ export async function loadTsconfigIndex(repoRoot: string): Promise<TsconfigIndex
     ranked.push({
       scope: {
         ...compilerOptions,
-        ...selection,
         dir: repoRelative(repoRoot, path.dirname(absPath)),
         baseUrl,
         paths,
@@ -207,11 +315,48 @@ export async function loadTsconfigIndex(repoRoot: string): Promise<TsconfigIndex
   const standalone = ranked.filter(
     (entry) => !programs.has(entry.path) && !reads.extended.has(entry.path),
   );
-  return {
+  const index: TsconfigIndex = {
     configFiles: repoFiles(await rootsOf(repoRoot), [...pathsToRead, ...reads.tried]),
     scopes,
     programs: ranked.filter((entry) => programs.has(entry.path)).map((entry) => entry.scope),
     standalonePrograms: standalone.map((entry) => entry.scope),
+  };
+  registerSolutionProjects(index, ranked, references);
+  return index;
+}
+
+/** An empty solution delegates selection to its referenced projects. */
+function registerSolutionProjects(
+  index: TsconfigIndex,
+  ranked: readonly { path: string; scope: TsconfigScope }[],
+  references: ReadonlyMap<string, readonly string[]>,
+): void {
+  const scopeByPath = new Map(ranked.map((entry) => [entry.path, entry.scope]));
+  const solutionMembers = new Map<TsconfigScope, readonly TsconfigScope[]>();
+  for (const entry of ranked) {
+    const { files, include } = entry.scope;
+    // Omitting both selects **/*. An explicit empty list disables that default.
+    if ((!files && !include) || files?.length || include?.length) continue;
+    const members = (references.get(entry.path) ?? []).flatMap((target) => {
+      const member = scopeByPath.get(target);
+      return member && member !== entry.scope ? [member] : [];
+    });
+    if (members.length > 0) solutionMembers.set(entry.scope, members);
+  }
+  if (solutionMembers.size > 0) solutionMembersByIndex.set(index, solutionMembers);
+}
+
+/** Keep solution membership and program precedence without serializing full
+ * copies of every referenced scope. Positions follow the resolver's own order. */
+export function tsconfigResolutionSettings(index: TsconfigIndex) {
+  const positions = new Map(index.scopes.map((scope, position) => [scope, position]));
+  const positionOf = (scope: TsconfigScope) => positions.get(scope);
+  const solutions = solutionMembersByIndex.get(index);
+  return {
+    scopes: index.scopes,
+    programs: index.programs?.map(positionOf),
+    standalone: index.standalonePrograms?.map(positionOf),
+    references: index.scopes.map((scope) => solutions?.get(scope)?.map(positionOf)),
   };
 }
 
@@ -234,6 +379,8 @@ interface ResolvedOptions {
   noResolve?: boolean;
   references?: string[];
   baseUrl?: string;
+  outDir?: string;
+  declarationDir?: string;
   paths?: TsPathMapping[];
   moduleDetection?: string;
   module?: string;
@@ -300,8 +447,8 @@ async function readCompilerOptions(
     for (const key of ['moduleDetection', 'module', 'moduleResolution', 'jsx'] as const) {
       if (typeof opts[key] === 'string') own[key] = opts[key].toLowerCase();
     }
-    if (typeof opts.baseUrl === 'string') {
-      own.baseUrl = path.resolve(dir, opts.baseUrl);
+    for (const key of ['baseUrl', 'outDir', 'declarationDir'] as const) {
+      if (typeof opts[key] === 'string') own[key] = path.resolve(dir, opts[key]);
     }
     if (opts.paths !== null && typeof opts.paths === 'object' && !Array.isArray(opts.paths)) {
       // tsc resolves `paths` targets against the effective `baseUrl` — this

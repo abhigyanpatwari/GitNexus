@@ -106,8 +106,22 @@ it.each([
     ['gitnexus/src/core/group/extractors/grpc-extractor.ts'],
     ['quality', 'cli', 'conformance', 'abi'],
   ],
-  [['gitnexus/test/fixtures/javascript/example.js'], ['quality', 'cli']],
-  [['gitnexus/test/fixtures/lang-resolution/ruby-calls/app.rb'], ['quality', 'cli']],
+  [['gitnexus/test/fixtures/javascript/example.js'], ['quality', 'cli', 'conformance']],
+  [['gitnexus/test/fixtures/lang-resolution/js-calls/main.js'], ['quality', 'cli', 'conformance']],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/php-calls/main.php'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [['gitnexus/test/fixtures/lang-resolution/ruby-calls/app.rb'], ['quality', 'cli', 'conformance']],
+  [
+    ['gitnexus/test/fixtures/cross-file-binding/rb-consumer-before-provider/a_consumer.rb'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/r-packages/pkgA/NAMESPACE'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [['gitnexus/test/fixtures/lang-resolution/other-calls/main.txt'], ['quality', 'cli']],
   [
     ['gitnexus/test/fixtures/cross-file-binding/rs-cross-file/src/lib.rs'],
     ['quality', 'cli', 'conformance'],
@@ -125,7 +139,15 @@ it.each([
     ['quality', 'cli', 'conformance'],
   ],
   [
+    ['gitnexus/test/fixtures/lang-resolution/member-call-producer/src/consumer.js'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
     ['gitnexus/test/fixtures/lang-resolution/nuxt-auto-imports/app.ts'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/parameter-producer/src/nested-block.js'],
     ['quality', 'cli', 'conformance'],
   ],
   [

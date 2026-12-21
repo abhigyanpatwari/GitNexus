@@ -85,6 +85,49 @@ describe('durable graph publication', () => {
     ]);
   });
 
+  it('binds process coverage to the generation that publication prepares', async () => {
+    const { root, stage } = await fixture();
+    const generation = 'a'.repeat(32);
+    const truncation = {
+      truncated: false,
+      entryPointCandidatesDropped: 0,
+      entryPointsUnexplored: 0,
+      walksCutByBudget: 0,
+      tracesDepthCapped: 0,
+      calleesDropped: 0,
+      processesDropped: 0,
+    };
+    const effectiveLimits = {
+      maxProcesses: 20,
+      maxProcessBranching: 4,
+      maxProcessTraceDepth: 10,
+      maxEntryPointCandidates: 200,
+      maxProcessTraces: 40,
+    };
+    const withCoverage: RepoMeta = {
+      ...metadata,
+      processGraphGeneration: { version: 1, id: generation },
+      processDetection: {
+        maxProcesses: null,
+        maxProcessBranching: 4,
+        maxProcessTraceDepth: 10,
+        maxEntryPointCandidates: 200,
+        coverage: { version: 1, generation, truncation, effectiveLimits },
+      },
+    };
+
+    const receipt = await prepareAnalysisPublication(root, stage, withCoverage, content);
+    const prepared = JSON.parse(
+      await fs.readFile(path.join(root, receipt.metadataFile), 'utf8'),
+    ) as RepoMeta;
+
+    expect(prepared.graphGeneration?.id).toBe(receipt.id);
+    expect(prepared.processGraphGeneration?.id).toBe(receipt.id);
+    expect(prepared.processDetection?.coverage?.generation).toBe(receipt.id);
+    expect(prepared.processDetection?.coverage?.truncation).toEqual(truncation);
+    expect(prepared.processDetection?.coverage?.effectiveLimits).toEqual(effectiveLimits);
+  });
+
   it('bounds superseded graph generations across repeated staged publications', async () => {
     const { root, actions } = await fixture();
     for (let i = 0; i < 5; i++) {

@@ -179,6 +179,8 @@ const rubyResolveContainerTypeOwner = (
 export const rubyProvider = defineLanguage({
   rename: rubyRenameProvider,
   id: SupportedLanguages.Ruby,
+  isResolutionConfigFile: (file) =>
+    file.endsWith('.gemspec') || /(?:^|[\\/])Gemfile(?:\.lock)?$/.test(file),
   extensions: ['.rb', '.rake', '.gemspec'],
   entryPointPatterns: [/^call$/, /^perform$/, /^execute$/],
   astFrameworkPatterns: [

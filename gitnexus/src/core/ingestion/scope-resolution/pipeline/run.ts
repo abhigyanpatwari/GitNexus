@@ -106,6 +106,7 @@ import {
   emitPropertyDispatchCalls,
   MAX_PROPERTY_DISPATCH_FANOUT,
 } from '../passes/property-dispatch.js';
+import { propertyDispatchBudget } from '../property-dispatch-budget.js';
 import { emitReferencesViaLookup } from '../graph-bridge/references-to-edges.js';
 import {
   buildPropertyNameIndex,
@@ -980,11 +981,12 @@ interface RunScopeResolutionStats {
   readonly referenceEdgesEmitted: number;
   readonly referenceSkipped: number;
   /**
-   * Property-dispatch keys dropped for exceeding the fan-out cap. Non-zero
-   * means member calls through those keys got NO synthesized CALLS — the
-   * #2437 false-safe gap for exactly those keys (names are in the warn log).
+   * Distinct property keys that exceeded the fan-out cap or per-key budget.
+   * Registrations alone can exceed the cap even if no call is eligible.
    */
   readonly propertyDispatchSkippedKeys: number;
+  /** Candidate call-target pairs omitted at eligible sites by either limit (#2437). */
+  readonly propertyDispatchSkippedEdgePairs: number;
   /** Cross-file value references resolved through finalized import bindings. */
   readonly importedValueRefEdges: number;
   /**
@@ -1229,6 +1231,7 @@ export function runScopeResolution(
       referenceEdgesEmitted: 0,
       referenceSkipped: 0,
       propertyDispatchSkippedKeys: 0,
+      propertyDispatchSkippedEdgePairs: 0,
       importedValueRefEdges: 0,
       uniqueNamePropertyEdges: 0,
       uniqueNamePropertyAmbiguous: 0,
@@ -1267,6 +1270,7 @@ export function runScopeResolution(
       referenceEdgesEmitted: 0,
       referenceSkipped: 0,
       propertyDispatchSkippedKeys: 0,
+      propertyDispatchSkippedEdgePairs: 0,
       importedValueRefEdges: 0,
       uniqueNamePropertyEdges: 0,
       uniqueNamePropertyAmbiguous: 0,
@@ -1527,13 +1531,11 @@ export function runScopeResolution(
 
   // Replace the empty MethodDispatchIndex that finalizeScopeModel
   // builds by design with the populated one derived from the
-  // language's MRO, and install the provider's namespace exports. Spread
-  // produces a fresh `ScopeResolutionIndexes` instead of mutating the
-  // finalized result through an `as` cast — every member is written here,
-  // once, and downstream passes get an object whose readonly guarantees
-  // match the type system.
+  // language's MRO, and install the provider's namespace exports. The
+  // run owns this copy. Keep its identity stable after providers attach
+  // facts keyed by the index, even when they add dependent references.
   const sourceResolverForFile = input.sourceResolverForFile;
-  let indexes: ScopeResolutionIndexes = {
+  const indexes = {
     ...finalized,
     namespaceReceiverPaths: provider.namespaceReceiverPaths,
     // Keep all files available through lexical and import bindings. Name-only
@@ -1549,7 +1551,7 @@ export function runScopeResolution(
     ...(workspaceIndex.namespaceExportsByFile === undefined
       ? {}
       : { namespaceExportsByFile: workspaceIndex.namespaceExportsByFile }),
-  };
+  } satisfies ScopeResolutionIndexes;
 
   // Complete implicit namespace visibility and refine provider-owned type facts
   // before return propagation. New bindings use bindingAugmentations; existing
@@ -1580,7 +1582,7 @@ export function runScopeResolution(
       for (const site of referenceSites)
         if (!referenceBindings.has(site)) referenceBindings.set(site, unresolvedBinding());
     }
-    indexes = { ...indexes, referenceSites: parsedFiles.flatMap((file) => file.referenceSites) };
+    indexes.referenceSites = parsedFiles.flatMap((file) => file.referenceSites);
   }
 
   const hasHeritageBindings = input.heritageSubstitutions?.hasBindings;
@@ -1917,6 +1919,15 @@ export function runScopeResolution(
   }
 
   probeEmit('locals-end', `localValues=${functionLocalValueDefIds.size}`);
+  // Preserve the full call span before edge deduplication. Nested calls can
+  // share their start, and a collapsed edge has no position at all.
+  const resolvedCallSites =
+    !callableFlowOnly &&
+    indexes.referenceSites.some(
+      (site) => site.kind === 'value-ref' && site.propertyKey !== undefined,
+    )
+      ? new Set<string>()
+      : undefined;
   // ── Out-of-core scope seal boundary ─────────────────────────────────────
   // Drop resident scope payloads only after all emitters can read their shards.
   let emitParsedFiles: readonly ParsedFile[] = parsedFiles;
@@ -2007,6 +2018,7 @@ export function runScopeResolution(
         {
           recordResolutionOutcome,
           recordSourceBinding,
+          resolvedCallSites,
           selectedCalls,
           onSelectedCall,
           onInferredArgument,
@@ -2084,6 +2096,9 @@ export function runScopeResolution(
           constructorCallTargetsClass: provider.constructorCallTargetsClass === true,
           markConstructionSites: provider.markConstructionSites === true,
           bareCallConstructs: provider.constructionSyntax?.bare === true,
+          crossFileFunctionArity: provider.checkCrossFileFunctionArity
+            ? provider.arityCompatibility
+            : undefined,
           isFileLocalDef: provider.isFileLocalDef,
           isBuiltInName: provider.languageProvider.isBuiltInName,
           freeCallsRequireInstanceOwnership: provider.freeCallsRequireInstanceOwnership === true,
@@ -2092,6 +2107,7 @@ export function runScopeResolution(
           isNamespaceMemberVisible: provider.isNamespaceMemberVisible,
           resolveAdlCandidates: provider.resolveAdlCandidates,
           resolveOrdinaryCallables: provider.resolveOrdinaryCallables,
+          collapseCallableRedeclarations: provider.collapseCallableRedeclarations,
           resolveQualifiedFreeCall: provider.resolveQualifiedFreeCall,
           qualifiedFreeCallOutranksNameClaim: provider.qualifiedFreeCallOutranksNameClaim,
           resolveUnqualifiedCall: provider.resolveUnqualifiedCall,
@@ -2101,6 +2117,7 @@ export function runScopeResolution(
           conversionRankFn: provider.conversionRankFn,
           conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
           constraintCompatibility: provider.constraintCompatibility,
+          selectMostConstrained: provider.selectMostConstrained,
           recordResolutionOutcome,
           recordSourceBinding,
           calleeIdSink: calleeIdAccumulator,
@@ -2143,6 +2160,7 @@ export function runScopeResolution(
         calleeIdSink: calleeIdAccumulator,
         recordSourceBinding,
         recordResolutionOutcome: selectedCalls === undefined ? undefined : recordResolutionOutcome,
+        resolvedCallSites,
         selectedCalls,
         onSelectedCall,
         onInferredArgument,
@@ -2238,7 +2256,7 @@ export function runScopeResolution(
         // both correctly emit. See the build site above for why the earlier
         // allowlist could not be made safe this way.
         functionLocalValueDefIds,
-        { markConstructionSites: provider.markConstructionSites === true },
+        { markConstructionSites: provider.markConstructionSites === true, resolvedCallSites },
       );
   // Last-resort property resolution by workspace-unique name (A1/A5). Runs
   // after every precise pass and only sees what they left behind, so a
@@ -2332,8 +2350,7 @@ export function runScopeResolution(
   // functions registered under the same property key. This runs after the
   // ordinary precise passes but before callable-value-flow: property-dispatched
   // wrapper calls must populate the callee accumulator before actual→formal
-  // propagation. `graph.addRelationship` remains first-write-wins, so precise
-  // edges already emitted for a site retain ownership.
+  // propagation. Only sites without a callable target need this fallback.
   const handledPropertyCalls = new Set<string>();
   const recordHandledPropertyCall = deferredIndirectSites.size
     ? (filePath: string, site: ReferenceSite) => {
@@ -2347,6 +2364,7 @@ export function runScopeResolution(
         callsEmitted: 0,
         skippedKeys: 0,
         skippedKeyNames: [] as readonly string[],
+        skippedEdgePairs: 0,
       }
     : emitPropertyDispatchCalls(
         graph,
@@ -2360,6 +2378,7 @@ export function runScopeResolution(
         // resolves when CALLED and declines when REGISTERED.
         provider.namespaceExportsIncludeImportedNames === true,
         {
+          resolvedCallSites,
           receiverPaths: provider.namespaceReceiverPaths,
           bindingIdentity: provider.namespaceBindingIdentity,
           skipEnclosingClasses: provider.namespaceSkipsEnclosingClasses,
@@ -2375,17 +2394,20 @@ export function runScopeResolution(
         recordHandledPropertyCall,
       );
   if (propertyDispatch.skippedKeys > 0) {
-    // Never drop dispatch coverage silently: a hook table larger than the
-    // fan-out cap means member calls through those keys get no synthesized
-    // CALLS — the #2437 false-safe gap reappears for exactly those keys.
+    // A registration set can exceed the cap even when nobody calls the key.
+    // Only a dropped candidate pair means dispatch coverage was lost (#2437).
     logger.warn(
       {
         lang: provider.language,
         skippedKeys: propertyDispatch.skippedKeys,
         skippedKeyNames: propertyDispatch.skippedKeyNames,
+        skippedEdgePairs: propertyDispatch.skippedEdgePairs,
         fanoutCap: MAX_PROPERTY_DISPATCH_FANOUT,
+        edgeBudget: propertyDispatchBudget() ?? undefined,
       },
-      'property-dispatch: keys over the fan-out cap were dropped (no CALLS synthesized for them)',
+      propertyDispatch.skippedEdgePairs > 0
+        ? 'property-dispatch: omitted candidate calls over the fan-out or per-key limit'
+        : 'property-dispatch: registrations exceeded the fan-out limit without eligible calls',
     );
   }
   probeEmit('property-dispatch-end');
@@ -2967,6 +2989,7 @@ export function runScopeResolution(
       propertyDispatch.callsEmitted,
     referenceSkipped: skipped,
     propertyDispatchSkippedKeys: propertyDispatch.skippedKeys,
+    propertyDispatchSkippedEdgePairs: propertyDispatch.skippedEdgePairs,
     importedValueRefEdges: importedValueRefs.emitted,
     uniqueNamePropertyEdges: uniqueNameProperties.emitted,
     uniqueNamePropertyAmbiguous: uniqueNameProperties.ambiguous,

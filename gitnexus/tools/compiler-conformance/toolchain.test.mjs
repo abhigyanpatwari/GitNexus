@@ -12,7 +12,13 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { compilerPath } from './toolchain.mjs';
+import { compilerPath, compilerVersion } from './toolchain.mjs';
+
+test('returns version output intact for provider-specific formatting', () => {
+  const version = compilerVersion(process.execPath);
+  assert.equal(version.trimEnd(), process.version);
+  assert.ok(version.endsWith('\n'));
+});
 
 function install(t, ...names) {
   const root = mkdtempSync(join(tmpdir(), 'conformance-driver-'));
@@ -43,46 +49,70 @@ test('uses only the JDK selected by JAVA_HOME', (t) => {
   assert.throws(() => compilerPath('java', { JAVA_HOME: bin, PATH: bin }), /Invalid/);
 });
 
-test('selects CPython by absolute path or name and treats a blank override as absent', (t) => {
-  const suffix = process.platform === 'win32' ? '.exe' : '';
-  const { bin } = install(t, 'python3' + suffix, 'python3.13' + suffix);
-  for (const value of [undefined, '', '  ']) {
-    assert.equal(
-      compilerPath('python', { PATH: bin, PYTHON_BIN: value }),
-      join(bin, 'python3' + suffix),
-    );
+test('selects Kotlin and Dart independently from an external toolchain directory', (t) => {
+  for (const [driver, windows] of [
+    ['kotlinc', 'kotlinc.bat'],
+    ['dart', 'dart.exe'],
+  ]) {
+    const name = process.platform === 'win32' ? windows : driver;
+    const { bin } = install(t, name);
+    assert.equal(compilerPath(driver, { PATH: bin }), join(bin, name));
+    assert.throws(() => compilerPath(driver, { PATH: '.' }), /No executable/);
   }
-  const selected = join(bin, 'python3.13' + suffix);
-  assert.equal(compilerPath('python', { PYTHON_BIN: 'python3.13', PATH: bin }), selected);
-  assert.equal(compilerPath('python', { PYTHON_BIN: selected }), selected);
 });
 
-test('honors the Go binary override and uses the selected PATH when it is blank', (t) => {
+for (const [runtime, binary, variable, alternative] of [
+  ['ruby', 'ruby', 'RUBY_BIN', 'ruby-custom'],
+  ['r', 'Rscript', 'RSCRIPT_BIN', 'Rscript-custom'],
+  ['php', 'php', 'PHP_BIN', 'php8.3'],
+  ['python', 'python3', 'PYTHON_BIN', 'python3.13'],
+  ['go', 'go', 'GO', 'go1.23'],
+  ['rustc', 'rustc', 'RUSTC_BIN', 'rustc-nightly'],
+  ['cargo', 'cargo', 'CARGO', 'cargo-custom'],
+]) {
+  test(`selects ${binary} or an external ${variable} by name or absolute path`, (t) => {
+    const suffix = process.platform === 'win32' ? '.exe' : '';
+    const { bin } = install(t, binary + suffix, alternative + suffix);
+    const selected = join(bin, alternative + suffix);
+    for (const value of [undefined, '', '  ']) {
+      assert.equal(
+        compilerPath(runtime, { PATH: bin, [variable]: value }),
+        join(bin, binary + suffix),
+      );
+    }
+    assert.equal(compilerPath(runtime, { PATH: bin, [variable]: alternative }), selected);
+    assert.equal(compilerPath(runtime, { [variable]: selected }), selected);
+    assert.throws(() => compilerPath(runtime, { PATH: '' }), /No executable/);
+    assert.throws(() => compilerPath(runtime, { PATH: bin, [variable]: './' + binary }), /Invalid/);
+    assert.throws(
+      () => compilerPath(runtime, { PATH: bin, [variable]: 'missing' }),
+      /No executable/,
+    );
+  });
+}
+
+test('keeps explicit SDK paths distinct from command-name overrides', (t) => {
   const suffix = process.platform === 'win32' ? '.exe' : '';
-  const { bin } = install(t, 'go' + suffix, 'go1.23' + suffix);
-  const selected = join(bin, 'go1.23' + suffix);
-  assert.equal(compilerPath('go', { PATH: bin, GO: '  ' }), join(bin, 'go' + suffix));
-  assert.equal(compilerPath('go', { PATH: bin, GO: 'go1.23' }), selected);
-  assert.equal(compilerPath('go', { GO: selected }), selected);
+  for (const [tool, variable] of [
+    ['dotnet', 'GITNEXUS_CONFORMANCE_DOTNET'],
+    ['swiftc', 'GITNEXUS_CONFORMANCE_SWIFTC'],
+  ]) {
+    const name = tool + suffix;
+    const { bin } = install(t, name, 'other' + suffix);
+    const executable = join(bin, name);
+    assert.equal(compilerPath(tool, { PATH: bin }), executable);
+    assert.equal(compilerPath(tool, { [variable]: executable }), executable);
+    for (const invalid of ['', name, join(bin, 'other' + suffix)]) {
+      assert.throws(() => compilerPath(tool, { PATH: bin, [variable]: invalid }), /Invalid/);
+    }
+  }
 });
 
-test('selects Cargo from the external toolchain and respects CARGO', (t) => {
-  const name = process.platform === 'win32' ? 'cargo.exe' : 'cargo';
-  const { bin } = install(t, name);
-  const cargo = join(bin, name);
-  assert.equal(compilerPath('cargo', { PATH: bin }), cargo);
-  assert.equal(compilerPath('cargo', { CARGO: cargo }), cargo);
-  assert.throws(() => compilerPath('cargo', { CARGO: './cargo', PATH: bin }), /Invalid/);
-});
-
-test('selects rustc from PATH or RUSTC_BIN without looking up other drivers', (t) => {
-  const suffix = process.platform === 'win32' ? '.exe' : '';
-  const { bin } = install(t, 'rustc' + suffix, 'rustc-nightly' + suffix);
-  const pinned = join(bin, 'rustc-nightly' + suffix);
-  assert.equal(compilerPath('rustc', { PATH: bin, RUSTC_BIN: ' ' }), join(bin, 'rustc' + suffix));
-  assert.equal(compilerPath('rustc', { PATH: bin, RUSTC_BIN: 'rustc-nightly' }), pinned);
-  assert.equal(compilerPath('rustc', { RUSTC_BIN: pinned }), pinned);
-  assert.throws(() => compilerPath('rustc', { PATH: bin, RUSTC_BIN: './rustc' }), /Invalid/);
+test('fails closed for unknown drivers even when a matching file exists', (t) => {
+  const { bin } = install(t, 'unknown', 'constructor', 'toString');
+  for (const name of ['unknown', 'constructor', 'toString', '__proto__']) {
+    assert.throws(() => compilerPath(name, { PATH: bin }), /Unsupported/);
+  }
 });
 
 test(

@@ -47,6 +47,7 @@ import { collectEsmExportEvidence, addEsmExportMarkerCaptures } from '../../ts-j
 import { splitImportStatement } from '../typescript/import-decomposer.js';
 import { getJsParser, getJsScopeQuery, jsCachedTreeMatchesGrammar } from './query.js';
 import { computeTsArityMetadata } from '../typescript/arity-metadata.js';
+import { closureFieldInitializer } from '../typescript/callable-fields.js';
 import { synthesizeTsReceiverBinding } from '../typescript/receiver-binding.js';
 import {
   JS_IDENT_PART,
@@ -62,7 +63,8 @@ import {
 } from '../typescript/param-destructuring.js';
 import {
   canonicalTypeScriptName,
-  literalMethodName,
+  methodPropertyName,
+  isArrayElementIndex,
   numericLiteralValue,
 } from '../typescript/identifiers.js';
 import { jsDocArrayTypeCaptures } from './jsdoc-arrays.js';
@@ -74,6 +76,7 @@ import {
   isStaticClassFieldBinding,
   synthesizeForOfMapTupleBindings,
   capturePropertyOwner,
+  captureTsJsMethodReturn,
 } from '../typescript/captures.js';
 import { reducesToContainedType } from '../typescript/interpret.js';
 
@@ -112,10 +115,10 @@ import {
  * Only an integral Number literal below the maximum array length proves an
  * index. A fraction, an overflowing literal or the length limit is a named property.
  */
-function jsSubscriptSelectsElement(subscript: SyntaxNode): boolean {
+export function jsSubscriptSelectsElement(subscript: SyntaxNode): boolean {
   const key = subscript.childForFieldName('index');
   const value = key?.type === 'number' ? numericLiteralValue(key.text) : undefined;
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 0xffffffff;
+  return isArrayElementIndex(value);
 }
 
 /** JS function-like node types that may carry a synthesized `this` binding.
@@ -553,6 +556,105 @@ function parseJsDocType(text: string): string | null {
   return m ? m[1].trim() : null;
 }
 
+interface JsDocHeritageEntry {
+  readonly heritageKind: 'EXTENDS' | 'IMPLEMENTS';
+  /** Emitted as `@reference.name` (qualified `ns.Base` when present, matching TS). */
+  readonly emitName: string;
+  readonly typeArguments: string;
+}
+
+const JSDOC_IDENT_PATH_RE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
+const JSDOC_GENERIC_ARGS_RE = /^<[\w$.,<>\s]*>$/;
+const UNBRACED_STOP_TRAILING = new Set(['|', '&', '(', '.', '[', '>', '<']);
+
+function parseSingleJsDocHeritageType(
+  raw: string,
+  heritageKind: 'EXTENDS' | 'IMPLEMENTS',
+): JsDocHeritageEntry | null {
+  const trimmed = raw.trim();
+  if (trimmed === '' || trimmed.length > JSDOC_TYPE_MAX_LENGTH) return null;
+
+  const lt = trimmed.indexOf('<');
+  const fullPath = lt === -1 ? trimmed : trimmed.slice(0, lt).trim();
+  const typeArguments = lt === -1 ? '' : trimmed.slice(lt).trim();
+  if (!JSDOC_IDENT_PATH_RE.test(fullPath)) return null;
+  if (
+    typeArguments !== '' &&
+    (!JSDOC_GENERIC_ARGS_RE.test(typeArguments) ||
+      typeArguments.slice(1, -1).trim() === '' ||
+      scanBalancedGenericsEnd(typeArguments, 0) !== typeArguments.length)
+  ) {
+    return null;
+  }
+
+  return {
+    heritageKind,
+    emitName: fullPath,
+    typeArguments,
+  };
+}
+
+function scanBalancedGenericsEnd(line: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '<') depth++;
+    else if (ch === '>') {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+function parseUnbracedJsDocHeritage(
+  rawLine: string,
+  heritageKind: 'EXTENDS' | 'IMPLEMENTS',
+): JsDocHeritageEntry | null {
+  const line = rawLine.trim();
+  if (line === '' || line.length > JSDOC_TYPE_MAX_LENGTH) return null;
+
+  let end = 0;
+  while (end < line.length && /[A-Za-z0-9_$.]/.test(line[end])) end++;
+  if (end === 0) return null;
+
+  let afterWs = end;
+  while (afterWs < line.length && (line[afterWs] === ' ' || line[afterWs] === '\t')) afterWs++;
+  if (line[afterWs] === '<') {
+    const genEnd = scanBalancedGenericsEnd(line, afterWs);
+    if (genEnd === -1) return null;
+    end = genEnd;
+    afterWs = end;
+    while (afterWs < line.length && (line[afterWs] === ' ' || line[afterWs] === '\t')) afterWs++;
+  }
+
+  // Reject unbraced unions/intersections/calls (`A | B`, `A & B`, `import(...)`).
+  if (afterWs < line.length && UNBRACED_STOP_TRAILING.has(line[afterWs])) return null;
+  return parseSingleJsDocHeritageType(line.slice(0, end), heritageKind);
+}
+
+/**
+ * Extract `@extends` / `@augments` and `@implements` references from a JSDoc
+ * comment block (#1646). Supports braced (`@extends {Base}`), unbraced
+ * (`@extends Base`), dotted namespaces (`ns.Base`), and generics (`Base<T>`).
+ * Unions, inline `import(...)`, and structural/record types are declined.
+ */
+function parseJsDocHeritage(text: string): readonly JsDocHeritageEntry[] {
+  const body = text.slice(3, text.endsWith('*/') ? -2 : undefined);
+  const results: JsDocHeritageEntry[] = [];
+  const tagRe = /@(extends|augments|implements)\b[ \t]+(?:\{([^}]*)\}|([^\r\n@{}]+))/g;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(body)) !== null) {
+    const heritageKind: 'EXTENDS' | 'IMPLEMENTS' = m[1] === 'implements' ? 'IMPLEMENTS' : 'EXTENDS';
+    const entry =
+      m[2] !== undefined
+        ? parseSingleJsDocHeritageType(m[2], heritageKind)
+        : parseUnbracedJsDocHeritage(m[3], heritageKind);
+    if (entry !== null) results.push(entry);
+  }
+  return results;
+}
+
 /**
  * A type REFERENCE, possibly qualified, generic, or unioned:
  * `Repo`, `Repo<User>`, `models.Repo`, `Handler<Req, Res>`, `Repo|null`,
@@ -929,15 +1031,15 @@ const DOC_DECLARATIONS = [
 ];
 
 function precedingJsDoc(node: SyntaxNode): string | undefined {
-  const anchor = node.parent?.type === 'export_statement' ? node.parent : node;
   for (
-    let sibling = anchor.previousNamedSibling;
+    let sibling = node.previousNamedSibling;
     sibling?.type === 'comment';
     sibling = sibling.previousNamedSibling
   ) {
     if (sibling.text.startsWith('/**')) return sibling.text;
   }
-  return undefined;
+  // An exported declaration can also be documented before the export keyword.
+  return node.parent?.type === 'export_statement' ? precedingJsDoc(node.parent) : undefined;
 }
 
 function documentedFunction(node: SyntaxNode): SyntaxNode | null {
@@ -1168,38 +1270,95 @@ function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[
   }
 }
 
-// ─── Inheritance references (EXTENDS) ────────────────────────────────────
+// ─── Inheritance references (EXTENDS and IMPLEMENTS) ──────────────────────
+
+/** Match the full base spelling so `ns.Base<T>` cannot annotate a different `Base`. */
+function es6HeritageBaseSpelling(node: SyntaxNode): string {
+  if (node.type !== 'member_expression') return node.text;
+  const obj = node.childForFieldName('object');
+  const prop = node.childForFieldName('property');
+  return obj !== null && prop !== null ? `${es6HeritageBaseSpelling(obj)}.${prop.text}` : node.text;
+}
+
+function matchingJsDocTypeArguments(
+  entries: readonly JsDocHeritageEntry[],
+  baseSpelling: string,
+): string {
+  for (const entry of entries) {
+    if (entry.heritageKind === 'EXTENDS' && entry.emitName === baseSpelling) {
+      return entry.typeArguments;
+    }
+  }
+  return '';
+}
+
+function emitJsDocImplements(
+  node: SyntaxNode,
+  entries: readonly JsDocHeritageEntry[],
+  out: CaptureMatch[],
+): void {
+  const nameAnchor = node.childForFieldName('name') ?? anonymousDefaultClassKeyword(node) ?? node;
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (entry.heritageKind !== 'IMPLEMENTS' || seen.has(entry.emitName)) continue;
+    seen.add(entry.emitName);
+    out.push({
+      '@reference.inherits': nodeToCapture('@reference.inherits', node),
+      // Matches emitTsInheritanceBase so qualified bases resolve via namespace imports.
+      '@reference.name': syntheticCapture('@reference.name', nameAnchor, entry.emitName),
+      ...(entry.emitName.includes('.') && {
+        '@reference.qualified-name': syntheticCapture(
+          '@reference.qualified-name',
+          nameAnchor,
+          entry.emitName,
+        ),
+      }),
+      '@reference.heritage-kind': syntheticCapture('@reference.heritage-kind', node, 'IMPLEMENTS'),
+      '@reference.type-arguments': syntheticCapture(
+        '@reference.type-arguments',
+        node,
+        entry.typeArguments,
+      ),
+      '@reference.lookup-purpose': syntheticCapture('@reference.lookup-purpose', node, 'type'),
+    });
+  }
+}
+
+function emitClassHeritageReferences(
+  node: SyntaxNode,
+  entries: readonly JsDocHeritageEntry[],
+  out: CaptureMatch[],
+): void {
+  const heritage = node.namedChildren.find((child) => child?.type === 'class_heritage') ?? null;
+  if (heritage === null) return;
+  // Emit for `(identifier)` and `(member_expression)` bases — matching the
+  // legacy heritage shape descriptor (`call_expression` HOC bases excluded).
+  for (const base of heritage.namedChildren) {
+    if (base === null) continue;
+    const nameNode = terminalJsHeritageNameNode(base);
+    if (nameNode === null) continue;
+    let typeArgs = '';
+    if (entries.length > 0) {
+      const spelling = es6HeritageBaseSpelling(base);
+      typeArgs = matchingJsDocTypeArguments(entries, spelling);
+    }
+    out.push({
+      '@reference.inherits': nodeToCapture('@reference.inherits', base),
+      '@reference.name': nodeToCapture('@reference.name', nameNode),
+      ...(typeArgs !== '' && {
+        '@reference.type-arguments': syntheticCapture('@reference.type-arguments', base, typeArgs),
+      }),
+    });
+  }
+}
 
 /**
- * Synthesize `@reference.inherits` captures from JavaScript class heritage so
- * the registry-primary scope-resolution path emits EXTENDS edges (mirrors C#
- * `synthesizeCsharpInheritanceReferences` / C++ `emitCppInheritanceCaptures`).
- * Without this, JS inheritance edges came only from the legacy heritage-capture
- * leg (removed in #942), which the worker pipeline drops for registry-primary
- * languages, yielding 0 inheritance edges in worker mode (issue #1951).
- *
- * Named declarations and anonymous default-export declarations can supply
- * an identifier or member expression as their heritage base. JavaScript classes have a single
- * `extends` base and no `implements`, so every emission is an EXTENDS (decided
- * downstream from the resolved target's symbol kind in
- * `preEmitInheritanceEdges`).
- *
- * Bases handled (at parity with the legacy heritage leg, #1951):
- *   - `(identifier)` base (`extends Base`) — bare simple name.
- *   - `(member_expression)` base (`extends ns.Base`, `extends a.b.Base`) —
- *     qualified; reduced to its trailing `property_identifier` (`Base`) so the
- *     V1 `findClassBindingInScope` simple-name contract holds. This mirrors the
- *     TypeScript `terminalTsTypeNameNode` member_expression arm.
- *
- * Deliberately NOT emitted (preserving parity with the legacy query, incl. the
- * #1943 HOC behavior):
- *   - Class expressions outside a direct or parenthesized anonymous default export.
- *   - `call_expression` / HOC bases (`extends withFoo(Bar)`) — not a legacy
- *     heritage shape; left to the normal call-resolution path.
- *
- * The `@reference.name` bare-name text emitted for each base equals
- * `normalizeSupertypeName(base)` (the legacy leg's reduction): `Base` → `Base`,
- * `ns.Base` → `Base`, `a.b.Base` → `Base` — keeping the two legs at parity.
+ * Emit inheritance references for class declarations and anonymous default
+ * exports. The JavaScript `extends` clause supplies the single EXTENDS base.
+ * A matching JSDoc `@extends` or `@augments` can supply its type arguments.
+ * Each distinct JSDoc `@implements` target supplies an IMPLEMENTS reference.
+ * Call-expression bases such as `extends withFoo(Bar)` stay on the ordinary
+ * call-resolution path (#1943, #1951).
  */
 function synthesizeJsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]): void {
   const stack: SyntaxNode[] = [root];
@@ -1214,27 +1373,11 @@ function synthesizeJsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]
     if (kind !== 'class_declaration' && (kind !== 'class' || !anonymousDefaultClassKeyword(node)))
       continue;
 
-    // Find the `class_heritage` child (holds the single `extends` base).
-    let heritage: SyntaxNode | null = null;
-    for (const child of node.namedChildren) {
-      if (child !== null && child.type === 'class_heritage') {
-        heritage = child;
-        break;
-      }
-    }
-    if (heritage === null) continue;
+    const docComment = precedingJsDoc(node);
+    const entries = docComment ? parseJsDocHeritage(docComment) : [];
+    emitClassHeritageReferences(node, entries, out);
 
-    // Emit for `(identifier)` and `(member_expression)` bases — matching the
-    // legacy heritage shape descriptor (`call_expression` HOC bases excluded).
-    for (const base of heritage.namedChildren) {
-      if (base === null) continue;
-      const nameNode = terminalJsHeritageNameNode(base);
-      if (nameNode === null) continue;
-      out.push({
-        '@reference.inherits': nodeToCapture('@reference.inherits', base),
-        '@reference.name': nodeToCapture('@reference.name', nameNode),
-      });
-    }
+    if (entries.length > 0) emitJsDocImplements(node, entries, out);
   }
 }
 
@@ -1314,9 +1457,9 @@ export function emitJsScopeCaptures(
     }
     const literalKey = groupedNodes['@literal.key'];
     if (literalKey) {
-      const key = literalMethodName(literalKey, filePath);
+      const key = methodPropertyName(literalKey, filePath);
       if (key === undefined) continue;
-      const tag = grouped['@declaration.method'] ? '@declaration.name' : '@reference.name';
+      const tag = grouped['@declaration.name'] ? '@declaration.name' : '@reference.name';
       grouped[tag] = { ...grouped[tag], text: key };
       delete grouped['@literal.key'];
       if (tag === '@declaration.name' && key.includes('.')) {
@@ -1327,7 +1470,11 @@ export function emitJsScopeCaptures(
         );
       }
     }
-    if (!synthesizeTsJsClassIdentity(grouped, groupedNodes)) continue;
+    if (
+      closureFieldInitializer(groupedNodes['@declaration.property']) ||
+      !synthesizeTsJsClassIdentity(grouped, groupedNodes)
+    )
+      continue;
     if (Object.keys(grouped).length === 0) continue;
 
     // Decompose ESM import_statement / re-export export_statement.
@@ -1522,6 +1669,10 @@ export function emitJsScopeCaptures(
             fnNode,
             JSON.stringify(arity.parameterTypes),
           );
+        }
+        if (grouped['@declaration.method']) {
+          const doc = precedingJsDoc(fnNode);
+          captureTsJsMethodReturn(fnNode, grouped, doc && parseJsDocReturn(doc));
         }
       }
     }

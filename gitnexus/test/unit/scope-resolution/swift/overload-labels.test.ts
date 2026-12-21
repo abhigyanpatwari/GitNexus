@@ -88,6 +88,8 @@ public extension Handler { static func five() {} }
         return hydrated.memberAccessByPosition[key];
       }),
     ).toEqual(['private', 'fileprivate', 'internal', 'private', 'public']);
+    const { row, column } = declarations[0].startPosition;
+    expect(hydrated.ownerPrivateByPosition).toEqual({ [`${row + 1}:${column}`]: true });
   });
 
   it('captures direct parameter nodes with external names and unlabeled parameters', () => {

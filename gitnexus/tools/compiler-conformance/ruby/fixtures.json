@@ -1,0 +1,8 @@
+[
+  {
+    "project": "ruby-dispatch",
+    "families": ["send_now", "audit", "dispatch"],
+    "sites": 8,
+    "edges": 6
+  }
+]

@@ -14,6 +14,8 @@ export interface VueScriptExtraction {
   lineOffset: number;
   /** Original zero-based source row for every row of the combined script. */
   sourceLineMap: readonly number[];
+  /** Only a block's first row starts after its opening tag. Keyed by combined script row. */
+  sourceColumnOffsets: ReadonlyMap<number, number>;
   /** true if at least one block is <script setup> */
   isSetup: boolean;
   /** Value of the `lang` attribute on the extracted script block (e.g. "ts", "js", "tsx", "jsx", or "" for default). */
@@ -23,6 +25,7 @@ export interface VueScriptExtraction {
 interface ScriptBlock {
   content: string;
   lineOffset: number;
+  columnOffset: number;
   isSetup: boolean;
   lang: string;
 }
@@ -234,8 +237,9 @@ function parseScriptBlock(
   const langMatch = attrs?.match(/\blang\s*=\s*["']([^"']+)["']/);
   const lang = langMatch ? langMatch[1] : '';
   const lineOffset = countNewlines(precedingText);
+  const columnOffset = precedingText.length - precedingText.lastIndexOf('\n') - 1;
 
-  return { content, lineOffset, isSetup, lang };
+  return { content, lineOffset, columnOffset, isSetup, lang };
 }
 
 /**
@@ -264,9 +268,13 @@ export function extractVueScript(vueContent: string): VueScriptExtraction | null
   const ordered = [...nonSetupBlocks, ...setupBlocks];
   const combinedContent = ordered.map((b) => b.content).join('\n');
   const lineOffset = ordered[0].lineOffset;
-  const sourceLineMap = ordered.flatMap((block) =>
-    block.content.split('\n').map((_, row) => block.lineOffset + row),
-  );
+  const sourceLineMap: number[] = [];
+  const sourceColumnOffsets = new Map<number, number>();
+  for (const block of ordered) {
+    sourceColumnOffsets.set(sourceLineMap.length, block.columnOffset);
+    const lastRow = block.lineOffset + countNewlines(block.content);
+    for (let row = block.lineOffset; row <= lastRow; row++) sourceLineMap.push(row);
+  }
   // Only use JavaScript grammar when ALL blocks are explicitly lang="js"
   // or lang="jsx". If any block omits lang or uses ts/tsx, TypeScript wins.
   const allBlocksJs = blocks.length > 0 && blocks.every((b) => b.lang === 'js' || b.lang === 'jsx');
@@ -285,6 +293,7 @@ export function extractVueScript(vueContent: string): VueScriptExtraction | null
     scriptContent: combinedContent,
     lineOffset,
     sourceLineMap,
+    sourceColumnOffsets,
     isSetup: blocks.some((b) => b.isSetup),
     lang,
   };

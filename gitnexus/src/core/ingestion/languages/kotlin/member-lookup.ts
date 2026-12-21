@@ -1,0 +1,1093 @@
+import {
+  makeScopeId,
+  type BindingRef,
+  type ReferenceSite,
+  type ScopeId,
+  type SymbolDefinition,
+  type TypeParameter,
+  type TypeRef,
+} from 'gitnexus-shared';
+import type {
+  ReceiverMemberResolution,
+  ScopeResolver,
+} from '../../scope-resolution/contract/scope-resolver.js';
+import {
+  narrowOverloads,
+  type ConversionRankFn,
+} from '../../scope-resolution/passes/overload-narrowing.js';
+import {
+  findAllCallableBindingsInScope,
+  findClassBindingInScope,
+  findReceiverTypeBinding,
+  isClassLike,
+  lookupNameClaim,
+} from '../../scope-resolution/scope/walkers.js';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { SemanticModel } from '../../model/semantic-model.js';
+import {
+  BASIC_TYPES,
+  isKotlinLambda,
+  kotlinCallRank,
+  kotlinNamedArgumentTypes,
+  kotlinOverloadArguments,
+} from './conversion-rank.js';
+import {
+  kotlinClassifierCall,
+  kotlinFactoryOrConstructor,
+  kotlinReceiverCall,
+} from './argument-calls.js';
+import { kotlinArityCompatibility } from './arity.js';
+import { KOTLIN_UINT_LITERAL } from './argument-types.js';
+import { excludesCall, kotlinNestedResult } from './classifier-factories.js';
+import { isKotlinSafeCall, kotlinLiteralReceiver } from './capture-side-channel.js';
+import { isKotlinStaticOnly } from './owners.js';
+import {
+  extensionReceiver,
+  isKotlinMemberExtension,
+  kotlinMemberExtensions,
+  memberExtensionVisibility,
+} from './receiver-binding.js';
+import { isJvmSourceVisible } from '../jvm/source-visibility.js';
+import { getKotlinPackageFact } from './package-facts.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { extractTemplateArguments } from '../../utils/template-arguments.js';
+import { kotlinNominalType } from './nullable-heritage.js';
+import { kotlinQualifiedTypeLookupSpelling } from './qualified-callee.js';
+
+function select(
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  rank?: ConversionRankFn,
+): ReceiverMemberResolution {
+  const named = kotlinNamedArgumentTypes(site);
+  const args = kotlinOverloadArguments(methods, site, named);
+  const { candidates, unresolved } = narrowOverloads(methods, site.arity, args, {
+    providerArity: (def) => kotlinArityCompatibility(def, site),
+    conversionRankFn: rank ?? kotlinCallRank(site, named !== undefined),
+    incompatibleConversionsAreFinal: true,
+  });
+  if (candidates.length === 1 && !unresolved) {
+    return { kind: 'resolved', definition: candidates[0] };
+  }
+  const kind = candidates.length ? 'ambiguous' : 'inapplicable';
+  return {
+    kind: unresolved ? 'unknown' : kind,
+    candidateIds: (candidates.length ? candidates : methods).map((def) => def.nodeId),
+  };
+}
+
+// Only an unqualified name can be shadowed by a local class or an import.
+// Preserve unknown qualifications so a foreign String cannot match kotlin.String.
+function extensionOwner(receiver: TypeRef, scopes: ScopeResolutionIndexes) {
+  const name = kotlinQualifiedTypeLookupSpelling(receiver) ?? receiver.rawName;
+  const definition = classifier(name, receiver.declaredAtScope, scopes);
+  return { definition, key: definition?.nodeId ?? standardName(name) ?? name };
+}
+
+type ExtensionImports = Map<ScopeId, Map<string, BindingRef[]>>;
+const wildcardExtensions = new WeakMap<
+  ScopeResolutionIndexes['bindingAugmentations'],
+  ExtensionImports
+>();
+
+export function startKotlinWildcardExtensions(scopes: ScopeResolutionIndexes): ExtensionImports {
+  const files: ExtensionImports = new Map();
+  wildcardExtensions.set(scopes.bindingAugmentations, files);
+  return files;
+}
+
+function importedExtensions(site: ReferenceSite, name: string, scopes: ScopeResolutionIndexes) {
+  const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  const id = file && scopes.moduleScopes.get(file);
+  if (!id) return;
+  return wildcardExtensions.get(scopes.bindingAugmentations)?.get(id)?.get(name);
+}
+
+function visibleExtensions(site: ReferenceSite, name: string, scopes: ScopeResolutionIndexes) {
+  return findAllCallableBindingsInScope(site.inScope, name, scopes, {
+    position: site.atRange,
+    purpose: 'value',
+    callee: true,
+    // The member tier already ran. A class member that does not accept
+    // these arguments cannot hide an applicable package extension.
+    skipEnclosingClasses: true,
+  }).filter((def) => def.type === 'Function');
+}
+
+function inheritedExtensions(
+  owner: SymbolDefinition,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+) {
+  const inherited: SymbolDefinition[] = [];
+  for (const id of scopes.methodDispatch.mroFor(owner.nodeId)) {
+    const parent = scopes.defs.get(id);
+    if (!parent?.declarationRange || !kotlinMemberExtensions.has(parent.filePath)) continue;
+    const key = makeScopeId({
+      filePath: parent.filePath,
+      range: parent.declarationRange,
+      kind: 'Class',
+    });
+    for (const { def } of scopes.scopeTree.getScope(key)?.bindings.get(name) ?? []) {
+      const visibility = memberExtensionVisibility(def);
+      if (!visibility || visibility === 'private') continue;
+      const access = visibility === 'protected' ? 'public' : visibility;
+      if (isJvmSourceVisible(owner.filePath, def.filePath, access)) inherited.push(def);
+    }
+  }
+  return inherited;
+}
+
+// A member extension needs two receivers. The dispatch receiver must
+// be in scope even when the extension receiver is written explicitly.
+function memberExtensions(site: ReferenceSite, name: string, scopes: ScopeResolutionIndexes) {
+  if (!kotlinMemberExtensions.size) return [];
+  const tree = scopes.scopeTree;
+  for (let scope = tree.getScope(site.inScope); scope; scope = tree.getParent(scope.id)) {
+    if (scope.kind !== 'Class') continue;
+    const local =
+      scope.bindings
+        .get(name)
+        ?.map(({ def }) => def)
+        .filter(isKotlinMemberExtension) ?? [];
+    const owner = scope.ownedDefs.find((def) => isClassLike(def.type));
+    return owner ? local.concat(inheritedExtensions(owner, name, scopes)) : local;
+  }
+  return [];
+}
+
+// Standard library classes rarely have source declarations. Their generic
+// arguments keep the same order along these inheritance paths.
+const mutableCollectionParents = ['Collection', 'MutableIterable', 'Iterable'];
+const mutableListParents = ['List', 'MutableCollection', ...mutableCollectionParents];
+const collectionParents = new Map<string, readonly string[]>([
+  ['Iterable', []],
+  ['MutableIterable', ['Iterable']],
+  ['Collection', ['Iterable']],
+  ['MutableCollection', mutableCollectionParents],
+  ['List', ['Collection', 'Iterable']],
+  ['MutableList', mutableListParents],
+  ['ArrayList', ['MutableList', ...mutableListParents]],
+  ['Set', ['Collection', 'Iterable']],
+  ['MutableSet', ['Set', 'MutableCollection', ...mutableCollectionParents]],
+  ['Map', []],
+  ['MutableMap', ['Map']],
+  ['HashMap', ['MutableMap', 'Map']],
+  ['LinkedHashMap', ['HashMap', 'MutableMap', 'Map']],
+  ['Map.Entry', []],
+  ['MutableMap.MutableEntry', ['Map.Entry']],
+  ['Array', []],
+  ['Comparable', []],
+  ['Sequence', []],
+]);
+
+type ReceiverType = Pick<TypeRef, 'rawName' | 'declaredSpelling' | 'declaredAtScope'>;
+type ExtensionTarget = SymbolDefinition | ReceiverType;
+
+// Each argument has a lookup scope. In Map<Token, T>, Token belongs to
+// the iterable declaration even when the use supplies a different Token.
+const iterableArgumentScopes = new WeakMap<
+  ReceiverType,
+  {
+    formal: string;
+    substituted: ReadonlySet<string>;
+    suppliedAt: ScopeId;
+  }
+>();
+
+export function bindKotlinIterableArguments(
+  element: TypeRef,
+  formal: string,
+  substituted: ReadonlySet<string>,
+  suppliedAt: ScopeId,
+) {
+  if (collectionParents.has(element.rawName))
+    iterableArgumentScopes.set(element, { formal, substituted, suppliedAt });
+}
+
+function collectionArgumentScope(element: ReceiverType) {
+  const origin = iterableArgumentScopes.get(element);
+  if (!origin) return;
+  const pattern = extractTemplateArguments(origin.formal);
+  if (!pattern) return;
+  // Append only the children that the matcher visits. A star may consume
+  // a whole subtree. Arguments replacing a parameter keep its use scope.
+  return (i: number, children?: string[]) => {
+    const name = pattern[i];
+    const use = !name || origin.substituted.has(name.replace(/\?$/, ''));
+    if (children) {
+      const fixed = use ? undefined : extractTemplateArguments(name);
+      pattern.push(...(fixed ?? children.map(() => '')));
+    }
+    return use ? origin.suppliedAt : element.declaredAtScope;
+  };
+}
+
+function collectionArguments(type: ReceiverType) {
+  if (!type.declaredSpelling) return;
+  const written = kotlinNominalType(type.declaredSpelling);
+  if (!written) return;
+  const name = written.split('<', 1)[0];
+  if (standardName(name) !== type.rawName) return;
+  return extractTemplateArguments(written);
+}
+
+// A wildcard can import the element class without introducing a lexical
+// binding. Only a single visible declaration can supply its identity.
+function wildcardArgument(name: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
+  const file = scopes.scopeTree.getScope(scope)?.filePath;
+  const moduleId = file && scopes.moduleScopes.get(file);
+  if (!moduleId) return;
+  let match: SymbolDefinition | undefined;
+  for (const edge of scopes.imports.edgesAt(moduleId) ?? []) {
+    if (edge.kind !== 'wildcard-expanded' || !edge.targetFile) continue;
+    const pkg = getKotlinPackageFact(edge.targetFile);
+    if (pkg?.status !== 'known') continue;
+    const refs = scopes.workspaceFqnBindings?.get(pkg.packageName + '.' + name);
+    const def = refs?.find((ref) => ref.def.filePath === edge.targetFile)?.def;
+    if (!def || def.isExported === false || !isClassLike(def.type)) continue;
+    if (match && match.nodeId !== def.nodeId) return;
+    match = def;
+  }
+  return match;
+}
+
+// The compiler gives core types such as String and Int priority over star
+// imports. These default imports, including JVM type aliases, can be shadowed.
+const shadowableByStar = new Set([
+  'StringBuilder',
+  'Sequence',
+  'ArrayList',
+  'HashMap',
+  'LinkedHashMap',
+  'UByte',
+  'UShort',
+  'UInt',
+  'ULong',
+]);
+
+export function kotlinWildcardCanSupply(name: string): boolean {
+  return !EXTENSION_RECEIVERS.has(name) || shadowableByStar.has(name);
+}
+
+function classifier(name: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
+  if (qualifiedBuiltIns.has(name)) return;
+  const qualified = name.includes('.');
+  const owner = findClassBindingInScope(scope, name, scopes, undefined, {
+    purpose: 'type',
+    uniqueQualifiedNameFallback: qualified,
+  });
+  if (owner || qualified) return owner;
+  if (!kotlinWildcardCanSupply(name)) return;
+  return wildcardArgument(name, scope, scopes);
+}
+
+function standardName(name: string) {
+  return EXTENSION_RECEIVERS.has(name) ? name : qualifiedBuiltIns.get(name);
+}
+
+// Compare each argument in its own declaration scope. Two imports can
+// both spell User while denoting different classes.
+function argumentIdentity(name: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
+  const base = name.replace(/\?$/, '');
+  const owner = classifier(base, scope, scopes);
+  const identity =
+    owner?.nodeId ?? standardName(base) ?? scopes.scopeTree.getScope(scope)?.filePath + '#' + base;
+  return name.endsWith('?') ? identity + '?' : identity;
+}
+
+// Kotlin's standard types are usually absent from the workspace MRO.
+// Only the collections carry type arguments through these parent links.
+const builtInParents = new Map<string, readonly string[]>([
+  ...collectionParents,
+  ['CharSequence', []],
+  ['String', ['CharSequence']],
+  ['StringBuilder', ['CharSequence']],
+  ['Number', []],
+]);
+// Unsigned primitives and Char do not extend kotlin.Number.
+for (const type of ['Byte', 'Short', 'Int', 'Long', 'Float', 'Double'])
+  builtInParents.set(type, ['Number']);
+
+// MutableIterable can remove an item but never takes a T. MutableCollection
+// can add a T, so its element is invariant, as are the keys of Map<K, out V>.
+const covariantCollections = new Set([
+  'Iterable',
+  'MutableIterable',
+  'Collection',
+  'List',
+  'Set',
+  'Sequence',
+  'Map.Entry',
+]);
+
+function covariantSlot(owner: string, index: number) {
+  return owner === 'Map' ? index === 1 : covariantCollections.has(owner);
+}
+
+type ArgumentVariance = 'in' | 'out' | 'invariant';
+
+// Comparable<in T> reverses the subtype check. For example, a value that
+// compares List<Any> can also compare List<String>.
+function argumentVariance(
+  owner: string,
+  index: number,
+  outer: ArgumentVariance = 'out',
+): ArgumentVariance {
+  if (outer === 'invariant') return outer;
+  if (owner === 'Comparable') return outer === 'out' ? 'in' : 'out';
+  return covariantSlot(owner, index) ? outer : 'invariant';
+}
+
+function satisfiesElementBound(
+  bound: string,
+  identity: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+) {
+  if (identity.endsWith('?') && !bound.endsWith('?')) return false;
+  const actual = identity.replace(/\?$/, '');
+  const expected = argumentIdentity(bound.replace(/\?$/, ''), scope, scopes);
+  if (expected === 'Any' || expected === actual) return true;
+  if (builtInParents.get(actual)?.includes(expected)) return true;
+  return scopes.methodDispatch.mroFor(actual).includes(expected);
+}
+
+// Match a parameter only when the extension declares it. A class named T
+// still has to match by identity. Repeated parameters share one substitution.
+function collectionMatcher(
+  parameters: readonly TypeParameter[],
+  declaration: ScopeId,
+  scopes: ScopeResolutionIndexes,
+) {
+  const substitutions = new Map<string, string>();
+  return (name: string, supplied: string, variance: ArgumentVariance, caller: ScopeId): boolean => {
+    if (name === '*') return true;
+    const value = supplied === '*' ? 'Any?' : argumentIdentity(supplied, caller, scopes);
+    const key = name.replace(/\?$/, '');
+    const parameter = parameters.find((p) => p.name === key);
+    if (!parameter) {
+      if (variance === 'out') return satisfiesElementBound(name, value, declaration, scopes);
+      if (supplied === '*') return false;
+      const expected = argumentIdentity(name, declaration, scopes);
+      return variance === 'in'
+        ? satisfiesElementBound(supplied, expected, caller, scopes)
+        : expected === value;
+    }
+    // The upper bound of a star projection on these containers is Any?.
+    // A parameter in T? can absorb nullability. A bare T must keep it.
+    const type = name.endsWith('?') ? value.replace(/\?$/, '') : value;
+    if (
+      parameter.bound
+        ?.split(' & ')
+        .some((bound) => !satisfiesElementBound(bound, type, declaration, scopes))
+    )
+      return false;
+    if (!substitutions.has(key)) substitutions.set(key, type);
+    return substitutions.get(key) === type;
+  };
+}
+
+// Preserve the outer question mark when comparing two nested applications.
+function appliedClassifier(type: string): string {
+  return type.split('<', 1)[0] + (type.endsWith('?') ? '?' : '');
+}
+
+function matchesCollection(
+  actual: ReceiverType,
+  receiver: TypeRef,
+  def: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+) {
+  const wanted = collectionArguments(receiver);
+  if (!wanted) return false;
+  const supplied = collectionArguments(actual);
+  if (wanted.length !== supplied?.length) return false;
+  const matches = collectionMatcher(def.typeParameters ?? [], receiver.declaredAtScope, scopes);
+  const origins = collectionArgumentScope(actual);
+  // A parameter can also occur inside another application, e.g. List<List<T>>.
+  // Check the enclosing classifier before descending into its arguments.
+  const variances = wanted.map((_, index) => argumentVariance(receiver.rawName, index));
+  for (let i = 0; i < wanted.length; i++) {
+    const name = wanted[i];
+    const value = supplied[i];
+    const nested = extractTemplateArguments(name);
+    const caller = origins?.(i, nested) ?? actual.declaredAtScope;
+    if (!nested) {
+      if (!matches(name, value, variances[i], caller)) return false;
+      continue;
+    }
+    const values = extractTemplateArguments(value);
+    if (values?.length !== nested.length) return false;
+    if (!matches(appliedClassifier(name), appliedClassifier(value), variances[i], caller))
+      return false;
+    const identity = argumentIdentity(name.split('<', 1)[0], receiver.declaredAtScope, scopes);
+    variances.push(...nested.map((_, j) => argumentVariance(identity, j, variances[i])));
+    wanted.push(...nested);
+    supplied.push(...values);
+  }
+  return true;
+}
+
+// Any supports extensions but belongs outside the conversion ranking's
+// mutually incompatible basic types. Every non-null type is a subtype of Any.
+const EXTENSION_RECEIVERS = new Set([...BASIC_TYPES, 'Any', ...builtInParents.keys()]);
+const qualifiedBuiltIns = new Map<string, string>();
+const packageOverrides = new Map([
+  ['Array', 'kotlin.'],
+  ['Comparable', 'kotlin.'],
+  ['Sequence', 'kotlin.sequences.'],
+  ['StringBuilder', 'kotlin.text.'],
+]);
+for (const name of EXTENSION_RECEIVERS) {
+  const prefix =
+    packageOverrides.get(name) ?? (collectionParents.has(name) ? 'kotlin.collections.' : 'kotlin.');
+  qualifiedBuiltIns.set(prefix + name, name);
+}
+
+function acceptsNullReceiver(def: SymbolDefinition, scopes: ScopeResolutionIndexes): boolean {
+  return extensionReceiver(def, scopes)?.declaredSpelling?.endsWith('?') === true;
+}
+
+// Among extensions on the same type, a non-null receiver is more specific
+// when it is applicable. A safe call also enters with a non-null receiver.
+function selectReceiverOverloads(
+  overloads: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): ReceiverMemberResolution {
+  if (overloads.length < 2) return selectApplicableExtension(overloads, site, scopes);
+  const strict = overloads.filter((def) => !acceptsNullReceiver(def, scopes));
+  if (!strict.length || strict.length === overloads.length)
+    return selectApplicableExtension(overloads, site, scopes);
+  const best = selectApplicableExtension(strict, site, scopes);
+  return best.kind === 'inapplicable'
+    ? selectApplicableExtension(
+        overloads.filter((def) => acceptsNullReceiver(def, scopes)),
+        site,
+        scopes,
+      )
+    : best;
+}
+
+// When two receiver overloads are otherwise equally applicable Kotlin
+// prefers the non-parameterized function.
+function selectApplicableExtension(
+  overloads: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): ReceiverMemberResolution {
+  const best =
+    site.callForm === 'index'
+      ? selectIndexOverloads(overloads, site, scopes)
+      : select(overloads, site);
+  if (best.kind !== 'ambiguous') return best;
+  const tied = new Set(best.candidateIds);
+  const concrete = overloads.filter((def) => tied.has(def.nodeId) && !def.typeParameters?.length);
+  if (concrete.length === 1) return { kind: 'resolved', definition: concrete[0] };
+  const specific =
+    overridingExtension(concrete, scopes) ?? mostSpecificCollection(concrete, scopes);
+  return specific ? { kind: 'resolved', definition: specific } : best;
+}
+
+// Among tied extensions of the same receiver type keep a derived
+// implementation only when the parameter lists agree. Different overloads
+// remain available, including overloads inherited from the same parent.
+function overridingExtension(candidates: SymbolDefinition[], scopes: ScopeResolutionIndexes) {
+  const [first, ...others] = candidates;
+  if (!first?.ownerId || !others.length) return;
+  const ancestors = scopes.methodDispatch.mroFor(first.ownerId);
+  const receiver = extensionReceiver(first, scopes);
+  const parameters = first.declaredParameterTypes ?? first.parameterTypes ?? [];
+  if (parameters.length !== first.parameterCount) return;
+  for (const other of others) {
+    if (!other.ownerId || !ancestors.includes(other.ownerId)) return;
+    const base = extensionReceiver(other, scopes);
+    if (
+      receiver?.declaredSpelling !== base?.declaredSpelling ||
+      receiver?.rawName !== base?.rawName
+    )
+      return;
+    const types = other.declaredParameterTypes ?? other.parameterTypes ?? [];
+    if (other.parameterCount !== first.parameterCount || parameters.some((p, i) => p !== types[i]))
+      return;
+  }
+  return first;
+}
+
+// A unique receiver narrower than all other tied collections is the
+// winner. Compare declarations in their own scopes, independent of order.
+function mostSpecificCollection(candidates: SymbolDefinition[], scopes: ScopeResolutionIndexes) {
+  const accepts = (formal: SymbolDefinition, actual: SymbolDefinition) => {
+    const wanted = extensionReceiver(formal, scopes);
+    const value = extensionReceiver(actual, scopes);
+    return (
+      wanted &&
+      value &&
+      collectionParents.has(wanted.rawName) &&
+      matchesCollection(value, wanted, formal, scopes)
+    );
+  };
+  let best = candidates[0];
+  for (const def of candidates) if (def !== best && accepts(best, def)) best = def;
+  for (const def of candidates) {
+    if (def !== best && (!accepts(def, best) || accepts(best, def))) return;
+  }
+  return best;
+}
+
+function receiverHierarchy(target: ExtensionTarget, scopes: ScopeResolutionIndexes) {
+  if ('rawName' in target) {
+    return {
+      key: target.rawName,
+      ancestors: new Set(builtInParents.get(target.rawName)),
+      collection: collectionParents.has(target.rawName) ? target : undefined,
+    };
+  }
+  const ancestors = new Set(scopes.methodDispatch.mroFor(target.nodeId));
+  return { key: target.nodeId, ancestors, collection: undefined };
+}
+
+function groupExtensions(
+  target: ExtensionTarget,
+  candidates: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+) {
+  const exact: SymbolDefinition[] = [];
+  const general: SymbolDefinition[] = [];
+  const inherited = new Map<string, SymbolDefinition[]>();
+  const { key, ancestors, collection } = receiverHierarchy(target, scopes);
+  for (const def of candidates) {
+    const receiver = extensionReceiver(def, scopes);
+    if (!receiver) continue;
+    const { key: owner } = extensionOwner(receiver, scopes);
+    if (owner === 'Any') {
+      general.push(def);
+      continue;
+    }
+    if (owner !== key && !ancestors.has(owner)) continue;
+    if (collection && !matchesCollection(collection, receiver, def, scopes)) continue;
+    if (owner === key) exact.push(def);
+    else {
+      const group = inherited.get(owner) ?? [];
+      group.push(def);
+      inherited.set(owner, group);
+    }
+  }
+  return { exact, inherited, general };
+}
+
+// Only an applicable receiver can displace its own ancestors. Two unrelated
+// interfaces stay ambiguous regardless of the order of their heritage edges.
+function selectInheritedExtension(
+  groups: ReadonlyMap<string, SymbolDefinition[]>,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): ReceiverMemberResolution | undefined {
+  const choices = new Map<string, ReceiverMemberResolution>();
+  const shadowed = new Set<string>();
+  let rejected: ReceiverMemberResolution | undefined;
+  for (const [id, overloads] of groups) {
+    const choice = selectReceiverOverloads(overloads, site, scopes);
+    if (choice.kind === 'inapplicable') {
+      rejected ??= choice;
+      continue;
+    }
+    choices.set(id, choice);
+    for (const parent of builtInParents.get(id) ?? scopes.methodDispatch.mroFor(id)) {
+      if (parent !== id) shadowed.add(parent);
+    }
+  }
+  if (!choices.size) return rejected;
+  const best = [...choices].filter(([id]) => !shadowed.has(id));
+  if (best.length === 1) return best[0][1];
+  return {
+    kind: 'ambiguous',
+    candidateIds: best.flatMap(([, choice]) =>
+      choice.kind === 'resolved' ? [choice.definition.nodeId] : choice.candidateIds,
+    ),
+  };
+}
+
+function extensionTiers(site: ReferenceSite, name: string, scopes: ScopeResolutionIndexes) {
+  const functions = visibleExtensions(site, name, scopes);
+  const members = memberExtensions(site, name, scopes);
+  if (!members.length) return [functions];
+  if (!functions.length) return [members];
+  // A local extension takes precedence over an implicit dispatch receiver.
+  // A package extension comes after it.
+  const claim = lookupNameClaim(site.inScope, name, scopes, {
+    position: site.atRange,
+    purpose: 'value',
+    callee: true,
+    skipEnclosingClasses: true,
+  });
+  return claim.scope && claim.scope.kind !== 'Module' ? [functions, members] : [members, functions];
+}
+
+function selectExtension(
+  target: ExtensionTarget,
+  name: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  nullableOnly: boolean,
+  exclude?: (def: SymbolDefinition) => boolean,
+) {
+  const applicable = (def: SymbolDefinition) =>
+    !exclude?.(def) && (!nullableOnly || acceptsNullReceiver(def, scopes));
+  let first: ReceiverMemberResolution | undefined;
+  for (const tier of extensionTiers(site, name, scopes)) {
+    const result = chooseExtension(target, tier.filter(applicable), site, scopes);
+    if (result && result.kind !== 'inapplicable') return result;
+    first ??= result;
+  }
+  const stars = importedExtensions(site, name, scopes);
+  if (!stars) return first;
+  const named: SymbolDefinition[] = [];
+  const imported: SymbolDefinition[] = [];
+  for (const ref of stars) {
+    if (applicable(ref.def)) (ref.origin === 'import' ? named : imported).push(ref.def);
+  }
+  const direct = chooseExtension(target, named, site, scopes);
+  if (direct && direct.kind !== 'inapplicable') return direct;
+  return chooseExtension(target, imported, site, scopes) ?? direct ?? first;
+}
+
+function chooseExtension(
+  target: ExtensionTarget,
+  candidates: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
+  if (!candidates.length) return;
+  const { exact, inherited, general } = groupExtensions(target, candidates, scopes);
+  const best = exact.length ? selectReceiverOverloads(exact, site, scopes) : undefined;
+  if (best && best.kind !== 'inapplicable') return best;
+  const base = inherited.size ? selectInheritedExtension(inherited, site, scopes) : undefined;
+  if (base && base.kind !== 'inapplicable') return base;
+  return general.length ? selectReceiverOverloads(general, site, scopes) : (base ?? best);
+}
+
+// Kotlin built-ins often have no source declaration in the workspace.
+// A user class named String must still take the ordinary member path.
+function builtInExtension(
+  type: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  nullableOnly = false,
+  binding?: TypeRef,
+): ReceiverMemberResolution | undefined {
+  if (!EXTENSION_RECEIVERS.has(type)) return;
+  const receiver = binding ?? { rawName: type, declaredAtScope: site.inScope };
+  return selectExtension(receiver, site.name, site, scopes, nullableOnly);
+}
+
+export const resolveKotlinExternalMember: NonNullable<
+  ScopeResolver['resolveExternalReceiverMember']
+> = (site, scopes) => {
+  if (site.kind !== 'call' || !site.explicitReceiver || site.receiverChain) return;
+  const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  if (!file) return;
+  const literal = kotlinLiteralReceiver(file, site.atRange);
+  const binding = literal
+    ? undefined
+    : findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, scopes, {
+        position: site.atRange,
+      });
+  const type = literal ?? binding?.rawName;
+  if (!type || !EXTENSION_RECEIVERS.has(type)) return;
+  if (binding && extensionOwner(binding, scopes).key !== type) return;
+  const nullableOnly =
+    binding?.declaredSpelling?.endsWith('?') && !isKotlinSafeCall(file, site.atRange);
+  const result = builtInExtension(type, site, scopes, nullableOnly, binding);
+  return result?.kind === 'resolved' ? result.definition : undefined;
+};
+
+function selectOrdinaryMember(
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  inherited: boolean,
+  excludedExtensions: boolean,
+): ReceiverMemberResolution | undefined {
+  const result = select(methods, site);
+  // Shared dispatch would consider the member extensions again.
+  if (excludedExtensions || result.kind === 'inapplicable') return result;
+  if (inherited) return;
+  // An implicit extension receiver has no lexical class to dispatch
+  // through. Named arguments and lambdas also depend on this overload set.
+  const explicit = site.explicitReceiver || site.receiverChain;
+  const contextual =
+    methods.length > 1 &&
+    result.kind === 'resolved' &&
+    (kotlinNamedArgumentTypes(site) !== undefined || site.argumentTypes?.some(isKotlinLambda));
+  return explicit && !contextual ? undefined : result;
+}
+
+// An index is a synthetic call. Its operand belongs to the matching step
+// of the receiver chain, not to the method invoked on the resulting value.
+function kotlinIndexArgument(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+  const chain = decodeReceiverChain(site.receiverChain);
+  const step = chain?.steps.filter((s) => s.kind === 'index')[site.indexOrdinal ?? 0];
+  const key = step?.operand;
+  if (key?.kind === 'binding') {
+    const binding = findReceiverTypeBinding(site.inScope, key.value, scopes, {
+      position: site.atRange,
+    });
+    if (!binding) return;
+    const { key: type } = extensionOwner(binding, scopes);
+    return type === 'Int' ? 'kotlin.Int' : type;
+  }
+  if (key?.kind !== 'literal') return;
+  const value = key.value;
+  if (/^integer(8|16|32)$/.test(value)) return 'Int';
+  if (/^unsigned(8|16|32)$/.test(value)) return KOTLIN_UINT_LITERAL;
+  if (value === 'integer64') return 'Long';
+  if (value === 'unsigned64') return 'ULong';
+  return BASIC_TYPES.has(value) ? value : undefined;
+}
+
+// A nearer override replaces its base signature, but a wider overload
+// must compete with inherited ones. Keep unknown signatures distinct.
+function appendIndexOverloads(
+  methods: SymbolDefinition[],
+  candidates: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+) {
+  for (const def of candidates) {
+    const types = def.declaredParameterTypes ?? def.parameterTypes;
+    const overridden =
+      types?.length &&
+      types.every(Boolean) &&
+      methods.some((near) => {
+        if (
+          !near.ownerId ||
+          !def.ownerId ||
+          !scopes.methodDispatch.mroFor(near.ownerId).includes(def.ownerId)
+        )
+          return false;
+        const other = near.declaredParameterTypes ?? near.parameterTypes;
+        return other?.length === types.length && other.every((type, i) => type === types[i]);
+      });
+    if (!overridden) methods.push(def);
+  }
+}
+
+// Each get can import its parameter under a different name. Rank the
+// classifier visible to the declaration against the one bound to the key.
+function indexParameterView(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+  const types = def.declaredParameterTypes ?? def.parameterTypes;
+  if (!types?.length) return def;
+  const local =
+    def.declarationRange &&
+    makeScopeId({
+      filePath: def.filePath,
+      range: def.declarationRange,
+      kind: 'Function',
+    });
+  const scope =
+    (local && scopes.scopeTree.getScope(local)?.id) ?? scopes.moduleScopes.get(def.filePath);
+  if (!scope) return def;
+  const declaredParameterTypes = types.map((type) =>
+    type ? argumentIdentity(type, scope, scopes) : type,
+  );
+  return { ...def, declaredParameterTypes };
+}
+
+function selectIndexOverloads(
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
+  if (!site.argumentTypes?.length) return select(methods, site);
+  const rank = kotlinCallRank(site);
+  const indexConversionRank = Object.assign(
+    (arg: string, parameter: string) => {
+      const ordinary = rank(arg, parameter);
+      if (ordinary !== undefined) return ordinary;
+      const actual = arg === 'kotlin.Int' ? 'Int' : arg;
+      if (builtInParents.get(actual)?.includes(parameter)) return 4;
+      if (parameter === 'Any' && BASIC_TYPES.has(actual)) return 5;
+      return undefined;
+    },
+    rank,
+    {
+      variadicOverloads(candidates: readonly SymbolDefinition[], args: readonly string[]) {
+        const views = rank.variadicOverloads?.(candidates, args) ?? candidates;
+        return views.map((def) => indexParameterView(def, scopes));
+      },
+    },
+  );
+  return select(methods, site, indexConversionRank);
+}
+
+// Applicable members win over extensions. Resolve the declared receiver
+// in its own scope to distinguish unrelated classes with the same spelling.
+export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMember']> = (
+  owner,
+  name,
+  site,
+  scopes,
+  model,
+  exclude,
+) => {
+  if (site.kind !== 'call') return;
+  // The selector in x?.method() checks members on the non-null receiver.
+  // Only a plain dot on a nullable value restricts lookup to nullable extensions.
+  if (requiresSafeCall(site, scopes))
+    return selectExtension(owner, name, site, scopes, true, exclude);
+  // Dispatching directly on Host cannot call Host's Card.render().
+  // Exclude those declarations from ordinary and inherited method lookup.
+  const extensions: string[] = [];
+  const ordinary = (method: SymbolDefinition) => {
+    if (!isKotlinMemberExtension(method)) return !exclude?.(method);
+    extensions.push(method.nodeId);
+    return false;
+  };
+  function level(id: string) {
+    const inherited = id !== owner.nodeId;
+    const field = model.fields.lookupAllByOwner(id, name).length > 0;
+    // An inherited field blocks that whole level. A field on the receiver
+    // itself still lets its own methods compete before lookup stops.
+    const members = inherited && field ? [] : model.methods.lookupAllByOwner(id, name);
+    const candidates = members.filter(ordinary);
+    const excluded = !inherited && members.length > 0 && !candidates.length && !extensions.length;
+    return { inherited, candidates, stop: field || excluded };
+  }
+
+  const owners = [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)];
+  const fallback = (rejection?: ReceiverMemberResolution, lookupSite = site) => {
+    if (extensions.length) rejection ??= { kind: 'inapplicable', candidateIds: extensions };
+    return selectExtension(owner, name, lookupSite, scopes, false, exclude) ?? rejection;
+  };
+
+  // An index must rank the surviving overloads together across all visible
+  // levels. Ordinary calls can select the first applicable level.
+  const indexed = () => {
+    const methods: SymbolDefinition[] = [];
+    for (const id of owners) {
+      const { candidates, stop } = level(id);
+      appendIndexOverloads(methods, candidates, scopes);
+      if (!stop) continue;
+      if (!methods.length) return;
+      break;
+    }
+    // Even a single member can be inapplicable, allowing a matching extension.
+    const argument = kotlinIndexArgument(site, scopes);
+    const indexSite = argument ? { ...site, argumentTypes: [argument] } : site;
+    if (!methods.length) return fallback(undefined, indexSite);
+    const result = selectIndexOverloads(methods, indexSite, scopes);
+    return result.kind === 'inapplicable' ? fallback(result, indexSite) : result;
+  };
+  if (site.callForm === 'index') return indexed();
+
+  let rejection: ReceiverMemberResolution | undefined;
+  for (const id of owners) {
+    const { candidates, inherited, stop } = level(id);
+    if (candidates.length) {
+      const result = selectOrdinaryMember(candidates, site, inherited, extensions.length > 0);
+      if (result?.kind !== 'inapplicable') return result;
+      rejection ??= result;
+    }
+    if (stop) return;
+  }
+  return fallback(rejection);
+};
+
+function requiresSafeCall(site: ReferenceSite, scopes: ScopeResolutionIndexes): boolean {
+  if (!site.explicitReceiver || site.receiverChain) return false;
+  const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  if (file && isKotlinSafeCall(file, site.atRange)) return false;
+  const binding = findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, scopes, {
+    position: site.atRange,
+  });
+  return binding?.declaredSpelling?.endsWith('?') === true;
+}
+
+// B.Inner().method() can name a class directly owned by B. Never look up
+// Inner by its simple name elsewhere or through a value shadowing B.
+export const resolveKotlinNestedReceiver: NonNullable<
+  ScopeResolver['resolveReceiverChainOwner']
+> = (site, scopes) => {
+  const chain = decodeReceiverChain(site.receiverChain);
+  if (!chain || chain.truncated || chain.steps.length !== 1) return;
+  const step = chain.steps[0];
+  if (step.kind !== 'call') return;
+  const position = site.atRange;
+  if (findReceiverTypeBinding(site.inScope, chain.baseReceiverName, scopes, { position })) return;
+  const base = lookupNameClaim(site.inScope, chain.baseReceiverName, scopes, {
+    position,
+    purpose: 'value',
+  });
+  if (base.status !== 'resolved' || base.bindings.length !== 1) return;
+  const { def: owner } = base.bindings[0];
+  if (owner.type !== 'Class' || !owner.declarationRange) return;
+  const id = makeScopeId({
+    filePath: owner.filePath,
+    range: owner.declarationRange,
+    kind: 'Class',
+  });
+  const nested = scopes.scopeTree.getScope(id)?.bindings.get(step.name);
+  if (nested?.length !== 1) return;
+  const { def } = nested[0];
+  if (def.type !== 'Class' || def.ownerId !== owner.nodeId || !def.qualifiedName) return;
+  const inner = kotlinReceiverCall(site);
+  if (inner?.name !== step.name || inner.explicitReceiver?.name !== chain.baseReceiverName) return;
+  const result = kotlinNestedResult(def, inner, scopes);
+  if (result?.qualifiedName) return { def: result, declaredSpelling: result.qualifiedName };
+};
+
+// Both class methods and top-level extensions have an implicit receiver.
+// Their applicable extensions take precedence over ordinary package functions.
+export function resolveKotlinExtensionCall(
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model?: SemanticModel,
+): ReceiverMemberResolution | undefined {
+  const scope = scopes.scopeTree.getScope(site.inScope);
+  if (scope?.kind !== 'Function') return;
+  const receiver = scope.typeBindings.get('this');
+  if (!receiver) return;
+  const parent = scopes.scopeTree.getParent(scope.id);
+  if (parent?.kind === 'Class') {
+    // Leave ordinary implicit class calls to the shared dispatch path.
+    if (
+      !importedExtensions(site, site.name, scopes) &&
+      !memberExtensions(site, site.name, scopes).length &&
+      !visibleExtensions(site, site.name, scopes).some((def) => extensionReceiver(def, scopes))
+    )
+      return;
+  } else if (parent?.kind !== 'Module') return;
+  const { definition: owner, key } = extensionOwner(receiver, scopes);
+  const nullableOnly = receiver.declaredSpelling?.endsWith('?') === true;
+  if (owner && nullableOnly)
+    return selectExtension(owner, site.name, site, scopes, true, isKotlinStaticOnly);
+  if (owner) {
+    // Dependent arguments are typed before member dispatch is available.
+    // An unseen member might win over both an extension and a constructor.
+    if (!model) return { kind: 'unknown', candidateIds: [] };
+    return resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly);
+  }
+  const result = builtInExtension(key, site, scopes, nullableOnly, receiver);
+  if (result?.kind !== 'inapplicable') return result;
+}
+
+// Stop at an applicable or uncertain lexical claim. A local function with
+// the wrong arity cannot hide a callable in the next enclosing scope.
+function kotlinCallClaim(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+  const options = { position: site.atRange, purpose: 'value', callee: true } as const;
+  let claim = lookupNameClaim(site.inScope, site.name, scopes, options);
+  const visited = new Set<ScopeId>();
+  while (
+    claim.scope?.parent &&
+    claim.scope.kind !== 'Class' &&
+    claim.scope.kind !== 'Module' &&
+    !visited.has(claim.scope.id) &&
+    claim.bindings.length &&
+    claim.bindings.every(
+      ({ def }) =>
+        def.type === 'Function' && kotlinArityCompatibility(def, site) === 'incompatible',
+    )
+  ) {
+    visited.add(claim.scope.id);
+    claim = lookupNameClaim(claim.scope.parent, site.name, scopes, options);
+  }
+  return { claim, skippedLocal: visited.size > 0 };
+}
+
+function isFreeWildcard(ref: BindingRef, scopes: ScopeResolutionIndexes): boolean {
+  return (
+    ref.origin === 'wildcard' && ref.def.type === 'Function' && !extensionReceiver(ref.def, scopes)
+  );
+}
+
+// The graph indexes a nested class under its package-qualified name. Supply
+// that prefix for the selected call only, so a file alias cannot win by name.
+function nestedConstructor(
+  claim: ReturnType<typeof lookupNameClaim>,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  if (claim.status !== 'resolved' || claim.scope?.kind !== 'Class' || claim.bindings.length !== 1)
+    return;
+  const { def } = claim.bindings[0];
+  if (def.type !== 'Class' || !def.ownerId || excludesCall(def, site, claim.scope.filePath, scopes))
+    return;
+  const pkg = getKotlinPackageFact(def.filePath);
+  if (pkg?.status === 'known' && pkg.packageName)
+    return { ...def, namespacePrefix: pkg.packageName };
+}
+
+export const resolveKotlinFreeCall: NonNullable<ScopeResolver['resolveUnqualifiedCall']> = (
+  site,
+  scopes,
+  model,
+) => {
+  const { claim, skippedLocal } = kotlinCallClaim(site, scopes);
+  const nested = nestedConstructor(claim, site, scopes);
+  if (nested) return { kind: 'resolved', definition: nested };
+  if (claim.scope?.kind === 'Class' && claim.bindings.every(({ def }) => def.type === 'Method'))
+    return resolveKotlinExtensionCall(site, scopes, model);
+  const lexical = claim.scope && claim.scope.kind !== 'Module';
+  if (lexical && !skippedLocal) return;
+  const member = lexical ? undefined : resolveKotlinExtensionCall(site, scopes, model);
+  if (member) return member;
+  return (
+    kotlinClassifierCall(claim, site, scopes) ??
+    selectKotlinBinding(claim, site, scopes, skippedLocal)
+  );
+};
+
+function selectKotlinBinding(
+  claim: ReturnType<typeof lookupNameClaim>,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  skippedLocal: boolean,
+): ReceiverMemberResolution | undefined {
+  const functions: SymbolDefinition[] = [];
+  const file = claim.scope?.filePath;
+  let constructorPossible = false;
+  for (const ref of claim.bindings) {
+    if (isFreeWildcard(ref, scopes)) continue;
+    const { def } = ref;
+    if (def.type === 'Function') functions.push(def);
+    else if (isClassLike(def.type))
+      constructorPossible ||= !file || !excludesCall(def, site, file, scopes);
+    else return;
+  }
+  if (!constructorPossible)
+    return selectFreeFunctions(functions, site, scopes, claim.scope?.id, skippedLocal);
+  if (!functions.length) return;
+  const definition = kotlinFactoryOrConstructor(claim.bindings, site, scopes);
+  if (definition) return { kind: 'resolved', definition };
+}
+
+function selectFreeFunctions(
+  functions: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  moduleId: ScopeId | undefined,
+  skippedLocal: boolean,
+): ReceiverMemberResolution | undefined {
+  const free = functions.filter((def) => !extensionReceiver(def, scopes));
+  const imports = moduleId ? scopes.bindingAugmentations.get(moduleId)?.get(site.name) : undefined;
+  const stars = imports?.filter((ref) => isFreeWildcard(ref, scopes));
+  if (!free.length && !stars?.length && !functions.length) return;
+  if (
+    !skippedLocal &&
+    !stars?.length &&
+    functions.length === 1 &&
+    !site.argumentTypes?.length &&
+    site.arity === free[0]?.parameterCount
+  )
+    return;
+  const choice: ReceiverMemberResolution = free.length
+    ? select(free, site)
+    : { kind: 'inapplicable', candidateIds: functions.map((def) => def.nodeId) };
+  if (stars?.length && choice.kind === 'inapplicable')
+    return select(
+      stars.map(({ def }) => def),
+      site,
+    );
+  if (skippedLocal || stars?.length || functions.length > 1 || choice.kind === 'inapplicable')
+    return choice;
+}

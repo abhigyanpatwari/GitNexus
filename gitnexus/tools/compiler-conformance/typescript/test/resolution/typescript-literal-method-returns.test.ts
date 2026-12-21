@@ -11,6 +11,7 @@ const owners = [
   '  ["a.b"](): User { return new User(); }',
   '  [(`templ`)](): Other { return new Other(); }',
   '  [-1](): User { return new User(); }',
+  '  [Symbol.iterator](): User { return new User(); }',
   '}',
   'export class Decoy { "load"(): Other { return new Other(); } }',
   'export interface Shape { ["read-item"](): User; }',
@@ -31,6 +32,7 @@ describe('TypeScript literal method return types', () => {
         'export function dotted(f: Factory) { f["a.b"]().finish(); }',
         'export function template(f: Factory) { f.templ().finish(); }',
         'export function signed(f: Factory) { f[-1]().finish(); }',
+        'export function symbolic(f: Factory) { f[Symbol.iterator]().finish(); }',
         'export function assigned(f: Factory) { const user = f.load(); user.finish(); }',
         'export function decoy(f: Decoy) { f.load().finish(); }',
         'export function declared(f: Shape) { f["read-item"]().finish(); }',
@@ -52,10 +54,42 @@ describe('TypeScript literal method return types', () => {
       ['a.b', 'User'],
       ['templ', 'Other'],
       ['-1', 'User'],
+      ['[Symbol.iterator]', 'User'],
       ['load', 'Other'],
       ['read-item', 'User'],
       ['read-item', 'Other'],
     ]);
+  });
+
+  it('does not treat a namespace or function expression named Symbol as the global', () => {
+    for (const source of [
+      'namespace Symbol { export const iterator = "custom"; } class Local { [Symbol.iterator]() {} }',
+      'const f = function Symbol() { class Local { [Symbol.iterator]() {} } };',
+    ]) {
+      const names = emitTsScopeCaptures(source, 'shadow.ts')
+        .filter((capture) => capture['@declaration.method'])
+        .map((capture) => capture['@declaration.name'].text);
+      expect(names).not.toContain('[Symbol.iterator]');
+    }
+  });
+
+  it('distinguishes local Symbol values from erased namespaces across statement boundaries', () => {
+    const method = 'class Bag { [Symbol.iterator]() {} }';
+    for (const [prefix, global] of [
+      ['namespace Symbol { export const iterator = "custom"; }\n', false],
+      ['export declare namespace Symbol { const iterator: "custom"; }\n', false],
+      ['declare const Symbol: { readonly iterator: "custom" };\n', false],
+      ['declare function Symbol(): string;\n', false],
+      ['namespace Symbol { export type Key = string; } ', true],
+      ['export namespace Symbol { export namespace Keys { export interface Item {} } }\n', true],
+      ['namespace Other { export var Symbol = { iterator: "other" }; }\n', true],
+      ['namespace Other.Symbol { export const iterator = "other"; }\n', true],
+    ] as const) {
+      const names = emitTsScopeCaptures(prefix + method + '\nexport {};', 'bindings.ts')
+        .filter((capture) => capture['@declaration.method'])
+        .map((capture) => capture['@declaration.name'].text);
+      expect(names.includes('[Symbol.iterator]'), prefix).toBe(global);
+    }
   });
 
   it('selects both the producing member and its declared result across files', () => {
@@ -71,6 +105,7 @@ describe('TypeScript literal method return types', () => {
       ['dotted', 'Factory.a.b', 'User'],
       ['template', 'Factory.templ', 'Other'],
       ['signed', 'Factory.-1', 'User'],
+      ['symbolic', 'Factory.[Symbol.iterator]', 'User'],
       ['assigned', 'Factory.load', 'User'],
       ['decoy', 'Decoy.load', 'Other'],
       ['declared', 'Shape.read-item', 'User'],

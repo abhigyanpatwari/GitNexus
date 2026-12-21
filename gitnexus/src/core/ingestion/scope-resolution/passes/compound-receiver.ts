@@ -42,6 +42,7 @@ import {
   erasedTypeApplication,
   matchingOpenParen,
   stripTemplateArguments,
+  typeApplicationArguments,
 } from '../../utils/template-arguments.js';
 import { indexAccessRoute, IndexOperandCheck } from './index-access.js';
 import {
@@ -172,11 +173,14 @@ interface ResolveCompoundReceiverOptions {
     site: ReferenceSite,
   ) => ReceiverMemberResolution | undefined;
   readonly subscriptSite?: ReferenceSite;
-  /** Whether a type the workspace-wide unique-name lookup found for an index
-   *  step's container name is one the code at `fromScope` can see, by the
-   *  language's own visibility rule (`ScopeResolver.isGlobalNameFallbackPlausible`).
-   *  Absent ⇒ that lookup is not used, and only a scope binding counts. */
-  readonly indexedTypeVisible?: (fromScope: ScopeId, candidate: SymbolDefinition) => boolean;
+  /** Whether this container or result type is visible under its written
+   *  name. A declaration's own name can differ from an import alias. Without
+   *  a visibility hook, only a scope binding counts. */
+  readonly indexedTypeVisible?: (
+    fromScope: ScopeId,
+    candidate: SymbolDefinition,
+    spelling: string,
+  ) => boolean;
   /** Walk up from the class scope to ancestor (Module) scopes when
    *  looking up a method's return-type typeBinding. Only enable for
    *  languages that hoist return-type bindings to Module scope (C#);
@@ -184,9 +188,12 @@ interface ResolveCompoundReceiverOptions {
   readonly hoistTypeBindingsToModule?: boolean;
   /** `ScopeResolver.hoistedTypeBindingsRequireOwner`: a binding found by that
    *  walk counts only when a member of the class being asked about declared
-   *  it — see `hoistedMemberBinding`. */
+   *  it — see `resolveMemberAtOwner`. */
   readonly hoistedTypeBindingsRequireOwner?: boolean;
   readonly invokedMethodResult?: MethodResultLookup;
+  readonly recordMethodResult?: (owner: SymbolDefinition) => void;
+  readonly useMethodBody?: boolean;
+  readonly isMethodReturnUnavailable?: (method: SymbolDefinition) => boolean;
   /** Authoritative method declarations from SemanticModel; no parallel symbol index. */
   readonly lookupOwnedMethods?: (
     ownerId: string,
@@ -788,72 +795,249 @@ function rangeWithin(inner: Range, outer: Range): boolean {
   );
 }
 
-/**
- * A member's type binding that the language hoisted out of `classScope` onto
- * an ancestor (Module) scope.
- *
- * The hoisted bindings are keyed by the bare member NAME on the Module scope,
- * so the name alone cannot say whose they are: `class A { getUser(): User }`
- * and `class B { getUser(): Admin }` in one file leave a single `getUser`
- * entry (the later one), an imported top-level function of the same name lands
- * in the same map, and a class with no such member at all still finds it.
- * Accepting by name types `a.getUser().save()` as `Admin.save`.
- *
- * With `hoistedTypeBindingsRequireOwner`, a unique owned declaration first
- * supplies its exact recorded return type. Multiple declarations refuse the
- * lookup, even when same-arity overloads share a graph ID. A declared member
- * whose binding cannot be recovered returns null, stopping ancestor fallback;
- * undefined means this owner declares no usable member. Without the toggle,
- * the first ancestor binding is taken as before.
- */
-function hoistedMemberBinding(
+interface MemberCall {
+  readonly invoked: boolean;
+  readonly bound?: MethodResultLookup;
+  /** A known invocation can still lack an implicitly bound instance. */
+  readonly instanceBound?: boolean;
+}
+
+interface MemberLookup {
+  readonly name: string;
+  readonly scopes: ScopeResolutionIndexes;
+  readonly index: WorkspaceResolutionIndex;
+  readonly options: ResolveCompoundReceiverOptions;
+  readonly call: MemberCall;
+}
+
+type MemberResult = TypeRef | SymbolDefinition | null | undefined;
+type OwnerResult = MemberResult | 'self' | 'super' | 'declaring-type' | 'super-without-arguments';
+
+function isMethodResultOwner(result: MemberResult): result is SymbolDefinition {
+  return result != null && 'nodeId' in result;
+}
+
+function findHoistedBindingInAncestors(
   classScope: Scope,
-  ownerId: string,
   memberName: string,
   scopes: ScopeResolutionIndexes,
-  options: ResolveCompoundReceiverOptions,
-  index: WorkspaceResolutionIndex,
-  invoked = true,
-): TypeRef | null | undefined {
-  let declaration: SymbolDefinition | undefined;
-  if (options.hoistedTypeBindingsRequireOwner === true) {
-    const lookup = options.lookupOwnedMethods;
-    if (lookup === undefined) return null;
-    const owned = [
-      ...new Map(lookup(ownerId, memberName).map((def) => [def.nodeId, def])).values(),
-    ];
-    if (owned.length === 0) return undefined;
-    // A member reference is a callable value, not its invocation's return type.
-    if (!invoked || owned.length > 1) return null;
-    const member = owned[0]!;
-    for (const ancestor of scopes.methodDispatch.mroFor(ownerId)) {
-      if (ancestor === ownerId) continue;
-      for (const inherited of lookup(ancestor, memberName)) {
-        // Without argument labels or arity for this intermediate hop, only
-        // zero-argument overrides have an unambiguous inherited signature.
-        if (member.parameterCount !== 0 || inherited.parameterCount !== 0) return null;
-      }
-    }
-    const exact = index.declaredReturnTypeByCallableId.get(member.nodeId);
-    if (exact !== undefined) return exact;
-    declaration = member;
-  }
-  let curId: ScopeId | null = classScope.parent;
-  while (curId !== null) {
-    const curScope = scopes.scopeTree.getScope(curId);
-    if (curScope === undefined) return undefined;
-    const hoisted = curScope.typeBindings.get(memberName);
+  declarations?: readonly SymbolDefinition[],
+): TypeRef | undefined {
+  let scope = classScope;
+  while (scope.parent !== null) {
+    const parent = scopes.scopeTree.getScope(scope.parent);
+    if (!parent) return undefined;
+    scope = parent;
+    const binding = scope.typeBindings.get(memberName);
+    if (!binding) continue;
     if (
-      hoisted !== undefined &&
-      (options.hoistedTypeBindingsRequireOwner !== true ||
-        (declaration?.declarationRange !== undefined &&
-          hoisted.bindingRange !== undefined &&
-          rangeWithin(declaration.declarationRange, hoisted.bindingRange)))
+      !declarations ||
+      declarations.some(
+        (def) =>
+          def.declarationRange &&
+          binding.bindingRange &&
+          rangeWithin(def.declarationRange, binding.bindingRange),
+      )
     )
-      return hoisted;
-    curId = curScope.parent;
+      return binding;
   }
-  return declaration === undefined ? undefined : null;
+  return undefined;
+}
+
+function uniqueOwnedMethods(ownerId: string, lookup: MemberLookup): readonly SymbolDefinition[] {
+  const members = lookup.options.lookupOwnedMethods?.(ownerId, lookup.name);
+  if (!members) {
+    const bindings = lookup.index.classScopeByDefId.get(ownerId)?.bindings.get(lookup.name);
+    return bindings?.map((binding) => binding.def).filter((def) => def.type === 'Method') ?? [];
+  }
+  if (members.length < 2) return members;
+  return [...new Map(members.map((def) => [def.nodeId, def])).values()];
+}
+
+function ambiguousInheritedSignature(
+  ownerId: string,
+  member: SymbolDefinition,
+  lookup: MemberLookup,
+): boolean {
+  const methods = lookup.options.lookupOwnedMethods;
+  if (!methods) return true;
+  return lookup.scopes.methodDispatch
+    .mroFor(ownerId)
+    .some(
+      (ancestor) =>
+        ancestor !== ownerId &&
+        methods(ancestor, lookup.name).some(
+          (inherited) => member.parameterCount !== 0 || inherited.parameterCount !== 0,
+        ),
+    );
+}
+
+function declaredMemberResult(
+  scope: Scope | undefined,
+  methods: readonly SymbolDefinition[],
+  lookup: MemberLookup,
+): TypeRef | undefined {
+  const direct = scope?.typeBindings.get(lookup.name);
+  if (direct || !scope || !lookup.options.hoistTypeBindingsToModule) return direct;
+  const [method] = methods;
+  const exact = method && lookup.index.declaredReturnTypeByCallableId.get(method.nodeId);
+  const captured = findHoistedBindingInAncestors(scope, lookup.name, lookup.scopes, methods);
+  // The lexical capture carries the provider's normalized value type (a container
+  // may expose its element there). Strict overload lookup uses the selected signature.
+  return lookup.options.hoistedTypeBindingsRequireOwner ? (exact ?? captured) : (captured ?? exact);
+}
+
+function bodyResult(
+  method: SymbolDefinition,
+  options: ResolveCompoundReceiverOptions,
+): OwnerResult {
+  if (options.useMethodBody === false) return undefined;
+  const kind = method.untypedReturnKind;
+  return kind === 'unknown' ? null : kind;
+}
+
+function recordKnownReturnContract(
+  method: SymbolDefinition,
+  declared: TypeRef,
+  lookup: MemberLookup,
+): void {
+  const record = lookup.options.recordMethodResult;
+  if (!record || !lookup.call.invoked || !method.untypedReturnKind || !method.returnType) return;
+  const owner = classOfDeclaredType(
+    declared,
+    lookup.scopes,
+    { ...lookup.options, recordReceiverType: undefined, onNameFallback: undefined },
+    lookup.options.stripTypePreservingDecoration,
+  );
+  if (owner) record(owner);
+}
+
+function agreesWithReturnEvidence(other: SymbolDefinition, method: SymbolDefinition): boolean {
+  return (
+    other.untypedReturnKind === method.untypedReturnKind &&
+    (!method.untypedReturnKind || other.returnType === method.returnType)
+  );
+}
+
+function hasConsistentInvocationResult(
+  ownerId: string,
+  lookup: MemberLookup,
+  methods: readonly SymbolDefinition[],
+  withoutArguments: boolean,
+): boolean {
+  const { options } = lookup;
+  const [method] = methods;
+  if (methods.some((def) => options.isMethodReturnUnavailable?.(def))) return false;
+  if (withoutArguments && methods.some((def) => (def.requiredParameterCount ?? 1) > 0))
+    return false;
+  if (
+    options.hoistedTypeBindingsRequireOwner &&
+    (methods.length !== 1 || ambiguousInheritedSignature(ownerId, method, lookup))
+  )
+    return false;
+  return methods.every((def) => agreesWithReturnEvidence(def, method));
+}
+
+/** A contract bound to this invocation is more specific than a hoisted annotation. */
+function boundInvocationResult(
+  methods: readonly SymbolDefinition[],
+  lookup: MemberLookup,
+): OwnerResult {
+  if (lookup.options.useMethodBody === false || methods.length !== 1) return undefined;
+  const { call, name } = lookup;
+  switch (call.bound?.(methods[0], name, call.instanceBound)) {
+    case 'receiver':
+      return 'self';
+    case 'declaring-type':
+      return 'declaring-type';
+    case 'super':
+      return 'super-without-arguments';
+    default:
+      return undefined;
+  }
+}
+
+function resolveMemberAtOwner(
+  ownerId: string,
+  lookup: MemberLookup,
+  delegated: boolean,
+  withoutArguments: boolean,
+): OwnerResult {
+  const { options, index, name } = lookup;
+  const scope = index.classScopeByDefId.get(ownerId);
+  // A property read uses its declared value type even when accessor definitions
+  // with the same name have different invocation results.
+  const direct = scope?.typeBindings.get(name);
+  if (!lookup.call.invoked) {
+    if (direct || !options.hoistedTypeBindingsRequireOwner) return direct;
+    // Reading an owned method yields a callable. Block the fallback that
+    // would append () and treat its declared result as the receiver.
+    return uniqueOwnedMethods(ownerId, lookup).length > 0 ? null : undefined;
+  }
+  const methods = uniqueOwnedMethods(ownerId, lookup);
+  const [method] = methods;
+  if (!method) return direct;
+  if (!hasConsistentInvocationResult(ownerId, lookup, methods, withoutArguments)) return null;
+  const bound = boundInvocationResult(methods, lookup);
+  if (bound !== undefined) return bound;
+  const body = bodyResult(method, options);
+  if (delegated && body === 'self') return body;
+  const declared = declaredMemberResult(scope, methods, lookup);
+  if (declared) {
+    recordKnownReturnContract(method, declared, lookup);
+    return declared;
+  }
+  if (body !== undefined) return body;
+  return options.hoistedTypeBindingsRequireOwner ? null : undefined;
+}
+
+function bodyOwner(
+  result: 'self' | 'declaring-type',
+  ownerId: string,
+  receiver: SymbolDefinition,
+  lookup: MemberLookup,
+): SymbolDefinition | null {
+  const owner =
+    result === 'self' ? receiver : declaringTypeOf(lookup.scopes, ownerId, receiver.nodeId);
+  if (owner) lookup.options.recordMethodResult?.(owner);
+  return owner ?? null;
+}
+
+/** The first declaring owner supplies the result. A proven parent delegation alone advances past it. */
+function memberResult(
+  receiver: SymbolDefinition,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: ResolveCompoundReceiverOptions,
+  call: MemberCall,
+): MemberResult {
+  const lookup = { name, scopes, index, options, call };
+  let delegated = false;
+  let withoutArguments = false;
+  for (const ownerId of new Set([
+    receiver.nodeId,
+    ...scopes.methodDispatch.mroFor(receiver.nodeId),
+  ])) {
+    const result = resolveMemberAtOwner(ownerId, lookup, delegated, withoutArguments);
+    if (result === undefined) continue;
+    if (result === 'self' || result === 'declaring-type')
+      return bodyOwner(result, ownerId, receiver, lookup);
+    if (result !== 'super' && result !== 'super-without-arguments') return result;
+    delegated = true;
+    withoutArguments = result === 'super-without-arguments';
+  }
+  // With no matching declaration in the hierarchy, a provider may use its
+  // historical name-based module binding. A failed delegation cannot use it.
+  const scope = index.classScopeByDefId.get(receiver.nodeId);
+  if (
+    delegated ||
+    !options.hoistTypeBindingsToModule ||
+    options.hoistedTypeBindingsRequireOwner ||
+    !scope
+  )
+    return undefined;
+  return findHoistedBindingInAncestors(scope, name, scopes);
 }
 
 /**
@@ -883,32 +1067,6 @@ function boundCalleeReturnType(
     ? (producerTypeRef(fnDef.nodeId, scopes) ??
         index.declaredReturnTypeByCallableId.get(fnDef.nodeId))
     : undefined;
-}
-
-function inferredMemberResult(
-  owner: SymbolDefinition,
-  memberName: string,
-  ownerChain: readonly string[],
-  scopes: ScopeResolutionIndexes,
-  index: WorkspaceResolutionIndex,
-  originFor: MethodResultLookup | undefined,
-  invoked: boolean,
-): FoldState | undefined {
-  if (!invoked || !originFor) return undefined;
-  // Only the first owner declaring the method can supply a result.
-  for (const ownerId of ownerChain) {
-    const methods = index.classScopeByDefId
-      .get(ownerId)
-      ?.bindings.get(memberName)
-      ?.filter((binding) => binding.origin === 'local' && binding.def.type === 'Method');
-    if (!methods?.length) continue;
-    if (methods.length !== 1) return undefined;
-    const origin = originFor(methods[0].def, memberName);
-    if (!origin) return undefined;
-    const def = origin === 'receiver' ? owner : declaringTypeOf(scopes, ownerId, owner.nodeId);
-    return def && { def, declaredType: def.qualifiedName };
-  }
-  return undefined;
 }
 
 /** The fold position of a member typed by a binding in its class scope. */
@@ -948,70 +1106,19 @@ function typeOfMemberOnClass(
   invoked = true,
   inferredResult?: MethodResultLookup,
 ): FoldState | undefined {
-  const classScopeByDefId = index.classScopeByDefId;
-  const ownerChain = [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)];
-  const result = inferredMemberResult(
-    owner,
-    memberName,
-    ownerChain,
-    scopes,
-    index,
-    options.invokedMethodResult,
+  const member = memberResult(owner, memberName, scopes, index, options, {
     invoked,
-  );
-  if (result) return result;
-  for (const ownerId of ownerChain) {
-    const classScope = classScopeByDefId.get(ownerId);
-    const memberType = classScope?.typeBindings.get(memberName);
-    if (memberType !== undefined) {
-      return declaredMemberState(owner, memberType, scopes, options, invoked);
-    }
-    // Languages whose binding-scope hook hoists a method's return-type binding
-    // out of the class body and onto an ancestor (Module) scope keep NOTHING in
-    // the class scope to find — TypeScript is one, via `tsBindingScopeFor`, so
-    // without this walk the fold cannot type a single step in the first
-    // language it ships for. Gated on the same contract flag
-    // `resolveCompoundReceiverClass` uses, so a language that does not hoist
-    // cannot pick up an unrelated module-level binding of the same name. A
-    // language that also sets `hoistedTypeBindingsRequireOwner` additionally
-    // refuses a same-named member of another class (see `hoistedMemberBinding`).
-    const hoisted =
-      classScope !== undefined && options.hoistTypeBindingsToModule === true
-        ? hoistedMemberBinding(classScope, ownerId, memberName, scopes, options, index, invoked)
-        : undefined;
-    if (hoisted === null) return undefined;
-    if (hoisted !== undefined) {
-      // Same stripper the primary branch above passes. Omitting it here
-      // meant a decorated declared type (`*Host`) resolved on one branch and
-      // not the other, for the same member of the same class.
-      const def = classOfDeclaredType(
-        hoisted,
-        scopes,
-        options,
-        options.stripTypePreservingDecoration,
-      );
-      // Identical to the primary branch: a declared type that named no
-      // class is still a usable position when the next step unwraps it.
-      // Returning `undefined` here made `svc.getMap()['k'].run()` decline
-      // while byte-identical `byId['k'].run()` resolved, purely because ten
-      // languages route return-type bindings through this hoisted branch
-      // and the other through the class scope.
-      return {
-        def,
-        declaredType: hoisted.declaredSpelling ?? hoisted.rawName,
-        declaredAtScope: hoisted.declaredAtScope,
-      };
-    }
-  }
-  const def = inferredMethodCallResult(
-    owner,
-    memberName,
-    ownerChain,
-    scopes,
-    index,
-    inferredResult,
-  );
-  return def && { def, declaredType: undefined, declaredAtScope: undefined };
+    bound: inferredResult ?? options.invokedMethodResult,
+    instanceBound: inferredResult !== undefined,
+  });
+  if (!member) return undefined;
+  if (isMethodResultOwner(member))
+    return {
+      def: member,
+      declaredType: member.qualifiedName,
+      declaredAtScope: index.classScopeByDefId.get(member.nodeId)?.id,
+    };
+  return declaredMemberState(owner, member, scopes, options, invoked);
 }
 
 /** What one index step yields: the element type as written, and the scope it
@@ -1058,6 +1165,7 @@ function elementFromSpelling(
  *  `Array`) that the language lets this file see. */
 function visibleDeclaredTypeElement(
   typeName: string,
+  declared: string,
   declaredAtScope: ScopeId,
   scopes: ScopeResolutionIndexes,
   index: WorkspaceResolutionIndex,
@@ -1071,12 +1179,12 @@ function visibleDeclaredTypeElement(
         candidate !== undefined &&
         isClassLike(candidate.type) &&
         reachesNestedType(candidate, declaredAtScope, scopes, index) &&
-        (visible === undefined || visible(declaredAtScope, candidate)),
+        (visible === undefined || visible(declaredAtScope, candidate, typeName)),
     );
   const [only] = declaredTypes;
   if (only === undefined) return STANDARD_READING;
   return declaredTypes.length === 1 && visible !== undefined
-    ? subscriptElement(only, declaredAtScope, scopes, index, options)
+    ? subscriptElement(only, declaredAtScope, scopes, index, options, declared)
     : undefined;
 }
 
@@ -1116,7 +1224,7 @@ function namedTypeElement(
   if (qualified !== undefined) {
     return qualified === null
       ? undefined
-      : subscriptElement(qualified, declaredAtScope, scopes, index, options);
+      : subscriptElement(qualified, declaredAtScope, scopes, index, options, declared);
   }
   const bound = findClassBindingInScope(declaredAtScope, typeName, scopes, undefined, {
     purpose: 'type',
@@ -1125,11 +1233,11 @@ function namedTypeElement(
   });
   if (bound !== undefined) {
     return reachesNestedType(bound, declaredAtScope, scopes, index)
-      ? subscriptElement(bound, declaredAtScope, scopes, index, options)
+      ? subscriptElement(bound, declaredAtScope, scopes, index, options, declared)
       : undefined;
   }
   if (typeName.includes('.')) return undefined;
-  return visibleDeclaredTypeElement(typeName, declaredAtScope, scopes, index, options);
+  return visibleDeclaredTypeElement(typeName, declared, declaredAtScope, scopes, index, options);
 }
 
 /**
@@ -1170,6 +1278,11 @@ export function elementOfIndexStep(
 ): IndexedElement | undefined {
   const typeName = options.indexedTypeName?.(declared);
   if (typeName !== undefined) {
+    // `elementTypeOf` still runs its index-key checks (declared operator
+    // parameters, standard container keys). Only the rejectOperand side
+    // effect matters here — the peeled spelling is ignored when a program
+    // type supplies the element via its subscript (#4461).
+    options.elementTypeOf?.(declared, options.indexRoute ?? { kind: 'index' });
     const named = namedTypeElement(
       typeName,
       declared,
@@ -1209,6 +1322,36 @@ function reachesNestedType(
   return false;
 }
 
+/**
+ * When a program-declared container's subscript returns one of the owner's
+ * type parameters (`get(): T` on `List<T>`), instantiate it from the
+ * container spelling at the use site (`List<User>` → `User`). That is still
+ * reading the subscript's return type — not peeling an argument off the
+ * spelling while ignoring what the subscript produces (#4461). Return only
+ * substitutions so a concrete result keeps its own declaration scope.
+ */
+function instantiateSubscriptReturn(
+  returnSpelling: string | undefined,
+  owner: SymbolDefinition,
+  containerDeclared: string | undefined,
+): string | undefined {
+  if (returnSpelling === undefined) return undefined;
+  const params = owner.typeParameters;
+  const args =
+    containerDeclared === undefined ? undefined : typeApplicationArguments(containerDeclared);
+  if (!params?.length || !args?.length) return undefined;
+  let nullable = '';
+  let head = returnSpelling.trim();
+  while (head.endsWith('?')) {
+    nullable += '?';
+    head = head.slice(0, -1).trim();
+  }
+  const slot = params.findIndex((parameter) => parameter.name === head);
+  if (slot < 0) return undefined;
+  const argument = args[slot]?.trim();
+  return argument ? argument + nullable : undefined;
+}
+
 /** Resolve every viable return where it was declared. Identical spellings
  *  can denote different nested classes in two members of an overload set. */
 function subscriptElement(
@@ -1225,6 +1368,7 @@ function subscriptElement(
     | 'indexOrdinal'
     | 'indexedTypeVisible'
   >,
+  containerDeclared?: string,
 ): IndexedElement | undefined {
   const name = options.subscriptMemberName;
   const lookup = options.lookupOwnedMethods;
@@ -1252,19 +1396,46 @@ function subscriptElement(
           indexOrdinal: options.indexOrdinal,
         });
   if (options.resolveIndexedMember !== undefined && selected?.kind !== 'resolved') return undefined;
-  if (selected?.kind === 'resolved' && selected.resultType) {
-    const { spelling, scope } = selected.resultType;
-    return resolveIndexedResult(spelling, scope, scopes, index, options.indexedTypeVisible);
+  // The type argument belongs to the scope that supplied the container spelling.
+  // A concrete return belongs to the operator, even if the spelling is identical.
+  function resultType(spelling: string | undefined, scope: ScopeId | undefined) {
+    const substituted = instantiateSubscriptReturn(spelling, owner, containerDeclared);
+    if (substituted !== undefined) return { spelling: substituted, scope: declaredAt };
+    return spelling !== undefined && scope !== undefined ? { spelling, scope } : undefined;
+  }
+  if (selected?.kind === 'resolved') {
+    // Prefer an explicit resultType from the language's index resolver; otherwise
+    // the selected declaration's return type (including extension `get` that is
+    // not in `lookupOwnedMethods`). Instantiate owner type parameters from the
+    // container spelling (`List<User>` + `get(): T` → `User`).
+    const rawSpelling = selected.resultType?.spelling ?? selected.definition.returnType;
+    const scope =
+      selected.resultType?.scope ??
+      (selected.definition.ownerId !== undefined
+        ? index.classScopeByDefId.get(selected.definition.ownerId)?.id
+        : undefined) ??
+      index.classScopeByDefId.get(owner.nodeId)?.id;
+    const type = resultType(rawSpelling, scope);
+    if (type) {
+      return resolveIndexedResult(
+        type.spelling,
+        type.scope,
+        scopes,
+        index,
+        options.indexedTypeVisible,
+      );
+    }
   }
   const results = members.map((declaration) => {
-    const resultSpelling = declaration.returnType;
     const scope =
       declaration.ownerId === undefined
         ? undefined
         : index.classScopeByDefId.get(declaration.ownerId)?.id;
-    return resultSpelling === undefined || scope === undefined
-      ? undefined
-      : resolveIndexedResult(resultSpelling, scope, scopes, index, options.indexedTypeVisible);
+    const type = resultType(declaration.returnType, scope);
+    return (
+      type &&
+      resolveIndexedResult(type.spelling, type.scope, scopes, index, options.indexedTypeVisible)
+    );
   });
   const first = results[0];
   if (
@@ -1297,13 +1468,14 @@ function resolveIndexedResult(
     const candidates = [...scopes.qualifiedNames.get(spelling)]
       .map((id) => scopes.defs.get(id))
       .filter(
-        (d): d is SymbolDefinition => d !== undefined && isClassLike(d.type) && visible(scope, d),
+        (d): d is SymbolDefinition =>
+          d !== undefined && isClassLike(d.type) && visible(scope, d, spelling),
       );
     if (candidates.length === 1) definition = candidates[0];
   }
   if (
     definition === undefined ||
-    visible?.(scope, definition) === false ||
+    visible?.(scope, definition, spelling) === false ||
     (!spelling.includes('.') && !reachesNestedType(definition, scope, scopes, index))
   )
     return undefined;
@@ -1528,7 +1700,7 @@ function foldReceiverChainState(
     declaredAtScope: baseBinding?.declaredAtScope,
     lookupPosition: baseBinding?.lookupPosition ?? options.lookupPosition,
   };
-  const callsOnValue = inferredResultForCallChain(chain, options.inferBoundMethodResults);
+  const callsOnValue = inferredResultForCallChain(chain, inScope, scopes, options);
 
   let indexOrdinal = 0;
   for (const step of chain.steps) {
@@ -1629,6 +1801,7 @@ function foldReceiverChainState(
 /** A resolved compound receiver, together with the declared spelling that typed
  *  the position it came from — see {@link resolveCompoundReceiverTyped}. */
 export interface TypedCompoundReceiver {
+  readonly fromMethodResult?: boolean;
   readonly def: SymbolDefinition;
   /**
    * The receiver's declared type AS WRITTEN (`IValidator<string>`), or
@@ -1662,17 +1835,32 @@ export function resolveCompoundReceiverTyped(
   index: WorkspaceResolutionIndex,
   options: ResolveCompoundReceiverOptions = {},
 ): TypedCompoundReceiver | undefined {
+  let methodOwner: SymbolDefinition | undefined;
   let spelling: string | undefined;
   let spellingDefId: string | undefined;
   const def = resolveCompoundReceiverClass(receiverText, inScope, scopes, index, {
     ...options,
+    recordMethodResult: (owner) => {
+      methodOwner = owner;
+    },
     recordReceiverType: (reported, defId) => {
       spelling = reported;
       spellingDefId = defId;
     },
   });
   if (def === undefined) return undefined;
-  return { def, declaredSpelling: spellingDefId === def.nodeId ? spelling : undefined };
+  return {
+    def,
+    ...(methodOwner?.nodeId === def.nodeId ? { fromMethodResult: true } : {}),
+    declaredSpelling: spellingDefId === def.nodeId ? spelling : undefined,
+  };
+}
+
+function matchingReceiverSteps(chain: DecodedReceiverChain | undefined, parts: readonly string[]) {
+  if (!chain || chain.truncated || !chain.steps.length || chain.steps.length >= parts.length)
+    return undefined;
+  const base = parts.slice(0, parts.length - chain.steps.length).join('.');
+  return base === chain.baseReceiverName ? chain.steps : undefined;
 }
 
 /** A proven invalid subscript returns null. A missing type leaves the other
@@ -1878,6 +2066,23 @@ export function resolveCompoundReceiverClass(
       // () would turn an unresolved annotation into an invented invocation.
       if (tb.lookupPurpose === 'type') return undefined;
 
+      const invokedCallee = invokedMemberBinding(tb);
+      if (invokedCallee) {
+        return resolveCompoundReceiverClass(
+          invokedCallee,
+          tb.declaredAtScope,
+          scopes,
+          index,
+          {
+            ...options,
+            lookupPosition: tb.lookupPosition,
+            receiverChain: undefined,
+            inferBoundMethodResults: methodResultForBinding(tb, options.inferBoundMethodResults),
+          },
+          depth + 1,
+        );
+      }
+
       // Member-alias / call-result shapes store the RHS path on rawName
       // (`user.address`, `addr.getCity`) — resolve as a compound chain.
       if (tb.rawName.includes('.') && !tb.rawName.includes('(')) {
@@ -1899,7 +2104,8 @@ export function resolveCompoundReceiverClass(
             ...options,
             lookupPosition: tb.lookupPosition,
             receiverChain: undefined,
-            inferBoundMethodResults: methodResultForBinding(tb, options.inferBoundMethodResults),
+            inferBoundMethodResults: undefined,
+            useMethodBody: false,
           },
           depth + 1,
         );
@@ -2074,34 +2280,14 @@ export function resolveCompoundReceiverClass(
       return objClass;
     }
 
-    let retType: TypeRef | undefined;
-    // The class the method is called on, for a receiver-relative return type.
+    const member = memberResult(objClass, methodName, scopes, index, options, {
+      invoked: true,
+      bound: inferredResultOnValue(objExpr, objIsClassConstant, inScope, scopes, options),
+    });
+    if (member === null) return undefined;
+    if (isMethodResultOwner(member)) return member;
+    let retType = member;
     let receiverClass = objClass;
-    const ownerChain = [objClass.nodeId, ...scopes.methodDispatch.mroFor(objClass.nodeId)];
-    for (const ownerId of ownerChain) {
-      const cs = classScopeByDefId.get(ownerId);
-      const candidate = cs?.typeBindings.get(methodName);
-      if (candidate !== undefined) {
-        retType = candidate;
-        break;
-      }
-      // Fallback: walk up from the class scope looking for a return-
-      // type binding on an ancestor (Module) scope. Gated on
-      // `hoistTypeBindingsToModule` because only languages that hoist
-      // method return-type bindings to Module scope need this path;
-      // enabling it unconditionally would let other languages pick up
-      // unrelated module-level bindings. See contract doc for the
-      // invariant and `propagateImportedReturnTypes` for how the
-      // hoisted bindings originate. `hoistedMemberBinding` also applies the
-      // owner join when the language asks for it.
-      if (cs !== undefined && options.hoistTypeBindingsToModule === true) {
-        const hoisted = hoistedMemberBinding(cs, ownerId, methodName, scopes, options, index);
-        if (hoisted === null) return undefined;
-        retType = hoisted;
-        if (retType !== undefined) break;
-      }
-    }
-
     if (retType === undefined && fieldFallback) {
       const objCs = classScopeByDefId.get(objClass.nodeId);
       if (objCs !== undefined) {
@@ -2139,16 +2325,7 @@ export function resolveCompoundReceiverClass(
       }
     }
 
-    if (retType === undefined) {
-      return inferredMethodCallResult(
-        objClass,
-        methodName,
-        ownerChain,
-        scopes,
-        index,
-        inferredResultOnValue(objExpr, objIsClassConstant, inScope, scopes, options),
-      );
-    }
+    if (retType === undefined) return undefined;
     if (retType.receiverRelative === true) return receiverClass;
     return classOfReturnType(retType, scopes, options);
   }
@@ -2163,6 +2340,11 @@ export function resolveCompoundReceiverClass(
   // scopes store both method return types and field types under
   // `typeBindings` keyed by the member name.
   const parts = splitChainAtTopLevel(workingText);
+  const receiverChain =
+    depth === 0
+      ? (options.indexOperandCheck?.chain ?? decodeReceiverChain(options.receiverChain))
+      : undefined;
+  const syntaxSteps = matchingReceiverSteps(receiverChain, parts);
 
   // Language-specific collection-accessor suffix (C#'s `data.Values`
   // on Dictionary<K,V>, etc.). When the provider hook recognizes
@@ -2353,37 +2535,30 @@ export function resolveCompoundReceiverClass(
       currentIsClassConstant = false;
       continue;
     }
-    const cs = classScopeByDefId.get(currentClass.nodeId);
-    let memberType = cs?.typeBindings.get(memberName);
-    if (
-      memberType === undefined &&
-      options.hoistTypeBindingsToModule === true &&
-      cs !== undefined
-    ) {
-      const hoisted = hoistedMemberBinding(
-        cs,
-        currentClass.nodeId,
-        memberName,
-        scopes,
-        options,
-        index,
-        segment.includes('('),
-      );
-      if (hoisted === null) return undefined;
-      memberType = hoisted;
+    // A selector may have deferred a structurally captured call to this walk.
+    // Its source may omit parentheses, while an ordinary member read is never an invocation.
+    const syntaxStep = syntaxSteps?.at(i - parts.length);
+    const invoked =
+      segment.includes('(') || (syntaxStep?.kind === 'call' && syntaxStep.name === memberName);
+    const memberType = memberResult(currentClass, memberName, scopes, index, options, { invoked });
+    if (memberType === null) return undefined;
+    if (isMethodResultOwner(memberType)) {
+      currentClass = memberType;
+      currentIsClassConstant = false;
+      continue;
     }
     if (memberType === undefined) {
       // Trailing segment may be a method name without `()` — e.g.
       // `this.repos.values` from a for-of iterable capture. Try the
       // call-shaped resolver before giving up.
-      if (!segment.includes('(')) {
+      if (!invoked) {
         const prefix = parts.slice(0, i).join('.');
         const asCall = resolveCompoundReceiverClass(
           `${prefix}.${memberName}()`,
           inScope,
           scopes,
           index,
-          { ...options, inferBoundMethodResults: undefined },
+          { ...options, inferBoundMethodResults: undefined, useMethodBody: false },
           depth + 1,
         );
         if (asCall !== undefined) return asCall;
@@ -2396,7 +2571,10 @@ export function resolveCompoundReceiverClass(
     // grounds fell through here — a declined fold is documented as "no answer",
     // never a veto — and this walk re-minted `other.py:Mapped` from the
     // workspace index. Same rule, same lookup, so the two routes now agree.
-    let nextClass = classOfDeclaredType(memberType, scopes, options);
+    let nextClass =
+      memberType.receiverRelative === true && invoked
+        ? currentClass
+        : classOfDeclaredType(memberType, scopes, options);
     if (nextClass === undefined) {
       const fromMap = unwrapMapValueToClass(memberType, scopes, options.onNameFallback);
       if (fromMap !== undefined) nextClass = fromMap;
@@ -2445,6 +2623,13 @@ function stripCallParens(segment: string): string {
   return segment.slice(0, open);
 }
 
+/** A captured call may retain its callee alone, including any calls within its receiver. */
+export function invokedMemberBinding(binding: TypeRef): string | undefined {
+  const callee = binding.rawName;
+  if (binding.source === 'constructor-inferred' && callee.includes('.') && !callee.endsWith(')'))
+    return `${callee}()`;
+}
+
 /** A constructor-inferred binding records a callee, including one with a compound receiver. */
 export function methodResultForBinding(
   binding: TypeRef,
@@ -2453,13 +2638,16 @@ export function methodResultForBinding(
   return binding.source === 'constructor-inferred' ? lookup : undefined;
 }
 
-/** A grouped construction such as (Factory()) can be the base of a structural call chain. */
+/** The structural fold must prove the same value receiver as the text fallback. */
 function inferredResultForCallChain(
   chain: DecodedReceiverChain,
-  lookup: MethodResultLookup | undefined,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  options: ResolveCompoundReceiverOptions,
 ): MethodResultLookup | undefined {
-  if (!lookup || !chain.baseReceiverName.endsWith(')')) return undefined;
-  return chain.steps.every((step) => step.kind === 'call') ? lookup : undefined;
+  if (!options.inferBoundMethodResults || !chain.steps.every((step) => step.kind === 'call'))
+    return undefined;
+  return inferredResultOnValue(chain.baseReceiverName, false, inScope, scopes, options);
 }
 
 /** Fetching a method through a class leaves its receiver unbound. Determine whether this expression supplies one. */
@@ -2484,30 +2672,6 @@ function inferredResultOnValue(
     binding.source === 'constructor-inferred'
     ? lookup
     : undefined;
-}
-
-/** Only the first owner declaring the method can supply its result. */
-function inferredMethodCallResult(
-  receiver: SymbolDefinition,
-  methodName: string,
-  ownerChain: readonly string[],
-  scopes: ScopeResolutionIndexes,
-  index: WorkspaceResolutionIndex,
-  lookup: MethodResultLookup | undefined,
-): SymbolDefinition | undefined {
-  if (!lookup) return undefined;
-  for (const ownerId of ownerChain) {
-    const ownerScope = index.classScopeByDefId.get(ownerId);
-    const members = ownerScope?.bindings.get(methodName);
-    if (!members?.length) continue;
-    const member = members.length === 1 ? members[0]?.def : undefined;
-    if (member?.type !== 'Method') return undefined;
-    const origin = lookup(member, methodName);
-    if (origin === 'receiver') return receiver;
-    if (origin === 'declaring-type') return declaringTypeOf(scopes, ownerId, receiver.nodeId);
-    return undefined;
-  }
-  return undefined;
 }
 
 /** True when `startScope` sits under a Class scope with no Function
@@ -2692,7 +2856,6 @@ function resolveMapValueTypeNameFromPrefix(
   index: WorkspaceResolutionIndex,
   options: ResolveCompoundReceiverOptions,
 ): string | undefined {
-  const classScopeByDefId = index.classScopeByDefId;
   const parts = splitChainAtTopLevel(objExpr);
   const head = parts[0];
   if (head === undefined) return undefined;
@@ -2731,40 +2894,22 @@ function resolveMapValueTypeNameFromPrefix(
     const segment = parts[i];
     if (segment === undefined) break;
     const memberName = stripCallParens(segment);
-    const cs = classScopeByDefId.get(currentClass.nodeId);
-    if (cs === undefined) return undefined;
-    let memberType = cs.typeBindings.get(memberName);
-    if (memberType === undefined && options.hoistTypeBindingsToModule === true) {
-      const hoisted = hoistedMemberBinding(
-        cs,
-        currentClass.nodeId,
-        memberName,
-        scopes,
-        options,
-        index,
-        segment.includes('('),
-      );
-      if (hoisted === null) return undefined;
-      memberType = hoisted;
+    const memberType = memberResult(currentClass, memberName, scopes, index, options, {
+      invoked: segment.includes('('),
+    });
+    if (!memberType) return undefined;
+    if (isMethodResultOwner(memberType)) {
+      currentClass = memberType;
+      lastMemberType = undefined;
+      continue;
     }
-    if (memberType === undefined) return undefined;
     lastMemberType = memberType;
-    let nextClass = findClassBindingInScope(
-      memberType.declaredAtScope,
-      memberType.rawName,
-      scopes,
-      undefined,
-      {
+    currentClass =
+      findClassBindingInScope(memberType.declaredAtScope, memberType.rawName, scopes, undefined, {
         onNameFallback: options.onNameFallback,
         position: memberType.lookupPosition,
         purpose: memberType.lookupPurpose ?? 'type',
-      },
-    );
-    if (nextClass === undefined) {
-      const fromMap = unwrapMapValueToClass(memberType, scopes, options.onNameFallback);
-      if (fromMap !== undefined) nextClass = fromMap;
-    }
-    currentClass = nextClass;
+      }) ?? unwrapMapValueToClass(memberType, scopes, options.onNameFallback);
   }
   if (lastMemberType === undefined) return undefined;
   return extractShallowMapTypeArgByIndex(lastMemberType.rawName, 1);

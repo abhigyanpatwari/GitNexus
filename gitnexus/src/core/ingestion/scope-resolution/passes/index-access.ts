@@ -43,7 +43,8 @@ export class IndexOperandCheck {
     chain?: DecodedReceiverChain,
     memberName?: string,
   ): IndexOperandCheck | undefined {
-    if (chain?.steps.some((step) => step.kind === 'index' && step.operand !== undefined))
+    // Even a computed key with no operand fact can index a shadowing type.
+    if (chain?.steps.some((step) => step.kind === 'index'))
       return new IndexOperandCheck(chain, memberName);
   }
 
@@ -205,8 +206,8 @@ export function indexAccessRoute(
             };
         }
       : undefined;
-  if (!evidence && !includeUnknownContext)
-    return untypedBinding ? { kind: 'index', untypedBinding } : { kind: 'index' };
+  // The container's lexical binding is independent of whether the operand
+  // could be classified. Never lose a workspace type on a computed key.
   return {
     kind: 'index',
     operand: evidence,

@@ -50,7 +50,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Dart))('Dart nested capt
   // Per form: child reads and Map reads as slope * depth + constant.
   it.each([
     ['argument', 121, 60, 56, 31],
-    ['bound', 94, 58, 47, 29],
+    ['bound', 94, 58, 46, 29],
   ] as const)(
     'keeps %s closure work linear as nesting grows',
     (form, childSlope, childBase, mapSlope, mapBase) => {
