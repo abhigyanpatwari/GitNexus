@@ -210,6 +210,7 @@ export async function dynamic() {
   const inlineHandlerMatches =
     dest.to?.repo === 'app/backend' &&
     dest.to.filePath === 'src/routes.ts' &&
+    dest.to.name === 'fn_2_24' &&
     dest.to.name === provider?.symbolName;
   check(
     dest.status === 'ok' &&

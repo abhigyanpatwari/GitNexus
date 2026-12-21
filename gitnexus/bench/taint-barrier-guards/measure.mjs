@@ -113,6 +113,18 @@ function buildCfgs(source) {
   return fns.map((fn) => bound.buildFunctionCfg(fn, 'bench.ts')).filter((cfg) => cfg !== undefined);
 }
 
+// A finding moved from a loop to an early return leaves the totals unchanged.
+function checkFindingsByFunction(prepared, kind, n) {
+  const counts = new Map(prepared.map(({ cfg, findings }) => [cfg.functionName, findings]));
+  const writer = kind === 'unguarded' ? 1 : 0;
+  const loop = kind === 'guarded' ? 0 : 1;
+  for (let i = 0; i < n; i++) {
+    assert.equal(counts.get(`handler${i}`), writer, `${kind}/${n}: handler${i}`);
+    assert.equal(counts.get(`set${i}`), loop, `${kind}/${n}: set${i}`);
+    assert.equal(counts.get(`write${i}`), writer, `${kind}/${n}: write${i}`);
+  }
+}
+
 function analyzeAll(cfgs, kind, n) {
   const importIndex = buildTaintImportIndex([]);
   const validators = resolveVisibleValidators(cfgs, []);
@@ -140,17 +152,7 @@ function analyzeAll(cfgs, kind, n) {
     kills += flows.kills.length;
   }
   const ms = performance.now() - t0;
-  if (CHECK) {
-    // A finding moved from a loop to an early return leaves the totals unchanged.
-    const counts = new Map(prepared.map(({ cfg, findings }) => [cfg.functionName, findings]));
-    const writer = kind === 'unguarded' ? 1 : 0;
-    const loop = kind === 'guarded' ? 0 : 1;
-    for (let i = 0; i < n; i++) {
-      assert.equal(counts.get(`handler${i}`), writer, `${kind}/${n}: handler${i}`);
-      assert.equal(counts.get(`set${i}`), loop, `${kind}/${n}: set${i}`);
-      assert.equal(counts.get(`write${i}`), writer, `${kind}/${n}: write${i}`);
-    }
-  }
+  if (CHECK) checkFindingsByFunction(prepared, kind, n);
   return { ms, findings, kills, analyzed };
 }
 

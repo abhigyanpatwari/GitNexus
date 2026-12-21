@@ -258,7 +258,7 @@ describe('processDetectionCoverageStatus', () => {
     [{ processDetection: { ...legacyStamp, uncertified: true } }, 'uncertified'],
     [{ ...certified, analysisInProgress: true }, 'analysis-in-progress'],
     [{ ...certified, graphGeneration: { id: 'b'.repeat(32) } }, 'generation-mismatch'],
-  ] as const)('treats absent or stale metadata as unknown (%#)', (source, reason) => {
+  ] as const)('reports the reason for unknown coverage (case %#)', (source, reason) => {
     expect(processDetectionCoverageStatus(source)).toEqual({ status: 'unknown', reason });
   });
 

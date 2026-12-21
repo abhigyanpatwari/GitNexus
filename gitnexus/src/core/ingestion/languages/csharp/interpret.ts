@@ -136,7 +136,8 @@ export function qualifiedAwaitedResult(ref: TypeRef): string | undefined {
   const spelling = stripNullable(ref.declaredSpelling.trim());
   if (!/(?:^|\.)(?:Value)?Task</.test(spelling)) return undefined;
   const result = stripGeneric(spelling);
-  if (result !== spelling && result !== ref.rawName && stripQualifier(result) === ref.rawName)
+  // The binding key is canonical (Row), but the written result may be Vendor.@Row.
+  if (result !== spelling && (result.includes('.') || result.includes('::')))
     return stripNullable(result);
   return undefined;
 }
