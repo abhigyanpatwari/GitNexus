@@ -47,7 +47,7 @@ describe('embedding device parity', () => {
     probe([1, 0, 0, 1], [2, 3]),
     probe([1, 0, 0]),
     { data: [1, 0, 0, 1] },
-  ])('rejects malformed tensor shapes', (invalid) => {
+  ])('rejects malformed tensor shapes (%#)', (invalid) => {
     expect(() => assertEmbeddingDeviceParity(invalid, probe(), 2)).toThrow('shapes');
     expect(() => assertEmbeddingDeviceParity(probe(), invalid, 2)).toThrow('shapes');
   });

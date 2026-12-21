@@ -107,7 +107,7 @@ describe('hasTaintSafeSites — malformed indices reject', () => {
     { keys: 'invalid' },
     { keys: [['"oth\\x65r"']] },
     { keys: [['"oth\\x65r"', 42]] },
-  ])('rejects malformed barrier facts on a statement without sites', (barrier) => {
+  ])('rejects malformed barrier facts on a statement without sites (%#)', (barrier) => {
     const cfg = cfgOf('function f(req) { const other = req; }');
     const stmt = cfg.blocks.flatMap((block) => block.statements ?? []).find((s) => !s.sites);
     if (!stmt) throw new Error('missing statement');

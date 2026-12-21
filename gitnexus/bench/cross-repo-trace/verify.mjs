@@ -207,13 +207,18 @@ export async function dynamic() {
   );
 
   const dest = await backend.callTool('trace', { repo: '@anon-group', from: 'ping' });
+  const inlineHandlerMatches =
+    dest.to?.repo === 'app/backend' &&
+    dest.to.filePath === 'src/routes.ts' &&
+    dest.to.name === 'fn_2_24' &&
+    dest.to.name === provider?.symbolName;
   check(
     dest.status === 'ok' &&
       crossingId(dest) === 'http::GET::/api/ping' &&
-      dest.to?.name === provider?.symbolName &&
+      inlineHandlerMatches &&
       !hasNote(dest, 'anonymous'),
     'destination trace reaches the indexed inline function',
-    `to=${dest.to?.name}`,
+    `to=${dest.to?.repo}:${dest.to?.filePath}:${dest.to?.name}`,
   );
 
   const unresolved = sync.contracts.find(
