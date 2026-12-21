@@ -691,7 +691,7 @@ describe('a local that shadows an array parameter takes its own type', () => {
     ['func make() -> [Guest] { [] }', 'let make = { [Item]() };', '?'],
     ['func make() -> [Guest] { [] }', 'func make() -> [Item] { [] };', '?'],
     ['func make() -> [Guest] { [] }; func make(_ n: Int = 0) -> [Item] { [] }', '', '?'],
-  ])('looks up the unshadowed result of a local factory call', (factory, local, expected) => {
+  ])('looks up the unshadowed local factory result (%#)', (factory, local, expected) => {
     const source = `${factory}
       func f(_ items: [Item]) { ${local} let guests = make(); for items in guests { use(items) } }`;
     expect(bindingsFor(source, 'items')).toContainEqual(['pattern', expected]);
@@ -749,7 +749,7 @@ func f(_ items: [Item], _ option: Optional<Guest>) { if let items = option { use
     ],
     ['struct Owner { typealias Swift = Int }', '', '', 'Guest'],
   ])(
-    'looks up Optional in the nominal type or extension that owns the site',
+    'looks up Optional in the nominal type or extension that owns the site (%#)',
     (declarations, open, close, expected) => {
       const name = declarations.includes('typealias Swift') ? 'Swift.Optional' : 'Optional';
       const source = `${declarations}

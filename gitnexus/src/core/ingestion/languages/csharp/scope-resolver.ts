@@ -7,9 +7,10 @@
  */
 
 import { resolveCsharpIndexedInvocation } from './indexed-invocations.js';
+import { qualifiedAwaitedResult } from './interpret.js';
 import { reportExplicitInvocations } from './explicit-invocations.js';
-import type { ParsedFile, ScopeId } from 'gitnexus-shared';
-import { CLASS_KINDS, SupportedLanguages } from 'gitnexus-shared';
+import type { ParsedFile, ScopeId, TypeRef } from 'gitnexus-shared';
+import { CLASS_KINDS, makeScopeId, SupportedLanguages } from 'gitnexus-shared';
 import { csharpStorageMro, mirrorCsharpInheritedStorage } from './inherited-storage.js';
 import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
@@ -22,6 +23,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import {
   constructorNamesFor,
+  csharpTypeDeclarations,
   csharpQualifiedHeritageTypePattern,
   csharpTupleTypeOperands,
   csharpOverrideTypeNeedsScope,
@@ -136,6 +138,38 @@ function completePrimaryVisibility(
   }
 }
 
+const awaitedResultOwners = new WeakMap<TypeRef, { scope: ScopeId; spelling: string } | null>();
+
+/** Method returns are hoisted to the module. Resolve their written qualifiers
+ * at the declaration, where aliases and enclosing namespaces are visible. */
+function populateAwaitedResultTypes(files: readonly ParsedFile[], config: unknown): void {
+  for (const file of files) {
+    const module = file.scopes.find((scope) => scope.id === file.moduleScope);
+    if (!module) continue;
+    for (const ref of module.typeBindings.values()) {
+      const result = qualifiedAwaitedResult(ref);
+      if (result === undefined) continue;
+      const method =
+        ref.bindingRange &&
+        makeScopeId({ filePath: file.filePath, kind: 'Function', range: ref.bindingRange });
+      const groups = method && csharpTypeDeclarations(result, file, method, files, config);
+      const owner = groups?.length === 1 && groups[0].length === 1 ? groups[0][0] : undefined;
+      const spelling = owner?.qualifiedName?.split('.').at(-1);
+      // An unresolved qualifier must block the ordinary short-name fallback.
+      if (!owner?.declarationRange || !spelling) {
+        awaitedResultOwners.set(ref, null);
+        continue;
+      }
+      const scope = makeScopeId({
+        filePath: owner.filePath,
+        kind: 'Class',
+        range: owner.declarationRange,
+      });
+      awaitedResultOwners.set(ref, { scope, spelling });
+    }
+  }
+}
+
 const csharpScopeResolver: ScopeResolver = {
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
   populateWorkspaceReferences: (parsedFiles, context) => {
@@ -144,6 +178,7 @@ const csharpScopeResolver: ScopeResolver = {
     markNativeIntegerParameters(parsedFiles, context.resolutionConfig, context.fileContents);
     populateCsharpArgumentTypes(parsedFiles, context.resolutionConfig);
     populateCsharpConversionShapes(parsedFiles, context.resolutionConfig);
+    populateAwaitedResultTypes(parsedFiles, context.resolutionConfig);
   },
   // Construction is keyword-prefixed: `new Service(db).doWork()` (#2708).
   constructionSyntax: { keyword: 'new' },
@@ -325,6 +360,7 @@ const csharpScopeResolver: ScopeResolver = {
   // A module slot is shared by same-named methods. The declared result
   // must belong to the receiver at this particular step of a call chain.
   hoistedTypeBindingsRequireOwner: true,
+  qualifiedTypeLookupSpelling: (ref) => awaitedResultOwners.get(ref),
 
   // `IValidator<string>` and `IValidator<String>` are one instantiation, so the
   // dispatch fan-out must not read them as two (#2912). See the alias table.

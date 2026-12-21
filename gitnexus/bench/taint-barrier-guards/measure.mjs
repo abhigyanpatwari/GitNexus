@@ -33,6 +33,7 @@ const SMALL = 48;
 const LARGE = 192;
 const WARMUP = 1;
 const REPS = 5;
+const CHECK = process.argv.includes('--check');
 
 const SPEC = {
   sources: TS_JS_TAINT_MODEL.sources,
@@ -112,7 +113,7 @@ function buildCfgs(source) {
   return fns.map((fn) => bound.buildFunctionCfg(fn, 'bench.ts')).filter((cfg) => cfg !== undefined);
 }
 
-function analyzeAll(cfgs) {
+function analyzeAll(cfgs, kind, n) {
   const importIndex = buildTaintImportIndex([]);
   const validators = resolveVisibleValidators(cfgs, []);
   const barrierOptions = validators.length > 0 ? { validators } : undefined;
@@ -126,17 +127,31 @@ function analyzeAll(cfgs) {
     const matches = matchFunctionSites(cfg, SPEC, importIndex);
     if (!matches.hasSource || !matches.hasSink) continue;
     const defUse = computeReachingDefs(cfg);
-    prepared.push({ cfg, matches, defUse });
+    prepared.push({ cfg, matches, defUse, findings: undefined });
   }
   const t0 = performance.now();
-  for (const { cfg, matches, defUse } of prepared) {
+  for (const entry of prepared) {
+    const { cfg, matches, defUse } = entry;
     const flows = computeTaintFlows(cfg, defUse, matches, undefined, undefined, barrierOptions);
     if (flows.status !== 'computed') continue;
     analyzed++;
-    findings += flows.findings.length;
+    entry.findings = flows.findings.length;
+    findings += entry.findings;
     kills += flows.kills.length;
   }
-  return { ms: performance.now() - t0, findings, kills, analyzed };
+  const ms = performance.now() - t0;
+  if (CHECK) {
+    // A finding moved from a loop to an early return leaves the totals unchanged.
+    const counts = new Map(prepared.map(({ cfg, findings }) => [cfg.functionName, findings]));
+    const writer = kind === 'unguarded' ? 1 : 0;
+    const loop = kind === 'guarded' ? 0 : 1;
+    for (let i = 0; i < n; i++) {
+      assert.equal(counts.get(`handler${i}`), writer, `${kind}/${n}: handler${i}`);
+      assert.equal(counts.get(`set${i}`), loop, `${kind}/${n}: set${i}`);
+      assert.equal(counts.get(`write${i}`), writer, `${kind}/${n}: write${i}`);
+    }
+  }
+  return { ms, findings, kills, analyzed };
 }
 
 function median(xs) {
@@ -150,7 +165,7 @@ function measureArm(kind, n) {
   const samples = [];
   let last;
   for (let i = 0; i < WARMUP + REPS; i++) {
-    last = analyzeAll(cfgs);
+    last = analyzeAll(cfgs, kind, n);
     if (i >= WARMUP) samples.push(last.ms);
   }
   const fingerprint = crypto
@@ -184,7 +199,7 @@ function run() {
 
 const report = run();
 
-if (process.argv.includes('--check')) {
+if (CHECK) {
   const baseline = JSON.parse(fs.readFileSync(BASELINE_PATH, 'utf8'));
   const byLocale = (a, b) => a.localeCompare(b);
   assert.deepEqual(Object.keys(report).sort(byLocale), Object.keys(baseline).sort(byLocale));

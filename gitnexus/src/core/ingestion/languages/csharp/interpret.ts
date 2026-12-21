@@ -130,6 +130,17 @@ export function interpretCsharpTypeBinding(captures: CaptureMatch): ParsedTypeBi
   return { boundName: nameCap.text, rawTypeName: rawType, source };
 }
 
+/** Keep the written namespace when the return capture has already unwrapped a task. */
+export function qualifiedAwaitedResult(ref: TypeRef): string | undefined {
+  if (ref.source !== 'return-annotation' || !ref.declaredSpelling) return undefined;
+  const spelling = stripNullable(ref.declaredSpelling.trim());
+  if (!/(?:^|\.)(?:Value)?Task</.test(spelling)) return undefined;
+  const result = stripGeneric(spelling);
+  if (result !== spelling && result !== ref.rawName && stripQualifier(result) === ref.rawName)
+    return stripNullable(result);
+  return undefined;
+}
+
 /** A nullable field retains its wrapper. An outer qualifier needs namespace-aware lookup. */
 function nullableFieldReceiverType(type: string): string | null {
   // Comments and generic arguments can contain dots outside the receiver name.
