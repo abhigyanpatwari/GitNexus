@@ -54,7 +54,13 @@ export interface EmbeddingRequestOptions {
 
 class EmbeddingAdmissionError extends DOMException {
   constructor(error: unknown) {
-    super(error instanceof Error ? error.message : String(error), 'AbortError');
+    const message =
+      error instanceof Error
+        ? error.message
+        : typeof error === 'string'
+          ? error
+          : JSON.stringify(error);
+    super(message, 'AbortError');
   }
 }
 

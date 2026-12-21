@@ -186,9 +186,8 @@ export async function syncDeferredVectors(
         const vector = completed?.vectorGeneration;
         if (
           !completed?.capabilities ||
-          !vector ||
-          vector.graphGeneration !== generation ||
-          vector.vectorIdentity !== identity ||
+          vector?.graphGeneration !== generation ||
+          vector?.vectorIdentity !== identity ||
           !isDeepStrictEqual(current.embeddingJob, meta.embeddingJob)
         )
           throw new Error(

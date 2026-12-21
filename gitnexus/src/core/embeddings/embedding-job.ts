@@ -258,13 +258,14 @@ export async function runPublishedEmbeddingJob(
     schema: VECTOR_STORE_SCHEMA,
   };
   const retained = metadata.snapshotReuse;
-  const snapshotReuse =
-    retained &&
-    ('spaceKey' in retained
-      ? retained.spaceKey === embeddingArtifactSpaceKey(space)
-      : retained.jobIdentity === identities.identity)
-      ? retained
-      : undefined;
+  let snapshotReuse: typeof retained | undefined;
+  if (retained) {
+    const matches =
+      'spaceKey' in retained
+        ? retained.spaceKey === embeddingArtifactSpaceKey(space)
+        : retained.jobIdentity === identities.identity;
+    if (matches) snapshotReuse = retained;
+  }
   const validateOwner = async (owner: EmbeddingArtifactOwner) => {
     const directory = await embeddingJobDirectory(path.join(root, 'embeddings', owner.jobIdentity));
     const manifest = await loadEmbeddingWorkManifest(directory, owner.sourceIdentity);

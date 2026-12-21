@@ -3161,7 +3161,7 @@ async function runFullAnalysisInner(
     !expectedSkip &&
     !existingMeta?.embeddingDeferred &&
     (!existingMeta?.graphGeneration ||
-      existingMeta.vectorGeneration?.graphGeneration !== existingMeta.graphGeneration.id);
+      existingMeta.vectorGeneration?.graphGeneration !== existingMeta.graphGeneration?.id);
   if (
     options.deferEmbeddings &&
     existingMeta &&
@@ -6202,14 +6202,16 @@ async function runFullAnalysisInner(
     const skip = options.deferEmbeddings
       ? deferredEmbeddingSkip(stats.nodes, options.embeddingsNodeLimit)
       : undefined;
+    let embeddingState: Partial<RepoMeta> = {};
+    if (skip) {
+      embeddingState = { embeddingSkipped: skip };
+    } else if (options.deferEmbeddings) {
+      embeddingState = { embeddingDeferred: true };
+    }
     let meta: RepoMeta = {
       repoPath,
       storagePath,
-      ...(skip
-        ? { embeddingSkipped: skip }
-        : options.deferEmbeddings
-          ? { embeddingDeferred: true }
-          : {}),
+      ...embeddingState,
       ...(options.graphPublication && !options.dropEmbeddings
         ? {
             graphGeneration: existingMeta?.graphGeneration,

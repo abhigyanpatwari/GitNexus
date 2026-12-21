@@ -183,7 +183,8 @@ export async function deferredFailure(
       value.vectorIdentity === metadata.deferredVectorIdentity &&
       value.state === 'failed'
     ) {
-      const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+      const escapedQuote = String.raw`'\''`;
+      const quote = (value: string) => `'${value.replaceAll("'", escapedQuote)}'`;
       const parts = ['gitnexus', 'embeddings', 'sync', quote(metadata.repoPath || '.')];
       if (metadata.branch) parts.push('--branch', quote(metadata.branch));
       parts.push('--generation', metadata.graphGeneration.id);

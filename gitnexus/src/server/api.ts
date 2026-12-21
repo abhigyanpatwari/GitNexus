@@ -1606,12 +1606,12 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             !status.vectorStatus &&
             !checkoutReceiptUnverified &&
             (await import('../core/embeddings/embedder.js')).isEmbedderReady();
-          const semanticWarning =
-            mode !== 'bm25' && !status.vectorStatus && !semanticReady
-              ? checkoutReceiptUnverified
-                ? 'Semantic search unavailable: the checkout vector receipt is unverified.'
-                : 'Semantic search unavailable: the embedder is not ready.'
-              : undefined;
+          let semanticWarning: string | undefined;
+          if (mode !== 'bm25' && !status.vectorStatus && !semanticReady) {
+            semanticWarning = checkoutReceiptUnverified
+              ? 'Semantic search unavailable: the checkout vector receipt is unverified.'
+              : 'Semantic search unavailable: the embedder is not ready.';
+          }
           const semanticLane = async (execute: typeof executeQuery, text: string, count = 10) => {
             const { semanticSearch } = await import('../core/embeddings/embedding-pipeline.js');
             return semanticSearch(execute, text, count, undefined, snapshot, async (input) =>
@@ -1783,12 +1783,14 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       res.json(response);
     } catch (err: any) {
       if (sendStorageRequirementHttp(err, res)) return;
-      const status =
-        err instanceof BranchNotIndexedError
-          ? 404
-          : err instanceof InvalidBranchError
-            ? 400
-            : statusFromError(err);
+      let status: number;
+      if (err instanceof BranchNotIndexedError) {
+        status = 404;
+      } else if (err instanceof InvalidBranchError) {
+        status = 400;
+      } else {
+        status = statusFromError(err);
+      }
       res.status(status).json(httpErrorBody(err, 'Search failed'));
     }
   });
@@ -2371,7 +2373,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
               const currentMeta = await loadMeta(storagePath);
               if (
                 !currentMeta?.graphGeneration ||
-                currentMeta.graphGeneration.id !== metadata.graphGeneration?.id ||
+                currentMeta.graphGeneration?.id !== metadata.graphGeneration?.id ||
                 !currentMeta.embeddingDeferred ||
                 currentMeta.incrementalInProgress ||
                 currentMeta.graphWriteCollapsed

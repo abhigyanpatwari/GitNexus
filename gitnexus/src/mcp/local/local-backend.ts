@@ -5090,11 +5090,15 @@ export class LocalBackend {
             metadata?.embeddingDeferred && metadata
               ? await deferredFailure(metadataDirectory, metadata)
               : undefined;
-          degraded.reason = failure
-            ? `${failure} Graph and keyword search remain available.`
-            : metadata?.embeddingDeferred
-              ? 'Embeddings are pending for this graph. Graph and keyword search remain available.'
-              : 'Semantic search is unavailable while embeddings are pending. Run gitnexus analyze to resume; graph and keyword search remain available.';
+          if (failure) {
+            degraded.reason = `${failure} Graph and keyword search remain available.`;
+          } else if (metadata?.embeddingDeferred) {
+            degraded.reason =
+              'Embeddings are pending for this graph. Graph and keyword search remain available.';
+          } else {
+            degraded.reason =
+              'Semantic search is unavailable while embeddings are pending. Run gitnexus analyze to resume; graph and keyword search remain available.';
+          }
         } else if (degraded && selection.reason !== 'embeddings-unavailable')
           degraded.reason = `Semantic search is unavailable (${selection.reason}). Run gitnexus analyze; graph and keyword search remain available.`;
         return [];

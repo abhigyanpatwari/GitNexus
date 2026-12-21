@@ -47,9 +47,8 @@ async function copyArtifactReuse(
       if (manifest.digest !== owner.manifestDigest) throw new Error('Embedding manifest changed');
     });
     if (
-      !owned ||
-      owned.owner.jobIdentity !== job.identity ||
-      owned.owner.artifactIdentity !== (job.artifactIdentity ?? job.identity)
+      owned?.owner.jobIdentity !== job.identity ||
+      owned?.owner.artifactIdentity !== (job.artifactIdentity ?? job.identity)
     )
       throw new Error('Pending embedding artifact owner mismatch');
   } else if (artifact !== job.identity || !/^[a-f0-9]{64}$/.test(job.identity)) {
@@ -156,9 +155,8 @@ export async function prepareSnapshotReuse(
       if (manifest.digest !== owner.manifestDigest) throw new Error('Embedding manifest changed');
     });
     if (
-      !owned ||
-      owned.owner.jobIdentity !== job.identity ||
-      owned.owner.artifactIdentity !== (job.artifactIdentity ?? job.identity)
+      owned?.owner.jobIdentity !== job.identity ||
+      owned?.owner.artifactIdentity !== (job.artifactIdentity ?? job.identity)
     )
       throw new Error('Pending embedding artifact owner mismatch');
   } else if (artifact !== job.identity || job.graphGeneration !== meta.graphGeneration?.id) {
@@ -173,9 +171,9 @@ export async function prepareSnapshotReuse(
     // Admission records the job before creating its first native store.
     try {
       await fs.access(path.join(slot, 'embeddings', job.identity, 'job.json'));
-    } catch (missing) {
-      if ((missing as NodeJS.ErrnoException).code === 'ENOENT') return { legacyVectorSource };
-      throw missing;
+    } catch (error_) {
+      if ((error_ as NodeJS.ErrnoException).code === 'ENOENT') return { legacyVectorSource };
+      throw error_;
     }
     throw error;
   }

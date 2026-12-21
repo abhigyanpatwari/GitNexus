@@ -110,14 +110,15 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         return 'Search is not available. Please load a repository first.';
       }
 
-      const statusNote =
-        vectorStatus === 'pending'
-          ? 'Semantic embeddings are pending for this graph; results may be keyword-only.'
-          : vectorStatus === 'failed'
-            ? `Semantic embeddings failed for this graph${vectorError ? `: ${vectorError}` : ''}. Results may be keyword-only.`
-            : vectorStatus === 'skipped'
-              ? 'Semantic embeddings were skipped for this graph; results may be keyword-only.'
-              : undefined;
+      let statusNote: string | undefined;
+      if (vectorStatus === 'pending') {
+        statusNote = 'Semantic embeddings are pending for this graph; results may be keyword-only.';
+      } else if (vectorStatus === 'failed') {
+        const detail = vectorError ? `: ${vectorError}` : '';
+        statusNote = `Semantic embeddings failed for this graph${detail}. Results may be keyword-only.`;
+      } else if (vectorStatus === 'skipped') {
+        statusNote = 'Semantic embeddings were skipped for this graph; results may be keyword-only.';
+      }
       const combinedWarning = [warning, statusNote].filter(Boolean).join(' ');
 
       if (searchResults.length === 0) {
