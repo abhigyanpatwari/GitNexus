@@ -5,5 +5,6 @@ export const INDEX_METADATA_FILE = 'gitnexus.json';
 export const LEGACY_METADATA_FILE = 'meta.json';
 export const LBUG_DIRECTORY = 'lbug';
 
-/** Persistent admission locks for local branch slots, outside branches/. */
+/** Persistent branch admission locks live outside branches/, under the local
+ * slot or the shared member's external gate. */
 export const BRANCH_ADMISSION_DIR = '.branch-admission';

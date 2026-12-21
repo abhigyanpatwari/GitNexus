@@ -1288,8 +1288,8 @@ async function resolveWriteTarget(repoPath: string, options: AnalyzeOptions): Pr
     );
   }
   const branchLabel = options.branch ?? checkedOutBranch;
-  // Claim the default slot before the first detached writer creates a branch
-  // directory. Readers and embedding workers use this same persisted label.
+  // Only a separate branch writer needs a reserved primary slot. A primary
+  // writer must leave an empty slot for seedSharedSlot under the writer lock.
   const canClaimPrimary = (meta: RepoMeta | null) =>
     !meta ||
     (meta.repoPath === repoPath &&
@@ -1300,6 +1300,8 @@ async function resolveWriteTarget(repoPath: string, options: AnalyzeOptions): Pr
       !meta.graphWriteCollapsed);
   if (
     options.primaryWorktreeBranch &&
+    options.branch &&
+    options.branch !== options.primaryWorktreeBranch &&
     options.primaryWorktreeBranch === getCurrentCheckout(repoPath).branch &&
     canClaimPrimary(await loadMeta(storagePath))
   ) {
@@ -1398,6 +1400,28 @@ async function preparedAnalysisName(repoPath: string, options: AnalyzeOptions): 
   return inferred ?? path.basename(resolveRepoIdentityRoot(repoPath));
 }
 
+async function publishPreparedParseCache(
+  target: WriteTarget,
+  metadata: RepoMeta,
+  options: AnalyzeOptions,
+  log: (message: string) => void,
+  pendingCache?: Awaited<ReturnType<typeof loadAnalysisParseCache>>,
+) {
+  const cache = pendingCache ?? (await loadAnalysisParseCache(target.metaDir, metadata));
+  if (cache)
+    await publishAnalysisParseCache(cache, {
+      storagePath: target.storagePath,
+      metadataDirectory: target.metaDir,
+      cacheRoot:
+        target.sharedStore?.cachesDir ??
+        (options.sourceWorktree ? target.metaDir : target.storagePath),
+      publishedGeneration: metadata.graphGeneration?.id,
+      sharedStore: target.sharedStore,
+      collectBranchKeys: collectBranchCacheKeys,
+      log,
+    });
+}
+
 async function recoverPreparedGraph(
   target: WriteTarget,
   repoPath: string,
@@ -1417,7 +1441,6 @@ async function recoverPreparedGraph(
       pendingCache = await loadAnalysisParseCache(target.metaDir, alreadyPublished);
     } catch (error) {
       log(`Warning: could not recover the prepared parse cache (${(error as Error).message}).`);
-      if (!options.sourceWorktree) return undefined;
     }
     if (!pendingCache && !options.sourceWorktree) return undefined;
   }
@@ -1429,9 +1452,8 @@ async function recoverPreparedGraph(
       verify: async (file, meta) => {
         if (meta.repoPath !== repoPath)
           throw new Error('Prepared graph belongs to another checkout');
-        const { drainEmbeddingSidecarForAnalysis } = await import(
-          './embeddings/embedding-sidecar-client.js'
-        );
+        const { drainEmbeddingSidecarForAnalysis } =
+          await import('./embeddings/embedding-sidecar-client.js');
         await drainEmbeddingSidecarForAnalysis();
         await drainAnalysisNativeResources();
         const { verifyPublishedAnalysisGraph } = await import('./analysis-graph-verification.js');
@@ -1449,19 +1471,7 @@ async function recoverPreparedGraph(
     storagePath: target.storagePath,
   });
   try {
-    const cache = pendingCache ?? (await loadAnalysisParseCache(target.metaDir, metadata));
-    if (cache)
-      await publishAnalysisParseCache(cache, {
-        storagePath: target.storagePath,
-        metadataDirectory: target.metaDir,
-        cacheRoot:
-          target.sharedStore?.cachesDir ??
-          (options.sourceWorktree ? target.metaDir : target.storagePath),
-        publishedGeneration: metadata.graphGeneration?.id,
-        sharedStore: target.sharedStore,
-        collectBranchKeys: collectBranchCacheKeys,
-        log,
-      });
+    await publishPreparedParseCache(target, metadata, options, log, pendingCache);
   } catch (error) {
     log(
       `Warning: could not publish the prepared parse cache (${(error as Error).message}); continuing.`,
@@ -1529,9 +1539,8 @@ export async function continuePreparedAnalysis(
     resolveTarget,
     saveMetadata: (meta) => saveMeta(target.metaDir, meta),
     verify: async (file, meta) => {
-      const { drainEmbeddingSidecarForAnalysis } = await import(
-        './embeddings/embedding-sidecar-client.js'
-      );
+      const { drainEmbeddingSidecarForAnalysis } =
+        await import('./embeddings/embedding-sidecar-client.js');
       await drainEmbeddingSidecarForAnalysis();
       await drainAnalysisNativeResources();
       const { verifyPublishedAnalysisGraph } = await import('./analysis-graph-verification.js');
@@ -1543,19 +1552,7 @@ export async function continuePreparedAnalysis(
     finalizeGraph: async (meta) => {
       const published = await finalize(meta);
       try {
-        const cache = await loadAnalysisParseCache(target.metaDir, published);
-        if (cache)
-          await publishAnalysisParseCache(cache, {
-            storagePath: target.storagePath,
-            metadataDirectory: target.metaDir,
-            cacheRoot:
-              target.sharedStore?.cachesDir ??
-              (options.sourceWorktree ? target.metaDir : target.storagePath),
-            publishedGeneration: published.graphGeneration?.id,
-            sharedStore: target.sharedStore,
-            collectBranchKeys: collectBranchCacheKeys,
-            log,
-          });
+        await publishPreparedParseCache(target, published, options, log);
         await removeColdParseRebuildDir(getColdParseRebuildDir(target.metaDir), false);
       } catch (error) {
         log(`Warning: could not publish the prepared parse cache (${(error as Error).message}).`);
@@ -1587,6 +1584,7 @@ export async function continuePreparedAnalysis(
       metadata = await runAnalysisEmbeddingPhase({
         metadataDirectory: target.metaDir,
         graphPath: resolveGraphPath(target.metaDir),
+        onlineLock: lock,
         sourceRoot: options.sourceWorktree ?? handoff.repoPath,
         resources,
         callbacks,
@@ -1615,8 +1613,8 @@ function shouldRunEmbeddingContinuation(options: AnalyzeOptions, metadata: RepoM
         !deriveEmbeddingCap(metadata.stats?.nodes ?? 0, options.embeddingsNodeLimit).skipForCap)) &&
     Boolean(
       metadata.embeddingJob ||
-        metadata.embeddingCheckpoint ||
-        _deriveEmbeddingMode(options, metadata.stats?.embeddings ?? 0).shouldGenerateEmbeddings,
+      metadata.embeddingCheckpoint ||
+      _deriveEmbeddingMode(options, metadata.stats?.embeddings ?? 0).shouldGenerateEmbeddings,
     )
   );
 }
@@ -1636,6 +1634,15 @@ function effectiveParseCacheIdentity(
         }
       : {}),
   };
+}
+
+function validateGraphPublication(options: AnalyzeOptions) {
+  if (options.graphPublication && !options.resources)
+    throw new Error('Graph publication requires admitted resources');
+  if (options.graphPublication === 'after-exit' && !options.skipNativeCloseOnExit)
+    throw new Error('Deferred publication requires an exit-only graph writer');
+  if (options.graphPublication === 'inline' && options.skipNativeCloseOnExit)
+    throw new Error('Inline publication requires physical native release');
 }
 
 /**
@@ -1661,12 +1668,7 @@ export async function runFullAnalysis(
   callbacks.signal?.throwIfAborted();
   if (options.deferEmbeddings && !options.graphPublication)
     options = { ...options, graphPublication: 'auto' };
-  if (options.graphPublication && !options.resources)
-    throw new Error('Graph publication requires admitted resources');
-  if (options.graphPublication === 'after-exit' && !options.skipNativeCloseOnExit)
-    throw new Error('Deferred publication requires an exit-only graph writer');
-  if (options.graphPublication === 'inline' && options.skipNativeCloseOnExit)
-    throw new Error('Inline publication requires physical native release');
+  validateGraphPublication(options);
   // Validate operator-provided FTS config before anything else — a typo fails
   // here in ms, without taking the lock. (createSearchFTSIndexes reuses the
   // cached value via getSearchFTSStemmer.)
@@ -1785,12 +1787,12 @@ export async function runFullAnalysis(
         const prior = await loadMeta(writeTarget.metaDir);
         const separate = Boolean(
           options.sourceWorktree ||
-            options.deferEmbeddings ||
-            (await retainsPreparedGraph(writeTarget.metaDir)) ||
-            prior?.graphGeneration ||
-            prior?.embeddingJob ||
-            (!options.dropEmbeddings && prior?.embeddingCheckpoint) ||
-            _deriveEmbeddingMode(options, prior?.stats?.embeddings ?? 0).shouldGenerateEmbeddings,
+          options.deferEmbeddings ||
+          (await retainsPreparedGraph(writeTarget.metaDir)) ||
+          prior?.graphGeneration ||
+          prior?.embeddingJob ||
+          (!options.dropEmbeddings && prior?.embeddingCheckpoint) ||
+          _deriveEmbeddingMode(options, prior?.stats?.embeddings ?? 0).shouldGenerateEmbeddings,
         );
         options = {
           ...options,
@@ -1834,9 +1836,8 @@ export async function runFullAnalysis(
       if (options.dropEmbeddings) {
         const prior = await loadMeta(writeTarget.metaDir);
         if (prior) {
-          const { reclaimAnalysisArtifacts } = await import(
-            '../storage/analysis-artifact-cleanup.js'
-          );
+          const { reclaimAnalysisArtifacts } =
+            await import('../storage/analysis-artifact-cleanup.js');
           await reclaimAnalysisArtifacts(writeTarget.metaDir, prior, undefined, log, true);
         }
         // The rebuild this implies is a collected `drop-embeddings` reason in
@@ -1890,6 +1891,7 @@ export async function runFullAnalysis(
           const metadata = await runAnalysisEmbeddingPhase({
             metadataDirectory: writeTarget.metaDir,
             graphPath: resolveGraphPath(writeTarget.metaDir, published),
+            onlineLock: lock,
             sourceRoot: options.sourceWorktree ?? repoPath,
             resources: options.resources!,
             callbacks,
@@ -2167,9 +2169,8 @@ async function runFullAnalysisInner(
     if (graphResourcesAdmitted) return;
     if (options.graphPublication === 'after-exit') await callbacks.onGraphWork?.();
     if (!options.resources) return;
-    const { drainEmbeddingSidecarForAnalysis } = await import(
-      './embeddings/embedding-sidecar-client.js'
-    );
+    const { drainEmbeddingSidecarForAnalysis } =
+      await import('./embeddings/embedding-sidecar-client.js');
     await drainEmbeddingSidecarForAnalysis();
     await drainAnalysisNativeResources();
     graphResourcesAdmitted = true;
@@ -3700,9 +3701,8 @@ async function runFullAnalysisInner(
       }
       let recovered: CachedEmbeddingsSnapshot | undefined;
       try {
-        const { recoverStagedEmbeddings, mergeRecoveredEmbeddings } = await import(
-          './embeddings/staged-embedding-recovery.js'
-        );
+        const { recoverStagedEmbeddings, mergeRecoveredEmbeddings } =
+          await import('./embeddings/staged-embedding-recovery.js');
         recovered = await recoverStagedEmbeddings(stagedRecovery.dbPath, {
           dimensions: embeddingIdentityForRun.dimensions,
           excludedNodeIds: stagedRecovery.unsafeNodeIds,
@@ -5454,9 +5454,8 @@ async function runFullAnalysisInner(
         );
         discardCachedEmbeddings();
       } else {
-        const { batchInsertEmbeddings: batchInsert } = await import(
-          './embeddings/embedding-pipeline.js'
-        );
+        const { batchInsertEmbeddings: batchInsert } =
+          await import('./embeddings/embedding-pipeline.js');
         // (1) Live-graph filter — the FULL pipeline graph (always produced),
         // NOT the incremental subgraph, or unchanged files' rows would be
         // dropped from the restore set.

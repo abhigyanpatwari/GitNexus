@@ -185,11 +185,24 @@ describe('CLI help surface', () => {
     expect(untranslated).toEqual([]);
   });
 
-  it('explains in Chinese that deferred vectors require a separate sync command', () => {
+  it('explains in Chinese how to sync deferred vectors and limit generation', () => {
     const result = runHelp('analyze', { GITNEXUS_LANG: 'zh-CN' } as NodeJS.ProcessEnv);
 
     expect(result.status).toBe(0);
-    expect(result.stdout).toMatch(/向量待后续单独执行\s+gitnexus embeddings sync/);
+    const help = result.stdout.replace(/\s+/g, ' ');
+    expect(help).toContain('先发布图，向量待后续单独执行 gitnexus embeddings sync');
+    expect(help).toContain('超限时仅跳过向量生成');
+    expect(help).toContain('--embeddings 0 可取消上限');
+  });
+
+  it('explains that the deferred node limit skips only embedding generation', () => {
+    const result = runHelp('analyze', { GITNEXUS_LANG: 'en' } as NodeJS.ProcessEnv);
+
+    expect(result.status).toBe(0);
+    const help = result.stdout.replace(/\s+/g, ' ');
+    expect(help).toContain('Publish the graph now and run gitnexus embeddings sync later');
+    expect(help).toContain('only embedding generation is skipped');
+    expect(help).toContain('--embeddings 0 to disable the limit');
   });
 
   it('analyze help localizes custom environment variable help text', () => {

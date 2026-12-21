@@ -1,5 +1,8 @@
 import fs from 'node:fs/promises';
-import { copySnapshotFile } from '../../storage/deferred-embedding-snapshot.js';
+import {
+  copySnapshotFile,
+  previousDeferredSnapshots,
+} from '../../storage/deferred-embedding-snapshot.js';
 import path from 'node:path';
 import type { RepoMeta } from '../../storage/repo-meta.js';
 import {
@@ -20,46 +23,56 @@ import {
 import { assertOwnedVectorGeneration } from '../../storage/vector-generation.js';
 import { loadEmbeddingWorkManifest } from './embedding-work-manifest.js';
 
-/** The live lock pins the original files during admission. Private copies
- * retain checkpointed groups without sharing mutable native state with B. */
+type PendingJob = NonNullable<RepoMeta['embeddingJob']>;
+
+async function verifyArtifactSpace(sourceRoot: string, job: PendingJob) {
+  if (!job.spaceKey) return;
+  if (!/^[a-f0-9]{64}$/.test(job.spaceKey)) throw new Error('Invalid embedding space identity');
+  const spaces = await embeddingJobDirectory(
+    path.join(await embeddingJobDirectory(path.join(sourceRoot, 'embeddings')), 'spaces'),
+  );
+  const record = (await readEmbeddingJobRecord(
+    path.join(spaces, job.spaceKey),
+    'space.json',
+  )) as EmbeddingArtifactRecord;
+  if (embeddingArtifactSpaceKey(record.space) !== job.spaceKey)
+    throw new Error('Embedding space mismatch');
+  const owned = await readEmbeddingArtifactSpace(sourceRoot, record.space, async (owner) => {
+    const manifest = await loadEmbeddingWorkManifest(
+      path.join(sourceRoot, 'embeddings', owner.jobIdentity),
+      owner.sourceIdentity,
+    );
+    if (manifest.digest !== owner.manifestDigest) throw new Error('Embedding manifest changed');
+  });
+  if (
+    owned?.owner.jobIdentity !== job.identity ||
+    owned.owner.graphGeneration !== job.graphGeneration ||
+    owned.owner.artifactIdentity !== (job.artifactIdentity ?? job.identity)
+  )
+    throw new Error('Pending embedding artifact owner mismatch');
+}
+
+/** Hold the source lease until the independent copy, including any WAL, is durable. */
 async function copyArtifactReuse(
   sourceRoot: string,
   snapshot: string,
-  job: NonNullable<RepoMeta['embeddingJob']>,
+  job: PendingJob,
 ): Promise<Pick<RepoMeta, 'snapshotReuse'>> {
+  await verifyArtifactSpace(sourceRoot, job);
   const artifact = job.artifactIdentity ?? job.identity;
-  if (job.spaceKey) {
-    if (!/^[a-f0-9]{64}$/.test(job.spaceKey)) throw new Error('Invalid embedding space identity');
-    const spaces = await embeddingJobDirectory(
-      path.join(await embeddingJobDirectory(path.join(sourceRoot, 'embeddings')), 'spaces'),
-    );
-    const record = (await readEmbeddingJobRecord(
-      path.join(spaces, job.spaceKey),
-      'space.json',
-    )) as EmbeddingArtifactRecord;
-    if (embeddingArtifactSpaceKey(record.space) !== job.spaceKey)
-      throw new Error('Embedding space mismatch');
-    const owned = await readEmbeddingArtifactSpace(sourceRoot, record.space, async (owner) => {
-      const manifest = await loadEmbeddingWorkManifest(
-        path.join(sourceRoot, 'embeddings', owner.jobIdentity),
-        owner.sourceIdentity,
-      );
-      if (manifest.digest !== owner.manifestDigest) throw new Error('Embedding manifest changed');
-    });
-    if (
-      owned?.owner.jobIdentity !== job.identity ||
-      owned?.owner.artifactIdentity !== (job.artifactIdentity ?? job.identity)
-    )
-      throw new Error('Pending embedding artifact owner mismatch');
-  } else if (artifact !== job.identity || !/^[a-f0-9]{64}$/.test(job.identity)) {
-    return {};
-  }
   let source: string;
   try {
     source = await assertOwnedVectorGeneration(sourceRoot, artifact);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    return {};
+    // Admission records the job before creating its first native store.
+    try {
+      await fs.access(path.join(sourceRoot, 'embeddings', job.identity, 'job.json'));
+    } catch (error_) {
+      if ((error_ as NodeJS.ErrnoException).code === 'ENOENT') return {};
+      throw error_;
+    }
+    throw error;
   }
   const target = await createEmbeddingJobDirectories(snapshot, ['reuse', 'embeddings', artifact]);
   for (const suffix of ['', '.wal', '.shadow']) {
@@ -84,39 +97,17 @@ async function salvagePreviousSnapshotReuse(
   snapshot: string,
   meta: RepoMeta,
 ): Promise<Pick<RepoMeta, 'snapshotReuse'>> {
-  const currentGeneration = meta.graphGeneration?.id;
-  const identity = meta.deferredVectorIdentity;
-  if (!currentGeneration || !identity) return {};
-  let entries: import('node:fs').Dirent[] = [];
-  try {
-    entries = await fs.readdir(slot, { withFileTypes: true });
-  } catch {
-    return {};
-  }
-  for (const entry of entries) {
-    if (!entry.isDirectory() || !entry.name.startsWith('embedding-snapshot.')) continue;
-    const generation = entry.name.slice('embedding-snapshot.'.length);
-    if (generation === currentGeneration) continue;
-    const candidate = path.join(slot, entry.name);
+  const generation = meta.graphGeneration?.id;
+  if (!generation || !meta.deferredVectorIdentity) return {};
+  const candidates = previousDeferredSnapshots(slot, generation, meta.deferredVectorIdentity);
+  for await (const candidate of candidates) {
+    if (!candidate.reusableJob) continue;
     try {
-      const { loadMeta } = await import('../../storage/repo-manager.js');
-      const { acquireIndexLock, requireExclusiveIndexLock } = await import(
-        '../../storage/index-lock.js'
-      );
-      const lock = await acquireIndexLock(candidate, { sweep: false, timeoutMs: 1 });
-      try {
-        requireExclusiveIndexLock(lock, 'Cannot lock deferred snapshot for salvage');
-        const previous = await loadMeta(candidate);
-        if (!previous?.embeddingJob) continue;
-        if (previous.deferredVectorIdentity && previous.deferredVectorIdentity !== identity)
-          continue;
-        const reused = await copyArtifactReuse(candidate, snapshot, previous.embeddingJob);
-        if (reused.snapshotReuse) return reused;
-      } finally {
-        lock.release();
-      }
+      const reused = await copyArtifactReuse(candidate.snapshot, snapshot, candidate.reusableJob);
+      if (reused.snapshotReuse) return reused;
     } catch {
-      // Best-effort salvage; busy, incompatible or unreadable snapshots are ignored.
+      // A superseded worker may have stopped before committing its first store.
+      // Never use an unverified artifact or block the new job on its contents.
     }
   }
   return {};
@@ -136,63 +127,12 @@ export async function prepareSnapshotReuse(
   const job = meta.embeddingJob;
   if (!job)
     return { legacyVectorSource, ...(await salvagePreviousSnapshotReuse(slot, snapshot, meta)) };
-  const artifact = job.artifactIdentity ?? job.identity;
-  if (job.spaceKey) {
-    if (!/^[a-f0-9]{64}$/.test(job.spaceKey)) throw new Error('Invalid embedding space identity');
-    const spaces = await embeddingJobDirectory(
-      path.join(await embeddingJobDirectory(path.join(slot, 'embeddings')), 'spaces'),
-    );
-    const record = (await readEmbeddingJobRecord(
-      path.join(spaces, job.spaceKey),
-      'space.json',
-    )) as EmbeddingArtifactRecord;
-    if (embeddingArtifactSpaceKey(record.space) !== job.spaceKey)
-      throw new Error('Embedding space mismatch');
-    const owned = await readEmbeddingArtifactSpace(slot, record.space, async (owner) => {
-      const manifest = await loadEmbeddingWorkManifest(
-        path.join(slot, 'embeddings', owner.jobIdentity),
-        owner.sourceIdentity,
-      );
-      if (manifest.digest !== owner.manifestDigest) throw new Error('Embedding manifest changed');
-    });
-    if (
-      owned?.owner.jobIdentity !== job.identity ||
-      owned?.owner.artifactIdentity !== (job.artifactIdentity ?? job.identity)
-    )
-      throw new Error('Pending embedding artifact owner mismatch');
-  } else if (artifact !== job.identity || job.graphGeneration !== meta.graphGeneration?.id) {
-    // Older receipts only prove reuse for the identical full job digest.
+  // Older receipts only prove reuse for the identical full job digest.
+  if (
+    !job.spaceKey &&
+    ((job.artifactIdentity ?? job.identity) !== job.identity ||
+      job.graphGeneration !== meta.graphGeneration?.id)
+  )
     return { legacyVectorSource };
-  }
-  let source: string;
-  try {
-    source = await assertOwnedVectorGeneration(slot, artifact);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    // Admission records the job before creating its first native store.
-    try {
-      await fs.access(path.join(slot, 'embeddings', job.identity, 'job.json'));
-    } catch (error_) {
-      if ((error_ as NodeJS.ErrnoException).code === 'ENOENT') return { legacyVectorSource };
-      throw error_;
-    }
-    throw error;
-  }
-  const target = await createEmbeddingJobDirectories(snapshot, ['reuse', 'embeddings', artifact]);
-  for (const suffix of ['', '.wal', '.shadow']) {
-    const file = path.join(target, 'vectors' + suffix);
-    try {
-      await copySnapshotFile(source + suffix, file);
-    } catch (error) {
-      if (!suffix || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      await fs.rm(file, { force: true });
-    }
-  }
-  await syncEmbeddingJobDirectory(target);
-  return {
-    legacyVectorSource,
-    snapshotReuse: job.spaceKey
-      ? { artifactIdentity: artifact, spaceKey: job.spaceKey }
-      : { artifactIdentity: artifact, jobIdentity: job.identity },
-  };
+  return { legacyVectorSource, ...(await copyArtifactReuse(slot, snapshot, job)) };
 }

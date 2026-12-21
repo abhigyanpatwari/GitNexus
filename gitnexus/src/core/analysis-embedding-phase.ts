@@ -5,6 +5,7 @@ import lbug from '@ladybugdb/core';
 import type { AnalyzeCallbacks } from './run-analyze.js';
 import type { AnalysisResourceBudget } from './analysis-resource-budget.js';
 import type { RepoMeta } from '../storage/repo-meta.js';
+import type { IndexLockHandle } from '../storage/index-lock.js';
 import { loadMeta, saveMeta } from '../storage/repo-manager.js';
 import { SCHEMA_FINGERPRINT } from './lbug/schema.js';
 import { openLbugConnection, closeLbugConnection } from './lbug/lbug-config.js';
@@ -153,6 +154,8 @@ export async function promoteLegacyGraph(
 export interface AnalysisEmbeddingPhaseOptions {
   metadataDirectory: string;
   graphPath: string;
+  /** Analyze retains its slot lock through registry and cache finalization. */
+  onlineLock?: IndexLockHandle;
   /** Source checkout for reading file-backed content; defaults to metadata.repoPath. */
   sourceRoot?: string;
   resources: AnalysisResourceBudget;
@@ -164,20 +167,46 @@ export interface AnalysisEmbeddingPhaseOptions {
   expectedGeneration?: string;
 }
 
-export async function runAnalysisEmbeddingPhase(
-  options: AnalysisEmbeddingPhaseOptions,
-): Promise<RepoMeta> {
-  const { metadataDirectory, resources, callbacks, signal } = options;
-  signal?.throwIfAborted();
-  let metadata = await loadMeta(metadataDirectory);
+async function readEmbeddingTarget({
+  metadataDirectory,
+  expectedGeneration,
+}: AnalysisEmbeddingPhaseOptions) {
+  const metadata = await loadMeta(metadataDirectory);
   if (await readPreparedAnalysis(metadataDirectory))
     throw new Error('A prepared graph awaits publication; run gitnexus analyze before embedding.');
   if (!metadata || metadata.incrementalInProgress || metadata.graphWriteCollapsed)
     throw new Error('The graph is incomplete; run gitnexus analyze before embedding.');
   if (!Number.isSafeInteger(metadata.stats?.nodes) || (metadata.stats?.nodes ?? -1) < 0)
     throw new Error('The graph node count is unverified; run gitnexus analyze before embedding.');
-  if (options.expectedGeneration && metadata.graphGeneration?.id !== options.expectedGeneration)
+  if (expectedGeneration && metadata.graphGeneration?.id !== expectedGeneration)
     throw new Error('Graph generation changed before embedding; retry analysis.');
+  return metadata;
+}
+
+async function validateEmbeddingCheckpoint(
+  checkpoint: NonNullable<RepoMeta['embeddingCheckpoint']>,
+  callbacks: AnalyzeCallbacks,
+) {
+  const { decideEmbeddingResume } = await import('./embedding-checkpoint.js');
+  const { resolveEmbeddingIdentity } = await import('./embeddings/embedding-identity.js');
+  const identity = resolveEmbeddingIdentity();
+  if (Object.hasOwn(checkpoint, 'recovery'))
+    throw new Error('The checkpoint references staged embeddings; run gitnexus analyze first.');
+  const decision = decideEmbeddingResume(checkpoint, identity);
+  if (decision.action === 'abort') throw new Error(decision.error);
+  if (embeddingIdentityDiffers(checkpoint, identity))
+    throw new Error(
+      'The embedding checkpoint has a different provider, model, width or local runtime validation; run gitnexus analyze --embeddings --force.',
+    );
+  callbacks.onLog?.(decision.log);
+}
+
+export async function runAnalysisEmbeddingPhase(
+  options: AnalysisEmbeddingPhaseOptions,
+): Promise<RepoMeta> {
+  const { metadataDirectory, resources, callbacks, signal } = options;
+  signal?.throwIfAborted();
+  let metadata = await readEmbeddingTarget(options);
   const cap = deriveEmbeddingCap(
     metadata.stats?.nodes ?? 0,
     metadata.embeddingJob || metadata.embeddingCheckpoint ? 0 : options.nodeLimit,
@@ -189,26 +218,35 @@ export async function runAnalysisEmbeddingPhase(
     await callbacks.onGraphPublished?.();
     return metadata;
   }
+  if (metadata.embeddingDeferred && options.onlineLock) {
+    const { syncDeferredVectors } = await import('./embeddings/deferred-vector-publication.js');
+    return syncDeferredVectors(
+      metadataDirectory,
+      metadata,
+      options.graphPath,
+      options.onlineLock,
+      (snapshot, graphPath, beforeProviderBatch) =>
+        runAnalysisEmbeddingPhase({
+          metadataDirectory: snapshot,
+          graphPath,
+          beforeProviderBatch,
+          resources,
+          callbacks,
+          signal,
+          expectedGeneration: options.expectedGeneration,
+          nodeLimit: 0,
+        }),
+      signal,
+      'retain',
+    );
+  }
   const { isHttpMode } = await import('./embeddings/http-client.js');
   if (!isHttpMode() && resources.embedding.modelBytes === 0)
     throw new Error(
       'Local embedding work was not admitted in this resource budget; retry analysis.',
     );
-  if (metadata.embeddingCheckpoint) {
-    const { decideEmbeddingResume } = await import('./embedding-checkpoint.js');
-    const { resolveEmbeddingIdentity } = await import('./embeddings/embedding-identity.js');
-    const identity = resolveEmbeddingIdentity();
-    const checkpoint = metadata.embeddingCheckpoint;
-    if (Object.hasOwn(checkpoint, 'recovery'))
-      throw new Error('The checkpoint references staged embeddings; run gitnexus analyze first.');
-    const decision = decideEmbeddingResume(checkpoint, identity);
-    if (decision.action === 'abort') throw new Error(decision.error);
-    if (embeddingIdentityDiffers(checkpoint, identity))
-      throw new Error(
-        'The embedding checkpoint has a different provider, model, width or local runtime validation; run gitnexus analyze --embeddings --force.',
-      );
-    callbacks.onLog?.(decision.log);
-  }
+  if (metadata.embeddingCheckpoint)
+    await validateEmbeddingCheckpoint(metadata.embeddingCheckpoint, callbacks);
   if (!metadata.graphGeneration)
     metadata = await promoteLegacyGraph(
       metadataDirectory,

@@ -20,7 +20,7 @@ import { logger } from '../core/logger.js';
 import { acquireFileLock } from './file-lock.js';
 import { acquireBranchAdmissionLock } from './analysis-slot-lock.js';
 import { branchRetirementLock, activeDeferredReaders } from './deferred-vector-readers.js';
-import type { RepoMeta } from './repo-meta.js';
+import { loadMeta, type RepoMeta } from './repo-meta.js';
 
 const PREFIX = 'embedding-snapshot.';
 const GENERATION = /^[a-f0-9]{32}$/;
@@ -64,6 +64,77 @@ async function copyVerifiedSource(
   }
 }
 
+async function indexedSourcePath(repo: string, relative: string) {
+  if (
+    path.isAbsolute(relative) ||
+    relative.includes('\\') ||
+    relative.split('/').some((part) => !part || part === '.' || part === '..')
+  )
+    throw new Error('Invalid indexed source path');
+  const original = await fs.realpath(path.join(repo, relative));
+  const inside = path.relative(repo, original);
+  if (inside === '..' || inside.startsWith('..' + path.sep) || path.isAbsolute(inside))
+    throw new Error('Indexed source is outside the repository');
+  return original;
+}
+
+async function stageSnapshotSources(
+  staging: string,
+  meta: RepoMeta,
+  sourceFiles?: ReadonlySet<string>,
+) {
+  const source = path.join(staging, 'source');
+  await fs.mkdir(source);
+  const directories = new Set([source]);
+  if (contentRetentionFromMeta(meta) !== 'full') {
+    await syncEmbeddingJobDirectory(source);
+    return;
+  }
+  const repo = await fs.realpath(meta.repoPath);
+  for (const relative of sourceFiles ?? Object.keys(meta.fileHashes ?? {})) {
+    const fingerprint =
+      meta.fileHashes && Object.hasOwn(meta.fileHashes, relative)
+        ? meta.fileHashes[relative]
+        : undefined;
+    if (typeof fingerprint !== 'string' || !fingerprint)
+      throw new Error(`Missing indexed fingerprint: ${relative}`);
+    const original = await indexedSourcePath(repo, relative);
+    const target = path.join(source, relative);
+    let parent = path.dirname(target);
+    if (!directories.has(parent)) {
+      await fs.mkdir(parent, { recursive: true });
+      while (!directories.has(parent)) {
+        directories.add(parent);
+        parent = path.dirname(parent);
+      }
+    }
+    await copyVerifiedSource(original, target, fingerprint, relative);
+  }
+  for (const directory of directories) await syncEmbeddingJobDirectory(directory);
+}
+
+async function assertSnapshotOwner(snapshot: string, generation: string) {
+  const owner = (await readEmbeddingJobRecord(snapshot, 'snapshot.json')) as {
+    version: number;
+    generation: string;
+  };
+  // The staging UUID identifies a temporary capture, not the published directory.
+  if (owner.version !== 1 || owner.generation !== generation)
+    throw new Error('Deferred snapshot owner mismatch');
+}
+
+async function hasCapturedSources(snapshot: string, generation: string) {
+  try {
+    await embeddingJobDirectory(snapshot);
+    await assertSnapshotOwner(snapshot, generation);
+    await embeddingJobDirectory(path.join(snapshot, 'source'));
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
 /** The graph writer still owns the checkout. A later worker may start after a
  * branch switch, and Git alone cannot reconstruct indexed uncommitted files. */
 export async function captureDeferredSources(
@@ -73,19 +144,7 @@ export async function captureDeferredSources(
   sourceFiles?: ReadonlySet<string>,
 ) {
   const snapshot = deferredSnapshotPath(slot, generation);
-  // The source directory becomes visible as a unit. On an interrupted legacy
-  // upgrade, the retry can adopt the completed snapshot of this generation.
-  try {
-    await embeddingJobDirectory(snapshot);
-    const owner = (await readEmbeddingJobRecord(snapshot, 'snapshot.json')) as {
-      generation: string;
-    };
-    if (owner.generation !== generation) throw new Error('Deferred snapshot owner mismatch');
-    await embeddingJobDirectory(path.join(snapshot, 'source'));
-    return;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
+  if (await hasCapturedSources(snapshot, generation)) return;
   const stagingId = randomUUID().replaceAll('-', '');
   // Keep staging outside the embedding-snapshot.* scan so GC/drop cannot
   // reclaim a live capture by matching its temporary directory name.
@@ -93,56 +152,13 @@ export async function captureDeferredSources(
   await fs.mkdir(staging, { mode: 0o700 });
   try {
     await writeEmbeddingJobRecord(staging, 'snapshot.json', { version: 1, generation, stagingId });
-    const source = path.join(staging, 'source');
-    await fs.mkdir(source);
-    const directories = new Set([source]);
-    if (contentRetentionFromMeta(meta) === 'full') {
-      const repo = await fs.realpath(meta.repoPath);
-      for (const relative of sourceFiles ?? Object.keys(meta.fileHashes ?? {})) {
-        // JSON metadata is a plain object; an inherited property is not an
-        // indexed fingerprint, even when the requested path has that name.
-        const fingerprint =
-          meta.fileHashes && Object.hasOwn(meta.fileHashes, relative)
-            ? meta.fileHashes[relative]
-            : undefined;
-        if (typeof fingerprint !== 'string' || !fingerprint)
-          throw new Error(`Missing indexed fingerprint: ${relative}`);
-        if (
-          path.isAbsolute(relative) ||
-          relative.includes('\\') ||
-          relative.split('/').some((part) => !part || part === '.' || part === '..')
-        )
-          throw new Error('Invalid indexed source path');
-        const original = await fs.realpath(path.join(repo, relative));
-        const inside = path.relative(repo, original);
-        if (inside === '..' || inside.startsWith('..' + path.sep) || path.isAbsolute(inside))
-          throw new Error('Indexed source is outside the repository');
-        const target = path.join(source, relative);
-        let parent = path.dirname(target);
-        if (!directories.has(parent)) {
-          await fs.mkdir(parent, { recursive: true });
-          while (!directories.has(parent)) {
-            directories.add(parent);
-            parent = path.dirname(parent);
-          }
-        }
-        await copyVerifiedSource(original, target, fingerprint, relative);
-      }
-    }
-    for (const directory of directories) await syncEmbeddingJobDirectory(directory);
+    await stageSnapshotSources(staging, meta, sourceFiles);
     await syncEmbeddingJobDirectory(staging);
     try {
       await fs.rename(staging, snapshot);
     } catch (error) {
       // Another capture may have published the same generation first.
-      try {
-        const owner = (await readEmbeddingJobRecord(snapshot, 'snapshot.json')) as {
-          generation: string;
-        };
-        if (owner.generation === generation) return;
-      } catch {
-        /* fall through to the original rename error */
-      }
+      if (await hasCapturedSources(snapshot, generation)) return;
       throw error;
     }
     await syncEmbeddingJobDirectory(slot);
@@ -185,15 +201,17 @@ async function* deferredSnapshots(slot: string, requireAll = false) {
 }
 
 // GC must never wait for a worker that is itself waiting to publish to the slot.
-async function trySnapshotLock(snapshot: string) {
+async function trySnapshotLock(snapshot: string, requireAll = false) {
   await embeddingJobDirectory(snapshot);
   try {
     const lock = await acquireIndexLock(snapshot, { sweep: false, timeoutMs: 1 });
     requireExclusiveIndexLock(lock, 'Cannot verify snapshot ownership for cleanup');
     return lock;
   } catch (error) {
-    if (error instanceof IndexLockTimeoutError) return undefined;
-    throw error;
+    if (!(error instanceof IndexLockTimeoutError)) throw error;
+    if (requireAll)
+      throw new Error('Deferred embedding worker is still active; retry dropping embeddings later');
+    return undefined;
   }
 }
 
@@ -223,93 +241,76 @@ async function removeDeferredSnapshotDir(snapshot: string): Promise<void> {
   await fs.rm(snapshot, { recursive: true, force: true });
 }
 
-/** Ordinary GC skips busy/unverified snapshots. Explicit dropping must
- * acquire and verify every candidate before removing any snapshot. */
-export async function reclaimDeferredSnapshots(
-  slot: string,
-  keep: string | undefined,
-  requireAll = false,
-) {
-  const verified: { snapshot: string; lock: IndexLockHandle }[] = [];
+/** A consumer holds the worker lease until it finishes processing the entry.
+ * Explicit drops must first acquire and verify the entire set. */
+async function* lockedSnapshots(slot: string, keep: string | undefined, requireAll: boolean) {
+  const verified: { id: string; snapshot: string; lock: IndexLockHandle }[] = [];
   try {
-    for await (const { id, snapshot } of deferredSnapshots(slot, requireAll)) {
-      if (id === keep) continue;
-      const lock = await trySnapshotLock(snapshot);
-      if (!lock) {
-        if (requireAll)
-          throw new Error(
-            'Deferred embedding worker is still active; retry dropping embeddings later',
-          );
-        continue;
-      }
-      // Verify ownership – helper may throw when requireAll is true (owner invalid),
-      // otherwise returns true/false.  We wrap it in a try/catch so we can properly
-      // release the lock and re-throw (issue #2) or skip the snapshot (issue #1).
-      let ownerValid: boolean;
+    for await (const entry of deferredSnapshots(slot, requireAll)) {
+      if (entry.id === keep) continue;
+      const lock = await trySnapshotLock(entry.snapshot, requireAll);
+      if (!lock) continue;
+      if (requireAll) verified.push({ ...entry, lock });
       try {
-        ownerValid = await verifySnapshotOwner(snapshot, id, requireAll);
-      } catch (err) {
-        // verifySnapshotOwner only throws when requireAll is true (owner invalid).
-        // In that case we need to release the lock and re-throw.
-        if (requireAll && lock) {
-          // Add to verified so the outer finally releases it, then re-throw.
-          verified.push({ snapshot, lock });
-        }
-        throw err;
-      }
-
-      if (!ownerValid) {
-        // When requireAll is false the caller expects us to skip the snapshot
-        // after releasing the acquired lock.
-        if (!requireAll && lock) lock.release();
-        continue;
-      }
-
-      if (requireAll) {
-        verified.push({ snapshot, lock });
-      } else {
-        await removeDeferredSnapshotDir(snapshot);
-        lock.release();
+        const owned = await verifySnapshotOwner(entry.snapshot, entry.id, requireAll);
+        if (owned && !requireAll) yield entry;
+      } finally {
+        if (!requireAll) lock.release();
       }
     }
-    for (const { snapshot } of verified) await removeDeferredSnapshotDir(snapshot);
+    for (const { id, snapshot } of verified) yield { id, snapshot };
   } finally {
     for (const { lock } of verified) lock.release();
   }
 }
 
-/** Check the snapshot's embedded‑job record owns the expected generation/id.
- *  - `requireAll === true`  → throw so that an explicit drop fails fast.
- *  - `requireAll === false` → log a warning and return false (skip the snapshot). */
-async function verifySnapshotOwner(
-  snapshot: string,
-  id: string,
-  requireAll: boolean,
-): Promise<boolean> {
+async function verifySnapshotOwner(snapshot: string, id: string, requireAll: boolean) {
   try {
-    const owner = (await readEmbeddingJobRecord(snapshot, 'snapshot.json')) as {
-      version: number;
-      generation: string;
-      stagingId: string;
-    };
-    if (owner.version !== 1 || owner.stagingId !== id || owner.generation !== id) {
-      throw new Error('Unverified deferred snapshot owner');
-    }
-    return true; // ownership confirmed
+    await assertSnapshotOwner(snapshot, id);
+    return true;
   } catch (error) {
-    if (requireAll) {
-      // Explicit drop must surface the problem immediately.
-      throw new Error(
-        'Cannot verify deferred snapshot owner; artifacts retained',
-        { cause: error },
-      );
-    }
-    // Ordinary GC: keep the snapshot for a later sweep and emit a warning.
-    logger.warn(
-      { err: error, snapshot },
-      'Retaining a deferred snapshot without a verified owner',
-    );
+    if (requireAll)
+      throw new Error('Cannot verify deferred snapshot owner; artifacts retained', {
+        cause: error,
+      });
+    logger.warn({ err: error, snapshot }, 'Retaining a deferred snapshot without a verified owner');
     return false;
+  }
+}
+
+/** Only space-backed jobs can prove compatibility across graph generations.
+ * The consumer still validates artifact ownership, the manifest and exact inputs. */
+export async function* previousDeferredSnapshots(
+  slot: string,
+  keep: string | undefined,
+  vectorIdentity?: string,
+  requireAll = false,
+) {
+  for await (const { id, snapshot } of lockedSnapshots(slot, keep, requireAll)) {
+    const previous = keep && vectorIdentity && !requireAll ? await loadMeta(snapshot) : null;
+    const job = previous?.embeddingJob;
+    const compatible =
+      job?.spaceKey &&
+      job.graphGeneration === id &&
+      previous?.graphGeneration?.id === id &&
+      previous.deferredVectorIdentity === vectorIdentity;
+    yield { snapshot, reusableJob: compatible ? job : undefined };
+  }
+}
+
+export async function reclaimDeferredSnapshots(
+  slot: string,
+  keep: string | undefined,
+  requireAll = false,
+  vectorIdentity?: string,
+) {
+  for await (const { snapshot, reusableJob } of previousDeferredSnapshots(
+    slot,
+    keep,
+    vectorIdentity,
+    requireAll,
+  )) {
+    if (!reusableJob) await removeDeferredSnapshotDir(snapshot);
   }
 }
 

@@ -24,10 +24,12 @@ const chompGitOutput = (value: Buffer): string => {
 };
 export function linkedAnalysisSource(repo: string, source: string): string {
   const root = realpathSync(source);
+  const gitBin = gitExecutableAbsolute();
+  if (!gitBin) throw new Error('Git executable not found on PATH');
   const gitPath = (cwd: string, flag: string) =>
     realpathSync(
       chompGitOutput(
-        execFileSync('git', ['rev-parse', '--path-format=absolute', flag], {
+        execFileSync(gitBin, ['rev-parse', '--path-format=absolute', flag], {
           cwd,
           windowsHide: true,
         }),
@@ -122,35 +124,14 @@ const listHiddenIndexPaths = (repoPath: string): string[] => {
 };
 
 /**
- * Whitelisted directories where git is typically installed.
- * Used instead of scanning `process.env.PATH` (Sonar typescript:S4036)
- * to avoid PATH manipulation risks.
- */
-const TRUSTED_GIT_DIRS = [
-  '/usr/bin',
-  '/usr/local/bin',
-  '/usr/local/sbin',
-  '/opt/local/bin',
-  '/opt/sbin',
-  '/usr/bin',
-  '/bin',
-  '/usr/sbin',
-  '/sbin',
-  'C:\\Program Files\\Git\\bin',
-  'C:\\Program Files (x86)\\Git\\bin',
-];
-
-/**
- * Absolute `git` path for the untracked probe.
- * Scans a curated whitelist of fixed, unwriteable directories rather than
- * `process.env.PATH` (Sonar typescript:S4036), eliminating the former-hotspot
- * risk of an attacker injecting a malicious PATH entry.
- * Relative entries are skipped. `null` means no git was found and callers
- * must fail closed.
+ * Resolve Git in-process for hosts without `which` or `where.exe`.
+ * Only absolute PATH entries are independent of the subprocess working
+ * directory. Callers must fail closed when no executable is found.
  */
 const gitExecutableAbsolute = (): string | null => {
   const name = process.platform === 'win32' ? 'git.exe' : 'git';
-  for (const dir of TRUSTED_GIT_DIRS) {
+  for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
+    const dir = entry.replace(/^"(.*)"$/, '$1');
     if (!path.isAbsolute(dir)) continue;
     const candidate = path.join(dir, name);
     try {

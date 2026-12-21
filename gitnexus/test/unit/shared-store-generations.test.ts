@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ensurePrivateSharedGraph,
   featureKeyOf,
+  leaveSharedStore,
   publishSharedGraph,
   seedSharedSlot,
 } from '../../src/core/shared-store-analyze.js';
@@ -15,8 +16,10 @@ import { loadMeta, saveMeta } from '../../src/storage/repo-manager.js';
 import {
   describeSharedGraph,
   reclaimSharedStore,
+  writeSharedStorePointer,
 } from '../../src/storage/shared-store-lifecycle.js';
 import {
+  readSharedStorePointer,
   resolveGraphPath,
   resolveGraphWritePath,
   sharedStoreLayout,
@@ -25,6 +28,7 @@ import type { RepoMeta } from '../../src/storage/repo-meta.js';
 import { acquireIndexLock } from '../../src/storage/index-lock.js';
 import {
   acquireAnalysisSlotLock,
+  acquireBranchAdmissionLock,
   sharedMemberGatePath,
   sharedMemberRetirementLock,
 } from '../../src/storage/analysis-slot-lock.js';
@@ -630,6 +634,131 @@ describe('shared-store logical generations', () => {
       } finally {
         spy.mockRestore();
       }
+    },
+  );
+
+  it.each(['flat', 'branch'])(
+    'preserves a leased %s snapshot and the checkout pointer until --no-share can retry',
+    async (kind) => {
+      const directory = kind === 'flat' ? slot : path.join(slot, 'branches', 'feature');
+      const snapshot = deferredSnapshotPath(directory, 'a'.repeat(32));
+      await fs.mkdir(snapshot, { recursive: true });
+      await fs.writeFile(path.join(snapshot, 'work'), 'in progress');
+      await saveMeta(slot, metadata());
+      await writeSharedStorePointer(repo, layout);
+      const leave = () => leaveSharedStore(repo, slot, path.join(repo, '.gitnexus'), () => {});
+      // A provider request retains the snapshot lease after releasing the online lock.
+      const lease = await acquireIndexLock(snapshot, { sweep: false });
+      try {
+        await expect(leave()).rejects.toThrow(/worker is still active/);
+        expect(await fs.readFile(path.join(snapshot, 'work'), 'utf8')).toBe('in progress');
+        expect(readSharedStorePointer(repo)).toBe(slot);
+      } finally {
+        lease.release();
+      }
+      await leave();
+      await expect(fs.stat(slot)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(readSharedStorePointer(repo)).toBeNull();
+    },
+  );
+
+  it.each(['cleanup', 'writer'])('prevents --no-share racing a branch %s', async (kind) => {
+    vi.stubEnv('GITNEXUS_INDEX_LOCK_BACKEND', 'file');
+    const branch = path.join(slot, 'branches', 'feature');
+    await fs.mkdir(branch, { recursive: true });
+    const lock =
+      kind === 'cleanup'
+        ? await acquireBranchAdmissionLock(branch)
+        : await acquireAnalysisSlotLock(branch, { sweep: false });
+    try {
+      await expect(
+        leaveSharedStore(repo, slot, path.join(repo, '.gitnexus'), () => {}),
+      ).rejects.toThrow(/timed out/i);
+      expect((await fs.stat(branch)).isDirectory()).toBe(true);
+    } finally {
+      lock.release();
+    }
+  });
+
+  it('refuses --no-share when a branch is a symlink', async () => {
+    await fs.mkdir(path.join(slot, 'branches'));
+    await fs.symlink(repo, path.join(slot, 'branches', 'feature'), 'junction');
+    await expect(
+      leaveSharedStore(repo, slot, path.join(repo, '.gitnexus'), () => {}),
+    ).rejects.toThrow(/symlinked branch/);
+    expect((await fs.stat(slot)).isDirectory()).toBe(true);
+  });
+
+  it('protects active branch readers and blocks new admissions during --no-share', async () => {
+    vi.stubEnv('GITNEXUS_INDEX_LOCK_BACKEND', 'file');
+    const branch = path.join(slot, 'branches', 'feature');
+    const meta = readyVectors();
+    await fs.mkdir(branch, { recursive: true });
+    await saveMeta(branch, meta);
+    const leave = () => leaveSharedStore(repo, slot, path.join(repo, '.gitnexus'), () => {});
+    const release = await pinDeferredVector(branch, meta, async () => {});
+    expect(release).toBeDefined();
+    try {
+      await expect(leave()).rejects.toThrow(/readers are still active/);
+    } finally {
+      await release?.();
+    }
+    const rm = fs.rm.bind(fs);
+    const open = vi.fn(async () => {});
+    let checked = false;
+    vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+      if (target === slot) {
+        const reader = await pinDeferredVector(branch, meta, open);
+        await reader?.();
+      }
+      await rm(target, options);
+      if (target === slot) {
+        checked = true;
+        const writer = await acquireAnalysisSlotLock(branch, { timeoutMs: 1 }).catch(() => null);
+        writer?.release();
+        expect(writer).toBeNull();
+      }
+    });
+    await leave();
+    expect(checked).toBe(true);
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it.each(['GC preview', 'failed removal'])(
+    'reopens reader and writer admission before scanning graphs only for a preview (%s)',
+    async (mode) => {
+      const dryRun = mode === 'GC preview';
+      const meta = { ...readyVectors(), repoPath: path.join(root, 'removed-checkout') };
+      await saveMeta(slot, meta);
+      const rm = fs.rm.bind(fs);
+      vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+        if (target === slot) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+        return rm(target, options);
+      });
+      const readdir = fs.readdir.bind(fs);
+      const open = vi.fn(async () => {});
+      let writerAdmitted: boolean | undefined;
+      vi.spyOn(fs, 'readdir').mockImplementation(async (directory, options) => {
+        if (directory === layout.commitsDir) {
+          const reader = await pinDeferredVector(slot, meta, open);
+          await reader?.();
+          const writer = await acquireAnalysisSlotLock(slot, { timeoutMs: 1, sweep: false }).catch(
+            () => null,
+          );
+          writerAdmitted = Boolean(writer);
+          writer?.release();
+        }
+        return readdir(directory, options);
+      });
+      const result = await reclaimSharedStore(layout.root, { gc: true, dryRun });
+      expect(result.droppedMembers).toEqual(dryRun ? [slot] : []);
+      expect(result.keptMembers).toEqual(dryRun ? [] : [slot]);
+      expect(open).toHaveBeenCalledTimes(dryRun ? 1 : 0);
+      expect(writerAdmitted).toBe(dryRun);
+      expect((await fs.stat(slot)).isDirectory()).toBe(true);
+      await expect(fs.stat(sharedMemberRetirementLock(layout.root, slot))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
     },
   );
 

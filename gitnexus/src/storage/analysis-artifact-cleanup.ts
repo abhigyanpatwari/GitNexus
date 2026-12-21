@@ -41,20 +41,6 @@ export async function reclaimAnalysisArtifacts(
     }
     const exclusiveReaders = dropEmbeddings ? await activeDeferredReaders(root) : undefined;
     if (exclusiveReaders?.length) throw new Error('Deferred vector readers are still active');
-    // Snapshots are independently owned: their retirement validates the
-    // snapshot receipt and takes its worker lease before removing it.
-    if (entries.some((entry) => entry.name.startsWith('embedding-snapshot.'))) {
-      const { reclaimDeferredSnapshots } = await import('./deferred-embedding-snapshot.js');
-      await reclaimDeferredSnapshots(
-        root,
-        (metadata.embeddingDeferred ||
-          (metadata.embeddingSkipped && metadata.deferredVectorIdentity)) &&
-          !dropEmbeddings
-          ? metadata.graphGeneration?.id
-          : undefined,
-        dropEmbeddings,
-      );
-    }
     const graphs = new Set<string>();
     const jobs = new Set<string>();
     const legacy = new Set<string>();
@@ -89,7 +75,6 @@ export async function reclaimAnalysisArtifacts(
     }
     // Validate retained legacy references before the slot-local graph/artifact
     // deletions below, including graphs that still hold the only paid vectors.
-    // Snapshot retirement above has its own receipt and lease validation.
     for (const identity of legacy) {
       const source = await readLegacyEmbeddingSource(root, identity);
       keepGraph(source.sourceFile);
@@ -148,6 +133,20 @@ export async function reclaimAnalysisArtifacts(
         await readLegacyEmbeddingSourceReceipt(root, identity);
         orphanJobs.push({ directory: path.join(parent, identity), receiptName: 'legacy.json' });
       }
+    }
+    // Validate all slot-local receipts before removing even the first snapshot.
+    // A rejected drop must leave the pending generation resumable.
+    if (entries.some((entry) => entry.name.startsWith('embedding-snapshot.'))) {
+      const { reclaimDeferredSnapshots } = await import('./deferred-embedding-snapshot.js');
+      const pending =
+        metadata.embeddingDeferred ||
+        (metadata.embeddingSkipped && metadata.deferredVectorIdentity);
+      await reclaimDeferredSnapshots(
+        root,
+        pending && !dropEmbeddings ? metadata.graphGeneration?.id : undefined,
+        dropEmbeddings,
+        metadata.deferredVectorIdentity,
+      );
     }
     const remove = async (file: string, recursive = false): Promise<boolean> => {
       try {

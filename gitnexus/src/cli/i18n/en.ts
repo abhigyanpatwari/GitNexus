@@ -304,7 +304,7 @@ export const en = {
   'help.option.analyze.sourceWorktree':
     'Read a linked worktree and publish into the destination branch slot (requires --branch and --index-only)',
   'help.option.analyze.deferEmbeddings':
-    'Publish the graph before embedding. Combine with --embeddings <limit> to skip oversized graphs (0 is unlimited)',
+    'Publish the graph now and run gitnexus embeddings sync later. Above the node limit set by --embeddings <limit>, only embedding generation is skipped. Use --embeddings 0 to disable the limit.',
   'help.option.analyze.dropEmbeddings':
     'Drop existing embeddings on rebuild. By default, an `analyze` without `--embeddings` preserves any embeddings already present in the index.',
   'help.option.analyze.skills':

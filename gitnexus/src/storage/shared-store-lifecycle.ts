@@ -127,6 +127,53 @@ async function memberMetadataDirectories(slot: string): Promise<string[]> {
   return directories;
 }
 
+/** Exclude writers and new readers while GC or --no-share inspects a member.
+ * The external gates must outlive the file locks removed with the slot. */
+export async function acquireSharedMemberRetirement(
+  storeRoot: string,
+  slot: string,
+  timeoutMs?: number,
+) {
+  const options = { timeoutMs, sweep: false };
+  const gate = await acquireIndexLock(sharedMemberGatePath(storeRoot, slot), options);
+  const locks: IndexLockHandle[] = [];
+  const releaseSlots = () => {
+    for (const lock of locks.reverse()) lock.release();
+  };
+  try {
+    requireExclusiveIndexLock(gate, `Cannot acquire the shared member gate at ${slot}.`);
+    // Check each directory under its admission gate before a file-backed
+    // lock can recreate it. Never sweep a prepared graph during inspection.
+    if (!(await fs.lstat(slot)).isDirectory())
+      throw new Error(`Cannot verify shared member directory at ${slot}.`);
+    const member = await acquireIndexLock(slot, options);
+    locks.push(member);
+    requireExclusiveIndexLock(member, `Cannot acquire the index lock at ${slot}.`);
+    const directories = await memberMetadataDirectories(slot);
+    for (const branch of directories.slice(1)) {
+      locks.push(await acquireBranchAdmissionLock(branch, { timeoutMs: 1 }));
+      if (!(await fs.lstat(branch)).isDirectory())
+        throw new Error(`Cannot verify branch directory at ${branch}.`);
+      const lock = await acquireIndexLock(branch, { timeoutMs: 1, sweep: false });
+      locks.push(lock);
+      requireExclusiveIndexLock(lock, `Cannot acquire the index lock at ${branch}.`);
+    }
+    const releaseReaders = await acquireFileLock(sharedMemberRetirementLock(storeRoot, slot));
+    const releaseGates = async () => {
+      try {
+        await releaseReaders();
+      } finally {
+        gate.release();
+      }
+    };
+    return { directories, releaseSlots, releaseGates };
+  } catch (error) {
+    releaseSlots();
+    gate.release();
+    throw error;
+  }
+}
+
 async function directoryHasRetainedAnalysis(directory: string): Promise<boolean> {
   try {
     await fs.lstat(path.join(directory, 'analysis-publication.json'));
@@ -236,8 +283,7 @@ export const reclaimSharedStoreLocked = async (
   const checkoutsDir = path.join(storeRoot, 'checkouts');
   const commitsDir = path.join(storeRoot, 'commits');
   const referenced = new Set<string>();
-  const heldMemberGates: IndexLockHandle[] = [];
-  const heldReaderGates: (() => Promise<void>)[] = [];
+  const heldGates: (() => Promise<void>)[] = [];
   try {
     let slots = (await listDirStrict(checkoutsDir)).map((name) => path.join(checkoutsDir, name));
     if (opts.gc) {
@@ -247,66 +293,17 @@ export const reclaimSharedStoreLocked = async (
         // checkout, so a slot that is seeded but not yet registered is busy,
         // not orphaned. Judge (and, unless previewing, delete) only a slot
         // whose lock is free, so the preview matches what --force would do.
-        let lock: IndexLockHandle;
-        let gate: IndexLockHandle | undefined;
-        try {
-          gate = await acquireIndexLock(sharedMemberGatePath(storeRoot, slot), {
-            timeoutMs: 1,
-            sweep: false,
-          });
-          requireExclusiveIndexLock(gate, `Cannot acquire the shared member gate at ${slot}.`);
-          // A member may also disappear after the scan, before we own its
-          // gate. Do not let the file-backed index lock recreate that slot.
-          await fs.lstat(slot);
-          // Recheck durable work under ownership before deleting anything. In
-          // particular, acquiring the lock must not sweep a just-prepared graph.
-          lock = await acquireIndexLock(slot, { timeoutMs: 1, sweep: false });
-        } catch {
-          gate?.release();
+        const retirement = await acquireSharedMemberRetirement(storeRoot, slot, 1).catch(
+          () => undefined,
+        );
+        if (!retirement) {
           orphans.delete(slot);
           continue;
         }
-        const branchLocks: IndexLockHandle[] = [];
-        let readerGate: (() => Promise<void>) | undefined;
-        let dropped = false;
         let deleting = false;
         try {
-          let busy = lock.lockFree;
-          const directories = busy ? [] : await memberMetadataDirectories(slot);
-          if (!busy) {
-            for (const branch of directories.slice(1)) {
-              try {
-                // Branch cleanup takes this gate before checking the slot and
-                // acquiring its workload lock. Keep it through member removal.
-                branchLocks.push(await acquireBranchAdmissionLock(branch, { timeoutMs: 1 }));
-                if (!(await fs.lstat(branch)).isDirectory()) {
-                  busy = true;
-                  break;
-                }
-                const branchLock = await acquireIndexLock(branch, { timeoutMs: 1, sweep: false });
-                branchLocks.push(branchLock);
-                if (branchLock.lockFree) {
-                  busy = true;
-                  break;
-                }
-              } catch {
-                busy = true;
-                break;
-              }
-            }
-          }
-          // Close admission for every reader in the member with a lock that
-          // remains outside the recursively removed storage tree.
-          if (!busy) {
-            try {
-              // Socket/pipe index locks need no filesystem directory. The
-              // persistent reader gate must create its own parent in that case.
-              readerGate = await acquireFileLock(sharedMemberRetirementLock(storeRoot, slot));
-            } catch {
-              busy = true;
-            }
-          }
-          if (busy || !(await orphanMembers([slot])).has(slot)) {
+          // Recheck durable work under ownership before deleting anything.
+          if (!(await orphanMembers([slot])).has(slot)) {
             orphans.delete(slot);
             continue;
           }
@@ -324,21 +321,12 @@ export const reclaimSharedStoreLocked = async (
             }
           }
           result.droppedMembers.push(slot);
-          dropped = true;
         } finally {
-          try {
-            if (readerGate) {
-              if (dropped || deleting) heldReaderGates.push(readerGate);
-              else await readerGate();
-            }
-          } finally {
-            for (const branchLock of branchLocks.reverse()) branchLock.release();
-            lock.release();
-            // A deleted member must not be recreated until all graph and store
-            // deletion finishes. This gate is outside the recursively removed tree.
-            if (dropped || deleting) heldMemberGates.push(gate);
-            else gate.release();
-          }
+          retirement.releaseSlots();
+          // An attempted removal can leave a partially deleted member. Only
+          // those attempts need exclusion through graph and store deletion.
+          if (deleting) heldGates.push(retirement.releaseGates);
+          else await retirement.releaseGates();
         }
       }
       slots = slots.filter((slot) => !orphans.has(slot));
@@ -387,11 +375,7 @@ export const reclaimSharedStoreLocked = async (
     }
     return result;
   } finally {
-    try {
-      await Promise.all(heldReaderGates.map((release) => release()));
-    } finally {
-      for (const gate of heldMemberGates) gate.release();
-    }
+    await Promise.all(heldGates.map((release) => release()));
   }
 };
 

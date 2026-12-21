@@ -121,14 +121,7 @@ function positiveInteger(
   return parsed;
 }
 
-export async function resolveWatchOptions(
-  repoPath: string,
-  cli: WatchCliOptions,
-  baseline: WatchEnvironmentBaseline,
-  reportIgnoredConfig: (names: readonly string[]) => void = () => {},
-): Promise<CoreAnalyzeOptions> {
-  const config = (await loadAnalyzeConfigStrict(repoPath)) ?? {};
-  const merged = mergeAnalyzeOptions(cli, config);
+function validateWatchCliOptions(cli: WatchCliOptions): void {
   const unsupported = [
     ['--force', cli.force],
     ['--no-parse-cache', cli.parseCache === false],
@@ -167,6 +160,17 @@ export async function resolveWatchOptions(
       `analyze --watch does not support ${unsupported.map(([name]) => name).join(', ')}`,
     );
   }
+}
+
+export async function resolveWatchOptions(
+  repoPath: string,
+  cli: WatchCliOptions,
+  baseline: WatchEnvironmentBaseline,
+  reportIgnoredConfig: (names: readonly string[]) => void = () => {},
+): Promise<CoreAnalyzeOptions> {
+  validateWatchCliOptions(cli);
+  const config = (await loadAnalyzeConfigStrict(repoPath)) ?? {};
+  const merged = mergeAnalyzeOptions(cli, config);
   reportIgnoredConfig(
     [
       ['embeddings', config.embeddings],
@@ -216,7 +220,7 @@ export async function resolveWatchOptions(
       Math.ceil(getHeapStatistics().heap_size_limit / 1024 ** 2),
     workers: workerPoolSize,
     includeEmbeddings: await analysisMayEmbed(repoPath, { branch }),
-    includeVectorExport: await analysisMayExportLegacyVectors(repoPath, { branch }),
+    includeVectorExport: await analysisMayExportLegacyVectors(repoPath, { branch, watch: true }),
     supervisorBytes:
       process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES === undefined
         ? analysisSupervisorReservation()
@@ -531,6 +535,7 @@ export async function watchCommandWithRunnerIdentity(
     }
     const repoPath = await fs.realpath(requestedRepoPath);
     try {
+      validateWatchCliOptions(cliOptions);
       const manualHeap = usesManualAnalysisHeap(cliOptions.memoryBudget);
       const manual = manualHeap ? manualHeapAdmission() : {};
       const admission = resolveHostAnalysisResources({
@@ -544,6 +549,7 @@ export async function watchCommandWithRunnerIdentity(
         includeEmbeddings: await analysisMayEmbed(repoPath, { branch: cliOptions.branch }),
         includeVectorExport: await analysisMayExportLegacyVectors(repoPath, {
           branch: cliOptions.branch,
+          watch: true,
         }),
         supervisorBytes:
           process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES === undefined

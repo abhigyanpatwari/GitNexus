@@ -22,12 +22,7 @@ import {
   scoreImpactRisk,
   unusedAxesForImpactWalk,
 } from 'gitnexus-shared';
-import type {
-  EnrichedSearchResult,
-  GrepOptions,
-  GrepResponse,
-  SearchResponse,
-} from '../../services/backend-client';
+import type { GrepOptions, GrepResponse, SearchResponse } from '../../services/backend-client';
 import { debugLog } from '../../lib/debug';
 
 /**
@@ -50,6 +45,48 @@ const validRelType = (t: string): boolean => (REL_TYPES as readonly string[]).in
 
 const withSearchWarning = (output: string, warning?: string): string =>
   warning ? `Search warning: ${warning}\nResults may be incomplete.\n\n${output}` : output;
+
+function searchWarning(
+  { warning, vectorStatus, vectorError, vectorSkip }: SearchResponse,
+  mode: 'hybrid' | 'semantic',
+): string | undefined {
+  if (!vectorStatus) return warning;
+  const notes = [warning];
+  if (vectorStatus === 'pending') {
+    notes.push('Semantic embeddings are pending for this graph.');
+  } else if (vectorStatus === 'failed') {
+    notes.push('Semantic embeddings failed for this graph.');
+    // The server may end this message with a copyable, generation-specific command.
+    if (vectorError) notes.push(vectorError);
+  } else {
+    const reason =
+      vectorSkip && typeof vectorSkip === 'object' && 'reason' in vectorSkip
+        ? vectorSkip.reason
+        : undefined;
+    const detail = typeof reason === 'string' && reason ? ` (${reason})` : '';
+    notes.push(`Semantic embeddings were skipped for this graph${detail}.`);
+  }
+  if (mode === 'hybrid') notes.push('Results may be keyword-only.');
+  return notes.filter(Boolean).join('\n');
+}
+
+function formatSemanticResults(query: string, response: SearchResponse): string {
+  const warning = searchWarning(response, 'semantic');
+  if (response.results.length === 0) {
+    if (response.vectorStatus) return `Search warning: ${warning}`;
+    return withSearchWarning('Semantic search returned no results.', warning);
+  }
+  const formatted = response.results
+    .map(
+      (r, i) =>
+        `[${i + 1}] ${r.label || 'File'}: ${r.name || r.filePath?.split('/').pop() || '?'} (score: ${(r.score ?? 0).toFixed(3)})\n    File: ${r.filePath || 'n/a'}`,
+    )
+    .join('\n');
+  return withSearchWarning(
+    `Semantic search for "${query}" (${response.results.length} results):\n\n${formatted}`,
+    warning,
+  );
+}
 
 /**
  * Backend query interface for Graph RAG tools.
@@ -92,40 +129,20 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
       const shouldGroup = groupByProcess ?? true;
 
       // Step 1: Enriched search via backend (connections, cluster, processes pre-joined)
-      let searchResults: EnrichedSearchResult[];
-      let warning: string | undefined;
-      let vectorStatus: 'pending' | 'failed' | 'skipped' | undefined;
-      let vectorError: string | undefined;
+      let response: SearchResponse;
       try {
-        ({
-          results: searchResults,
-          warning,
-          vectorStatus,
-          vectorError,
-        } = await backendSearch(query, {
-          limit: k,
-          enrich: true,
-        }));
+        response = await backendSearch(query, { limit: k, enrich: true });
       } catch {
         return 'Search is not available. Please load a repository first.';
       }
 
-      let statusNote: string | undefined;
-      if (vectorStatus === 'pending') {
-        statusNote = 'Semantic embeddings are pending for this graph; results may be keyword-only.';
-      } else if (vectorStatus === 'failed') {
-        const detail = vectorError ? `: ${vectorError}` : '';
-        statusNote = `Semantic embeddings failed for this graph${detail}. Results may be keyword-only.`;
-      } else if (vectorStatus === 'skipped') {
-        statusNote =
-          'Semantic embeddings were skipped for this graph; results may be keyword-only.';
-      }
-      const combinedWarning = [warning, statusNote].filter(Boolean).join(' ');
+      const { results: searchResults } = response;
+      const combinedWarning = searchWarning(response, 'hybrid');
 
       if (searchResults.length === 0) {
         return withSearchWarning(
           `No code found matching "${query}". Try different terms or use grep for exact patterns.`,
-          combinedWarning || undefined,
+          combinedWarning,
         );
       }
 
@@ -202,7 +219,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
       if (!shouldGroup) {
         return withSearchWarning(
           `Found ${searchResults.length} matches:\n\n${results.map((r) => formatResult(r)).join('\n\n')}`,
-          combinedWarning || undefined,
+          combinedWarning,
         );
       }
 
@@ -260,7 +277,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         lines.push('');
       }
 
-      return withSearchWarning(lines.join('\n').trim(), combinedWarning || undefined);
+      return withSearchWarning(lines.join('\n').trim(), combinedWarning);
     },
     {
       name: 'search',
@@ -299,26 +316,8 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
           }
           // Route to backend semantic search instead of embedding locally
           try {
-            const { results: semanticResults, warning } = await backendSearch(query, {
-              limit: 10,
-              mode: 'semantic',
-            });
-            if (semanticResults.length === 0) {
-              return withSearchWarning(
-                'Semantic search returned no results. Embeddings may not be generated yet.',
-                warning,
-              );
-            }
-            const formatted = semanticResults
-              .map(
-                (r, i) =>
-                  `[${i + 1}] ${r.label || 'File'}: ${r.name || r.filePath?.split('/').pop() || '?'} (score: ${(r.score ?? 0).toFixed(3)})\n    File: ${r.filePath || 'n/a'}`,
-              )
-              .join('\n');
-            return withSearchWarning(
-              `Semantic search for "${query}" (${semanticResults.length} results):\n\n${formatted}`,
-              warning,
-            );
+            const response = await backendSearch(query, { limit: 10, mode: 'semantic' });
+            return formatSemanticResults(query, response);
           } catch {
             return 'Semantic search not available. Embeddings may not be generated. Use a non-vector Cypher query instead.';
           }

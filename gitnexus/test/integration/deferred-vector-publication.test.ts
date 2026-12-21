@@ -50,8 +50,9 @@ async function fixture(
   }) => Promise<void>,
   {
     firstResponseStatus = 200,
+    pauseAfter = 0,
     providerEnv = {},
-  }: { firstResponseStatus?: number; providerEnv?: NodeJS.ProcessEnv } = {},
+  }: { firstResponseStatus?: number; pauseAfter?: number; providerEnv?: NodeJS.ProcessEnv } = {},
 ) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'gn-vector-race-')));
   const repo = path.join(root, 'repo');
@@ -72,7 +73,7 @@ async function fixture(
       return;
     }
     inputs.push(...input);
-    if (first) {
+    if (first && inputs.length > pauseAfter) {
       first = false;
       reachedProvider.resolve();
       await releaseA.promise;
@@ -236,6 +237,107 @@ it('preserves falsy compute rejections while the deferred graph remains publishe
   });
 }, 100000);
 
+it('shares the deferred lease and paid journal with analyze --embeddings 0', async () => {
+  await fixture(
+    async ({ repo, slot, cli, analyze, reachedProvider, release, inputs, failAfter }) => {
+      const content = Array.from(
+        { length: 130 },
+        (_, i) => `export function amount${i}() { return ${i}; }`,
+      ).join('\n');
+      await fs.writeFile(path.join(repo, 'account.ts'), content);
+      execFileSync(
+        'git',
+        ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'amounts'],
+        { cwd: repo },
+      );
+      await analyze();
+      const graph = await publishedGraph(slot);
+      const resume = () =>
+        cli(
+          'analyze',
+          repo,
+          '--index-only',
+          '--skip-fts',
+          '--workers',
+          '1',
+          '--resource-budget',
+          '4096',
+          '--embeddings',
+          '0',
+        );
+      failAfter(64);
+      const worker = cli('embeddings', 'sync', repo, '--generation', graph.graphGeneration.id).then(
+        () => 'unexpected success',
+        (error) => String(error),
+      );
+      try {
+        await Promise.race([
+          reachedProvider,
+          worker.then((message) => {
+            throw new Error(message);
+          }),
+        ]);
+        await expect(resume()).rejects.toThrow(/lock|already running/i);
+      } finally {
+        release();
+        await worker;
+      }
+      expect(inputs).toHaveLength(64);
+      failAfter(Infinity);
+      await resume();
+      expect((await publishedGraph(slot)).vectorGeneration?.graphGeneration).toBe(
+        graph.graphGeneration.id,
+      );
+      expect(inputs).toHaveLength(130);
+      expect(new Set(inputs).size).toBe(130);
+    },
+    { providerEnv: { GITNEXUS_EMBEDDING_CONCURRENCY: '1' } },
+  );
+}, 100000);
+
+it('records a failed publication lock attempt and retries sealed vectors without a new request', async () => {
+  await fixture(
+    async ({ repo, slot, cli, analyze, reachedProvider, release, inputs }) => {
+      await analyze();
+      const graph = await publishedGraph(slot);
+      const sync = () => cli('embeddings', 'sync', repo, '--generation', graph.graphGeneration.id);
+      const worker = sync().then(
+        () => 'unexpected success',
+        (error) => String(error),
+      );
+      await Promise.race([
+        reachedProvider,
+        worker.then((message) => {
+          throw new Error(message);
+        }),
+      ]);
+      const lock = await acquireAnalysisSlotLock(slot, { sweep: false });
+      try {
+        release();
+        expect(await worker).toMatch(/lock|already running/i);
+        const snapshot = deferredSnapshotPath(slot, graph.graphGeneration.id);
+        expect((await loadMeta(snapshot))?.vectorGeneration?.graphGeneration).toBe(
+          graph.graphGeneration.id,
+        );
+        expect(await readEmbeddingJobRecord(snapshot, 'attempt.json')).toMatchObject({
+          state: 'failed',
+        });
+      } finally {
+        lock.release();
+      }
+      const status = JSON.parse((await cli('status', '--repo', repo, '--json')).stdout);
+      expect(status.index.embeddingProgress.phase).toBe('failed');
+      const paid = inputs.length;
+      await sync();
+      expect(inputs).toHaveLength(paid);
+      expect((await publishedGraph(slot)).vectorGeneration?.graphGeneration).toBe(
+        graph.graphGeneration.id,
+      );
+    },
+    { providerEnv: { GITNEXUS_INDEX_LOCK_TIMEOUT_MS: '250' } },
+  );
+}, 100000);
+
 it.each(['pending', 'ready'])(
   'supersedes A while B is %s in the same slot',
   async (state) => {
@@ -281,12 +383,81 @@ it.each(['pending', 'ready'])(
         expect(result).toContain(a.graphGeneration.id);
         expect(result).toContain(b.graphGeneration.id);
         expect(await loadMeta(slot)).toEqual(b);
+        if (state === 'pending') {
+          // A completed its first group while B was being published. Keep the
+          // source until B can check for matching inputs under its own lease.
+          expect((await loadMeta(snapshot))?.embeddingJob?.graphGeneration).toBe(generation);
+          await cli('embeddings', 'sync', repo);
+          expect(inputs.join(' ')).toContain('GreenAccount');
+        }
         await expect(fs.stat(snapshot)).rejects.toMatchObject({ code: 'ENOENT' });
       } finally {
         release();
         await worker;
       }
     });
+  },
+  100000,
+);
+
+it.each(['failed', 'superseded'])(
+  'reuses paid groups after a %s deferred worker across a graph rebuild',
+  async (state) => {
+    await fixture(
+      async ({ repo, slot, cli, analyze, failAfter, reachedProvider, release, inputs }) => {
+        const functions = Array.from(
+          { length: 130 },
+          (_, i) => `export function amount${i}() { return ${i}; }`,
+        );
+        await fs.writeFile(path.join(repo, 'account.ts'), functions.join('\n'));
+        await analyze();
+        const first = await publishedGraph(slot);
+        const previous = deferredSnapshotPath(slot, first.graphGeneration.id);
+        if (state === 'failed') {
+          release();
+          failAfter(64);
+          await expect(cli('embeddings', 'sync', repo)).rejects.toThrow();
+          expect(inputs).toHaveLength(64);
+          failAfter(Infinity);
+          await fs.writeFile(
+            path.join(repo, 'extra.ts'),
+            'export function extra() { return 130; }',
+          );
+          await analyze();
+        } else {
+          const worker = cli('embeddings', 'sync', repo).then(
+            () => 'unexpected success',
+            (error) => String(error),
+          );
+          try {
+            await Promise.race([
+              reachedProvider,
+              worker.then((message) => {
+                throw new Error(message);
+              }),
+            ]);
+            await analyze();
+          } finally {
+            release();
+          }
+          expect(await worker).toMatch(/superseded/i);
+        }
+        const pending = await publishedGraph(slot);
+        expect(pending.graphGeneration.id).not.toBe(first.graphGeneration.id);
+        expect((await loadMeta(previous))?.embeddingJob?.graphGeneration).toBe(
+          first.graphGeneration.id,
+        );
+        const sent = inputs.length;
+        const paid = new Set(inputs.slice(0, 64));
+        await cli('embeddings', 'sync', repo);
+        expect(inputs.slice(sent).filter((input) => paid.has(input))).toEqual([]);
+        const total = state === 'failed' ? 131 : 130;
+        expect(new Set(inputs).size).toBe(total);
+        expect((await publishedGraph(slot)).stats?.embeddings).toBe(total);
+        await expect(fs.stat(previous)).rejects.toMatchObject({ code: 'ENOENT' });
+      },
+      { pauseAfter: 64 },
+    );
   },
   100000,
 );
@@ -1141,6 +1312,64 @@ it('reserves the default slot for a first detached branch and embeds its capture
     expect(inputs.join(' ')).toContain('DetachedAccount');
   });
 }, 100000);
+
+it.each(['primary', 'branch'])(
+  'keeps the local index usable on the first shared-store transition (%s)',
+  async (target) => {
+    await fixture(
+      async ({ repo, slot, cli, analyze, inputs, release }) => {
+        release();
+        const primary = () =>
+          cli(
+            'analyze',
+            repo,
+            '--index-only',
+            '--skip-fts',
+            '--workers',
+            '1',
+            '--resource-budget',
+            '4096',
+            '--default-branch',
+            'main',
+            '--embeddings',
+            '0',
+          );
+        await primary();
+        const original = await publishedGraph(slot);
+        expect(original.branch).toBe('main');
+        const paid = inputs.length;
+        expect(paid).toBeGreaterThan(0);
+        const source = path.join(path.dirname(repo), 'source');
+        execFileSync('git', ['worktree', 'add', '--detach', source, 'HEAD'], { cwd: repo });
+        const status = async () =>
+          JSON.parse((await cli('status', '--repo', repo, '--json')).stdout);
+        if (target === 'primary') {
+          await primary();
+          const shared = (await status()).storagePath;
+          expect(shared.split(path.sep)).toContain('stores');
+          expect((await publishedGraph(shared)).stats?.embeddings).toBe(paid);
+          expect(inputs).toHaveLength(paid);
+          return;
+        }
+        await fs.writeFile(
+          path.join(source, 'account.ts'),
+          'export class FeatureAccount { balance() { return 9; } }\n',
+        );
+        await analyze('--branch', 'feature', '--source-worktree', source);
+        expect((await status()).storagePath).toBe(slot);
+        expect((await publishedGraph(slot)).graphGeneration).toEqual(original.graphGeneration);
+        const query = ['cypher', 'MATCH (c:Class) RETURN c.name', '--repo', repo];
+        expect((await cli(...query, '--branch', 'feature')).stdout).toContain('FeatureAccount');
+        expect((await cli(...query)).stdout).toContain('AmberAccount');
+        await cli('embeddings', 'sync', repo, '--branch', 'feature');
+        await primary();
+        expect((await cli(...query, '--branch', 'feature')).stdout).toContain('FeatureAccount');
+      },
+      { providerEnv: { GITNEXUS_SHARED_STORE: 'auto' } },
+    );
+  },
+  100000,
+);
 
 it('shares a clean primary graph immediately after deferred embeddings finish', async () => {
   await fixture(

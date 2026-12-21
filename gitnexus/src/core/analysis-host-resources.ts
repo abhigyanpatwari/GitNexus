@@ -118,7 +118,7 @@ export async function analysisMayEmbed(
  * this run does not generate embeddings. Reserve only the native export pool. */
 export async function analysisMayExportLegacyVectors(
   repoPath: string,
-  options: { dropEmbeddings?: boolean; branch?: string } = {},
+  options: { dropEmbeddings?: boolean; branch?: string; watch?: boolean } = {},
 ): Promise<boolean> {
   if (options.dropEmbeddings) return false;
   const { getStoragePaths, loadMeta } = await import('../storage/repo-manager.js');
@@ -126,12 +126,9 @@ export async function analysisMayExportLegacyVectors(
   const placement = await resolveBranchPlacement(repoPath, options.branch ?? null);
   const directory = path.dirname(getStoragePaths(repoPath, placement.branch).metaPath);
   const meta = await loadMeta(directory);
-  const embeddings = meta?.stats?.embeddings;
-  const mayHaveVectors = embeddings === undefined ? true : embeddings > 0;
-  return Boolean(
-    meta &&
-    !meta.graphGeneration &&
-    !meta.legacyVectorSource &&
-    (mayHaveVectors || !!meta.embeddingJob || !!meta.embeddingCheckpoint),
-  );
+  // A fresh watch writes an in-place graph on its first pass. Leave room for
+  // its export pool now because a later config reload cannot shrink the heap.
+  if (!meta) return options.watch === true;
+  // A forced rebuild or compaction can rescue rows even when the recorded count is zero.
+  return !meta.graphGeneration && !meta.legacyVectorSource;
 }

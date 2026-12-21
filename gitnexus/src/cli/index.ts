@@ -95,7 +95,7 @@ program
   )
   .option(
     '--defer-embeddings',
-    'Publish the graph before embedding. Combine with --embeddings <limit> to skip oversized graphs (0 is unlimited)',
+    'Publish the graph now and run gitnexus embeddings sync later. Above the node limit set by --embeddings <limit>, only embedding generation is skipped. Use --embeddings 0 to disable the limit.',
   )
   .option(
     '--drop-embeddings',

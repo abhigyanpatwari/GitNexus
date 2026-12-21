@@ -316,9 +316,9 @@ export async function runPublishedEmbeddingJob(
         : Boolean(artifact.owner.fallbackArtifact || artifact.owner.fallbackLegacy)
       : Boolean(
           snapshotReuse ||
-            legacy ||
-            (previousCompatible &&
-              (previous.artifactIdentity ?? previous.identity) !== identities.identity),
+          legacy ||
+          (previousCompatible &&
+            (previous.artifactIdentity ?? previous.identity) !== identities.identity),
         );
   limits(needsFallback());
   const directory = await jobDirectory(root, identities.identity);

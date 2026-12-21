@@ -1433,6 +1433,14 @@ interface RepoHandle {
   generationUnknown?: boolean;
 }
 
+function needsBranchRefresh(handle: RepoHandle, branch: string, flatBranch?: string): boolean {
+  if (flatBranch === branch) return false;
+  // A readable, different label contradicts the cached owner. With no
+  // readable label, legacy flat slots still use the cached branch.
+  if (handle.branch === branch) return Boolean(flatBranch);
+  return !handle.branches?.some((summary) => summary.branch === branch);
+}
+
 /** Resolve symlinks for path comparison; falls back to path.resolve on error.
  * Uses `realpathSync.native` (not the pure-JS `realpathSync`) so that Windows
  * 8.3 short names (e.g. RUNNER~1 → runneradmin) are expanded to long form,
@@ -2839,13 +2847,7 @@ export class LocalBackend {
     // checkout's graph sits in a commit directory whose metadata carries no
     // branch label (#3352).
     let flatMeta = await loadMeta(handle.storagePath);
-    const staleFlatLabel =
-      handle.branch === branch && flatMeta?.branch && flatMeta.branch !== branch;
-    if (
-      flatMeta?.branch !== branch &&
-      (staleFlatLabel ||
-        (handle.branch !== branch && !handle.branches?.some((b) => b.branch === branch)))
-    ) {
+    if (needsBranchRefresh(handle, branch, flatMeta?.branch)) {
       // A running server may have cached this repo before another process
       // published its first pin. Use the fresh summary on this request.
       await refreshOnce();
@@ -2857,7 +2859,7 @@ export class LocalBackend {
       }
     }
 
-    if (flatMeta?.branch && flatMeta.branch === branch) {
+    if (flatMeta?.branch === branch) {
       // The disk meta decides routing, so it also supplies the metadata —
       // the cached handle's label/commit/stats can predate the restamp.
       return {
@@ -2905,12 +2907,7 @@ export class LocalBackend {
       await refreshOnce();
     }
 
-    if (handle.branch && handle.branch === branch) {
-      // No readable flat meta (missing/corrupt — loadMeta → null): keep the
-      // pre-#2354 trust in the cached label (#2106 R4 legacy shapes). A
-      // readable meta that names another branch means the label is stale.
-      if (!flatMeta?.branch) return handle;
-    }
+    if (handle.branch === branch && !flatMeta?.branch) return handle;
 
     // Every miss refreshes once before erroring: newly-pinned branches and
     // restamped labels the cached handle predates become resolvable on the
@@ -5108,9 +5105,8 @@ export class LocalBackend {
         { distance: number; chunkIndex: number; startLine: number; endLine: number }
       >();
       if (selection.kind === 'ready') {
-        const { searchVectorGeneration } = await import(
-          '../../core/embeddings/vector-generation-search.js'
-        );
+        const { searchVectorGeneration } =
+          await import('../../core/embeddings/vector-generation-search.js');
         const chunks = await searchVectorGeneration(
           { metadataDirectory, metadata, graphPath: repo.lbugPath },
           async () => {
@@ -5137,12 +5133,10 @@ export class LocalBackend {
         }
         // Only now are there legacy vectors to refuse: a never-embedded index
         // keeps the keyword-only notice above. Still before any model load.
-        const { resolveEmbeddingIdentity } = await import(
-          '../../core/embeddings/embedding-identity.js'
-        );
-        const { legacyVectorsServable } = await import(
-          '../../core/embeddings/embedding-job-identity.js'
-        );
+        const { resolveEmbeddingIdentity } =
+          await import('../../core/embeddings/embedding-identity.js');
+        const { legacyVectorsServable } =
+          await import('../../core/embeddings/embedding-job-identity.js');
         if (!legacyVectorsServable(resolveEmbeddingIdentity())) {
           if (degraded)
             degraded.reason =
@@ -7753,9 +7747,8 @@ export class LocalBackend {
     if (targetsByChecker.size) {
       try {
         const unavailable = await this.fullSourceUnavailable(repo);
-        const { checkCallCompatibility } = await import(
-          '../../core/analysis/call-compatibility.js'
-        );
+        const { checkCallCompatibility } =
+          await import('../../core/analysis/call-compatibility.js');
         keywordCheck = await checkCallCompatibility(
           repo.lbugPath,
           { directory: diffCwd, scope: selection.scope, base: params.base_ref, files: fileDiffs },

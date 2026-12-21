@@ -279,6 +279,7 @@ describe('watch path selection', () => {
 
     const unsupportedCliOptions: Array<[Parameters<typeof resolveWatchOptions>[1], string]> = [
       [{ embeddings: true }, '--embeddings'],
+      [{ dropEmbeddings: true }, '--drop-embeddings'],
       [{ sourceWorktree: '/linked' }, '--source-worktree'],
       [{ defaultBranch: 'develop' }, '--default-branch'],
       [{ skipAgentsMd: true }, '--skip-agents-md'],

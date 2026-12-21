@@ -209,6 +209,43 @@ it('admits only the native export pool for a plain legacy refresh without embedd
   expect(await analysisMayExportLegacyVectors('/repo', {})).toBe(false);
 });
 
+it('keeps a fresh watch heap admissible when a config reload sees the first graph', async () => {
+  const options = { branch: 'release', watch: true };
+  const request = { totalMb: 12288, workers: 1, includeEmbeddings: false };
+  const initial = resolveHostAnalysisResources({
+    ...request,
+    includeVectorExport: await analysisMayExportLegacyVectors('/repo', options),
+  });
+  mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 0 } });
+  const reload = resolveHostAnalysisResources({
+    ...request,
+    mainHeapMb: initial.mainHeapMb,
+    includeVectorExport: await analysisMayExportLegacyVectors('/repo', options),
+  });
+  expect(reload.embedding.vectorPoolBytes).toBeGreaterThan(0);
+  expect(reload.embedding.modelBytes).toBe(0);
+  expect(reload.embedding.queueBytes).toBe(0);
+
+  mocks.loadMeta.mockResolvedValue({ graphGeneration: { id: 'a'.repeat(32) } });
+  expect(await analysisMayExportLegacyVectors('/repo', options)).toBe(false);
+});
+
+it.each([false, true])(
+  'reserves native export without model work for a zero-count legacy graph (force=%s)',
+  async (force) => {
+    mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 0 } });
+    vi.stubEnv('GITNEXUS_EMBEDDING_THREADS', 'not-a-number');
+    const options = { force, branch: 'release' };
+    const budget = resolveHostAnalysisResources({
+      includeEmbeddings: await analysisMayEmbed('/repo', options),
+      includeVectorExport: await analysisMayExportLegacyVectors('/repo', options),
+    });
+    expect(budget.embedding.vectorPoolBytes).toBeGreaterThan(0);
+    expect(budget.embedding.modelBytes).toBe(0);
+    expect(budget.embedding.queueBytes).toBe(0);
+  },
+);
+
 it('keeps plain preservation free of model work and lets explicit drop abandon retries', async () => {
   mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 100 } });
   expect(await analysisMayEmbed('/repo', {})).toBe(false);
