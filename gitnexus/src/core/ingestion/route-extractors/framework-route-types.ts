@@ -44,6 +44,8 @@ export type FrameworkExpression =
        * chain can be judged by a constant another file declares.
        */
       pathArgument?: FrameworkExpression;
+      /** Set with `pathArgument` when the call is in a function body. */
+      deferred?: true;
     };
 
 export interface FrameworkCallFact {

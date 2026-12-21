@@ -270,6 +270,12 @@ export function extractFrameworkRouteFacts(
     };
   };
 
+  /** Whether a node sits in a function body, which may run after the module's top level. */
+  const insideFunction = (node: Node): boolean => {
+    for (let parent = node.parent; parent; parent = parent.parent)
+      if (LEXICAL_FUNCTION_TYPES.has(parent.type)) return true;
+    return false;
+  };
   const expression = (node: Node | null | undefined, depth = 0): FrameworkExpression => {
     if (!node || depth > 64 || node.hasError) return UNKNOWN;
     const cached = expressionCache.get(node.id);
@@ -328,6 +334,7 @@ export function extractFrameworkRouteFacts(
           argumentCount: arguments_.length,
           paths,
           ...(readsName && { pathArgument: expression(arguments_[0], depth + 1) }),
+          ...(readsName && insideFunction(node) && { deferred: true as const }),
         };
       }
     }

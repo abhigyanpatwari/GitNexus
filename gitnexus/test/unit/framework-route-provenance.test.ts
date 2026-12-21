@@ -2591,6 +2591,16 @@ describe('a route path read from a constant another file declares', () => {
           app.route(USERS).get(h).post(h); app.route(OPTIONAL).get(h);`,
       }),
     ).toEqual(['GET /users', 'POST /users']);
+    // A top-level builder in a file that is itself in a cycle runs after its imports; one in a
+    // function of that file may be called from the cycle first.
+    expect(
+      served({
+        ...paths,
+        'early.ts': `import './server';`,
+        'server.ts': `${SERVER} import './early'; import {USERS} from './paths';
+          app.route(USERS).get(h); export function later() { app.route(USERS).post(h); }`,
+      }),
+    ).toEqual(['GET /users']);
     // Behind an import cycle, the builder has no path.
     expect(
       served({

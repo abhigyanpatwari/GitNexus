@@ -28,13 +28,18 @@ describe('frameworkModuleClassifier', () => {
         'packages/web/tsconfig.json': JSON.stringify({
           compilerOptions: { baseUrl: '.', paths: { '@web/*': ['src/*'] } },
         }),
-        'packages/api/tsconfig.json': JSON.stringify({ compilerOptions: {} }),
+        'packages/api/tsconfig.json': JSON.stringify({
+          compilerOptions: { baseUrl: '.', paths: { 'fs/*': ['src/*'] } },
+        }),
       }),
     );
     const modules = frameworkModuleClassifier(() => ({ tsconfigs }));
     expect(modules.mayBeLocal('packages/web/src/server.ts', '@web/paths')).toBe(true);
     // `@web/*` is another project's alias: from the API package it names a package.
     expect(modules.mayBeLocal('packages/api/src/server.ts', '@web/paths')).toBe(false);
+    // An alias wins over a built-in's name, as TypeScript resolves it.
+    expect(modules.mayBeLocal('packages/api/src/server.ts', 'fs/routes')).toBe(true);
+    expect(modules.mayBeLocal('packages/web/src/server.ts', 'fs/routes')).toBe(false);
   });
 
   it('treats relative and #imports specifiers as local, built-ins and packages as external', () => {

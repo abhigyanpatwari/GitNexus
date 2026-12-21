@@ -215,7 +215,7 @@ export function resolveFrameworkRouteFacts(
   ): FrameworkPaths | null => {
     const argument = call.pathArgument;
     return pathsReady && argument
-      ? settledPath(argument, filePath, true, () =>
+      ? settledPath(argument, filePath, !!call.deferred, () =>
           evaluate(argument, filePath, visiting, depth + 1),
         )
       : null;

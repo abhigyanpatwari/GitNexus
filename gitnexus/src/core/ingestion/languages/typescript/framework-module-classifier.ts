@@ -1,4 +1,3 @@
-import { builtinModules } from 'node:module';
 import type { FrameworkModuleClassifier } from '../../route-extractors/framework-route-types.js';
 import { projectTsconfigFor, sameResolutionOptions, type TsconfigIndex } from './tsconfig.js';
 import type { NodeWorkspacePackages } from './workspace-packages.js';
@@ -11,7 +10,6 @@ interface ModuleResolutionConfig {
 
 /** A JavaScript or TypeScript module, which can import further modules when it runs. */
 const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?|vue|svelte|astro)$/i;
-const BUILTINS = new Set(builtinModules);
 
 /** `@scope/name/sub` -> `@scope/name`, `name/sub` -> `name`. */
 function packageName(specifier: string): string {
@@ -36,7 +34,8 @@ function matchesPathPattern(pattern: string, specifier: string): boolean {
  * Classify modules for cross-file route constants. A specifier that did not resolve may still
  * name a repository file when it is relative or absolute, a package `imports` entry (`#x`), a
  * workspace package, or matches a tsconfig `paths` alias (`@app/*`): its module is then unknown.
- * Node built-ins and other packages are external and cannot load the repository's modules.
+ * Anything else, a Node built-in included, is external unless an alias maps it, and cannot load
+ * the repository's modules.
  */
 export function frameworkModuleClassifier(
   configFor: (importer: string) => unknown,
@@ -44,7 +43,6 @@ export function frameworkModuleClassifier(
   return {
     mayBeLocal(importer, specifier) {
       if (/^[./#]/.test(specifier)) return true;
-      if (specifier.startsWith('node:') || BUILTINS.has(packageName(specifier))) return false;
       const config = configFor(importer) as ModuleResolutionConfig | undefined;
       if (config?.nodeWorkspacePackages?.byName.has(packageName(specifier))) return true;
       // Only the config that governs the importer, as module resolution picks it: an alias another
