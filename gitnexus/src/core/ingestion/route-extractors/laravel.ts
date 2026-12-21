@@ -398,6 +398,31 @@ function stringControllerTarget(action: string) {
   };
 }
 
+/**
+ * Action names given to a resource's `only` / `except`, as one array or as
+ * separate strings. `null` when any of them is not a string literal, so the
+ * caller keeps every action instead of guessing.
+ */
+function resourceActionList(values: SyntaxNode[]): string[] | null {
+  const names: string[] = [];
+  for (const value of values) {
+    const items =
+      value.type === 'array_creation_expression'
+        ? value.namedChildren.filter((child) => child.type === 'array_element_initializer')
+        : [value];
+    for (const item of items) {
+      const parts =
+        item.type === 'array_element_initializer'
+          ? item.namedChildren.filter((child) => child.type !== 'comment')
+          : [item];
+      const name = parts.length === 1 ? literalString(parts[0]) : null;
+      if (name === null) return null;
+      names.push(name);
+    }
+  }
+  return names;
+}
+
 /** Include unrecognised keys so a keyed action never looks like a positional pair. */
 function* keyedRouteOptions(array: SyntaxNode) {
   for (const element of array.children ?? []) {
@@ -879,7 +904,23 @@ export function extractLaravelRoutes(tree: Parser.Tree, filePath: string): Extra
       stringActionAbsoluteController: target.controllerAbsolute,
     };
     if (ROUTE_RESOURCE_METHODS.has(httpMethod) && receiverKind === 'laravel') {
-      const actions = httpMethod === 'apiResource' ? API_RESOURCE_ACTIONS : RESOURCE_ACTIONS;
+      // `['only' => …]` / `['except' => …]` options, overridden by a chained ->only() / ->except().
+      const filters: Record<string, string[] | null> = {};
+      const options = callArguments(argsNode)[2];
+      if (options?.type === 'array_creation_expression') {
+        for (const { key, value } of keyedRouteOptions(options)) {
+          if ((key === 'only' || key === 'except') && value)
+            filters[key] = resourceActionList([value]);
+        }
+      }
+      for (const attr of chainAttrs) {
+        if (attr.method === 'only' || attr.method === 'except')
+          filters[attr.method] = resourceActionList(callArguments(attr.argsNode));
+      }
+      const { only, except } = filters;
+      const actions = (
+        httpMethod === 'apiResource' ? API_RESOURCE_ACTIONS : RESOURCE_ACTIONS
+      ).filter((action) => (!only || only.includes(action)) && !except?.includes(action));
       const base =
         routeName ?? mergeLaravelRouteName(effective.namePrefix, routeNameBaseFromPath(routePath));
       for (const action of actions) {

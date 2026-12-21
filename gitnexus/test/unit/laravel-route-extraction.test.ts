@@ -136,6 +136,38 @@ Route::apiResource('/api/photos', ApiPhotoController::class);
     ]);
   });
 
+  it('keeps only the resource actions that only / except allow', () => {
+    const actionsOf = (source: string) =>
+      extract(`<?php\n${source}`).map((route) => route.methodName);
+
+    expect(
+      actionsOf(`Route::resource('/photos', PhotoController::class)->only(['index', 'show']);`),
+    ).toEqual(['index', 'show']);
+    expect(
+      actionsOf(`Route::resource('/photos', PhotoController::class)->only('index', 'show');`),
+    ).toEqual(['index', 'show']);
+    expect(
+      actionsOf(`Route::resource('/photos', PhotoController::class)->except(['create', 'edit']);`),
+    ).toEqual(['index', 'store', 'show', 'update', 'destroy']);
+    expect(
+      actionsOf(`Route::apiResource('/photos', PhotoController::class)->except('destroy');`),
+    ).toEqual(['index', 'store', 'show', 'update']);
+    expect(
+      actionsOf(
+        `Route::resource('/photos', PhotoController::class, ['only' => ['index', 'show']]);`,
+      ),
+    ).toEqual(['index', 'show']);
+    expect(
+      actionsOf(
+        `Route::resource('/photos', PhotoController::class, ['except' => ['destroy']])->only(['index']);`,
+      ),
+    ).toEqual(['index']);
+    // A list the extractor cannot read keeps every action rather than dropping real routes.
+    expect(
+      actionsOf(`Route::resource('/photos', PhotoController::class)->only($actions);`),
+    ).toEqual(['index', 'create', 'store', 'show', 'edit', 'update', 'destroy']);
+  });
+
   it('does not fold a non-concatenation binary URI into a path', () => {
     const routes = extract(`<?php
 Route::get($base ?? '/fallback', [OrderController::class, 'index']);
