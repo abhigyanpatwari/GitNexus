@@ -87,7 +87,7 @@ type Value =
    * A module-scope constant's route path, with every file it was read through. A registration in
    * another file takes it only once each of those files has settled before the registration runs.
    */
-  | { kind: 'path'; paths: FrameworkPaths; files: string[] };
+  | { kind: 'path'; paths: FrameworkPaths; files: string[]; origin?: string };
 
 /** A value read through `filePath` as well: the path must be settled there too. */
 const through = (value: Value | undefined, filePath: string): Value | undefined =>
@@ -152,7 +152,9 @@ const keyOf = (value: Value): string => {
     case 'handler':
       return `handler:${value.fn ?? ''}`;
     case 'path':
-      return `path:${JSON.stringify(value.paths)}:${value.files.join('\0')}`;
+      // The declaring binding identifies the constant: an ES star export agrees on a name that
+      // every source resolves to the same binding, whichever barrels it was re-exported through.
+      return `path:${value.origin ?? ''}:${JSON.stringify(value.paths)}`;
   }
 };
 
@@ -312,16 +314,26 @@ export function resolveFrameworkRouteFacts(
     if (remainingSteps <= 0) return { found: true };
     if (!candidates.length) return { found: false };
     const first = candidates[0].value;
+    const agreed =
+      first &&
+      candidates.every((candidate) => candidate.value && keyOf(candidate.value) === keyOf(first))
+        ? first
+        : undefined;
     return {
       found: true,
-      // A path published through `export *` is read through this barrel as well.
+      // A path published through `export *` is read through this barrel, and through every
+      // source that agreed on it, so each of them must have settled as well.
       value: through(
-        first &&
-          candidates.every(
-            (candidate) => candidate.value && keyOf(candidate.value) === keyOf(first),
-          )
-          ? first
-          : undefined,
+        agreed?.kind === 'path'
+          ? {
+              ...agreed,
+              files: [
+                ...new Set(
+                  candidates.flatMap(({ value }) => (value?.kind === 'path' ? value.files : [])),
+                ),
+              ],
+            }
+          : agreed,
         filePath,
       ),
     };
@@ -413,6 +425,8 @@ export function resolveFrameworkRouteFacts(
           new Set(visiting).add(expression.id),
           depth + 1,
         );
+        // The innermost binding that yields a path is the one that declares it.
+        if (value?.kind === 'path' && !value.origin) value = { ...value, origin: expression.id };
         if (value) cache.set(expression.id, value);
         break;
       }

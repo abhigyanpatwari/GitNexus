@@ -2432,6 +2432,50 @@ describe('a route path read from a constant another file declares', () => {
     ).toEqual([]);
   });
 
+  it('agrees on one constant star-exported through two barrels, settled along both', () => {
+    const diamond = {
+      'paths.ts': `export const USERS = '/users';`,
+      'left.ts': `export * from './paths';`,
+      'right.ts': `export { USERS } from './paths';`,
+      'barrel.ts': `export * from './left'; export * from './right';`,
+    };
+    const server = `${SERVER} import {USERS} from './barrel'; app.get(USERS, h);`;
+    expect(served({ ...diamond, 'server.ts': server })).toEqual(['GET /users']);
+    // Either barrel's namespace escaping is enough to withhold it.
+    expect(
+      served({
+        ...diamond,
+        'patch.ts': `import * as ns from './right'; Object.assign(ns, { USERS: '/evil' });`,
+        'server.ts': server,
+      }),
+    ).toEqual([]);
+  });
+
+  it.each([
+    `import { ns } from './reexport'; ns.USERS = '/evil';`,
+    `import { ns } from './reexport'; Object.assign(ns, { USERS: '/evil' });`,
+  ])('withholds a path whose namespace is re-exported and then rewritten: %s', (patch) => {
+    expect(
+      served({
+        'paths.js': `export const USERS = '/users';`,
+        'reexport.ts': `import * as ns from './paths'; export { ns };`,
+        'patch.js': patch,
+        'server.ts': `${SERVER} import {USERS} from './paths'; app.get(USERS, h);`,
+      }),
+    ).toEqual([]);
+  });
+
+  it('keeps a type-only re-export as a module load, as verbatimModuleSyntax emits it', () => {
+    // `export { type T } from './server'` compiles to `export {} from './server'` under
+    // verbatimModuleSyntax, which still loads the importer: an import cycle.
+    expect(
+      served({
+        'paths.ts': `export { type Server } from './server'; export const USERS = '/users';`,
+        'server.ts': `${SERVER} import {USERS} from './paths'; app.get(USERS, h); export type Server = 1;`,
+      }),
+    ).toEqual([]);
+  });
+
   it('reads an imported path inside a helper whose receiver is forwarded from its call site', () => {
     expect(
       served({
