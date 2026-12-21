@@ -83,7 +83,12 @@ import { createTypeScriptCfgVisitor } from '../cfg/visitors/typescript.js';
 import { typeConfig as typescriptConfig } from '../type-extractors/typescript.js';
 import { tsExportChecker } from '../export-detection.js';
 import { browserRequest } from './typescript/browser-request.js';
-import { TYPESCRIPT_QUERIES, JAVASCRIPT_QUERIES } from '../tree-sitter-queries.js';
+import {
+  TYPESCRIPT_QUERIES,
+  TYPESCRIPT_QUERIES_WITHOUT_WRAPPED_CALLABLES,
+  JAVASCRIPT_QUERIES,
+} from '../tree-sitter-queries.js';
+import { canSkipWrappedCallables } from './typescript/query.js';
 import { typescriptFieldExtractor } from '../field-extractors/typescript.js';
 import { createFieldExtractor } from '../field-extractors/generic.js';
 import { javascriptConfig } from '../field-extractors/configs/typescript-javascript.js';
@@ -697,6 +702,10 @@ export const typescriptProvider = defineLanguage({
     },
   ] satisfies AstFrameworkPatternConfig[],
   treeSitterQueries: TYPESCRIPT_QUERIES,
+  compactTreeSitterQuery: {
+    source: TYPESCRIPT_QUERIES_WITHOUT_WRAPPED_CALLABLES,
+    appliesTo: canSkipWrappedCallables,
+  },
   mroStrategy: 'depth-first',
   separateStaticAndInstanceMethods: true,
   typeConfig: typescriptConfig,
