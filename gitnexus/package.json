@@ -179,7 +179,7 @@
     "c8": "12.0.0",
     "esbuild": "^0.28.1",
     "gitnexus-shared": "file:../gitnexus-shared",
-    "jscpd": "5.4.3",
+    "jscpd": "5.4.4",
     "jsdom": "31.2.0",
     "tsx": "^4.0.0",
     "typescript": "^7.0.2",
