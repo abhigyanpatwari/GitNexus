@@ -242,10 +242,28 @@ export async function reclaimDeferredSnapshots(
           );
         continue;
       }
-      // Verify ownership – helper returns true when verified, false when GC should
-      // skip the snapshot (and logs a warning), or throws if requireAll demands it.
-      const ownerValid = await verifySnapshotOwner(snapshot, id, requireAll);
-      if (!ownerValid) continue; // already logged/ thrown inside verifySnapshotOwner
+      // Verify ownership – helper may throw when requireAll is true (owner invalid),
+      // otherwise returns true/false.  We wrap it in a try/catch so we can properly
+      // release the lock and re-throw (issue #2) or skip the snapshot (issue #1).
+      let ownerValid: boolean;
+      try {
+        ownerValid = await verifySnapshotOwner(snapshot, id, requireAll);
+      } catch (err) {
+        // verifySnapshotOwner only throws when requireAll is true (owner invalid).
+        // In that case we need to release the lock and re-throw.
+        if (requireAll && lock) {
+          // Add to verified so the outer finally releases it, then re-throw.
+          verified.push({ snapshot, lock });
+        }
+        throw err;
+      }
+
+      if (!ownerValid) {
+        // When requireAll is false the caller expects us to skip the snapshot
+        // after releasing the acquired lock.
+        if (!requireAll && lock) lock.release();
+        continue;
+      }
 
       if (requireAll) {
         verified.push({ snapshot, lock });
