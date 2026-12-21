@@ -2,7 +2,11 @@
 import { createHash } from 'node:crypto';
 import { CircuitOpenError } from 'gitnexus-shared';
 import { EmbeddingByteBudget } from '../analysis-resource-budget.js';
-import type { VectorNodeReceipt, VectorStore, VectorWriteChunk } from '../lbug/vector-store.js';
+import {
+  VectorStore,
+  type VectorNodeReceipt,
+  type VectorWriteChunk,
+} from '../lbug/vector-store.js';
 import {
   embeddingInputFailureKey,
   type EmbeddingJobJournal,
@@ -507,6 +511,12 @@ export async function runEmbeddingJob(
       }));
       for (const { input, node, baseHash } of pending)
         if (!reusableNodes.has(node.id)) input.contentHash = baseHash;
+      const miss = pending.filter((p) => !reusableNodes.has(p.node.id) && !sourceAware(p.node));
+      if (miss.length && options.reuse instanceof VectorStore) {
+        const reqs = miss.map(({ input, node }) => ({ ...input, inputs: () => nodeInputs(node) }));
+        for (const [id, r] of await store.reusableByHash(options.reuse, reqs, signal))
+          reusableNodes.set(id, r);
+      }
       const missingInputs = options.revalidateStoredInputs
         ? inputs.filter((input) => !complete.has(input.nodeId))
         : inputs;

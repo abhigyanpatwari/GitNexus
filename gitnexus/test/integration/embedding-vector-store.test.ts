@@ -646,6 +646,40 @@ describe('bounded durable embedding runner', () => {
     }
   });
 
+  it('reuses moved positional-id vectors by content hash and chunk layout', async () => {
+    const body = 'const x = 1;\n'.repeat(12);
+    const id = 'Function:source.ts:cb@40:4';
+    const f1 = await runnerFixture(1, body, 'Function');
+    const first = await f1.run({ config: { maxInputChars: 120 } });
+    const base = (await f1.source.fetch('Function', ['Function:source.ts:n00000']))[0];
+    const reuse = store;
+    const runMoved = async (maxInputChars: number) => {
+      const { directory, identity } = await setup();
+      const source = {
+        async *scan(label: string) {
+          if (label === 'Function') yield { id, contentBytes: body.length, metadataBytes: 1024 };
+        },
+        fetch: async () => [{ ...base, id, startLine: 40, endLine: 40 }],
+      };
+      const manifest = await createEmbeddingWorkManifest(directory, 'moved', source);
+      const journal = await EmbeddingJobJournal.create(directory, identity, manifest);
+      f1.provider.mockClear();
+      const config = { maxInputChars };
+      return f1.run({ directory, manifest, journal, source, store, reuse, config });
+    };
+    try {
+      const hit = await runMoved(120);
+      expect(hit.state).toMatchObject({ reusedNodes: 1, completedNodes: 0 });
+      expect(f1.provider).not.toHaveBeenCalled();
+      const copied = (await store.completedNodes([id])).get(id);
+      expect(copied).toMatchObject({ sourceStartLine: 40, chunks: first.state.chunks });
+      expect((await store.readChunks(copied as VectorNodeReceipt, 0, 1))[0].startLine).toBe(40);
+      expect((await runMoved(5000)).state).toMatchObject({ reusedNodes: 0, completedNodes: 1 });
+    } finally {
+      await reuse.close();
+    }
+  });
+
   it.each(['before', 'after'] as const)(
     'replaces an interrupted chunk group after a %s-write failure',
     async (when) => {
