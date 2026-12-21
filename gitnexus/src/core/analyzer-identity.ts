@@ -487,40 +487,39 @@ function readDirectory(candidate: string, options: AnalyzerIdentityResolveOption
   return readdirSync(candidate, { withFileTypes: true });
 }
 
-function directoryEntriesDigestFrom(entriesInput: readonly Dirent[]): string {
-  const entries = entriesInput
-    .map((entry) => ({
-      name: entry.name,
-      kind: entry.isDirectory()
-        ? 'directory'
-        : entry.isFile()
-          ? 'file'
-          : entry.isSymbolicLink()
-            ? 'symlink'
-            : 'other',
-    }))
-    .sort((a, b) => compareBytes(a.name, b.name));
+function directoryEntriesDigestFrom(entries: readonly { entry: Dirent; name: Buffer }[]): string {
   const hash = createHash('sha256');
   updateCanonicalFrame(hash, ['directory-entries-v1']);
-  for (const entry of entries) updateCanonicalFrame(hash, [entry.name, entry.kind]);
+  for (const { entry, name } of entries) {
+    const kind = entry.isDirectory()
+      ? 'directory'
+      : entry.isFile()
+        ? 'file'
+        : entry.isSymbolicLink()
+          ? 'symlink'
+          : 'other';
+    updateCanonicalFrame(hash, [name, kind]);
+  }
   return `sha256:${hash.digest('hex')}`;
 }
 
-function directoryEntriesDigest(candidate: string): string {
-  return directoryEntriesDigestFrom(readdirSync(candidate, { withFileTypes: true }));
-}
-
-function snapshotDirectoryInventory(candidate: string): {
-  state: StatState;
-  entriesDigest: string;
-} {
+/** Traverse the exact byte-ordered listing covered by the inventory guard. */
+function readDirectoryInventory(candidate: string) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const before = snapshotDirectory(candidate);
-    const entriesDigest = directoryEntriesDigest(candidate);
+    const entries = readdirSync(candidate, { withFileTypes: true })
+      .map((entry) => ({ entry, name: Buffer.from(entry.name) }))
+      .sort((a, b) => Buffer.compare(a.name, b.name));
+    const entriesDigest = directoryEntriesDigestFrom(entries);
     const after = snapshotDirectory(candidate);
-    if (isDeepStrictEqual(before, after)) return { state: after, entriesDigest };
+    if (isDeepStrictEqual(before, after))
+      return { entries, inventory: { state: after, entriesDigest } };
   }
   throw new Error(`Analyzer identity directory changed while it was read: ${candidate}`);
+}
+
+function snapshotDirectoryInventory(candidate: string) {
+  return readDirectoryInventory(candidate).inventory;
 }
 
 function readStableFile(candidate: string): { bytes: Buffer; state: ReadableFileState } {
@@ -2295,7 +2294,7 @@ const frame = (hash, fields) => {
   fieldCount.writeUInt32BE(fields.length);
   hash.update(fieldCount);
   for (const field of fields) {
-    const bytes = Buffer.from(field);
+    const bytes = Buffer.isBuffer(field) ? field : Buffer.from(field);
     const length = Buffer.allocUnsafe(8);
     length.writeBigUInt64BE(BigInt(bytes.length));
     hash.update(length);
@@ -2304,11 +2303,11 @@ const frame = (hash, fields) => {
 };
 const inventoryDigest = (entries) => {
   const normalized = entries.map((entry) => ({
-    name: entry.name,
+    name: Buffer.from(entry.name),
     kind: entry.isDirectory() ? 'directory'
       : entry.isFile() ? 'file'
       : entry.isSymbolicLink() ? 'symlink' : 'other',
-  })).sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
+  })).sort((a, b) => Buffer.compare(a.name, b.name));
   const hash = crypto.createHash('sha256');
   frame(hash, ['directory-entries-v1']);
   for (const entry of normalized) frame(hash, [entry.name, entry.kind]);
@@ -2316,7 +2315,8 @@ const inventoryDigest = (entries) => {
 };
 const probe = async (request, io) => {
   try {
-    const link = await io.lstat(request.absolutePath, { bigint: true });
+    const link = await io.lstat(request.absolutePath, { bigint: true, throwIfNoEntry: false });
+    if (!link) return null;
     const type = link.isDirectory() ? 'directory'
       : link.isFile() ? 'file'
       : link.isSymbolicLink() ? 'symlink' : 'other';
@@ -2336,7 +2336,11 @@ const probe = async (request, io) => {
     }
     const target = link.isFile() ? link : await io.stat(request.absolutePath, { bigint: true });
     if (!target.isFile()) return null;
-    const result = { type: 'readable-file', state: { link: state(link), target: state(target) } };
+    // A regular file needs only one stat on the wire. The parent expands it
+    // before comparing with the unchanged on-disk cache format.
+    if (target === link) return { type: 'readable-file', state: { link: state(link) } };
+    const result = { type: 'readable-file',
+      state: { link: state(link), target: state(target) } };
     if (link.isSymbolicLink()) result.state.symlinkTarget = await io.readlink(request.absolutePath);
     return result;
   } catch { return null; }
@@ -2420,8 +2424,8 @@ function snapshotCacheGuards(
   packageRoot: string,
   buildRoot: string,
 ): CacheGuardResult[] {
-  if (requests.length < 128) return requests.map(snapshotCacheGuardDirect);
   if (
+    requests.length < 128 ||
     parseTruthyEnv(process.env.GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS) ||
     installTreeUnwritable(packageRoot, buildRoot)
   ) {
@@ -2439,11 +2443,14 @@ function snapshotCacheGuards(
         windowsHide: true,
       },
     );
-    if (probe.status === 0 && !probe.error) {
-      const parsed = JSON.parse(probe.stdout) as unknown;
-      if (Array.isArray(parsed) && parsed.length === requests.length) {
-        return parsed as CacheGuardResult[];
+    const parsed: unknown = probe.status === 0 && !probe.error ? JSON.parse(probe.stdout) : null;
+    if (Array.isArray(parsed) && parsed.length === requests.length) {
+      for (const result of parsed) {
+        if (result?.type === 'readable-file' && result.state.target === undefined) {
+          result.state.target = result.state.link;
+        }
       }
+      return parsed as CacheGuardResult[];
     }
   } catch {
     /* fall through to the slower in-process validator */
@@ -2455,15 +2462,19 @@ function validateIdentityCache(
   cache: IdentityCachePayload,
   options: AnalyzerIdentityResolveOptions,
 ): boolean {
-  const expected = new Map<string, CacheGuardResult>();
-  const add = (request: CacheGuardRequest, result: CacheGuardResult): boolean => {
-    const key = JSON.stringify([request.mode, request.absolutePath]);
-    const prior = expected.get(key);
-    if (expected.has(key) && !isDeepStrictEqual(prior, result)) {
+  // Keep each request with its expected result in probe order. The mode
+  // prefix is fixed, so paths can contain separators without ambiguity.
+  type Guard = { request: CacheGuardRequest; expected: CacheGuardResult };
+  const guards = new Map<string, Guard>();
+  const add = (request: CacheGuardRequest, expected: CacheGuardResult): boolean => {
+    const key = `${request.mode}:${request.absolutePath}`;
+    const previous = guards.get(key);
+    if (!previous) {
+      guards.set(key, { request, expected });
+    } else if (!isDeepStrictEqual(previous.expected, expected)) {
       options.onCacheValidationFailure?.({ mode: request.mode, path: request.absolutePath });
       return false;
     }
-    expected.set(key, result);
     return true;
   };
 
@@ -2535,7 +2546,7 @@ function validateIdentityCache(
     // A recorded link is re-probed as a link, never as a readable file: the
     // readable-file probe resolves the target and would report `null` for the
     // very inputs this kind exists to describe, failing every warm validation.
-    const probe: { request: CacheGuardRequest; expected: CacheGuardResult } =
+    const probe: Guard =
       artifact.kind === 'unfollowed-symlink'
         ? {
             request: { absolutePath: artifact.absolutePath, mode: 'link' },
@@ -2552,21 +2563,15 @@ function validateIdentityCache(
     if (!add(probe.request, probe.expected)) return false;
   }
 
-  const entries = [...expected.entries()];
-  const requests = entries.map(([key]) => {
-    const [mode, absolutePath] = JSON.parse(key) as [CacheGuardRequest['mode'], string];
-    return { mode, absolutePath };
-  });
+  const probes = [...guards.values()];
+  const requests = probes.map(({ request }) => request);
   options.onCacheValidationPass?.({ guardCount: requests.length });
   const actual = snapshotCacheGuards(requests, cache.packageRoot, cache.buildRoot);
   const mismatch = actual.findIndex(
-    (result, index) => !isDeepStrictEqual(result, entries[index][1]),
+    (result, index) => !isDeepStrictEqual(result, probes[index].expected),
   );
   if (mismatch !== -1) {
-    const [mode, absolutePath] = JSON.parse(entries[mismatch][0]) as [
-      CacheGuardRequest['mode'],
-      string,
-    ];
+    const { mode, absolutePath } = requests[mismatch];
     options.onCacheValidationFailure?.({ mode, path: absolutePath });
     return false;
   }
@@ -2948,6 +2953,7 @@ export const analyzerIdentityArtifacts = {
   hashCanonicalFrames,
   hashStableFile,
   snapshotReadableFile,
+  readDirectoryInventory,
   snapshotDirectoryInventory,
   resolveBuildRoot,
   resolveRuntimeVariant,

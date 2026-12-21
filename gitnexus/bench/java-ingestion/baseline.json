@@ -20,19 +20,19 @@
       },
       "corpusFingerprint": "75b48001e107bd810e8982c0ad888478a16e0198fe58bad96937d7551e004476",
       "capture": {
-        "matches": 6009,
+        "matches": 6025,
         "scopes": 1646,
-        "typeBindings": 1535,
+        "typeBindings": 1551,
         "nameClaims": 139,
         "lexicalNames": 159,
         "syntheticMethodCandidates": 131,
-        "fingerprint": "00a4898f4439f34bb6b771072473d28ba20e131e0741591d83a312fdb5b9a854"
+        "fingerprint": "37c1af787c14ad20df829318b848e5442224ada92faa67de6d8b1d16310454f7"
       },
       "quality": {
         "cases": 414,
         "passedCases": 414,
         "nodes": 1305,
-        "edges": 1838,
+        "edges": 1846,
         "danglingEdges": 0,
         "syntheticAccessorMethods": 129,
         "features": {
@@ -150,7 +150,7 @@
           }
         },
         "semanticFingerprint": "7e50bf869bd6ca784646bb34fd015902e98e961861d2b7292ba59b79ad73f26b",
-        "graphFingerprint": "08df2c67d7f6c9e52579b013d0833774d9d7bdafbd4cb96de0b71fdec8cbb821",
+        "graphFingerprint": "9fbffeeeac0c2ec2a868ed92f0c85d43277eb7a62426b5b8df7b781a83dce6db",
         "errors": []
       }
     },
@@ -173,19 +173,19 @@
       },
       "corpusFingerprint": "d91602fe621d5dbad7977135ced4e69a06f7421aa7765bae8f2eb7f5276faf00",
       "capture": {
-        "matches": 23217,
+        "matches": 23281,
         "scopes": 6254,
-        "typeBindings": 5999,
+        "typeBindings": 6063,
         "nameClaims": 547,
         "lexicalNames": 615,
         "syntheticMethodCandidates": 515,
-        "fingerprint": "d806000addd1010b6a7e86259ab873d480acd6599e4afa7598bbcb008c8a2b6a"
+        "fingerprint": "115338a97dcef8e45e54a94d4776ba921e64cd025ecb6b96d2203598f9e25a5e"
       },
       "quality": {
         "cases": 1614,
         "passedCases": 1614,
         "nodes": 4929,
-        "edges": 7046,
+        "edges": 7078,
         "danglingEdges": 0,
         "syntheticAccessorMethods": 513,
         "features": {
@@ -303,7 +303,7 @@
           }
         },
         "semanticFingerprint": "81904a61118863139e6f775e2653a1dde1dd977a379fa2e47c5448192924a459",
-        "graphFingerprint": "256ee9733b402a390493a51cfbdfa312abd086664a8ee8f1d44e1fc3c2a66e5a",
+        "graphFingerprint": "b19e0cea113b5f83592315932f694bdbb4f2c4b9b75ef95d8baf26c2cb07b4b1",
         "errors": []
       }
     },
@@ -326,19 +326,19 @@
       },
       "corpusFingerprint": "8a34b2aa16ecdc42cd914709041873946fa79b7cd0fb47e68b3670d8168f22dc",
       "capture": {
-        "matches": 32401,
+        "matches": 32465,
         "scopes": 6926,
-        "typeBindings": 8239,
+        "typeBindings": 8303,
         "nameClaims": 547,
         "lexicalNames": 615,
         "syntheticMethodCandidates": 4099,
-        "fingerprint": "1d8939f9d7467a4fc7937c51988e81b905a09f1d6e07dbc5799faab4dd927cd8"
+        "fingerprint": "d832bae0e38ed9d11c1129376d1cb6953b5cd42f567c28eb85c7d677f3538cbc"
       },
       "quality": {
         "cases": 2062,
         "passedCases": 2062,
         "nodes": 10753,
-        "edges": 13318,
+        "edges": 13350,
         "danglingEdges": 0,
         "syntheticAccessorMethods": 4097,
         "features": {
@@ -464,7 +464,7 @@
           }
         },
         "semanticFingerprint": "8c994d193c78a9ea5f38a69d84f8e8d8fe7583a16a1b9cefd3ece175584e32f1",
-        "graphFingerprint": "583ae28864d0caea3e528017959f650e5470497df574316fe9e93220f4eaf445",
+        "graphFingerprint": "c4484b2e5733c2706b94164f4643ac5ba617e9b2a26df2e02a3612fd10680232",
         "errors": []
       }
     }
@@ -495,23 +495,23 @@
       },
       "cliVersion": "1.6.12",
       "invokedArtifact": {
-        "digest": "sha256:bbe15b031c0c4b7674ec89d9c2d6ecfafdb42a8bdb42c18567306856629efe38"
+        "digest": "sha256:b184cd2a69fee99cbaf05064351d3c5563a5a943d749f4daba36fe377c821f98"
       },
       "build": {
         "kind": "distribution",
         "canonicalization": "gitnexus-analyzer-build-v2",
-        "digest": "sha256:b4d7c44789b1e1654fc201bcadd70c6c66b4df99c4ea2d461fd8b0c4e6a0fc6e"
+        "digest": "sha256:f18f784206d88b367c12d7ab918f50281daef51659e2e1ce32af0e1da8411147"
       },
       "dependencyRuntime": {
         "canonicalization": "gitnexus-analyzer-dependency-runtime-v4",
-        "packageCount": 238,
-        "artifactCount": 10559,
-        "digest": "sha256:098668e876aaf3c6e365d8d00b8d2fb4b284f6f84aa3a8e37d007e69d9deee43"
+        "packageCount": 276,
+        "artifactCount": 11002,
+        "digest": "sha256:d36eaa6932f495199d6ded961445415d7d55eaee8d08da18dadcd585d63c8ee6"
       }
     },
     "git": {
-      "head": "5590fafcf4df48b3a9492f172087d535df8e16ff",
-      "statusDigest": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126"
+      "head": "3c372060c12671d5fa55bb576be5e242d528e891",
+      "statusDigest": "0a753b5fa39698c0de74be16150b1fe13e2aeeb15507107bf33b11c36180d7f1"
     }
   }
 }

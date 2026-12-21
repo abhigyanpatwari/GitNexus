@@ -54,7 +54,7 @@ import {
 } from '../../utils/template-arguments.js';
 import { parameterDelimiters } from '../../utils/type-parameters.js';
 import { definitionIdPosition } from '../utils/definition-id.js';
-import { cachedNameLookupStart } from './name-lookup-cache.js';
+import { cachedNameClaim, cachedNameLookupStart } from './name-lookup-cache.js';
 
 const EMPTY_BINDINGS: readonly BindingRef[] = Object.freeze([]);
 
@@ -84,6 +84,19 @@ export function lookupNameClaim(
   name: string,
   scopes: ScopeResolutionIndexes,
   options: IndexedNameLookupOptions = {},
+): NameClaimResult {
+  if (options.classCandidateFilter || options.expandLocalBindings)
+    return resolveIndexedName(startScope, name, scopes, options);
+  return cachedNameClaim(scopes, startScope, name, options, () =>
+    resolveIndexedName(startScope, name, scopes, options),
+  );
+}
+
+function resolveIndexedName(
+  startScope: ScopeId,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  options: IndexedNameLookupOptions,
 ): NameClaimResult {
   return lookupLexicalName(
     cachedNameLookupStart(startScope, name, scopes, options.skipEnclosingClasses),

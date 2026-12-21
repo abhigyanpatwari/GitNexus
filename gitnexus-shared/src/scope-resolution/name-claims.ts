@@ -9,7 +9,6 @@ import type {
   ScopeId,
   ScopeLookup,
   SourcePosition,
-  TypeBindingTakeover,
   TypeRef,
 } from './types.js';
 import { importEdgeNamesFiles } from './import-visibility.js';
@@ -156,16 +155,10 @@ function ownsImportOrBinding(
   visibleImports: readonly ImportEdge[],
   purpose: NameLookupOptions['purpose'] = 'value',
 ): boolean {
-  if (
-    visibleImports.length > 0 ||
-    imports.some((edge) => edge.ambiguousNamespaces?.includes(purpose))
-  )
-    return true;
-  if (
-    selected.status === 'selected' &&
-    ((imports.length === 0 && bindings.length === 0) ||
-      selected.claims.some((claim) => claim.kind !== 'import'))
-  )
+  if (visibleImports.length > 0) return true;
+  if (imports.length === 0 && bindings.length === 0) return selected.status === 'selected';
+  if (imports.some((edge) => edge.ambiguousNamespaces?.includes(purpose))) return true;
+  if (selected.status === 'selected' && selected.claims.some((claim) => claim.kind !== 'import'))
     return true;
   return bindings.some(
     ({ via }) =>
@@ -179,7 +172,8 @@ function usableImports(
   imports: readonly ImportEdge[],
   purpose: NonNullable<NameLookupOptions['purpose']> = 'value',
 ): readonly ImportEdge[] {
-  if (!imports.some((edge) => edge.bindingNamespaces !== undefined)) return imports;
+  if (imports.length === 0 || !imports.some((edge) => edge.bindingNamespaces !== undefined))
+    return imports;
   return imports.filter((edge) => edge.bindingNamespaces?.includes(purpose) ?? true);
 }
 
@@ -225,7 +219,11 @@ export function selectClaimsAtScope(
   name: string,
   options: NameLookupOptions = {},
 ): ScopeClaimSelection {
-  return selectVisibleClaims(visibleClaims(scope, name, options), options);
+  return selectVisibleClaims(
+    visibleClaims(scope, name, options),
+    options.position,
+    options.purpose,
+  );
 }
 
 function inactiveSelection(claim: NameClaim, claims: readonly NameClaim[]): ScopeClaimSelection {
@@ -236,15 +234,15 @@ function inactiveSelection(claim: NameClaim, claims: readonly NameClaim[]): Scop
 
 function selectVisibleClaims(
   candidates: readonly NameClaim[],
-  options: NameLookupOptions,
+  position: SourcePosition | undefined,
+  purpose: NonNullable<NameLookupOptions['purpose']> = 'value',
 ): ScopeClaimSelection {
   if (candidates.length === 0) return NO_SELECTION;
-  const purpose = options.purpose ?? 'value';
   if (candidates.length === 1) {
     const claim = candidates[0];
     if (claim.purpose !== undefined && claim.purpose !== 'both' && claim.purpose !== purpose)
       return NO_SELECTION;
-    if (!isAvailableAt(claim, options.position)) return inactiveSelection(claim, [claim]);
+    if (!isAvailableAt(claim, position)) return inactiveSelection(claim, [claim]);
     return {
       status: claim.kind === 'blocked' && claim.redirect === undefined ? 'blocked' : 'selected',
       claims: [claim],
@@ -254,7 +252,7 @@ function selectVisibleClaims(
     (c) => c.purpose === undefined || c.purpose === 'both' || c.purpose === purpose,
   );
   if (claims.length === 0) return NO_SELECTION;
-  const active = claims.filter((c) => isAvailableAt(c, options.position));
+  const active = claims.filter((c) => isAvailableAt(c, position));
   if (active.length === 0) {
     const first = claims.reduce((a, b) => (compareClaims(a, b) <= 0 ? a : b));
     return inactiveSelection(first, claims);
@@ -331,14 +329,6 @@ const isInferredWrite = (source: TypeRef['source']): boolean =>
 const isInferredFact = (source: TypeRef['source']): boolean =>
   isInferredWrite(source) || source === 'receiver-propagated';
 
-/** Preserve the provenance of the winning fact, including a write with no type. */
-function takeoverProvenance(
-  takeover: TypeBindingTakeover | undefined,
-  selectedType: TypeRef | undefined,
-): Pick<NameClaimResult, 'fromTakeover'> {
-  return takeover !== undefined && takeover.type === selectedType ? { fromTakeover: true } : {};
-}
-
 function blockedLexicalClaim(
   scope: Scope,
   name: string,
@@ -364,9 +354,6 @@ export function lookupLexicalName(
 ): NameClaimResult {
   let id: ScopeId | null = startScope;
   let position = options.position;
-  // Position is cleared when crossing deferred/redirected ownership. Reuse
-  // the caller's readonly options until that happens, then copy only once.
-  let selectionOptions = options;
   let forcedClaims: readonly NameClaim[] | undefined;
   let carriedConstructor: TypeRef | undefined;
   const visited = new Set<ScopeId>();
@@ -384,16 +371,18 @@ export function lookupLexicalName(
       id = scope.lookupPolicy?.parentScope ?? scope.parent;
       continue;
     }
-    if (selectionOptions.position !== position) selectionOptions = { ...options, position };
     // Visibility depends on the callee flag. Source position affects the
     // selection within this group, so ownership can reuse the same group.
     const nameClaims = visibleClaims(scope, name, options);
     const selected: ScopeClaimSelection =
       forcedClaims === undefined
-        ? selectVisibleClaims(nameClaims, selectionOptions)
+        ? selectVisibleClaims(nameClaims, position, options.purpose)
         : { status: 'selected', claims: forcedClaims };
     forcedClaims = undefined;
-    const redirected = selected.claims.find((c) => c.redirect !== undefined);
+    const redirected =
+      selected.claims.length === 0
+        ? undefined
+        : selected.claims.find((c) => c.redirect !== undefined);
     if (redirected !== undefined) {
       const target = redirectScope(scope, name, redirected, sources.scopes);
       if (target === undefined || target.id === id)
@@ -516,7 +505,7 @@ export function lookupLexicalName(
       )
         typeBinding = carriedConstructor;
       const usable = usableBindings(bindings, options.purpose);
-      return {
+      const result: NameClaimResult = {
         status:
           usable.length > 0 ||
           visibleImports.some(
@@ -527,11 +516,14 @@ export function lookupLexicalName(
             : 'blocked',
         scope,
         typeBinding,
-        ...takeoverProvenance(takeover, typeBinding),
         bindings: usable,
         imports: visibleImports,
         claims: selected.claims,
       };
+      // Only the winning write contributes provenance, including a write with no type.
+      if (takeover !== undefined && takeover.type === typeBinding)
+        return { ...result, fromTakeover: true };
+      return result;
     }
     if (
       scope.lookupPolicy?.nameClaimsComplete &&

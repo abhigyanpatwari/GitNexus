@@ -40,6 +40,21 @@ const FUNCTION_TYPES = [
   'generator_function',
   'generator_function_declaration',
 ];
+// Ask the parser for the statements and expressions handled by the fact
+// collector, plus the boundaries needed to interpret them in source order.
+const ROUTE_FACT_NODES = [
+  ...LEXICAL_FUNCTION_TYPES,
+  'ERROR',
+  'import_statement',
+  'export_statement',
+  'variable_declarator',
+  'assignment_expression',
+  'augmented_assignment_expression',
+  'update_expression',
+  'for_in_statement',
+  'unary_expression',
+  'call_expression',
+];
 const METHODS = new Set([
   'get',
   'head',
@@ -270,14 +285,24 @@ export function extractFrameworkRouteFacts(
   let cjsUnknownWrite = false;
   const cjsShortcutExports: { name: string; value: FrameworkExpression }[] = [];
   const cjsExports: { name: string; value: FrameworkExpression }[] = [];
-  const nodes: { node: Node; enclosingFunction?: Node }[] = [{ node: tree.rootNode }];
-  while (nodes.length) {
-    const { node, enclosingFunction } = nodes.pop()!;
+  const functions: Node[] = [];
+  let errorEnd = 0;
+  for (const node of tree.rootNode.descendantsOfType(ROUTE_FACT_NODES)) {
+    const start = node.startIndex;
+    if (start < errorEnd) continue;
     const type = node.type;
-    if (type === 'ERROR') continue;
-    const childFunction = LEXICAL_FUNCTION_TYPES.has(type) ? node : enclosingFunction;
-    for (const child of children(node).reverse())
-      nodes.push({ node: child, enclosingFunction: childFunction });
+    if (type === 'ERROR') {
+      errorEnd = node.endIndex;
+      continue;
+    }
+    // Declarations can overwrite a parameter of the enclosing function.
+    // Only their children see the new function as the innermost scope.
+    let enclosingFunction = functions.at(-1);
+    while (enclosingFunction && start >= enclosingFunction.endIndex) {
+      functions.pop();
+      enclosingFunction = functions.at(-1);
+    }
+    if (LEXICAL_FUNCTION_TYPES.has(type)) functions.push(node);
     if (type === 'import_statement') {
       // ESM decomposition already carries precise aliases/type-only flags. CJS
       // imports are intentionally handled at their AST calls to guard require.

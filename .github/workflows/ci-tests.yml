@@ -1654,10 +1654,10 @@ jobs:
     if: fromJSON(inputs.plan).release
     name: benchmarks (GITNEXUS_BENCH)
     runs-on: ubuntu-latest
-    # The serial guards alone can take 27 minutes on a slower runner. Leave
+    # The serial guards alone took 43 minutes in release run 50672013637. Leave
     # time for the pipeline suites to finish and upload their receipt;
     # individual benchmark performance budgets remain enforced by --check.
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       # persist-credentials: false — this job only runs npm + vitest benchmarks
       # and never pushes; the default-persisted token in .git/config would be at
@@ -1823,6 +1823,7 @@ jobs:
         working-directory: gitnexus
 
       - name: Re-export closure scaling guards (#2864)
+        if: ${{ !cancelled() }}
         # Build-free: asserts buildReexportClosures stays linear in chain depth
         # and within an absolute ceiling on a wide package corpus. #2864 changed
         # this pass's input class from TypeScript barrels (a handful of shallow
