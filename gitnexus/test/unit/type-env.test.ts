@@ -2652,6 +2652,24 @@ class User : BaseModel<string> {
   });
 
   describe('constructorBindings merged into buildTypeEnv', () => {
+    it('restores parent and file scopes after nested declarations', () => {
+      const code = [
+        'function outer() {',
+        '  const a = loadA();',
+        '  function inner() { const b = loadB(); }',
+        '  const c = loadC();',
+        '}',
+        'const d = loadD();',
+      ].join('\n');
+      const env = buildTypeEnv(parse(code, TypeScript.typescript), SupportedLanguages.TypeScript);
+      expect(env.constructorBindings).toEqual([
+        { scope: 'outer@0', varName: 'a', calleeName: 'loadA' },
+        { scope: `inner@${code.indexOf('function inner')}`, varName: 'b', calleeName: 'loadB' },
+        { scope: 'outer@0', varName: 'c', calleeName: 'loadC' },
+        { scope: '', varName: 'd', calleeName: 'loadD' },
+      ]);
+    });
+
     it('returns constructor bindings for Kotlin val x = UnknownClass()', () => {
       const tree = parse(
         `

@@ -61,7 +61,14 @@ export function cachedNameClaim(
   const cache = caches.get(scopes);
   if (!cache) return lookup();
   const recent = (cache.recent ??= []);
-  const { purpose, callee, preservePosition, skipEnclosingClasses, position } = options;
+  // An omitted flag and its lookup default describe the same request.
+  const {
+    purpose = 'value',
+    callee = false,
+    preservePosition = false,
+    skipEnclosingClasses = false,
+    position,
+  } = options;
   const line = position?.startLine;
   const column = position?.startCol;
   for (let i = recent.length - 1; i >= 0; i--) {

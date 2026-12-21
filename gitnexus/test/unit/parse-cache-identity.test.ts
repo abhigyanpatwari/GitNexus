@@ -1,3 +1,4 @@
+import { hash } from 'node:crypto';
 import {
   chmodSync,
   readFileSync,
@@ -215,6 +216,39 @@ describe('parse cache artifact identity', () => {
     reads = 0;
     f.identity({ onHashedInput: () => reads++ });
     expect(reads).toBe(0);
+  });
+
+  it('rechecks bundled inputs inside and outside the parser inventory on a warm lookup', () => {
+    const f = fixture('distribution');
+    const worker = 'core/ingestion/workers/parse-worker.js';
+    const extra = 'storage/bundle-input.js';
+    const code = 'export const bundled = true;\n';
+    const receipt = {
+      bundle: hash('sha256', code),
+      inputs: { [worker]: hash('sha256', 'entry'), [extra]: hash('sha256', 'extra') },
+    };
+    f.write(`dist/${worker}`, 'entry');
+    f.write(`dist/${extra}`, 'extra');
+    f.write(
+      'dist/core/ingestion/workers/parse-worker.bundled.js',
+      `${code}// gitnexus-worker-receipt ${JSON.stringify(receipt)}\n`,
+    );
+    const selected = () => {
+      const result = f.resolve();
+      if (result.ok === false) throw new Error(result.reason);
+      return path.basename(result.workerUrl.pathname);
+    };
+    expect(selected()).toBe('parse-worker.bundled.js');
+    expect(selected()).toBe('parse-worker.bundled.js');
+    // Only the receipt names this file. Its change must still invalidate selection.
+    f.write(`dist/${extra}`, 'other');
+    expect(selected()).toBe('parse-worker.js');
+    f.write(`dist/${extra}`, 'extra');
+    expect(selected()).toBe('parse-worker.bundled.js');
+    f.write(`dist/${worker}`, 'stale');
+    expect(selected()).toBe('parse-worker.js');
+    f.write(`dist/${worker}`, 'entry');
+    expect(selected()).toBe('parse-worker.bundled.js');
   });
 
   it('reuses verified build and dependency bytes and rehashes each after a change', () => {

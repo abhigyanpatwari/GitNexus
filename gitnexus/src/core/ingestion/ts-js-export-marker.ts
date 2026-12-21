@@ -403,26 +403,17 @@ function isModuleExportsReference(node: SyntaxNode): boolean {
  * disable the file's verdicts.
  */
 function hasCommonJsExportSurface(root: SyntaxNode): boolean {
-  for (const member of root.descendantsOfType('member_expression')) {
+  // Both supported spellings require the exact token, even in bracket notation.
+  if (!root.text.includes('exports')) return false;
+  for (const member of root.descendantsOfType(['member_expression', 'subscript_expression'])) {
     const object = member.childForFieldName('object');
-    if (object === null) continue;
     if (
-      object.type === 'identifier' &&
+      object?.type === 'identifier' &&
       object.text === 'exports' &&
       !isExportReceiverShadowed(member, 'exports')
     )
       return true;
     if (isModuleExportsReference(member)) return true;
-  }
-  for (const sub of root.descendantsOfType('subscript_expression')) {
-    const object = sub.childForFieldName('object');
-    if (
-      object?.type === 'identifier' &&
-      object.text === 'exports' &&
-      !isExportReceiverShadowed(sub, 'exports')
-    )
-      return true;
-    if (isModuleExportsReference(sub)) return true;
   }
   return false;
 }

@@ -11,6 +11,7 @@ import { getProvider } from './languages/index.js';
 import type { BindingAccumulator, BindingEntry } from './binding-accumulator.js';
 import type {
   ClassNameLookup,
+  LanguageTypeConfig,
   ReturnTypeLookup,
   ForLoopExtractorContext,
   PendingAssignment,
@@ -851,6 +852,75 @@ function seedImportedBindings(env: TypeEnv, importedBindings: ReadonlyMap<string
   }
 }
 
+type TypeNodeVisitor = (node: SyntaxNode, scope: string) => string;
+
+function walkAllTypeNodes(root: SyntaxNode, visit: TypeNodeVisitor): void {
+  const stack = [{ node: root, scope: FILE_SCOPE }];
+  for (let entry = stack.pop(); entry; entry = stack.pop()) {
+    const { node, scope } = entry;
+    if (SKIP_SUBTREE_TYPES.has(node.type)) continue;
+    const childScope = visit(node, scope);
+    for (let i = node.childCount - 1; i >= 0; i--) {
+      const child = node.child(i);
+      if (child) stack.push({ node: child, scope: childScope });
+    }
+  }
+}
+
+/** Visit parents before children so later declarations can see earlier bindings. */
+function walkTypeNodes(
+  root: SyntaxNode,
+  config: LanguageTypeConfig,
+  bindingTypes: ReadonlySet<string>,
+  visit: TypeNodeVisitor,
+): void {
+  // Providers with unrestricted scanners need every node. Some callers also
+  // supply a partial tree without a native cursor.
+  if (
+    !config.constructorBindingNodeTypes ||
+    (config.extractPatternBinding && !config.patternBindingNodeTypes) ||
+    typeof root.walk !== 'function'
+  ) {
+    walkAllTypeNodes(root, visit);
+    return;
+  }
+
+  const visitedTypes = new Set([
+    ...CLASS_CONTAINER_TYPES,
+    ...FUNCTION_NODE_TYPES,
+    ...bindingTypes,
+    ...config.constructorBindingNodeTypes,
+    ...(config.patternBindingNodeTypes ?? []),
+  ]);
+  walkMatchingTypeNodes(root, visitedTypes, visit);
+}
+
+// Check kinds on the cursor before materializing a syntax node. Keep only
+// the enclosing scope at each depth, restoring it before visiting siblings.
+function walkMatchingTypeNodes(
+  root: SyntaxNode,
+  visitedTypes: ReadonlySet<string>,
+  visit: TypeNodeVisitor,
+): void {
+  const cursor = root.walk();
+  const scopes = [FILE_SCOPE];
+  for (;;) {
+    const type = cursor.nodeType;
+    if (!SKIP_SUBTREE_TYPES.has(type)) {
+      const scope = scopes[scopes.length - 1];
+      const childScope = visitedTypes.has(type) ? visit(cursor.currentNode, scope) : scope;
+      if (cursor.gotoFirstChild()) {
+        scopes.push(childScope);
+        continue;
+      }
+    }
+    while (!cursor.gotoNextSibling()) {
+      if (!cursor.gotoParent()) return;
+      scopes.pop();
+    }
+  }
+}
+
 export const buildTypeEnv = (
   tree: { rootNode: SyntaxNode },
   language: SupportedLanguages,
@@ -1128,14 +1198,7 @@ export const buildTypeEnv = (
     }
   };
 
-  const stack: Array<{ node: SyntaxNode; scope: string }> = [
-    { node: tree.rootNode, scope: FILE_SCOPE },
-  ];
-
-  const processNode = (node: SyntaxNode, currentScope: string): void => {
-    // Fast skip: subtrees that can never contain type-relevant nodes (leaf-like literals).
-    if (SKIP_SUBTREE_TYPES.has(node.type)) return;
-
+  const processNode = (node: SyntaxNode, currentScope: string): string => {
     // Collect class/struct names as we encounter them (used by extractInitializer
     // to distinguish constructor calls from function calls, e.g. C++ `User()` vs `getUser()`)
     // Currently only C++ uses this locally; other languages rely on the SymbolTable path.
@@ -1239,7 +1302,10 @@ export const buildTypeEnv = (
 
     // Scan for constructor bindings that couldn't be resolved locally.
     // Only collect if TypeEnv didn't already resolve this binding.
-    if (config.scanConstructorBinding) {
+    if (
+      config.scanConstructorBinding &&
+      (!config.constructorBindingNodeTypes || config.constructorBindingNodeTypes.has(node.type))
+    ) {
       const result = config.scanConstructorBinding(node);
       if (result) {
         const scopeEnv = env.get(scope);
@@ -1249,19 +1315,10 @@ export const buildTypeEnv = (
       }
     }
 
-    // Push children onto stack (reverse order so first child is processed first)
-    for (let i = node.childCount - 1; i >= 0; i--) {
-      const child = node.child(i);
-      if (child) stack.push({ node: child, scope });
-    }
+    return scope;
   };
 
-  // Iterative traversal using explicit stack instead of recursion
-  // to avoid "Maximum call stack size exceeded" on large files (2000+ lines)
-  while (stack.length > 0) {
-    const { node, scope } = stack.pop()!;
-    processNode(node, scope);
-  }
+  walkTypeNodes(tree.rootNode, config, interestingNodeTypes, processNode);
 
   // Phase 14: Seed cross-file bindings from upstream files AFTER walk
   // (local declarations from walk() take precedence — first-writer-wins)

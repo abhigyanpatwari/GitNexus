@@ -12,11 +12,14 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 
 type InvocationMode = 'gitnexus' | 'pnpm' | 'npx' | 'bun';
 
 interface InvocationResolver {
+  resolveOnPath: (command: string) => string | null;
   // `probe` is injectable in the cjs (defaults to the real PATH probe) so the
   // preference order is unit-testable without spawning; the CLI calls it with
   // no argument.
@@ -31,26 +34,52 @@ interface InvocationResolver {
   NPX_REF: string;
 }
 
-const { resolveInvocationMode, formatDocumentationDlxCommand, NPX_REF } = createRequire(
-  import.meta.url,
-  // `require()` returns `any`; go through `unknown` so the cast reads as an
-  // explicit narrowing to the subset this module uses, not a claim that the
-  // cjs's full export shape is known here. The drift guard below verifies it.
-)('../../hooks/claude/resolve-analyze-cmd.cjs') as unknown as InvocationResolver;
+const { resolveInvocationMode, resolveOnPath, formatDocumentationDlxCommand, NPX_REF } =
+  createRequire(
+    import.meta.url,
+    // `require()` returns `any`; go through `unknown` so the cast reads as an
+    // explicit narrowing to the subset this module uses, not a claim that the
+    // cjs's full export shape is known here. The drift guard below verifies it.
+  )('../../hooks/claude/resolve-analyze-cmd.cjs') as unknown as InvocationResolver;
 
 // Fail loud at module load if the canonical cjs export shape drifts (e.g. a
 // renamed export), rather than as a late TypeError inside warnIfNpm11NpxRisk.
 if (
   typeof resolveInvocationMode !== 'function' ||
+  typeof resolveOnPath !== 'function' ||
   typeof formatDocumentationDlxCommand !== 'function' ||
   typeof NPX_REF !== 'string'
 ) {
   throw new Error(
-    'resolve-analyze-cmd.cjs must export resolveInvocationMode (function), formatDocumentationDlxCommand (function), and NPX_REF (string)',
+    'resolve-analyze-cmd.cjs must export resolveInvocationMode (function), resolveOnPath (function), formatDocumentationDlxCommand (function), and NPX_REF (string)',
   );
 }
 
 export { NPX_REF };
+
+// A direct npm launcher reports its own package version. Shims, Windows
+// command files and unrecognized layouts still need the actual command.
+function directNpmMajorVersion(): number | null {
+  if (process.platform === 'win32') return null;
+  // An empty PATH component makes exec search the working directory.
+  if (!process.env.PATH || process.env.PATH.split(':').includes('')) return null;
+  try {
+    const npm = resolveOnPath('npm');
+    if (!npm) return null;
+    const cli = realpathSync.native(npm);
+    if (!cli.endsWith('/npm/bin/npm-cli.js')) return null;
+    const manifest = path.resolve(path.dirname(cli), '../package.json');
+    const stat = lstatSync(manifest);
+    if (!stat.isFile() || stat.size > 64 * 1024) return null;
+    const pkg = JSON.parse(readFileSync(manifest, 'utf8'));
+    if (pkg?.name !== 'npm' || pkg.bin?.npm !== 'bin/npm-cli.js' || typeof pkg.version !== 'string')
+      return null;
+    const major = /^(\d+)\.\d+\.\d+(?:[-+].*)?$/.exec(pkg.version);
+    return major ? Number(major[1]) : null;
+  } catch {
+    return null;
+  }
+}
 
 // Re-implemented here (rather than reusing the cjs export) so vitest's
 // `vi.mock('node:child_process')` intercepts it — the cjs uses bare
@@ -58,6 +87,8 @@ export { NPX_REF };
 // cjs PROBE_TIMEOUT_MS (1s) so this CLI probe shares the same hook-budget cap;
 // `npm --version` is a sub-second local call.
 export function getNpmMajorVersion(): number | null {
+  const installed = directNpmMajorVersion();
+  if (installed !== null) return installed;
   try {
     const options = {
       encoding: 'utf-8' as const,

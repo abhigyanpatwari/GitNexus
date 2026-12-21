@@ -309,6 +309,7 @@ function collectNodes(root: SyntaxNode, parentById: Map<number, SyntaxNode>): Sy
   while (stack.length > 0) {
     const node = stack.pop()!;
     out.push(node);
+    if (node.namedChildCount === 0) continue;
     const children = node.namedChildren;
     for (let i = children.length - 1; i >= 0; i--) {
       const child = children[i];
@@ -1480,11 +1481,13 @@ function asCallableDesignator(operand: OperandSyntax): OperandSyntax {
 }
 
 function wrappedExpression(node: SyntaxNode): SyntaxNode | null {
-  const field =
-    node.childForFieldName('argument') ??
-    node.childForFieldName('expression') ??
-    node.childForFieldName('value');
-  if (field !== null && field.id !== node.id && node.namedChildCount === 1) return field;
+  if (node.namedChildCount === 1) {
+    const field =
+      node.childForFieldName('argument') ??
+      node.childForFieldName('expression') ??
+      node.childForFieldName('value');
+    if (field !== null && field.id !== node.id) return field;
+  }
   // `await` is a wrapper, not a callee: tree-sitter-typescript parses
   // `await f<T>(x)` as `call_expression(function: await_expression(f), …)`,
   // and `await_expression` carries its operand without a field name, so the
@@ -1504,10 +1507,14 @@ function wrappedExpression(node: SyntaxNode): SyntaxNode | null {
 }
 
 function unaryOperator(node: SyntaxNode): string | undefined {
+  // Avoid materializing child nodes when neither operator occurs in this span.
+  const raw = node.text;
+  if (!raw.includes('&') && !raw.includes('*')) return undefined;
   for (const child of node.children) {
-    if (child.text === '&' || child.text === '*') return child.text;
+    const text = child.text;
+    if (text === '&' || text === '*') return text;
   }
-  const trimmed = node.text.trimStart();
+  const trimmed = raw.trimStart();
   if (trimmed.startsWith('&')) return '&';
   if (trimmed.startsWith('*')) return '*';
   return undefined;

@@ -468,11 +468,13 @@ class ParseArtifactInventory {
     }
   }
 
-  verify(): void {
+  /** Expose digests only after all the snapshots that guard them still match. */
+  verify(): ReadonlyMap<string, string> {
     for (const [label, guard] of this.guards) {
       if (!isDeepStrictEqual(guard.state, guard.snapshot()))
         throw new Error(`Parser artifact changed during identity capture: ${label}`);
     }
+    return this.fileDigests;
   }
 }
 
@@ -563,7 +565,6 @@ export function resolveParseCacheIdentity(
         build.kind === 'source' ? 'parse-impl.ts' : 'parse-impl.js',
       ),
     ).href;
-    const workerUrl = resolveParseWorkerUrl(implUrl, options.workerUrlForTest);
     const { executablePath, ...runtime } = artifacts.resolveRuntimeVariant();
     const nativePaths = options.nativeRuntimePathsForTest ?? {
       executable: executablePath,
@@ -582,7 +583,7 @@ export function resolveParseCacheIdentity(
       .map((name) => [name, process.env[name]]);
     const memoKey = JSON.stringify([
       modulePath,
-      workerUrl.href,
+      options.workerUrlForTest?.href,
       options.traversalLimits ?? {},
       runtime,
       environment,
@@ -592,8 +593,10 @@ export function resolveParseCacheIdentity(
     const previous = identityMemo.get(memoKey);
     if (previous) {
       try {
-        previous.inventory.verify();
-        if (resolveParseWorkerUrl(implUrl, options.workerUrlForTest).href !== workerUrl.href)
+        // Check the selected worker once after verifying all inputs on a memo hit.
+        const inputs = previous.inventory.verify();
+        const worker = resolveParseWorkerUrl(implUrl, options.workerUrlForTest, inputs);
+        if (worker.href !== previous.workerUrl.href)
           throw new Error('Parser worker selection changed during identity capture');
         return {
           ok: true,
@@ -604,6 +607,7 @@ export function resolveParseCacheIdentity(
         identityMemo.delete(memoKey); // Changed or unverifiable inputs must be resolved again, never reused.
       }
     }
+    const workerUrl = resolveParseWorkerUrl(implUrl, options.workerUrlForTest);
     // node-gyp-build falls back here if the package has no matching binary.
     // Keep its entire candidate tree under a location-independent logical name;
     // absence is guarded too, so a later fallback cannot reuse an old receipt.
@@ -647,8 +651,8 @@ export function resolveParseCacheIdentity(
           .map(({ frame }) => frame),
       ]);
     const identity = { base: componentHash('base'), pdg: componentHash('pdg') };
-    inventory.verify();
-    if (resolveParseWorkerUrl(implUrl, options.workerUrlForTest).href !== workerUrl.href)
+    const inputs = inventory.verify();
+    if (resolveParseWorkerUrl(implUrl, options.workerUrlForTest, inputs).href !== workerUrl.href)
       throw new Error('Parser worker selection changed during identity capture');
     identityMemo.set(memoKey, { inventory, identity, workerUrl });
     if (identityMemo.size > 4) identityMemo.delete(identityMemo.keys().next().value!);

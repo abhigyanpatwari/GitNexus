@@ -21,6 +21,7 @@
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
+import { gitExecutableAbsolute } from '../../../src/storage/git.js';
 import baseConfig from '../../../vitest.config.js';
 import { parseTestId } from '../../mutation/runner/test-ids.js';
 import type { VitestRunOptions, VitestRunResult } from '../mutation/vitest-run.js';
@@ -121,26 +122,9 @@ export async function runVitestPartitioned(
 /** Package entries the prepare step leaves out and integration tests load (E6). */
 const BUILD_OUTPUT = ['vendor', 'prebuilds', 'dist'] as const;
 
-/** Restore tracked inventory inputs without sharing the checkout's writable Git state. */
-function copyGitInventory(checkoutRoot: string, preparedRoot: string): void {
-  if (!existsSync(path.join(checkoutRoot, '.git'))) return;
-  const env = { ...process.env };
-  for (const key of [
-    'GIT_DIR',
-    'GIT_COMMON_DIR',
-    'GIT_WORK_TREE',
-    'GIT_INDEX_FILE',
-    'GIT_OBJECT_DIRECTORY',
-    'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-  ])
-    delete env[key];
-  const listing = execFileSync('git', ['ls-files', '--stage', '-z'], {
-    cwd: checkoutRoot,
-    env,
-    encoding: 'utf8',
-    maxBuffer: 32 * 1024 * 1024,
-  });
+function copyTrackedFiles(checkoutRoot: string, preparedRoot: string, listing: string) {
   const entries: string[] = [];
+  const blobs = new Set<string>();
   for (const entry of listing.split('\0')) {
     const tab = entry.indexOf('\t');
     if (tab < 0 || entry.startsWith('160000 ')) continue; // Do not enter submodule repositories.
@@ -155,16 +139,67 @@ function copyGitInventory(checkoutRoot: string, preparedRoot: string): void {
       mkdirSync(path.dirname(to), { recursive: true });
       cpSync(from, to, { verbatimSymlinks: true });
     }
-    if (existsSync(to)) entries.push(entry);
+    if (existsSync(to)) {
+      entries.push(entry);
+      blobs.add(entry.slice(0, tab).split(' ')[1]);
+    }
   }
-  execFileSync('git', ['init', '--quiet', '--template=', preparedRoot], { env });
-  execFileSync('git', ['read-tree', '--empty'], { cwd: preparedRoot, env });
-  // Index metadata only: no source object store, history, hooks or remote configuration.
-  execFileSync('git', ['update-index', '-z', '--index-info'], {
-    cwd: preparedRoot,
+  return { entries, blobs };
+}
+
+/** Restore tracked inventory inputs without sharing the checkout's writable Git state. */
+function copyGitInventory(checkoutRoot: string, preparedRoot: string): void {
+  if (!existsSync(path.join(checkoutRoot, '.git'))) return;
+  const gitDir = path.join(preparedRoot, '.git');
+  if (existsSync(gitDir)) throw new Error('Scenario inventory needs a fresh prepared directory');
+  const git = gitExecutableAbsolute();
+  if (!git) throw new Error('Scenario inventory requires Git on PATH');
+  const env = { ...process.env };
+  for (const key of [
+    'GIT_DIR',
+    'GIT_COMMON_DIR',
+    'GIT_WORK_TREE',
+    'GIT_INDEX_FILE',
+    'GIT_OBJECT_DIRECTORY',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  ])
+    delete env[key];
+  const listing = execFileSync(git, ['ls-files', '--stage', '-z'], {
+    cwd: checkoutRoot,
     env,
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  const { entries, blobs } = copyTrackedFiles(checkoutRoot, preparedRoot, listing);
+  execFileSync(git, ['init', '--quiet', '--template=', preparedRoot], { env });
+  // Inventory checks read staged bytes with git grep --cached. Copy just the
+  // selected index blobs, without exposing the checkout's history or object store.
+  if (blobs.size) {
+    execFileSync(
+      git,
+      ['pack-objects', '--quiet', '--window=0', path.join(gitDir, 'objects', 'pack', 'pack')],
+      { cwd: checkoutRoot, env, input: [...blobs].join('\n') + '\n' },
+    );
+  }
+  const options = { cwd: preparedRoot, env, encoding: 'utf8' as const };
+  execFileSync(git, ['update-index', '-z', '--index-info'], {
+    ...options,
     input: entries.length === 0 ? '' : `${entries.join('\0')}\0`,
   });
+  // The benchmark harnesses inspect HEAD. A private root commit preserves
+  // differences between the staged originals and the prepared worktree.
+  const tree = execFileSync(git, ['write-tree'], options).trim();
+  const commit = execFileSync(git, ['commit-tree', tree, '-m', 'Scenario inventory'], {
+    ...options,
+    env: {
+      ...env,
+      GIT_AUTHOR_NAME: 'Scenario Map',
+      GIT_COMMITTER_NAME: 'Scenario Map',
+      GIT_AUTHOR_EMAIL: 'scenario@example.invalid',
+      GIT_COMMITTER_EMAIL: 'scenario@example.invalid',
+    },
+  }).trim();
+  execFileSync(git, ['update-ref', 'HEAD', commit], options);
 }
 
 /**
