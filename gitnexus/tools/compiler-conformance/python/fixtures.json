@@ -733,6 +733,11 @@
       }
     ]
   },
+  "inline/awaited-call-results": {
+    "entry": "import asyncio, app\nfrom models import Repo\nfor call in (app.assigned(), app.assigned_method(Repo()), app.assigned_module_function(), app.walrus(), app.walrus_method(Repo()), app.nullable(True), app.nullable_or(), app.looped(), app.rebound_parameter(Repo())):\n    asyncio.run(call)",
+    "sites": 21,
+    "edges": 21
+  },
   "inline/bare-class-call": {
     "driver": "inline-bare-class-call.py",
     "sites": 14,

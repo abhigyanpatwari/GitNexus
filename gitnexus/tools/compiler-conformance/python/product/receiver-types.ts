@@ -207,6 +207,100 @@ describe('Python module-qualified factory result types (#3498)', () => {
   });
 });
 
+describe('Python awaited call results', () => {
+  const result = useFixture('inline/awaited-call-results', {
+    'models.py': `class User:
+    def save(self):
+        return "User.save"
+
+
+class Repo:
+    async def find(self) -> User:
+        return User()
+
+    def save(self):
+        return "Repo.save"
+
+
+async def load_user() -> User:
+    return User()
+
+
+async def load_users() -> list[User]:
+    return [User()]
+`,
+    'app.py': `import models
+from models import Repo, load_user, load_users
+
+
+async def assigned():
+    user = await load_user()
+    return user.save()
+
+
+async def assigned_method(repo: Repo):
+    user = await repo.find()
+    return user.save()
+
+
+async def assigned_module_function():
+    user = await models.load_user()
+    return user.save()
+
+
+async def walrus():
+    if user := await load_user():
+        return user.save()
+
+
+async def walrus_method(repo: Repo):
+    if user := await repo.find():
+        return user.save()
+
+
+async def nullable(enabled: bool):
+    user = await load_user() if enabled else None
+    return user.save()
+
+
+async def nullable_or():
+    user = await load_user() or None
+    return user.save()
+
+
+async def looped():
+    for user in await load_users():
+        user.save()
+
+
+async def rebound_parameter(user: Repo):
+    user = await load_user()
+    return user.save()
+`,
+  });
+
+  for (const source of [
+    'assigned',
+    'assigned_method',
+    'assigned_module_function',
+    'walrus',
+    'walrus_method',
+    'nullable',
+    'nullable_or',
+    'looped',
+    'rebound_parameter',
+  ] as const) {
+    it(`resolves save called from ${source} to User.save`, () => {
+      assert.deepEqual(
+        getRelationships(result(), 'CALLS')
+          .filter((edge) => edge.source === source && edge.target === 'save')
+          .map((edge) => edge.rel.targetId),
+        ['Method:models.py:User.save#0'],
+      );
+    });
+  }
+});
+
 // A dotted import binds the parent package. A qualified return annotation in
 // another module must still be interpreted in the producer's own scope.
 describe('Python namespace factory results that name another module (#3498)', () => {
