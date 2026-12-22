@@ -89,6 +89,18 @@ class Facade:
     ).toEqual(fields);
   });
 
+  it('counts a closure that can run after the constructor assignment it precedes', () => {
+    const source = `
+class Facade:
+    def __init__(self):
+        def reset():
+            self.service = Other()
+        self.service = Service()
+        reset()
+`;
+    expect(interpretedBindings(source)).toEqual([]);
+  });
+
   it('reads each parameter annotation once when a setter replaces many fields', () => {
     const indices = Array.from({ length: 32 }, (_, i) => i);
     const parameters = indices.map((i) => `p${i}: Client`).join(', ');

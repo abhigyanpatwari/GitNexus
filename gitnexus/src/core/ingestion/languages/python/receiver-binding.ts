@@ -908,10 +908,10 @@ function fieldRebindsToAnotherValue(
   return writes.some((write) => {
     // In `__init__`, a write before the bound one is overwritten by it. The
     // walk above ranks later unconditional writes, and one without a type of
-    // its own keeps the typed binding (#2810). Only a later write in a branch,
-    // loop or nested scope can leave either value.
-    if (write.inInit && (write.topLevel || write.node.startIndex <= candidate.node.startIndex))
-      return false;
+    // its own keeps the typed binding (#2810). Only a later write in a branch
+    // or loop, or one in a closure, can leave either value.
+    const overwritten = !write.inClosure && write.node.startIndex <= candidate.node.startIndex;
+    if (write.inInit && (write.topLevel || overwritten)) return false;
     return !keepsFieldType(write, candidate.typeName, parametersByFunction);
   });
 }
@@ -922,13 +922,30 @@ interface FieldWrite {
   readonly receiverName: string;
   readonly inInit: boolean;
   readonly topLevel: boolean;
+  /** In a nested function, which can run after any later statement. */
+  readonly inClosure: boolean;
 }
 
-const FIELD_WRITES_AND_FUNCTIONS = ['assignment', 'augmented_assignment', 'function_definition'];
+const ASSIGNMENTS_AND_FUNCTIONS = ['assignment', 'augmented_assignment', 'function_definition'];
 
 function hasParameter(fnNode: SyntaxNode, name: string): boolean {
   const parameters = fnNode.childForFieldName('parameters')?.namedChildren ?? [];
   return parameters.some((parameter) => firstParameterName(parameter) === name);
+}
+
+/** The assignments in a method body, except where a nested function has its own `self`. */
+function* receiverAssignments(body: SyntaxNode, receiverName: string) {
+  let closureEnd = 0;
+  let shadowedUntil = 0;
+  for (const node of body.descendantsOfType(ASSIGNMENTS_AND_FUNCTIONS)) {
+    if (node.startIndex < shadowedUntil) continue;
+    if (node.type !== 'function_definition') {
+      yield { node, inClosure: node.startIndex < closureEnd };
+      continue;
+    }
+    closureEnd = Math.max(closureEnd, node.endIndex);
+    if (hasParameter(node, receiverName)) shadowedUntil = node.endIndex;
+  }
 }
 
 /** Every write to an instance field in the class's methods, grouped by field in one pass. */
@@ -939,18 +956,11 @@ function instanceFieldWrites(
   const writes = new Map<string, FieldWrite[]>();
   for (const { method, body, receiverName } of instanceMethods(classNode)) {
     const inInit = method.id === initNode.id;
-    let shadowedUntil = 0;
-    for (const node of body.descendantsOfType(FIELD_WRITES_AND_FUNCTIONS)) {
-      if (node.startIndex < shadowedUntil) continue;
-      if (node.type === 'function_definition') {
-        // A nested function with its own `self` writes to another object.
-        if (hasParameter(node, receiverName)) shadowedUntil = node.endIndex;
-        continue;
-      }
+    for (const { node, inClosure } of receiverAssignments(body, receiverName)) {
       const target = node.childForFieldName('left');
       if (target === null) continue;
       const topLevel = node.parent?.parent?.id === body.id;
-      const write = { node, target, receiverName, inInit, topLevel };
+      const write = { node, target, receiverName, inInit, topLevel, inClosure };
       for (const field of new Set(writtenFields(target, receiverName))) {
         const existing = writes.get(field);
         if (existing) existing.push(write);

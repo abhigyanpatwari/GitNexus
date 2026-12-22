@@ -323,8 +323,6 @@ function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, ScopeBi
   for (const match of runCompiledPatterns(VARIABLE_PATTERNS, tree)) {
     const { declaration, type: typeNode, var: varNode } = match.captures;
     if (!declaration || !varNode) continue;
-    const visible = bindingScopes(declaration, varNode.endIndex);
-    if (!visible.length) continue;
     // Keep unrecognized declarations so they can shadow an outer client.
     const typeText = typeNode?.text ?? '';
     const service =
@@ -335,7 +333,7 @@ function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, ScopeBi
     const name = varNode.text;
     const scopes: ScopeBindings = bindings.get(name) ?? new Map();
     bindings.set(name, scopes);
-    for (const { scope, visibleFrom } of visible) {
+    for (const { scope, visibleFrom } of bindingScopes(declaration, varNode.endIndex)) {
       // A resource also shadows its name in later resources, which precede the body.
       const { id } = declaration.type === 'try_with_resources_statement' ? declaration : scope;
       const existing = scopes.get(id);
