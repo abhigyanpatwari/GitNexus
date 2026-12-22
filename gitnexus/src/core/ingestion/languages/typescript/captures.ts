@@ -57,7 +57,7 @@ import {
   recordEsmDefault,
 } from '../../ts-js-export-marker.js';
 import { splitImportStatement } from './import-decomposer.js';
-import { getTsParser, getTsScopeQuery, tsCachedTreeMatchesGrammar } from './query.js';
+import { getTsParser, getTsScopeQueryForTree, tsCachedTreeMatchesGrammar } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { synthesizeTsReceiverBinding } from './receiver-binding.js';
 import {
@@ -81,6 +81,7 @@ import {
   type IndexedInvocations,
 } from './indexed-invocations.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
+import { closureFieldInitializer } from './callable-fields.js';
 import { isArrayMethodCallbackArrow } from './array-callback.js';
 import {
   cjsExportedName,
@@ -93,6 +94,7 @@ import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { indexNamedTree } from '../../utils/named-tree.js';
 import { synthesizeCjsModuleExports } from './cjs-module-exports.js';
 import { synthesizeTsLocalImports } from './local-loaders.js';
 import {
@@ -308,7 +310,8 @@ function namespaceExportEvidence(body: SyntaxNode, filePath: string) {
 }
 
 function memberNameCaptureTag(grouped: CaptureMatch) {
-  if (grouped['@declaration.method'] || grouped['@enum.member']) return '@declaration.name';
+  if (grouped['@declaration.method'] || grouped['@declaration.property'] || grouped['@enum.member'])
+    return '@declaration.name';
   if (grouped['@reference.call.member'] || grouped['@reference.literal-key'])
     return '@reference.name';
   if (grouped['@type-binding.return']) return '@type-binding.name';
@@ -984,7 +987,7 @@ export function emitTsScopeCaptures(
   const propertyLoops = new Map<number, PropertyLoopContext | null>();
   const previousStatements = new Map<number, SyntaxNode | null>();
   const definiteBodies = new Map<number, boolean>();
-  const rawMatches = getTsScopeQuery(grammarPath).matches(tree.rootNode);
+  const rawMatches = getTsScopeQueryForTree(grammarPath, tree.rootNode).matches(tree.rootNode);
   // Export evidence, read once per file (see `ts-js-export-marker.ts`).
   const exportEvidence = collectEsmExportEvidence(
     tree.rootNode,
@@ -1022,7 +1025,12 @@ export function emitTsScopeCaptures(
       grouped[tag] = nodeToCapture(tag, c.node);
       groupedNodes[tag] = c.node;
     }
-    if (Object.keys(grouped).length === 0 || !classifyMemberAccess(grouped, groupedNodes)) continue;
+    if (
+      Object.keys(grouped).length === 0 ||
+      closureFieldInitializer(groupedNodes['@declaration.property']) ||
+      !classifyMemberAccess(grouped, groupedNodes)
+    )
+      continue;
     indexSignatures = recordIndexSignature(groupedNodes, indexSignatures);
     recordIndexedInvocationMember(indexedInvocations, groupedNodes);
     const enumeration = groupedNodes['@declaration.enum'];
@@ -1522,7 +1530,8 @@ export function emitTsScopeCaptures(
   synthesizeTsDestructuredParamBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
   synthesizeTsInheritanceReferences(tree.rootNode, out);
-  const callableFlows = synthesizeCallableFlowCaptures(tree.rootNode, TS_CALLABLE_CAPTURE_OPTIONS);
+  const namedTree = indexNamedTree(tree.rootNode);
+  const callableFlows = synthesizeCallableFlowCaptures(namedTree, TS_CALLABLE_CAPTURE_OPTIONS);
   if (awaitedCalls || bracketReceivers) {
     // Argument and invocation facts join the reference by its entire call range.
     for (const match of callableFlows) {
@@ -1549,7 +1558,7 @@ export function emitTsScopeCaptures(
   // without this the default-export NODE was emitted with nothing declaring it
   // — the "found, zero callers" state this work exists to remove (#2729 F7).
   const localImports = synthesizeTsLocalImports(
-    tree.rootNode,
+    namedTree,
     filePath,
     out,
     returnedDefault && defaultDeclaration

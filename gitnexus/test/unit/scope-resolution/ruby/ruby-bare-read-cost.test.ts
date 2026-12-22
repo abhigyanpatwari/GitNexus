@@ -233,8 +233,8 @@ describe('Ruby bare read: classification cost is linear in nesting depth (RUBY-0
     const deep = capturePass(line(128));
     expect(shallow.groups).toBe(4 * 32 + 5);
     expect(deep.groups).toBe(4 * 128 + 5);
-    expect(shallow.steps).toBe(316 * 32 + 132);
-    expect(deep.steps).toBe(316 * 128 + 132);
+    expect(shallow.steps).toBe(271 * 32 + 122);
+    expect(deep.steps).toBe(271 * 128 + 122);
   });
 
   // The whole pass for bound parameter reads. This guards the old argument-list
@@ -244,7 +244,7 @@ describe('Ruby bare read: classification cost is linear in nesting depth (RUBY-0
     const deep = capturePass(nest(64, () => 'target'));
     expect(shallow.groups).toBe(2 * 16 + 4);
     expect(deep.groups).toBe(2 * 64 + 4);
-    expect(shallow.steps).toBe(120 * 16 + 68);
-    expect(deep.steps).toBe(120 * 64 + 68);
+    expect(shallow.steps).toBe(101 * 16 + 66);
+    expect(deep.steps).toBe(101 * 64 + 66);
   });
 });

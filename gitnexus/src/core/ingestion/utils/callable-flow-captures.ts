@@ -63,6 +63,7 @@
 
 import type { CaptureMatch, ParameterTypeClass } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from './ast-helpers.js';
+import type { NamedTree } from './named-tree.js';
 
 export interface CallableCaptureSignature {
   readonly parameterCount?: number;
@@ -265,11 +266,10 @@ interface ValueBindingIndex {
  * `typescript-deep-chain` benchmark case guards that one).
  */
 export function synthesizeCallableFlowCaptures(
-  root: SyntaxNode,
+  source: SyntaxNode | NamedTree,
   options: CallableFlowCaptureOptions,
 ): readonly CaptureMatch[] {
-  const parentById = new Map<number, SyntaxNode>();
-  const nodes = collectNodes(root, parentById);
+  const { nodes, parentById } = 'nodes' in source ? source : collectNodes(source);
   const functions = collectFunctions(nodes, parentById, options);
   const knownCallableNames = new Set(functions.map((fn) => fn.name));
   const assignments = collectAssignments(nodes, options);
@@ -301,14 +301,15 @@ export function synthesizeCallableFlowCaptures(
   return out;
 }
 
-/** Every named node in document order; also records each one's parent into
- *  `parentById` (see `ValueBindingIndex.parentById`). */
-function collectNodes(root: SyntaxNode, parentById: Map<number, SyntaxNode>): SyntaxNode[] {
-  const out: SyntaxNode[] = [];
+/** Providers without a shared walk need only the nodes and parents. */
+function collectNodes(root: SyntaxNode) {
+  const nodes: SyntaxNode[] = [];
+  const parentById = new Map<number, SyntaxNode>();
   const stack: SyntaxNode[] = [root];
   while (stack.length > 0) {
     const node = stack.pop()!;
-    out.push(node);
+    nodes.push(node);
+    if (node.namedChildCount === 0) continue;
     const children = node.namedChildren;
     for (let i = children.length - 1; i >= 0; i--) {
       const child = children[i];
@@ -317,7 +318,7 @@ function collectNodes(root: SyntaxNode, parentById: Map<number, SyntaxNode>): Sy
       stack.push(child);
     }
   }
-  return out;
+  return { nodes, parentById };
 }
 
 function collectFunctions(
@@ -1480,11 +1481,13 @@ function asCallableDesignator(operand: OperandSyntax): OperandSyntax {
 }
 
 function wrappedExpression(node: SyntaxNode): SyntaxNode | null {
-  const field =
-    node.childForFieldName('argument') ??
-    node.childForFieldName('expression') ??
-    node.childForFieldName('value');
-  if (field !== null && field.id !== node.id && node.namedChildCount === 1) return field;
+  if (node.namedChildCount === 1) {
+    const field =
+      node.childForFieldName('argument') ??
+      node.childForFieldName('expression') ??
+      node.childForFieldName('value');
+    if (field !== null && field.id !== node.id) return field;
+  }
   // `await` is a wrapper, not a callee: tree-sitter-typescript parses
   // `await f<T>(x)` as `call_expression(function: await_expression(f), …)`,
   // and `await_expression` carries its operand without a field name, so the
@@ -1504,10 +1507,18 @@ function wrappedExpression(node: SyntaxNode): SyntaxNode | null {
 }
 
 function unaryOperator(node: SyntaxNode): string | undefined {
-  for (const child of node.children) {
-    if (child.text === '&' || child.text === '*') return child.text;
+  // For short operands, skip child wrappers when no operator is present.
+  // Scanning entire nested arguments at every level would be quadratic.
+  const raw = node.text;
+  if (raw.length <= 64) {
+    if (countOperandNodeVisits) operatorScanLength += raw.length;
+    if (!raw.includes('&') && !raw.includes('*')) return undefined;
   }
-  const trimmed = node.text.trimStart();
+  for (const child of node.children) {
+    const text = child.text;
+    if (text === '&' || text === '*') return text;
+  }
+  const trimmed = raw.trimStart();
   if (trimmed.startsWith('&')) return '&';
   if (trimmed.startsWith('*')) return '*';
   return undefined;
@@ -1574,16 +1585,21 @@ function bindingIdentifier(
 
 /** Operation count for the depth-linearity test (test hook). */
 let operandNodeVisits = 0;
+let operatorScanLength = 0;
 let countOperandNodeVisits = false;
 
-/** Subtree nodes the operand search has entered since the last reset. */
-export function getCallableFlowCaptureStats(): { operandNodeVisits: number } {
-  return { operandNodeVisits };
+/** Nodes visited and total length of the spans searched for unary operators. */
+export function getCallableFlowCaptureStats(): {
+  operandNodeVisits: number;
+  operatorScanLength: number;
+} {
+  return { operandNodeVisits, operatorScanLength };
 }
 
 /** Clear counters; tests opt in with `true` and disable again in `finally`. */
 export function resetCallableFlowCaptureStats(enabled = false): void {
   operandNodeVisits = 0;
+  operatorScanLength = 0;
   countOperandNodeVisits = enabled;
 }
 

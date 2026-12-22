@@ -8,6 +8,7 @@ import {
 } from './cpp/detached-member-owner.js';
 import { cppRenameProvider } from './cpp/rename.js';
 import { cRenameProvider } from './c/rename.js';
+import { isCFamilyResolutionConfigFile } from './c/resolution-config.js';
 /**
  * C and C++ language providers.
  *
@@ -308,12 +309,22 @@ const cppLabelOverride: NonNullable<LanguageProvider['labelOverride']> = (
   defaultLabel,
 ) => {
   if (defaultLabel !== 'Function') return defaultLabel;
+  // Unlike a direct inline method, the declarator of a member template is
+  // captured as an identifier under template_declaration. There is no sibling
+  // method capture to keep. A friend declaration has a different parent.
+  const template = functionNode.parent;
+  if (
+    template?.type === 'template_declaration' &&
+    template.parent?.type === 'field_declaration_list'
+  )
+    return 'Method';
   return isCppInsideClassOrStruct(functionNode) ? null : defaultLabel;
 };
 
 export const cProvider = defineLanguage({
   rename: cRenameProvider,
   id: SupportedLanguages.C,
+  isResolutionConfigFile: isCFamilyResolutionConfigFile,
   extensions: ['.c'],
   entryPointPatterns: [
     /^main$/,
@@ -405,6 +416,7 @@ export const cppProvider = defineLanguage({
   receiverQualifier: (node) => cppReceiverQualifier(declaredCppMethodObject(node)),
   rename: cppRenameProvider,
   id: SupportedLanguages.CPlusPlus,
+  isResolutionConfigFile: isCFamilyResolutionConfigFile,
   // CUDA files route through tree-sitter-cpp as a conservative C++-subset parser:
   // definitions still extract, but CUDA launch syntax (`<<< >>>`) is not modeled as calls.
   extensions: ['.cpp', '.cc', '.cxx', '.h', '.hpp', '.hxx', '.hh', '.cu', '.cuh'],
@@ -447,7 +459,14 @@ export const cppProvider = defineLanguage({
     },
   ] satisfies AstFrameworkPatternConfig[],
   treeSitterQueries: CPP_QUERIES,
-  declaratorName: conversionDeclaratorName,
+  declaratorName(declarator) {
+    if (declarator.parent?.type !== 'function_declarator')
+      return conversionDeclaratorName(declarator);
+    const name = unwrapCppQualifiedNameNode(declarator);
+    return name && ['identifier', 'operator_name', 'destructor_name'].includes(name.type)
+      ? name
+      : null;
+  },
   preprocessSource: stripUeMacros,
   typeConfig: cCppConfig,
   exportChecker: cCppExportChecker,

@@ -45,6 +45,7 @@ import type { GraphNode, NodeLabel, ParameterTypeClass, RelationshipType } from 
 import type { KnowledgeGraph } from '../graph/types.js';
 import type { MutableSemanticModel } from './model/semantic-model.js';
 import type { ExtractedRoute } from './route-extractors/laravel.js';
+import type { RequestLocations } from './route-extractors/request-site.js';
 import type { SharedSpringType } from './route-extractors/spring-shared.js';
 import type {
   ModuleConstants,
@@ -419,6 +420,12 @@ interface LanguageProviderConfig {
   /** Tree-sitter query strings for definitions, imports, calls, heritage.
    *  Required for tree-sitter languages; empty string for standalone processors. */
   readonly treeSitterQueries: string;
+  /** Optional fixed subset for cold workers. Only opt in when the parsed root
+   * proves the omitted patterns cannot match. The full query always wins once cached. */
+  readonly compactTreeSitterQuery?: {
+    readonly source: string;
+    readonly appliesTo: (root: Parser.SyntaxNode) => boolean;
+  };
   /** Extract the terminal name from a nested `@name.declarator` in a definition query. */
   readonly declaratorName?: (declarator: SyntaxNode) => SyntaxNode | null;
 
@@ -886,11 +893,13 @@ interface LanguageProviderConfig {
   ) => ExtractedDecoratorRoute[];
 
   /** JSON-safe provider-owned facts captured from the existing AST and lexical
-   * identities. Shared parsing transports these without interpreting them. */
+   * identities. Use the worker's client request locations when reporting
+   * registrations from embedded sources. */
   readonly extractRouteFacts?: (
     tree: Parser.Tree,
     parsedFile: ParsedFile,
     lineOffset: number,
+    locations?: RequestLocations,
   ) => unknown;
 
   /** Resolve project-wide provider facts before route winner selection. The

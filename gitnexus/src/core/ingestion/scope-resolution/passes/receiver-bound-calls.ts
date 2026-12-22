@@ -61,7 +61,7 @@
  */
 
 import { indexAccessRoute, IndexOperandCheck } from './index-access.js';
-import { rejectedIndexSiteKey } from '../reference-site-skip.js';
+import { rejectIndexSite } from '../reference-site-skip.js';
 import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
 import type {
   CallResultAssignmentSite,
@@ -1479,19 +1479,23 @@ function emitReceiverBoundCallsInPass(
   const indexedTypeVisible =
     parsedFileByPath === undefined || isGlobalNameFallbackPlausible === undefined
       ? undefined
-      : (fromScope: ScopeId, candidate: SymbolDefinition): boolean => {
+      : (fromScope: ScopeId, candidate: SymbolDefinition, spelling: string): boolean => {
           const callerParsed = parsedFileByPath.get(
             scopes.scopeTree.getScope(fromScope)?.filePath ?? '',
           );
           if (callerParsed === undefined) return false;
-          const name = candidate.qualifiedName ?? '';
+          const separator = spelling.lastIndexOf('.');
           return isGlobalNameFallbackPlausible({
             scopes,
             callerParsed,
             candidate,
             resolutionConfig: options.resolutionConfig,
             parsedFileOf: (filePath) => parsedFileByPath.get(filePath),
-            site: { name: name.slice(name.lastIndexOf('.') + 1), inScope: fromScope },
+            site: {
+              name: spelling.slice(separator + 1),
+              inScope: fromScope,
+              ...(separator < 0 ? {} : { rawQualifiedName: spelling }),
+            },
           });
         };
   const resolveReceiverMember = provider.resolveReceiverMember;
@@ -2724,7 +2728,7 @@ function emitReceiverBoundCallsInPass(
         });
         if (indexOperandCheck?.blocksMemberLookup) {
           // Other members and producer calls can start at the same position.
-          handledSites.add(rejectedIndexSiteKey(siteKey, site));
+          rejectIndexSite(handledSites, siteKey, site);
           options.recordResolutionOutcome?.(
             unresolvedReceiverOutcome(
               site,

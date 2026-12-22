@@ -1,9 +1,9 @@
 # MCP query performance
 
-The **MCP query performance** CI job compares the checked-out commit with its
-first parent. For a PR merge commit this is the exact base revision; release CI
-compares the new main commit with the preceding main revision. Both complete
-runtimes are built from their own lockfiles and run on the same Linux runner.
+The **MCP query performance** release job compares the checked-out commit with
+the nearest earlier first-parent RC marker whose Publish run passed all seven
+paired benchmark jobs. Both runtimes use their own lockfiles on the same Linux
+runner.
 
 The job writes its table to the Actions summary and retains `report.json`,
 `report.md`, `raw.jsonl`, and fixture-only server/index logs as
@@ -51,6 +51,9 @@ first query are recorded separately. Filesystem caches are not flushed.
   must agree. Each staleness receipt timestamp must match its own index metadata;
   only that timestamp is excluded from cross-runtime staleness equality. At least
   ten known matches must survive each nonempty query.
+- When a baseline definition omits `type`, the comparison derives `File` or
+  `Function` from its ID. The candidate must return the matching type. Response
+  size measurements include the original bytes from each runtime.
 - When the baseline index predates relationship integrity receipts, the candidate
   receipt must exactly match its own index metadata before that field is removed
   for parity. When both indexes have receipts, they remain in the comparison.

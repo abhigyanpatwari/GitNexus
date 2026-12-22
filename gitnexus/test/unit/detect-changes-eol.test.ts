@@ -23,7 +23,7 @@ const GUARD_FLAGS = [
 
 describe('detect_changes EOL filtering', () => {
   it.each([
-    ['unstaged', undefined, [...GUARD_FLAGS, '-U0']],
+    ['unstaged', undefined, [...GUARD_FLAGS, '--full-index', '-U0']],
     ['staged', undefined, [...GUARD_FLAGS, '--staged', '-U0']],
     ['all', undefined, [...GUARD_FLAGS, 'HEAD', '-U0']],
     ['compare', 'main', [...GUARD_FLAGS, '-U0', '--end-of-options', 'main', '--']],

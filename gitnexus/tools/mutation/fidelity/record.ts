@@ -14,8 +14,11 @@ export const FIDELITY_DIR_ENV = 'GITNEXUS_MUTATION_FIDELITY_DIR';
 export const RECORD_SCHEMA_VERSION = 1;
 export const WORKER_RECORD_PREFIX = 'worker-';
 export const CONFIG_RECORD_PREFIX = 'config-';
-/** The recorder setup file, next to this module (in the checkout, or in the Stryker sandbox). */
-export const RECORDER_SETUP_FILE = fileURLToPath(new URL('./recorder.setup.ts', import.meta.url));
+// Vite can rewrite new URL('./file', import.meta.url) to a browser URL under jsdom.
+export const RECORDER_SETUP_FILE = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  'recorder.setup.ts',
+);
 /** Name of the Stryker-run plugin (vitest.fidelity.config.ts); config snapshots leave it out. */
 export const FIDELITY_PLUGIN_NAME = 'gitnexus-mutation-fidelity';
 
@@ -121,9 +124,9 @@ export const keepsEnvValue = (name: string): boolean => name.startsWith('GITNEXU
 /**
  * Test-harness code wherever it is loaded from: Vitest and the packages of its runtime, Stryker,
  * the TypeScript loader, Node internals, and this recorder (recorder.setup.ts and this module).
- * The runner's own setup file is harness only where the plugin loads it, the prepared copy
- * outside the sandbox; fidelity.ts `locateModule` adds that rule, because accepted tests import
- * runner modules too. A load whose importer is harness code is attributed to the harness.
+ * The runner plugin loads from the prepared copy. Its setup file and any runner modules
+ * imported by tests load inside the sandbox. `locateModule` distinguishes the two locations.
+ * A load whose importer is harness code is attributed to the harness.
  */
 const HARNESS =
   /(?:^node:internal|\/node_modules\/(?:vitest|@vitest\/[^/]+|vite|tinypool|tinyspy|tinyrainbow|tinybench|chai|pathe|magic-string|es-module-lexer|@stryker-mutator\/[^/]+|tsx|esbuild|get-tsconfig)\/|\/tools\/mutation\/fidelity\/(?:recorder\.setup|record)\.ts$)/;

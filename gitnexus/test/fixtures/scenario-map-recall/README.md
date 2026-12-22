@@ -31,3 +31,8 @@ The seven other `stripNullable` cases remain in `type-env.test.ts`.
 positive pairs from `d6c39ab9e`. The conformance command now runs that project.
 The audit still fingerprints both original callbacks, including their suite names
 and setup, as inputs to its duplicate retrieval test.
+
+`retired-ruby-cross-file.ts` preserves two Ruby callbacks and their setup from
+`6cf046b19`. The live cross-file tests now check which file owns each method
+and the exact endpoints of the call. The audit compares the original callbacks
+with their matches in `ruby.test.ts` so it still exercises the same two pairs.

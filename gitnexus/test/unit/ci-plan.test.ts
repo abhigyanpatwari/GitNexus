@@ -112,7 +112,16 @@ it.each([
     ['gitnexus/test/fixtures/lang-resolution/php-calls/main.php'],
     ['quality', 'cli', 'conformance'],
   ],
-  [['gitnexus/test/fixtures/lang-resolution/ruby-calls/app.rb'], ['quality', 'cli']],
+  [['gitnexus/test/fixtures/lang-resolution/ruby-calls/app.rb'], ['quality', 'cli', 'conformance']],
+  [
+    ['gitnexus/test/fixtures/cross-file-binding/rb-consumer-before-provider/a_consumer.rb'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/r-packages/pkgA/NAMESPACE'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [['gitnexus/test/fixtures/lang-resolution/other-calls/main.txt'], ['quality', 'cli']],
   [
     ['gitnexus/test/fixtures/cross-file-binding/rs-cross-file/src/lib.rs'],
     ['quality', 'cli', 'conformance'],
@@ -573,7 +582,8 @@ describe('release reuse', () => {
     ['execution-preflight', hoursFromNow(23), false, true],
     ['execution-preflight', hoursFromNow(25), false, false],
   ] as const)(
-    'checks expiry of %s (%s) before reusing its suite',
+    // Scenario replay matches titles across runs, so keep the live timestamp out of the title.
+    'checks expiry of %s before reusing its suite (case %#)',
     async (target, expires_at, web, evalSuite) => {
       writeFileSync(path.join(cwd, 'ci-input'), '');
       git('add', '.');

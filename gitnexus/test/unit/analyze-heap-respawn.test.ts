@@ -220,6 +220,26 @@ describe('analyzeCommand heap respawn', () => {
     },
   );
 
+  it.each([undefined, '0', '1'])(
+    'keeps the identity guard override %s local to the child',
+    async (override) => {
+      const key = 'GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS';
+      vi.stubEnv(key, override);
+      try {
+        delete process.env.NODE_OPTIONS;
+        getHeapStatisticsMock.mockReturnValue({ heap_size_limit: 512 * 1024 * 1024 });
+        mockSpawnExit();
+        const { analyzeCommand } = await import('../../src/cli/analyze.js');
+        await analyzeCommand(undefined, {});
+        expect(spawnMock).toHaveBeenCalledOnce();
+        expect(spawnMock.mock.calls[0][2].env[key]).toBe(override ?? '1');
+        expect(process.env[key]).toBe(override);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it('defers npm subprocess probes until the admitted working process', async () => {
     delete process.env.NODE_OPTIONS;
     getHeapStatisticsMock.mockReturnValue({ heap_size_limit: 512 * 1024 * 1024 });

@@ -123,16 +123,18 @@ function workspaceFor(context: ImportResolutionContext): ImportWorkspace {
         }
       }
     }
-    const globs = new Map<string, ParsedImport[]>();
-    const restrictedGlobs = new Map<string, ParsedImport[]>();
-    globReexportsByFile.set(file.filePath, globs);
-    restrictedGlobsByFile.set(file.filePath, restrictedGlobs);
     for (const imp of file.parsedImports) {
       if (imp.kind !== 'wildcard') continue;
       const scope = imp.declaredAtScope ?? file.moduleScope;
       const owner = scopes.get(scope);
       if (owner?.kind !== 'Module' && owner?.kind !== 'Namespace') continue;
-      const byModule = imp.reexportsName === false ? restrictedGlobs : globs;
+      // Most files have no module globs. Keep each visibility index sparse.
+      const byFile = imp.reexportsName === false ? restrictedGlobsByFile : globReexportsByFile;
+      let byModule = byFile.get(file.filePath);
+      if (byModule === undefined) {
+        byModule = new Map();
+        byFile.set(file.filePath, byModule);
+      }
       const module = moduleAt(scope);
       const entries = byModule.get(module) ?? [];
       entries.push(imp);

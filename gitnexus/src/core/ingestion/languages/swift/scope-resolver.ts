@@ -70,6 +70,7 @@ import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js
 import {
   isClassLike,
   lookupBindingsAt,
+  lookupNameClaim,
   populateClassOwnedMembers,
 } from '../../scope-resolution/scope/walkers.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
@@ -114,13 +115,50 @@ import { qualifySwiftArrayBindings, prepareSwiftArrayOrigins } from './array-ide
 import { swiftCallableAccess, swiftIsCallableVisibleFromCaller } from './callable-visibility.js';
 import { resolveSwiftFreeFunctionCall } from './free-function-call.js';
 import {
+  indexSwiftOverloadTypeFacts,
+  selectSwiftOverloadByResult,
+  selectSwiftOverloadByWrittenTypes,
+  swiftCallLabels,
+  swiftPrivateMemberVisible,
+} from './argument-types.js';
+import {
   indexSwiftOverloadLabels,
-  swiftArgumentLabels,
   swiftLabelsMatch,
+  swiftParameterLabels,
 } from './overload-labels.js';
 import { SWIFT_ON_DEMAND_IMPORT_KINDS, swiftOnDemandImportTargets } from './on-demand-imports.js';
 
 const ZERO_RANGE = { startLine: 0, startCol: 0, endLine: 0, endCol: 0 } as const;
+
+// A provisional constructor may bind to an uppercase function once imports
+// and same-target declarations are visible. Preserve cached reference sites.
+const refineSwiftCallForms: NonNullable<ScopeResolver['resolveDependentReferences']> = (
+  files,
+  indexes,
+) => {
+  const changed = new Map<string, ReferenceSite[]>();
+  for (const { filePath, referenceSites } of files) {
+    let sites: ReferenceSite[] | undefined;
+    for (const [i, site] of referenceSites.entries()) {
+      if (site.kind !== 'call' || site.callForm !== 'constructor' || site.rawQualifiedName)
+        continue;
+      const { bindings } = lookupNameClaim(site.inScope, site.name, indexes, {
+        position: site.atRange,
+        purpose: 'value',
+        callee: true,
+      });
+      if (
+        !bindings.length ||
+        !bindings.every(({ def }) => def.type === 'Method' || def.type === 'Function')
+      )
+        continue;
+      sites ??= [...referenceSites];
+      sites[i] = { ...site, callForm: 'free' };
+    }
+    if (sites) changed.set(filePath, sites);
+  }
+  return changed;
+};
 
 const swiftScopeResolver: ScopeResolver = {
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
@@ -218,6 +256,7 @@ const swiftScopeResolver: ScopeResolver = {
   // members after all files are available so extensions declared in sibling
   // files work as well as extensions beside the original type.
   populateWorkspaceOwners: populateSwiftExtensionOwners,
+  resolveDependentReferences: refineSwiftCallForms,
   resolveUnqualifiedCall: (site, indexes, model) =>
     resolveSwiftExtensionCall(site, indexes, model) ?? resolveSwiftFreeFunctionCall(site, indexes),
 
@@ -238,6 +277,7 @@ const swiftScopeResolver: ScopeResolver = {
     prepareSwiftArrayExtensionMethods(parsedFiles, indexes, ctx);
     prepareSwiftSubscriptChecks(parsedFiles, indexes, ctx);
     indexSwiftOverloadLabels(parsedFiles, indexes);
+    indexSwiftOverloadTypeFacts(parsedFiles, indexes, ctx.fileContents);
   },
 
   // Same-target File→File IMPORTS edges (no syntactic `import`). The
@@ -600,32 +640,55 @@ const resolveSwiftLabeledMember: NonNullable<ScopeResolver['resolveReceiverMembe
   if (site.kind !== 'call' || site.callForm === 'index') return;
   const caller = indexes.scopeTree.getScope(site.inScope);
   if (!caller) return;
-  const labels = swiftArgumentLabels(indexes, caller.filePath, site.atRange);
+  const labels = swiftCallLabels(indexes, caller.filePath, site);
   if (!labels) return;
+  const hierarchy = new Set([owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]);
+  const levels: SymbolDefinition[][] = [];
+  const inaccessible: SymbolDefinition[] = [];
   const rejected: string[] = [];
-  for (const id of new Set([owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)])) {
-    const methods = model.methods.lookupAllByOwner(id, name).filter((def) => !exclude?.(def));
-    if (!methods.length) continue;
+  let declared: readonly SymbolDefinition[] = [];
+  for (const id of hierarchy) {
+    const local = model.methods.lookupAllByOwner(id, name);
+    if (!local.length) continue;
+    const methods = local.filter((def) => !exclude?.(def));
     const matches = methods.filter(
       (def) =>
         swiftLabelsMatch(indexes, def, labels) &&
+        swiftPrivateMemberVisible(caller, def, indexes) &&
         swiftCallableAccess(caller.filePath, def, indexes) !== false,
     );
-    const candidates = narrowOverloadCandidates(matches, site.arity, site.argumentTypes, {
-      argumentTypeClasses: site.argumentTypeClasses,
-    });
-    if (candidates.length === 1) return { kind: 'resolved', definition: candidates[0] };
-    if (candidates.length > 1)
-      return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
+    if (matches.length) {
+      levels.push(matches);
+      declared = local;
+    } else {
+      inaccessible.push(...local);
+    }
     rejected.push(...methods.map((def) => def.nodeId));
   }
+  // Even one matching method on the receiver can compete with an inherited
+  // overload. Written type evidence is complete only for a single owner.
+  const result = resolveAcrossSwiftLevels(site, indexes, levels, true, (candidates) =>
+    selectSwiftOverloadByWrittenTypes(
+      owner,
+      { candidates, declared, inaccessible },
+      site,
+      caller,
+      labels,
+      indexes,
+    ),
+  );
+  if (result) return result;
   if (rejected.length) return { kind: 'inapplicable', candidateIds: rejected };
 };
 
+/**
+ * The method whose implicit `self` an unqualified call can name, and whether
+ * that method sits in an extension or in the type declaration itself.
+ */
 function enclosingSwiftExtensionMethod(
   site: ReferenceSite,
   { scopeTree }: ScopeResolutionIndexes,
-): Scope | undefined {
+): { readonly scope: Scope; readonly inExtension: boolean } | undefined {
   let scope = scopeTree.getScope(site.inScope);
   while (scope !== undefined && scope.kind !== 'Class') {
     // A local function or value can shadow the implicit receiver's member.
@@ -637,9 +700,7 @@ function enclosingSwiftExtensionMethod(
       return undefined;
     const parent = scopeTree.getParent(scope.id);
     if (scope.kind === 'Function' && parent?.kind === 'Class') {
-      // Type declarations already have an implicit owner in the shared
-      // resolver. An extension supplies it through its enclosing method.
-      return isExtensionClassScope(parent) ? scope : undefined;
+      return { scope, inExtension: isExtensionClassScope(parent) };
     }
     scope = parent;
   }
@@ -655,12 +716,15 @@ function swiftExtensionCandidates(
   // A type method and an instance method can share a base name and arity.
   // The Swift capture pass binds `self` only in instance method bodies.
   const instanceCaller = scope.typeBindings.get('self')?.source === 'self';
-  const labels = swiftArgumentLabels(indexes, scope.filePath, site.atRange);
+  const labels = swiftCallLabels(indexes, scope.filePath, site);
   const matchingReceiver: SymbolDefinition[] = [];
   const rejectedLabels: string[] = [];
   const rejectedVisibility: string[] = [];
   for (const candidate of methods) {
-    if (!swiftCallableAccess(scope.filePath, candidate, indexes)) {
+    if (
+      !swiftPrivateMemberVisible(scope, candidate, indexes) ||
+      !swiftCallableAccess(scope.filePath, candidate, indexes)
+    ) {
       rejectedVisibility.push(candidate.nodeId);
       continue;
     }
@@ -696,40 +760,174 @@ function hasSwiftModuleFunction(
   );
 }
 
+/**
+ * Resolve an unqualified call against the enclosing type's implicit `self`.
+ *
+ * Swift overload resolution sees a subclass's members and the members it
+ * inherits together, so a same-named method with other labels on the nearer
+ * type does not hide the inherited one (#3426): `step(base: 1)` in `Child`
+ * reaches `Base.step(base:)` even when `Child` declares `step(child:)`. The
+ * walk visits the owner first, then its MRO, and keeps the applicable
+ * candidates of every level as one overload set (see
+ * `resolveAcrossSwiftLevels`).
+ *
+ * An extension method has no other implicit owner, so this hook answers for
+ * it. A type declaration's members are already reached by the shared
+ * implicit-this walk, which matches on arity only; this hook takes over there
+ * only when labels or access ruled out a candidate that walk could pick, or
+ * when an inherited overload competes with the nearer ones, or when
+ * otherwise identical overloads differ by result type.
+ */
 function resolveSwiftExtensionCall(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
   model: SemanticModel,
 ): ReceiverMemberResolution | undefined {
-  const scope = enclosingSwiftExtensionMethod(site, indexes);
-  if (scope === undefined) return undefined;
+  const enclosing = enclosingSwiftExtensionMethod(site, indexes);
+  if (enclosing === undefined) return undefined;
+  const { scope, inExtension } = enclosing;
   const member = scope.ownedDefs.find((def) => def.type === 'Method' || def.type === 'Constructor');
   if (member?.ownerId === undefined) return undefined;
-  const methods = model.methods.lookupAllByOwner(member.ownerId, site.name);
-  const matches = swiftExtensionCandidates(site, scope, indexes, methods);
-  if (matches === undefined) return undefined;
-  const { matchingReceiver, rejectedLabels, rejectedVisibility } = matches;
-  const rejected = [...rejectedLabels, ...rejectedVisibility];
-  if (matchingReceiver.length === 0 && rejected.length > 0) {
-    // Defer to ordinary namespace lookup only when a file-level function
-    // could answer the call.
-    if (hasSwiftModuleFunction(scope.filePath, site.name, indexes)) return undefined;
-    return rejectedVisibility.length > 0
-      ? {
-          kind: 'unknown',
-          candidateIds: rejected,
-          detail: 'Swift member visibility is inaccessible or could not be established',
-        }
-      : { kind: 'inapplicable', candidateIds: rejected };
+  const visible = swiftExtensionLevels(site, scope, indexes, model, member.ownerId);
+  if (!visible) return undefined;
+  const { levels, rejectedLabels, rejectedVisibility } = visible;
+  if (levels.length > 0) {
+    return resolveAcrossSwiftLevels(
+      site,
+      indexes,
+      levels,
+      inExtension || rejectedLabels.length > 0 || rejectedVisibility.length > 0,
+    );
   }
-  const candidates = narrowOverloadCandidates(matchingReceiver, site.arity, site.argumentTypes, {
+  const rejected = [...rejectedLabels, ...rejectedVisibility];
+  if (rejected.length === 0) return undefined;
+  // Defer to ordinary namespace lookup only when a file-level function
+  // could answer the call.
+  if (hasSwiftModuleFunction(scope.filePath, site.name, indexes)) return undefined;
+  return rejectedVisibility.length > 0
+    ? {
+        kind: 'unknown',
+        candidateIds: rejected,
+        detail: 'Swift member visibility is inaccessible or could not be established',
+      }
+    : { kind: 'inapplicable', candidateIds: rejected };
+}
+
+function swiftExtensionLevels(
+  site: ReferenceSite,
+  scope: Scope,
+  indexes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  owner: string,
+) {
+  const rejectedLabels: string[] = [];
+  const rejectedVisibility: string[] = [];
+  const levels: SymbolDefinition[][] = [];
+  const owners = new Set([owner, ...indexes.methodDispatch.mroFor(owner)]);
+  for (const ownerId of owners) {
+    const methods = model.methods.lookupAllByOwner(ownerId, site.name);
+    if (methods.length === 0) continue;
+    const matches = swiftExtensionCandidates(site, scope, indexes, methods);
+    // A level that cannot be classified ends the walk; nearer levels still answer.
+    if (matches === undefined) {
+      if (levels.length > 0) break;
+      return undefined;
+    }
+    if (levels.length === 0) {
+      rejectedLabels.push(...matches.rejectedLabels);
+      rejectedVisibility.push(...matches.rejectedVisibility);
+    }
+    if (matches.matchingReceiver.length > 0) levels.push(matches.matchingReceiver);
+  }
+  return { levels, rejectedLabels, rejectedVisibility };
+}
+
+/**
+ * Narrow the applicable candidates of every level, nearest type first, as
+ * one overload set, the way Swift does. An inherited method with the same
+ * argument labels and parameter types as a nearer one is overridden by it and
+ * leaves the set, so `pick(1)` stays on the override. An inherited overload
+ * with another signature competes: `choose("x")` with `Child.choose(_: Any)` and
+ * `Base.choose(_: String)` is ambiguous while the call's argument types are
+ * unknown, instead of resolving to the nearer `Any` overload.
+ *
+ * When no inherited candidate competes, the nearest level answers only if
+ * `answersNearest`. Only a single matching level can use the written-type
+ * selector, which requires all candidates to belong to one owner.
+ */
+function resolveAcrossSwiftLevels(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  levels: readonly (readonly SymbolDefinition[])[],
+  answersNearest: boolean,
+  selectOnOneLevel?: (candidates: readonly SymbolDefinition[]) => SymbolDefinition | undefined,
+): ReceiverMemberResolution | undefined {
+  const nearest = levels[0] ?? [];
+  if (!answersNearest && levels.length === 1 && nearest.length < 2) return;
+  const { overloadSet, resultOnlyTie } = swiftLevelOverloads(indexes, levels);
+  if (overloadSet.length === nearest.length && !answersNearest && !resultOnlyTie) return;
+  const candidates = narrowOverloadCandidates(overloadSet, site.arity, site.argumentTypes, {
     argumentTypeClasses: site.argumentTypeClasses,
   });
   if (candidates.length > 1) {
+    const selected =
+      levels.length === 1
+        ? (selectSwiftOverloadByResult(candidates, site, indexes, resultOnlyTie) ??
+          selectOnOneLevel?.(candidates))
+        : undefined;
+    if (selected) return { kind: 'resolved', definition: selected };
     return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
   }
   const definition = candidates[0];
   return definition === undefined ? undefined : { kind: 'resolved', definition };
+}
+
+/** Keep all overloads at the nearest level. A result-only pair can occur
+ * anywhere in it, regardless of the order in which files were registered. */
+function swiftLevelOverloads(
+  indexes: ScopeResolutionIndexes,
+  levels: readonly (readonly SymbolDefinition[])[],
+) {
+  const nearest = levels[0] ?? [];
+  const overloadSet = [...nearest];
+  const results = new Map<string, string | undefined>();
+  let resultOnlyTie = false;
+  for (const def of nearest) {
+    const key = swiftParameterKey(indexes, def);
+    if (key === undefined) continue;
+    if (results.has(key) && results.get(key) !== def.returnType) resultOnlyTie = true;
+    results.set(key, def.returnType);
+  }
+  for (const level of levels.slice(1)) {
+    for (const def of level) {
+      // Without a complete signature, only the very same definition can match.
+      const key = swiftParameterKey(indexes, def) ?? def.nodeId;
+      if (results.has(key)) continue;
+      results.set(key, def.returnType);
+      overloadSet.push(def);
+    }
+  }
+  return { overloadSet, resultOnlyTie };
+}
+
+/**
+ * An inherited method is overridden only when its external argument labels
+ * and every parameter type are known and equal: `step(child: Int)` does not
+ * override `step(base: Int)`. A method without parameters has neither
+ * `parameterTypes` nor recorded labels, so two of them match. An unknown type
+ * is an empty slot (see `computeSwiftArityMetadata`), and missing labels on a
+ * method with parameters are unknown too; neither proves an override, so such
+ * an inherited overload keeps competing.
+ */
+function swiftParameterKey(
+  indexes: ScopeResolutionIndexes,
+  def: SymbolDefinition,
+): string | undefined {
+  const types = def.parameterTypes ?? [];
+  if (types.length === 0) return '()';
+  if (types.includes('')) return;
+  const labels = swiftParameterLabels(indexes, def);
+  return labels && JSON.stringify([types, labels]);
 }
 
 function uniqueOwnerForExtensionPrefix(

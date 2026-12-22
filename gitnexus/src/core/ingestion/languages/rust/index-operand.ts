@@ -1,9 +1,11 @@
 import {
   closedRustKey,
+  declaredRustIndexOutput,
   dynIndexShape,
   rejectsDeclaredRustIndex,
   rejectsLocalRustBorrow,
   rangeMemberIsUnrelated,
+  rustIndexOwnerName,
   rustKeyTypeParameter,
   rustVariantKey,
   unitRustKey,
@@ -123,7 +125,11 @@ function integerIndex(node: SyntaxNode): string {
   if (value > MAX_USIZE)
     return permitsIndexLint(node, 'overflowing_literals') ? inferred : '<overflow>';
   // With the default unconditional_panic lint an out-of-bounds constant is an error.
-  return permitsIndexLint(node, 'unconditional_panic') ? inferred : '<ordinal>.' + value;
+  // Other explicit integer types have already returned above. Only a
+  // usize or unsuffixed literal also needs an ordinal for array bounds.
+  return permitsIndexLint(node, 'unconditional_panic')
+    ? inferred
+    : '<ordinal>.' + value + (suffix ?? '');
 }
 
 function borrowedOperand(node: SyntaxNode): string | undefined {
@@ -483,11 +489,18 @@ function rustExpressionType(type: string, via: IndexRoute): string | undefined {
   return standardValueVisible(root, via) ? '<non-index>' : undefined;
 }
 
-function rustKeyType(key: NonNullable<IndexRoute['operand']>, via: IndexRoute): string | undefined {
+function rustKeyType(
+  key: NonNullable<IndexRoute['operand']>,
+  via: IndexRoute,
+  use: 'builtin' | 'declared' = 'builtin',
+): string | undefined {
   const type = key.value.trim();
-  if (type.startsWith('<ordinal>.')) return '<integer>';
-  if (type.startsWith('<parameter>.') || (key.kind === 'type' && rustKeyTypeParameter(type, via)))
-    return '<non-index>';
+  if (type.startsWith('<ordinal>.')) return INTEGER_SUFFIX.exec(type)?.[0] ?? '<integer>';
+  // An unbounded K is not a built-in sequence index. A workspace Index<K>
+  // implementation can still require that same generic parameter.
+  if (type.startsWith('<parameter>.')) return use === 'declared' ? type : '<non-index>';
+  if (key.kind === 'type' && rustKeyTypeParameter(type, via))
+    return use === 'declared' ? '<parameter>.' + type : '<non-index>';
   if (type.startsWith('<standard>.') || type.startsWith('<neg>.'))
     return rustExpressionType(type, via);
   if (type.startsWith('<call>.')) return rustFunctionKey(type.slice('<call>.'.length), via, true);
@@ -566,20 +579,28 @@ function dynIndexResult(type: string, via: IndexRoute): string | undefined {
   if (value === shape.key || (shape.key === 'usize' && value === '<integer>')) return shape.output;
 }
 
+function rustIndexProjection(type: string, via: IndexRoute): string | null | undefined {
+  const intrinsic = dynIndexResult(type, via) ?? rustSequenceProjection(type, via);
+  if (intrinsic) return intrinsic;
+  const written = rustReferent(type.trim());
+  const match = STANDARD_COLLECTION.exec(written);
+  if (match && (match[1] || isStandardCollection(match, via))) return;
+  const owner = rustIndexOwnerName(written);
+  if (!owner) return;
+  const actual = via.operand && rustKeyType(via.operand, via, 'declared');
+  const output = declaredRustIndexOutput(owner, written, actual, via);
+  // A known workspace owner with no provable Output must not fall back
+  // to a member of its first type argument in either projection path.
+  if (output === null) via.markMemberlessElement?.();
+  return output;
+}
+
 export function rustElementType(type: string, via: ElementAccessRoute): string | undefined {
-  if (via.kind === 'index') via = rustOperandRoute(via);
-  if (via.kind === 'index' && !via.operandChecked && incompatibleRustKey(type, via)) {
-    return via.rejectOperand?.();
-  }
-  if (via.kind === 'index') {
-    const target = dynIndexResult(type, via);
-    if (target) return target;
-  }
-  if (via.kind === 'index') {
-    const element = rustSequenceProjection(type, via);
-    if (element) return element;
-  }
-  return indexOnlyElementType(type, via);
+  if (via.kind !== 'index') return undefined;
+  via = rustOperandRoute(via);
+  if (!via.operandChecked && incompatibleRustKey(type, via)) return via.rejectOperand?.();
+  const result = rustIndexProjection(type, via);
+  return result === undefined ? indexOnlyElementType(type, via) : (result ?? undefined);
 }
 
 function rustArrayElement(written: string): string {
@@ -638,10 +659,8 @@ export function rustIndexValidationElementType(
   via = rustOperandRoute(via);
   checkRangeMember(type, via);
   if (incompatibleRustKey(type, via)) return via.rejectOperand?.();
-  const target = dynIndexResult(type, via);
-  if (target) return target;
-  const element = rustSequenceProjection(type, via);
-  if (element) return element;
+  const element = rustIndexProjection(type, via);
+  if (element !== undefined) return element ?? undefined;
   if (!selectsSequenceElement(via)) return undefined;
   const written = rustReferent(type.trim());
   const match = STANDARD_COLLECTION.exec(written);

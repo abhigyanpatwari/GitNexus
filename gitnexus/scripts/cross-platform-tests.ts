@@ -444,6 +444,8 @@ const FILESYSTEM = [
   // The deletion-guard cases in this file require real Windows path semantics.
   'test/unit/canonicalize-path-long-path-prefix.test.ts',
   'test/unit/storage-resolver.test.ts',
+  // The denied-directory case uses icacls and runs only on Windows.
+  'test/unit/storage-writable-preflight-os.test.ts',
   // Dart package metadata is captured during the shared scan on every platform.
   'test/unit/dart-package-imports.test.ts',
   // Cargo membership uses path normalization, descriptor validation, symlinks,

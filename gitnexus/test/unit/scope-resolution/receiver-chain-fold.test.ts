@@ -125,6 +125,18 @@ function foldIn(ctx: FoldContext, encoded: string, overrides: FoldOptions = {}) 
 
 const fold = (encoded: string) => foldIn(ctx, encoded);
 
+it('matches literal construction keywords only at a whitespace boundary', () => {
+  const resolve = (expression: string, keyword = 'new') =>
+    resolveCompoundReceiverClass(expression, ctx.inScope, tsFixture.scopes, tsFixture.index, {
+      constructionSyntax: { keyword },
+    })?.qualifiedName;
+
+  expect(resolve('new\t\nService()')).toBe('Service');
+  expect(resolve('newService()')).toBeUndefined();
+  expect(resolve('new$ Service()', 'new$')).toBe('Service');
+  expect(resolve('new Service()', 'new$')).toBeUndefined();
+});
+
 describe('declaration-anchored receiver owners', () => {
   it('reuses hits and misses across sites and reports generic spelling on each hit', () => {
     const fixture = buildScopeModel(
@@ -532,6 +544,7 @@ describe('foldReceiverChain — dotted element spellings', () => {
 // ── C#: a real indexer, and the containers around it ────────────────────────
 
 const CSHARP_SOURCE = `using System.Collections.Generic;
+using System.Threading.Tasks;
 
 class Row {
     public void Render() {}
@@ -539,6 +552,8 @@ class Row {
 
 class Table {
     public Row this[int i] { get { return null; } }
+    public Task<Row> LoadAsync() { return null; }
+    public ValueTask<Row> FindAsync() { return default; }
     public void Render() {}
 }
 
@@ -564,6 +579,15 @@ if (csEntryScope === undefined) throw new Error('no C# scope binding `t`');
 const csCtx: FoldContext = { fixture: csFixture, inScope: csEntryScope.id as ScopeId };
 
 describe('foldReceiverChain — C# indexer vs C# containers', () => {
+  it.each(['LoadAsync', 'FindAsync'])(
+    'uses the normalized result only after awaiting %s',
+    (name) => {
+      const options = { hoistedTypeBindingsRequireOwner: true };
+      expect(foldIn(csCtx, `2|t|c${name}|a`, options)).toMatchObject({ qualifiedName: 'Row' });
+      expect(foldIn(csCtx, `2|t|c${name}`, options)).toBeUndefined();
+    },
+  );
+
   it('declines a subscript on a class that declares an indexer', () => {
     // `Table` has `public Row this[int i]` AND its own `Render`. `t[0].Render()`
     // is `Row.Render`; identity made it `Table.Render`.

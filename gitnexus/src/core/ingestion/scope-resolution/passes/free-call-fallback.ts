@@ -181,6 +181,8 @@ export function emitFreeCallFallback(
     readonly isNamespaceMemberVisible?: ScopeResolver['isNamespaceMemberVisible'];
     readonly invocationRejection?: ScopeResolver['invocationRejection'];
     readonly resolveOrdinaryCallables?: ScopeResolver['resolveOrdinaryCallables'];
+    readonly selectMostConstrained?: ScopeResolver['selectMostConstrained'];
+    readonly collapseCallableRedeclarations?: ScopeResolver['collapseCallableRedeclarations'];
     readonly resolveAdlCandidates?: (
       site: {
         readonly name: string;
@@ -939,6 +941,7 @@ export function emitFreeCallFallback(
               seenIds.add(def.nodeId);
               return true;
             });
+            lookup = options.collapseCallableRedeclarations?.(lookup, scopes) ?? lookup;
           }
           const canNarrow =
             hasAdl ||
@@ -948,7 +951,7 @@ export function emitFreeCallFallback(
             fnDef = ordinary[0];
             sourceCandidates = ordinary;
           } else {
-            const { candidates: narrowed, unresolved } = narrowOverloads(
+            const { candidates, unresolved } = narrowOverloads(
               lookup,
               site.arity,
               site.argumentTypes,
@@ -960,6 +963,11 @@ export function emitFreeCallFallback(
                 constraintCompatibility: options.constraintCompatibility,
               },
             );
+            const preferred =
+              !unresolved && candidates.length > 1
+                ? options.selectMostConstrained?.(candidates, site)
+                : undefined;
+            const narrowed = preferred && candidates.includes(preferred) ? [preferred] : candidates;
             if (unresolved || narrowed.length !== 1) {
               recordSuppressed({
                 recordSourceBinding: options.recordSourceBinding,
