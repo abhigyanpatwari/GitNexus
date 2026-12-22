@@ -1751,7 +1751,7 @@ export function scanLayer0(repoRoot: string, eligibleFiles: readonly string[]): 
   )
     .split('\n')
     .filter(Boolean);
-  const eligible = new Set(eligibleFiles.map(fromPackagePath));
+  const eligible = new Set(eligibleFiles.map((file) => fromPackagePath(file)));
   const files = sortedUnique([...listed.filter(isTestSupportFile), ...eligible]).flatMap(
     (file): SourceFile[] => {
       try {
@@ -2188,7 +2188,7 @@ export async function runPlanStage(
     `plan: Layer 1 runs ${layer1.length} of ${eligibility.fingerprintFiles.length} test files` +
       skippedNote(eligibility.fingerprintFiles.length - layer1.length, changed !== null),
   );
-  const { work } = await timed('layer 1', async () =>
+  const { work } = await timed('layer 1', () =>
     slices === null
       ? runCoverage({
           repoRoot,
