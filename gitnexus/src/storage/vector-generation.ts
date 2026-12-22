@@ -183,7 +183,7 @@ export async function deferredFailure(
       value.vectorIdentity === metadata.deferredVectorIdentity &&
       value.state === 'failed'
     ) {
-      const escapedQuote = String.fromCharCode(39, 92, 39);
+      const escapedQuote = String.fromCodePoint(39, 92, 39);
       const quote = (value: string) => "'" + value.replaceAll("'", escapedQuote) + "'";
       const parts = ['gitnexus', 'embeddings', 'sync', quote(metadata.repoPath || '.')];
       if (metadata.branch) parts.push('--branch', quote(metadata.branch));
