@@ -379,7 +379,7 @@ program
 program
   .command('import-index <dir>')
   .description(
-    "Validate a portable index bundle and replace this checkout's index, restoring the previous graph and metadata if the import fails",
+    "Validate a portable index bundle and replace this checkout's index. If a later step fails, restore the previous graph and metadata",
   )
   .action(createLbugLazyAction(() => import('./import-index.js'), 'importIndexCommand'));
 

@@ -232,7 +232,7 @@ export const zhCN = {
   'help.command.exportIndex.description':
     '从干净的检出目录导出已关闭的索引，生成可移植包（图 + 元数据 + 清单）',
   'help.command.importIndex.description':
-    '校验可移植索引包并替换当前检出目录的索引；若导入失败则恢复先前的图和元数据',
+    '校验可移植索引包并替换当前检出目录的索引；若后续步骤失败，则恢复先前的图和元数据',
   'help.command.serve.description': '启动供 Web UI 连接的本地 HTTP 服务器',
   'help.command.mcp.description':
     '启动 MCP 服务器。默认为 stdio。使用 --http 启动远程 HTTP 服务器（Streamable HTTP: POST /mcp + 遗留 SSE: GET /sse, POST /messages）。',

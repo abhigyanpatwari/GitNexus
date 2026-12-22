@@ -228,6 +228,7 @@ describe('exportIndexBundle / importIndexBundle', () => {
     expect(after.storagePath).toBe(path.resolve(targetStorage));
     expect(after.lastCommit).toBe(source.commit);
     expect(after.graphPath).toBeUndefined();
+    expect(after.contentRetentionSchemaVersion).toBe(CONTENT_RETENTION_SCHEMA_VERSION);
   });
 
   it('refuses export when the working tree is dirty', async () => {
@@ -377,6 +378,48 @@ describe('exportIndexBundle / importIndexBundle', () => {
         verifyGraph: async () => undefined,
       }),
     ).rejects.toThrow(/remoteUrl/i);
+  });
+
+  it('rejects import when bundle meta retention version disagrees with the manifest', async () => {
+    const remote = 'https://example.com/org/retention-drift';
+    const source = await initRepo(path.join(root, 'src-retention'), remote);
+    const target = await initRepo(path.join(root, 'dst-retention'), remote);
+    const bundlePath = path.join(root, 'objects-retention.bundle');
+    git(source.repo, 'bundle', 'create', bundlePath, 'HEAD');
+    git(target.repo, 'fetch', bundlePath, 'HEAD:refs/heads/imported');
+    git(target.repo, 'checkout', 'imported');
+
+    const storagePath = path.join(source.repo, '.gitnexus');
+    await fs.mkdir(storagePath, { recursive: true });
+    await fs.writeFile(path.join(storagePath, LBUG_DIRECTORY), 'GRAPH');
+    const meta = sampleMeta(source.repo, storagePath, source.commit);
+    meta.remoteUrl = getNormalizedRemote(remote);
+    await saveMeta(storagePath, meta);
+    const outDir = path.join(root, 'bundle-retention');
+    await exportIndexBundle(source.repo, outDir, { verifyGraph: async () => undefined });
+
+    const portableMeta = JSON.parse(
+      await fs.readFile(path.join(outDir, INDEX_BUNDLE_META), 'utf8'),
+    ) as RepoMeta;
+    portableMeta.contentRetentionSchemaVersion = CONTENT_RETENTION_SCHEMA_VERSION + 1;
+    await fs.writeFile(path.join(outDir, INDEX_BUNDLE_META), `${JSON.stringify(portableMeta)}\n`);
+
+    const targetStorage = path.join(target.repo, '.gitnexus');
+    await fs.mkdir(targetStorage, { recursive: true });
+    const live = path.join(targetStorage, LBUG_DIRECTORY);
+    await fs.writeFile(live, 'OLD');
+    await saveMeta(targetStorage, {
+      ...sampleMeta(target.repo, targetStorage, git(target.repo, 'rev-parse', 'HEAD')),
+      remoteUrl: meta.remoteUrl,
+    });
+
+    await expect(
+      importIndexBundle(target.repo, outDir, {
+        verifyGraph: async () => undefined,
+        acquireInitLock: async () => async () => undefined,
+      }),
+    ).rejects.toThrow(/contentRetentionSchemaVersion/);
+    expect(await fs.readFile(live, 'utf8')).toBe('OLD');
   });
 
   it('rejects import when bundle meta.lastCommit disagrees with the manifest', async () => {
