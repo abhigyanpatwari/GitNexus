@@ -1,4 +1,5 @@
 import Parser from 'tree-sitter';
+import Python from 'tree-sitter-python';
 import { describe, expect, it, vi } from 'vitest';
 import type { CaptureMatch } from 'gitnexus-shared';
 import {
@@ -7,6 +8,10 @@ import {
 } from '../../../../src/core/ingestion/languages/python/index.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import { pythonProvider } from '../../../../src/core/ingestion/languages/python.js';
+import { synthesizeConstructorFieldTypeBindings } from '../../../../src/core/ingestion/languages/python/receiver-binding.js';
+
+// tree-sitter exports the class, but its typings declare only the interface.
+const { SyntaxNode } = Parser as unknown as { SyntaxNode: { prototype: Parser.SyntaxNode } };
 
 function constructorFieldBindings(source: string): CaptureMatch[] {
   return emitPythonScopeCaptures(source, 'fixture.py').filter(
@@ -27,6 +32,68 @@ function interpretedBindings(source: string): Array<{
 }
 
 describe('Python constructor field type bindings', () => {
+  it.each([
+    ['the same annotation', 'service: Service', ['service']],
+    ['another annotation', 'service: Other', []],
+    ['no annotation', 'service', []],
+  ])('handles a setter whose parameter has %s', (_, parameter, fields) => {
+    const source = `
+class Facade:
+    def __init__(self, service: Service):
+        self.service = service
+
+    def replace(self, ${parameter}):
+        self.service = service
+`;
+    expect(interpretedBindings(source).map(({ boundName }) => boundName)).toEqual(fields);
+  });
+
+  it('reads each parameter annotation once when a setter replaces many fields', () => {
+    const indices = Array.from({ length: 32 }, (_, i) => i);
+    const parameters = indices.map((i) => `p${i}: Client`).join(', ');
+    const source = [
+      'class Batch:',
+      '    def __init__(self):',
+      ...indices.map((i) => `        self.f${i} = Client()`),
+      `    def replace(self, ${parameters}):`,
+      ...indices.map((i) => `        self.f${i} = p${i}`),
+      '',
+    ].join('\n');
+    const parser = new Parser();
+    parser.setLanguage(Python);
+    const [init] = parser.parse(source).rootNode.descendantsOfType('function_definition');
+    const original = SyntaxNode.prototype.childForFieldName;
+    let annotationReads = 0;
+    const read = vi.spyOn(SyntaxNode.prototype, 'childForFieldName').mockImplementation(function (
+      this: Parser.SyntaxNode,
+      field: string,
+    ) {
+      if (field === 'type' && this.type === 'typed_parameter') annotationReads++;
+      return original.call(this, field);
+    });
+    try {
+      expect(synthesizeConstructorFieldTypeBindings(init)).toHaveLength(indices.length);
+      expect(annotationReads).toBe(indices.length);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it('keeps annotations in a nested function separate from those in its enclosing method', () => {
+    const source = `
+class Batch:
+    def __init__(self):
+        self.a = Client()
+        self.b = Client()
+    def replace(self, p: Client):
+        self.a = p
+        def inner(p: Other):
+            self.b = p
+        inner(Other())
+`;
+    expect(interpretedBindings(source).map(({ boundName }) => boundName)).toEqual(['a']);
+  });
+
   it.each([8, 32, 128])('scans each method once for a class with %i fields', (count) => {
     const indices = Array.from({ length: count }, (_, i) => i);
     const source = [
@@ -36,8 +103,6 @@ describe('Python constructor field type bindings', () => {
       ...indices.flatMap((i) => [`    def use${i}(self):`, `        return self.field${i}.go()`]),
       '',
     ].join('\n');
-    // tree-sitter exports the class, but its typings declare only the interface.
-    const { SyntaxNode } = Parser as unknown as { SyntaxNode: { prototype: Parser.SyntaxNode } };
     const scan = vi.spyOn(SyntaxNode.prototype, 'descendantsOfType');
     try {
       expect(constructorFieldBindings(source)).toHaveLength(count);

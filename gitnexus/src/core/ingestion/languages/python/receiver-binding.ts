@@ -761,18 +761,10 @@ export function synthesizeConstructorFieldTypeBindings(fnNode: SyntaxNode): Capt
   const receiverName = receiver?.['@type-binding.self']?.text;
   if (receiverName === undefined) return [];
 
-  const parameters = fnNode.childForFieldName('parameters');
   const body = fnNode.childForFieldName('body');
-  if (parameters === null || body === null) return [];
+  if (body === null) return [];
 
-  const parameterTypes = new Map<string, string>();
-  for (let i = 0; i < parameters.namedChildCount; i++) {
-    const parameter = parameters.namedChild(i);
-    if (parameter === null) continue;
-    const name = firstParameterName(parameter);
-    const annotation = parameter.childForFieldName('type');
-    if (name !== null && annotation !== null) parameterTypes.set(name, annotation.text);
-  }
+  const parameterTypes = annotatedParameters(fnNode);
 
   // Three evidence tiers for one field, strongest first. A later assignment of
   // the SAME tier still wins (last write in `__init__` is the live one), but a
@@ -895,14 +887,19 @@ export function synthesizeConstructorFieldTypeBindings(fnNode: SyntaxNode): Capt
 
   if (candidates.size === 0) return [];
   const writes = instanceFieldWrites(classNode, fnNode);
+  // A setter can assign many parameters. Read each signature once per class
+  // scan, keyed by the nearest function so nested definitions stay separate.
+  const parametersByFunction: ParametersByFunction = new Map([[fnNode.id, parameterTypes]]);
   return [...candidates.entries()]
     .filter(
       ([field, candidate]) =>
         candidate.tier === TIER_EXPLICIT ||
-        !fieldRebindsToAnotherValue(writes.get(field) ?? [], candidate),
+        !fieldRebindsToAnotherValue(writes.get(field) ?? [], candidate, parametersByFunction),
     )
     .map(([, { match }]) => match);
 }
+
+type ParametersByFunction = Map<number, ReadonlyMap<string, string>>;
 
 /**
  * Whether the instance field may hold another object after `__init__` binds
@@ -911,19 +908,21 @@ export function synthesizeConstructorFieldTypeBindings(fnNode: SyntaxNode): Capt
  * branch of `__init__`, changes what `self.x.go()` calls. Publishing
  * only the constructor's class there drops the other target, so the binding
  * declines instead. An explicit field annotation is a declaration and keeps
- * its type. `None` and a construction of the same bare class leave the set of
- * possible classes unchanged.
+ * its type. `None`, a construction of the same bare class and a parameter with
+ * the same annotation leave the set of possible classes unchanged.
  */
 function fieldRebindsToAnotherValue(
   writes: readonly FieldWrite[],
   candidate: { readonly node: SyntaxNode; readonly typeName: string },
+  parametersByFunction: ParametersByFunction,
 ): boolean {
-  return writes.some(({ node, target, receiverName, inInit, topLevel }) => {
+  return writes.some((write) => {
     // In `__init__`, a write before the bound one is overwritten by it, and a
     // later unconditional write is already ranked by the walk above. Only a
     // later write in a branch, loop or nested scope can leave either value.
-    if (inInit && (topLevel || node.startIndex <= candidate.node.startIndex)) return false;
-    return !keepsFieldType(node, target, receiverName, candidate.typeName);
+    if (write.inInit && (write.topLevel || write.node.startIndex <= candidate.node.startIndex))
+      return false;
+    return !keepsFieldType(write, candidate.typeName, parametersByFunction);
   });
 }
 
@@ -971,18 +970,47 @@ function* instanceMethods(classNode: SyntaxNode) {
   }
 }
 
-/** Whether a field write can only store `None` or another instance of the same class. */
+/** Whether a field write can only store `None` or a value of the same declared or constructed type. */
 function keepsFieldType(
-  write: SyntaxNode,
-  left: SyntaxNode,
-  receiverName: string,
+  { node, target, receiverName }: FieldWrite,
   typeName: string,
+  parametersByFunction: ParametersByFunction,
 ): boolean {
-  if (write.type === 'augmented_assignment' || left.type !== 'attribute') return false;
-  const annotation = write.childForFieldName('type');
+  if (node.type === 'augmented_assignment' || target.type !== 'attribute') return false;
+  const annotation = node.childForFieldName('type');
   if (annotation !== null) return annotation.text === typeName;
-  const right = write.childForFieldName('right');
+  const right = node.childForFieldName('right');
+  if (right?.type === 'identifier') {
+    return assignedParameterType(node, right.text, parametersByFunction) === typeName;
+  }
   return right?.type === 'none' || constructorCallTypeName(right, receiverName) === typeName;
+}
+
+/** The annotation of `name` when it is a parameter of the function that contains `write`. */
+function assignedParameterType(
+  write: SyntaxNode,
+  name: string,
+  parametersByFunction: ParametersByFunction,
+): string | undefined {
+  let owner = write.parent;
+  while (owner && owner.type !== 'function_definition') owner = owner.parent;
+  if (!owner) return undefined;
+  let types = parametersByFunction.get(owner.id);
+  if (!types) {
+    types = annotatedParameters(owner);
+    parametersByFunction.set(owner.id, types);
+  }
+  return types.get(name);
+}
+
+function annotatedParameters(fnNode: SyntaxNode): Map<string, string> {
+  const types = new Map<string, string>();
+  for (const parameter of fnNode.childForFieldName('parameters')?.namedChildren ?? []) {
+    const name = firstParameterName(parameter);
+    const annotation = parameter.childForFieldName('type');
+    if (name !== null && annotation !== null) types.set(name, annotation.text);
+  }
+  return types;
 }
 
 /** The `receiver.field` names an assignment target, or an element of a target list, writes. */
