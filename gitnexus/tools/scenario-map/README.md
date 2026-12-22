@@ -148,8 +148,9 @@ node --import tsx tools/scenario-map/consolidation/verify-controls.ts \
   /tmp/scenario-plan/consolidation.json
 ```
 
-Full-suite planning needs more than Node's default heap. The CI Plan step uses
-the same 8 GiB budget; allow additional RAM for native allocations and subprocesses.
+When running the full suite locally, set `NODE_OPTIONS=--max-old-space-size=8192`
+for both `plan` and `merge`, as CI does. Allow additional RAM for native allocations
+and subprocesses.
 
 The merge stage streams `scenario-map-report.json` one record at a time. Full-suite
 reports can exceed Node's single-string limit; use a streaming JSON reader instead
