@@ -183,10 +183,16 @@ export async function deferredFailure(
       value.vectorIdentity === metadata.deferredVectorIdentity &&
       value.state === 'failed'
     ) {
-      const quote = (value: string) =>
-        process.platform === 'win32'
-          ? "'" + value.replaceAll("'", "''") + "'"
-          : "'" + value.replaceAll("'", "'\\''") + "'";
+      const quote = (value: string) => {
+        if (process.platform === 'win32') {
+          // cmd.exe argument quoting (double quotes). Matches quoteWin32Arg rules:
+          // reject CR/LF/NUL and embedded double quotes are not expected in these values.
+          const sanitized = value.replace(/[\0\r\n"]/g, '');
+          const trailingBackslashes = /\\*$/.exec(sanitized)?.[0].length ?? 0;
+          return `"${sanitized}${'\\'.repeat(trailingBackslashes)}"`;
+        }
+        return "'" + value.replaceAll("'", "'\\''") + "'";
+      };
       const parts = ['gitnexus', 'embeddings', 'sync', quote(metadata.repoPath || '.')];
       if (metadata.branch) parts.push('--branch', quote(metadata.branch));
       parts.push('--generation', metadata.graphGeneration.id);
