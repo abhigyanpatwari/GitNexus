@@ -704,6 +704,86 @@ export function applyPythonLexicalBindings(
       JSON.stringify(policyFor(env)),
     ),
   });
+  // Match writes by their lexical claim. A loop claim covers its target,
+  // whereas an assignment or named expression claims the entire expression.
+  type AwaitedResult = { call: Capture; iteration: boolean };
+  const awaitedByWrite = new Map<string, AwaitedResult | undefined>();
+  for (const match of matches) {
+    const call = match['@_awaited-call'];
+    if (!call) continue;
+    const assignment = match['@type-binding.constructor'];
+    const target = assignment ?? match['@type-binding.name'];
+    // An annotated write still takes over, but its annotation types the name.
+    const annotated = assignment && byRange.get(key(assignment.range))?.childForFieldName('type');
+    awaitedByWrite.set(
+      key(mapRange(target.range)),
+      annotated ? undefined : { call, iteration: !assignment },
+    );
+  }
+
+  const positional = new Map<NameClaim[], boolean>();
+  const hasAwaitedWrite = (writes: NameClaim[]): boolean => {
+    const cached = positional.get(writes);
+    if (cached !== undefined) return cached;
+    const found = writes.some((claim) => awaitedByWrite.has(key(claim.range)));
+    positional.set(writes, found);
+    return found;
+  };
+
+  // A plain copy or loop over a uniquely bound local consumes the same
+  // return. Do not project a view such as xs.values() as a direct loop.
+  const awaitedAlias = (match: CaptureMatch, owner: Environment): AwaitedResult | undefined => {
+    const rhs = match['@type-binding.type'];
+    const source = claimsNamed(owner, rhs.text);
+    if (source?.length !== 1 || !after(mapRange(rhs.range), source[0].range)) return;
+    const result = awaitedByWrite.get(key(source[0].range));
+    if (!result) return;
+    const parent = byRange.get(key(rhs.range))?.parent?.type;
+    if (parent === 'assignment' || parent === 'named_expression') return result;
+    if (parent === 'for_statement' && !result.iteration)
+      return { call: result.call, iteration: true };
+  };
+
+  const awaitedBinding = (
+    match: CaptureMatch,
+    node: SyntaxNode,
+    owner: Environment,
+    extra: Record<string, Capture>,
+  ): void => {
+    const lhs = match['@type-binding.name'];
+    const alias = match['@type-binding.alias'];
+    const anchor = match['@type-binding.constructor'] ?? match['@type-binding.annotation'] ?? alias;
+    if (!anchor) return;
+    const writes = claimsNamed(owner, lhs.text);
+    // Preserve the earlier binding through the RHS. Use the header range
+    // for a loop so the new target is already visible inside its body.
+    if (
+      writes &&
+      writes.length > 1 &&
+      !writes[0].hoisted &&
+      after(mapRange(anchor.range), writes[0].range) &&
+      hasAwaitedWrite(writes)
+    ) {
+      extra['@type-binding.resume'] = { ...anchor, name: '@type-binding.resume' };
+    }
+
+    let result: AwaitedResult | undefined;
+    if (match['@_awaited-call'])
+      result = awaitedByWrite.get(key(mapRange((alias ? lhs : anchor).range)));
+    else if (alias && writes?.length === 1 && !node.childForFieldName('type'))
+      result = awaitedAlias(match, owner);
+    if (!result) return;
+    extra['@call-result-assignment.call'] = {
+      ...result.call,
+      name: '@call-result-assignment.call',
+    };
+    extra['@call-result-assignment.lhs'] = { ...lhs, name: '@call-result-assignment.lhs' };
+    extra['@call-result-assignment.element'] = syntheticCapture(
+      '@call-result-assignment.element',
+      node,
+      result.iteration ? 'await-iteration' : 'await',
+    );
+  };
   const out = [...matches, ...patternFacts, ...deletionFacts]
     .filter((match) => {
       // Any function may have rebound a `global`-written module variable, so
@@ -795,6 +875,12 @@ export function applyPythonLexicalBindings(
       const typeName = match['@type-binding.name']?.text;
       if (declarationName) {
         const declarationEnv = env.node.id === node.id && env.parent ? env.parent : env;
+        // Only an async def declares the type produced by awaiting its call.
+        if (node.type === 'function_definition' && node.firstChild?.type === 'async') {
+          const returned = node.childForFieldName('return_type');
+          if (returned)
+            extra['@declaration.return-type'] = nodeToCapture('@declaration.return-type', returned);
+        }
         extra['@binding.scope'] = syntheticCapture(
           '@binding.scope',
           node,
@@ -809,11 +895,10 @@ export function applyPythonLexicalBindings(
         let owner = match['@type-binding.return'] && env.parent ? env.parent : env;
         if (node.type === 'named_expression')
           while (COMPREHENSIONS.has(owner.node.type) && owner.parent) owner = owner.parent;
-        extra['@binding.scope'] = syntheticCapture(
-          '@binding.scope',
-          node,
-          id(ownerFor(owner, typeName)),
-        );
+        const binding = ownerFor(owner, typeName);
+        extra['@binding.scope'] = syntheticCapture('@binding.scope', node, id(binding));
+        if (awaitedByWrite.size && binding === owner && binding.kind === 'Function')
+          awaitedBinding(match, node, binding, extra);
         // `-> Self` names the enclosing class when it is typing's PEP 673
         // `Self`, however spelled (`Self`, `typing.Self`, or an alias of
         // either); a project class named `Self` keeps its own identity. Bind

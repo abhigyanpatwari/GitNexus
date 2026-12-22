@@ -58,13 +58,13 @@ export const PYTHON_SCOPE_QUERY = `
 ;; matches BOTH patterns — has the annotation (stronger source) win over
 ;; the constructor-inferred guess via the scope-extractor's source-
 ;; strength tie-break in pass4CollectTypeBindings.
-;; \`await f()\` binds like \`f()\`: an \`async def\` is annotated with the type
-;; its awaited result has.
+;; Keep the inner call of an awaited expression so the provider can
+;; distinguish its result from an ordinary constructor binding.
 (assignment
   left: (identifier) @type-binding.name
   right: [
     (call function: (identifier) @type-binding.type)
-    (await (call function: (identifier) @type-binding.type))
+    (await (call function: (identifier) @type-binding.type) @_awaited-call)
   ]) @type-binding.constructor
 
 ;; Qualified constructor (\`u = models.User(...)\`). Captures the
@@ -75,7 +75,7 @@ export const PYTHON_SCOPE_QUERY = `
   left: (identifier) @type-binding.name
   right: [
     (call function: (attribute) @type-binding.type)
-    (await (call function: (attribute) @type-binding.type))
+    (await (call function: (attribute) @type-binding.type) @_awaited-call)
   ]) @type-binding.constructor
 
 ;; Walrus operator: \`(u := User(...))\`. Python 3.8+ named expression.
@@ -86,14 +86,14 @@ export const PYTHON_SCOPE_QUERY = `
   name: (identifier) @type-binding.name
   value: [
     (call function: (identifier) @type-binding.type)
-    (await (call function: (identifier) @type-binding.type))
+    (await (call function: (identifier) @type-binding.type) @_awaited-call)
   ]) @type-binding.constructor
 
 (named_expression
   name: (identifier) @type-binding.name
   value: [
     (call function: (attribute) @type-binding.type)
-    (await (call function: (attribute) @type-binding.type))
+    (await (call function: (attribute) @type-binding.type) @_awaited-call)
   ]) @type-binding.constructor
 
 ;; Match-case as-pattern: \`case User() as u:\` → \`u: User\`. The
@@ -125,7 +125,7 @@ export const PYTHON_SCOPE_QUERY = `
   right: (conditional_expression
     [
       (call function: (identifier) @type-binding.type) @call-result-assignment.call
-      (await (call function: (identifier) @type-binding.type) @call-result-assignment.call)
+      (await (call function: (identifier) @type-binding.type) @call-result-assignment.call @_awaited-call)
     ]
     (_)
     (none))) @type-binding.constructor
@@ -137,7 +137,7 @@ export const PYTHON_SCOPE_QUERY = `
     (_)
     [
       (call function: (identifier) @type-binding.type) @call-result-assignment.call
-      (await (call function: (identifier) @type-binding.type) @call-result-assignment.call)
+      (await (call function: (identifier) @type-binding.type) @call-result-assignment.call @_awaited-call)
     ])) @type-binding.constructor
 
 (assignment
@@ -145,7 +145,7 @@ export const PYTHON_SCOPE_QUERY = `
   right: (boolean_operator
     left: [
       (call function: (identifier) @type-binding.type) @call-result-assignment.call
-      (await (call function: (identifier) @type-binding.type) @call-result-assignment.call)
+      (await (call function: (identifier) @type-binding.type) @call-result-assignment.call @_awaited-call)
     ]
     operator: "or"
     right: (none))) @type-binding.constructor
@@ -158,7 +158,7 @@ export const PYTHON_SCOPE_QUERY = `
     operator: "or"
     right: [
       (call function: (identifier) @type-binding.type) @call-result-assignment.call
-      (await (call function: (identifier) @type-binding.type) @call-result-assignment.call)
+      (await (call function: (identifier) @type-binding.type) @call-result-assignment.call @_awaited-call)
     ])) @type-binding.constructor
 
 ;; For-loop iterable of an already-typed variable:
@@ -181,7 +181,7 @@ export const PYTHON_SCOPE_QUERY = `
   left: (identifier) @type-binding.name
   right: [
     (call function: (identifier) @type-binding.type)
-    (await (call function: (identifier) @type-binding.type))
+    (await (call function: (identifier) @type-binding.type) @_awaited-call)
   ]) @type-binding.alias
 
 ;; for (i, u) in enumerate(X) — paren-tuple, bind last element to X's

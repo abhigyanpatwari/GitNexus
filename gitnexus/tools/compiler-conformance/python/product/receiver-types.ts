@@ -210,16 +210,38 @@ describe('Python module-qualified factory result types (#3498)', () => {
 describe('Python awaited call results', () => {
   const result = useFixture('inline/awaited-call-results', {
     'models.py': `class User:
+    active: bool = True
+
     def save(self):
         return "User.save"
 
+    def copy(self):
+        return "User.copy"
+
 
 class Repo:
+    active: bool = True
+
     async def find(self) -> User:
         return User()
 
+    async def fetch(self) -> list[User]:
+        return [User()]
+
     def save(self):
         return "Repo.save"
+
+
+class Job:
+    def __init__(self, result):
+        self.result = result
+
+    def __await__(self):
+        yield from ()
+        return self.result
+
+    def copy(self):
+        return "Job.copy"
 
 
 async def load_user() -> User:
@@ -228,9 +250,36 @@ async def load_user() -> User:
 
 async def load_users() -> list[User]:
     return [User()]
+
+
+async def load_mapping() -> dict[Repo, User]:
+    return {Repo(): User()}
+
+
+async def load_reversed_mapping() -> dict[User, Repo]:
+    return {User(): Repo()}
+
+
+async def maybe_users() -> "list[User] | None":
+    return [User()]
+
+
+async def unique_users() -> set[User]:
+    return {User()}
+
+
+async def user_tuple() -> tuple[User, ...]:
+    return (User(),)
+
+
+async def mixed_tuple() -> tuple[User, list[User]]:
+    return User(), []
 `,
     'app.py': `import models
-from models import Repo, load_user, load_users
+from models import (
+    Job, Repo, User, load_mapping, load_reversed_mapping, load_user,
+    load_users, mixed_tuple, unique_users, user_tuple,
+)
 
 
 async def assigned():
@@ -276,29 +325,157 @@ async def looped():
 async def rebound_parameter(user: Repo):
     user = await load_user()
     return user.save()
+
+
+async def rebound_local():
+    item = Repo()
+    item.save()
+    item = await load_user()
+    item.save()
+
+
+async def mapping_keys():
+    for key in await load_mapping():
+        key.save()
+
+
+async def reversed_mapping_keys():
+    for key in await load_reversed_mapping():
+        key.save()
+
+
+async def whole_list(repo: Repo):
+    users = await repo.fetch()
+    return users.copy()
+
+
+async def indexed_list(repo: Repo):
+    users = await repo.fetch()
+    return users[0].copy()
+
+
+async def iterate_list(repo: Repo):
+    users = await repo.fetch()
+    for user in users:
+        user.save()
+
+
+async def awaited_class():
+    result = await Job([])
+    return result.copy()
+
+
+async def ordinary_class():
+    job = Job([])
+    return job.copy()
+
+
+async def typed_await():
+    result: User = await Job(User())
+    return result.copy()
+
+
+async def aliased_list():
+    users = await models.maybe_users()
+    alias = users
+    alias.copy()
+    return alias[0].copy()
+
+
+async def aliased_job():
+    result = await models.Job([])
+    alias = result
+    return alias.copy()
+
+
+async def aliased_element():
+    for user in await unique_users():
+        alias = user
+        alias.save()
+
+
+async def assigned_mapping():
+    mapping = await load_mapping()
+    for key in mapping:
+        key.save()
+
+
+async def read_properties():
+    item = Repo()
+    before = item.active
+    item = await load_user()
+    return before, item.active
+
+
+async def after_unknown_await():
+    item = await Job([])
+    item.copy()
+    item = Repo()
+    item.save()
+
+
+async def iterate_tuple():
+    for user in await user_tuple():
+        user.save()
+
+
+async def iterate_mixed_tuple():
+    for item in await mixed_tuple():
+        if isinstance(item, list):
+            return item.copy()
 `,
   });
 
-  for (const source of [
-    'assigned',
-    'assigned_method',
-    'assigned_module_function',
-    'walrus',
-    'walrus_method',
-    'nullable',
-    'nullable_or',
-    'looped',
-    'rebound_parameter',
+  for (const [source, method, owners] of [
+    ['assigned', 'save', ['User']],
+    ['assigned_method', 'save', ['User']],
+    ['assigned_module_function', 'save', ['User']],
+    ['walrus', 'save', ['User']],
+    ['walrus_method', 'save', ['User']],
+    ['nullable', 'save', ['User']],
+    ['nullable_or', 'save', ['User']],
+    ['looped', 'save', ['User']],
+    ['rebound_parameter', 'save', ['User']],
+    ['rebound_local', 'save', ['Repo', 'User']],
+    ['mapping_keys', 'save', ['Repo']],
+    ['reversed_mapping_keys', 'save', ['User']],
+    ['whole_list', 'copy', []],
+    ['indexed_list', 'copy', ['User']],
+    ['iterate_list', 'save', ['User']],
+    ['awaited_class', 'copy', []],
+    ['ordinary_class', 'copy', ['Job']],
+    ['typed_await', 'copy', ['User']],
+    ['aliased_list', 'copy', ['User']],
+    ['aliased_job', 'copy', []],
+    ['aliased_element', 'save', ['User']],
+    ['assigned_mapping', 'save', ['Repo']],
+    ['after_unknown_await', 'copy', []],
+    ['after_unknown_await', 'save', ['Repo']],
+    ['iterate_tuple', 'save', ['User']],
+    ['iterate_mixed_tuple', 'copy', []],
   ] as const) {
-    it(`resolves save called from ${source} to User.save`, () => {
+    it(`checks the exact ${method} targets in ${source}`, () => {
       assert.deepEqual(
-        getRelationships(result(), 'CALLS')
-          .filter((edge) => edge.source === source && edge.target === 'save')
-          .map((edge) => edge.rel.targetId),
-        ['Method:models.py:User.save#0'],
+        ordered(
+          getRelationships(result(), 'CALLS')
+            .filter((edge) => edge.source === source && edge.target === method)
+            .map((edge) => edge.rel.targetId),
+        ),
+        owners.map((owner) => `Method:models.py:${owner}.${method}#0`),
       );
     });
   }
+
+  it('preserves property reads on both sides of an awaited reassignment', () => {
+    assert.deepEqual(
+      ordered(
+        getRelationships(result(), 'ACCESSES')
+          .filter((edge) => edge.source === 'read_properties' && edge.target === 'active')
+          .map((edge) => edge.rel.targetId),
+      ),
+      ['Property:models.py:Repo.active', 'Property:models.py:User.active'],
+    );
+  });
 });
 
 // A dotted import binds the parent package. A qualified return annotation in
