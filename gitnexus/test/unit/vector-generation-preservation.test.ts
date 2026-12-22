@@ -356,6 +356,8 @@ describe('deferredFailure', () => {
       expect(msg).toContain('Deferred embedding attempt failed. Run:');
       expect(msg).toContain('--generation ' + generation);
       expect(msg).toContain('embeddings sync');
+      const quote = process.platform === 'win32' ? "''" : "'\\''";
+      expect(msg).toContain(`'/tmp/repo${quote}s' --branch 'feat/x${quote}y'`);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
