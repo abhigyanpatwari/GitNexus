@@ -422,6 +422,39 @@ The list defaults to empty. Aliases match by name across the group for `get`, `p
 `patch` and `delete` calls with a string or template literal. Choose names that are specific
 to HTTP clients to avoid counting unrelated calls. Built-in client detection still applies.
 
+Socket.IO detection is opt-in. In the group's `group.yaml`, map the JavaScript or TypeScript
+server source file (group member path + repo-relative file) to its public origin:
+
+```yaml
+detect:
+  socketio: true
+socketio_servers:
+  relay/src/server.ts: https://events.example
+```
+
+Run `gitnexus group sync <name>`. Incoming events link Python, JavaScript and TypeScript client emits to
+server-side socket listeners. Outgoing events link server broadcasts to JavaScript and TypeScript
+client listeners, including registrations in React effects. Each exact match
+uses the event name, direction, server origin and namespace. Group impact uses
+the indexed file UID for each endpoint.
+
+This detector supports literal event names, a single raw Socket.IO `Server`
+per configured server file (`new Server()`, `new Server(portLiteral)` or
+`new Server(httpServer)` with a stable Node HTTP(S) `createServer` binding),
+inline connection handlers, and the default namespace or literal `server.of('/jobs')`.
+The client origin comes from a literal Python `client.connect(...)` or TypeScript
+`io('https://events.example/jobs')`. An inline options object containing recognized
+options such as `{ reconnection: true }` also preserves this match. An unknown
+options object or a spread may change the transport path and leaves the contract
+unmatched. Ambiguous origins also leave the client contract
+unmatched. JavaScript and TypeScript support named and default client imports
+and treat `emitWithAck` as a send. Room sends via `.to(...)` and
+`socket.broadcast.emit` identify possible recipients within the namespace.
+The detector cannot establish room membership or actual delivery. It skips
+`connect`, `disconnect` and catch-all `onAny` handlers, which have no specific
+application event to match. Custom transport paths and NestJS decorators
+remain unsupported.
+
 GraphQL contract matching is opt-in in the group's `group.yaml`:
 
 ```yaml

@@ -38,6 +38,7 @@ import { GrpcExtractor } from './extractors/grpc-extractor.js';
 import { ThriftExtractor } from './extractors/thrift-extractor.js';
 import { DubboExtractor } from './extractors/dubbo-extractor.js';
 import { TopicExtractor } from './extractors/topic-extractor.js';
+import { SocketIOExtractor } from './extractors/socketio-extractor.js';
 import { IncludeExtractor } from './extractors/include-extractor.js';
 import { ManifestExtractor } from './extractors/manifest-extractor.js';
 import { discoverWorkspaceLinks } from './extractors/workspace-extractor.js';
@@ -191,7 +192,7 @@ function defaultResolveHandle(allEntries: RegistryEntry[]) {
 }
 
 async function extractMemberContracts(
-  extractors: readonly ContractExtractor[],
+  extractors: readonly Pick<ContractExtractor, 'extract'>[],
   executor: CypherExecutor,
   handle: RepoHandle,
   groupPath: string,
@@ -386,14 +387,16 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
         return handles.flatMap((handle) => (handle ? [handle.repoPath] : []));
       });
       const topicEx = new TopicExtractor();
+      const socketioEx = new SocketIOExtractor(config.socketio_servers);
       const includeEx = new IncludeExtractor();
-      const candidates: [boolean | undefined, ContractExtractor][] = [
+      const candidates: [boolean | undefined, Pick<ContractExtractor, 'extract'>][] = [
         [config.detect.http, httpEx],
         [config.detect.graphql === true, graphqlEx],
         [config.detect.grpc, grpcEx],
         [config.detect.thrift, thriftEx],
         [config.detect.dubbo === true, dubboEx],
         [config.detect.topics, topicEx],
+        [config.detect.socketio === true, socketioEx],
         [config.detect.includes, includeEx],
       ];
       const extractors = candidates
