@@ -733,6 +733,55 @@
       }
     ]
   },
+  "inline/awaited-call-results": {
+    "driver": "inline-awaited-call-results.py",
+    "sites": 64,
+    "edges": 64,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "72:11",
+        "end": "72:23",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "88:11",
+        "end": "88:24",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "104:4",
+        "end": "104:16",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "111:11",
+        "end": "111:23",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "135:4",
+        "end": "135:15",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "147:11",
+        "end": "147:33",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "148:19",
+        "end": "148:30",
+        "status": "external"
+      }
+    ]
+  },
   "inline/bare-class-call": {
     "driver": "inline-bare-class-call.py",
     "sites": 14,
