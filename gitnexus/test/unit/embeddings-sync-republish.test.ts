@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, it } from 'vitest';
 import { republishSharedGraph } from '../../src/cli/embeddings-sync.js';
 
 describe('republishSharedGraph', () => {

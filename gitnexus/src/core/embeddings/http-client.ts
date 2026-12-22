@@ -11,7 +11,6 @@
  * via `AbortSignal.timeout` on the underlying fetch.
  */
 
-import { inspect } from 'node:util';
 import { chunk } from '../../lib/utils.js';
 import { parseTruthyEnv } from '../ingestion/utils/env.js';
 import {
