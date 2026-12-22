@@ -127,6 +127,7 @@ function factoryInitializer(decl: Node, stable: StableBinding) {
 }
 
 type Factories = ReturnType<typeof importedFactories>;
+type FactoryCall = NonNullable<ReturnType<typeof factoryInitializer>>;
 
 /** `const web = http.createServer()` */
 function moduleHttpServer(decl: Node, stable: StableBinding, factories: Factories) {
@@ -145,29 +146,48 @@ function hasDefaultPath(args: Node[], httpServers: Set<string>, stable: StableBi
   return !args[0] || args[0].type === 'number' || httpServers.has(stable(args[0]) ?? '');
 }
 
+interface SocketInstances {
+  clients: Map<string, URL | undefined>;
+  servers: Set<string>;
+  httpServers: Set<string>;
+  serverCount: number;
+}
+
+function recordInstance(
+  { value, args, id }: FactoryCall,
+  kind: FactoryKind | undefined,
+  found: SocketInstances,
+  stable: StableBinding,
+  origin?: string,
+) {
+  if (value.type === 'new_expression') {
+    if (kind !== 'server') return;
+    found.serverCount++;
+    if (id && origin && hasDefaultPath(args, found.httpServers, stable)) found.servers.add(id);
+    return;
+  }
+  if (!id) return;
+  if (kind === 'httpFactory') found.httpServers.add(id);
+  if (kind === 'client') found.clients.set(id, clientUrl(args));
+}
+
 function socketInstances(root: Node, stable: StableBinding, factories: Factories, origin?: string) {
-  const clients = new Map<string, URL | undefined>();
-  const servers = new Set<string>();
-  const httpServers = new Set<string>();
-  let serverCount = 0;
+  const found: SocketInstances = {
+    clients: new Map(),
+    servers: new Set(),
+    httpServers: new Set(),
+    serverCount: 0,
+  };
   for (const decl of root.descendantsOfType('variable_declarator')) {
     const httpServer = moduleHttpServer(decl, stable, factories);
-    if (httpServer) httpServers.add(httpServer);
+    if (httpServer) found.httpServers.add(httpServer);
     const instance = factoryInitializer(decl, stable);
-    if (!instance) continue;
-    const { value, factoryId, args, id } = instance;
-    const kind = factories.get(factoryId);
-    if (kind === 'server' && value.type === 'new_expression') {
-      serverCount++;
-      if (id && origin && hasDefaultPath(args, httpServers, stable)) servers.add(id);
-    }
-    if (!id || value.type !== 'call_expression') continue;
-    if (kind === 'httpFactory') httpServers.add(id);
-    if (kind === 'client') clients.set(id, clientUrl(args));
+    if (instance)
+      recordInstance(instance, factories.get(instance.factoryId), found, stable, origin);
   }
   // The configuration identifies a server file. Multiple instances in it are ambiguous.
-  if (serverCount !== 1) servers.clear();
-  return { clients, servers };
+  if (found.serverCount !== 1) found.servers.clear();
+  return { clients: found.clients, servers: found.servers };
 }
 
 function serverNamespace(
