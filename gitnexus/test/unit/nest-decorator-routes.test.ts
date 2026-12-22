@@ -32,7 +32,7 @@ const urls = (source: string) => format(extract(source));
 const jsUrls = (source: string) => format(extractJs(source));
 
 describe('NestJS decorator routes', () => {
-  it.each([extract, extractJs])('enumerates array indices before other prototype keys', (read) => {
+  it.each([extract, extractJs])('lists array indices before other prototype keys (%#)', (read) => {
     const names = ['10', '09', '4294967295', '2', '4294967294', '__proto__', '0'];
     const members = names.map((name) => `@Get('${name}') '${name}'() {}`).join('\n');
     const expected = ['0', '2', '10', '4294967294', '09', '4294967295', '__proto__'];

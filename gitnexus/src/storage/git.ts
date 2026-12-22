@@ -128,7 +128,7 @@ const listHiddenIndexPaths = (repoPath: string): string[] => {
  * Only absolute PATH entries are independent of the subprocess working
  * directory. Callers must fail closed when no executable is found.
  */
-const gitExecutableAbsolute = (): string | null => {
+export const gitExecutableAbsolute = (): string | null => {
   const name = process.platform === 'win32' ? 'git.exe' : 'git';
   for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
     const dir = entry.replace(/^"(.*)"$/, '$1');

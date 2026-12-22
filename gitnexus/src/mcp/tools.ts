@@ -123,7 +123,11 @@ const MUTATING_REPO_OMISSION =
 
 /** Always-on identity+freshness field on query/context/impact/cypher object results (#3291). */
 const HOT_READ_STALENESS_NOTE =
-  "Object results include `staleness` even when current. Read `branch`/`lastCommit` for the index and `status` for freshness. Re-analyze only for `behind` or `diverged`; `current` is this clone's HEAD, not necessarily the default branch, and `unknown` is unmeasurable, not stale. Raw-array cypher, error envelopes, and `@group` calls omit it.";
+  "Object results include `staleness` even when current. Read `branch`/`lastCommit` for the index and `status` for freshness. Re-analyze only for `behind` or `diverged`; `current` is this clone's HEAD, not necessarily the default branch, and `unknown` is unmeasurable, not stale. Raw-array cypher and error envelopes omit it.";
+
+/** Keep optional routing instructions last so restricted listings can omit the whole section. */
+export const GROUP_HELP_SECTION = '\n\nGroup routing\n';
+const GROUP_READ_SECTION = `${GROUP_HELP_SECTION}Group results omit staleness. `;
 
 const RENAME_PROPERTIES: ToolDefinition['inputSchema']['properties'] = {
   symbol_name: { type: 'string', description: 'Current symbol name to rename' },
@@ -174,9 +178,7 @@ The single-repo envelope groups hits by process.
 
 Arrays of 1-${QUERY_MAX_REPOSITORIES} repos deduplicate checkout aliases. Even one returns repos, processes, process_symbols, definitions, per_repo and partial. Join processes[].id to process_symbols[].process_id and also match canonical _repo, including chains. Pass repo: "<row._repo>" to context. The process limit and 20-definition cap are global. Check per_repo for errors, warnings, timing, retention and staleness. partial flags failures or degradation.
 
-"@<group>" merges members by reciprocal rank and does not include process_symbols. results[].symbol_count counts member attachments after slicing. Note that when service is set, it counts only attaches under that prefix. For symbol rows query again with repo "@<group>/<memberPath>" using results[]._repo or group.yaml.
-
-${HOT_READ_STALENESS_NOTE}`,
+${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" merges members by reciprocal rank and does not include process_symbols. results[].symbol_count counts member attachments after slicing. Note that when service is set, it counts only attaches under that prefix. For symbol rows query again with repo "@<group>/<memberPath>" using results[]._repo or group.yaml.`,
     annotations: QUERY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -311,9 +313,9 @@ With epistemic "lower-bound", incoming can miss callers. Check boundaries and ca
 - undecidedSatisfaction flags interface/type pairs lacking IMPLEMENTS. Check dependencies.
 - callableValueReferences counts symbols holding a callable via USES without modeled invocation. Follow registrations and readers. Providers may miss callbacks. Synthesized dispatch excludes the whole symbol, hiding mixed registrations. Callbacks may escape even at zero. Failed probes also give zero with lower-bound.
 
-Re-analyze older indexes before trusting coverage. "@<group>" aggregates members. Append /<groupRepoPath> from group.yaml for one. service filters group members by case-sensitive path prefix. Nonmatching members return empty results.
+Re-analyze older indexes before trusting coverage.
 
-${HOT_READ_STALENESS_NOTE}`,
+${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" aggregates members. Append /<groupRepoPath> from group.yaml for one. service filters group members by case-sensitive path prefix. Nonmatching members return empty results.`,
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -478,24 +480,22 @@ Ambiguous symbol_name returns context()'s ranked candidates and totalCandidates 
 Default callgraph follows CALLS/IMPORTS/EXTENDS/IMPLEMENTS. Add HAS_METHOD/HAS_PROPERTY for members and ACCESSES for field use. CALLS based only on a unique name (global-name-fallback) are excluded. staticGated:true marks compile-time unreachable edges. Its absence proves nothing. Routes are callgraph-only. Neither flag nor routes filter risk.
 
 Always warn on HIGH/CRITICAL risk. Upstream direct thresholds are 5 MEDIUM, 15 HIGH and 200 CRITICAL. Zero upstream callers means UNKNOWN. Read riskNote and corroborate by text search. Empty downstream results describe callees only.
-- riskSharedAxes compares direct reach plus downstream totals and the group cross-repo crossing overlay. Never substitute it for \`risk\`.
+- riskSharedAxes compares direct reach and downstream totals. Never substitute it for \`risk\`.
 - File targets omit process/community axes. Graph-RAG expands Files. Check riskScale.{comparableAcrossKinds,unusedAxes} for skipped or failed axes, IMPACT_MAX_CHUNKS=0 or enrichment that sampled a subset of impacted symbols. With incomplete counts, known HIGH/CRITICAL warnings survive, otherwise risk is UNKNOWN.
 
-Treat epistemic "lower-bound" counts as floors. Read boundaries and causes. Ambiguous/group results may omit these fields. graph_integrity checks source sites at ingestion only. "unverified" leaves distinctness uncertain.
+Treat epistemic "lower-bound" counts as floors. Read boundaries and causes. Ambiguous results may omit these fields. graph_integrity checks source sites at ingestion only. "unverified" leaves distinctness uncertain.
 - Check scopeExtractionFiles and overloadResolution. Missing or capped overload receipts can imply lower-bound even at zero. Run analyze --force on outdated indexes.
 - Verify receiverTyping and competingBindings by text before deletion or rename. Use includeTests for test sites.
 - externalBoundary can coexist with "exact". dispatchBoundary counts DI/interface symbols and can miss proxies. For undecidedSatisfaction check dependencies.
 - callableValueReferences counts symbols registering callables via USES without modeled invocation. Follow registrations and readers. Zero can hide callbacks, mixed dispatch or failed probes.
 
-mode:"pdg" needs analyze --pdg and excludes crossDepth/@group. Use a 1-based line for a statement-anchored slice or omit for the whole symbol. relationTypes/minConfidence filter inter-symbol reach. Version 3 returns risk:"UNKNOWN" and resolved target metadata. Read affectedStatements, interproceduralByDepth/pdgInterprocedural, byDepth and diagnostics. Degraded or missing layers require remediation even with empty results. truncatedByReasons lists all bounds, truncatedBy one.
+mode:"pdg" needs analyze --pdg. Use a 1-based line for a statement-anchored slice or omit for the whole symbol. relationTypes/minConfidence filter inter-symbol reach. Version 3 returns risk:"UNKNOWN" and resolved target metadata. Read affectedStatements, interproceduralByDepth/pdgInterprocedural, byDepth and diagnostics. Degraded or missing layers require remediation even with empty results. truncatedByReasons lists all bounds, truncatedBy one.
 For pdgEvidence.ascent, first check callSummaryLayerPresent. If false re-analyze --pdg before interpreting returnFlowFound. referencesScanned counts distinct callees. Check examinedComplete, undecodableSummaryCount and incompleteReasons for truncated traversal or missing/capped callee IDs.
 
-"@<group>" starts at the first lexicographic group.yaml member. Append /<memberPath> to choose one. service filters paths case-sensitively. Up to 50 strongest crossings follow the local walk. fanout_status:"not_attempted" marks a boundary without a far symbol. Empty results there prove nothing. Check top-level risk and truncatedRepos. With riskEpistemic:"lower-bound", risk is a floor. truncated:true does NOT always mean fan-out ran out. Check truncationReason even at zero crossings.
+${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" starts at the first lexicographic group.yaml member. Append /<memberPath> to choose one. service filters paths case-sensitively. Up to 50 strongest crossings follow the local walk. fanout_status:"not_attempted" marks a boundary without a far symbol. Empty results there prove nothing. Group calls exclude mode:"pdg" and may omit epistemic fields. riskSharedAxes includes the cross-repo crossing overlay. Check top-level risk and truncatedRepos. With riskEpistemic:"lower-bound", risk is a floor. truncated:true does NOT always mean fan-out ran out. Check truncationReason even at zero crossings.
 - 'timeout'/'partial' — retry or raise timeoutMs.
 - 'incomplete-sync' — missing/unreadable members require group_sync.
-- 'suppressed-stage' — re-sync without --exact-only / exactOnly.
-
-${HOT_READ_STALENESS_NOTE}`,
+- 'suppressed-stage' — re-sync without --exact-only / exactOnly.`,
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -856,9 +856,7 @@ Check registryOutcome before using the registry.
     name: 'trace',
     description: `Find the shortest directed path via CALLS and HAS_METHOD (class to member). Returns ordered file and line locations with matching edge types and confidence in edges[]. For single-repo no_path, furthest is the last discovered node or null. If truncated, check suggestion for maxDepth or a traversal cap because a path may still exist. Otherwise the search exhausted reachable indexed nodes under these settings.
 
-Ambiguous names return role (from or to), ranked candidates, totalCandidates and candidatesTruncated for a partial list. Retry with from_uid or to_uid.
-
-Cross-repo (experimental) uses repo="@groupName" and allows one ContractLink crossing. Hops include repo. CONTRACT_LINK marks the boundary. crossings[] reports matchType and confidence. Check notes[] for degraded results. With pdg:true, boundary segments include intra-procedural REACHING_DEF data when indexed with --pdg. Otherwise expect call-level hops and a note.
+Ambiguous names return role (from or to), ranked candidates, totalCandidates and candidatesTruncated for a partial list. Retry with from_uid or to_uid.${GROUP_HELP_SECTION}Cross-repo (experimental) uses repo="@groupName" and allows one ContractLink crossing. Hops include repo. CONTRACT_LINK marks the boundary. crossings[] reports matchType and confidence. Check notes[] for degraded results. With pdg:true, boundary segments include intra-procedural REACHING_DEF data when indexed with --pdg. Otherwise expect call-level hops and a note.
 
 For an outgoing HTTP call, omit to, to_uid and to_file to reach the provider route and file, including anonymous handlers.`,
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
@@ -874,8 +872,7 @@ For an outgoing HTTP call, omit to, to_uid and to_file to reach the provider rou
         from_file: { type: 'string', description: 'Source file path hint for disambiguation' },
         to: {
           type: 'string',
-          description:
-            "Target symbol name. Omit (with to_uid/to_file) on an @group trace to trace 'from' to its HTTP destination.",
+          description: 'Target symbol name.',
         },
         to_uid: { type: 'string', description: 'Target symbol UID (zero-ambiguity)' },
         to_file: { type: 'string', description: 'Target file path hint for disambiguation' },
