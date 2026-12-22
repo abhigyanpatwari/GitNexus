@@ -424,7 +424,8 @@ function resourceActionKey(key: SyntaxNode): number | string | null {
   if (value === null) return null;
   if (!numeric && !/^(0|-?[1-9]\d*)$/.test(value)) return value;
   // Number reads PHP's 0x, 0b and 0o prefixes. A bare leading zero is octal only in PHP.
-  const index = /^-?0\d/.test(value) ? NaN : Number(value);
+  if (/^-?0\d/.test(value)) return null;
+  const index = Number(value);
   return Number.isSafeInteger(index) ? index : null;
 }
 
