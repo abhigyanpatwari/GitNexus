@@ -1085,6 +1085,28 @@ fun call(value: lib.\`Foo Bar\`): Int = pick(value)
   );
 }, 120_000);
 
+it('keeps a qualified class argument when the annotation contains a comment', async () => {
+  await assertCachedCalls(
+    {
+      'lib/Types.kt': `package lib
+class Foo
+class Other
+fun pick(value: Foo): Int = 1
+fun pick(value: Other): Int = 2
+`,
+      'app/Call.kt': `package app
+import lib.pick
+fun commented(value: lib./*comment*/ Foo): Int = pick(value)
+fun spaced(value: lib./*comment*/ \`Foo\`): Int = pick(value)
+`,
+    },
+    [
+      'Function:app/Call.kt:commented#1~lib -> Function:lib/Types.kt:pick#1~Foo',
+      'Function:app/Call.kt:spaced#1~lib -> Function:lib/Types.kt:pick#1~Foo',
+    ],
+  );
+}, 120_000);
+
 it('does not bind a nested class to a same-spelled parameter when Int is shadowed', async () => {
   await assertCachedCalls(
     {

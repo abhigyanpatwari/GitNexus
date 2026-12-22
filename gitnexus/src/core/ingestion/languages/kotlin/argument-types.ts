@@ -16,6 +16,7 @@
 
 import type { Range } from 'gitnexus-shared';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
 import { simpleValue } from './index-values.js';
 import { qualifiedKotlinInt } from './identifiers.js';
 import { kotlinNominalType } from './nullable-heritage.js';
@@ -269,9 +270,11 @@ function variableTypeSpelling(typeNode: SyntaxNode | undefined): string {
   }
   if (typeNode?.type !== 'user_type') return '';
   if (typeNode.namedChildCount !== 1) {
-    const qualified = qualifiedKotlinInt(typeNode.text);
+    // Comments are trivia too. `withoutTypeComments` leaves backtick spans intact.
+    const spelling = withoutTypeComments(typeNode.text);
+    const qualified = qualifiedKotlinInt(spelling);
     if (qualified) return qualified;
-    const nominal = kotlinNominalType(typeTextWithoutTrivia(typeNode.text));
+    const nominal = kotlinNominalType(typeTextWithoutTrivia(spelling));
     return nominal && !nominal.includes('<') ? nominal : '';
   }
   const name = typeNode.namedChild(0);
