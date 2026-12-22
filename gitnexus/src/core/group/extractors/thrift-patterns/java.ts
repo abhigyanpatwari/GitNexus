@@ -278,10 +278,7 @@ function simpleImportName(qualifiedName: string): string {
   return lastDot === -1 ? qualifiedName : qualifiedName.slice(lastDot + 1).trimStart();
 }
 
-/** One name's bindings by scope node, so a call reads only the scopes around it. */
-type ScopeBindings = Map<number, VariableBinding[]>;
-
-function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, ScopeBindings> {
+function collectExplicitImports(tree: Parser.Tree): ReadonlyMap<string, string> {
   const imports = new Map<string, string>();
   for (const node of tree.rootNode.namedChildren) {
     if (node.type !== 'import_declaration') continue;
@@ -290,7 +287,14 @@ function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, ScopeBi
     const qualifiedName = name.text;
     imports.set(simpleImportName(qualifiedName), qualifiedName);
   }
+  return imports;
+}
 
+/** One name's bindings by scope node, so a call reads only the scopes around it. */
+type ScopeBindings = Map<number, VariableBinding[]>;
+
+function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, ScopeBindings> {
+  const imports = collectExplicitImports(tree);
   const bindings = new Map<string, ScopeBindings>();
   for (const match of runCompiledPatterns(VARIABLE_PATTERNS, tree)) {
     const { declaration, type: typeNode, var: varNode } = match.captures;
