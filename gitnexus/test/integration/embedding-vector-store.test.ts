@@ -1,1 +1,2516 @@
-{"commandId":"cmd_dvovgc8efqux","cwd":".","exitCode":0,"finishedAt":"2026-12-22T11:06:19.274Z","launcherFailed":false,"noticedMs":1,"oomKilled":false,"signal":null,"startMs":1,"startedAt":"2026-12-22T11:06:19.255Z","stderr":"","stderrTruncated":false,"stdout":"import path from 'node:path';\nimport fs from 'node:fs/promises';\nimport lbug from '@ladybugdb/core';\nimport { afterEach, describe, expect, it, vi } from 'vitest';\nimport {\n  VectorStore,\n  type VectorNodeReceipt,\n  type VectorStoreOptions,\n} from '../../src/core/lbug/vector-store.js';\nimport { resolveAnalysisResourceBudget } from '../../src/core/analysis-resource-budget.js';\nimport { openLbugConnection, closeLbugConnection } from '../../src/core/lbug/lbug-config.js';\nimport { createTempDir, type TestDBHandle } from '../helpers/test-db.js';\nimport { EmbeddingGraphSource } from '../../src/core/lbug/embedding-source.js';\nimport { runEmbeddingJob } from '../../src/core/embeddings/embedding-job-runner.js';\nimport {\n  createEmbeddingWorkManifest,\n  loadEmbeddingWorkManifest,\n} from '../../src/core/embeddings/embedding-work-manifest.js';\nimport { EmbeddingJobJournal } from '../../src/storage/embedding-job-journal.js';\nimport { HttpEmbeddingError } from '../../src/core/embeddings/http-client.js';\nimport type { EmbeddableNode } from '../../src/core/embeddings/types.js';\nimport { iterateEmbeddingInputs } from '../../src/core/embeddings/embedding-inputs.js';\nimport { resolveEmbeddingConfig } from '../../src/core/embeddings/config.js';\nimport { createHash, randomUUID } from 'node:crypto';\nimport { searchVectorGeneration } from '../../src/core/embeddings/vector-generation-search.js';\nimport * as readerPool from '../../src/core/lbug/pool-adapter.js';\nimport type { RepoMeta } from '../../src/storage/repo-meta.js';\nimport { saveMeta, loadMeta } from '../../src/storage/repo-manager.js';\nimport { publishVectorGeneration } from '../../src/core/embeddings/vector-publication.js';\nimport {\n  prepareAnalysisPublication,\n  publishPreparedAnalysis,\n} from '../../src/core/analysis-publication.js';\nimport { ExtensionManager } from '../../src/core/lbug/extension-loader.js';\nimport { execFile } from 'node:child_process';\nimport { promisify } from 'node:util';\nimport { fileURLToPath } from 'node:url';\nimport { CircuitOpenError } from 'gitnexus-shared';\n\nlet temporary: TestDBHandle | undefined;\nlet store: VectorStore;\nconst chunk = (chunkIndex: number) => ({\n  chunkIndex,\n  startLine: 1,\n  endLine: 2,\n  embedding: [0.1, 0.2, 0.3, 0.4],\n});\n/** A reuse source whose unit lookup answers each node independently. */\nconst reuseEach = (receipt: (nodeId: string, contentHash: string) => VectorNodeReceipt | null) => ({\n  async reusableNodes(requests: ReadonlyArray<{ nodeId: string; contentHash: string }>) {\n    const found = new Map<string, VectorNodeReceipt>();\n    for (const { nodeId, contentHash } of requests) {\n      const match = receipt(nodeId, contentHash);\n      if (match) found.set(nodeId, match);\n    }\n    return found;\n  },\n});\nasync function setup() {\n  temporary = await createTempDir();\n  vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'never');\n  const options: VectorStoreOptions = {\n    directory: temporary.dbPath,\n    identity: 'a'.repeat(64),\n    dimensions: 4,\n    bufferPoolBytes: 64 * 1024 * 1024,\n    threads: 1,\n    batchBytes: 64 * 1024,\n    mode: 'create',\n  };\n  store = await VectorStore.open(options);\n  return options;\n}\nafterEach(async () => {\n  vi.restoreAllMocks();\n  await store?.close();\n  store = undefined;\n  await temporary?.cleanup();\n  temporary = undefined;\n  vi.unstubAllEnvs();\n});\n\nasync function runnerFixture(\n  count: number,\n  content = 'const value = \"漢😀\";',\n  nodeLabel: EmbeddableNode['label'] = 'Const',\n) {\n  const options = await setup();\n  const node = (id: string): EmbeddableNode => ({\n    id,\n    name: id.split(':').at(-1),\n    label: nodeLabel,\n    filePath: 'source.ts',\n    content,\n    startLine: 1,\n    endLine: 1,\n  });\n  const fetch = vi.fn(async (_label: string, ids: readonly string[]) => ids.map(node));\n  const source = {\n    async *scan(label: string) {\n      if (label !== nodeLabel) return;\n      for (let i = 0; i < count; i++)\n        yield {\n          id: `${nodeLabel}:source.ts:n${String(i).padStart(5, '0')}`,\n          contentBytes: Buffer.byteLength(content),\n          metadataBytes: 1024,\n        };\n    },\n    fetch,\n  };\n  const manifest = await createEmbeddingWorkManifest(options.directory, 'source', source);\n  let journal = await EmbeddingJobJournal.create(options.directory, options.identity, manifest);\n  const initializeProvider = vi.fn(async () => {});\n  const provider = vi.fn(async (texts: string[]) =>\n    texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4])),\n  );\n  const run = (extra = {}) =>\n    runEmbeddingJob({\n      directory: options.directory,\n      manifest,\n      source,\n      journal,\n      store,\n      queueBytes: 32 * 1024 * 1024,\n      config: { subBatchSize: 8, maxInputChars: 1024 },\n      provider,\n      initializeProvider,\n      ...extra,\n    });\n  const reopen = async (recover = false) => {\n    await store.close();\n    store = await VectorStore.open({ ...options, mode: 'resume' });\n    const selection = await loadEmbeddingWorkManifest(options.directory, 'source');\n    journal = await (recover ? EmbeddingJobJournal.recover : EmbeddingJobJournal.open).call(\n      EmbeddingJobJournal,\n      options.directory,\n      options.identity,\n      selection,\n    );\n  };\n  return {\n    options,\n    source,\n    manifest,\n    get journal() {\n      return journal;\n    },\n    initializeProvider,\n    provider,\n    run,\n    reopen,\n  };\n}\n\ndescribe('rebased pending vector inputs', () => {\n  it('reuses matching groups in place, relocates lines, recomputes changed inputs and prunes deleted nodes', async () => {\n    const f = await runnerFixture(2);\n    const { contentHashForNode } = await import('../../src/core/embeddings/embedding-pipeline.js');\n    const { resolveEmbeddingConfig } = await import('../../src/core/embeddings/config.js');\n    const ids = ['Const:source.ts:n00000', 'Const:source.ts:n00001', 'Const:source.ts:deleted'];\n    const nodes = await f.source.fetch('Const', ids);\n    const hash = contentHashForNode(\n      nodes[0],\n      resolveEmbeddingConfig({ subBatchSize: 8, maxInputChars: 1024 }),\n    );\n    for (const [i, id] of ids.entries()) {\n      const inputHash = i === 0 ? hash : 'previous-input';\n      await store.beginNodes([\n        { nodeId: id, contentHash: inputHash, sourceStartLine: 9, sourceEndLine: 9 },\n      ]);\n      await store.append(id, inputHash, [{ ...chunk(0), startLine: 9, endLine: 9 }]);\n      const receipt = await store.finishNode(id, inputHash, 1);\n      await store.checkpointUnit([receipt]);\n    }\n    const inode = (await fs.stat(path.join(f.options.directory, 'vectors'))).ino;\n    const result = await f.run({ revalidateStoredInputs: true });\n    expect(result.state).toMatchObject({\n      completedNodes: 1,\n      reusedNodes: 1,\n      failedNodes: 0,\n      chunks: 2,\n    });\n    expect(f.provider.mock.calls.flatMap(([texts]) => texts)).toHaveLength(1);\n    expect(await store.reusable(ids[2], 'previous-input')).toBeNull();\n    const moved = await store.reusable(ids[0], hash);\n    expect(moved).toMatchObject({ sourceStartLine: 1, sourceEndLine: 1 });\n    if (!moved) throw new Error('Matching input was not retained');\n    expect(await store.readChunks(moved, 0, 1)).toMatchObject([{ startLine: 1, endLine: 1 }]);\n    expect((await fs.stat(path.join(f.options.directory, 'vectors'))).ino).toBe(inode);\n  });\n\n  it('revalidates a rebased unit with one relocation commit instead of one per node (#3870)', async () => {\n    const f = await runnerFixture(64);\n    const { contentHashForNode } = await import('../../src/core/embeddings/embedding-pipeline.js');\n    const ids = Array.from(\n      { length: 64 },\n      (_, i) => `Const:source.ts:n${String(i).padStart(5, '0')}`,\n    );\n    const nodes = await f.source.fetch('Const', ids);\n    const config = resolveEmbeddingConfig({ subBatchSize: 8, maxInputChars: 1024 });\n    const stored = nodes.map((node) => ({\n      nodeId: node.id,\n      contentHash: contentHashForNode(node, config),\n      sourceStartLine: 9,\n      sourceEndLine: 9,\n    }));\n    await store.beginNodes(stored);\n    await store.appendBatch(\n      stored.map((node) => ({ ...node, ...chunk(0), startLine: 9, endLine: 9 })),\n    );\n    await store.checkpointUnit(\n      await store.finishNodes(stored.map((node) => ({ ...node, chunks: 1 }))),\n    );\n    const queries = vi.spyOn(lbug.Connection.prototype, 'query');\n    const result = await f.run({ revalidateStoredInputs: true });\n    const commits = queries.mock.calls.filter(([sql]) => sql === 'COMMIT').length;\n    queries.mockRestore();\n    expect(result.state).toMatchObject({ reusedNodes: 64, failedNodes: 0, chunks: 64 });\n    expect(f.provider).not.toHaveBeenCalled();\n    expect(commits).toBeLessThanOrEqual(2);\n    const moved = await store.reusable(ids[63], stored[63].contentHash);\n    expect(moved).toMatchObject({ sourceStartLine: 1, sourceEndLine: 1 });\n  });\n\n  it('refuses to prune when current-selection coverage is missing', async () => {\n    await setup();\n    const id = 'Const:source.ts:retained';\n    await store.beginNode(id, 'hash');\n    await store.append(id, 'hash', [chunk(0)]);\n    await store.finishNode(id, 'hash', 1);\n    await expect(store.pruneUnselected('b'.repeat(64), 1)).rejects.toThrow('no groups pruned');\n    expect(await store.reusable(id, 'hash')).not.toBeNull();\n    await store.markSelected('b'.repeat(64), [id]);\n    await expect(store.pruneUnselected('c'.repeat(64), 1)).rejects.toThrow('no groups pruned');\n    await store.pruneUnselected('b'.repeat(64), 1);\n    expect(await store.reusable(id, 'hash')).not.toBeNull();\n  });\n\n  it('prunes an empty new selection and leaves a valid empty artifact', async () => {\n    await setup();\n    const id = 'Const:source.ts:deleted';\n    await store.beginNode(id, 'hash');\n    await store.append(id, 'hash', [chunk(0)]);\n    await store.finishNode(id, 'hash', 1);\n    await store.markSelected('b'.repeat(64), [id]);\n    await store.pruneUnselected('c'.repeat(64), 0);\n    expect(await store.reusable(id, 'hash')).toBeNull();\n    expect(await store.seal(0, 0)).toBe('exact');\n  });\n\n  it('keeps sealed artifacts immutable through every rebase operation', async () => {\n    await setup();\n    const id = 'Const:source.ts:retained';\n    await store.beginNode(id, 'hash');\n    await store.append(id, 'hash', [chunk(0)]);\n    await store.finishNode(id, 'hash', 1);\n    await store.seal(1, 1);\n    expect(store.isSealed).toBe(true);\n    await expect(store.reuseNode({ nodeId: id, contentHash: 'hash' })).rejects.toThrow('immutable');\n    await expect(store.markSelected('b'.repeat(64), [id])).rejects.toThrow('immutable');\n    await expect(store.pruneUnselected('b'.repeat(64), 0)).rejects.toThrow('immutable');\n    expect(await store.reusable(id, 'hash')).not.toBeNull();\n  });\n\n  it('relocates a multi-batch group without copying or changing its vectors', async () => {\n    await setup();\n    const id = 'Function:source.ts:large';\n    await store.beginNodes([\n      { nodeId: id, contentHash: 'hash', sourceStartLine: 10, sourceEndLine: 309 },\n    ]);\n    for (let start = 0; start < 300; start += 100) {\n      await store.append(\n        id,\n        'hash',\n        Array.from({ length: 100 }, (_, i) => ({\n          ...chunk(start + i),\n          startLine: start + i + 10,\n          endLine: start + i + 10,\n        })),\n      );\n    }\n    await store.finishNode(id, 'hash', 300);\n    expect(await store.reuseNode({ nodeId: id, contentHash: 'changed' })).toBeNull();\n    const receipt = await store.reuseNode({\n      nodeId: id,\n      contentHash: 'hash',\n      sourceStartLine: 15,\n      sourceEndLine: 314,\n    });\n    expect(receipt?.chunks).toBe(300);\n    if (!receipt) throw new Error('Complete group was not retained');\n    const first = (await store.readChunks(receipt, 0, 1))[0];\n    const last = (await store.readChunks(receipt, 299, 1))[0];\n    expect(first).toMatchObject({ startLine: 15, endLine: 15 });\n    expect(last).toMatchObject({ startLine: 314, endLine: 314 });\n    expect(first.embedding).toEqual(last.embedding);\n    expect(first.embedding[0]).toBeCloseTo(0.1);\n    await store.markSelected('b'.repeat(64), [id]);\n    await store.pruneUnselected('b'.repeat(64), 1);\n    await store.seal(1, 300);\n  });\n});\n\ndescribe('bounded durable embedding runner', () => {\n  it.each([256, 512])(\n    'retains generated writes within a %i KiB queue until durable completion',\n    async (queueKiB) => {\n      const fixture = await runnerFixture(64);\n      const append = vi.spyOn(store, 'appendBatch');\n      const result = await fixture.run({ queueBytes: queueKiB * 1024 });\n      expect(result.state).toMatchObject({ completedNodes: 64, chunks: 64, failedUnits: 0 });\n      expect(result.peakQueueBytes).toBeLessThanOrEqual(queueKiB * 1024);\n      expect(append.mock.calls.flatMap(([rows]) => rows)).toHaveLength(64);\n      if (queueKiB === 512)\n        expect(append.mock.calls.length).toBeLessThan(fixture.provider.mock.calls.length);\n      await fixture.reopen();\n      fixture.provider.mockClear();\n      expect((await fixture.run()).state.chunks).toBe(64);\n      expect(fixture.provider).not.toHaveBeenCalled();\n    },\n  );\n\n  it('keeps several provider requests in flight per unit and stores every chunk in order (#3870)', async () => {\n    const content = Array.from({ length: 12 }, (_, i) => `  const value${i} = ${i};`).join('\\n');\n    const fixture = await runnerFixture(4, content, 'Function');\n    const config = resolveEmbeddingConfig({\n      subBatchSize: 2,\n      maxInputChars: 1024,\n      chunkSize: 80,\n      overlap: 0,\n      chunkStrategy: 'fixed',\n    });\n    const ids = Array.from(\n      { length: 4 },\n      (_, i) => `Function:source.ts:n${String(i).padStart(5, '0')}`,\n    );\n    const nodes = await fixture.source.fetch('Function', ids);\n    const vector = (text: string) =>\n      Float32Array.from(createHash('sha256').update(text).digest().subarray(0, 4));\n    const expected = new Map<string, number[][]>();\n    for (const node of nodes) {\n      const vectors: number[][] = [];\n      for await (const input of iterateEmbeddingInputs(node, config))\n        vectors.push(Array.from(vector(input.text)));\n      expect(vectors.length).toBeGreaterThan(config.subBatchSize);\n      expected.set(node.id, vectors);\n    }\n    const chunks = [...expected.values()].reduce((sum, vectors) => sum + vectors.length, 0);\n    const open: Array<() => void> = [];\n    fixture.provider.mockImplementation(async (texts) => {\n      await new Promise<void>((resolve) => open.push(resolve));\n      return texts.map(vector);\n    });\n    const running = fixture.run({ providerConcurrency: 4, config });\n    const batches = Math.ceil(chunks / config.subBatchSize);\n    for (let released = 0; released < batches; released += 4) {\n      await vi.waitFor(() => expect(open).toHaveLength(Math.min(4, batches - released)));\n      for (const release of open.splice(0).reverse()) release();\n    }\n    const result = await running;\n    expect(\n      fixture.provider.mock.calls.every(([texts]) => texts.length <= config.subBatchSize),\n    ).toBe(true);\n    expect(result.state).toMatchObject({ completedNodes: 4, chunks, failedUnits: 0 });\n    await fixture.reopen();\n    const receipts = await store.completedNodes(ids);\n    expect(receipts.size).toBe(4);\n    for (const [id, vectors] of expected) {\n      const receipt = receipts.get(id)!;\n      expect(\n        (await store.readChunks(receipt, 0, receipt.chunks)).map((row) => row.embedding),\n      ).toEqual(vectors);\n    }\n  });\n\n  it('completes copied groups together at the unit boundary without provider requests', async () => {\n    const fixture = await runnerFixture(64);\n    const finish = vi.spyOn(store, 'finishNodes');\n    const queries = vi.spyOn(lbug.Connection.prototype, 'query');\n    const result = await fixture.run({\n      queueBytes: 512 * 1024,\n      reuse: {\n        options: { batchBytes: 64 * 1024 },\n        ...reuseEach((nodeId, contentHash) => ({\n          nodeId,\n          contentHash,\n          chunks: 1,\n          complete: true,\n          sourceStartLine: 1,\n        })),\n        async readChunks() {\n          return [chunk(0)];\n        },\n      },\n    });\n    expect(fixture.provider).not.toHaveBeenCalled();\n    expect(result.state).toMatchObject({ reusedNodes: 64, completedNodes: 0, chunks: 64 });\n    expect(finish).toHaveBeenCalledTimes(1);\n    expect(result.peakQueueBytes).toBeLessThanOrEqual(512 * 1024);\n    // A complete unit must not pay one durable native commit per reused node.\n    expect(queries.mock.calls.filter(([sql]) => sql === 'COMMIT').length).toBeLessThan(10);\n  });\n\n  it('bounds copied and generated vectors together and preserves complete mixed coverage', async () => {\n    const fixture = await runnerFixture(65);\n    const result = await fixture.run({\n      queueBytes: 512 * 1024,\n      reuse: {\n        options: { batchBytes: 64 * 1024 },\n        ...reuseEach((nodeId, contentHash) =>\n          Number(nodeId.slice(-5)) < 33\n            ? { nodeId, contentHash, chunks: 1, complete: true, sourceStartLine: 1 }\n            : null,\n        ),\n        async readChunks() {\n          return [chunk(0)];\n        },\n      },\n    });\n    expect(result.state).toMatchObject({ reusedNodes: 33, completedNodes: 32, chunks: 65 });\n    const submitted = fixture.provider.mock.calls.flatMap(([texts]) => texts);\n    expect(submitted).toHaveLength(32);\n    expect(new Set(submitted).size).toBe(32);\n    expect(result.peakQueueBytes).toBeLessThanOrEqual(512 * 1024);\n  });\n\n  it.each(['read', 'write', 'cancel'] as const)(\n    'replays a copy %s interruption without duplicate chunks or provider requests',\n    async (fault) => {\n      const fixture = await runnerFixture(64);\n      let fail = true;\n      const controller = new AbortController();\n      const append = store.appendBatch.bind(store);\n      vi.spyOn(store, 'appendBatch').mockImplementation(async (chunks) => {\n        await append(chunks);\n        if (fail && fault === 'write') throw new Error('injected reuse failure');\n      });\n      const reuse = {\n        options: { batchBytes: 64 * 1024 },\n        ...reuseEach((nodeId, contentHash) => ({\n          nodeId,\n          contentHash,\n          chunks: 1,\n          complete: true,\n          sourceStartLine: 1,\n        })),\n        async readChunks(receipt: { nodeId: string }) {\n          if (fail && receipt.nodeId.endsWith('n00055')) {\n            if (fault === 'read') throw new Error('injected reuse failure');\n            if (fault === 'cancel') controller.abort(new Error('injected reuse failure'));\n          }\n          return [chunk(0)];\n        },\n      };\n      await expect(\n        fixture.run({ reuse, queueBytes: 512 * 1024, signal: controller.signal }),\n      ).rejects.toThrow('reuse failure');\n      expect(fixture.journal.snapshot()).toMatchObject({ reusedNodes: 0, chunks: 0 });\n      expect(fixture.journal.snapshot().active).not.toBeNull();\n      await fixture.reopen();\n      fail = false;\n      const result = await fixture.run({ reuse, queueBytes: 512 * 1024 });\n      expect(result.state).toMatchObject({ reusedNodes: 64, completedNodes: 0, chunks: 64 });\n      expect(fixture.provider).not.toHaveBeenCalled();\n      expect(result.peakQueueBytes).toBeLessThanOrEqual(512 * 1024);\n    },\n  );\n\n  it('refuses a symlinked native shadow sidecar before opening the artifact', async () => {\n    const options = await setup();\n    await store.close();\n    const target = path.join(options.directory, 'unrelated-file');\n    await fs.writeFile(target, 'retain this');\n    await fs.symlink(target, path.join(options.directory, 'vectors.shadow'));\n    await expect(VectorStore.open({ ...options, mode: 'resume' })).rejects.toThrow(\n      'owned regular file',\n    );\n    expect(await fs.readFile(target, 'utf8')).toBe('retain this');\n  });\n  it('never bootstraps over an unidentified nonempty native catalog', async () => {\n    temporary = await createTempDir();\n    const options = {\n      directory: temporary.dbPath,\n      identity: 'a'.repeat(64),\n      dimensions: 4,\n      bufferPoolBytes: 64 * 1024 * 1024,\n      threads: 1,\n      batchBytes: 64 * 1024,\n      mode: 'resume' as const,\n      recoverEmptyBootstrap: true,\n    };\n    const file = path.join(options.directory, 'vectors');\n    let handle = await openLbugConnection(lbug, file, {\n      bufferPoolBytes: options.bufferPoolBytes,\n      threads: 1,\n    });\n    const execute = async (sql: string) => {\n      const result = await handle.conn.query(sql);\n      for (const part of Array.isArray(result) ? result : [result]) part.close();\n    };\n    await execute('CREATE NODE TABLE PreviousWork (id STRING, PRIMARY KEY(id))');\n    await execute(\"CREATE (:PreviousWork {id:'retain-this'})\");\n    await closeLbugConnection(handle);\n    await expect(VectorStore.open(options)).rejects.toThrow();\n    handle = await openLbugConnection(lbug, file, {\n      bufferPoolBytes: options.bufferPoolBytes,\n      threads: 1,\n    });\n    try {\n      const result = await handle.conn.query('MATCH (n:PreviousWork) RETURN n.id AS id');\n      const parts = Array.isArray(result) ? result : [result];\n      expect(parts[0].getNextSync()).toEqual({ id: 'retain-this' });\n      parts.forEach((part) => part.close());\n    } finally {\n      await closeLbugConnection(handle);\n    }\n  });\n  it('recovers an interrupted vector bootstrap only with explicit empty-catalog admission', async () => {\n    temporary = await createTempDir();\n    const options = {\n      directory: temporary.dbPath,\n      identity: 'a'.repeat(64),\n      dimensions: 4,\n      bufferPoolBytes: 64 * 1024 * 1024,\n      threads: 1,\n      batchBytes: 64 * 1024,\n      mode: 'create' as const,\n    };\n    await expect(\n      promisify(execFile)(process.execPath, [\n        fileURLToPath(new URL('../helpers/interrupted-vector-bootstrap.mjs', import.meta.url)),\n        JSON.stringify(options),\n      ]),\n    ).rejects.toMatchObject({ code: 73 });\n    await expect(VectorStore.open({ ...options, mode: 'resume' })).rejects.toThrow();\n    store = await VectorStore.open({ ...options, mode: 'resume', recoverEmptyBootstrap: true });\n    await store.beginNode('Function:a:test', 'hash');\n    await store.append('Function:a:test', 'hash', [chunk(0)]);\n    const receipt = await store.finishNode('Function:a:test', 'hash', 1);\n    await store.checkpointUnit([receipt]);\n    expect(await store.reusable('Function:a:test', 'hash')).toMatchObject({\n      complete: true,\n      chunks: 1,\n    });\n  });\n\n  it.each(['checksum', 'missing', 'accounting'])(\n    'recovers a damaged failed-unit %s without repeating acknowledged provider requests',\n    async (damage) => {\n      const fixture = await runnerFixture(65);\n      fixture.provider.mockImplementation(async (texts) => {\n        if (texts.some((text) => text.includes('n00064')))\n          throw new HttpEmbeddingError('bad input', { status: 400 });\n        return texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4]));\n      });\n      expect((await fixture.run()).state).toMatchObject({\n        completedUnits: 1,\n        failedUnits: 1,\n        completedNodes: 64,\n      });\n      const failedFile = path.join(fixture.options.directory, 'failed-0000000000000001.json');\n      if (damage === 'missing') await fs.unlink(failedFile);\n      else if (damage === 'checksum') await fs.writeFile(failedFile, '{broken');\n      else {\n        const { readEmbeddingJobRecord, writeEmbeddingJobRecord } =\n          await import('../../src/storage/embedding-job.js');\n        const record = (await readEmbeddingJobRecord(\n          fixture.options.directory,\n          path.basename(failedFile),\n        )) as { intent: { nodes: number } };\n        await writeEmbeddingJobRecord(fixture.options.directory, path.basename(failedFile), {\n          ...record,\n          intent: { ...record.intent, nodes: 2 },\n        });\n      }\n      await fixture.reopen(true);\n      fixture.provider.mockClear();\n      fixture.provider.mockImplementation(async (texts) =>\n        texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4])),\n      );\n      const result = await fixture.run();\n      expect(result.state).toMatchObject({\n        phase: 'indexing',\n        failedUnits: 0,\n        reusedNodes: 64,\n        completedNodes: 1,\n        chunks: 65,\n      });\n      expect(fixture.provider.mock.calls.flatMap(([texts]) => texts)).toHaveLength(1);\n      expect(\n        (await fs.readdir(fixture.options.directory)).some((name) =>\n          name.startsWith('job.json.preserved-'),\n        ),\n      ).toBe(true);\n    },\n  );\n  it('copies compatible complete vectors into a new generation without re-embedding', async () => {\n    const fixture = await runnerFixture(3, 'const value = \"漢😀\";'.repeat(300));\n    const first = await fixture.run();\n    const previous = store;\n    const directory = path.join(fixture.options.directory, 'next-generation');\n    await fs.mkdir(directory);\n    const manifest = await createEmbeddingWorkManifest(directory, 'new-source', fixture.source);\n    const identity = 'b'.repeat(64);\n    const journal = await EmbeddingJobJournal.create(directory, identity, manifest);\n    store = await VectorStore.open({ ...fixture.options, directory, identity });\n    const shiftedSource = {\n      ...fixture.source,\n      fetch: async (label: string, ids: readonly string[]) =>\n        (await fixture.source.fetch(label, ids)).map((node) => ({\n          ...node,\n          startLine: 50,\n          endLine: 50,\n        })),\n    };\n    const provider = vi.fn(async () => {\n      throw new Error('Reuse must not call provider');\n    });\n    try {\n      const result = await runEmbeddingJob({\n        directory,\n        manifest,\n        source: shiftedSource,\n        journal,\n        store,\n        reuse: previous,\n        provider,\n        config: { maxInputChars: 1024 },\n        queueBytes: 32 * 1024 * 1024,\n      });\n      expect(result.state).toMatchObject({\n        reusedNodes: 3,\n        completedNodes: 0,\n        chunks: first.state.chunks,\n      });\n      expect(provider).not.toHaveBeenCalled();\n      const copied = await store.completedNodes(['Const:source.ts:n00000']);\n      const receipt = copied.get('Const:source.ts:n00000');\n      expect(receipt).toMatchObject({ sourceStartLine: 50, sourceEndLine: 50 });\n      expect((await store.readChunks(receipt, 0, 1))[0]).toMatchObject({\n        startLine: 50,\n        endLine: 50,\n      });\n    } finally {\n      await previous.close();\n    }\n  });\n\n  it('reuses moved positional-id vectors by content hash and chunk layout', async () => {\n    const body = 'const x = 1;\\n'.repeat(12);\n    const oldId = 'Function:source.ts:cb@10:4';\n    const id = 'Function:source.ts:cb@40:4';\n    const base = {\n      id: oldId,\n      name: 'cb',\n      label: 'Function' as const,\n      filePath: 'source.ts',\n      content: body,\n      startLine: 10,\n      endLine: 10,\n      isExported: false,\n    };\n    const f1 = await runnerFixture(1, body, 'Function');\n    const makeSource = (node: typeof base) => ({\n      async *scan(label: string) {\n        if (label === node.label)\n          yield { id: node.id, contentBytes: node.content.length, metadataBytes: 1024 };\n      },\n      fetch: async () => [node],\n    });\n    const initDir = await setup();\n    const initSource = makeSource(base);\n    const initManifest = await createEmbeddingWorkManifest(initDir.directory, 'init', initSource);\n    const initJournal = await EmbeddingJobJournal.create(\n      initDir.directory,\n      initDir.identity,\n      initManifest,\n    );\n    const first = await f1.run({\n      directory: initDir.directory,\n      manifest: initManifest,\n      journal: initJournal,\n      source: initSource,\n      store,\n      config: { maxInputChars: 120 },\n    });\n    expect(first.state.chunks).toBe(2);\n    const reuse = store;\n    const reuseTemp = temporary;\n    const extras: Array<{ store: VectorStore; temp?: TestDBHandle }> = [];\n    const runMoved = async (\n      reuseSelf: boolean,\n      node: typeof base = { ...base, id, startLine: 40, endLine: 40 },\n    ) => {\n      if (store !== reuse) extras.push({ store, temp: temporary });\n      const { directory, identity } = await setup();\n      const source = makeSource(node);\n      const manifest = await createEmbeddingWorkManifest(directory, 'moved', source);\n      const journal = await EmbeddingJobJournal.create(directory, identity, manifest);\n      f1.provider.mockClear();\n      return f1.run({\n        directory,\n        manifest,\n        journal,\n        source,\n        store,\n        reuse: reuseSelf ? store : reuse,\n        config: { maxInputChars: 120 },\n      });\n    };\n    try {\n      const hit = await runMoved(false);\n      expect(hit.state).toMatchObject({ reusedNodes: 1, completedNodes: 0 });\n      expect(f1.provider).not.toHaveBeenCalled();\n      const copied = (await store.completedNodes([id])).get(id) as VectorNodeReceipt;\n      expect(copied).toMatchObject({ sourceStartLine: 40, chunks: 2 });\n      expect((await store.readChunks(copied, 0, 1))[0].startLine).toBe(40);\n      await expect(\n        (store as unknown as { query: (sql: string) => Promise<unknown> }).query(\n          'MATCH (g:ReuseHashGroup) RETURN count(g) AS n',\n        ),\n      ).rejects.toThrow();\n\n      extras.push({ store, temp: temporary });\n      await setup();\n      const badLayout = await store.reusableByHash(reuse, [\n        {\n          nodeId: id,\n          contentHash: copied.contentHash,\n          sourceStartLine: 40,\n          sourceEndLine: 40,\n          inputs: async function* () {\n            yield { startLine: 40, endLine: 40 };\n            yield { startLine: 40, endLine: 41 };\n          },\n        },\n      ]);\n      expect(badLayout.size).toBe(0);\n\n      const sourceQuerySpy = vi.spyOn(\n        reuse as unknown as {\n          query: (sql: string, params?: Record<string, unknown>) => Promise<unknown[]>;\n        },\n        'query',\n      );\n      const batchRequests = Array.from({ length: 64 }, (_, i) => ({\n        nodeId: `Function:source.ts:cb@${40 + i}:4`,\n        contentHash: copied.contentHash,\n        sourceStartLine: 40 + i,\n        sourceEndLine: 40 + i,\n        inputs: async function* () {\n          yield { startLine: 40 + i, endLine: 40 + i };\n          yield { startLine: 40 + i, endLine: 40 + i };\n        },\n      }));\n      const batchHits = await store.reusableByHash(reuse, batchRequests);\n      expect(batchHits.size).toBe(64);\n      const chunkQueries = sourceQuerySpy.mock.calls.filter(([sql]) =>\n        String(sql).includes('MATCH (e:CodeEmbedding'),\n      );\n      expect(chunkQueries).toHaveLength(1);\n      sourceQuerySpy.mockRestore();\n\n      const sameStore = await runMoved(true, {\n        ...base,\n        id: 'Function:source.ts:cb@44:4',\n        startLine: 44,\n        endLine: 44,\n      });\n      expect(sameStore.state).toMatchObject({ reusedNodes: 0, completedNodes: 1 });\n      expect(f1.provider).toHaveBeenCalledTimes(1);\n\n      // Positional-ID TypeScript `declare interface` whose pre-AST contentHash matches across edits\n      // (`extractDeclarationOnly` skips `declare interface`, so only AST-extracted methodNames differ).\n      // This isolates the STRUCTURAL_LABELS exclusion in embedding-job-runner.ts.\n      const { contentHashForNode } =\n        await import('../../src/core/embeddings/embedding-pipeline.js');\n      const makeMovedInterface = (line: number, method16: string) => ({\n        id: `Interface:pkg/service.ts:Service@${line}:0`,\n        name: 'Service',\n        label: 'Interface' as const,\n        filePath: 'pkg/service.ts',\n        content:\n          'declare interface Service {\\n' +\n          Array.from({ length: 15 }, (_, i) => `  m${i + 1}(): void;`).join('\\n') +\n          `\\n  ${method16}(): void;\\n}`,\n        startLine: line,\n        endLine: line + 17,\n        isExported: true,\n      });\n      extras.push({ store, temp: temporary });\n      const ifaceOldSetup = await setup();\n      const ifaceOldNode = makeMovedInterface(10, 'oldSixteenthMethod');\n      const ifaceOldSource = makeSource(ifaceOldNode as unknown as typeof base);\n      const ifaceOldManifest = await createEmbeddingWorkManifest(\n        ifaceOldSetup.directory,\n        'iface-old',\n        ifaceOldSource,\n      );\n      const ifaceOldJournal = await EmbeddingJobJournal.create(\n        ifaceOldSetup.directory,\n        ifaceOldSetup.identity,\n        ifaceOldManifest,\n      );\n      await f1.run({\n        directory: ifaceOldSetup.directory,\n        manifest: ifaceOldManifest,\n        journal: ifaceOldJournal,\n        source: ifaceOldSource,\n        store,\n      });\n      const ifaceReuse = store;\n      const ifaceReuseTemp = temporary;\n      extras.push({ store: ifaceReuse, temp: ifaceReuseTemp });\n      const ifaceNewSetup = await setup();\n      const ifaceNewNode = makeMovedInterface(24, 'renamedSixteenthMethod');\n      expect(contentHashForNode(ifaceNewNode)).toBe(contentHashForNode(ifaceOldNode));\n      const ifaceNewSource = makeSource(ifaceNewNode as unknown as typeof base);\n      const ifaceNewManifest = await createEmbeddingWorkManifest(\n        ifaceNewSetup.directory,\n        'iface-new',\n        ifaceNewSource,\n      );\n      const ifaceNewJournal = await EmbeddingJobJournal.create(\n        ifaceNewSetup.directory,\n        ifaceNewSetup.identity,\n        ifaceNewManifest,\n      );\n      f1.provider.mockClear();\n      const ifaceMoved = await f1.run({\n        directory: ifaceNewSetup.directory,\n        manifest: ifaceNewManifest,\n        journal: ifaceNewJournal,\n        source: ifaceNewSource,\n        store,\n        reuse: ifaceReuse,\n      });\n      expect(ifaceMoved.state).toMatchObject({ reusedNodes: 0, completedNodes: 1 });\n      expect(f1.provider).toHaveBeenCalledTimes(1);\n      expect(f1.provider.mock.calls[0]?.[0]?.[0]).toContain('renamedSixteenthMethod');\n    } finally {\n      for (const extra of extras) {\n        await extra.store.close();\n        await extra.temp?.cleanup();\n      }\n      await reuse.close();\n      await reuseTemp?.cleanup();\n    }\n  });\n\n  it.each(['before', 'after'] as const)(\n    'replaces an interrupted chunk group after a %s-write failure',\n    async (when) => {\n      const fixture = await runnerFixture(65);\n      const append = store.appendBatch.bind(store);\n      vi.spyOn(store, 'appendBatch').mockImplementation(async (rows) => {\n        if (rows.some((row) => row.nodeId === 'Const:source.ts:n00064')) {\n          if (when === 'after') await append(rows);\n          throw new Error('simulated write failure');\n        }\n        await append(rows);\n      });\n      await expect(fixture.run()).rejects.toThrow('write failure');\n      expect(fixture.journal.snapshot()).toMatchObject({\n        completedNodes: 64,\n        active: { start: { unit: 1 } },\n      });\n      await fixture.reopen();\n      fixture.provider.mockClear();\n      expect((await fixture.run()).state).toMatchObject({\n        completedNodes: 65,\n        chunks: 65,\n        failedUnits: 0,\n      });\n      const paid = fixture.provider.mock.calls.flatMap(([texts]) => texts);\n      expect(paid).toHaveLength(1);\n      expect(paid[0]).toContain('n00064');\n    },\n  );\n\n  it('preserves a corrupt journal and reconstructs complete native coverage without provider calls', async () => {\n    const fixture = await runnerFixture(65);\n    await fixture.run();\n    const recordPath = path.join(fixture.options.directory, 'job.json');\n    const damaged = '{\"checksum\":\"bad\",\"payload\":{}}';\n    await fs.writeFile(recordPath, damaged);\n    await fixture.reopen(true);\n    fixture.provider.mockClear();\n    fixture.source.fetch.mockClear();\n    const result = await fixture.run();\n    expect(result.state).toMatchObject({\n      reusedNodes: 65,\n      chunks: 65,\n      failedUnits: 0,\n      phase: 'indexing',\n    });\n    expect(fixture.provider).not.toHaveBeenCalled();\n    expect(fixture.source.fetch).not.toHaveBeenCalled();\n    const saved = (await fs.readdir(fixture.options.directory)).filter((name) =>\n      name.startsWith('job.json.preserved-'),\n    );\n    expect(saved).toHaveLength(1);\n    expect(await fs.readFile(path.join(fixture.options.directory, saved[0]), 'utf8')).toBe(damaged);\n  });\n\n  it('scans only keys and byte bounds, then fetches a bounded PK unit from an immutable graph', async () => {\n    const options = await setup();\n    const graphPath = path.join(options.directory, 'source-graph');\n    const handle = await openLbugConnection(lbug, graphPath, {\n      bufferPoolBytes: 64 * 1024 * 1024,\n      threads: 1,\n    });\n    const query = async (sql: string) => {\n      const result = await handle.conn.query(sql);\n      for (const part of Array.isArray(result) ? result : [result]) part.close();\n    };\n    try {\n      await query(\n        'CREATE NODE TABLE File(id STRING, name STRING, filePath STRING, content STRING, PRIMARY KEY(id))',\n      );\n      await query(\n        'CREATE NODE TABLE Function(id STRING, name STRING, filePath STRING, content STRING, description STRING, startLine INT64, endLine INT64, isExported BOOL, PRIMARY KEY(id))',\n      );\n      await query(\n        \"CREATE (:Function {id:'Function:a:漢', name:'漢', filePath:'a.ts', content:'漢😀\\ntext', startLine:2, endLine:3, isExported:true})\",\n      );\n      await query(\"CREATE (:File {id:'File:a', name:'a', filePath:'a.md', content:'漢😀\\ntext'})\");\n      await query(\n        \"CREATE (:File {id:'File:blank', name:'blank', filePath:'blank.md', content:'\\u00a0\\u3000\\ufeff'})\",\n      );\n      await query(\n        \"CREATE (:File {id:'File:binary', name:'binary', filePath:'binary.dat', content:'[Binary file - content not stored]'})\",\n      );\n      await query('CHECKPOINT');\n    } finally {\n      await closeLbugConnection(handle);\n    }\n    const source = await EmbeddingGraphSource.open(graphPath, 64 * 1024 * 1024, 1);\n    try {\n      const keys = [];\n      for await (const key of source.scan('Function')) keys.push(key);\n      expect(keys).toEqual([\n        { id: 'Function:a:漢', contentBytes: 12, metadataBytes: expect.any(Number) },\n      ]);\n      const nodes = await source.fetch('Function', [keys[0].id]);\n      expect(nodes[0]).toMatchObject({\n        id: 'Function:a:漢',\n        content: '漢😀\\ntext',\n        startLine: 2,\n        endLine: 3,\n        isExported: true,\n      });\n      expect(keys[0].metadataBytes).toBeGreaterThanOrEqual(\n        Buffer.byteLength(JSON.stringify({ ...nodes[0], content: undefined })),\n      );\n      const files = [];\n      for await (const key of source.scan('File')) files.push(key.id);\n      expect(files).toEqual(['File:a']);\n      expect((await source.fetch('File', files))[0]).toMatchObject({ startLine: 1, endLine: 2 });\n      await expect(source.fetch('Function', Array(65).fill('id'))).rejects.toThrow('unit');\n      await expect(source.scan('Unknown').next()).rejects.toThrow('label');\n    } finally {\n      await source.close();\n    }\n  });\n\n  it('recovers native durability before cursor acknowledgement without repeating paid inputs', async () => {\n    const fixture = await runnerFixture(130);\n    const acknowledge = fixture.journal.acknowledge.bind(fixture.journal);\n    let acks = 0;\n    vi.spyOn(fixture.journal, 'acknowledge').mockImplementation(async (result) => {\n      if (++acks === 2) throw new Error('simulated cursor write failure');\n      await acknowledge(result);\n    });\n    await expect(fixture.run()).rejects.toThrow('cursor write');\n    expect(fixture.journal.snapshot()).toMatchObject({\n      completedNodes: 64,\n      active: { start: { unit: 1 } },\n    });\n    await fixture.reopen();\n    fixture.provider.mockClear();\n    fixture.source.fetch.mockClear();\n    const result = await fixture.run({\n      queueBytes: 8 * 1024 * 1024,\n      config: { subBatchSize: 2, maxInputChars: 1024 },\n    });\n    expect(fixture.provider.mock.calls.flatMap(([texts]) => texts)).toHaveLength(2);\n    expect(fixture.source.fetch.mock.calls.flatMap(([, ids]) => ids)).toHaveLength(2);\n    expect(result.state).toMatchObject({\n      phase: 'indexing',\n      completedNodes: 66,\n      reusedNodes: 64,\n      failedUnits: 0,\n      chunks: 130,\n    });\n    // A crash after seal but before publication requires no model/source work.\n    await fixture.reopen();\n    fixture.provider.mockClear();\n    fixture.source.fetch.mockClear();\n    expect((await fixture.run()).indexKind).toBe('exact');\n    expect(fixture.provider).not.toHaveBeenCalled();\n    expect(fixture.source.fetch).not.toHaveBeenCalled();\n  });\n\n  it('keeps one rejected input retryable while preserving every healthy sibling', async () => {\n    const fixture = await runnerFixture(12);\n    fixture.provider.mockImplementation(async (texts) => {\n      if (texts.some((text) => text.includes('n00003')))\n        throw new HttpEmbeddingError('bad input', { status: 400 });\n      return texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4]));\n    });\n    const first = await fixture.run();\n    expect(first.indexKind).toBeUndefined();\n    expect(first.state).toMatchObject({ failedUnits: 1, phase: 'embedding', active: null });\n    expect(\n      (\n        await store.completedNodes(\n          Array.from({ length: 12 }, (_, i) => `Const:source.ts:n${String(i).padStart(5, '0')}`),\n        )\n      ).size,\n    ).toBe(11);\n    await fixture.reopen();\n    fixture.provider.mockClear();\n    fixture.provider.mockImplementation(async (texts) =>\n      texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4])),\n    );\n    fixture.source.fetch.mockClear();\n    const result = await fixture.run();\n    expect(fixture.provider.mock.calls.flatMap(([texts]) => texts)).toHaveLength(1);\n    expect(fixture.source.fetch.mock.calls[0][1]).toEqual(['Const:source.ts:n00003']);\n    expect(result.state).toMatchObject({\n      failedUnits: 0,\n      completedNodes: 1,\n      reusedNodes: 11,\n      chunks: 12,\n    });\n  });\n\n  it('excludes a permanently rejected node after three invocations and seals its healthy siblings', async () => {\n    const fixture = await runnerFixture(12);\n    fixture.provider.mockImplementation(async (texts) => {\n      if (texts.some((text) => text.includes('n00003')))\n        throw new HttpEmbeddingError('bad input', { status: 422 });\n      return texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4]));\n    });\n    await fixture.run();\n    await fixture.reopen();\n    fixture.provider.mockClear();\n    expect((await fixture.run()).indexKind).toBeUndefined();\n    expect(fixture.provider.mock.calls.flatMap(([texts]) => texts)).toHaveLength(1);\n    await fixture.reopen();\n    fixture.provider.mockClear();\n    const final = await fixture.run();\n    expect(fixture.provider.mock.calls.flatMap(([texts]) => texts)).toHaveLength(1);\n    expect(final.state).toMatchObject({\n      failedUnits: 0,\n      excludedNodes: 1,\n      reusedNodes: 11,\n      completedNodes: 0,\n      chunks: 11,\n      phase: 'indexing',\n    });\n    expect(final.indexKind).toBe('exact');\n    expect(store.isSealed).toBe(true);\n    fixture.provider.mockClear();\n    await fixture.run();\n    expect(fixture.provider).not.toHaveBeenCalled();\n  });\n\n  it('drops the optional source cache when an admitted unit needs its remaining bytes', async () => {\n    const options = await setup();\n    const text = 'class Sample { value = 1; }';\n    await fs.writeFile(path.join(options.directory, 'source.ts'), text);\n    const content = text.padEnd(20_000, ' ');\n    const nodes: EmbeddableNode[] = Array.from({ length: 16 }, (_, i) => ({\n      id: `Class:source.ts:n${String(i).padStart(2, '0')}`,\n      label: 'Class',\n      name: 'Sample',\n      filePath: 'source.ts',\n      content,\n      startLine: 0,\n      endLine: 0,\n    }));\n    const source = {\n      async *scan(label: string) {\n        if (label !== 'Class') return;\n        for (const node of nodes)\n          yield { id: node.id, contentBytes: Buffer.byteLength(content), metadataBytes: 1024 };\n      },\n      async fetch(_label: string, ids: readonly string[]) {\n        return nodes.filter((node) => ids.includes(node.id));\n      },\n    };\n    const manifest = await createEmbeddingWorkManifest(options.directory, 'source', source);\n    expect(manifest.totalUnits).toBe(1);\n    const journal = await EmbeddingJobJournal.create(options.directory, options.identity, manifest);\n    const provider = vi.fn(async (texts: string[]) =>\n      texts.map(() => new Float32Array([1, 0, 0, 0])),\n    );\n    const queueBytes = 1121 * 1024;\n    const result = await runEmbeddingJob({\n      directory: options.directory,\n      manifest,\n      source,\n      journal,\n      store,\n      provider,\n      queueBytes,\n      config: { subBatchSize: 8, maxInputChars: 256 },\n      sourceContext: {\n        repoPath: options.directory,\n        fileHashes: { 'source.ts': createHash('sha256').update(text).digest('hex') },\n        contentRetention: 'full',\n      },\n    });\n    expect(result.state).toMatchObject({ completedNodes: 16, failedNodes: 0, phase: 'indexing' });\n    expect(result.peakQueueBytes).toBeLessThanOrEqual(queueBytes);\n    expect((await store.completedNodes(nodes.map((node) => node.id))).size).toBe(16);\n    expect(provider).toHaveBeenCalled();\n  });\n\n  it.each(['input rejection', 'storage failure'])(\n    'preserves source-admission abort recovery and errors (%s)',\n    async (failure) => {\n      const options = await setup();\n      const content = 'function tail() { return 7; }\\n//' + ' '.repeat(100_000);\n      await fs.writeFile(path.join(options.directory, 'source.ts'), content);\n      const nodes: EmbeddableNode[] = Array.from({ length: 7 }, (_, i) => ({\n        id: `Function:source.ts:n${i}`,\n        label: 'Function',\n        name: `n${i}`,\n        filePath: 'source.ts',\n        content: i === 6 ? 'function tail() ... [truncated]' : `function n${i}() { return ${i}; }`,\n        startLine: 0,\n        endLine: 0,\n      }));\n      const source = {\n        async *scan(label: string) {\n          if (label !== 'Function') return;\n          for (const node of nodes)\n            yield {\n              id: node.id,\n              contentBytes: Buffer.byteLength(node.content),\n              metadataBytes: 1024,\n            };\n        },\n        async fetch(_label: string, ids: readonly string[]) {\n          return nodes.filter((node) => ids.includes(node.id));\n        },\n      };\n      const manifest = await createEmbeddingWorkManifest(options.directory, 'source', source);\n      const paid: string[] = [];\n      const provider = vi.fn(async (texts: string[]) => {\n        if (texts.some((text) => /function n[1-5]\\(/.test(text)))\n          throw new HttpEmbeddingError('bad input', { status: 422 });\n        paid.push(...texts);\n        return texts.map(() => new Float32Array([1, 0, 0, 0]));\n      });\n      let journal = await EmbeddingJobJournal.create(options.directory, options.identity, manifest);\n      const run = () =>\n        runEmbeddingJob({\n          directory: options.directory,\n          manifest,\n          source,\n          journal,\n          store,\n          provider,\n          queueBytes: 2 * 1024 ** 2,\n          config: { subBatchSize: 8, maxInputChars: 1024 },\n          sourceContext: {\n            repoPath: options.directory,\n            fileHashes: { 'source.ts': createHash('sha256').update(content).digest('hex') },\n            contentRetention: 'full',\n          },\n        });\n      if (failure === 'storage failure') {\n        vi.spyOn(store, 'appendBatch').mockRejectedValueOnce(\n          new Error('injected vector write failure'),\n        );\n        await expect(run()).rejects.toThrow('injected vector write failure');\n        expect(journal.snapshot().active).not.toBeNull();\n        expect((await store.completedNodes([nodes[0].id])).size).toBe(0);\n        return;\n      }\n      for (let attempt = 1; attempt <= 3; attempt++) {\n        await expect(run()).rejects.toThrow('five nodes without a success');\n        expect((await store.completedNodes([nodes[0].id])).size).toBe(1);\n        await store.close();\n        store = await VectorStore.open({ ...options, mode: 'resume' });\n        journal = await EmbeddingJobJournal.open(options.directory, options.identity, manifest);\n        const failed = [];\n        for await (const unit of journal.failed()) failed.push(unit);\n        expect(failed).toHaveLength(1);\n        expect(Object.values(failed[0].inputFailures ?? {})).toEqual(Array(5).fill(attempt));\n      }\n      expect(paid).toHaveLength(1);\n      const result = await run();\n      expect(result.state).toMatchObject({ excludedNodes: 5, reusedNodes: 1, completedNodes: 1 });\n      expect(paid).toHaveLength(2);\n      expect(paid[1]).toContain('function tail');\n    },\n  );\n\n  it('bounds one oversized node by bytes and preserves all generated Unicode input', async () => {\n    const content = '漢😀abcdef'.repeat(60000);\n    const fixture = await runnerFixture(1, content);\n    let chars = 0;\n    let requests = 0;\n    // Do not retain the fixture's requests: test the actual production queue.\n    const provider = async (texts: string[]) => {\n      requests++;\n      expect(texts.length).toBeLessThanOrEqual(8);\n      expect(texts.every((text) => text.length <= 1024)).toBe(true);\n      expect(texts.every((text) => !/[\\uD800-\\uDBFF]$/.test(text))).toBe(true);\n      chars += texts.reduce((n, text) => n + text.length, 0);\n      return texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4]));\n    };\n    const result = await fixture.run({ provider });\n    expect(chars).toBeGreaterThan(content.length);\n    expect(chars).toBeLessThan(content.length + 100);\n    expect(requests).toBeGreaterThan(50);\n    expect(result.peakQueueBytes).toBeLessThanOrEqual(32 * 1024 * 1024);\n    expect(result.state.completedNodes).toBe(1);\n  });\n\n  it('rejects impossible admission before intent, provider initialization, or vector mutation', async () => {\n    const fixture = await runnerFixture(1, 'x'.repeat(100000));\n    const begin = vi.spyOn(store, 'beginNodes');\n    await expect(fixture.run({ queueBytes: 1024 * 1024 })).rejects.toThrow(\n      'larger resource budget',\n    );\n    expect(fixture.initializeProvider).not.toHaveBeenCalled();\n    expect(fixture.provider).not.toHaveBeenCalled();\n    expect(begin).not.toHaveBeenCalled();\n    expect(fixture.journal.snapshot().active).toBeNull();\n  });\n\n  it('does not bisect endpoint outages and stops at the existing consecutive-failure ceiling', async () => {\n    const fixture = await runnerFixture(100);\n    fixture.provider.mockRejectedValue(new HttpEmbeddingError('unavailable', { status: 503 }));\n    await expect(fixture.run()).rejects.toThrow('unavailable');\n    expect(fixture.provider).toHaveBeenCalledTimes(5);\n    expect(fixture.journal.snapshot()).toMatchObject({\n      failedUnits: 1,\n      completedNodes: 0,\n      active: null,\n    });\n  });\n\n  it('counts scattered failures per original request at concurrency four', async () => {\n    const fixture = await runnerFixture(640);\n    let requests = 0;\n    fixture.provider.mockImplementation(async (texts) => {\n      if (++requests % 10 === 0) throw new HttpEmbeddingError('unavailable', { status: 503 });\n      return texts.map(() => Float32Array.of(1, 0, 0, 0));\n    });\n    const result = await fixture.run({ providerConcurrency: 4 });\n    expect(requests).toBe(80);\n    const ids = Array.from(\n      { length: 640 },\n      (_, i) => `Const:source.ts:n${String(i).padStart(5, '0')}`,\n    );\n    let complete = 0;\n    for (let start = 0; start < ids.length; start += 64)\n      complete += (await store.completedNodes(ids.slice(start, start + 64))).size;\n    expect(complete).toBe(576);\n    expect(result.state.failedUnits).toBeGreaterThan(0);\n    expect(result.indexKind).toBeUndefined();\n    await fixture.reopen();\n    fixture.provider.mockImplementation(async (texts) =>\n      texts.map(() => Float32Array.of(1, 0, 0, 0)),\n    );\n    const resumed = await fixture.run({ providerConcurrency: 4 });\n    expect(resumed.state.completedNodes + resumed.state.reusedNodes).toBe(640);\n    expect(resumed.state.failedUnits).toBe(0);\n  });\n\n  it('stops a concurrent burst outage with only the admitted window outstanding', async () => {\n    const fixture = await runnerFixture(100);\n    fixture.provider.mockRejectedValue(new HttpEmbeddingError('unavailable', { status: 503 }));\n    await expect(fixture.run({ providerConcurrency: 4 })).rejects.toThrow('unavailable');\n    expect(fixture.provider).toHaveBeenCalledTimes(8);\n    expect(fixture.journal.snapshot()).toMatchObject({\n      failedUnits: 1,\n      completedNodes: 0,\n      active: null,\n    });\n  });\n\n  it('counts failed bisection halves only once per original sub-batch', async () => {\n    const fixture = await runnerFixture(640);\n    fixture.provider.mockImplementation(async (texts) => {\n      const node = Number(texts[0].match(/n(\\d{5})/u)![1]);\n      if (Math.floor(node / 8) % 8 === 7)\n        throw new HttpEmbeddingError('unavailable', { status: texts.length === 8 ? 413 : 503 });\n      return texts.map(() => Float32Array.of(1, 0, 0, 0));\n    });\n    const result = await fixture.run({ providerConcurrency: 4 });\n    expect(fixture.provider).toHaveBeenCalledTimes(100);\n    expect(result.state.failedUnits).toBe(10);\n    expect(result.indexKind).toBeUndefined();\n  });\n\n  it('keeps the provider cause when a circuit refusal ends the unit', async () => {\n    const fixture = await runnerFixture(64);\n    const outage = new HttpEmbeddingError('provider unavailable', { status: 503 });\n    fixture.provider.mockRejectedValue(\n      new HttpEmbeddingError('gate closed', { cause: new CircuitOpenError(30_000) }),\n    );\n    fixture.provider.mockRejectedValueOnce(outage);\n    await expect(fixture.run({ providerConcurrency: 4 })).rejects.toMatchObject({\n      message: 'Embedding endpoint unavailable; unfinished units remain resumable',\n      cause: outage,\n    });\n    expect(fixture.provider).toHaveBeenCalledTimes(4);\n    expect(fixture.journal.snapshot()).toMatchObject({ failedUnits: 1, active: null });\n  });\n\n  it('stops an input-rejection flood without exhausting concurrent bisections', async () => {\n    const fixture = await runnerFixture(64);\n    fixture.provider.mockRejectedValue(new HttpEmbeddingError('input rejected', { status: 413 }));\n    await expect(fixture.run({ providerConcurrency: 4 })).rejects.toThrow('five nodes');\n    // Four complete eight-input bisections would make 60 requests.\n    expect(fixture.provider.mock.calls.length).toBeLessThan(30);\n    expect(fixture.journal.snapshot()).toMatchObject({\n      failedUnits: 1,\n      completedNodes: 0,\n      active: null,\n    });\n  });\n\n  it('rejects invalid provider concurrency before starting work', async () => {\n    const fixture = await runnerFixture(1);\n    await expect(fixture.run({ providerConcurrency: 0 })).rejects.toThrow('provider concurrency');\n    expect(fixture.provider).not.toHaveBeenCalled();\n    expect(fixture.journal.snapshot().active).toBeNull();\n  });\n\n  it('leaves a durable active unit on cancellation and never writes a late provider response', async () => {\n    const fixture = await runnerFixture(20);\n    const controller = new AbortController();\n    const append = vi.spyOn(store, 'appendBatch');\n    fixture.provider.mockImplementation(async (texts) => {\n      controller.abort();\n      return texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4]));\n    });\n    await expect(fixture.run({ signal: controller.signal })).rejects.toThrow();\n    expect(fixture.provider).toHaveBeenCalledTimes(1);\n    expect(append).not.toHaveBeenCalled();\n    expect(fixture.journal.snapshot().active).not.toBeNull();\n  });\n});\n\ndescribe('separate durable vector artifacts', () => {\n  it('publishes exact-input digests with rows and updates a verified source hash without replacing vectors', async () => {\n    const options = await setup();\n    const nodeId = 'Function:source.ts:sample',\n      hash = 'a'.repeat(40),\n      digest = 'b'.repeat(40);\n    await store.beginNodes([{ nodeId, contentHash: hash, sourceStartLine: 1, sourceEndLine: 2 }]);\n    await store.appendBatch([{ nodeId, contentHash: hash, ...chunk(0) }]);\n    const [receipt] = await store.finishNodes([\n      { nodeId, contentHash: hash, chunks: 1, inputsDigest: digest },\n    ]);\n    expect(receipt.contentHash).toBe(`${hash}:${digest}`);\n    const original = await store.readChunks(receipt, 0, 1);\n    const next = {\n      nodeId,\n      contentHash: `${'c'.repeat(40)}:${digest}`,\n      sourceStartLine: 1,\n      sourceEndLine: 2,\n    };\n    expect(await store.reuseNode(next, async () => undefined)).toBeNull();\n    const reused = await store.reuseNode(next, async (previous) =>\n      previous === receipt.contentHash ? next.contentHash : undefined,\n    );\n    expect(reused?.contentHash).toBe(next.contentHash);\n    await store.close();\n    store = await VectorStore.open({ ...options, mode: 'resume' });\n    const recovered = (await store.completedNodes([nodeId])).get(nodeId);\n    if (!recovered) throw new Error('Missing completed input receipt');\n    expect(recovered.contentHash).toBe(next.contentHash);\n    expect(await store.readChunks(recovered, 0, 1)).toEqual(original);\n  });\n  it('preserves each node, chunk ordinal, line range and vector in a mixed batch', async () => {\n    const options = await setup();\n    const nodes = [0, 1].map((i) => ({\n      nodeId: `Function:a:mixed${i}`,\n      contentHash: `hash${i}`,\n      sourceStartLine: i * 10,\n      sourceEndLine: i * 10 + 5,\n    }));\n    const rows = [\n      { ...nodes[0], chunkIndex: 0, startLine: 0, endLine: 2, embedding: [1, 2, 3, 4] },\n      { ...nodes[1], chunkIndex: 0, startLine: 10, endLine: 15, embedding: [5, 6, 7, 8] },\n      { ...nodes[0], chunkIndex: 1, startLine: 3, endLine: 5, embedding: [9, 10, 11, 12] },\n    ];\n    await store.beginNodes(nodes);\n    await store.appendBatch(rows);\n    const receipts = await store.finishNodes(\n      nodes.map((node, i) => ({ ...node, chunks: i === 0 ? 2 : 1 })),\n    );\n    await store.checkpointUnit(receipts);\n    await store.close();\n    store = await VectorStore.open({ ...options, mode: 'resume' });\n    for (const receipt of receipts) {\n      expect(await store.readChunks(receipt, 0, receipt.chunks)).toEqual(\n        rows\n          .filter((row) => row.nodeId === receipt.nodeId)\n          .map(({ chunkIndex, startLine, endLine, embedding }) => ({\n            chunkIndex,\n            startLine,\n            endLine,\n            embedding,\n          })),\n      );\n    }\n  });\n\n  it('stores float32 extremes, denormals and exponent forms exactly', async () => {\n    const options = await setup();\n    const values = [\n      1e-7,\n      -1.5e-10,\n      1e-38,\n      1.401298464324817e-45,\n      1.1754943508222875e-38,\n      3.4028234663852886e38,\n      -3.4028234663852886e38,\n      1e21,\n      16777217,\n      0.30000000000000004,\n      5e-324,\n      1 / 3,\n    ];\n    const node = { nodeId: 'Function:a:extremes', contentHash: 'hash' };\n    await store.beginNodes([node]);\n    const rows = [0, 1, 2].map((chunkIndex) => ({\n      ...node,\n      ...chunk(chunkIndex),\n      embedding: values.slice(chunkIndex * 4, chunkIndex * 4 + 4),\n    }));\n    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');\n    await store.appendBatch(rows);\n    const vectorBindings = execute.mock.calls\n      .map(([, parameters]) => parameters?.vectors)\n      .filter(Boolean);\n    expect(vectorBindings).toEqual([\n      rows.map((row) => `[${Array.from(new Float32Array(row.embedding)).join(',')}]`),\n    ]);\n    execute.mockRestore();\n    const [receipt] = await store.finishNodes([{ ...node, chunks: 3 }]);\n    await store.close();\n    store = await VectorStore.open({ ...options, mode: 'resume' });\n    expect((await store.readChunks(receipt, 0, 3)).flatMap((stored) => stored.embedding)).toEqual(\n      values.map(Math.fround),\n    );\n  });\n\n  it('verifies a complete unit with bounded native queries instead of one query per node', async () => {\n    await setup();\n    const nodes = Array.from({ length: 64 }, (_, i) => ({\n      nodeId: `Function:a:batch${i}`,\n      contentHash: `hash${i}`,\n    }));\n    await store.beginNodes(nodes);\n    await store.appendBatch(nodes.map((node) => ({ ...node, ...chunk(0) })));\n    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');\n    const receipts = await store.finishNodes(nodes.map((node) => ({ ...node, chunks: 1 })));\n    expect(receipts).toHaveLength(64);\n    expect(receipts.every((receipt) => receipt.complete)).toBe(true);\n    expect(execute.mock.calls.length).toBeLessThanOrEqual(3);\n    execute.mockRestore();\n    await store.checkpointUnit(receipts);\n  });\n\n  it('verifies complete receipts on resume with bounded native queries, and still catches a missing chunk', async () => {\n    const options = await setup();\n    const nodes = Array.from({ length: 64 }, (_, i) => ({\n      nodeId: `Function:a:resume${i}`,\n      contentHash: `hash${i}`,\n    }));\n    const ids = nodes.map((node) => node.nodeId);\n    await store.beginNodes(nodes);\n    await store.appendBatch(nodes.map((node) => ({ ...node, ...chunk(0) })));\n    await store.checkpointUnit(\n      await store.finishNodes(nodes.map((node) => ({ ...node, chunks: 1 }))),\n    );\n    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');\n    expect((await store.completedNodes(ids)).size).toBe(64);\n    // One receipts read and one chunk read, not one chunk read per node.\n    expect(execute.mock.calls.length).toBeLessThanOrEqual(2);\n    execute.mockRestore();\n    await store.close();\n    store = undefined;\n    const handle = await openLbugConnection(lbug, path.join(options.directory, 'vectors'), {\n      bufferPoolBytes: options.bufferPoolBytes,\n      threads: 1,\n    });\n    try {\n      const result = await handle.conn.query(\n        \"MATCH (e:CodeEmbedding {id:'Function:a:resume40:0'}) DELETE e\",\n      );\n      for (const part of Array.isArray(result) ? result : [result]) part.close();\n    } finally {\n      await closeLbugConnection(handle);\n    }\n    store = await VectorStore.open({ ...options, mode: 'resume' });\n    await expect(store.completedNodes(ids)).rejects.toThrow('missing chunks');\n  });\n\n  it('relocates a rebased unit with bounded native statements and one commit (#3870)', async () => {\n    await setup();\n    const nodes = Array.from({ length: 64 }, (_, i) => ({\n      nodeId: `Function:a:moved${i}`,\n      contentHash: `hash${i}`,\n      sourceStartLine: 10 + i,\n      sourceEndLine: 11 + i,\n    }));\n    await store.beginNodes(nodes);\n    await store.appendBatch(\n      nodes.flatMap((node) =>\n        [0, 1].map((chunkIndex) => ({\n          ...node,\n          ...chunk(chunkIndex),\n          startLine: node.sourceStartLine + chunkIndex,\n          // An interior chunk moves by the delta; the last follows the new end.\n          endLine: chunkIndex ? node.sourceEndLine : node.sourceStartLine,\n        })),\n      ),\n    );\n    await store.checkpointUnit(\n      await store.finishNodes(nodes.map((node) => ({ ...node, chunks: 2 }))),\n    );\n    const moved = nodes.map((node, i) => ({\n      ...node,\n      // Every other group keeps its lines, so only half the unit relocates.\n      sourceStartLine: node.sourceStartLine + (i % 2 ? 0 : 5),\n      sourceEndLine: node.sourceEndLine + (i % 2 ? 0 : 7),\n    }));\n    const queries = vi.spyOn(lbug.Connection.prototype, 'query');\n    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');\n    const retained = await store.reuseNodes(moved);\n    const commits = queries.mock.calls.filter(([sql]) => sql === 'COMMIT').length;\n    // Receipts, verify, relocate, line check, receipt update — not 5 per node.\n    expect(execute.mock.calls.length).toBeLessThanOrEqual(5);\n    expect(commits).toBe(1);\n    queries.mockRestore();\n    execute.mockRestore();\n    expect(retained.size).toBe(64);\n    for (const [i, node] of moved.entries()) {\n      const receipt = retained.get(node.nodeId);\n      expect(receipt).toMatchObject({\n        sourceStartLine: node.sourceStartLine,\n        sourceEndLine: node.sourceEndLine,\n      });\n      if (!receipt) throw new Error('Group was not retained');\n      const shift = i % 2 ? 0 : 5;\n      expect(await store.readChunks(receipt, 0, 2)).toMatchObject([\n        {\n          startLine: nodes[i].sourceStartLine + shift,\n          endLine: nodes[i].sourceStartLine + shift,\n        },\n        { startLine: nodes[i].sourceStartLine + 1 + shift, endLine: node.sourceEndLine },\n      ]);\n    }\n    expect(await store.reusable(moved[0].nodeId, moved[0].contentHash)).toMatchObject({\n      sourceStartLine: moved[0].sourceStartLine,\n      sourceEndLine: moved[0].sourceEndLine,\n    });\n  });\n\n  it('checks a unit of reusable groups with bounded native statements (#3870)', async () => {\n    await setup();\n    const nodes = Array.from({ length: 64 }, (_, i) => ({\n      nodeId: `Function:a:prior${i}`,\n      contentHash: `hash${i}`,\n    }));\n    await store.beginNodes(nodes);\n    await store.appendBatch(nodes.map((node) => ({ ...node, ...chunk(0) })));\n    await store.checkpointUnit(\n      await store.finishNodes(nodes.map((node) => ({ ...node, chunks: 1 }))),\n    );\n    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');\n    const found = await store.reusableNodes(\n      nodes.map((node, i) => ({\n        nodeId: node.nodeId,\n        contentHash: i === 3 ? 'changed' : node.contentHash,\n      })),\n    );\n    expect(execute.mock.calls.length).toBeLessThanOrEqual(2);\n    execute.mockRestore();\n    expect(found.size).toBe(63);\n    expect(found.has(nodes[3].nodeId)).toBe(false);\n  });\n\n  it('wraps only a unit that both updates and creates receipts in a transaction', async () => {\n    await setup();\n    const node = (i: number) => ({ nodeId: `Function:a:mixed${i}`, contentHash: `hash${i}` });\n    const queries = vi.spyOn(lbug.Connection.prototype, 'query');\n    const transactions = () =>\n      queries.mock.calls.filter(([sql]) => sql === 'BEGIN TRANSACTION').length;\n    await store.beginNodes([node(0)]);\n    expect(transactions()).toBe(0);\n    // A replayed unit only updates; a lone statement is already atomic.\n    await store.beginNodes([node(0)]);\n    expect(transactions()).toBe(0);\n    await store.beginNodes([node(0), node(1)]);\n    expect(transactions()).toBe(1);\n    queries.mockRestore();\n    const nodes = [node(0), node(1)];\n    await store.appendBatch(nodes.map((entry) => ({ ...entry, ...chunk(0) })));\n    const receipts = await store.finishNodes(nodes.map((entry) => ({ ...entry, chunks: 1 })));\n    expect(receipts.map((receipt) => [receipt.nodeId, receipt.chunks, receipt.complete])).toEqual([\n      ['Function:a:mixed0', 1, true],\n      ['Function:a:mixed1', 1, true],\n    ]);\n  });\n\n  it('plans every per-unit write statement as a primary-key lookup, never a table scan (#3870)', async () => {\n    const options = await setup();\n    const nodes = [0, 1, 2].map((i) => ({\n      nodeId: `Function:a:plan${i}`,\n      contentHash: `${i}`.repeat(40),\n    }));\n    const prepare = vi.spyOn(lbug.Connection.prototype, 'prepare');\n    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');\n    await store.beginNodes(nodes);\n    // A replayed unit updates its existing receipts instead of creating them.\n    await store.beginNodes(nodes);\n    await store.appendBatch(nodes.map((node) => ({ ...node, ...chunk(0) })));\n    const receipts = await store.finishNodes(\n      nodes.map((node) => ({ ...node, chunks: 1, inputsDigest: 'b'.repeat(40) })),\n    );\n    await store.checkpointUnit(receipts);\n    const selection = nodes.map((node) => node.nodeId);\n    await store.markSelected('c'.repeat(64), selection.slice(0, 1));\n    // The second selection both updates an existing row and creates new rows.\n    const query = vi.spyOn(lbug.Connection.prototype, 'query');\n    await store.markSelected('d'.repeat(64), selection);\n    expect(query.mock.calls.filter(([sql]) => sql === 'BEGIN TRANSACTION')).toHaveLength(1);\n    expect(query.mock.calls.filter(([sql]) => sql === 'COMMIT')).toHaveLength(1);\n    query.mockRestore();\n    const statements = await Promise.all(prepare.mock.results.map((result) => result.value));\n    const captured = prepare.mock.calls.map(([sql], i) => ({\n      sql,\n      parameters: execute.mock.calls.find(([statement]) => statement === statements[i])?.[1],\n    }));\n    prepare.mockRestore();\n    execute.mockRestore();\n    await store.pruneUnselected('d'.repeat(64), 3);\n    await store.close();\n    store = undefined;\n    const handle = await openLbugConnection(lbug, path.join(options.directory, 'vectors'), {\n      bufferPoolBytes: options.bufferPoolBytes,\n      threads: 1,\n    });\n    const plans: Array<{ sql: string; plan: string }> = [];\n    try {\n      for (const { sql, parameters } of captured) {\n        const statement = await handle.conn.prepare(`EXPLAIN ${sql}`);\n        const result = await handle.conn.execute(statement, parameters ?? {});\n        const parts = Array.isArray(result) ? result : [result];\n        const rows = (await Promise.all(parts.map((part) => part.getAll()))).flat();\n        for (const part of parts) part.close();\n        plans.push({ sql, plan: rows.flatMap((row) => Object.values(row)).join('\\n') });\n      }\n    } finally {\n      await closeLbugConnection(handle);\n    }\n    const matching = plans.filter(({ sql }) => sql.includes('MATCH'));\n    expect(matching.length).toBeGreaterThanOrEqual(8);\n    expect(\n      matching\n        .filter(({ plan }) => !plan.includes('QUERY_PRIMARY_KEY_LOOKUP'))\n        .map(({ sql }) => sql),\n    ).toEqual([]);\n    expect(\n      plans.filter(({ plan }) => plan.includes('SCAN_NODE_TABLE')).map(({ sql }) => sql),\n    ).toEqual([]);\n  });\n\n  it('rejects a cross-node chunk mismatch before completing any group in a unit', async () => {\n    const options = await setup();\n    const nodes = [0, 1].map((i) => ({ nodeId: `Function:a:group${i}`, contentHash: `hash${i}` }));\n    await store.beginNodes(nodes);\n    await store.appendBatch(nodes.map((node) => ({ ...node, ...chunk(0) })));\n    await store.close();\n    store = undefined;\n    const handle = await openLbugConnection(lbug, path.join(options.directory, 'vectors'), {\n      bufferPoolBytes: options.bufferPoolBytes,\n      threads: 1,\n    });\n    try {\n      const result = await handle.conn.query(\n        \"MATCH (e:CodeEmbedding {id:'Function:a:group1:0'}) SET e.nodeId='Function:a:group0'\",\n      );\n      for (const part of Array.isArray(result) ? result : [result]) part.close();\n    } finally {\n      await closeLbugConnection(handle);\n    }\n    store = await VectorStore.open({ ...options, mode: 'resume' });\n    await expect(store.finishNodes(nodes.map((node) => ({ ...node, chunks: 1 })))).rejects.toThrow(\n      'invalid chunk set',\n    );\n    for (const node of nodes)\n      expect(await store.reusable(node.nodeId, node.contentHash)).toBeNull();\n  });\n\n  it('finalizes distinct input hashes across chunk batches and preserves unhashed groups on reopen', async () => {\n    const options = await setup();\n    const nodes = [0, 1, 2].map((i) => ({\n      nodeId: `Function:a:node${i}`,\n      contentHash: String(i).repeat(40),\n    }));\n    await store.beginNodes(nodes);\n    for (let start = 0; start < 601; start += 128) {\n      const rows = Array.from({ length: Math.min(128, 601 - start) }, (_, i) => ({\n        ...nodes[Math.floor((start + i) / 300)],\n        ...chunk((start + i) % 300),\n      }));\n      await store.appendBatch(rows);\n    }\n    const receipts = await store.finishNodes(\n      nodes.map((node, i) => ({\n        ...node,\n        chunks: i < 2 ? 300 : 1,\n        inputsDigest: i < 2 ? String(i + 3).repeat(40) : undefined,\n      })),\n    );\n    expect(receipts.map((receipt) => receipt.contentHash)).toEqual([\n      `${nodes[0].contentHash}:${'3'.repeat(40)}`,\n      `${nodes[1].contentHash}:${'4'.repeat(40)}`,\n      nodes[2].contentHash,\n    ]);\n    await store.checkpointUnit(receipts);\n    await store.close();\n    store = await VectorStore.open({ ...options, mode: 'resume' });\n    for (const receipt of receipts)\n      expect(await store.reusable(receipt.nodeId, receipt.contentHash)).toEqual(receipt);\n    expect(await store.seal(3, 601)).toBe('exact');\n  });\n\n  it('publishes an empty artifact without loading a model or ANN extension', async () => {\n    const options = await setup();\n    expect(await store.seal(0, 0)).toBe('exact');\n    await store.close();\n    store = await VectorStore.open({ ...options, mode: 'read' });\n  });\n\n  it('replays incomplete groups and removes surplus old chunks without damaging completed groups', async () => {\n    const options = await setup();\n    await store.beginNode('Function:a:complete', 'hash');\n    await store.append('Function:a:complete', 'hash', [chunk(0)]);\n    const complete = await store.finishNode('Function:a:complete', 'hash', 1);\n    await store.checkpointUnit([complete]);\n    await store.beginNode('Function:a:active', 'old');\n    await store.append('Function:a:active', 'old', [chunk(0), chunk(1), chunk(2)]);\n    await store.close();\n    store = await VectorStore.open({ ...options, mode: 'resume' });\n    expect(await store.reusable('Function:a:active', 'old')).toBeNull();\n    expect(await store.reusable('Function:a:complete', 'hash')).toEqual(complete);\n    await store.beginNode('Function:a:active', 'new');\n    await store.append('Function:a:active', 'new', [chunk(0)]);\n    const active = await store.finishNode('Function:a:active', 'new', 1);\n    await store.checkpointUnit([active]);\n    expect(await store.seal(2, 2)).toBe('exact');\n    await store.close();\n    store = await VectorStore.open({ ...options, mode: 'read' });\n    expect(await store.reusable('Function:a:active', 'new')).toEqual(active);\n    await expect(store.beginNode('Function:a:active', 'other')).rejects.toThrow('immutable');\n  });\n\n  it('rejects invalid batches before mutation and never acknowledges a partial node', async () => {\n    await setup();\n    await store.beginNode('Function:a:node', 'hash');\n    for (const invalid of [\n      chunk(1),\n      { ...chunk(0), embedding: [NaN, 0, 0, 0] },\n      { ...chunk(0), embedding: [0, 0] },\n      { ...chunk(0), endLine: 0 },\n    ]) {\n      await expect(store.append('Function:a:node', 'hash', [invalid])).rejects.toThrow();\n    }\n    await store.append('Function:a:node', 'hash', [chunk(0)]);\n    await expect(\n      store.checkpointUnit([\n        { nodeId: 'Function:a:node', contentHash: 'hash', chunks: 1, complete: true },\n      ]),\n    ).rejects.toThrow('incomplete');\n    await expect(store.finishNode('Function:a:node', 'hash', 2)).rejects.toThrow('coverage');\n    await expect(store.seal(1, 1)).rejects.toThrow('incomplete');\n    const receipt = await store.finishNode('Function:a:node', 'hash', 1);\n    await store.checkpointUnit([receipt]);\n  });\n\n  it('refuses identity mismatch, missing chunks, and unpublished readers', async () => {\n    const options = await setup();\n    await store.beginNode('Function:a:node', 'hash');\n    await store.append('Function:a:node', 'hash', [chunk(0), chunk(1)]);\n    const receipt = await store.finishNode('Function:a:node', 'hash', 2);\n    await store.checkpointUnit([receipt]);\n    await store.close();\n    store = undefined;\n    await expect(VectorStore.open({ ...options, mode: 'read' })).rejects.toThrow('not complete');\n    await expect(\n      VectorStore.open({ ...options, mode: 'resume', identity: 'b'.repeat(64) }),\n    ).rejects.toThrow('identity');\n    const handle = await openLbugConnection(lbug, path.join(options.directory, 'vectors'), {\n      bufferPoolBytes: options.bufferPoolBytes,\n      threads: 1,\n    });\n    try {\n      const result = await handle.conn.query(\n        \"MATCH (e:CodeEmbedding {id:'Function:a:node:1'}) DELETE e\",\n      );\n      for (const part of Array.isArray(result) ? result : [result]) part.close();\n    } finally {\n      await closeLbugConnection(handle);\n    }\n    store = await VectorStore.open({ ...options, mode: 'resume' });\n    await expect(store.reusable('Function:a:node', 'hash')).rejects.toThrow('missing chunks');\n  });\n\n  it('keeps a separately published graph readable while the vector writer is open', async () => {\n    const options = await setup();\n    const graphPath = path.join(options.directory, 'graph');\n    let graph = await openLbugConnection(lbug, graphPath, {\n      bufferPoolBytes: 64 * 1024 * 1024,\n      threads: 1,\n    });\n    const run = async (sql: string) => {\n      const result = await graph.conn.query(sql);\n      const parts = Array.isArray(result) ? result : [result];\n      try {\n        return await parts[0].getAll();\n      } finally {\n        parts.forEach((part) => part.close());\n      }\n    };\n    await run('CREATE NODE TABLE Function(id STRING, PRIMARY KEY(id))');\n    await run(\"CREATE (:Function {id:'Function:a:node'})\");\n    await run('CHECKPOINT');\n    await closeLbugConnection(graph);\n    graph = await openLbugConnection(lbug, graphPath, {\n      readOnly: true,\n      bufferPoolBytes: 64 * 1024 * 1024,\n      threads: 1,\n    });\n    try {\n      await store.beginNode('Function:a:node', 'hash');\n      await store.append('Function:a:node', 'hash', [chunk(0)]);\n      expect(await run('MATCH (n:Function) RETURN n.id AS id')).toEqual([\n        { id: 'Function:a:node' },\n      ]);\n    } finally {\n      await closeLbugConnection(graph);\n    }\n  });\n\n  it('does not replace an existing artifact or accept an unbounded reservation', async () => {\n    const options = await setup();\n    await expect(VectorStore.open(options)).rejects.toThrow('exists');\n    await expect(VectorStore.open({ ...options, bufferPoolBytes: 0 })).rejects.toThrow(\n      'reservation',\n    );\n    expect((await fs.stat(path.join(options.directory, 'vectors'))).isFile()).toBe(true);\n  });\n});\n\nasync function loadVectorFixture(directory: string): Promise<boolean> {\n  const probe = await openLbugConnection(lbug, path.join(directory, 'extension-probe'), {\n    bufferPoolBytes: 64 * 1024 * 1024,\n    threads: 1,\n  });\n  try {\n    return await new ExtensionManager().ensure(\n      async (sql) => {\n        const result = await probe.conn.query(sql);\n        for (const cursor of Array.isArray(result) ? result : [result]) {\n          try {\n            await cursor.getAll();\n          } finally {\n            cursor.close();\n          }\n        }\n      },\n      'vector',\n      'vector fixture',\n      { policy: 'load-only' },\n    );\n  } finally {\n    await closeLbugConnection(probe);\n  }\n}\n\ndescribe('published vector readers', () => {\n  it('seals a 20001-row 384-dimensional artifact within the admitted writer pool', async (context) => {\n    const initial = await setup();\n    await store.close();\n    await fs.rm(path.join(initial.directory, 'vectors'), { force: true });\n    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');\n    const loaded = await loadVectorFixture(initial.directory);\n    if (!loaded && process.env.GITNEXUS_REQUIRE_VECTOR !== '1') {\n      context.skip('Optional native VECTOR extension is unavailable');\n      return;\n    }\n    expect(loaded).toBe(true);\n    const resources = resolveAnalysisResourceBudget({\n      effectiveMemoryBytes: 8 * 1024 ** 3,\n      availableCpus: 4,\n      modelMemoryMb: 0,\n    });\n    store = await VectorStore.open({\n      ...initial,\n      dimensions: 384,\n      batchBytes: 2 * 1024 ** 2,\n      // The controller reserves the other half for a compatible reuse reader.\n      bufferPoolBytes: Math.floor(resources.embedding.vectorPoolBytes / 2),\n      // Index construction may use the whole CPU allowance (#3870).\n      indexThreads: resources.embedding.indexThreads,\n    });\n    const indexThreads = vi.spyOn(lbug.Connection.prototype, 'setMaxNumThreadForExec');\n    const nodeId = 'Function:source.ts:large';\n    await store.beginNode(nodeId, 'hash');\n    const total = 20001;\n    for (let start = 0; start < total; start += 256) {\n      await store.append(\n        nodeId,\n        'hash',\n        Array.from({ length: Math.min(256, total - start) }, (_, offset) => ({\n          chunkIndex: start + offset,\n          startLine: start + offset + 1,\n          endLine: start + offset + 1,\n          embedding: Array.from({ length: 384 }, (_, dimension) =>\n            dimension === 0 ? 1 : ((start + offset + dimension) % 997) / 997,\n          ),\n        })),\n      );\n    }\n    await store.finishNode(nodeId, 'hash', total);\n    const sealed = await store.seal(1, total);\n    expect(sealed).toBe('hnsw');\n    expect(initial.threads).toBe(1);\n    expect(indexThreads.mock.calls).toEqual([[4]]);\n    expect(store.isSealed).toBe(true);\n    const options = store.options;\n    await store.close();\n    store = await VectorStore.open({ ...options, mode: 'read' });\n    expect(await store.seal(1, total)).toBe('hnsw');\n  }, 120_000);\n\n  it('seals a 14434-row 1536-dimensional artifact with a 256 MiB writer pool', async (context) => {\n    const initial = await setup();\n    await store.close();\n    await fs.rm(path.join(initial.directory, 'vectors'), { force: true });\n    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');\n    const loaded = await loadVectorFixture(initial.directory);\n    if (!loaded && process.env.GITNEXUS_REQUIRE_VECTOR !== '1') {\n      context.skip('Optional native VECTOR extension is unavailable');\n      return;\n    }\n    expect(loaded).toBe(true);\n    const resources = resolveAnalysisResourceBudget({\n      effectiveMemoryBytes: 8 * 1024 ** 3,\n      availableCpus: 4,\n      modelMemoryMb: 0,\n    });\n    store = await VectorStore.open({\n      ...initial,\n      dimensions: 1536,\n      batchBytes: 2 * 1024 ** 2,\n      // Exercise high-dimensional vectors under constrained writer memory.\n      bufferPoolBytes: 256 * 1024 ** 2,\n      // Index construction may use the whole CPU allowance (#3870).\n      indexThreads: resources.embedding.indexThreads,\n    });\n    const indexThreads = vi.spyOn(lbug.Connection.prototype, 'setMaxNumThreadForExec');\n    const nodeId = 'Function:source.ts:large';\n    await store.beginNode(nodeId, 'hash');\n    const total = 14434;\n    for (let start = 0; start < total; start += 64) {\n      await store.append(\n        nodeId,\n        'hash',\n        Array.from({ length: Math.min(64, total - start) }, (_, offset) => ({\n          chunkIndex: start + offset,\n          startLine: start + offset + 1,\n          endLine: start + offset + 1,\n          embedding: Array.from({ length: 1536 }, (_, dimension) =>\n            dimension === 0 ? 1 : ((start + offset + dimension) % 997) / 997,\n          ),\n        })),\n      );\n    }\n    await store.finishNode(nodeId, 'hash', total);\n    const sealed = await store.seal(1, total);\n    expect(sealed).toBe('hnsw');\n    expect(initial.threads).toBe(1);\n    expect(indexThreads.mock.calls).toEqual([[4]]);\n    expect(store.isSealed).toBe(true);\n    const options = store.options;\n    await store.close();\n    store = await VectorStore.open({ ...options, mode: 'read' });\n    expect(await store.seal(1, total)).toBe('hnsw');\n  }, 120_000);\n\n  it('resumes writes after a crash between HNSW creation and publication', async (context) => {\n    const options = await setup();\n    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');\n    const nodeId = 'Function:source.ts:alpha';\n    await store.beginNode(nodeId, 'old');\n    await store.append(nodeId, 'old', [chunk(0)]);\n    await store.finishNode(nodeId, 'old', 1);\n    await store.checkpointUnit(\n      [...(await store.completedNodes([nodeId]))].map(([, receipt]) => receipt),\n    );\n    await store.close();\n    const handle = await openLbugConnection(lbug, path.join(options.directory, 'vectors'), {\n      bufferPoolBytes: options.bufferPoolBytes,\n      threads: 1,\n    });\n    try {\n      const query = async (sql: string) => {\n        const result = await handle.conn.query(sql);\n        for (const cursor of Array.isArray(result) ? result : [result]) {\n          try {\n            await cursor.getAll();\n          } finally {\n            cursor.close();\n          }\n        }\n      };\n      const loaded = await new ExtensionManager().ensure(\n        query,\n        'vector',\n        'interrupted vector fixture',\n        { policy: 'load-only' },\n      );\n      if (!loaded && process.env.GITNEXUS_REQUIRE_VECTOR !== '1') {\n        context.skip('Optional native VECTOR extension is unavailable');\n        return;\n      }\n      expect(loaded).toBe(true);\n      await query(\n        \"CALL CREATE_VECTOR_INDEX('CodeEmbedding', 'code_embedding_idx', 'embedding', metric := 'cosine')\",\n      );\n      await query('CHECKPOINT');\n    } finally {\n      await closeLbugConnection(handle, {\n        strict: true,\n        databasePath: path.join(options.directory, 'vectors'),\n      });\n    }\n    store = await VectorStore.open({ ...options, mode: 'resume' });\n    const addedNodeId = 'Function:source.ts:beta';\n    await store.beginNode(addedNodeId, 'added');\n    await store.append(addedNodeId, 'added', [chunk(0)]);\n    await store.finishNode(addedNodeId, 'added', 1);\n    await store.beginNode(nodeId, 'new');\n    await store.append(nodeId, 'new', [chunk(0), chunk(1)]);\n    await store.finishNode(nodeId, 'new', 2);\n    expect(await store.seal(2, 3)).toBe('hnsw');\n  });\n\n  it('shares one native database across independently pinned vector files', async () => {\n    const options = await setup();\n    const id = 'Function:source.ts:alpha';\n    await store.beginNode(id, 'hash');\n    await store.append(id, 'hash', [chunk(0)]);\n    await store.finishNode(id, 'hash', 1);\n    await store.seal(1, 1);\n    await store.close();\n    const first = path.join(options.directory, 'vectors');\n    const second = path.join(options.directory, 'sibling-vectors');\n    await fs.link(first, second);\n    const close = vi.spyOn(lbug.Database.prototype, 'close');\n    const reservation = { kind: 'vector' as const, bufferPoolBytes: 64 * 1024 * 1024, threads: 1 };\n    try {\n      await readerPool.initLbug('vector-first', first, reservation);\n      await readerPool.initLbug('vector-second', second, reservation);\n      await readerPool.closeLbug('vector-first');\n      expect(close).not.toHaveBeenCalled();\n      // POSIX can unlink the retired path while its immutable inode is open.\n      // Windows may retain that path until the last reader releases it.\n      if (process.platform !== 'win32') await fs.unlink(first);\n      expect(\n        await readerPool.executeQuery(\n          'vector-second',\n          'MATCH (e:CodeEmbedding) RETURN e.nodeId AS id',\n        ),\n      ).toEqual([{ id }]);\n      await readerPool.closeLbug('vector-second');\n      expect(close).toHaveBeenCalledOnce();\n      await readerPool.initLbug('vector-second', second, reservation);\n      expect(\n        await readerPool.executeQuery(\n          'vector-second',\n          'MATCH (e:CodeEmbedding) RETURN e.nodeId AS id',\n        ),\n      ).toEqual([{ id }]);\n    } finally {\n      await readerPool.closeLbug();\n      close.mockRestore();\n    }\n  });\n\n  it('publishes a native FTS graph before opening the independent vector writer', async (context) => {\n    temporary = await createTempDir();\n    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');\n    vi.stubEnv('GITNEXUS_LBUG_BUFFER_POOL_SIZE', String(64 * 1024 * 1024));\n    const root = await fs.realpath(temporary.dbPath);\n    const stage = path.join(root, `lbug.staging.${randomUUID()}`);\n    const graph = await openLbugConnection(lbug, stage, {\n      bufferPoolBytes: 64 * 1024 * 1024,\n      threads: 1,\n    });\n    const query = async (sql: string) => {\n      const result = await graph.conn.query(sql);\n      const rows = [];\n      for (const part of Array.isArray(result) ? result : [result]) {\n        try {\n          rows.push(...(await part.getAll()));\n        } finally {\n          await part.close();\n        }\n      }\n      return rows;\n    };\n    let prepared;\n    try {\n      const ready = await new ExtensionManager().ensure(query, 'fts', 'publication fixture', {\n        policy: 'load-only',\n      });\n      if (!ready) {\n        if (process.env.GITNEXUS_REQUIRE_FTS === '1') throw new Error('Native FTS is required');\n        context.skip('Optional native FTS extension is unavailable');\n        return;\n      }\n      await query('CREATE NODE TABLE Function (id STRING, name STRING, PRIMARY KEY(id))');\n      await query(\"CREATE (:Function {id:'Function:source.ts:alpha', name:'alpha'})\");\n      await query(\"CALL CREATE_FTS_INDEX('Function', 'function_fts', ['name'])\");\n      await query('CHECKPOINT');\n      prepared = await prepareAnalysisPublication(\n        root,\n        stage,\n        {\n          repoPath: '/repo',\n          lastCommit: 'abc',\n          indexedAt: 'now',\n          stats: { nodes: 1 },\n          runnerIdentity: { schemaVersion: 4 } as RepoMeta['runnerIdentity'],\n        },\n        'c'.repeat(64),\n      );\n    } finally {\n      await closeLbugConnection(graph);\n    }\n    const metadata = await publishPreparedAnalysis(root, {\n      verify: async (file) => {\n        await readerPool.initLbug('verify-publication', file);\n        try {\n          expect(\n            await readerPool.executeQuery(\n              'verify-publication',\n              \"CALL QUERY_FTS_INDEX('Function', 'function_fts', 'alpha') YIELD node, score RETURN node.name AS name\",\n            ),\n          ).toEqual([{ name: 'alpha' }]);\n        } finally {\n          await readerPool.closeLbug('verify-publication');\n        }\n      },\n      saveMetadata: (meta) => saveMeta(root, meta),\n    });\n    expect(metadata?.graphPath).toBe(prepared.graphFile);\n    const publishedPath = path.join(root, prepared.graphFile);\n    const directory = path.join(root, 'embeddings', 'd'.repeat(64));\n    await fs.mkdir(directory, { recursive: true });\n    try {\n      await readerPool.initLbug('warm-fts', publishedPath);\n      store = await VectorStore.open({\n        directory,\n        identity: 'd'.repeat(64),\n        dimensions: 4,\n        mode: 'create',\n        bufferPoolBytes: 64 * 1024 * 1024,\n        threads: 1,\n        batchBytes: 64 * 1024,\n      });\n      await store.beginNode('Function:source.ts:alpha', 'hash');\n      await store.append('Function:source.ts:alpha', 'hash', [chunk(0)]);\n      await readerPool.initLbug('cold-fts', publishedPath);\n      for (const key of ['warm-fts', 'cold-fts']) {\n        expect(\n          await readerPool.executeQuery(\n            key,\n            \"CALL QUERY_FTS_INDEX('Function', 'function_fts', 'alpha') YIELD node, score RETURN node.name AS name\",\n          ),\n        ).toEqual([{ name: 'alpha' }]);\n      }\n    } finally {\n      await readerPool.closeLbug();\n    }\n  });\n\n  it('uses the native ANN lane when exact scan cannot cover the artifact', async (context) => {\n    temporary = await createTempDir();\n    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');\n    vi.stubEnv('GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT', '1');\n    const root = temporary.dbPath;\n    const loaded = await loadVectorFixture(root);\n    if (!loaded && process.env.GITNEXUS_REQUIRE_VECTOR !== '1') {\n      context.skip('Optional native VECTOR extension is unavailable');\n      return;\n    }\n    expect(loaded).toBe(true);\n    const generation = 'a'.repeat(32);\n    const identity = 'b'.repeat(64);\n    const directory = path.join(root, 'embeddings', identity);\n    await fs.mkdir(directory, { recursive: true });\n    const options: VectorStoreOptions = {\n      directory,\n      identity,\n      dimensions: 4,\n      mode: 'create',\n      bufferPoolBytes: 64 * 1024 * 1024,\n      threads: 1,\n      batchBytes: 64 * 1024,\n    };\n    store = await VectorStore.open(options);\n    await store.beginNode('Function:source.ts:alpha', 'hash');\n    await store.append('Function:source.ts:alpha', 'hash', [chunk(0), chunk(1)]);\n    await store.finishNode('Function:source.ts:alpha', 'hash', 2);\n    const kind = await store.seal(1, 2);\n    expect(kind).toBe('hnsw');\n    await store.close();\n    store = await VectorStore.open({ ...options, mode: 'read' });\n    expect(await store.seal(1, 2)).toBe('hnsw');\n    await store.close();\n    const metadata: RepoMeta = {\n      repoPath: '/repo',\n      lastCommit: 'abc',\n      indexedAt: 'now',\n      graphPath: `lbug.generation.${generation}`,\n      graphGeneration: { version: 1, id: generation, coveredContent: 'c'.repeat(64) },\n      vectorGeneration: {\n        version: 1,\n        identity,\n        graphGeneration: generation,\n        vectorIdentity: createHash('sha256')\n          .update(JSON.stringify(['local', 'fixture', 4]))\n          .digest('hex'),\n        inputIdentity: 'd'.repeat(64),\n        dimensions: 4,\n        nodes: 1,\n        chunks: 2,\n        indexKind: kind,\n      },\n    };\n    try {\n      const found = await searchVectorGeneration(\n        { metadataDirectory: root, metadata, graphPath: path.join(root, metadata.graphPath!) },\n        async () => [0.1, 0.2, 0.3, 0.4],\n        5,\n        1,\n        async () => ({ provider: 'local', model: 'fixture', dimensions: 4 }),\n      );\n      expect(found).toEqual([\n        expect.objectContaining({ nodeId: 'Function:source.ts:alpha', startLine: 1, endLine: 2 }),\n      ]);\n      const execute = readerPool.executeParameterized;\n      vi.spyOn(readerPool, 'executeParameterized').mockImplementation((db, sql, params) =>\n        sql.includes('QUERY_VECTOR_INDEX') ? Promise.resolve([]) : execute(db, sql, params),\n      );\n      vi.stubEnv('GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT', '10');\n      expect(\n        await searchVectorGeneration(\n          { metadataDirectory: root, metadata, graphPath: path.join(root, metadata.graphPath!) },\n          async () => [0.1, 0.2, 0.3, 0.4],\n          5,\n          1,\n          async () => ({ provider: 'local', model: 'fixture', dimensions: 4 }),\n        ),\n      ).toEqual([\n        expect.objectContaining({\n          nodeId: 'Function:source.ts:alpha',\n          chunkIndex: 0,\n          startLine: 1,\n          endLine: 2,\n          distance: expect.any(Number),\n        }),\n      ]);\n    } finally {\n      await readerPool.closeLbug();\n    }\n  });\n\n  it('serves warm and cold graph readers while vectors are unpublished, then searches the closed artifact concurrently', async () => {\n    temporary = await createTempDir();\n    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'never');\n    vi.stubEnv('GITNEXUS_LBUG_BUFFER_POOL_SIZE', String(64 * 1024 * 1024));\n    const root = temporary.dbPath;\n    const generation = 'a'.repeat(32);\n    const identity = 'b'.repeat(64);\n    const graphPath = path.join(root, `lbug.generation.${generation}`);\n    const graph = await openLbugConnection(lbug, graphPath, {\n      bufferPoolBytes: 64 * 1024 * 1024,\n      threads: 1,\n    });\n    try {\n      for (const query of [\n        'CREATE NODE TABLE Function (id STRING, name STRING, PRIMARY KEY(id))',\n        \"CREATE (:Function {id:'Function:source.ts:alpha', name:'alpha'})\",\n        'CHECKPOINT',\n      ]) {\n        const result = await graph.conn.query(query);\n        for (const part of Array.isArray(result) ? result : [result]) {\n          await part.getAll();\n          await part.close();\n        }\n      }\n    } finally {\n      await closeLbugConnection(graph);\n    }\n    const directory = path.join(root, 'embeddings', identity);\n    await fs.mkdir(directory, { recursive: true });\n    store = await VectorStore.open({\n      directory,\n      identity,\n      dimensions: 4,\n      mode: 'create',\n      bufferPoolBytes: 64 * 1024 * 1024,\n      threads: 1,\n      batchBytes: 64 * 1024,\n    });\n    const metadata: RepoMeta = {\n      repoPath: '/repo',\n      lastCommit: 'abc',\n      indexedAt: 'now',\n      graphPath: path.basename(graphPath),\n      graphGeneration: { version: 1, id: generation, coveredContent: 'c'.repeat(64) },\n      embeddingJob: { version: 1, identity, graphGeneration: generation },\n    };\n    const snapshot = { metadataDirectory: root, metadata, graphPath };\n    await saveMeta(root, metadata);\n    const embed = vi.fn(async () => [0.1, 0.2, 0.3, 0.4]);\n    const vectorIdentity = { provider: 'local', model: 'fixture', dimensions: 4 };\n    const resolveIdentity = async () => vectorIdentity;\n    try {\n      await readerPool.initLbug(graphPath, graphPath);\n      await store.beginNode('Function:source.ts:alpha', 'hash');\n      await store.append('Function:source.ts:alpha', 'hash', [chunk(0), chunk(1)]);\n      expect(await searchVectorGeneration(snapshot, embed, 5, 1, resolveIdentity)).toEqual([]);\n      expect(embed).not.toHaveBeenCalled();\n      await readerPool.initLbug('cold-reader', graphPath);\n      for (const key of [graphPath, 'cold-reader']) {\n        expect(\n          await readerPool.executeQuery(key, 'MATCH (n:Function) RETURN n.name AS name'),\n        ).toEqual([{ name: 'alpha' }]);\n      }\n      const receipt = await store.finishNode('Function:source.ts:alpha', 'hash', 2);\n      await store.checkpointUnit([receipt]);\n      const indexKind = await store.seal(1, 2);\n      await store.close();\n      const publishedGeneration: NonNullable<RepoMeta['vectorGeneration']> = {\n        version: 1,\n        identity,\n        graphGeneration: generation,\n        vectorIdentity: createHash('sha256')\n          .update(JSON.stringify(['local', 'fixture', 4]))\n          .digest('hex'),\n        inputIdentity: 'd'.repeat(64),\n        dimensions: 4,\n        nodes: 1,\n        chunks: 2,\n        indexKind,\n      };\n      const resources = { bufferPoolBytes: 64 * 1024 * 1024, threads: 1, batchBytes: 64 * 1024 };\n      const actions = {\n        loadMetadata: () => loadMeta(root),\n        saveMetadata: (meta: RepoMeta) => saveMeta(root, meta),\n      };\n      await expect(\n        publishVectorGeneration(root, { ...publishedGeneration, nodes: 2 }, resources, actions),\n      ).rejects.toThrow('incomplete');\n      expect((await loadMeta(root))?.vectorGeneration).toBeUndefined();\n      const published = await publishVectorGeneration(\n        root,\n        publishedGeneration,\n        resources,\n        actions,\n      );\n      expect(published?.embeddingJob).toBeUndefined();\n      expect(published?.stats?.embeddings).toBe(2);\n      snapshot.metadata = published!;\n      const results = await Promise.all(\n        Array.from({ length: 8 }, () =>\n          searchVectorGeneration(snapshot, embed, 5, 1, resolveIdentity),\n        ),\n      );\n      for (const result of results)\n        expect(result).toEqual([\n          expect.objectContaining({\n            nodeId: 'Function:source.ts:alpha',\n            chunkIndex: 0,\n            startLine: 1,\n            endLine: 2,\n          }),\n        ]);\n      expect(embed).toHaveBeenCalledTimes(8);\n      embed.mockClear();\n      expect(\n        await searchVectorGeneration(snapshot, embed, 5, 1, async () => ({\n          ...vectorIdentity,\n          model: 'different',\n        })),\n      ).toEqual([]);\n      expect(embed).not.toHaveBeenCalled();\n    } finally {\n      await readerPool.closeLbug();\n    }\n  });\n\n  it('keeps complete vectors retryable when exact coverage exceeds the reader limit', async () => {\n    const options = await setup();\n    vi.stubEnv('GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT', '1');\n    await store.beginNode('Function:source.ts:alpha', 'hash');\n    await store.append('Function:source.ts:alpha', 'hash', [chunk(0), chunk(1)]);\n    await store.finishNode('Function:source.ts:alpha', 'hash', 2);\n    expect(await store.seal(1, 2)).toBe('exact');\n    await store.close();\n    await expect(VectorStore.open({ ...options, mode: 'read' })).rejects.toThrow('not complete');\n    store = await VectorStore.open({ ...options, mode: 'resume' });\n    expect((await store.completedNodes(['Function:source.ts:alpha'])).size).toBe(1);\n    // Restoring a viable exact policy exercises index-only completion; no\n    // replacement or provider call is needed to publish the existing rows.\n    vi.stubEnv('GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT', '2');\n    expect(await store.seal(1, 2)).toBe('exact');\n    await store.close();\n    store = await VectorStore.open({ ...options, mode: 'read' });\n    expect((await store.completedNodes(['Function:source.ts:alpha'])).size).toBe(1);\n  });\n});\n","stdoutTruncated":false,"success":true,"timedOut":false}
+import path from 'node:path';
+import fs from 'node:fs/promises';
+import lbug from '@ladybugdb/core';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  VectorStore,
+  type VectorNodeReceipt,
+  type VectorStoreOptions,
+} from '../../src/core/lbug/vector-store.js';
+import { resolveAnalysisResourceBudget } from '../../src/core/analysis-resource-budget.js';
+import { openLbugConnection, closeLbugConnection } from '../../src/core/lbug/lbug-config.js';
+import { createTempDir, type TestDBHandle } from '../helpers/test-db.js';
+import { EmbeddingGraphSource } from '../../src/core/lbug/embedding-source.js';
+import { runEmbeddingJob } from '../../src/core/embeddings/embedding-job-runner.js';
+import {
+  createEmbeddingWorkManifest,
+  loadEmbeddingWorkManifest,
+} from '../../src/core/embeddings/embedding-work-manifest.js';
+import { EmbeddingJobJournal } from '../../src/storage/embedding-job-journal.js';
+import { HttpEmbeddingError } from '../../src/core/embeddings/http-client.js';
+import type { EmbeddableNode } from '../../src/core/embeddings/types.js';
+import { iterateEmbeddingInputs } from '../../src/core/embeddings/embedding-inputs.js';
+import { resolveEmbeddingConfig } from '../../src/core/embeddings/config.js';
+import { createHash, randomUUID } from 'node:crypto';
+import { searchVectorGeneration } from '../../src/core/embeddings/vector-generation-search.js';
+import * as readerPool from '../../src/core/lbug/pool-adapter.js';
+import type { RepoMeta } from '../../src/storage/repo-meta.js';
+import { saveMeta, loadMeta } from '../../src/storage/repo-manager.js';
+import { publishVectorGeneration } from '../../src/core/embeddings/vector-publication.js';
+import {
+  prepareAnalysisPublication,
+  publishPreparedAnalysis,
+} from '../../src/core/analysis-publication.js';
+import { ExtensionManager } from '../../src/core/lbug/extension-loader.js';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { CircuitOpenError } from 'gitnexus-shared';
+
+let temporary: TestDBHandle | undefined;
+let store: VectorStore;
+const chunk = (chunkIndex: number) => ({
+  chunkIndex,
+  startLine: 1,
+  endLine: 2,
+  embedding: [0.1, 0.2, 0.3, 0.4],
+});
+/** A reuse source whose unit lookup answers each node independently. */
+const reuseEach = (receipt: (nodeId: string, contentHash: string) => VectorNodeReceipt | null) => ({
+  async reusableNodes(requests: ReadonlyArray<{ nodeId: string; contentHash: string }>) {
+    const found = new Map<string, VectorNodeReceipt>();
+    for (const { nodeId, contentHash } of requests) {
+      const match = receipt(nodeId, contentHash);
+      if (match) found.set(nodeId, match);
+    }
+    return found;
+  },
+});
+async function setup() {
+  temporary = await createTempDir();
+  vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'never');
+  const options: VectorStoreOptions = {
+    directory: temporary.dbPath,
+    identity: 'a'.repeat(64),
+    dimensions: 4,
+    bufferPoolBytes: 64 * 1024 * 1024,
+    threads: 1,
+    batchBytes: 64 * 1024,
+    mode: 'create',
+  };
+  store = await VectorStore.open(options);
+  return options;
+}
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await store?.close();
+  store = undefined;
+  await temporary?.cleanup();
+  temporary = undefined;
+  vi.unstubAllEnvs();
+});
+
+async function runnerFixture(
+  count: number,
+  content = 'const value = "漢😀";',
+  nodeLabel: EmbeddableNode['label'] = 'Const',
+) {
+  const options = await setup();
+  const node = (id: string): EmbeddableNode => ({
+    id,
+    name: id.split(':').at(-1),
+    label: nodeLabel,
+    filePath: 'source.ts',
+    content,
+    startLine: 1,
+    endLine: 1,
+  });
+  const fetch = vi.fn(async (_label: string, ids: readonly string[]) => ids.map(node));
+  const source = {
+    async *scan(label: string) {
+      if (label !== nodeLabel) return;
+      for (let i = 0; i < count; i++)
+        yield {
+          id: `${nodeLabel}:source.ts:n${String(i).padStart(5, '0')}`,
+          contentBytes: Buffer.byteLength(content),
+          metadataBytes: 1024,
+        };
+    },
+    fetch,
+  };
+  const manifest = await createEmbeddingWorkManifest(options.directory, 'source', source);
+  let journal = await EmbeddingJobJournal.create(options.directory, options.identity, manifest);
+  const initializeProvider = vi.fn(async () => {});
+  const provider = vi.fn(async (texts: string[]) =>
+    texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4])),
+  );
+  const run = (extra = {}) =>
+    runEmbeddingJob({
+      directory: options.directory,
+      manifest,
+      source,
+      journal,
+      store,
+      queueBytes: 32 * 1024 * 1024,
+      config: { subBatchSize: 8, maxInputChars: 1024 },
+      provider,
+      initializeProvider,
+      ...extra,
+    });
+  const reopen = async (recover = false) => {
+    await store.close();
+    store = await VectorStore.open({ ...options, mode: 'resume' });
+    const selection = await loadEmbeddingWorkManifest(options.directory, 'source');
+    journal = await (recover ? EmbeddingJobJournal.recover : EmbeddingJobJournal.open).call(
+      EmbeddingJobJournal,
+      options.directory,
+      options.identity,
+      selection,
+    );
+  };
+  return {
+    options,
+    source,
+    manifest,
+    get journal() {
+      return journal;
+    },
+    initializeProvider,
+    provider,
+    run,
+    reopen,
+  };
+}
+
+describe('rebased pending vector inputs', () => {
+  it('reuses matching groups in place, relocates lines, recomputes changed inputs and prunes deleted nodes', async () => {
+    const f = await runnerFixture(2);
+    const { contentHashForNode } = await import('../../src/core/embeddings/embedding-pipeline.js');
+    const { resolveEmbeddingConfig } = await import('../../src/core/embeddings/config.js');
+    const ids = ['Const:source.ts:n00000', 'Const:source.ts:n00001', 'Const:source.ts:deleted'];
+    const nodes = await f.source.fetch('Const', ids);
+    const hash = contentHashForNode(
+      nodes[0],
+      resolveEmbeddingConfig({ subBatchSize: 8, maxInputChars: 1024 }),
+    );
+    for (const [i, id] of ids.entries()) {
+      const inputHash = i === 0 ? hash : 'previous-input';
+      await store.beginNodes([
+        { nodeId: id, contentHash: inputHash, sourceStartLine: 9, sourceEndLine: 9 },
+      ]);
+      await store.append(id, inputHash, [{ ...chunk(0), startLine: 9, endLine: 9 }]);
+      const receipt = await store.finishNode(id, inputHash, 1);
+      await store.checkpointUnit([receipt]);
+    }
+    const inode = (await fs.stat(path.join(f.options.directory, 'vectors'))).ino;
+    const result = await f.run({ revalidateStoredInputs: true });
+    expect(result.state).toMatchObject({
+      completedNodes: 1,
+      reusedNodes: 1,
+      failedNodes: 0,
+      chunks: 2,
+    });
+    expect(f.provider.mock.calls.flatMap(([texts]) => texts)).toHaveLength(1);
+    expect(await store.reusable(ids[2], 'previous-input')).toBeNull();
+    const moved = await store.reusable(ids[0], hash);
+    expect(moved).toMatchObject({ sourceStartLine: 1, sourceEndLine: 1 });
+    if (!moved) throw new Error('Matching input was not retained');
+    expect(await store.readChunks(moved, 0, 1)).toMatchObject([{ startLine: 1, endLine: 1 }]);
+    expect((await fs.stat(path.join(f.options.directory, 'vectors'))).ino).toBe(inode);
+  });
+
+  it('revalidates a rebased unit with one relocation commit instead of one per node (#3870)', async () => {
+    const f = await runnerFixture(64);
+    const { contentHashForNode } = await import('../../src/core/embeddings/embedding-pipeline.js');
+    const ids = Array.from(
+      { length: 64 },
+      (_, i) => `Const:source.ts:n${String(i).padStart(5, '0')}`,
+    );
+    const nodes = await f.source.fetch('Const', ids);
+    const config = resolveEmbeddingConfig({ subBatchSize: 8, maxInputChars: 1024 });
+    const stored = nodes.map((node) => ({
+      nodeId: node.id,
+      contentHash: contentHashForNode(node, config),
+      sourceStartLine: 9,
+      sourceEndLine: 9,
+    }));
+    await store.beginNodes(stored);
+    await store.appendBatch(
+      stored.map((node) => ({ ...node, ...chunk(0), startLine: 9, endLine: 9 })),
+    );
+    await store.checkpointUnit(
+      await store.finishNodes(stored.map((node) => ({ ...node, chunks: 1 }))),
+    );
+    const queries = vi.spyOn(lbug.Connection.prototype, 'query');
+    const result = await f.run({ revalidateStoredInputs: true });
+    const commits = queries.mock.calls.filter(([sql]) => sql === 'COMMIT').length;
+    queries.mockRestore();
+    expect(result.state).toMatchObject({ reusedNodes: 64, failedNodes: 0, chunks: 64 });
+    expect(f.provider).not.toHaveBeenCalled();
+    expect(commits).toBeLessThanOrEqual(2);
+    const moved = await store.reusable(ids[63], stored[63].contentHash);
+    expect(moved).toMatchObject({ sourceStartLine: 1, sourceEndLine: 1 });
+  });
+
+  it('refuses to prune when current-selection coverage is missing', async () => {
+    await setup();
+    const id = 'Const:source.ts:retained';
+    await store.beginNode(id, 'hash');
+    await store.append(id, 'hash', [chunk(0)]);
+    await store.finishNode(id, 'hash', 1);
+    await expect(store.pruneUnselected('b'.repeat(64), 1)).rejects.toThrow('no groups pruned');
+    expect(await store.reusable(id, 'hash')).not.toBeNull();
+    await store.markSelected('b'.repeat(64), [id]);
+    await expect(store.pruneUnselected('c'.repeat(64), 1)).rejects.toThrow('no groups pruned');
+    await store.pruneUnselected('b'.repeat(64), 1);
+    expect(await store.reusable(id, 'hash')).not.toBeNull();
+  });
+
+  it('prunes an empty new selection and leaves a valid empty artifact', async () => {
+    await setup();
+    const id = 'Const:source.ts:deleted';
+    await store.beginNode(id, 'hash');
+    await store.append(id, 'hash', [chunk(0)]);
+    await store.finishNode(id, 'hash', 1);
+    await store.markSelected('b'.repeat(64), [id]);
+    await store.pruneUnselected('c'.repeat(64), 0);
+    expect(await store.reusable(id, 'hash')).toBeNull();
+    expect(await store.seal(0, 0)).toBe('exact');
+  });
+
+  it('keeps sealed artifacts immutable through every rebase operation', async () => {
+    await setup();
+    const id = 'Const:source.ts:retained';
+    await store.beginNode(id, 'hash');
+    await store.append(id, 'hash', [chunk(0)]);
+    await store.finishNode(id, 'hash', 1);
+    await store.seal(1, 1);
+    expect(store.isSealed).toBe(true);
+    await expect(store.reuseNode({ nodeId: id, contentHash: 'hash' })).rejects.toThrow('immutable');
+    await expect(store.markSelected('b'.repeat(64), [id])).rejects.toThrow('immutable');
+    await expect(store.pruneUnselected('b'.repeat(64), 0)).rejects.toThrow('immutable');
+    expect(await store.reusable(id, 'hash')).not.toBeNull();
+  });
+
+  it('relocates a multi-batch group without copying or changing its vectors', async () => {
+    await setup();
+    const id = 'Function:source.ts:large';
+    await store.beginNodes([
+      { nodeId: id, contentHash: 'hash', sourceStartLine: 10, sourceEndLine: 309 },
+    ]);
+    for (let start = 0; start < 300; start += 100) {
+      await store.append(
+        id,
+        'hash',
+        Array.from({ length: 100 }, (_, i) => ({
+          ...chunk(start + i),
+          startLine: start + i + 10,
+          endLine: start + i + 10,
+        })),
+      );
+    }
+    await store.finishNode(id, 'hash', 300);
+    expect(await store.reuseNode({ nodeId: id, contentHash: 'changed' })).toBeNull();
+    const receipt = await store.reuseNode({
+      nodeId: id,
+      contentHash: 'hash',
+      sourceStartLine: 15,
+      sourceEndLine: 314,
+    });
+    expect(receipt?.chunks).toBe(300);
+    if (!receipt) throw new Error('Complete group was not retained');
+    const first = (await store.readChunks(receipt, 0, 1))[0];
+    const last = (await store.readChunks(receipt, 299, 1))[0];
+    expect(first).toMatchObject({ startLine: 15, endLine: 15 });
+    expect(last).toMatchObject({ startLine: 314, endLine: 314 });
+    expect(first.embedding).toEqual(last.embedding);
+    expect(first.embedding[0]).toBeCloseTo(0.1);
+    await store.markSelected('b'.repeat(64), [id]);
+    await store.pruneUnselected('b'.repeat(64), 1);
+    await store.seal(1, 300);
+  });
+});
+
+describe('bounded durable embedding runner', () => {
+  it.each([256, 512])(
+    'retains generated writes within a %i KiB queue until durable completion',
+    async (queueKiB) => {
+      const fixture = await runnerFixture(64);
+      const append = vi.spyOn(store, 'appendBatch');
+      const result = await fixture.run({ queueBytes: queueKiB * 1024 });
+      expect(result.state).toMatchObject({ completedNodes: 64, chunks: 64, failedUnits: 0 });
+      expect(result.peakQueueBytes).toBeLessThanOrEqual(queueKiB * 1024);
+      expect(append.mock.calls.flatMap(([rows]) => rows)).toHaveLength(64);
+      if (queueKiB === 512)
+        expect(append.mock.calls.length).toBeLessThan(fixture.provider.mock.calls.length);
+      await fixture.reopen();
+      fixture.provider.mockClear();
+      expect((await fixture.run()).state.chunks).toBe(64);
+      expect(fixture.provider).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps several provider requests in flight per unit and stores every chunk in order (#3870)', async () => {
+    const content = Array.from({ length: 12 }, (_, i) => `  const value${i} = ${i};`).join('\n');
+    const fixture = await runnerFixture(4, content, 'Function');
+    const config = resolveEmbeddingConfig({
+      subBatchSize: 2,
+      maxInputChars: 1024,
+      chunkSize: 80,
+      overlap: 0,
+      chunkStrategy: 'fixed',
+    });
+    const ids = Array.from(
+      { length: 4 },
+      (_, i) => `Function:source.ts:n${String(i).padStart(5, '0')}`,
+    );
+    const nodes = await fixture.source.fetch('Function', ids);
+    const vector = (text: string) =>
+      Float32Array.from(createHash('sha256').update(text).digest().subarray(0, 4));
+    const expected = new Map<string, number[][]>();
+    for (const node of nodes) {
+      const vectors: number[][] = [];
+      for await (const input of iterateEmbeddingInputs(node, config))
+        vectors.push(Array.from(vector(input.text)));
+      expect(vectors.length).toBeGreaterThan(config.subBatchSize);
+      expected.set(node.id, vectors);
+    }
+    const chunks = [...expected.values()].reduce((sum, vectors) => sum + vectors.length, 0);
+    const open: Array<() => void> = [];
+    fixture.provider.mockImplementation(async (texts) => {
+      await new Promise<void>((resolve) => open.push(resolve));
+      return texts.map(vector);
+    });
+    const running = fixture.run({ providerConcurrency: 4, config });
+    const batches = Math.ceil(chunks / config.subBatchSize);
+    for (let released = 0; released < batches; released += 4) {
+      await vi.waitFor(() => expect(open).toHaveLength(Math.min(4, batches - released)));
+      for (const release of open.splice(0).reverse()) release();
+    }
+    const result = await running;
+    expect(
+      fixture.provider.mock.calls.every(([texts]) => texts.length <= config.subBatchSize),
+    ).toBe(true);
+    expect(result.state).toMatchObject({ completedNodes: 4, chunks, failedUnits: 0 });
+    await fixture.reopen();
+    const receipts = await store.completedNodes(ids);
+    expect(receipts.size).toBe(4);
+    for (const [id, vectors] of expected) {
+      const receipt = receipts.get(id)!;
+      expect(
+        (await store.readChunks(receipt, 0, receipt.chunks)).map((row) => row.embedding),
+      ).toEqual(vectors);
+    }
+  });
+
+  it('completes copied groups together at the unit boundary without provider requests', async () => {
+    const fixture = await runnerFixture(64);
+    const finish = vi.spyOn(store, 'finishNodes');
+    const queries = vi.spyOn(lbug.Connection.prototype, 'query');
+    const result = await fixture.run({
+      queueBytes: 512 * 1024,
+      reuse: {
+        options: { batchBytes: 64 * 1024 },
+        ...reuseEach((nodeId, contentHash) => ({
+          nodeId,
+          contentHash,
+          chunks: 1,
+          complete: true,
+          sourceStartLine: 1,
+        })),
+        async readChunks() {
+          return [chunk(0)];
+        },
+      },
+    });
+    expect(fixture.provider).not.toHaveBeenCalled();
+    expect(result.state).toMatchObject({ reusedNodes: 64, completedNodes: 0, chunks: 64 });
+    expect(finish).toHaveBeenCalledTimes(1);
+    expect(result.peakQueueBytes).toBeLessThanOrEqual(512 * 1024);
+    // A complete unit must not pay one durable native commit per reused node.
+    expect(queries.mock.calls.filter(([sql]) => sql === 'COMMIT').length).toBeLessThan(10);
+  });
+
+  it('bounds copied and generated vectors together and preserves complete mixed coverage', async () => {
+    const fixture = await runnerFixture(65);
+    const result = await fixture.run({
+      queueBytes: 512 * 1024,
+      reuse: {
+        options: { batchBytes: 64 * 1024 },
+        ...reuseEach((nodeId, contentHash) =>
+          Number(nodeId.slice(-5)) < 33
+            ? { nodeId, contentHash, chunks: 1, complete: true, sourceStartLine: 1 }
+            : null,
+        ),
+        async readChunks() {
+          return [chunk(0)];
+        },
+      },
+    });
+    expect(result.state).toMatchObject({ reusedNodes: 33, completedNodes: 32, chunks: 65 });
+    const submitted = fixture.provider.mock.calls.flatMap(([texts]) => texts);
+    expect(submitted).toHaveLength(32);
+    expect(new Set(submitted).size).toBe(32);
+    expect(result.peakQueueBytes).toBeLessThanOrEqual(512 * 1024);
+  });
+
+  it.each(['read', 'write', 'cancel'] as const)(
+    'replays a copy %s interruption without duplicate chunks or provider requests',
+    async (fault) => {
+      const fixture = await runnerFixture(64);
+      let fail = true;
+      const controller = new AbortController();
+      const append = store.appendBatch.bind(store);
+      vi.spyOn(store, 'appendBatch').mockImplementation(async (chunks) => {
+        await append(chunks);
+        if (fail && fault === 'write') throw new Error('injected reuse failure');
+      });
+      const reuse = {
+        options: { batchBytes: 64 * 1024 },
+        ...reuseEach((nodeId, contentHash) => ({
+          nodeId,
+          contentHash,
+          chunks: 1,
+          complete: true,
+          sourceStartLine: 1,
+        })),
+        async readChunks(receipt: { nodeId: string }) {
+          if (fail && receipt.nodeId.endsWith('n00055')) {
+            if (fault === 'read') throw new Error('injected reuse failure');
+            if (fault === 'cancel') controller.abort(new Error('injected reuse failure'));
+          }
+          return [chunk(0)];
+        },
+      };
+      await expect(
+        fixture.run({ reuse, queueBytes: 512 * 1024, signal: controller.signal }),
+      ).rejects.toThrow('reuse failure');
+      expect(fixture.journal.snapshot()).toMatchObject({ reusedNodes: 0, chunks: 0 });
+      expect(fixture.journal.snapshot().active).not.toBeNull();
+      await fixture.reopen();
+      fail = false;
+      const result = await fixture.run({ reuse, queueBytes: 512 * 1024 });
+      expect(result.state).toMatchObject({ reusedNodes: 64, completedNodes: 0, chunks: 64 });
+      expect(fixture.provider).not.toHaveBeenCalled();
+      expect(result.peakQueueBytes).toBeLessThanOrEqual(512 * 1024);
+    },
+  );
+
+  it('refuses a symlinked native shadow sidecar before opening the artifact', async () => {
+    const options = await setup();
+    await store.close();
+    const target = path.join(options.directory, 'unrelated-file');
+    await fs.writeFile(target, 'retain this');
+    await fs.symlink(target, path.join(options.directory, 'vectors.shadow'));
+    await expect(VectorStore.open({ ...options, mode: 'resume' })).rejects.toThrow(
+      'owned regular file',
+    );
+    expect(await fs.readFile(target, 'utf8')).toBe('retain this');
+  });
+  it('never bootstraps over an unidentified nonempty native catalog', async () => {
+    temporary = await createTempDir();
+    const options = {
+      directory: temporary.dbPath,
+      identity: 'a'.repeat(64),
+      dimensions: 4,
+      bufferPoolBytes: 64 * 1024 * 1024,
+      threads: 1,
+      batchBytes: 64 * 1024,
+      mode: 'resume' as const,
+      recoverEmptyBootstrap: true,
+    };
+    const file = path.join(options.directory, 'vectors');
+    let handle = await openLbugConnection(lbug, file, {
+      bufferPoolBytes: options.bufferPoolBytes,
+      threads: 1,
+    });
+    const execute = async (sql: string) => {
+      const result = await handle.conn.query(sql);
+      for (const part of Array.isArray(result) ? result : [result]) part.close();
+    };
+    await execute('CREATE NODE TABLE PreviousWork (id STRING, PRIMARY KEY(id))');
+    await execute("CREATE (:PreviousWork {id:'retain-this'})");
+    await closeLbugConnection(handle);
+    await expect(VectorStore.open(options)).rejects.toThrow();
+    handle = await openLbugConnection(lbug, file, {
+      bufferPoolBytes: options.bufferPoolBytes,
+      threads: 1,
+    });
+    try {
+      const result = await handle.conn.query('MATCH (n:PreviousWork) RETURN n.id AS id');
+      const parts = Array.isArray(result) ? result : [result];
+      expect(parts[0].getNextSync()).toEqual({ id: 'retain-this' });
+      parts.forEach((part) => part.close());
+    } finally {
+      await closeLbugConnection(handle);
+    }
+  });
+  it('recovers an interrupted vector bootstrap only with explicit empty-catalog admission', async () => {
+    temporary = await createTempDir();
+    const options = {
+      directory: temporary.dbPath,
+      identity: 'a'.repeat(64),
+      dimensions: 4,
+      bufferPoolBytes: 64 * 1024 * 1024,
+      threads: 1,
+      batchBytes: 64 * 1024,
+      mode: 'create' as const,
+    };
+    await expect(
+      promisify(execFile)(process.execPath, [
+        fileURLToPath(new URL('../helpers/interrupted-vector-bootstrap.mjs', import.meta.url)),
+        JSON.stringify(options),
+      ]),
+    ).rejects.toMatchObject({ code: 73 });
+    await expect(VectorStore.open({ ...options, mode: 'resume' })).rejects.toThrow();
+    store = await VectorStore.open({ ...options, mode: 'resume', recoverEmptyBootstrap: true });
+    await store.beginNode('Function:a:test', 'hash');
+    await store.append('Function:a:test', 'hash', [chunk(0)]);
+    const receipt = await store.finishNode('Function:a:test', 'hash', 1);
+    await store.checkpointUnit([receipt]);
+    expect(await store.reusable('Function:a:test', 'hash')).toMatchObject({
+      complete: true,
+      chunks: 1,
+    });
+  });
+
+  it.each(['checksum', 'missing', 'accounting'])(
+    'recovers a damaged failed-unit %s without repeating acknowledged provider requests',
+    async (damage) => {
+      const fixture = await runnerFixture(65);
+      fixture.provider.mockImplementation(async (texts) => {
+        if (texts.some((text) => text.includes('n00064')))
+          throw new HttpEmbeddingError('bad input', { status: 400 });
+        return texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4]));
+      });
+      expect((await fixture.run()).state).toMatchObject({
+        completedUnits: 1,
+        failedUnits: 1,
+        completedNodes: 64,
+      });
+      const failedFile = path.join(fixture.options.directory, 'failed-0000000000000001.json');
+      if (damage === 'missing') await fs.unlink(failedFile);
+      else if (damage === 'checksum') await fs.writeFile(failedFile, '{broken');
+      else {
+        const { readEmbeddingJobRecord, writeEmbeddingJobRecord } =
+          await import('../../src/storage/embedding-job.js');
+        const record = (await readEmbeddingJobRecord(
+          fixture.options.directory,
+          path.basename(failedFile),
+        )) as { intent: { nodes: number } };
+        await writeEmbeddingJobRecord(fixture.options.directory, path.basename(failedFile), {
+          ...record,
+          intent: { ...record.intent, nodes: 2 },
+        });
+      }
+      await fixture.reopen(true);
+      fixture.provider.mockClear();
+      fixture.provider.mockImplementation(async (texts) =>
+        texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4])),
+      );
+      const result = await fixture.run();
+      expect(result.state).toMatchObject({
+        phase: 'indexing',
+        failedUnits: 0,
+        reusedNodes: 64,
+        completedNodes: 1,
+        chunks: 65,
+      });
+      expect(fixture.provider.mock.calls.flatMap(([texts]) => texts)).toHaveLength(1);
+      expect(
+        (await fs.readdir(fixture.options.directory)).some((name) =>
+          name.startsWith('job.json.preserved-'),
+        ),
+      ).toBe(true);
+    },
+  );
+  it('copies compatible complete vectors into a new generation without re-embedding', async () => {
+    const fixture = await runnerFixture(3, 'const value = "漢😀";'.repeat(300));
+    const first = await fixture.run();
+    const previous = store;
+    const directory = path.join(fixture.options.directory, 'next-generation');
+    await fs.mkdir(directory);
+    const manifest = await createEmbeddingWorkManifest(directory, 'new-source', fixture.source);
+    const identity = 'b'.repeat(64);
+    const journal = await EmbeddingJobJournal.create(directory, identity, manifest);
+    store = await VectorStore.open({ ...fixture.options, directory, identity });
+    const shiftedSource = {
+      ...fixture.source,
+      fetch: async (label: string, ids: readonly string[]) =>
+        (await fixture.source.fetch(label, ids)).map((node) => ({
+          ...node,
+          startLine: 50,
+          endLine: 50,
+        })),
+    };
+    const provider = vi.fn(async () => {
+      throw new Error('Reuse must not call provider');
+    });
+    try {
+      const result = await runEmbeddingJob({
+        directory,
+        manifest,
+        source: shiftedSource,
+        journal,
+        store,
+        reuse: previous,
+        provider,
+        config: { maxInputChars: 1024 },
+        queueBytes: 32 * 1024 * 1024,
+      });
+      expect(result.state).toMatchObject({
+        reusedNodes: 3,
+        completedNodes: 0,
+        chunks: first.state.chunks,
+      });
+      expect(provider).not.toHaveBeenCalled();
+      const copied = await store.completedNodes(['Const:source.ts:n00000']);
+      const receipt = copied.get('Const:source.ts:n00000');
+      expect(receipt).toMatchObject({ sourceStartLine: 50, sourceEndLine: 50 });
+      expect((await store.readChunks(receipt, 0, 1))[0]).toMatchObject({
+        startLine: 50,
+        endLine: 50,
+      });
+    } finally {
+      await previous.close();
+    }
+  });
+
+  it('reuses moved positional-id vectors by content hash and chunk layout', async () => {
+    const body = 'const x = 1;\n'.repeat(12);
+    const oldId = 'Function:source.ts:cb@10:4';
+    const id = 'Function:source.ts:cb@40:4';
+    const base = {
+      id: oldId,
+      name: 'cb',
+      label: 'Function' as const,
+      filePath: 'source.ts',
+      content: body,
+      startLine: 10,
+      endLine: 10,
+      isExported: false,
+    };
+    const f1 = await runnerFixture(1, body, 'Function');
+    const makeSource = (node: typeof base) => ({
+      async *scan(label: string) {
+        if (label === node.label)
+          yield { id: node.id, contentBytes: node.content.length, metadataBytes: 1024 };
+      },
+      fetch: async () => [node],
+    });
+    const initDir = await setup();
+    const initSource = makeSource(base);
+    const initManifest = await createEmbeddingWorkManifest(initDir.directory, 'init', initSource);
+    const initJournal = await EmbeddingJobJournal.create(
+      initDir.directory,
+      initDir.identity,
+      initManifest,
+    );
+    const first = await f1.run({
+      directory: initDir.directory,
+      manifest: initManifest,
+      journal: initJournal,
+      source: initSource,
+      store,
+      config: { maxInputChars: 120 },
+    });
+    expect(first.state.chunks).toBe(2);
+    const reuse = store;
+    const reuseTemp = temporary;
+    const extras: Array<{ store: VectorStore; temp?: TestDBHandle }> = [];
+    const runMoved = async (
+      reuseSelf: boolean,
+      node: typeof base = { ...base, id, startLine: 40, endLine: 40 },
+    ) => {
+      if (store !== reuse) extras.push({ store, temp: temporary });
+      const { directory, identity } = await setup();
+      const source = makeSource(node);
+      const manifest = await createEmbeddingWorkManifest(directory, 'moved', source);
+      const journal = await EmbeddingJobJournal.create(directory, identity, manifest);
+      f1.provider.mockClear();
+      return f1.run({
+        directory,
+        manifest,
+        journal,
+        source,
+        store,
+        reuse: reuseSelf ? store : reuse,
+        config: { maxInputChars: 120 },
+      });
+    };
+    try {
+      const hit = await runMoved(false);
+      expect(hit.state).toMatchObject({ reusedNodes: 1, completedNodes: 0 });
+      expect(f1.provider).not.toHaveBeenCalled();
+      const copied = (await store.completedNodes([id])).get(id) as VectorNodeReceipt;
+      expect(copied).toMatchObject({ sourceStartLine: 40, chunks: 2 });
+      expect((await store.readChunks(copied, 0, 1))[0].startLine).toBe(40);
+      await expect(
+        (store as unknown as { query: (sql: string) => Promise<unknown> }).query(
+          'MATCH (g:ReuseHashGroup) RETURN count(g) AS n',
+        ),
+      ).rejects.toThrow();
+
+      extras.push({ store, temp: temporary });
+      await setup();
+      const badLayout = await store.reusableByHash(reuse, [
+        {
+          nodeId: id,
+          contentHash: copied.contentHash,
+          sourceStartLine: 40,
+          sourceEndLine: 40,
+          inputs: async function* () {
+            yield { startLine: 40, endLine: 40 };
+            yield { startLine: 40, endLine: 41 };
+          },
+        },
+      ]);
+      expect(badLayout.size).toBe(0);
+
+      const sourceQuerySpy = vi.spyOn(
+        reuse as unknown as {
+          query: (sql: string, params?: Record<string, unknown>) => Promise<unknown[]>;
+        },
+        'query',
+      );
+      const batchRequests = Array.from({ length: 64 }, (_, i) => ({
+        nodeId: `Function:source.ts:cb@${40 + i}:4`,
+        contentHash: copied.contentHash,
+        sourceStartLine: 40 + i,
+        sourceEndLine: 40 + i,
+        inputs: async function* () {
+          yield { startLine: 40 + i, endLine: 40 + i };
+          yield { startLine: 40 + i, endLine: 40 + i };
+        },
+      }));
+      const batchHits = await store.reusableByHash(reuse, batchRequests);
+      expect(batchHits.size).toBe(64);
+      const chunkQueries = sourceQuerySpy.mock.calls.filter(([sql]) =>
+        String(sql).includes('MATCH (e:CodeEmbedding'),
+      );
+      expect(chunkQueries).toHaveLength(1);
+      sourceQuerySpy.mockRestore();
+
+      const sameStore = await runMoved(true, {
+        ...base,
+        id: 'Function:source.ts:cb@44:4',
+        startLine: 44,
+        endLine: 44,
+      });
+      expect(sameStore.state).toMatchObject({ reusedNodes: 0, completedNodes: 1 });
+      expect(f1.provider).toHaveBeenCalledTimes(1);
+
+      // Positional-ID TypeScript `declare interface` whose pre-AST contentHash matches across edits
+      // (`extractDeclarationOnly` skips `declare interface`, so only AST-extracted methodNames differ).
+      // This isolates the STRUCTURAL_LABELS exclusion in embedding-job-runner.ts.
+      const { contentHashForNode } =
+        await import('../../src/core/embeddings/embedding-pipeline.js');
+      const makeMovedInterface = (line: number, method16: string) => ({
+        id: `Interface:pkg/service.ts:Service@${line}:0`,
+        name: 'Service',
+        label: 'Interface' as const,
+        filePath: 'pkg/service.ts',
+        content:
+          'declare interface Service {\n' +
+          Array.from({ length: 15 }, (_, i) => `  m${i + 1}(): void;`).join('\n') +
+          `\n  ${method16}(): void;\n}`,
+        startLine: line,
+        endLine: line + 17,
+        isExported: true,
+      });
+      extras.push({ store, temp: temporary });
+      const ifaceOldSetup = await setup();
+      const ifaceOldNode = makeMovedInterface(10, 'oldSixteenthMethod');
+      const ifaceOldSource = makeSource(ifaceOldNode as unknown as typeof base);
+      const ifaceOldManifest = await createEmbeddingWorkManifest(
+        ifaceOldSetup.directory,
+        'iface-old',
+        ifaceOldSource,
+      );
+      const ifaceOldJournal = await EmbeddingJobJournal.create(
+        ifaceOldSetup.directory,
+        ifaceOldSetup.identity,
+        ifaceOldManifest,
+      );
+      await f1.run({
+        directory: ifaceOldSetup.directory,
+        manifest: ifaceOldManifest,
+        journal: ifaceOldJournal,
+        source: ifaceOldSource,
+        store,
+      });
+      const ifaceReuse = store;
+      const ifaceReuseTemp = temporary;
+      extras.push({ store: ifaceReuse, temp: ifaceReuseTemp });
+      const ifaceNewSetup = await setup();
+      const ifaceNewNode = makeMovedInterface(24, 'renamedSixteenthMethod');
+      expect(contentHashForNode(ifaceNewNode)).toBe(contentHashForNode(ifaceOldNode));
+      const ifaceNewSource = makeSource(ifaceNewNode as unknown as typeof base);
+      const ifaceNewManifest = await createEmbeddingWorkManifest(
+        ifaceNewSetup.directory,
+        'iface-new',
+        ifaceNewSource,
+      );
+      const ifaceNewJournal = await EmbeddingJobJournal.create(
+        ifaceNewSetup.directory,
+        ifaceNewSetup.identity,
+        ifaceNewManifest,
+      );
+      f1.provider.mockClear();
+      const ifaceMoved = await f1.run({
+        directory: ifaceNewSetup.directory,
+        manifest: ifaceNewManifest,
+        journal: ifaceNewJournal,
+        source: ifaceNewSource,
+        store,
+        reuse: ifaceReuse,
+      });
+      expect(ifaceMoved.state).toMatchObject({ reusedNodes: 0, completedNodes: 1 });
+      expect(f1.provider).toHaveBeenCalledTimes(1);
+      expect(f1.provider.mock.calls[0]?.[0]?.[0]).toContain('renamedSixteenthMethod');
+
+      // Multi-block (>256 chunks) hash reuse evicts prior blocks while supporting
+      // multiple candidates against the same receipt and rejecting block-2 mismatches.
+      const multiChunks = 260;
+      const multiHash = 'm'.repeat(64);
+      const multiSrcSetup = await setup();
+      extras.push({ store, temp: temporary });
+      await store.beginNodes([
+        {
+          nodeId: 'Function:src/big.ts:run@10:0',
+          contentHash: multiHash,
+          sourceStartLine: 10,
+          sourceEndLine: 10 + multiChunks * 2 - 1,
+        },
+      ]);
+      for (let start = 0; start < multiChunks; start += 64) {
+        const len = Math.min(64, multiChunks - start);
+        await store.append(
+          'Function:src/big.ts:run@10:0',
+          multiHash,
+          Array.from({ length: len }, (_, j) => {
+            const i = start + j;
+            return {
+              chunkIndex: i,
+              startLine: 10 + i * 2,
+              endLine: 11 + i * 2,
+              embedding: [0.1, 0.2, 0.3, 0.4],
+            };
+          }),
+        );
+      }
+      await store.finishNode('Function:src/big.ts:run@10:0', multiHash, multiChunks);
+      expect(await store.seal(1, multiChunks)).toBe('exact');
+      await store.close();
+      const multiSrc = await VectorStore.open({ ...multiSrcSetup, mode: 'read' });
+      extras.push({ store: multiSrc, temp: undefined as unknown as TestDBHandle });
+      const multiDstSetup = await setup();
+      extras.push({ store, temp: temporary });
+      const makeSpans = (baseLine: number, badIdx?: number) =>
+        async function* () {
+          for (let i = 0; i < multiChunks; i++)
+            yield {
+              startLine: baseLine + i * 2,
+              endLine: baseLine + i * 2 + (i === badIdx ? 2 : 1),
+            };
+        };
+      const multiHits = await store.reusableByHash(multiSrc, [
+        {
+          nodeId: 'Function:src/big.ts:run@20:0',
+          contentHash: multiHash,
+          sourceStartLine: 20,
+          sourceEndLine: 20 + multiChunks * 2 - 1,
+          inputs: makeSpans(20),
+        },
+        {
+          nodeId: 'Function:src/big.ts:run@30:0',
+          contentHash: multiHash,
+          sourceStartLine: 30,
+          sourceEndLine: 30 + multiChunks * 2 - 1,
+          inputs: makeSpans(30),
+        },
+        {
+          nodeId: 'Function:src/big.ts:run@40:0',
+          contentHash: multiHash,
+          sourceStartLine: 40,
+          sourceEndLine: 40 + multiChunks * 2 - 1,
+          inputs: makeSpans(40, 258),
+        },
+      ]);
+      expect([...multiHits.keys()].sort()).toEqual([
+        'Function:src/big.ts:run@20:0',
+        'Function:src/big.ts:run@30:0',
+      ]);
+    } finally {
+      for (const extra of extras) {
+        await extra.store.close();
+        await extra.temp?.cleanup();
+      }
+      await reuse.close();
+      await reuseTemp?.cleanup();
+    }
+  });
+
+  it.each(['before', 'after'] as const)(
+    'replaces an interrupted chunk group after a %s-write failure',
+    async (when) => {
+      const fixture = await runnerFixture(65);
+      const append = store.appendBatch.bind(store);
+      vi.spyOn(store, 'appendBatch').mockImplementation(async (rows) => {
+        if (rows.some((row) => row.nodeId === 'Const:source.ts:n00064')) {
+          if (when === 'after') await append(rows);
+          throw new Error('simulated write failure');
+        }
+        await append(rows);
+      });
+      await expect(fixture.run()).rejects.toThrow('write failure');
+      expect(fixture.journal.snapshot()).toMatchObject({
+        completedNodes: 64,
+        active: { start: { unit: 1 } },
+      });
+      await fixture.reopen();
+      fixture.provider.mockClear();
+      expect((await fixture.run()).state).toMatchObject({
+        completedNodes: 65,
+        chunks: 65,
+        failedUnits: 0,
+      });
+      const paid = fixture.provider.mock.calls.flatMap(([texts]) => texts);
+      expect(paid).toHaveLength(1);
+      expect(paid[0]).toContain('n00064');
+    },
+  );
+
+  it('preserves a corrupt journal and reconstructs complete native coverage without provider calls', async () => {
+    const fixture = await runnerFixture(65);
+    await fixture.run();
+    const recordPath = path.join(fixture.options.directory, 'job.json');
+    const damaged = '{"checksum":"bad","payload":{}}';
+    await fs.writeFile(recordPath, damaged);
+    await fixture.reopen(true);
+    fixture.provider.mockClear();
+    fixture.source.fetch.mockClear();
+    const result = await fixture.run();
+    expect(result.state).toMatchObject({
+      reusedNodes: 65,
+      chunks: 65,
+      failedUnits: 0,
+      phase: 'indexing',
+    });
+    expect(fixture.provider).not.toHaveBeenCalled();
+    expect(fixture.source.fetch).not.toHaveBeenCalled();
+    const saved = (await fs.readdir(fixture.options.directory)).filter((name) =>
+      name.startsWith('job.json.preserved-'),
+    );
+    expect(saved).toHaveLength(1);
+    expect(await fs.readFile(path.join(fixture.options.directory, saved[0]), 'utf8')).toBe(damaged);
+  });
+
+  it('scans only keys and byte bounds, then fetches a bounded PK unit from an immutable graph', async () => {
+    const options = await setup();
+    const graphPath = path.join(options.directory, 'source-graph');
+    const handle = await openLbugConnection(lbug, graphPath, {
+      bufferPoolBytes: 64 * 1024 * 1024,
+      threads: 1,
+    });
+    const query = async (sql: string) => {
+      const result = await handle.conn.query(sql);
+      for (const part of Array.isArray(result) ? result : [result]) part.close();
+    };
+    try {
+      await query(
+        'CREATE NODE TABLE File(id STRING, name STRING, filePath STRING, content STRING, PRIMARY KEY(id))',
+      );
+      await query(
+        'CREATE NODE TABLE Function(id STRING, name STRING, filePath STRING, content STRING, description STRING, startLine INT64, endLine INT64, isExported BOOL, PRIMARY KEY(id))',
+      );
+      await query(
+        "CREATE (:Function {id:'Function:a:漢', name:'漢', filePath:'a.ts', content:'漢😀\ntext', startLine:2, endLine:3, isExported:true})",
+      );
+      await query("CREATE (:File {id:'File:a', name:'a', filePath:'a.md', content:'漢😀\ntext'})");
+      await query(
+        "CREATE (:File {id:'File:blank', name:'blank', filePath:'blank.md', content:'\u00a0\u3000\ufeff'})",
+      );
+      await query(
+        "CREATE (:File {id:'File:binary', name:'binary', filePath:'binary.dat', content:'[Binary file - content not stored]'})",
+      );
+      await query('CHECKPOINT');
+    } finally {
+      await closeLbugConnection(handle);
+    }
+    const source = await EmbeddingGraphSource.open(graphPath, 64 * 1024 * 1024, 1);
+    try {
+      const keys = [];
+      for await (const key of source.scan('Function')) keys.push(key);
+      expect(keys).toEqual([
+        { id: 'Function:a:漢', contentBytes: 12, metadataBytes: expect.any(Number) },
+      ]);
+      const nodes = await source.fetch('Function', [keys[0].id]);
+      expect(nodes[0]).toMatchObject({
+        id: 'Function:a:漢',
+        content: '漢😀\ntext',
+        startLine: 2,
+        endLine: 3,
+        isExported: true,
+      });
+      expect(keys[0].metadataBytes).toBeGreaterThanOrEqual(
+        Buffer.byteLength(JSON.stringify({ ...nodes[0], content: undefined })),
+      );
+      const files = [];
+      for await (const key of source.scan('File')) files.push(key.id);
+      expect(files).toEqual(['File:a']);
+      expect((await source.fetch('File', files))[0]).toMatchObject({ startLine: 1, endLine: 2 });
+      await expect(source.fetch('Function', Array(65).fill('id'))).rejects.toThrow('unit');
+      await expect(source.scan('Unknown').next()).rejects.toThrow('label');
+    } finally {
+      await source.close();
+    }
+  });
+
+  it('recovers native durability before cursor acknowledgement without repeating paid inputs', async () => {
+    const fixture = await runnerFixture(130);
+    const acknowledge = fixture.journal.acknowledge.bind(fixture.journal);
+    let acks = 0;
+    vi.spyOn(fixture.journal, 'acknowledge').mockImplementation(async (result) => {
+      if (++acks === 2) throw new Error('simulated cursor write failure');
+      await acknowledge(result);
+    });
+    await expect(fixture.run()).rejects.toThrow('cursor write');
+    expect(fixture.journal.snapshot()).toMatchObject({
+      completedNodes: 64,
+      active: { start: { unit: 1 } },
+    });
+    await fixture.reopen();
+    fixture.provider.mockClear();
+    fixture.source.fetch.mockClear();
+    const result = await fixture.run({
+      queueBytes: 8 * 1024 * 1024,
+      config: { subBatchSize: 2, maxInputChars: 1024 },
+    });
+    expect(fixture.provider.mock.calls.flatMap(([texts]) => texts)).toHaveLength(2);
+    expect(fixture.source.fetch.mock.calls.flatMap(([, ids]) => ids)).toHaveLength(2);
+    expect(result.state).toMatchObject({
+      phase: 'indexing',
+      completedNodes: 66,
+      reusedNodes: 64,
+      failedUnits: 0,
+      chunks: 130,
+    });
+    // A crash after seal but before publication requires no model/source work.
+    await fixture.reopen();
+    fixture.provider.mockClear();
+    fixture.source.fetch.mockClear();
+    expect((await fixture.run()).indexKind).toBe('exact');
+    expect(fixture.provider).not.toHaveBeenCalled();
+    expect(fixture.source.fetch).not.toHaveBeenCalled();
+  });
+
+  it('keeps one rejected input retryable while preserving every healthy sibling', async () => {
+    const fixture = await runnerFixture(12);
+    fixture.provider.mockImplementation(async (texts) => {
+      if (texts.some((text) => text.includes('n00003')))
+        throw new HttpEmbeddingError('bad input', { status: 400 });
+      return texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4]));
+    });
+    const first = await fixture.run();
+    expect(first.indexKind).toBeUndefined();
+    expect(first.state).toMatchObject({ failedUnits: 1, phase: 'embedding', active: null });
+    expect(
+      (
+        await store.completedNodes(
+          Array.from({ length: 12 }, (_, i) => `Const:source.ts:n${String(i).padStart(5, '0')}`),
+        )
+      ).size,
+    ).toBe(11);
+    await fixture.reopen();
+    fixture.provider.mockClear();
+    fixture.provider.mockImplementation(async (texts) =>
+      texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4])),
+    );
+    fixture.source.fetch.mockClear();
+    const result = await fixture.run();
+    expect(fixture.provider.mock.calls.flatMap(([texts]) => texts)).toHaveLength(1);
+    expect(fixture.source.fetch.mock.calls[0][1]).toEqual(['Const:source.ts:n00003']);
+    expect(result.state).toMatchObject({
+      failedUnits: 0,
+      completedNodes: 1,
+      reusedNodes: 11,
+      chunks: 12,
+    });
+  });
+
+  it('excludes a permanently rejected node after three invocations and seals its healthy siblings', async () => {
+    const fixture = await runnerFixture(12);
+    fixture.provider.mockImplementation(async (texts) => {
+      if (texts.some((text) => text.includes('n00003')))
+        throw new HttpEmbeddingError('bad input', { status: 422 });
+      return texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4]));
+    });
+    await fixture.run();
+    await fixture.reopen();
+    fixture.provider.mockClear();
+    expect((await fixture.run()).indexKind).toBeUndefined();
+    expect(fixture.provider.mock.calls.flatMap(([texts]) => texts)).toHaveLength(1);
+    await fixture.reopen();
+    fixture.provider.mockClear();
+    const final = await fixture.run();
+    expect(fixture.provider.mock.calls.flatMap(([texts]) => texts)).toHaveLength(1);
+    expect(final.state).toMatchObject({
+      failedUnits: 0,
+      excludedNodes: 1,
+      reusedNodes: 11,
+      completedNodes: 0,
+      chunks: 11,
+      phase: 'indexing',
+    });
+    expect(final.indexKind).toBe('exact');
+    expect(store.isSealed).toBe(true);
+    fixture.provider.mockClear();
+    await fixture.run();
+    expect(fixture.provider).not.toHaveBeenCalled();
+  });
+
+  it('drops the optional source cache when an admitted unit needs its remaining bytes', async () => {
+    const options = await setup();
+    const text = 'class Sample { value = 1; }';
+    await fs.writeFile(path.join(options.directory, 'source.ts'), text);
+    const content = text.padEnd(20_000, ' ');
+    const nodes: EmbeddableNode[] = Array.from({ length: 16 }, (_, i) => ({
+      id: `Class:source.ts:n${String(i).padStart(2, '0')}`,
+      label: 'Class',
+      name: 'Sample',
+      filePath: 'source.ts',
+      content,
+      startLine: 0,
+      endLine: 0,
+    }));
+    const source = {
+      async *scan(label: string) {
+        if (label !== 'Class') return;
+        for (const node of nodes)
+          yield { id: node.id, contentBytes: Buffer.byteLength(content), metadataBytes: 1024 };
+      },
+      async fetch(_label: string, ids: readonly string[]) {
+        return nodes.filter((node) => ids.includes(node.id));
+      },
+    };
+    const manifest = await createEmbeddingWorkManifest(options.directory, 'source', source);
+    expect(manifest.totalUnits).toBe(1);
+    const journal = await EmbeddingJobJournal.create(options.directory, options.identity, manifest);
+    const provider = vi.fn(async (texts: string[]) =>
+      texts.map(() => new Float32Array([1, 0, 0, 0])),
+    );
+    const queueBytes = 1121 * 1024;
+    const result = await runEmbeddingJob({
+      directory: options.directory,
+      manifest,
+      source,
+      journal,
+      store,
+      provider,
+      queueBytes,
+      config: { subBatchSize: 8, maxInputChars: 256 },
+      sourceContext: {
+        repoPath: options.directory,
+        fileHashes: { 'source.ts': createHash('sha256').update(text).digest('hex') },
+        contentRetention: 'full',
+      },
+    });
+    expect(result.state).toMatchObject({ completedNodes: 16, failedNodes: 0, phase: 'indexing' });
+    expect(result.peakQueueBytes).toBeLessThanOrEqual(queueBytes);
+    expect((await store.completedNodes(nodes.map((node) => node.id))).size).toBe(16);
+    expect(provider).toHaveBeenCalled();
+  });
+
+  it.each(['input rejection', 'storage failure'])(
+    'preserves source-admission abort recovery and errors (%s)',
+    async (failure) => {
+      const options = await setup();
+      const content = 'function tail() { return 7; }\n//' + ' '.repeat(100_000);
+      await fs.writeFile(path.join(options.directory, 'source.ts'), content);
+      const nodes: EmbeddableNode[] = Array.from({ length: 7 }, (_, i) => ({
+        id: `Function:source.ts:n${i}`,
+        label: 'Function',
+        name: `n${i}`,
+        filePath: 'source.ts',
+        content: i === 6 ? 'function tail() ... [truncated]' : `function n${i}() { return ${i}; }`,
+        startLine: 0,
+        endLine: 0,
+      }));
+      const source = {
+        async *scan(label: string) {
+          if (label !== 'Function') return;
+          for (const node of nodes)
+            yield {
+              id: node.id,
+              contentBytes: Buffer.byteLength(node.content),
+              metadataBytes: 1024,
+            };
+        },
+        async fetch(_label: string, ids: readonly string[]) {
+          return nodes.filter((node) => ids.includes(node.id));
+        },
+      };
+      const manifest = await createEmbeddingWorkManifest(options.directory, 'source', source);
+      const paid: string[] = [];
+      const provider = vi.fn(async (texts: string[]) => {
+        if (texts.some((text) => /function n[1-5]\(/.test(text)))
+          throw new HttpEmbeddingError('bad input', { status: 422 });
+        paid.push(...texts);
+        return texts.map(() => new Float32Array([1, 0, 0, 0]));
+      });
+      let journal = await EmbeddingJobJournal.create(options.directory, options.identity, manifest);
+      const run = () =>
+        runEmbeddingJob({
+          directory: options.directory,
+          manifest,
+          source,
+          journal,
+          store,
+          provider,
+          queueBytes: 2 * 1024 ** 2,
+          config: { subBatchSize: 8, maxInputChars: 1024 },
+          sourceContext: {
+            repoPath: options.directory,
+            fileHashes: { 'source.ts': createHash('sha256').update(content).digest('hex') },
+            contentRetention: 'full',
+          },
+        });
+      if (failure === 'storage failure') {
+        vi.spyOn(store, 'appendBatch').mockRejectedValueOnce(
+          new Error('injected vector write failure'),
+        );
+        await expect(run()).rejects.toThrow('injected vector write failure');
+        expect(journal.snapshot().active).not.toBeNull();
+        expect((await store.completedNodes([nodes[0].id])).size).toBe(0);
+        return;
+      }
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        await expect(run()).rejects.toThrow('five nodes without a success');
+        expect((await store.completedNodes([nodes[0].id])).size).toBe(1);
+        await store.close();
+        store = await VectorStore.open({ ...options, mode: 'resume' });
+        journal = await EmbeddingJobJournal.open(options.directory, options.identity, manifest);
+        const failed = [];
+        for await (const unit of journal.failed()) failed.push(unit);
+        expect(failed).toHaveLength(1);
+        expect(Object.values(failed[0].inputFailures ?? {})).toEqual(Array(5).fill(attempt));
+      }
+      expect(paid).toHaveLength(1);
+      const result = await run();
+      expect(result.state).toMatchObject({ excludedNodes: 5, reusedNodes: 1, completedNodes: 1 });
+      expect(paid).toHaveLength(2);
+      expect(paid[1]).toContain('function tail');
+    },
+  );
+
+  it('bounds one oversized node by bytes and preserves all generated Unicode input', async () => {
+    const content = '漢😀abcdef'.repeat(60000);
+    const fixture = await runnerFixture(1, content);
+    let chars = 0;
+    let requests = 0;
+    // Do not retain the fixture's requests: test the actual production queue.
+    const provider = async (texts: string[]) => {
+      requests++;
+      expect(texts.length).toBeLessThanOrEqual(8);
+      expect(texts.every((text) => text.length <= 1024)).toBe(true);
+      expect(texts.every((text) => !/[\uD800-\uDBFF]$/.test(text))).toBe(true);
+      chars += texts.reduce((n, text) => n + text.length, 0);
+      return texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4]));
+    };
+    const result = await fixture.run({ provider });
+    expect(chars).toBeGreaterThan(content.length);
+    expect(chars).toBeLessThan(content.length + 100);
+    expect(requests).toBeGreaterThan(50);
+    expect(result.peakQueueBytes).toBeLessThanOrEqual(32 * 1024 * 1024);
+    expect(result.state.completedNodes).toBe(1);
+  });
+
+  it('rejects impossible admission before intent, provider initialization, or vector mutation', async () => {
+    const fixture = await runnerFixture(1, 'x'.repeat(100000));
+    const begin = vi.spyOn(store, 'beginNodes');
+    await expect(fixture.run({ queueBytes: 1024 * 1024 })).rejects.toThrow(
+      'larger resource budget',
+    );
+    expect(fixture.initializeProvider).not.toHaveBeenCalled();
+    expect(fixture.provider).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
+    expect(fixture.journal.snapshot().active).toBeNull();
+  });
+
+  it('does not bisect endpoint outages and stops at the existing consecutive-failure ceiling', async () => {
+    const fixture = await runnerFixture(100);
+    fixture.provider.mockRejectedValue(new HttpEmbeddingError('unavailable', { status: 503 }));
+    await expect(fixture.run()).rejects.toThrow('unavailable');
+    expect(fixture.provider).toHaveBeenCalledTimes(5);
+    expect(fixture.journal.snapshot()).toMatchObject({
+      failedUnits: 1,
+      completedNodes: 0,
+      active: null,
+    });
+  });
+
+  it('counts scattered failures per original request at concurrency four', async () => {
+    const fixture = await runnerFixture(640);
+    let requests = 0;
+    fixture.provider.mockImplementation(async (texts) => {
+      if (++requests % 10 === 0) throw new HttpEmbeddingError('unavailable', { status: 503 });
+      return texts.map(() => Float32Array.of(1, 0, 0, 0));
+    });
+    const result = await fixture.run({ providerConcurrency: 4 });
+    expect(requests).toBe(80);
+    const ids = Array.from(
+      { length: 640 },
+      (_, i) => `Const:source.ts:n${String(i).padStart(5, '0')}`,
+    );
+    let complete = 0;
+    for (let start = 0; start < ids.length; start += 64)
+      complete += (await store.completedNodes(ids.slice(start, start + 64))).size;
+    expect(complete).toBe(576);
+    expect(result.state.failedUnits).toBeGreaterThan(0);
+    expect(result.indexKind).toBeUndefined();
+    await fixture.reopen();
+    fixture.provider.mockImplementation(async (texts) =>
+      texts.map(() => Float32Array.of(1, 0, 0, 0)),
+    );
+    const resumed = await fixture.run({ providerConcurrency: 4 });
+    expect(resumed.state.completedNodes + resumed.state.reusedNodes).toBe(640);
+    expect(resumed.state.failedUnits).toBe(0);
+  });
+
+  it('stops a concurrent burst outage with only the admitted window outstanding', async () => {
+    const fixture = await runnerFixture(100);
+    fixture.provider.mockRejectedValue(new HttpEmbeddingError('unavailable', { status: 503 }));
+    await expect(fixture.run({ providerConcurrency: 4 })).rejects.toThrow('unavailable');
+    expect(fixture.provider).toHaveBeenCalledTimes(8);
+    expect(fixture.journal.snapshot()).toMatchObject({
+      failedUnits: 1,
+      completedNodes: 0,
+      active: null,
+    });
+  });
+
+  it('counts failed bisection halves only once per original sub-batch', async () => {
+    const fixture = await runnerFixture(640);
+    fixture.provider.mockImplementation(async (texts) => {
+      const node = Number(texts[0].match(/n(\d{5})/u)![1]);
+      if (Math.floor(node / 8) % 8 === 7)
+        throw new HttpEmbeddingError('unavailable', { status: texts.length === 8 ? 413 : 503 });
+      return texts.map(() => Float32Array.of(1, 0, 0, 0));
+    });
+    const result = await fixture.run({ providerConcurrency: 4 });
+    expect(fixture.provider).toHaveBeenCalledTimes(100);
+    expect(result.state.failedUnits).toBe(10);
+    expect(result.indexKind).toBeUndefined();
+  });
+
+  it('keeps the provider cause when a circuit refusal ends the unit', async () => {
+    const fixture = await runnerFixture(64);
+    const outage = new HttpEmbeddingError('provider unavailable', { status: 503 });
+    fixture.provider.mockRejectedValue(
+      new HttpEmbeddingError('gate closed', { cause: new CircuitOpenError(30_000) }),
+    );
+    fixture.provider.mockRejectedValueOnce(outage);
+    await expect(fixture.run({ providerConcurrency: 4 })).rejects.toMatchObject({
+      message: 'Embedding endpoint unavailable; unfinished units remain resumable',
+      cause: outage,
+    });
+    expect(fixture.provider).toHaveBeenCalledTimes(4);
+    expect(fixture.journal.snapshot()).toMatchObject({ failedUnits: 1, active: null });
+  });
+
+  it('stops an input-rejection flood without exhausting concurrent bisections', async () => {
+    const fixture = await runnerFixture(64);
+    fixture.provider.mockRejectedValue(new HttpEmbeddingError('input rejected', { status: 413 }));
+    await expect(fixture.run({ providerConcurrency: 4 })).rejects.toThrow('five nodes');
+    // Four complete eight-input bisections would make 60 requests.
+    expect(fixture.provider.mock.calls.length).toBeLessThan(30);
+    expect(fixture.journal.snapshot()).toMatchObject({
+      failedUnits: 1,
+      completedNodes: 0,
+      active: null,
+    });
+  });
+
+  it('rejects invalid provider concurrency before starting work', async () => {
+    const fixture = await runnerFixture(1);
+    await expect(fixture.run({ providerConcurrency: 0 })).rejects.toThrow('provider concurrency');
+    expect(fixture.provider).not.toHaveBeenCalled();
+    expect(fixture.journal.snapshot().active).toBeNull();
+  });
+
+  it('leaves a durable active unit on cancellation and never writes a late provider response', async () => {
+    const fixture = await runnerFixture(20);
+    const controller = new AbortController();
+    const append = vi.spyOn(store, 'appendBatch');
+    fixture.provider.mockImplementation(async (texts) => {
+      controller.abort();
+      return texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4]));
+    });
+    await expect(fixture.run({ signal: controller.signal })).rejects.toThrow();
+    expect(fixture.provider).toHaveBeenCalledTimes(1);
+    expect(append).not.toHaveBeenCalled();
+    expect(fixture.journal.snapshot().active).not.toBeNull();
+  });
+});
+
+describe('separate durable vector artifacts', () => {
+  it('publishes exact-input digests with rows and updates a verified source hash without replacing vectors', async () => {
+    const options = await setup();
+    const nodeId = 'Function:source.ts:sample',
+      hash = 'a'.repeat(40),
+      digest = 'b'.repeat(40);
+    await store.beginNodes([{ nodeId, contentHash: hash, sourceStartLine: 1, sourceEndLine: 2 }]);
+    await store.appendBatch([{ nodeId, contentHash: hash, ...chunk(0) }]);
+    const [receipt] = await store.finishNodes([
+      { nodeId, contentHash: hash, chunks: 1, inputsDigest: digest },
+    ]);
+    expect(receipt.contentHash).toBe(`${hash}:${digest}`);
+    const original = await store.readChunks(receipt, 0, 1);
+    const next = {
+      nodeId,
+      contentHash: `${'c'.repeat(40)}:${digest}`,
+      sourceStartLine: 1,
+      sourceEndLine: 2,
+    };
+    expect(await store.reuseNode(next, async () => undefined)).toBeNull();
+    const reused = await store.reuseNode(next, async (previous) =>
+      previous === receipt.contentHash ? next.contentHash : undefined,
+    );
+    expect(reused?.contentHash).toBe(next.contentHash);
+    await store.close();
+    store = await VectorStore.open({ ...options, mode: 'resume' });
+    const recovered = (await store.completedNodes([nodeId])).get(nodeId);
+    if (!recovered) throw new Error('Missing completed input receipt');
+    expect(recovered.contentHash).toBe(next.contentHash);
+    expect(await store.readChunks(recovered, 0, 1)).toEqual(original);
+  });
+  it('preserves each node, chunk ordinal, line range and vector in a mixed batch', async () => {
+    const options = await setup();
+    const nodes = [0, 1].map((i) => ({
+      nodeId: `Function:a:mixed${i}`,
+      contentHash: `hash${i}`,
+      sourceStartLine: i * 10,
+      sourceEndLine: i * 10 + 5,
+    }));
+    const rows = [
+      { ...nodes[0], chunkIndex: 0, startLine: 0, endLine: 2, embedding: [1, 2, 3, 4] },
+      { ...nodes[1], chunkIndex: 0, startLine: 10, endLine: 15, embedding: [5, 6, 7, 8] },
+      { ...nodes[0], chunkIndex: 1, startLine: 3, endLine: 5, embedding: [9, 10, 11, 12] },
+    ];
+    await store.beginNodes(nodes);
+    await store.appendBatch(rows);
+    const receipts = await store.finishNodes(
+      nodes.map((node, i) => ({ ...node, chunks: i === 0 ? 2 : 1 })),
+    );
+    await store.checkpointUnit(receipts);
+    await store.close();
+    store = await VectorStore.open({ ...options, mode: 'resume' });
+    for (const receipt of receipts) {
+      expect(await store.readChunks(receipt, 0, receipt.chunks)).toEqual(
+        rows
+          .filter((row) => row.nodeId === receipt.nodeId)
+          .map(({ chunkIndex, startLine, endLine, embedding }) => ({
+            chunkIndex,
+            startLine,
+            endLine,
+            embedding,
+          })),
+      );
+    }
+  });
+
+  it('stores float32 extremes, denormals and exponent forms exactly', async () => {
+    const options = await setup();
+    const values = [
+      1e-7,
+      -1.5e-10,
+      1e-38,
+      1.401298464324817e-45,
+      1.1754943508222875e-38,
+      3.4028234663852886e38,
+      -3.4028234663852886e38,
+      1e21,
+      16777217,
+      0.30000000000000004,
+      5e-324,
+      1 / 3,
+    ];
+    const node = { nodeId: 'Function:a:extremes', contentHash: 'hash' };
+    await store.beginNodes([node]);
+    const rows = [0, 1, 2].map((chunkIndex) => ({
+      ...node,
+      ...chunk(chunkIndex),
+      embedding: values.slice(chunkIndex * 4, chunkIndex * 4 + 4),
+    }));
+    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
+    await store.appendBatch(rows);
+    const vectorBindings = execute.mock.calls
+      .map(([, parameters]) => parameters?.vectors)
+      .filter(Boolean);
+    expect(vectorBindings).toEqual([
+      rows.map((row) => `[${Array.from(new Float32Array(row.embedding)).join(',')}]`),
+    ]);
+    execute.mockRestore();
+    const [receipt] = await store.finishNodes([{ ...node, chunks: 3 }]);
+    await store.close();
+    store = await VectorStore.open({ ...options, mode: 'resume' });
+    expect((await store.readChunks(receipt, 0, 3)).flatMap((stored) => stored.embedding)).toEqual(
+      values.map(Math.fround),
+    );
+  });
+
+  it('verifies a complete unit with bounded native queries instead of one query per node', async () => {
+    await setup();
+    const nodes = Array.from({ length: 64 }, (_, i) => ({
+      nodeId: `Function:a:batch${i}`,
+      contentHash: `hash${i}`,
+    }));
+    await store.beginNodes(nodes);
+    await store.appendBatch(nodes.map((node) => ({ ...node, ...chunk(0) })));
+    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
+    const receipts = await store.finishNodes(nodes.map((node) => ({ ...node, chunks: 1 })));
+    expect(receipts).toHaveLength(64);
+    expect(receipts.every((receipt) => receipt.complete)).toBe(true);
+    expect(execute.mock.calls.length).toBeLessThanOrEqual(3);
+    execute.mockRestore();
+    await store.checkpointUnit(receipts);
+  });
+
+  it('verifies complete receipts on resume with bounded native queries, and still catches a missing chunk', async () => {
+    const options = await setup();
+    const nodes = Array.from({ length: 64 }, (_, i) => ({
+      nodeId: `Function:a:resume${i}`,
+      contentHash: `hash${i}`,
+    }));
+    const ids = nodes.map((node) => node.nodeId);
+    await store.beginNodes(nodes);
+    await store.appendBatch(nodes.map((node) => ({ ...node, ...chunk(0) })));
+    await store.checkpointUnit(
+      await store.finishNodes(nodes.map((node) => ({ ...node, chunks: 1 }))),
+    );
+    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
+    expect((await store.completedNodes(ids)).size).toBe(64);
+    // One receipts read and one chunk read, not one chunk read per node.
+    expect(execute.mock.calls.length).toBeLessThanOrEqual(2);
+    execute.mockRestore();
+    await store.close();
+    store = undefined;
+    const handle = await openLbugConnection(lbug, path.join(options.directory, 'vectors'), {
+      bufferPoolBytes: options.bufferPoolBytes,
+      threads: 1,
+    });
+    try {
+      const result = await handle.conn.query(
+        "MATCH (e:CodeEmbedding {id:'Function:a:resume40:0'}) DELETE e",
+      );
+      for (const part of Array.isArray(result) ? result : [result]) part.close();
+    } finally {
+      await closeLbugConnection(handle);
+    }
+    store = await VectorStore.open({ ...options, mode: 'resume' });
+    await expect(store.completedNodes(ids)).rejects.toThrow('missing chunks');
+  });
+
+  it('relocates a rebased unit with bounded native statements and one commit (#3870)', async () => {
+    await setup();
+    const nodes = Array.from({ length: 64 }, (_, i) => ({
+      nodeId: `Function:a:moved${i}`,
+      contentHash: `hash${i}`,
+      sourceStartLine: 10 + i,
+      sourceEndLine: 11 + i,
+    }));
+    await store.beginNodes(nodes);
+    await store.appendBatch(
+      nodes.flatMap((node) =>
+        [0, 1].map((chunkIndex) => ({
+          ...node,
+          ...chunk(chunkIndex),
+          startLine: node.sourceStartLine + chunkIndex,
+          // An interior chunk moves by the delta; the last follows the new end.
+          endLine: chunkIndex ? node.sourceEndLine : node.sourceStartLine,
+        })),
+      ),
+    );
+    await store.checkpointUnit(
+      await store.finishNodes(nodes.map((node) => ({ ...node, chunks: 2 }))),
+    );
+    const moved = nodes.map((node, i) => ({
+      ...node,
+      // Every other group keeps its lines, so only half the unit relocates.
+      sourceStartLine: node.sourceStartLine + (i % 2 ? 0 : 5),
+      sourceEndLine: node.sourceEndLine + (i % 2 ? 0 : 7),
+    }));
+    const queries = vi.spyOn(lbug.Connection.prototype, 'query');
+    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
+    const retained = await store.reuseNodes(moved);
+    const commits = queries.mock.calls.filter(([sql]) => sql === 'COMMIT').length;
+    // Receipts, verify, relocate, line check, receipt update — not 5 per node.
+    expect(execute.mock.calls.length).toBeLessThanOrEqual(5);
+    expect(commits).toBe(1);
+    queries.mockRestore();
+    execute.mockRestore();
+    expect(retained.size).toBe(64);
+    for (const [i, node] of moved.entries()) {
+      const receipt = retained.get(node.nodeId);
+      expect(receipt).toMatchObject({
+        sourceStartLine: node.sourceStartLine,
+        sourceEndLine: node.sourceEndLine,
+      });
+      if (!receipt) throw new Error('Group was not retained');
+      const shift = i % 2 ? 0 : 5;
+      expect(await store.readChunks(receipt, 0, 2)).toMatchObject([
+        {
+          startLine: nodes[i].sourceStartLine + shift,
+          endLine: nodes[i].sourceStartLine + shift,
+        },
+        { startLine: nodes[i].sourceStartLine + 1 + shift, endLine: node.sourceEndLine },
+      ]);
+    }
+    expect(await store.reusable(moved[0].nodeId, moved[0].contentHash)).toMatchObject({
+      sourceStartLine: moved[0].sourceStartLine,
+      sourceEndLine: moved[0].sourceEndLine,
+    });
+  });
+
+  it('checks a unit of reusable groups with bounded native statements (#3870)', async () => {
+    await setup();
+    const nodes = Array.from({ length: 64 }, (_, i) => ({
+      nodeId: `Function:a:prior${i}`,
+      contentHash: `hash${i}`,
+    }));
+    await store.beginNodes(nodes);
+    await store.appendBatch(nodes.map((node) => ({ ...node, ...chunk(0) })));
+    await store.checkpointUnit(
+      await store.finishNodes(nodes.map((node) => ({ ...node, chunks: 1 }))),
+    );
+    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
+    const found = await store.reusableNodes(
+      nodes.map((node, i) => ({
+        nodeId: node.nodeId,
+        contentHash: i === 3 ? 'changed' : node.contentHash,
+      })),
+    );
+    expect(execute.mock.calls.length).toBeLessThanOrEqual(2);
+    execute.mockRestore();
+    expect(found.size).toBe(63);
+    expect(found.has(nodes[3].nodeId)).toBe(false);
+  });
+
+  it('wraps only a unit that both updates and creates receipts in a transaction', async () => {
+    await setup();
+    const node = (i: number) => ({ nodeId: `Function:a:mixed${i}`, contentHash: `hash${i}` });
+    const queries = vi.spyOn(lbug.Connection.prototype, 'query');
+    const transactions = () =>
+      queries.mock.calls.filter(([sql]) => sql === 'BEGIN TRANSACTION').length;
+    await store.beginNodes([node(0)]);
+    expect(transactions()).toBe(0);
+    // A replayed unit only updates; a lone statement is already atomic.
+    await store.beginNodes([node(0)]);
+    expect(transactions()).toBe(0);
+    await store.beginNodes([node(0), node(1)]);
+    expect(transactions()).toBe(1);
+    queries.mockRestore();
+    const nodes = [node(0), node(1)];
+    await store.appendBatch(nodes.map((entry) => ({ ...entry, ...chunk(0) })));
+    const receipts = await store.finishNodes(nodes.map((entry) => ({ ...entry, chunks: 1 })));
+    expect(receipts.map((receipt) => [receipt.nodeId, receipt.chunks, receipt.complete])).toEqual([
+      ['Function:a:mixed0', 1, true],
+      ['Function:a:mixed1', 1, true],
+    ]);
+  });
+
+  it('plans every per-unit write statement as a primary-key lookup, never a table scan (#3870)', async () => {
+    const options = await setup();
+    const nodes = [0, 1, 2].map((i) => ({
+      nodeId: `Function:a:plan${i}`,
+      contentHash: `${i}`.repeat(40),
+    }));
+    const prepare = vi.spyOn(lbug.Connection.prototype, 'prepare');
+    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
+    await store.beginNodes(nodes);
+    // A replayed unit updates its existing receipts instead of creating them.
+    await store.beginNodes(nodes);
+    await store.appendBatch(nodes.map((node) => ({ ...node, ...chunk(0) })));
+    const receipts = await store.finishNodes(
+      nodes.map((node) => ({ ...node, chunks: 1, inputsDigest: 'b'.repeat(40) })),
+    );
+    await store.checkpointUnit(receipts);
+    const selection = nodes.map((node) => node.nodeId);
+    await store.markSelected('c'.repeat(64), selection.slice(0, 1));
+    // The second selection both updates an existing row and creates new rows.
+    const query = vi.spyOn(lbug.Connection.prototype, 'query');
+    await store.markSelected('d'.repeat(64), selection);
+    expect(query.mock.calls.filter(([sql]) => sql === 'BEGIN TRANSACTION')).toHaveLength(1);
+    expect(query.mock.calls.filter(([sql]) => sql === 'COMMIT')).toHaveLength(1);
+    query.mockRestore();
+    const statements = await Promise.all(prepare.mock.results.map((result) => result.value));
+    const captured = prepare.mock.calls.map(([sql], i) => ({
+      sql,
+      parameters: execute.mock.calls.find(([statement]) => statement === statements[i])?.[1],
+    }));
+    prepare.mockRestore();
+    execute.mockRestore();
+    await store.pruneUnselected('d'.repeat(64), 3);
+    await store.close();
+    store = undefined;
+    const handle = await openLbugConnection(lbug, path.join(options.directory, 'vectors'), {
+      bufferPoolBytes: options.bufferPoolBytes,
+      threads: 1,
+    });
+    const plans: Array<{ sql: string; plan: string }> = [];
+    try {
+      for (const { sql, parameters } of captured) {
+        const statement = await handle.conn.prepare(`EXPLAIN ${sql}`);
+        const result = await handle.conn.execute(statement, parameters ?? {});
+        const parts = Array.isArray(result) ? result : [result];
+        const rows = (await Promise.all(parts.map((part) => part.getAll()))).flat();
+        for (const part of parts) part.close();
+        plans.push({ sql, plan: rows.flatMap((row) => Object.values(row)).join('\n') });
+      }
+    } finally {
+      await closeLbugConnection(handle);
+    }
+    const matching = plans.filter(({ sql }) => sql.includes('MATCH'));
+    expect(matching.length).toBeGreaterThanOrEqual(8);
+    expect(
+      matching
+        .filter(({ plan }) => !plan.includes('QUERY_PRIMARY_KEY_LOOKUP'))
+        .map(({ sql }) => sql),
+    ).toEqual([]);
+    expect(
+      plans.filter(({ plan }) => plan.includes('SCAN_NODE_TABLE')).map(({ sql }) => sql),
+    ).toEqual([]);
+  });
+
+  it('rejects a cross-node chunk mismatch before completing any group in a unit', async () => {
+    const options = await setup();
+    const nodes = [0, 1].map((i) => ({ nodeId: `Function:a:group${i}`, contentHash: `hash${i}` }));
+    await store.beginNodes(nodes);
+    await store.appendBatch(nodes.map((node) => ({ ...node, ...chunk(0) })));
+    await store.close();
+    store = undefined;
+    const handle = await openLbugConnection(lbug, path.join(options.directory, 'vectors'), {
+      bufferPoolBytes: options.bufferPoolBytes,
+      threads: 1,
+    });
+    try {
+      const result = await handle.conn.query(
+        "MATCH (e:CodeEmbedding {id:'Function:a:group1:0'}) SET e.nodeId='Function:a:group0'",
+      );
+      for (const part of Array.isArray(result) ? result : [result]) part.close();
+    } finally {
+      await closeLbugConnection(handle);
+    }
+    store = await VectorStore.open({ ...options, mode: 'resume' });
+    await expect(store.finishNodes(nodes.map((node) => ({ ...node, chunks: 1 })))).rejects.toThrow(
+      'invalid chunk set',
+    );
+    for (const node of nodes)
+      expect(await store.reusable(node.nodeId, node.contentHash)).toBeNull();
+  });
+
+  it('finalizes distinct input hashes across chunk batches and preserves unhashed groups on reopen', async () => {
+    const options = await setup();
+    const nodes = [0, 1, 2].map((i) => ({
+      nodeId: `Function:a:node${i}`,
+      contentHash: String(i).repeat(40),
+    }));
+    await store.beginNodes(nodes);
+    for (let start = 0; start < 601; start += 128) {
+      const rows = Array.from({ length: Math.min(128, 601 - start) }, (_, i) => ({
+        ...nodes[Math.floor((start + i) / 300)],
+        ...chunk((start + i) % 300),
+      }));
+      await store.appendBatch(rows);
+    }
+    const receipts = await store.finishNodes(
+      nodes.map((node, i) => ({
+        ...node,
+        chunks: i < 2 ? 300 : 1,
+        inputsDigest: i < 2 ? String(i + 3).repeat(40) : undefined,
+      })),
+    );
+    expect(receipts.map((receipt) => receipt.contentHash)).toEqual([
+      `${nodes[0].contentHash}:${'3'.repeat(40)}`,
+      `${nodes[1].contentHash}:${'4'.repeat(40)}`,
+      nodes[2].contentHash,
+    ]);
+    await store.checkpointUnit(receipts);
+    await store.close();
+    store = await VectorStore.open({ ...options, mode: 'resume' });
+    for (const receipt of receipts)
+      expect(await store.reusable(receipt.nodeId, receipt.contentHash)).toEqual(receipt);
+    expect(await store.seal(3, 601)).toBe('exact');
+  });
+
+  it('publishes an empty artifact without loading a model or ANN extension', async () => {
+    const options = await setup();
+    expect(await store.seal(0, 0)).toBe('exact');
+    await store.close();
+    store = await VectorStore.open({ ...options, mode: 'read' });
+  });
+
+  it('replays incomplete groups and removes surplus old chunks without damaging completed groups', async () => {
+    const options = await setup();
+    await store.beginNode('Function:a:complete', 'hash');
+    await store.append('Function:a:complete', 'hash', [chunk(0)]);
+    const complete = await store.finishNode('Function:a:complete', 'hash', 1);
+    await store.checkpointUnit([complete]);
+    await store.beginNode('Function:a:active', 'old');
+    await store.append('Function:a:active', 'old', [chunk(0), chunk(1), chunk(2)]);
+    await store.close();
+    store = await VectorStore.open({ ...options, mode: 'resume' });
+    expect(await store.reusable('Function:a:active', 'old')).toBeNull();
+    expect(await store.reusable('Function:a:complete', 'hash')).toEqual(complete);
+    await store.beginNode('Function:a:active', 'new');
+    await store.append('Function:a:active', 'new', [chunk(0)]);
+    const active = await store.finishNode('Function:a:active', 'new', 1);
+    await store.checkpointUnit([active]);
+    expect(await store.seal(2, 2)).toBe('exact');
+    await store.close();
+    store = await VectorStore.open({ ...options, mode: 'read' });
+    expect(await store.reusable('Function:a:active', 'new')).toEqual(active);
+    await expect(store.beginNode('Function:a:active', 'other')).rejects.toThrow('immutable');
+  });
+
+  it('rejects invalid batches before mutation and never acknowledges a partial node', async () => {
+    await setup();
+    await store.beginNode('Function:a:node', 'hash');
+    for (const invalid of [
+      chunk(1),
+      { ...chunk(0), embedding: [NaN, 0, 0, 0] },
+      { ...chunk(0), embedding: [0, 0] },
+      { ...chunk(0), endLine: 0 },
+    ]) {
+      await expect(store.append('Function:a:node', 'hash', [invalid])).rejects.toThrow();
+    }
+    await store.append('Function:a:node', 'hash', [chunk(0)]);
+    await expect(
+      store.checkpointUnit([
+        { nodeId: 'Function:a:node', contentHash: 'hash', chunks: 1, complete: true },
+      ]),
+    ).rejects.toThrow('incomplete');
+    await expect(store.finishNode('Function:a:node', 'hash', 2)).rejects.toThrow('coverage');
+    await expect(store.seal(1, 1)).rejects.toThrow('incomplete');
+    const receipt = await store.finishNode('Function:a:node', 'hash', 1);
+    await store.checkpointUnit([receipt]);
+  });
+
+  it('refuses identity mismatch, missing chunks, and unpublished readers', async () => {
+    const options = await setup();
+    await store.beginNode('Function:a:node', 'hash');
+    await store.append('Function:a:node', 'hash', [chunk(0), chunk(1)]);
+    const receipt = await store.finishNode('Function:a:node', 'hash', 2);
+    await store.checkpointUnit([receipt]);
+    await store.close();
+    store = undefined;
+    await expect(VectorStore.open({ ...options, mode: 'read' })).rejects.toThrow('not complete');
+    await expect(
+      VectorStore.open({ ...options, mode: 'resume', identity: 'b'.repeat(64) }),
+    ).rejects.toThrow('identity');
+    const handle = await openLbugConnection(lbug, path.join(options.directory, 'vectors'), {
+      bufferPoolBytes: options.bufferPoolBytes,
+      threads: 1,
+    });
+    try {
+      const result = await handle.conn.query(
+        "MATCH (e:CodeEmbedding {id:'Function:a:node:1'}) DELETE e",
+      );
+      for (const part of Array.isArray(result) ? result : [result]) part.close();
+    } finally {
+      await closeLbugConnection(handle);
+    }
+    store = await VectorStore.open({ ...options, mode: 'resume' });
+    await expect(store.reusable('Function:a:node', 'hash')).rejects.toThrow('missing chunks');
+  });
+
+  it('keeps a separately published graph readable while the vector writer is open', async () => {
+    const options = await setup();
+    const graphPath = path.join(options.directory, 'graph');
+    let graph = await openLbugConnection(lbug, graphPath, {
+      bufferPoolBytes: 64 * 1024 * 1024,
+      threads: 1,
+    });
+    const run = async (sql: string) => {
+      const result = await graph.conn.query(sql);
+      const parts = Array.isArray(result) ? result : [result];
+      try {
+        return await parts[0].getAll();
+      } finally {
+        parts.forEach((part) => part.close());
+      }
+    };
+    await run('CREATE NODE TABLE Function(id STRING, PRIMARY KEY(id))');
+    await run("CREATE (:Function {id:'Function:a:node'})");
+    await run('CHECKPOINT');
+    await closeLbugConnection(graph);
+    graph = await openLbugConnection(lbug, graphPath, {
+      readOnly: true,
+      bufferPoolBytes: 64 * 1024 * 1024,
+      threads: 1,
+    });
+    try {
+      await store.beginNode('Function:a:node', 'hash');
+      await store.append('Function:a:node', 'hash', [chunk(0)]);
+      expect(await run('MATCH (n:Function) RETURN n.id AS id')).toEqual([
+        { id: 'Function:a:node' },
+      ]);
+    } finally {
+      await closeLbugConnection(graph);
+    }
+  });
+
+  it('does not replace an existing artifact or accept an unbounded reservation', async () => {
+    const options = await setup();
+    await expect(VectorStore.open(options)).rejects.toThrow('exists');
+    await expect(VectorStore.open({ ...options, bufferPoolBytes: 0 })).rejects.toThrow(
+      'reservation',
+    );
+    expect((await fs.stat(path.join(options.directory, 'vectors'))).isFile()).toBe(true);
+  });
+});
+
+async function loadVectorFixture(directory: string): Promise<boolean> {
+  const probe = await openLbugConnection(lbug, path.join(directory, 'extension-probe'), {
+    bufferPoolBytes: 64 * 1024 * 1024,
+    threads: 1,
+  });
+  try {
+    return await new ExtensionManager().ensure(
+      async (sql) => {
+        const result = await probe.conn.query(sql);
+        for (const cursor of Array.isArray(result) ? result : [result]) {
+          try {
+            await cursor.getAll();
+          } finally {
+            cursor.close();
+          }
+        }
+      },
+      'vector',
+      'vector fixture',
+      { policy: 'load-only' },
+    );
+  } finally {
+    await closeLbugConnection(probe);
+  }
+}
+
+describe('published vector readers', () => {
+  it('seals a 20001-row 384-dimensional artifact within the admitted writer pool', async (context) => {
+    const initial = await setup();
+    await store.close();
+    await fs.rm(path.join(initial.directory, 'vectors'), { force: true });
+    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');
+    const loaded = await loadVectorFixture(initial.directory);
+    if (!loaded && process.env.GITNEXUS_REQUIRE_VECTOR !== '1') {
+      context.skip('Optional native VECTOR extension is unavailable');
+      return;
+    }
+    expect(loaded).toBe(true);
+    const resources = resolveAnalysisResourceBudget({
+      effectiveMemoryBytes: 8 * 1024 ** 3,
+      availableCpus: 4,
+      modelMemoryMb: 0,
+    });
+    store = await VectorStore.open({
+      ...initial,
+      dimensions: 384,
+      batchBytes: 2 * 1024 ** 2,
+      // The controller reserves the other half for a compatible reuse reader.
+      bufferPoolBytes: Math.floor(resources.embedding.vectorPoolBytes / 2),
+      // Index construction may use the whole CPU allowance (#3870).
+      indexThreads: resources.embedding.indexThreads,
+    });
+    const indexThreads = vi.spyOn(lbug.Connection.prototype, 'setMaxNumThreadForExec');
+    const nodeId = 'Function:source.ts:large';
+    await store.beginNode(nodeId, 'hash');
+    const total = 20001;
+    for (let start = 0; start < total; start += 256) {
+      await store.append(
+        nodeId,
+        'hash',
+        Array.from({ length: Math.min(256, total - start) }, (_, offset) => ({
+          chunkIndex: start + offset,
+          startLine: start + offset + 1,
+          endLine: start + offset + 1,
+          embedding: Array.from({ length: 384 }, (_, dimension) =>
+            dimension === 0 ? 1 : ((start + offset + dimension) % 997) / 997,
+          ),
+        })),
+      );
+    }
+    await store.finishNode(nodeId, 'hash', total);
+    const sealed = await store.seal(1, total);
+    expect(sealed).toBe('hnsw');
+    expect(initial.threads).toBe(1);
+    expect(indexThreads.mock.calls).toEqual([[4]]);
+    expect(store.isSealed).toBe(true);
+    const options = store.options;
+    await store.close();
+    store = await VectorStore.open({ ...options, mode: 'read' });
+    expect(await store.seal(1, total)).toBe('hnsw');
+  }, 120_000);
+
+  it('seals a 14434-row 1536-dimensional artifact with a 256 MiB writer pool', async (context) => {
+    const initial = await setup();
+    await store.close();
+    await fs.rm(path.join(initial.directory, 'vectors'), { force: true });
+    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');
+    const loaded = await loadVectorFixture(initial.directory);
+    if (!loaded && process.env.GITNEXUS_REQUIRE_VECTOR !== '1') {
+      context.skip('Optional native VECTOR extension is unavailable');
+      return;
+    }
+    expect(loaded).toBe(true);
+    const resources = resolveAnalysisResourceBudget({
+      effectiveMemoryBytes: 8 * 1024 ** 3,
+      availableCpus: 4,
+      modelMemoryMb: 0,
+    });
+    store = await VectorStore.open({
+      ...initial,
+      dimensions: 1536,
+      batchBytes: 2 * 1024 ** 2,
+      // Exercise high-dimensional vectors under constrained writer memory.
+      bufferPoolBytes: 256 * 1024 ** 2,
+      // Index construction may use the whole CPU allowance (#3870).
+      indexThreads: resources.embedding.indexThreads,
+    });
+    const indexThreads = vi.spyOn(lbug.Connection.prototype, 'setMaxNumThreadForExec');
+    const nodeId = 'Function:source.ts:large';
+    await store.beginNode(nodeId, 'hash');
+    const total = 14434;
+    for (let start = 0; start < total; start += 64) {
+      await store.append(
+        nodeId,
+        'hash',
+        Array.from({ length: Math.min(64, total - start) }, (_, offset) => ({
+          chunkIndex: start + offset,
+          startLine: start + offset + 1,
+          endLine: start + offset + 1,
+          embedding: Array.from({ length: 1536 }, (_, dimension) =>
+            dimension === 0 ? 1 : ((start + offset + dimension) % 997) / 997,
+          ),
+        })),
+      );
+    }
+    await store.finishNode(nodeId, 'hash', total);
+    const sealed = await store.seal(1, total);
+    expect(sealed).toBe('hnsw');
+    expect(initial.threads).toBe(1);
+    expect(indexThreads.mock.calls).toEqual([[4]]);
+    expect(store.isSealed).toBe(true);
+    const options = store.options;
+    await store.close();
+    store = await VectorStore.open({ ...options, mode: 'read' });
+    expect(await store.seal(1, total)).toBe('hnsw');
+  }, 120_000);
+
+  it('resumes writes after a crash between HNSW creation and publication', async (context) => {
+    const options = await setup();
+    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');
+    const nodeId = 'Function:source.ts:alpha';
+    await store.beginNode(nodeId, 'old');
+    await store.append(nodeId, 'old', [chunk(0)]);
+    await store.finishNode(nodeId, 'old', 1);
+    await store.checkpointUnit(
+      [...(await store.completedNodes([nodeId]))].map(([, receipt]) => receipt),
+    );
+    await store.close();
+    const handle = await openLbugConnection(lbug, path.join(options.directory, 'vectors'), {
+      bufferPoolBytes: options.bufferPoolBytes,
+      threads: 1,
+    });
+    try {
+      const query = async (sql: string) => {
+        const result = await handle.conn.query(sql);
+        for (const cursor of Array.isArray(result) ? result : [result]) {
+          try {
+            await cursor.getAll();
+          } finally {
+            cursor.close();
+          }
+        }
+      };
+      const loaded = await new ExtensionManager().ensure(
+        query,
+        'vector',
+        'interrupted vector fixture',
+        { policy: 'load-only' },
+      );
+      if (!loaded && process.env.GITNEXUS_REQUIRE_VECTOR !== '1') {
+        context.skip('Optional native VECTOR extension is unavailable');
+        return;
+      }
+      expect(loaded).toBe(true);
+      await query(
+        "CALL CREATE_VECTOR_INDEX('CodeEmbedding', 'code_embedding_idx', 'embedding', metric := 'cosine')",
+      );
+      await query('CHECKPOINT');
+    } finally {
+      await closeLbugConnection(handle, {
+        strict: true,
+        databasePath: path.join(options.directory, 'vectors'),
+      });
+    }
+    store = await VectorStore.open({ ...options, mode: 'resume' });
+    const addedNodeId = 'Function:source.ts:beta';
+    await store.beginNode(addedNodeId, 'added');
+    await store.append(addedNodeId, 'added', [chunk(0)]);
+    await store.finishNode(addedNodeId, 'added', 1);
+    await store.beginNode(nodeId, 'new');
+    await store.append(nodeId, 'new', [chunk(0), chunk(1)]);
+    await store.finishNode(nodeId, 'new', 2);
+    expect(await store.seal(2, 3)).toBe('hnsw');
+  });
+
+  it('shares one native database across independently pinned vector files', async () => {
+    const options = await setup();
+    const id = 'Function:source.ts:alpha';
+    await store.beginNode(id, 'hash');
+    await store.append(id, 'hash', [chunk(0)]);
+    await store.finishNode(id, 'hash', 1);
+    await store.seal(1, 1);
+    await store.close();
+    const first = path.join(options.directory, 'vectors');
+    const second = path.join(options.directory, 'sibling-vectors');
+    await fs.link(first, second);
+    const close = vi.spyOn(lbug.Database.prototype, 'close');
+    const reservation = { kind: 'vector' as const, bufferPoolBytes: 64 * 1024 * 1024, threads: 1 };
+    try {
+      await readerPool.initLbug('vector-first', first, reservation);
+      await readerPool.initLbug('vector-second', second, reservation);
+      await readerPool.closeLbug('vector-first');
+      expect(close).not.toHaveBeenCalled();
+      // POSIX can unlink the retired path while its immutable inode is open.
+      // Windows may retain that path until the last reader releases it.
+      if (process.platform !== 'win32') await fs.unlink(first);
+      expect(
+        await readerPool.executeQuery(
+          'vector-second',
+          'MATCH (e:CodeEmbedding) RETURN e.nodeId AS id',
+        ),
+      ).toEqual([{ id }]);
+      await readerPool.closeLbug('vector-second');
+      expect(close).toHaveBeenCalledOnce();
+      await readerPool.initLbug('vector-second', second, reservation);
+      expect(
+        await readerPool.executeQuery(
+          'vector-second',
+          'MATCH (e:CodeEmbedding) RETURN e.nodeId AS id',
+        ),
+      ).toEqual([{ id }]);
+    } finally {
+      await readerPool.closeLbug();
+      close.mockRestore();
+    }
+  });
+
+  it('publishes a native FTS graph before opening the independent vector writer', async (context) => {
+    temporary = await createTempDir();
+    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');
+    vi.stubEnv('GITNEXUS_LBUG_BUFFER_POOL_SIZE', String(64 * 1024 * 1024));
+    const root = await fs.realpath(temporary.dbPath);
+    const stage = path.join(root, `lbug.staging.${randomUUID()}`);
+    const graph = await openLbugConnection(lbug, stage, {
+      bufferPoolBytes: 64 * 1024 * 1024,
+      threads: 1,
+    });
+    const query = async (sql: string) => {
+      const result = await graph.conn.query(sql);
+      const rows = [];
+      for (const part of Array.isArray(result) ? result : [result]) {
+        try {
+          rows.push(...(await part.getAll()));
+        } finally {
+          await part.close();
+        }
+      }
+      return rows;
+    };
+    let prepared;
+    try {
+      const ready = await new ExtensionManager().ensure(query, 'fts', 'publication fixture', {
+        policy: 'load-only',
+      });
+      if (!ready) {
+        if (process.env.GITNEXUS_REQUIRE_FTS === '1') throw new Error('Native FTS is required');
+        context.skip('Optional native FTS extension is unavailable');
+        return;
+      }
+      await query('CREATE NODE TABLE Function (id STRING, name STRING, PRIMARY KEY(id))');
+      await query("CREATE (:Function {id:'Function:source.ts:alpha', name:'alpha'})");
+      await query("CALL CREATE_FTS_INDEX('Function', 'function_fts', ['name'])");
+      await query('CHECKPOINT');
+      prepared = await prepareAnalysisPublication(
+        root,
+        stage,
+        {
+          repoPath: '/repo',
+          lastCommit: 'abc',
+          indexedAt: 'now',
+          stats: { nodes: 1 },
+          runnerIdentity: { schemaVersion: 4 } as RepoMeta['runnerIdentity'],
+        },
+        'c'.repeat(64),
+      );
+    } finally {
+      await closeLbugConnection(graph);
+    }
+    const metadata = await publishPreparedAnalysis(root, {
+      verify: async (file) => {
+        await readerPool.initLbug('verify-publication', file);
+        try {
+          expect(
+            await readerPool.executeQuery(
+              'verify-publication',
+              "CALL QUERY_FTS_INDEX('Function', 'function_fts', 'alpha') YIELD node, score RETURN node.name AS name",
+            ),
+          ).toEqual([{ name: 'alpha' }]);
+        } finally {
+          await readerPool.closeLbug('verify-publication');
+        }
+      },
+      saveMetadata: (meta) => saveMeta(root, meta),
+    });
+    expect(metadata?.graphPath).toBe(prepared.graphFile);
+    const publishedPath = path.join(root, prepared.graphFile);
+    const directory = path.join(root, 'embeddings', 'd'.repeat(64));
+    await fs.mkdir(directory, { recursive: true });
+    try {
+      await readerPool.initLbug('warm-fts', publishedPath);
+      store = await VectorStore.open({
+        directory,
+        identity: 'd'.repeat(64),
+        dimensions: 4,
+        mode: 'create',
+        bufferPoolBytes: 64 * 1024 * 1024,
+        threads: 1,
+        batchBytes: 64 * 1024,
+      });
+      await store.beginNode('Function:source.ts:alpha', 'hash');
+      await store.append('Function:source.ts:alpha', 'hash', [chunk(0)]);
+      await readerPool.initLbug('cold-fts', publishedPath);
+      for (const key of ['warm-fts', 'cold-fts']) {
+        expect(
+          await readerPool.executeQuery(
+            key,
+            "CALL QUERY_FTS_INDEX('Function', 'function_fts', 'alpha') YIELD node, score RETURN node.name AS name",
+          ),
+        ).toEqual([{ name: 'alpha' }]);
+      }
+    } finally {
+      await readerPool.closeLbug();
+    }
+  });
+
+  it('uses the native ANN lane when exact scan cannot cover the artifact', async (context) => {
+    temporary = await createTempDir();
+    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');
+    vi.stubEnv('GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT', '1');
+    const root = temporary.dbPath;
+    const loaded = await loadVectorFixture(root);
+    if (!loaded && process.env.GITNEXUS_REQUIRE_VECTOR !== '1') {
+      context.skip('Optional native VECTOR extension is unavailable');
+      return;
+    }
+    expect(loaded).toBe(true);
+    const generation = 'a'.repeat(32);
+    const identity = 'b'.repeat(64);
+    const directory = path.join(root, 'embeddings', identity);
+    await fs.mkdir(directory, { recursive: true });
+    const options: VectorStoreOptions = {
+      directory,
+      identity,
+      dimensions: 4,
+      mode: 'create',
+      bufferPoolBytes: 64 * 1024 * 1024,
+      threads: 1,
+      batchBytes: 64 * 1024,
+    };
+    store = await VectorStore.open(options);
+    await store.beginNode('Function:source.ts:alpha', 'hash');
+    await store.append('Function:source.ts:alpha', 'hash', [chunk(0), chunk(1)]);
+    await store.finishNode('Function:source.ts:alpha', 'hash', 2);
+    const kind = await store.seal(1, 2);
+    expect(kind).toBe('hnsw');
+    await store.close();
+    store = await VectorStore.open({ ...options, mode: 'read' });
+    expect(await store.seal(1, 2)).toBe('hnsw');
+    await store.close();
+    const metadata: RepoMeta = {
+      repoPath: '/repo',
+      lastCommit: 'abc',
+      indexedAt: 'now',
+      graphPath: `lbug.generation.${generation}`,
+      graphGeneration: { version: 1, id: generation, coveredContent: 'c'.repeat(64) },
+      vectorGeneration: {
+        version: 1,
+        identity,
+        graphGeneration: generation,
+        vectorIdentity: createHash('sha256')
+          .update(JSON.stringify(['local', 'fixture', 4]))
+          .digest('hex'),
+        inputIdentity: 'd'.repeat(64),
+        dimensions: 4,
+        nodes: 1,
+        chunks: 2,
+        indexKind: kind,
+      },
+    };
+    try {
+      const found = await searchVectorGeneration(
+        { metadataDirectory: root, metadata, graphPath: path.join(root, metadata.graphPath!) },
+        async () => [0.1, 0.2, 0.3, 0.4],
+        5,
+        1,
+        async () => ({ provider: 'local', model: 'fixture', dimensions: 4 }),
+      );
+      expect(found).toEqual([
+        expect.objectContaining({ nodeId: 'Function:source.ts:alpha', startLine: 1, endLine: 2 }),
+      ]);
+      const execute = readerPool.executeParameterized;
+      vi.spyOn(readerPool, 'executeParameterized').mockImplementation((db, sql, params) =>
+        sql.includes('QUERY_VECTOR_INDEX') ? Promise.resolve([]) : execute(db, sql, params),
+      );
+      vi.stubEnv('GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT', '10');
+      expect(
+        await searchVectorGeneration(
+          { metadataDirectory: root, metadata, graphPath: path.join(root, metadata.graphPath!) },
+          async () => [0.1, 0.2, 0.3, 0.4],
+          5,
+          1,
+          async () => ({ provider: 'local', model: 'fixture', dimensions: 4 }),
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          nodeId: 'Function:source.ts:alpha',
+          chunkIndex: 0,
+          startLine: 1,
+          endLine: 2,
+          distance: expect.any(Number),
+        }),
+      ]);
+    } finally {
+      await readerPool.closeLbug();
+    }
+  });
+
+  it('serves warm and cold graph readers while vectors are unpublished, then searches the closed artifact concurrently', async () => {
+    temporary = await createTempDir();
+    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'never');
+    vi.stubEnv('GITNEXUS_LBUG_BUFFER_POOL_SIZE', String(64 * 1024 * 1024));
+    const root = temporary.dbPath;
+    const generation = 'a'.repeat(32);
+    const identity = 'b'.repeat(64);
+    const graphPath = path.join(root, `lbug.generation.${generation}`);
+    const graph = await openLbugConnection(lbug, graphPath, {
+      bufferPoolBytes: 64 * 1024 * 1024,
+      threads: 1,
+    });
+    try {
+      for (const query of [
+        'CREATE NODE TABLE Function (id STRING, name STRING, PRIMARY KEY(id))',
+        "CREATE (:Function {id:'Function:source.ts:alpha', name:'alpha'})",
+        'CHECKPOINT',
+      ]) {
+        const result = await graph.conn.query(query);
+        for (const part of Array.isArray(result) ? result : [result]) {
+          await part.getAll();
+          await part.close();
+        }
+      }
+    } finally {
+      await closeLbugConnection(graph);
+    }
+    const directory = path.join(root, 'embeddings', identity);
+    await fs.mkdir(directory, { recursive: true });
+    store = await VectorStore.open({
+      directory,
+      identity,
+      dimensions: 4,
+      mode: 'create',
+      bufferPoolBytes: 64 * 1024 * 1024,
+      threads: 1,
+      batchBytes: 64 * 1024,
+    });
+    const metadata: RepoMeta = {
+      repoPath: '/repo',
+      lastCommit: 'abc',
+      indexedAt: 'now',
+      graphPath: path.basename(graphPath),
+      graphGeneration: { version: 1, id: generation, coveredContent: 'c'.repeat(64) },
+      embeddingJob: { version: 1, identity, graphGeneration: generation },
+    };
+    const snapshot = { metadataDirectory: root, metadata, graphPath };
+    await saveMeta(root, metadata);
+    const embed = vi.fn(async () => [0.1, 0.2, 0.3, 0.4]);
+    const vectorIdentity = { provider: 'local', model: 'fixture', dimensions: 4 };
+    const resolveIdentity = async () => vectorIdentity;
+    try {
+      await readerPool.initLbug(graphPath, graphPath);
+      await store.beginNode('Function:source.ts:alpha', 'hash');
+      await store.append('Function:source.ts:alpha', 'hash', [chunk(0), chunk(1)]);
+      expect(await searchVectorGeneration(snapshot, embed, 5, 1, resolveIdentity)).toEqual([]);
+      expect(embed).not.toHaveBeenCalled();
+      await readerPool.initLbug('cold-reader', graphPath);
+      for (const key of [graphPath, 'cold-reader']) {
+        expect(
+          await readerPool.executeQuery(key, 'MATCH (n:Function) RETURN n.name AS name'),
+        ).toEqual([{ name: 'alpha' }]);
+      }
+      const receipt = await store.finishNode('Function:source.ts:alpha', 'hash', 2);
+      await store.checkpointUnit([receipt]);
+      const indexKind = await store.seal(1, 2);
+      await store.close();
+      const publishedGeneration: NonNullable<RepoMeta['vectorGeneration']> = {
+        version: 1,
+        identity,
+        graphGeneration: generation,
+        vectorIdentity: createHash('sha256')
+          .update(JSON.stringify(['local', 'fixture', 4]))
+          .digest('hex'),
+        inputIdentity: 'd'.repeat(64),
+        dimensions: 4,
+        nodes: 1,
+        chunks: 2,
+        indexKind,
+      };
+      const resources = { bufferPoolBytes: 64 * 1024 * 1024, threads: 1, batchBytes: 64 * 1024 };
+      const actions = {
+        loadMetadata: () => loadMeta(root),
+        saveMetadata: (meta: RepoMeta) => saveMeta(root, meta),
+      };
+      await expect(
+        publishVectorGeneration(root, { ...publishedGeneration, nodes: 2 }, resources, actions),
+      ).rejects.toThrow('incomplete');
+      expect((await loadMeta(root))?.vectorGeneration).toBeUndefined();
+      const published = await publishVectorGeneration(
+        root,
+        publishedGeneration,
+        resources,
+        actions,
+      );
+      expect(published?.embeddingJob).toBeUndefined();
+      expect(published?.stats?.embeddings).toBe(2);
+      snapshot.metadata = published!;
+      const results = await Promise.all(
+        Array.from({ length: 8 }, () =>
+          searchVectorGeneration(snapshot, embed, 5, 1, resolveIdentity),
+        ),
+      );
+      for (const result of results)
+        expect(result).toEqual([
+          expect.objectContaining({
+            nodeId: 'Function:source.ts:alpha',
+            chunkIndex: 0,
+            startLine: 1,
+            endLine: 2,
+          }),
+        ]);
+      expect(embed).toHaveBeenCalledTimes(8);
+      embed.mockClear();
+      expect(
+        await searchVectorGeneration(snapshot, embed, 5, 1, async () => ({
+          ...vectorIdentity,
+          model: 'different',
+        })),
+      ).toEqual([]);
+      expect(embed).not.toHaveBeenCalled();
+    } finally {
+      await readerPool.closeLbug();
+    }
+  });
+
+  it('keeps complete vectors retryable when exact coverage exceeds the reader limit', async () => {
+    const options = await setup();
+    vi.stubEnv('GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT', '1');
+    await store.beginNode('Function:source.ts:alpha', 'hash');
+    await store.append('Function:source.ts:alpha', 'hash', [chunk(0), chunk(1)]);
+    await store.finishNode('Function:source.ts:alpha', 'hash', 2);
+    expect(await store.seal(1, 2)).toBe('exact');
+    await store.close();
+    await expect(VectorStore.open({ ...options, mode: 'read' })).rejects.toThrow('not complete');
+    store = await VectorStore.open({ ...options, mode: 'resume' });
+    expect((await store.completedNodes(['Function:source.ts:alpha'])).size).toBe(1);
+    // Restoring a viable exact policy exercises index-only completion; no
+    // replacement or provider call is needed to publish the existing rows.
+    vi.stubEnv('GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT', '2');
+    expect(await store.seal(1, 2)).toBe('exact');
+    await store.close();
+    store = await VectorStore.open({ ...options, mode: 'read' });
+    expect((await store.completedNodes(['Function:source.ts:alpha'])).size).toBe(1);
+  });
+});

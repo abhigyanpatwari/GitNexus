@@ -938,10 +938,18 @@ export class VectorStore {
           .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
         if (!candidates.length) return;
         const uniqueRecs = [...new Map(candidates.map(({ rec }) => [rec.nodeId, rec])).values()];
-        const chunkSpans = new Map<string, Array<{ s: number; e: number }>>();
+        const remainingRefs = new Map<string, number>();
+        for (const { rec } of candidates)
+          remainingRefs.set(rec.nodeId, (remainingRefs.get(rec.nodeId) ?? 0) + 1);
+        const chunkBlocks = new Map<
+          string,
+          { start: number; spans: Array<{ s: number; e: number }> }
+        >();
         const loadBlocks = async (
           tasks: ReadonlyArray<{ rec: VectorNodeReceipt; start: number; len: number }>,
         ) => {
+          for (const { rec, start, len } of tasks)
+            chunkBlocks.set(rec.nodeId, { start, spans: new Array(len) });
           const expected = new Map<string, { rec: VectorNodeReceipt; ord: number }>();
           const flush = async () => {
             if (!expected.size) return;
@@ -961,12 +969,9 @@ export class VectorStore {
               )
                 throw new Error('Vector node has an invalid chunk set');
               expected.delete(row.id);
-              let arr = chunkSpans.get(entry.rec.nodeId);
-              if (!arr) {
-                arr = [];
-                chunkSpans.set(entry.rec.nodeId, arr);
-              }
-              arr[entry.ord] = { s: count(row.s), e: count(row.e) };
+              const block = chunkBlocks.get(entry.rec.nodeId);
+              if (!block) throw new Error('Vector node has an invalid chunk set');
+              block.spans[entry.ord - block.start] = { s: count(row.s), e: count(row.e) };
             }
             if (expected.size) throw new Error('Vector node has an invalid chunk set');
           };
@@ -983,23 +988,38 @@ export class VectorStore {
           uniqueRecs.map((rec) => ({ rec, start: 0, len: Math.min(BLOCK_ROWS, rec.chunks) })),
         );
         await inSeries(candidates, async ({ req, rec }) => {
-          const delta = (req.sourceStartLine ?? 0) - (rec.sourceStartLine ?? 0);
-          let ord = 0;
-          for await (const span of req.inputs()) {
-            if (ord >= rec.chunks) return;
-            let cached = chunkSpans.get(rec.nodeId)?.[ord];
-            if (!cached) {
-              const blockStart = Math.floor(ord / BLOCK_ROWS) * BLOCK_ROWS;
-              await loadBlocks([
-                { rec, start: blockStart, len: Math.min(BLOCK_ROWS, rec.chunks - blockStart) },
-              ]);
-              cached = chunkSpans.get(rec.nodeId)?.[ord];
+          try {
+            const delta = (req.sourceStartLine ?? 0) - (rec.sourceStartLine ?? 0);
+            let ord = 0;
+            for await (const span of req.inputs()) {
+              if (ord >= rec.chunks) return;
+              let block = chunkBlocks.get(rec.nodeId);
+              if (!block || ord < block.start || ord >= block.start + block.spans.length) {
+                const blockStart = Math.floor(ord / BLOCK_ROWS) * BLOCK_ROWS;
+                await loadBlocks([
+                  { rec, start: blockStart, len: Math.min(BLOCK_ROWS, rec.chunks - blockStart) },
+                ]);
+                block = chunkBlocks.get(rec.nodeId);
+              }
+              const cached = block?.spans[ord - block.start];
+              if (
+                !cached ||
+                cached.s + delta !== span.startLine ||
+                cached.e + delta !== span.endLine
+              )
+                return;
+              ord++;
             }
-            if (!cached || cached.s + delta !== span.startLine || cached.e + delta !== span.endLine)
-              return;
-            ord++;
+            if (ord === rec.chunks) found.set(req.nodeId, rec);
+          } finally {
+            const left = (remainingRefs.get(rec.nodeId) ?? 1) - 1;
+            if (left <= 0) {
+              remainingRefs.delete(rec.nodeId);
+              chunkBlocks.delete(rec.nodeId);
+            } else {
+              remainingRefs.set(rec.nodeId, left);
+            }
           }
-          if (ord === rec.chunks) found.set(req.nodeId, rec);
         });
       });
       return found;
