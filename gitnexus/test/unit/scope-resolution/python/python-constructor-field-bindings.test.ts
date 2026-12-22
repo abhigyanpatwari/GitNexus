@@ -48,6 +48,47 @@ class Facade:
     expect(interpretedBindings(source).map(({ boundName }) => boundName)).toEqual(fields);
   });
 
+  it('types a field from the last unconditional write in the constructor', () => {
+    const source = `
+class Facade:
+    def __init__(self, first: Service, second: Service):
+        self.first = first
+        self.first = Other()
+        self.second = Other()
+        self.second = second
+`;
+    expect(interpretedBindings(source)).toEqual([
+      expect.objectContaining({ boundName: 'first', rawTypeName: 'Other' }),
+      expect.objectContaining({ boundName: 'second', rawTypeName: 'Service' }),
+    ]);
+  });
+
+  it.each([
+    [
+      'class with its own receiver',
+      'class Fake:\n            def __init__(self): self.service = Other()',
+      ['service: Service', 'service: Other'],
+    ],
+    [
+      'function with its own receiver',
+      'def swap(self): self.service = Other()',
+      ['service: Service'],
+    ],
+    ['closure over the receiver', 'def swap(): self.service = Other()', []],
+  ])('handles a nested %s', (_, nested, fields) => {
+    const source = `
+class Facade:
+    def __init__(self, service: Service):
+        self.service = service
+
+    def build(self):
+        ${nested}
+`;
+    expect(
+      interpretedBindings(source).map((field) => `${field.boundName}: ${field.rawTypeName}`),
+    ).toEqual(fields);
+  });
+
   it('reads each parameter annotation once when a setter replaces many fields', () => {
     const indices = Array.from({ length: 32 }, (_, i) => i);
     const parameters = indices.map((i) => `p${i}: Client`).join(', ');
