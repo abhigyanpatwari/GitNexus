@@ -306,8 +306,8 @@ function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, ScopeBi
         : null);
     const name = varNode.text;
     const binding = { ...scope, service };
-    let scopes = bindings.get(name);
-    if (!scopes) bindings.set(name, (scopes = new Map()));
+    const scopes: ScopeBindings = bindings.get(name) ?? new Map();
+    bindings.set(name, scopes);
     const existing = scopes.get(scope.scope.id);
     if (existing) existing.push(binding);
     else scopes.set(scope.scope.id, [binding]);

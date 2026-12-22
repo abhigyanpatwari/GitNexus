@@ -468,10 +468,10 @@ interface StarModule {
 const starModules = new WeakMap<ScopeResolutionIndexes, Map<string, StarModule>>();
 
 function starModule(context: WriteContext, module: ParsedFile): StarModule {
-  let modules = starModules.get(context.indexes);
-  if (!modules) starModules.set(context.indexes, (modules = new Map()));
-  let facts = modules.get(module.filePath);
-  if (!facts) modules.set(module.filePath, (facts = readStarModule(context, module)));
+  const modules = starModules.get(context.indexes) ?? new Map<string, StarModule>();
+  starModules.set(context.indexes, modules);
+  const facts = modules.get(module.filePath) ?? readStarModule(context, module);
+  modules.set(module.filePath, facts);
   return facts;
 }
 
