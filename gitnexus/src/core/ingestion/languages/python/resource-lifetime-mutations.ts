@@ -180,7 +180,8 @@ function dictionaryOwner(node: SyntaxNode | null): SyntaxNode | null | undefined
     return unparenthesized(dictionary.childForFieldName('object')) ?? null;
   }
   const args =
-    dictionary?.type === 'call' && dictionary.childForFieldName('function')?.text === 'vars'
+    dictionary?.type === 'call' &&
+    /^(?:builtins\.)?vars$/.test(dictionary.childForFieldName('function')?.text ?? '')
       ? dictionary.childForFieldName('arguments')
       : null;
   return args ? mutationArguments(args)[0] : undefined;

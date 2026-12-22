@@ -749,6 +749,12 @@ describe('cleanup replacement the syntax cannot place', () => {
         'CONTAINS',
       ],
       [
+        'a builtins.vars() subscript write',
+        'plugin.py',
+        `import builtins\n${yielded}builtins.vars(item)["close"] = lambda: None\n`,
+        'CONTAINS',
+      ],
+      [
         'unrelated dictionary methods and vars() reads',
         'plugin.py',
         `${yielded}item.__dict__.update(note=1)\nvars(item).update({"note": 2})\nitem.__dict__.setdefault("note", 3)\noriginal = vars(item)["close"]\n{}.update(close=1)\n`,
