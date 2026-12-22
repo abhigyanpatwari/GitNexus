@@ -1821,10 +1821,10 @@ describe('TypeScript non-null asserted callees', () => {
     ['viaFree', 'notify', 'src/notify.ts'],
     ['fire', 'onChange', 'src/app.ts'],
   ])('%s calls only %s in %s', (caller, target, targetFile) => {
-    const targets = getRelationships(result, 'CALLS')
-      .filter((call) => call.source === caller && call.target === target)
-      .map((call) => call.targetFilePath);
-    expect(targets).toEqual([targetFile]);
+    const calls = getRelationships(result, 'CALLS')
+      .filter((call) => call.source === caller)
+      .map((call) => [call.target, call.targetFilePath]);
+    expect(calls).toEqual([[target, targetFile]]);
   });
 });
 describe('TypeScript cast receivers', () => {
