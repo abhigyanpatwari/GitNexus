@@ -79,6 +79,7 @@ const ROUTE_HTTP_METHODS = new Set([
 ]);
 
 const ROUTE_RESOURCE_METHODS = new Set(['resource', 'apiResource']);
+const RESOURCE_PARAMETERS = ['name', 'controller', 'options'];
 const RESOURCE_ACTIONS = ['index', 'create', 'store', 'show', 'edit', 'update', 'destroy'];
 const API_RESOURCE_ACTIONS = ['index', 'store', 'show', 'update', 'destroy'];
 
@@ -165,13 +166,19 @@ export function findRouteGroupClosureBody(argsNode: SyntaxNode | null): SyntaxNo
   return null;
 }
 
-function callArguments(argsNode: SyntaxNode | null): SyntaxNode[] {
+function callArguments(argsNode: SyntaxNode | null, httpMethod?: string): SyntaxNode[] {
   if (!argsNode) return [];
+  const resource = httpMethod && ROUTE_RESOURCE_METHODS.has(httpMethod);
   const out: SyntaxNode[] = [];
   for (const child of argsNode.children ?? []) {
     if (child.type === 'argument') {
-      const inner = child.children?.[0];
-      if (inner) out.push(inner);
+      // Named arguments can arrive in any order. The value follows the label and comments.
+      const value = child.namedChildren.filter((part) => part.type !== 'comment').at(-1);
+      if (!value) continue;
+      const label = resource && child.childForFieldName('name')?.text;
+      const index = label ? RESOURCE_PARAMETERS.indexOf(label) : -1;
+      if (index < 0) out.push(value);
+      else out[index] = value;
     } else if (child.isNamed && child.type !== 'comment') {
       out.push(child);
     }
@@ -235,7 +242,7 @@ export function extractRouteUriArg(
   argsNode: SyntaxNode | null,
   httpMethod?: string,
 ): string | null {
-  const args = callArguments(argsNode);
+  const args = callArguments(argsNode, httpMethod);
   const uriNode = httpMethod === 'match' ? args[1] : args[0];
   return foldPhpStringLiteral(uriNode);
 }
@@ -398,14 +405,94 @@ function stringControllerTarget(action: string) {
   };
 }
 
+/** PHP array entries have a value and an optional key, with comments on either side of =>. */
+function* routeArrayEntries(array: SyntaxNode) {
+  for (const element of array.namedChildren) {
+    if (element.type !== 'array_element_initializer') continue;
+    const [first, second] = element.namedChildren.filter((part) => part.type !== 'comment');
+    if (first) yield { key: second ? first : undefined, value: second ?? first };
+  }
+}
+
+/** PHP treats a decimal string key such as '0' as the corresponding integer. */
+function resourceActionKey(key: SyntaxNode): number | string | null {
+  const value = key.type === 'integer' ? key.text : literalString(key);
+  if (value === null) return null;
+  if (!/^(0|[1-9]\d*)$/.test(value)) return key.type === 'integer' ? null : value;
+  const index = Number(value);
+  return Number.isSafeInteger(index) ? index : null;
+}
+
+/** PendingResourceRegistration uses the first array alone, or all arguments for scalars. */
+function resourceActionList(values: SyntaxNode[]): string[] | null {
+  const [first] = values;
+  if (!first || first.hasError) return null;
+  if (first.type !== 'array_creation_expression') {
+    const names = values.map(literalString);
+    return names.every((name) => name !== null) ? names : null;
+  }
+
+  // Explicit keys can replace earlier values, including implicit integer keys.
+  const actions = new Map<string | number, string>();
+  let next = 0;
+  for (const { key, value } of routeArrayEntries(first)) {
+    const action = literalString(value);
+    const index = key ? resourceActionKey(key) : next;
+    if (action === null || index === null) return null;
+    if (typeof index === 'number') next = Math.max(next, index + 1);
+    actions.set(index, action);
+  }
+  return [...actions.values()];
+}
+
+/** Only an absent `only` gets the API default. A dynamic value (null) may include any action. */
+type ResourceFilters = { only?: string[] | null; except?: string[] | null };
+
+function resourceFilters(options: SyntaxNode | undefined): ResourceFilters {
+  if (!options) return {};
+  if (options.type !== 'array_creation_expression' || options.hasError) {
+    return { only: null, except: null };
+  }
+  const filters: ResourceFilters = {};
+  for (const { key, value } of routeArrayEntries(options)) {
+    if (key?.type === 'integer' || (!key && value.type !== 'variadic_unpacking')) continue;
+    const name = literalString(key);
+    if (name === null) {
+      // An unpack or computed key may overwrite either filter. Later literal writes still win.
+      filters.only = null;
+      filters.except = null;
+    } else if (name === 'only' || name === 'except') {
+      filters[name] = resourceActionList([value]);
+    }
+  }
+  return filters;
+}
+
+function resourceActions(
+  httpMethod: string,
+  options: SyntaxNode | undefined,
+  attributes: ChainedRouteCall['attributes'],
+): string[] {
+  const filters = resourceFilters(options);
+  // Router::apiResource subtracts the original exclusions before chained setters run.
+  if (httpMethod === 'apiResource' && filters.only === undefined) {
+    filters.only = API_RESOURCE_ACTIONS.filter((action) => !filters.except?.includes(action));
+  }
+  for (const { method, argsNode } of attributes) {
+    if (method === 'only' || method === 'except') {
+      filters[method] = resourceActionList(callArguments(argsNode));
+    }
+  }
+  const { only, except } = filters;
+  return RESOURCE_ACTIONS.filter(
+    (action) => (!only || only.includes(action)) && !except?.includes(action),
+  );
+}
+
 /** Include unrecognised keys so a keyed action never looks like a positional pair. */
 function* keyedRouteOptions(array: SyntaxNode) {
-  for (const element of array.children ?? []) {
-    if (element.type !== 'array_element_initializer') continue;
-    const children = element.children ?? [];
-    const arrow = children.findIndex((child) => child.type === '=>');
-    if (arrow === -1) continue;
-    yield { key: readPhpString(children[arrow - 1]), value: children[arrow + 1] };
+  for (const { key, value } of routeArrayEntries(array)) {
+    if (key) yield { key: readPhpString(key), value };
   }
 }
 
@@ -500,7 +587,7 @@ function extractControllerTarget(
   };
   if (!argsNode) return none;
 
-  const args = callArguments(argsNode);
+  const args = callArguments(argsNode, httpMethod);
   const handlerIndex = httpMethod === 'match' ? 2 : 1;
   const handlerNode = args[handlerIndex];
   if (!handlerNode) return none;
@@ -879,7 +966,8 @@ export function extractLaravelRoutes(tree: Parser.Tree, filePath: string): Extra
       stringActionAbsoluteController: target.controllerAbsolute,
     };
     if (ROUTE_RESOURCE_METHODS.has(httpMethod) && receiverKind === 'laravel') {
-      const actions = httpMethod === 'apiResource' ? API_RESOURCE_ACTIONS : RESOURCE_ACTIONS;
+      const options = callArguments(argsNode, httpMethod)[2];
+      const actions = resourceActions(httpMethod, options, chainAttrs);
       const base =
         routeName ?? mergeLaravelRouteName(effective.namePrefix, routeNameBaseFromPath(routePath));
       for (const action of actions) {
