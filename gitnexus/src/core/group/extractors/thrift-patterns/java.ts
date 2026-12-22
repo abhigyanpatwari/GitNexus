@@ -206,7 +206,7 @@ function isNegated(node: Parser.SyntaxNode, end: Parser.SyntaxNode): boolean {
 function cannotCompleteNormally(statement: Parser.SyntaxNode): boolean {
   const last =
     statement.type === 'block'
-      ? statement.namedChildren.filter((child) => !child.isExtra).at(-1)
+      ? [...statement.namedChildren].reverse().find((child) => !child.isExtra)
       : statement;
   return last !== undefined && JUMP_STATEMENTS.has(last.type);
 }

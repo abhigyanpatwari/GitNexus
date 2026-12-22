@@ -4,8 +4,10 @@ import { createReadStream } from 'node:fs';
 import fs, { type FileHandle } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { GraphNode, RenamePlan } from 'gitnexus-shared';
 import {
+  extensionlessHead,
   RenamePreviewPlans,
   renameSourceInventory,
 } from '../../src/mcp/local/rename/preview-plans.js';
@@ -416,6 +418,20 @@ describe('immutable rename preview capabilities', () => {
       expect(await renameSourceInventory(root)).toEqual(['a.ts', 'deploy']);
     },
     10_000,
+  );
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'does not trust the indexed text of an unreadable script behind a retargeted link (#2707)',
+    async () => {
+      const target = path.join(root, 'target');
+      await fs.writeFile(target, 'data');
+      await fs.chmod(target, 0);
+      await delay(20);
+      const link = path.join(root, 'deploy');
+      await fs.symlink('target', link);
+      const { ctimeMs } = await fs.lstat(link);
+      await expect(extensionlessHead(link, 'deploy', 'data', ctimeMs + 1)).resolves.toBe('');
+      await expect(extensionlessHead(link, 'deploy', 'data', ctimeMs)).rejects.toThrow();
+    },
   );
   it('reads only the head of a large extensionless file (#2707)', async () => {
     const big = await fs.open(path.join(root, 'big-script'), 'w');

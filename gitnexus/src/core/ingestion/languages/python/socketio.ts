@@ -110,11 +110,7 @@ function readConnection(args: Node[]): Connection {
     .every(
       (a) => a.type === 'keyword_argument' && a.childForFieldName('name')?.text === 'namespaces',
     );
-  const selection = args
-    .find(
-      (a) => a.type === 'keyword_argument' && a.childForFieldName('name')?.text === 'namespaces',
-    )
-    ?.childForFieldName('value');
+  const selection = keywordValue(args, 'namespaces');
   const explicit = selection != null && selection.type !== 'none';
   const namespaces = explicit ? literalNamespaces(selection) : undefined;
   const origin =
@@ -122,12 +118,17 @@ function readConnection(args: Node[]): Connection {
   return { origin, namespaces };
 }
 
+function keywordValue(args: Node[], name: string): Node | null | undefined {
+  return args
+    .find((a) => a.type === 'keyword_argument' && a.childForFieldName('name')?.text === name)
+    ?.childForFieldName('value');
+}
+
 function readSend(client: string, args: Node[]): Send | undefined {
-  const eventName = pythonStringLiteral(args[0]);
+  const event = args[0].type === 'keyword_argument' ? keywordValue(args, 'event') : args[0];
+  const eventName = event ? pythonStringLiteral(event) : undefined;
   if (eventName === undefined) return;
-  const kw = args.find(
-    (a) => a.type === 'keyword_argument' && a.childForFieldName('name')?.text === 'namespace',
-  );
+  const kw = keywordValue(args, 'namespace');
   const positional = args.filter((a) => a.type !== 'keyword_argument');
   if (
     args.some((a) => ['list_splat', 'dictionary_splat'].includes(a.type)) ||
@@ -135,7 +136,7 @@ function readSend(client: string, args: Node[]): Send | undefined {
     (positional.length >= 3 && kw)
   )
     return;
-  const value = positional[2] ?? kw?.childForFieldName('value');
+  const value = positional[2] ?? kw;
   const literal = value ? pythonStringLiteral(value) : undefined;
   const namespace = !value || value.type === 'none' || literal === '' ? '/' : literal;
   return { client, eventName, namespace };

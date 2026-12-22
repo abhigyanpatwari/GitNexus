@@ -918,45 +918,50 @@ function fieldRebindsToAnotherValue(
   field: string,
   candidate: { readonly node: SyntaxNode; readonly typeName: string },
 ): boolean {
-  const body = classNode.childForFieldName('body');
-  if (body === null) return false;
-  for (const statement of body.namedChildren) {
+  for (const { method, body, receiverName } of instanceMethods(classNode)) {
+    const inInit = method.id === initNode.id;
+    for (const node of body.descendantsOfType(['assignment', 'augmented_assignment'])) {
+      // In `__init__`, a write before the bound one is overwritten by it, and a
+      // later unconditional write is already ranked by the walk above. Only a
+      // later write in a branch, loop or nested scope can leave either value.
+      if (
+        inInit &&
+        (node.startIndex <= candidate.node.startIndex || node.parent?.parent?.id === body.id)
+      )
+        continue;
+      const left = node.childForFieldName('left');
+      if (left === null || !writesField(left, receiverName, field)) continue;
+      if (!keepsFieldType(node, left, receiverName, candidate.typeName)) return true;
+    }
+  }
+  return false;
+}
+
+function* instanceMethods(classNode: SyntaxNode) {
+  for (const statement of classNode.childForFieldName('body')?.namedChildren ?? []) {
     const method =
       statement.type === 'decorated_definition'
         ? statement.childForFieldName('definition')
         : statement;
     if (method?.type !== 'function_definition') continue;
     const receiver = classifyPythonBoundReceiver(method);
-    const methodBody = method.childForFieldName('body');
-    if (receiver?.kind !== 'instance' || methodBody === null) continue;
-    const inInit = method.id === initNode.id;
-    const stack: SyntaxNode[] = [methodBody];
-    for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
-      stack.push(...node.namedChildren);
-      if (node.type !== 'assignment' && node.type !== 'augmented_assignment') continue;
-      // In `__init__`, a write before the bound one is overwritten by it, and a
-      // later unconditional write is already ranked by the walk above. Only a
-      // later write in a branch, loop or nested scope can leave either value.
-      if (
-        inInit &&
-        (node.startIndex <= candidate.node.startIndex || node.parent?.parent?.id === methodBody.id)
-      )
-        continue;
-      const left = node.childForFieldName('left');
-      if (left === null || !writesField(left, receiver.name, field)) continue;
-      if (node.type === 'augmented_assignment' || left.type !== 'attribute') return true;
-      const annotation = node.childForFieldName('type');
-      const right = node.childForFieldName('right');
-      if (annotation !== null) {
-        if (annotation.text !== candidate.typeName) return true;
-        continue;
-      }
-      if (right?.type === 'none') continue;
-      if (constructorCallTypeName(right, receiver.name) === candidate.typeName) continue;
-      return true;
-    }
+    const body = method.childForFieldName('body');
+    if (receiver?.kind === 'instance' && body) yield { method, body, receiverName: receiver.name };
   }
-  return false;
+}
+
+/** Whether a field write can only store `None` or another instance of the same class. */
+function keepsFieldType(
+  write: SyntaxNode,
+  left: SyntaxNode,
+  receiverName: string,
+  typeName: string,
+): boolean {
+  if (write.type === 'augmented_assignment' || left.type !== 'attribute') return false;
+  const annotation = write.childForFieldName('type');
+  if (annotation !== null) return annotation.text === typeName;
+  const right = write.childForFieldName('right');
+  return right?.type === 'none' || constructorCallTypeName(right, receiverName) === typeName;
 }
 
 /** Whether an assignment target, or one element of a target list, is `receiver.field`. */

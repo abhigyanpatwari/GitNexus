@@ -197,12 +197,16 @@ function recordDictionaryMethod(node: SyntaxNode, record: RecordWrite) {
   const owner = dictionaryOwner(fn?.childForFieldName('object') ?? null);
   const args = node.childForFieldName('arguments');
   if (owner === undefined || !args) return;
-  if (method !== 'update') {
-    const [key] = mutationArguments(args);
-    if (key === null) record(owner, undefined);
-    else if (key) recordDictionaryKey(owner, key, record);
+  if (method === 'update') {
+    recordDictionaryUpdate(owner, args, record);
     return;
   }
+  const [key] = mutationArguments(args);
+  if (key === null) record(owner, undefined);
+  else if (key) recordDictionaryKey(owner, key, record);
+}
+
+function recordDictionaryUpdate(owner: SyntaxNode | null, args: SyntaxNode, record: RecordWrite) {
   const pending = args.namedChildren.filter((arg) => arg.type !== 'comment');
   for (const arg of pending) {
     if (arg.type === 'keyword_argument') {

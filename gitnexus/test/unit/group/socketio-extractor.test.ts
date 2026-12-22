@@ -145,6 +145,8 @@ it.each([
         'async def send():',
         `    client = ${constructor}`,
         '    await client.emit("upload.finished", {})',
+        '    await client.emit(data={}, event="upload.audited")',
+        '    await client.emit(data={})',
       ].join('\n'),
     );
 
@@ -157,6 +159,7 @@ it.each([
 
     expect(contracts.map((contract) => [contract.role, contract.meta.eventName])).toEqual([
       ['provider', 'upload.finished'],
+      ['provider', 'upload.audited'],
     ]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

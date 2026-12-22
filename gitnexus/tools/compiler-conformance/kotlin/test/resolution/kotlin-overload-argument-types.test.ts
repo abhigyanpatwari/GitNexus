@@ -783,6 +783,23 @@ describe('Kotlin overload selection from argument types (#4349)', () => {
   });
 });
 
+// kotlinc calls put(T). Reading T as the class would rule that overload out and link put(Base).
+it('does not read a type parameter as an unrelated class with the same name', async () => {
+  await assertCachedCalls(
+    {
+      'Generic.kt': `class T
+open class Base
+class Child : Base()
+class Box<T> {
+    fun put(value: T) = 1
+    fun put(value: Base) = 2
+}
+fun store(box: Box<Child>, item: Child) = box.put(item)`,
+    },
+    [],
+  );
+}, 120_000);
+
 it('infers Unicode constructor names in branches when selecting a local overload', async () => {
   await assertCachedCalls(
     {

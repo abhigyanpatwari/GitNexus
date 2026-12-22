@@ -166,22 +166,25 @@ export function findRouteGroupClosureBody(argsNode: SyntaxNode | null): SyntaxNo
   return null;
 }
 
+/** Named arguments can arrive in any order. The value follows the label and comments. */
+function argumentValue(node: SyntaxNode): SyntaxNode | undefined {
+  if (node.type === 'argument')
+    return [...node.namedChildren].reverse().find((part) => part.type !== 'comment');
+  return node.isNamed && node.type !== 'comment' ? node : undefined;
+}
+
 function callArguments(argsNode: SyntaxNode | null, httpMethod?: string): SyntaxNode[] {
   if (!argsNode) return [];
   const resource = httpMethod && ROUTE_RESOURCE_METHODS.has(httpMethod);
   const out: SyntaxNode[] = [];
   for (const child of argsNode.children ?? []) {
-    if (child.type === 'argument') {
-      // Named arguments can arrive in any order. The value follows the label and comments.
-      const value = child.namedChildren.filter((part) => part.type !== 'comment').at(-1);
-      if (!value) continue;
-      const label = resource && child.childForFieldName('name')?.text;
-      const index = label ? RESOURCE_PARAMETERS.indexOf(label) : -1;
-      if (index < 0) out.push(value);
-      else out[index] = value;
-    } else if (child.isNamed && child.type !== 'comment') {
-      out.push(child);
-    }
+    const value = argumentValue(child);
+    if (!value) continue;
+    const label =
+      resource && child.type === 'argument' ? child.childForFieldName('name')?.text : undefined;
+    const index = label ? RESOURCE_PARAMETERS.indexOf(label) : -1;
+    if (index < 0) out.push(value);
+    else out[index] = value;
   }
   return out;
 }
@@ -456,7 +459,8 @@ function resourceFilters(options: SyntaxNode | undefined): ResourceFilters {
   }
   const filters: ResourceFilters = {};
   for (const { key, value } of routeArrayEntries(options)) {
-    if (key?.type === 'integer' || (!key && value.type !== 'variadic_unpacking')) continue;
+    if (key ? typeof resourceActionKey(key) === 'number' : value.type !== 'variadic_unpacking')
+      continue;
     const name = literalString(key);
     if (name === null) {
       // An unpack or computed key may overwrite either filter. Later literal writes still win.

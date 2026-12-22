@@ -17,8 +17,30 @@ function stringValue(node: Node | null | undefined): string | undefined {
   return node?.type === 'string' ? (decodeStringLiteral(node.text) ?? undefined) : undefined;
 }
 
+type FactoryKind = 'client' | 'server' | 'httpFactory' | 'httpModule';
+
+const httpExports = new Map<string, FactoryKind>([
+  ['createServer', 'httpFactory'],
+  ['default', 'httpModule'],
+  ['*', 'httpModule'],
+]);
+const socketPackages = new Map<string, Map<string, FactoryKind>>([
+  [
+    'socket.io-client',
+    new Map([
+      ['io', 'client'],
+      ['default', 'client'],
+    ]),
+  ],
+  ['socket.io', new Map([['Server', 'server']])],
+]);
+const factoryExports = new Map([
+  ...socketPackages,
+  ...['http', 'https', 'node:http', 'node:https'].map((name) => [name, httpExports] as const),
+]);
+
 function importedFactories(parsed: ParsedFile) {
-  const factories = new Map<string, 'client' | 'server' | 'httpFactory' | 'httpModule'>();
+  const factories = new Map<string, FactoryKind>();
   for (const entry of parsed.parsedImports) {
     if (
       !('localName' in entry && 'importedName' in entry) ||
@@ -26,19 +48,8 @@ function importedFactories(parsed: ParsedFile) {
       ('typeOnly' in entry && entry.typeOnly)
     )
       continue;
-    if (
-      entry.targetRaw === 'socket.io-client' &&
-      (entry.importedName === 'io' || entry.importedName === 'default')
-    )
-      factories.set(importBindingKey(parsed, entry), 'client');
-    if (['http', 'https', 'node:http', 'node:https'].includes(entry.targetRaw)) {
-      if (entry.importedName === 'createServer')
-        factories.set(importBindingKey(parsed, entry), 'httpFactory');
-      if (entry.importedName === 'default' || entry.importedName === '*')
-        factories.set(importBindingKey(parsed, entry), 'httpModule');
-    }
-    if (entry.targetRaw === 'socket.io' && entry.importedName === 'Server')
-      factories.set(importBindingKey(parsed, entry), 'server');
+    const kind = factoryExports.get(entry.targetRaw)?.get(entry.importedName);
+    if (kind) factories.set(importBindingKey(parsed, entry), kind);
   }
   return factories;
 }
@@ -115,46 +126,44 @@ function factoryInitializer(decl: Node, stable: StableBinding) {
   return { value, factoryId, args, id };
 }
 
-function socketInstances(
-  root: Node,
-  stable: StableBinding,
-  factories: ReturnType<typeof importedFactories>,
-  origin?: string,
-) {
+type Factories = ReturnType<typeof importedFactories>;
+
+/** `const web = http.createServer()` */
+function moduleHttpServer(decl: Node, stable: StableBinding, factories: Factories) {
+  const fn = decl.childForFieldName('value')?.childForFieldName('function');
+  if (
+    fn?.type === 'member_expression' &&
+    fn.childForFieldName('property')?.text === 'createServer' &&
+    factories.get(stable(fn.childForFieldName('object')) ?? '') === 'httpModule'
+  )
+    return stable(decl.childForFieldName('name'), false);
+}
+
+/** A Server built with no argument, a port, or a known HTTP server uses the default path. */
+function hasDefaultPath(args: Node[], httpServers: Set<string>, stable: StableBinding): boolean {
+  if (args.length > 1) return false;
+  return !args[0] || args[0].type === 'number' || httpServers.has(stable(args[0]) ?? '');
+}
+
+function socketInstances(root: Node, stable: StableBinding, factories: Factories, origin?: string) {
   const clients = new Map<string, URL | undefined>();
   const servers = new Set<string>();
   const httpServers = new Set<string>();
   let serverCount = 0;
   for (const decl of root.descendantsOfType('variable_declarator')) {
-    const valueNode = decl.childForFieldName('value');
-    const fn = valueNode?.childForFieldName('function');
-    if (
-      fn?.type === 'member_expression' &&
-      fn.childForFieldName('property')?.text === 'createServer' &&
-      factories.get(stable(fn.childForFieldName('object')) ?? '') === 'httpModule'
-    ) {
-      const binding = stable(decl.childForFieldName('name'), false);
-      if (binding) httpServers.add(binding);
-    }
+    const httpServer = moduleHttpServer(decl, stable, factories);
+    if (httpServer) httpServers.add(httpServer);
     const instance = factoryInitializer(decl, stable);
     if (!instance) continue;
     const { value, factoryId, args, id } = instance;
-    if (id && factories.get(factoryId) === 'httpFactory' && value.type === 'call_expression')
-      httpServers.add(id);
-    if (factories.get(factoryId) === 'server' && value.type === 'new_expression') {
+    const kind = factories.get(factoryId);
+    if (kind === 'server' && value.type === 'new_expression') {
       serverCount++;
-      if (
-        id &&
-        origin &&
-        (args.length === 0 ||
-          (args.length === 1 &&
-            (args[0].type === 'number' || httpServers.has(stable(args[0]) ?? ''))))
-      )
-        servers.add(id);
+      if (id && origin && hasDefaultPath(args, httpServers, stable)) servers.add(id);
     }
-    if (id && factories.get(factoryId) === 'client' && value.type === 'call_expression') {
-      clients.set(id, clientUrl(args));
-    }
+    if (!id || value.type !== 'call_expression') continue;
+    if (kind === 'httpFactory') httpServers.add(id);
+    if (kind === 'client') clients.set(id, clientUrl(args));
   }
   // The configuration identifies a server file. Multiple instances in it are ambiguous.
   if (serverCount !== 1) servers.clear();
@@ -179,18 +188,58 @@ function serverNamespace(
   }
 }
 
+const socketMethods = new Map<string | undefined, 'on' | 'emit'>([
+  ['on', 'on'],
+  ['emit', 'emit'],
+  ['emitWithAck', 'emit'],
+]);
+
 function observedMethod(call: Node) {
   const method = call.childForFieldName('function');
   if (method?.type !== 'member_expression') return;
-  const name = method.childForFieldName('property')?.text;
-  const op = name === 'emitWithAck' ? 'emit' : name;
-  if (op !== 'on' && op !== 'emit') return;
+  const op = socketMethods.get(method.childForFieldName('property')?.text);
+  if (!op) return;
   const receiver = method.childForFieldName('object');
   const args =
     call.childForFieldName('arguments')?.namedChildren.filter((n) => n.type !== 'comment') ?? [];
   const eventName = stringValue(args[0]);
   if (eventName === undefined) return;
   return { op, receiver, args, eventName };
+}
+
+/** The socket behind `x.to('room').emit()` and `peer.broadcast.emit()`. */
+function emitTarget(
+  receiver: Node | null,
+  peers: Map<string, string>,
+  stable: StableBinding,
+): Node | null {
+  let target = receiver;
+  while (target?.type === 'call_expression') {
+    const fn = target.childForFieldName('function');
+    if (fn?.type !== 'member_expression' || fn.childForFieldName('property')?.text !== 'to') break;
+    target = fn.childForFieldName('object');
+  }
+  if (
+    target?.type !== 'member_expression' ||
+    target.childForFieldName('property')?.text !== 'broadcast'
+  )
+    return target;
+  const sender = target.childForFieldName('object');
+  return peers.has(stable(sender) ?? '') ? sender : null;
+}
+
+/** `server.on('connection', (peer) => …)` binds the peer socket to the namespace. */
+function bindPeer(
+  handler: Node,
+  namespace: string,
+  peers: Map<string, string>,
+  stable: StableBinding,
+) {
+  const param =
+    handler.childForFieldName('parameter') ??
+    handler.childForFieldName('parameters')?.firstNamedChild;
+  const peer = stable(param?.childForFieldName('pattern') ?? param, false);
+  if (peer) peers.set(peer, namespace);
 }
 
 function collectEndpoints(
@@ -201,62 +250,38 @@ function collectEndpoints(
 ) {
   const events: Endpoint[] = [];
   const peers = new Map<string, string>();
-  function endpointFor(
-    method: NonNullable<ReturnType<typeof observedMethod>>,
-  ): Endpoint | undefined {
-    const { op, receiver, args, eventName } = method;
-    let target = receiver;
-    if (op === 'emit') {
-      while (target?.type === 'call_expression') {
-        const fn = target.childForFieldName('function');
-        if (fn?.type !== 'member_expression' || fn.childForFieldName('property')?.text !== 'to')
-          break;
-        target = fn.childForFieldName('object');
-      }
-      if (
-        target?.type === 'member_expression' &&
-        target.childForFieldName('property')?.text === 'broadcast'
-      ) {
-        target = target.childForFieldName('object');
-        if (!peers.has(stable(target) ?? '')) return;
-      }
-    }
+  function endpointFor({
+    op,
+    receiver,
+    args,
+    eventName,
+  }: NonNullable<ReturnType<typeof observedMethod>>): Endpoint | undefined {
+    const target = op === 'emit' ? emitTarget(receiver, peers, stable) : receiver;
     const namespace = serverNamespace(target, servers, stable);
+    if (op === 'on') {
+      if (!args[1]) return;
+      if (namespace && eventName === 'connection') {
+        bindPeer(args[1], namespace, peers, stable);
+        return;
+      }
+    } else if (namespace) return { operation: 'server.emit', origin, namespace, eventName };
     const id = stable(target);
-    if (op === 'emit' && namespace)
-      return { operation: 'server.emit', origin, namespace, eventName };
-    if (op === 'on' && !args[1]) return;
-    if (op === 'on' && namespace && eventName === 'connection') {
-      const fn = args[1];
-      const param =
-        fn.childForFieldName('parameter') ?? fn.childForFieldName('parameters')?.firstNamedChild;
-      const peer = stable(param?.childForFieldName('pattern') ?? param, false);
-      if (peer) peers.set(peer, namespace);
-      return;
-    }
     if (!id) return;
     if (peers.has(id))
-      return {
-        operation: op === 'emit' ? 'server.emit' : 'server.on',
-        origin,
-        namespace: peers.get(id),
-        eventName,
-      };
-    if (target === receiver && clients.has(id)) {
-      const url = clients.get(id);
-      return {
-        operation: op === 'emit' ? 'client.emit' : 'client.on',
-        origin: url?.origin,
-        namespace: url?.pathname,
-        eventName,
-      };
-    }
+      return { operation: `server.${op}`, origin, namespace: peers.get(id), eventName };
+    if (target !== receiver || !clients.has(id)) return;
+    const url = clients.get(id);
+    return {
+      operation: `client.${op}`,
+      origin: url?.origin,
+      namespace: url?.pathname,
+      eventName,
+    };
   }
   // Tree-sitter visits the connection registration before calls in its callback.
   for (const call of root.descendantsOfType('call_expression')) {
     const method = observedMethod(call);
-    if (!method) continue;
-    const endpoint = endpointFor(method);
+    const endpoint = method && endpointFor(method);
     if (endpoint) events.push(endpoint);
   }
   return events;
@@ -269,7 +294,7 @@ export function findTypeScriptEndpoints(
   file: string,
   origin?: string,
 ): Endpoint[] {
-  if (!source.includes('socket.io')) return [];
+  if (![...socketPackages.keys()].some((name) => source.includes(name))) return [];
   const parsed = extractParsedFile(this, source, file, undefined, tree);
   if (!parsed) return [];
   const bindings = createLexicalBindings(parsed, 0, tree.rootNode);

@@ -165,6 +165,7 @@ Route::apiResource('/api/photos', ApiPhotoController::class);
       ],
       [`Route::resource(${photos}, ['only' => ['index', 'show']])`, ['index', 'show']],
       [`Route::resource(${photos}, options: ['only' => ['show']])`, ['show']],
+      [`Route::resource(${photos}, ['only' => ['show'], -1 => 'unused'])`, ['show']],
       [`Route::resource(${photos}, ['only' /* key */ => /* allowed */ ['index']])`, ['index']],
       [
         `Route::resource(${photos}, ['except' => ['destroy']])->only(['index', 'destroy'])`,

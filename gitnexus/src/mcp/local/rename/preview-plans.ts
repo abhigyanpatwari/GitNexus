@@ -103,12 +103,16 @@ async function assertUnchangedSinceRead(
   contentReadAfter: number | undefined,
   error: unknown,
 ): Promise<Stats> {
-  const stat = await fs.stat(absolutePath).catch(() => undefined);
-  if (!stat?.isFile()) unreadableScriptRisk(filePath, error);
+  // Retargeting a symlink changes the link's own change time, not the target's.
+  const [stat, link] = await Promise.all([
+    fs.stat(absolutePath).catch(() => undefined),
+    fs.lstat(absolutePath).catch(() => undefined),
+  ]);
+  if (!stat?.isFile() || !link) unreadableScriptRisk(filePath, error);
   if (
     typeof contentReadAfter !== 'number' ||
     !Number.isFinite(contentReadAfter) ||
-    stat.ctimeMs >= contentReadAfter
+    Math.max(stat.ctimeMs, link.ctimeMs) >= contentReadAfter
   ) {
     unreadableChangedSinceAnalyze(filePath, error);
   }

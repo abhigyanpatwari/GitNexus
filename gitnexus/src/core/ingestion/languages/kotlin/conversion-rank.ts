@@ -285,7 +285,9 @@ function kotlinNominalConversion(
   if (BASIC_TYPES.has(argumentName) || BASIC_TYPES.has(parameterName)) return;
   if (argumentName === 'Any' || parameterName === 'Any') return;
   const argClass = kotlinClassBinding(argumentName, site.inScope, scopes);
-  const paramClass = kotlinClassBinding(parameterName, site.inScope, scopes);
+  // The ranked view already resolved the parameter where it is declared. A spelling
+  // left there, such as a type parameter, may name an unrelated class at the call.
+  const paramClass = scopes.defs.get(parameterName);
   if (!argClass || !paramClass) return;
   if (argClass.nodeId === paramClass.nodeId) return 1;
   if (scopes.methodDispatch.mroFor(argClass.nodeId).includes(paramClass.nodeId)) return 2;

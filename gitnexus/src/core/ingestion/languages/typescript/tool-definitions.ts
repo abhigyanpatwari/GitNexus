@@ -148,11 +148,9 @@ function collectBindings(root: SyntaxNode) {
     } else if (node.type === 'import_statement') {
       const source = node.childForFieldName('source');
       const moduleName = source !== null ? (plainString(source) ?? '') : '';
-      const sdkVersion: Binding['sdkVersion'] = SDK_V1_MODULES.has(moduleName)
-        ? 'v1'
-        : SDK_V2_MODULES.has(moduleName)
-          ? 'v2'
-          : undefined;
+      let sdkVersion: Binding['sdkVersion'];
+      if (SDK_V1_MODULES.has(moduleName)) sdkVersion = 'v1';
+      else if (SDK_V2_MODULES.has(moduleName)) sdkVersion = 'v2';
       const sdk = sdkVersion !== undefined;
       const typeOnly = node.children.some((child) => child.type === 'type');
       const clause = node.namedChildren.find((child) => child.type === 'import_clause');
