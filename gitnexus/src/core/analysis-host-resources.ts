@@ -68,9 +68,7 @@ export function resolveHostAnalysisResources(
     preferredWorkers: 16,
     includeParsing: options.includeParsing,
     includeEmbeddings,
-    includeVectorExport:
-      options.includeVectorExport === true ||
-      (options.includeEmbeddings && options.deferEmbeddings === true),
+    includeVectorExport: options.includeVectorExport === true,
     workerHeapCapEnforced: options.workerHeapCapEnforced ?? workerHeapCapEnforceable(),
     graphPoolBytes: positiveEnvironment('GITNEXUS_LBUG_BUFFER_POOL_SIZE'),
     graphPoolGranuleRatio: granuleRatio(),

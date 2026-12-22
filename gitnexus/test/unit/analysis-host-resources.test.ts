@@ -59,7 +59,12 @@ it('reserves local model capacity only for invocations that may embed', () => {
 it('reserves native export capacity without model or queue for a deferred legacy graph', async () => {
   mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 0 } });
   const includeEmbeddings = await analysisMayEmbed('/repo', { deferEmbeddings: true, force: true });
-  const budget = resolveHostAnalysisResources({ includeEmbeddings, deferEmbeddings: true });
+  const includeVectorExport = await analysisMayExportLegacyVectors('/repo', {});
+  const budget = resolveHostAnalysisResources({
+    includeEmbeddings,
+    includeVectorExport,
+    deferEmbeddings: true,
+  });
   expect(budget.embedding.vectorPoolBytes).toBeGreaterThan(0);
   expect(budget.embedding.modelBytes).toBe(0);
   expect(budget.embedding.queueBytes).toBe(0);
@@ -67,15 +72,35 @@ it('reserves native export capacity without model or queue for a deferred legacy
   mocks.loadMeta.mockResolvedValue(null);
   const fresh = resolveHostAnalysisResources({
     includeEmbeddings: await analysisMayEmbed('/repo', { deferEmbeddings: true }),
+    includeVectorExport: await analysisMayExportLegacyVectors('/repo', {}),
     deferEmbeddings: true,
   });
   expect(fresh.embedding.vectorPoolBytes).toBe(0);
   expect(fresh.embedding.reservedBytes).toBe(0);
 });
 
+it('does not reserve legacy vector export pool when a separate legacy source already exists', async () => {
+  mocks.loadMeta.mockResolvedValue({
+    legacyVectorSource: { graphPath: '/repo/.gitnexus/lbug' },
+    stats: { embeddings: 12 },
+  });
+  const includeEmbeddings = await analysisMayEmbed('/repo', { deferEmbeddings: true });
+  const includeVectorExport = await analysisMayExportLegacyVectors('/repo', {});
+  expect(includeEmbeddings).toBe(true);
+  expect(includeVectorExport).toBe(false);
+  const budget = resolveHostAnalysisResources({
+    includeEmbeddings,
+    includeVectorExport,
+    deferEmbeddings: true,
+  });
+  expect(budget.embedding.vectorPoolBytes).toBe(0);
+  expect(budget.embedding.modelBytes).toBe(0);
+  expect(budget.embedding.queueBytes).toBe(0);
+});
+
 it('ignores embedding thread configuration for a deferred legacy export', () => {
   vi.stubEnv('GITNEXUS_EMBEDDING_THREADS', '2');
-  const request = { includeEmbeddings: true, deferEmbeddings: true };
+  const request = { includeEmbeddings: true, includeVectorExport: true, deferEmbeddings: true };
   const budget = resolveHostAnalysisResources(request);
   // Deferral does not read GITNEXUS_EMBEDDING_THREADS; native threads use the default cap.
   expect(budget.embedding.nativeThreads).toBe(4);

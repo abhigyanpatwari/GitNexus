@@ -415,6 +415,7 @@ describe('deferredFailure', () => {
         graphGeneration: { id: generation },
         deferredVectorIdentity: identity,
       } as any);
+      expect(msg).toContain('Deferred embedding attempt failed. Run (PowerShell):');
       expect(msg).toContain('embeddings sync "C:\\tmp\\repo" --branch \'feature/"x\'');
     } finally {
       Object.defineProperty(process, 'platform', { value: original, configurable: true });

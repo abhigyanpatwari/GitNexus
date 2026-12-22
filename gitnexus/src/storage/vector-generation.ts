@@ -183,12 +183,14 @@ export async function deferredFailure(
       value.vectorIdentity === metadata.deferredVectorIdentity &&
       value.state === 'failed'
     ) {
+      let shellHint = '';
       const quote = (value: string) => {
         if (process.platform === 'win32') {
           // cmd.exe-safe double quotes for common paths/branches. If the value
           // contains a double quote/control char (rare but valid in Git refs),
           // fall back to PowerShell single-quote quoting to preserve it.
           if (/[\0\r\n"]/.test(value)) {
+            shellHint = ' (PowerShell)';
             return "'" + value.replaceAll("'", "''") + "'";
           }
           const trailingBackslashes = /\\*$/.exec(value)?.[0].length ?? 0;
@@ -199,7 +201,7 @@ export async function deferredFailure(
       const parts = ['gitnexus', 'embeddings', 'sync', quote(metadata.repoPath || '.')];
       if (metadata.branch) parts.push('--branch', quote(metadata.branch));
       parts.push('--generation', metadata.graphGeneration.id);
-      return 'Deferred embedding attempt failed. Run: ' + parts.join(' ');
+      return `Deferred embedding attempt failed. Run${shellHint}: ${parts.join(' ')}`;
     }
   } catch {
     // Missing, corrupt or retired receipts never make a usable graph unavailable.
