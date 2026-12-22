@@ -194,15 +194,6 @@ function nearestAncestor(node: Parser.SyntaxNode, types: Set<string>): Parser.Sy
   return null;
 }
 
-function isNegated(node: Parser.SyntaxNode, end: Parser.SyntaxNode): boolean {
-  let negated = false;
-  for (let current = node.parent; current && current.id !== end.id; current = current.parent) {
-    if (current.type === 'unary_expression' && current.childForFieldName('operator')?.text === '!')
-      negated = !negated;
-  }
-  return negated;
-}
-
 function cannotCompleteNormally(statement: Parser.SyntaxNode): boolean {
   const last =
     statement.type === 'block'
@@ -211,13 +202,55 @@ function cannotCompleteNormally(statement: Parser.SyntaxNode): boolean {
   return last !== undefined && JUMP_STATEMENTS.has(last.type);
 }
 
-function bindingScope(
-  declaration: Parser.SyntaxNode,
-  nameEnd: number,
-): {
+interface BindingScope {
   scope: Parser.SyntaxNode;
   visibleFrom: number;
-} | null {
+}
+
+/** The parts of a statement or conditional expression that run only when its condition is `matched`. */
+function conditionScopes(
+  parent: Parser.SyntaxNode,
+  condition: Parser.SyntaxNode,
+  matched: boolean,
+): BindingScope[] {
+  if (parent.type === 'do_statement') return [];
+  if (parent.childForFieldName('condition')?.id !== condition.id) return [];
+  const scopes: BindingScope[] = [];
+  for (const field of matched ? ['consequence', 'body', 'update'] : ['alternative']) {
+    const scope = parent.childForFieldName(field);
+    if (scope) scopes.push({ scope, visibleFrom: scope.startIndex });
+  }
+  const consequence = parent.childForFieldName('consequence');
+  // `if (!(o instanceof T name)) return;` binds the name after the guard.
+  if (
+    !matched &&
+    !scopes.length &&
+    parent.parent &&
+    consequence &&
+    cannotCompleteNormally(consequence)
+  )
+    scopes.push({ scope: parent.parent, visibleFrom: parent.endIndex });
+  return scopes;
+}
+
+/** Where `o instanceof T name` binds the name: code reached only when it matched (JLS 6.3.1). */
+function patternScopes(pattern: Parser.SyntaxNode): BindingScope[] {
+  let matched = true; // the value of `node` when the pattern matched
+  let node = pattern;
+  for (let { parent } = node; parent; { parent } = node) {
+    const operator = parent.childForFieldName('operator')?.text;
+    if (operator === '!') matched = !matched;
+    else if (operator !== (matched ? '&&' : '||') && parent.type !== 'parenthesized_expression')
+      return [
+        { scope: node, visibleFrom: pattern.endIndex },
+        ...conditionScopes(parent, node, matched),
+      ];
+    node = parent;
+  }
+  return [];
+}
+
+function bindingScopes(declaration: Parser.SyntaxNode, nameEnd: number): BindingScope[] {
   const parent = declaration.parent;
   const owner = parent?.type === 'formal_parameters' ? parent.parent : declaration;
   let scope: Parser.SyntaxNode | null | undefined;
@@ -228,17 +261,8 @@ function bindingScope(
     case 'local_variable_declaration':
       scope = nearestAncestor(declaration, LOCAL_VARIABLE_SCOPES);
       break;
-    case 'instanceof_expression': {
-      const ifStmt = nearestAncestor(declaration, new Set(['if_statement']));
-      scope = ifStmt?.childForFieldName('consequence');
-      if (ifStmt?.parent && scope && isNegated(declaration, ifStmt)) {
-        // `if (!(o instanceof T name)) return;` binds the name after the guard.
-        return cannotCompleteNormally(scope)
-          ? { scope: ifStmt.parent, visibleFrom: scope.endIndex }
-          : null;
-      }
-      break;
-    }
+    case 'instanceof_expression':
+      return patternScopes(declaration);
     case 'switch_rule':
       scope = declaration;
       break;
@@ -247,14 +271,14 @@ function bindingScope(
       scope = owner?.childForFieldName('body');
       break;
   }
-  if (!scope) return null;
+  if (!scope) return [];
   // Resources are visible in later resource initializers, but never in catch or finally.
   const visibleFrom =
     declaration.type === 'local_variable_declaration' ||
     declaration.type === 'try_with_resources_statement'
       ? nameEnd
       : scope.startIndex;
-  return { scope, visibleFrom };
+  return [{ scope, visibleFrom }];
 }
 
 function serviceFromFieldAnnotations(
@@ -299,8 +323,8 @@ function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, ScopeBi
   for (const match of runCompiledPatterns(VARIABLE_PATTERNS, tree)) {
     const { declaration, type: typeNode, var: varNode } = match.captures;
     if (!declaration || !varNode) continue;
-    const scope = bindingScope(declaration, varNode.endIndex);
-    if (!scope) continue;
+    const visible = bindingScopes(declaration, varNode.endIndex);
+    if (!visible.length) continue;
     // Keep unrecognized declarations so they can shadow an outer client.
     const typeText = typeNode?.text ?? '';
     const service =
@@ -309,14 +333,16 @@ function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, ScopeBi
         ? serviceFromFieldAnnotations(declaration, typeText, imports)
         : null);
     const name = varNode.text;
-    const binding = { ...scope, service };
     const scopes: ScopeBindings = bindings.get(name) ?? new Map();
     bindings.set(name, scopes);
-    // A resource also shadows its name in later resources, which precede the body.
-    const { id } = declaration.type === 'try_with_resources_statement' ? declaration : scope.scope;
-    const existing = scopes.get(id);
-    if (existing) existing.push(binding);
-    else scopes.set(id, [binding]);
+    for (const { scope, visibleFrom } of visible) {
+      // A resource also shadows its name in later resources, which precede the body.
+      const { id } = declaration.type === 'try_with_resources_statement' ? declaration : scope;
+      const existing = scopes.get(id);
+      const binding = { scope, visibleFrom, service };
+      if (existing) existing.push(binding);
+      else scopes.set(id, [binding]);
+    }
   }
   return bindings;
 }
