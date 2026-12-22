@@ -135,4 +135,39 @@ describe('synthesizeCallableFlowCaptures (shared synthesizer, #2522)', () => {
     ]);
     expect(byTag(facts, '@callable-flow.invoke')).toMatchObject([{ '@callable-flow.callee': 'f' }]);
   });
+
+  it.each([
+    ['f(v)(2)', 'function f(x) { return x; }\nfunction caller(v) { f(v)(2); }\n'],
+    ['f(v)(v)', 'function f(x) { return x; }\nfunction caller(v) { f(v)(v); }\n'],
+    ['f(v + 1)(2)', 'function f(x) { return x; }\nfunction caller(v) { f(v + 1)(2); }\n'],
+  ])(
+    'does not treat the outer callee of %s as an indirect invoke of the inner argument (#4739)',
+    (_label, src) => {
+      const facts = factsFor(src);
+      expect(byTag(facts, '@callable-flow.invoke')).toEqual([]);
+    },
+  );
+
+  it('still emits an indirect invoke through a callback parameter (#4739)', () => {
+    const facts = factsFor('function target() {}\nfunction caller(fn) { fn(2); }\n');
+    expect(byTag(facts, '@callable-flow.invoke')).toMatchObject([
+      {
+        '@callable-flow.callee': 'fn',
+        '@callable-flow.invocation-kind': 'indirect',
+        '@callable-flow.arity': '1',
+      },
+    ]);
+  });
+
+  it('still emits an indirect invoke through an assigned value binding (#4739)', () => {
+    const facts = factsFor('function target() {}\nconst fn = target;\nfn(2);\n');
+    expect(byTag(facts, '@callable-flow.invoke')).toMatchObject([
+      { '@callable-flow.callee': 'fn', '@callable-flow.invocation-kind': 'indirect' },
+    ]);
+  });
+
+  it('does not emit an invoke for an unstored member call obj.fn(2) (#4739)', () => {
+    const facts = factsFor('function caller(obj) { obj.fn(2); }\n');
+    expect(byTag(facts, '@callable-flow.invoke')).toEqual([]);
+  });
 });
