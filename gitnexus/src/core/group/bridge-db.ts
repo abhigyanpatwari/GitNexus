@@ -1216,7 +1216,7 @@ export async function writeBridgeUnlocked(
       // pattern where each link made up to 6 DB round-trips to find its
       // endpoints — see ContractLookupIndex.
       const lookupIndex = createContractLookupIndex();
-      const socketIoNodes = new Set<string>();
+      const insertedNodes = new Set<string>();
 
       // Insert contracts — tolerate individual failures (e.g., a corrupt meta
       // that can't be serialized). The whole sync must not fail because one
@@ -1264,7 +1264,7 @@ export async function writeBridgeUnlocked(
           // Only index on successful insert — the cross-link loop must never
           // resolve to a row that isn't actually in the DB.
           indexContract(lookupIndex, c, id);
-          if (c.type === 'socketio') socketIoNodes.add(id);
+          insertedNodes.add(id);
         } catch (err) {
           report.contractsFailed++;
           recordError('contract', id, err);
@@ -1311,19 +1311,20 @@ export async function writeBridgeUnlocked(
         endpoint: CrossLink['from'],
         role: 'consumer' | 'provider',
       ) => {
-        // Several Socket.IO contracts can share an indexed File UID. Only the
-        // row for this direction, channel and event belongs to this exact link.
-        if (link.type === 'socketio') {
-          const id = contractNodeId(
-            endpoint.repo,
-            link.contractId,
-            role,
-            endpoint.symbolRef.filePath,
-            endpoint.symbolUid,
-            endpoint.symbolRef.name,
-          );
-          return socketIoNodes.has(id) ? id : null;
-        }
+        // One symbol can hold several contracts, and several symbols in a file can
+        // share a name, so prefer the row of this exact contract and endpoint.
+        const id = contractNodeId(
+          endpoint.repo,
+          link.contractId,
+          role,
+          endpoint.symbolRef.filePath,
+          endpoint.symbolUid,
+          endpoint.symbolRef.name,
+        );
+        if (insertedNodes.has(id)) return id;
+        // Several Socket.IO contracts can share an indexed File UID, so only the
+        // row for this direction, channel and event belongs to this link.
+        if (link.type === 'socketio') return null;
         return findContractNode(
           lookupIndex,
           endpoint.repo,

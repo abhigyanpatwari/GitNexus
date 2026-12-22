@@ -489,7 +489,7 @@ describe('writeBridge + read', () => {
     'persists known overload links and reports an ambiguous name-only link as dropped',
     async () => {
       const provider = makeContract();
-      const consumers = ['a', '', 'b'].map((symbolUid) =>
+      const [a, nameOnly, b] = ['a', '', 'b'].map((symbolUid) =>
         makeContract({
           repo: 'client',
           role: 'consumer',
@@ -498,7 +498,7 @@ describe('writeBridge + read', () => {
           symbolRef: { filePath: 'client.ts', name: 'load' },
         }),
       );
-      const links: CrossLink[] = consumers.map((from) => ({
+      const links: CrossLink[] = [a, nameOnly, b].map((from) => ({
         from,
         to: provider,
         type: 'http',
@@ -507,7 +507,7 @@ describe('writeBridge + read', () => {
         confidence: 1,
       }));
       const report = await writeBridge(tmpDir, {
-        contracts: [...consumers, provider],
+        contracts: [a, b, provider],
         crossLinks: links,
         missingRepos: [],
         repoSnapshots: {},
@@ -528,6 +528,55 @@ describe('writeBridge + read', () => {
       }
     },
   );
+
+  itLbugReopen('links each endpoint to the row of its own contract', async () => {
+    const endpoint = (role: 'consumer' | 'provider', contractId: string, symbolUid: string) =>
+      makeContract({
+        repo: role === 'consumer' ? 'client' : 'backend',
+        role,
+        contractId,
+        type: contractId.startsWith('dubbo') ? 'dubbo' : 'http',
+        symbolUid,
+        symbolRef: { filePath: `${role}.ts`, name: 'fetch' },
+      });
+    // One method makes an HTTP and a Dubbo call; two more share its name, one unresolved.
+    const calls = [
+      ['http::GET::/pay', 'pay'],
+      ['dubbo::["a.S"]', 'pay'],
+      ['http::GET::/orders', 'orders'],
+      ['http::GET::/health', ''],
+    ];
+    const links: CrossLink[] = calls.map(([contractId, uid]) => ({
+      from: endpoint('consumer', contractId, uid),
+      to: endpoint('provider', contractId, uid),
+      type: endpoint('consumer', contractId, uid).type,
+      contractId,
+      matchType: 'exact',
+      confidence: 1,
+    }));
+    const report = await writeBridge(tmpDir, {
+      contracts: calls.flatMap(([contractId, uid]) => [
+        endpoint('consumer', contractId, uid),
+        endpoint('provider', contractId, uid),
+      ]),
+      crossLinks: links,
+      missingRepos: [],
+      repoSnapshots: {},
+    });
+    expect(report.linksDroppedMissingNode).toBe(0);
+    const handle = await openBridgeDbReadOnly(tmpDir);
+    const rows = await queryBridge(
+      handle!,
+      'MATCH (a:Contract)-[l:ContractLink]->(b:Contract) RETURN l.contractId AS link, a.contractId AS source, b.contractId AS target ORDER BY link',
+    );
+    await closeBridgeDb(handle!);
+    expect(rows).toEqual(
+      calls
+        .map(([id]) => id)
+        .sort()
+        .map((id) => ({ link: id, source: id, target: id })),
+    );
+  });
 
   it('test_openBridgeDbReadOnly_returns_null_for_missing', async () => {
     const handle = await openBridgeDbReadOnly(path.join(tmpDir, 'nonexistent'));
