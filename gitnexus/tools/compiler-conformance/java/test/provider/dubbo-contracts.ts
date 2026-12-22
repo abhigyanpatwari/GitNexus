@@ -400,6 +400,36 @@ describe('Dubbo cross-repository source facts', () => {
       'switch (n) { case 1: Account account = null; case 2: account.list(); } return "";',
       false,
     ],
+    [
+      'a pattern variable',
+      'if (o instanceof Other account && account.list()) { account.list(); } return "";',
+      false,
+    ],
+    [
+      'code a pattern variable does not reach',
+      'if (o instanceof Other account) { work(); } return account.list();',
+      true,
+    ],
+    [
+      'a pattern guard',
+      'if (!(o instanceof Other account)) return ""; return account.list();',
+      false,
+    ],
+    [
+      'a switch rule pattern',
+      'return switch (o) { case Other account -> account.list(); };',
+      false,
+    ],
+    [
+      'a switch group pattern',
+      'switch (o) { case Other account: account.list(); break; } return "";',
+      false,
+    ],
+    [
+      'a record pattern',
+      'if (o instanceof Box(Other account)) { account.list(); } return "";',
+      false,
+    ],
   ] as const)
     it(`resolves field shadowing at the call site: ${label}`, () => {
       const consumers = sites(CONSUMER.replace('return account.list();', body))[2];
@@ -636,6 +666,39 @@ describe('Dubbo cross-repository source facts', () => {
         (s) => s.method === 'list',
       ),
     );
+  });
+
+  it('resolves enum, record, generic and platform parameter types', () => {
+    const submit = 'void submit(Status s, Request r, Page<String> p, List<String> l)';
+    const [api] = sites(
+      CONSUMER,
+      PROVIDER,
+      API.replace('package api;', 'package api;\nimport java.util.*;').replace(
+        'String list();',
+        `String list();\n  ${submit};`,
+      ),
+      ['package api; enum Status {} record Request() {} class Page<T> {}'],
+    );
+    assert.deepEqual(api.find((s) => s.method === 'submit')?.parameters, [
+      'api.Status',
+      'api.Request',
+      'api.Page',
+      'java.util.List',
+    ]);
+  });
+
+  it('finds a wildcard-imported annotation beside other wildcard imports', () => {
+    const wildcards = 'import java.util.*;\nimport org.apache.dubbo.config.annotation.*;';
+    const [, provider] = sites(
+      CONSUMER,
+      PROVIDER.replace('import org.apache.dubbo.config.annotation.DubboService;', wildcards),
+    );
+    assert.ok(provider.some((s) => s.method === 'list'));
+  });
+
+  it('keeps calls made from a generic consumer class', () => {
+    const [, , consumer] = sites(CONSUMER.replace('class Facade', 'class Facade<T>'));
+    assert.ok(consumer.some((s) => s.method === 'list'));
   });
 
   it('does not export a class under an interface it does not implement', () => {

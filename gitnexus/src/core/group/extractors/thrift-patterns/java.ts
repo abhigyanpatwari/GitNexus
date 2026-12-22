@@ -5,28 +5,16 @@ import {
   runCompiledPatterns,
   type LanguagePatterns,
 } from '../tree-sitter-scanner.js';
+import {
+  innermostSpan,
+  javaTypeBodies,
+  javaVariables,
+  type SourceSpan,
+} from '../../../ingestion/languages/java/variable-scopes.js';
 import type { ThriftDetection, ThriftLanguagePlugin } from './types.js';
 
 const GENERATED_MEMBER_TYPES = new Set(['Iface', 'Client']);
 const SERVICE_TYPE_RE = /^[A-Z][A-Za-z0-9]*(?:Service|Management)$/;
-const JAVA_TYPE_BODIES = new Set([
-  'class_body',
-  'enum_body',
-  'interface_body',
-  'annotation_type_body',
-]);
-const LOCAL_VARIABLE_SCOPES = new Set([
-  'block',
-  'constructor_body',
-  'for_statement',
-  'switch_block',
-]);
-const JUMP_STATEMENTS = new Set([
-  'return_statement',
-  'throw_statement',
-  'break_statement',
-  'continue_statement',
-]);
 const OBJECT_METHOD_ARITIES = new Map([
   ['clone', [0]],
   ['equals', [1]],
@@ -39,52 +27,14 @@ const OBJECT_METHOD_ARITIES = new Map([
   ['wait', [0, 1, 2]],
 ]);
 
-interface VariableBinding {
+interface VariableBinding extends SourceSpan {
   service: ServiceTypeMatch | null;
-  scope: Parser.SyntaxNode;
-  visibleFrom: number;
 }
 
 interface ServiceTypeMatch {
   serviceName: string;
   usesGeneratedServiceMember: boolean;
 }
-
-const VARIABLE_PATTERNS = compilePatterns({
-  name: 'java-thrift-variables',
-  language: Java,
-  patterns: [
-    {
-      meta: {},
-      query: `
-        [
-          (field_declaration
-            type: (_) @type
-            declarator: (variable_declarator name: (identifier) @var))
-          (local_variable_declaration
-            type: (_) @type
-            declarator: (variable_declarator name: (identifier) @var))
-          (formal_parameter type: (_) @type name: (identifier) @var)
-          (spread_parameter (variable_declarator name: (identifier) @var))
-          (enhanced_for_statement type: (_) @type name: (identifier) @var)
-          (try_with_resources_statement
-            resources: (resource_specification
-              (resource type: (_) @type name: (identifier) @var)))
-          (catch_clause (catch_formal_parameter name: (identifier) @var))
-          (lambda_expression parameters: [
-            (identifier) @var
-            (inferred_parameters (identifier) @var)
-          ])
-          (instanceof_expression right: (_) @type name: (identifier) @var)
-          (switch_rule
-            (switch_label
-              (pattern
-                (type_pattern (_) @type (identifier) @var))))
-        ] @declaration
-      `,
-    },
-  ],
-} satisfies LanguagePatterns<Record<string, never>>);
 
 const CALL_PATTERNS = compilePatterns({
   name: 'java-thrift-method-calls',
@@ -96,7 +46,7 @@ const CALL_PATTERNS = compilePatterns({
         (method_invocation
           object: (identifier) @receiver
           name: (identifier) @method
-          arguments: (argument_list) @arguments)
+          arguments: (argument_list) @arguments) @call
       `,
     },
     {
@@ -107,7 +57,7 @@ const CALL_PATTERNS = compilePatterns({
             object: (this) @this_receiver
             field: (identifier) @receiver)
           name: (identifier) @method
-          arguments: (argument_list) @arguments)
+          arguments: (argument_list) @arguments) @call
       `,
     },
   ],
@@ -185,102 +135,6 @@ function methodNamesInClassBody(body: Parser.SyntaxNode): string[] {
   return names;
 }
 
-function nearestAncestor(node: Parser.SyntaxNode, types: Set<string>): Parser.SyntaxNode | null {
-  let current: Parser.SyntaxNode | null = node;
-  while (current) {
-    if (types.has(current.type)) return current;
-    current = current.parent;
-  }
-  return null;
-}
-
-function cannotCompleteNormally(statement: Parser.SyntaxNode): boolean {
-  const last =
-    statement.type === 'block'
-      ? [...statement.namedChildren].reverse().find((child) => !child.isExtra)
-      : statement;
-  return last !== undefined && JUMP_STATEMENTS.has(last.type);
-}
-
-interface BindingScope {
-  scope: Parser.SyntaxNode;
-  visibleFrom: number;
-}
-
-/** The parts of a statement or conditional expression that run only when its condition is `matched`. */
-function conditionScopes(
-  parent: Parser.SyntaxNode,
-  condition: Parser.SyntaxNode,
-  matched: boolean,
-): BindingScope[] {
-  if (parent.type === 'do_statement') return [];
-  if (parent.childForFieldName('condition')?.id !== condition.id) return [];
-  const scopes: BindingScope[] = [];
-  for (const field of matched ? ['consequence', 'body', 'update'] : ['alternative']) {
-    const scope = parent.childForFieldName(field);
-    if (scope) scopes.push({ scope, visibleFrom: scope.startIndex });
-  }
-  const consequence = parent.childForFieldName('consequence');
-  // `if (!(o instanceof T name)) return;` binds the name after the guard.
-  if (
-    !matched &&
-    !scopes.length &&
-    parent.parent &&
-    consequence &&
-    cannotCompleteNormally(consequence)
-  )
-    scopes.push({ scope: parent.parent, visibleFrom: parent.endIndex });
-  return scopes;
-}
-
-/** Where `o instanceof T name` binds the name: code reached only when it matched (JLS 6.3.1). */
-function patternScopes(pattern: Parser.SyntaxNode): BindingScope[] {
-  let matched = true; // the value of `node` when the pattern matched
-  let node = pattern;
-  for (let { parent } = node; parent; { parent } = node) {
-    const operator = parent.childForFieldName('operator')?.text;
-    if (operator === '!') matched = !matched;
-    else if (operator !== (matched ? '&&' : '||') && parent.type !== 'parenthesized_expression')
-      return [
-        { scope: node, visibleFrom: pattern.endIndex },
-        ...conditionScopes(parent, node, matched),
-      ];
-    node = parent;
-  }
-  return [];
-}
-
-function bindingScopes(declaration: Parser.SyntaxNode, nameEnd: number): BindingScope[] {
-  const parent = declaration.parent;
-  const owner = parent?.type === 'formal_parameters' ? parent.parent : declaration;
-  let scope: Parser.SyntaxNode | null | undefined;
-  switch (declaration.type) {
-    case 'field_declaration':
-      scope = nearestAncestor(declaration, JAVA_TYPE_BODIES);
-      break;
-    case 'local_variable_declaration':
-      scope = nearestAncestor(declaration, LOCAL_VARIABLE_SCOPES);
-      break;
-    case 'instanceof_expression':
-      return patternScopes(declaration);
-    case 'switch_rule':
-      scope = declaration;
-      break;
-    default:
-      // This also selects the record class body for its component fields.
-      scope = owner?.childForFieldName('body');
-      break;
-  }
-  if (!scope) return [];
-  // Resources are visible in later resource initializers, but never in catch or finally.
-  const visibleFrom =
-    declaration.type === 'local_variable_declaration' ||
-    declaration.type === 'try_with_resources_statement'
-      ? nameEnd
-      : scope.startIndex;
-  return [{ scope, visibleFrom }];
-}
-
 function serviceFromFieldAnnotations(
   declaration: Parser.SyntaxNode,
   typeText: string,
@@ -314,58 +168,33 @@ function collectExplicitImports(tree: Parser.Tree): ReadonlyMap<string, string> 
   return imports;
 }
 
-/** One name's bindings by scope node, so a call reads only the scopes around it. */
-type ScopeBindings = Map<number, VariableBinding[]>;
-
-function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, ScopeBindings> {
+/** Resolves a receiver name at a call to the service its declared type names, if any. */
+function createServiceLookup(tree: Parser.Tree) {
   const imports = collectExplicitImports(tree);
-  const bindings = new Map<string, ScopeBindings>();
-  for (const match of runCompiledPatterns(VARIABLE_PATTERNS, tree)) {
-    const { declaration, type: typeNode, var: varNode } = match.captures;
-    if (!declaration || !varNode) continue;
+  const bindings = new Map<string, VariableBinding[]>();
+  for (const { name, type, declaration, spans } of javaVariables(tree.rootNode)) {
     // Keep unrecognized declarations so they can shadow an outer client.
-    const typeText = typeNode?.text ?? '';
+    const typeText = type?.text ?? '';
     const service =
       serviceFromType(typeText) ??
       (declaration.type === 'field_declaration'
         ? serviceFromFieldAnnotations(declaration, typeText, imports)
         : null);
-    const name = varNode.text;
-    const scopes: ScopeBindings = bindings.get(name) ?? new Map();
-    bindings.set(name, scopes);
-    for (const { scope, visibleFrom } of bindingScopes(declaration, varNode.endIndex)) {
-      // A resource also shadows its name in later resources, which precede the body.
-      const { id } = declaration.type === 'try_with_resources_statement' ? declaration : scope;
-      const existing = scopes.get(id);
-      const binding = { scope, visibleFrom, service };
-      if (existing) existing.push(binding);
-      else scopes.set(id, [binding]);
-    }
+    const named = bindings.get(name) ?? [];
+    bindings.set(name, named);
+    for (const span of spans) named.push({ ...span, service });
   }
-  return bindings;
-}
-
-function resolveServiceForReceiver(
-  bindings: ScopeBindings,
-  callNode: Parser.SyntaxNode,
-  explicitThis: boolean,
-): ServiceTypeMatch | null {
-  const callStart = callNode.startIndex;
-  const candidates: VariableBinding[] = [];
-  let scope = explicitThis ? nearestAncestor(callNode, JAVA_TYPE_BODIES) : callNode;
-  while (scope) {
-    for (const binding of bindings.get(scope.id) ?? []) {
-      if (binding.visibleFrom <= callStart && callStart < binding.scope.endIndex)
-        candidates.push(binding);
-    }
-    scope = explicitThis ? null : scope.parent;
-  }
-  candidates.sort((a, b) => {
-    const aSize = a.scope.endIndex - a.visibleFrom;
-    const bSize = b.scope.endIndex - b.visibleFrom;
-    return aSize - bSize || b.visibleFrom - a.visibleFrom;
-  });
-  return candidates[0]?.service ?? null;
+  const fields = new Map(
+    [...bindings].flatMap(([name, named]) =>
+      named.map((binding) => [`${binding.start}:${name}`, binding] as const),
+    ),
+  );
+  const visible = new Map([...bindings].map(([name, named]) => [name, innermostSpan(named)]));
+  const typeBodyAt = innermostSpan(javaTypeBodies(tree.rootNode));
+  return (name: string, position: number, explicitThis: boolean) =>
+    explicitThis
+      ? fields.get(`${typeBodyAt(position)?.start}:${name}`)?.service
+      : visible.get(name)?.(position)?.service;
 }
 
 export const JAVA_THRIFT_PLUGIN: ThriftLanguagePlugin = {
@@ -373,20 +202,14 @@ export const JAVA_THRIFT_PLUGIN: ThriftLanguagePlugin = {
   language: Java,
   scan(tree) {
     const out: ThriftDetection[] = [];
-    const bindings = collectVariableBindings(tree);
+    const serviceOf = createServiceLookup(tree);
 
     for (const match of runCompiledPatterns(CALL_PATTERNS, tree)) {
       const receiver = match.captures.receiver?.text;
       const methodName = match.captures.method?.text;
-      const callNode = match.captures.method?.parent;
+      const callNode = match.captures.call;
       if (!receiver || !methodName || !callNode) continue;
-      const candidates = bindings.get(receiver);
-      if (!candidates) continue;
-      const service = resolveServiceForReceiver(
-        candidates,
-        callNode,
-        !!match.captures.this_receiver,
-      );
+      const service = serviceOf(receiver, callNode.startIndex, !!match.captures.this_receiver);
       if (!service) continue;
       const isObjectMethod = OBJECT_METHOD_ARITIES.get(methodName)?.includes(
         match.captures.arguments.namedChildren.filter((node) => !node.isExtra).length,

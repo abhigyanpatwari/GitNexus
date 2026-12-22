@@ -1,5 +1,6 @@
 import Parser from 'tree-sitter';
 import { platformPackageHasType } from './platform-packages.js';
+import { innermostSpan, javaVariables, type SourceSpan } from './variable-scopes.js';
 
 type Node = Parser.SyntaxNode;
 
@@ -31,6 +32,8 @@ export interface JavaFile {
   packageName: string;
   imports: Map<string, string>;
   wildcards: string[];
+  /** Every top-level type, including those that cannot be services. */
+  typeNames: string[];
   types: JavaType[];
 }
 
@@ -66,6 +69,7 @@ const ANNOTATIONS = new Map([
   ['org.apache.dubbo.config.annotation.Service', 'provider'],
   ['com.alibaba.dubbo.config.annotation.Service', 'provider'],
 ]);
+const TYPE_DECLARATION = /^(?:class|interface|enum|record|annotation_type)_declaration$/;
 const PRIMITIVE = /^(?:boolean|byte|char|short|int|long|float|double|void)$/;
 
 /** Iterative traversal, stopping at nested types (which have a different field scope). */
@@ -89,85 +93,19 @@ function field(node: Node, name: string): string {
   return node.childForFieldName(name)?.text ?? '';
 }
 
-type BindReference = (scope: Node | null, name: string, start: number) => void;
+/** Whether a local, parameter or pattern variable hides the field `name` at `position`. */
+type ShadowLookup = (name: string, position: number) => boolean;
 
-function parameterName(param: Node): string {
-  if (param.type === 'identifier') return param.text;
-  return (
-    field(param, 'name') ||
-    field(param.namedChildren.find((n) => n.type === 'variable_declarator') ?? param, 'name')
-  );
-}
-
-function bindParameters(params: Node | null, scope: Node | null, bind: BindReference): void {
-  if (!params || !scope) return;
-  const entries = params.type === 'identifier' ? [params] : params.namedChildren;
-  for (const param of entries) bind(scope, parameterName(param), scope.startIndex);
-}
-
-function bindLocalDeclaration(node: Node, bind: BindReference): void {
-  const parent = node.parent;
-  const scope = parent?.type === 'switch_block_statement_group' ? parent.parent : parent;
-  if (!scope || !['block', 'for_statement', 'switch_block'].includes(scope.type)) return;
-  for (const decl of node.namedChildren.filter((n) => n.type === 'variable_declarator'))
-    bind(scope, field(decl, 'name'), decl.startIndex);
-}
-
-function bindResources(node: Node, bind: BindReference): void {
-  const body = node.parent?.childForFieldName('body');
-  for (const resource of node.namedChildren) {
-    bind(node, field(resource, 'name'), resource.startIndex);
-    if (body) bind(body, field(resource, 'name'), body.startIndex);
+function shadowLookup(root: Node): ShadowLookup {
+  const locals = new Map<string, SourceSpan[]>();
+  for (const { name, declaration, spans } of javaVariables(root)) {
+    if (declaration.type === 'field_declaration') continue;
+    const named = locals.get(name) ?? [];
+    named.push(...spans);
+    locals.set(name, named);
   }
-}
-
-/** Index lexical bindings once per executable member, retaining declaration positions. */
-function referenceBindings(member: Node, nodes: Node[]): Map<number, Map<string, number>> {
-  const scopes = new Map<number, Map<string, number>>();
-  const bind: BindReference = (scope, name, start) => {
-    if (!scope || !name) return;
-    const names = scopes.get(scope.id) ?? new Map<string, number>();
-    names.set(name, Math.min(names.get(name) ?? start, start));
-    scopes.set(scope.id, names);
-  };
-  bindParameters(member.childForFieldName('parameters'), member, bind);
-  for (const node of nodes) {
-    switch (node.type) {
-      case 'local_variable_declaration':
-        bindLocalDeclaration(node, bind);
-        break;
-      case 'lambda_expression':
-        bindParameters(node.childForFieldName('parameters'), node.childForFieldName('body'), bind);
-        break;
-      case 'catch_clause': {
-        const param = node.namedChildren.find((n) => n.type === 'catch_formal_parameter');
-        const body = node.childForFieldName('body');
-        if (param && body) bind(body, field(param, 'name'), body.startIndex);
-        break;
-      }
-      case 'enhanced_for_statement': {
-        const body = node.childForFieldName('body');
-        if (body) bind(body, field(node, 'name'), body.startIndex);
-        break;
-      }
-      case 'resource_specification':
-        bindResources(node, bind);
-        break;
-    }
-  }
-  return scopes;
-}
-
-function referenceIsShadowed(
-  call: Node,
-  name: string,
-  scopes: Map<number, Map<string, number>>,
-): boolean {
-  for (let scope: Node | null = call; scope; scope = scope.parent) {
-    const start = scopes.get(scope.id)?.get(name);
-    if (start !== undefined && start <= call.startIndex) return true;
-  }
-  return false;
+  const visible = new Map([...locals].map(([name, spans]) => [name, innermostSpan(spans)]));
+  return (name, position) => visible.get(name)?.(position) !== undefined;
 }
 
 function literal(node: Node | undefined): string | null {
@@ -197,7 +135,9 @@ function annotation(node: Node, file: JavaFile, role: string): Map<string, Node>
     const name = field(ann, 'name');
     // Require a real import or FQN; @Service alone could be Spring's annotation.
     const resolved = name.includes('.') ? name : file.imports.get(name);
-    const candidates = resolved ? [resolved] : file.wildcards.map((p) => `${p}.${name}`);
+    const candidates = resolved
+      ? [resolved]
+      : file.wildcards.map((p) => `${p}.${name}`).filter((n) => ANNOTATIONS.has(n));
     if (candidates.length !== 1 || ANNOTATIONS.get(candidates[0]) !== role) continue;
     return new Map(
       (ann.childForFieldName('arguments')?.namedChildren ?? [])
@@ -295,25 +235,15 @@ function referenceTarget(node: Node | null): { name: string; explicit: boolean }
   return null;
 }
 
-function recordAssignment(
-  node: Node,
-  bindings: Map<number, Map<string, number>>,
-  assigned: Set<string>,
-): void {
+function recordAssignment(node: Node, isShadowed: ShadowLookup, assigned: Set<string>): void {
   const target = referenceTarget(node.childForFieldName('left'));
-  if (target?.name && (target.explicit || !referenceIsShadowed(node, target.name, bindings)))
+  if (target?.name && (target.explicit || !isShadowed(target.name, node.startIndex)))
     assigned.add(target.name);
 }
 
-function recordCall(
-  call: Node,
-  member: Node,
-  type: JavaType,
-  bindings: Map<number, Map<string, number>>,
-): void {
+function recordCall(call: Node, member: Node, type: JavaType, isShadowed: ShadowLookup): void {
   const target = referenceTarget(call.childForFieldName('object'));
-  if (!target?.name || (!target.explicit && referenceIsShadowed(call, target.name, bindings)))
-    return;
+  if (!target?.name || (!target.explicit && isShadowed(target.name, call.startIndex))) return;
   type.calls.push({
     field: target.name,
     method: field(call, 'name'),
@@ -324,7 +254,12 @@ function recordCall(
   });
 }
 
-function scanExecutable(member: Node, type: JavaType, assigned: Set<string>): void {
+function scanExecutable(
+  member: Node,
+  type: JavaType,
+  isShadowed: ShadowLookup,
+  assigned: Set<string>,
+): void {
   // Nested types have their own fields; only this type's executable members participate.
   if (
     ![
@@ -336,20 +271,20 @@ function scanExecutable(member: Node, type: JavaType, assigned: Set<string>): vo
     ].includes(member.type)
   )
     return;
-  const nodes = descendants(member);
-  const bindings = referenceBindings(member, nodes);
-  for (const node of nodes) {
-    if (node.type === 'assignment_expression') recordAssignment(node, bindings, assigned);
+  for (const node of descendants(member)) {
+    if (node.type === 'assignment_expression') recordAssignment(node, isShadowed, assigned);
     // Private helpers are consumers too; provider visibility does not apply here.
     if (member.type === 'method_declaration' && node.type === 'method_invocation')
-      recordCall(node, member, type, bindings);
+      recordCall(node, member, type, isShadowed);
   }
 }
 
-function scanType(node: Node, file: JavaFile): JavaType | null {
+function scanType(node: Node, file: JavaFile, isShadowed: ShadowLookup): JavaType | null {
   if (node.type !== 'class_declaration' && node.type !== 'interface_declaration') return null;
   // Generic service types require substitution and are outside this extractor.
-  if (node.childForFieldName('type_parameters')) return null;
+  // A generic class can still consume a service through its fields.
+  const isGeneric = node.childForFieldName('type_parameters') !== null;
+  if (isGeneric && node.type === 'interface_declaration') return null;
   const body = node.childForFieldName('body');
   if (!body) return null;
   const supers =
@@ -368,7 +303,7 @@ function scanType(node: Node, file: JavaFile): JavaType | null {
     references: [],
     calls: [],
   };
-  const provider = annotation(node, file, 'provider');
+  const provider = isGeneric ? null : annotation(node, file, 'provider');
   if (provider)
     type.provider = serviceKey(provider, supers.length === 1 ? supers[0] : '') ?? undefined;
   for (const member of body.namedChildren) {
@@ -376,7 +311,7 @@ function scanType(node: Node, file: JavaFile): JavaType | null {
     scanMethod(member, type);
   }
   const assigned = new Set<string>();
-  for (const member of body.namedChildren) scanExecutable(member, type, assigned);
+  for (const member of body.namedChildren) scanExecutable(member, type, isShadowed, assigned);
   type.references = type.references.filter((r) => !assigned.has(r.field));
   return type;
 }
@@ -388,11 +323,14 @@ export function scanDubboJava(filePath: string, root: Node): JavaFile {
     packageName: '',
     imports: new Map(),
     wildcards: [],
+    typeNames: [],
     types: [],
   };
   scanImports(root, file);
+  const isShadowed = shadowLookup(root);
   for (const node of root.namedChildren) {
-    const type = scanType(node, file);
+    if (TYPE_DECLARATION.test(node.type)) file.typeNames.push(field(node, 'name'));
+    const type = scanType(node, file, isShadowed);
     if (type) file.types.push(type);
   }
   return file;
@@ -420,8 +358,10 @@ export function resolveJavaType(
   const local = file.packageName ? `${file.packageName}.${base}` : base;
   if (knownTypes.has(local)) return local + suffix;
   if (platformPackageHasType('java.lang', base) === true) return `java.lang.${base}${suffix}`;
-  const candidates = file.wildcards.map((p) => `${p}.${base}`).filter((n) => knownTypes.has(n));
-  if (candidates.length === 1) return candidates[0] + suffix;
+  const candidates = file.wildcards.filter(
+    (p) => knownTypes.has(`${p}.${base}`) || platformPackageHasType(p, base) === true,
+  );
+  if (candidates.length === 1) return `${candidates[0]}.${base}${suffix}`;
   // Unknown wildcard imports/type variables are not evidence for a concrete type.
   return null;
 }
@@ -583,7 +523,7 @@ function interfaceSites(
 export function buildDubboSites(files: JavaFile[]): Map<JavaFile, DubboSite[]> {
   const known = new Set(
     files.flatMap((f) =>
-      f.types.map((t) => (f.packageName ? `${f.packageName}.${t.name}` : t.name)),
+      f.typeNames.map((name) => (f.packageName ? `${f.packageName}.${name}` : name)),
     ),
   );
   const interfaces = interfaceCatalog(files, known);

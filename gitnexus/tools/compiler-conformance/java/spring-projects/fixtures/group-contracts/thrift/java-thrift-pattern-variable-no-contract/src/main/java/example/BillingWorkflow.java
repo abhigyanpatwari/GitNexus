@@ -47,6 +47,43 @@ class BillingWorkflow {
     }
   }
 
+  void elseGuardShadow(Object o) {
+    if (o instanceof Local orderClient) {
+      orderClient.who();
+    } else {
+      throw new IllegalArgumentException();
+    }
+    orderClient.who();
+  }
+
+  void nestedGuardShadow(Object o, boolean quiet) {
+    if (!(o instanceof Local orderClient)) {
+      try {
+        if (quiet) return;
+        else throw new IllegalArgumentException();
+      } finally {
+        log();
+      }
+    }
+    orderClient.who();
+  }
+
+  void recordShadow(Object o) {
+    if (o instanceof Box(Local orderClient)) {
+      orderClient.who();
+    }
+  }
+
+  void switchGroupShadow(Object o) {
+    switch (o) {
+      case Local orderClient:
+        orderClient.who();
+        break;
+      default:
+        orderClient.PlaceOrder(null);
+    }
+  }
+
   boolean expressionShadow(Object o) {
     return o instanceof Local orderClient ? orderClient.ready() : orderClient.PlaceOrder(null) != null;
   }
