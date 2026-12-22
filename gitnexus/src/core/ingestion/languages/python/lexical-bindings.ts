@@ -876,6 +876,35 @@ export function applyPythonLexicalBindings(
             extra['@type.lookup-deferred'] = syntheticCapture('@type.lookup-deferred', node, '');
           }
         }
+      } else if (typeName && match['@type-binding.instance-field']) {
+        // An instance field's type binding lives in its class's scope, but the
+        // method that assigns it runs after the module body. `self.x = Later()`
+        // calls, and `self.x: Later = ...` names (a method never evaluates its
+        // annotations), whatever `Later` is at module end, even when it is
+        // defined further down the file. A field copied from a parameter keeps
+        // that annotation's timing: eager unless deferred as above. As there,
+        // drop the position only when the nearest binding comes after the
+        // assignment; otherwise both readings agree.
+        let classEnv: Environment | undefined = env;
+        while (classEnv && classEnv.kind !== 'Class') classEnv = classEnv.parent;
+        const written = match['@type-binding.type']?.text.trim() ?? '';
+        const lookedUp = interpretPythonTypeBinding(match)?.rawTypeName;
+        const deferred =
+          !match['@type-binding.parameter'] ||
+          futureAnnotations ||
+          isQuoted(written) ||
+          (lookedUp !== undefined && isQuoted(lookedUp));
+        if (classEnv && lookedUp && deferred) {
+          const unquoted = isQuoted(lookedUp) ? lookedUp.slice(1, -1) : lookedUp;
+          const [head = ''] = unquoted.split(/[.[]/, 1);
+          const at = mapRange(range(node));
+          if (
+            boundAfter(classEnv, head.trim(), at) ||
+            deferredUnionNames(written).some((name) => boundAfter(classEnv, name, at))
+          ) {
+            extra['@type.lookup-deferred'] = syntheticCapture('@type.lookup-deferred', node, '');
+          }
+        }
       }
       return { ...referenceMatch, ...extra };
     });

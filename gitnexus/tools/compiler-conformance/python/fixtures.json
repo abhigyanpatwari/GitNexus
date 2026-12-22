@@ -3493,6 +3493,11 @@
     "sites": 6,
     "edges": 6
   },
+  "lang-resolution/python-forward-field-type": {
+    "entry": "from holder import Holder, Later; h = Holder(Later()); h.use_built(); h.use_annotated(); h.use_param(); h.use_earlier()",
+    "sites": 7,
+    "edges": 6
+  },
   "lang-resolution/python-from-module-alias": {
     "entry": "from pkg.app import inline_save, assigned_save, direct_save; inline_save('x'); assigned_save('x'); direct_save('x')",
     "sites": 6,

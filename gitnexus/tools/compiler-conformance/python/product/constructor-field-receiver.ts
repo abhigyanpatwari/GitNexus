@@ -321,3 +321,26 @@ describe('Python constructor-field receiver typing refuses a dotted callee (#280
     assert.ok(!targets.includes('Method:src/app.py:Outer.inner#0'));
   });
 });
+
+// `__init__` runs after the module body, so the class a field holds can be
+// defined further down the file. The field's type is read at module end, as a
+// deferred parameter annotation is.
+describe('Python instance fields typed by a class defined later in the file', () => {
+  const result = useDirectoryFixture('lang-resolution/python-forward-field-type');
+  const targetsOf = (method: string) =>
+    ordered(
+      getRelationships(result(), 'CALLS')
+        .filter((edge) => edge.rel.sourceId === `Method:holder.py:Holder.${method}#0`)
+        .map((edge) => edge.rel.targetId),
+    );
+
+  for (const method of ['use_built', 'use_annotated', 'use_param']) {
+    it(`${method} reaches Later.ping`, () => {
+      assert.deepEqual(targetsOf(method), ['Method:holder.py:Later.ping#0']);
+    });
+  }
+
+  it('a field whose class is imported above still resolves', () => {
+    assert.deepEqual(targetsOf('use_earlier'), ['Method:earlier.py:Earlier.pong#0']);
+  });
+});
