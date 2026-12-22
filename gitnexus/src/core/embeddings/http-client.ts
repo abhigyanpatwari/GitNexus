@@ -68,9 +68,10 @@ export function formatAdmissionErrorMessage(error: unknown): string {
     return error;
   }
   try {
-    return JSON.stringify(error);
+    const stringified = JSON.stringify(error);
+    return stringified ?? String(error);
   } catch {
-    // JSON.stringify can throw for circular objects or BigInt-containing values.
+    // JSON.stringify can throw for BigInt-containing values or circular references.
     // Fall back to a safe string representation so the caller receives an
     // EmbeddingAdmissionError rather than a raw serialization exception.
     return String(error);
