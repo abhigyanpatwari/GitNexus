@@ -668,47 +668,49 @@ describe('bounded durable embedding runner', () => {
       },
       fetch: async () => [node],
     });
-    const initDir = await setup();
-    const initSource = makeSource(base);
-    const initManifest = await createEmbeddingWorkManifest(initDir.directory, 'init', initSource);
-    const initJournal = await EmbeddingJobJournal.create(
-      initDir.directory,
-      initDir.identity,
-      initManifest,
-    );
-    const first = await f1.run({
-      directory: initDir.directory,
-      manifest: initManifest,
-      journal: initJournal,
-      source: initSource,
-      store,
-      config: { maxInputChars: 120 },
-    });
-    expect(first.state.chunks).toBe(2);
-    const reuse = store;
-    const reuseTemp = temporary;
     const extras: Array<{ store: VectorStore; temp?: TestDBHandle }> = [];
-    const runMoved = async (
-      reuseSelf: boolean,
-      node: typeof base = { ...base, id, startLine: 40, endLine: 40 },
-    ) => {
-      if (store !== reuse) extras.push({ store, temp: temporary });
-      const { directory, identity } = await setup();
-      const source = makeSource(node);
-      const manifest = await createEmbeddingWorkManifest(directory, 'moved', source);
-      const journal = await EmbeddingJobJournal.create(directory, identity, manifest);
-      f1.provider.mockClear();
-      return f1.run({
-        directory,
-        manifest,
-        journal,
-        source,
-        store,
-        reuse: reuseSelf ? store : reuse,
-        config: { maxInputChars: 120 },
-      });
+    const nextSetup = async () => {
+      extras.push({ store, temp: temporary });
+      return setup();
     };
     try {
+      const initDir = await nextSetup();
+      const initSource = makeSource(base);
+      const initManifest = await createEmbeddingWorkManifest(initDir.directory, 'init', initSource);
+      const initJournal = await EmbeddingJobJournal.create(
+        initDir.directory,
+        initDir.identity,
+        initManifest,
+      );
+      const first = await f1.run({
+        directory: initDir.directory,
+        manifest: initManifest,
+        journal: initJournal,
+        source: initSource,
+        store,
+        config: { maxInputChars: 120 },
+      });
+      expect(first.state.chunks).toBe(2);
+      const reuse = store;
+      const runMoved = async (
+        reuseSelf: boolean,
+        node: typeof base = { ...base, id, startLine: 40, endLine: 40 },
+      ) => {
+        const { directory, identity } = await nextSetup();
+        const source = makeSource(node);
+        const manifest = await createEmbeddingWorkManifest(directory, 'moved', source);
+        const journal = await EmbeddingJobJournal.create(directory, identity, manifest);
+        f1.provider.mockClear();
+        return f1.run({
+          directory,
+          manifest,
+          journal,
+          source,
+          store,
+          reuse: reuseSelf ? store : reuse,
+          config: { maxInputChars: 120 },
+        });
+      };
       const hit = await runMoved(false);
       expect(hit.state).toMatchObject({ reusedNodes: 1, completedNodes: 0 });
       expect(f1.provider).not.toHaveBeenCalled();
@@ -721,8 +723,7 @@ describe('bounded durable embedding runner', () => {
         ),
       ).rejects.toThrow();
 
-      extras.push({ store, temp: temporary });
-      await setup();
+      await nextSetup();
       const badLayout = await store.reusableByHash(reuse, [
         {
           nodeId: id,
@@ -788,8 +789,7 @@ describe('bounded durable embedding runner', () => {
         endLine: line + 17,
         isExported: true,
       });
-      extras.push({ store, temp: temporary });
-      const ifaceOldSetup = await setup();
+      const ifaceOldSetup = await nextSetup();
       const ifaceOldNode = makeMovedInterface(10, 'oldSixteenthMethod');
       const ifaceOldSource = makeSource(ifaceOldNode as unknown as typeof base);
       const ifaceOldManifest = await createEmbeddingWorkManifest(
@@ -810,9 +810,7 @@ describe('bounded durable embedding runner', () => {
         store,
       });
       const ifaceReuse = store;
-      const ifaceReuseTemp = temporary;
-      extras.push({ store: ifaceReuse, temp: ifaceReuseTemp });
-      const ifaceNewSetup = await setup();
+      const ifaceNewSetup = await nextSetup();
       const ifaceNewNode = makeMovedInterface(24, 'renamedSixteenthMethod');
       expect(contentHashForNode(ifaceNewNode)).toBe(contentHashForNode(ifaceOldNode));
       const ifaceNewSource = makeSource(ifaceNewNode as unknown as typeof base);
@@ -843,8 +841,7 @@ describe('bounded durable embedding runner', () => {
       // multiple candidates against the same receipt and rejecting block-2 mismatches.
       const multiChunks = 260;
       const multiHash = 'm'.repeat(64);
-      const multiSrcSetup = await setup();
-      extras.push({ store, temp: temporary });
+      const multiSrcSetup = await nextSetup();
       await store.beginNodes([
         {
           nodeId: 'Function:src/big.ts:run@10:0',
@@ -873,9 +870,8 @@ describe('bounded durable embedding runner', () => {
       expect(await store.seal(1, multiChunks)).toBe('exact');
       await store.close();
       const multiSrc = await VectorStore.open({ ...multiSrcSetup, mode: 'read' });
-      extras.push({ store: multiSrc, temp: undefined as unknown as TestDBHandle });
-      const multiDstSetup = await setup();
-      extras.push({ store, temp: temporary });
+      extras.push({ store: multiSrc });
+      await nextSetup();
       const makeSpans = (baseLine: number, badIdx?: number) =>
         async function* () {
           for (let i = 0; i < multiChunks; i++)
@@ -912,12 +908,12 @@ describe('bounded durable embedding runner', () => {
         'Function:src/big.ts:run@30:0',
       ]);
     } finally {
-      for (const extra of extras) {
+      for (const extra of [...extras].reverse()) {
         await extra.store.close();
+      }
+      for (const extra of [...extras].reverse()) {
         await extra.temp?.cleanup();
       }
-      await reuse.close();
-      await reuseTemp?.cleanup();
     }
   });
 
