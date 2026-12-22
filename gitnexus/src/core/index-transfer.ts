@@ -22,8 +22,12 @@ import {
 } from '../storage/repo-manager.js';
 import { resolveStoragePath } from '../storage/storage-resolver.js';
 import { resolveGraphPath } from '../storage/shared-store.js';
-import { LBUG_DIRECTORY } from '../storage/storage-constants.js';
-import { linkOrCopyFile, retryRename, writeFileAtomic } from '../storage/fs-atomic.js';
+import {
+  INDEX_METADATA_FILE,
+  LBUG_DIRECTORY,
+  LEGACY_METADATA_FILE,
+} from '../storage/storage-constants.js';
+import { retryRename, writeFileAtomic } from '../storage/fs-atomic.js';
 import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
 import { requireExclusiveIndexLock, type IndexLockHandle } from '../storage/index-lock.js';
 import {
@@ -499,10 +503,28 @@ function assertBundleIdentity(
   }
 }
 
+async function graphDigestOrNull(filePath: string): Promise<string | null> {
+  try {
+    return await sha256File(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await fsp.lstat(filePath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
 async function promoteGraph(args: {
   graphSrc: string;
-  storagePath: string;
-  priorBytes: Buffer | null;
+  priorDigest: string | null;
   liveGraph: string;
   targetGraph: string;
   rename: typeof retryRename;
@@ -510,7 +532,8 @@ async function promoteGraph(args: {
 }): Promise<void> {
   const staging = `${args.targetGraph}.staging.${randomUUID()}`;
   try {
-    await linkOrCopyFile(args.graphSrc, staging);
+    // Copy so the live graph never shares an inode with the portable bundle.
+    await fsp.copyFile(args.graphSrc, staging);
     await assertClosedGraphFile(staging);
     const releaseInit = await args.takeInitLock(args.targetGraph);
     try {
@@ -520,9 +543,9 @@ async function promoteGraph(args: {
     }
   } catch (error) {
     await fsp.unlink(staging).catch(() => {});
-    if (args.priorBytes !== null) {
-      const after = await fsp.readFile(args.liveGraph).catch(() => null);
-      if (after && Buffer.compare(args.priorBytes, after) !== 0) {
+    if (args.priorDigest !== null) {
+      const after = await graphDigestOrNull(args.liveGraph);
+      if (after && after !== args.priorDigest) {
         throw new IndexTransferError(
           `Import failed and the live graph changed unexpectedly: ${error instanceof Error ? error.message : String(error)}`,
         );
@@ -533,6 +556,27 @@ async function promoteGraph(args: {
       `Import failed before promotion: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+}
+
+async function restoreImportedSlot(args: {
+  storagePath: string;
+  targetGraph: string;
+  backupGraph: string | null;
+  priorMeta: RepoMeta | null;
+}): Promise<void> {
+  if (args.backupGraph) {
+    await fsp.copyFile(args.backupGraph, args.targetGraph);
+  } else {
+    await fsp.unlink(args.targetGraph).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+  }
+  if (args.priorMeta) {
+    await saveMeta(args.storagePath, args.priorMeta);
+    return;
+  }
+  await fsp.unlink(path.join(args.storagePath, INDEX_METADATA_FILE)).catch(() => {});
+  await fsp.unlink(path.join(args.storagePath, LEGACY_METADATA_FILE)).catch(() => {});
 }
 
 export async function importIndexBundle(
@@ -567,40 +611,60 @@ export async function importIndexBundle(
     const priorMeta = await loadMeta(storagePath);
     const liveGraph = resolveGraphPath(storagePath, priorMeta ?? undefined);
     const targetGraph = path.join(storagePath, LBUG_DIRECTORY);
-    let priorBytes: Buffer | null = null;
+    const priorDigest = await graphDigestOrNull(liveGraph);
+    const backupGraph = (await fileExists(targetGraph))
+      ? `${targetGraph}.rollback.${randomUUID()}`
+      : null;
+    if (backupGraph) await fsp.copyFile(targetGraph, backupGraph);
+
+    let promoted = false;
     try {
-      priorBytes = await fsp.readFile(liveGraph);
+      await promoteGraph({
+        graphSrc,
+        priorDigest,
+        liveGraph,
+        targetGraph,
+        rename,
+        takeInitLock,
+      });
+      promoted = true;
+
+      const nextMeta: RepoMeta = {
+        ...sanitizeRepoMetaForExport(portableMeta),
+        repoPath: path.resolve(repoPath),
+        storagePath: path.resolve(storagePath),
+        lastCommit: manifest.commit,
+        remoteUrl: localRemote ?? portableMeta.remoteUrl,
+        schemaFingerprint: SCHEMA_FINGERPRINT,
+        contentRetentionSchemaVersion:
+          portableMeta.contentRetentionSchemaVersion ?? CONTENT_RETENTION_SCHEMA_VERSION,
+        indexedAt: portableMeta.indexedAt || new Date().toISOString(),
+      };
+      delete nextMeta.graphPath;
+      delete nextMeta.graphGeneration;
+
+      await saveMeta(storagePath, nextMeta);
+      await ensureGitNexusIgnored(repoPath);
+      await registerRepo(repoPath, nextMeta, { storagePath });
+      return { commit: manifest.commit, storagePath };
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if (promoted) {
+        try {
+          await restoreImportedSlot({
+            storagePath,
+            targetGraph,
+            backupGraph,
+            priorMeta,
+          });
+        } catch (restoreError) {
+          throw new IndexTransferError(
+            `Import failed and the previous index could not be restored: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`,
+          );
+        }
+      }
+      throw error;
+    } finally {
+      if (backupGraph) await fsp.unlink(backupGraph).catch(() => {});
     }
-
-    await promoteGraph({
-      graphSrc,
-      storagePath,
-      priorBytes,
-      liveGraph,
-      targetGraph,
-      rename,
-      takeInitLock,
-    });
-
-    const nextMeta: RepoMeta = {
-      ...sanitizeRepoMetaForExport(portableMeta),
-      repoPath: path.resolve(repoPath),
-      storagePath: path.resolve(storagePath),
-      lastCommit: manifest.commit,
-      remoteUrl: localRemote ?? portableMeta.remoteUrl,
-      schemaFingerprint: SCHEMA_FINGERPRINT,
-      contentRetentionSchemaVersion:
-        portableMeta.contentRetentionSchemaVersion ?? CONTENT_RETENTION_SCHEMA_VERSION,
-      indexedAt: portableMeta.indexedAt || new Date().toISOString(),
-    };
-    delete nextMeta.graphPath;
-    delete nextMeta.graphGeneration;
-
-    await saveMeta(storagePath, nextMeta);
-    await ensureGitNexusIgnored(repoPath);
-    await registerRepo(repoPath, nextMeta, { storagePath });
-    return { commit: manifest.commit, storagePath };
   });
 }
