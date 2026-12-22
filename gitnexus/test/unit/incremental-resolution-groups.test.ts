@@ -97,7 +97,8 @@ describe('incremental resolution groups', () => {
     ['a Go file', ['pkg/method.go'], true],
     ['a C# file', ['web/app.ts', 'App/Client.cs'], true],
     ['a Kotlin file', ['web/app.ts', 'app/Client.kt'], true],
-    ['only languages without a group', ['web/app.ts', 'models/other.py', 'README.md'], false],
+    ['a Python file', ['web/app.ts', 'models/other.py'], true],
+    ['only languages without a group', ['web/app.ts', 'models/other.rb', 'README.md'], false],
     ['Rust sources but no Cargo manifest', ['src/main.rs', 'src/lib.rs'], false],
     ['no files', [], false],
   ])('reports whether a repository with %s has a resolution group', (_label, paths, expected) => {

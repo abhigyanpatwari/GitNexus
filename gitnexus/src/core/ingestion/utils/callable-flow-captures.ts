@@ -1072,8 +1072,8 @@ function emitCallFacts(
   // Subscripts (`tbl[i]()`) and identifier cells (`fn(2)`) stay eligible.
   const calleeIsValueBinding =
     callee !== undefined &&
-    !isValueProducingExpression(coreOperandNode(calleeNode, options)) &&
-    isVisibleValueBinding(call, callee.name, valueBindings, options);
+    isVisibleValueBinding(call, callee.name, valueBindings, options) &&
+    !isValueProducingExpression(coreOperandNode(calleeNode, options));
   // A direct callee NAME exists only when the call spells its callee as a
   // designator (`f(x)`, `ns.f(x)`). A receiver-less member (Zig's decl
   // literal `.init(x)`, whose receiver is an inferred type) or a computed

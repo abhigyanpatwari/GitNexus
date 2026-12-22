@@ -308,9 +308,11 @@ function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, ScopeBi
     const binding = { ...scope, service };
     const scopes: ScopeBindings = bindings.get(name) ?? new Map();
     bindings.set(name, scopes);
-    const existing = scopes.get(scope.scope.id);
+    // A resource also shadows its name in later resources, which precede the body.
+    const { id } = declaration.type === 'try_with_resources_statement' ? declaration : scope.scope;
+    const existing = scopes.get(id);
     if (existing) existing.push(binding);
-    else scopes.set(scope.scope.id, [binding]);
+    else scopes.set(id, [binding]);
   }
   return bindings;
 }
@@ -325,7 +327,8 @@ function resolveServiceForReceiver(
   let scope = explicitThis ? nearestAncestor(callNode, JAVA_TYPE_BODIES) : callNode;
   while (scope) {
     for (const binding of bindings.get(scope.id) ?? []) {
-      if (binding.visibleFrom <= callStart) candidates.push(binding);
+      if (binding.visibleFrom <= callStart && callStart < binding.scope.endIndex)
+        candidates.push(binding);
     }
     scope = explicitThis ? null : scope.parent;
   }
