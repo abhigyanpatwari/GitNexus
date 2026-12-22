@@ -185,11 +185,14 @@ export async function deferredFailure(
     ) {
       const quote = (value: string) => {
         if (process.platform === 'win32') {
-          // cmd.exe argument quoting (double quotes). Matches quoteWin32Arg rules:
-          // reject CR/LF/NUL and embedded double quotes are not expected in these values.
-          const sanitized = value.replace(/[\0\r\n"]/g, '');
-          const trailingBackslashes = /\\*$/.exec(sanitized)?.[0].length ?? 0;
-          return `"${sanitized}${'\\'.repeat(trailingBackslashes)}"`;
+          // cmd.exe-safe double quotes for common paths/branches. If the value
+          // contains a double quote/control char (rare but valid in Git refs),
+          // fall back to PowerShell single-quote quoting to preserve it.
+          if (/[\0\r\n"]/.test(value)) {
+            return "'" + value.replaceAll("'", "''") + "'";
+          }
+          const trailingBackslashes = /\\*$/.exec(value)?.[0].length ?? 0;
+          return `"${value}${'\\'.repeat(trailingBackslashes)}"`;
         }
         return "'" + value.replaceAll("'", "'\\''") + "'";
       };
