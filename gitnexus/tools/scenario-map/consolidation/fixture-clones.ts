@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } fro
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import manifest from '../../../package.json' with { type: 'json' };
 import type { FixtureProfile } from '../facet/fixture-profile.js';
 import { compareFixtureProfiles } from '../facet/fixture-profile.js';
 import { sortedUnique } from '../util.js';
@@ -58,7 +59,7 @@ export async function runFixtureClones(
   if (Object.keys(sources).length === 0)
     return {
       tool: 'jscpd',
-      version: '5.4.3 (not run: no captured sources)',
+      version: `${manifest.devDependencies.jscpd} (not run: no captured sources)`,
       sourceCount: 0,
       clones: [],
     };

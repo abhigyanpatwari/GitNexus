@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import { tmpdir } from 'node:os';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import path from 'node:path';
+import manifest from '../../../package.json' with { type: 'json' };
 import { assertionEvidence } from '../../../tools/scenario-map/consolidation/assertions.js';
 import {
   FixtureCloneIndex,
@@ -266,6 +267,11 @@ it('measures clone coverage using weighted byte spans instead of whole matching 
   expect(found?.kind).toBe('clone');
 });
 
+it('reports the pinned jscpd version without running the engine for empty input', async () => {
+  const run = await runFixtureClones({}, tmpdir(), 'missing-jscpd.js');
+  expect(run.version).toBe(`${manifest.devDependencies.jscpd} (not run: no captured sources)`);
+});
+
 it('runs the pinned external clone engine on renamed and partial fixture functions', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'fixture-clone-test-'));
   const renamed: [string, string][] = [
@@ -282,7 +288,7 @@ it('runs the pinned external clone engine on renamed and partial fixture functio
   try {
     const all = { ...sources, [renamedKey]: renamed, [longerKey]: longer };
     const run = await runFixtureClones(all, root);
-    expect(run.version).toContain('5.4.3');
+    expect(run.version).toBe(`jscpd ${manifest.devDependencies.jscpd}`);
     const index = new FixtureCloneIndex(all, run);
     expect(
       index.compare(profile, { ...profile, sourceKeys: [renamedKey], contentKey: 'renamed' })
