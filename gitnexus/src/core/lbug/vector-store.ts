@@ -880,6 +880,14 @@ export class VectorStore {
             );
             const parts = Array.isArray(res) ? res : [res];
             let b = new Map<string, string>();
+            const addReceipt = ({ id: nodeId, h: hash, span }: Row) => {
+              if (typeof nodeId !== 'string' || typeof hash !== 'string' || !hash)
+                throw new Error('Corrupt vector node receipt');
+              const stem = positionalNodeStem(nodeId);
+              if (!stem) return;
+              const key = `${hash}:${count(span)}:${stem}`;
+              if (!b.has(key)) b.set(key, nodeId);
+            };
             const flush = async () => {
               if (!b.size) return;
               signal?.throwIfAborted();
@@ -894,13 +902,7 @@ export class VectorStore {
               for (const part of parts)
                 while (part.hasNext()) {
                   signal?.throwIfAborted();
-                  const r = part.getNextSync();
-                  if (typeof r.id !== 'string' || typeof r.h !== 'string' || !r.h)
-                    throw new Error('Corrupt vector node receipt');
-                  const stem = positionalNodeStem(r.id);
-                  if (!stem) continue;
-                  const k = `${r.h}:${count(r.span)}:${stem}`;
-                  if (!b.has(k)) b.set(k, r.id);
+                  addReceipt(part.getNextSync());
                   if (b.size === 64) await flush();
                 }
               await flush();
@@ -913,10 +915,15 @@ export class VectorStore {
         this.hashIndexSource = id;
       }
       const rows = await this.query(
-        'UNWIND $keys AS k MATCH (g:ReuseHashGroup {hashKey:k}) RETURN g.hashKey AS k, g.nodeId AS v',
+        'UNWIND $keys AS k MATCH (g:ReuseHashGroup {hashKey:k}) RETURN g.hashKey AS hashKey, g.nodeId AS nodeId',
         { keys: [...new Set(keyed.map(({ key }) => key))] },
       );
-      const hits = new Map(rows.map((r) => [String(r.k), String(r.v)]));
+      const hits = new Map<string, string>();
+      for (const { hashKey, nodeId } of rows) {
+        if (typeof hashKey !== 'string' || !hashKey || typeof nodeId !== 'string' || !nodeId)
+          throw new Error('Corrupt vector hash lookup');
+        hits.set(hashKey, nodeId);
+      }
       const found = new Map<string, VectorNodeReceipt>();
       if (!hits.size) return found;
       await source.exclusive(async () => {
@@ -942,18 +949,18 @@ export class VectorStore {
               'UNWIND $ids AS id MATCH (e:CodeEmbedding {id:id}) RETURN e.id AS id, e.nodeId AS n, e.chunkIndex AS i, e.startLine AS s, e.endLine AS e, e.contentHash AS h',
               { ids: [...expected.keys()] },
             );
-            const seen = new Set<string>();
             for (const row of rows) {
-              const entry = typeof row.id === 'string' ? expected.get(row.id) : undefined;
+              if (typeof row.id !== 'string')
+                throw new Error('Vector node has an invalid chunk set');
+              const entry = expected.get(row.id);
               if (
                 !entry ||
                 row.n !== entry.rec.nodeId ||
                 row.h !== entry.rec.contentHash ||
-                count(row.i) !== entry.ord ||
-                seen.has(String(row.id))
+                count(row.i) !== entry.ord
               )
                 throw new Error('Vector node has an invalid chunk set');
-              seen.add(String(row.id));
+              expected.delete(row.id);
               let arr = chunkSpans.get(entry.rec.nodeId);
               if (!arr) {
                 arr = [];
@@ -961,9 +968,7 @@ export class VectorStore {
               }
               arr[entry.ord] = { s: count(row.s), e: count(row.e) };
             }
-            if (seen.size !== expected.size)
-              throw new Error('Vector node has an invalid chunk set');
-            expected.clear();
+            if (expected.size) throw new Error('Vector node has an invalid chunk set');
           };
           for (const { rec, start, len } of tasks) {
             for (let j = 0; j < len; j++) {
