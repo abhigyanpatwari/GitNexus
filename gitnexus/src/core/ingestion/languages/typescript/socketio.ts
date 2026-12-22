@@ -17,13 +17,9 @@ function stringValue(node: Node | null | undefined): string | undefined {
   return node?.type === 'string' ? (decodeStringLiteral(node.text) ?? undefined) : undefined;
 }
 
-type FactoryKind = 'client' | 'server' | 'httpFactory' | 'httpModule';
+type FactoryKind = 'client' | 'server' | 'httpFactory';
 
-const httpExports = new Map<string, FactoryKind>([
-  ['createServer', 'httpFactory'],
-  ['default', 'httpModule'],
-  ['*', 'httpModule'],
-]);
+const httpExports = new Map<string, FactoryKind>([['createServer', 'httpFactory']]);
 const socketPackages = new Map<string, Map<string, FactoryKind>>([
   [
     'socket.io-client',
@@ -39,8 +35,15 @@ const factoryExports = new Map([
   ...['http', 'https', 'node:http', 'node:https'].map((name) => [name, httpExports] as const),
 ]);
 
+interface ImportedFactory {
+  /** What calling the binding itself creates. */
+  kind?: FactoryKind;
+  /** Exports reachable as members, when the binding is the whole module. */
+  members?: ReadonlyMap<string, FactoryKind>;
+}
+
 function importedFactories(parsed: ParsedFile) {
-  const factories = new Map<string, FactoryKind>();
+  const factories = new Map<string, ImportedFactory>();
   for (const entry of parsed.parsedImports) {
     if (
       !('localName' in entry && 'importedName' in entry) ||
@@ -48,8 +51,14 @@ function importedFactories(parsed: ParsedFile) {
       ('typeOnly' in entry && entry.typeOnly)
     )
       continue;
-    const kind = factoryExports.get(entry.targetRaw)?.get(entry.importedName);
-    if (kind) factories.set(importBindingKey(parsed, entry), kind);
+    const exports = factoryExports.get(entry.targetRaw);
+    if (!exports) continue;
+    // CommonJS interop makes the module and its default export interchangeable.
+    const isModule = entry.kind === 'namespace' || entry.importedName === 'default';
+    factories.set(importBindingKey(parsed, entry), {
+      kind: exports.get(isModule ? 'default' : entry.importedName),
+      members: isModule ? exports : undefined,
+    });
   }
   return factories;
 }
@@ -119,31 +128,30 @@ function clientUrl(args: Node[]): URL | undefined {
   return endpointUrl(stringValue(args[0]));
 }
 
-function factoryInitializer(decl: Node, stable: StableBinding) {
+function factoryKind(
+  factory: Node | null | undefined,
+  stable: StableBinding,
+  factories: Factories,
+) {
+  if (factory?.type !== 'member_expression') return factories.get(stable(factory) ?? '')?.kind;
+  const module = factories.get(stable(factory.childForFieldName('object')) ?? '');
+  return module?.members?.get(factory.childForFieldName('property')?.text ?? '');
+}
+
+function factoryInitializer(decl: Node, stable: StableBinding, factories: Factories) {
   const value = decl.childForFieldName('value');
   const factory = value?.childForFieldName(
     value.type === 'new_expression' ? 'constructor' : 'function',
   );
-  const factoryId = stable(factory);
-  if (!value || !factoryId) return;
+  const kind = factoryKind(factory, stable, factories);
+  if (!value || !kind) return;
   const args = argumentsOf(value);
   const id = stable(decl.childForFieldName('name'), false);
-  return { value, factoryId, args, id };
+  return { value, kind, args, id };
 }
 
 type Factories = ReturnType<typeof importedFactories>;
 type FactoryCall = NonNullable<ReturnType<typeof factoryInitializer>>;
-
-/** `const web = http.createServer()` */
-function moduleHttpServer(decl: Node, stable: StableBinding, factories: Factories) {
-  const fn = decl.childForFieldName('value')?.childForFieldName('function');
-  if (
-    fn?.type === 'member_expression' &&
-    fn.childForFieldName('property')?.text === 'createServer' &&
-    factories.get(stable(fn.childForFieldName('object')) ?? '') === 'httpModule'
-  )
-    return stable(decl.childForFieldName('name'), false);
-}
 
 /** A Server built with no argument, a port, or a known HTTP server uses the default path. */
 function hasDefaultPath(args: Node[], httpServers: Set<string>, stable: StableBinding): boolean {
@@ -159,8 +167,7 @@ interface SocketInstances {
 }
 
 function recordInstance(
-  { value, args, id }: FactoryCall,
-  kind: FactoryKind | undefined,
+  { value, kind, args, id }: FactoryCall,
   found: SocketInstances,
   stable: StableBinding,
   origin?: string,
@@ -184,11 +191,8 @@ function socketInstances(root: Node, stable: StableBinding, factories: Factories
     serverCount: 0,
   };
   for (const decl of root.descendantsOfType('variable_declarator')) {
-    const httpServer = moduleHttpServer(decl, stable, factories);
-    if (httpServer) found.httpServers.add(httpServer);
-    const instance = factoryInitializer(decl, stable);
-    if (instance)
-      recordInstance(instance, factories.get(instance.factoryId), found, stable, origin);
+    const instance = factoryInitializer(decl, stable, factories);
+    if (instance) recordInstance(instance, found, stable, origin);
   }
   // The configuration identifies a server file. Multiple instances in it are ambiguous.
   if (found.serverCount !== 1) found.servers.clear();

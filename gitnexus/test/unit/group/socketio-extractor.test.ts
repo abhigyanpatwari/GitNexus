@@ -415,6 +415,7 @@ it('continues scanning after one Socket.IO file times out', async () => {
 it.each([
   ["import { createServer } from 'node:http'", 'createServer()'],
   ["import http from 'http'", 'http.createServer()'],
+  ["import * as http from 'node:http'", 'http.createServer()'],
 ])('tracks server sends and client acknowledgements with %s', async (imports, initializer) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
   try {
@@ -466,6 +467,35 @@ it.each([
         }),
       );
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  ["import * as sio from 'socket.io'", 'new sio.Server(3000)', 'server.emit'],
+  ["import sio from 'socket.io'", 'new sio.Server(3000)', 'server.emit'],
+  ["import * as sio from 'socket.io-client'", "sio.io('https://events.example')", 'client.emit'],
+  ["import * as io from 'socket.io-client'", "io('https://events.example')", 'client.emit'],
+  ["const io = require('socket.io-client')", "io('https://events.example')", 'client.emit'],
+  ["import * as sio from 'socket.io'", 'new sio.Namespace(3000)', undefined],
+  ["import * as sio from './socket.io-client'", "sio.io('https://events.example')", undefined],
+])('reads the package module bound by %s used as %s', async (imports, initializer, operation) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'app.ts'),
+      `${imports};\nconst peer = ${initializer};\npeer.emit('ready');\n`,
+    );
+    const contracts = await new SocketIOExtractor({
+      'app/app.ts': 'https://events.example',
+    }).extract(null, dir, {
+      id: 'app',
+      path: 'app',
+      repoPath: dir,
+      storagePath: path.join(dir, '.gitnexus'),
+    });
+    expect(contracts.map((c) => c.meta.operation)).toEqual([operation].filter(Boolean));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
