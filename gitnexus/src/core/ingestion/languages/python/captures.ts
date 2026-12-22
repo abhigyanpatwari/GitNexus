@@ -37,6 +37,7 @@ import {
   synthesizeConstructorFieldTypeBindings,
   synthesizeReceiverTypeBinding,
 } from './receiver-binding.js';
+import { pythonResourceLifetime } from './resource-lifetime.js';
 import { synthesizeDependsReferences } from './depends-references.js';
 import { computePythonArityMetadata } from './arity-metadata.js';
 import { recordInvocationArguments, recordInvocationDeclaration } from './invocation.js';
@@ -63,6 +64,9 @@ import {
   beginPythonModuleAccessorCapture,
   recordPythonLiteralAll,
   recordPythonModuleAccessor,
+  recordPythonCleanupDeclaration,
+  recordPythonCleanupWrites,
+  recordPythonResourceLifetime,
   synthesizePythonCallResultAssignment,
 } from './module-accessors.js';
 import { synthesizePythonInstanceFieldCaptures } from './instance-fields.js';
@@ -150,6 +154,13 @@ export function emitPythonScopeCaptures(
   } else {
     recordCacheHit();
   }
+  if (/close|setattr|delattr|\.\s*__|\bvars\b/.test(parseText))
+    recordPythonCleanupWrites(
+      filePath,
+      tree.rootNode,
+      notebookSegments === undefined ? undefined : (range) => remapRange(range, notebookSegments),
+    );
+
   let rawMatches: ReturnType<typeof pythonScopeQueryMatches>;
   try {
     rawMatches = pythonScopeQueryMatches(tree.rootNode);
@@ -161,6 +172,7 @@ export function emitPythonScopeCaptures(
   if (parseText.includes('__all__')) recordPythonLiteralAll(filePath, tree.rootNode);
   const pythonSubscriptSelectsElement = pythonIndexOperandForFile(tree.rootNode);
   const out: CaptureMatch[] = [];
+  const captureLifetimes = notebookSegments === undefined && parseText.includes('yield');
   const dependsCalleeSites = new Set<string>();
   const resultCalls = resultProducingMembers(tree.rootNode);
 
@@ -265,6 +277,7 @@ export function emitPythonScopeCaptures(
     const classNode = nodeMap['@scope.class'];
     if (classNode !== undefined) {
       recordPythonUnionClass(filePath, classNode, subtypeLineMapper);
+      if (notebookSegments === undefined) recordPythonCleanupDeclaration(filePath, classNode);
       out.push(grouped, ...synthesizePythonInstanceFieldCaptures(classNode, filePath));
       continue;
     }
@@ -289,6 +302,11 @@ export function emitPythonScopeCaptures(
       const fnNode = scopeNode.type === 'function_definition' ? scopeNode : null;
       if (fnNode !== null) {
         recordPythonModuleAccessor(filePath, fnNode, subtypeLineMapper);
+        if (notebookSegments === undefined) recordPythonCleanupDeclaration(filePath, fnNode);
+        if (captureLifetimes) {
+          const lifetime = pythonResourceLifetime(fnNode);
+          if (lifetime) recordPythonResourceLifetime(filePath, lifetime);
+        }
         const parameterNames = computePythonArityMetadata(fnNode).parameterNames;
         if (parameterNames.length > 0) {
           grouped['@scope.lexical-names'] = syntheticCapture(

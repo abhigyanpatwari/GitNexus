@@ -241,6 +241,9 @@ export const pythonProvider = defineLanguage({
   extensions: ['.py', '.ipynb'],
   // `t` is the free-threaded build (python3.13t).
   ...shebangClassifier(/^(python|pypy)[\d.]*t?$/),
+  // A method write can change a generator's ownership facts without an import
+  // from the generator to the writer. Only changed row digests are rewritten.
+  incrementalResolutionGroup: () => 'workspace',
   entryPointPatterns: [/^app$/, /^(get|post|put|delete|patch)_/i, /^api_/, /^view_/],
   astFrameworkPatterns: [
     {
