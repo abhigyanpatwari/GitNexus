@@ -413,7 +413,7 @@ export function resolveJavaType(
   while (erased.endsWith('[]', end)) end -= 2;
   const base = erased.slice(0, end);
   const suffix = erased.slice(base.length);
-  if (!base || !/^[\w.$]+$/.test(base)) return null;
+  if (!base || !/^[\p{ID_Continue}.$]+$/u.test(base)) return null;
   if (PRIMITIVE.test(base) || base.includes('.')) return base + suffix;
   const imported = file.imports.get(base);
   if (imported) return imported + suffix;

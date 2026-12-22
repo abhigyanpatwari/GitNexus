@@ -376,8 +376,8 @@
     "digest": "fb38b9125af11e4e7f7b7fa5aebf449eaf6b9429e133e7f57a62fcbb7879f4a0"
   },
   "python-forward-field-type/holder.py": {
-    "captureGroups": 57,
-    "digest": "d861aeb1d4bcdbaa11e41a65bd7c8a17f94c041347abd7aed1d6a8d2b56b8d68"
+    "captureGroups": 79,
+    "digest": "0ab6d5c54cde1afa4df3b2c33c5c775634cad8a372a323611a6c9eec43bc0606"
   },
   "python-from-module-alias/decoy/models.py": {
     "captureGroups": 7,

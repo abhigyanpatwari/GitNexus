@@ -149,6 +149,7 @@ Route::apiResource('/api/photos', ApiPhotoController::class);
       [`Route::resource(${photos})->only(['index'], 'show')`, ['index']],
       [`Route::resource(${photos})->only(methods: ['index', 'show'])`, ['index', 'show']],
       [`Route::resource(${photos})->only([0 => 'index', 1 => 'show'])`, ['index', 'show']],
+      [`Route::resource(${photos})->only([-1 => 'index', '-1' => 'show'])`, ['show']],
       [`Route::resource(${photos})->only(['a' => 'index', 'b' => 'show'])`, ['index', 'show']],
       [
         `Route::resource(${photos})->only(['index', '0' => 'create', 'show', 1 => 'edit'])`,

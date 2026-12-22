@@ -590,6 +590,15 @@ describe('Dubbo cross-repository source facts', () => {
       assert.ok(contracts.some((s) => s.method === 'get' && s.parameters[0] === 'java.lang.Long'));
   });
 
+  it('keeps a parameter type whose name is not ASCII', () => {
+    const [, p] = sites(
+      CONSUMER,
+      PROVIDER.replace('Long id', 'api.Åccount id'),
+      API.replace('Long id', 'api.Åccount id'),
+    );
+    assert.ok(p.some((s) => s.method === 'get' && s.parameters[0] === 'api.Åccount'));
+  });
+
   it('keeps array rank in parameter identities', () => {
     const [, p, c] = sites(
       CONSUMER.replace('account.list()', 'account.get(ids)'),

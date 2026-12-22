@@ -416,9 +416,10 @@ function* routeArrayEntries(array: SyntaxNode) {
 
 /** PHP treats a decimal string key such as '0' as the corresponding integer. */
 function resourceActionKey(key: SyntaxNode): number | string | null {
-  const value = key.type === 'integer' ? key.text : literalString(key);
+  const numeric = key.type === 'integer' || key.type === 'unary_op_expression';
+  const value = numeric ? key.text : literalString(key);
   if (value === null) return null;
-  if (!/^(0|[1-9]\d*)$/.test(value)) return key.type === 'integer' ? null : value;
+  if (!/^(0|-?[1-9]\d*)$/.test(value)) return numeric ? null : value;
   const index = Number(value);
   return Number.isSafeInteger(index) ? index : null;
 }

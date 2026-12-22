@@ -970,8 +970,14 @@ export function applyPythonLexicalBindings(
         // that annotation's timing: eager unless deferred as above. As there,
         // drop the position only when the nearest binding comes after the
         // assignment; otherwise both readings agree.
-        let classEnv: Environment | undefined = env;
-        while (classEnv && classEnv.kind !== 'Class') classEnv = classEnv.parent;
+        //
+        // The method body cannot see the class's own names, so a field built or
+        // annotated there is looked up from the method. A parameter's annotation
+        // is written in the class body and keeps the class as its scope.
+        let lookupEnv: Environment | undefined = env;
+        if (match['@type-binding.parameter'])
+          while (lookupEnv && lookupEnv.kind !== 'Class') lookupEnv = lookupEnv.parent;
+        else extra['@type.lookup-scope'] = syntheticCapture('@type.lookup-scope', node, id(env));
         const written = match['@type-binding.type']?.text.trim() ?? '';
         const lookedUp = interpretPythonTypeBinding(match)?.rawTypeName;
         const deferred =
@@ -979,13 +985,13 @@ export function applyPythonLexicalBindings(
           futureAnnotations ||
           isQuoted(written) ||
           (lookedUp !== undefined && isQuoted(lookedUp));
-        if (classEnv && lookedUp && deferred) {
+        if (lookupEnv && lookedUp && deferred) {
           const unquoted = isQuoted(lookedUp) ? lookedUp.slice(1, -1) : lookedUp;
           const [head = ''] = unquoted.split(/[.[]/, 1);
           const at = mapRange(range(node));
           if (
-            boundAfter(classEnv, head.trim(), at) ||
-            deferredUnionNames(written).some((name) => boundAfter(classEnv, name, at))
+            boundAfter(lookupEnv, head.trim(), at) ||
+            deferredUnionNames(written).some((name) => boundAfter(lookupEnv, name, at))
           ) {
             extra['@type.lookup-deferred'] = syntheticCapture('@type.lookup-deferred', node, '');
           }

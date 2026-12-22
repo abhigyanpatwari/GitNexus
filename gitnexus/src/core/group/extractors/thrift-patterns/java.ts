@@ -21,6 +21,12 @@ const LOCAL_VARIABLE_SCOPES = new Set([
   'for_statement',
   'switch_block',
 ]);
+const JUMP_STATEMENTS = new Set([
+  'return_statement',
+  'throw_statement',
+  'break_statement',
+  'continue_statement',
+]);
 const OBJECT_METHOD_ARITIES = new Map([
   ['clone', [0]],
   ['equals', [1]],
@@ -188,6 +194,23 @@ function nearestAncestor(node: Parser.SyntaxNode, types: Set<string>): Parser.Sy
   return null;
 }
 
+function isNegated(node: Parser.SyntaxNode, end: Parser.SyntaxNode): boolean {
+  let negated = false;
+  for (let current = node.parent; current && current.id !== end.id; current = current.parent) {
+    if (current.type === 'unary_expression' && current.childForFieldName('operator')?.text === '!')
+      negated = !negated;
+  }
+  return negated;
+}
+
+function cannotCompleteNormally(statement: Parser.SyntaxNode): boolean {
+  const last =
+    statement.type === 'block'
+      ? statement.namedChildren.filter((child) => !child.isExtra).at(-1)
+      : statement;
+  return last !== undefined && JUMP_STATEMENTS.has(last.type);
+}
+
 function bindingScope(
   declaration: Parser.SyntaxNode,
   nameEnd: number,
@@ -208,6 +231,12 @@ function bindingScope(
     case 'instanceof_expression': {
       const ifStmt = nearestAncestor(declaration, new Set(['if_statement']));
       scope = ifStmt?.childForFieldName('consequence');
+      if (ifStmt?.parent && scope && isNegated(declaration, ifStmt)) {
+        // `if (!(o instanceof T name)) return;` binds the name after the guard.
+        return cannotCompleteNormally(scope)
+          ? { scope: ifStmt.parent, visibleFrom: scope.endIndex }
+          : null;
+      }
       break;
     }
     case 'switch_rule':

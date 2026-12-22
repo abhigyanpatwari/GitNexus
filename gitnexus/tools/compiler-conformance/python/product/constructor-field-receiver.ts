@@ -340,6 +340,15 @@ describe('Python instance fields typed by a class defined later in the file', ()
     });
   }
 
+  it('a nested class of the same name does not capture the field', () => {
+    const targets = ordered(
+      getRelationships(result(), 'CALLS')
+        .filter((edge) => edge.rel.sourceId === 'Method:holder.py:Shadowed.use_shadowed#0')
+        .map((edge) => edge.rel.targetId),
+    );
+    assert.deepEqual(targets, ['Method:holder.py:Later.ping#0']);
+  });
+
   it('a field whose class is imported above still resolves', () => {
     assert.deepEqual(targetsOf('use_earlier'), ['Method:earlier.py:Earlier.pong#0']);
   });

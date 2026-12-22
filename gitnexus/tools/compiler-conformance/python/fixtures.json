@@ -3574,9 +3574,9 @@
     "edges": 6
   },
   "lang-resolution/python-forward-field-type": {
-    "entry": "from holder import Holder, Later; h = Holder(Later()); h.use_built(); h.use_annotated(); h.use_param(); h.use_earlier()",
-    "sites": 7,
-    "edges": 6
+    "entry": "from holder import Holder, Later, Shadowed; h = Holder(Later()); h.use_built(); h.use_annotated(); h.use_param(); h.use_earlier(); Shadowed().use_shadowed()",
+    "sites": 9,
+    "edges": 8
   },
   "lang-resolution/python-from-module-alias": {
     "entry": "from pkg.app import inline_save, assigned_save, direct_save; inline_save('x'); assigned_save('x'); direct_save('x')",

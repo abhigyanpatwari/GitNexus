@@ -21,6 +21,18 @@ class Holder:
         return self.earlier.pong()
 
 
+class Shadowed:
+    def __init__(self):
+        self.built = Later()
+
+    def use_shadowed(self):
+        return self.built.ping()
+
+    class Later:
+        def ping(self):
+            return 2
+
+
 class Later:
     def ping(self):
         return 1

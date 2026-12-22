@@ -21,10 +21,10 @@ import {
   DUBBO_SCAN_GLOB,
 } from './dubbo-patterns/index.js';
 
-/** Exact zero-based graph coordinate. LadybugDB label() returns a scalar string. */
+/** Exact zero-based graph coordinate. LadybugDB labels() returns a scalar string. */
 export const DUBBO_SYMBOL_QUERY = `
 MATCH (n)
-WHERE label(n) IN ['Method','Function','Class','Interface']
+WHERE labels(n) IN ['Method','Function','Class','Interface']
   AND n.filePath = $filePath AND n.name = $name AND n.startLine = $line AND n.id <> ''
 RETURN n.id AS uid
 ORDER BY n.id ASC

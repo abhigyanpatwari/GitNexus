@@ -1319,6 +1319,8 @@ export async function writeBridgeUnlocked(
             link.contractId,
             role,
             endpoint.symbolRef.filePath,
+            endpoint.symbolUid,
+            endpoint.symbolRef.name,
           );
           return socketIoNodes.has(id) ? id : null;
         }

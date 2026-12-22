@@ -10,6 +10,19 @@ class BillingWorkflow {
     orderClient.PlaceOrder(null);
   }
 
+  void guardShadow(Object o) {
+    if (!(o instanceof Local orderClient)) {
+      return;
+    }
+    orderClient.who();
+  }
+
+  void negatedWithoutJump(Object o) {
+    if (!(o instanceof Local orderClient)) {
+      orderClient.PlaceOrder(null);
+    }
+  }
+
   void switchShadow(Object o) {
     switch (o) {
       case Local orderClient -> orderClient.who();
