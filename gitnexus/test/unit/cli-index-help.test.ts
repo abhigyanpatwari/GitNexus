@@ -323,6 +323,35 @@ describe('CLI help surface', () => {
     expect(startAction.stderr).toContain('gitnexus auto-sync start');
   });
 
+  it('group add and remove preserve other repositories and settings', async () => {
+    const { loadGroupConfig } = await import('../../src/core/group/config-parser.js');
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-group-cli-'));
+    try {
+      const env = { GITNEXUS_HOME: home };
+      const dir = path.join(home, 'groups', 'team');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'group.yaml'),
+        'version: 1\nname: team\ndescription: Example\nrepos:\n  app/ui: frontend\n',
+      );
+      const initial = await loadGroupConfig(dir);
+
+      // A registry name that looks like a YAML boolean must round-trip as a string.
+      const added = runCliArgs(['group', 'add', 'team', 'app/api', 'true'], env);
+      expect(added.status, added.stderr).toBe(0);
+      expect(await loadGroupConfig(dir)).toEqual({
+        ...initial,
+        repos: { ...initial.repos, 'app/api': 'true' },
+      });
+
+      const removed = runCliArgs(['group', 'remove', 'team', 'app/api'], env);
+      expect(removed.status, removed.stderr).toBe(0);
+      expect(await loadGroupConfig(dir)).toEqual(initial);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('auto-sync init creates the default watch_config.yml and does not overwrite it', () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-watch-init-'));
     try {

@@ -961,6 +961,9 @@ async function respawnWithHeap(
     NODE_OPTIONS: [nodeOpts, heapFlag, semiFlag].filter(Boolean).join(' ').trim(),
     [HEAP_LIMIT_SOURCE_ENV]: source,
     GITNEXUS_ANALYSIS_SUPERVISED: '1',
+    // The supervised child exits after analysis, so guard reads need no extra process.
+    GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS:
+      process.env.GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS ?? '1',
     GITNEXUS_ANALYSIS_MANUAL_HEAP: heapFlag === undefined ? '1' : '0',
     GITNEXUS_ANALYSIS_SUPERVISOR_BYTES:
       process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES ?? String(analysisSupervisorReservation()),

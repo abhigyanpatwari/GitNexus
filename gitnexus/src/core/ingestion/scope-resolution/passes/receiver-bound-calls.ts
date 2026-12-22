@@ -61,7 +61,7 @@
  */
 
 import { indexAccessRoute, IndexOperandCheck } from './index-access.js';
-import { rejectedIndexSiteKey } from '../reference-site-skip.js';
+import { rejectIndexSite } from '../reference-site-skip.js';
 import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
 import type {
   CallResultAssignmentSite,
@@ -2728,7 +2728,7 @@ function emitReceiverBoundCallsInPass(
         });
         if (indexOperandCheck?.blocksMemberLookup) {
           // Other members and producer calls can start at the same position.
-          handledSites.add(rejectedIndexSiteKey(siteKey, site));
+          rejectIndexSite(handledSites, siteKey, site);
           options.recordResolutionOutcome?.(
             unresolvedReceiverOutcome(
               site,

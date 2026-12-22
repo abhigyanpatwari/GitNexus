@@ -114,41 +114,41 @@ describe.runIf(isPosixNonRoot)('probeStoragePathWritable (POSIX chmod)', () => {
 describe.runIf(process.platform === 'win32')('probeStoragePathWritable (Windows icacls)', () => {
   const icaclsExe = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'icacls.exe');
   it('rejects icacls-denied existing directory and missing child without creating .gitnexus', async () => {
-    const username = process.env.USERNAME || os.userInfo().username;
+    const username = os.userInfo().username;
+    // Deny only file and subdirectory creation. Keep the directory readable.
+    const denyCreation = `${username}:(WD,AD)`;
+    const denied = { code: expect.stringMatching(/^(EACCES|EPERM)$/) };
     const repo = await makeTempDir('gx-win-ro-');
     const storagePath = path.join(repo, '.gitnexus');
-    execFileSync(icaclsExe, [repo, '/deny', `${username}:(W,WD,AD)`], {
+    execFileSync(icaclsExe, [repo, '/deny', denyCreation], {
       windowsHide: true,
       stdio: 'ignore',
     });
     try {
+      await expect(fs.mkdir(path.join(repo, 'child'))).rejects.toMatchObject(denied);
       const err = await probeStoragePathWritable(storagePath).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(StorageNotWritableError);
       expect((err as Error).message).toMatch(/EPERM|EACCES/);
       await expect(fs.stat(storagePath)).rejects.toThrow();
-
-      // Also test when .gitnexus already exists and is ACL-denied
-      execFileSync(icaclsExe, [repo, '/remove:d', username], {
-        windowsHide: true,
-        stdio: 'ignore',
-      });
-      await fs.mkdir(storagePath, { recursive: true });
-      execFileSync(icaclsExe, [storagePath, '/deny', `${username}:(W,WD,AD)`], {
-        windowsHide: true,
-        stdio: 'ignore',
-      });
-      try {
-        const err2 = await probeStoragePathWritable(storagePath).catch((e: unknown) => e);
-        expect(err2).toBeInstanceOf(StorageNotWritableError);
-        expect((err2 as Error).message).toContain(storagePath);
-      } finally {
-        execFileSync(icaclsExe, [storagePath, '/remove:d', username], {
-          windowsHide: true,
-          stdio: 'ignore',
-        });
-      }
     } finally {
       execFileSync(icaclsExe, [repo, '/remove:d', username], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+    }
+
+    await fs.mkdir(storagePath);
+    execFileSync(icaclsExe, [storagePath, '/deny', denyCreation], {
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    try {
+      await expect(fs.writeFile(path.join(storagePath, 'file'), '')).rejects.toMatchObject(denied);
+      const err = await probeStoragePathWritable(storagePath).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(StorageNotWritableError);
+      expect((err as Error).message).toContain(storagePath);
+    } finally {
+      execFileSync(icaclsExe, [storagePath, '/remove:d', username], {
         windowsHide: true,
         stdio: 'ignore',
       });

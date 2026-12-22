@@ -3,6 +3,8 @@
 // Heap re-spawn removed — only analyze.ts needs the 8GB heap (via its own ensureHeap()).
 // Removing it from here improves MCP server startup time significantly.
 
+import { enableCompileCache, getCompileCacheDir } from 'node:module';
+import { join } from 'node:path';
 import { Command, Option } from 'commander';
 import { packageVersion } from '../core/package-version.js';
 import {
@@ -20,6 +22,23 @@ import { runProcessCliUpdateNotice } from './update-notice.js';
 import { memoryAutopilotDisabled } from '../core/ingestion/utils/effective-ram.js';
 
 const program = new Command();
+
+async function enableAnalyzeCompileCache(): Promise<void> {
+  // Leave embedded callers, coverage and operator-provided cache settings alone.
+  if (
+    !import.meta.main ||
+    process.env.NODE_V8_COVERAGE ||
+    process.env.NODE_DISABLE_COMPILE_CACHE ||
+    process.env.NODE_COMPILE_CACHE ||
+    getCompileCacheDir()
+  )
+    return;
+
+  const { defaultCacheDirectory } = await import('../core/analyzer-identity.js');
+  const dir = defaultCacheDirectory();
+  // Node reports cache failures in the return value. Analysis can proceed without it.
+  if (dir) enableCompileCache(join(dir, 'node-compile-cache'));
+}
 
 function collectCodingAgents(value: string, previous: string[] | undefined): string[] {
   return [...(previous ?? []), ...value.split(',')];
@@ -307,6 +326,7 @@ program
     }
   })
   .action(async (inputPath, options) => {
+    await enableAnalyzeCompileCache();
     // The connected continuation only publishes the writer's prepared graph
     // and embeds it. Its analyzer receipt is never used: the graph writer has
     // already finalized provenance. Keep the native check, without repeating

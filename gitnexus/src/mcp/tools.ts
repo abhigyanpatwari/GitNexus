@@ -123,7 +123,7 @@ const MUTATING_REPO_OMISSION =
 
 /** Always-on identity+freshness field on query/context/impact/cypher object results (#3291). */
 const HOT_READ_STALENESS_NOTE =
-  "Object results include `staleness` even when current. Read `branch`/`lastCommit` for the index and `status` for freshness. Re-analyze only for `behind` or `diverged`; `current` is this clone's HEAD, not necessarily the default branch, and `unknown` is unmeasurable, not stale. Raw-array cypher and error envelopes omit it.";
+  'Check staleness.status, branch and lastCommit. Current means local HEAD. Refresh only for behind or diverged.';
 
 /** Keep optional routing instructions last so restricted listings can omit the whole section. */
 export const GROUP_HELP_SECTION = '\n\nGroup routing\n';
@@ -193,23 +193,22 @@ ${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" merges members by reci
         },
         task_context: {
           type: 'string',
-          description: 'What you are working on (e.g., "adding OAuth support"). Helps ranking.',
+          description: 'Current task for ranking.',
         },
         goal: {
           type: 'string',
-          description:
-            'What you want to find (e.g., "existing auth validation logic"). Helps ranking.',
+          description: 'Desired result for ranking.',
         },
         limit: {
           type: 'number',
-          description: `Max processes across the response (default: ${QUERY_DEFAULT_LIMIT}, range: 1-${QUERY_MAX_LIMIT}). Invalid bounds are rejected.`,
+          description: 'Maximum processes across all repositories.',
           default: QUERY_DEFAULT_LIMIT,
           minimum: 1,
           maximum: QUERY_MAX_LIMIT,
         },
         max_symbols: {
           type: 'number',
-          description: `Max symbols per process (default: ${QUERY_DEFAULT_MAX_SYMBOLS}, range: 1-${QUERY_MAX_MAX_SYMBOLS}). Invalid bounds are rejected.`,
+          description: 'Maximum symbols per process.',
           default: QUERY_DEFAULT_MAX_SYMBOLS,
           minimum: 1,
           maximum: QUERY_MAX_MAX_SYMBOLS,
@@ -220,7 +219,7 @@ ${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" merges members by reci
           minItems: 1,
           maxItems: QUERY_RESPONSE_SECTIONS.length,
           description:
-            'Select processes, process_symbols and/or definitions; omit for full output. Scalar or array mode, not @group. Metadata stays; response_filter records omissions. Ranking/limits stay unchanged. For symbol discovery use ["process_symbols", "definitions"], include_content:false, chain_depth:0.',
+            'Select sections without changing ranking or limits. See response_filter for omissions. Single repo or array.',
         },
         include_content: {
           type: 'boolean',
@@ -232,13 +231,13 @@ ${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" merges members by reci
           minimum: 0,
           maximum: CONTEXT_CHAIN_MAX_DEPTH,
           default: 0,
-          description: `Walk CALLS up to N hops (0-${CONTEXT_CHAIN_MAX_DEPTH}) from each process entry. Attach layered upstream callers/downstream callees as chain, using context({chain_depth}) BFS. 0 disables (default).`,
+          description: 'CALLS hops each way from each process entry. Zero disables.',
         },
         maxTokens: {
           type: 'integer',
           minimum: 1,
           description:
-            'Token budget including hints. Trims list items (see trimmedForBudget); errors if required fields cannot fit. Overrides GITNEXUS_MCP_DEFAULT_MAX_TOKENS.',
+            'Response budget including hints. Check trimmedForBudget. Required fields must fit.',
         },
         repo: {
           type: ['string', 'array'],
@@ -259,21 +258,18 @@ ${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" merges members by reci
   },
   {
     name: 'cypher',
-    description: `Run a structural Cypher query. Read gitnexus://repo/{name}/schema first. Use context() on result symbols.
+    description: `Query the graph. First read gitnexus://repo/{name}/schema for labels and properties. Quote labels like Struct and Enum with backticks.
 
-Nodes include File, Folder, Function, Class, Interface, Method, CodeElement, Community, Process, Route, Tool and Destination. Quote labels such as \`Struct\`, \`Enum\`, \`Trait\` and \`Impl\` with backticks.
-All edges use CodeRelation with type and reason (STRING), confidence (DOUBLE) and step (INT32). Types include ${REL_TYPES.join(', ')}. OVERRIDES is a legacy alias. Query METHOD_OVERRIDES for the winning method → overridden method. INJECTS can target a class or factory.
+Edges use CodeRelation with type, reason, confidence and step. Types include ${REL_TYPES.join(', ')}. METHOD_OVERRIDES points from the winning method to the overridden method. OVERRIDES is a legacy alias.
 
-Find callers with a bound $name parameter.
+Bind $name to find callers.
 MATCH (a)-[:CodeRelation {type:'CALLS'}]->(b:Function {name:$name}) RETURN a.name, a.filePath
 
-Use heuristicLabel for Community and Process names. MEMBER_OF links members to communities. For ordered execution steps use
-MATCH (s)-[r:CodeRelation {type:'STEP_IN_PROCESS'}]->(p:Process) WHERE p.heuristicLabel=$flow RETURN s.name,r.step ORDER BY r.step
+Use heuristicLabel for Process and Community names. Order STEP_IN_PROCESS by step. MEMBER_OF links symbols to communities. ACCESSES with reason 'write' finds field writers.
 
-HAS_METHOD and HAS_PROPERTY link owners to members. For field writers filter ACCESSES by reason 'write'.
-CFG, CDG, REACHING_DEF, TAINTED, SANITIZES, TAINT_PATH and POST_DOMINATE require analyze --pdg. Between BasicBlocks, CDG reason gives branch T/F and REACHING_DEF reason names the variable. Prefer bounded pdg_query over unindexed, unbounded path scans.
+CFG, CDG, REACHING_DEF, TAINTED, SANITIZES, TAINT_PATH and POST_DOMINATE need analyze --pdg. Prefer bounded pdg_query for control and data flow.
 
-Tabular results give markdown and row_count. Literal pipes become \\|. Check graph_integrity for repository-wide source provenance. Empty or non-tabular arrays lack this receipt, so provenance is unverified. Stored edges omit source-site IDs. Equal rows cannot distinguish source sites.
+Tables return markdown and row_count. graph_integrity covers repository provenance. Equal rows cannot establish distinct source sites. Raw arrays and errors omit staleness.
 
 ${HOT_READ_STALENESS_NOTE}`,
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
@@ -290,8 +286,7 @@ ${HOT_READ_STALENESS_NOTE}`,
         },
         params: {
           type: 'object',
-          description:
-            'Optional query parameters for placeholders (e.g. $name) to execute via prepared statement binding.',
+          description: 'Bind placeholders like $name in the prepared statement.',
         },
         repo: {
           type: 'string',
@@ -303,35 +298,24 @@ ${HOT_READ_STALENESS_NOTE}`,
   },
   {
     name: 'context',
-    description: `Inspect a symbol by uid, or name with file_path/kind. Ambiguity returns ranked candidates, totalCandidates and candidatesTruncated. Use include_content for retained source. Keep chain_depth:0 unless you need layered CALLS. routes and is_entry_point identify handlers and process entries. ACCESSES reason distinguishes read/write. See gitnexus://repo/{name}/process/{processName} for the full flow. Use impact() before editing.
-
-With epistemic "lower-bound", incoming can miss callers. Check boundaries and causes. Empty callers never prove safety. graph_integrity checks source sites at ingestion only. Legacy, collapsed or incomplete provenance can be "unverified". DISTINCT rows cannot prove distinct sites.
-- scopeExtractionFiles counts files missing scope edges. Run analyze --force and inspect warnings.
-- receiverTyping and competingBindings flag uncertain types and calls dropped for competing bindings. Cross-check by text.
-- overloadResolution counts unresolved sites by symbol/owner. Missing, invalid or capped receipts imply lower-bound even at zero.
-- externalBoundary can coexist with "exact". dispatchBoundary counts DI/interface symbols. Uncounted proxies may give zero with lower-bound.
-- undecidedSatisfaction flags interface/type pairs lacking IMPLEMENTS. Check dependencies.
-- callableValueReferences counts symbols holding a callable via USES without modeled invocation. Follow registrations and readers. Providers may miss callbacks. Synthesized dispatch excludes the whole symbol, hiding mixed registrations. Callbacks may escape even at zero. Failed probes also give zero with lower-bound.
-
-Re-analyze older indexes before trusting coverage.
+    description: `Find callers, callees and flows by uid or name. Check boundaries and graph_integrity. Lower bounds can miss callers, including callbacks. Run impact before edits.
 
 ${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" aggregates members. Append /<groupRepoPath> from group.yaml for one. service filters group members by case-sensitive path prefix. Nonmatching members return empty results.`,
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        name: { type: 'string', description: 'Symbol name (e.g., "validateUser", "AuthService")' },
+        name: { type: 'string', description: 'Symbol name.' },
         uid: {
           type: 'string',
-          description: 'Direct symbol UID from prior tool results (zero-ambiguity lookup)',
+          description: 'Exact symbol ID.',
         },
         response_sections: {
           type: 'array',
           items: { type: 'string', enum: [...CONTEXT_RESPONSE_SECTIONS] },
           minItems: 1,
           maxItems: CONTEXT_RESPONSE_SECTIONS.length,
-          description:
-            'Optional single-repo output view: select incoming, outgoing, processes, chain, routes, and/or typed_properties. The symbol and all warnings/completeness/staleness fields always remain. For callers only use ["incoming"] plus relationTypes:["CALLS"]. Omitted data is not evidence of absence; remove filters to expand. Does not change traversal or existing reference limits. Omit for existing full output. Not supported for @group routing.',
+          description: 'Single repo. Omitted sections may contain matches.',
         },
         relationTypes: {
           type: 'array',
@@ -339,22 +323,20 @@ ${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" aggregates members. Ap
           minItems: 1,
           maxItems: CONTEXT_RELATION_TYPES.length,
           description:
-            'Optional uppercase relationship categories to retain in the existing incoming/outgoing view, e.g. ["CALLS"] or ["CALLS", "USES"]. This filters the returned bounded reference window; it does not search for additional matches or filter chain. If response_sections is set, it must include incoming or outgoing. Omit for all existing categories. Single-repo MCP only, not @group routing.',
+            'Filter bounded incoming/outgoing rows in one repo. If selecting sections, include either.',
         },
-        file_path: { type: 'string', description: 'File path to disambiguate common names' },
+        file_path: { type: 'string', description: 'Disambiguate by path.' },
         file: {
           type: 'string',
-          description: 'Compatibility alias for file_path; values must agree when both are present',
+          description: 'Alias. Must match file_path.',
         },
         kind: {
           type: 'string',
-          description:
-            "Kind filter to disambiguate common names (e.g. 'Function', 'Class', 'Method', 'Interface', 'Constructor')",
+          description: 'Symbol kind, e.g. Method.',
         },
         include_content: {
           type: 'boolean',
-          description:
-            'Include source text retained for this symbol (default: false). The response reports contentAvailability; indexes built with content retention "none" explicitly report unavailable content.',
+          description: 'Include retained source.',
           default: false,
         },
         chain_depth: {
@@ -362,13 +344,12 @@ ${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" aggregates members. Ap
           minimum: 0,
           maximum: CONTEXT_CHAIN_MAX_DEPTH,
           default: 0,
-          description: `Optional: walk CALLS edges up to N hops (0-${CONTEXT_CHAIN_MAX_DEPTH}) and return the result as a \`chain\` field (downstream callees + upstream callers layered by depth). 0 = disabled (default). 1 = direct neighbours only. 2-${CONTEXT_CHAIN_MAX_DEPTH} = procedure→workflow→sub-workflow depth. Useful for revealing the full tRPC/RPC call chain in a single call instead of chaining context() invocations.`,
+          description: 'CALLS hops each way. Zero disables.',
         },
         maxTokens: {
           type: 'integer',
           minimum: 1,
-          description:
-            'Token budget including hints. Trims list items (see trimmedForBudget); errors if required fields cannot fit. Overrides GITNEXUS_MCP_DEFAULT_MAX_TOKENS.',
+          description: 'Response budget. Check trimmedForBudget.',
         },
         repo: {
           type: 'string',
@@ -475,22 +456,15 @@ Ambiguous symbol_name returns context()'s ranked candidates and totalCandidates 
   },
   {
     name: 'impact',
-    description: `Before editing, check upstream dependents by target_uid or target with file_path/kind. For hubs start with summaryOnly:true, then page byDepth with limit/offset per depth. d=1 is DIRECT — REVIEW FIRST (direct dependents upstream, direct dependencies downstream). Use context() for details. Higher depths show reach, not certain breakage. Check pagination, byDepthCounts, partial and truncated. With partial:true, empty row processes can reflect a cap. Check affected_processes.
+    description: `Before editing, check upstream dependents by target_uid or target with file_path/kind. d=1 is DIRECT — REVIEW FIRST (direct dependents upstream, direct dependencies downstream). For hubs request summaryOnly, then page byDepth. Check byDepthCounts, partial, truncated and affected_processes.
 
-Default callgraph follows CALLS/IMPORTS/EXTENDS/IMPLEMENTS. Add HAS_METHOD/HAS_PROPERTY for members and ACCESSES for field use. CALLS based only on a unique name (global-name-fallback) are excluded. staticGated:true marks compile-time unreachable edges. Its absence proves nothing. Routes are callgraph-only. Neither flag nor routes filter risk.
+Callgraph follows CALLS/IMPORTS/EXTENDS/IMPLEMENTS. Add ACCESSES for field use. Calls based solely on a global name match are excluded. staticGated marks compile-time unreachable edges. Neither this flag nor routes filter risk.
 
-Always warn on HIGH/CRITICAL risk. Upstream direct thresholds are 5 MEDIUM, 15 HIGH and 200 CRITICAL. Zero upstream callers means UNKNOWN. Read riskNote and corroborate by text search. Empty downstream results describe callees only.
-- riskSharedAxes compares direct reach and downstream totals. Never substitute it for \`risk\`.
-- File targets omit process/community axes. Graph-RAG expands Files. Check riskScale.{comparableAcrossKinds,unusedAxes} for skipped or failed axes, IMPACT_MAX_CHUNKS=0 or enrichment that sampled a subset of impacted symbols. With incomplete counts, known HIGH/CRITICAL warnings survive, otherwise risk is UNKNOWN.
+Always warn on HIGH/CRITICAL risk. Upstream direct thresholds are 5 MEDIUM, 15 HIGH and 200 CRITICAL. Zero upstream means UNKNOWN. Read riskNote and confirm by text. Downstream describes dependencies only. riskSharedAxes compares reach. Never substitute it for \`risk\`. File targets omit axes. Graph-RAG expands Files. Check riskScale for missing axes, IMPACT_MAX_CHUNKS=0 or enrichment that sampled a subset of impacted symbols. With incomplete counts, known HIGH/CRITICAL warnings survive, otherwise risk is UNKNOWN.
 
-Treat epistemic "lower-bound" counts as floors. Read boundaries and causes. Ambiguous results may omit these fields. graph_integrity checks source sites at ingestion only. "unverified" leaves distinctness uncertain.
-- Check scopeExtractionFiles and overloadResolution. Missing or capped overload receipts can imply lower-bound even at zero. Run analyze --force on outdated indexes.
-- Verify receiverTyping and competingBindings by text before deletion or rename. Use includeTests for test sites.
-- externalBoundary can coexist with "exact". dispatchBoundary counts DI/interface symbols and can miss proxies. For undecidedSatisfaction check dependencies.
-- callableValueReferences counts symbols registering callables via USES without modeled invocation. Follow registrations and readers. Zero can hide callbacks, mixed dispatch or failed probes.
+Treat lower-bound counts as floors. Check boundaries, causes and graph_integrity. Even exact results may have external boundaries. Verify uncertain bindings and overloads by text. Follow callable registrations and readers. Even zero can miss callbacks or proxies.
 
-mode:"pdg" needs analyze --pdg. Use a 1-based line for a statement-anchored slice or omit for the whole symbol. relationTypes/minConfidence filter inter-symbol reach. Version 3 returns risk:"UNKNOWN" and resolved target metadata. Read affectedStatements, interproceduralByDepth/pdgInterprocedural, byDepth and diagnostics. Degraded or missing layers require remediation even with empty results. truncatedByReasons lists all bounds, truncatedBy one.
-For pdgEvidence.ascent, first check callSummaryLayerPresent. If false re-analyze --pdg before interpreting returnFlowFound. referencesScanned counts distinct callees. Check examinedComplete, undecodableSummaryCount and incompleteReasons for truncated traversal or missing/capped callee IDs.
+For mode:"pdg", pass line for a statement-anchored slice. Read target metadata, affectedStatements, interproceduralByDepth and diagnostics. Check truncatedByReasons for all bounds and truncatedBy for one. Degraded layers require reanalysis. Check pdgEvidence.ascent.callSummaryLayerPresent and examinedComplete before interpreting returnFlowFound.
 
 ${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" starts at the first lexicographic group.yaml member. Append /<memberPath> to choose one. service filters paths case-sensitively. Up to 50 strongest crossings follow the local walk. fanout_status:"not_attempted" marks a boundary without a far symbol. Empty results there prove nothing. Group calls exclude mode:"pdg" and may omit epistemic fields. riskSharedAxes includes the cross-repo crossing overlay. Check top-level risk and truncatedRepos. With riskEpistemic:"lower-bound", risk is a floor. truncated:true does NOT always mean fan-out ran out. Check truncationReason even at zero crossings.
 - 'timeout'/'partial' — retry or raise timeoutMs.
@@ -503,27 +477,26 @@ ${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" starts at the first le
         target: { type: 'string', description: 'Name of function, class, or file to analyze' },
         name: {
           type: 'string',
-          description: 'Compatibility alias for target; all supplied target aliases must agree',
+          description: 'Alias for target. Values must agree.',
         },
         symbol: {
           type: 'string',
-          description: 'Compatibility alias for target; all supplied target aliases must agree',
+          description: 'Alias for target. Values must agree.',
         },
         target_uid: {
           type: 'string',
-          description:
-            'Direct symbol UID from prior tool results (zero-ambiguity lookup, skips target resolution)',
+          description: 'Exact symbol ID from prior results.',
         },
         direction: {
           type: 'string',
-          description: 'upstream (what depends on this) or downstream (what this depends on)',
+          description: 'upstream for dependents, downstream for dependencies.',
         },
         mode: {
           type: 'string',
           enum: ['callgraph', 'pdg'],
           default: 'callgraph',
           description:
-            "Blast-radius engine. 'callgraph' (default) = inter-procedural symbol→symbol traversal (established comparator). 'pdg' = unified PDG-facing impact: intra-procedural statement-level affectedStatements from the persisted control/data dependence layer plus inter-procedural symbols in interproceduralByDepth/pdgInterprocedural and the compatibility byDepth bucket; requires `gitnexus analyze --pdg`. PDG symbol reach is labeled as a PDG evidence bridge, not pure statement-level dependence, and successful PDG results are UNKNOWN-risk. PDG is incompatible with crossDepth and @group targets; relationTypes/minConfidence filter the inter-symbol reach.",
+            'callgraph walks symbols. pdg needs analyze --pdg for intra-procedural affectedStatements plus inter-procedural symbol evidence. PDG results are UNKNOWN-risk. Omit crossDepth and use one repository.',
         },
         line: {
           type: 'integer',
@@ -534,35 +507,32 @@ ${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" starts at the first le
           // statement anchor" and is tolerated on the callgraph path.
           minimum: 0,
           description:
-            "1-based source line — PDG statement anchor (mode:'pdg'). Seeds affectedStatements on the statement at this line; inter-procedural symbols are still returned in interproceduralByDepth/pdgInterprocedural and the compatibility byDepth bucket. Omit line for whole-symbol pdg (whole-symbol reach + diagnostics); a positive line anchors a statement slice. Literal 0 is tolerated only as an omitted-line compatibility sentinel on the callgraph path and is rejected for mode:'pdg'.",
+            '1-based PDG statement anchor. Omit line for whole-symbol pdg. Literal 0 is tolerated only as an omitted line on the callgraph path.',
         },
         file_path: {
           type: 'string',
-          description: 'File path hint to disambiguate common names',
+          description: 'Disambiguate by path.',
         },
         kind: {
           type: 'string',
-          description:
-            "Kind filter to disambiguate common names (e.g. 'Function', 'Class', 'Method', 'Interface', 'Constructor')",
+          description: 'Disambiguate by kind, e.g. Method.',
         },
         maxDepth: {
           type: 'number',
-          description: 'Max relationship depth (default: 3, server clamps to 1–32)',
+          description: 'Relationship hops.',
           default: 3,
           minimum: 1,
           maximum: IMPACT_MAX_DEPTH,
         },
         depth: {
           type: 'number',
-          description:
-            'Compatibility alias for maxDepth (CLI --depth). Values must agree when both are present. Literal 0 is an omitted-value compatibility sentinel.',
+          description: 'Alias for maxDepth. Values must agree. Zero means omitted.',
           minimum: 0,
           maximum: IMPACT_MAX_DEPTH,
         },
         crossDepth: {
           type: 'number',
-          description:
-            'Cross-repository hop depth via contract bridge (default: 1; values above server maximum are clamped)',
+          description: 'Maximum contract hops between repositories.',
           default: 1,
           minimum: 1,
           maximum: 32,
@@ -573,11 +543,10 @@ ${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" starts at the first le
           description:
             'Filter: CALLS, IMPORTS, EXTENDS, IMPLEMENTS, HAS_METHOD, HAS_PROPERTY, METHOD_OVERRIDES, METHOD_IMPLEMENTS, ACCESSES (default: usage-based, ACCESSES excluded by default). DI edges require INJECTS; Spring proxy/advice edges require ADVISED_BY.',
         },
-        includeTests: { type: 'boolean', description: 'Include test files (default: false)' },
+        includeTests: { type: 'boolean', description: 'Include test files.' },
         minConfidence: {
           type: 'number',
-          description:
-            'Minimum edge confidence 0–1 (default: 0 when omitted; server clamps to 0–1)',
+          description: 'Minimum edge confidence.',
           default: 0,
           minimum: 0,
           maximum: 1,
@@ -600,40 +569,38 @@ ${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" starts at the first le
         limit: {
           type: 'integer',
           description:
-            'Max symbols per depth level in byDepth (default: 30; byDepthCounts stays full, page with offset). Symbols list ≤3 processes plus processCount. Single-repo callgraph only.',
+            'Single-repo callgraph page size per depth. byDepthCounts ignores pagination.',
           default: 30,
           minimum: 1,
           maximum: 10000,
         },
         offset: {
           type: 'integer',
-          description:
-            'Skip this many symbols per depth level before applying limit. Single-repo only; ignored in group mode (@groupName). Use with limit for pagination.',
+          description: 'Single repo. Skip this many symbols per depth.',
           default: 0,
           minimum: 0,
         },
         summaryOnly: {
           type: 'boolean',
           description:
-            'When true, returns target, summary, risk, byDepthCounts, affected_processes, and affected_modules — omits byDepth. Single-repo only; ignored in group mode (@groupName). Use for hub symbols to get actionable signal without output explosion.',
+            'Single repo. Omit byDepth rows while keeping risk, counts, affected processes and modules.',
           default: false,
         },
         maxTokens: {
           type: 'integer',
           minimum: 1,
           description:
-            'Token budget including hints. Trims callgraph symbols; PDG/group and required content must fit or error. Overrides GITNEXUS_MCP_DEFAULT_MAX_TOKENS.',
+            'Response budget including hints. Only callgraph rows can be trimmed. Required fields must fit.',
         },
         timeoutMs: {
           type: 'number',
-          description:
-            'Wall-clock budget in milliseconds for the Phase-1 local impact leg (default 30000)',
+          description: 'Time budget for local traversal in milliseconds. Default 30000.',
           minimum: 1,
           maximum: 3600000,
         },
         timeout: {
           type: 'number',
-          description: 'Alias of timeoutMs (milliseconds) when timeoutMs is omitted',
+          description: 'Alias used when timeoutMs is omitted.',
           minimum: 1,
           maximum: 3600000,
         },
