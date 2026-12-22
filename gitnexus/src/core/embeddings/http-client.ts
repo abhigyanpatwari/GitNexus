@@ -11,6 +11,7 @@
  * via `AbortSignal.timeout` on the underlying fetch.
  */
 
+import { inspect } from 'node:util';
 import { chunk } from '../../lib/utils.js';
 import { parseTruthyEnv } from '../ingestion/utils/env.js';
 import {
@@ -68,13 +69,11 @@ export function formatAdmissionErrorMessage(error: unknown): string {
     return error;
   }
   try {
-    const stringified = JSON.stringify(error);
-    return stringified ?? String(error);
+    return JSON.stringify(error) ?? inspect(error);
   } catch {
-    // JSON.stringify can throw for BigInt-containing values or circular references.
-    // Fall back to a safe string representation so the caller receives an
-    // EmbeddingAdmissionError rather than a raw serialization exception.
-    return String(error);
+    // JSON.stringify throws for BigInt values and circular references. The caller
+    // must still receive an EmbeddingAdmissionError, not a serialization error.
+    return inspect(error);
   }
 }
 

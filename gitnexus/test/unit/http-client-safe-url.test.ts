@@ -38,23 +38,26 @@ describe('formatAdmissionErrorMessage', () => {
     expect(formatAdmissionErrorMessage('direct string')).toBe('direct string');
   });
 
-  it('falls back to String() for circular objects without throwing', () => {
-    const obj = {};
+  it('describes circular objects without throwing', () => {
+    const obj: Record<string, unknown> = {};
     obj.self = obj; // circular reference
-    const result = formatAdmissionErrorMessage(obj);
-    expect(typeof result).toBe('string');
+    expect(formatAdmissionErrorMessage(obj)).toContain('[Circular');
   });
 
-  it('falls back to String() for BigInt values', () => {
+  it('describes BigInt values', () => {
     const bigintVal = BigInt(42);
     const result = formatAdmissionErrorMessage(bigintVal);
     expect(typeof result).toBe('string');
-    expect(result).toBe('42');
+    expect(result).toBe('42n');
   });
 
-  it('falls back to String() for plain objects', () => {
-    const result = formatAdmissionErrorMessage({a: 1, b: 2});
+  it('serializes plain objects', () => {
+    const result = formatAdmissionErrorMessage({ a: 1, b: 2 });
     expect(typeof result).toBe('string');
     expect(result).toBe('{"a":1,"b":2}');
+  });
+
+  it('describes a missing rejection reason', () => {
+    expect(formatAdmissionErrorMessage(undefined)).toBe('undefined');
   });
 });

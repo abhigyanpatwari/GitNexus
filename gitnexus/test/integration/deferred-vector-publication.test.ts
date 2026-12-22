@@ -20,6 +20,7 @@ import {
   writeEmbeddingJobRecord,
 } from '../../src/storage/embedding-job.js';
 import { deferredSnapshotPath } from '../../src/storage/deferred-embedding-snapshot.js';
+import { embeddingsSyncCommand } from '../../src/cli/embeddings-sync.js';
 
 function barrier() {
   let resolve!: () => void;
@@ -43,6 +44,7 @@ async function fixture(
     url: string;
     cli: ReturnType<typeof command>;
     analyze: (...args: string[]) => Promise<unknown>;
+    sync: (options?: Parameters<typeof embeddingsSyncCommand>[1]) => Promise<void>;
     reachedProvider: Promise<void>;
     release: () => void;
     inputs: string[];
@@ -91,7 +93,18 @@ async function fixture(
   const addr = provider.address();
   if (!addr || typeof addr === 'string') throw new Error('Missing provider port');
   const url = `http://127.0.0.1:${addr.port}/v1`;
-  const cli = command(repo, path.join(root, 'home'), url, providerEnv);
+  const home = path.join(root, 'home');
+  const cli = command(repo, home, url, providerEnv);
+  // Run the same command in this process, so its publication path is measured.
+  const sync = async (options?: Parameters<typeof embeddingsSyncCommand>[1]) => {
+    for (const [name, value] of Object.entries(commandEnv(home, url, providerEnv)))
+      vi.stubEnv(name, value);
+    try {
+      await embeddingsSyncCommand(repo, options);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  };
   const analyze = (...args: string[]) =>
     cli(
       'analyze',
@@ -121,6 +134,7 @@ async function fixture(
       url,
       cli,
       analyze,
+      sync,
       reachedProvider: reachedProvider.promise,
       release: releaseA.resolve,
       failAfter: (n) => {
@@ -133,6 +147,21 @@ async function fixture(
     await new Promise<void>((done) => provider.close(() => done()));
     await fs.rm(root, { recursive: true, force: true });
   }
+}
+
+function commandEnv(home: string, url: string, providerEnv: NodeJS.ProcessEnv) {
+  return {
+    GITNEXUS_HOME: home,
+    GITNEXUS_MEMORY: '',
+    GITNEXUS_SHARED_STORE: 'off',
+    GITNEXUS_INDEX_LOCK_TIMEOUT_MS: '5000',
+    GITNEXUS_EMBEDDING_URL: url,
+    GITNEXUS_EMBEDDING_MODEL: 'race',
+    GITNEXUS_EMBEDDING_DIMS: '4',
+    GITNEXUS_EMBEDDING_MAX_ATTEMPTS: '1',
+    GITNEXUS_EMBEDDING_SUB_BATCH_SIZE: '8',
+    ...providerEnv,
+  };
 }
 
 function command(
@@ -151,16 +180,7 @@ function command(
         timeout: 45000,
         env: {
           ...process.env,
-          GITNEXUS_HOME: home,
-          GITNEXUS_MEMORY: '',
-          GITNEXUS_SHARED_STORE: 'off',
-          GITNEXUS_INDEX_LOCK_TIMEOUT_MS: '5000',
-          GITNEXUS_EMBEDDING_URL: url,
-          GITNEXUS_EMBEDDING_MODEL: 'race',
-          GITNEXUS_EMBEDDING_DIMS: '4',
-          GITNEXUS_EMBEDDING_MAX_ATTEMPTS: '1',
-          GITNEXUS_EMBEDDING_SUB_BATCH_SIZE: '8',
-          ...providerEnv,
+          ...commandEnv(home, url, providerEnv),
         },
       },
     );
@@ -404,7 +424,7 @@ it.each(['failed', 'superseded'])(
   'reuses paid groups after a %s deferred worker across a graph rebuild',
   async (state) => {
     await fixture(
-      async ({ repo, slot, cli, analyze, failAfter, reachedProvider, release, inputs }) => {
+      async ({ repo, slot, cli, sync, analyze, failAfter, reachedProvider, release, inputs }) => {
         const functions = Array.from(
           { length: 130 },
           (_, i) => `export function amount${i}() { return ${i}; }`,
@@ -449,7 +469,7 @@ it.each(['failed', 'superseded'])(
         );
         const sent = inputs.length;
         const paid = new Set(inputs.slice(0, 64));
-        await cli('embeddings', 'sync', repo);
+        await sync();
         expect(inputs.slice(sent).filter((input) => paid.has(input))).toEqual([]);
         const total = state === 'failed' ? 131 : 130;
         expect(new Set(inputs).size).toBe(total);
@@ -792,7 +812,7 @@ it('rejects a changed target model at publication and can retry the sealed gener
 it.each(['space', 'job'])(
   'adopts completed groups from an interrupted pre-snapshot job with a %s receipt',
   async (receipt) => {
-    await fixture(async ({ repo, slot, cli, analyze, failAfter, release, inputs }) => {
+    await fixture(async ({ repo, slot, cli, sync, analyze, failAfter, release, inputs }) => {
       const content = Array.from(
         { length: 130 },
         (_, i) => `export function amount${i}() { return ${i}; }`,
@@ -825,7 +845,7 @@ it.each(['space', 'job'])(
             : job,
       });
       failAfter(Infinity);
-      await cli('embeddings', 'sync', repo, '--generation', generation);
+      await sync({ generation });
       expect(inputs).toHaveLength(130);
       expect(new Set(inputs).size).toBe(130);
       expect((await loadMeta(slot))?.vectorGeneration?.graphGeneration).toBe(generation);
@@ -1373,7 +1393,7 @@ it.each(['primary', 'branch'])(
 
 it('shares a clean primary graph immediately after deferred embeddings finish', async () => {
   await fixture(
-    async ({ repo, cli, analyze, release }) => {
+    async ({ repo, cli, sync, analyze, release }) => {
       execFileSync(
         'git',
         ['worktree', 'add', '--detach', path.join(path.dirname(repo), 'sibling'), 'HEAD'],
@@ -1387,7 +1407,7 @@ it('shares a clean primary graph immediately after deferred embeddings finish', 
       expect(path.isAbsolute(pending.graphPath)).toBe(false);
 
       release();
-      await cli('embeddings', 'sync', repo, '--generation', pending.graphGeneration.id);
+      await sync({ generation: pending.graphGeneration.id });
       const ready = await publishedGraph(slot);
       expect(ready.graphGeneration.id).toBe(pending.graphGeneration.id);
       expect(ready.embeddingDeferred).toBeUndefined();

@@ -226,7 +226,7 @@ export async function hasActiveDeferredWorker(slot: string): Promise<boolean> {
 }
 
 /** Remove orphan .tmp-embedding-snapshot.* directories that have no
-  * corresponding published snapshot. Safe to call during analyze/maintenance. */
+ * corresponding published snapshot. Safe to call during analyze/maintenance. */
 export async function cleanupOrphanTmpSnapshots(slot: string): Promise<void> {
   const entries = await fs.readdir(slot, { withFileTypes: true });
   for (const entry of entries) {
