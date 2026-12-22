@@ -89,7 +89,9 @@ export async function runFixtureClones(
   const version = (
     await execute(process.execPath, [executable, '--version'], { maxBuffer: 1_000_000 })
   ).stdout.trim();
-  return scanFixtureClones(sources, root, [root], outDir, executable, version);
+  const recheck: [string, string][] = [];
+  const run = await scanFixtureClones(sources, root, [root], outDir, executable, version, recheck);
+  return verifyFixtureClonePairs(sources, run, recheck, path.join(outDir, 'rechecked'), executable);
 }
 
 async function scanFixtureClones(
@@ -99,6 +101,7 @@ async function scanFixtureClones(
   outDir: string,
   executable: string,
   version: string,
+  recheck?: [string, string][],
 ): Promise<CloneRun> {
   mkdirSync(outDir, { recursive: true });
   const config = path.join(outDir, 'jscpd-config.json');
@@ -151,14 +154,9 @@ async function scanFixtureClones(
     const [source, ...parts] = relative.split('/');
     const file = parts.join('/');
     const content = sources[source]?.find(([name]) => name === file)?.[1];
-    if (
-      content === undefined ||
-      !Number.isInteger(item.startLoc?.position) ||
-      !Number.isInteger(item.endLoc?.position) ||
-      item.startLoc.position < 0 ||
-      item.endLoc.position < item.startLoc.position ||
-      item.endLoc.position > Buffer.byteLength(content)
-    )
+    const size = content === undefined ? -1 : Buffer.byteLength(content);
+    const inBounds = (offset: number) => Number.isInteger(offset) && offset >= 0 && offset <= size;
+    if (!inBounds(item.startLoc?.position) || !inBounds(item.endLoc?.position))
       throw new Error('invalid jscpd source span');
     return {
       source,
@@ -169,24 +167,35 @@ async function scanFixtureClones(
       endLine: item.end,
     };
   };
-  const clones = report.duplicates
-    .map((value): FixtureClone => {
-      const item = value as {
-        firstFile: unknown;
-        secondFile: unknown;
-        kind: string;
-        similarity?: number;
-        tokens: number;
-      };
-      return {
-        a: span(item.firstFile),
-        b: span(item.secondFile),
+  const clones: FixtureClone[] = [];
+  for (const value of report.duplicates) {
+    const item = value as {
+      firstFile: unknown;
+      secondFile: unknown;
+      kind: string;
+      method?: string;
+      similarity?: number;
+      tokens: number;
+    };
+    const a = span(item.firstFile);
+    const b = span(item.secondFile);
+    if (a.end < a.start || b.end < b.start) {
+      // jscpd can join gaps in reverse order in a large corpus. Only a fresh two-input
+      // scan can supply evidence for this pair. A reversed span there still fails.
+      if (!recheck || item.kind !== 'similar' || item.method !== 'gap' || a.source === b.source)
+        throw new Error('invalid jscpd source span');
+      recheck.push([a.source, b.source]);
+      continue;
+    }
+    if (a.source !== b.source)
+      clones.push({
+        a,
+        b,
         kind: item.kind,
         similarity: Math.max(0, Math.min(1, item.similarity ?? 1)),
         tokens: item.tokens,
-      };
-    })
-    .filter((clone) => clone.a.source !== clone.b.source);
+      });
+  }
   clones.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
   return {
     tool: 'jscpd',
@@ -247,7 +256,11 @@ export async function verifyFixtureClonePairs(
       }
     }),
   );
-  return { ...run, verifiedPairs: unique.length, clones: run.clones.concat(...found) };
+  return {
+    ...run,
+    verifiedPairs: (run.verifiedPairs ?? 0) + unique.length,
+    clones: run.clones.concat(...found),
+  };
 }
 
 /** Retrieve candidates from overlapping representative spans, without claiming a match. */
