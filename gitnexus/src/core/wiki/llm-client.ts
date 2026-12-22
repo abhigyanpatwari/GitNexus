@@ -564,15 +564,22 @@ export async function callLLM(
   if (choice?.finish_reason === 'length') {
     throw truncatedResponseError(config.maxTokens, chatCompletionsStream.truncationReason);
   }
-  if (!choice?.message?.content) {
+  const content = stripLeadingThinkBlock(choice?.message?.content ?? '');
+  if (!content) {
     throw new Error('LLM returned empty response');
   }
 
   return {
-    content: choice.message.content,
+    content,
     promptTokens: json.usage?.prompt_tokens,
     completionTokens: json.usage?.completion_tokens,
   };
+}
+
+// Some OpenAI-compatible servers return a reasoning model's thinking inline,
+// ahead of the answer. Only a leading block is removed: a page may quote the tag.
+function stripLeadingThinkBlock(content: string): string {
+  return content.replace(/^\s*<think>[\s\S]*?<\/think>\s*/, '');
 }
 
 interface LLMRequest {
@@ -959,9 +966,10 @@ async function readSSEStream(
     throw new Error(`LLM stream ended before ${protocol.completionEvent} and is incomplete.`);
   }
 
-  if (!content) {
+  const answer = stripLeadingThinkBlock(content);
+  if (!answer) {
     throw new Error('LLM returned empty streaming response');
   }
 
-  return { content };
+  return { content: answer };
 }
