@@ -735,8 +735,8 @@
   },
   "inline/awaited-call-results": {
     "driver": "inline-awaited-call-results.py",
-    "sites": 64,
-    "edges": 64,
+    "sites": 66,
+    "edges": 66,
     "negativeSites": [
       {
         "file": "app.py",

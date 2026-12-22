@@ -33,6 +33,52 @@ function interpretedBindings(source: string): Array<{
 
 describe('Python constructor field type bindings', () => {
   it.each([
+    ['an optional parameter with a fallback', 'service: Optional[Service] = None', 'service'],
+    ['a quoted annotation', 'service: "Service"', 'service'],
+  ])('reads %s and a construction as one type', (_, parameter, name) => {
+    const source = `
+class Facade:
+    def __init__(self, ${parameter}):
+        self.service = ${name}
+        if ${name} is None:
+            self.service = Service()
+`;
+    expect(interpretedBindings(source)).toMatchObject([{ rawTypeName: 'Service' }]);
+  });
+
+  it.each([
+    ['self.first = self.second = None', ['first', 'second']],
+    ['self.first, self.second = None, None', ['first', 'second']],
+    ['self.first, self.second = Other(), None', ['second']],
+    ['self.first, self.second = pair', []],
+    ['self.first, *self.second = None, None', []],
+  ])('follows each value of `%s`', (reset, kept) => {
+    const source = `
+class Facade:
+    def __init__(self):
+        self.first = Service()
+        self.second = Service()
+    def reset(self, pair):
+        ${reset}
+`;
+    expect(interpretedBindings(source).map(({ boundName }) => boundName)).toEqual(kept);
+  });
+
+  it.each([
+    ['self.service = deepcopy(service)', 'Service'],
+    ['with lock: self.service = service.clone()', 'Service'],
+    ['self.service = Other()', 'Other'],
+  ])('after the parameter write, `%s` leaves %s', (later, rawTypeName) => {
+    const source = `
+class Facade:
+    def __init__(self, service: Service):
+        self.service = service
+        ${later}
+`;
+    expect(interpretedBindings(source)).toMatchObject([{ rawTypeName }]);
+  });
+
+  it.each([
     ['the same annotation', 'service: Service', ['service']],
     ['another annotation', 'service: Other', []],
     ['no annotation', 'service', []],

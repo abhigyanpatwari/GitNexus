@@ -14,6 +14,7 @@ async def main():
     await app.nullable_or()
     await app.looped()
     await app.rebound_parameter(Repo())
+    await app.rebound_in_loop(Repo())
     await app.rebound_local()
     await app.mapping_keys()
     await app.reversed_mapping_keys()

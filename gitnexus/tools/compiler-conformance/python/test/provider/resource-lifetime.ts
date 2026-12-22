@@ -779,6 +779,13 @@ describe('cleanup replacement the syntax cannot place', () => {
         'CONTAINS',
       ],
       [
+        'an attribute of type(item), which the grammar reads as a type alias',
+        'plugin.py',
+        `${yielded}type(item).close = print\n`,
+        'CONTAINS',
+      ],
+      ['a type alias', 'plugin.py', 'type Close = int\n', 'OWNS_RESOURCE'],
+      [
         'a splatted setattr',
         'plugin.py',
         'from resource import Resource\nargs = (Resource, "close", lambda self: None)\nsetattr(*args)\n',

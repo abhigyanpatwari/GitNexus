@@ -423,6 +423,12 @@ async def iterate_mixed_tuple():
     for item in await mixed_tuple():
         if isinstance(item, list):
             return item.copy()
+
+
+async def rebound_in_loop(user: Repo):
+    for _ in (0,):
+        user.save()
+        user = await load_user()
 `,
   });
 
@@ -436,6 +442,7 @@ async def iterate_mixed_tuple():
     ['nullable_or', 'save', ['User']],
     ['looped', 'save', ['User']],
     ['rebound_parameter', 'save', ['User']],
+    ['rebound_in_loop', 'save', ['Repo']],
     ['rebound_local', 'save', ['Repo', 'User']],
     ['mapping_keys', 'save', ['Repo']],
     ['reversed_mapping_keys', 'save', ['User']],

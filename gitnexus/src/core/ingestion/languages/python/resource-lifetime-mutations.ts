@@ -144,6 +144,12 @@ function recordAttributeWrite(node: SyntaxNode, record: RecordWrite) {
     record(node.childForFieldName('object'), member);
 }
 
+/** The grammar reads `type(x).close = f` as a type alias, which never names an attribute. */
+function recordTypeAttributeWrite(node: SyntaxNode, record: RecordWrite) {
+  const target = node.childForFieldName('left')?.firstNamedChild;
+  if (target?.type === 'attribute') record(null, target.childForFieldName('attribute')?.text);
+}
+
 function unparenthesized(node: SyntaxNode | null | undefined): SyntaxNode | undefined {
   while (node?.type === 'parenthesized_expression' && !node.hasError) {
     node = node.namedChildren.find((child) => child.type !== 'comment');
@@ -338,8 +344,14 @@ export function pythonCleanupWrites(root: SyntaxNode): CleanupWrites | undefined
     if (method === '*' || method === 'close' || method === 'aclose')
       writes.push({ method, receiver: value(receiver, nextNames), ...(callee && { callee }) });
   };
-  for (const node of root.descendantsOfType(['attribute', 'call', 'subscript'])) {
+  for (const node of root.descendantsOfType([
+    'attribute',
+    'call',
+    'subscript',
+    'type_alias_statement',
+  ])) {
     if (node.type === 'attribute') recordAttributeWrite(node, record);
+    else if (node.type === 'type_alias_statement') recordTypeAttributeWrite(node, record);
     else if (node.type === 'subscript') recordDictionaryWrite(node, record);
     else {
       recordDictionaryMethod(node, record);

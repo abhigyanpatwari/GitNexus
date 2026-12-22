@@ -65,6 +65,55 @@ describe('chained call of a call result with a variable argument (#4739)', () =>
     expect(callees()).not.toContain('v');
   });
 
+  it.each([
+    {
+      language: 'C++',
+      extension: 'cpp',
+      source: `#include <functional>
+#include <utility>
+int target(int x) { return x; }
+template<class F> int forwarded(F&& f) { return std::forward<F>(f)(2); }
+int cast() { auto g = target; return static_cast<int (*)(int)>(g)(2); }
+int moved() { auto g = target; return std::move(g)(2); }
+int caller() { return forwarded(target); }
+`,
+      callers: ['forwarded', 'cast', 'moved'],
+    },
+    {
+      language: 'C#',
+      extension: 'cs',
+      source: `using System;
+class P {
+  static int target(int x) => x;
+  static int wrapped(Func<int, int> f) => new Func<int, int>(f)(6);
+  static int caller() => wrapped(target);
+}
+`,
+      callers: ['wrapped'],
+    },
+    {
+      language: 'Python',
+      extension: 'py',
+      source: `import functools
+def target(x): return x
+def bound(fn): return functools.partial(fn, 1)()
+def caller(): return bound(target)
+`,
+      callers: ['bound'],
+    },
+  ])(
+    'follows a $language wrapper that hands its callable back',
+    async ({ extension, source, callers }) => {
+      const result = await runSource(extension, source);
+      for (const caller of callers) {
+        expect(callsFrom(result, caller)).toContainEqual(
+          expect.objectContaining({ target: 'target' }),
+        );
+      }
+    },
+    60_000,
+  );
+
   it('keeps an indirect invoke through a Python callback parameter', () => {
     expect(
       invokeCallees(

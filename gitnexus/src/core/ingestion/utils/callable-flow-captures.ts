@@ -148,6 +148,8 @@ export interface CallableFlowCaptureOptions {
    */
   readonly bareNamesAreCalls?: boolean;
   readonly callSiteNode?: (node: SyntaxNode) => SyntaxNode | undefined;
+  /** A call or construction whose result is the callable it was given, such as a cast. */
+  readonly returnsItsCallable?: (node: SyntaxNode) => boolean;
   /** Emit a canonical call ReferenceSite when the provider query omits variable calls. */
   readonly emitCanonicalInvokeReference?: boolean;
   readonly extractCallableReference?: (node: SyntaxNode) =>
@@ -1073,7 +1075,7 @@ function emitCallFacts(
   const calleeIsValueBinding =
     callee !== undefined &&
     isVisibleValueBinding(call, callee.name, valueBindings, options) &&
-    !isValueProducingExpression(coreOperandNode(calleeNode, options));
+    !producesOtherValue(coreOperandNode(calleeNode, options), options);
   // A direct callee NAME exists only when the call spells its callee as a
   // designator (`f(x)`, `ns.f(x)`). A receiver-less member (Zig's decl
   // literal `.init(x)`, whose receiver is an inferred type) or a computed
@@ -1496,6 +1498,11 @@ function coreOperandNode(input: SyntaxNode, options: CallableFlowCaptureOptions)
     node = wrapped;
   }
   return node;
+}
+
+/** A result that is not its own argument handed back, as a provider's cast or forward is. */
+function producesOtherValue(node: SyntaxNode, options: CallableFlowCaptureOptions): boolean {
+  return isValueProducingExpression(node) && options.returnsItsCallable?.(node) !== true;
 }
 
 /** Call/new/composite nodes yield a value; their inner identifier is not a callee cell. */

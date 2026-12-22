@@ -88,6 +88,8 @@ const PYTHON_CALLABLE_CAPTURE_OPTIONS = {
   assignmentNodeTypes: new Set(['assignment', 'named_expression']),
   identifierNodeTypes: new Set(['identifier']),
   functionScopedValueBindings: true,
+  returnsItsCallable: (node: SyntaxNode) =>
+    /^(?:functools\.)?partial$/.test(node.childForFieldName('function')?.text ?? ''),
   // `a if c else b` is a FIELDLESS `conditional_expression` (positional
   // value, condition, value), so the shared condition/consequence/alternative
   // rule never sees its branches and only the last operand flowed (#3354).
@@ -569,6 +571,7 @@ function pythonTryContinuation(
 function pythonJumpContinuation(
   split: BranchArm,
   resume: ReturnType<typeof pythonResume>,
+  awaited: boolean,
 ): boolean {
   // A jump took the rebinding past this join. A `try` body's handlers and
   // `finally` still follow it: something before the jump can raise.
@@ -579,8 +582,10 @@ function pythonJumpContinuation(
     return true;
   }
   // The loop runs its body again with this value: the body before the
-  // rebinding (and a `while` condition) reads either value.
-  if (split.loopsFrom !== undefined) resume(split.loopsFrom, false, split.arm);
+  // rebinding (and a `while` condition) reads either value. The first pass
+  // still reads the parameter, and `page = await page.next()` rarely changes
+  // its class, so an awaited rebinding keeps the parameter's type there.
+  if (split.loopsFrom !== undefined && !awaited) resume(split.loopsFrom, false, split.arm);
   return false;
 }
 
@@ -589,12 +594,13 @@ function pythonBranchContinuations(
   declaration: SyntaxNode,
   settles: (arm: BranchArm) => boolean,
   resume: ReturnType<typeof pythonResume>,
+  awaited: boolean,
 ): void {
   // Whether the value reaching the current join is still this declaration's.
   let typed = true;
   for (const [index, split] of splits.entries()) {
     const outer = splits[index + 1]?.arm;
-    if (pythonJumpContinuation(split, resume)) continue;
+    if (pythonJumpContinuation(split, resume, awaited)) continue;
     // A jump landed here: from now on the name is one of several values.
     if (split.landed) typed = false;
     const body = split.tryBody;
@@ -628,7 +634,8 @@ function pythonBranchContinuations(
  * A `try` body's handlers and `finally` read the name untyped; its `else`,
  * and the code past the `try` when no handler finishes normally, keep the
  * type. A loop body that runs again with the rebinding's value reads the
- * name untyped from where each iteration starts (`loopsFrom`).
+ * name untyped from where each iteration starts (`loopsFrom`), except when
+ * the rebinding is awaited.
  */
 function confineBranchRebindings(
   matches: readonly CaptureMatch[],
@@ -666,7 +673,8 @@ function confineBranchRebindings(
       '@type-binding.extent': nodeToCapture('@type-binding.extent', splits[0].arm),
     });
     const resume = pythonResume(match, out);
-    pythonBranchContinuations(splits, declaration, settles, resume);
+    const awaited = match['@_awaited-call'] !== undefined;
+    pythonBranchContinuations(splits, declaration, settles, resume, awaited);
   }
   return out;
 }
