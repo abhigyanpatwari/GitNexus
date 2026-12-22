@@ -60,7 +60,7 @@ class EmbeddingAdmissionError extends DOMException {
 }
 
 /** Extract error message formatting for embedding admission errors. */
-function formatAdmissionErrorMessage(error: unknown): string {
+export function formatAdmissionErrorMessage(error: unknown): string {
   if (error instanceof Error) {
     return error.message;
   }

@@ -93,3 +93,35 @@ it('keeps the pending snapshot when another job has no ownership receipt', async
   await reclaimAnalysisArtifacts(slot, meta, undefined, undefined, true);
   await expect(fs.stat(snapshot)).rejects.toMatchObject({ code: 'ENOENT' });
 });
+
+it('cleans up orphan .tmp-embedding-snapshot directories', async () => {
+  const slot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'gn-orphan-')));
+  const generation = 'a'.repeat(32);
+  
+  // Create an orphan .tmp-embedding-snapshot directory (simulate crash before rename)
+  const stagingId = 'b'.repeat(32); // different generation so it won't match
+  const orphanTmpDir = path.join(slot, '.tmp-embedding-snapshot.' + stagingId);
+  await fs.mkdir(orphanTmpDir, { recursive: true });
+  await fs.writeFile(path.join(orphanTmpDir, 'somefile.txt'), 'orphan content');
+  
+  // Create a real published snapshot with a different generation
+  const realSnapshot = deferredSnapshotPath(slot, generation);
+  await fs.mkdir(realSnapshot, { recursive: true });
+  await fs.writeFile(path.join(realSnapshot, 'source'), 'real source');
+  
+  // Now test cleanupOrphanTmpSnapshots
+  await import('../../src/storage/deferred-embedding-snapshot.js');
+  const { cleanupOrphanTmpSnapshots } = await import('../../src/storage/deferred-embedding-snapshot.js');
+  
+  await cleanupOrphanTmpSnapshots(slot);
+  
+  // The orphan .tmp- directory should be removed
+  const remains = await fs.access(orphanTmpDir).then(() => true).catch(() => false);
+  expect(remains).toBe(false);
+  
+  // The real published snapshot should still exist
+  const realExists = await fs.access(realSnapshot).then(() => true).catch(() => false);
+  expect(realExists).toBe(true);
+  
+  await fs.rm(slot, { recursive: true, force: true });
+});

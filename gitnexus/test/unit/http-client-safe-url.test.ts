@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { safeUrl } from '../../src/core/embeddings/http-client.js';
+import { formatAdmissionErrorMessage, safeUrl } from '../../src/core/embeddings/http-client.js';
 
 describe('safeUrl', () => {
   it('strips userinfo credentials, keeping host + port + path', () => {
@@ -25,5 +25,36 @@ describe('safeUrl', () => {
 
   it('passes a plain URL through (protocol + host + path)', () => {
     expect(safeUrl('http://10.219.32.29:11434/v1')).toBe('http://10.219.32.29:11434/v1');
+  });
+});
+
+describe('formatAdmissionErrorMessage', () => {
+  it('returns error.message for Error instances', () => {
+    const err = new Error('test error');
+    expect(formatAdmissionErrorMessage(err)).toBe('test error');
+  });
+
+  it('returns string as-is', () => {
+    expect(formatAdmissionErrorMessage('direct string')).toBe('direct string');
+  });
+
+  it('falls back to String() for circular objects without throwing', () => {
+    const obj = {};
+    obj.self = obj; // circular reference
+    const result = formatAdmissionErrorMessage(obj);
+    expect(typeof result).toBe('string');
+  });
+
+  it('falls back to String() for BigInt values', () => {
+    const bigintVal = BigInt(42);
+    const result = formatAdmissionErrorMessage(bigintVal);
+    expect(typeof result).toBe('string');
+    expect(result).toBe('42');
+  });
+
+  it('falls back to String() for plain objects', () => {
+    const result = formatAdmissionErrorMessage({a: 1, b: 2});
+    expect(typeof result).toBe('string');
+    expect(result).toBe('{"a":1,"b":2}');
   });
 });
