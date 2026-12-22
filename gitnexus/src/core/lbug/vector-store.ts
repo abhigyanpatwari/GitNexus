@@ -18,6 +18,13 @@ import { chunk, inSeries } from '../../lib/utils.js';
 export const VECTOR_STORE_SCHEMA = 'gitnexus-vector-store-v2';
 const BLOCK_ROWS = 256;
 const MAX_CHUNKS = 2147483647;
+const POSITIONAL_NODE_ID = /@\d+:\d+(?=\.|$)/g;
+
+/** Strip positional @row:col coordinates from a nodeId, or return null if non-positional. */
+export function positionalNodeStem(nodeId: string): string | null {
+  const stem = nodeId.replace(POSITIONAL_NODE_ID, '');
+  return stem !== nodeId ? stem : null;
+}
 
 export interface StoredVectorChunk {
   chunkIndex: number;
@@ -838,7 +845,7 @@ export class VectorStore {
     });
   }
 
-  /** Reuse moved-id vectors by (contentHash, lineSpan) and shifted chunk layout. */
+  /** Reuse moved positional-id vectors by (contentHash, lineSpan, stem) and shifted chunk layout. */
   async reusableByHash(
     source: VectorStore,
     requests: ReadonlyArray<
@@ -849,7 +856,14 @@ export class VectorStore {
     const uniq = new Set(requests.map((r) => r.nodeId)).size;
     if (source === this || requests.length > 64 || uniq !== requests.length)
       throw new Error('Invalid hash reuse unit');
-    if (!requests.length) return new Map();
+    const spanOf = (r: VectorNodeInput) => (r.sourceEndLine ?? 0) - (r.sourceStartLine ?? 0);
+    const keyed = requests
+      .map((req) => {
+        const stem = positionalNodeStem(req.nodeId);
+        return stem ? { req, key: `${req.contentHash}:${spanOf(req)}:${stem}` } : null;
+      })
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+    if (!keyed.length) return new Map();
     return this.exclusive(async () => {
       const id = source.options.identity;
       if (this.hashIndexSource !== id) {
@@ -862,18 +876,19 @@ export class VectorStore {
           await this.query('MATCH (g:ReuseHashGroup) DELETE g');
           await source.exclusive(async () => {
             const res = await source.handle.conn.query(
-              'MATCH (n:EmbeddingNodeReceipt) WHERE n.complete=true AND n.chunks>=1 RETURN n.contentHash AS h, n.sourceEndLine - n.sourceStartLine AS span, min(n.nodeId) AS id',
+              'MATCH (n:EmbeddingNodeReceipt) WHERE n.complete=true AND n.chunks>=1 RETURN n.contentHash AS h, n.sourceEndLine - n.sourceStartLine AS span, n.nodeId AS id',
             );
             const parts = Array.isArray(res) ? res : [res];
-            let b: Array<[string, string]> = [];
+            let b = new Map<string, string>();
             const flush = async () => {
-              if (!b.length) return;
+              if (!b.size) return;
               signal?.throwIfAborted();
+              const entries = [...b.entries()];
+              b = new Map();
               await this.query(
-                'UNWIND range(1, size($k)) AS i CREATE (:ReuseHashGroup {hashKey:$k[i], nodeId:$v[i]})',
-                { k: b.map(([k]) => k), v: b.map(([, v]) => v) },
+                'UNWIND range(1, size($k)) AS i MERGE (g:ReuseHashGroup {hashKey:$k[i]}) ON CREATE SET g.nodeId=$v[i]',
+                { k: entries.map(([k]) => k), v: entries.map(([, v]) => v) },
               );
-              b = [];
             };
             try {
               for (const part of parts)
@@ -882,8 +897,11 @@ export class VectorStore {
                   const r = part.getNextSync();
                   if (typeof r.id !== 'string' || typeof r.h !== 'string' || !r.h)
                     throw new Error('Corrupt vector node receipt');
-                  b.push([`${r.h}:${count(r.span)}`, r.id]);
-                  if (b.length === 64) await flush();
+                  const stem = positionalNodeStem(r.id);
+                  if (!stem) continue;
+                  const k = `${r.h}:${count(r.span)}:${stem}`;
+                  if (!b.has(k)) b.set(k, r.id);
+                  if (b.size === 64) await flush();
                 }
               await flush();
             } finally {
@@ -894,39 +912,85 @@ export class VectorStore {
         }
         this.hashIndexSource = id;
       }
-      const spanOf = (r: VectorNodeInput) => (r.sourceEndLine ?? 0) - (r.sourceStartLine ?? 0);
-      const keys = requests.map((r) => `${r.contentHash}:${spanOf(r)}`);
       const rows = await this.query(
         'UNWIND $keys AS k MATCH (g:ReuseHashGroup {hashKey:k}) RETURN g.hashKey AS k, g.nodeId AS v',
-        { keys: [...new Set(keys)] },
+        { keys: [...new Set(keyed.map(({ key }) => key))] },
       );
       const hits = new Map(rows.map((r) => [String(r.k), String(r.v)]));
       const found = new Map<string, VectorNodeReceipt>();
       if (!hits.size) return found;
       await source.exclusive(async () => {
         const receipts = await source.receipts([...new Set(hits.values())]);
-        await inSeries(requests, async (req) => {
-          const rec = receipts.get(hits.get(`${req.contentHash}:${spanOf(req)}`) ?? '');
-          if (!rec?.complete || rec.chunks < 1 || rec.contentHash !== req.contentHash) return;
+        const candidates = keyed
+          .map(({ req, key }) => {
+            const rec = receipts.get(hits.get(key) ?? '');
+            if (!rec?.complete || rec.chunks < 1 || rec.contentHash !== req.contentHash)
+              return null;
+            return { req, rec };
+          })
+          .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+        if (!candidates.length) return;
+        const uniqueRecs = [...new Map(candidates.map(({ rec }) => [rec.nodeId, rec])).values()];
+        const chunkSpans = new Map<string, Array<{ s: number; e: number }>>();
+        const loadBlocks = async (
+          tasks: ReadonlyArray<{ rec: VectorNodeReceipt; start: number; len: number }>,
+        ) => {
+          const expected = new Map<string, { rec: VectorNodeReceipt; ord: number }>();
+          const flush = async () => {
+            if (!expected.size) return;
+            const rows = await source.query(
+              'UNWIND $ids AS id MATCH (e:CodeEmbedding {id:id}) RETURN e.id AS id, e.nodeId AS n, e.chunkIndex AS i, e.startLine AS s, e.endLine AS e, e.contentHash AS h',
+              { ids: [...expected.keys()] },
+            );
+            const seen = new Set<string>();
+            for (const row of rows) {
+              const entry = typeof row.id === 'string' ? expected.get(row.id) : undefined;
+              if (
+                !entry ||
+                row.n !== entry.rec.nodeId ||
+                row.h !== entry.rec.contentHash ||
+                count(row.i) !== entry.ord ||
+                seen.has(String(row.id))
+              )
+                throw new Error('Vector node has an invalid chunk set');
+              seen.add(String(row.id));
+              let arr = chunkSpans.get(entry.rec.nodeId);
+              if (!arr) {
+                arr = [];
+                chunkSpans.set(entry.rec.nodeId, arr);
+              }
+              arr[entry.ord] = { s: count(row.s), e: count(row.e) };
+            }
+            if (seen.size !== expected.size)
+              throw new Error('Vector node has an invalid chunk set');
+            expected.clear();
+          };
+          for (const { rec, start, len } of tasks) {
+            for (let j = 0; j < len; j++) {
+              const ord = start + j;
+              expected.set(`${rec.nodeId}:${ord}`, { rec, ord });
+              if (expected.size === BLOCK_ROWS) await flush();
+            }
+          }
+          await flush();
+        };
+        await loadBlocks(
+          uniqueRecs.map((rec) => ({ rec, start: 0, len: Math.min(BLOCK_ROWS, rec.chunks) })),
+        );
+        await inSeries(candidates, async ({ req, rec }) => {
           const delta = (req.sourceStartLine ?? 0) - (rec.sourceStartLine ?? 0);
           let ord = 0;
-          let block: Row[] = [];
           for await (const span of req.inputs()) {
             if (ord >= rec.chunks) return;
-            const off = ord % BLOCK_ROWS;
-            if (!off) {
-              const len = Math.min(BLOCK_ROWS, rec.chunks - ord);
-              block = await source.query(
-                'UNWIND $ids AS id MATCH (e:CodeEmbedding {id:id}) RETURN e.nodeId AS n, e.chunkIndex AS i, e.startLine AS s, e.endLine AS e, e.contentHash AS h ORDER BY e.chunkIndex',
-                { ids: Array.from({ length: len }, (_, j) => `${rec.nodeId}:${ord + j}`) },
-              );
-              const bad = (c: Row, j: number) =>
-                c.n !== rec.nodeId || c.h !== rec.contentHash || count(c.i) !== ord + j;
-              if (block.length !== len || block.some(bad))
-                throw new Error('Vector node has an invalid chunk set');
+            let cached = chunkSpans.get(rec.nodeId)?.[ord];
+            if (!cached) {
+              const blockStart = Math.floor(ord / BLOCK_ROWS) * BLOCK_ROWS;
+              await loadBlocks([
+                { rec, start: blockStart, len: Math.min(BLOCK_ROWS, rec.chunks - blockStart) },
+              ]);
+              cached = chunkSpans.get(rec.nodeId)?.[ord];
             }
-            const row = block[off];
-            if (count(row.s) + delta !== span.startLine || count(row.e) + delta !== span.endLine)
+            if (!cached || cached.s + delta !== span.startLine || cached.e + delta !== span.endLine)
               return;
             ord++;
           }
@@ -1199,6 +1263,10 @@ export class VectorStore {
         }
         return rows[0].kind;
       }
+      // Every node is already complete; drop the resume-only lookup table before
+      // CREATE_VECTOR_INDEX/CHECKPOINT flushes it into the sealed database file.
+      await this.query('DROP TABLE IF EXISTS ReuseHashGroup');
+      this.hashIndexSource = undefined;
       const manager = new ExtensionManager();
       let kind: 'hnsw' | 'exact' = 'exact';
       if (
