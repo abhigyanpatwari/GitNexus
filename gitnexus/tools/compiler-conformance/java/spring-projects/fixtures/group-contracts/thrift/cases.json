@@ -932,6 +932,25 @@
         }
       },
       {
+        "contractId": "thrift::billing.v1.OrderService/who",
+        "type": "thrift",
+        "role": "provider",
+        "symbolUid": "source-scan::thrift::provider::billing.v1.OrderService/who::idl/order.thrift::OrderService.who",
+        "symbolRef": {
+          "filePath": "idl/order.thrift",
+          "name": "OrderService.who"
+        },
+        "symbolName": "OrderService.who",
+        "confidence": 0.85,
+        "meta": {
+          "namespace": "billing.v1",
+          "service": "OrderService",
+          "method": "who",
+          "source": "thrift_idl",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
         "contractId": "thrift::billing.v1.OrderService/PlaceOrder",
         "type": "thrift",
         "role": "consumer",

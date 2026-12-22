@@ -5,12 +5,7 @@ import {
   runCompiledPatterns,
   type LanguagePatterns,
 } from '../tree-sitter-scanner.js';
-import {
-  innermostSpan,
-  javaTypeBodies,
-  javaVariables,
-  type SourceSpan,
-} from '../../../ingestion/languages/java/variable-scopes.js';
+import { declaredVariables, innermostSpan, typeBodies, type SourceSpan } from './jvm.js';
 import type { ThriftDetection, ThriftLanguagePlugin } from './types.js';
 
 const GENERATED_MEMBER_TYPES = new Set(['Iface', 'Client']);
@@ -172,7 +167,7 @@ function collectExplicitImports(tree: Parser.Tree): ReadonlyMap<string, string> 
 function createServiceLookup(tree: Parser.Tree) {
   const imports = collectExplicitImports(tree);
   const bindings = new Map<string, VariableBinding[]>();
-  for (const { name, type, declaration, spans } of javaVariables(tree.rootNode)) {
+  for (const { name, type, declaration, spans } of declaredVariables(tree.rootNode)) {
     // Keep unrecognized declarations so they can shadow an outer client.
     const typeText = type?.text ?? '';
     const service =
@@ -190,7 +185,7 @@ function createServiceLookup(tree: Parser.Tree) {
     ),
   );
   const visible = new Map([...bindings].map(([name, named]) => [name, innermostSpan(named)]));
-  const typeBodyAt = innermostSpan(javaTypeBodies(tree.rootNode));
+  const typeBodyAt = innermostSpan(typeBodies(tree.rootNode));
   return (name: string, position: number, explicitThis: boolean) =>
     explicitThis
       ? fields.get(`${typeBodyAt(position)?.start}:${name}`)?.service

@@ -658,6 +658,15 @@ describe('Dubbo cross-repository source facts', () => {
       )[2],
       [],
     );
+    assert.deepEqual(
+      sites(
+        CONSUMER.replace(
+          'return account.list();',
+          'enum Inner { A; Account account; String f() { return account.list(); } } return "";',
+        ),
+      )[2],
+      [],
+    );
   });
 
   it('resolves a unique wildcard interface import', () => {

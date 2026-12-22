@@ -68,6 +68,18 @@ class BillingWorkflow {
     orderClient.who();
   }
 
+  void loopShadow(Object o, int mode) {
+    while (!(o instanceof Local orderClient)) {
+      switch (mode) {
+        case 0:
+          break;
+        default:
+          log();
+      }
+    }
+    orderClient.who();
+  }
+
   void recordShadow(Object o) {
     if (o instanceof Box(Local orderClient)) {
       orderClient.who();

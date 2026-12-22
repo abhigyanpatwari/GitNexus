@@ -18,12 +18,19 @@ interface JavaVariable {
   readonly spans: readonly SourceSpan[];
 }
 
-const TYPE_BODIES = ['class_body', 'enum_body', 'interface_body', 'annotation_type_body'];
+export const TYPE_BODIES = ['class_body', 'enum_body', 'interface_body', 'annotation_type_body'];
 const LOCAL_SCOPES = new Set(['block', 'constructor_body', 'for_statement', 'switch_block']);
 const PATTERN_OWNERS = new Set([
   'instanceof_expression',
   'switch_rule',
   'switch_block_statement_group',
+]);
+const BREAK_TARGETS = new Set([
+  'while_statement',
+  'do_statement',
+  'for_statement',
+  'enhanced_for_statement',
+  'switch_expression',
 ]);
 const JUMPS = new Set([
   'return_statement',
@@ -187,12 +194,19 @@ function bindsAfter(statement: Node, matched: boolean): boolean {
     case 'while_statement':
     case 'do_statement':
     case 'for_statement': {
-      const breaks = statement.childForFieldName('body')?.descendantsOfType('break_statement');
-      return !matched && !breaks?.length;
+      return !matched && !mayBreak(statement);
     }
     default:
       return false;
   }
+}
+
+/** Whether a `break` in the body may leave `loop`. A labelled one is assumed to. */
+function mayBreak(loop: Node): boolean {
+  const breaks = loop.childForFieldName('body')?.descendantsOfType('break_statement') ?? [];
+  return breaks.some(
+    (jump) => jump.namedChildCount > 0 || nearestAncestor(jump, BREAK_TARGETS)?.id === loop.id,
+  );
 }
 
 /** Whether control never passes the end of `statement` (JLS 14.22, without endless loops). */
@@ -203,7 +217,7 @@ function endsInJump(statement: Node): boolean {
   };
   switch (statement.type) {
     case 'block': {
-      const last = statement.namedChildren.filter((child) => !child.isExtra).at(-1);
+      const last = [...statement.namedChildren].reverse().find((child) => !child.isExtra);
       return !!last && endsInJump(last);
     }
     case 'if_statement': {

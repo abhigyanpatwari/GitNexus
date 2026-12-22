@@ -1,6 +1,6 @@
 import Parser from 'tree-sitter';
 import { platformPackageHasType } from './platform-packages.js';
-import { innermostSpan, javaVariables, type SourceSpan } from './variable-scopes.js';
+import { innermostSpan, javaVariables, TYPE_BODIES, type SourceSpan } from './variable-scopes.js';
 
 type Node = Parser.SyntaxNode;
 
@@ -79,7 +79,7 @@ function descendants(root: Node): Node[] {
   while (stack.length) {
     const node = stack.pop();
     if (!node) break;
-    if (['class_declaration', 'interface_declaration', 'class_body'].includes(node.type)) continue;
+    if (TYPE_BODIES.includes(node.type)) continue;
     out.push(node);
     for (let i = node.namedChildCount - 1; i >= 0; i--) {
       const child = node.namedChild(i);
