@@ -247,7 +247,9 @@ it('captureDeferredSources skips source copy when content retention is not full'
 it('removeIdleBranchDirectory returns silently when directory missing', async () => {
   const { removeIdleBranchDirectory } =
     await import('../../src/storage/deferred-embedding-snapshot.js');
-  await removeIdleBranchDirectory(path.join(os.tmpdir(), 'gn-nope-' + Math.random()));
+  await expect(
+    removeIdleBranchDirectory(path.join(os.tmpdir(), 'gn-nope-' + Math.random())),
+  ).resolves.toBeUndefined();
 });
 
 it('removeIdleBranchDirectory removes an idle branch directory', async () => {

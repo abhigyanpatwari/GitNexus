@@ -160,7 +160,7 @@ it('routes a cold mirror through the published branch graph that validates it', 
   ]);
 });
 
-it('accepts an in-place branch generation whose filename predates its logical id', async () => {
+it('rejects a branch generation whose graphPath filename does not match its logical id', async () => {
   vi.stubEnv('GITNEXUS_HOME', repo);
   const branch = 'feature/in-place';
   const branchDir = path.join(slot, BRANCHES_DIR, branchSlug(branch));
@@ -185,10 +185,7 @@ it('accepts an in-place branch generation whose filename predates its logical id
   };
   await fs.writeFile(path.join(repo, 'registry.json'), JSON.stringify([entry]));
 
-  const expected = { graphPath, contentRetention: 'symbol' };
-  await expect(listRegisteredRepos({ validate: true, discovery: cache })).resolves.toMatchObject([
-    { ...entry, discovery: expected },
-  ]);
+  await expect(listRegisteredRepos({ validate: true, discovery: cache })).resolves.toEqual([]);
 });
 
 it('a later page reads the replacement while the older metadata parse is pending', async () => {
