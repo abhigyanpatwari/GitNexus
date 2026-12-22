@@ -166,17 +166,22 @@ export function findRouteGroupClosureBody(argsNode: SyntaxNode | null): SyntaxNo
   return null;
 }
 
+/** Position of a named resource argument, or -1 when the argument is positional. */
+function resourceArgumentIndex(argument: SyntaxNode, httpMethod?: string): number {
+  if (!httpMethod || !ROUTE_RESOURCE_METHODS.has(httpMethod)) return -1;
+  const label = argument.childForFieldName('name')?.text;
+  return label ? RESOURCE_PARAMETERS.indexOf(label) : -1;
+}
+
 function callArguments(argsNode: SyntaxNode | null, httpMethod?: string): SyntaxNode[] {
   if (!argsNode) return [];
-  const resource = httpMethod && ROUTE_RESOURCE_METHODS.has(httpMethod);
   const out: SyntaxNode[] = [];
   for (const child of argsNode.children ?? []) {
     if (child.type === 'argument') {
       // Named arguments can arrive in any order. The value follows the label and comments.
-      const value = child.namedChildren.filter((part) => part.type !== 'comment').at(-1);
+      const value = [...child.namedChildren].reverse().find((part) => part.type !== 'comment');
       if (!value) continue;
-      const label = resource && child.childForFieldName('name')?.text;
-      const index = label ? RESOURCE_PARAMETERS.indexOf(label) : -1;
+      const index = resourceArgumentIndex(child, httpMethod);
       if (index < 0) out.push(value);
       else out[index] = value;
     } else if (child.isNamed && child.type !== 'comment') {
