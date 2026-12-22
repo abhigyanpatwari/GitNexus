@@ -893,11 +893,13 @@ export function synthesizeConstructorFieldTypeBindings(fnNode: SyntaxNode): Capt
     }
   }
 
+  if (candidates.size === 0) return [];
+  const writes = instanceFieldWrites(classNode, fnNode);
   return [...candidates.entries()]
     .filter(
       ([field, candidate]) =>
         candidate.tier === TIER_EXPLICIT ||
-        !fieldRebindsToAnotherValue(classNode, fnNode, field, candidate),
+        !fieldRebindsToAnotherValue(writes.get(field) ?? [], candidate),
     )
     .map(([, { match }]) => match);
 }
@@ -913,28 +915,47 @@ export function synthesizeConstructorFieldTypeBindings(fnNode: SyntaxNode): Capt
  * possible classes unchanged.
  */
 function fieldRebindsToAnotherValue(
-  classNode: SyntaxNode,
-  initNode: SyntaxNode,
-  field: string,
+  writes: readonly FieldWrite[],
   candidate: { readonly node: SyntaxNode; readonly typeName: string },
 ): boolean {
+  return writes.some(({ node, target, receiverName, inInit, topLevel }) => {
+    // In `__init__`, a write before the bound one is overwritten by it, and a
+    // later unconditional write is already ranked by the walk above. Only a
+    // later write in a branch, loop or nested scope can leave either value.
+    if (inInit && (topLevel || node.startIndex <= candidate.node.startIndex)) return false;
+    return !keepsFieldType(node, target, receiverName, candidate.typeName);
+  });
+}
+
+interface FieldWrite {
+  readonly node: SyntaxNode;
+  readonly target: SyntaxNode;
+  readonly receiverName: string;
+  readonly inInit: boolean;
+  readonly topLevel: boolean;
+}
+
+/** Every write to an instance field in the class's methods, grouped by field in one pass. */
+function instanceFieldWrites(
+  classNode: SyntaxNode,
+  initNode: SyntaxNode,
+): Map<string, FieldWrite[]> {
+  const writes = new Map<string, FieldWrite[]>();
   for (const { method, body, receiverName } of instanceMethods(classNode)) {
     const inInit = method.id === initNode.id;
     for (const node of body.descendantsOfType(['assignment', 'augmented_assignment'])) {
-      // In `__init__`, a write before the bound one is overwritten by it, and a
-      // later unconditional write is already ranked by the walk above. Only a
-      // later write in a branch, loop or nested scope can leave either value.
-      if (
-        inInit &&
-        (node.startIndex <= candidate.node.startIndex || node.parent?.parent?.id === body.id)
-      )
-        continue;
-      const left = node.childForFieldName('left');
-      if (left === null || !writesField(left, receiverName, field)) continue;
-      if (!keepsFieldType(node, left, receiverName, candidate.typeName)) return true;
+      const target = node.childForFieldName('left');
+      if (target === null) continue;
+      const topLevel = node.parent?.parent?.id === body.id;
+      const write = { node, target, receiverName, inInit, topLevel };
+      for (const field of new Set(writtenFields(target, receiverName))) {
+        const existing = writes.get(field);
+        if (existing) existing.push(write);
+        else writes.set(field, [write]);
+      }
     }
   }
-  return false;
+  return writes;
 }
 
 function* instanceMethods(classNode: SyntaxNode) {
@@ -964,9 +985,13 @@ function keepsFieldType(
   return right?.type === 'none' || constructorCallTypeName(right, receiverName) === typeName;
 }
 
-/** Whether an assignment target, or one element of a target list, is `receiver.field`. */
-function writesField(target: SyntaxNode, receiverName: string, field: string): boolean {
-  if (target.type === 'attribute') return pythonReceiverField(target, receiverName)?.text === field;
-  if (target.type === 'subscript') return false;
-  return target.namedChildren.some((child) => writesField(child, receiverName, field));
+/** The `receiver.field` names an assignment target, or an element of a target list, writes. */
+function* writtenFields(target: SyntaxNode, receiverName: string): Generator<string> {
+  if (target.type === 'subscript') return;
+  if (target.type === 'attribute') {
+    const field = pythonReceiverField(target, receiverName);
+    if (field !== null) yield field.text;
+    return;
+  }
+  for (const child of target.namedChildren) yield* writtenFields(child, receiverName);
 }

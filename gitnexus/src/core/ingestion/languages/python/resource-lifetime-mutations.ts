@@ -451,6 +451,57 @@ function unboundBuiltin(
 /** Statement start of an import, which pairs a parsed star import with its edges. */
 const statementKey = ({ startLine, startCol }: Range) => `${startLine}:${startCol}`;
 
+interface StarImport {
+  readonly atRange?: Range;
+  /** Undefined when the index did not resolve the import to an indexed module. */
+  readonly targets?: ReadonlySet<string>;
+}
+
+interface StarModule {
+  readonly stars: readonly StarImport[];
+  readonly writesNamespace: boolean;
+  readonly listed: ReadonlySet<string> | undefined;
+  readonly scope: ParsedFile['scopes'][number] | undefined;
+}
+
+/** Facts read for every write, so each module is scanned once per resolution run. */
+const starModules = new WeakMap<ScopeResolutionIndexes, Map<string, StarModule>>();
+
+function starModule(context: WriteContext, module: ParsedFile): StarModule {
+  let modules = starModules.get(context.indexes);
+  if (!modules) starModules.set(context.indexes, (modules = new Map()));
+  let facts = modules.get(module.filePath);
+  if (!facts) modules.set(module.filePath, (facts = readStarModule(context, module)));
+  return facts;
+}
+
+function readStarModule({ indexes }: WriteContext, module: ParsedFile): StarModule {
+  const wildcards = module.parsedImports.filter(
+    (imp) => imp.kind === 'wildcard' && imp.targetRaw !== 'builtins',
+  );
+  const targets = new Map<string, Set<string>>();
+  if (wildcards.length > 0) {
+    indexes.imports.forEachTarget(module.moduleScope, (targetFile, via) => {
+      if (via.kind !== 'wildcard-expanded' || !via.atRange) return;
+      const key = statementKey(via.atRange);
+      const existing = targets.get(key);
+      if (existing) existing.add(targetFile);
+      else targets.set(key, new Set([targetFile]));
+    });
+  }
+  return {
+    stars: wildcards.map(({ atRange }) => ({
+      atRange,
+      targets: atRange && targets.get(statementKey(atRange)),
+    })),
+    writesNamespace: module.referenceSites.some(
+      (site) => site.kind === 'call' && site.callForm === 'free' && namespaceWriters.has(site.name),
+    ),
+    listed: readLiteralAll(module),
+    scope: module.scopes.find((s) => s.id === module.moduleScope),
+  };
+}
+
 /** Whether `module` may bind `name` for a `from module import *`, judged from
  * the indexed module alone. Anything the index cannot read counts as binding it:
  * a namespace-writing call, or a star import it cannot trace. */
@@ -462,16 +513,10 @@ function moduleMayExport(
 ): boolean {
   if (seen.has(module.filePath)) return false;
   seen.add(module.filePath);
-  if (
-    module.referenceSites.some(
-      (site) => site.kind === 'call' && site.callForm === 'free' && namespaceWriters.has(site.name),
-    )
-  )
-    return true;
-  const listed = readLiteralAll(module);
+  const { writesNamespace, listed, scope } = starModule(context, module);
+  if (writesNamespace) return true;
   if (listed) return listed.has(name);
   // A computed `__all__` leaves no literal, so a module that binds the name is doubted.
-  const scope = module.scopes.find((s) => s.id === module.moduleScope);
   return scope?.bindings.has(name) || starImportsMayBind(context, module, name, undefined, seen);
 }
 
@@ -484,28 +529,13 @@ function starImportsMayBind(
   after?: Range,
   seen = new Set<string>(),
 ): boolean {
-  const stars = file.parsedImports.filter(
-    (imp) =>
-      imp.kind === 'wildcard' &&
-      imp.targetRaw !== 'builtins' &&
-      (!after || !imp.atRange || positionAfter(imp.atRange, after)),
-  );
-  if (stars.length === 0) return false;
-  const targets = new Map<string, string[]>();
-  context.indexes.imports.forEachTarget(file.moduleScope, (targetFile, via) => {
-    if (via.kind !== 'wildcard-expanded' || !via.atRange) return;
-    const key = statementKey(via.atRange);
-    targets.set(key, [...(targets.get(key) ?? []), targetFile]);
-  });
-  return stars.some((imp) => {
-    const files = imp.atRange && targets.get(statementKey(imp.atRange));
-    return (
-      !files ||
-      files.some((path) => {
-        const module = context.workspace.get(path);
-        return !module || moduleMayExport(context, module, name, seen);
-      })
-    );
+  return starModule(context, file).stars.some(({ atRange, targets }) => {
+    if (after && atRange && !positionAfter(atRange, after)) return false;
+    if (!targets) return true;
+    return [...targets].some((path) => {
+      const module = context.workspace.get(path);
+      return !module || moduleMayExport(context, module, name, seen);
+    });
   });
 }
 

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import Parser from 'tree-sitter';
+import { describe, expect, it, vi } from 'vitest';
 import type { CaptureMatch } from 'gitnexus-shared';
 import {
   emitPythonScopeCaptures,
@@ -26,6 +27,30 @@ function interpretedBindings(source: string): Array<{
 }
 
 describe('Python constructor field type bindings', () => {
+  it.each([8, 32, 128])('scans each method once for a class with %i fields', (count) => {
+    const indices = Array.from({ length: count }, (_, i) => i);
+    const source = [
+      'class Big:',
+      '    def __init__(self):',
+      ...indices.map((i) => `        self.field${i} = Client()`),
+      ...indices.flatMap((i) => [`    def use${i}(self):`, `        return self.field${i}.go()`]),
+      '',
+    ].join('\n');
+    // tree-sitter exports the class, but its typings declare only the interface.
+    const { SyntaxNode } = Parser as unknown as { SyntaxNode: { prototype: Parser.SyntaxNode } };
+    const scan = vi.spyOn(SyntaxNode.prototype, 'descendantsOfType');
+    try {
+      expect(constructorFieldBindings(source)).toHaveLength(count);
+      const writeScans = scan.mock.calls.filter(([types]) =>
+        types.includes('augmented_assignment'),
+      );
+      // Rescanning the methods for each field took count * (count + 1) scans.
+      expect(writeScans).toHaveLength(count + 1);
+    } finally {
+      scan.mockRestore();
+    }
+  });
+
   it.each([
     {
       name: 'annotated constructor parameter',
