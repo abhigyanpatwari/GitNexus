@@ -94,6 +94,7 @@ import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { indexNamedTree } from '../../utils/named-tree.js';
 import { synthesizeCjsModuleExports } from './cjs-module-exports.js';
 import { synthesizeTsLocalImports } from './local-loaders.js';
 import {
@@ -1529,7 +1530,8 @@ export function emitTsScopeCaptures(
   synthesizeTsDestructuredParamBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
   synthesizeTsInheritanceReferences(tree.rootNode, out);
-  const callableFlows = synthesizeCallableFlowCaptures(tree.rootNode, TS_CALLABLE_CAPTURE_OPTIONS);
+  const namedTree = indexNamedTree(tree.rootNode);
+  const callableFlows = synthesizeCallableFlowCaptures(namedTree, TS_CALLABLE_CAPTURE_OPTIONS);
   if (awaitedCalls || bracketReceivers) {
     // Argument and invocation facts join the reference by its entire call range.
     for (const match of callableFlows) {
@@ -1556,7 +1558,7 @@ export function emitTsScopeCaptures(
   // without this the default-export NODE was emitted with nothing declaring it
   // — the "found, zero callers" state this work exists to remove (#2729 F7).
   const localImports = synthesizeTsLocalImports(
-    tree.rootNode,
+    namedTree,
     filePath,
     out,
     returnedDefault && defaultDeclaration
