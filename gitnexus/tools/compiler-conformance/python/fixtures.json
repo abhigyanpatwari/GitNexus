@@ -3405,6 +3405,37 @@
     "sites": 5,
     "edges": 5
   },
+  "lang-resolution/python-field-rebound": {
+    "driver": "field-rebound.py",
+    "sites": 17,
+    "edges": 17,
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "19:15",
+        "end": "19:26",
+        "targets": ["app.py#2:4", "app.py#7:4"],
+        "reason": "The unannotated field is rebound to an object of another or unknown class outside the assignment that typed it, so the constructed class alone does not decide this call.",
+        "product": "product/constructor-field-receiver.ts#Python constructor-field receiver declines a field rebound elsewhere"
+      },
+      {
+        "file": "app.py",
+        "start": "29:15",
+        "end": "29:26",
+        "targets": ["app.py#2:4", "app.py#7:4"],
+        "reason": "The unannotated field is rebound to an object of another or unknown class outside the assignment that typed it, so the constructed class alone does not decide this call.",
+        "product": "product/constructor-field-receiver.ts#Python constructor-field receiver declines a field rebound elsewhere"
+      },
+      {
+        "file": "app.py",
+        "start": "40:15",
+        "end": "40:26",
+        "targets": ["app.py#2:4", "app.py#7:4"],
+        "reason": "The unannotated field is rebound to an object of another or unknown class outside the assignment that typed it, so the constructed class alone does not decide this call.",
+        "product": "product/constructor-field-receiver.ts#Python constructor-field receiver declines a field rebound elsewhere"
+      }
+    ]
+  },
   "lang-resolution/python-constructor-type-inference": {
     "entry": "from services.app import process_entities; process_entities()",
     "sites": 4,
