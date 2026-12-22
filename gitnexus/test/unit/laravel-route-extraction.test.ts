@@ -136,36 +136,69 @@ Route::apiResource('/api/photos', ApiPhotoController::class);
     ]);
   });
 
-  it('keeps only the resource actions that only / except allow', () => {
+  describe('resource action filters', () => {
+    const photos = "'/photos', PhotoController::class";
+    const all = ['index', 'create', 'store', 'show', 'edit', 'update', 'destroy'];
     const actionsOf = (source: string) =>
-      extract(`<?php\n${source}`).map((route) => route.methodName);
+      extract(`<?php\n${source};`).map((route) => route.methodName);
 
-    expect(
-      actionsOf(`Route::resource('/photos', PhotoController::class)->only(['index', 'show']);`),
-    ).toEqual(['index', 'show']);
-    expect(
-      actionsOf(`Route::resource('/photos', PhotoController::class)->only('index', 'show');`),
-    ).toEqual(['index', 'show']);
-    expect(
-      actionsOf(`Route::resource('/photos', PhotoController::class)->except(['create', 'edit']);`),
-    ).toEqual(['index', 'store', 'show', 'update', 'destroy']);
-    expect(
-      actionsOf(`Route::apiResource('/photos', PhotoController::class)->except('destroy');`),
-    ).toEqual(['index', 'store', 'show', 'update']);
-    expect(
-      actionsOf(
-        `Route::resource('/photos', PhotoController::class, ['only' => ['index', 'show']]);`,
-      ),
-    ).toEqual(['index', 'show']);
-    expect(
-      actionsOf(
-        `Route::resource('/photos', PhotoController::class, ['except' => ['destroy']])->only(['index']);`,
-      ),
-    ).toEqual(['index']);
-    // A list the extractor cannot read keeps every action rather than dropping real routes.
-    expect(
-      actionsOf(`Route::resource('/photos', PhotoController::class)->only($actions);`),
-    ).toEqual(['index', 'create', 'store', 'show', 'edit', 'update', 'destroy']);
+    it.each<[string, string[]]>([
+      [`Route::resource(${photos})->only(['index', 'show'])`, ['index', 'show']],
+      [`Route::resource(${photos})->only([])`, []],
+      [`Route::resource(${photos})->only('index', 'show')`, ['index', 'show']],
+      [`Route::resource(${photos})->only(['index'], 'show')`, ['index']],
+      [`Route::resource(${photos})->only(methods: ['index', 'show'])`, ['index', 'show']],
+      [`Route::resource(${photos})->only([0 => 'index', 1 => 'show'])`, ['index', 'show']],
+      [`Route::resource(${photos})->only(['a' => 'index', 'b' => 'show'])`, ['index', 'show']],
+      [
+        `Route::resource(${photos})->only(['index', '0' => 'create', 'show', 1 => 'edit'])`,
+        ['create', 'edit'],
+      ],
+      [
+        `Route::resource(${photos})->only('index', 'show', 'edit')->except('index', 'edit')`,
+        ['show'],
+      ],
+      [
+        `Route::resource(${photos})->except(['create', 'edit'])`,
+        ['index', 'store', 'show', 'update', 'destroy'],
+      ],
+      [`Route::resource(${photos}, ['only' => ['index', 'show']])`, ['index', 'show']],
+      [`Route::resource(${photos}, options: ['only' => ['show']])`, ['show']],
+      [`Route::resource(${photos}, ['only' /* key */ => /* allowed */ ['index']])`, ['index']],
+      [
+        `Route::resource(${photos}, ['except' => ['destroy']])->only(['index', 'destroy'])`,
+        ['index'],
+      ],
+
+      // A later unknown key can replace a filter until an explicit override restores it.
+      [`Route::resource(${photos})->only($actions)`, all],
+      [`Route::resource(${photos})->except(['a' => 'destroy', $field => 'index'])`, all],
+      [`Route::resource(${photos}, ['only' => ['index'], $field => ['show']])`, all],
+      [`Route::resource(${photos}, ['except' => ['destroy'], ...$options])`, all],
+      [`Route::resource(${photos}, [$field => ['index'], 'only' => ['show']])`, ['show']],
+      [`Route::resource(${photos}, ['only' => ['index'], ...$options])->only('show')`, ['show']],
+
+      // apiResource seeds only with the five API actions minus the initial exclusions.
+      [`Route::apiResource(${photos})->only('create')`, ['create']],
+      [`Route::apiResource(${photos})->only($actions)`, all],
+      [`Route::apiResource(${photos}, ['only' => ['edit']])`, ['edit']],
+      [`Route::apiResource(${photos})->except('destroy')`, ['index', 'store', 'show', 'update']],
+      [
+        `Route::apiResource(${photos}, ['except' => ['destroy']])->except('update')`,
+        ['index', 'store', 'show'],
+      ],
+    ])('selects the controller methods for %s', (source, expected) => {
+      expect(actionsOf(source)).toEqual(expected);
+    });
+
+    it('keeps the route and controller when named options come first', () => {
+      const routes = extract(`<?php
+Route::resource(options: ['only' => ['show']], controller: PhotoController::class, name: 'photos');
+`);
+      expect(routes).toMatchObject([
+        { routeName: 'photos.show', controllerName: 'PhotoController', methodName: 'show' },
+      ]);
+    });
   });
 
   it('does not fold a non-concatenation binary URI into a path', () => {
