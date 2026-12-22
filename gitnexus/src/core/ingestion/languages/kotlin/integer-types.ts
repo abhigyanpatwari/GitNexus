@@ -14,6 +14,19 @@ export function integerParameterTypes(def: SymbolDefinition): readonly string[] 
   return parameterViews.get(def);
 }
 
+export function inheritIntegerParameterTypes(from: SymbolDefinition, to: SymbolDefinition): void {
+  const view = parameterViews.get(from);
+  if (view) parameterViews.set(to, view);
+}
+
+/** Keep a rewritten signature on the clone used for one overload ranking. */
+export function replaceIntegerParameterTypes(
+  def: SymbolDefinition,
+  types: readonly string[],
+): void {
+  parameterViews.set(def, types);
+}
+
 interface IntegerAlias {
   readonly visibility: ReturnType<typeof declarationVisibility>;
   readonly spelling?: string;

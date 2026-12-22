@@ -2326,7 +2326,14 @@ function emitReceiverBoundCallsInPass(
             : site;
         const languageResolution =
           provider.receiverMemberLookupCoversAllCalls === true && site.kind === 'call'
-            ? provider.resolveReceiverMember?.(owner, memberName, memberSite, scopes, model)
+            ? provider.resolveReceiverMember?.(
+                owner,
+                memberName,
+                memberSite,
+                scopes,
+                model,
+                excludeFromInstance,
+              )
             : undefined;
         if (suppressProviderResult(languageResolution, site, parsed.filePath)) return true;
         providerSelectedMember = languageResolution?.kind === 'resolved';
