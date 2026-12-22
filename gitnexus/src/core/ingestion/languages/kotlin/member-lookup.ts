@@ -2,6 +2,7 @@ import {
   makeScopeId,
   type BindingRef,
   type ReferenceSite,
+  type Scope,
   type ScopeId,
   type SymbolDefinition,
   type TypeParameter,
@@ -960,15 +961,25 @@ function classHasVisibleExtension(site: ReferenceSite, scopes: ScopeResolutionIn
 // Ordinary implicit members still need scoped class ranking. Shared
 // dispatch only has the unscoped numeric ranker.
 function implicitClassMember(
+  scope: Scope,
+  parent: Scope,
   receiver: TypeRef,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   model: SemanticModel | undefined,
 ): ReceiverMemberResolution | undefined {
   if (!model) return;
+  const lookup = (owner: SymbolDefinition | undefined) =>
+    owner && resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly);
   const { definition: owner } = extensionOwner(receiver, scopes);
-  if (!owner) return;
-  return resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly);
+  if (!scope.ownedDefs.some(isKotlinMemberExtension)) return lookup(owner);
+  // A member extension has two implicit receivers. The extension receiver
+  // comes first, but a nullable one has no members to call. If it has no
+  // applicable member, the class that declares the extension is next.
+  const nullable = receiver.declaredSpelling?.endsWith('?') === true;
+  const member = nullable ? undefined : lookup(owner);
+  if (member && member.kind !== 'inapplicable') return member;
+  return lookup(parent.ownedDefs.find((def) => isClassLike(def.type)));
 }
 
 // Both class methods and top-level extensions have an implicit receiver.
@@ -984,7 +995,7 @@ export function resolveKotlinExtensionCall(
   if (!receiver) return;
   const parent = scopes.scopeTree.getParent(scope.id);
   if (parent?.kind === 'Class' && !classHasVisibleExtension(site, scopes))
-    return implicitClassMember(receiver, site, scopes, model);
+    return implicitClassMember(scope, parent, receiver, site, scopes, model);
   if (parent?.kind !== 'Class' && parent?.kind !== 'Module') return;
   const { definition: owner, key } = extensionOwner(receiver, scopes);
   const nullableOnly = receiver.declaredSpelling?.endsWith('?') === true;

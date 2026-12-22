@@ -1127,3 +1127,44 @@ class Host {
     ['Function:Main.kt:local#2~Row,Int -> Function:Main.kt:take#2~Row,Int'],
   );
 }, 120_000);
+
+it('looks up a member extension call on its receiver before the declaring class', async () => {
+  await assertCachedCalls(
+    {
+      'Main.kt': `package fx
+class A
+class B
+class Card {
+    fun both(value: A): Int = 0
+    fun type(value: A): Int = 0
+    fun arity(): Int = 0
+    fun top(): Int = 0
+    fun safe(value: A): Int = 0
+}
+fun top(value: A): Int = 2
+class Host {
+    fun both(value: A): Int = 1
+    fun type(value: B): Int = 1
+    fun arity(value: A): Int = 1
+    fun safe(value: A): Int = 1
+    fun ranked(value: A?): Int = 1
+    fun ranked(value: B?): Int = 2
+    fun Card.callBoth(a: A): Int = both(a)
+    fun Card.callType(b: B): Int = type(b)
+    fun Card.callArity(a: A): Int = arity(a)
+    fun Card.callTop(a: A): Int = top(a)
+    fun Card?.callSafe(a: A): Int = safe(a)
+    fun Card.callRanked(b: B): Int = ranked(b)
+}
+`,
+    },
+    [
+      'Method:Main.kt:Host.callBoth#1~A~receiver:Card -> Method:Main.kt:Card.both#1',
+      'Method:Main.kt:Host.callType#1~B~receiver:Card -> Method:Main.kt:Host.type#1',
+      'Method:Main.kt:Host.callArity#1~A~receiver:Card -> Method:Main.kt:Host.arity#1',
+      'Method:Main.kt:Host.callTop#1~A~receiver:Card -> Function:Main.kt:top#1~A',
+      'Method:Main.kt:Host.callSafe#1~A~receiver:Card? -> Method:Main.kt:Host.safe#1',
+      'Method:Main.kt:Host.callRanked#1~B~receiver:Card -> Method:Main.kt:Host.ranked#1~B?',
+    ],
+  );
+}, 120_000);
