@@ -13,6 +13,7 @@ import {
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
+import { indexNamedTree, type NamedTree } from '../../utils/named-tree.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 import { typedParameterElements } from './param-destructuring.js';
 import {
@@ -988,12 +989,13 @@ export interface LocalImportFacts {
  * Computed sources and indirect promise/loader chains never become aliases.
  */
 export function synthesizeTsLocalImports(
-  root: SyntaxNode,
+  source: SyntaxNode | NamedTree,
   filePath: string,
   out: CaptureMatch[],
   onModuleBindingWrite?: (name: string, write: SyntaxNode) => void,
   cachedTree?: unknown,
 ): LocalImportFacts {
+  const { root, nodes, depths } = 'nodes' in source ? source : indexNamedTree(source);
   clearRegistrationHandles(root, cachedTree);
   const scopes = new Map<string, LexicalScope>();
   const scopesAt = new Map<string, LexicalScope>();
@@ -1073,11 +1075,13 @@ export function synthesizeTsLocalImports(
       else parameterRedeclarations.add(rangeKey(rangeOf(name)));
       return false;
     });
-  const pending: Array<{ node: SyntaxNode; parent: LexicalScope }> = [
-    { node: root, parent: module },
-  ];
-  while (pending.length) {
-    const { node, parent } = pending.pop()!;
+  // In preorder each parent establishes the scope for its children. Siblings
+  // read the same slot even after a nested declaration opened another scope.
+  const enclosing = [module];
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    const depth = depths[i];
+    const parent = enclosing[depth];
     const kind = nodeScopeKind(node);
     let scope = kind ? scopes.get(scopeKey(rangeOf(node), kind)) : undefined;
     if (kind === 'Block' && !scope && extraBlock(node)) {
@@ -1089,6 +1093,7 @@ export function synthesizeTsLocalImports(
     if (scope && scope !== parent) scope.parent = parent;
     if (scope) scope.node = node;
     const current = scope ?? parent;
+    enclosing[depth + 1] = current;
     if (node.type === 'import_statement') scopesAt.set(rangeKey(rangeOf(node)), current);
 
     narrowing?.observe(node, current);
@@ -1204,10 +1209,6 @@ export function synthesizeTsLocalImports(
       node.namedChildren.some((child) => child.type === 'import_require_clause')
     )
       equalsImports.push({ node, scope: current });
-    for (let i = node.namedChildCount - 1; i >= 0; i--) {
-      const child = node.namedChild(i);
-      if (child) pending.push({ node: child, parent: current });
-    }
   }
 
   type TimerImport = { scope: LexicalScope; namespace: boolean; availableAt?: number };

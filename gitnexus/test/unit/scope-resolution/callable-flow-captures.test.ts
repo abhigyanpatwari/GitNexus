@@ -12,8 +12,10 @@
 
 import { describe, it, expect } from 'vitest';
 import { synthesizeCallableFlowCaptures } from '../../../src/core/ingestion/utils/callable-flow-captures.js';
+import { indexNamedTree } from '../../../src/core/ingestion/utils/named-tree.js';
 import { getJsParser } from '../../../src/core/ingestion/languages/javascript/query.js';
 import { getTreeSitterBufferSize } from '../../../src/core/ingestion/constants.js';
+import { parseSourceSafe } from '../../../src/core/tree-sitter/safe-parse.js';
 
 const OPTIONS = {
   functionNodeTypes: new Set(['function_declaration', 'arrow_function', 'function_expression']),
@@ -42,6 +44,20 @@ function byTag(facts: Array<Record<string, string>>, tag: string): Array<Record<
 }
 
 describe('synthesizeCallableFlowCaptures (shared synthesizer, #2522)', () => {
+  it('preserves callable facts and their order when the tree is already indexed', () => {
+    const { rootNode } = parseSourceSafe(
+      getJsParser(),
+      `
+      function run(fn) { return fn(); }
+      const handler = () => { const next = run; next(handler); };
+      run(handler);
+    `,
+    );
+    const direct = synthesizeCallableFlowCaptures(rootNode, OPTIONS);
+    expect(direct.length).toBeGreaterThan(0);
+    expect(synthesizeCallableFlowCaptures(indexNamedTree(rootNode), OPTIONS)).toEqual(direct);
+  });
+
   it('emits a seed for a declared-function initializer and an invoke at the call through it', () => {
     const facts = factsFor('function target() {}\nconst h = target;\nh(1);\n');
     expect(byTag(facts, '@callable-flow.seed')).toMatchObject([
