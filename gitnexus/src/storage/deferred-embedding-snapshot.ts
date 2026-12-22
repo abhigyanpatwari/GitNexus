@@ -23,6 +23,7 @@ import { branchRetirementLock, activeDeferredReaders } from './deferred-vector-r
 import { loadMeta, type RepoMeta } from './repo-meta.js';
 
 const PREFIX = 'embedding-snapshot.';
+const TMP_PREFIX = '.tmp-embedding-snapshot.';
 const GENERATION = /^[a-f0-9]{32}$/;
 
 export function deferredSnapshotPath(slot: string, generation: string): string {
@@ -222,6 +223,34 @@ export async function hasActiveDeferredWorker(slot: string): Promise<boolean> {
     lock.release();
   }
   return false;
+}
+
+/** Remove orphan .tmp-embedding-snapshot.* directories that have no
+  * corresponding published snapshot. Safe to call during analyze/maintenance. */
+export async function cleanupOrphanTmpSnapshots(slot: string): Promise<void> {
+  const entries = await fs.readdir(slot, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.name.startsWith(TMP_PREFIX)) continue;
+    if (!entry.isDirectory()) continue;
+    const stagingId = entry.name.slice(TMP_PREFIX.length);
+    // Check if a published snapshot with this generation exists.
+    const generationMatch = GENERATION.test(stagingId);
+    if (!generationMatch) {
+      // Non-numeric UUID-style staging; remove it as surely orphaned.
+      await fs.rm(path.join(slot, entry.name), { recursive: true, force: true });
+      continue;
+    }
+    // A published snapshot with this generation exists; leave it alone.
+    const published = deferredSnapshotPath(slot, stagingId);
+    try {
+      await fs.access(published);
+      // Published snapshot exists; this is not orphaned.
+      continue;
+    } catch {
+      // No published snapshot; this .tmp- directory is orphaned.
+    }
+    await fs.rm(path.join(slot, entry.name), { recursive: true, force: true });
+  }
 }
 
 async function removeDeferredSnapshotDir(snapshot: string): Promise<void> {

@@ -67,7 +67,14 @@ function formatAdmissionErrorMessage(error: unknown): string {
   if (typeof error === 'string') {
     return error;
   }
-  return JSON.stringify(error);
+  try {
+    return JSON.stringify(error);
+  } catch {
+    // JSON.stringify can throw for circular objects or BigInt-containing values.
+    // Fall back to a safe string representation so the caller receives an
+    // EmbeddingAdmissionError rather than a raw serialization exception.
+    return String(error);
+  }
 }
 
 /** An ownership failure terminates retries without counting against provider health. */
