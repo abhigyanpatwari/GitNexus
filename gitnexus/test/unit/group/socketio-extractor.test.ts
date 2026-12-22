@@ -333,7 +333,11 @@ it('distinguishes a TypeScript client emit from a server socket reply', async ()
   }
 });
 
-it('recognizes a Python emit with a positional namespace', async () => {
+it.each([
+  ['"https://events.example", namespaces=["/chat"]'],
+  ['url="https://events.example", namespaces=["/chat"]'],
+  ['namespaces=["/chat"], url="https://events.example"'],
+])('recognizes a Python emit with a positional namespace after connect(%s)', async (connect) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
   try {
     fs.writeFileSync(
@@ -341,7 +345,7 @@ it('recognizes a Python emit with a positional namespace', async () => {
       [
         'import socketio',
         'client = socketio.Client()',
-        'client.connect("https://events.example", namespaces=["/chat"])',
+        `client.connect(${connect})`,
         'client.emit("message.sent", {}, "/chat")',
       ].join('\n'),
     );

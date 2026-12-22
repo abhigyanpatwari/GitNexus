@@ -104,12 +104,12 @@ function pythonClientResolver(parsed: ParsedFile, root: Node, filePath: string) 
 }
 
 function readConnection(args: Node[]): Connection {
-  const url = endpointUrl(pythonStringLiteral(args[0]));
-  const simple = args
-    .slice(1)
-    .every(
-      (a) => a.type === 'keyword_argument' && a.childForFieldName('name')?.text === 'namespaces',
-    );
+  const url = endpointUrl(pythonStringLiteral(keywordValue(args, 'url') ?? args[0]));
+  const simple = args.every((a, i) =>
+    a.type === 'keyword_argument'
+      ? ['url', 'namespaces'].includes(a.childForFieldName('name')?.text ?? '')
+      : i === 0,
+  );
   const selection = keywordValue(args, 'namespaces');
   const explicit = selection != null && selection.type !== 'none';
   const namespaces = explicit ? literalNamespaces(selection) : undefined;
