@@ -214,6 +214,13 @@ describe('exportIndexBundle / importIndexBundle', () => {
     });
     expect(imported.commit).toBe(source.commit);
     expect(await fs.readFile(oldGraph, 'utf8')).toBe('closed-graph-bytes');
+    const liveStat = await fs.stat(oldGraph);
+    const bundleStat = await fs.stat(path.join(outDir, INDEX_BUNDLE_GRAPH));
+    expect(liveStat.ino).not.toBe(bundleStat.ino);
+    await fs.writeFile(oldGraph, 'mutated-live-graph');
+    expect(await fs.readFile(path.join(outDir, INDEX_BUNDLE_GRAPH), 'utf8')).toBe(
+      'closed-graph-bytes',
+    );
     const after = JSON.parse(
       await fs.readFile(path.join(targetStorage, 'gitnexus.json'), 'utf8'),
     ) as RepoMeta;
@@ -402,6 +409,51 @@ describe('exportIndexBundle / importIndexBundle', () => {
         acquireInitLock: async () => async () => undefined,
       }),
     ).rejects.toThrow(/lastCommit/);
+  });
+
+  it('restores the previous graph and metadata when import fails after promotion', async () => {
+    const remote = 'https://example.com/org/rollback';
+    const source = await initRepo(path.join(root, 'src5'), remote);
+    const target = await initRepo(path.join(root, 'dst5'), remote);
+    const bundlePath = path.join(root, 'objects5.bundle');
+    git(source.repo, 'bundle', 'create', bundlePath, 'HEAD');
+    git(target.repo, 'fetch', bundlePath, 'HEAD:refs/heads/imported');
+
+    const storagePath = path.join(source.repo, '.gitnexus');
+    await fs.mkdir(storagePath, { recursive: true });
+    await fs.writeFile(path.join(storagePath, LBUG_DIRECTORY), 'NEW-GRAPH');
+    const meta = sampleMeta(source.repo, storagePath, source.commit);
+    meta.remoteUrl = getNormalizedRemote(remote);
+    await saveMeta(storagePath, meta);
+    const outDir = path.join(root, 'bundle5');
+    await exportIndexBundle(source.repo, outDir, { verifyGraph: async () => undefined });
+
+    const targetStorage = path.join(target.repo, '.gitnexus');
+    await fs.mkdir(targetStorage, { recursive: true });
+    const live = path.join(targetStorage, LBUG_DIRECTORY);
+    await fs.writeFile(live, 'KEEP-ME');
+    const priorCommit = git(target.repo, 'rev-parse', 'HEAD');
+    await saveMeta(targetStorage, {
+      ...sampleMeta(target.repo, targetStorage, priorCommit),
+      remoteUrl: meta.remoteUrl,
+    });
+
+    const blockedHome = path.join(root, 'home-file');
+    await fs.writeFile(blockedHome, 'not-a-directory');
+    process.env.GITNEXUS_HOME = blockedHome;
+
+    await expect(
+      importIndexBundle(target.repo, outDir, {
+        verifyGraph: async () => undefined,
+        acquireInitLock: async () => async () => undefined,
+      }),
+    ).rejects.toThrow(/ENOTDIR|registry/);
+    expect(await fs.readFile(live, 'utf8')).toBe('KEEP-ME');
+    const restored = JSON.parse(
+      await fs.readFile(path.join(targetStorage, 'gitnexus.json'), 'utf8'),
+    ) as RepoMeta;
+    expect(restored.lastCommit).toBe(priorCommit);
+    expect(await fs.readFile(path.join(outDir, INDEX_BUNDLE_GRAPH), 'utf8')).toBe('NEW-GRAPH');
   });
 });
 
