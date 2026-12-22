@@ -48,7 +48,7 @@ interface DeferredAttempt {
   meta: RepoMeta;
 }
 
-function deferredIdentity(meta: RepoMeta) {
+export function deferredIdentity(meta: RepoMeta) {
   const runIdentity = resolveEmbeddingIdentity();
   if (meta.embeddingCheckpoint) {
     const checkpoint = meta.embeddingCheckpoint;
@@ -67,7 +67,7 @@ function deferredIdentity(meta: RepoMeta) {
   return identity;
 }
 
-async function preparePrivateGraph(attempt: DeferredAttempt, graphPath: string) {
+export async function preparePrivateGraph(attempt: DeferredAttempt, graphPath: string) {
   const { slot, snapshot, generation, meta } = attempt;
   let privateMeta = await loadMeta(snapshot);
   if (!privateMeta) {
@@ -91,7 +91,7 @@ async function preparePrivateGraph(attempt: DeferredAttempt, graphPath: string) 
   requireGraphGeneration(generation, privateMeta.graphGeneration?.id);
 }
 
-function providerBatchGuard({ slot, generation, meta }: DeferredAttempt) {
+export function providerBatchGuard({ slot, generation, meta }: DeferredAttempt) {
   // Metadata is atomically replaced. Avoid parsing the full file-hash map
   // for every paid batch while the published generation has not changed.
   const checked = new Map<string, string>();
@@ -118,7 +118,7 @@ function providerBatchGuard({ slot, generation, meta }: DeferredAttempt) {
   };
 }
 
-async function publicationTarget({ slot, meta, generation }: DeferredAttempt) {
+export async function publicationTarget({ slot, meta, generation }: DeferredAttempt) {
   const current = await loadMeta(slot);
   if (meta.branch && path.basename(path.dirname(slot)) === 'branches') {
     const flat = await loadMeta(path.dirname(path.dirname(slot)));
@@ -131,7 +131,7 @@ async function publicationTarget({ slot, meta, generation }: DeferredAttempt) {
   return current;
 }
 
-function recordAttempt(
+export function recordAttempt(
   { snapshot, generation, identity }: DeferredAttempt,
   state: 'running' | 'failed',
 ) {
@@ -143,7 +143,7 @@ function recordAttempt(
   });
 }
 
-async function recordFailureIfOwned(attempt: DeferredAttempt, signal?: AbortSignal) {
+export async function recordFailureIfOwned(attempt: DeferredAttempt, signal?: AbortSignal) {
   // Even a publication lock timeout leaves us holding the private lease. Never
   // modify the online slot here or attribute a failure to a replacement job.
   const current = await publicationTarget(attempt).catch(() => undefined);
@@ -162,7 +162,7 @@ async function recordFailureIfOwned(attempt: DeferredAttempt, signal?: AbortSign
   }
 }
 
-async function publishDeferredVectors(
+export async function publishDeferredVectors(
   attempt: DeferredAttempt,
   current: RepoMeta,
   completed: RepoMeta,

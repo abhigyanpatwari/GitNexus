@@ -934,7 +934,7 @@ function applyRespawnExit(
 }
 
 /** Run the analyze child with the given heap flags and map its exit onto this process. */
-async function respawnWithHeap(
+export async function respawnWithHeap(
   heapFlag: string | undefined,
   semiFlag: string | undefined,
   source: HeapLimitSource | undefined,

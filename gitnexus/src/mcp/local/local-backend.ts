@@ -1433,7 +1433,11 @@ interface RepoHandle {
   generationUnknown?: boolean;
 }
 
-function needsBranchRefresh(handle: RepoHandle, branch: string, flatBranch?: string): boolean {
+export function needsBranchRefresh(
+  handle: RepoHandle,
+  branch: string,
+  flatBranch?: string,
+): boolean {
   if (flatBranch === branch) return false;
   // A readable, different label contradicts the cached owner. With no
   // readable label, legacy flat slots still use the cached branch.

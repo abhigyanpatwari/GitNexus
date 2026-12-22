@@ -51,7 +51,7 @@ const providerLabel = (identity: EmbeddingRunIdentity): string =>
     : `${identity.provider}, validation ${identity.runtimeVersion}`;
 
 /** Run the embedding computation phase for a sync command. */
-async function runEmbeddingComputationPhase(
+export async function runEmbeddingComputationPhase(
   metadataDirectory: string,
   graphPath: string,
   resources: ReturnType<typeof resolveHostAnalysisResources>,
@@ -236,7 +236,7 @@ function validateSyncIdentity(meta: RepoMeta, identity: EmbeddingRunIdentity): v
     );
 }
 
-async function republishSharedGraph(
+export async function republishSharedGraph(
   metaDir: string,
   repoPath: string,
   storeRoot: string,

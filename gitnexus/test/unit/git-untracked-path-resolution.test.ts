@@ -73,6 +73,18 @@ describe.skipIf(process.platform === 'win32')('Git executable resolution', () =>
     expect(() => linkedAnalysisSource(repo, linked)).toThrow(/Git executable not found on PATH/);
   });
 
+  it('rejects a source that is not a linked worktree of the repo', async () => {
+    const { linkedAnalysisSource } = await import('../../src/storage/git.js');
+    const repo = seedRepo();
+    const bin = tempDirs.dir();
+    symlinkSync(realGit(), path.join(bin, 'git'));
+    process.env.PATH = bin;
+    // same path as repo => not a linked worktree
+    expect(() => linkedAnalysisSource(repo, repo)).toThrow(
+      /Expected a linked source worktree of the destination repository/,
+    );
+  });
+
   it('fails closed when PATH has no git', async () => {
     const { listUntrackedPaths } = await import('../../src/storage/git.js');
     const repo = seedRepo();

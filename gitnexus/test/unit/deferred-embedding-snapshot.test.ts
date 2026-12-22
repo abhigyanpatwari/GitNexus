@@ -5,7 +5,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { reclaimAnalysisArtifacts } from '../../src/storage/analysis-artifact-cleanup.js';
 import {
   captureDeferredSources,
+  copySnapshotFile,
   deferredSnapshotPath,
+  deferredSnapshotSourcePath,
   hasActiveDeferredWorker,
   reclaimDeferredSnapshots,
 } from '../../src/storage/deferred-embedding-snapshot.js';
@@ -131,4 +133,128 @@ it('cleans up orphan .tmp-embedding-snapshot directories', async () => {
   expect(realExists).toBe(true);
 
   await fs.rm(slot, { recursive: true, force: true });
+});
+
+it('cleanupOrphanTmpSnapshots keeps in-flight tmp and removes non-generation tmp', async () => {
+  const slot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'gn-orphan-')));
+  const generation = 'c'.repeat(32);
+
+  // Non-generation staging name (UUID-style) => should be removed
+  const uuidTmp = path.join(slot, '.tmp-embedding-snapshot.not-a-generation');
+  await fs.mkdir(uuidTmp, { recursive: true });
+
+  // Valid generation tmp where published snapshot exists => should be kept
+  const inFlightGeneration = 'd'.repeat(32);
+  const inFlightTmp = path.join(slot, '.tmp-embedding-snapshot.' + inFlightGeneration);
+  await fs.mkdir(inFlightTmp, { recursive: true });
+  const published = deferredSnapshotPath(slot, inFlightGeneration);
+  await fs.mkdir(published, { recursive: true });
+
+  // A file (not dir) with tmp prefix => should be ignored
+  await fs.writeFile(path.join(slot, '.tmp-embedding-snapshot.file'), 'x');
+
+  const { cleanupOrphanTmpSnapshots } =
+    await import('../../src/storage/deferred-embedding-snapshot.js');
+  await cleanupOrphanTmpSnapshots(slot);
+
+  await expect(fs.access(uuidTmp)).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(fs.access(inFlightTmp)).resolves.toBeUndefined();
+  await expect(fs.access(published)).resolves.toBeUndefined();
+  await expect(fs.access(path.join(slot, '.tmp-embedding-snapshot.file'))).resolves.toBeUndefined();
+
+  await fs.rm(slot, { recursive: true, force: true });
+});
+
+it('deferredSnapshotPath rejects invalid generation', () => {
+  expect(() => deferredSnapshotPath('/tmp', 'not-hex')).toThrow(
+    'Invalid deferred graph generation',
+  );
+});
+
+it('deferredSnapshotSourcePath resolves slot and snapshot source paths', () => {
+  const slotDir = '/tmp/slot';
+  const gen = 'a'.repeat(32);
+  expect(deferredSnapshotSourcePath(slotDir, gen)).toBe(
+    path.join(slotDir, `embedding-snapshot.${gen}`, 'source'),
+  );
+  const snap = deferredSnapshotPath(slotDir, gen);
+  expect(deferredSnapshotSourcePath(snap, gen)).toBe(path.join(snap, 'source'));
+});
+
+it('copySnapshotFile copies a regular file', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-copy-'));
+  const src = path.join(dir, 'src.txt');
+  const dst = path.join(dir, 'dst.txt');
+  await fs.writeFile(src, 'hello');
+  await copySnapshotFile(src, dst);
+  expect(await fs.readFile(dst, 'utf8')).toBe('hello');
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+it('captureDeferredSources copies verified sources and is idempotent', async () => {
+  const { createHash } = await import('node:crypto');
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-caprepo-'));
+  const slotDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-capslot-'));
+  try {
+    await fs.mkdir(path.join(repo, 'src'), { recursive: true });
+    const content = 'export const x = 1;\n';
+    await fs.writeFile(path.join(repo, 'src/index.ts'), content);
+    const fingerprint = createHash('sha256').update(content).digest('hex');
+    const meta: any = {
+      repoPath: repo,
+      indexedAt: '',
+      lastCommit: '',
+      contentRetention: 'full',
+      fileHashes: { 'src/index.ts': fingerprint },
+    };
+    const gen = 'c'.repeat(32);
+    await captureDeferredSources(slotDir, gen, meta);
+    const snap = deferredSnapshotPath(slotDir, gen);
+    const copied = await fs.readFile(path.join(snap, 'source', 'src/index.ts'), 'utf8');
+    expect(copied).toBe(content);
+
+    // idempotent when snapshot already captured
+    await captureDeferredSources(slotDir, gen, meta);
+    expect(await fs.readFile(path.join(snap, 'source', 'src/index.ts'), 'utf8')).toBe(content);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+    await fs.rm(slotDir, { recursive: true, force: true });
+  }
+});
+
+it('captureDeferredSources skips source copy when content retention is not full', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-caprepo-'));
+  const slotDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-capslot-'));
+  try {
+    const meta: any = {
+      repoPath: repo,
+      indexedAt: '',
+      lastCommit: '',
+      contentRetention: 'metadata',
+    };
+    const gen = 'd'.repeat(32);
+    await captureDeferredSources(slotDir, gen, meta);
+    const snap = deferredSnapshotPath(slotDir, gen);
+    // source dir exists but no files copied
+    const entries = await fs.readdir(path.join(snap, 'source'));
+    expect(entries).toEqual([]);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+    await fs.rm(slotDir, { recursive: true, force: true });
+  }
+});
+
+it('removeIdleBranchDirectory returns silently when directory missing', async () => {
+  const { removeIdleBranchDirectory } =
+    await import('../../src/storage/deferred-embedding-snapshot.js');
+  await removeIdleBranchDirectory(path.join(os.tmpdir(), 'gn-nope-' + Math.random()));
+});
+
+it('removeIdleBranchDirectory removes an idle branch directory', async () => {
+  const { removeIdleBranchDirectory } =
+    await import('../../src/storage/deferred-embedding-snapshot.js');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-branchdir-'));
+  await fs.writeFile(path.join(dir, 'meta.json'), '{}');
+  await removeIdleBranchDirectory(dir);
+  await expect(fs.stat(dir)).rejects.toMatchObject({ code: 'ENOENT' });
 });

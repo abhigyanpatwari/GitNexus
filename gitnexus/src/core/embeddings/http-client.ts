@@ -69,11 +69,24 @@ export function formatAdmissionErrorMessage(error: unknown): string {
     return error;
   }
   try {
-    return JSON.stringify(error) ?? inspect(error);
+    const stringified = JSON.stringify(error);
+    if (stringified !== undefined) return stringified;
   } catch {
-    // JSON.stringify throws for BigInt values and circular references. The caller
-    // must still receive an EmbeddingAdmissionError, not a serialization error.
-    return inspect(error);
+    // JSON.stringify can throw for BigInt-containing values or circular references.
+  }
+  // Fallback for values JSON.stringify can't represent as a useful string:
+  // undefined, function, symbol (returns undefined), top-level BigInt (throws),
+  // or objects that throw/stringify to undefined.
+  switch (typeof error) {
+    case 'undefined':
+      return 'undefined';
+    case 'function':
+    case 'symbol':
+    case 'bigint':
+      return (error as symbol | bigint | ((...args: unknown[]) => unknown)).toString();
+    default:
+      // object (including circular/plain objects that failed JSON.stringify)
+      return Object.prototype.toString.call(error);
   }
 }
 
@@ -184,7 +197,10 @@ const abortableSleep = (ms: number, signal?: AbortSignal): Promise<void> => {
 
 /** Stop waiting on cancellation without losing a later rejection from the
  * underlying read-only admission check or the queued pacing turn. */
-async function waitForAbortable(pending: Promise<void>, signal?: AbortSignal): Promise<void> {
+export async function waitForAbortable(
+  pending: Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
   if (!signal) return pending;
   let onAbort!: () => void;
   const aborted = new Promise<never>((_, reject) => {

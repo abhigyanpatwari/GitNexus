@@ -28,6 +28,9 @@ const {
   installEmbeddingRuntimeMock,
   resolveEmbeddingRuntimeMock,
   isPrefixRuntimeLoadableMock,
+  assessLocalEmbeddingRuntimeMock,
+  getEmbeddingRuntimeDirMock,
+  getEmbeddingInstallTimeoutMsMock,
   reapEmbeddingSidecarMock,
 } = vi.hoisted(() => ({
   acquireIndexLockMock: vi.fn(),
@@ -48,6 +51,9 @@ const {
   installEmbeddingRuntimeMock: vi.fn(),
   resolveEmbeddingRuntimeMock: vi.fn(),
   isPrefixRuntimeLoadableMock: vi.fn(),
+  assessLocalEmbeddingRuntimeMock: vi.fn((..._args: unknown[]) => undefined as unknown),
+  getEmbeddingRuntimeDirMock: vi.fn(() => '/tmp/emb-runtime'),
+  getEmbeddingInstallTimeoutMsMock: vi.fn((..._args: unknown[]) => 1000),
   reapEmbeddingSidecarMock: vi.fn(),
 }));
 
@@ -96,7 +102,23 @@ vi.mock('../../src/core/embeddings/runtime-install.js', async (importOriginal) =
   installEmbeddingRuntime: (...args: unknown[]) => installEmbeddingRuntimeMock(...args),
   resolveEmbeddingRuntime: () => resolveEmbeddingRuntimeMock(),
   isPrefixRuntimeLoadable: () => isPrefixRuntimeLoadableMock(),
+  getEmbeddingRuntimeDir: () => getEmbeddingRuntimeDirMock(),
+  getEmbeddingInstallTimeoutMs: (...args: unknown[]) => getEmbeddingInstallTimeoutMsMock(...args),
 }));
+
+vi.mock('../../src/core/embeddings/runtime-support.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/core/embeddings/runtime-support.js')>();
+  return {
+    ...actual,
+    assessLocalEmbeddingRuntime: (...args: unknown[]) => {
+      const mocked = assessLocalEmbeddingRuntimeMock(...args);
+      return mocked !== undefined
+        ? mocked
+        : (actual.assessLocalEmbeddingRuntime as (...args: unknown[]) => unknown)(...args);
+    },
+  };
+});
 
 vi.mock('../../src/core/embeddings/embedding-sidecar-client.js', () => ({
   reapEmbeddingSidecar: () => reapEmbeddingSidecarMock(),
@@ -728,5 +750,19 @@ describe('embeddingsSyncCommand writer safety (#3065)', () => {
     expect(fetchExistingEmbeddingHashesMock).not.toHaveBeenCalled();
     expect(runEmbeddingPipelineMock).not.toHaveBeenCalled();
     expect(saveMetaMock).not.toHaveBeenCalled();
+  });
+
+  it('runEmbeddingComputationPhase delegates to analysis embedding phase', async () => {
+    const { runEmbeddingComputationPhase } = await import('../../src/cli/embeddings-sync.js');
+    runAnalysisEmbeddingPhaseMock.mockResolvedValue({ stats: { embeddings: 2 } } as any);
+    const result = await runEmbeddingComputationPhase(
+      '/tmp/meta',
+      '/tmp/lbug',
+      { automatic: true } as any,
+      '/tmp/repo',
+      'a'.repeat(32),
+    );
+    expect(runAnalysisEmbeddingPhaseMock).toHaveBeenCalled();
+    expect(result).toEqual({ stats: { embeddings: 2 } });
   });
 });
