@@ -442,7 +442,10 @@ const MEMBER_TARGETS = new Map<
   ['jsx_opening_element', ['name', null]],
 ]);
 
-/** Classify the access by the operation using its value. Grouping preserves a member reference. */
+/**
+ * Classify the access by the operation using its value. Grouping and a non-null
+ * assertion preserve a member reference: `(s.run)()` and `this.onChange!(v)` call it.
+ */
 function classifyMemberAccess(
   grouped: Record<string, Capture>,
   nodes: Record<string, SyntaxNode>,
@@ -450,7 +453,7 @@ function classifyMemberAccess(
   let operand = nodes['@reference.read.member'];
   if (!operand) return true;
   let parent = operand.parent;
-  while (parent?.type === 'parenthesized_expression') {
+  while (parent?.type === 'parenthesized_expression' || parent?.type === 'non_null_expression') {
     operand = parent;
     parent = parent.parent;
   }

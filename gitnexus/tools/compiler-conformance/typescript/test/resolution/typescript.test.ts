@@ -1808,6 +1808,25 @@ describe('TypeScript non-null and parenthesized receivers', () => {
     expect(targets).toEqual([targetFile]);
   });
 });
+describe('TypeScript non-null asserted callees', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'ts-nonnull-callee'), () => {});
+  }, 60000);
+
+  it.each([
+    ['viaMember', 'onChange', 'src/svc.ts'],
+    ['viaParens', 'onChange', 'src/repo.ts'],
+    ['viaFree', 'notify', 'src/notify.ts'],
+    ['fire', 'onChange', 'src/app.ts'],
+  ])('%s calls only %s in %s', (caller, target, targetFile) => {
+    const targets = getRelationships(result, 'CALLS')
+      .filter((call) => call.source === caller && call.target === target)
+      .map((call) => call.targetFilePath);
+    expect(targets).toEqual([targetFile]);
+  });
+});
 describe('TypeScript cast receivers', () => {
   let result: PipelineResult;
   beforeAll(async () => {
