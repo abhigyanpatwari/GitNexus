@@ -53,6 +53,16 @@ describe('incremental resolution groups', () => {
     },
   );
 
+  it('includes extensionless scripts, whose language only their text names', () => {
+    const files = ['app.py', 'bin/tool', 'web.ts', 'README.md'];
+    const python = new Set(['app.py', 'bin/tool']);
+    expect(collectResolutionGroupFiles(['bin/removed'], files)).toEqual(python);
+    expect(collectResolutionGroupFiles(['lib.py'], files)).toEqual(python);
+    expect(collectResolutionGroupFiles(['tsconfig.json'], files)).toEqual(
+      new Set(['web.ts', 'bin/tool']),
+    );
+  });
+
   const files = [
     'pkg/value_linux.go',
     'pkg/method.go',
