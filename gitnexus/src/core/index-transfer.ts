@@ -478,6 +478,11 @@ function assertBundleIdentity(
       `Bundle contentRetentionSchemaVersion ${manifest.contentRetentionSchemaVersion} is incompatible (need ${CONTENT_RETENTION_SCHEMA_VERSION})`,
     );
   }
+  if (portableMeta.contentRetentionSchemaVersion !== manifest.contentRetentionSchemaVersion) {
+    throw new IndexTransferError(
+      `Bundle meta.contentRetentionSchemaVersion (${String(portableMeta.contentRetentionSchemaVersion)}) does not match manifest.contentRetentionSchemaVersion (${manifest.contentRetentionSchemaVersion})`,
+    );
+  }
   if (portableMeta.lastCommit !== manifest.commit) {
     throw new IndexTransferError(
       `Bundle meta.lastCommit (${portableMeta.lastCommit}) does not match manifest.commit (${manifest.commit})`,
@@ -636,8 +641,7 @@ export async function importIndexBundle(
         lastCommit: manifest.commit,
         remoteUrl: localRemote ?? portableMeta.remoteUrl,
         schemaFingerprint: SCHEMA_FINGERPRINT,
-        contentRetentionSchemaVersion:
-          portableMeta.contentRetentionSchemaVersion ?? CONTENT_RETENTION_SCHEMA_VERSION,
+        contentRetentionSchemaVersion: manifest.contentRetentionSchemaVersion,
         indexedAt: portableMeta.indexedAt || new Date().toISOString(),
       };
       delete nextMeta.graphPath;
