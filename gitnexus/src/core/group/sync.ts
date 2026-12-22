@@ -218,8 +218,16 @@ async function extractMemberContracts(
 function dedupeCrossLinks(links: CrossLink[]): CrossLink[] {
   const seen = new Set<string>();
   const out: CrossLink[] = [];
+  // Without a UID, only the file and name tell two endpoints apart.
+  const endpoint = ({ repo, symbolUid, symbolRef }: CrossLink['from']) =>
+    symbolUid ? [repo, symbolUid] : [repo, '', symbolRef.filePath, symbolRef.name];
   for (const link of links) {
-    const key = `${link.from.repo}::${link.from.symbolUid}|${link.to.repo}::${link.to.symbolUid}|${link.type}|${link.contractId}`;
+    const key = JSON.stringify([
+      endpoint(link.from),
+      endpoint(link.to),
+      link.type,
+      link.contractId,
+    ]);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(link);

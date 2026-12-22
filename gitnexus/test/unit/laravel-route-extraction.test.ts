@@ -152,6 +152,12 @@ Route::apiResource('/api/photos', ApiPhotoController::class);
       [`Route::resource(${photos})->only([-1 => 'index', '-1' => 'show'])`, ['show']],
       [`Route::resource(${photos})->only(['a' => 'index', 'b' => 'show'])`, ['index', 'show']],
       [
+        `Route::resource(${photos})->only([0x1 => 'index', 1 => 'show', 0b10 => 'edit'])`,
+        ['show', 'edit'],
+      ],
+      // PHP reads 010 as octal 8.
+      [`Route::resource(${photos})->only([010 => 'index'])`, all],
+      [
         `Route::resource(${photos})->only(['index', '0' => 'create', 'show', 1 => 'edit'])`,
         ['create', 'edit'],
       ],

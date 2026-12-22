@@ -295,7 +295,7 @@ it('distinguishes a TypeScript client emit from a server socket reply', async ()
       `
       import { Server } from 'socket.io';
       const server = new Server(3000);
-      server.of('/jobs').on('connection', socket => {
+      server.of(/* background */ '/jobs').on('connection', socket => {
         socket.emit('job.ready', {});
       });
     `,

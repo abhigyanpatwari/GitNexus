@@ -422,8 +422,9 @@ function resourceActionKey(key: SyntaxNode): number | string | null {
   const numeric = key.type === 'integer' || key.type === 'unary_op_expression';
   const value = numeric ? key.text : literalString(key);
   if (value === null) return null;
-  if (!/^(0|-?[1-9]\d*)$/.test(value)) return numeric ? null : value;
-  const index = Number(value);
+  if (!numeric && !/^(0|-?[1-9]\d*)$/.test(value)) return value;
+  // Number reads PHP's 0x, 0b and 0o prefixes. A bare leading zero is octal only in PHP.
+  const index = /^-?0\d/.test(value) ? NaN : Number(value);
   return Number.isSafeInteger(index) ? index : null;
 }
 

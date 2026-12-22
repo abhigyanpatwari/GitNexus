@@ -96,6 +96,12 @@ const clientOptions = new Set([
   'withCredentials',
 ]);
 
+function argumentsOf(call: Node): Node[] {
+  return (
+    call.childForFieldName('arguments')?.namedChildren.filter((n) => n.type !== 'comment') ?? []
+  );
+}
+
 function clientUrl(args: Node[]): URL | undefined {
   // These literal options leave the modeled deployment and transport path intact.
   // A spread, computed key or unknown options object could override the path.
@@ -120,8 +126,7 @@ function factoryInitializer(decl: Node, stable: StableBinding) {
   );
   const factoryId = stable(factory);
   if (!value || !factoryId) return;
-  const args =
-    value.childForFieldName('arguments')?.namedChildren.filter((n) => n.type !== 'comment') ?? [];
+  const args = argumentsOf(value);
   const id = stable(decl.childForFieldName('name'), false);
   return { value, factoryId, args, id };
 }
@@ -203,7 +208,7 @@ function serverNamespace(
     method.childForFieldName('property')?.text === 'of' &&
     servers.has(stable(method.childForFieldName('object')) ?? '')
   ) {
-    const ns = stringValue(node.childForFieldName('arguments')?.firstNamedChild);
+    const ns = stringValue(argumentsOf(node)[0]);
     if (ns?.startsWith('/')) return ns;
   }
 }
@@ -220,8 +225,7 @@ function observedMethod(call: Node) {
   const op = socketMethods.get(method.childForFieldName('property')?.text);
   if (!op) return;
   const receiver = method.childForFieldName('object');
-  const args =
-    call.childForFieldName('arguments')?.namedChildren.filter((n) => n.type !== 'comment') ?? [];
+  const args = argumentsOf(call);
   const eventName = stringValue(args[0]);
   if (eventName === undefined) return;
   return { op, receiver, args, eventName };

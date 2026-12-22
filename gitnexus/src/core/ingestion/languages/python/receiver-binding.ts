@@ -917,9 +917,10 @@ function fieldRebindsToAnotherValue(
   parametersByFunction: ParametersByFunction,
 ): boolean {
   return writes.some((write) => {
-    // In `__init__`, a write before the bound one is overwritten by it, and a
-    // later unconditional write is already ranked by the walk above. Only a
-    // later write in a branch, loop or nested scope can leave either value.
+    // In `__init__`, a write before the bound one is overwritten by it. The
+    // walk above ranks later unconditional writes, and one without a type of
+    // its own keeps the typed binding (#2810). Only a later write in a branch,
+    // loop or nested scope can leave either value.
     if (write.inInit && (write.topLevel || write.node.startIndex <= candidate.node.startIndex))
       return false;
     return !keepsFieldType(write, candidate.typeName, parametersByFunction);
