@@ -316,6 +316,8 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     `${kind}\0${key}`;
   const watch = (kind: 'target' | 'address' | 'call', key: string): void => {
     if (activeWorkItem === undefined) return;
+    // Only deferred invokes can discover new callees and requeue their arguments.
+    if (kind === 'call' && !canonicalInvokeKeys.has(key)) return;
     const dependency = dependencyKey(kind, key);
     let bucket = watchers.get(dependency);
     if (bucket === undefined) {

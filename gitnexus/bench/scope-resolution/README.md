@@ -97,14 +97,13 @@ The pass retains about 4 MiB when on-demand imports are stored as groups and abo
 (without `--check`) to measure the second form on the same build. This is one
 synthetic shape, not a representative repository.
 
-`--closure` adds an enum whose file has `import big.*;` and a static import of
-one of its constants. Finalize does not find that name among the enum file's
-top-level declarations, so it builds re-export closures for the workspace. Retained heap stays near
-4 MiB either way; what the build holds while it runs shows only in the heap the
-process needs. CI therefore runs this shape under `--max-old-space-size=180`:
-the pass completes in 160 MB (not in 150 MB), and did not complete in 200 MB
-when the build wrote out one draft per (importer, package file) pair. The
-closure tables themselves are still one entry per importer and imported name.
+`--closure` adds an enum and a static import of its `RED` constant. Java
+imports are file-local, so the benchmark also supplies synthetic import facts
+to the shared resolver. Each wildcard republishes its targets, and a second
+import in `Trig` must reach `T0` through `Color`. The benchmark checks that
+exact path alongside the graph fingerprint and all 490,700 wildcard targets.
+CI runs this shape under `--max-old-space-size=180` to bound memory during
+closure construction. The 16 MiB retained-heap check covers the finished pass.
 
 CI runs these probes once with `--check` in the existing
 `scope-resolution-benchmark` job, alongside its all-language measurements.

@@ -2,12 +2,12 @@
  * Method Registry
  *
  * Owner-scoped method index extracted from SymbolTable.
- * Stores Method/Constructor/Function-with-ownerId symbols in a nested
- * `Map<ownerNodeId, Map<methodName, defs[]>>` for O(1) lookup. Supports
- * overloads (array values) and arity-based filtering.
+ * Stores methods, constructors and owned functions by owner and name.
+ * Supports overloads and arity-based filtering.
  */
 
 import type { SymbolDefinition } from 'gitnexus-shared';
+import { OwnerMemberIndex } from './owner-member-index.js';
 
 // ---------------------------------------------------------------------------
 // Public read-only interface
@@ -92,7 +92,7 @@ export interface MutableMethodRegistry extends MethodRegistry {
 // ---------------------------------------------------------------------------
 
 export const createMethodRegistry = (): MutableMethodRegistry => {
-  const methodByOwner = new Map<string, Map<string, SymbolDefinition[]>>();
+  const methodByOwner = new OwnerMemberIndex();
   // Secondary flat-by-name index. Values are the SAME SymbolDefinition
   // references stored under `methodByOwner` — no copy, just a second key.
   // Populated in lockstep by `register()` and emptied by `clear()`.
@@ -102,8 +102,8 @@ export const createMethodRegistry = (): MutableMethodRegistry => {
   // dedup fast-path. Monotonic: never unset except on `clear()`.
   let hasFunctionMethodsFlag = false;
 
-  const ownerDefs = (ownerNodeId: string, methodName: string): SymbolDefinition[] | undefined =>
-    methodByOwner.get(ownerNodeId)?.get(methodName);
+  const ownerDefs = (ownerNodeId: string, methodName: string) =>
+    methodByOwner.get(ownerNodeId, methodName);
 
   const lookupMethodByOwner = (
     ownerNodeId: string,
@@ -183,17 +183,7 @@ export const createMethodRegistry = (): MutableMethodRegistry => {
   };
 
   const register = (ownerNodeId: string, methodName: string, def: SymbolDefinition): void => {
-    let owned = methodByOwner.get(ownerNodeId);
-    if (!owned) {
-      owned = new Map();
-      methodByOwner.set(ownerNodeId, owned);
-    }
-    const existing = owned.get(methodName);
-    if (existing) {
-      existing.push(def);
-    } else {
-      owned.set(methodName, [def]);
-    }
+    methodByOwner.add(ownerNodeId, methodName, def);
     const byName = methodsByName.get(methodName);
     if (byName) {
       byName.push(def);

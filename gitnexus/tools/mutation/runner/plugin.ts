@@ -77,7 +77,6 @@ import {
 import { assertSupportedVitest } from './version-guard.js';
 
 export const PLUGIN_NAME = 'vitest5';
-const SETUP_FILE = fileURLToPath(new URL('./setup.ts', import.meta.url));
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_ENV = 'STRYKER_MUTATOR_WORKER';
 
@@ -359,7 +358,9 @@ export class Vitest5TestRunner implements TestRunner {
     if (problems.length > 0) {
       throw new Error(`${PLUGIN_NAME} runner: unsupported Vitest config: ${problems.join('; ')}`);
     }
-    config.setupFiles = [SETUP_FILE, ...config.setupFiles];
+    // jsdom loads setup files through Vite, which resolves them inside the active sandbox.
+    const setupFile = path.join(this.#root, 'tools/mutation/runner/setup.ts');
+    config.setupFiles = [setupFile, ...config.setupFiles];
     this.#project = project;
     this.#log.debug(
       `${PLUGIN_NAME} runner: Vitest ${this.#vitestVersion}, project ${project.name}, worker ` +

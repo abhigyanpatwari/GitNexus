@@ -156,6 +156,14 @@ function handler() {} function other() {}`);
     ).toEqual(['GET /real']);
   });
 
+  it('ignores calls inside a syntax error and resumes at the next statement', () => {
+    const file = facts(`
+      switch app.get('/broken', handler) {}
+      app.get('/valid', handler);
+    `);
+    expect(file.calls.map((call) => call.paths)).toEqual([['/valid']]);
+  });
+
   it.each([
     `import type express from 'express'; const r = express();`,
     `import { type Router } from 'express'; const r = Router();`,
@@ -1568,6 +1576,7 @@ function handler() {} function other() {}`);
     ['rest parameter alone', 'app, ...rest', 'var app;', ['GET /forwarded']],
     ['loop var over the parameter', 'app', 'for (var app of values) {}', []],
     ['body function overwrites parameter', 'app', 'function app() {}', []],
+    ['overwrite after a nested function', 'app', 'function inner() {} var app = storage;', []],
     ['body function with default', 'app, other = 1', 'function app() {}', []],
     [
       'nested body declaration',
