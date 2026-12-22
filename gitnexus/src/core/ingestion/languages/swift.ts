@@ -11,6 +11,7 @@ import { SWIFT_VERSIONED_MANIFEST_RE } from '../language-config.js';
 import type { NodeLabel, SymbolDefinition } from 'gitnexus-shared';
 import { swiftClassExtractor } from '../class-extractors/configs/swift.js';
 import { defineLanguage } from '../language-provider.js';
+import { shebangClassifier } from '../utils/shebang.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { typeConfig as swiftConfig } from '../type-extractors/swift.js';
 import { swiftExportChecker } from '../export-detection.js';
@@ -199,6 +200,7 @@ export const swiftProvider = defineLanguage({
     );
   },
   extensions: ['.swift'],
+  ...shebangClassifier(/^swift$/),
   preprocessSource: preprocessSwiftConditionalDirectives,
   entryPointPatterns: [
     /^viewDidLoad$/,

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, type Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -9,8 +9,37 @@ import {
   type RenamePlan,
   type RenameSymbol,
 } from 'gitnexus-shared';
-import { walkRepositoryPaths } from '../../../core/ingestion/filesystem-walker.js';
+import {
+  READ_CONCURRENCY,
+  walkRepositoryPaths,
+} from '../../../core/ingestion/filesystem-walker.js';
+import { readFileHead } from '../../../core/ingestion/utils/shebang.js';
+import { mapConcurrent } from '../../../lib/utils.js';
 import { validateRenameResolution, type RenameResolutionVersion } from './resolution-version.js';
+
+const UNREADABLE_CHANGED =
+  ', and it changed since the last analyze, so rename coverage is incomplete. Make it readable, re-analyze, then preview again.';
+const UNREADABLE_SCRIPT_RISK =
+  ', which may be a script that refers to this symbol, so rename coverage is incomplete. Make it readable, or exclude it in .gitnexusignore and re-analyze, then preview again.';
+
+const readErrorSuffix = (error: unknown): string => {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code ? ` (${code})` : '';
+};
+
+function unreadableChangedSinceAnalyze(filePath: string, error: unknown): never {
+  throw new RenameFailure(
+    'incomplete_semantics',
+    `Cannot read ${filePath}${readErrorSuffix(error)}${UNREADABLE_CHANGED}`,
+  );
+}
+
+function unreadableScriptRisk(filePath: string, error: unknown): never {
+  throw new RenameFailure(
+    'incomplete_semantics',
+    `Cannot read ${filePath}${readErrorSuffix(error)}${UNREADABLE_SCRIPT_RISK}`,
+  );
+}
 
 const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_PLANS = 16;
@@ -60,23 +89,121 @@ export async function readRenameSourceVersion(file: string): Promise<RenameSourc
   return { real, hash: digest.digest('hex') };
 }
 
-/** Include untracked and oversized sources; a size filter must not hide new targets. */
-export async function renameSourceInventory(root: string): Promise<string[]> {
+/**
+ * Throws unless the file is a regular file whose change time predates
+ * `contentReadAfter`, the moment analyze began reading file contents: then its
+ * bytes are the ones the index stored. Unlike the mtime (touch -d, touch -r,
+ * cp -p), the change time cannot be set back, and a chmod moves it too. A file
+ * that cannot be stat'ed, or a missing analyze time, proves nothing. Returns
+ * the stat, whose size then is the size analyze saw.
+ */
+async function assertUnchangedSinceRead(
+  absolutePath: string,
+  filePath: string,
+  contentReadAfter: number | undefined,
+  error: unknown,
+): Promise<Stats> {
+  const stat = await fs.stat(absolutePath).catch(() => undefined);
+  if (!stat?.isFile()) unreadableScriptRisk(filePath, error);
+  if (
+    typeof contentReadAfter !== 'number' ||
+    !Number.isFinite(contentReadAfter) ||
+    stat.ctimeMs >= contentReadAfter
+  ) {
+    unreadableChangedSinceAnalyze(filePath, error);
+  }
+  return stat;
+}
+
+/**
+ * The first bytes of an extensionless file (#2707). A file that cannot be checked
+ * or read might be a script referring to the symbol, so it fails, unless it is
+ * unchanged since analyze read it and it is empty or the index stored it as plain
+ * data or a binary: then it reads as '' and stays out of scope.
+ */
+export async function extensionlessHead(
+  absolutePath: string,
+  filePath: string,
+  indexedHead: unknown,
+  indexedAtMs?: number,
+): Promise<string> {
+  try {
+    return await readFileHead(absolutePath);
+  } catch (error) {
+    const stat = await assertUnchangedSinceRead(absolutePath, filePath, indexedAtMs, error);
+    // Nothing to run or refer to. The stored head cannot say so: '' is also what
+    // analyze stores for a file it could not read, or under reduced content retention.
+    if (stat.size === 0) return '';
+    if (typeof indexedHead !== 'string' || indexedHead === '')
+      unreadableScriptRisk(filePath, error);
+    // The index stores search-normalized text: line breaks fold into spaces, so
+    // a script's first line runs into its body. Any stored `#!` may be a script.
+    const { getLanguageForFileContent } =
+      await import('../../../core/ingestion/languages/index.js');
+    if (indexedHead.startsWith('#!') || getLanguageForFileContent(filePath, indexedHead) !== null) {
+      unreadableScriptRisk(filePath, error);
+    }
+    return '';
+  }
+}
+
+/**
+ * Include untracked and oversized sources; a size filter must not hide new targets.
+ * `nodes` supplies the indexed text of files that cannot be read.
+ */
+export async function renameSourceInventory(
+  root: string,
+  nodes: readonly GraphNode[] = [],
+): Promise<string[]> {
   // Provider modules belong to rename execution, never MCP server startup.
-  const { getProviderForFile, needsContentLanguageClassification } =
+  const { getLanguageForFileContent, getProviderForFile, needsContentLanguageClassification } =
     await import('../../../core/ingestion/languages/index.js');
   let sources: string[] = [];
   await walkRepositoryPaths(root, undefined, {
     quiet: true,
     onPathsDiscovered: async (files) => {
-      sources = files
-        .filter(
-          (file) =>
-            getLanguageFromFilename(file) ||
-            getProviderForFile(file) ||
-            needsContentLanguageClassification(file),
-        )
-        .sort();
+      const byPath = files.filter(
+        (file) => getLanguageFromFilename(file) || getProviderForFile(file),
+      );
+      // Extensionless files are sources only if their first line says so (shebang
+      // scripts); a LICENSE or a directory symlink must not join the inventory.
+      // Read just the head: this runs before the walker's size cap applies.
+      const known = new Set(byPath);
+      const candidates = files.filter(
+        (file) => !known.has(file) && needsContentLanguageClassification(file),
+      );
+      // A file that cannot be checked or opened might be a script, so the
+      // inventory fails unless its indexed text shows it is not one; vanished
+      // and non-regular entries read as ''.
+      const indexedByPath = new Map(
+        nodes
+          .filter((node) => node.label === 'File')
+          .map((node) => [node.properties.filePath, node.properties]),
+      );
+      let readError: unknown;
+      const heads = await mapConcurrent(
+        candidates,
+        (file) => {
+          const props = indexedByPath.get(file);
+          return extensionlessHead(
+            path.join(root, file),
+            file,
+            props?.indexedHead,
+            props?.indexedAtMs,
+          );
+        },
+        {
+          concurrency: READ_CONCURRENCY,
+          onError: (error) => {
+            readError ??= error;
+          },
+        },
+      );
+      if (readError !== undefined) throw readError;
+      const scripts = candidates.filter(
+        (file, i) => getLanguageForFileContent(file, heads[i] ?? '') !== null,
+      );
+      sources = [...byPath, ...scripts].sort((a, b) => Number(a > b) - Number(a < b));
     },
   });
   return sources;
@@ -215,7 +342,9 @@ export class RenamePreviewPlans {
         'stale_graph',
         'The indexed target set changed after preview. Review a fresh preview.',
       );
-    if (JSON.stringify(preview.sources) !== JSON.stringify(await renameSourceInventory(root)))
+    if (
+      JSON.stringify(preview.sources) !== JSON.stringify(await renameSourceInventory(root, nodes))
+    )
       throw new RenameFailure(
         'source_set_changed',
         'The repository source-file set changed after preview, including untracked files. Re-analyze and review a fresh preview.',
