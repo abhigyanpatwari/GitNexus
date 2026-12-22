@@ -2041,7 +2041,7 @@ function ensurePrivateChild(parent: string, childName: string): string | null {
   return isOwnedPrivateDirectory(candidate) ? candidate : null;
 }
 
-function defaultCacheDirectory(): string | null {
+export function defaultCacheDirectory(): string | null {
   // On platforms without POSIX ownership APIs we cannot prove that a default
   // cache file is private to this process's user. Persistence is therefore
   // disabled unless the operator supplied an explicit trusted override.
