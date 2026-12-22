@@ -108,6 +108,7 @@ import {
 } from '../passes/property-dispatch.js';
 import { propertyDispatchBudget } from '../property-dispatch-budget.js';
 import { emitReferencesViaLookup } from '../graph-bridge/references-to-edges.js';
+import { fromInheritanceSites } from '../reference-site-skip.js';
 import {
   buildPropertyNameIndex,
   emitUniqueNamePropertyAccesses,
@@ -1957,7 +1958,7 @@ export function runScopeResolution(
 
   // ── Phase 4: emit graph edges (LOAD-BEARING ORDER — see I1) ────────────
   input.onProgress?.('linking symbols', files.length, files.length);
-  const handledSites = new Set<string>(preEmittedInheritanceSites);
+  const handledSites = fromInheritanceSites(preEmittedInheritanceSites);
   const deferredIndirectCollection = collectDeferredIndirectCollection(emitParsedFiles, indexes);
   const deferredIndirectSites = deferredIndirectCollection.sites;
   probeEmit(

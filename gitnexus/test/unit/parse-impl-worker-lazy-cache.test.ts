@@ -220,7 +220,7 @@ describe('parse-impl worker pool lazy startup', () => {
     expect(Array.from(graph.nodes.values()).some((n) => n.properties.name === 'cached')).toBe(true);
   });
 
-  it('starts just one worker for the only uncached file in the final round', async () => {
+  it('limits final-round startup for one miss or two small edits', async () => {
     const files = ['a.ts', 'b.ts', 'c.ts'];
     const parseCache = emptyParseCache(TEST_PARSE_IDENTITY);
     const worker = path.join(tempDir, 'file-result.cjs');
@@ -236,11 +236,11 @@ describe('parse-impl worker pool lazy startup', () => {
       require(${JSON.stringify(worker)});
     `,
     );
-    const run = async (revision: number) => {
+    const run = async (revision: number, edits = 1, padding = '') => {
       const scanned = files.map((file, i) => {
-        const content = `export function f${i}() { return ${i === 0 ? revision : i}; }`;
+        const content = `export function f${i}() { return ${i < edits ? revision : i}; }${i === 0 ? padding : ''}`;
         fs.writeFileSync(path.join(repoDir, file), content);
-        return { path: file, size: content.length };
+        return { path: file, size: Buffer.byteLength(content) };
       });
       return runChunkedParseAndResolve(
         createKnowledgeGraph(),
@@ -259,6 +259,13 @@ describe('parse-impl worker pool lazy startup', () => {
     expect(edited.parseCacheHitFileCount).toBe(2);
     expect(edited.reparsedFileCount).toBe(1);
     expect(fs.readdirSync(markerDir)).toHaveLength(4);
+    const pair = await run(2, 2);
+    expect(pair.reparsedFileCount).toBe(2);
+    expect(pair.parseCacheHitFileCount).toBe(1);
+    expect(fs.readdirSync(markerDir)).toHaveLength(5);
+    const larger = await run(3, 2, '//' + '界'.repeat(3_000));
+    expect(larger.reparsedFileCount).toBe(2);
+    expect(fs.readdirSync(markerDir)).toHaveLength(7);
   });
 
   it('spawns the parse worker lazily on the first cache miss and stores complete file results', async () => {
