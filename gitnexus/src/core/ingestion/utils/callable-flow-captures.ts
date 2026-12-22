@@ -63,6 +63,7 @@
 
 import type { CaptureMatch, ParameterTypeClass } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from './ast-helpers.js';
+import type { NamedTree } from './named-tree.js';
 
 export interface CallableCaptureSignature {
   readonly parameterCount?: number;
@@ -265,11 +266,10 @@ interface ValueBindingIndex {
  * `typescript-deep-chain` benchmark case guards that one).
  */
 export function synthesizeCallableFlowCaptures(
-  root: SyntaxNode,
+  source: SyntaxNode | NamedTree,
   options: CallableFlowCaptureOptions,
 ): readonly CaptureMatch[] {
-  const parentById = new Map<number, SyntaxNode>();
-  const nodes = collectNodes(root, parentById);
+  const { nodes, parentById } = 'nodes' in source ? source : collectNodes(source);
   const functions = collectFunctions(nodes, parentById, options);
   const knownCallableNames = new Set(functions.map((fn) => fn.name));
   const assignments = collectAssignments(nodes, options);
@@ -301,14 +301,14 @@ export function synthesizeCallableFlowCaptures(
   return out;
 }
 
-/** Every named node in document order; also records each one's parent into
- *  `parentById` (see `ValueBindingIndex.parentById`). */
-function collectNodes(root: SyntaxNode, parentById: Map<number, SyntaxNode>): SyntaxNode[] {
-  const out: SyntaxNode[] = [];
+/** Providers without a shared walk need only the nodes and parents. */
+function collectNodes(root: SyntaxNode) {
+  const nodes: SyntaxNode[] = [];
+  const parentById = new Map<number, SyntaxNode>();
   const stack: SyntaxNode[] = [root];
   while (stack.length > 0) {
     const node = stack.pop()!;
-    out.push(node);
+    nodes.push(node);
     if (node.namedChildCount === 0) continue;
     const children = node.namedChildren;
     for (let i = children.length - 1; i >= 0; i--) {
@@ -318,7 +318,7 @@ function collectNodes(root: SyntaxNode, parentById: Map<number, SyntaxNode>): Sy
       stack.push(child);
     }
   }
-  return out;
+  return { nodes, parentById };
 }
 
 function collectFunctions(
