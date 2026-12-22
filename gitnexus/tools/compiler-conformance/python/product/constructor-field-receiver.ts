@@ -344,3 +344,45 @@ describe('Python instance fields typed by a class defined later in the file', ()
     assert.deepEqual(targetsOf('use_earlier'), ['Method:earlier.py:Earlier.pong#0']);
   });
 });
+
+describe('Python constructor-field receiver declines a field rebound elsewhere', () => {
+  const result = useDirectoryFixture('lang-resolution/python-field-rebound');
+  const A_GO = 'Method:app.py:A.go#0';
+  const B_GO = 'Method:app.py:B.go#0';
+
+  function useTargets(owner: string): string[] {
+    return ordered([
+      ...new Set(
+        getRelationships(result(), 'CALLS')
+          .filter((edge) => edge.rel.sourceId === `Method:app.py:${owner}.use#0`)
+          .map((edge) => edge.rel.targetId),
+      ),
+    ]);
+  }
+
+  it('every use() caller exists', () => {
+    for (const owner of [
+      'RebuiltInMethod',
+      'RebuiltInBranch',
+      'RebuiltFromParameter',
+      'ClearedToNone',
+      'RebuiltSameClass',
+      'Annotated',
+    ]) {
+      assert.ok(result().graph.getNode(`Method:app.py:${owner}.use#0`), owner);
+    }
+  });
+
+  it('declines when another method, a branch or a parameter rebinds the field', () => {
+    assert.deepEqual(useTargets('RebuiltInMethod'), []);
+    assert.deepEqual(useTargets('RebuiltInBranch'), []);
+    assert.deepEqual(useTargets('RebuiltFromParameter'), []);
+  });
+
+  it('keeps the class when the other writes are None, the same class or annotated', () => {
+    assert.deepEqual(useTargets('ClearedToNone'), [A_GO]);
+    assert.deepEqual(useTargets('RebuiltSameClass'), [A_GO]);
+    assert.deepEqual(useTargets('Annotated'), [A_GO]);
+    assert.ok(!useTargets('Annotated').includes(B_GO));
+  });
+});

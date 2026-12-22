@@ -754,7 +754,8 @@ function constructorCallTypeName(
  */
 export function synthesizeConstructorFieldTypeBindings(fnNode: SyntaxNode): CaptureMatch[] {
   if (fnNode.childForFieldName('name')?.text !== '__init__') return [];
-  if (findEnclosingClassDefinition(fnNode) === null) return [];
+  const classNode = findEnclosingClassDefinition(fnNode);
+  if (classNode === null) return [];
 
   const receiver = synthesizeReceiverTypeBinding(fnNode);
   const receiverName = receiver?.['@type-binding.self']?.text;
@@ -784,7 +785,12 @@ export function synthesizeConstructorFieldTypeBindings(fnNode: SyntaxNode): Capt
   const TIER_EXPLICIT = 2;
   const TIER_PARAMETER = 1;
   const TIER_CONSTRUCTOR = 0;
-  type Candidate = { readonly match: CaptureMatch; readonly tier: number };
+  type Candidate = {
+    readonly match: CaptureMatch;
+    readonly tier: number;
+    readonly node: SyntaxNode;
+    readonly typeName: string;
+  };
   const candidates = new Map<string, Candidate>();
 
   const stack: SyntaxNode[] = [body];
@@ -837,6 +843,8 @@ export function synthesizeConstructorFieldTypeBindings(fnNode: SyntaxNode): Capt
             if (existing === undefined || tier >= existing.tier) {
               candidates.set(field.text, {
                 tier,
+                node,
+                typeName,
                 match: {
                   '@type-binding.name': syntheticCapture('@type-binding.name', field, field.text),
                   '@type-binding.type': syntheticCapture(
@@ -885,5 +893,75 @@ export function synthesizeConstructorFieldTypeBindings(fnNode: SyntaxNode): Capt
     }
   }
 
-  return [...candidates.values()].map(({ match }) => match);
+  return [...candidates.entries()]
+    .filter(
+      ([field, candidate]) =>
+        candidate.tier === TIER_EXPLICIT ||
+        !fieldRebindsToAnotherValue(classNode, fnNode, field, candidate),
+    )
+    .map(([, { match }]) => match);
+}
+
+/**
+ * Whether the instance field may hold another object after `__init__` binds
+ * it from a parameter or a construction. Python keeps no declared type for an
+ * unannotated field, so `self.x = B()` in another method, or in a later
+ * branch of `__init__`, changes what `self.x.go()` calls. Publishing
+ * only the constructor's class there drops the other target, so the binding
+ * declines instead. An explicit field annotation is a declaration and keeps
+ * its type. `None` and a construction of the same bare class leave the set of
+ * possible classes unchanged.
+ */
+function fieldRebindsToAnotherValue(
+  classNode: SyntaxNode,
+  initNode: SyntaxNode,
+  field: string,
+  candidate: { readonly node: SyntaxNode; readonly typeName: string },
+): boolean {
+  const body = classNode.childForFieldName('body');
+  if (body === null) return false;
+  for (const statement of body.namedChildren) {
+    const method =
+      statement.type === 'decorated_definition'
+        ? statement.childForFieldName('definition')
+        : statement;
+    if (method?.type !== 'function_definition') continue;
+    const receiver = classifyPythonBoundReceiver(method);
+    const methodBody = method.childForFieldName('body');
+    if (receiver?.kind !== 'instance' || methodBody === null) continue;
+    const inInit = method.id === initNode.id;
+    const stack: SyntaxNode[] = [methodBody];
+    for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
+      stack.push(...node.namedChildren);
+      if (node.type !== 'assignment' && node.type !== 'augmented_assignment') continue;
+      // In `__init__`, a write before the bound one is overwritten by it, and a
+      // later unconditional write is already ranked by the walk above. Only a
+      // later write in a branch, loop or nested scope can leave either value.
+      if (
+        inInit &&
+        (node.startIndex <= candidate.node.startIndex || node.parent?.parent?.id === methodBody.id)
+      )
+        continue;
+      const left = node.childForFieldName('left');
+      if (left === null || !writesField(left, receiver.name, field)) continue;
+      if (node.type === 'augmented_assignment' || left.type !== 'attribute') return true;
+      const annotation = node.childForFieldName('type');
+      const right = node.childForFieldName('right');
+      if (annotation !== null) {
+        if (annotation.text !== candidate.typeName) return true;
+        continue;
+      }
+      if (right?.type === 'none') continue;
+      if (constructorCallTypeName(right, receiver.name) === candidate.typeName) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Whether an assignment target, or one element of a target list, is `receiver.field`. */
+function writesField(target: SyntaxNode, receiverName: string, field: string): boolean {
+  if (target.type === 'attribute') return pythonReceiverField(target, receiverName)?.text === field;
+  if (target.type === 'subscript') return false;
+  return target.namedChildren.some((child) => writesField(child, receiverName, field));
 }
