@@ -192,27 +192,35 @@ export async function planGraphRename(
     },
   );
   if (readError !== undefined) throw readError;
-  const claimedByContent = new Set(
-    headFiles
-      .filter(({ properties: { filePath } }, i) =>
-        getProviderForFileContent(filePath, heads[i] ?? ''),
-      )
-      .map((node) => node.properties.filePath),
+  const claimedByContent = new Map(
+    headFiles.map(({ properties: { filePath, indexedHead } }, i) => {
+      const head = heads[i] ?? '';
+      // A missing file reads as ''. It may have moved, taking its references along.
+      if (!head && typeof indexedHead === 'string' && indexedHead.startsWith('#!'))
+        throw new RenameFailure(
+          'stale_graph',
+          `An indexed script is missing or empty: ${filePath}. Re-analyze first.`,
+        );
+      return [filePath, getProviderForFileContent(filePath, head)];
+    }),
   );
   const sourceResolvers = new Map<string, ScopeResolver>();
   const boundarySnapshots = new Map<string, string>();
   for (const node of graphNodes) {
     if (node.label !== 'File') continue;
     const filenameProvider = getProviderForFile(node.properties.filePath);
+    const likelyProvider = filenameProvider ?? claimedByContent.get(node.properties.filePath);
+    if (!likelyProvider) continue;
+    // The text of a file with a known extension can still name another language.
+    const contentDecides =
+      filenameProvider && needsContentLanguageClassification(node.properties.filePath);
     if (
-      !needsContentLanguageClassification(node.properties.filePath) &&
-      (!filenameProvider ||
-        (filenameProvider.id !== language &&
-          !provider.acceptsSourceProvider?.(filenameProvider, node.properties.filePath) &&
-          !provider.interoperatesWithSourceProvider?.(filenameProvider, node.properties.filePath)))
+      !contentDecides &&
+      likelyProvider.id !== language &&
+      !provider.acceptsSourceProvider?.(likelyProvider, node.properties.filePath) &&
+      !provider.interoperatesWithSourceProvider?.(likelyProvider, node.properties.filePath)
     )
       continue;
-    if (!filenameProvider && !claimedByContent.has(node.properties.filePath)) continue;
     const sourceProvider = getProviderForFileContent(
       node.properties.filePath,
       await readSource(node.properties.filePath),

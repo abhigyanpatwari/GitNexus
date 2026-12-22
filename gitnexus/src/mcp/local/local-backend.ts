@@ -1610,13 +1610,34 @@ async function probeUntrackedSources(
   if (untracked === null) return { failed: true };
   if (untracked.length === 0) return { failed: false };
   const filterSource = isIndexedSourceFile ?? (await loadQueryProviders()).isIndexedSourceFile;
-  const matched = untracked.filter(filterSource).sort(compareCodeUnits);
+  const scripts = await untrackedScripts(
+    diffCwd,
+    untracked.filter((file) => !filterSource(file) && isShebangCandidate(file)),
+  );
+  const matched = [...untracked.filter(filterSource), ...scripts].sort(compareCodeUnits);
   if (matched.length === 0) return { failed: false };
   return {
     failed: false,
     sources: matched.slice(0, DETECT_CHANGES_MAX_OMITTED_UNTRACKED),
     total: matched.length,
   };
+}
+
+/** The extensionless `files` that are source by content, or that cannot be read to tell. */
+async function untrackedScripts(cwd: string, files: readonly string[]): Promise<string[]> {
+  if (files.length === 0) return [];
+  const { getLanguageForFileContent } = await import('../../core/ingestion/languages/index.js');
+  // `listUntrackedPaths` names files from the repository root.
+  const root = getGitRoot(cwd) ?? cwd;
+  const heads = await mapConcurrent(
+    files,
+    (file) => readFileHead(path.join(root, file)).catch(() => null),
+    { concurrency: 16 },
+  );
+  return files.filter((file, i) => {
+    const head = heads[i];
+    return typeof head !== 'string' || getLanguageForFileContent(file, head) !== null;
+  });
 }
 
 /** One row of the `detect_changes` hunk→symbol query (see `detectChanges`). */

@@ -163,6 +163,30 @@ it.skipIf(skipUnlessPermissionsApply)(
   120_000,
 );
 
+it('plans past a script of another language that cannot be edited', async () => {
+  const app = await indexedRepo({
+    'model.py': 'def target():\n    return 1\n',
+    'tools/legacy': Buffer.from('#!/usr/bin/env ruby\n# caf\xe9\n', 'latin1'),
+  });
+  const uid = await app.symbolId('target', 'model.py');
+  expect(await app.preview(uid)).toMatchObject({ status: 'success', total_edits: 1 });
+}, 120_000);
+
+it('refuses a plan when an indexed script has moved', async () => {
+  const app = await indexedRepo({
+    'model.py': 'def target():\n    return 1\n',
+    'scripts/run': '#!/usr/bin/env python3\nfrom model import target\n',
+  });
+  const uid = await app.symbolId('target', 'model.py');
+  await fs.rename(path.join(app.root, 'scripts/run'), path.join(app.root, 'scripts/moved'));
+  expect(await app.preview(uid)).toMatchObject({
+    status: 'error',
+    code: 'stale_graph',
+    error: expect.stringContaining('scripts/run'),
+    total_edits: 0,
+  });
+}, 120_000);
+
 const laterScript = '#!/usr/bin/env python3\nfrom model import target\n';
 
 it.skipIf(skipUnlessPermissionsApply).each([
