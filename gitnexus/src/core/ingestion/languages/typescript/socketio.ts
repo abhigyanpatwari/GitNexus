@@ -207,6 +207,8 @@ function observedMethod(call: Node) {
   return { op, receiver, args, eventName };
 }
 
+type ObservedMethod = NonNullable<ReturnType<typeof observedMethod>>;
+
 /** The socket behind `x.to('room').emit()` and `peer.broadcast.emit()`. */
 function emitTarget(
   receiver: Node | null,
@@ -242,46 +244,47 @@ function bindPeer(
   if (peer) peers.set(peer, namespace);
 }
 
-function collectEndpoints(
-  root: Node,
-  stable: StableBinding,
-  { clients, servers }: ReturnType<typeof socketInstances>,
-  origin?: string,
-) {
-  const events: Endpoint[] = [];
-  const peers = new Map<string, string>();
-  function endpointFor({
-    op,
-    receiver,
-    args,
-    eventName,
-  }: NonNullable<ReturnType<typeof observedMethod>>): Endpoint | undefined {
-    const target = op === 'emit' ? emitTarget(receiver, peers, stable) : receiver;
-    const namespace = serverNamespace(target, servers, stable);
-    if (op === 'on') {
-      if (!args[1]) return;
-      if (namespace && eventName === 'connection') {
-        bindPeer(args[1], namespace, peers, stable);
-        return;
-      }
-    } else if (namespace) return { operation: 'server.emit', origin, namespace, eventName };
-    const id = stable(target);
-    if (!id) return;
-    if (peers.has(id))
-      return { operation: `server.${op}`, origin, namespace: peers.get(id), eventName };
-    if (target !== receiver || !clients.has(id)) return;
-    const url = clients.get(id);
-    return {
-      operation: `client.${op}`,
-      origin: url?.origin,
-      namespace: url?.pathname,
-      eventName,
-    };
+interface SocketContext extends ReturnType<typeof socketInstances> {
+  stable: StableBinding;
+  origin?: string;
+  /** Sockets that a server's connection handler receives, by namespace. */
+  peers: Map<string, string>;
+}
+
+function boundEndpoint(
+  { op, eventName }: ObservedMethod,
+  id: string,
+  isReceiver: boolean,
+  { clients, origin, peers }: SocketContext,
+): Endpoint | undefined {
+  if (peers.has(id))
+    return { operation: `server.${op}`, origin, namespace: peers.get(id), eventName };
+  if (!isReceiver || !clients.has(id)) return;
+  const url = clients.get(id);
+  return { operation: `client.${op}`, origin: url?.origin, namespace: url?.pathname, eventName };
+}
+
+function endpointFor(method: ObservedMethod, context: SocketContext): Endpoint | undefined {
+  const { op, receiver, args, eventName } = method;
+  const { servers, stable, origin, peers } = context;
+  const target = op === 'emit' ? emitTarget(receiver, peers, stable) : receiver;
+  const namespace = serverNamespace(target, servers, stable);
+  if (op === 'emit' && namespace) return { operation: 'server.emit', origin, namespace, eventName };
+  if (op === 'on' && !args[1]) return;
+  if (op === 'on' && namespace && eventName === 'connection') {
+    bindPeer(args[1], namespace, peers, stable);
+    return;
   }
+  const id = stable(target);
+  return id ? boundEndpoint(method, id, target === receiver, context) : undefined;
+}
+
+function collectEndpoints(root: Node, context: SocketContext) {
+  const events: Endpoint[] = [];
   // Tree-sitter visits the connection registration before calls in its callback.
   for (const call of root.descendantsOfType('call_expression')) {
     const method = observedMethod(call);
-    const endpoint = method && endpointFor(method);
+    const endpoint = method && endpointFor(method, context);
     if (endpoint) events.push(endpoint);
   }
   return events;
@@ -303,5 +306,5 @@ export function findTypeScriptEndpoints(
   const root = tree.rootNode;
   const stable = stableBindings(root, bindings);
   const instances = socketInstances(root, stable, factories, origin);
-  return collectEndpoints(root, stable, instances, origin);
+  return collectEndpoints(root, { ...instances, stable, origin, peers: new Map() });
 }
