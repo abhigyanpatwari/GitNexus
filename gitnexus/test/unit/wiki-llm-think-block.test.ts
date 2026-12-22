@@ -63,4 +63,27 @@ describe('callLLM — inline reasoning from OpenAI-compatible models', () => {
 
     await expect(callLLM('prompt', config)).rejects.toThrow('LLM returned empty response');
   });
+
+  it('keeps a leading <think> block in Anthropic streams', async () => {
+    const anthropicConfig: LLMConfig = {
+      ...config,
+      provider: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+      model: 'claude-sonnet-4-5',
+    };
+    const body = [
+      `data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: '<think>literal</think>\n# Title' } })}\n\n`,
+      `data: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+    ].join('');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+      ),
+    );
+
+    await expect(
+      callLLM('prompt', anthropicConfig, undefined, { onChunk: () => {} }),
+    ).resolves.toEqual({ content: '<think>literal</think>\n# Title' });
+  });
 });

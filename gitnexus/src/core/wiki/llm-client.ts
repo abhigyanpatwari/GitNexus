@@ -776,6 +776,8 @@ interface StreamProtocol {
   truncationReason: string;
   /** When set, EOF before this terminal event means the response is incomplete. */
   completionEvent?: string;
+  /** Strip a leading `<think>…</think>` block from the assembled text. */
+  stripLeadingThinkBlock?: boolean;
 }
 
 /** OpenAI-compatible chat completions chunks. */
@@ -829,6 +831,7 @@ const chatCompletionsStream: StreamProtocol = {
     };
   },
   truncationReason: 'finish_reason "length"',
+  stripLeadingThinkBlock: true,
 };
 
 /** Anthropic Messages API events. Thinking deltas are not part of the answer. */
@@ -966,7 +969,7 @@ async function readSSEStream(
     throw new Error(`LLM stream ended before ${protocol.completionEvent} and is incomplete.`);
   }
 
-  const answer = stripLeadingThinkBlock(content);
+  const answer = protocol.stripLeadingThinkBlock ? stripLeadingThinkBlock(content) : content;
   if (!answer) {
     throw new Error('LLM returned empty streaming response');
   }
