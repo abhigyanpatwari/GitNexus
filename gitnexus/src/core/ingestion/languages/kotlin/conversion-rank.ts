@@ -10,8 +10,8 @@
  *   - 2, 3: an `Int` literal to `Long` or `Long?`, behind even `Int?`
  *   - 2: a class argument to a nullable or non-null ancestor parameter
  *   - Infinity: disjoint basic types, a nullable value to a non-null type,
- *     or two resolved classes with no subtype relation
- *   - undefined: anything else (`Any`, `Number`, a literal to `Short` or
+ *     or two classes whose known supertypes show no relation
+ *   - undefined: anything else (a parameter below the argument's class, `Any`, `Number`, a literal to `Short` or
  *     `Byte`, which depends on its value, or a class whose declaration is
  *     not in scope)
  */
@@ -25,6 +25,7 @@ import {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   candidatesByArity,
+  narrowOverloads,
   type ConversionRankFn,
 } from '../../scope-resolution/passes/overload-narrowing.js';
 import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
@@ -36,6 +37,8 @@ import {
 } from './integer-types.js';
 import { inheritLambdaTail } from './lambda-types.js';
 import { kotlinArityCompatibility } from './arity.js';
+import { isSameKotlinClass, kotlinStarImportedClass, onlyNominalBases } from './classes.js';
+import { BASIC_TYPES } from './standard-types.js';
 import { canonicalName } from './identifiers.js';
 import { kotlinNominalType } from './nullable-heritage.js';
 
@@ -50,22 +53,6 @@ export function setKotlinNamedArgumentTypes(site: ReferenceSite, values: readonl
 export function kotlinNamedArgumentTypes(site: ReferenceSite) {
   return site.namedArguments?.length ? namedValues.get(site) : undefined;
 }
-
-export const BASIC_TYPES: ReadonlySet<string> = new Set([
-  'Byte',
-  'Short',
-  'Int',
-  'Long',
-  'Float',
-  'Double',
-  'Char',
-  'Boolean',
-  'String',
-  'UByte',
-  'UShort',
-  'UInt',
-  'ULong',
-]);
 
 function nullableRank(argument: string, paramType: string): number | undefined {
   if (!paramType.endsWith('?')) return Infinity;
@@ -159,7 +146,9 @@ function lookupClassBinding(
     purpose: 'type',
     uniqueQualifiedNameFallback: name.includes('.'),
   });
-  return found ?? nestedClassBinding(name, scope, scopes);
+  return (
+    found ?? nestedClassBinding(name, scope, scopes) ?? kotlinStarImportedClass(name, scope, scopes)
+  );
 }
 
 function kotlinClassBinding(
@@ -231,7 +220,7 @@ function kotlinClassIdentity(
   return nullable ? owner.nodeId + '?' : owner.nodeId;
 }
 
-export function kotlinRankedOverloadView(
+function kotlinRankedOverloadView(
   methods: readonly SymbolDefinition[],
   site: ReferenceSite,
   named: readonly string[] | undefined,
@@ -276,6 +265,7 @@ function kotlinNominalConversion(
   paramType: string,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
+  smartCasts: boolean,
 ): number | undefined {
   const argument = argType.replace(/\?$/, '');
   const parameter = paramType.replace(/\?$/, '');
@@ -289,9 +279,16 @@ function kotlinNominalConversion(
   // left there, such as a type parameter, may name an unrelated class at the call.
   const paramClass = scopes.defs.get(parameterName);
   if (!argClass || !paramClass) return;
-  if (argClass.nodeId === paramClass.nodeId) return 1;
-  if (scopes.methodDispatch.mroFor(argClass.nodeId).includes(paramClass.nodeId)) return 2;
-  return Infinity;
+  if (isSameKotlinClass(argClass, paramClass)) return 1;
+  const isParameterClass = (id: string) => {
+    const ancestor = scopes.defs.get(id);
+    return ancestor !== undefined && isSameKotlinClass(ancestor, paramClass);
+  };
+  if (scopes.methodDispatch.mroFor(argClass.nodeId).some(isParameterClass)) return 2;
+  // A smart cast may have narrowed the argument to the parameter's subclass.
+  if (smartCasts && scopes.methodDispatch.mroFor(paramClass.nodeId).includes(argClass.nodeId))
+    return;
+  return onlyNominalBases(argClass, scopes) ? Infinity : undefined;
 }
 
 // Check the arity of simple callback types without inferring a result
@@ -463,11 +460,12 @@ function conversionRank(
   named?: ReferenceSite,
   site?: ReferenceSite,
   scopes?: ScopeResolutionIndexes,
+  smartCasts = true,
 ): ConversionRankFn {
   const rank = (arg: string, param: string) => {
     const base = named ? kotlinParameterRank(arg, param) : rankKotlinConversion(arg, param);
     if (base !== undefined || site === undefined || scopes === undefined) return base;
-    return kotlinNominalConversion(arg, param, site, scopes) ?? base;
+    return kotlinNominalConversion(arg, param, site, scopes, smartCasts) ?? base;
   };
   return Object.assign(rank, {
     ranksDeclaredParameterTypes: true,
@@ -488,9 +486,32 @@ export function kotlinCallRank(
   site: ReferenceSite,
   named = false,
   scopes?: ScopeResolutionIndexes,
+  smartCasts = true,
 ): ConversionRankFn {
-  if (scopes)
-    return conversionRank(site.hasTrailingLambda === true, named ? site : undefined, site, scopes);
+  if (scopes) {
+    const labeled = named ? site : undefined;
+    return conversionRank(site.hasTrailingLambda === true, labeled, site, scopes, smartCasts);
+  }
   if (named) return conversionRank(false, site);
   return site.hasTrailingLambda ? trailingLambdaRank : kotlinConversionRank;
+}
+
+/** Narrow by argument types. A smart cast explains the call only when no candidate fits without one. */
+export function narrowKotlinOverloads(
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  rank?: ConversionRankFn,
+) {
+  const view = kotlinRankedOverloadView(methods, site, kotlinNamedArgumentTypes(site), scopes);
+  const args = kotlinOverloadArguments(view.methods, view.site, view.named);
+  const narrow = (smartCasts: boolean) =>
+    narrowOverloads(view.methods, view.site.arity, args, {
+      providerArity: (def) => kotlinArityCompatibility(def, view.site),
+      conversionRankFn:
+        rank ?? kotlinCallRank(view.site, view.named !== undefined, scopes, smartCasts),
+      incompatibleConversionsAreFinal: true,
+    });
+  const strict = narrow(false);
+  return { ...(strict.candidates.length ? strict : narrow(true)), args };
 }

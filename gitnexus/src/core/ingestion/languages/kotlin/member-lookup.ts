@@ -12,10 +12,7 @@ import type {
   ReceiverMemberResolution,
   ScopeResolver,
 } from '../../scope-resolution/contract/scope-resolver.js';
-import {
-  narrowOverloads,
-  type ConversionRankFn,
-} from '../../scope-resolution/passes/overload-narrowing.js';
+import type { ConversionRankFn } from '../../scope-resolution/passes/overload-narrowing.js';
 import {
   findAllCallableBindingsInScope,
   findClassBindingInScope,
@@ -25,13 +22,15 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
+import { kotlinStarImportedClass } from './classes.js';
 import {
   BASIC_TYPES,
-  kotlinCallRank,
-  kotlinNamedArgumentTypes,
-  kotlinOverloadArguments,
-  kotlinRankedOverloadView,
-} from './conversion-rank.js';
+  EXTENSION_RECEIVERS,
+  builtInParents,
+  collectionParents,
+  qualifiedBuiltIns,
+} from './standard-types.js';
+import { kotlinCallRank, narrowKotlinOverloads } from './conversion-rank.js';
 import {
   kotlinClassifierCall,
   kotlinFactoryOrConstructor,
@@ -55,19 +54,24 @@ import { extractTemplateArguments } from '../../utils/template-arguments.js';
 import { kotlinNominalType } from './nullable-heritage.js';
 import { kotlinQualifiedTypeLookupSpelling } from './qualified-callee.js';
 
+// No extension competes for an ordinary implicit call. When a single
+// function is left, an argument without a known conversion cannot rule it out.
+function soleCandidate(
+  result: ReceiverMemberResolution | undefined,
+  scopes: ScopeResolutionIndexes,
+): ReceiverMemberResolution | undefined {
+  if (result?.kind !== 'unknown' || result.candidateIds.length !== 1) return result;
+  const definition = scopes.defs.get(result.candidateIds[0]);
+  return definition ? { kind: 'resolved', definition } : result;
+}
+
 function select(
   methods: readonly SymbolDefinition[],
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   rank?: ConversionRankFn,
 ): ReceiverMemberResolution {
-  const view = kotlinRankedOverloadView(methods, site, kotlinNamedArgumentTypes(site), scopes);
-  const args = kotlinOverloadArguments(view.methods, view.site, view.named);
-  const { candidates, unresolved } = narrowOverloads(view.methods, view.site.arity, args, {
-    providerArity: (def) => kotlinArityCompatibility(def, view.site),
-    conversionRankFn: rank ?? kotlinCallRank(view.site, view.named !== undefined, scopes),
-    incompatibleConversionsAreFinal: true,
-  });
+  const { candidates, unresolved, args } = narrowKotlinOverloads(methods, site, scopes, rank);
   // A sole member still has to reject a known incompatible argument. An
   // untyped slot cannot choose among overloads, but it also cannot hide
   // the only declaration, matching shared dispatch's sole-receiver skip.
@@ -163,31 +167,6 @@ function memberExtensions(site: ReferenceSite, name: string, scopes: ScopeResolu
   return [];
 }
 
-// Standard library classes rarely have source declarations. Their generic
-// arguments keep the same order along these inheritance paths.
-const mutableCollectionParents = ['Collection', 'MutableIterable', 'Iterable'];
-const mutableListParents = ['List', 'MutableCollection', ...mutableCollectionParents];
-const collectionParents = new Map<string, readonly string[]>([
-  ['Iterable', []],
-  ['MutableIterable', ['Iterable']],
-  ['Collection', ['Iterable']],
-  ['MutableCollection', mutableCollectionParents],
-  ['List', ['Collection', 'Iterable']],
-  ['MutableList', mutableListParents],
-  ['ArrayList', ['MutableList', ...mutableListParents]],
-  ['Set', ['Collection', 'Iterable']],
-  ['MutableSet', ['Set', 'MutableCollection', ...mutableCollectionParents]],
-  ['Map', []],
-  ['MutableMap', ['Map']],
-  ['HashMap', ['MutableMap', 'Map']],
-  ['LinkedHashMap', ['HashMap', 'MutableMap', 'Map']],
-  ['Map.Entry', []],
-  ['MutableMap.MutableEntry', ['Map.Entry']],
-  ['Array', []],
-  ['Comparable', []],
-  ['Sequence', []],
-]);
-
 type ReceiverType = Pick<TypeRef, 'rawName' | 'declaredSpelling' | 'declaredAtScope'>;
 type ExtensionTarget = SymbolDefinition | ReceiverType;
 
@@ -239,44 +218,6 @@ function collectionArguments(type: ReceiverType) {
   return extractTemplateArguments(written);
 }
 
-// A wildcard can import the element class without introducing a lexical
-// binding. Only a single visible declaration can supply its identity.
-function wildcardArgument(name: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
-  const file = scopes.scopeTree.getScope(scope)?.filePath;
-  const moduleId = file && scopes.moduleScopes.get(file);
-  if (!moduleId) return;
-  let match: SymbolDefinition | undefined;
-  for (const edge of scopes.imports.edgesAt(moduleId) ?? []) {
-    if (edge.kind !== 'wildcard-expanded' || !edge.targetFile) continue;
-    const pkg = getKotlinPackageFact(edge.targetFile);
-    if (pkg?.status !== 'known') continue;
-    const refs = scopes.workspaceFqnBindings?.get(pkg.packageName + '.' + name);
-    const def = refs?.find((ref) => ref.def.filePath === edge.targetFile)?.def;
-    if (!def || def.isExported === false || !isClassLike(def.type)) continue;
-    if (match && match.nodeId !== def.nodeId) return;
-    match = def;
-  }
-  return match;
-}
-
-// The compiler gives core types such as String and Int priority over star
-// imports. These default imports, including JVM type aliases, can be shadowed.
-const shadowableByStar = new Set([
-  'StringBuilder',
-  'Sequence',
-  'ArrayList',
-  'HashMap',
-  'LinkedHashMap',
-  'UByte',
-  'UShort',
-  'UInt',
-  'ULong',
-]);
-
-export function kotlinWildcardCanSupply(name: string): boolean {
-  return !EXTENSION_RECEIVERS.has(name) || shadowableByStar.has(name);
-}
-
 function classifier(name: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
   if (qualifiedBuiltIns.has(name)) return;
   const qualified = name.includes('.');
@@ -285,8 +226,7 @@ function classifier(name: string, scope: ScopeId, scopes: ScopeResolutionIndexes
     uniqueQualifiedNameFallback: qualified,
   });
   if (owner || qualified) return owner;
-  if (!kotlinWildcardCanSupply(name)) return;
-  return wildcardArgument(name, scope, scopes);
+  return kotlinStarImportedClass(name, scope, scopes);
 }
 
 function standardName(name: string) {
@@ -303,19 +243,6 @@ function argumentIdentity(name: string, scope: ScopeId, scopes: ScopeResolutionI
     owner?.nodeId ?? standardName(base) ?? scopes.scopeTree.getScope(scope)?.filePath + '#' + base;
   return name.endsWith('?') ? identity + '?' : identity;
 }
-
-// Kotlin's standard types are usually absent from the workspace MRO.
-// Only the collections carry type arguments through these parent links.
-const builtInParents = new Map<string, readonly string[]>([
-  ...collectionParents,
-  ['CharSequence', []],
-  ['String', ['CharSequence']],
-  ['StringBuilder', ['CharSequence']],
-  ['Number', []],
-]);
-// Unsigned primitives and Char do not extend kotlin.Number.
-for (const type of ['Byte', 'Short', 'Int', 'Long', 'Float', 'Double'])
-  builtInParents.set(type, ['Number']);
 
 // MutableIterable can remove an item but never takes a T. MutableCollection
 // can add a T, so its element is invariant, as are the keys of Map<K, out V>.
@@ -435,22 +362,6 @@ function matchesCollection(
     supplied.push(...values);
   }
   return true;
-}
-
-// Any supports extensions but belongs outside the conversion ranking's
-// mutually incompatible basic types. Every non-null type is a subtype of Any.
-const EXTENSION_RECEIVERS = new Set([...BASIC_TYPES, 'Any', ...builtInParents.keys()]);
-const qualifiedBuiltIns = new Map<string, string>();
-const packageOverrides = new Map([
-  ['Array', 'kotlin.'],
-  ['Comparable', 'kotlin.'],
-  ['Sequence', 'kotlin.sequences.'],
-  ['StringBuilder', 'kotlin.text.'],
-]);
-for (const name of EXTENSION_RECEIVERS) {
-  const prefix =
-    packageOverrides.get(name) ?? (collectionParents.has(name) ? 'kotlin.collections.' : 'kotlin.');
-  qualifiedBuiltIns.set(prefix + name, name);
 }
 
 function acceptsNullReceiver(def: SymbolDefinition, scopes: ScopeResolutionIndexes): boolean {
@@ -843,11 +754,15 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
   // Only a plain dot on a nullable value restricts lookup to nullable extensions.
   if (requiresSafeCall(site, scopes))
     return selectExtension(owner, name, site, scopes, true, exclude);
+  // An implicit call passes over a supertype's private method.
+  const implicit = !site.explicitReceiver && !site.receiverChain;
+  const hidden = (method: SymbolDefinition) =>
+    implicit && method.ownerId !== owner.nodeId && method.isExported === false;
   // Dispatching directly on Host cannot call Host's Card.render().
   // Exclude those declarations from ordinary and inherited method lookup.
   const extensions: string[] = [];
   const ordinary = (method: SymbolDefinition) => {
-    if (!isKotlinMemberExtension(method)) return !exclude?.(method);
+    if (!isKotlinMemberExtension(method)) return !exclude?.(method) && !hidden(method);
     extensions.push(method.nodeId);
     return false;
   };
@@ -969,10 +884,28 @@ function implicitClassMember(
   model: SemanticModel | undefined,
 ): ReceiverMemberResolution | undefined {
   if (!model) return;
-  const lookup = (owner: SymbolDefinition | undefined) =>
-    owner && resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly);
+  const lookup: ImplicitLookup = (owner, exclude = isKotlinStaticOnly) =>
+    owner &&
+    soleCandidate(resolveKotlinMember(owner, site.name, site, scopes, model, exclude), scopes);
   const { definition: owner } = extensionOwner(receiver, scopes);
-  if (!scope.ownedDefs.some(isKotlinMemberExtension)) return lookup(owner);
+  const member = scope.ownedDefs.some(isKotlinMemberExtension)
+    ? memberExtensionCall(owner, parent, receiver, lookup)
+    : lookup(owner);
+  if (member?.kind !== 'inapplicable') return member;
+  return enclosingClassMember(parent, lookup, scopes) ?? member;
+}
+
+type ImplicitLookup = (
+  owner: SymbolDefinition | undefined,
+  exclude?: (method: SymbolDefinition) => boolean,
+) => ReceiverMemberResolution | undefined;
+
+function memberExtensionCall(
+  owner: SymbolDefinition | undefined,
+  parent: Scope,
+  receiver: TypeRef,
+  lookup: ImplicitLookup,
+): ReceiverMemberResolution | undefined {
   // A member extension has two implicit receivers. The extension receiver
   // comes first, but a nullable one has no members to call. If it has no
   // applicable member, the class that declares the extension is next.
@@ -980,6 +913,23 @@ function implicitClassMember(
   const member = nullable ? undefined : lookup(owner);
   if (member && member.kind !== 'inapplicable') return member;
   return lookup(parent.ownedDefs.find((def) => isClassLike(def.type)));
+}
+
+// A member that rejects the arguments does not hide a companion's or an
+// outer class's method of the same name.
+function enclosingClassMember(
+  from: Scope,
+  lookup: ImplicitLookup,
+  scopes: ScopeResolutionIndexes,
+): ReceiverMemberResolution | undefined {
+  for (let at: Scope | undefined = from; at; at = scopes.scopeTree.getParent(at.id)) {
+    if (at.kind !== 'Class') continue;
+    const owner = at.ownedDefs.find((def) => isClassLike(def.type));
+    for (const companion of [false, true]) {
+      const result = lookup(owner, (method) => isKotlinStaticOnly(method) !== companion);
+      if (result && result.kind !== 'inapplicable') return result;
+    }
+  }
 }
 
 // Both class methods and top-level extensions have an implicit receiver.
@@ -1065,17 +1015,34 @@ export const resolveKotlinFreeCall: NonNullable<ScopeResolver['resolveUnqualifie
   const { claim, skippedLocal } = kotlinCallClaim(site, scopes);
   const nested = nestedConstructor(claim, site, scopes);
   if (nested) return { kind: 'resolved', definition: nested };
-  if (claim.scope?.kind === 'Class' && claim.bindings.every(({ def }) => def.type === 'Method'))
-    return resolveKotlinExtensionCall(site, scopes, model);
-  const lexical = claim.scope && claim.scope.kind !== 'Module';
+  const ownMethod =
+    claim.scope?.kind === 'Class' && claim.bindings.every(({ def }) => def.type === 'Method');
+  const lexical = !ownMethod && claim.scope && claim.scope.kind !== 'Module';
   if (lexical && !skippedLocal) return;
   const member = lexical ? undefined : resolveKotlinExtensionCall(site, scopes, model);
-  if (member) return member;
+  if (member?.kind === 'inapplicable') return packageFunctionPastMembers(site, scopes) ?? member;
+  if (member || ownMethod) return member;
   return (
     kotlinClassifierCall(claim, site, scopes) ??
     selectKotlinBinding(claim, site, scopes, skippedLocal)
   );
 };
+
+// No member accepts these arguments, so they cannot hide a package function.
+function packageFunctionPastMembers(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+  const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  const moduleId = file && scopes.moduleScopes.get(file);
+  if (!moduleId) return;
+  const claim = lookupNameClaim(moduleId, site.name, scopes, {
+    position: site.atRange,
+    purpose: 'value',
+    callee: true,
+  });
+  return (
+    kotlinClassifierCall(claim, site, scopes) ??
+    soleCandidate(selectKotlinBinding(claim, site, scopes, true), scopes)
+  );
+}
 
 function selectKotlinBinding(
   claim: ReturnType<typeof lookupNameClaim>,

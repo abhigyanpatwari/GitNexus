@@ -1,4 +1,5 @@
 import { resolveKotlinClassifierFactory } from './classifier-factories.js';
+import { kotlinWildcardCanSupply } from './standard-types.js';
 import {
   kotlinIterableElement,
   kotlinNominalType,
@@ -69,7 +70,6 @@ import {
 } from './argument-calls.js';
 import {
   bindKotlinIterableArguments,
-  kotlinWildcardCanSupply,
   resolveKotlinExtensionCall,
   resolveKotlinMember,
   resolveKotlinFreeCall,

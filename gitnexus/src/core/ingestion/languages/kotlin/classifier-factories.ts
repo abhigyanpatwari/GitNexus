@@ -9,7 +9,6 @@ import {
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { UnqualifiedCallResolution } from '../../scope-resolution/contract/scope-resolver.js';
-import { narrowOverloads } from '../../scope-resolution/passes/overload-narrowing.js';
 import {
   findClassBindingInScope,
   isClassLike,
@@ -25,14 +24,18 @@ import {
 } from './arity-metadata.js';
 import { canonicalName } from './identifiers.js';
 import {
-  BASIC_TYPES,
+  classifierEntry,
+  onlyNominalBases,
+  type ConstructorArity,
+  type KotlinClassifierEntry,
+} from './classes.js';
+import { BASIC_TYPES } from './standard-types.js';
+import {
   isKotlinLambda,
   kotlinCallParameterTypes,
-  kotlinCallRank,
   kotlinNamedArgumentTypes,
-  kotlinOverloadArguments,
   kotlinParameterRank,
-  kotlinRankedOverloadView,
+  narrowKotlinOverloads,
 } from './conversion-rank.js';
 import { nonCallableTypes } from './lambda-types.js';
 import { extensionReceiverNode } from './receiver-binding.js';
@@ -43,25 +46,6 @@ import {
   suppliesRequiredParameters,
   kotlinArityCompatibility,
 } from './arity.js';
-
-type ConstructorArity = {
-  readonly min: number;
-  readonly invokeAt?: string;
-  readonly parameterTypes?: readonly string[];
-  readonly names?: readonly string[];
-  readonly requiredNames?: readonly string[];
-  readonly sam?: true;
-  readonly isPrivate?: true;
-  readonly max?: number;
-  readonly variadic?: { readonly index: number; readonly name: string };
-};
-export type KotlinClassifierEntry = readonly [
-  position: string,
-  arities: readonly ConstructorArity[],
-  /** true for a root, names for nominal bases, absent for unknown/function types. */
-  nominalBases?: true | readonly string[],
-];
-const classifiers = new Map<string, ReadonlyMap<string, KotlinClassifierEntry>>();
 
 function constructorArity(
   ctor: SyntaxNode,
@@ -195,26 +179,6 @@ export function collectKotlinClassifier(
   entries.push(bases ? [position, arities, bases] : [position, arities]);
 }
 
-export function setKotlinClassifierEntries(
-  file: string,
-  entries: readonly KotlinClassifierEntry[],
-): void {
-  if (entries.length) classifiers.set(file, new Map(entries.map((entry) => [entry[0], entry])));
-  else classifiers.delete(file);
-}
-
-export function getKotlinClassifierEntries(file: string): KotlinClassifierEntry[] {
-  return [...(classifiers.get(file)?.values() ?? [])];
-}
-
-export function clearKotlinClassifierEntries(): void {
-  classifiers.clear();
-}
-
-function classifierEntry(def: SymbolDefinition) {
-  return def.nameRange && classifiers.get(def.filePath)?.get(declarationPosition(def.nameRange));
-}
-
 export function excludesCall(
   def: SymbolDefinition,
   site: ReferenceSite,
@@ -262,34 +226,6 @@ function excludesFunctionValue(site: ReferenceSite, scopes: ScopeResolutionIndex
   if (claim.status !== 'resolved' || claim.bindings.length !== 1) return false;
   const { def } = claim.bindings[0];
   return def.type === 'Class' && onlyNominalBases(def, scopes);
-}
-
-// A subclass can inherit a function type. Prove every path from its
-// declaration, keeping SAMs possible if even one base is unknown.
-function onlyNominalBases(root: SymbolDefinition, scopes: ScopeResolutionIndexes): boolean {
-  const pending = [root];
-  const seen = new Set<string>();
-  for (const def of pending) {
-    if (seen.has(def.nodeId)) continue;
-    seen.add(def.nodeId);
-    const bases = classifierEntry(def)?.[2];
-    if (!bases || !def.declarationRange) return false;
-    if (bases === true) continue;
-    const scope = makeScopeId({
-      filePath: def.filePath,
-      range: def.declarationRange,
-      kind: 'Class',
-    });
-    for (const name of bases) {
-      const parent = findClassBindingInScope(scope, name, scopes, undefined, {
-        purpose: 'type',
-        uniqueQualifiedNameFallback: false,
-      });
-      if (!parent) return false;
-      pending.push(parent);
-    }
-  }
-  return true;
 }
 
 function hasScalarArgument(site: ReferenceSite): boolean {
@@ -457,18 +393,7 @@ export function selectFactory(
 ): UnqualifiedCallResolution {
   const arity = (def: SymbolDefinition) => kotlinArityCompatibility(def, site);
   const eligible = candidates.filter((def) => arity(def) !== 'incompatible');
-  const view = kotlinRankedOverloadView(eligible, site, kotlinNamedArgumentTypes(site), scopes);
-  const args = kotlinOverloadArguments(view.methods, view.site, view.named);
-  const { candidates: narrowed, unresolved } = narrowOverloads(
-    view.methods,
-    view.site.arity,
-    args,
-    {
-      providerArity: (def) => kotlinArityCompatibility(def, view.site),
-      conversionRankFn: kotlinCallRank(view.site, view.named !== undefined, scopes),
-      incompatibleConversionsAreFinal: true,
-    },
-  );
+  const { candidates: narrowed, unresolved } = narrowKotlinOverloads(eligible, site, scopes);
   // An opaque slot cannot decide an overload. Arity alone may already
   // identify a single factory, unless a known conversion rules it out.
   if (unresolved && eligible.length > 1)

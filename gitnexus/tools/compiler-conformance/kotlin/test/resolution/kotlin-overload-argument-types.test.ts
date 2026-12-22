@@ -1185,3 +1185,100 @@ class Host {
     ],
   );
 }, 120_000);
+
+it('keeps calls whose argument conversion the index cannot rule out', async () => {
+  await assertCachedCalls(
+    {
+      'x/Item.kt': `package x
+open class Item
+class Sub : Item()
+fun save(i: Item) {}
+fun top(i: Item) {}
+fun top(s: String) {}
+`,
+      'Star.kt': `package z
+import x.*
+fun one(i: Item) { save(i) }
+fun child(s: Sub) { save(s) }
+fun overloaded(i: Item) { top(i) }
+`,
+      'JavaBase.java': `public class JavaBase implements app.Port {}
+`,
+      'Main.kt': `package app
+interface Port
+class Adapter : JavaBase()
+fun take(p: Port) {}
+fun javaParent(a: Adapter) { take(a) }
+
+interface Shape
+typealias Alias = Shape
+class Circle : Shape
+class Aliased : Alias
+fun draw(c: Circle) {}
+fun render(s: Shape) {}
+fun smartCast(s: Shape) { when { s is Circle -> draw(s); else -> {} } }
+fun required(s: Shape) { require(s is Circle); draw(s) }
+fun aliased(a: Aliased) { render(a) }
+
+class Broad {
+    fun any(x: Any) {}
+    fun number(n: Number) {}
+    fun <T> generic(t: T) {}
+    fun callAny(c: Circle) { any(c) }
+    fun callNumber() { number(1) }
+    fun callGeneric() { generic("x") }
+}
+
+open class Parent {
+    fun log(x: Int) {}
+    private fun hidden(x: String) {}
+    fun shared(x: String) {}
+}
+fun log(s: String) {}
+fun hidden(x: String) {}
+fun shared(x: String) {}
+fun own(s: String) {}
+class Child : Parent() {
+    fun own(x: Int) {}
+    fun callLog() { log("a") }
+    fun callHidden() { hidden("a") }
+    fun callShared() { shared("a") }
+    fun callOwn() { own("a") }
+}
+class Outer {
+    fun put(x: String) {}
+    inner class Inner {
+        fun put(x: Int) {}
+        fun callOuter() { put("a") }
+    }
+}
+`,
+      'common/Platform.kt': `package kmp
+expect class Platform
+fun use(p: Platform) {}
+`,
+      'jvm/Platform.jvm.kt': `package kmp
+actual class Platform
+fun multiplatform(p: Platform) { use(p) }
+`,
+    },
+    [
+      'Function:Star.kt:one#1~Item -> Function:x/Item.kt:save#1~Item',
+      'Function:Star.kt:child#1~Sub -> Function:x/Item.kt:save#1~Item',
+      'Function:Star.kt:overloaded#1~Item -> Function:x/Item.kt:top#1~Item',
+      'Function:Main.kt:javaParent#1~Adapter -> Function:Main.kt:take#1~Port',
+      'Function:Main.kt:smartCast#1~Shape -> Function:Main.kt:draw#1~Circle',
+      'Function:Main.kt:required#1~Shape -> Function:Main.kt:draw#1~Circle',
+      'Function:Main.kt:aliased#1~Aliased -> Function:Main.kt:render#1~Shape',
+      'Method:Main.kt:Broad.callAny#1 -> Method:Main.kt:Broad.any#1',
+      'Method:Main.kt:Broad.callNumber#0 -> Method:Main.kt:Broad.number#1',
+      'Method:Main.kt:Broad.callGeneric#0 -> Method:Main.kt:Broad.generic#1',
+      'Method:Main.kt:Child.callLog#0 -> Function:Main.kt:log#1~String',
+      'Method:Main.kt:Child.callHidden#0 -> Function:Main.kt:hidden#1~String',
+      'Method:Main.kt:Child.callShared#0 -> Method:Main.kt:Parent.shared#1',
+      'Method:Main.kt:Child.callOwn#0 -> Function:Main.kt:own#1~String',
+      'Method:Main.kt:Inner.callOuter#0 -> Method:Main.kt:Outer.put#1',
+      'Function:jvm/Platform.jvm.kt:multiplatform#1~Platform -> Function:common/Platform.kt:use#1~Platform',
+    ],
+  );
+}, 120_000);
