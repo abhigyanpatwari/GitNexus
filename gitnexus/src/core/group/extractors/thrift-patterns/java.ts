@@ -278,7 +278,10 @@ function simpleImportName(qualifiedName: string): string {
   return lastDot === -1 ? qualifiedName : qualifiedName.slice(lastDot + 1).trimStart();
 }
 
-function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, VariableBinding[]> {
+/** One name's bindings by scope node, so a call reads only the scopes around it. */
+type ScopeBindings = Map<number, VariableBinding[]>;
+
+function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, ScopeBindings> {
   const imports = new Map<string, string>();
   for (const node of tree.rootNode.namedChildren) {
     if (node.type !== 'import_declaration') continue;
@@ -288,7 +291,7 @@ function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, Variabl
     imports.set(simpleImportName(qualifiedName), qualifiedName);
   }
 
-  const bindings = new Map<string, VariableBinding[]>();
+  const bindings = new Map<string, ScopeBindings>();
   for (const match of runCompiledPatterns(VARIABLE_PATTERNS, tree)) {
     const { declaration, type: typeNode, var: varNode } = match.captures;
     if (!declaration || !varNode) continue;
@@ -303,26 +306,29 @@ function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, Variabl
         : null);
     const name = varNode.text;
     const binding = { ...scope, service };
-    const existing = bindings.get(name);
+    let scopes = bindings.get(name);
+    if (!scopes) bindings.set(name, (scopes = new Map()));
+    const existing = scopes.get(scope.scope.id);
     if (existing) existing.push(binding);
-    else bindings.set(name, [binding]);
+    else scopes.set(scope.scope.id, [binding]);
   }
   return bindings;
 }
 
 function resolveServiceForReceiver(
-  bindings: VariableBinding[],
+  bindings: ScopeBindings,
   callNode: Parser.SyntaxNode,
   explicitThis: boolean,
 ): ServiceTypeMatch | null {
   const callStart = callNode.startIndex;
-  const receiverBody = explicitThis ? nearestAncestor(callNode, JAVA_TYPE_BODIES) : null;
-  const candidates = bindings.filter(
-    (binding) =>
-      (!explicitThis || binding.scope.id === receiverBody?.id) &&
-      binding.visibleFrom <= callStart &&
-      callStart < binding.scope.endIndex,
-  );
+  const candidates: VariableBinding[] = [];
+  let scope = explicitThis ? nearestAncestor(callNode, JAVA_TYPE_BODIES) : callNode;
+  while (scope) {
+    for (const binding of bindings.get(scope.id) ?? []) {
+      if (binding.visibleFrom <= callStart) candidates.push(binding);
+    }
+    scope = explicitThis ? null : scope.parent;
+  }
   candidates.sort((a, b) => {
     const aSize = a.scope.endIndex - a.visibleFrom;
     const bSize = b.scope.endIndex - b.visibleFrom;
