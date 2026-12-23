@@ -456,7 +456,7 @@ const removeValidatedSlotDir = async (
       if (preRmSlot.kind === 'missing') return null;
       if (preRmSlot.kind === 'dir') {
         const { removeIdleBranchDirectory } = await import('./deferred-embedding-snapshot.js');
-        await removeIdleBranchDirectory(dir, lastSlot);
+        await removeIdleBranchDirectory(dir, preRmSlot);
       } else {
         await fs.unlink(dir);
       }

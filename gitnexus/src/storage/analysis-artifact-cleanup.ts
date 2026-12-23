@@ -134,9 +134,9 @@ export async function reclaimAnalysisArtifacts(
         orphanJobs.push({ directory: path.join(parent, identity), receiptName: 'legacy.json' });
       }
     }
-    // Validate all slot-local receipts before removing even the first snapshot.
-    // A rejected drop must leave the pending generation resumable, so drop-mode
-    // deletion is deferred until after other removable artifacts succeed.
+    // A rejected drop must leave the pending generation resumable. In drop mode,
+    // validate every snapshot receipt first and defer deletion until after other
+    // removable artifacts succeed. Non-drop cleanup reclaims best-effort.
     let reclaimDeferred: (() => Promise<void>) | undefined;
     if (entries.some((entry) => entry.name.startsWith('embedding-snapshot.'))) {
       const { validateDeferredSnapshots, reclaimDeferredSnapshots } =

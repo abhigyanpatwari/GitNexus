@@ -547,9 +547,9 @@ export const publishSharedGraph = async (
     builtClean &&
     // Embeddings still owed stay with this checkout, which finishes them; a
     // commit graph never changes, so a shared copy would stay short for good.
+    // A node-limit skip is intentional (not owed), so it does not block sharing.
     !meta.embeddingCheckpoint &&
     !meta.embeddingDeferred &&
-    !meta.embeddingSkipped &&
     // A migration receipt owns historical vectors in this private slot. Do
     // not replace its graph or strip that evidence before migration finishes.
     !Object.hasOwn(meta, 'legacyVectorSource') &&
