@@ -225,39 +225,42 @@ export async function hasActiveDeferredWorker(slot: string): Promise<boolean> {
   return false;
 }
 
+const STALE_TMP_CAPTURE_MS = 6 * 60 * 60 * 1000;
+
+async function isStaleCaptureTmp(full: string): Promise<boolean> {
+  try {
+    const stat = await fs.stat(full);
+    return Date.now() - stat.mtimeMs >= STALE_TMP_CAPTURE_MS;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+async function hasPublishedSnapshot(slot: string, generation: string): Promise<boolean> {
+  try {
+    await fs.access(deferredSnapshotPath(slot, generation));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Remove orphan .tmp-embedding-snapshot.* directories that have no
  * corresponding published snapshot. Safe to call during analyze/maintenance. */
 export async function cleanupOrphanTmpSnapshots(slot: string): Promise<void> {
   const entries = await fs.readdir(slot, { withFileTypes: true });
   for (const entry of entries) {
-    if (!entry.name.startsWith(TMP_PREFIX)) continue;
-    if (!entry.isDirectory()) continue;
+    if (!entry.name.startsWith(TMP_PREFIX) || !entry.isDirectory()) continue;
     const stagingId = entry.name.slice(TMP_PREFIX.length);
-    // Check if a published snapshot with this generation exists.
-    const generationMatch = GENERATION.test(stagingId);
-    if (!generationMatch) {
-      // Live captures use random non-generation staging IDs (UUIDs with dashes).
-      // Leave recent ones alone; reclaim clearly stale crash leftovers.
-      const full = path.join(slot, entry.name);
-      try {
-        const stat = await fs.stat(full);
-        if (Date.now() - stat.mtimeMs < 6 * 60 * 60 * 1000) continue;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-        throw error;
-      }
+    const full = path.join(slot, entry.name);
+    if (!GENERATION.test(stagingId)) {
+      if (await isStaleCaptureTmp(full)) await fs.rm(full, { recursive: true, force: true });
+      continue;
+    }
+    if (!(await hasPublishedSnapshot(slot, stagingId))) {
       await fs.rm(full, { recursive: true, force: true });
-      continue;
     }
-    // Generation-shaped tmp dir: only remove when no published snapshot exists.
-    const published = deferredSnapshotPath(slot, stagingId);
-    try {
-      await fs.access(published);
-      continue;
-    } catch {
-      // No published snapshot; this .tmp- directory is orphaned.
-    }
-    await fs.rm(path.join(slot, entry.name), { recursive: true, force: true });
   }
 }
 
