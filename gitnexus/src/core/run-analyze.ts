@@ -258,7 +258,11 @@ import {
 } from './incremental/spring-config-drift.js';
 import { shadowCandidatesFor } from './incremental/shadow-candidates.js';
 import { shouldEscalateIncrementalWrite } from './incremental/escalation-gate.js';
-import { computeFileRowDigests, nextFileRowDigests } from './incremental/file-row-digests.js';
+import {
+  computeFileRowDigests,
+  nextFileRowDigests,
+  type FileRowDigests,
+} from './incremental/file-row-digests.js';
 import {
   captureResolutionInputs,
   createResolutionInputTracker,
@@ -4344,12 +4348,19 @@ async function runFullAnalysisInner(
       collectResolutionGroupFiles,
       hasResolutionGroups,
     } = await import('./incremental/resolution-groups.js');
-    const currentRowDigests =
+    const recordsRowDigests =
       hasResolutionGroups(allFilePaths) ||
       existingMeta?.fileRowDigests !== undefined ||
-      Object.keys(resolutionInputs.digests).length > 0
-        ? computeFileRowDigests(pipelineResult.graph)
-        : undefined;
+      Object.keys(resolutionInputs.digests).length > 0;
+    // Hashing every row costs more than the rest of a small edit's write plan,
+    // so digest only the files this run compares or writes. Every digest is taken
+    // before a derived phase can change the graph.
+    let currentRowDigests: FileRowDigests | undefined;
+    const digestRows = (files: ReadonlySet<string> | 'all'): void => {
+      if (recordsRowDigests)
+        currentRowDigests = computeFileRowDigests(pipelineResult.graph, files, currentRowDigests);
+    };
+    if (!(isIncremental && hashDiff)) digestRows('all');
     // The files whose rows a surgical write replaces; undefined on any run that
     // writes the whole graph.
     let surgicalWriteSet: ReadonlySet<string> | undefined;
@@ -4514,6 +4525,7 @@ async function runFullAnalysisInner(
           }
           frontier = nextFrontier;
         }
+        digestRows(rewriteCandidates);
         const recordedRowDigests = existingMeta!.fileRowDigests;
         for (const filePath of rewriteCandidates) {
           if (writableFiles.has(filePath)) continue;
@@ -4745,6 +4757,7 @@ async function runFullAnalysisInner(
       }
       const mutationForcedRebuild = mutationRows >= mutationLimit;
       const compactWrite = preselectedFullWrite || mutationForcedRebuild;
+      digestRows(compactWrite ? 'all' : effectiveWriteSet);
       // `!options.dropEmbeddings` (H1): this rescue reads the rows back OUT of
       // the DB, so it must never fire on the one path whose entire purpose is to
       // destroy them. `--drop-embeddings` deliberately leaves `cachedSnapshot`

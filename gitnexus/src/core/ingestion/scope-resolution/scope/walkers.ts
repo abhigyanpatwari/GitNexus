@@ -1171,11 +1171,8 @@ export function findClassBindingInScope(
           candidates.set(def.nodeId, def);
       }
       for (const spelling of [receiverName, memberName]) {
-        for (const id of scopes.qualifiedNames.get(spelling)) {
-          const def = scopes.defs.get(id);
+        for (const def of classDefsByQualifiedName(spelling, scopes)) {
           if (
-            def !== undefined &&
-            isClassLike(def.type) &&
             targetFiles.has(def.filePath) &&
             scopes.moduleExports === undefined &&
             !scopes.namespaceExportsByFile?.has(def.filePath) &&
@@ -1312,19 +1309,38 @@ function carriesOwnTemplateArguments(def: SymbolDefinition): boolean {
   return def.templateArguments !== undefined && def.templateArguments.length > 0;
 }
 
+const classDefsByName = new WeakMap<
+  ScopeResolutionIndexes['qualifiedNames'],
+  Map<string, readonly SymbolDefinition[]>
+>();
+const NO_DEFS: readonly SymbolDefinition[] = [];
+
 /** Class-like defs registered in the workspace-wide qualified-name index under
  *  `name`. Workspace-WIDE: no scope filtering, so a caller must treat this as
- *  the weaker source and prefer lexically visible candidates. */
+ *  the weaker source and prefer lexically visible candidates.
+ *
+ *  Thousands of fields and methods can share one name, and each access to such
+ *  a member asks here. The index never changes, so scan each name once. */
 function classDefsByQualifiedName(
   name: string,
   scopes: ScopeResolutionIndexes,
 ): readonly SymbolDefinition[] {
-  const out: SymbolDefinition[] = [];
-  for (const id of scopes.qualifiedNames.get(name)) {
-    const def = scopes.defs.get(id);
-    if (def !== undefined && isClassLike(def.type)) out.push(def);
+  const ids = scopes.qualifiedNames.get(name);
+  if (ids.length === 0) return NO_DEFS;
+  let byName = classDefsByName.get(scopes.qualifiedNames);
+  if (byName === undefined) {
+    byName = new Map();
+    classDefsByName.set(scopes.qualifiedNames, byName);
   }
-  return out;
+  let found = byName.get(name);
+  if (found === undefined) {
+    found = ids.flatMap((id) => {
+      const def = scopes.defs.get(id);
+      return def !== undefined && isClassLike(def.type) ? [def] : [];
+    });
+    byName.set(name, found);
+  }
+  return found;
 }
 
 function extractRawTemplateArguments(rawClassName: string): readonly string[] | undefined {
@@ -2017,8 +2033,8 @@ export function resolveAmbiguousInheritanceBaseViaImports(
   // class qualifiedName IS the simple name (C++, C#, etc.) this is the full
   // candidate set. A single candidate is not "ambiguous" — leave it to the
   // existing single-match fast path (this fallback shouldn't have been called).
+  if (classDefsByQualifiedName(baseName, scopes).length < 2) return undefined;
   const candidateIds = qualifiedNameFallbackIds(baseName, startScope, scopes);
-  if (candidateIds.length < 2) return undefined;
   const candidates: SymbolDefinition[] = [];
   for (const id of candidateIds) {
     const def = scopes.defs.get(id);
