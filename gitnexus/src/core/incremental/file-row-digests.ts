@@ -20,18 +20,27 @@ import { isGraphWideNode, isGraphWideRelationship } from './subgraph-extract.js'
 
 const WORDS = 4;
 
-/** Order-independent: rows are hashed one by one and summed, so emission order
- * and graph storage layout cannot change a digest. The row count is part of it. */
-export function computeFileRowDigests(graph: KnowledgeGraph): Map<string, string> {
+/** Every file with rows, in graph order. A file that was not asked for has no digest. */
+export type FileRowDigests = ReadonlyMap<string, string | undefined>;
+
+/**
+ * Order-independent: rows are hashed one by one and summed, so emission order
+ * and graph storage layout cannot change a digest. The row count is part of it.
+ *
+ * Hashing dominates the cost, and a surgical write needs digests only for the
+ * files it compares or writes. `files` selects them; `known` keeps the digests
+ * an earlier call on the same graph already produced.
+ */
+export function computeFileRowDigests(
+  graph: KnowledgeGraph,
+  files: ReadonlySet<string> | 'all' = 'all',
+  known?: FileRowDigests,
+): FileRowDigests {
+  const digests = new Map<string, string | undefined>(known);
   const sums = new Map<string, Uint32Array>();
   const fileOf = new Map<string, string>();
-  const add = (file: string, row: string): void => {
+  const add = (sum: Uint32Array, row: string): void => {
     const hash = hashRow('sha1', row, 'buffer');
-    let sum = sums.get(file);
-    if (sum === undefined) {
-      sum = new Uint32Array(WORDS + 1);
-      sums.set(file, sum);
-    }
     for (let word = 0; word < WORDS; word++) sum[word] += hash.readUInt32LE(word * 4);
     sum[WORDS]++;
   };
@@ -39,19 +48,25 @@ export function computeFileRowDigests(graph: KnowledgeGraph): Map<string, string
     const file = node.properties?.filePath as string | undefined;
     if (!file || isGraphWideNode(node)) return;
     fileOf.set(node.id, file);
-    add(file, `${node.label}\n${node.id}\n${JSON.stringify(node.properties)}`);
+    let sum = sums.get(file);
+    if (sum === undefined) {
+      if (!digests.has(file)) digests.set(file, undefined);
+      if (known?.get(file) !== undefined || (files !== 'all' && !files.has(file))) return;
+      sum = new Uint32Array(WORDS + 1);
+      sums.set(file, sum);
+    }
+    add(sum, `${node.label}\n${node.id}\n${JSON.stringify(node.properties)}`);
   });
   graph.forEachRelationship((relationship: GraphRelationship) => {
     if (isGraphWideRelationship(relationship)) return;
-    const file = fileOf.get(relationship.sourceId);
-    if (file === undefined || !fileOf.has(relationship.targetId)) return;
+    const sum = sums.get(fileOf.get(relationship.sourceId) ?? '');
+    if (sum === undefined || !fileOf.has(relationship.targetId)) return;
     add(
-      file,
+      sum,
       `${relationship.type}\n${relationship.sourceId}\n${relationship.targetId}\n` +
         `${relationship.confidence}\n${relationship.reason}`,
     );
   });
-  const digests = new Map<string, string>();
   for (const [file, sum] of sums) {
     digests.set(
       file,
@@ -70,13 +85,13 @@ export function computeFileRowDigests(graph: KnowledgeGraph): Map<string, string
  */
 export function nextFileRowDigests(
   previous: Readonly<Record<string, string>> | undefined,
-  current: ReadonlyMap<string, string>,
+  current: FileRowDigests,
   written: ReadonlySet<string> | 'all',
 ): Record<string, string> {
   const next: Record<string, string> = {};
   for (const [file, digest] of current) {
-    if (written === 'all' || written.has(file)) next[file] = digest;
-    else if (previous?.[file] !== undefined) next[file] = previous[file];
+    const recorded = written === 'all' || written.has(file) ? digest : previous?.[file];
+    if (recorded !== undefined) next[file] = recorded;
   }
   return next;
 }

@@ -50,6 +50,52 @@
       }
     },
     {
+      "_note": "#4751. Compared with the preceding reviewed graph for d02bbe64, the cold graph keeps the same nodes, adds 28 edges and drops 11. The other phases have the same node counts and the same net change of 17 edges. Calls through a non-null assertion on an optional member gain 21 property-dispatch calls, and six property reads become calls. A call on the result of a function no longer counts as a second call of that function at four sites; the inner call at objective-c/import-target.ts:69 is now a local call. Each changed edge was checked at its call site.",
+      "baselineSourceTrees": [
+        "4d44c393f50c0d1a71f2cda2381d769d59c19657",
+        "196f9344962250e43352d23bec6a81cdc739a257"
+      ],
+      "candidateSourceTrees": [
+        "27a0edc907fe92d83b97428f5c2204aa30a38f9d",
+        "5aa54c5fbf871390b9a4b422889d731933fa610a"
+      ],
+      "equivalentCandidateSourceTrees": [
+        ["e0f0ff63a4cf9c8102874d8c7fad52b56b0994ca", "5aa54c5fbf871390b9a4b422889d731933fa610a"]
+      ],
+      "sourceDigest": "f4c1b2e125f6ec2768dbd9b6ca44843e68d1caa4d09a141cc5c2abbd0e240f11",
+      "sourceFiles": 1204,
+      "baseline": {
+        "cold": ["5a74848af521f1e6eae4e72ec9d3fbf89d6dfced1ce9f1dd9a5c12581bf34da4", 38024, 107953],
+        "warm": ["5a74848af521f1e6eae4e72ec9d3fbf89d6dfced1ce9f1dd9a5c12581bf34da4", 38024, 107953],
+        "edit": ["c5e175a112066981a3a5b0fb7f2cc65391df25dad7e63601ad7c4da1a3e1453a", 38025, 107954],
+        "two-edits": [
+          "78647f23ce8137a1fe2b28f66cc17f63af1311dd491c22e271acf03cb4cc1828",
+          38027,
+          107956
+        ],
+        "repack": [
+          "78647f23ce8137a1fe2b28f66cc17f63af1311dd491c22e271acf03cb4cc1828",
+          38027,
+          107956
+        ]
+      },
+      "candidate": {
+        "cold": ["1f2e653715089bc155d644c1cbdbe74bcdeb833a75ee6a036f47037374f870da", 38009, 111501],
+        "warm": ["1f2e653715089bc155d644c1cbdbe74bcdeb833a75ee6a036f47037374f870da", 38009, 111501],
+        "edit": ["26876b14bc99a27235d37764f947b636f5ae5948922cf1ae6d44f2647e49a80b", 38010, 111502],
+        "two-edits": [
+          "8ad1a46d6032fbd68d770f4ace842ffa3fbf247c75ef683d496549cedb9dbe0d",
+          38012,
+          111504
+        ],
+        "repack": [
+          "8ad1a46d6032fbd68d770f4ace842ffa3fbf247c75ef683d496549cedb9dbe0d",
+          38012,
+          111504
+        ]
+      }
+    },
+    {
       "_note": "#4084. TypeScript 7.0.2 confirms that 26 timer bindings have type Timeout and zero call signatures. Across all five phases 21 calls and ten accesses retain their targets under enclosing callables. One caller-target pair already exists. The graph drops one value reference aimed at a former timer Function. A nested callback keeps its original source location under its anonymous enclosing callback.",
       "baselineSourceTrees": [
         "d074cc6b389fb3afba9334994b53437a450c2a30",

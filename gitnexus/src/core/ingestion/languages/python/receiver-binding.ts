@@ -20,6 +20,7 @@ import {
 } from './builtin-descriptors.js';
 import { isPythonGlobalDeclaration, isPythonNonlocalDeclaration } from './simple-hooks.js';
 import { pythonReceiverField } from './field-helpers.js';
+import { pythonResultType } from './interpret.js';
 
 /** Walk up to the enclosing `class_definition`, ignoring the immediate
  *  `decorated_definition` wrapper. Returns `null` when the function is
@@ -711,13 +712,13 @@ export function synthesizeReceiverTypeBinding(fnNode: SyntaxNode): CaptureMatch 
  * the namespace split that #2826/#2828 is reworking); redoing it here could
  * only re-open the trailing-segment fabrication.
  *
- * This is also why the tier tie-break below can stay last-write-wins: the
+ * This is also why the walk below can stay last-write-wins: the
  * displacement it used to suffer — `self.conn = Outer()` then
  * `self.conn = Registry.get()`, where the second, dotted, non-type candidate
- * overwrote the real constructor binding at the shared weakest tier and left
- * the field untyped — cannot arise once a dotted callee yields no candidate at
- * all. The weakest tier now ranks only REAL constructions against each other,
- * where the last write in `__init__` genuinely is the live one.
+ * overwrote the real constructor binding and left the field untyped — cannot
+ * arise once a dotted callee yields no candidate at all. The walk now compares
+ * only typed parameters and REAL constructions, where the last write in
+ * `__init__` genuinely is the live one.
  */
 function constructorCallTypeName(
   right: SyntaxNode | null,
@@ -738,6 +739,38 @@ function constructorCallTypeName(
   return text;
 }
 
+/** Bodies and branches an unconditional statement cannot be inside. */
+const MAY_NOT_RUN = new Set([
+  'function_definition',
+  'lambda',
+  'class_definition',
+  'if_statement',
+  'for_statement',
+  'while_statement',
+  'try_statement',
+  'match_statement',
+]);
+
+interface FieldCandidate {
+  readonly match: CaptureMatch;
+  readonly source: 'annotation' | 'parameter' | 'constructor';
+  readonly node: SyntaxNode;
+  readonly typeName: string;
+}
+
+/** Whether a later unconditional write decides the field's type instead of an earlier one. */
+function supersedes(
+  next: Pick<FieldCandidate, 'source' | 'typeName'>,
+  previous: FieldCandidate | undefined,
+): boolean {
+  if (next.source === 'annotation' || !previous) return true;
+  if (previous.source === 'annotation') return false;
+  // By convention a lowercase callee is a function: `self.x = deepcopy(a)` is no
+  // evidence of another class, so the parameter keeps the field (#2810).
+  const callsFunction = next.source === 'constructor' && /^_*[a-z]/.test(next.typeName);
+  return !(callsFunction && previous.source === 'parameter');
+}
+
 /**
  * Synthesize class-scope field bindings for the common Python constructor
  * injection patterns:
@@ -747,60 +780,38 @@ function constructorCallTypeName(
  *       self.cache: Cache = build()   # from the FIELD's own annotation
  *       self.outer = Outer()          # from the CONSTRUCTOR called (#2807)
  *
- * The three tiers rank in that order — an explicit field annotation beats a
- * parameter annotation, which beats a construction. Anything else is still
- * refused: the receiver resolver needs positive evidence, not a name-only
- * guess from an arbitrary RHS.
+ * An explicit field annotation beats the other two. Between a parameter and a
+ * construction, the last write is the live one. Anything else is still refused:
+ * the receiver resolver needs positive evidence, not a name-only guess from an
+ * arbitrary RHS.
  */
 export function synthesizeConstructorFieldTypeBindings(fnNode: SyntaxNode): CaptureMatch[] {
   if (fnNode.childForFieldName('name')?.text !== '__init__') return [];
-  if (findEnclosingClassDefinition(fnNode) === null) return [];
+  const classNode = findEnclosingClassDefinition(fnNode);
+  if (classNode === null) return [];
 
   const receiver = synthesizeReceiverTypeBinding(fnNode);
   const receiverName = receiver?.['@type-binding.self']?.text;
   if (receiverName === undefined) return [];
 
-  const parameters = fnNode.childForFieldName('parameters');
   const body = fnNode.childForFieldName('body');
-  if (parameters === null || body === null) return [];
+  if (body === null) return [];
 
-  const parameterTypes = new Map<string, string>();
-  for (let i = 0; i < parameters.namedChildCount; i++) {
-    const parameter = parameters.namedChild(i);
-    if (parameter === null) continue;
-    const name = firstParameterName(parameter);
-    const annotation = parameter.childForFieldName('type');
-    if (name !== null && annotation !== null) parameterTypes.set(name, annotation.text);
-  }
+  const parameterTypes = annotatedParameters(fnNode);
 
-  // Three evidence tiers for one field, strongest first. A later assignment of
-  // the SAME tier still wins (last write in `__init__` is the live one), but a
-  // weaker one never displaces a stronger: `self.x: Outer = make()` keeps its
-  // annotation even if a later branch does `self.x = Other()`.
+  // This walk visits only unconditional writes, so the last one is live. An
+  // explicit annotation is the exception: `self.x: Outer = make()` keeps its
+  // type even if a later write does `self.x = Other()`.
   //
-  // Same-tier last-write-wins is only sound because `constructorCallTypeName`
-  // admits nothing but real constructions into the weakest tier — see the note
-  // there on the `self.conn = Registry.get()` displacement it used to allow.
-  const TIER_EXPLICIT = 2;
-  const TIER_PARAMETER = 1;
-  const TIER_CONSTRUCTOR = 0;
-  type Candidate = { readonly match: CaptureMatch; readonly tier: number };
-  const candidates = new Map<string, Candidate>();
+  // Last-write-wins is only sound because `constructorCallTypeName` admits
+  // nothing but real constructions — see the note there on the
+  // `self.conn = Registry.get()` displacement it used to allow.
+  const candidates = new Map<string, FieldCandidate>();
 
   const stack: SyntaxNode[] = [body];
   while (stack.length > 0) {
     const node = stack.pop()!;
-    if (
-      node !== body &&
-      (node.type === 'function_definition' ||
-        node.type === 'lambda' ||
-        node.type === 'class_definition' ||
-        node.type === 'if_statement' ||
-        node.type === 'for_statement' ||
-        node.type === 'while_statement' ||
-        node.type === 'try_statement' ||
-        node.type === 'match_statement')
-    ) {
+    if (node !== body && MAY_NOT_RUN.has(node.type)) {
       continue;
     }
 
@@ -818,8 +829,7 @@ export function synthesizeConstructorFieldTypeBindings(fnNode: SyntaxNode): Capt
           // header warns against: a call to a name that resolves to a class is
           // the same positive evidence every other language reads from
           // `= new X()`, and without it an unannotated instance field could
-          // never act as a call receiver at all. Weakest of the three tiers, so
-          // an explicit annotation or a parameter annotation still wins.
+          // never act as a call receiver at all.
           const constructedType =
             explicitType === null && parameterType === undefined
               ? constructorCallTypeName(right, receiverName)
@@ -828,15 +838,13 @@ export function synthesizeConstructorFieldTypeBindings(fnNode: SyntaxNode): Capt
           if (typeName !== undefined) {
             const explicit = explicitType !== null;
             const inferredFromConstructor = constructedType !== undefined;
-            const tier = explicit
-              ? TIER_EXPLICIT
-              : inferredFromConstructor
-                ? TIER_CONSTRUCTOR
-                : TIER_PARAMETER;
-            const existing = candidates.get(field.text);
-            if (existing === undefined || tier >= existing.tier) {
+            const inferred = inferredFromConstructor ? 'constructor' : 'parameter';
+            const source = explicit ? 'annotation' : inferred;
+            if (supersedes({ source, typeName }, candidates.get(field.text))) {
               candidates.set(field.text, {
-                tier,
+                source,
+                node,
+                typeName,
                 match: {
                   '@type-binding.name': syntheticCapture('@type-binding.name', field, field.text),
                   '@type-binding.type': syntheticCapture(
@@ -845,7 +853,7 @@ export function synthesizeConstructorFieldTypeBindings(fnNode: SyntaxNode): Capt
                     typeName,
                   ),
                   // The marker that tells `interpretPythonTypeBinding` which
-                  // tier this is; an explicit annotation carries neither and
+                  // evidence this is; an explicit annotation carries neither and
                   // reads as `annotation`.
                   ...(explicit
                     ? {}
@@ -885,5 +893,207 @@ export function synthesizeConstructorFieldTypeBindings(fnNode: SyntaxNode): Capt
     }
   }
 
-  return [...candidates.values()].map(({ match }) => match);
+  if (candidates.size === 0) return [];
+  const writes = instanceFieldWrites(classNode, fnNode);
+  // A setter can assign many parameters. Read each signature once per class
+  // scan, keyed by the nearest function so nested definitions stay separate.
+  const parametersByFunction: ParametersByFunction = new Map([[fnNode.id, parameterTypes]]);
+  return [...candidates.entries()]
+    .filter(
+      ([field, candidate]) =>
+        candidate.source === 'annotation' ||
+        !fieldRebindsToAnotherValue(writes.get(field) ?? [], candidate, parametersByFunction),
+    )
+    .map(([, { match }]) => match);
+}
+
+type ParametersByFunction = Map<number, ReadonlyMap<string, string>>;
+
+/**
+ * Whether the instance field may hold another object after `__init__` binds
+ * it from a parameter or a construction. Python keeps no declared type for an
+ * unannotated field, so `self.x = B()` in another method, or in a later
+ * branch of `__init__`, changes what `self.x.go()` calls. Publishing
+ * only the constructor's class there drops the other target, so the binding
+ * declines instead. An explicit field annotation is a declaration and keeps
+ * its type. `None`, a construction of the same bare class and a parameter with
+ * the same annotation leave the set of possible classes unchanged.
+ */
+function fieldRebindsToAnotherValue(
+  writes: readonly FieldWrite[],
+  candidate: { readonly node: SyntaxNode; readonly typeName: string },
+  parametersByFunction: ParametersByFunction,
+): boolean {
+  return writes.some((write) => {
+    // In `__init__`, a write before the bound one is overwritten by it. The
+    // walk above ranks later unconditional writes, and one without a type of
+    // its own keeps the typed binding (#2810). Only a later write in a branch
+    // or loop, or one in a closure, can leave either value.
+    const overwritten = !write.inClosure && write.node.startIndex <= candidate.node.startIndex;
+    if (write.inInit && (write.unconditional || overwritten)) return false;
+    return !keepsFieldType(write, candidate.typeName, parametersByFunction);
+  });
+}
+
+interface FieldWrite {
+  readonly node: SyntaxNode;
+  /** What this field receives, when the source spells it out. */
+  readonly value: SyntaxNode | undefined;
+  readonly inInit: boolean;
+  /** An `__init__` write that always runs. */
+  readonly unconditional: boolean;
+  /** In a nested function, which can run after any later statement. */
+  readonly inClosure: boolean;
+}
+
+const ASSIGNMENTS_AND_FUNCTIONS = ['assignment', 'augmented_assignment', 'function_definition'];
+
+function hasParameter(fnNode: SyntaxNode, name: string): boolean {
+  const parameters = fnNode.childForFieldName('parameters')?.namedChildren ?? [];
+  return parameters.some((parameter) => firstParameterName(parameter) === name);
+}
+
+/** The assignments in a method body, except where a nested function has its own `self`. */
+function* receiverAssignments(body: SyntaxNode, receiverName: string) {
+  let closureEnd = 0;
+  let shadowedUntil = 0;
+  for (const node of body.descendantsOfType(ASSIGNMENTS_AND_FUNCTIONS)) {
+    if (node.startIndex < shadowedUntil) continue;
+    if (node.type !== 'function_definition') {
+      yield { node, inClosure: node.startIndex < closureEnd };
+      continue;
+    }
+    closureEnd = Math.max(closureEnd, node.endIndex);
+    if (hasParameter(node, receiverName)) shadowedUntil = node.endIndex;
+  }
+}
+
+/** Every write to an instance field in the class's methods, grouped by field in one pass. */
+function instanceFieldWrites(
+  classNode: SyntaxNode,
+  initNode: SyntaxNode,
+): Map<string, FieldWrite[]> {
+  const writes = new Map<string, FieldWrite[]>();
+  for (const { method, body, receiverName } of instanceMethods(classNode)) {
+    const inInit = method.id === initNode.id;
+    for (const { node, inClosure } of receiverAssignments(body, receiverName)) {
+      const target = node.childForFieldName('left');
+      if (target === null) continue;
+      const unconditional = inInit && alwaysRuns(node, body);
+      for (const [field, value] of fieldValues(node, target, receiverName)) {
+        const write = { node, value, inInit, unconditional, inClosure };
+        const existing = writes.get(field);
+        if (existing) existing.push(write);
+        else writes.set(field, [write]);
+      }
+    }
+  }
+  return writes;
+}
+
+function alwaysRuns(node: SyntaxNode, body: SyntaxNode): boolean {
+  let at = node.parent;
+  while (at && at.id !== body.id && !MAY_NOT_RUN.has(at.type)) at = at.parent;
+  return at?.id === body.id;
+}
+
+/**
+ * Each field an assignment writes, with the value it receives. `self.x = self.y = None`
+ * gives both the last value, and `self.x, self.y = a, None` pairs by position.
+ */
+function fieldValues(
+  node: SyntaxNode,
+  target: SyntaxNode,
+  receiverName: string,
+): Map<string, SyntaxNode | undefined> {
+  let value = node.childForFieldName('right');
+  while (value?.type === 'assignment') value = value.childForFieldName('right');
+  const fields = new Map<string, SyntaxNode | undefined>();
+  const single = target.type === 'attribute' ? (value ?? undefined) : undefined;
+  for (const field of writtenFields(target, receiverName)) fields.set(field, single);
+  if (target.type === 'attribute' || !value || !LITERAL_SEQUENCES.has(value.type)) return fields;
+  const targets = target.namedChildren.filter((child) => child.type !== 'comment');
+  const values = value.namedChildren.filter((child) => child.type !== 'comment');
+  const starred = [...targets, ...values].some((child) => child.type.startsWith('list_splat'));
+  if (starred || targets.length !== values.length) return fields;
+  for (const [index, element] of targets.entries()) {
+    const field = element.type === 'attribute' && pythonReceiverField(element, receiverName);
+    if (field) fields.set(field.text, values[index]);
+  }
+  return fields;
+}
+
+const LITERAL_SEQUENCES = new Set(['expression_list', 'tuple', 'list']);
+
+function* instanceMethods(classNode: SyntaxNode) {
+  for (const statement of classNode.childForFieldName('body')?.namedChildren ?? []) {
+    const method =
+      statement.type === 'decorated_definition'
+        ? statement.childForFieldName('definition')
+        : statement;
+    if (method?.type !== 'function_definition') continue;
+    const receiver = classifyPythonBoundReceiver(method);
+    const body = method.childForFieldName('body');
+    if (receiver?.kind === 'instance' && body) yield { method, body, receiverName: receiver.name };
+  }
+}
+
+/** Whether a field write can only store `None` or a value of the same declared or constructed type. */
+function keepsFieldType(
+  { node, value }: FieldWrite,
+  typeName: string,
+  parametersByFunction: ParametersByFunction,
+): boolean {
+  if (node.type === 'augmented_assignment') return false;
+  if (value?.type === 'none' && !node.childForFieldName('type')) return true;
+  const called = value?.type === 'call' ? value.childForFieldName('function')?.text : undefined;
+  const read =
+    value?.type === 'identifier'
+      ? assignedParameterType(node, value.text, parametersByFunction)
+      : called;
+  const written = node.childForFieldName('type')?.text ?? read;
+  return written !== undefined && comparableType(written) === comparableType(typeName);
+}
+
+/** `Optional["A"]`, `"A | None"` and `A` all let a field hold an `A`. */
+function comparableType(spelling: string): string {
+  return pythonResultType(pythonResultType(spelling));
+}
+
+/** The annotation of `name` when it is a parameter of the function that contains `write`. */
+function assignedParameterType(
+  write: SyntaxNode,
+  name: string,
+  parametersByFunction: ParametersByFunction,
+): string | undefined {
+  let owner = write.parent;
+  while (owner && owner.type !== 'function_definition') owner = owner.parent;
+  if (!owner) return undefined;
+  let types = parametersByFunction.get(owner.id);
+  if (!types) {
+    types = annotatedParameters(owner);
+    parametersByFunction.set(owner.id, types);
+  }
+  return types.get(name);
+}
+
+function annotatedParameters(fnNode: SyntaxNode): Map<string, string> {
+  const types = new Map<string, string>();
+  for (const parameter of fnNode.childForFieldName('parameters')?.namedChildren ?? []) {
+    const name = firstParameterName(parameter);
+    const annotation = parameter.childForFieldName('type');
+    if (name !== null && annotation !== null) types.set(name, annotation.text);
+  }
+  return types;
+}
+
+/** The `receiver.field` names an assignment target, or an element of a target list, writes. */
+function* writtenFields(target: SyntaxNode, receiverName: string): Generator<string> {
+  if (target.type === 'subscript') return;
+  if (target.type === 'attribute') {
+    const field = pythonReceiverField(target, receiverName);
+    if (field !== null) yield field.text;
+    return;
+  }
+  for (const child of target.namedChildren) yield* writtenFields(child, receiverName);
 }

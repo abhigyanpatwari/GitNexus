@@ -10,7 +10,7 @@ import {
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
-import { MAPPING_CONTAINERS } from './interpret.js';
+import { MAPPING_CONTAINERS, SINGLE_ARG_CONTAINERS } from './interpret.js';
 
 // Iteration alone cannot establish that xs[key] returns an element.
 // Workspace classes supply their own evidence through __getitem__.
@@ -27,6 +27,8 @@ export const INDEXED_CONTAINERS: ReadonlySet<string> = new Set([
   'defaultdict',
   'ChainMap',
 ]);
+
+const ITERABLE_CONTAINERS = new Set([...INDEXED_CONTAINERS, ...SINGLE_ARG_CONTAINERS]);
 
 /** Any applied class can define __getitem__. Look it up before reading type arguments. */
 export function pythonIndexedTypeName(spelling: string): string | undefined {
@@ -55,18 +57,23 @@ function isContainerImport(imp: ParsedImport): imp is ContainerImport {
   return (
     (imp.kind === 'named' || imp.kind === 'alias') &&
     STANDARD_CONTAINER_MODULES.has(imp.targetRaw) &&
-    INDEXED_CONTAINERS.has(imp.importedName)
+    ITERABLE_CONTAINERS.has(imp.importedName)
   );
 }
 
 type Annotation = Pick<Context, 'indexes' | 'scope' | 'position'>;
 
 /** Use the same import proof for qualified lookup and for the element fold. */
-export function pythonStandardContainer(name: string, context?: Annotation): string | undefined {
+export function pythonStandardContainer(
+  name: string,
+  context?: Annotation,
+  access: 'index' | 'iteration' = 'index',
+): string | undefined {
+  const allowed = access === 'iteration' ? ITERABLE_CONTAINERS : INDEXED_CONTAINERS;
   const dot = name.lastIndexOf('.');
   const leaf = name.slice(dot + 1);
-  if (dot >= 0 && !INDEXED_CONTAINERS.has(leaf)) return;
-  const unbound = INDEXED_CONTAINERS.has(name) ? name : undefined;
+  if (dot >= 0 && !allowed.has(leaf)) return;
+  const unbound = allowed.has(name) ? name : undefined;
   if (!context) return unbound;
   const { scope, indexes, position } = context;
   const claim = lookupNameClaim(scope, name.split('.', 1)[0], indexes, {
@@ -95,6 +102,7 @@ export function pythonStandardContainer(name: string, context?: Annotation): str
     (imp) =>
       imp.localName === name &&
       imp.importedName === edge.targetExportedName &&
+      allowed.has(imp.importedName) &&
       imp.atRange &&
       rangesOverlap(imp.atRange, claim.claims[0].range),
   )?.importedName;

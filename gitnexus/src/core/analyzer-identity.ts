@@ -2277,13 +2277,8 @@ function loadIdentityCache(
 }
 
 const CACHE_GUARD_PROBE_SCRIPT = String.raw`
-const fs = require('node:fs');
-const { performance } = require('node:perf_hooks');
+const fs = require('node:fs/promises');
 const crypto = require('node:crypto');
-const syncFs = {
-  lstat: fs.lstatSync, stat: fs.statSync,
-  readlink: fs.readlinkSync, readdir: fs.readdirSync,
-};
 const state = (value) => ({
   dev: String(value.dev), ino: String(value.ino), mode: String(value.mode),
   nlink: String(value.nlink), size: String(value.size),
@@ -2313,35 +2308,34 @@ const inventoryDigest = (entries) => {
   for (const entry of normalized) frame(hash, [entry.name, entry.kind]);
   return 'sha256:' + hash.digest('hex');
 };
-const probe = async (request, io) => {
+const probe = async (request) => {
   try {
-    const link = await io.lstat(request.absolutePath, { bigint: true, throwIfNoEntry: false });
-    if (!link) return null;
+    const link = await fs.lstat(request.absolutePath, { bigint: true });
     const type = link.isDirectory() ? 'directory'
       : link.isFile() ? 'file'
       : link.isSymbolicLink() ? 'symlink' : 'other';
     if (request.mode === 'link') return {
       type,
       state: state(link),
-      ...(type === 'symlink' ? { symlinkTarget: await io.readlink(request.absolutePath) } : {}),
+      ...(type === 'symlink' ? { symlinkTarget: await fs.readlink(request.absolutePath) } : {}),
     };
     if (request.mode === 'directory-inventory') {
       if (!link.isDirectory() || link.isSymbolicLink()) return null;
       const entriesDigest = inventoryDigest(
-        await io.readdir(request.absolutePath, { withFileTypes: true }),
+        await fs.readdir(request.absolutePath, { withFileTypes: true }),
       );
-      const after = await io.lstat(request.absolutePath, { bigint: true });
+      const after = await fs.lstat(request.absolutePath, { bigint: true });
       if (JSON.stringify(state(link)) !== JSON.stringify(state(after))) return null;
       return { type: 'directory-inventory', state: state(after), entriesDigest };
     }
-    const target = link.isFile() ? link : await io.stat(request.absolutePath, { bigint: true });
+    const target = link.isFile() ? link : await fs.stat(request.absolutePath, { bigint: true });
     if (!target.isFile()) return null;
     // A regular file needs only one stat on the wire. The parent expands it
     // before comparing with the unchanged on-disk cache format.
     if (target === link) return { type: 'readable-file', state: { link: state(link) } };
     const result = { type: 'readable-file',
       state: { link: state(link), target: state(target) } };
-    if (link.isSymbolicLink()) result.state.symlinkTarget = await io.readlink(request.absolutePath);
+    if (link.isSymbolicLink()) result.state.symlinkTarget = await fs.readlink(request.absolutePath);
     return result;
   } catch { return null; }
 };
@@ -2351,29 +2345,11 @@ process.stdin.on('data', (chunk) => { input += chunk; });
 process.stdin.on('end', async () => {
   try {
     const requests = JSON.parse(input);
-    const results = new Array(requests.length);
-    // Local stats are cheaper without thread-pool dispatch. Sample across the
-    // install tree so slow dependency mounts still use concurrent async I/O.
-    const sampleCount = Math.min(16, requests.length);
-    const started = performance.now();
-    for (let sample = 0; sample < sampleCount; sample += 1) {
-      const index = Math.floor(sample * requests.length / sampleCount);
-      results[index] = await probe(requests[index], syncFs);
-      if (performance.now() - started >= 8) break;
-    }
-    const useSync = performance.now() - started < 8;
-    if (useSync) {
-      for (let index = 0; index < requests.length; index += 1) {
-        if (results[index] === undefined) results[index] = await probe(requests[index], syncFs);
-      }
-    } else {
-      for (let offset = 0; offset < requests.length; offset += 512) {
-        await Promise.all(requests.slice(offset, offset + 512).map(async (request, index) => {
-          if (results[offset + index] === undefined) {
-            results[offset + index] = await probe(request, fs.promises);
-          }
-        }));
-      }
+    // The parent starts this process only after it found the storage slow. Do not measure
+    // again: its sample warmed the same paths, so they would look fast here.
+    const results = [];
+    for (let offset = 0; offset < requests.length; offset += 512) {
+      results.push(...await Promise.all(requests.slice(offset, offset + 512).map(probe)));
     }
     process.stdout.write(JSON.stringify(results));
   } catch { process.exitCode = 1; }
@@ -2419,6 +2395,20 @@ function installTreeUnwritable(packageRoot: string, buildRoot: string): boolean 
   return false;
 }
 
+/**
+ * Local reads finish sooner than a Node process can start. Sample across the
+ * install tree, so that only a slow mount pays for the subprocess and gets its
+ * concurrent I/O.
+ */
+function hasFastGuardReads(requests: readonly CacheGuardRequest[]): boolean {
+  const started = performance.now();
+  for (let sample = 0; sample < 16; sample += 1) {
+    snapshotCacheGuardDirect(requests[Math.floor((sample * requests.length) / 16)]);
+    if (performance.now() - started >= 8) return false;
+  }
+  return true;
+}
+
 function snapshotCacheGuards(
   requests: CacheGuardRequest[],
   packageRoot: string,
@@ -2427,7 +2417,8 @@ function snapshotCacheGuards(
   if (
     requests.length < 128 ||
     parseTruthyEnv(process.env.GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS) ||
-    installTreeUnwritable(packageRoot, buildRoot)
+    installTreeUnwritable(packageRoot, buildRoot) ||
+    hasFastGuardReads(requests)
   ) {
     return requests.map(snapshotCacheGuardDirect);
   }

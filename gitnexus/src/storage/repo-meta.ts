@@ -132,6 +132,13 @@ export interface RepoMeta {
     /** Digest of covered content, including uncommitted source changes. */
     coveredContent: string;
   };
+  /** Published atomically with a graph awaiting separately scheduled vectors. */
+  embeddingDeferred?: true;
+  embeddingSkipped?: { reason: 'node-limit'; nodeCount: number; nodeLimit: number };
+  /** Expected vector space while a deferred generation awaits publication. */
+  deferredVectorIdentity?: string;
+  /** Private worker only: compatible completed groups from an interrupted online store. */
+  snapshotReuse?: { artifactIdentity: string } & ({ spaceKey: string } | { jobIdentity: string });
   /** Checkout-owned durable work. Progress lives in its bounded journal. */
   embeddingJob?: {
     version: 1;
@@ -166,6 +173,12 @@ export interface RepoMeta {
   };
   lastCommit: string;
   indexedAt: string;
+  /**
+   * Every File content in the graph was read after this time (#2707). Set when
+   * a run begins; an incremental run keeps the previous value, since its
+   * unchanged files were read by an earlier run.
+   */
+  fileContentReadAfter?: string;
   /** Missing on legacy metadata means the upstream-compatible `full` profile. */
   contentRetention?: ContentRetention;
   contentRetentionSchemaVersion?: number;

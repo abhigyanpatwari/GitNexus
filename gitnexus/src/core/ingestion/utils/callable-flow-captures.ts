@@ -148,6 +148,8 @@ export interface CallableFlowCaptureOptions {
    */
   readonly bareNamesAreCalls?: boolean;
   readonly callSiteNode?: (node: SyntaxNode) => SyntaxNode | undefined;
+  /** A call or construction whose result is the callable it was given, such as a cast. */
+  readonly returnsItsCallable?: (node: SyntaxNode) => boolean;
   /** Emit a canonical call ReferenceSite when the provider query omits variable calls. */
   readonly emitCanonicalInvokeReference?: boolean;
   readonly extractCallableReference?: (node: SyntaxNode) =>
@@ -1065,8 +1067,15 @@ function emitCallFacts(
     directCallMemberParts(call, valueBindings, options) ??
     memberParts(calleeNode, valueBindings, options);
   const callee = operandSyntax(calleeNode, options, false, undefined, valueBindings);
+  // A call/new/composite result is a produced value. Its terminal identifier
+  // may be a visible value binding (`f(v)(2)` → `v`) but is not the callee
+  // cell; treating it as one mints an outer invoke that shares a start
+  // position with the inner call and drops the inner CALLS edge (#4739).
+  // Subscripts (`tbl[i]()`) and identifier cells (`fn(2)`) stay eligible.
   const calleeIsValueBinding =
-    callee !== undefined && isVisibleValueBinding(call, callee.name, valueBindings, options);
+    callee !== undefined &&
+    isVisibleValueBinding(call, callee.name, valueBindings, options) &&
+    !producesOtherValue(coreOperandNode(calleeNode, options), options);
   // A direct callee NAME exists only when the call spells its callee as a
   // designator (`f(x)`, `ns.f(x)`). A receiver-less member (Zig's decl
   // literal `.init(x)`, whose receiver is an inferred type) or a computed
@@ -1452,9 +1461,7 @@ function operandSyntax(
   }
   const isQualified =
     id.id !== node.id && hasMultipleIdentifierLeaves(node, options, bindings?.identifierLeavesById);
-  const valueProducingExpression = /call|invocation|creation|new_expression|composite_literal/.test(
-    node.type,
-  );
+  const valueProducingExpression = isValueProducingExpression(node);
   return {
     name: id.text,
     node: id,
@@ -1478,6 +1485,29 @@ function operandSyntax(
 function asCallableDesignator(operand: OperandSyntax): OperandSyntax {
   if (operand.expressionKind !== 'binding') return operand;
   return { ...operand, expressionKind: 'callable-designator' };
+}
+
+/** Strip paren/await/pointer wrappers so the remaining node is what
+ *  `operandSyntax` classifies as the callee expression. */
+function coreOperandNode(input: SyntaxNode, options: CallableFlowCaptureOptions): SyntaxNode {
+  let node = input;
+  for (let guard = 0; guard < 16; guard++) {
+    if (options.functionNodeTypes.has(node.type)) return node;
+    const wrapped = wrappedExpression(node);
+    if (wrapped === null) break;
+    node = wrapped;
+  }
+  return node;
+}
+
+/** A result that is not its own argument handed back, as a provider's cast or forward is. */
+function producesOtherValue(node: SyntaxNode, options: CallableFlowCaptureOptions): boolean {
+  return isValueProducingExpression(node) && options.returnsItsCallable?.(node) !== true;
+}
+
+/** Call/new/composite nodes yield a value; their inner identifier is not a callee cell. */
+function isValueProducingExpression(node: SyntaxNode): boolean {
+  return /call|invocation|creation|new_expression|composite_literal/.test(node.type);
 }
 
 function wrappedExpression(node: SyntaxNode): SyntaxNode | null {

@@ -10,6 +10,7 @@ import {
   thriftMethodContractId,
   thriftServiceContractId,
 } from '../../../src/core/group/extractors/thrift-extractor.js';
+import { serviceFromAnnotatedClient } from '../../../src/core/group/extractors/thrift-patterns/java.js';
 import type { RepoHandle } from '../../../src/core/group/types.js';
 
 describe('ThriftExtractor', () => {
@@ -220,6 +221,118 @@ service LeakedService {
       expect(
         contracts.find((c) => c.contractId === 'thrift::leaked.v1.LeakedService/Ping'),
       ).toBeUndefined();
+    });
+  });
+
+  // --- Annotation-based thrift client detection (#2629) ---
+  // Note: End-to-end Java consumer tests are in conformance tests
+  // (java-fixture-ownership guard blocks Java parsing in unit tests).
+  // These tests verify the service name extraction logic.
+  describe('annotation-based thrift client service name extraction (#2629)', () => {
+    it('extracts service from ISimpleServiceClient pattern with ThriftClient annotation', () => {
+      const result = serviceFromAnnotatedClient('ISimpleServiceClient', 'SimpleThriftClient');
+      expect(result).toEqual({
+        serviceName: 'SimpleService',
+        usesGeneratedServiceMember: true,
+      });
+    });
+
+    it('extracts service from ServiceClient pattern with a Thrift-qualified RpcClient annotation', () => {
+      const result = serviceFromAnnotatedClient(
+        'OrderServiceClient',
+        'com.example.thrift.OrderRpcClient',
+      );
+      expect(result).toEqual({
+        serviceName: 'OrderService',
+        usesGeneratedServiceMember: true,
+      });
+    });
+
+    it('rejects an unqualified RpcClient alias', () => {
+      expect(serviceFromAnnotatedClient('OrderServiceClient', 'OrderRpcClient')).toBeNull();
+    });
+
+    it('extracts service from IClient pattern', () => {
+      const result = serviceFromAnnotatedClient('IUserClient', 'UserThriftClient');
+      expect(result).toEqual({
+        serviceName: 'User',
+        usesGeneratedServiceMember: true,
+      });
+    });
+
+    it('handles qualified type names', () => {
+      const result = serviceFromAnnotatedClient(
+        'com.example.service.IOrderServiceClient',
+        'OrderThriftClient',
+      );
+      expect(result).toEqual({
+        serviceName: 'OrderService',
+        usesGeneratedServiceMember: true,
+      });
+    });
+
+    it('returns null for non-thrift annotations', () => {
+      const result = serviceFromAnnotatedClient('SomeService', 'Autowired');
+      expect(result).toBeNull();
+    });
+
+    it('returns null for negating annotations (@NotThriftClient)', () => {
+      const result = serviceFromAnnotatedClient('OrderClient', 'NotThriftClient');
+      expect(result).toBeNull();
+    });
+
+    it('returns null for negating annotations (@NonThriftClient)', () => {
+      const result = serviceFromAnnotatedClient('OrderClient', 'NonThriftClient');
+      expect(result).toBeNull();
+    });
+
+    it.each(['DisabledThriftClient', 'SkippedThriftClient', 'IgnoredThriftClient'])(
+      'returns null for the negating annotation %s',
+      (annotation) => {
+        expect(serviceFromAnnotatedClient('OrderClient', annotation)).toBeNull();
+      },
+    );
+
+    it.each(['NotificationThriftClient', 'NonprofitThriftClient'])(
+      'extracts a service for the positive annotation %s',
+      (annotation) => {
+        expect(serviceFromAnnotatedClient('OrderClient', annotation)).toEqual({
+          serviceName: 'Order',
+          usesGeneratedServiceMember: true,
+        });
+      },
+    );
+
+    it('returns null for non-Client type patterns', () => {
+      const result = serviceFromAnnotatedClient('OrderService', 'OrderThriftClient');
+      expect(result).toBeNull();
+    });
+
+    it('handles ServiceServiceClient pattern correctly', () => {
+      const result = serviceFromAnnotatedClient('UserServiceServiceClient', 'UserThriftClient');
+      expect(result).toEqual({
+        serviceName: 'UserServiceService',
+        usesGeneratedServiceMember: true,
+      });
+    });
+
+    it('handles qualified annotation names', () => {
+      const result = serviceFromAnnotatedClient(
+        'IUserClient',
+        'com.example.annotations.UserThriftClient',
+      );
+      expect(result).toEqual({
+        serviceName: 'User',
+        usesGeneratedServiceMember: true,
+      });
+    });
+
+    it('handles single-character service names', () => {
+      const result = serviceFromAnnotatedClient('IAClient', 'AThriftClient');
+      expect(result).toEqual({
+        serviceName: 'A',
+        usesGeneratedServiceMember: true,
+      });
     });
   });
 });
