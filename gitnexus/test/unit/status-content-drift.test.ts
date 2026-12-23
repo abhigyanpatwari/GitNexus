@@ -40,9 +40,18 @@ const { runnerIdentity } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('../../src/storage/repo-manager.js', () => ({
-  readRegistryStrict: vi.fn().mockResolvedValue([]),
-  resolveRegistryEntry: vi.fn().mockReturnValue({ path: '/registered' }),
+vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => ({
+  resolveRegistryEntry: (await importOriginal<typeof import('../../src/storage/repo-manager.js')>())
+    .resolveRegistryEntry,
+  readRegistryStrict: vi.fn().mockResolvedValue([
+    {
+      name: 'example',
+      path: '/registered',
+      storagePath: '/registered/.gitnexus',
+      indexedAt: '2026-08-28T12:00:00.000Z',
+      lastCommit: 'headsha0',
+    },
+  ]),
   listRegisteredRepos: vi.fn(),
   getStoragePaths: vi.fn((repoPath: string) => ({
     storagePath: `${repoPath}/.gitnexus`,
@@ -73,7 +82,7 @@ vi.mock('../../src/core/index-content-drift.js', () => ({
 
 vi.mock('../../src/storage/storage-resolver.js', () => ({
   requireStoragePath: vi.fn().mockResolvedValue('/repo/.gitnexus'),
-  requireRegisteredStoragePath: vi.fn().mockResolvedValue('/repo/.gitnexus'),
+  requireRegisteredStoragePath: vi.fn().mockResolvedValue('/registered/.gitnexus'),
   STATUS_STORAGE_REQUIREMENTS: { allowedStates: ['owned'], requireCodeIndexDB: true },
   StorageRequirementError: class StorageRequirementError extends Error {},
 }));
@@ -119,11 +128,10 @@ afterEach(() => {
 describe('compact status', () => {
   it('selects a registered index without requiring a checkout', async () => {
     const { statusCliCommand } = await import('../../src/cli/compact-status.js');
-    const { resolveRegistryEntry } = await import('../../src/storage/repo-manager.js');
     const { getGitRoot } = await import('../../src/storage/git.js');
     vi.mocked(getCurrentCommit).mockReturnValue('');
     await statusCliCommand({ compact: true, repo: 'example' });
-    expect(resolveRegistryEntry).toHaveBeenCalledWith([], 'example');
+    expect(loadMeta).toHaveBeenCalledWith('/registered/.gitnexus');
     expect(getGitRoot).not.toHaveBeenCalled();
     expect(JSON.parse(output())).toMatchObject({
       repository: '/registered',
@@ -131,6 +139,19 @@ describe('compact status', () => {
       fts: 'unknown',
       vectorSearch: 'unknown',
     });
+  });
+
+  it('rejects an unknown alias without reading another index', async () => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    const previous = process.exitCode;
+    try {
+      await statusCliCommand({ compact: true, repo: 'missing' });
+      expect(JSON.parse(output()).error).toContain('No registered repo matches "missing"');
+      expect(loadMeta).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previous;
+    }
   });
 
   it('prefers a pinned branch over a stale workspace index', async () => {
