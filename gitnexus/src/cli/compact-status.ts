@@ -43,6 +43,10 @@ async function compactStatus(repo?: string) {
     }
   }
   const head = getCurrentCommit(root);
+  let commitStatus = 'unknown';
+  if (head && meta.lastCommit) {
+    commitStatus = head === meta.lastCommit ? 'matches-HEAD' : 'stale';
+  }
   const capabilities = await readIndexCapabilities(directory, meta);
   const sameRunner = analyzerRunnerIdentitiesEqual(
     meta.runnerIdentity,
@@ -51,8 +55,7 @@ async function compactStatus(repo?: string) {
   return {
     repository: root,
     indexedCommit: meta.lastCommit || null,
-    commitStatus:
-      !head || !meta.lastCommit ? 'unknown' : head === meta.lastCommit ? 'matches-HEAD' : 'stale',
+    commitStatus,
     workingTree: 'not-checked',
     incompleteReasons: getIndexIncompleteReasons(meta),
     fts: capabilities?.fts?.status ?? 'unknown',

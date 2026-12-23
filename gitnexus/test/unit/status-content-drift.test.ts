@@ -41,6 +41,8 @@ const { runnerIdentity } = vi.hoisted(() => ({
 }));
 
 vi.mock('../../src/storage/repo-manager.js', () => ({
+  readRegistryStrict: vi.fn().mockResolvedValue([]),
+  resolveRegistryEntry: vi.fn().mockReturnValue({ path: '/registered' }),
   listRegisteredRepos: vi.fn(),
   getStoragePaths: vi.fn((repoPath: string) => ({
     storagePath: `${repoPath}/.gitnexus`,
@@ -115,6 +117,57 @@ afterEach(() => {
 });
 
 describe('compact status', () => {
+  it('selects a registered index without requiring a checkout', async () => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    const { resolveRegistryEntry } = await import('../../src/storage/repo-manager.js');
+    const { getGitRoot } = await import('../../src/storage/git.js');
+    vi.mocked(getCurrentCommit).mockReturnValue('');
+    await statusCliCommand({ compact: true, repo: 'example' });
+    expect(resolveRegistryEntry).toHaveBeenCalledWith([], 'example');
+    expect(getGitRoot).not.toHaveBeenCalled();
+    expect(JSON.parse(output())).toMatchObject({
+      repository: '/registered', commitStatus: 'unknown', fts: 'unknown', vectorSearch: 'unknown',
+    });
+  });
+
+  it('prefers a pinned branch over a stale workspace index', async () => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    vi.mocked(loadMeta).mockResolvedValueOnce({
+      ...repoWithCoverage.meta, branch: 'other', lastCommit: 'older',
+    });
+    await statusCliCommand({ compact: true });
+    expect(loadMeta).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(output())).toMatchObject({ indexedCommit: 'headsha0', commitStatus: 'matches-HEAD' });
+  });
+
+  it.each(['not-indexed', 'registry unavailable'])('reports %s and a recovery command', async (error) => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    const { readRegistryStrict } = await import('../../src/storage/repo-manager.js');
+    if (error === 'not-indexed') vi.mocked(loadMeta).mockResolvedValueOnce(null);
+    else vi.mocked(readRegistryStrict).mockRejectedValueOnce(new Error(error));
+    const previous = process.exitCode;
+    try {
+      await statusCliCommand({ compact: true, repo: 'example' });
+      expect(JSON.parse(output())).toMatchObject({ error, hint: expect.stringContaining('--repo example') });
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previous;
+    }
+  });
+
+  it.each([
+    ['headsha0', 'matches-HEAD'],
+    ['', 'unknown'],
+  ])('reports commit freshness for HEAD %j', async (head, expected) => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    vi.mocked(getCurrentCommit).mockReturnValue(head);
+    await statusCliCommand({ compact: true });
+    expect(JSON.parse(output())).toMatchObject({
+      commitStatus: expected,
+      workingTree: 'not-checked',
+    });
+  });
+
   it('reports stale commits and unavailable search independently of runner identity', async () => {
     const { statusCliCommand } = await import('../../src/cli/compact-status.js');
     vi.mocked(getCurrentCommit).mockReturnValue('different');
