@@ -20,11 +20,14 @@ import { logger } from '../core/logger.js';
 import { acquireFileLock } from './file-lock.js';
 import { acquireBranchAdmissionLock } from './analysis-slot-lock.js';
 import { branchRetirementLock, activeDeferredReaders } from './deferred-vector-readers.js';
+import { readEmbeddingJobProgress } from './embedding-job-progress.js';
+import { mapPool } from './map-pool.js';
 import { loadMeta, type RepoMeta } from './repo-meta.js';
 
 const PREFIX = 'embedding-snapshot.';
 const TMP_PREFIX = '.tmp-embedding-snapshot.';
 const GENERATION = /^[a-f0-9]{32}$/;
+const CAPTURE_CONCURRENCY = 8;
 
 export function deferredSnapshotPath(slot: string, generation: string): string {
   if (!GENERATION.test(generation)) throw new Error('Invalid deferred graph generation');
@@ -93,7 +96,7 @@ async function stageSnapshotSources(
     return;
   }
   const repo = await fs.realpath(sourceRoot ?? meta.repoPath);
-  for (const relative of sourceFiles ?? Object.keys(meta.fileHashes ?? {})) {
+  const stageSource = async (relative: string) => {
     const fingerprint =
       meta.fileHashes && Object.hasOwn(meta.fileHashes, relative)
         ? meta.fileHashes[relative]
@@ -111,8 +114,21 @@ async function stageSnapshotSources(
       }
     }
     await copyVerifiedSource(original, target, fingerprint, relative);
-  }
-  for (const directory of directories) await syncEmbeddingJobDirectory(directory);
+  };
+  // Every copy is flushed while the writer lock is held, so overlap the waits.
+  // Let started copies settle before failing: the caller then removes the
+  // staging directory, and a running copy could recreate part of it.
+  const failures: unknown[] = [];
+  await mapPool(
+    [...(sourceFiles ?? Object.keys(meta.fileHashes ?? {}))],
+    async (relative) => {
+      if (failures.length) return;
+      await stageSource(relative).catch((error: unknown) => failures.push(error));
+    },
+    CAPTURE_CONCURRENCY,
+  );
+  if (failures.length) throw failures[0];
+  await mapPool([...directories], syncEmbeddingJobDirectory, CAPTURE_CONCURRENCY);
 }
 
 async function assertSnapshotOwner(snapshot: string, generation: string) {
@@ -151,7 +167,7 @@ export async function captureDeferredSources(
   const stagingId = randomUUID();
   // Keep staging outside the embedding-snapshot.* scan so GC/drop cannot
   // reclaim a live capture by matching its temporary directory name.
-  const staging = path.join(slot, '.tmp-embedding-snapshot.' + stagingId);
+  const staging = path.join(slot, TMP_PREFIX + stagingId);
   await fs.mkdir(staging, { mode: 0o700 });
   try {
     await writeEmbeddingJobRecord(staging, 'snapshot.json', { version: 1, generation, stagingId });
@@ -239,30 +255,13 @@ async function isStaleCaptureTmp(full: string): Promise<boolean> {
   }
 }
 
-async function hasPublishedSnapshot(slot: string, generation: string): Promise<boolean> {
-  try {
-    await fs.access(deferredSnapshotPath(slot, generation));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Remove orphan .tmp-embedding-snapshot.* directories that have no
- * corresponding published snapshot. Safe to call during analyze/maintenance. */
+/** Remove staging directories left by a killed capture. Their names carry only
+ * a random ID, so age is the sole evidence that no capture still owns them. */
 export async function cleanupOrphanTmpSnapshots(slot: string): Promise<void> {
-  const entries = await fs.readdir(slot, { withFileTypes: true });
-  for (const entry of entries) {
+  for (const entry of await fs.readdir(slot, { withFileTypes: true })) {
     if (!entry.name.startsWith(TMP_PREFIX) || !entry.isDirectory()) continue;
-    const stagingId = entry.name.slice(TMP_PREFIX.length);
     const full = path.join(slot, entry.name);
-    if (!GENERATION.test(stagingId)) {
-      if (await isStaleCaptureTmp(full)) await fs.rm(full, { recursive: true, force: true });
-      continue;
-    }
-    if (!(await hasPublishedSnapshot(slot, stagingId))) {
-      await fs.rm(full, { recursive: true, force: true });
-    }
+    if (await isStaleCaptureTmp(full)) await fs.rm(full, { recursive: true, force: true });
   }
 }
 
@@ -283,29 +282,6 @@ async function removeDeferredSnapshotDir(snapshot: string): Promise<void> {
   await fs.rm(snapshot, { recursive: true, force: true });
 }
 
-/** A consumer holds the worker lease until it finishes processing the entry.
- * Explicit drops must first acquire and verify the entire set. */
-async function* lockedSnapshots(slot: string, keep: string | undefined, requireAll: boolean) {
-  const verified: { id: string; snapshot: string; lock: IndexLockHandle }[] = [];
-  try {
-    for await (const entry of deferredSnapshots(slot, requireAll)) {
-      if (entry.id === keep) continue;
-      const lock = await trySnapshotLock(entry.snapshot, requireAll);
-      if (!lock) continue;
-      if (requireAll) verified.push({ ...entry, lock });
-      try {
-        const owned = await verifySnapshotOwner(entry.snapshot, entry.id, requireAll);
-        if (owned && !requireAll) yield entry;
-      } finally {
-        if (!requireAll) lock.release();
-      }
-    }
-    for (const { id, snapshot } of verified) yield { id, snapshot };
-  } finally {
-    for (const { lock } of verified) lock.release();
-  }
-}
-
 async function verifySnapshotOwner(snapshot: string, id: string, requireAll: boolean) {
   try {
     await assertSnapshotOwner(snapshot, id);
@@ -320,23 +296,57 @@ async function verifySnapshotOwner(snapshot: string, id: string, requireAll: boo
   }
 }
 
-/** Only space-backed jobs can prove compatibility across graph generations.
- * The consumer still validates artifact ownership, the manifest and exact inputs. */
+/** Only space-backed jobs can prove compatibility across graph generations. */
+async function reusableWork(
+  snapshot: string,
+  id: string,
+  vectorIdentity: string,
+): Promise<{ reusableJob?: RepoMeta['embeddingJob']; paidNodes: number }> {
+  const previous = await loadMeta(snapshot);
+  const job = previous?.embeddingJob;
+  if (
+    !job?.spaceKey ||
+    job.graphGeneration !== id ||
+    previous?.graphGeneration?.id !== id ||
+    previous.deferredVectorIdentity !== vectorIdentity
+  )
+    return { paidNodes: 0 };
+  const progress = await readEmbeddingJobProgress(snapshot, previous);
+  return {
+    reusableJob: job,
+    paidNodes: (progress?.completedNodes ?? 0) + (progress?.reusedNodes ?? 0),
+  };
+}
+
+/** Yields superseded snapshots, most completed paid work first. A consumer holds
+ * every worker lease until it finishes, and an explicit drop must first acquire
+ * and verify the entire set. The consumer still validates artifact ownership,
+ * the manifest and exact inputs. */
 export async function* previousDeferredSnapshots(
   slot: string,
   keep: string | undefined,
   vectorIdentity?: string,
   requireAll = false,
 ) {
-  for await (const { id, snapshot } of lockedSnapshots(slot, keep, requireAll)) {
-    const previous = keep && vectorIdentity && !requireAll ? await loadMeta(snapshot) : null;
-    const job = previous?.embeddingJob;
-    const compatible =
-      job?.spaceKey &&
-      job.graphGeneration === id &&
-      previous?.graphGeneration?.id === id &&
-      previous.deferredVectorIdentity === vectorIdentity;
-    yield { snapshot, reusableJob: compatible ? job : undefined };
+  const locks: IndexLockHandle[] = [];
+  const found: ({ snapshot: string } & Awaited<ReturnType<typeof reusableWork>>)[] = [];
+  try {
+    for await (const { id, snapshot } of deferredSnapshots(slot, requireAll)) {
+      if (id === keep) continue;
+      const lock = await trySnapshotLock(snapshot, requireAll);
+      if (!lock) continue;
+      locks.push(lock);
+      if (!(await verifySnapshotOwner(snapshot, id, requireAll))) continue;
+      const work =
+        keep && vectorIdentity && !requireAll
+          ? await reusableWork(snapshot, id, vectorIdentity)
+          : { paidNodes: 0 };
+      found.push({ snapshot, ...work });
+    }
+    found.sort((a, b) => b.paidNodes - a.paidNodes);
+    for (const { snapshot, reusableJob } of found) yield { snapshot, reusableJob };
+  } finally {
+    for (const lock of locks) lock.release();
   }
 }
 
@@ -347,8 +357,8 @@ export async function validateDeferredSnapshots(
   vectorIdentity?: string,
 ) {
   for await (const _entry of previousDeferredSnapshots(slot, keep, vectorIdentity, requireAll)) {
-    // Validation only: previousDeferredSnapshots/lockedSnapshots perform
-    // ownership and lock checks. Deletion is deferred by the caller.
+    // Validation only: previousDeferredSnapshots performs the ownership and
+    // lock checks. Deletion is deferred by the caller.
   }
 }
 
@@ -358,13 +368,17 @@ export async function reclaimDeferredSnapshots(
   requireAll = false,
   vectorIdentity?: string,
 ) {
+  // A new worker salvages one artifact. Each snapshot also holds a full graph
+  // copy, so keeping more than the most complete one grows with every rebuild.
+  let kept = false;
   for await (const { snapshot, reusableJob } of previousDeferredSnapshots(
     slot,
     keep,
     vectorIdentity,
     requireAll,
   )) {
-    if (!reusableJob) await removeDeferredSnapshotDir(snapshot);
+    if (reusableJob && !kept) kept = true;
+    else await removeDeferredSnapshotDir(snapshot);
   }
 }
 

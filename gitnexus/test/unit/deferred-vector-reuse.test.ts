@@ -1,8 +1,16 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { prepareSnapshotReuse } from '../../src/core/embeddings/deferred-vector-reuse.js';
+import {
+  deferredSnapshotPath,
+  reclaimDeferredSnapshots,
+} from '../../src/storage/deferred-embedding-snapshot.js';
+import { embeddingArtifactSpaceKey } from '../../src/storage/embedding-artifact.js';
+import { writeEmbeddingJobRecord } from '../../src/storage/embedding-job.js';
+import type { EmbeddingJobState } from '../../src/storage/embedding-job-journal.js';
 import type { RepoMeta } from '../../src/storage/repo-meta.js';
 
 const dirs: string[] = [];
@@ -314,5 +322,131 @@ describe('prepareSnapshotReuse', () => {
       'utf8',
     );
     expect(copied).toBe('vector-data');
+  });
+});
+
+describe('superseded snapshots', () => {
+  const vectorIdentity = '2'.repeat(64);
+  const current = 'a'.repeat(32);
+
+  /** An interrupted worker's snapshot with `completedNodes` of 8 nodes paid for. */
+  async function interrupted(slot: string, digit: string, completedNodes: number) {
+    const generation = digit.repeat(32);
+    const identity = digit.repeat(64);
+    const sourceIdentity = '1'.repeat(64);
+    const snapshot = deferredSnapshotPath(slot, generation);
+    const job = path.join(snapshot, 'embeddings', identity);
+    const space = { vectorIdentity, inputIdentity: '3'.repeat(64), dimensions: 4, schema: 'v1' };
+    const spaceKey = embeddingArtifactSpaceKey(space);
+    const spaces = path.join(snapshot, 'embeddings', 'spaces', spaceKey);
+    await fs.mkdir(job, { recursive: true });
+    await fs.mkdir(spaces, { recursive: true });
+
+    const nodes = Array.from({ length: 8 }, (_, i) => ({
+      id: 'n' + i,
+      contentBytes: 1,
+      metadataBytes: 1,
+    }));
+    const line = JSON.stringify({ unit: 0, nodes });
+    const digest = createHash('sha256')
+      .update(line + '\n')
+      .digest('hex');
+    await fs.writeFile(path.join(job, 'manifest.jsonl'), line + '\n');
+    await fs.writeFile(path.join(job, 'vectors'), 'vectors of ' + digit);
+    await writeEmbeddingJobRecord(job, 'manifest.json', {
+      version: 1,
+      sourceIdentity,
+      digest,
+      bytes: Buffer.byteLength(line + '\n'),
+      totalNodes: 8,
+      totalUnits: 1,
+      maximumUnitBytes: Buffer.byteLength(line),
+    });
+    const state: EmbeddingJobState = {
+      version: 1,
+      identity,
+      manifestDigest: digest,
+      totalUnits: 1,
+      totalNodes: 8,
+      manifestBytes: Buffer.byteLength(line + '\n'),
+      cursor: { unit: 0, offset: 0 },
+      completedUnits: 0,
+      completedNodes,
+      reusedUnits: 0,
+      reusedNodes: 0,
+      failedUnits: 0,
+      failedNodes: 0,
+      chunks: completedNodes,
+      active: null,
+      phase: 'embedding',
+    };
+    await writeEmbeddingJobRecord(job, 'job.json', state);
+    await writeEmbeddingJobRecord(spaces, 'space.json', {
+      version: 1,
+      spaceKey,
+      space,
+      owner: {
+        jobIdentity: identity,
+        graphGeneration: generation,
+        manifestDigest: digest,
+        artifactIdentity: identity,
+        sourceIdentity,
+        phase: 'pending',
+        revalidateInputs: false,
+      },
+    });
+    await writeEmbeddingJobRecord(snapshot, 'snapshot.json', { version: 1, generation });
+    const meta: RepoMeta = {
+      ...baseMeta(slot),
+      graphGeneration: { version: 1, id: generation, coveredContent: 'b'.repeat(64) },
+      deferredVectorIdentity: vectorIdentity,
+      embeddingJob: {
+        version: 1,
+        identity,
+        graphGeneration: generation,
+        artifactIdentity: identity,
+        spaceKey,
+      },
+    };
+    await fs.writeFile(path.join(snapshot, 'gitnexus.json'), JSON.stringify(meta));
+    return snapshot;
+  }
+
+  // The most complete snapshot is neither first nor last in directory order.
+  async function threeInterrupted() {
+    const slot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'gn-superseded-')));
+    dirs.push(slot);
+    await interrupted(slot, 'b', 2);
+    await interrupted(slot, 'c', 6);
+    await interrupted(slot, 'd', 4);
+    return slot;
+  }
+
+  it('salvages the snapshot with the most completed work', async () => {
+    const slot = await threeInterrupted();
+    const snapshot = deferredSnapshotPath(slot, current);
+    await fs.mkdir(snapshot);
+
+    const result = await prepareSnapshotReuse(slot, snapshot, {
+      ...baseMeta(slot),
+      deferredVectorIdentity: vectorIdentity,
+    });
+
+    const best = 'c'.repeat(64);
+    expect(result.snapshotReuse?.artifactIdentity).toBe(best);
+    const copied = path.join(snapshot, 'reuse', 'embeddings', best, 'vectors');
+    expect(await fs.readFile(copied, 'utf8')).toBe('vectors of c');
+  });
+
+  it('keeps one superseded snapshot however many rebuilds were interrupted', async () => {
+    const slot = await threeInterrupted();
+    await fs.mkdir(deferredSnapshotPath(slot, current));
+
+    await reclaimDeferredSnapshots(slot, current, false, vectorIdentity);
+
+    expect((await fs.readdir(slot)).sort()).toEqual([
+      'embedding-snapshot.' + current,
+      'embedding-snapshot.' + 'c'.repeat(32),
+    ]);
   });
 });

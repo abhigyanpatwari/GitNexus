@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -5,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { reclaimAnalysisArtifacts } from '../../src/storage/analysis-artifact-cleanup.js';
 import {
   captureDeferredSources,
+  cleanupOrphanTmpSnapshots,
   copySnapshotFile,
   deferredSnapshotPath,
   deferredSnapshotSourcePath,
@@ -96,85 +98,49 @@ it('keeps the pending snapshot when another job has no ownership receipt', async
   await expect(fs.stat(snapshot)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
-it('cleans up orphan .tmp-embedding-snapshot directories', async () => {
-  const slot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'gn-orphan-')));
-  const generation = 'a'.repeat(32);
-
-  // Create an orphan .tmp-embedding-snapshot directory (simulate crash before rename)
-  const stagingId = 'b'.repeat(32); // different generation so it won't match
-  const orphanTmpDir = path.join(slot, '.tmp-embedding-snapshot.' + stagingId);
-  await fs.mkdir(orphanTmpDir, { recursive: true });
-  await fs.writeFile(path.join(orphanTmpDir, 'somefile.txt'), 'orphan content');
-
-  // Create a real published snapshot with a different generation
-  const realSnapshot = deferredSnapshotPath(slot, generation);
-  await fs.mkdir(realSnapshot, { recursive: true });
-  await fs.writeFile(path.join(realSnapshot, 'source'), 'real source');
-
-  // Now test cleanupOrphanTmpSnapshots
-  await import('../../src/storage/deferred-embedding-snapshot.js');
-  const { cleanupOrphanTmpSnapshots } =
-    await import('../../src/storage/deferred-embedding-snapshot.js');
+it('removes only staging directories old enough to have lost their capture', async () => {
+  const staging = (name: string) => path.join(slot, '.tmp-embedding-snapshot.' + name);
+  const live = staging(randomUUID());
+  const killed = staging(randomUUID());
+  await fs.mkdir(live);
+  await fs.mkdir(path.join(killed, 'source'), { recursive: true });
+  const old = new Date(Date.now() - 7 * 60 * 60 * 1000);
+  await fs.utimes(killed, old, old);
+  await fs.writeFile(staging('file'), 'x');
+  await fs.utimes(staging('file'), old, old);
 
   await cleanupOrphanTmpSnapshots(slot);
 
-  // The orphan .tmp- directory should be removed
-  const remains = await fs
-    .access(orphanTmpDir)
-    .then(() => true)
-    .catch(() => false);
-  expect(remains).toBe(false);
-
-  // The real published snapshot should still exist
-  const realExists = await fs
-    .access(realSnapshot)
-    .then(() => true)
-    .catch(() => false);
-  expect(realExists).toBe(true);
-
-  await fs.rm(slot, { recursive: true, force: true });
+  await expect(fs.stat(killed)).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(fs.stat(live)).resolves.toBeDefined();
+  await expect(fs.stat(staging('file'))).resolves.toBeDefined();
+  await expect(fs.stat(snapshot)).resolves.toBeDefined();
 });
 
-it('cleanupOrphanTmpSnapshots keeps live capture tmp and removes orphaned generation tmp', async () => {
-  const slot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'gn-orphan-')));
+it('leaves no staging directory behind when one of many source copies fails', async () => {
+  const repo = path.join(slot, 'repo');
+  const sources = Array.from({ length: 60 }, (_, i) => `dir${i}/nested/file.ts`);
+  for (const source of sources) {
+    await fs.mkdir(path.dirname(path.join(repo, source)), { recursive: true });
+    await fs.writeFile(path.join(repo, source), source);
+  }
+  const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+  const fileHashes = Object.fromEntries(sources.map((source) => [source, sha256(source)]));
+  const next = 'b'.repeat(32);
+  const indexed: RepoMeta = { ...meta, repoPath: repo, contentRetention: 'full', fileHashes };
+  await fs.writeFile(path.join(repo, sources[3]), 'edited after indexing');
 
-  // Non-generation staging name (live capture UUID) => must be kept
-  const uuidTmp = path.join(slot, '.tmp-embedding-snapshot.not-a-generation');
-  await fs.mkdir(uuidTmp, { recursive: true });
+  await expect(captureDeferredSources(slot, next, indexed)).rejects.toThrow(
+    `Indexed source changed before snapshot: ${sources[3]}`,
+  );
+  expect((await fs.readdir(slot)).filter((name) => name.startsWith('.tmp-'))).toEqual([]);
 
-  // Stale non-generation staging dir (crashed capture) => should be removed
-  const staleUuidTmp = path.join(slot, '.tmp-embedding-snapshot.stale-capture');
-  await fs.mkdir(staleUuidTmp, { recursive: true });
-  const old = new Date(Date.now() - 7 * 60 * 60 * 1000);
-  await fs.utimes(staleUuidTmp, old, old);
-
-  // Valid generation tmp where published snapshot exists => should be kept
-  const inFlightGeneration = 'd'.repeat(32);
-  const inFlightTmp = path.join(slot, '.tmp-embedding-snapshot.' + inFlightGeneration);
-  await fs.mkdir(inFlightTmp, { recursive: true });
-  const published = deferredSnapshotPath(slot, inFlightGeneration);
-  await fs.mkdir(published, { recursive: true });
-
-  // Valid generation tmp with no published snapshot => orphaned, remove it
-  const orphanGeneration = 'e'.repeat(32);
-  const orphanTmp = path.join(slot, '.tmp-embedding-snapshot.' + orphanGeneration);
-  await fs.mkdir(orphanTmp, { recursive: true });
-
-  // A file (not dir) with tmp prefix => should be ignored
-  await fs.writeFile(path.join(slot, '.tmp-embedding-snapshot.file'), 'x');
-
-  const { cleanupOrphanTmpSnapshots } =
-    await import('../../src/storage/deferred-embedding-snapshot.js');
-  await cleanupOrphanTmpSnapshots(slot);
-
-  await expect(fs.access(uuidTmp)).resolves.toBeUndefined();
-  await expect(fs.access(staleUuidTmp)).rejects.toMatchObject({ code: 'ENOENT' });
-  await expect(fs.access(inFlightTmp)).resolves.toBeUndefined();
-  await expect(fs.access(published)).resolves.toBeUndefined();
-  await expect(fs.access(orphanTmp)).rejects.toMatchObject({ code: 'ENOENT' });
-  await expect(fs.access(path.join(slot, '.tmp-embedding-snapshot.file'))).resolves.toBeUndefined();
-
-  await fs.rm(slot, { recursive: true, force: true });
+  await fs.writeFile(path.join(repo, sources[3]), sources[3]);
+  await captureDeferredSources(slot, next, indexed);
+  const captured = path.join(deferredSnapshotPath(slot, next), 'source');
+  expect(
+    await Promise.all(sources.map((source) => fs.readFile(path.join(captured, source), 'utf8'))),
+  ).toEqual(sources);
 });
 
 it('deferredSnapshotPath rejects invalid generation', () => {
