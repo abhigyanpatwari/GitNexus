@@ -330,7 +330,7 @@ type SlotRootClass =
   | { kind: 'missing' }
   | { kind: 'escape' }
   | { kind: 'file' }
-  | { kind: 'dir'; realSlot: string };
+  | { kind: 'dir'; realSlot: string; dev: number | bigint; ino: number | bigint };
 
 type ContainedBranchesGate =
   | { kind: 'gone' }
@@ -360,7 +360,9 @@ const classifySlotRoot = async (dir: string, realBranches: string): Promise<Slot
   if (!isSameNormalizedPath(realSlot, expectedRealSlotPath(realBranches, dir))) {
     return { kind: 'escape' };
   }
-  return stat.isDirectory() ? { kind: 'dir', realSlot } : { kind: 'file' };
+  return stat.isDirectory()
+    ? { kind: 'dir', realSlot, dev: stat.dev, ino: stat.ino }
+    : { kind: 'file' };
 };
 
 /**
@@ -446,6 +448,11 @@ const removeValidatedSlotDir = async (
     const lastSlot = await classifySlotRoot(dir, lastGate.realBranches);
     if (lastSlot.kind === 'missing') return null;
     if (lastSlot.kind === 'dir') {
+      const { hasActiveDeferredWorker } = await import('./deferred-embedding-snapshot.js');
+      const { activeDeferredReaders } = await import('./deferred-vector-readers.js');
+      if ((await hasActiveDeferredWorker(dir)) || (await activeDeferredReaders(dir)).length) {
+        throw new Error('Deferred embedding snapshot is in use; retry branch cleanup later');
+      }
       await unlinkEscapingDescendants(dir, lastSlot.realSlot);
       const preRmGate = await gateContainedBranches(storagePath, dir);
       if (preRmGate.kind === 'gone') return null;
@@ -453,7 +460,8 @@ const removeValidatedSlotDir = async (
       const preRmSlot = await classifySlotRoot(dir, preRmGate.realBranches);
       if (preRmSlot.kind === 'missing') return null;
       if (preRmSlot.kind === 'dir') {
-        await fs.rm(dir, { recursive: true, force: true });
+        const { removeIdleBranchDirectory } = await import('./deferred-embedding-snapshot.js');
+        await removeIdleBranchDirectory(dir, preRmSlot);
       } else {
         await fs.unlink(dir);
       }

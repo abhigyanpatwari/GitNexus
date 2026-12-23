@@ -30,6 +30,7 @@ vi.mock('../../src/storage/storage-resolver.js', () => ({
 }));
 vi.mock('../../src/core/analysis-host-resources.js', () => ({
   analysisMayEmbed: async () => false,
+  analysisMayExportLegacyVectors: vi.fn(async () => false),
   analysisSupervisorReservation: () => 192 * 1024 ** 2,
   resolveHostAnalysisResources: mocks.resources,
 }));
@@ -42,6 +43,7 @@ import {
   watchCommandWithRunnerIdentity,
 } from '../../src/cli/analyze-watch.js';
 import type { AnalyzerRunnerIdentity } from '../../src/storage/repo-manager.js';
+import { analysisMayExportLegacyVectors } from '../../src/core/analysis-host-resources.js';
 
 const directories: string[] = [];
 beforeEach(() => {
@@ -59,6 +61,27 @@ afterEach(async () => {
   await Promise.all(
     directories.splice(0).map((directory) => fs.rm(directory, { recursive: true })),
   );
+});
+
+it('rejects --drop-embeddings before checking export capacity or admitting the watch heap', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-watch-unsupported-'));
+  directories.push(directory);
+  await fs.mkdir(path.join(directory, '.git'));
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  try {
+    await watchCommandWithRunnerIdentity({} as AnalyzerRunnerIdentity, directory, {
+      dropEmbeddings: true,
+    });
+    expect(process.exitCode).toBe(1);
+    expect(stderr).toHaveBeenCalledWith(
+      expect.stringContaining('analyze --watch does not support --drop-embeddings'),
+    );
+    expect(analysisMayExportLegacyVectors).not.toHaveBeenCalled();
+    expect(mocks.resources).not.toHaveBeenCalled();
+    expect(mocks.heap).not.toHaveBeenCalled();
+  } finally {
+    stderr.mockRestore();
+  }
 });
 
 it.each([undefined, String(320 * 1024 ** 2)])(
@@ -141,6 +164,9 @@ it('keeps the admitted heap across real watch refreshes and restores it on exit'
     await vi.waitFor(() => expect(mocks.analyze).toHaveBeenCalledTimes(2));
     expect(mocks.resources.mock.calls[0][0]).toMatchObject({ mainHeapMb: undefined });
     expect(mocks.resources.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(analysisMayExportLegacyVectors).toHaveBeenCalledTimes(mocks.resources.mock.calls.length);
+    for (const [, options] of vi.mocked(analysisMayExportLegacyVectors).mock.calls)
+      expect(options).toMatchObject({ watch: true });
     for (const [request] of mocks.resources.mock.calls.slice(1))
       expect(request).toMatchObject({ mainHeapMb: 1024 });
     expect(process.env.GITNEXUS_ANALYSIS_MAIN_HEAP_MB).toBe('1024');

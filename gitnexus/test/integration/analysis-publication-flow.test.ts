@@ -11,11 +11,16 @@ import {
 } from '../../src/core/run-analyze.js';
 import { verifyPublishedAnalysisGraph } from '../../src/core/analysis-graph-verification.js';
 import { resolveAnalysisResourceBudget } from '../../src/core/analysis-resource-budget.js';
+import {
+  embeddingVectorIdentity,
+  LOCAL_EMBEDDING_VALIDATION_VERSION,
+} from '../../src/core/embeddings/embedding-job-identity.js';
 import { loadMeta, saveMeta } from '../../src/storage/repo-manager.js';
 import {
   readPreparedAnalysis,
   publishPreparedAnalysis,
 } from '../../src/core/analysis-publication.js';
+import { branchSlug } from '../../src/storage/branch-index.js';
 import type { PreparedAnalysisHandoff } from '../../src/core/analysis-phase-supervisor.js';
 import { waitForAnalysisProcessExit } from '../helpers/analysis-process-exit.js';
 import { EmbeddingGraphSource } from '../../src/core/lbug/embedding-source.js';
@@ -84,6 +89,24 @@ async function contents(metadata: RepoMeta) {
     await source.close();
   }
 }
+
+it('reconciles only the metadata mirror of the locked analysis slot', async () => {
+  await runFullAnalysis(repo, { ...options, graphPublication: 'auto' }, callbacks);
+  const current = await meta();
+  const stale = { ...current, indexedAt: '2000-01-01T00:00:00.000Z' };
+  const sibling = path.join(slot, 'branches', branchSlug('other'));
+  const mirror = (dir: string) => path.join(dir, 'meta.json');
+  await fs.mkdir(sibling, { recursive: true });
+  await saveMeta(sibling, { ...current, branch: 'other' });
+  await fs.writeFile(mirror(sibling), JSON.stringify({ ...stale, branch: 'other' }));
+  const siblingMirror = await fs.readFile(mirror(sibling), 'utf8');
+  await fs.writeFile(mirror(slot), JSON.stringify(stale));
+
+  await runFullAnalysis(repo, { ...options, graphPublication: 'auto' }, callbacks);
+
+  expect(JSON.parse(await fs.readFile(mirror(slot), 'utf8'))).toEqual(await meta());
+  expect(await fs.readFile(mirror(sibling), 'utf8')).toBe(siblingMirror);
+}, 120_000);
 
 it('keeps automatic plain graph analysis on its existing publication path', async () => {
   const beforeWork = vi.fn(() => {
@@ -166,6 +189,26 @@ it('does not return up to date past an embedding checkpoint it will not resume',
   expect(rerun.alreadyUpToDate).not.toBe(true);
   expect((await meta()).embeddingCheckpoint).toBeUndefined();
 }, 120_000);
+
+it.each(['auto', 'inline'] as const)(
+  'publishes a generation when an unchanged legacy graph first defers embeddings (%s)',
+  async (graphPublication) => {
+    await runFullAnalysis(repo, { ...options, graphPublication: 'auto' }, callbacks);
+    expect((await meta()).graphGeneration).toBeUndefined();
+    const result = await runFullAnalysis(
+      repo,
+      { ...options, graphPublication, deferEmbeddings: true },
+      callbacks,
+    );
+    expect(result.rebuildReasons).toContain('defer-embeddings');
+    const published = await meta();
+    expect(published.embeddingDeferred).toBe(true);
+    expect(published.graphGeneration?.id).toMatch(/^[a-f0-9]{32}$/);
+    expect(published.deferredVectorIdentity).toMatch(/^[a-f0-9]{64}$/);
+    expect(await contents(published)).toContain('alpha');
+  },
+  120_000,
+);
 
 it.each([128, 1024])(
   'keeps a small graph cache within a %i MiB ceiling',
@@ -348,7 +391,7 @@ it('preserves completed vector coverage across a new graph generation', async ()
   expect(second.stats?.embeddings).toBe(1);
 }, 120_000);
 
-it('preserves an old-width legacy table before writable schema initialization changes it', async () => {
+async function seedLegacyVector(recordedCount: number) {
   await runFullAnalysis(repo, { ...options, graphPublication: 'auto' }, callbacks);
   const graph = path.join(slot, 'lbug');
   const handle = await openLbugConnection(lbug, graph, {
@@ -371,11 +414,45 @@ it('preserves an old-width legacy table before writable schema initialization ch
   } finally {
     await closeLbugConnection(handle, { strict: true, databasePath: graph });
   }
+  const current = await meta();
   await saveMeta(slot, {
-    ...(await meta()),
+    ...current,
     embeddingDims: 4,
-    stats: { ...(await meta()).stats, embeddings: 1 },
+    stats: { ...current.stats, embeddings: recordedCount },
   });
+}
+
+it('publishes a deferred local rebuild with a stale vector count and invalid embedding threads', async () => {
+  await seedLegacyVector(0);
+  vi.stubEnv('GITNEXUS_EMBEDDING_URL', undefined);
+  vi.stubEnv('GITNEXUS_EMBEDDING_MODEL', undefined);
+  vi.stubEnv('GITNEXUS_EMBEDDING_MODEL_ID', 'test/local-model');
+  vi.stubEnv('GITNEXUS_EMBEDDING_DIMS', '384');
+  vi.stubEnv('GITNEXUS_EMBEDDING_THREADS', 'not-a-number');
+  const embedder = await import('../../src/core/embeddings/embedder.js');
+  const init = vi.spyOn(embedder, 'initEmbedder');
+
+  await runFullAnalysis(repo, { ...options, force: true, deferEmbeddings: true }, callbacks);
+
+  const published = await meta();
+  expect(init).not.toHaveBeenCalled();
+  expect(published.embeddingDeferred).toBe(true);
+  expect(published.deferredVectorIdentity).toBe(
+    embeddingVectorIdentity({
+      provider: 'local',
+      model: 'test/local-model',
+      dimensions: 384,
+      runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION,
+    }),
+  );
+  const source = published.legacyVectorSource;
+  if (!source) throw new Error('Missing legacy vector export');
+  expect((await readLegacyEmbeddingSource(slot, source)).identity).toBe(source);
+  expect(await contents(published)).toContain('alpha');
+}, 120_000);
+
+it('preserves an old-width legacy table before writable schema initialization changes it', async () => {
+  await seedLegacyVector(1);
   await fs.writeFile(path.join(repo, 'a.ts'), 'export function alpha() { return 7; }\n');
   await runFullAnalysis(repo, options, callbacks);
   const published = await meta();

@@ -29,6 +29,7 @@ import { cliError, cliInfo, cliWarn } from './cli-message.js';
 import { parseIntegerOption } from './int-option.js';
 import {
   analysisMayEmbed,
+  analysisMayExportLegacyVectors,
   analysisSupervisorReservation,
   resolveHostAnalysisResources,
 } from '../core/analysis-host-resources.js';
@@ -120,19 +121,14 @@ function positiveInteger(
   return parsed;
 }
 
-export async function resolveWatchOptions(
-  repoPath: string,
-  cli: WatchCliOptions,
-  baseline: WatchEnvironmentBaseline,
-  reportIgnoredConfig: (names: readonly string[]) => void = () => {},
-): Promise<CoreAnalyzeOptions> {
-  const config = (await loadAnalyzeConfigStrict(repoPath)) ?? {};
-  const merged = mergeAnalyzeOptions(cli, config);
+function validateWatchCliOptions(cli: WatchCliOptions): void {
   const unsupported = [
     ['--force', cli.force],
     ['--no-parse-cache', cli.parseCache === false],
     ['--repair-fts', cli.repairFts],
     ['--embeddings', cli.embeddings],
+    ['--source-worktree', cli.sourceWorktree],
+    ['--defer-embeddings', cli.deferEmbeddings],
     ['--drop-embeddings', cli.dropEmbeddings],
     ['--skills', cli.skills],
     ['--default-branch', cli.defaultBranch],
@@ -164,6 +160,17 @@ export async function resolveWatchOptions(
       `analyze --watch does not support ${unsupported.map(([name]) => name).join(', ')}`,
     );
   }
+}
+
+export async function resolveWatchOptions(
+  repoPath: string,
+  cli: WatchCliOptions,
+  baseline: WatchEnvironmentBaseline,
+  reportIgnoredConfig: (names: readonly string[]) => void = () => {},
+): Promise<CoreAnalyzeOptions> {
+  validateWatchCliOptions(cli);
+  const config = (await loadAnalyzeConfigStrict(repoPath)) ?? {};
+  const merged = mergeAnalyzeOptions(cli, config);
   reportIgnoredConfig(
     [
       ['embeddings', config.embeddings],
@@ -213,6 +220,7 @@ export async function resolveWatchOptions(
       Math.ceil(getHeapStatistics().heap_size_limit / 1024 ** 2),
     workers: workerPoolSize,
     includeEmbeddings: await analysisMayEmbed(repoPath, { branch }),
+    includeVectorExport: await analysisMayExportLegacyVectors(repoPath, { branch, watch: true }),
     supervisorBytes:
       process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES === undefined
         ? analysisSupervisorReservation()
@@ -527,6 +535,7 @@ export async function watchCommandWithRunnerIdentity(
     }
     const repoPath = await fs.realpath(requestedRepoPath);
     try {
+      validateWatchCliOptions(cliOptions);
       const manualHeap = usesManualAnalysisHeap(cliOptions.memoryBudget);
       const manual = manualHeap ? manualHeapAdmission() : {};
       const admission = resolveHostAnalysisResources({
@@ -538,6 +547,10 @@ export async function watchCommandWithRunnerIdentity(
         mainHeapLimitMb: manual.mainHeapLimitMb,
         workers: positiveInteger(cliOptions.workers, '--workers'),
         includeEmbeddings: await analysisMayEmbed(repoPath, { branch: cliOptions.branch }),
+        includeVectorExport: await analysisMayExportLegacyVectors(repoPath, {
+          branch: cliOptions.branch,
+          watch: true,
+        }),
         supervisorBytes:
           process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES === undefined
             ? analysisSupervisorReservation()

@@ -32,6 +32,7 @@ vi.mock('../../src/core/logger.js', () => ({ logger: { warn: mocks.warn } }));
 vi.mock('../../src/core/embeddings/embedder.js', () => ({ getEmbeddingDimensions: () => 3 }));
 vi.mock('../../src/core/embeddings/config.js', () => ({
   resolveEmbeddingConfig: () => ({ modelId: 'model' }),
+  resolveLocalEmbeddingModelId: () => 'model',
 }));
 vi.mock('../../src/core/embeddings/http-client.js', () => ({
   isHttpMode: () => false,
