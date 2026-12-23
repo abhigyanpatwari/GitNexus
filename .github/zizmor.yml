@@ -61,8 +61,8 @@ rules:
       - claude.yml
 
       # pull_request_target on the autolabel job needs `pull-requests:write`
-      # to apply labels. Mitigated by: release-drafter runs with `dry-run:
-      # true`, reads only `.github/release-drafter.yml` from the BASE ref,
+      # to apply labels. Mitigated by: release-drafter's autolabeler
+      # reads only `.github/release-drafter.yml` from the default branch,
       # and the validate-title job (which runs untrusted `pull_request`
       # context) holds no write permissions. Header comment documents.
       - pr-labeler.yml
