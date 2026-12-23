@@ -55,6 +55,11 @@ import {
 } from './inline-namespaces.js';
 import { populateCppRangeBindings } from './range-bindings.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
+import {
+  cppAliasReceiverOwner,
+  populateCppTypeAliasScopes,
+  resolveCppTypeAliasMember,
+} from './type-aliases.js';
 import { preferCppConstraint } from './constraint-order.js';
 import {
   clearCppUserDefinedConversions,
@@ -277,6 +282,7 @@ export const cppScopeResolver: ScopeResolver = {
       }
     }
     populateCppUsingBindings(parsedFiles, indexes);
+    populateCppTypeAliasScopes(parsedFiles, indexes);
     populateCppCtadBindings(parsedFiles, indexes);
     populateCppIncludedOverloads(indexes);
   },
@@ -388,6 +394,7 @@ export const cppScopeResolver: ScopeResolver = {
   // binds the nearer same-named class the qualifier was written to exclude.
   resolveQualifiedTypeSpellings: true,
   qualifiedTypeLookupSpelling: cppQualifiedTypeLookupSpelling,
+  selectReceiverTypeOwner: (receiver, _site, scopes) => cppAliasReceiverOwner(receiver, scopes),
   resolveReceiverMember: resolveCppReceiverMember,
   receiverMemberLookupCoversAllCalls: true,
   // The `isFileLocalDef` hook on the global free-call fallback names
@@ -464,6 +471,14 @@ export const cppScopeResolver: ScopeResolver = {
     parsedFiles,
     callsite,
   ) =>
+    resolveCppTypeAliasMember(
+      receiverName,
+      memberName,
+      callerScope,
+      scopes,
+      parsedFiles,
+      callsite,
+    ) ??
     resolveCppQualifiedNamespaceMember(
       receiverName,
       memberName,

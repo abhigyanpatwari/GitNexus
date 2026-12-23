@@ -348,12 +348,21 @@ describe('emitCppScopeCaptures — typedef/alias declarations', () => {
     const m = findMatch('typedef int MyInt;', (t) => t.includes('@declaration.typedef'));
     expect(m).toBeDefined();
     expect(m!['@declaration.name'].text).toBe('MyInt');
+    expect(m!['@declaration.field-type'].text).toBe('int');
   });
 
   it('captures using alias as @declaration.typedef', () => {
     const m = findMatch('using MyInt = int;', (t) => t.includes('@declaration.typedef'));
     expect(m).toBeDefined();
     expect(m!['@declaration.name'].text).toBe('MyInt');
+    expect(m!['@declaration.field-type'].text).toBe('int');
+  });
+
+  it('captures the class target of a type alias', () => {
+    const alias = findMatch('using Alias = Impl;', (t) => t.includes('@declaration.typedef'));
+    const named = findMatch('typedef Impl T;', (t) => t.includes('@declaration.typedef'));
+    expect(alias!['@declaration.field-type'].text).toBe('Impl');
+    expect(named!['@declaration.field-type'].text).toBe('Impl');
   });
 });
 

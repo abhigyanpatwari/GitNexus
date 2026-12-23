@@ -283,6 +283,7 @@ const CPP_SCOPE_QUERY = `
 
 ;; ─── Declarations — typedef ─────────────────────────────────────────
 (type_definition
+  type: (_) @declaration.field-type
   declarator: (type_identifier) @declaration.name) @declaration.typedef
 
 (namespace_alias_definition
@@ -291,7 +292,8 @@ const CPP_SCOPE_QUERY = `
 
 ;; ─── Declarations — type alias (using Name = Type) ──────────────────
 (alias_declaration
-  name: (type_identifier) @declaration.name) @declaration.typedef
+  name: (type_identifier) @declaration.name
+  type: (_) @declaration.field-type) @declaration.typedef
 
 ;; ─── Declarations — method prototype in class body (forward decl) ────
 ;; Covers: class User { void save(); std::string getName(); };
