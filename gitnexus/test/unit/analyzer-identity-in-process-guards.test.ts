@@ -139,6 +139,7 @@ describe('analyzer identity in-process cache guards (#3092)', () => {
       const first = resolveAnalyzerRunnerIdentity(pathToFileURL(tree.modulePath).href, options);
       _clearAnalyzerIdentityProcessCacheForTests();
       const warm = resolveAnalyzerRunnerIdentity(pathToFileURL(tree.modulePath).href, options);
+      expect(guardCounts).not.toEqual([]);
       expect(Math.min(...guardCounts)).toBeGreaterThanOrEqual(128);
       expect(warm).toEqual(first);
       writeFileSync(tree.mutatedPath, 'export const n0 = 1001;\n');
