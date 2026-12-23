@@ -67,7 +67,12 @@ export function selectVectorGeneration(
     metadata.embeddingCheckpoint.kind !== 'unverified-count'
   )
     return { kind: 'unavailable', reason: 'embedding-pending' };
-  if (!metadata?.graphGeneration && !metadata?.vectorGeneration && !metadata?.embeddingJob)
+  if (
+    !metadata?.graphGeneration &&
+    !metadata?.vectorGeneration &&
+    !metadata?.embeddingJob &&
+    !metadata?.embeddingDeferred
+  )
     return { kind: 'legacy' };
   const graph = metadata?.graphGeneration;
   const vector = metadata?.vectorGeneration;

@@ -219,6 +219,7 @@ export async function runAnalysisEmbeddingPhase(
     return metadata;
   }
   if (metadata.embeddingDeferred && options.onlineLock) {
+    await callbacks.onGraphPublished?.();
     const { syncDeferredVectors } = await import('./embeddings/deferred-vector-publication.js');
     return syncDeferredVectors(
       metadataDirectory,
