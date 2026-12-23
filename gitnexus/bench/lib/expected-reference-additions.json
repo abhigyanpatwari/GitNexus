@@ -103,7 +103,7 @@
     }
   },
   "checkout-sha256:61900ec0d3b624a7d3c756d6be6dde2facc99c90c8c90809295e88c3ad5709f8": {
-    "_note": "The d02bbe64 corpus gains 12,545 property columns, 29 function columns, two enums with 25 members and two iterator methods. Six timer handles were incorrectly indexed as functions. Of 635 dropped property-dispatch calls, 611 sites have a resolved replacement, 23 are Object.values and one generic call now starts at the operand of await. Interface inheritance uses EXTENDS at all 27 sites. The /api route records two additional unverified consumers.",
+    "_note": "The d02bbe64 corpus gains 12,545 property columns, 29 function columns, two enums with 25 members and two iterator methods. Six timer handles were incorrectly indexed as functions. Of 635 dropped property-dispatch calls, 611 sites have a resolved replacement, 23 are Object.values and one generic call now starts at the operand of await. Interface inheritance uses EXTENDS at all 27 sites. The /api route records two additional unverified consumers. #4751: four sites that call an optional hook through a non-null assertion gain 21 property-dispatch calls, and three of their property reads become calls. A call on the result of a function no longer counts as a second call of that function at four sites; the inner call at import-target.ts:69 is now a local call.",
     "declarationPositions": {
       "baseline": {
         "count": 27089,
@@ -115,12 +115,12 @@
       }
     },
     "additions": {
-      "count": 4726,
-      "sha256": "82cc4a034239e5da3c5e34b3d574d4d0cbf86085ab763314ae4d80e08ce382d8"
+      "count": 4751,
+      "sha256": "ddb523c79f0b43b511fb188513c7514a33023e2c79d8a6cef7ccf177e4910d24"
     },
     "removals": {
-      "count": 1065,
-      "sha256": "0e63b82772411022626a5dd0fba16a63259188483110b684aa0210ec0ae80616"
+      "count": 1073,
+      "sha256": "acd3eed761856a4d320351d110b51492084bfb4c630a9c9d3ea14b60746441ba"
     },
     "removedTimerDefinitions": [
       "DEFINES:File:docker-server.test.mjs->Function:docker-server.test.mjs:fn@889:80.fn@895:27.fn@901:60.guard@917:6",
