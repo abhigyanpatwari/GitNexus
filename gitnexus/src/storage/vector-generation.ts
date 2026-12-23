@@ -183,25 +183,25 @@ export async function deferredFailure(
       value.vectorIdentity === metadata.deferredVectorIdentity &&
       value.state === 'failed'
     ) {
-      let shellHint = '';
+      const repoArg = metadata.repoPath || '.';
+      const quotedValues = metadata.branch ? [repoArg, metadata.branch] : [repoArg];
+      const usePowerShell =
+        process.platform === 'win32' && quotedValues.some((v) => /[\0\r\n"]/.test(v));
       const quote = (value: string) => {
         if (process.platform === 'win32') {
-          // cmd.exe-safe double quotes for common paths/branches. If the value
-          // contains a double quote/control char (rare but valid in Git refs),
-          // fall back to PowerShell single-quote quoting to preserve it.
-          if (/[\0\r\n"]/.test(value)) {
-            shellHint = ' (PowerShell)';
-            return "'" + value.replaceAll("'", "''") + "'";
-          }
+          // If any quoted arg needs PowerShell fallback, quote the whole command
+          // with PowerShell single quotes so safe args don't keep cmd.exe-only
+          // double-quote interpolation ($var/$()) in a PowerShell command.
+          if (usePowerShell) return "'" + value.replaceAll("'", "''") + "'";
           const trailingBackslashes = /\\*$/.exec(value)?.[0].length ?? 0;
           return `"${value}${'\\'.repeat(trailingBackslashes)}"`;
         }
         return "'" + value.replaceAll("'", "'\\''") + "'";
       };
-      const parts = ['gitnexus', 'embeddings', 'sync', quote(metadata.repoPath || '.')];
+      const parts = ['gitnexus', 'embeddings', 'sync', quote(repoArg)];
       if (metadata.branch) parts.push('--branch', quote(metadata.branch));
       parts.push('--generation', metadata.graphGeneration.id);
-      return `Deferred embedding attempt failed. Run${shellHint}: ${parts.join(' ')}`;
+      return `Deferred embedding attempt failed. Run${usePowerShell ? ' (PowerShell)' : ''}: ${parts.join(' ')}`;
     }
   } catch {
     // Missing, corrupt or retired receipts never make a usable graph unavailable.

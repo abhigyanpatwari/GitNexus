@@ -409,14 +409,14 @@ describe('deferredFailure', () => {
         state: 'failed',
       });
       const msg = await deferredFailure(dir, {
-        repoPath: 'C:\\tmp\\repo',
+        repoPath: 'C:\\tmp\\$repo$(x)',
         branch: 'feature/"x',
         embeddingDeferred: true,
         graphGeneration: { id: generation },
         deferredVectorIdentity: identity,
       } as any);
       expect(msg).toContain('Deferred embedding attempt failed. Run (PowerShell):');
-      expect(msg).toContain('embeddings sync "C:\\tmp\\repo" --branch \'feature/"x\'');
+      expect(msg).toContain("embeddings sync 'C:\\tmp\\$repo$(x)' --branch 'feature/\"x'");
     } finally {
       Object.defineProperty(process, 'platform', { value: original, configurable: true });
       await fs.rm(dir, { recursive: true, force: true });
