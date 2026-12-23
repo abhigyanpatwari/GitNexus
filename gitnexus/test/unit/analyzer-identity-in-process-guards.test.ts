@@ -1,7 +1,7 @@
 /**
- * #3092 item 6 — ≥128 identity cache guards stay in a subprocess unless
- * `GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS` is truthy or packageRoot /
- * buildRoot fail `W_OK` with EACCES/EROFS. Persist/cache write failure is not
+ * #3092 item 6 — ≥128 identity cache guards on slow storage use a subprocess
+ * unless `GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS` is truthy or packageRoot /
+ * buildRoot fail `W_OK` with EACCES/EROFS. Fast storage never starts one. Persist/cache write failure is not
  * that signal. Mutation still fail-closes on both paths.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -66,6 +66,12 @@ const isCacheGuardSpawn = (call: unknown[]): boolean => {
   return Array.isArray(argv) && argv.includes('--input-type=commonjs') && argv.includes('-e');
 };
 
+/** Each clock reading advances by `step` ms, so the sampled reads look that slow. */
+function readsTake(step: number): void {
+  let now = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => (now += step));
+}
+
 const cacheGuardSpawnCount = (): number =>
   spawnCtx.spawnSync.mock.calls.filter((call) => isCacheGuardSpawn(call as unknown[])).length;
 
@@ -105,16 +111,47 @@ describe('analyzer identity in-process cache guards (#3092)', () => {
     fsCtx.unwritableExact.clear();
     fsCtx.wOkProbes.length = 0;
     _clearAnalyzerIdentityProcessCacheForTests();
+    readsTake(100);
   });
 
   afterEach(() => {
+    vi.mocked(performance.now).mockRestore();
     if (previousEnv === undefined) delete process.env[ENV_KEY];
     else process.env[ENV_KEY] = previousEnv;
     fsCtx.unwritableExact.clear();
     _clearAnalyzerIdentityProcessCacheForTests();
   });
 
-  it('uses spawnSync for ≥128 guards on a writable tree when env is unset', async () => {
+  it('validates ≥128 guards in-process when the sampled reads are fast', async () => {
+    const fixture = await createTempDir();
+    try {
+      vi.mocked(performance.now).mockRestore();
+      readsTake(0);
+      const tree = await seedWideBuildTree(fixture.dbPath);
+      const cacheDirectory = path.join(fixture.dbPath, 'identity-cache');
+      const guardCounts: number[] = [];
+      const options = {
+        cacheDirectory,
+        onCacheValidationPass: ({ guardCount }: { guardCount: number }) => {
+          guardCounts.push(guardCount);
+        },
+      };
+      const first = resolveAnalyzerRunnerIdentity(pathToFileURL(tree.modulePath).href, options);
+      _clearAnalyzerIdentityProcessCacheForTests();
+      const warm = resolveAnalyzerRunnerIdentity(pathToFileURL(tree.modulePath).href, options);
+      expect(Math.min(...guardCounts)).toBeGreaterThanOrEqual(128);
+      expect(warm).toEqual(first);
+      writeFileSync(tree.mutatedPath, 'export const n0 = 1001;\n');
+      _clearAnalyzerIdentityProcessCacheForTests();
+      const changed = resolveAnalyzerRunnerIdentity(pathToFileURL(tree.modulePath).href, options);
+      expect(changed.build.digest).not.toBe(first.build.digest);
+      expect(cacheGuardSpawnCount()).toBe(0);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('uses spawnSync for ≥128 guards on slow writable storage when env is unset', async () => {
     const fixture = await createTempDir();
     try {
       const tree = await seedWideBuildTree(fixture.dbPath);

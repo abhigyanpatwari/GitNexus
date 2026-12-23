@@ -15,6 +15,9 @@ export interface RelationshipIntegrityReceipt {
 const REFERENCE_TYPES = new Set(['CALLS', 'ACCESSES', 'USES', 'EXTENDS', 'IMPLEMENTS', 'INHERITS']);
 const REFERENCE_ID_PREFIX = new RegExp(`^rel:(${[...REFERENCE_TYPES].join('|')}):`);
 
+// Four bytes per line: 8 MB at most, whatever the size of the repository.
+const MAX_CACHED_LINES = 2_000_000;
+
 export class GraphReferenceIntegrityError extends Error {}
 
 /** Validate before either writer discards the source span encoded in a reference ID.
@@ -72,12 +75,18 @@ export function createRelationshipIntegrityCollector(
         'Source-reference provenance is unverified',
       );
   };
-  // Emission is normally grouped by source file. Keep only bounded line-size
-  // metadata in node-tree-sitter's UTF-16 column units.
+  // Every emission pass walks the files again. Keep only bounded line-size
+  // metadata in node-tree-sitter's UTF-16 column units, so that later passes do
+  // not read and hash each source again. An entry has passed the path checks.
   const sourceLines = new Map<
     string,
-    { columnLengths: number[] | null; originalCoordinates: boolean }
+    { columnLengths: Uint32Array | null; originalCoordinates: boolean }
   >();
+  let cachedLines = 0;
+  const dropSourceLines = (filePath: string): void => {
+    cachedLines -= sourceLines.get(filePath)?.columnLengths?.length ?? 0;
+    sourceLines.delete(filePath);
+  };
   // Hash the exact worker/cache input, never a later scan of the working tree.
   // Bounds remain a bounded cache; retaining every source line would scale
   // memory with the entire repository.
@@ -167,10 +176,12 @@ export function createRelationshipIntegrityCollector(
     const source = getNode(rel.sourceId);
     const filePath = source?.properties.filePath;
     if (!filePath || !getNode(rel.targetId)) fail('source or target node is missing');
-    const fullPath = path.resolve(root, filePath!);
-    const relative = path.relative(root, fullPath);
-    if (relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative)) {
-      fail('source file is outside the indexed repository');
+    let sourceBuffer = sourceLines.get(filePath!);
+    const fullPath = sourceBuffer ? '' : path.resolve(root, filePath!);
+    if (!sourceBuffer) {
+      const relative = path.relative(root, fullPath);
+      if (relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative))
+        fail('source file is outside the indexed repository');
     }
     // Even partially mapped coordinates must preserve line order.
     if (endLine < line) fail('invalid source coordinate ordering');
@@ -179,35 +190,40 @@ export function createRelationshipIntegrityCollector(
       unverified(rel, duplicate, 'missingSourceSnapshot');
       return;
     }
-    const unavailable = unavailableSources.get(fullPath);
+    const unavailable = unavailableSources.get(filePath!);
     if (unavailable) {
       unverified(rel, duplicate, unavailable.reason, unavailable.code);
       return;
     }
-    let sourceBuffer = sourceLines.get(fullPath);
     if (!sourceBuffer) {
       let text: string;
       try {
         text = fs.readFileSync(fullPath, 'utf8');
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        unavailableSources.set(fullPath, { reason: 'sourceUnavailable', code });
+        unavailableSources.set(filePath!, { reason: 'sourceUnavailable', code });
         unverified(rel, duplicate, 'sourceUnavailable', code);
         return;
       }
       if (createHash('sha256').update(text).digest('hex') !== sourceHash) {
-        unavailableSources.set(fullPath, { reason: 'sourceChanged' });
+        unavailableSources.set(filePath!, { reason: 'sourceChanged' });
         unverified(rel, duplicate, 'sourceChanged');
         return;
       }
       const extracted = referenceSourceText?.(filePath!, text);
       sourceBuffer = {
         columnLengths:
-          extracted === null ? null : (extracted ?? text).split('\n').map((line) => line.length),
+          extracted === null
+            ? null
+            : Uint32Array.from((extracted ?? text).split('\n'), (line) => line.length),
         originalCoordinates: extracted === undefined,
       };
-      if (sourceLines.size >= 4) sourceLines.delete(sourceLines.keys().next().value!);
-      sourceLines.set(fullPath, sourceBuffer!);
+      sourceLines.set(filePath!, sourceBuffer);
+      cachedLines += sourceBuffer.columnLengths?.length ?? 0;
+      for (const oldest of sourceLines.keys()) {
+        if (cachedLines <= MAX_CACHED_LINES || oldest === filePath) break;
+        dropSourceLines(oldest);
+      }
     }
     const { columnLengths, originalCoordinates } = sourceBuffer!;
     // Partially mapped coordinates do not describe a range in one buffer.
@@ -232,8 +248,8 @@ export function createRelationshipIntegrityCollector(
     inspect,
     recordSourceHash: (filePath: string, hash: string): void => {
       sourceHashes.set(filePath, hash);
-      sourceLines.delete(path.resolve(root, filePath));
-      unavailableSources.delete(path.resolve(root, filePath));
+      dropSourceLines(filePath);
+      unavailableSources.delete(filePath);
     },
     logSummary: (): void => {
       if (failure) throw failure;

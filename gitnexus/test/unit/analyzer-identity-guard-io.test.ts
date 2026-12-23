@@ -107,10 +107,14 @@ describe('identity guard subprocess I/O', () => {
     }
     file = path.join(directory, 'file-0.ts');
     vi.stubEnv('GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS', '0');
+    // Only slow sampled reads start the subprocess whose script these tests run.
+    let now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => (now += 100));
     _clearAnalyzerIdentityProcessCacheForTests();
     resolveAnalyzerRunnerIdentity(pathToFileURL(file).href, {
       cacheDirectory: path.join(fixture.dbPath, 'cache'),
     });
+    clock.mockRestore();
     expect(captured.script).not.toBe('');
   });
 

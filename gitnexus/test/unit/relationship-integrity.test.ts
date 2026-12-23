@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -121,6 +121,39 @@ describe.each(['memory', 'streaming'] as const)('ingestion relationship integrit
       }
     },
   );
+
+  it('reads each source once however often emission passes return to it', () => {
+    const { collector, writer, close } = fixture();
+    const files = Array.from({ length: 8 }, (_, index) => `part-${index}.ts`);
+    const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+    const text = '\n  service.ping();\n';
+    for (const filePath of files) {
+      fs.writeFileSync(path.join(root, filePath), text);
+      collector.recordSourceHash(filePath, hash(text));
+      const id = `Function:${filePath}:caller`;
+      writer.addNode({ id, label: 'Function', properties: { name: id, filePath } });
+    }
+    const emit = (filePath: string, endCol: number) => {
+      const from = `Function:${filePath}:caller`;
+      const atRange = { startLine: 2, startCol: 2, endLine: 2, endCol };
+      const key = referenceEdgeKey('CALLS', from, targetId, { kind: 'call', atRange });
+      writer.addRelationship({ ...edge(), id: `rel:${key}`, sourceId: from });
+    };
+    const reads = vi.spyOn(fs, 'readFileSync');
+    try {
+      for (const endCol of [9, 14, 16]) files.forEach((filePath) => emit(filePath, endCol));
+      expect(reads).toHaveBeenCalledTimes(files.length);
+      expect(collector.snapshot()).toMatchObject({ checkedSites: 24, unverifiedEdges: 0 });
+      // A new parse of a file replaces the snapshot that its spans must fit.
+      collector.recordSourceHash(files[0], hash('newer'));
+      emit(files[0], 12);
+      expect(reads).toHaveBeenCalledTimes(files.length + 1);
+      expect(collector.snapshot()).toMatchObject({ checkedSites: 24, unverifiedEdges: 1 });
+    } finally {
+      reads.mockRestore();
+      close();
+    }
+  });
 
   it('rejects sources outside the repository before attempting to read them', () => {
     const { collector, writer, close } = fixture();

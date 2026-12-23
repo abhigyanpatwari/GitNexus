@@ -1,11 +1,16 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { workerBundleInputs } from '../../scripts/worker-bundle-inputs.js';
 import { resolveParseWorkerUrl } from '../../src/core/ingestion/workers/worker-entry.js';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
+});
 
 describe('parse worker entry selection', () => {
   const roots: string[] = [];
@@ -55,7 +60,7 @@ describe('parse worker entry selection', () => {
   });
 });
 
-it('uses a bundle only while its built inputs and output match byte for byte', () => {
+function bundleFixture() {
   const root = mkdtempSync(path.join(os.tmpdir(), 'worker-receipt-'));
   const workers = path.join(root, 'dist/core/ingestion/workers');
   const entry = pathToFileURL(path.join(root, 'dist/core/ingestion/pipeline-phases/parse-impl.js'));
@@ -74,12 +79,49 @@ it('uses a bundle only while its built inputs and output match byte for byte', (
     },
   };
   const output = code + '// gitnexus-worker-receipt ' + JSON.stringify(receipt) + '\n';
+  mkdirSync(workers, { recursive: true });
+  writeFileSync(adjacent, 'entry');
+  writeFileSync(helper, 'first');
+  writeFileSync(metadata, '[]');
+  writeFileSync(bundle, output);
+  return { root, entry, adjacent, bundle, helper, metadata, code, output };
+}
+
+it('reads settled inputs once and again after one of them changes', () => {
+  const { root, entry, adjacent, bundle, helper } = bundleFixture();
+  const readCount = () => {
+    const count = vi.mocked(readFileSync).mock.calls.length;
+    vi.mocked(readFileSync).mockClear();
+    return count;
+  };
+  // The files are new, so only a later clock makes their timestamps conclusive.
+  const clock = vi.spyOn(Date, 'now');
   try {
-    mkdirSync(workers, { recursive: true });
-    writeFileSync(adjacent, 'entry');
-    writeFileSync(helper, 'first');
-    writeFileSync(metadata, '[]');
-    writeFileSync(bundle, output);
+    readCount();
+    expect(resolveParseWorkerUrl(entry.href)).toEqual(bundle);
+    expect(readCount()).toBe(4);
+    expect(resolveParseWorkerUrl(entry.href)).toEqual(bundle);
+    expect(readCount()).toBe(4);
+
+    clock.mockReturnValue(Date.now() + 60_000);
+    expect(resolveParseWorkerUrl(entry.href)).toEqual(bundle);
+    expect(readCount()).toBe(4);
+    expect(resolveParseWorkerUrl(entry.href)).toEqual(bundle);
+    expect(readCount()).toBe(0);
+
+    // Another size, because the fake clock hides a rewrite in the same timestamp tick.
+    writeFileSync(helper, 'changed helper');
+    expect(resolveParseWorkerUrl(entry.href)).toEqual(adjacent);
+    expect(readCount()).toBeGreaterThan(0);
+  } finally {
+    clock.mockRestore();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('uses a bundle only while its built inputs and output match byte for byte', () => {
+  const { root, entry, adjacent, bundle, helper, metadata, code, output } = bundleFixture();
+  try {
     expect(resolveParseWorkerUrl(entry.href)).toEqual(bundle);
     writeFileSync(metadata, '{}');
     expect(resolveParseWorkerUrl(entry.href)).toEqual(adjacent);

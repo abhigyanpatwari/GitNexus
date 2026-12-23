@@ -2419,6 +2419,20 @@ function installTreeUnwritable(packageRoot: string, buildRoot: string): boolean 
   return false;
 }
 
+/**
+ * Local reads finish sooner than a Node process can start. Sample across the
+ * install tree, with the budget the probe script uses, so that only a slow
+ * mount pays for the subprocess and gets its concurrent I/O.
+ */
+function hasFastGuardReads(requests: readonly CacheGuardRequest[]): boolean {
+  const started = performance.now();
+  for (let sample = 0; sample < 16; sample += 1) {
+    snapshotCacheGuardDirect(requests[Math.floor((sample * requests.length) / 16)]);
+    if (performance.now() - started >= 8) return false;
+  }
+  return true;
+}
+
 function snapshotCacheGuards(
   requests: CacheGuardRequest[],
   packageRoot: string,
@@ -2427,7 +2441,8 @@ function snapshotCacheGuards(
   if (
     requests.length < 128 ||
     parseTruthyEnv(process.env.GITNEXUS_ANALYZER_IDENTITY_IN_PROCESS_GUARDS) ||
-    installTreeUnwritable(packageRoot, buildRoot)
+    installTreeUnwritable(packageRoot, buildRoot) ||
+    hasFastGuardReads(requests)
   ) {
     return requests.map(snapshotCacheGuardDirect);
   }
