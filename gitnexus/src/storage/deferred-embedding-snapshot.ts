@@ -146,7 +146,7 @@ export async function captureDeferredSources(
 ) {
   const snapshot = deferredSnapshotPath(slot, generation);
   if (await hasCapturedSources(snapshot, generation)) return;
-  const stagingId = randomUUID().replaceAll('-', '');
+  const stagingId = randomUUID();
   // Keep staging outside the embedding-snapshot.* scan so GC/drop cannot
   // reclaim a live capture by matching its temporary directory name.
   const staging = path.join(slot, '.tmp-embedding-snapshot.' + stagingId);
@@ -236,15 +236,14 @@ export async function cleanupOrphanTmpSnapshots(slot: string): Promise<void> {
     // Check if a published snapshot with this generation exists.
     const generationMatch = GENERATION.test(stagingId);
     if (!generationMatch) {
-      // Non-numeric UUID-style staging; remove it as surely orphaned.
-      await fs.rm(path.join(slot, entry.name), { recursive: true, force: true });
+      // Live captures use random non-generation staging IDs (UUIDs with dashes).
+      // Leave them alone; a concurrent capture may still be writing.
       continue;
     }
-    // A published snapshot with this generation exists; leave it alone.
+    // Generation-shaped tmp dir: only remove when no published snapshot exists.
     const published = deferredSnapshotPath(slot, stagingId);
     try {
       await fs.access(published);
-      // Published snapshot exists; this is not orphaned.
       continue;
     } catch {
       // No published snapshot; this .tmp- directory is orphaned.

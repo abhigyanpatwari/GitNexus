@@ -135,11 +135,10 @@ it('cleans up orphan .tmp-embedding-snapshot directories', async () => {
   await fs.rm(slot, { recursive: true, force: true });
 });
 
-it('cleanupOrphanTmpSnapshots keeps in-flight tmp and removes non-generation tmp', async () => {
+it('cleanupOrphanTmpSnapshots keeps live capture tmp and removes orphaned generation tmp', async () => {
   const slot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'gn-orphan-')));
-  const generation = 'c'.repeat(32);
 
-  // Non-generation staging name (UUID-style) => should be removed
+  // Non-generation staging name (live capture UUID) => must be kept
   const uuidTmp = path.join(slot, '.tmp-embedding-snapshot.not-a-generation');
   await fs.mkdir(uuidTmp, { recursive: true });
 
@@ -150,6 +149,11 @@ it('cleanupOrphanTmpSnapshots keeps in-flight tmp and removes non-generation tmp
   const published = deferredSnapshotPath(slot, inFlightGeneration);
   await fs.mkdir(published, { recursive: true });
 
+  // Valid generation tmp with no published snapshot => orphaned, remove it
+  const orphanGeneration = 'e'.repeat(32);
+  const orphanTmp = path.join(slot, '.tmp-embedding-snapshot.' + orphanGeneration);
+  await fs.mkdir(orphanTmp, { recursive: true });
+
   // A file (not dir) with tmp prefix => should be ignored
   await fs.writeFile(path.join(slot, '.tmp-embedding-snapshot.file'), 'x');
 
@@ -157,9 +161,10 @@ it('cleanupOrphanTmpSnapshots keeps in-flight tmp and removes non-generation tmp
     await import('../../src/storage/deferred-embedding-snapshot.js');
   await cleanupOrphanTmpSnapshots(slot);
 
-  await expect(fs.access(uuidTmp)).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(fs.access(uuidTmp)).resolves.toBeUndefined();
   await expect(fs.access(inFlightTmp)).resolves.toBeUndefined();
   await expect(fs.access(published)).resolves.toBeUndefined();
+  await expect(fs.access(orphanTmp)).rejects.toMatchObject({ code: 'ENOENT' });
   await expect(fs.access(path.join(slot, '.tmp-embedding-snapshot.file'))).resolves.toBeUndefined();
 
   await fs.rm(slot, { recursive: true, force: true });
