@@ -270,4 +270,46 @@ describe('bounded durable embedding progress', () => {
       'unverified',
     );
   });
+
+  it('reports deferred phase for a deferred embedding without failure', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-deferred-progress-'));
+    directories.push(root);
+    const deferredMeta: RepoMeta = {
+      ...meta,
+      embeddingJob: undefined,
+      embeddingDeferred: true,
+      embeddingSkipped: undefined,
+      graphGeneration: { version: 1, id: generation, coveredContent: 'e'.repeat(64) },
+      deferredVectorIdentity: 'z'.repeat(64),
+    };
+    expect(await readEmbeddingJobProgress(root, deferredMeta)).toEqual({ phase: 'deferred' });
+  });
+
+  it('reports failed phase for a deferred embedding with a failed attempt receipt', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-deferred-progress-'));
+    directories.push(root);
+    const vectorIdentity = 'z'.repeat(64);
+    const deferredMeta: RepoMeta = {
+      ...meta,
+      repoPath: "/tmp/repo's",
+      branch: "feature/it's",
+      embeddingJob: undefined,
+      embeddingDeferred: true,
+      embeddingSkipped: undefined,
+      graphGeneration: { version: 1, id: generation, coveredContent: 'e'.repeat(64) },
+      deferredVectorIdentity: vectorIdentity,
+    };
+    const { deferredSnapshotPath } =
+      await import('../../src/storage/deferred-embedding-snapshot.js');
+    const { embeddingJobDirectory } = await import('../../src/storage/embedding-job.js');
+    const snapshot = deferredSnapshotPath(await embeddingJobDirectory(root), generation);
+    await fs.mkdir(snapshot, { recursive: true });
+    await writeEmbeddingJobRecord(snapshot, 'attempt.json', {
+      version: 1,
+      graphGeneration: generation,
+      vectorIdentity,
+      state: 'failed',
+    });
+    expect(await readEmbeddingJobProgress(root, deferredMeta)).toEqual({ phase: 'failed' });
+  });
 });

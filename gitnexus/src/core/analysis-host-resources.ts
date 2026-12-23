@@ -30,8 +30,10 @@ export interface HostAnalysisResourceOptions {
   mainHeapLimitMb?: number;
   workers?: number;
   includeParsing?: boolean;
-  /** Local model capacity is only reserved when this invocation may embed. */
+  /** Whether this invocation needs embedding/model capacity. */
   includeEmbeddings: boolean;
+  /** Admit only the legacy native vector-export pool for graph-only runs. */
+  includeVectorExport?: boolean;
   supervisorBytes?: number;
   /** Share one host envelope among concurrent auto-sync analyses. */
   concurrency?: number;
@@ -62,6 +64,7 @@ export function resolveHostAnalysisResources(
     preferredWorkers: 16,
     includeParsing: options.includeParsing,
     includeEmbeddings: options.includeEmbeddings,
+    includeVectorExport: options.includeVectorExport === true,
     workerHeapCapEnforced: options.workerHeapCapEnforced ?? workerHeapCapEnforceable(),
     graphPoolBytes: positiveEnvironment('GITNEXUS_LBUG_BUFFER_POOL_SIZE'),
     graphPoolGranuleRatio: granuleRatio(),
@@ -76,11 +79,19 @@ export function analysisSupervisorReservation(): number {
   return Math.max(192 * MIB, Math.ceil(process.memoryUsage().rss / MIB) * MIB);
 }
 
-/** Cheap preflight only. Core still revalidates the exact slot under its lock. */
+/** Cheap vector-capacity preflight. Core still revalidates the exact slot under its lock. */
 export async function analysisMayEmbed(
   repoPath: string,
-  options: { embeddings?: boolean; force?: boolean; dropEmbeddings?: boolean; branch?: string },
+  options: {
+    deferEmbeddings?: boolean;
+    embeddings?: boolean;
+    force?: boolean;
+    dropEmbeddings?: boolean;
+    branch?: string;
+  },
 ): Promise<boolean> {
+  // The later vector worker admits its own model, queue and threads.
+  if (options.deferEmbeddings) return false;
   if (options.embeddings) return true;
   if (options.dropEmbeddings) return false;
   const { getStoragePaths, loadMeta } = await import('../storage/repo-manager.js');
@@ -93,4 +104,23 @@ export async function analysisMayEmbed(
     meta?.embeddingCheckpoint ||
     (options.force && (meta?.stats?.embeddings ?? 0) > 0),
   );
+}
+
+/** Legacy schemas must export in-graph vectors before publication, even when
+ * this run does not generate embeddings. Reserve only the native export pool. */
+export async function analysisMayExportLegacyVectors(
+  repoPath: string,
+  options: { dropEmbeddings?: boolean; branch?: string; watch?: boolean } = {},
+): Promise<boolean> {
+  if (options.dropEmbeddings) return false;
+  const { getStoragePaths, loadMeta } = await import('../storage/repo-manager.js');
+  const { resolveBranchPlacement } = await import('../storage/branch-index.js');
+  const placement = await resolveBranchPlacement(repoPath, options.branch ?? null);
+  const directory = path.dirname(getStoragePaths(repoPath, placement.branch).metaPath);
+  const meta = await loadMeta(directory);
+  // A fresh watch writes an in-place graph on its first pass. Leave room for
+  // its export pool now because a later config reload cannot shrink the heap.
+  if (!meta) return options.watch === true;
+  // A forced rebuild or compaction can rescue rows even when the recorded count is zero.
+  return !meta.graphGeneration && !meta.legacyVectorSource;
 }
