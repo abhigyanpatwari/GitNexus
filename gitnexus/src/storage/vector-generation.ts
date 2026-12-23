@@ -194,10 +194,11 @@ export async function deferredFailure(
           // double-quote interpolation ($var/$(), %VAR%, or backticks) in a
           // PowerShell command.
           if (usePowerShell) return "'" + value.replaceAll("'", "''") + "'";
-          const trailingBackslashes = /\\*$/.exec(value)?.[0].length ?? 0;
+          let trailingBackslashes = 0;
+          for (let i = value.length - 1; i >= 0 && value[i] === '\\'; i--) trailingBackslashes++;
           return `"${value}${'\\'.repeat(trailingBackslashes)}"`;
         }
-        return "'" + value.replaceAll("'", "'\\''") + "'";
+        return "'" + value.replaceAll("'", String.raw`'\''`) + "'";
       };
       const parts = ['gitnexus', 'embeddings', 'sync', quote(repoArg)];
       if (metadata.branch) parts.push('--branch', quote(metadata.branch));
