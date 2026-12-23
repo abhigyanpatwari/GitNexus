@@ -25,9 +25,9 @@ const MAX_FILES = 100_000;
 type Table = Record<string, unknown>;
 const _require = createRequire(import.meta.url);
 /** Loaded on first use, because every run and every parse worker imports this module. */
-const parse = (text: string): Table =>
-  // eslint-disable-next-line gitnexus/require-safe-parse -- This parser reads TOML.
-  (_require('smol-toml') as typeof import('smol-toml')).parse(text);
+const toml = () => _require('smol-toml') as typeof import('smol-toml');
+// eslint-disable-next-line gitnexus/require-safe-parse -- This parser reads TOML.
+const parse = (text: string): Table => toml().parse(text);
 const table = (value: unknown): value is Table =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -933,6 +933,7 @@ async function resolveCargoWorkspace({ sources, prelude }: CargoWorkspace) {
 }
 
 async function readCargoWorkspace(repoPath: string): Promise<CargoWorkspace | undefined> {
+  toml(); // Fail here on a broken install. The handler below treats an error as an unusable manifest.
   try {
     const sources = new CargoSources(await fs.realpath(repoPath));
     const roots = await collectCargoRoots(sources);

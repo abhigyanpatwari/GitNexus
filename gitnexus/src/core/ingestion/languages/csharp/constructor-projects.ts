@@ -419,12 +419,11 @@ async function readManifestText(file: string): Promise<string | undefined> {
 
 async function readManifest(root: string, project: string): Promise<ProjectManifest> {
   const manifest = emptyManifest();
-  const parser = xml(); // A broken install must fail here, not look like an unreadable manifest.
   try {
     const text = await readManifestText(path.join(root, project));
     if (text === undefined) return manifest;
     // eslint-disable-next-line gitnexus/require-safe-parse -- This parser reads MSBuild XML.
-    const parsed = parser.parse(text, true).Project;
+    const parsed = xml().parse(text, true).Project;
     if (typeof parsed === 'object' && parsed !== null)
       fillManifest(root, project, manifest, parsed);
     else manifest.defaults = undefined;
@@ -582,6 +581,7 @@ async function markImportedCompileInputs(
 
 /** Read only manifest directories found by the shared project/namespace scan, in bounded waves. */
 async function readProjects(root: string, configs: readonly CSharpProjectConfig[]) {
+  xml(); // Fail here on a broken install. The readers below treat an error as an unreadable file.
   const dirs = [...new Set(configs.map(({ projectDir }) => repoPath(root, projectDir)))];
   const listings = await mapConcurrent(dirs, (dir) => projectsIn(root, dir), {
     concurrency: READ_CONCURRENCY,
