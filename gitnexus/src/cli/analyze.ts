@@ -1152,11 +1152,18 @@ const analyzeCommandImpl = async (
     repoPath = path.resolve(inputPath);
     // A mistyped path must not be indexed: with --skip-git the run used to create
     // the folder, write context files into it and register an empty repository.
-    const repoStat = await fs.stat(repoPath).catch(() => undefined);
-    if (!repoStat?.isDirectory()) {
-      console.log(
-        repoStat ? `  Not a directory: ${repoPath}\n` : `  Path does not exist: ${repoPath}\n`,
-      );
+    let problem: string | undefined;
+    try {
+      if (!(await fs.stat(repoPath)).isDirectory()) problem = 'Not a directory';
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      problem =
+        code === 'ENOENT' || code === 'ENOTDIR'
+          ? 'Path does not exist'
+          : `Cannot access path (${code ?? (error as Error).message})`;
+    }
+    if (problem) {
+      console.log(`  ${problem}: ${repoPath}\n`);
       process.exitCode = 1;
       return;
     }
