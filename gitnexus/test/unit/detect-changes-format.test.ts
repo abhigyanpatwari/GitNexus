@@ -154,6 +154,19 @@ describe('formatDetectChangesResult — zero-symbol honesty (#3131)', () => {
     expect(text).not.toMatch(/queries failed|No changes detected|no indexed symbols overlap/i);
   });
 
+  it('distinguishes removed and added line locations across a rename', () => {
+    const text = formatDetectChangesResult({
+      partial: true,
+      unmapped_files: ['new.ts'],
+      unmapped_locations: [
+        { filePath: 'new.ts', oldFilePath: 'old.ts', firstRemovedLine: 5, firstAddedLine: 8 },
+      ],
+      summary: { changed_count: 0, affected_count: 0, changed_files: 1, risk_level: 'unknown' },
+    });
+    expect(text).toContain('-old.ts:5');
+    expect(text).toContain('+new.ts:8');
+  });
+
   it('prints a verified caller when shifted hunks overlap no indexed symbol', () => {
     const text = formatDetectChangesResult({
       partial: true,

@@ -371,7 +371,7 @@ ${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" aggregates members. Ap
 
 Markdown sections count separately. incompatible_calls lists verified calls using removed keywords. summary.incompatible_call_count includes matches beyond 1000 rows. If summary.incompatible_calls_checked is false, see incompatible_call_skips for gaps such as unresolved argument expansions. Confirmed high/critical risk is retained.
 
-- partial: true means incomplete diff, symbol, process or keyword checks. Zero is inconclusive. Process lookup failures preserve changed_count but can understate affected processes and risk. Check unmapped_files for sources without mapped symbols, including renames without hunks. Reindex and inspect the diff.
+- partial: true means incomplete diff, symbol, process or keyword checks. Zero is inconclusive. Process lookup failures preserve changed_count but can understate affected processes and risk. Check unmapped_files for sources without mapped symbols, including renames without hunks. For the first 10 paths, unmapped_locations shows the first actual addition (firstAddedLine, new file) and removal (firstRemovedLine, oldFilePath if renamed), 1-based where available. Reindex and inspect the diff.
 - truncated: true caps listings. Counts include all observed results and may be lower bounds if partial.
 - process_coverage is independent. A complete result means all six truncation counters are zero. For incomplete, inspect truncation and effective_limits. For unknown, wait for analysis or reindex. The CLI exits 1 for incomplete or unknown coverage.`,
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
