@@ -1,8 +1,8 @@
 /** Cargo target evidence for the name-guess veto, never a directory heuristic. */
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { glob, escape } from 'glob';
-import { parse } from 'smol-toml';
 import { canonicalRustIdent } from './visibility.js';
 import Parser from 'tree-sitter';
 import { SupportedLanguages } from 'gitnexus-shared';
@@ -23,6 +23,11 @@ import {
 
 const MAX_FILES = 100_000;
 type Table = Record<string, unknown>;
+const _require = createRequire(import.meta.url);
+/** Loaded on first use, because every run and every parse worker imports this module. */
+const parse = (text: string): Table =>
+  // eslint-disable-next-line gitnexus/require-safe-parse -- This parser reads TOML.
+  (_require('smol-toml') as typeof import('smol-toml')).parse(text);
 const table = (value: unknown): value is Table =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
