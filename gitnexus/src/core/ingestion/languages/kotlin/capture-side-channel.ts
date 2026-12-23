@@ -4,7 +4,7 @@ import {
   getKotlinClassifierEntries,
   setKotlinClassifierEntries,
   type KotlinClassifierEntry,
-} from './classifier-factories.js';
+} from './classes.js';
 /**
  * Kotlin capture-time side-channel serialization (#1983).
  *

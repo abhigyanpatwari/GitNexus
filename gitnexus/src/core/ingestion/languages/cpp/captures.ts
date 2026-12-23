@@ -74,6 +74,9 @@ import {
   type CallableCaptureSignature,
 } from '../../utils/callable-flow-captures.js';
 
+const CALLABLE_PASS_THROUGH =
+  /^(?:(?:::)?std::(?:forward|move|function)|(?:static|const|dynamic|reinterpret)_cast)\b/;
+
 const CPP_CALLABLE_CAPTURE_OPTIONS = {
   functionNodeTypes: new Set(['function_definition', 'lambda_expression']),
   callNodeTypes: new Set(['call_expression']),
@@ -103,6 +106,8 @@ const CPP_CALLABLE_CAPTURE_OPTIONS = {
   expectedSignature: (container: SyntaxNode, destination: SyntaxNode) =>
     cppFunctionDeclaratorSignature(destination) ?? cppFunctionDeclaratorSignature(container),
   normalizeQualifiedName: (raw: string) => raw.replaceAll('::', '.'),
+  returnsItsCallable: (node: SyntaxNode) =>
+    CALLABLE_PASS_THROUGH.test(node.childForFieldName('function')?.text ?? ''),
 } as const;
 
 /**

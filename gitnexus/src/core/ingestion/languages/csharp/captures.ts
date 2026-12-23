@@ -219,6 +219,8 @@ const CSHARP_CALLABLE_CAPTURE_OPTIONS = {
   assignmentNodeTypes: new Set(['assignment_expression']),
   identifierNodeTypes: new Set(['identifier', 'generic_name']),
   callableProtocolMethods: new Set(['Invoke']),
+  // Only a delegate can be invoked where it is constructed: `new Func<int, int>(f)(6)`.
+  returnsItsCallable: (node: SyntaxNode) => node.type === 'object_creation_expression',
   extractAssignment: (node: SyntaxNode) => {
     if (node.type !== 'variable_declarator') return undefined;
     const destination = node.childForFieldName('name');

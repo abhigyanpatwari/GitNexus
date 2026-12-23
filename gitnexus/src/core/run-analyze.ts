@@ -2061,6 +2061,9 @@ async function runFullAnalysisInner(
   runnerIdentityAtBootstrap?: AnalyzerRunnerIdentity,
 ): Promise<AnalyzeResult> {
   const sourcePath = options.sourceWorktree ?? repoPath;
+  // Before this run reads any file: rename trusts an unreadable extensionless
+  // file only if nothing changed it since its content was read (#2707).
+  const runStartedAt = new Date().toISOString();
   const ftsDisabledReason = resolveFtsDisableReason(options.skipFts);
   const initAnalysisLbug = (dbPath: string, readOnly = false) => {
     const budget = options.resources;
@@ -6233,6 +6236,8 @@ async function runFullAnalysisInner(
       ...(path.basename(lbugPath) !== LBUG_DIRECTORY ? { graphPath: path.basename(lbugPath) } : {}),
       lastCommit: currentCommit,
       indexedAt: new Date().toISOString(),
+      // Files an incremental run keeps were read by an earlier run.
+      fileContentReadAfter: isIncremental ? existingMeta?.fileContentReadAfter : runStartedAt,
       contentRetention,
       contentRetentionSchemaVersion: CONTENT_RETENTION_SCHEMA_VERSION,
       ftsProfile,

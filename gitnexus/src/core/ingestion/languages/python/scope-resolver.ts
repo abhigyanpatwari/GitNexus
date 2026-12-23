@@ -12,9 +12,11 @@
  * the 2 booleans, and register in `scope-resolution/pipeline/registry.ts`.
  */
 
+import { emitPythonLifetimes, pythonLifetimeBindingSites } from './resource-lifetime-resolution.js';
 import type { ParsedFile, ReferenceSite, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { stripTrailingCallSuffix } from '../../utils/template-arguments.js';
+import { extractElementTypeFromString } from '../../type-extractors/shared.js';
 import {
   pythonInvocationRejection,
   registerInvocationFacts,
@@ -37,6 +39,7 @@ import {
   pythonNamedIndexValidation,
 } from './index-declarations.js';
 import { pythonProvider } from '../python.js';
+import { pythonResultType } from './interpret.js';
 import { expandPythonWildcardNames, pythonModuleExports } from './expand-wildcards.js';
 import { pythonUnionClasses } from './union-receiver.js';
 import {
@@ -96,6 +99,8 @@ export function pythonMissingReceiverSubtypeCandidateCompatibility(
 }
 
 const pythonScopeResolver: ScopeResolver = {
+  postResolutionBindingSites: pythonLifetimeBindingSites,
+  emitPostResolutionEdges: emitPythonLifetimes,
   // A free call naming a class constructs it: `Service(db).do_work()` (#2708).
   constructionSyntax: { bare: true },
   language: SupportedLanguages.Python,
@@ -109,6 +114,42 @@ const pythonScopeResolver: ScopeResolver = {
   createReceiverNamespaceResolver: createPythonReceiverNamespaceResolver,
   ownedMembersBindAtModuleScope: false,
   suppressReceiverLookup: (typeRef) => typeRef.source === 'decorator-unknown',
+  // Only awaited sites need the exact callee's return. Leave ordinary
+  // constructors and module accessors on their existing resolution paths.
+  callResultAssignmentApplies: ({ element }) =>
+    element === 'await' || element === 'await-iteration',
+  callResultElementType(_callee, returned, route, indexes) {
+    const spelling = pythonResultType(returned.declaredSpelling ?? returned.rawName);
+    const name = pythonIndexedTypeName(spelling);
+    if (route === 'await') {
+      return name
+        ? { ...returned, rawName: name, declaredSpelling: spelling }
+        : { ...returned, rawName: spelling };
+    }
+    // Iterating a mapping yields its keys. Indexing still selects its values.
+    if (route !== 'await-iteration' || !name) return;
+    const container = pythonStandardContainer(
+      name,
+      {
+        indexes,
+        scope: returned.declaredAtScope,
+        position: returned.lookupPosition,
+      },
+      'iteration',
+    );
+    if (!container) return;
+    // A fixed tuple can yield different types at different positions.
+    if (
+      /(?:^|\.)[Tt]uple$/.test(container) &&
+      spelling.includes(',') &&
+      !/,\s*\.\.\.\s*\]$/.test(spelling)
+    )
+      return;
+    const rawName = extractElementTypeFromString(spelling, 'first');
+    if (!rawName) return;
+    const { declaredSpelling: _container, ...element } = returned;
+    return { ...element, rawName };
+  },
   languageProvider: pythonProvider,
   populateNamespaceSiblings(files, scopes) {
     registerPythonImplicitMethodResults(files, scopes);

@@ -339,6 +339,10 @@
     "captureGroups": 19,
     "digest": "1d05b994bcd620bfca131768d91a8dce5c751e794f90da1e3aa007a2356d9ec0"
   },
+  "python-field-rebound/app.py": {
+    "captureGroups": 138,
+    "digest": "c412d454afdca69d08c9c66fc3bc220d10cfb143e73a03c318b6511e4726ff2e"
+  },
   "python-field-type-disambig/address.py": {
     "captureGroups": 9,
     "digest": "ea626af0637cfe9dbbf908917128a31375734743aab1e8b1b098cf0748aa7d1c"
@@ -366,6 +370,14 @@
   "python-for-call-expr/models.py": {
     "captureGroups": 45,
     "digest": "05eee5854a1b07fcffde54a6eb64d11542749e80767e390269d58f26bf3ead50"
+  },
+  "python-forward-field-type/earlier.py": {
+    "captureGroups": 7,
+    "digest": "fb38b9125af11e4e7f7b7fa5aebf449eaf6b9429e133e7f57a62fcbb7879f4a0"
+  },
+  "python-forward-field-type/holder.py": {
+    "captureGroups": 79,
+    "digest": "0ab6d5c54cde1afa4df3b2c33c5c775634cad8a372a323611a6c9eec43bc0606"
   },
   "python-from-module-alias/decoy/models.py": {
     "captureGroups": 7,
