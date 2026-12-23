@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { XMLParser } from 'fast-xml-parser';
+import type { XMLParser } from 'fast-xml-parser';
 import type { CSharpProjectConfig } from './project-scan.js';
 import { readBuildUsings, type BuildUsing, type BuildUsings } from './msbuild-usings.js';
 import { mapConcurrent } from '../../../../lib/utils.js';
@@ -64,15 +65,24 @@ const arrays = new Set([
   'Project.ItemGroup.ProjectReference',
   'Project.ItemGroup.Compile',
 ]);
-const xml = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@',
-  parseTagValue: false,
-  processEntities: false,
-  trimValues: false, // MSBuild compares a property value untrimmed.
-  removeNSPrefix: true,
-  isArray: (_name, xmlPath) => typeof xmlPath === 'string' && arrays.has(xmlPath),
-});
+const _require = createRequire(import.meta.url);
+let xmlParser: XMLParser | undefined;
+
+/** Loaded on first use, because every run and every parse worker imports this module. */
+function xml(): XMLParser {
+  if (xmlParser) return xmlParser;
+  const { XMLParser } = _require('fast-xml-parser') as typeof import('fast-xml-parser');
+  xmlParser = new XMLParser({
+    ignoreAttributes: false,
+    attributeNamePrefix: '@',
+    parseTagValue: false,
+    processEntities: false,
+    trimValues: false, // MSBuild compares a property value untrimmed.
+    removeNSPrefix: true,
+    isArray: (_name, xmlPath) => typeof xmlPath === 'string' && arrays.has(xmlPath),
+  });
+  return xmlParser;
+}
 
 function emptyManifest(): ProjectManifest {
   return {
@@ -413,7 +423,7 @@ async function readManifest(root: string, project: string): Promise<ProjectManif
     const text = await readManifestText(path.join(root, project));
     if (text === undefined) return manifest;
     // eslint-disable-next-line gitnexus/require-safe-parse -- This parser reads MSBuild XML.
-    const parsed = xml.parse(text, true).Project;
+    const parsed = xml().parse(text, true).Project;
     if (typeof parsed === 'object' && parsed !== null)
       fillManifest(root, project, manifest, parsed);
     else manifest.defaults = undefined;
@@ -476,7 +486,7 @@ interface DirectoryBuildFile {
 function directoryBuildUsings(text: string): BuildUsings {
   try {
     // eslint-disable-next-line gitnexus/require-safe-parse -- This parser reads MSBuild XML.
-    const project = xml.parse(text, true).Project;
+    const project = xml().parse(text, true).Project;
     return project === undefined ? undefined : readBuildUsings(project, false);
   } catch {
     return undefined;
@@ -571,6 +581,7 @@ async function markImportedCompileInputs(
 
 /** Read only manifest directories found by the shared project/namespace scan, in bounded waves. */
 async function readProjects(root: string, configs: readonly CSharpProjectConfig[]) {
+  xml(); // Fail here on a broken install. The readers below treat an error as an unreadable file.
   const dirs = [...new Set(configs.map(({ projectDir }) => repoPath(root, projectDir)))];
   const listings = await mapConcurrent(dirs, (dir) => projectsIn(root, dir), {
     concurrency: READ_CONCURRENCY,
