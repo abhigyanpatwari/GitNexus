@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from run_eval import _extract_submission, _update_preds
+from run_eval import _extract_submission, _update_preds, run_configuration
 
 
 def test_saved_submission_is_an_applicable_patch(tmp_path):
@@ -41,3 +41,11 @@ def test_clean_worktree_does_not_fall_back_to_agent_submission():
     env = Mock()
     env.execute.return_value = {"returncode": 0, "output": ""}
     assert _extract_submission(env, {"submission": "fallback"}, "run") == ""
+
+
+def test_empty_selection_saves_summary_as_a_file(tmp_path):
+    assert run_configuration("deepseek-chat", "baseline", [], tmp_path) == []
+
+    summary = tmp_path / "deepseek-chat_baseline" / "summary.json"
+    assert summary.is_file()
+    assert json.loads(summary.read_text())["total_instances"] == 0

@@ -339,7 +339,6 @@ def run_configuration(
         "total_api_calls": sum(r.get("n_calls", 0) for r in results),
         "results": results,
     }
-    (run_dir / "summary.json").mkdir(parents=True, exist_ok=True) if not run_dir.exists() else None
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str))
 
