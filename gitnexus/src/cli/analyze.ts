@@ -1150,6 +1150,16 @@ const analyzeCommandImpl = async (
   let repoPath: string;
   if (inputPath) {
     repoPath = path.resolve(inputPath);
+    // A mistyped path must not be indexed: with --skip-git the run used to create
+    // the folder, write context files into it and register an empty repository.
+    const repoStat = await fs.stat(repoPath).catch(() => undefined);
+    if (!repoStat?.isDirectory()) {
+      console.log(
+        repoStat ? `  Not a directory: ${repoPath}\n` : `  Path does not exist: ${repoPath}\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
   } else if (cliOptions?.skipGit) {
     // --skip-git: treat cwd as the index root, do not walk up to a parent git repo.
     repoPath = path.resolve(process.cwd());
