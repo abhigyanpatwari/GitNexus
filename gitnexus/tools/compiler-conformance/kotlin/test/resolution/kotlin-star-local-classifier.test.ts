@@ -16,7 +16,7 @@ import {
 import {
   getKotlinClassifierEntries,
   setKotlinClassifierEntries,
-} from '../../../../../dist/core/ingestion/languages/kotlin/classifier-factories.js';
+} from '../../../../../dist/core/ingestion/languages/kotlin/classes.js';
 
 describe('Kotlin package-star functions beside closer classifiers', () => {
   const provider = 'src/main/kotlin/factories/Provider.kt';

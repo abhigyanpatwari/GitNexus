@@ -73,6 +73,11 @@ export function resolvedLambdaTailName(def: SymbolDefinition): Tail {
   return result;
 }
 
+export function inheritLambdaTail(from: SymbolDefinition, to: SymbolDefinition): void {
+  const tail = callableTails.get(from);
+  if (tail !== undefined) callableTails.set(to, tail);
+}
+
 const factsOf = (file: ParsedFile) =>
   (file.captureSideChannel as KotlinCaptureSideChannel | undefined)?.lambdaTypes;
 

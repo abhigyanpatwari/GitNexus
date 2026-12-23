@@ -145,6 +145,11 @@ export type NodeProperties = {
   /** BasicBlock: space-joined leaf callee names invoked in the block — the
    *  statement-precise inter-procedural reach substrate for impact mode. */
   callees?: string;
+  /** Leading text of an extensionless file as the index stored it (#2707). */
+  indexedHead?: string;
+  /** When analyze began reading file contents (epoch ms). An unreadable file whose
+   *  change time (ctime) is earlier still has the bytes that text was read from. */
+  indexedAtMs?: number;
   // Extensible
   [key: string]: unknown;
 };
@@ -198,6 +203,12 @@ export type RelationshipType =
    *  Lets Cypher queries trace which beans the container injects into a given
    *  consumer, complementing the structural `IMPLEMENTS` heritage edges. */
   | 'INJECTS'
+  /** Callable scope -> acquired binding; the target spans its acquisition site. */
+  | 'OWNS_RESOURCE'
+  /** Callable scope -> context manager whose exit protocol runs at the end of its suite. */
+  | 'MANAGES_CONTEXT'
+  /** Resource or manager -> explicit teardown call or enclosing context-manager suite. */
+  | 'CLEANUP_AT'
   /** Spring activation constraint. Source = a conditional Bean/configuration
    *  Class or factory Method; target = the referenced configuration Property
    *  when statically identifiable, otherwise an Annotation evidence node.
