@@ -186,12 +186,13 @@ export async function deferredFailure(
       const repoArg = metadata.repoPath || '.';
       const quotedValues = metadata.branch ? [repoArg, metadata.branch] : [repoArg];
       const usePowerShell =
-        process.platform === 'win32' && quotedValues.some((v) => /[\0\r\n"%]/.test(v));
+        process.platform === 'win32' && quotedValues.some((v) => /[\0\r\n"%$`]/.test(v));
       const quote = (value: string) => {
         if (process.platform === 'win32') {
           // If any quoted arg needs PowerShell fallback, quote the whole command
           // with PowerShell single quotes so safe args don't keep cmd.exe-only
-          // double-quote interpolation ($var/$() or %VAR%) in a PowerShell command.
+          // double-quote interpolation ($var/$(), %VAR%, or backticks) in a
+          // PowerShell command.
           if (usePowerShell) return "'" + value.replaceAll("'", "''") + "'";
           const trailingBackslashes = /\\*$/.exec(value)?.[0].length ?? 0;
           return `"${value}${'\\'.repeat(trailingBackslashes)}"`;

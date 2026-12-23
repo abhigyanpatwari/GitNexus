@@ -142,6 +142,12 @@ it('cleanupOrphanTmpSnapshots keeps live capture tmp and removes orphaned genera
   const uuidTmp = path.join(slot, '.tmp-embedding-snapshot.not-a-generation');
   await fs.mkdir(uuidTmp, { recursive: true });
 
+  // Stale non-generation staging dir (crashed capture) => should be removed
+  const staleUuidTmp = path.join(slot, '.tmp-embedding-snapshot.stale-capture');
+  await fs.mkdir(staleUuidTmp, { recursive: true });
+  const old = new Date(Date.now() - 7 * 60 * 60 * 1000);
+  await fs.utimes(staleUuidTmp, old, old);
+
   // Valid generation tmp where published snapshot exists => should be kept
   const inFlightGeneration = 'd'.repeat(32);
   const inFlightTmp = path.join(slot, '.tmp-embedding-snapshot.' + inFlightGeneration);
@@ -162,6 +168,7 @@ it('cleanupOrphanTmpSnapshots keeps live capture tmp and removes orphaned genera
   await cleanupOrphanTmpSnapshots(slot);
 
   await expect(fs.access(uuidTmp)).resolves.toBeUndefined();
+  await expect(fs.access(staleUuidTmp)).rejects.toMatchObject({ code: 'ENOENT' });
   await expect(fs.access(inFlightTmp)).resolves.toBeUndefined();
   await expect(fs.access(published)).resolves.toBeUndefined();
   await expect(fs.access(orphanTmp)).rejects.toMatchObject({ code: 'ENOENT' });

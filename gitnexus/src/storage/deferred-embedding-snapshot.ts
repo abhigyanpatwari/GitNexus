@@ -237,7 +237,16 @@ export async function cleanupOrphanTmpSnapshots(slot: string): Promise<void> {
     const generationMatch = GENERATION.test(stagingId);
     if (!generationMatch) {
       // Live captures use random non-generation staging IDs (UUIDs with dashes).
-      // Leave them alone; a concurrent capture may still be writing.
+      // Leave recent ones alone; reclaim clearly stale crash leftovers.
+      const full = path.join(slot, entry.name);
+      try {
+        const stat = await fs.stat(full);
+        if (Date.now() - stat.mtimeMs < 6 * 60 * 60 * 1000) continue;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw error;
+      }
+      await fs.rm(full, { recursive: true, force: true });
       continue;
     }
     // Generation-shaped tmp dir: only remove when no published snapshot exists.
