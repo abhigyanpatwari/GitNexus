@@ -238,6 +238,7 @@ export async function runAnalysisEmbeddingPhase(
         }),
       signal,
       'retain',
+      options.sourceRoot,
     );
   }
   const { isHttpMode } = await import('./embeddings/http-client.js');

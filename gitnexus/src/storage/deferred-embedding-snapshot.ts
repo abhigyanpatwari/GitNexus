@@ -83,6 +83,7 @@ async function stageSnapshotSources(
   staging: string,
   meta: RepoMeta,
   sourceFiles?: ReadonlySet<string>,
+  sourceRoot?: string,
 ) {
   const source = path.join(staging, 'source');
   await fs.mkdir(source);
@@ -91,7 +92,7 @@ async function stageSnapshotSources(
     await syncEmbeddingJobDirectory(source);
     return;
   }
-  const repo = await fs.realpath(meta.repoPath);
+  const repo = await fs.realpath(sourceRoot ?? meta.repoPath);
   for (const relative of sourceFiles ?? Object.keys(meta.fileHashes ?? {})) {
     const fingerprint =
       meta.fileHashes && Object.hasOwn(meta.fileHashes, relative)
@@ -143,6 +144,7 @@ export async function captureDeferredSources(
   generation: string,
   meta: RepoMeta,
   sourceFiles?: ReadonlySet<string>,
+  sourceRoot?: string,
 ) {
   const snapshot = deferredSnapshotPath(slot, generation);
   if (await hasCapturedSources(snapshot, generation)) return;
@@ -153,7 +155,7 @@ export async function captureDeferredSources(
   await fs.mkdir(staging, { mode: 0o700 });
   try {
     await writeEmbeddingJobRecord(staging, 'snapshot.json', { version: 1, generation, stagingId });
-    await stageSnapshotSources(staging, meta, sourceFiles);
+    await stageSnapshotSources(staging, meta, sourceFiles, sourceRoot);
     await syncEmbeddingJobDirectory(staging);
     try {
       await fs.rename(staging, snapshot);

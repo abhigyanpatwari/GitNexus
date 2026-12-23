@@ -87,6 +87,10 @@ export async function reclaimAnalysisArtifacts(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
+    const { cleanupOrphanTmpSnapshots } = await import('./deferred-embedding-snapshot.js');
+    await cleanupOrphanTmpSnapshots(root).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    });
     const spaces: string[] = [];
     if (dropEmbeddings && jobEntries.includes('spaces')) {
       for (const name of await fs.readdir(path.join(embeddingRoot, 'spaces'))) {

@@ -225,6 +225,7 @@ export async function syncDeferredVectors(
   signal?: AbortSignal,
   // A synchronous analyze still owns registry and parse-cache finalization.
   slotLock: 'release' | 'retain' = 'release',
+  sourceRoot?: string,
 ): Promise<RepoMeta> {
   const generation = meta.graphGeneration?.id;
   if (!generation) throw new Error('Deferred embeddings require a published graph');
@@ -233,7 +234,7 @@ export async function syncDeferredVectors(
   if (!meta.deferredVectorIdentity) {
     // Upgrade a pending graph published before snapshots existed. A mismatch
     // must fail closed when the old checkout's exact bytes are unavailable.
-    await captureDeferredSources(slot, generation, meta);
+    await captureDeferredSources(slot, generation, meta, undefined, sourceRoot);
     meta = { ...meta, deferredVectorIdentity: identity };
     await saveMeta(slot, meta);
     await syncPublishedMetadata(slot, meta);

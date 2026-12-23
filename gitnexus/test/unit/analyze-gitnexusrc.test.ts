@@ -248,6 +248,7 @@ describe('analyzeCommand .gitnexusrc wiring (#243)', () => {
     const { analyzeCommand } = await import('../../src/cli/analyze.js');
     const host = await import('../../src/core/analysis-host-resources.js');
     const mayEmbed = vi.spyOn(host, 'analysisMayEmbed').mockResolvedValueOnce(true);
+    const mayExport = vi.spyOn(host, 'analysisMayExportLegacyVectors').mockResolvedValueOnce(true);
     try {
       await analyzeCommand(dir, { indexOnly: true, deferEmbeddings: true, force: true });
       expect(runFullAnalysisMock).toHaveBeenCalledWith(
@@ -268,6 +269,7 @@ describe('analyzeCommand .gitnexusrc wiring (#243)', () => {
       ).toBeGreaterThan(0);
     } finally {
       mayEmbed.mockRestore();
+      mayExport.mockRestore();
     }
   });
 
