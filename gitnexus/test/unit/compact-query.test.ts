@@ -37,6 +37,10 @@ describe('compact query pointers', () => {
     expect(formatCompactQuery(fixture, root, 20, root)).toContain('sixth.ts');
   });
 
+  it('collects no files at a zero cap even when called directly', () => {
+    expect(formatCompactQuery(fixture, root, 0, root)).toBe('No file pointers found.');
+  });
+
   it('distinguishes empty results from an unknown coordinate or missing name', () => {
     expect(formatCompactQuery({}, root, 5, root)).toBe('No file pointers found.');
     expect(formatCompactQuery({ definitions: [{ filePath: 'file.ts' }] }, root, 5, root)).toBe(

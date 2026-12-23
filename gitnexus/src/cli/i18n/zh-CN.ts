@@ -368,7 +368,7 @@ export const zhCN = {
   'help.option.query.goal': '你想查找的目标',
   'help.option.query.limit': '最多返回的流程数（默认：5）',
   'help.option.query.compact':
-    '每个文件显示一个位置（默认 5 个文件，--limit 范围为 1–20）。省略此选项可查看完整 JSON。不能与 --content 同时使用。',
+    '每个文件显示一个位置（默认 5 个文件，--limit 范围为 1–20）。省略此选项可查看完整 JSON。仓库组保留完整 JSON。不能与 --content 同时使用。',
   'help.option.content': '包含完整符号源码',
   'help.option.repo.target': '目标仓库',
   'help.option.branch': '将查询限定到指定分支的索引（多分支仓库）',

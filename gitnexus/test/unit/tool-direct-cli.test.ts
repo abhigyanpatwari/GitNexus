@@ -308,6 +308,16 @@ describe('direct CLI tool commands', () => {
     expect(disconnectMock).toHaveBeenCalledTimes(2);
   });
 
+  it('preserves selection failures without dispatching a compact query', async () => {
+    const { queryCommand } = await import('../../src/cli/tool.js');
+    selectRepoMock.mockRejectedValueOnce(new Error('missing branch'));
+    await queryCommand('buffer', { compact: true, branch: 'missing' });
+    expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toEqual({ error: 'missing branch' });
+    expect(callToolMock).not.toHaveBeenCalled();
+    expect(disconnectMock).toHaveBeenCalledTimes(1);
+    expect(process.exitCode).toBe(1);
+  });
+
   it('keeps structured errors and group results intact in compact mode', async () => {
     const { queryCommand } = await import('../../src/cli/tool.js');
     const group = { repos: ['one', 'two'], definitions: [] };

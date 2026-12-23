@@ -18,23 +18,19 @@ interface QueryPreview {
 
 function singleLine(value: string): string {
   return formatPathForTerminal(value).replace(/[\u2028\u2029]/g, (ch) =>
-    ch === '\u2028' ? '\\u2028' : '\\u2029',
+    ch === '\u2028' ? String.raw`\u2028` : String.raw`\u2029`,
   );
 }
 
 /** Preserve backend order and display lines. The file limit never changes retrieval. */
-export function formatCompactQuery(
-  result: QueryPreview,
-  root: string,
-  limit: number,
-  cwd = process.cwd(),
-): string {
+function filePointers(result: QueryPreview, root: string, limit: number, cwd: string): string[] {
   const fromRoot = path.relative(root, cwd);
   const outside =
     fromRoot === '..' || fromRoot.startsWith('..' + path.sep) || path.isAbsolute(fromRoot);
   const seen = new Set<string>();
   const pointers: string[] = [];
   for (const hit of [...(result.process_symbols ?? []), ...(result.definitions ?? [])]) {
+    if (pointers.length >= limit) break;
     if (!hit.filePath || seen.has(hit.filePath)) continue;
     seen.add(hit.filePath);
     const absolute = path.resolve(root, hit.filePath);
@@ -43,9 +39,17 @@ export function formatCompactQuery(
     const location = line && Number.isSafeInteger(line) && line > 0 ? ':' + line : '';
     const name = hit.name ? ' ' + singleLine(hit.name) : '';
     pointers.push(singleLine(file) + location + name);
-    if (pointers.length === limit) break;
   }
+  return pointers;
+}
 
+export function formatCompactQuery(
+  result: QueryPreview,
+  root: string,
+  limit: number,
+  cwd = process.cwd(),
+): string {
+  const pointers = filePointers(result, root, limit, cwd);
   const lines: string[] = [];
   if (result.partial) lines.push(t('tool.query.partial'));
   if (result.warning) lines.push(singleLine(result.warning));

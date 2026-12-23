@@ -179,6 +179,27 @@ function parseOffset(raw: string | undefined): number | undefined {
   return Number.isInteger(n) && n >= 0 ? n : undefined;
 }
 
+function compactFileLimit(raw?: string): number | undefined {
+  if (raw === undefined) return 5;
+  try {
+    return parseIntegerOption(raw, '--limit', { minimum: 1, maximum: 20 });
+  } catch (error) {
+    if (!(error instanceof IntegerOptionError)) throw error;
+    return undefined;
+  }
+}
+
+async function selectQueryRoot(backend: LocalBackend, repo?: string, branch?: string) {
+  try {
+    const selected = await backend.selectToolRepository(repo, branch, { allowCwdDefault: true });
+    return selected.repoPath;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    output({ error: message.trim() || 'query failed' });
+    return undefined;
+  }
+}
+
 export async function queryCommand(
   queryText: string | undefined,
   options?: {
@@ -203,35 +224,18 @@ export async function queryCommand(
     return;
   }
   const compact = options?.compact && !options.repo?.startsWith('@');
-  let fileLimit = 5;
-  if (compact && options.limit !== undefined) {
-    try {
-      fileLimit = parseIntegerOption(options.limit, '--limit', { minimum: 1, maximum: 20 });
-    } catch (error) {
-      if (!(error instanceof IntegerOptionError)) throw error;
-      output({ error: t('tool.query.limit') });
-      return;
-    }
+  const fileLimit = compactFileLimit(compact ? options.limit : undefined);
+  if (fileLimit === undefined) {
+    output({ error: t('tool.query.limit') });
+    return;
   }
 
   const backend = await getBackend();
   try {
     // Bind the displayed paths and the query to the same checkout, including
     // when cwd selects one of several registered repositories.
-    let root: string | undefined;
-    if (compact) {
-      try {
-        const selected = await backend.selectToolRepository(options.repo, options.branch, {
-          allowCwdDefault: true,
-        });
-        root = selected.repoPath;
-      } catch (error) {
-        output({
-          error: (error instanceof Error ? error.message : String(error)) || 'query failed',
-        });
-        return;
-      }
-    }
+    const root = compact ? await selectQueryRoot(backend, options.repo, options.branch) : undefined;
+    if (compact && !root) return;
     const result = await callToolOrError(backend, 'query', {
       // #2175: canonical param is search_query; the backend still accepts legacy "query".
       search_query: resolvedQuery,
