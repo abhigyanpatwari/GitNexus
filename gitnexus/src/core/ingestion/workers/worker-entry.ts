@@ -30,8 +30,10 @@ function currentBundle(bundle: URL): boolean {
   const started = Date.now();
   try {
     const known = verified.get(bundlePath);
-    if (known !== undefined && settledStates(known.inputs, started) === known.states) return true;
-    verified.delete(bundlePath);
+    if (known) {
+      if (settledStates(known.inputs, started) === known.states) return true;
+      verified.delete(bundlePath);
+    }
     const contents = readFileSync(bundle);
     const marker = contents.lastIndexOf(receiptPrefix);
     if (marker < 1 || contents[marker - 1] !== 10) return false;

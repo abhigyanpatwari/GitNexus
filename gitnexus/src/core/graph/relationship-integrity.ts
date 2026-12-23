@@ -15,7 +15,8 @@ export interface RelationshipIntegrityReceipt {
 const REFERENCE_TYPES = new Set(['CALLS', 'ACCESSES', 'USES', 'EXTENDS', 'IMPLEMENTS', 'INHERITS']);
 const REFERENCE_ID_PREFIX = new RegExp(`^rel:(${[...REFERENCE_TYPES].join('|')}):`);
 
-// Four bytes per line: 8 MB at most, whatever the size of the repository.
+// Four bytes per line: 8 MB, whatever the size of the repository. The file in use always stays,
+// so one longer file can exceed this until the next file is read.
 const MAX_CACHED_LINES = 2_000_000;
 
 export class GraphReferenceIntegrityError extends Error {}
