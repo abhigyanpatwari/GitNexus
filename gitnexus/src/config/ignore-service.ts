@@ -12,7 +12,7 @@ import fs from 'fs/promises';
 import nodePath from 'path';
 import type { Path } from 'path-scurry';
 import { readRepoControlFile } from './repo-control-file.js';
-import { createDeclaredSourcePaths } from './declared-source-paths.js';
+import { createDeclaredSourcePaths, isDeclaredOwnerPath } from './declared-source-paths.js';
 import { logger } from '../core/logger.js';
 import { getCoreExcludesFilePath, getGitInfoExcludePath } from '../storage/git.js';
 
@@ -538,11 +538,16 @@ async function createPathPolicy(repoPath: string, options?: IgnoreOptions) {
   const declarations = createDeclaredSourcePaths(
     repoPath,
     declaredSourceDirectories,
-    (rel, dir) =>
-      userRule(rel, dir) ??
-      (dir
+    (rel, dir) => {
+      const decided = userRule(rel, dir);
+      if (decided !== undefined) return decided;
+      // The directory-form owner sits inside the ignored directory. Default
+      // ignores must not hide that file, or its declarations can never be read.
+      if (!dir && isDeclaredOwnerPath(rel, declaredSourceDirectories)) return false;
+      return dir
         ? isHardcodedIgnoredDirectoryAtPath(repoPath, nodePath.join(repoPath, rel))
-        : shouldIgnorePath(rel)),
+        : shouldIgnorePath(rel);
+    },
     shouldIgnorePath,
   );
   return {

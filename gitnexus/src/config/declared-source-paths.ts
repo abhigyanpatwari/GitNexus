@@ -118,6 +118,44 @@ interface DeclaredPaths {
   readonly directories: Set<string>;
 }
 
+/** True when `relative` is one of the files allowed to declare a normally ignored directory. */
+export function isDeclaredOwnerPath(
+  relative: string,
+  rules: readonly DeclaredSourceDirectory[],
+): boolean {
+  const components = relative.split('/');
+  for (const [index, name] of components.entries()) {
+    const rule = rules.find((candidate) => candidate.directoryName === name);
+    if (!rule) continue;
+    const directory = components.slice(0, index + 1).join('/');
+    const owner = rule.ownerFile(directory);
+    if (owner === undefined) continue;
+    if (ownerCandidates(rule, directory, owner).includes(relative)) return true;
+  }
+  return false;
+}
+
+function ownerCandidates(
+  rule: DeclaredSourceDirectory,
+  directory: string,
+  owner: string,
+): string[] {
+  const owners = [owner];
+  for (const alternate of rule.alternateOwnerFiles?.(directory) ?? []) {
+    if (!isRepoRelative(alternate) || owners.includes(alternate)) continue;
+    owners.push(alternate);
+  }
+  return owners;
+}
+
+function pathPresent(repoRoot: string, relative: string): boolean {
+  try {
+    return lstatSync(path.join(repoRoot, relative), { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return true;
+  }
+}
+
 function declaredPaths(
   directory: string,
   alternatives: readonly (readonly string[])[],
@@ -142,6 +180,26 @@ function declaredPaths(
     }
   }
   return { files, directories };
+}
+
+function admitsOwnerFile(
+  repoRoot: string,
+  relative: string,
+  ownerIgnored: IgnoreRule,
+  watching: boolean,
+): boolean {
+  try {
+    const file = path.join(repoRoot, relative);
+    const entry = lstatSync(file, { throwIfNoEntry: false });
+    if (!entry) return watching;
+    if (entry.isFile()) {
+      return realpathSync(file) === path.join(realpathSync(repoRoot), relative);
+    }
+    if (!entry.isSymbolicLink()) return false;
+    return declarationSource(repoRoot, relative, true, ownerIgnored, () => undefined) !== undefined;
+  } catch {
+    return false;
+  }
 }
 
 function admitsCandidate(
@@ -179,21 +237,24 @@ interface SourceRule {
   readonly rule: DeclaredSourceDirectory;
   readonly directory: string;
   readonly owner: string;
+  readonly owners: readonly string[];
 }
 
 interface SourceEvidence {
   readonly paths: DeclaredPaths;
   readonly watched: Set<string>;
+  readonly admittedOwner: string | undefined;
 }
 
 function gatherDeclarations(
   repoRoot: string,
-  { rule, directory, owner }: SourceRule,
+  { rule, directory, owners }: SourceRule,
   ownerIgnored: IgnoreRule,
   defaultIgnores: (relativePath: string) => boolean,
   observe: (relativePath: string) => void,
 ): SourceEvidence {
   const watched = new Set<string>();
+  const ownerSet = new Set(owners);
   const readSource = (relative: string) => {
     if (!isRepoRelative(relative)) return undefined;
     observe(relative);
@@ -202,7 +263,7 @@ function gatherDeclarations(
       const source = declarationSource(
         repoRoot,
         relative,
-        relative === owner,
+        ownerSet.has(relative),
         ownerIgnored,
         observe,
       );
@@ -228,16 +289,40 @@ function gatherDeclarations(
     }
     return lstatSync(path.join(repoRoot, relative), { throwIfNoEntry: false }) !== undefined;
   };
-  const source = readSource(owner);
+  for (const candidate of owners) {
+    observe(candidate);
+    watched.add(candidate);
+  }
+  const present = owners.filter((candidate) => pathPresent(repoRoot, candidate));
+  const context = { directory, readSource, exists };
+  let declared = false;
+  try {
+    declared = rule.directoryDeclared?.(context) === true;
+  } catch {
+    declared = false;
+  }
   let alternatives: readonly (readonly string[])[] = [];
-  if (source !== undefined) {
-    try {
-      alternatives = rule.fileCandidates(source, { directory, readSource, exists });
-    } catch {
-      // An unavailable parser or incomplete source does not establish membership.
+  let admittedOwner: string | undefined;
+  const selected = present.length === 1 ? present[0] : undefined;
+  if (selected !== undefined) {
+    const source = readSource(selected);
+    if (source !== undefined) {
+      try {
+        alternatives = rule.fileCandidates(source, context);
+      } catch {
+        // An unavailable parser or incomplete source does not establish membership.
+      }
+      if (declared && selected.startsWith(directory + '/')) admittedOwner = selected;
     }
   }
-  return { paths: declaredPaths(directory, alternatives, defaultIgnores), watched };
+  const paths = declaredPaths(directory, alternatives, defaultIgnores);
+  // The owner lives under the ignored directory, so ordinary scanning never
+  // reaches it. User ignore rules already blocked the read above.
+  if (admittedOwner !== undefined) {
+    paths.files.set(admittedOwner, [admittedOwner]);
+    paths.directories.add(directory);
+  }
+  return { paths, watched, admittedOwner };
 }
 
 function watchesSource(
@@ -281,8 +366,12 @@ export function createDeclaredSourcePaths(
         const directory = components.slice(0, index + 1).join('/');
         const owner = rule.ownerFile(directory);
         if (owner === undefined) continue;
-        const evidence = cache.get(owner)?.evidence ?? gather({ rule, directory, owner });
+        const owners = ownerCandidates(rule, directory, owner);
+        const evidence = cache.get(owner)?.evidence ?? gather({ rule, directory, owner, owners });
         if (watching && watchesSource(evidence, relative, directory, isDirectory)) return true;
+        if (!isDirectory && evidence.admittedOwner === relative) {
+          return admitsOwnerFile(repoRoot, relative, ownerIgnored, watching);
+        }
         return admitsCandidate(repoRoot, evidence.paths, relative, isDirectory, watching);
       }
       return undefined;
@@ -293,6 +382,7 @@ export function createDeclaredSourcePaths(
         const { source, evidence } = cache.get(owner)!;
         const next = gather(source);
         if (
+          evidence.admittedOwner !== next.admittedOwner ||
           !sameMembers(evidence.paths.files, next.paths.files) ||
           !sameMembers(evidence.watched, next.watched)
         )

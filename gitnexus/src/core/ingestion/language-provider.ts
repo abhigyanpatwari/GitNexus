@@ -342,6 +342,16 @@ export interface TypeImportAttribution {
 export interface DeclaredSourceDirectory {
   readonly directoryName: string;
   ownerFile(directory: string): string | undefined;
+  /** Other files that can own the same directory. Two existing owners are
+   * ambiguous, so the scanner admits neither owner nor any child. */
+  alternateOwnerFiles?(directory: string): readonly string[];
+  /** True when the crate actually declares this directory's module. The
+   * scanner indexes an in-directory owner only after this returns true. */
+  directoryDeclared?(context: {
+    readonly directory: string;
+    readonly readSource: (relativePath: string) => string | undefined;
+    readonly exists: (relativePath: string) => boolean;
+  }): boolean;
   /** Each group lists the alternative file spellings of a single declaration. */
   fileCandidates(
     source: string,

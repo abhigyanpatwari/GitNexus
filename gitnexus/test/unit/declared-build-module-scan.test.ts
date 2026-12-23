@@ -167,6 +167,135 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     }
   });
 
+  it('scans and watches a declared directory-form owner and its children', async () => {
+    await fs.unlink(path.join(repo, 'src/build.rs'));
+    await fs.writeFile(
+      path.join(repo, 'src/build/mod.rs'),
+      `pub mod proof;
+pub fn mapped_marker() -> &'static str { "src/build/mod.rs" }
+`,
+    );
+    const scan = await walkRepositoryPaths(repo);
+    expect(scan.map((entry) => entry.path)).toEqual(
+      expect.arrayContaining(['src/build/mod.rs', child]),
+    );
+    expect(
+      scan
+        .filter((entry) => entry.path.startsWith('src/build/'))
+        .map((entry) => entry.path)
+        .sort(),
+    ).toEqual(['src/build/mod.rs', child].sort());
+    const ignored = await createWatchIgnorePredicate(repo);
+    expect(ignored('src/build', true)).toBe(false);
+    expect(ignored('src/build/mod.rs')).toBe(false);
+    expect(ignored(child)).toBe(false);
+    expect(ignored('src/build/copied.rs')).toBe(true);
+    expect(ignored('src/build/cache', true)).toBe(true);
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod replacement;');
+    expect(ignored.declarationCoverageChanged('src/build/mod.rs')).toBe(true);
+    expect(ignored(child)).toBe(true);
+    expect(ignored('src/build/replacement.rs')).toBe(false);
+  });
+
+  it('drops directory-form coverage when the file-form owner appears beside it', async () => {
+    await fs.unlink(path.join(repo, 'src/build.rs'));
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod proof;');
+    const ignored = await createWatchIgnorePredicate(repo);
+    expect(ignored(child)).toBe(false);
+    expect(ignored('src/build/mod.rs')).toBe(false);
+    await fs.writeFile(path.join(repo, 'src/build.rs'), 'mod proof;');
+    expect(ignored.declarationCoverageChanged('src/build.rs')).toBe(true);
+    expect(ignored(child)).toBe(true);
+    expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).not.toContain(child);
+    expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).not.toContain(
+      'src/build/mod.rs',
+    );
+    // Keep watching the conflicting owner so removing it can restore coverage.
+    expect(ignored('src/build/mod.rs')).toBe(false);
+    await fs.unlink(path.join(repo, 'src/build.rs'));
+    expect(ignored.declarationCoverageChanged('src/build.rs')).toBe(true);
+    expect(ignored(child)).toBe(false);
+    expect(ignored('src/build/mod.rs')).toBe(false);
+  });
+
+  it('does not scan a directory-form owner the crate never declares', async () => {
+    await fs.unlink(path.join(repo, 'src/build.rs'));
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod proof;');
+    await fs.writeFile(path.join(repo, 'src/main.rs'), 'fn main() {}\n');
+    const scanned = (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+    expect(scanned).not.toContain('src/build/mod.rs');
+    expect(scanned).not.toContain(child);
+    expect((await createWatchIgnorePredicate(repo))(child)).toBe(true);
+  });
+
+  it('admits a directory-form owner reached through an in-repository symlink', async () => {
+    await fs.unlink(path.join(repo, 'src/build.rs'));
+    await fs.writeFile(path.join(repo, 'decls.rs'), 'mod proof;');
+    await fs.symlink(
+      path.join(await fs.realpath(repo), 'decls.rs'),
+      path.join(repo, 'src/build/mod.rs'),
+    );
+    expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).toContain(child);
+    expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).toContain(
+      'src/build/mod.rs',
+    );
+    expect((await createWatchIgnorePredicate(repo))('src/build/mod.rs')).toBe(false);
+  });
+
+  it('refuses a directory-form owner reached through an outside symlink', async () => {
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-module-outside-'));
+    try {
+      await fs.unlink(path.join(repo, 'src/build.rs'));
+      await fs.writeFile(path.join(outside, 'mod.rs'), 'mod proof;');
+      await fs.symlink(path.join(outside, 'mod.rs'), path.join(repo, 'src/build/mod.rs'));
+      const scanned = (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+      expect(scanned).not.toContain(child);
+      expect(scanned).not.toContain('src/build/mod.rs');
+      expect((await createWatchIgnorePredicate(repo))(child)).toBe(true);
+    } finally {
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['.gitignore', 'src/build/'],
+    ['.gitnexusignore', 'src/build/mod.rs'],
+    ['src/.gitignore', 'build/proof.rs'],
+  ])('honors %s when a directory-form owner is excluded by %s', async (control, pattern) => {
+    await fs.unlink(path.join(repo, 'src/build.rs'));
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod proof;');
+    await fs.writeFile(path.join(repo, control), pattern + '\n');
+    const scanned = (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+    expect(scanned).not.toContain(child);
+    expect((await createWatchIgnorePredicate(repo))(child)).toBe(true);
+  });
+
+  it('scans a directory-form owner in a nested crate and refreshes when the declaration disappears', async () => {
+    const nested = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-nested-build-'));
+    try {
+      await fs.mkdir(path.join(nested, 'crates/app/src/build'), { recursive: true });
+      await fs.writeFile(
+        path.join(nested, 'crates/app/Cargo.toml'),
+        '[package]\nname="nested-build"\nversion="0.1.0"\nedition="2021"\n',
+      );
+      await fs.writeFile(path.join(nested, 'crates/app/src/lib.rs'), 'mod build;\n');
+      await fs.writeFile(path.join(nested, 'crates/app/src/build/mod.rs'), 'mod part;\n');
+      await fs.writeFile(path.join(nested, 'crates/app/src/build/part.rs'), 'pub fn read() {}\n');
+      const scan = async () => (await walkRepositoryPaths(nested)).map((entry) => entry.path);
+      expect(await scan()).toEqual(
+        expect.arrayContaining(['crates/app/src/build/mod.rs', 'crates/app/src/build/part.rs']),
+      );
+      const ignored = await createWatchIgnorePredicate(nested);
+      expect(ignored('crates/app/src/build/part.rs')).toBe(false);
+      await fs.writeFile(path.join(nested, 'crates/app/src/lib.rs'), 'fn unused() {}\n');
+      expect(ignored.declarationCoverageChanged('crates/app/src/lib.rs')).toBe(true);
+      expect(ignored('crates/app/src/build/part.rs')).toBe(true);
+      expect(await scan()).not.toContain('crates/app/src/build/mod.rs');
+    } finally {
+      await fs.rm(nested, { recursive: true, force: true });
+    }
+  });
+
   it('requires a module declaration for the owner and refuses two possible owners (E0761)', async () => {
     const root = path.join(repo, 'src/main.rs');
     await fs.writeFile(
