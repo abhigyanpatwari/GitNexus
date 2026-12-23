@@ -363,8 +363,8 @@ const seedFromLocalIndex = async (
       );
     // Legacy checkpoints can mark partial vectors or reference a separate recovery
     // graph. Neither can be certified by copying only the current graph to a sibling.
-    if (locked.embeddingCheckpoint || locked.embeddingDeferred || locked.embeddingSkipped)
-      return false;
+    // A node-limit skip is intentional (not owed), so it does not block seeding.
+    if (locked.embeddingCheckpoint || locked.embeddingDeferred) return false;
     await fs.mkdir(slot, { recursive: true });
     meta = await retainSharedMetadata(source, slot, locked, true);
     try {
