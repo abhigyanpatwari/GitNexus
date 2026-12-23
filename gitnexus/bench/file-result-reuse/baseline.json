@@ -59,6 +59,9 @@
         "27a0edc907fe92d83b97428f5c2204aa30a38f9d",
         "5aa54c5fbf871390b9a4b422889d731933fa610a"
       ],
+      "equivalentCandidateSourceTrees": [
+        ["e0f0ff63a4cf9c8102874d8c7fad52b56b0994ca", "5aa54c5fbf871390b9a4b422889d731933fa610a"]
+      ],
       "sourceDigest": "f4c1b2e125f6ec2768dbd9b6ca44843e68d1caa4d09a141cc5c2abbd0e240f11",
       "sourceFiles": 1204,
       "baseline": {
