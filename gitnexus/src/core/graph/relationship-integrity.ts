@@ -85,7 +85,9 @@ export function createRelationshipIntegrityCollector(
   >();
   let cachedLines = 0;
   const dropSourceLines = (filePath: string): void => {
-    cachedLines -= sourceLines.get(filePath)?.columnLengths?.length ?? 0;
+    const cached = sourceLines.get(filePath);
+    if (!cached) return;
+    cachedLines -= cached.columnLengths?.length ?? 1;
     sourceLines.delete(filePath);
   };
   // Hash the exact worker/cache input, never a later scan of the working tree.
@@ -220,7 +222,7 @@ export function createRelationshipIntegrityCollector(
         originalCoordinates: extracted === undefined,
       };
       sourceLines.set(filePath!, sourceBuffer);
-      cachedLines += sourceBuffer.columnLengths?.length ?? 0;
+      cachedLines += sourceBuffer.columnLengths?.length ?? 1;
       for (const oldest of sourceLines.keys()) {
         if (cachedLines <= MAX_CACHED_LINES || oldest === filePath) break;
         dropSourceLines(oldest);

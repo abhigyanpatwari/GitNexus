@@ -308,7 +308,7 @@ export function resolveDefGraphId(
   if (bucket === null) return resolveDefGraphIdUncached(filePath, def, nodeLookup);
   const key = defGraphIdMemoKey(filePath, def);
   const cached = bucket.get(def);
-  if (cached && cached.key.every((part, i) => part === key[i])) return cached.value;
+  if (cached?.key.every((part, i) => part === key[i])) return cached.value;
   const resolved = resolveDefGraphIdUncached(filePath, def, nodeLookup);
   bucket.set(def, { key, value: resolved });
   return resolved;
