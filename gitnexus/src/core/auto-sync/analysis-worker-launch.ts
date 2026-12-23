@@ -316,7 +316,6 @@ export function createAutoSyncAnalysisRunner(
           resources = resolveHostAnalysisResources({
             includeEmbeddings,
             includeVectorExport,
-            deferEmbeddings: options.deferEmbeddings,
             supervisorBytes: Math.ceil(analysisSupervisorReservation() / (concurrency ?? 1)),
             concurrency,
           });

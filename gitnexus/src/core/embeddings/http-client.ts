@@ -54,38 +54,7 @@ export interface EmbeddingRequestOptions {
 
 class EmbeddingAdmissionError extends DOMException {
   constructor(error: unknown) {
-    const message = formatAdmissionErrorMessage(error);
-    super(message, 'AbortError');
-  }
-}
-
-/** Extract error message formatting for embedding admission errors. */
-export function formatAdmissionErrorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-  if (typeof error === 'string') {
-    return error;
-  }
-  try {
-    const stringified = JSON.stringify(error);
-    if (stringified !== undefined) return stringified;
-  } catch {
-    // JSON.stringify can throw for BigInt-containing values or circular references.
-  }
-  // Fallback for values JSON.stringify can't represent as a useful string:
-  // undefined, function, symbol (returns undefined), top-level BigInt (throws),
-  // or objects that throw/stringify to undefined.
-  switch (typeof error) {
-    case 'undefined':
-      return 'undefined';
-    case 'function':
-    case 'symbol':
-    case 'bigint':
-      return (error as symbol | bigint | ((...args: unknown[]) => unknown)).toString();
-    default:
-      // object (including circular/plain objects that failed JSON.stringify)
-      return Object.prototype.toString.call(error);
+    super(error instanceof Error ? error.message : String(error), 'AbortError');
   }
 }
 

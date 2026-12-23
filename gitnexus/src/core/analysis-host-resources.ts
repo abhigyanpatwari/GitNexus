@@ -34,8 +34,6 @@ export interface HostAnalysisResourceOptions {
   includeEmbeddings: boolean;
   /** Admit only the legacy native vector-export pool for graph-only runs. */
   includeVectorExport?: boolean;
-  /** Deferred runs admit only the native export pools when needed. */
-  deferEmbeddings?: boolean;
   supervisorBytes?: number;
   /** Share one host envelope among concurrent auto-sync analyses. */
   concurrency?: number;
@@ -52,7 +50,6 @@ export function resolveHostAnalysisResources(
     throw new Error('Analysis concurrency must be a positive safe integer');
   const http = Boolean(process.env.GITNEXUS_EMBEDDING_URL && process.env.GITNEXUS_EMBEDDING_MODEL);
   const effectiveMemoryBytes = Math.floor(effectiveRamBytes() / concurrency);
-  const includeEmbeddings = options.includeEmbeddings && !options.deferEmbeddings;
   const request: AnalysisResourceRequest = {
     effectiveMemoryBytes,
     availableCpus: Math.max(1, Math.floor(os.availableParallelism() / concurrency)),
@@ -61,18 +58,17 @@ export function resolveHostAnalysisResources(
     mainHeapLimitMb: options.mainHeapLimitMb,
     workers: options.workers ?? positiveEnvironment('GITNEXUS_WORKER_POOL_SIZE'),
     workerHeapMb: positiveEnvironment('GITNEXUS_WORKER_HEAP_MB'),
-    embeddingThreads:
-      options.includeEmbeddings && !options.deferEmbeddings
-        ? positiveEnvironment('GITNEXUS_EMBEDDING_THREADS')
-        : undefined,
+    embeddingThreads: options.includeEmbeddings
+      ? positiveEnvironment('GITNEXUS_EMBEDDING_THREADS')
+      : undefined,
     preferredWorkers: 16,
     includeParsing: options.includeParsing,
-    includeEmbeddings,
+    includeEmbeddings: options.includeEmbeddings,
     includeVectorExport: options.includeVectorExport === true,
     workerHeapCapEnforced: options.workerHeapCapEnforced ?? workerHeapCapEnforceable(),
     graphPoolBytes: positiveEnvironment('GITNEXUS_LBUG_BUFFER_POOL_SIZE'),
     graphPoolGranuleRatio: granuleRatio(),
-    modelMemoryMb: includeEmbeddings && !http ? 2048 : 0,
+    modelMemoryMb: options.includeEmbeddings && !http ? 2048 : 0,
     supervisorBytes: options.supervisorBytes,
   };
   return resolveAnalysisResourceBudget(request);
@@ -94,17 +90,15 @@ export async function analysisMayEmbed(
     branch?: string;
   },
 ): Promise<boolean> {
-  if (options.embeddings && !options.deferEmbeddings) return true;
+  // The later vector worker admits its own model, queue and threads.
+  if (options.deferEmbeddings) return false;
+  if (options.embeddings) return true;
   if (options.dropEmbeddings) return false;
   const { getStoragePaths, loadMeta } = await import('../storage/repo-manager.js');
   const { resolveBranchPlacement } = await import('../storage/branch-index.js');
   const placement = await resolveBranchPlacement(repoPath, options.branch ?? null);
   const directory = path.dirname(getStoragePaths(repoPath, placement.branch).metaPath);
   const meta = await loadMeta(directory);
-  // A forced or compacting legacy rebuild can rescue in-graph vectors even
-  // if the recorded count is missing or zero. Admit their export pool before
-  // opening the graph; only a fresh or separate-generation graph can skip it.
-  if (options.deferEmbeddings) return Boolean(meta && !meta.graphGeneration);
   return Boolean(
     meta?.embeddingJob ||
     meta?.embeddingCheckpoint ||

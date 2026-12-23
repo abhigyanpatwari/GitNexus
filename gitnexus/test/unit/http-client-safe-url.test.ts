@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 
 import {
   admitEmbeddingBatch,
-  formatAdmissionErrorMessage,
   safeUrl,
   waitForAbortable,
 } from '../../src/core/embeddings/http-client.js';
@@ -33,58 +32,12 @@ describe('safeUrl', () => {
   });
 });
 
-describe('formatAdmissionErrorMessage', () => {
-  it('returns error.message for Error instances', () => {
-    const err = new Error('test error');
-    expect(formatAdmissionErrorMessage(err)).toBe('test error');
-  });
-
-  it('returns string as-is', () => {
-    expect(formatAdmissionErrorMessage('direct string')).toBe('direct string');
-  });
-
-  it('falls back to String() for circular objects without throwing', () => {
-    const obj: Record<string, unknown> = {};
-    obj.self = obj; // circular reference
-    const result = formatAdmissionErrorMessage(obj);
-    expect(typeof result).toBe('string');
-  });
-
-  it('falls back to String() for BigInt values', () => {
-    const bigintVal = BigInt(42);
-    const result = formatAdmissionErrorMessage(bigintVal);
-    expect(typeof result).toBe('string');
-    expect(result).toBe('42');
-  });
-
-  it('falls back to String() for plain objects', () => {
-    const result = formatAdmissionErrorMessage({ a: 1, b: 2 });
-    expect(typeof result).toBe('string');
-    expect(result).toBe('{"a":1,"b":2}');
-  });
-
-  it('handles undefined (JSON.stringify returns undefined)', () => {
-    expect(formatAdmissionErrorMessage(undefined)).toBe('undefined');
-  });
-
-  it('handles a function (JSON.stringify returns undefined)', () => {
-    const fn = function namedFn() {
-      return 1;
-    };
-    expect(formatAdmissionErrorMessage(fn)).toBe(fn.toString());
-  });
-
-  it('handles a symbol (JSON.stringify returns undefined)', () => {
-    expect(formatAdmissionErrorMessage(Symbol('desc'))).toBe('Symbol(desc)');
-  });
-});
-
 describe('admitEmbeddingBatch', () => {
   it('resolves when the check passes', async () => {
     await expect(admitEmbeddingBatch(async () => {})).resolves.toBeUndefined();
   });
 
-  it('wraps thrown errors as an AbortError DOMException with formatted message', async () => {
+  it('wraps thrown errors as an AbortError DOMException with its message', async () => {
     const err = await admitEmbeddingBatch(async () => {
       throw new Error('ownership lost');
     }).catch((e: unknown) => e);
@@ -92,16 +45,6 @@ describe('admitEmbeddingBatch', () => {
     expect(err).toBeInstanceOf(DOMException);
     expect((err as DOMException).name).toBe('AbortError');
     expect((err as DOMException).message).toBe('ownership lost');
-  });
-
-  it('formats non-Error thrown values in the wrapped AbortError', async () => {
-    const err = await admitEmbeddingBatch(async () => {
-      throw { reason: 'denied' };
-    }).catch((e: unknown) => e);
-
-    expect(err).toBeInstanceOf(DOMException);
-    expect((err as DOMException).name).toBe('AbortError');
-    expect((err as DOMException).message).toBe('{"reason":"denied"}');
   });
 });
 

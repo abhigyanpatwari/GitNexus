@@ -5241,10 +5241,7 @@ export class LocalBackend {
       );
       if (selection.kind === 'unavailable') {
         if (degraded && selection.reason === 'embedding-pending') {
-          const failure =
-            metadata?.embeddingDeferred && metadata
-              ? await deferredFailure(metadataDirectory, metadata)
-              : undefined;
+          const failure = await deferredFailure(metadataDirectory, metadata);
           if (failure) {
             degraded.reason = `${failure} Graph and keyword search remain available.`;
           } else if (metadata?.embeddingDeferred) {
