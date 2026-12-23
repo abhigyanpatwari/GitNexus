@@ -126,34 +126,48 @@ describe('compact status', () => {
     expect(resolveRegistryEntry).toHaveBeenCalledWith([], 'example');
     expect(getGitRoot).not.toHaveBeenCalled();
     expect(JSON.parse(output())).toMatchObject({
-      repository: '/registered', commitStatus: 'unknown', fts: 'unknown', vectorSearch: 'unknown',
+      repository: '/registered',
+      commitStatus: 'unknown',
+      fts: 'unknown',
+      vectorSearch: 'unknown',
     });
   });
 
   it('prefers a pinned branch over a stale workspace index', async () => {
     const { statusCliCommand } = await import('../../src/cli/compact-status.js');
     vi.mocked(loadMeta).mockResolvedValueOnce({
-      ...repoWithCoverage.meta, branch: 'other', lastCommit: 'older',
+      ...repoWithCoverage.meta,
+      branch: 'other',
+      lastCommit: 'older',
     });
     await statusCliCommand({ compact: true });
     expect(loadMeta).toHaveBeenCalledTimes(2);
-    expect(JSON.parse(output())).toMatchObject({ indexedCommit: 'headsha0', commitStatus: 'matches-HEAD' });
+    expect(JSON.parse(output())).toMatchObject({
+      indexedCommit: 'headsha0',
+      commitStatus: 'matches-HEAD',
+    });
   });
 
-  it.each(['not-indexed', 'registry unavailable'])('reports %s and a recovery command', async (error) => {
-    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
-    const { readRegistryStrict } = await import('../../src/storage/repo-manager.js');
-    if (error === 'not-indexed') vi.mocked(loadMeta).mockResolvedValueOnce(null);
-    else vi.mocked(readRegistryStrict).mockRejectedValueOnce(new Error(error));
-    const previous = process.exitCode;
-    try {
-      await statusCliCommand({ compact: true, repo: 'example' });
-      expect(JSON.parse(output())).toMatchObject({ error, hint: expect.stringContaining('--repo example') });
-      expect(process.exitCode).toBe(1);
-    } finally {
-      process.exitCode = previous;
-    }
-  });
+  it.each(['not-indexed', 'registry unavailable'])(
+    'reports %s and a recovery command',
+    async (error) => {
+      const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+      const { readRegistryStrict } = await import('../../src/storage/repo-manager.js');
+      if (error === 'not-indexed') vi.mocked(loadMeta).mockResolvedValueOnce(null);
+      else vi.mocked(readRegistryStrict).mockRejectedValueOnce(new Error(error));
+      const previous = process.exitCode;
+      try {
+        await statusCliCommand({ compact: true, repo: 'example' });
+        expect(JSON.parse(output())).toMatchObject({
+          error,
+          hint: expect.stringContaining('--repo example'),
+        });
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = previous;
+      }
+    },
+  );
 
   it.each([
     ['headsha0', 'matches-HEAD'],
