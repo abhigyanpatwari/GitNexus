@@ -50,7 +50,7 @@
     "react-syntax-highlighter": "^16.1.2",
     "react-zoom-pan-pinch": "^4.2.0",
     "remark-gfm": "^4.0.1",
-    "sigma": "^4.0.6",
+    "sigma": "^4.1.1",
     "tailwindcss": "^4.3.5",
     "uuid": "^14.0.3",
     "zod": "^4.6.7"
