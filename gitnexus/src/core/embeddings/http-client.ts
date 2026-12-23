@@ -54,7 +54,7 @@ export interface EmbeddingRequestOptions {
 
 class EmbeddingAdmissionError extends DOMException {
   constructor(error: unknown) {
-    super(error instanceof Error ? error.message : String(error), 'AbortError');
+    super(error instanceof Error ? error.message : 'Embedding admission failed', 'AbortError');
   }
 }
 

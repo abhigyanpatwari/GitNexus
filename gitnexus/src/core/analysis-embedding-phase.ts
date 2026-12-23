@@ -237,9 +237,7 @@ export async function runAnalysisEmbeddingPhase(
           expectedGeneration: options.expectedGeneration,
           nodeLimit: 0,
         }),
-      signal,
-      'retain',
-      options.sourceRoot,
+      { signal, slotLock: 'retain', sourceRoot: options.sourceRoot },
     );
   }
   const { isHttpMode } = await import('./embeddings/http-client.js');

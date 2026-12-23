@@ -2446,7 +2446,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
                     // after the private vectors have been sealed and adopted.
                     callbacks: { ...phaseOptions.callbacks, onGraphPublished: undefined },
                   }),
-                embedController.signal,
+                { signal: embedController.signal },
               );
             } else {
               await runAnalysisEmbeddingPhase({

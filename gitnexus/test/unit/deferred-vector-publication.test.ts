@@ -657,8 +657,7 @@ describe('deferred-vector-publication helpers', () => {
       graphPath,
       fakeLock,
       async () => completed,
-      undefined,
-      'retain',
+      { slotLock: 'retain' },
     );
 
     expect(result.embeddingDeferred).toBeUndefined();

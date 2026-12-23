@@ -222,11 +222,14 @@ export async function syncDeferredVectors(
     graph: string,
     beforeProviderBatch: () => Promise<void>,
   ) => Promise<RepoMeta>,
-  signal?: AbortSignal,
-  // A synchronous analyze still owns registry and parse-cache finalization.
-  slotLock: 'release' | 'retain' = 'release',
-  sourceRoot?: string,
+  options: {
+    signal?: AbortSignal;
+    /** A synchronous analyze still owns registry and parse-cache finalization. */
+    slotLock?: 'release' | 'retain';
+    sourceRoot?: string;
+  } = {},
 ): Promise<RepoMeta> {
+  const { signal, slotLock = 'release', sourceRoot } = options;
   const generation = meta.graphGeneration?.id;
   if (!generation) throw new Error('Deferred embeddings require a published graph');
   const identity = deferredIdentity(meta);

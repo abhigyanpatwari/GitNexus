@@ -75,13 +75,32 @@ it('keeps mismatched receipts during GC and preflights every snapshot before an 
   await expect(fs.stat(path.join(snapshot, 'source'))).resolves.toBeDefined();
 });
 
-it('releases the snapshot lease and preserves the receipt if ordinary removal fails', async () => {
+it.each([false, true])(
+  'keeps a busy snapshot whole and releases its lease (drop=%s)',
+  async (drop) => {
+    const before = (await fs.readdir(snapshot)).sort();
+    vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('busy payload'));
+    await expect(reclaimDeferredSnapshots(slot, undefined, drop)).rejects.toThrow('busy payload');
+    expect(await hasActiveDeferredWorker(slot)).toBe(false);
+    expect((await fs.readdir(snapshot)).sort()).toEqual(before);
+    expect(before).toEqual(expect.arrayContaining(['snapshot.json', 'source']));
+    await reclaimDeferredSnapshots(slot, undefined, drop);
+    await expect(fs.stat(snapshot)).rejects.toMatchObject({ code: 'ENOENT' });
+  },
+);
+
+it('leaves files it cannot delete to the orphan cleanup', async () => {
   vi.spyOn(fs, 'rm').mockRejectedValueOnce(new Error('busy payload'));
-  await expect(reclaimDeferredSnapshots(slot, undefined)).rejects.toThrow('busy payload');
-  expect(await hasActiveDeferredWorker(slot)).toBe(false);
-  expect(await readEmbeddingJobRecord(snapshot, 'snapshot.json')).toMatchObject({ generation });
-  await reclaimDeferredSnapshots(slot, undefined);
+  await reclaimDeferredSnapshots(slot, undefined, true);
   await expect(fs.stat(snapshot)).rejects.toMatchObject({ code: 'ENOENT' });
+  const [leftover, ...others] = await fs.readdir(slot);
+  expect(leftover).toMatch(/^\.tmp-embedding-snapshot\./);
+  expect(others).toEqual([]);
+
+  const old = new Date(Date.now() - 7 * 60 * 60 * 1000);
+  await fs.utimes(path.join(slot, leftover), old, old);
+  await cleanupOrphanTmpSnapshots(slot);
+  expect(await fs.readdir(slot)).toEqual([]);
 });
 
 it('keeps the pending snapshot when another job has no ownership receipt', async () => {

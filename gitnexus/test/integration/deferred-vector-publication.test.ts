@@ -238,7 +238,7 @@ it('preserves falsy compute rejections while the deferred graph remains publishe
               controller.abort();
               throw cancelled;
             },
-            controller.signal,
+            { signal: controller.signal },
           ),
         ).rejects.toBe(cancelled);
         expect(

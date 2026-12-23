@@ -363,7 +363,8 @@ const seedFromLocalIndex = async (
       );
     // Legacy checkpoints can mark partial vectors or reference a separate recovery
     // graph. Neither can be certified by copying only the current graph to a sibling.
-    // A node-limit skip is intentional (not owed), so it does not block seeding.
+    // Deferred embeddings are still owed to this checkout, so they block seeding too.
+    // A node-limit skip (`embeddingSkipped`) owes nothing and does not.
     if (locked.embeddingCheckpoint || locked.embeddingDeferred) return false;
     await fs.mkdir(slot, { recursive: true });
     meta = await retainSharedMetadata(source, slot, locked, true);
@@ -547,7 +548,7 @@ export const publishSharedGraph = async (
     builtClean &&
     // Embeddings still owed stay with this checkout, which finishes them; a
     // commit graph never changes, so a shared copy would stay short for good.
-    // A node-limit skip is intentional (not owed), so it does not block sharing.
+    // A node-limit skip (`embeddingSkipped`) owes nothing, so it does not block sharing.
     !meta.embeddingCheckpoint &&
     !meta.embeddingDeferred &&
     // A migration receipt owns historical vectors in this private slot. Do

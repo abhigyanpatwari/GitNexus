@@ -265,21 +265,20 @@ export async function cleanupOrphanTmpSnapshots(slot: string): Promise<void> {
   }
 }
 
+/** Rename before deleting, so a snapshot is either whole or gone. On Windows a
+ * busy file fails the rename and the pending work stays resumable. Files that
+ * cannot be deleted afterwards keep a staging name for the orphan cleanup. */
 async function removeDeferredSnapshotDir(snapshot: string): Promise<void> {
-  await fs.rm(path.join(snapshot, 'source'), { recursive: true, force: true });
-  let entries: string[] = [];
+  const removed = path.join(path.dirname(snapshot), TMP_PREFIX + randomUUID());
+  await fs.rename(snapshot, removed);
   try {
-    entries = await fs.readdir(snapshot);
+    await fs.rm(removed, { recursive: true, force: true });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw error;
+    logger.warn(
+      { err: error },
+      'Could not delete a removed embedding snapshot; cleanup will retry',
+    );
   }
-  for (const entry of entries) {
-    if (entry === 'snapshot.json') continue;
-    await fs.rm(path.join(snapshot, entry), { recursive: true, force: true });
-  }
-  await fs.rm(path.join(snapshot, 'snapshot.json'), { force: true });
-  await fs.rm(snapshot, { recursive: true, force: true });
 }
 
 async function verifySnapshotOwner(snapshot: string, id: string, requireAll: boolean) {
