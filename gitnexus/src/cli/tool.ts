@@ -20,6 +20,8 @@ import { writeSync } from 'node:fs';
 import { LocalBackend, VALID_NODE_LABELS } from '../mcp/local/local-backend.js';
 import { cliError, cliErrorKey, cliWarnKey } from './cli-message.js';
 import { formatDetectChangesResult } from './detect-changes-format.js';
+import { formatCompactQuery } from './compact-query.js';
+import { t } from './i18n/index.js';
 import { IntegerOptionError, parseIntegerOption } from './int-option.js';
 import {
   ImpactBudgetExceededError,
@@ -187,6 +189,7 @@ export async function queryCommand(
     goal?: string;
     limit?: string;
     content?: boolean;
+    compact?: boolean;
   },
 ): Promise<void> {
   const resolvedQuery = queryText?.trim() || options?.query?.trim();
@@ -195,19 +198,55 @@ export async function queryCommand(
     process.exit(1);
   }
 
+  if (options?.compact && options.content) {
+    output({ error: t('tool.query.contentConflict') });
+    return;
+  }
+  const compact = options?.compact && !options.repo?.startsWith('@');
+  let fileLimit = 5;
+  if (compact && options.limit !== undefined) {
+    try {
+      fileLimit = parseIntegerOption(options.limit, '--limit', { minimum: 1, maximum: 20 });
+    } catch (error) {
+      if (!(error instanceof IntegerOptionError)) throw error;
+      output({ error: t('tool.query.limit') });
+      return;
+    }
+  }
+
   const backend = await getBackend();
   try {
+    // Bind the displayed paths and the query to the same checkout, including
+    // when cwd selects one of several registered repositories.
+    let root: string | undefined;
+    if (compact) {
+      try {
+        const selected = await backend.selectToolRepository(options.repo, options.branch, {
+          allowCwdDefault: true,
+        });
+        root = selected.repoPath;
+      } catch (error) {
+        output({
+          error: (error instanceof Error ? error.message : String(error)) || 'query failed',
+        });
+        return;
+      }
+    }
     const result = await callToolOrError(backend, 'query', {
       // #2175: canonical param is search_query; the backend still accepts legacy "query".
       search_query: resolvedQuery,
       task_context: options?.context,
       goal: options?.goal,
-      limit: parseLimit(options?.limit),
+      limit: compact ? undefined : parseLimit(options?.limit),
       include_content: options?.content ?? false,
-      repo: options?.repo,
+      repo: root ?? options?.repo,
       branch: options?.branch,
     });
-    output(result);
+    if (root && !result.error) {
+      output(result, (data) => formatCompactQuery(data, root, fileLimit));
+    } else {
+      output(result);
+    }
   } finally {
     // A local embedding query may start the sidecar. Direct CLI commands are
     // one-shot, so leaving the backend connected keeps that child (and Node's

@@ -116,6 +116,10 @@ export const zhCN = {
   'remove.failed': '移除 {{name}} 失败：{{message}}',
   'tool.noIndexed': 'GitNexus：未找到已索引仓库。请运行：gitnexus analyze',
   'tool.usage.query': '用法：gitnexus query [搜索词]  或  gitnexus query --query <文本>',
+  'tool.query.empty': '未找到文件位置。',
+  'tool.query.partial': '结果不完整',
+  'tool.query.contentConflict': '--compact 和 --content 不能同时使用。',
+  'tool.query.limit': '使用 --compact 时，--limit 必须是 1 到 20 之间的整数。',
   'tool.usage.context': '用法：gitnexus context <符号名> [--uid <uid>] [--file <路径>]',
   'tool.usage.impact':
     '用法：gitnexus impact <符号名> [--uid <uid>] [--file <路径>] [--kind <类型>] [--direction upstream|downstream]',
@@ -363,6 +367,8 @@ export const zhCN = {
   'help.option.query.context': '用于提升排序质量的任务上下文',
   'help.option.query.goal': '你想查找的目标',
   'help.option.query.limit': '最多返回的流程数（默认：5）',
+  'help.option.query.compact':
+    '每个文件显示一个位置（默认 5 个文件，--limit 范围为 1–20）。省略此选项可查看完整 JSON。不能与 --content 同时使用。',
   'help.option.content': '包含完整符号源码',
   'help.option.repo.target': '目标仓库',
   'help.option.branch': '将查询限定到指定分支的索引（多分支仓库）',
