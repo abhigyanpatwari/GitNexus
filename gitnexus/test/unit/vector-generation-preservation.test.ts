@@ -422,4 +422,35 @@ describe('deferredFailure', () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('uses PowerShell quoting on win32 when values contain percent expansion', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-dfail-'));
+    const original = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      const generation = 'a'.repeat(32);
+      const identity = 'b'.repeat(64);
+      const snapshot = path.join(dir, `embedding-snapshot.${generation}`);
+      await fs.mkdir(snapshot, { recursive: true });
+      const { writeEmbeddingJobRecord } = await import('../../src/storage/embedding-job.js');
+      await writeEmbeddingJobRecord(snapshot, 'attempt.json', {
+        version: 1,
+        graphGeneration: generation,
+        vectorIdentity: identity,
+        state: 'failed',
+      });
+      const msg = await deferredFailure(dir, {
+        repoPath: 'C:\\%TEMP%\\repo',
+        branch: 'main',
+        embeddingDeferred: true,
+        graphGeneration: { id: generation },
+        deferredVectorIdentity: identity,
+      } as any);
+      expect(msg).toContain('Deferred embedding attempt failed. Run (PowerShell):');
+      expect(msg).toContain("embeddings sync 'C:\\%TEMP%\\repo' --branch 'main'");
+    } finally {
+      Object.defineProperty(process, 'platform', { value: original, configurable: true });
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

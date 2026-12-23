@@ -135,18 +135,23 @@ export async function reclaimAnalysisArtifacts(
       }
     }
     // Validate all slot-local receipts before removing even the first snapshot.
-    // A rejected drop must leave the pending generation resumable.
+    // A rejected drop must leave the pending generation resumable, so drop-mode
+    // deletion is deferred until after other removable artifacts succeed.
+    let reclaimDeferred: (() => Promise<void>) | undefined;
     if (entries.some((entry) => entry.name.startsWith('embedding-snapshot.'))) {
-      const { reclaimDeferredSnapshots } = await import('./deferred-embedding-snapshot.js');
+      const { validateDeferredSnapshots, reclaimDeferredSnapshots } =
+        await import('./deferred-embedding-snapshot.js');
       const pending =
         metadata.embeddingDeferred ||
         (metadata.embeddingSkipped && metadata.deferredVectorIdentity);
-      await reclaimDeferredSnapshots(
-        root,
-        pending && !dropEmbeddings ? metadata.graphGeneration?.id : undefined,
-        dropEmbeddings,
-        metadata.deferredVectorIdentity,
-      );
+      const keep = pending && !dropEmbeddings ? metadata.graphGeneration?.id : undefined;
+      if (dropEmbeddings) {
+        await validateDeferredSnapshots(root, keep, true, metadata.deferredVectorIdentity);
+        reclaimDeferred = () =>
+          reclaimDeferredSnapshots(root, keep, true, metadata.deferredVectorIdentity);
+      } else {
+        await reclaimDeferredSnapshots(root, keep, false, metadata.deferredVectorIdentity);
+      }
     }
     const remove = async (file: string, recursive = false): Promise<boolean> => {
       try {
@@ -200,6 +205,7 @@ export async function reclaimAnalysisArtifacts(
       }
       if (jobEntries.includes('spaces')) await fs.rmdir(path.join(embeddingRoot, 'spaces'));
     }
+    if (reclaimDeferred) await reclaimDeferred();
   } catch (error) {
     if (dropEmbeddings) throw error;
     warn(

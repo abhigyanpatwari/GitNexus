@@ -327,6 +327,18 @@ export async function* previousDeferredSnapshots(
   }
 }
 
+export async function validateDeferredSnapshots(
+  slot: string,
+  keep: string | undefined,
+  requireAll = false,
+  vectorIdentity?: string,
+) {
+  for await (const _entry of previousDeferredSnapshots(slot, keep, vectorIdentity, requireAll)) {
+    // Validation only: previousDeferredSnapshots/lockedSnapshots perform
+    // ownership and lock checks. Deletion is deferred by the caller.
+  }
+}
+
 export async function reclaimDeferredSnapshots(
   slot: string,
   keep: string | undefined,
