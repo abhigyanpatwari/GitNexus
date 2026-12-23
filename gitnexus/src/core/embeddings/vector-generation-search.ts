@@ -165,12 +165,15 @@ export async function searchVectorGeneration(
       })
       .slice(0, limit);
   } catch (error) {
-    if (
-      deferred &&
-      isMissingFilesystemError(error) &&
-      !(await vectorReadIsCurrent(snapshot.metadataDirectory, deferred))
-    )
+    if (deferred && isMissingFilesystemError(error)) {
+      if (await vectorReadIsCurrent(snapshot.metadataDirectory, deferred)) {
+        logger.warn(
+          { err: error },
+          'Deferred vector artifact missing while metadata is still current; treating as unavailable',
+        );
+      }
       return [];
+    }
     throw error;
   } finally {
     release();

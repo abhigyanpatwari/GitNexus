@@ -448,6 +448,11 @@ const removeValidatedSlotDir = async (
     const lastSlot = await classifySlotRoot(dir, lastGate.realBranches);
     if (lastSlot.kind === 'missing') return null;
     if (lastSlot.kind === 'dir') {
+      const { hasActiveDeferredWorker } = await import('./deferred-embedding-snapshot.js');
+      const { activeDeferredReaders } = await import('./deferred-vector-readers.js');
+      if ((await hasActiveDeferredWorker(dir)) || (await activeDeferredReaders(dir)).length) {
+        throw new Error('Deferred embedding snapshot is in use; retry branch cleanup later');
+      }
       await unlinkEscapingDescendants(dir, lastSlot.realSlot);
       const preRmGate = await gateContainedBranches(storagePath, dir);
       if (preRmGate.kind === 'gone') return null;
