@@ -37,6 +37,13 @@ describe('compact query pointers', () => {
     expect(formatCompactQuery(fixture, root, 20, root)).toContain('sixth.ts');
   });
 
+  it('localizes partial and empty previews in Simplified Chinese', () => {
+    vi.stubEnv('GITNEXUS_LANG', 'zh-CN');
+    expect(formatCompactQuery({ partial: true }, root, 5, root)).toBe(
+      '结果不完整\n未找到文件位置。',
+    );
+  });
+
   it('collects no files at a zero cap even when called directly', () => {
     expect(formatCompactQuery(fixture, root, 0, root)).toBe('No file pointers found.');
   });

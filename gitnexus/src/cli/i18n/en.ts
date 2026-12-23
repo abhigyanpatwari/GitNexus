@@ -1,3 +1,5 @@
+import { compactQueryEn } from './compact-query.js';
+
 export const en = {
   'common.notIndexed': 'No indexed repositories found.',
   'common.runAnalyze': 'Run `gitnexus analyze` in a git repo to index it.',
@@ -125,10 +127,7 @@ export const en = {
   'remove.failed': 'Failed to remove {{name}}: {{message}}',
   'tool.noIndexed': 'GitNexus: No indexed repositories found. Run: gitnexus analyze',
   'tool.usage.query': 'Usage: gitnexus query [search_query]  or  gitnexus query --query <text>',
-  'tool.query.empty': 'No file pointers found.',
-  'tool.query.partial': 'Partial results',
-  'tool.query.contentConflict': 'Use --compact or --content separately.',
-  'tool.query.limit': 'With --compact, --limit must be an integer from 1 to 20.',
+  ...compactQueryEn,
   'tool.usage.context': 'Usage: gitnexus context <symbol_name> [--uid <uid>] [--file <path>]',
   'tool.usage.impact':
     'Usage: gitnexus impact <symbol_name> [--uid <uid>] [--file <path>] [--kind <kind>] [--direction upstream|downstream]',
@@ -407,8 +406,6 @@ export const en = {
   'help.option.query.context': 'Task context to improve ranking',
   'help.option.query.goal': 'What you want to find',
   'help.option.query.limit': 'Max processes to return (default: 5)',
-  'help.option.query.compact':
-    'Show one pointer per file (default 5, --limit 1–20). Omit for full JSON. Groups keep full JSON. Incompatible with --content.',
   'help.option.content': 'Include full symbol source code',
   'help.option.repo.target': 'Target repository',
   'help.option.branch': 'Scope to a specific branch index (multi-branch repos)',
