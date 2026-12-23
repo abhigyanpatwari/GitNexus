@@ -1,5 +1,13 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -94,8 +102,8 @@ it('reads settled inputs once and again after one of them changes', () => {
     vi.mocked(readFileSync).mockClear();
     return count;
   };
-  // The files are new, so only a later clock makes their timestamps conclusive.
-  const clock = vi.spyOn(Date, 'now');
+  // Fixed to the time of the writes: only the later clock makes their timestamps conclusive.
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Math.trunc(statSync(bundle).mtimeMs));
   try {
     readCount();
     expect(resolveParseWorkerUrl(entry.href)).toEqual(bundle);
@@ -113,6 +121,48 @@ it('reads settled inputs once and again after one of them changes', () => {
     writeFileSync(helper, 'changed helper');
     expect(resolveParseWorkerUrl(entry.href)).toEqual(adjacent);
     expect(readCount()).toBeGreaterThan(0);
+  } finally {
+    clock.mockRestore();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('does not remember an input that was replaced after its bytes were read', () => {
+  const { root, entry, adjacent, bundle, helper } = bundleFixture();
+  const replacement = `${helper}.next`;
+  writeFileSync(replacement, 'other');
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+  const read = vi.mocked(readFileSync).getMockImplementation()!;
+  const swaps = [() => renameSync(replacement, helper)];
+  vi.mocked(readFileSync).mockImplementation(((file, options) => {
+    const bytes = read(file, options);
+    swaps.splice(0, Number(String(file) === helper)).forEach((swap) => swap());
+    return bytes;
+  }) as typeof readFileSync);
+  try {
+    resolveParseWorkerUrl(entry.href);
+    expect(swaps).toEqual([]);
+    expect(resolveParseWorkerUrl(entry.href)).toEqual(adjacent);
+    writeFileSync(helper, 'first');
+    expect(resolveParseWorkerUrl(entry.href)).toEqual(bundle);
+  } finally {
+    vi.mocked(readFileSync).mockImplementation(read);
+    clock.mockRestore();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('checks a new receipt when an input of the remembered one is gone', () => {
+  const { root, entry, bundle, helper, code } = bundleFixture();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+  try {
+    expect(resolveParseWorkerUrl(entry.href)).toEqual(bundle);
+    const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+    const inputs = { 'core/ingestion/workers/parse-worker.js': hash('entry') };
+    const receipt = JSON.stringify({ bundle: hash(code), inputs });
+    writeFileSync(bundle, `${code}// gitnexus-worker-receipt ${receipt}\n`);
+    rmSync(helper);
+    expect(resolveParseWorkerUrl(entry.href)).toEqual(bundle);
   } finally {
     clock.mockRestore();
     rmSync(root, { recursive: true, force: true });

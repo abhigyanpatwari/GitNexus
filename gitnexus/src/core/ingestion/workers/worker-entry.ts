@@ -1,40 +1,36 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { settledFileState } from '../../../lib/settled-file-state.js';
 
 const receiptPrefix = Buffer.from('// gitnexus-worker-receipt ');
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 
-// One analysis selects its worker several times. After a full check, compare file
-// states instead of reading every input again.
-const verified = new Map<string, { inputs: readonly string[]; states: string }>();
-// A write inside one filesystem timestamp tick can keep the old state.
-const SETTLED_MS = 2_000;
+// One analysis selects its worker several times. After a full check, compare the file
+// states from that check instead of reading every input again.
+type FileStates = ReadonlyMap<string, string | undefined>;
+const verified = new Map<string, FileStates>();
 
-/** The state of each file, or undefined if one can have changed since the check started. */
-function settledStates(files: readonly string[], started: number): string | undefined {
-  const newest = BigInt(started - SETTLED_MS) * 1_000_000n;
-  const states: string[] = [];
-  for (const file of files) {
-    const { dev, ino, size, mtimeNs, ctimeNs } = statSync(file, { bigint: true });
-    if (mtimeNs > newest || ctimeNs > newest) return undefined;
-    states.push(`${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`);
-  }
-  return states.join('\n');
-}
+const unchanged = (states: FileStates, now: number): boolean =>
+  [...states].every(
+    ([file, state]) => state !== undefined && settledFileState(file, now) === state,
+  );
 
 function currentBundle(bundle: URL): boolean {
   if (!existsSync(bundle)) return false;
   const bundlePath = fileURLToPath(bundle);
   const started = Date.now();
+  const known = verified.get(bundlePath);
+  if (known && unchanged(known, started)) return true;
+  verified.delete(bundlePath);
+  const states = new Map<string, string | undefined>();
+  const read = (file: string): Buffer => {
+    states.set(file, settledFileState(file, started));
+    return readFileSync(file);
+  };
   try {
-    const known = verified.get(bundlePath);
-    if (known) {
-      if (settledStates(known.inputs, started) === known.states) return true;
-      verified.delete(bundlePath);
-    }
-    const contents = readFileSync(bundle);
+    const contents = read(bundlePath);
     const marker = contents.lastIndexOf(receiptPrefix);
     if (marker < 1 || contents[marker - 1] !== 10) return false;
     const receipt = JSON.parse(contents.subarray(marker + receiptPrefix.length).toString('utf8'));
@@ -45,16 +41,10 @@ function currentBundle(bundle: URL): boolean {
     const current = Object.entries(receipt.inputs).every(([name, hash]) => {
       if (name.includes('\\') || path.isAbsolute(name)) return false;
       if (name.split('/').some((part) => !part || part === '.' || part === '..')) return false;
-      return digest(readFileSync(path.join(dist, name))) === hash;
+      return digest(read(path.join(dist, name))) === hash;
     });
-    if (!current) return false;
-    const inputs = [
-      bundlePath,
-      ...Object.keys(receipt.inputs).map((name) => path.join(dist, name)),
-    ];
-    const states = settledStates(inputs, started);
-    if (states !== undefined) verified.set(bundlePath, { inputs, states });
-    return true;
+    if (current && unchanged(states, started)) verified.set(bundlePath, states);
+    return current;
   } catch {
     // Partial installs, missing inputs and old bundles use the adjacent compiled graph.
     return false;
