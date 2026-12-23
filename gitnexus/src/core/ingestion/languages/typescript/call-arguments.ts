@@ -184,12 +184,15 @@ function indexReferenceCalls(
         (site.callForm === 'free' && families.functionNames.has(site.name))),
   );
   const calls = needsCallLookup ? new Map<string, ReferenceSite>() : undefined;
+  // Few calls have evidence. A map lookup reuses the hash that `calls` needs;
+  // an object lookup has to intern each new range key first.
+  const evidenceByRange = new Map(calls && argumentFacts ? Object.entries(argumentFacts) : []);
   for (const site of sites) {
     if (site.kind !== 'call') continue;
     if (calls) {
       const key = callRangeKey(site.atRange);
       calls.set(key, site);
-      const evidence = argumentFacts?.[key];
+      const evidence = evidenceByRange.get(key);
       if (evidence) evidenceByCall.set(site, evidence);
     }
     argumentsByCall.delete(site);
