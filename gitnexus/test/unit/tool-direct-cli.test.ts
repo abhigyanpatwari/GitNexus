@@ -317,6 +317,73 @@ describe('direct CLI tool commands', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  it('previews each context group independently and preserves process positions', async () => {
+    const { contextCommand } = await import('../../src/cli/tool.js');
+    const symbol = { name: 'flush', filePath: 'frame.ts', startLine: 2, uid: 'method' };
+    const refs = ['a', 'b', 'c', 'd'].map((name) => ({ name, filePath: 'calls.ts', uid: name }));
+    const payload = {
+      status: 'found',
+      symbol,
+      incoming: { calls: refs, uses: [refs[0]] },
+      outgoing: { accesses: refs },
+      typed_properties: refs.map((ref) => ({ ...ref, declaredType: 'Frame' })),
+      processes: refs.map(({ name }) => ({ name, step_index: 2, step_count: 5 })),
+      staleness: { status: 'behind', hint: 'refresh' },
+    };
+    callToolMock.mockResolvedValue(payload);
+    await contextCommand('Frame.flush', {
+      compact: true,
+      repo: 'example',
+      branch: 'dev',
+      file: 'frame.ts',
+    });
+    expect(callToolMock).toHaveBeenCalledWith(
+      'context',
+      expect.objectContaining({
+        allow_qualified_method: true,
+        repo: 'example',
+        branch: 'dev',
+        file_path: 'frame.ts',
+      }),
+    );
+    const preview = JSON.parse(writeSyncMock.mock.calls[0][1]);
+    expect(preview.symbol).toEqual(symbol);
+    expect(preview.incoming.calls.items).toHaveLength(3);
+    expect(preview.incoming.calls.omitted).toBe(1);
+    expect(preview.incoming.uses.omitted).toBe(0);
+    expect(preview.outgoing.accesses.omitted).toBe(1);
+    expect(preview.typed_properties.items[0].declaredType).toBe('Frame');
+    expect(preview.processes.items[0]).toEqual(payload.processes[0]);
+    expect(preview.staleness).toEqual(payload.staleness);
+    await contextCommand('Frame.flush', { compact: true, uid: 'method', limit: '1' });
+    expect(callToolMock.mock.calls[1][1]).not.toHaveProperty('allow_qualified_method');
+    expect(JSON.parse(writeSyncMock.mock.calls[1][1]).processes.omitted).toBe(3);
+    await contextCommand('Frame.flush', { file: 'frame.ts' });
+    expect(JSON.parse(writeSyncMock.mock.calls[2][1])).toEqual(payload);
+  });
+
+  it('handles zero relationships and preserves ambiguity and failure payloads', async () => {
+    const { contextCommand } = await import('../../src/cli/tool.js');
+    const empty = {
+      status: 'found',
+      symbol: { name: 'A' },
+      incoming: {},
+      outgoing: {},
+      processes: [],
+    };
+    const ambiguous = { status: 'ambiguous', candidates: [{ uid: 'a' }, { uid: 'b' }] };
+    const failure = { error: 'failed', recoverySuggestion: 'retry' };
+    callToolMock
+      .mockResolvedValueOnce(empty)
+      .mockResolvedValueOnce(ambiguous)
+      .mockResolvedValueOnce(failure);
+    for (const name of ['A', 'B', 'C']) await contextCommand(name, { compact: true });
+    expect(JSON.parse(writeSyncMock.mock.calls[0][1]).processes).toEqual({ items: [], omitted: 0 });
+    expect(JSON.parse(writeSyncMock.mock.calls[1][1])).toEqual(ambiguous);
+    expect(JSON.parse(writeSyncMock.mock.calls[2][1])).toEqual(failure);
+    expect(process.exitCode).toBe(1);
+  });
+
   it('fails closed when context returns a backend error payload', async () => {
     callToolMock.mockResolvedValue({ error: 'Symbol not found: nope' });
     const { contextCommand } = await import('../../src/cli/tool.js');

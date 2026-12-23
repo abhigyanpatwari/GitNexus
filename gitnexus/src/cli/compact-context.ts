@@ -1,0 +1,59 @@
+import { t } from './i18n/index.js';
+
+interface RelatedSymbol {
+  name: string;
+  filePath: string;
+  kind: string;
+  declaredType?: string;
+}
+
+interface ContextPreview {
+  symbol: RelatedSymbol & { uid: string; startLine?: number; endLine?: number };
+  incoming: Record<string, RelatedSymbol[]>;
+  outgoing: Record<string, RelatedSymbol[]>;
+  typed_properties?: RelatedSymbol[];
+  processes: { name: string; step_index: number; step_count: number }[];
+  epistemic?: string;
+  warning?: string;
+  partial?: boolean;
+  staleness?: { status: string; hint?: string };
+  graph_integrity?: { status: string };
+}
+
+/** Bound each relation independently so a long list of calls cannot hide other types. */
+export function formatCompactContext(result: ContextPreview, limit: number): string {
+  const group = <T, U>(entries: T[], project: (entry: T) => U) => ({
+    items: entries.slice(0, limit).map(project),
+    omitted: Math.max(0, entries.length - limit),
+  });
+  const related = ({ name, kind, filePath, declaredType }: RelatedSymbol) => ({
+    name,
+    kind,
+    filePath,
+    declaredType,
+  });
+  const relations = (buckets: Record<string, RelatedSymbol[]>) =>
+    Object.fromEntries(
+      Object.entries(buckets).map(([key, entries]) => [key, group(entries, related)]),
+    );
+  const { uid, name, kind, filePath, startLine, endLine } = result.symbol;
+  return JSON.stringify({
+    status: 'found',
+    symbol: { uid, name, kind, filePath, startLine, endLine },
+    incoming: relations(result.incoming),
+    outgoing: relations(result.outgoing),
+    typed_properties: group(result.typed_properties ?? [], related),
+    processes: group(result.processes, ({ name, step_index, step_count }) => ({
+      name,
+      step_index,
+      step_count,
+    })),
+    epistemic: result.epistemic,
+    graph_integrity:
+      result.graph_integrity?.status === 'verified' ? undefined : result.graph_integrity,
+    staleness: result.staleness?.status === 'current' ? undefined : result.staleness,
+    warning: result.warning,
+    partial: result.partial,
+    hint: t('tool.context.full'),
+  });
+}

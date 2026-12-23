@@ -114,6 +114,52 @@ afterEach(() => {
   logSpy.mockRestore();
 });
 
+describe('compact status', () => {
+  it('reports stale commits and unavailable search independently of runner identity', async () => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    vi.mocked(getCurrentCommit).mockReturnValue('different');
+    vi.mocked(loadMeta).mockResolvedValue({
+      ...repoWithCoverage.meta,
+      capabilities: {
+        graph: { provider: 'ladybugdb', status: 'available' },
+        fts: { provider: 'fts', status: 'unavailable' },
+        vectorSearch: { provider: 'exact-scan', status: 'unavailable', exactScanLimit: 0 },
+      },
+    });
+    await statusCliCommand({ compact: true });
+    expect(JSON.parse(output())).toMatchObject({
+      commitStatus: 'stale',
+      runner: 'current',
+      fts: 'unavailable',
+      vectorSearch: 'unavailable',
+    });
+  });
+
+  it('keeps --json provenance and content drift checks when both flags are passed', async () => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    vi.mocked(detectIndexContentDrift).mockResolvedValue({ kind: 'current', coveredFileCount: 1 });
+    await statusCliCommand({ json: true, compact: true });
+    expect(JSON.parse(output())).toMatchObject({
+      schemaVersion: 1,
+      index: { runnerIdentity, graphStatus: 'up-to-date' },
+    });
+  });
+
+  it('gives a registered index example and fails outside a checkout', async () => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    const { getGitRoot } = await import('../../src/storage/git.js');
+    const previous = process.exitCode;
+    try {
+      vi.mocked(getGitRoot).mockReturnValueOnce(null);
+      await statusCliCommand({ compact: true });
+      expect(JSON.parse(output()).hint).toContain('--repo example');
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previous;
+    }
+  });
+});
+
 describe('status freshness from per-file drift (#3077)', () => {
   it('checks graph content despite pending embeddings and preserves the aggregate incomplete verdict', async () => {
     vi.mocked(loadMeta).mockResolvedValue({

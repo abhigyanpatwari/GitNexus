@@ -1453,6 +1453,34 @@ const FILE_HINT_PREDICATE: Record<FileHintMatch, string> = {
   part: 'n.filePath CONTAINS $filePath',
 };
 
+/** CLI fallback only. Two distinct owner/method pairs already prove ambiguity. */
+async function uniqueOwnedMethod(repo: RepoHandle, qualified: string, filePath?: string) {
+  const parts = qualified.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return undefined;
+  const hint = filePath
+    ? repoRelativeHint(filePath, (absolutePath) => pathInsideRepo(repo.repoPath, absolutePath))
+    : undefined;
+  const rows = await executeParameterized(
+    repo.lbugPath,
+    `MATCH (owner:Class)-[r:CodeRelation]->(n:Method)
+     WHERE r.type = 'HAS_METHOD' AND owner.name = $ownerName AND n.name = $methodName
+     ${hint ? 'AND ' + FILE_HINT_PREDICATE[hint.match] : ''}
+     RETURN DISTINCT owner.id AS ownerId, n.id AS methodId
+     ORDER BY ownerId, methodId LIMIT 2`,
+    {
+      ownerName: parts[0],
+      methodName: parts[1],
+      ...(hint ? { filePath: hint.path } : {}),
+      ...(hint?.match === 'suffix' ? { fileSuffix: pathSuffixOf(hint.path) } : {}),
+    },
+  );
+  if (rows.length !== 1) return undefined;
+  assertSymbolIdentity(queryRowValue(rows[0], 'ownerId', 0));
+  const methodId = queryRowValue(rows[0], 'methodId', 1);
+  assertSymbolIdentity(methodId);
+  return methodId;
+}
+
 /** The linked worktree the process runs in, per registered repository (resolveWorktreeCwd). */
 const worktreeRoots = new Map<string, string>();
 
@@ -6157,6 +6185,7 @@ export class LocalBackend {
   private async _contextImpl(
     repo: RepoHandle,
     params: {
+      allow_qualified_method?: boolean;
       name?: string;
       uid?: string;
       file_path?: string;
@@ -6180,11 +6209,24 @@ export class LocalBackend {
       return { error: 'Either "name" or "uid" parameter is required.' };
     }
 
-    const outcome = await this.resolveSymbolCandidates(
+    let outcome = await this.resolveSymbolCandidates(
       repo,
       { uid, name, include_content: includeContent },
       { file_path, kind },
     );
+
+    // A failed query throws. Only a successful lookup with zero literal matches
+    // can opt into the second lookup, in the same selected branch and file.
+    if (outcome.kind === 'not_found' && params.allow_qualified_method && name && !uid && !kind) {
+      const methodId = await uniqueOwnedMethod(repo, name, file_path);
+      if (methodId) {
+        outcome = await this.resolveSymbolCandidates(
+          repo,
+          { uid: methodId, include_content: includeContent },
+          { file_path },
+        );
+      }
+    }
 
     if (outcome.kind === 'not_found') {
       return {

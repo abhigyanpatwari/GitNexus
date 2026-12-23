@@ -214,6 +214,56 @@ beforeEach(async () => {
   vi.spyOn(backend as any, 'computeEpistemicBoundary').mockResolvedValue({ epistemic: 'exact' });
 });
 
+describe('qualified method lookup for the CLI', () => {
+  const request = { name: 'Frame.flush', allow_qualified_method: true, file_path: 'frame.ts' };
+  const owner = { ownerId: 'Class:frame.ts:Frame', methodId: 'Method:frame.ts:Frame.flush' };
+  const method = {
+    ...TARGET,
+    id: owner.methodId,
+    name: 'flush',
+    type: 'Method',
+    filePath: 'frame.ts',
+  };
+  const ownershipCalls = () => db.executeParameterized.mock.calls.filter(([, , p]) => p?.ownerName);
+
+  it('resolves a unique ownership edge only after an empty literal lookup', async () => {
+    db.executeParameterized
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([owner])
+      .mockResolvedValueOnce([method]);
+    const result = await context(request);
+    expect(result.symbol.uid).toBe(owner.methodId);
+    expect(ownershipCalls()[0][2]).toMatchObject({
+      ownerName: 'Frame',
+      methodName: 'flush',
+      filePath: 'frame.ts',
+    });
+  });
+
+  it('does not guess between duplicate methods or owners', async () => {
+    for (const other of [
+      { ...owner, methodId: 'overload' },
+      { ownerId: 'Class:other.ts:Frame', methodId: 'other' },
+    ]) {
+      db.executeParameterized.mockResolvedValueOnce([]).mockResolvedValueOnce([owner, other]);
+      const result = await context(request);
+      expect(result.error).toContain('not found');
+      expect(result.symbol).toBeUndefined();
+    }
+  });
+
+  it('preserves literal names, explicit UIDs and database failures', async () => {
+    rows.target = [{ ...TARGET, name: request.name }];
+    expect((await context(request)).symbol.name).toBe(request.name);
+    rows.target = [];
+    expect((await context({ ...request, uid: 'missing' })).error).toContain('not found');
+    expect((await context({ name: request.name })).error).toContain('not found');
+    failedSeam = 'target';
+    await expect(context(request)).rejects.toThrow('ordinary unavailable query');
+    expect(ownershipCalls()).toHaveLength(0);
+  });
+});
+
 describe('identity corruption before target selection', () => {
   for (const corrupt of [true, false]) {
     it('distinguishes corrupt and ordinary ambiguous candidate failures: ' + corrupt, async () => {
