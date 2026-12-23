@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import type { GraphNode, GraphRelationship } from 'gitnexus-shared';
+import { settledFileState } from '../../lib/settled-file-state.js';
 import { logger } from '../logger.js';
 
 /** Counts describe ingestion checks, not final database row counts. */
@@ -78,11 +79,12 @@ export function createRelationshipIntegrityCollector(
   };
   // Every emission pass walks the files again. Keep only bounded line-size
   // metadata in node-tree-sitter's UTF-16 column units, so that later passes do
-  // not read and hash each source again. An entry has passed the path checks.
+  // not read and hash an unchanged source again. An entry has passed the path checks.
   const sourceLines = new Map<
     string,
-    { columnLengths: Uint32Array | null; originalCoordinates: boolean }
+    { state: string | undefined; columnLengths: Uint32Array | null; originalCoordinates: boolean }
   >();
+  let currentFile: string | undefined;
   let cachedLines = 0;
   const dropSourceLines = (filePath: string): void => {
     const cached = sourceLines.get(filePath);
@@ -180,6 +182,15 @@ export function createRelationshipIntegrityCollector(
     const filePath = source?.properties.filePath;
     if (!filePath || !getNode(rel.targetId)) fail('source or target node is missing');
     let sourceBuffer = sourceLines.get(filePath!);
+    // A pass that returns to a file must not trust lengths from before an edit.
+    if (sourceBuffer && filePath !== currentFile) {
+      const { state } = sourceBuffer;
+      if (state === undefined || settledFileState(path.resolve(root, filePath!)) !== state) {
+        dropSourceLines(filePath!);
+        sourceBuffer = undefined;
+      }
+    }
+    currentFile = filePath;
     const fullPath = sourceBuffer ? '' : path.resolve(root, filePath!);
     if (!sourceBuffer) {
       const relative = path.relative(root, fullPath);
@@ -199,6 +210,7 @@ export function createRelationshipIntegrityCollector(
       return;
     }
     if (!sourceBuffer) {
+      const state = settledFileState(fullPath);
       let text: string;
       try {
         text = fs.readFileSync(fullPath, 'utf8');
@@ -215,6 +227,7 @@ export function createRelationshipIntegrityCollector(
       }
       const extracted = referenceSourceText?.(filePath!, text);
       sourceBuffer = {
+        state,
         columnLengths:
           extracted === null
             ? null

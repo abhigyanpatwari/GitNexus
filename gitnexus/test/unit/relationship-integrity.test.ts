@@ -122,9 +122,9 @@ describe.each(['memory', 'streaming'] as const)('ingestion relationship integrit
     },
   );
 
-  it('reads each source once however often emission passes return to it', () => {
+  function multiFileFixture() {
     const { collector, writer, close } = fixture();
-    const files = Array.from({ length: 8 }, (_, index) => `part-${index}.ts`);
+    const files = Array.from({ length: 9 }, (_, index) => `part-${index}.ts`);
     const hash = (text: string) => createHash('sha256').update(text).digest('hex');
     const text = '\n  service.ping();\n';
     for (const filePath of files) {
@@ -140,18 +140,54 @@ describe.each(['memory', 'streaming'] as const)('ingestion relationship integrit
       writer.addRelationship({ ...edge(), id: `rel:${key}`, sourceId: from });
     };
     const reads = vi.spyOn(fs, 'readFileSync');
+    // The files are new, so only a later clock makes their timestamps conclusive.
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+    const restore = () => {
+      reads.mockRestore();
+      clock.mockRestore();
+      close();
+    };
+    return { collector, files, hash, emit, reads, clock, restore };
+  }
+
+  it('reads each source once however often emission passes return to it', () => {
+    const { collector, files, hash, emit, reads, restore } = multiFileFixture();
     try {
       for (const endCol of [9, 14, 16]) files.forEach((filePath) => emit(filePath, endCol));
       expect(reads).toHaveBeenCalledTimes(files.length);
-      expect(collector.snapshot()).toMatchObject({ checkedSites: 24, unverifiedEdges: 0 });
+      expect(collector.snapshot()).toMatchObject({ checkedSites: 27, unverifiedEdges: 0 });
       // A new parse of a file replaces the snapshot that its spans must fit.
       collector.recordSourceHash(files[0], hash('newer'));
       emit(files[0], 12);
       expect(reads).toHaveBeenCalledTimes(files.length + 1);
-      expect(collector.snapshot()).toMatchObject({ checkedSites: 24, unverifiedEdges: 1 });
+      expect(collector.snapshot()).toMatchObject({ checkedSites: 27, unverifiedEdges: 1 });
     } finally {
-      reads.mockRestore();
-      close();
+      restore();
+    }
+  });
+
+  it('does not verify a later pass against a source that changed after its first read', () => {
+    const { collector, files, emit, restore } = multiFileFixture();
+    try {
+      emit(files[0], 14);
+      fs.writeFileSync(path.join(root, files[0]), '');
+      for (const filePath of files.slice(1)) emit(filePath, 14);
+      for (const filePath of files) emit(filePath, 16);
+      expect(collector.snapshot()).toMatchObject({ checkedSites: 17, unverifiedEdges: 1 });
+    } finally {
+      restore();
+    }
+  });
+
+  it('reads a source again while its timestamps cannot prove that it is unchanged', () => {
+    const { collector, files, emit, reads, clock, restore } = multiFileFixture();
+    try {
+      clock.mockReturnValue(Math.trunc(fs.statSync(path.join(root, files[0])).mtimeMs));
+      for (const endCol of [14, 16]) files.slice(0, 2).forEach((file) => emit(file, endCol));
+      expect(reads).toHaveBeenCalledTimes(4);
+      expect(collector.snapshot()).toMatchObject({ checkedSites: 4, unverifiedEdges: 0 });
+    } finally {
+      restore();
     }
   });
 
