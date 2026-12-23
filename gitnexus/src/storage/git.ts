@@ -102,7 +102,7 @@ const listHiddenIndexPaths = (repoPath: string): string[] => {
  * Relative PATH entries are skipped. `null` means no git on PATH and callers
  * must fail closed.
  */
-const gitExecutableAbsolute = (): string | null => {
+export const gitExecutableAbsolute = (): string | null => {
   const name = process.platform === 'win32' ? 'git.exe' : 'git';
   for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
     const dir = entry.replace(/^"(.*)"$/, '$1');

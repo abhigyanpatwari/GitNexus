@@ -422,6 +422,39 @@ The list defaults to empty. Aliases match by name across the group for `get`, `p
 `patch` and `delete` calls with a string or template literal. Choose names that are specific
 to HTTP clients to avoid counting unrelated calls. Built-in client detection still applies.
 
+Socket.IO detection is opt-in. In the group's `group.yaml`, map the JavaScript or TypeScript
+server source file (group member path + repo-relative file) to its public origin:
+
+```yaml
+detect:
+  socketio: true
+socketio_servers:
+  relay/src/server.ts: https://events.example
+```
+
+Run `gitnexus group sync <name>`. Incoming events link Python, JavaScript and TypeScript client emits to
+server-side socket listeners. Outgoing events link server broadcasts to JavaScript and TypeScript
+client listeners, including registrations in React effects. Each exact match
+uses the event name, direction, server origin and namespace. Group impact uses
+the indexed file UID for each endpoint.
+
+This detector supports literal event names, a single raw Socket.IO `Server`
+per configured server file (`new Server()`, `new Server(portLiteral)` or
+`new Server(httpServer)` with a stable Node HTTP(S) `createServer` binding),
+inline connection handlers, and the default namespace or literal `server.of('/jobs')`.
+The client origin comes from a literal Python `client.connect(...)` or TypeScript
+`io('https://events.example/jobs')`. An inline options object containing recognized
+options such as `{ reconnection: true }` also preserves this match. An unknown
+options object or a spread may change the transport path and leaves the contract
+unmatched. Ambiguous origins also leave the client contract
+unmatched. JavaScript and TypeScript support named and default client imports
+and treat `emitWithAck` as a send. Room sends via `.to(...)` and
+`socket.broadcast.emit` identify possible recipients within the namespace.
+The detector cannot establish room membership or actual delivery. It skips
+`connect`, `disconnect` and catch-all `onAny` handlers, which have no specific
+application event to match. Custom transport paths and NestJS decorators
+remain unsupported.
+
 GraphQL contract matching is opt-in in the group's `group.yaml`:
 
 ```yaml
@@ -632,11 +665,18 @@ Installed automatically by both `gitnexus analyze` (per-repo) and `gitnexus setu
 
 ## Release candidates
 
-Stable releases publish to the default `latest` dist-tag. When a pull request
-with non-documentation changes merges into `main`, an automated workflow also
-publishes a prerelease build under the `rc` dist-tag, so early adopters can
-try in-flight fixes without waiting for the next stable cut. (Docs-only
-merges are skipped.)
+A merge to `main` does not publish a package. Run `npm view gitnexus dist-tags`
+to see which versions are available on npm.
+
+- **Stable (`latest`)** — Maintainers trigger a stable release by pushing a
+  `vX.Y.Z` tag. To check whether a fix has shipped, look up the version shown
+  under `latest` in the [release notes](https://github.com/abhigyanpatwari/GitNexus/releases).
+  To keep that version, replace `X.Y.Z` in `npm install -g gitnexus@X.Y.Z`
+  with the exact version number.
+- **Release candidate (`rc`)** — Maintainers manually start the
+  [Publish workflow](https://github.com/abhigyanpatwari/GitNexus/blob/main/.github/workflows/publish.yml)
+  on `main` to test changes before a stable release. Publishing an RC leaves
+  `latest` unchanged.
 
 ```bash
 # Try the latest release candidate (pre-stable — may change at any time)
@@ -645,13 +685,9 @@ npm install -g gitnexus@rc
 npx gitnexus@rc analyze
 ```
 
-Release-candidate versions follow the standard semver prerelease format
-`X.Y.Z-rc.N`, where `X.Y.Z` is the next stable target (bumped from the
-current `latest` by patch by default; `minor` or `major` when kicking off a
-bigger cycle) and `N` increments per published rc. Example sequence:
-`1.6.2-rc.1`, `1.6.2-rc.2`, …, then once `1.6.2` ships stable,
-`1.6.3-rc.1`. See the [Releases page](https://github.com/abhigyanpatwari/GitNexus/releases)
-for the full list; stable `latest` is unaffected.
+In `X.Y.Z-rc.N`, `X.Y.Z` is the target version and `N` identifies the candidate.
+The [release process](https://github.com/abhigyanpatwari/GitNexus/blob/main/CONTRIBUTING.md#releases)
+explains how maintainers select the target and which checks run before publication.
 
 ## Update notifications
 

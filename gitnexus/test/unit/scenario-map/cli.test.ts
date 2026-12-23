@@ -19,7 +19,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CandidatePair } from '../../../tools/scenario-map/path-coverage/candidates.js';
 import type {
   CoverageTest,
@@ -1014,7 +1014,9 @@ describe('mutationTarget', () => {
     },
     { scope: 'none', expected: [], pairs: 0 },
   ] as const)('keeps every group for $scope, or none', ({ scope, expected, pairs: count }) => {
-    const target = mutationTarget(scope, groups, pairs, verdicts, executed, () => true);
+    const fingerprints = vi.fn(() => verdicts);
+    const target = mutationTarget(scope, groups, pairs, fingerprints, executed, () => true);
+    expect(fingerprints).not.toHaveBeenCalled();
     expect([
       target.scopes.map((group) => [group.id, group.tests.length]),
       target.pairs.length,
@@ -1022,14 +1024,16 @@ describe('mutationTarget', () => {
   });
 
   it('keeps the possible duplicates, trimmed to their tests and the files those tests executed', () => {
+    const fingerprints = vi.fn(() => verdicts);
     const target = mutationTarget(
       'possible-duplicates',
       groups,
       pairs,
-      verdicts,
+      fingerprints,
       executed,
       () => true,
     );
+    expect(fingerprints).toHaveBeenCalledTimes(1);
     expect(target).toEqual({
       scopes: [
         {
@@ -1049,12 +1053,12 @@ describe('mutationTarget', () => {
 
   it('mutates no pair with a test outside the mutation-eligible files, whatever the scope', () => {
     const onlyA = (test: string): boolean => test.startsWith('test/unit/a.test.ts');
-    const all = mutationTarget('all', groups, pairs, verdicts, executed, onlyA);
+    const all = mutationTarget('all', groups, pairs, () => verdicts, executed, onlyA);
     const possible = mutationTarget(
       'possible-duplicates',
       groups,
       pairs,
-      verdicts,
+      () => verdicts,
       executed,
       onlyA,
     );
@@ -1071,7 +1075,7 @@ describe('mutationTarget', () => {
       'possible-duplicates',
       groups,
       pairs,
-      unknown,
+      () => unknown,
       executed,
       () => true,
     );

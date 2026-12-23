@@ -8,11 +8,13 @@
  *   - mroStrategy: 'c3' (Python C3 linearization for multiple inheritance)
  */
 
+import { findPythonSenderEvents } from './python/socketio.js';
 import type { NodeLabel } from 'gitnexus-shared';
 import { isNotebookFilename, SupportedLanguages } from 'gitnexus-shared';
 import { createClassExtractor } from '../class-extractors/generic.js';
 import { pythonClassConfig } from '../class-extractors/configs/python.js';
 import { defineLanguage } from '../language-provider.js';
+import { shebangClassifier } from '../utils/shebang.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { typeConfig as pythonConfig } from '../type-extractors/python.js';
 import { pythonExportChecker } from '../export-detection.js';
@@ -231,11 +233,17 @@ const pythonResolveContainerTypeOwner = (
 };
 
 export const pythonProvider = defineLanguage({
+  socketIoEndpoints: findPythonSenderEvents,
   id: SupportedLanguages.Python,
   rename: pythonRenameProvider,
   // Notebook captures map JSON rows but retain extracted Python columns.
   referenceSourceText: (_text, filePath) => (isNotebookFilename(filePath) ? null : undefined),
   extensions: ['.py', '.ipynb'],
+  // `t` is the free-threaded build (python3.13t).
+  ...shebangClassifier(/^(python|pypy)[\d.]*t?$/),
+  // A method write can change a generator's ownership facts without an import
+  // from the generator to the writer. Only changed row digests are rewritten.
+  incrementalResolutionGroup: () => 'workspace',
   entryPointPatterns: [/^app$/, /^(get|post|put|delete|patch)_/i, /^api_/, /^view_/],
   astFrameworkPatterns: [
     {

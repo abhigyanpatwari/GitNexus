@@ -51,9 +51,12 @@ export const TRANSPARENT_EXPRESSION_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /** The expression a transparent wrapper holds; `<T>x` keeps it after its type arguments. */
-export const transparentInner = (node: Node): Node | null =>
-  node.namedChildren.find((child) => child.type !== 'comment' && child.type !== 'type_arguments') ??
-  null;
+export const transparentInner = (node: Node): Node | null => {
+  let child = node.firstNamedChild;
+  while (child && (child.type === 'comment' || child.type === 'type_arguments'))
+    child = child.nextNamedSibling;
+  return child;
+};
 
 /** Lexical binding identity: the declaring scope and the declared name. */
 export const bindingKey = (scopeId: string, name: string): string => `${scopeId}\0${name}`;

@@ -61,18 +61,25 @@
  */
 
 import { indexAccessRoute, IndexOperandCheck } from './index-access.js';
-import { rejectedIndexSiteKey } from '../reference-site-skip.js';
+import { rejectIndexSite } from '../reference-site-skip.js';
 import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
 import type {
   CallResultAssignmentSite,
   ParsedFile,
   Range,
   ReferenceSite,
+  Scope,
   ScopeId,
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
-import { EdgeConfidence, importEdgeFiles, importEdgeNamesFiles } from 'gitnexus-shared';
+import {
+  declarationSlotsAt,
+  EdgeConfidence,
+  importEdgeFiles,
+  importEdgeNamesFiles,
+  typeBindingTakeoverAt,
+} from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
@@ -165,6 +172,7 @@ import {
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import type { DecodedReceiverChain } from '../../utils/receiver-chain-codec.js';
 import {
+  canCacheLookupsWith,
   sourceBindingForDefinition,
   type SourceBindingRecorder,
 } from '../source-binding-resolution.js';
@@ -958,7 +966,7 @@ export function emitReceiverBoundCalls(
       options,
     );
   // Either callback may change lookup indexes between receiver sites.
-  return options.onSelectedCall === undefined && options.recordSourceBinding === undefined
+  return options.onSelectedCall === undefined && canCacheLookupsWith(options.recordSourceBinding)
     ? withCachedNameLookups(scopes, run)
     : run();
 }
@@ -1033,16 +1041,25 @@ function isReceiverSite(site: ReferenceSite): site is ReferenceSite & {
  * depends on that call's selection throughout the callback body. */
 function callBindingVisibleAt(
   assignment: CallResultAssignmentSite,
-  scope: Range,
+  owner: Scope,
   use: Range,
 ): boolean {
   const call = assignment.callSite;
+  // An unresolved producer can hold back only reads of its own binding.
+  // A later declaration of the same name has an independent receiver.
+  const takeovers = owner.typeBindingTakeovers?.get(assignment.lhs);
+  if (takeovers) {
+    const active = typeBindingTakeoverAt(owner, assignment.lhs, use);
+    const slots = declarationSlotsAt(takeovers, call);
+    if (slots ? !slots.some((i) => takeovers[i] === active) : active !== undefined) return false;
+  }
   if (
     call.endLine < use.startLine ||
     (call.endLine === use.startLine && call.endCol <= use.startCol)
   )
     return true;
   if (assignment.element === undefined) return false;
+  const scope = owner.range;
   return (
     (call.startLine < scope.startLine ||
       (call.startLine === scope.startLine && call.startCol <= scope.startCol)) &&
@@ -2310,7 +2327,14 @@ function emitReceiverBoundCallsInPass(
             : site;
         const languageResolution =
           provider.receiverMemberLookupCoversAllCalls === true && site.kind === 'call'
-            ? provider.resolveReceiverMember?.(owner, memberName, memberSite, scopes, model)
+            ? provider.resolveReceiverMember?.(
+                owner,
+                memberName,
+                memberSite,
+                scopes,
+                model,
+                excludeFromInstance,
+              )
             : undefined;
         if (suppressProviderResult(languageResolution, site, parsed.filePath)) return true;
         providerSelectedMember = languageResolution?.kind === 'resolved';
@@ -2400,7 +2424,7 @@ function emitReceiverBoundCallsInPass(
           const assignment = options.callResultProducers.get(
             callResultBindingKey(currentScopeId, baseName),
           );
-          if (assignment && callBindingVisibleAt(assignment, currentScope.range, site.atRange)) {
+          if (assignment && callBindingVisibleAt(assignment, currentScope, site.atRange)) {
             producerKey = selectedCallKey(parsed.filePath, assignment.callSite);
             selectedProducer = options.selectedCalls?.get(producerKey);
             unresolvedAssignment =
@@ -2728,7 +2752,7 @@ function emitReceiverBoundCallsInPass(
         });
         if (indexOperandCheck?.blocksMemberLookup) {
           // Other members and producer calls can start at the same position.
-          handledSites.add(rejectedIndexSiteKey(siteKey, site));
+          rejectIndexSite(handledSites, siteKey, site);
           options.recordResolutionOutcome?.(
             unresolvedReceiverOutcome(
               site,

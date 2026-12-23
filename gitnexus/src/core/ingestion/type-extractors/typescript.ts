@@ -726,6 +726,7 @@ export const typeConfig: LanguageTypeConfig = {
   forLoopNodeTypes: FOR_LOOP_NODE_TYPES,
   thisBoundaryNodeTypes: THIS_BOUNDARY_NODE_TYPES,
   patternBindingNodeTypes: new Set(['binary_expression']),
+  constructorBindingNodeTypes: new Set(['variable_declarator']),
   extractDeclaration,
   extractParameter,
   extractInitializer,

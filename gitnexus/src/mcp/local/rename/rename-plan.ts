@@ -262,7 +262,7 @@ export async function renameSymbol(
       );
     }
     const { planGraphRename } = await import('./graph-rename.js');
-    const sources = await renameSourceInventory(repoPath);
+    const sources = await renameSourceInventory(repoPath, graphNodes);
     const { resolution, ...plan } = await planGraphRename(
       repoPath,
       symbol,
@@ -273,7 +273,10 @@ export async function renameSymbol(
     const result = await executeRenamePlan(repoPath, plan, options.dry_run ?? true);
     if (result.status === 'success' && options.dry_run !== false) {
       await validateRenameResolution(resolution);
-      if (JSON.stringify(sources) !== JSON.stringify(await renameSourceInventory(repoPath)))
+      if (
+        JSON.stringify(sources) !==
+        JSON.stringify(await renameSourceInventory(repoPath, graphNodes))
+      )
         throw new RenameFailure(
           'source_set_changed',
           'The source-file set changed while planning. Re-analyze and preview again.',

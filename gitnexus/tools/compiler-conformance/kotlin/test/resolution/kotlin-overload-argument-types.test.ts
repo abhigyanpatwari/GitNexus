@@ -437,8 +437,8 @@ fun callAfterGuard(b: Base) {
     if (b !is LogA) return
     Smart.s(b)
 }
-// make() is untyped: only m(Base, Long) accepts a Base, so the Int slot
-// must not decide the call.
+// make() returns Base, so only m(Base, Long) accepts the call. The Int
+// literal then takes the Long slot of that remaining overload.
 fun callMixedUnknown() = Mixed.m(make(), 5)
 fun callSameCallback() = Callbacks.same({}, 5)
 fun callExtraArgument() = Callbacks.same({ n: Int -> println(n) }, 5)
@@ -569,7 +569,11 @@ const ROWS: readonly Row[] = [
   { source: 'callBeforeCheck', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
   { source: 'callAfterCheck', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
   { source: 'callAfterGuard', member: 's', targets: ['Method:Targets.kt:Smart.s#1~LogA'] },
-  { source: 'callMixedUnknown', member: 'm', targets: [] },
+  {
+    source: 'callMixedUnknown',
+    member: 'm',
+    targets: ['Method:Targets.kt:Mixed.m#2~Base,Long'],
+  },
   {
     source: 'callSameCallback',
     member: 'same',
@@ -779,6 +783,23 @@ describe('Kotlin overload selection from argument types (#4349)', () => {
   });
 });
 
+// kotlinc calls put(T). Reading T as the class would rule that overload out and link put(Base).
+it('does not read a type parameter as an unrelated class with the same name', async () => {
+  await assertCachedCalls(
+    {
+      'Generic.kt': `class T
+open class Base
+class Child : Base()
+class Box<T> {
+    fun put(value: T) = 1
+    fun put(value: Base) = 2
+}
+fun store(box: Box<Child>, item: Child) = box.put(item)`,
+    },
+    [],
+  );
+}, 120_000);
+
 it('infers Unicode constructor names in branches when selecting a local overload', async () => {
   await assertCachedCalls(
     {
@@ -874,6 +895,390 @@ fun invalid() = g(b = 2, 3)`,
       'Function:Named.kt:order#2~Int,String -> Function:Named.kt:f#2~Int,String',
       'Function:Named.kt:skipped#0 -> Function:Named.kt:g#3~Int,Int,Int',
       'Function:Named.kt:str#0 -> Function:Named.kt:f#2~String,Int',
+    ],
+  );
+}, 120_000);
+
+it('rules out an unrelated nullable class when the argument matches the other overload', async () => {
+  await assertCachedCalls(
+    {
+      'Targets.kt': `package fx
+
+class LogA
+class ListB
+
+object Nullable {
+    fun project(log: LogA?, tick: Long): Int = 0
+    fun project(items: ListB?, tick: Long): Int = 1
+}
+
+object NonNull {
+    fun project(log: LogA, tick: Long): Int = 0
+    fun project(items: ListB, tick: Long): Int = 1
+}
+
+object OneArg {
+    fun project(log: LogA): Int = 0
+    fun project(items: ListB): Int = 1
+}
+`,
+      'Callers.kt': `package fx
+
+fun aParamOneArg(log: LogA): Int = OneArg.project(log)
+fun aParamLongLit(log: LogA): Int = NonNull.project(log, 5L)
+fun bCtorOneArg(): Int = OneArg.project(LogA())
+fun bCtorLongLit(): Int = NonNull.project(LogA(), 5L)
+fun bCtorIntLit(): Int = NonNull.project(LogA(), 5)
+fun cNullableLongLit(): Int = Nullable.project(LogA(), 5L)
+fun cNullableIntLit(): Int = Nullable.project(LogA(), 5)
+`,
+    },
+    [
+      'Function:Callers.kt:aParamLongLit#1~LogA -> Method:Targets.kt:NonNull.project#2~LogA,Long',
+      'Function:Callers.kt:aParamOneArg#1~LogA -> Method:Targets.kt:OneArg.project#1~LogA',
+      'Function:Callers.kt:bCtorIntLit#0 -> Class:Targets.kt:LogA',
+      'Function:Callers.kt:bCtorIntLit#0 -> Method:Targets.kt:NonNull.project#2~LogA,Long',
+      'Function:Callers.kt:bCtorLongLit#0 -> Class:Targets.kt:LogA',
+      'Function:Callers.kt:bCtorLongLit#0 -> Method:Targets.kt:NonNull.project#2~LogA,Long',
+      'Function:Callers.kt:bCtorOneArg#0 -> Class:Targets.kt:LogA',
+      'Function:Callers.kt:bCtorOneArg#0 -> Method:Targets.kt:OneArg.project#1~LogA',
+      'Function:Callers.kt:cNullableIntLit#0 -> Class:Targets.kt:LogA',
+      'Function:Callers.kt:cNullableIntLit#0 -> Method:Targets.kt:Nullable.project#2~LogA?,Long',
+      'Function:Callers.kt:cNullableLongLit#0 -> Class:Targets.kt:LogA',
+      'Function:Callers.kt:cNullableLongLit#0 -> Method:Targets.kt:Nullable.project#2~LogA?,Long',
+    ],
+  );
+}, 120_000);
+
+it('keeps a subclass argument applicable to a nullable ancestor overload', async () => {
+  await assertCachedCalls(
+    {
+      'Main.kt': `package fx
+open class Base
+class LogA : Base()
+class ListB
+interface Marker
+class Tagged : Marker
+object Pick {
+    fun choose(log: LogA?): Int = 0
+    fun choose(base: Base?): Int = 1
+    fun onlyBase(base: Base?): Int = 2
+    fun unrelated(log: LogA?): Int = 0
+    fun unrelated(items: ListB?): Int = 1
+    fun asMarker(marker: Marker?): Int = 3
+}
+fun specific(): Int = Pick.choose(LogA())
+fun ancestor(): Int = Pick.onlyBase(LogA())
+fun disjoint(): Int = Pick.unrelated(LogA())
+fun iface(): Int = Pick.asMarker(Tagged())
+`,
+    },
+    [
+      'Function:Main.kt:ancestor#0 -> Class:Main.kt:LogA',
+      'Function:Main.kt:ancestor#0 -> Method:Main.kt:Pick.onlyBase#1',
+      'Function:Main.kt:disjoint#0 -> Class:Main.kt:LogA',
+      'Function:Main.kt:disjoint#0 -> Method:Main.kt:Pick.unrelated#1~LogA?',
+      'Function:Main.kt:iface#0 -> Class:Main.kt:Tagged',
+      'Function:Main.kt:iface#0 -> Method:Main.kt:Pick.asMarker#1',
+      'Function:Main.kt:specific#0 -> Class:Main.kt:LogA',
+      'Function:Main.kt:specific#0 -> Method:Main.kt:Pick.choose#1~LogA?',
+    ],
+  );
+}, 120_000);
+
+it('ranks class overloads for implicit members, aliases and nested types', async () => {
+  await assertCachedCalls(
+    {
+      'lib/Types.kt': `package lib
+class LogA
+class ListB
+object Nullable {
+    fun project(log: LogA?, tick: Long): Int = 0
+    fun project(items: ListB?, tick: Long): Int = 1
+}
+`,
+      'app/Call.kt': `package app
+import lib.LogA
+import lib.Nullable
+fun imported(log: LogA): Int = Nullable.project(log, 5L)
+`,
+      'app/Alias.kt': `package app
+import lib.LogA as Row
+import lib.Nullable
+fun aliased(row: Row): Int = Nullable.project(row, 5L)
+`,
+      'Host.kt': `package fx
+class LogA
+class ListB
+class Host {
+    fun pick(x: LogA?): Int = 0
+    fun pick(x: ListB?): Int = 1
+    fun call(log: LogA): Int = pick(log)
+}
+class Outer {
+    class LogA
+    class ListB
+    fun pick(x: LogA?): Int = 0
+    fun pick(x: ListB?): Int = 1
+    fun call(log: LogA): Int = pick(log)
+}
+fun nested(o: Outer, log: Outer.LogA): Int = o.pick(log)
+`,
+    },
+    [
+      'Function:app/Call.kt:imported#1~LogA -> Method:lib/Types.kt:Nullable.project#2~LogA?,Long',
+      'Function:app/Alias.kt:aliased#1~Row -> Method:lib/Types.kt:Nullable.project#2~LogA?,Long',
+      'Method:Host.kt:Host.call#1 -> Method:Host.kt:Host.pick#1~LogA?',
+      'Method:Host.kt:Outer.call#1 -> Method:Host.kt:Outer.pick#1~LogA?',
+      'Function:Host.kt:nested#2~Outer,Outer -> Method:Host.kt:Outer.pick#1~LogA?',
+    ],
+  );
+}, 120_000);
+
+it('ranks a nullable ancestor ahead of Any?', async () => {
+  await assertCachedCalls(
+    {
+      'Main.kt': `package fx
+open class Base
+class Child : Base()
+object Pick {
+    fun choose(base: Base?): Int = 1
+    fun choose(any: Any?): Int = 2
+    fun onlyAny(any: Any?): Int = 3
+}
+fun ancestor(child: Child?): Int = Pick.choose(child)
+fun fallback(child: Child?): Int = Pick.onlyAny(child)
+`,
+    },
+    [
+      'Function:Main.kt:ancestor#1~Child -> Method:Main.kt:Pick.choose#1~Base?',
+      'Function:Main.kt:fallback#1~Child -> Method:Main.kt:Pick.onlyAny#1',
+    ],
+  );
+}, 120_000);
+
+it('keeps nullable class calls when the other parameter type is not imported', async () => {
+  await assertCachedCalls(
+    {
+      'lib/Types.kt': `package lib
+class LogA
+class ListB
+object Nullable {
+    fun project(log: LogA?, tick: Long): Int = 0
+    fun project(items: ListB?, tick: Long): Int = 1
+}
+`,
+      'app/Call.kt': `package app
+import lib.LogA
+import lib.Nullable
+fun longLit(): Int = Nullable.project(LogA(), 5L)
+fun intLit(): Int = Nullable.project(LogA(), 5)
+`,
+    },
+    [
+      'Function:app/Call.kt:intLit#0 -> Class:lib/Types.kt:LogA',
+      'Function:app/Call.kt:intLit#0 -> Method:lib/Types.kt:Nullable.project#2~LogA?,Long',
+      'Function:app/Call.kt:longLit#0 -> Class:lib/Types.kt:LogA',
+      'Function:app/Call.kt:longLit#0 -> Method:lib/Types.kt:Nullable.project#2~LogA?,Long',
+    ],
+  );
+}, 120_000);
+
+it('keeps spaces inside a qualified escaped type name', async () => {
+  await assertCachedCalls(
+    {
+      'lib/Types.kt': `package lib
+class \`Foo Bar\`
+class Other
+fun pick(value: \`Foo Bar\`): Int = 1
+fun pick(value: Other): Int = 2
+`,
+      'app/Call.kt': `package app
+import lib.pick
+fun call(value: lib.\`Foo Bar\`): Int = pick(value)
+`,
+    },
+    ['Function:app/Call.kt:call#1~lib -> Function:lib/Types.kt:pick#1~`Foo Bar`'],
+  );
+}, 120_000);
+
+it('keeps a qualified class argument when the annotation contains a comment', async () => {
+  await assertCachedCalls(
+    {
+      'lib/Types.kt': `package lib
+class Foo
+class Other
+fun pick(value: Foo): Int = 1
+fun pick(value: Other): Int = 2
+`,
+      'app/Call.kt': `package app
+import lib.pick
+fun commented(value: lib./*comment*/ Foo): Int = pick(value)
+fun spaced(value: lib./*comment*/ \`Foo\`): Int = pick(value)
+`,
+    },
+    [
+      'Function:app/Call.kt:commented#1~lib -> Function:lib/Types.kt:pick#1~Foo',
+      'Function:app/Call.kt:spaced#1~lib -> Function:lib/Types.kt:pick#1~Foo',
+    ],
+  );
+}, 120_000);
+
+it('does not bind a nested class to a same-spelled parameter when Int is shadowed', async () => {
+  await assertCachedCalls(
+    {
+      'Main.kt': `package fx
+class Int
+class Row
+class Other
+fun take(row: Row, n: Int): kotlin.Int = 1
+fun take(row: Other, n: Int): kotlin.Int = 2
+fun local(row: Row, n: Int): kotlin.Int = take(row = row, n = n)
+class Host {
+    class Row
+    fun named(row: Row, n: Int): kotlin.Int = take(row = row, n = n)
+    fun positional(row: Row, n: Int): kotlin.Int = take(row, n)
+}
+`,
+    },
+    ['Function:Main.kt:local#2~Row,Int -> Function:Main.kt:take#2~Row,Int'],
+  );
+}, 120_000);
+
+it('looks up a member extension call on its receiver before the declaring class', async () => {
+  await assertCachedCalls(
+    {
+      'Main.kt': `package fx
+class A
+class B
+class Card {
+    fun both(value: A): Int = 0
+    fun type(value: A): Int = 0
+    fun arity(): Int = 0
+    fun top(): Int = 0
+    fun safe(value: A): Int = 0
+}
+fun top(value: A): Int = 2
+class Host {
+    fun both(value: A): Int = 1
+    fun type(value: B): Int = 1
+    fun arity(value: A): Int = 1
+    fun safe(value: A): Int = 1
+    fun ranked(value: A?): Int = 1
+    fun ranked(value: B?): Int = 2
+    fun Card.callBoth(a: A): Int = both(a)
+    fun Card.callType(b: B): Int = type(b)
+    fun Card.callArity(a: A): Int = arity(a)
+    fun Card.callTop(a: A): Int = top(a)
+    fun Card?.callSafe(a: A): Int = safe(a)
+    fun Card.callRanked(b: B): Int = ranked(b)
+}
+`,
+    },
+    [
+      'Method:Main.kt:Host.callBoth#1~A~receiver:Card -> Method:Main.kt:Card.both#1',
+      'Method:Main.kt:Host.callType#1~B~receiver:Card -> Method:Main.kt:Host.type#1',
+      'Method:Main.kt:Host.callArity#1~A~receiver:Card -> Method:Main.kt:Host.arity#1',
+      'Method:Main.kt:Host.callTop#1~A~receiver:Card -> Function:Main.kt:top#1~A',
+      'Method:Main.kt:Host.callSafe#1~A~receiver:Card? -> Method:Main.kt:Host.safe#1',
+      'Method:Main.kt:Host.callRanked#1~B~receiver:Card -> Method:Main.kt:Host.ranked#1~B?',
+    ],
+  );
+}, 120_000);
+
+it('keeps calls whose argument conversion the index cannot rule out', async () => {
+  await assertCachedCalls(
+    {
+      'x/Item.kt': `package x
+open class Item
+class Sub : Item()
+fun save(i: Item) {}
+fun top(i: Item) {}
+fun top(s: String) {}
+`,
+      'Star.kt': `package z
+import x.*
+fun one(i: Item) { save(i) }
+fun child(s: Sub) { save(s) }
+fun overloaded(i: Item) { top(i) }
+`,
+      'JavaBase.java': `public class JavaBase implements app.Port {}
+`,
+      'Main.kt': `package app
+interface Port
+class Adapter : JavaBase()
+fun take(p: Port) {}
+fun javaParent(a: Adapter) { take(a) }
+
+interface Shape
+typealias Alias = Shape
+class Circle : Shape
+class Aliased : Alias
+fun draw(c: Circle) {}
+fun render(s: Shape) {}
+fun smartCast(s: Shape) { when { s is Circle -> draw(s); else -> {} } }
+fun required(s: Shape) { require(s is Circle); draw(s) }
+fun aliased(a: Aliased) { render(a) }
+
+class Broad {
+    fun any(x: Any) {}
+    fun number(n: Number) {}
+    fun <T> generic(t: T) {}
+    fun callAny(c: Circle) { any(c) }
+    fun callNumber() { number(1) }
+    fun callGeneric() { generic("x") }
+}
+
+open class Parent {
+    fun log(x: Int) {}
+    private fun hidden(x: String) {}
+    fun shared(x: String) {}
+}
+fun log(s: String) {}
+fun hidden(x: String) {}
+fun shared(x: String) {}
+fun own(s: String) {}
+class Child : Parent() {
+    fun own(x: Int) {}
+    fun callLog() { log("a") }
+    fun callHidden() { hidden("a") }
+    fun callShared() { shared("a") }
+    fun callOwn() { own("a") }
+}
+class Outer {
+    fun put(x: String) {}
+    inner class Inner {
+        fun put(x: Int) {}
+        fun callOuter() { put("a") }
+    }
+}
+`,
+      'common/Platform.kt': `package kmp
+expect class Platform
+fun use(p: Platform) {}
+`,
+      'jvm/Platform.jvm.kt': `package kmp
+actual class Platform
+fun multiplatform(p: Platform) { use(p) }
+`,
+    },
+    [
+      'Function:Star.kt:one#1~Item -> Function:x/Item.kt:save#1~Item',
+      'Function:Star.kt:child#1~Sub -> Function:x/Item.kt:save#1~Item',
+      'Function:Star.kt:overloaded#1~Item -> Function:x/Item.kt:top#1~Item',
+      'Function:Main.kt:javaParent#1~Adapter -> Function:Main.kt:take#1~Port',
+      'Function:Main.kt:smartCast#1~Shape -> Function:Main.kt:draw#1~Circle',
+      'Function:Main.kt:required#1~Shape -> Function:Main.kt:draw#1~Circle',
+      'Function:Main.kt:aliased#1~Aliased -> Function:Main.kt:render#1~Shape',
+      'Method:Main.kt:Broad.callAny#1 -> Method:Main.kt:Broad.any#1',
+      'Method:Main.kt:Broad.callNumber#0 -> Method:Main.kt:Broad.number#1',
+      'Method:Main.kt:Broad.callGeneric#0 -> Method:Main.kt:Broad.generic#1',
+      'Method:Main.kt:Child.callLog#0 -> Function:Main.kt:log#1~String',
+      'Method:Main.kt:Child.callHidden#0 -> Function:Main.kt:hidden#1~String',
+      'Method:Main.kt:Child.callShared#0 -> Method:Main.kt:Parent.shared#1',
+      'Method:Main.kt:Child.callOwn#0 -> Function:Main.kt:own#1~String',
+      'Method:Main.kt:Inner.callOuter#0 -> Method:Main.kt:Outer.put#1',
+      'Function:jvm/Platform.jvm.kt:multiplatform#1~Platform -> Function:common/Platform.kt:use#1~Platform',
     ],
   );
 }, 120_000);

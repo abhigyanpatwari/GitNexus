@@ -53,6 +53,7 @@ import type {
   RepoConstants,
 } from './route-extractors/constant-resolver.js';
 import type Parser from 'tree-sitter';
+import type { Endpoint as SocketIoEndpoint } from './socketio-endpoint.js';
 import type {
   FetchWrapperCall,
   FetchWrapperFacts,
@@ -359,6 +360,13 @@ export interface RouteRetention {
 }
 
 interface LanguageProviderConfig {
+  /** Source-level endpoints used by opt-in Socket.IO group contract extraction. */
+  readonly socketIoEndpoints?: (
+    tree: Parser.Tree,
+    source: string,
+    filePath: string,
+    origin?: string,
+  ) => SocketIoEndpoint[];
   readonly callCompatibility?: CallCompatibilityProvider;
   // ── Identity ──────────────────────────────────────────────────────
   readonly id: SupportedLanguages;
@@ -420,6 +428,12 @@ interface LanguageProviderConfig {
   /** Tree-sitter query strings for definitions, imports, calls, heritage.
    *  Required for tree-sitter languages; empty string for standalone processors. */
   readonly treeSitterQueries: string;
+  /** Optional fixed subset for cold workers. Only opt in when the parsed root
+   * proves the omitted patterns cannot match. The full query always wins once cached. */
+  readonly compactTreeSitterQuery?: {
+    readonly source: string;
+    readonly appliesTo: (root: Parser.SyntaxNode) => boolean;
+  };
   /** Extract the terminal name from a nested `@name.declarator` in a definition query. */
   readonly declaratorName?: (declarator: SyntaxNode) => SyntaxNode | null;
 

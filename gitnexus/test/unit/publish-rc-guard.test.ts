@@ -29,16 +29,17 @@ function releaseSubjectRegex(): string {
 // Bound every child: a candidate that hangs must not hang the suite.
 const CHILD_TIMEOUT_MS = 10_000;
 
-// A fixed program. The subject and the regex are passed as arguments, never
-// spliced into shell source, so no value can be read as shell syntax.
+// Keep the workflow's regex escapes intact across the Git for Windows launcher.
+// Bash expands both variables as data in the same expression as publish.yml.
 const MATCH_PROGRAM = [
   'set -euo pipefail',
   'shopt -s nocasematch',
-  '[[ "$1" =~ $2 ]] && echo MATCH || echo NO_MATCH',
+  '[[ "$HEAD_SUBJECT" =~ $RELEASE_SUBJECT_RE ]] && echo MATCH || echo NO_MATCH',
 ].join('\n');
 
 function subjectMatches(subject: string, regex: string): boolean {
-  const out = execFileSync(BASH, ['-c', MATCH_PROGRAM, 'rc-guard', subject, regex], {
+  const out = execFileSync(BASH, ['-c', MATCH_PROGRAM], {
+    env: { ...process.env, HEAD_SUBJECT: subject, RELEASE_SUBJECT_RE: regex },
     encoding: 'utf8',
     timeout: CHILD_TIMEOUT_MS,
   }).trim();

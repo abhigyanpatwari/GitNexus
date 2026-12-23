@@ -27,6 +27,7 @@ import { emitCsharpScopeCaptures } from '../../../src/core/ingestion/languages/c
 import { emitPhpScopeCaptures } from '../../../src/core/ingestion/languages/php/index.js';
 import { emitPythonScopeCaptures } from '../../../src/core/ingestion/languages/python/index.js';
 import { emitJsScopeCaptures } from '../../../src/core/ingestion/languages/javascript/index.js';
+import { emitTsScopeCaptures } from '../../../src/core/ingestion/languages/typescript/captures.js';
 import {
   isLanguageAvailable,
   loadLanguage,
@@ -140,6 +141,21 @@ function pythonOperandNodeVisits(source: string): number {
 // for `a()()...()` (32,767 at depth 128, now 510).
 describe('a nest of calls or assignments is not searched again per level', () => {
   const depths = [8, 16, 64];
+
+  it('bounds the text scanned for unary operators in nested call arguments', () => {
+    const depth = 256;
+    const source = 'f('.repeat(depth) + 'x' + ')'.repeat(depth);
+    resetCallableFlowCaptureStats(true);
+    try {
+      const captures = emitTsScopeCaptures(source, 'nest.ts');
+      expect(captures.filter((m) => m['@reference.call.free'])).toHaveLength(depth);
+      expect(getCallableFlowCaptureStats().operatorScanLength).toBeLessThanOrEqual(
+        4 * source.length,
+      );
+    } finally {
+      resetCallableFlowCaptureStats();
+    }
+  });
 
   it.each([
     {

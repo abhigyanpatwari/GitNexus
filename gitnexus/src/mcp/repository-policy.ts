@@ -1,7 +1,7 @@
 import path from 'node:path';
 import type { LocalBackend, McpToolCallContext } from './local/local-backend.js';
 import { parseQueryRepositories } from './local/multi-repo-query.js';
-import { scrubGroupDescription } from './read-only-policy.js';
+import { scrubGroupDescription, singleRepositoryProperties } from './read-only-policy.js';
 import type { GITNEXUS_TOOLS } from './tools.js';
 
 type GitNexusTool = (typeof GITNEXUS_TOOLS)[number];
@@ -304,7 +304,9 @@ export class McpRepositoryPolicy {
       this.defaultRepo ??
       (this.restricted && this.allowed.length === 1 ? this.allowed[0] : undefined);
     if (!this.restricted && !defaultRepo) return tool;
-    const properties = { ...tool.inputSchema.properties };
+    const properties = this.restricted
+      ? singleRepositoryProperties(tool)
+      : { ...tool.inputSchema.properties };
     const repo = properties.repo;
     if (repo && typeof repo === 'object') {
       const description = this.restricted
@@ -319,10 +321,6 @@ export class McpRepositoryPolicy {
           : description,
         ...(defaultRepo ? { default: defaultRepo.path } : {}),
       };
-    }
-    if (this.restricted) {
-      delete properties.subgroup;
-      delete properties.crossDepth;
     }
     const description = this.restricted
       ? scrubGroupDescription(tool.description)

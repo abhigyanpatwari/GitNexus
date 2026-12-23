@@ -50,6 +50,8 @@ import {
 } from './config.js';
 import { rankExactEmbeddingRows, type ExactEmbeddingRow } from './exact-search.js';
 import { EMBEDDING_COUNT_CYPHER } from '../embedding-count.js';
+import { chunk } from '../../lib/utils.js';
+import { LBUG_QUERY_BATCH_SIZE } from '../lbug/query-batch.js';
 import { EMBEDDING_TABLE_NAME, EMBEDDING_INDEX_NAME, STALE_HASH_SENTINEL } from '../lbug/schema.js';
 import { loadVectorExtension, createVectorIndex } from '../lbug/lbug-adapter.js';
 import { escapeCypherString } from 'gitnexus-shared';
@@ -421,14 +423,30 @@ export const batchInsertEmbeddings = async (
       contentHash: u.contentHash ?? STALE_HASH_SENTINEL,
     };
   });
-  if (paramsList.length === 0) return;
 
-  await executeWithReusedStatement(
-    `MATCH (e:${EMBEDDING_TABLE_NAME} {id: $id}) DELETE e`,
-    paramsList.map(({ id }) => ({ id })),
-  );
-  const cypher = `CREATE (e:${EMBEDDING_TABLE_NAME} {id: $id, nodeId: $nodeId, chunkIndex: $chunkIndex, startLine: $startLine, endLine: $endLine, embedding: $embedding, contentHash: $contentHash})`;
-  await executeWithReusedStatement(cypher, paramsList);
+  // One commit per statement instead of per vector. Finish each replacement
+  // before deleting keys from the next batch so a retry can resume safely.
+  for (const rows of chunk(paramsList, LBUG_QUERY_BATCH_SIZE)) {
+    // The driver rejects a JS list mixing integer and fractional vectors.
+    // Bind rows separately so Cypher can unify their types. Only generated
+    // parameter names enter the query text.
+    const bindings = Object.fromEntries(rows.map((row, i) => [`row${i}`, row]));
+    const placeholders = Object.keys(bindings)
+      .map((name) => `$${name}`)
+      .join(', ');
+    await executeWithReusedStatement(
+      `UNWIND $ids AS id MATCH (e:${EMBEDDING_TABLE_NAME} {id: id}) DELETE e`,
+      [{ ids: rows.map((row) => row.id) }],
+    );
+    await executeWithReusedStatement(
+      `UNWIND [${placeholders}] AS row CREATE (e:${EMBEDDING_TABLE_NAME} {
+        id: row.id, nodeId: row.nodeId, chunkIndex: row.chunkIndex,
+        startLine: row.startLine, endLine: row.endLine,
+        embedding: row.embedding, contentHash: row.contentHash
+      })`,
+      [bindings],
+    );
+  }
 };
 
 /**

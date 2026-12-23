@@ -23,15 +23,14 @@ analyze → sync → trace/impact pipeline, and prints PASS/FAIL per assertion
    contracts resolve a `symbolUid`; `trace` is **symbol-precise** (the GET pair
    selects `http::GET`, the POST pair `http::POST`, no file-fallback note); the
    destination trace lands at `listUsers`.
-2. **Anonymous handler** — `router.get('/api/ping', (req,res) => …)`. Asserts the
-   provider contract has an empty `symbolUid`, and the **destination trace**
-   (omit `to`) reaches it, reported as `<http::GET::/api/ping handler>` with an
-   anonymous note.
+2. **Inline and dynamic handlers** — the inline arrow for `/api/ping` resolves
+   to a function at the registration site. A second route uses a dynamic lookup
+   and exercises both the anonymous destination and the file-level fallback.
 3. **Cross-repo `impact` fan-out** — `impact @group` on `fetchUsers` crosses the
    boundary (`cross_repo_hits >= 1`); the same `symbolUid` join was 0 before.
 4. **Multi-language (Python)** — a Flask provider + `requests` consumer; asserts
-   the Python line wiring resolves the consumer and the cross-repo `trace`
-   stitches `fetch_items -> list_items`.
+   the Python line wiring resolves both symbols and the cross-repo `trace`
+   stitches `fetch_items -> list_items` without a file-level fallback.
 5. **Cross-file named handler** (#2275) — a route whose handler (`listUsers`) is
    imported from another file than its registration. Asserts the provider
    resolves to the handler via the import-pinned module lookup, and the trace is
@@ -85,18 +84,17 @@ PHP, Kotlin, Java), and containment matches symbols by `filePath` across
 `Function`/`Method`/`CodeElement`, so it also resolves methods nested in classes
 (Java/Kotlin), not just top-level functions.
 
-### Anonymous handlers — the destination trace
+### Tracing to an HTTP endpoint
 
-A **fully anonymous handler** (`router.get('/x', (req,res) => res.json(...))`)
-has no symbol node at all, so it cannot be named as a `to` target. This is
-handled by the **destination trace**: omit `to`/`to_uid`/`to_file` on an
-`@group` trace and `trace from=<consumer>` follows the consumer's outgoing HTTP
-call across the bridge and reports where it lands — by route + file:line, with a
-`notes[]` entry flagging the handler as anonymous:
+Omit `to`, `to_uid` and `to_file` on an `@group` trace to follow the consumer's
+outgoing HTTP call. An indexed inline arrow has a function ID based on its
+source position. When a registration such as `router.get('/api/dynamic',
+handlers[key])` has no resolved symbol, the trace reports the route and file
+and adds an anonymous handler note.
 
 ```
-app/frontend:fetchUsers → app/backend:<http::GET::/api/users handler>   [CONTRACT_LINK]
+app/frontend:dynamic → app/backend:<http::GET::/api/dynamic handler>   [CONTRACT_LINK]
 ```
 
-To go deeper into an anonymous handler, trace to a named function it calls (the
-provider segment then resolves normally).
+Trace to a named function in the provider file to see the file-level fallback
+and its `FILE` note.

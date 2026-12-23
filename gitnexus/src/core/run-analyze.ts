@@ -256,7 +256,11 @@ import {
 } from './incremental/spring-config-drift.js';
 import { shadowCandidatesFor } from './incremental/shadow-candidates.js';
 import { shouldEscalateIncrementalWrite } from './incremental/escalation-gate.js';
-import { computeFileRowDigests, nextFileRowDigests } from './incremental/file-row-digests.js';
+import {
+  computeFileRowDigests,
+  nextFileRowDigests,
+  type FileRowDigests,
+} from './incremental/file-row-digests.js';
 import {
   captureResolutionInputs,
   createResolutionInputTracker,
@@ -322,7 +326,6 @@ import {
   type CachedEmbeddingsSnapshot,
 } from './embeddings/embedding-restore-spill.js';
 import { assertUniqueEmbeddingKeys, EmbeddingIntegrityError } from './embeddings/embedding-keys.js';
-import { generateAIContextFiles, hasInstructionBlock } from '../cli/ai-context.js';
 import { formatRejectedBranchForLog, sanitizeDetectedBranch } from './git-ref.js';
 import {
   EMBEDDING_TABLE_NAME,
@@ -1330,6 +1333,17 @@ async function retainsPreparedGraph(metadataDirectory: string): Promise<boolean>
   );
 }
 
+/** Keep the Markdown parser off the unchanged path unless instructions need inspection. */
+async function needsInstructionRefresh(
+  repoPath: string,
+  options: AnalyzeOptions,
+): Promise<boolean> {
+  if (options.registryName) return true;
+  if (!options.instructionFile || options.skipAgentsMd) return false;
+  const { hasInstructionBlock } = await import('../cli/ai-context.js');
+  return !(await hasInstructionBlock(path.join(repoPath, options.instructionFile)));
+}
+
 /** Preview the registry's existing name precedence without advancing freshness.
  * The continuation checks it again under the slot lock before publication. */
 async function preparedAnalysisName(repoPath: string, options: AnalyzeOptions): Promise<string> {
@@ -1992,6 +2006,9 @@ async function runFullAnalysisInner(
   parseRun: ParseIdentityRun,
   runnerIdentityAtBootstrap?: AnalyzerRunnerIdentity,
 ): Promise<AnalyzeResult> {
+  // Before this run reads any file: rename trusts an unreadable extensionless
+  // file only if nothing changed it since its content was read (#2707).
+  const runStartedAt = new Date().toISOString();
   const ftsDisabledReason = resolveFtsDisableReason(options.skipFts);
   const initAnalysisLbug = (dbPath: string, readOnly = false) => {
     const budget = options.resources;
@@ -3215,14 +3232,9 @@ async function runFullAnalysisInner(
             storagePath,
           });
         }
-        if (
-          !placement.branch &&
-          (options.registryName ||
-            (options.instructionFile &&
-              !options.skipAgentsMd &&
-              !(await hasInstructionBlock(path.join(repoPath, options.instructionFile)))))
-        ) {
+        if (!placement.branch && (await needsInstructionRefresh(repoPath, options))) {
           try {
+            const { generateAIContextFiles } = await import('../cli/ai-context.js');
             await generateAIContextFiles(
               repoPath,
               storagePath,
@@ -4212,12 +4224,19 @@ async function runFullAnalysisInner(
       collectResolutionGroupFiles,
       hasResolutionGroups,
     } = await import('./incremental/resolution-groups.js');
-    const currentRowDigests =
+    const recordsRowDigests =
       hasResolutionGroups(allFilePaths) ||
       existingMeta?.fileRowDigests !== undefined ||
-      Object.keys(resolutionInputs.digests).length > 0
-        ? computeFileRowDigests(pipelineResult.graph)
-        : undefined;
+      Object.keys(resolutionInputs.digests).length > 0;
+    // Hashing every row costs more than the rest of a small edit's write plan,
+    // so digest only the files this run compares or writes. Every digest is taken
+    // before a derived phase can change the graph.
+    let currentRowDigests: FileRowDigests | undefined;
+    const digestRows = (files: ReadonlySet<string> | 'all'): void => {
+      if (recordsRowDigests)
+        currentRowDigests = computeFileRowDigests(pipelineResult.graph, files, currentRowDigests);
+    };
+    if (!(isIncremental && hashDiff)) digestRows('all');
     // The files whose rows a surgical write replaces; undefined on any run that
     // writes the whole graph.
     let surgicalWriteSet: ReadonlySet<string> | undefined;
@@ -4382,6 +4401,7 @@ async function runFullAnalysisInner(
           }
           frontier = nextFrontier;
         }
+        digestRows(rewriteCandidates);
         const recordedRowDigests = existingMeta!.fileRowDigests;
         for (const filePath of rewriteCandidates) {
           if (writableFiles.has(filePath)) continue;
@@ -4613,6 +4633,7 @@ async function runFullAnalysisInner(
       }
       const mutationForcedRebuild = mutationRows >= mutationLimit;
       const compactWrite = preselectedFullWrite || mutationForcedRebuild;
+      digestRows(compactWrite ? 'all' : effectiveWriteSet);
       // `!options.dropEmbeddings` (H1): this rescue reads the rows back OUT of
       // the DB, so it must never fire on the one path whose entire purpose is to
       // destroy them. `--drop-embeddings` deliberately leaves `cachedSnapshot`
@@ -6094,6 +6115,8 @@ async function runFullAnalysisInner(
       ...(path.basename(lbugPath) !== LBUG_DIRECTORY ? { graphPath: path.basename(lbugPath) } : {}),
       lastCommit: currentCommit,
       indexedAt: new Date().toISOString(),
+      // Files an incremental run keeps were read by an earlier run.
+      fileContentReadAfter: isIncremental ? existingMeta?.fileContentReadAfter : runStartedAt,
       contentRetention,
       contentRetentionSchemaVersion: CONTENT_RETENTION_SCHEMA_VERSION,
       ftsProfile,
@@ -6597,6 +6620,7 @@ async function runFullAnalysisInner(
     // must not churn the repo's committed AGENTS.md with branch-specific stats.
     if (!placement.branch) {
       try {
+        const { generateAIContextFiles } = await import('../cli/ai-context.js');
         await generateAIContextFiles(
           repoPath,
           storagePath,
