@@ -45,8 +45,6 @@ import { parameterShapeIdTag } from '../../utils/method-props.js';
 import { definitionIdPosition } from '../utils/definition-id.js';
 import { cachedCallerChildren, cachedCallerLookupStart } from '../scope/name-lookup-cache.js';
 
-const defGraphIdMemoByLookup = new WeakMap<GraphNodeLookup, Map<string, string | undefined>>();
-
 const isResolveDefGraphIdMemoEnabled = (): boolean => {
   const raw = process.env.GITNEXUS_RESOLVE_DEF_GRAPH_ID_MEMO;
   if (raw === undefined || raw.trim() === '') return true;
@@ -71,8 +69,37 @@ interface GraphDefinition {
   namespacePrefix?: string;
 }
 
-const defGraphIdMemoKey = (filePath: string, def: GraphDefinition): string =>
-  `${filePath}\0${def.nodeId ?? ''}\0${def.graphPosition?.startLine ?? ''}:${def.graphPosition?.startCol ?? ''}\0${def.type ?? ''}\0${def.qualifiedName ?? ''}\0${def.literalMemberName ?? ''}\0${def.parameterCount ?? ''}\0${(def.parameterTypes ?? []).join(',')}\0${parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses, true)}\0${def.namespacePrefix ?? ''}\0${(def.templateArguments ?? []).join(',')}\0${templateConstraintsIdTag(def.templateConstraints)}`;
+const defGraphIdMemoKey = (filePath: string, def: GraphDefinition) =>
+  [
+    filePath,
+    def.nodeId,
+    def.graphPosition?.startLine,
+    def.graphPosition?.startCol,
+    def.type,
+    def.qualifiedName,
+    def.literalMemberName,
+    def.parameterCount,
+    def.parameterTypes?.length ? def.parameterTypes.join(',') : undefined,
+    parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses, true),
+    def.namespacePrefix,
+    def.templateArguments?.length ? def.templateArguments.join(',') : undefined,
+    def.templateConstraints === undefined
+      ? undefined
+      : templateConstraintsIdTag(def.templateConstraints),
+  ] as const;
+
+// A lookup revisits the same definitions. Keep one snapshot per definition so
+// in-place changes invalidate the result without rebuilding a long string key.
+interface DefinitionMemo {
+  key: ReturnType<typeof defGraphIdMemoKey>;
+  value: string | undefined;
+}
+
+/** Null when the memo was off at the lookup's first use. Reading the environment is slow. */
+const defGraphIdMemoByLookup = new WeakMap<
+  GraphNodeLookup,
+  WeakMap<GraphDefinition, DefinitionMemo> | null
+>();
 
 /**
  * Labels that may legitimately ANCHOR a CALLS/ACCESSES edge as the
@@ -271,20 +298,19 @@ export function resolveDefGraphId(
   def: GraphDefinition,
   nodeLookup: GraphNodeLookup,
 ): string | undefined {
-  if (!isResolveDefGraphIdMemoEnabled()) {
-    return resolveDefGraphIdUncached(filePath, def, nodeLookup);
-  }
   const qn = def.qualifiedName;
   if (qn === undefined || qn.length === 0) return undefined;
   let bucket = defGraphIdMemoByLookup.get(nodeLookup);
   if (bucket === undefined) {
-    bucket = new Map();
+    bucket = isResolveDefGraphIdMemoEnabled() ? new WeakMap() : null;
     defGraphIdMemoByLookup.set(nodeLookup, bucket);
   }
+  if (bucket === null) return resolveDefGraphIdUncached(filePath, def, nodeLookup);
   const key = defGraphIdMemoKey(filePath, def);
-  if (bucket.has(key)) return bucket.get(key);
+  const cached = bucket.get(def);
+  if (cached && cached.key.every((part, i) => part === key[i])) return cached.value;
   const resolved = resolveDefGraphIdUncached(filePath, def, nodeLookup);
-  bucket.set(key, resolved);
+  bucket.set(def, { key, value: resolved });
   return resolved;
 }
 
