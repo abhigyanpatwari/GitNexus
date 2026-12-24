@@ -1,0 +1,8 @@
+{
+  "language": "lua",
+  "description": "Refuse renaming when _G uses a hex-escaped string literal matching the symbol name.",
+  "categories": ["reflection", "escape-decode", "negative", "unchanged-on-error"],
+  "target": { "name": "foo", "kind": "Function", "file": "model.lua", "startLine": 0 },
+  "newName": "bar",
+  "expect": { "status": "error", "code": "unsupported_occurrence", "planningStatus": "unsupported" }
+}

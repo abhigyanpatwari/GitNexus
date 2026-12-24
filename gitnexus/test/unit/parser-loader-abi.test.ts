@@ -129,6 +129,11 @@ const SMOKE_CASES: Record<string, SmokeCase> = {
     snippet: 'f <- function(x) x\n',
     rootType: 'program',
   },
+  [SupportedLanguages.Lua]: {
+    language: SupportedLanguages.Lua,
+    snippet: 'local function main() return 1 end\n',
+    rootType: 'chunk',
+  },
 };
 
 describe('parser-loader ABI load-smoke (#1922)', () => {

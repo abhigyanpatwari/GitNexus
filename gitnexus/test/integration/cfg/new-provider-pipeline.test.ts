@@ -21,6 +21,7 @@ const directories = createTempDirPool('new-provider-pdg-');
 const fixtures = {
   'model.m': `@interface Worker\n- (int)run:(int)input;\n@end\n@implementation Worker\n- (int)run:(int)input {\n  int value = input;\n  if (input) { value = 1; } else { value = 2; }\n  return value;\n}\n@end\n`,
   'model.zig': `fn run(input: i32) i32 {\n  var value: i32 = input;\n  if (input > 0) { value = 1; } else { value = 2; }\n  return value;\n}\n`,
+  'model.lua': `local function run(input)\n  local value = input\n  if input > 0 then value = 1 else value = 2 end\n  return value\nend\n`,
   'model.cbl': `       >>SOURCE FORMAT FREE\nidentification division.\nprogram-id. Demo.\ndata division.\nworking-storage section.\n01 X PIC 9.\n01 FLAG PIC 9.\nprocedure division.\nmove 0 to x\nif flag = 1\nmove 1 to x\nelse\nmove 2 to x\nend-if\ndisplay x\ngoback.\nend program Demo.\n`,
 };
 const workerOptions = {
@@ -75,9 +76,12 @@ describe('new flow providers through production ingestion', () => {
 
   for (const [file, content] of Object.entries(fixtures)) {
     const test =
-      file === 'model.zig' &&
-      !isLanguageAvailable(SupportedLanguages.Zig) &&
-      !isOptionalGrammarRequired(SupportedLanguages.Zig)
+      (file === 'model.zig' &&
+        !isLanguageAvailable(SupportedLanguages.Zig) &&
+        !isOptionalGrammarRequired(SupportedLanguages.Zig)) ||
+      (file === 'model.lua' &&
+        !isLanguageAvailable(SupportedLanguages.Lua) &&
+        !isOptionalGrammarRequired(SupportedLanguages.Lua))
         ? it.skip
         : it;
     test(`${file} preserves CFG/CDG/data flow through cache and streaming`, async () => {

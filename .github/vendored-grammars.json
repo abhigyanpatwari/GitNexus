@@ -43,6 +43,12 @@
       "upstream": {
         "github": "tree-sitter-grammars/tree-sitter-zig"
       }
+    },
+    "lua": {
+      "name": "tree-sitter-lua",
+      "upstream": {
+        "github": "tree-sitter-grammars/tree-sitter-lua"
+      }
     }
   }
 }

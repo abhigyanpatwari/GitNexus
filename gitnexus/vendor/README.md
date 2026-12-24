@@ -12,6 +12,7 @@ by hand. JavaScript/TypeScript compatibility adapters belong in GitNexus.
 | kotlin | `0.4.0-g1852ea1` | [1852ea17b7f6](https://github.com/fwcd/tree-sitter-kotlin/commit/1852ea17b7f60fb3f9d84e0b1555d56b46b39fb1) |
 | objc | `3.0.2-g181a81b` | [181a81b8f23a](https://github.com/tree-sitter-grammars/tree-sitter-objc/commit/181a81b8f23a2d593e7ab4259981f50122909fda) |
 | zig | `1.1.2-g6479aa1` | [6479aa13f32f](https://github.com/tree-sitter-grammars/tree-sitter-zig/commit/6479aa13f32f701c383083d8b28360ebd682fb7d) |
+| lua | `0.4.1-g816840c` | [816840c592ab](https://github.com/tree-sitter-grammars/tree-sitter-lua/commit/816840c592ab973500ae9750763c707b447e7fef) |
 | swift | `0.7.2` | [7b7909f2f6b9](https://github.com/alex-pinkus/tree-sitter-swift/commit/7b7909f2f6b9414be0958275f4c8e5d69c3bca43) |
 
 Swift 0.7.2 is the newest release that passes our declaration-ownership tests.

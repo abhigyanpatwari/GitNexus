@@ -62,6 +62,12 @@ const OPTIONAL_GRAMMARS: OptionalGrammar[] = [
     extensions: ['.zig'],
     language: SupportedLanguages.Zig,
   },
+  {
+    name: 'tree-sitter-lua',
+    pkg: 'tree-sitter-lua',
+    extensions: ['.lua'],
+    language: SupportedLanguages.Lua,
+  },
 ];
 
 /**

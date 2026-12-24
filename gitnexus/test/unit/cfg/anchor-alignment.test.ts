@@ -44,6 +44,7 @@ import { createKotlinCfgVisitor } from '../../../src/core/ingestion/cfg/visitors
 import { createRubyCfgVisitor } from '../../../src/core/ingestion/cfg/visitors/ruby.js';
 import { createRustCfgVisitor } from '../../../src/core/ingestion/cfg/visitors/rust.js';
 import { createSwiftCfgVisitor } from '../../../src/core/ingestion/cfg/visitors/swift.js';
+import { createLuaCfgVisitor } from '../../../src/core/ingestion/cfg/visitors/lua.js';
 
 import { pythonProvider } from '../../../src/core/ingestion/languages/python.js';
 import { dartProvider } from '../../../src/core/ingestion/languages/dart.js';
@@ -51,6 +52,7 @@ import { kotlinProvider } from '../../../src/core/ingestion/languages/kotlin.js'
 import { rubyProvider } from '../../../src/core/ingestion/languages/ruby.js';
 import { rustProvider } from '../../../src/core/ingestion/languages/rust.js';
 import { swiftProvider } from '../../../src/core/ingestion/languages/swift.js';
+import { luaProvider } from '../../../src/core/ingestion/languages/lua.js';
 
 const require = createRequire(import.meta.url);
 
@@ -199,6 +201,15 @@ const LANGS: readonly LangCase[] = [
     provider: swiftProvider,
     filePath: 'fixture.swift',
     src: `func f(a: Foo, xs: [Int]) {\n    foo(a)\n    a.m()\n    xs.map { x in x }\n}\n`,
+    minSites: 3,
+  },
+  {
+    name: 'lua',
+    grammar: requireVendoredGrammar('tree-sitter-lua') as Grammar,
+    visitor: createLuaCfgVisitor(),
+    provider: luaProvider,
+    filePath: 'fixture.lua',
+    src: `function f(p)\n  local m = require("m")\n  dofile("a.lua")\n  dofile(p)\n  pcall(g, 1)\n  m:run()\nend\n`,
     minSites: 3,
   },
 ];

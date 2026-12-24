@@ -1,0 +1,15 @@
+{
+  "language": "lua",
+  "description": "Rename a nested local Lua function via matchesGraphIdentity @row:col parity.",
+  "categories": ["nested-local", "call-graph"],
+  "target": { "name": "helper", "kind": "Function", "file": "model.lua", "startLine": 1 },
+  "newName": "compute",
+  "expect": { "status": "success", "edits": 2 },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": { "name": "outer", "kind": "Function", "file": "model.lua", "startLine": 0 },
+      "to": { "name": "helper", "kind": "Function", "file": "model.lua", "startLine": 1 }
+    }
+  ]
+}

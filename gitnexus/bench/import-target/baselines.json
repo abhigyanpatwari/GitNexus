@@ -33,7 +33,8 @@
     "cpp": 4,
     "objc": 1.8,
     "zig": 1.8,
-    "r": 2.2
+    "r": 2.2,
+    "lua": 1.8
   },
   "depth_budget": {
     "go": 1.4,
@@ -55,7 +56,8 @@
     "cpp": 3,
     "objc": 3.6,
     "zig": 2.4,
-    "r": 4.2
+    "r": 4.2,
+    "lua": 1.8
   },
   "small_ms_ceiling": {
     "go": 7,
@@ -77,7 +79,8 @@
     "cpp": 7,
     "objc": 8,
     "zig": 4,
-    "r": 50
+    "r": 50,
+    "lua": 20
   },
   "collide_ms_ceiling": {
     "go": 28,
@@ -99,7 +102,8 @@
     "cpp": 12,
     "objc": 8,
     "zig": 7,
-    "r": 45
+    "r": 45,
+    "lua": 24
   },
   "heap_ceiling_bytes": {
     "rust": 31300000,
@@ -142,7 +146,8 @@
     "javascript": 1048576,
     "typescript": 1048576,
     "vue": 1048576,
-    "zig": 1048576
+    "zig": 1048576,
+    "lua": 1400000
   },
   "heap_floor_fraction": 0.5,
   "heap_ratio_budget": 1.25,
@@ -1224,6 +1229,57 @@
         "depth_ratio": 2.82,
         "scaling_ratio": 1.39,
         "small_ms": 12.145
+      }
+    },
+    "lua": {
+      "small": {
+        "files": 400,
+        "imports": 3200,
+        "resolved": 979,
+        "distinct_outcomes": 3082,
+        "fingerprint": "88defeff37692301cfc7fb7e1e21f6898483a1fcc65e261750fc2d1639ebd35c"
+      },
+      "large": {
+        "files": 1600,
+        "imports": 12800,
+        "resolved": 4064,
+        "distinct_outcomes": 12307,
+        "fingerprint": "c1e19bc87d88a3fe58a5e4efcac4e8074a4d7b0c7b0c151373ca3c60057ef603"
+      },
+      "deep": {
+        "files": 400,
+        "imports": 3200,
+        "resolved": 979,
+        "distinct_outcomes": 3082,
+        "fingerprint": "6a7e2f555f577a3f5d9aa966ee8c7e648ce13a5860718f4dd3cd25ea1f2d987a"
+      },
+      "collide": {
+        "files": 400,
+        "imports": 3200,
+        "resolved": 979,
+        "distinct_outcomes": 3082,
+        "fingerprint": "4ec53fbf06443350fadb0e8b97be097995a43b6244fa503659d7450e90ac3297"
+      },
+      "collide_large": {
+        "files": 1600,
+        "imports": 12800,
+        "resolved": 4064,
+        "distinct_outcomes": 12307,
+        "fingerprint": "2f3cc79159cf06fb53ccf49a527c96d2047224715645ed28a1075a13e83aeaa0"
+      },
+      "fingerprint": "c1e19bc87d88a3fe58a5e4efcac4e8074a4d7b0c7b0c151373ca3c60057ef603",
+      "heap": {
+        "files_small": 8000,
+        "files_large": 32000,
+        "path_segments": 10,
+        "probe": "vendor0.missing"
+      },
+      "_measured": {
+        "collide_ms": 5.712,
+        "collide_scaling_ratio": 0.938,
+        "depth_ratio": 1.078,
+        "scaling_ratio": 1.039,
+        "small_ms": 4.815
       }
     }
   },

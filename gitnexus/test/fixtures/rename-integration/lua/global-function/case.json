@@ -1,0 +1,15 @@
+{
+  "language": "lua",
+  "description": "Rename a top-level global Lua function and its call site.",
+  "categories": ["global-function", "call-graph"],
+  "target": { "name": "greet", "kind": "Function", "file": "model.lua", "startLine": 0 },
+  "newName": "welcome",
+  "expect": { "status": "success", "edits": 2 },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": { "name": "run", "kind": "Function", "file": "model.lua", "startLine": 3 },
+      "to": { "name": "greet", "kind": "Function", "file": "model.lua", "startLine": 0 }
+    }
+  ]
+}

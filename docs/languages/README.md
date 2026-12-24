@@ -1,7 +1,7 @@
 # Language Ingestion Gap Inventories
 
 These inventories are the starting point for language-specific plans. There is one
-`<language>-ingestion-gaps.md` file for each of the 19 languages in
+`<language>-ingestion-gaps.md` file for each of the 20 languages in
 [SCOPE_RESOLVERS](../../gitnexus/src/core/ingestion/scope-resolution/pipeline/registry.ts).
 Names match provider directories; `jvm` is shared infrastructure, not another language.
 
@@ -26,6 +26,7 @@ receiver examples do not establish whole-language, CFG/PDG or rename completenes
 | [Java](java-ingestion-gaps.md)               | Trace nested indexing of a `User[][]` parameter (JAVA-03).               |
 | [JavaScript](javascript-ingestion-gaps.md)   | Preserve JSDoc container evidence for indexed receivers.                 |
 | [Kotlin](kotlin-ingestion-gaps.md)           | Inventory companion and inherited-receiver limits.                       |
+| [Lua](lua-ingestion-gaps.md)                 | Track top-level chunk CFG, chained union receivers, and LuaLS renames.   |
 | [Objective-C](objective-c-ingestion-gaps.md) | Add receiver measurements without weakening dynamic-dispatch boundaries. |
 | [PHP](php-ingestion-gaps.md)                 | Retain PHPDoc container types and establish namespace owners.            |
 | [Python](python-ingestion-gaps.md)           | Audit constructor-field and module ownership coverage.                   |
@@ -57,7 +58,7 @@ The receiver harness has separate states:
 - **GRAMMAR-UNAVAILABLE:** the parser did not load. No behavior was measured; this is not a product-gap verdict.
 
 An all-N/A row (C or COBOL) does not mean complete ingestion. Vue now has an executable SFC row. Zig,
-Objective-C and R have dedicated tests but no row in this shape arm (R: the receiver corpus linked from its inventory). A fully resolving
+Objective-C, R and Lua have dedicated tests but no row in this shape arm (R: the receiver corpus linked from its inventory). A fully resolving
 row also proves only its fixed examples. The baseline's count arm includes
 external and unknown receivers, so total drops are not an actionable bug count.
 
@@ -91,4 +92,5 @@ and explain intended baseline changes. Do not copy old green results as fresh ru
 - [Type Resolution Roadmap](../../type-resolution-roadmap.md): planned work and acceptance criteria.
 - [Architecture](../../ARCHITECTURE.md#scope-resolution-pipeline-rfc-909-ring-3): provider contract and shared pipeline.
 - [Objective-C provider guide](objective-c-provider.md): supported static behavior and runtime limits.
+- [Lua provider guide](lua-provider.md): supported Lua 5.1–5.4 / LuaJIT constructs, LuaLS types, CFG/taint, and rename limits.
 - [Local import scoping](local-import-scoping.md) and [Jupyter notebooks](jupyter-notebook.md).

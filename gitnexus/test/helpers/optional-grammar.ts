@@ -24,6 +24,7 @@ export const OPTIONAL_GRAMMAR_ENV: Readonly<Partial<Record<string, string>>> = {
   // tuples (linux-arm64 is rebuilt by the GitNexus prebuild workflow;
   // ubuntu/windows/macos runners in required jobs have a committed binary).
   [SupportedLanguages.Zig]: 'GITNEXUS_REQUIRE_ZIG',
+  [SupportedLanguages.Lua]: 'GITNEXUS_REQUIRE_LUA',
 } satisfies Partial<Record<SupportedLanguages, string>>;
 
 /**
