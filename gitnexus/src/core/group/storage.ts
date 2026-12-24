@@ -25,6 +25,14 @@ export function validateGroupName(name: string): void {
   }
 }
 
+/** `group create` without --force on a name that already has a group.yaml. */
+export class GroupExistsError extends Error {
+  constructor(public readonly groupName: string) {
+    super(`Group "${groupName}" already exists. Use --force to overwrite.`);
+    this.name = 'GroupExistsError';
+  }
+}
+
 export function getGroupDir(gitnexusDir: string, groupName: string): string {
   validateGroupName(groupName);
   return path.join(gitnexusDir, 'groups', groupName);
@@ -80,7 +88,7 @@ export async function createGroupDir(
 ): Promise<string> {
   const groupDir = getGroupDir(gitnexusDir, groupName);
   if (fs.existsSync(path.join(groupDir, 'group.yaml')) && !force) {
-    throw new Error(`Group "${groupName}" already exists. Use --force to overwrite.`);
+    throw new GroupExistsError(groupName);
   }
   await fsp.mkdir(groupDir, { recursive: true });
 
