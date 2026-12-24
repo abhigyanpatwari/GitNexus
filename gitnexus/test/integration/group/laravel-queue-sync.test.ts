@@ -78,7 +78,7 @@ describe.skipIf(!phpAvailable)('laravel_queues group sync (graph ingress)', () =
   async function setupMembers(
     mutate?: (paths: { producerPath: string; consumerPath: string }) => void,
   ): Promise<string> {
-    const temp = await createTempDir('gnx-laravel-group-sync-');
+    const temp = await createTempDir('gitnexus-test-laravel-group-sync-');
     cleanups.push(temp.cleanup);
     const home = await fs.promises.realpath(temp.dbPath);
     vi.stubEnv('GITNEXUS_HOME', path.join(home, 'home'));

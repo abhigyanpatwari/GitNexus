@@ -65,7 +65,7 @@ describe.skipIf(!phpAvailable)('Laravel queue destinations — persisted analyze
   } as const;
 
   it('materializes queue publish and handle consumer without vendor/', async () => {
-    const temp = await createTempDir('gnx-laravel-queue-analyze-');
+    const temp = await createTempDir('gitnexus-test-laravel-queue-analyze-');
     try {
       const root = await fs.realpath(temp.dbPath);
       vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
@@ -129,7 +129,7 @@ describe.skipIf(!phpAvailable)('Laravel queue destinations — persisted analyze
   }, 120_000);
 
   it('drops all queue edges after incremental dispatch removal and matches cold rebuild', async () => {
-    const temp = await createTempDir('gnx-laravel-queue-incr-');
+    const temp = await createTempDir('gitnexus-test-laravel-queue-incr-');
     try {
       const root = await fs.realpath(temp.dbPath);
       vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
@@ -173,7 +173,7 @@ describe.skipIf(!phpAvailable)('Laravel queue destinations — persisted analyze
   }, 180_000);
 
   it('adds new queue edges after incremental dispatch addition and matches cold rebuild', async () => {
-    const temp = await createTempDir('gnx-laravel-queue-incr-add-');
+    const temp = await createTempDir('gitnexus-test-laravel-queue-incr-add-');
     try {
       const root = await fs.realpath(temp.dbPath);
       vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
@@ -221,7 +221,7 @@ describe.skipIf(!phpAvailable)('Laravel queue destinations — persisted analyze
   }, 180_000);
 
   it('updates queue edges after incremental job rename and matches cold rebuild', async () => {
-    const temp = await createTempDir('gnx-laravel-queue-incr-rename-');
+    const temp = await createTempDir('gitnexus-test-laravel-queue-incr-rename-');
     try {
       const root = await fs.realpath(temp.dbPath);
       vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
@@ -273,7 +273,7 @@ describe.skipIf(!phpAvailable)('Laravel queue destinations — persisted analyze
   }, 180_000);
 
   it('omits laravel-queue edges for a second non-admitted app in the same repo', async () => {
-    const temp = await createTempDir('gnx-laravel-queue-negative-');
+    const temp = await createTempDir('gitnexus-test-laravel-queue-negative-');
     try {
       const root = await fs.realpath(temp.dbPath);
       vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
@@ -300,7 +300,7 @@ describe.skipIf(!phpAvailable)('Laravel queue destinations — persisted analyze
   }, 120_000);
 
   it('removes both queue edge types after config-only async revocation', async () => {
-    const temp = await createTempDir('gnx-laravel-queue-config-incr-');
+    const temp = await createTempDir('gitnexus-test-laravel-queue-config-incr-');
     try {
       const root = await fs.realpath(temp.dbPath);
       vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
@@ -335,7 +335,7 @@ describe.skipIf(!phpAvailable)('Laravel queue destinations — persisted analyze
   }, 180_000);
 
   it('isolates multi-app queues/listeners, filters non-jobs and cross-file shadowed event(), and honors config/app.php providers', async () => {
-    const temp = await createTempDir('gnx-laravel-multi-app-');
+    const temp = await createTempDir('gitnexus-test-laravel-multi-app-');
     try {
       const root = await fs.realpath(temp.dbPath);
       vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
@@ -451,7 +451,7 @@ class IgnoredProvider extends ServiceProvider {
   }, 180_000);
 
   it('materializes inherited handle() consumer edges for job subclasses without override', async () => {
-    const temp = await createTempDir('gnx-laravel-inherited-job-');
+    const temp = await createTempDir('gitnexus-test-laravel-inherited-job-');
     try {
       const root = await fs.realpath(temp.dbPath);
       vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));

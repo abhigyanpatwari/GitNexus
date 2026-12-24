@@ -16,6 +16,7 @@ import {
 } from '../../src/core/ingestion/languages/php/laravel-queue-config.js';
 import {
   normalizeLaravelFqn,
+  phpFileInAppRoot,
   readRegisteredProviderFqns,
 } from '../../src/core/ingestion/languages/php/laravel-app-roots.js';
 import {
@@ -923,6 +924,76 @@ class Dispatch {
       expect(overrideConsumer).toBeDefined();
       expect(overrideConsumer?.filePath).toBe('app/Jobs/OverrideJob.php');
       expect(overrideConsumer?.ownerRange?.startLine).toBe(4);
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('restricts nested Laravel app roots to Laravel directories and excludes nested non-Laravel composer trees', async () => {
+    expect(phpFileInAppRoot('packages/billing/app/Dispatch.php', 'packages/billing')).toBe(true);
+    expect(phpFileInAppRoot('packages/billing/artisan', 'packages/billing')).toBe(true);
+    expect(
+      phpFileInAppRoot('packages/billing/plain-nested/app/Dispatch.php', 'packages/billing'),
+    ).toBe(false);
+    expect(phpFileInAppRoot('packages/billing/vendor/pkg/Foo.php', 'packages/billing')).toBe(false);
+
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gnx-laravel-nested-composer-'));
+    try {
+      await fs.mkdir(path.join(tempDir, 'config'), { recursive: true });
+      await fs.mkdir(path.join(tempDir, 'app/Jobs'), { recursive: true });
+      await fs.mkdir(path.join(tempDir, 'app/plain-nested'), { recursive: true });
+      await fs.writeFile(path.join(tempDir, 'artisan'), '');
+      await fs.writeFile(
+        path.join(tempDir, 'composer.json'),
+        JSON.stringify({ require: { 'laravel/framework': '^11.0' } }),
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'config/queue.php'),
+        `<?php return ['default' => 'redis', 'connections' => ['redis' => ['driver' => 'redis']]];\n`,
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'app/Jobs/RealJob.php'),
+        `<?php\nnamespace App\\Jobs;\nuse Illuminate\\Contracts\\Queue\\ShouldQueue;\nclass RealJob implements ShouldQueue {\n  public function handle(): void {}\n}\n`,
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'app/plain-nested/composer.json'),
+        JSON.stringify({ name: 'plain/nested', require: {} }),
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'app/plain-nested/NestedEvent.php'),
+        `<?php\nnamespace App\\Plain;\nclass NestedEvent {\n  public function run(): void {\n    \\event(new \\App\\Events\\IgnoredNested());\n  }\n}\n`,
+      );
+
+      const graph = createKnowledgeGraph();
+      const allPaths = [
+        'artisan',
+        'composer.json',
+        'config/queue.php',
+        'app/Jobs/RealJob.php',
+        'app/plain-nested/composer.json',
+        'app/plain-nested/NestedEvent.php',
+      ];
+      for (const p of allPaths) {
+        graph.addNode({
+          id: `File:${p}`,
+          label: 'File',
+          properties: { name: path.basename(p), filePath: p },
+        });
+      }
+      const deps = new Map<string, PhaseResult<unknown>>([
+        ['parse', { phaseName: 'parse', durationMs: 0, output: { allPaths } }],
+        ['scopeResolution', { phaseName: 'scopeResolution', durationMs: 0, output: {} }],
+      ]);
+      const result = await laravelDestinationsPhase.execute(
+        {
+          repoPath: tempDir,
+          graph,
+          pipelineStart: 0,
+          onProgress: () => {},
+        },
+        deps,
+      );
+      expect(result.sites.some((s) => s.filePath.includes('plain-nested/'))).toBe(false);
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true });
     }

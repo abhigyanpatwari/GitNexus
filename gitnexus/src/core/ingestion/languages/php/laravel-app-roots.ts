@@ -283,17 +283,23 @@ export async function readRegisteredProviderFqns(
   return providers;
 }
 
+export function collectComposerRoots(allPaths: readonly string[]): Set<string> {
+  const candidateRoots = new Set<string>();
+  for (const rawPath of allPaths) {
+    const filePath = rawPath.replaceAll('\\', '/');
+    if (filePath === 'composer.json' || filePath.endsWith('/composer.json')) {
+      candidateRoots.add(directoryOf(filePath));
+    }
+  }
+  return candidateRoots;
+}
+
 export async function discoverAdmittedLaravelApps(
   repoPath: string,
   allPaths: readonly string[],
 ): Promise<Map<string, AdmittedLaravelApp>> {
   const pathSet = new Set(allPaths.map((p) => p.replaceAll('\\', '/')));
-  const candidateRoots = new Set<string>();
-  for (const filePath of pathSet) {
-    if (filePath === 'composer.json' || filePath.endsWith('/composer.json')) {
-      candidateRoots.add(directoryOf(filePath));
-    }
-  }
+  const candidateRoots = collectComposerRoots(allPaths);
   const admitted = new Map<string, AdmittedLaravelApp>();
   for (const root of candidateRoots) {
     const artisanRel = root === '' ? ARTISAN : `${root}/${ARTISAN}`;
@@ -316,11 +322,15 @@ const ROOT_LARAVEL_PREFIXES = [
 
 export function phpFileInAppRoot(filePath: string, appRoot: string): boolean {
   const normalized = filePath.replaceAll('\\', '/');
+  let relative: string;
   if (appRoot === '') {
-    return (
-      ROOT_LARAVEL_PREFIXES.some((prefix) => normalized.startsWith(prefix)) ||
-      normalized === 'artisan'
-    );
+    relative = normalized;
+  } else {
+    const normalizedRoot = appRoot.replaceAll('\\', '/').replace(/\/+$/, '');
+    if (!normalized.startsWith(`${normalizedRoot}/`)) return false;
+    relative = normalized.slice(normalizedRoot.length + 1);
   }
-  return normalized === appRoot || normalized.startsWith(`${appRoot}/`);
+  return (
+    ROOT_LARAVEL_PREFIXES.some((prefix) => relative.startsWith(prefix)) || relative === ARTISAN
+  );
 }

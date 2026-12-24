@@ -13,7 +13,9 @@ import type { ParseOutput } from '../../pipeline-phases/parse.js';
 import type { ScopeResolutionOutput } from '../../scope-resolution/pipeline/phase.js';
 import type { PipelineContext, PipelinePhase, PhaseResult } from '../../pipeline-phases/types.js';
 import { getPhaseOutput } from '../../pipeline-phases/types.js';
+import { applicationRootResolver } from './application-root.js';
 import {
+  collectComposerRoots,
   discoverAdmittedLaravelApps,
   normalizeLaravelFqn,
   phpFileInAppRoot,
@@ -37,16 +39,6 @@ import { readQueueConfigForApp, type LaravelQueueAppConfig } from './laravel-que
 const MAX_PHP_BYTES = 2 * 1024 * 1024;
 
 export type { LaravelDestinationsOutput };
-
-function longestAdmittedRoot(filePath: string, roots: readonly string[]): string | null {
-  const normalized = filePath.replaceAll('\\', '/');
-  let best: string | null = null;
-  for (const root of roots) {
-    if (!phpFileInAppRoot(normalized, root)) continue;
-    if (best === null || root.length > best.length) best = root;
-  }
-  return best;
-}
 
 function emptyQueueConfig(): LaravelQueueAppConfig {
   return { defaultConnection: null, driversByConnection: new Map() };
@@ -82,6 +74,8 @@ export const laravelDestinationsPhase: PipelinePhase<LaravelDestinationsOutput> 
     if (admitted.size === 0) return { sites: [] };
 
     const roots = [...admitted.keys()];
+    const composerRoots = collectComposerRoots(allPaths);
+    const resolveComposerRoot = applicationRootResolver((dir) => composerRoots.has(dir));
     const queueByRoot = new Map<string, LaravelQueueAppConfig>();
     const declaredJobsByRoot = new Map<string, Set<string>>();
     const classDisplayFqnByRoot = new Map<string, Map<string, string>>();
@@ -104,8 +98,15 @@ export const laravelDestinationsPhase: PipelinePhase<LaravelDestinationsOutput> 
 
     for (const filePath of allPaths) {
       if (!filePath.endsWith('.php')) continue;
-      const appRoot = longestAdmittedRoot(filePath, roots);
-      if (appRoot === null) continue;
+      const normalizedFile = filePath.replaceAll('\\', '/');
+      const appRoot = resolveComposerRoot(normalizedFile);
+      if (
+        appRoot === null ||
+        !admitted.has(appRoot) ||
+        !phpFileInAppRoot(normalizedFile, appRoot)
+      ) {
+        continue;
+      }
       const app: AdmittedLaravelApp | undefined = admitted.get(appRoot);
       if (app === undefined) continue;
 

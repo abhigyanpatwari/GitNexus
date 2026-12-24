@@ -37,6 +37,7 @@ let status = 1;
 let stdout = '';
 let stderr = '';
 let report = null;
+let buildFailed = false;
 
 try {
   const archive = execFileSync(
@@ -72,44 +73,48 @@ try {
     console.error('fail-before: failed to build base checkout dist');
     console.error(build.stdout);
     console.error(build.stderr);
-    process.exit(1);
-  }
+    buildFailed = true;
+  } else {
+    const reportPath = path.join(tmp, 'vitest-report.json');
+    const vitest = path.join(gitnexusRoot, 'node_modules', 'vitest', 'vitest.mjs');
+    const runPath = path.isAbsolute(gitBin)
+      ? `${path.dirname(gitBin)}${path.delimiter}${process.env.PATH ?? ''}`
+      : process.env.PATH;
 
-  const reportPath = path.join(tmp, 'vitest-report.json');
-  const vitest = path.join(gitnexusRoot, 'node_modules', 'vitest', 'vitest.mjs');
-  const runPath = path.isAbsolute(gitBin)
-    ? `${path.dirname(gitBin)}${path.delimiter}${process.env.PATH ?? ''}`
-    : process.env.PATH;
-
-  const run = spawnSync(
-    process.execPath,
-    [
-      vitest,
-      'run',
-      'test/integration/laravel-destinations-analyze.test.ts',
-      '-t',
-      'materializes queue publish',
-      '--reporter=json',
-      `--outputFile=${reportPath}`,
-    ],
-    {
-      cwd: baseGitnexus,
-      encoding: 'utf8',
-      env: {
-        ...process.env,
-        PATH: runPath,
-        GITNEXUS_LBUG_EXTENSION_INSTALL: 'load-only',
+    const run = spawnSync(
+      process.execPath,
+      [
+        vitest,
+        'run',
+        'test/integration/laravel-destinations-analyze.test.ts',
+        '-t',
+        'materializes queue publish',
+        '--reporter=json',
+        `--outputFile=${reportPath}`,
+      ],
+      {
+        cwd: baseGitnexus,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: runPath,
+          GITNEXUS_LBUG_EXTENSION_INSTALL: 'load-only',
+        },
       },
-    },
-  );
-  status = run.status ?? 1;
-  stdout = run.stdout ?? '';
-  stderr = run.stderr ?? '';
-  if (fs.existsSync(reportPath)) {
-    report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    );
+    status = run.status ?? 1;
+    stdout = run.stdout ?? '';
+    stderr = run.stderr ?? '';
+    if (fs.existsSync(reportPath)) {
+      report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    }
   }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+if (buildFailed) {
+  process.exit(1);
 }
 
 if (status === 0) {

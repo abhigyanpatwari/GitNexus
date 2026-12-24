@@ -12,7 +12,10 @@ export type ContractType =
   | 'lib'
   | 'custom'
   | 'include';
-export type ManifestContractType = Exclude<ContractType, 'graphql' | 'dubbo' | 'socketio'>;
+export type ManifestContractType = Exclude<
+  ContractType,
+  'graphql' | 'dubbo' | 'socketio' | 'laravel_queue'
+>;
 /** Group operator mapping: member → app root → Laravel connection → physical broker id. */
 export type LaravelQueuesMapping = Record<string, Record<string, Record<string, string>>>;
 export type MatchType = 'exact' | 'manifest' | 'wildcard';
