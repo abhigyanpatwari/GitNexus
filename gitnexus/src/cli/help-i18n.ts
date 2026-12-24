@@ -130,6 +130,7 @@ const OPTION_DESCRIPTION_KEYS = {
   'query|-q, --query <text>': 'help.option.query.flag',
   'query|-r, --repo <name>': 'help.option.repo.targetOmitOne',
   'query|--branch <name>': 'help.option.branch',
+  'query|--expand-files': 'help.option.query.expandFiles',
   'query|-c, --context <text>': 'help.option.query.context',
   'query|-g, --goal <text>': 'help.option.query.goal',
   'query|-l, --limit <n>': 'help.option.query.limit',

@@ -1,0 +1,111 @@
+import { toDisplayLine } from '../mcp/local/line-display.js';
+
+export interface Pointer {
+  filePath: string;
+  name?: string;
+  startLine?: number;
+}
+
+export interface Candidates {
+  stock: Pointer[];
+  lexical: Pointer[];
+  symbols: Pointer[];
+  exact: Pointer[];
+}
+
+function terms(value: string): string[] {
+  return (
+    value
+      .replace(/(\p{Ll}|\d)(\p{Lu})/gu, '$1 $2')
+      .toLowerCase()
+      .match(/[\p{L}\p{N}]+/gu) ?? []
+  );
+}
+
+function matchScore(needle: string[], value: string) {
+  const words = terms(value);
+  const unique = new Set(words);
+  const overlap = needle.filter((word) => unique.has(word)).length;
+  const compound = needle.length && needle.join('') === words.join('');
+  return overlap + (compound ? 3 : 0);
+}
+
+const categories = [
+  new Set(['test', 'tests', 'spec', 'specs']),
+  new Set(['docs', 'doc', 'documentation', 'readme']),
+];
+
+function pathScore(needle: string[], path: string) {
+  const words = terms(path);
+  const penalty = categories.some(
+    (group) => words.some((word) => group.has(word)) && !needle.some((word) => group.has(word)),
+  );
+  return matchScore(needle, path) - (penalty ? 3 : 0);
+}
+
+interface ScoredFile {
+  score: number;
+  best: number;
+  pointer: Pointer;
+}
+
+function considerSymbol(file: ScoredFile, row: Pointer, needle: string[], index: number) {
+  const { filePath, name, startLine } = row;
+  if (!name || startLine == null || startLine < 0) return;
+  const score = matchScore(needle, name) + 1 / (index + 2);
+  if (score > file.best) {
+    file.best = score;
+    file.pointer = { filePath, name, startLine: toDisplayLine(startLine) };
+  }
+}
+
+// One vote per source and path: a file with many matching symbols shouldn't
+// crowd out other files. Choose the strongest location independently.
+export function rankFiles(
+  query: string,
+  candidates: Candidates,
+  limit: number,
+  rank = true,
+): Pointer[] {
+  const needle = terms(query).slice(0, 32);
+  const files = new Map<string, ScoredFile>();
+  for (const source of [
+    candidates.stock,
+    candidates.lexical,
+    candidates.symbols,
+    candidates.exact,
+  ]) {
+    const seen = new Set<string>();
+    for (const [index, row] of source.entries()) {
+      const { filePath } = row;
+      if (!filePath) continue;
+      const file = files.get(filePath) ?? {
+        score: pathScore(needle, filePath),
+        best: -1,
+        pointer: { filePath },
+      };
+      if (!seen.has(filePath)) {
+        file.score += 6 / (6 + seen.size);
+        seen.add(filePath);
+      }
+      considerSymbol(file, row, needle, index);
+      files.set(filePath, file);
+    }
+  }
+  const results = [...files.values()];
+  if (rank) results.sort((a, b) => b.score + b.best - (a.score + a.best));
+  return results.slice(0, limit).map((file) => file.pointer);
+}
+
+export function stockPointers(result: {
+  process_symbols?: Pointer[];
+  definitions?: Pointer[];
+}): Pointer[] {
+  return [...(result.process_symbols ?? []), ...(result.definitions ?? [])].map(
+    ({ filePath, name, startLine }) => ({
+      filePath,
+      name,
+      startLine: startLine == null ? undefined : startLine - 1,
+    }),
+  );
+}

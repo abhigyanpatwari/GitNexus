@@ -180,6 +180,7 @@ function parseOffset(raw: string | undefined): number | undefined {
 export async function queryCommand(
   queryText: string | undefined,
   options?: {
+    expandFiles?: boolean;
     query?: string;
     repo?: string;
     branch?: string;
@@ -197,6 +198,11 @@ export async function queryCommand(
 
   const backend = await getBackend();
   try {
+    if (options?.expandFiles) {
+      const { expandedQuery } = await import('./expanded-query.js');
+      output(await expandedQuery(backend, resolvedQuery, options));
+      return;
+    }
     const result = await callToolOrError(backend, 'query', {
       // #2175: canonical param is search_query; the backend still accepts legacy "query".
       search_query: resolvedQuery,
