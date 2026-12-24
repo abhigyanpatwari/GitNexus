@@ -41,6 +41,27 @@ describe('listRegisteredRepos validation persistence', () => {
     await tmpRepo.cleanup();
   });
 
+  it.each([{ branches: [null, {}, { branch: 42 }] }, { branches: { branch: 'not-an-array' } }])(
+    'skips malformed branch evidence while listing other owned indexes (%#)',
+    async ({ branches }) => {
+      const entry = { name: 'cold', path: tmpRepo.dbPath, storagePath: tmpRepo.dbPath };
+      const ready = { ...entry, name: 'ready', storagePath: tmpHome.dbPath };
+      await fs.writeFile(
+        path.join(tmpHome.dbPath, 'registry.json'),
+        JSON.stringify([{ ...entry, branches }, ready]),
+      );
+      storageResolverCtx.inspectRegisteredStorage.mockImplementation(
+        async (row: RegistryEntry) => ({
+          repoPath: row.path,
+          storagePath: row.storagePath,
+          state: 'owned',
+          hasCodeIndexDB: row.name === 'ready',
+        }),
+      );
+      await expect(listRegisteredRepos({ validate: true })).resolves.toEqual([ready]);
+    },
+  );
+
   it('does not prune a concurrent re-registration into a different storage slot', async () => {
     const repoPath = tmpRepo.dbPath;
     const staleStoragePath = path.join(tmpHome.dbPath, 'stale-slot');

@@ -51,6 +51,7 @@ vi.mock('../../src/core/analysis-host-resources.js', async () => {
     await import('../../src/core/analysis-resource-budget.js');
   return {
     analysisMayEmbed: H.mayEmbed,
+    analysisMayExportLegacyVectors: async () => false,
     analysisSupervisorReservation: () => 192 * 1024 ** 2,
     resolveHostAnalysisResources: () =>
       resolveAnalysisResourceBudget({

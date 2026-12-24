@@ -87,6 +87,9 @@ export interface EnrichedSearchResult {
 export interface SearchResponse {
   results: EnrichedSearchResult[];
   warning?: string;
+  vectorStatus?: 'pending' | 'failed' | 'skipped';
+  vectorError?: string;
+  vectorSkip?: unknown;
 }
 
 export interface SearchOptions {
@@ -1112,6 +1115,17 @@ export const searchWithMetadata = async (
   if (typeof body.warning === 'string' && body.warning.trim()) {
     result.warning = body.warning;
   }
+  if (
+    body.vectorStatus === 'pending' ||
+    body.vectorStatus === 'failed' ||
+    body.vectorStatus === 'skipped'
+  ) {
+    result.vectorStatus = body.vectorStatus;
+  }
+  if (typeof body.vectorError === 'string' && body.vectorError.trim()) {
+    result.vectorError = body.vectorError;
+  }
+  if (body.vectorSkip !== undefined) result.vectorSkip = body.vectorSkip;
   return result;
 };
 
