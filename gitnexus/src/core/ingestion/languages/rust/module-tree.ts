@@ -6,6 +6,7 @@ import {
   rustCargoExternalRoots,
   RustLayoutCrateName,
   rustCargoModuleDeclarations,
+  rustModuleConflicts,
   rustUsesRelativeImportPaths,
 } from './cargo-targets.js';
 import type { RustModuleDeclaration } from './cargo-module-files.js';
@@ -244,6 +245,7 @@ function treeFor(workspace: ImportResolutionWorkspace): Tree {
     complete: roots !== undefined,
   };
   const files = new Set([...workspace.allFilePaths, ...declarations.keys()]);
+  for (const file of rustModuleConflicts(workspace.resolutionConfig)) files.add(file);
   for (const root of roots ?? []) addRoot(tree, root, declarations, files);
   cache.set(workspace.parsedFiles, {
     tree,

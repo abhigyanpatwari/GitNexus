@@ -1,8 +1,9 @@
 /** Cargo target evidence for the name-guess veto, never a directory heuristic. */
 import fs from 'node:fs/promises';
+import { readdir } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { glob, escape } from 'glob';
+import { glob, escape, type FSOption } from 'glob';
 import { canonicalRustIdent } from './visibility.js';
 import Parser from 'tree-sitter';
 import { SupportedLanguages } from 'gitnexus-shared';
@@ -191,6 +192,7 @@ class RustCargoTargets {
     readonly relativeUseByFile: ReadonlyMap<string, boolean | null>,
     readonly moduleChildren: ReadonlyMap<string, readonly RustModuleLocation[]>,
     readonly moduleParents: ReadonlyMap<string, readonly RustModuleLocation[]>,
+    readonly moduleConflicts: readonly string[],
   ) {}
 }
 
@@ -296,7 +298,10 @@ export function rustCargoModuleDeclarations(
 
 /** A repository directory can supply the conventional crate name of a sibling library. */
 export class RustLayoutCrateName {
-  constructor(readonly name: string) {}
+  constructor(
+    readonly name: string | undefined,
+    readonly moduleConflicts: readonly string[] = [],
+  ) {}
 }
 
 export function isRustCargoTargetConfig(config: unknown): boolean {
@@ -310,19 +315,33 @@ class RustExternPrelude {
   constructor(
     readonly imports: RustCargoTargets['rootImports'],
     readonly relativeUseByTarget: RustCargoTargets['relativeUseByTarget'],
+    readonly moduleConflicts: readonly string[],
   ) {}
+}
+
+/** File names only. A pruned owner can invalidate implicit module lookup
+ * without supplying source, symbols or Cargo membership. */
+export function rustModuleConflicts(config: unknown): readonly string[] {
+  return config instanceof RustCargoTargets ||
+    config instanceof RustExternPrelude ||
+    config instanceof RustLayoutCrateName
+    ? config.moduleConflicts
+    : [];
 }
 
 /** The no-op check needs Cargo's target, edition and extern-name evidence.
  * Avoid parsing the module tree just to recover those facts. */
 export async function loadRustManifestConfig(repoPath: string) {
-  const workspace = await readCargoWorkspace(repoPath);
-  return workspace?.prelude ?? loadRustLayout(repoPath);
+  const conflicts: string[] = [];
+  const workspace = await readCargoWorkspace(repoPath, conflicts);
+  return workspace?.prelude ?? loadRustLayout(repoPath, conflicts);
 }
 
 export function* rustResolutionSettings(config: unknown) {
+  // A second owner may be invisible to the ordinary file drift check.
+  for (const file of rustModuleConflicts(config)) yield ['module-conflict', file];
   if (config instanceof RustLayoutCrateName) {
-    yield ['layout', config.name];
+    if (config.name !== undefined) yield ['layout', config.name];
     return;
   }
   if (!(config instanceof RustCargoTargets || config instanceof RustExternPrelude)) return;
@@ -335,20 +354,24 @@ export function* rustResolutionSettings(config: unknown) {
 }
 
 export async function loadRustResolutionConfig(repoPath: string): Promise<unknown> {
-  const workspace = await readCargoWorkspace(repoPath);
-  if (!workspace) return loadRustLayout(repoPath);
+  const conflicts: string[] = [];
+  const workspace = await readCargoWorkspace(repoPath, conflicts);
+  if (!workspace) return loadRustLayout(repoPath, conflicts);
   // Even an incomplete module walk can retain the manifest's extern prelude.
   return (await resolveCargoWorkspace(workspace)) ?? workspace.prelude;
 }
 
-async function loadRustLayout(repoPath: string) {
+async function loadRustLayout(repoPath: string, conflicts: readonly string[]) {
   // An unsupported manifest can name its targets independently of the directory.
   const manifestMissing = await fs.lstat(path.join(repoPath, 'Cargo.toml')).then(
     () => false,
     (err: NodeJS.ErrnoException) => err.code === 'ENOENT',
   );
-  if (!manifestMissing) return undefined;
-  return new RustLayoutCrateName(path.basename(path.resolve(repoPath)).replaceAll('-', '_'));
+  if (!manifestMissing && conflicts.length === 0) return undefined;
+  const name = manifestMissing
+    ? path.basename(path.resolve(repoPath)).replaceAll('-', '_')
+    : undefined;
+  return new RustLayoutCrateName(name, conflicts);
 }
 
 /** A dependency in the extern prelude can share its name with a value or a
@@ -588,11 +611,41 @@ export function rustFilesShareCargoTarget(
   return [...callers].some((root) => candidates.has(root));
 }
 
+/** The scanner may omit src/build/mod.rs when its sibling src/build.rs
+ * exists. Observe the manifest walk's directory entries so we can detect
+ * E0761 without an extra probe or reading the hidden source. */
+function observeBuildOwners(root: string, conflicts: string[]): FSOption {
+  const pending = new Set<string>();
+  return {
+    readdir(directory, options, done) {
+      const src = directory !== root && directory.endsWith(path.sep + 'src');
+      if (!src && !pending.has(directory)) return readdir(directory, options, done);
+      readdir(directory, options, (error, entries) => {
+        const name = src ? 'build.rs' : 'mod.rs';
+        if (!error && entries.some((e) => e.name === name && (e.isFile() || e.isSymbolicLink()))) {
+          if (src) {
+            if (pending.size < MAX_FILES) pending.add(path.join(directory, 'build'));
+          } else {
+            const stem = path.relative(root, directory).split(path.sep).join('/');
+            conflicts.push(stem + '.rs', stem + '/mod.rs');
+          }
+        }
+        done(error, entries);
+      });
+    },
+  };
+}
+
+const CARGO_ARTIFACT_DIRS = ['debug', 'release', 'incremental', 'doc', 'tmp', '.fingerprint'];
+
 /** One bounded inventory shared by manifest discovery and the module walk. */
 class CargoSources {
   readonly files = new Set<string>();
 
-  constructor(private readonly root: string) {}
+  constructor(
+    private readonly root: string,
+    readonly moduleConflicts: string[],
+  ) {}
 
   async collectManifests(): Promise<string[] | undefined> {
     const { root, files } = this;
@@ -605,23 +658,25 @@ class CargoSources {
       follow: false,
       posix: true,
       dot: true,
-      ignore: [
-        '**/.git/**',
-        '**/node_modules/**',
-        '**/.gitnexus/**',
-        '**/target/debug/**',
-        '**/target/release/**',
-        '**/target/incremental/**',
-        '**/target/doc/**',
-        '**/target/tmp/**',
-        '**/target/.fingerprint/**',
-        '**/target/CACHEDIR.TAG',
-      ],
+      fs: observeBuildOwners(root, this.moduleConflicts),
+      // Match excluded directories before descending so ordinary files
+      // never need a full-path glob check. Only paths below this root count.
+      ignore: {
+        childrenIgnored(entry) {
+          if (entry.fullpath() === root) return false;
+          if (entry.isNamed('.git') || entry.isNamed('node_modules') || entry.isNamed('.gitnexus'))
+            return true;
+          const parent = entry.parent;
+          if (!parent?.isNamed('target') || parent.fullpath() === root) return false;
+          return CARGO_ARTIFACT_DIRS.some((name) => entry.isNamed(name));
+        },
+      },
     })) {
       if (files.size >= MAX_FILES) return undefined;
       files.add(entry);
       manifests.push(entry);
     }
+    this.moduleConflicts.sort(compareCodeUnits);
     if (manifests.length === 0) return undefined;
     // Artifact-layout pruning (`target/debug`, `target/release`, …) must not
     // erase a source path whose segment is named `target` (`src/target/mod.rs`,
@@ -894,6 +949,7 @@ async function walkCargoModules(
     relativeUseByFile,
     new Map([...moduleChildren].map(([key, entries]) => [key, [...entries.values()]])),
     new Map([...moduleParents].map(([key, entries]) => [key, [...entries.values()]])),
+    sources.moduleConflicts,
   );
   for (const { file, check } of globChecks) {
     if (globMaySupply(config, namesByModule, file, check.module, check.path, check.names)) {
@@ -932,15 +988,20 @@ async function resolveCargoWorkspace({ sources, prelude }: CargoWorkspace) {
   }
 }
 
-async function readCargoWorkspace(repoPath: string): Promise<CargoWorkspace | undefined> {
+// Keep filename evidence even when no manifest exists or Cargo metadata
+// is unusable. Both the no-op probe and full resolution consume the same list.
+async function readCargoWorkspace(
+  repoPath: string,
+  conflicts: string[] = [],
+): Promise<CargoWorkspace | undefined> {
   toml(); // Fail here on a broken install. The handler below treats an error as an unusable manifest.
   try {
-    const sources = new CargoSources(await fs.realpath(repoPath));
+    const sources = new CargoSources(await fs.realpath(repoPath), conflicts);
     const roots = await collectCargoRoots(sources);
     if (roots === undefined) return undefined;
     return {
       sources,
-      prelude: new RustExternPrelude(roots.rootImports, roots.relativeUseByTarget),
+      prelude: new RustExternPrelude(roots.rootImports, roots.relativeUseByTarget, conflicts),
     };
   } catch {
     // I/O, parse or containment failure cannot establish target separation.

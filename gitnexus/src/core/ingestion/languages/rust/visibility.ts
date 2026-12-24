@@ -19,12 +19,14 @@ const CONSTANT_CFG = new Map([
 ]);
 
 /** Evaluate only predicates whose result is independent of the build configuration. */
-function cfgPredicate(tokens: readonly SyntaxNode[]): boolean | undefined {
+export function cfgPredicate(tokens: readonly SyntaxNode[]): boolean | undefined {
   const [name, operands] = tokens;
   if (tokens.length === 1) return CONSTANT_CFG.get(name.text);
   if (tokens.length !== 2 || operands?.type !== 'token_tree') return undefined;
   const values = cfgOperands(operands).map(cfgPredicate);
-  switch (name.text) {
+  // A raw operator still names all/any/not. Only bare true and false above
+  // are boolean literals (r#true is a configuration option).
+  switch (canonicalRustIdent(name.text)) {
     case 'all':
       if (values.includes(false)) return false;
       return values.includes(undefined) ? undefined : true;
@@ -61,10 +63,12 @@ function* cfgGates(
   args: SyntaxNode | null | undefined,
   conditional = false,
 ): Generator<boolean | undefined> {
-  if (!args || (name !== 'cfg' && name !== 'cfg_attr')) return;
+  if (!args || !name) return;
+  const key = canonicalRustIdent(name);
+  if (key !== 'cfg' && key !== 'cfg_attr') return;
   const [predicate, ...attributes] = cfgOperands(args);
   const enabled = cfgPredicate(predicate ?? []);
-  if (name === 'cfg') {
+  if (key === 'cfg') {
     yield conditional && enabled !== true ? undefined : enabled;
     return;
   }
@@ -74,11 +78,15 @@ function* cfgGates(
   }
 }
 
-function* outerAttributes(node: SyntaxNode): Generator<SyntaxNode> {
+export function* outerAttributes(node: SyntaxNode): Generator<SyntaxNode> {
   for (let attr = node.previousNamedSibling; attr; attr = attr.previousNamedSibling) {
     if (isComment(attr)) continue;
     if (attr.type !== 'attribute_item') break;
-    const spec = attr.firstNamedChild;
+    const first = attr.firstNamedChild;
+    const spec =
+      first?.type === 'attribute'
+        ? first
+        : attr.namedChildren.find((child) => child.type === 'attribute');
     if (spec) yield spec;
   }
 }

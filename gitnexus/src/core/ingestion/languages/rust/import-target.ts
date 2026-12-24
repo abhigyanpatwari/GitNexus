@@ -447,6 +447,14 @@ export function rustModuleItemsNamed(
 
 const moduleKey = (file: string, module: string) => `${file}\0${module}`;
 
+/** The exact file or inline module that owns a binding in a qualified path. */
+export function rustModuleScope(
+  at: RustImportModule,
+  parsedFiles: readonly ParsedFile[],
+): Scope | undefined {
+  return projections(workspaceFor({ parsedFiles })).modules.get(moduleKey(at.file, at.module));
+}
+
 function moduleOf(workspace: ImportWorkspace, scopeId: string): string {
   return workspace.moduleOf(scopeId).split('::').map(canonicalRustIdent).join('::');
 }
@@ -1050,6 +1058,28 @@ function itemAdmitted(
   );
 }
 
+/** Only the two conventional files of the same module conflict. Multiple
+ * targets and value homonyms are legitimate in other import paths. */
+function hasModuleConflict(locations: readonly RustImportModule[]): boolean {
+  if (locations.length < 2) return false;
+  const files = new Set(locations.filter((at) => at.module === '').map((at) => at.file));
+  for (const file of files) {
+    if (file.endsWith('/mod.rs') && files.has(file.slice(0, -7) + '.rs')) return true;
+  }
+  return false;
+}
+
+/** A glob rejected for E0761 cannot authorize a later bare-name guess.
+ * Use the declared path, since #[path] can legitimately select one owner. */
+export function rustImportHasConflictingOwners(
+  source: ParsedImport,
+  from: string,
+  context: ImportResolutionWorkspace,
+): boolean {
+  const segments = source.targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
+  return hasModuleConflict(importModules(segments, source, from, context) ?? []);
+}
+
 function exactNamed(
   segments: readonly string[],
   from: string,
@@ -1064,8 +1094,9 @@ function exactNamed(
   )
     return undefined;
   if (
-    parent.some((at) => at.module !== '') &&
-    new Set(parent.map((at) => moduleKey(at.file, at.module))).size > 1
+    hasModuleConflict(parent) ||
+    (parent.some((at) => at.module !== '') &&
+      new Set(parent.map((at) => moduleKey(at.file, at.module))).size > 1)
   )
     return { target: null };
   const config = context.resolutionConfig;
@@ -1078,6 +1109,7 @@ function exactNamed(
   )
     return { target: null };
   const modules = importModules(segments, source, from, context) ?? [];
+  if (hasModuleConflict(modules)) return { target: null };
   // A file module is itself an importable entity. Its parent can declare a
   // value of that same name, in which case both files are real targets.
   const children = modules.filter((at) => at.module === '').map((at) => at.file);
@@ -1200,6 +1232,7 @@ function exactWildcard(
     if (at?.length === 0) return undefined;
   }
   if (at === undefined) return undefined;
+  if (hasModuleConflict(at)) return { target: null };
   const inline = at.filter((location) => location.module !== '');
   if (inline.length > 0) {
     if (!at.every((entry) => entry.file === inline[0]!.file && entry.module === inline[0]!.module))
@@ -1559,7 +1592,21 @@ function declaredRelativeTarget(
     );
     if (declarations.size > 0) {
       if (declarations.size !== 1) return { target: null };
-      const inline = moduleOf(workspace, scope.id).split('::').filter(Boolean);
+      const owner = moduleOf(workspace, scope.id);
+      // A single-segment use has no parent for exactNamed to visit. Resolve
+      // the local declaration before considering either file layout.
+      if (segments.length === 1) {
+        const locations = rustModuleLocations(fromFile, owner, ['self', ...segments], false, {
+          parsedFiles: context.parsedFiles,
+          allFilePaths,
+          resolutionConfig,
+        });
+        if (locations?.length && locations.every((at) => at.module === '')) {
+          if (hasModuleConflict(locations)) return { target: null };
+          return { target: uniqueTargets(locations.map((at) => at.file)) };
+        }
+      }
+      const inline = owner.split('::').filter(Boolean);
       return {
         target: relativeModuleFiles(
           fromFile,

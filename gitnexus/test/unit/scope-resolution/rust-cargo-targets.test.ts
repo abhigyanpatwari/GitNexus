@@ -5,11 +5,13 @@ import path from 'node:path';
 import {
   cargoTargetRoots,
   loadRustCargoTargets,
+  loadRustManifestConfig,
   loadRustResolutionConfig,
   rustCargoImportedModules,
   rustCargoMayImportCrate,
   rustFilesShareCargoTarget,
   rustImportNamesCargoRoot,
+  rustResolutionSettings,
 } from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
 import { emitRustScopeCaptures } from '../../../src/core/ingestion/languages/rust/captures.js';
 import { interpretRustImport } from '../../../src/core/ingestion/languages/rust/interpret.js';
@@ -33,6 +35,91 @@ function fixture(files: Record<string, string>): string {
 }
 
 describe('Cargo manifest target metadata', () => {
+  it.each(['target', 'target/debug', 'node_modules', '.gitnexus'])(
+    'prunes metadata and Cargo output relative to a checkout named %s',
+    async (checkout) => {
+      const skipped = [
+        'nested/.git',
+        'nested/.gitnexus',
+        'nested/node_modules',
+        ...['debug', 'release', 'incremental', 'doc', 'tmp', '.fingerprint'].map(
+          (name) => 'nested/target/' + name,
+        ),
+      ];
+      const visible = [
+        'debug',
+        'nested/target/CACHEDIR.TAG', // The marker file never excluded a subtree.
+        'nested/target/custom',
+        'nested/target/debugger',
+        'src/release',
+      ];
+      // A checkout named target does not turn its own debug/ into Cargo output.
+      const owners = (parent: string) => [parent + '/src/build.rs', parent + '/src/build/mod.rs'];
+      const dir = fixture(
+        Object.fromEntries(
+          [...skipped, ...visible].flatMap(owners).map((file) => [checkout + '/' + file, '']),
+        ),
+      );
+      for (const load of [loadRustManifestConfig, loadRustResolutionConfig]) {
+        const records = [...rustResolutionSettings(await load(path.join(dir, checkout)))];
+        expect(
+          records.filter(([key]) => key === 'module-conflict').map(([, file]) => file),
+        ).toEqual(visible.flatMap(owners));
+      }
+    },
+  );
+
+  it('keeps build owner pairs local to each src directory and stable across visits', async () => {
+    const dir = fixture({
+      'z/src/build.rs': '',
+      'z/src/build/mod.rs': '',
+      'a/src/build.rs': '',
+      'a/src/build/mod.rs': '',
+      'b/src/build.rs': '',
+      'c/src/build/mod.rs': '',
+      'build.rs': '',
+      'build/mod.rs': '',
+      'target/debug/demo/src/build.rs': '',
+      'target/debug/demo/src/build/mod.rs': '',
+    });
+    for (const load of [loadRustManifestConfig, loadRustResolutionConfig]) {
+      const records = [...rustResolutionSettings(await load(dir))];
+      expect(records.filter(([key]) => key === 'module-conflict')).toEqual([
+        ['module-conflict', 'a/src/build.rs'],
+        ['module-conflict', 'a/src/build/mod.rs'],
+        ['module-conflict', 'z/src/build.rs'],
+        ['module-conflict', 'z/src/build/mod.rs'],
+      ]);
+    }
+  });
+
+  it.each(['cargo', 'layout', 'unsupported'])(
+    'tracks a second build module owner in both %s resolution receipts',
+    async (mode) => {
+      const dir = fixture({
+        'src/lib.rs': 'mod build;',
+        'src/build.rs': 'pub fn entry() {}',
+        'src/build/unrelated.rs': '',
+      });
+      if (mode !== 'layout')
+        fs.writeFileSync(path.join(dir, 'Cargo.toml'), mode === 'cargo' ? PACKAGE : '[invalid');
+      const settings = async () => {
+        const snapshot = [...rustResolutionSettings(await loadRustManifestConfig(dir))];
+        expect([...rustResolutionSettings(await loadRustResolutionConfig(dir))]).toEqual(snapshot);
+        return snapshot;
+      };
+      const initial = await settings();
+      const other = path.join(dir, 'src/build/mod.rs');
+      fs.writeFileSync(other, 'pub fn entry() {}');
+      const conflict = await settings();
+      expect(conflict).not.toEqual(initial);
+      fs.writeFileSync(other, '// Content is irrelevant to a filename collision.');
+      expect(await settings()).toEqual(conflict);
+      fs.unlinkSync(other);
+      expect(await settings()).toEqual(initial);
+    },
+  );
+
   it('keeps possible crate names without guessing module ownership after unknown expansion', async () => {
     const root = fixture({
       'Cargo.toml':

@@ -132,8 +132,8 @@ export const walkRepositoryPaths = async (
   options: WalkRepositoryOptions = {},
 ): Promise<ScannedFile[]> => {
   await assertWalkRootIsDirectory(repoPath);
-  const ignoreFilter = await createIgnoreFilter(repoPath);
   const maxFileSizeBytes = options.maxFileSizeBytes ?? getMaxFileSizeBytes();
+  const ignoreFilter = await createIgnoreFilter(repoPath, { maxFileSizeBytes });
   const includeDotDirs = normalizeIncludeDotDirs(options.includeDotDirs ?? getIncludeDotDirs());
   const requireCompleteEnumeration =
     options.failOnEnumerationError === true || options.onPathsDiscovered !== undefined;

@@ -1,7 +1,14 @@
 import path from 'node:path';
 import type Parser from 'tree-sitter';
 import { splitRustUseDeclaration } from './import-decomposer.js';
-import { canonicalRustIdent, cfgOperands, isExcludedRustItem } from './visibility.js';
+import { rustStringValue } from './string-literal.js';
+import {
+  canonicalRustIdent,
+  cfgOperands,
+  cfgPredicate,
+  isExcludedRustItem,
+  outerAttributes,
+} from './visibility.js';
 
 export interface RustModuleLink {
   readonly module: string;
@@ -193,19 +200,6 @@ export interface RustGlobCheck {
   readonly names: ReadonlySet<string>;
 }
 
-/** Decode a literal path without mistaking strings/comments for Rust syntax. */
-function literalPath(text: string): string | undefined {
-  const raw = /^r(#+)?"([\s\S]*)"\1$/.exec(text);
-  if (raw) return raw[2];
-  // Escape forms beyond JSON's subset remain unknown, never a guessed path.
-  try {
-    const value: unknown = JSON.parse(text);
-    return typeof value === 'string' ? value : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export interface RustModuleDeclaration {
   readonly owner: string;
   readonly name: string;
@@ -214,56 +208,82 @@ export interface RustModuleDeclaration {
   readonly resolvedFile?: string;
 }
 
-/** Whether the conditional attributes leave this module and its file in place. */
-function cfgAttrPreservesModule(args: Parser.SyntaxNode | null): boolean {
+interface ModulePaths {
+  explicit?: string;
+  conditional?: string[];
+}
+
+function addModulePath(
+  paths: ModulePaths,
+  value: Parser.SyntaxNode | null,
+  conditional = false,
+): boolean {
+  if (!value || value.hasError) return false;
+  const spec = rustStringValue(value);
+  if (spec === undefined) return false;
+  if (conditional) (paths.conditional ??= []).push(spec);
+  else if (paths.explicit === undefined) paths.explicit = spec;
+  else return false;
+  return true;
+}
+
+/** Only a predicate known to be true can replace the default file. */
+function collectCfgPaths(
+  args: Parser.SyntaxNode | null,
+  paths: ModulePaths,
+  conditional = false,
+): boolean {
   if (args === null) return false;
   const [predicate, ...attributes] = cfgOperands(args);
   if (!predicate?.length || attributes.length === 0) return false;
-  return attributes.every(([name, value]) => {
+  const enabled = cfgPredicate(predicate);
+  if (enabled === false) return true;
+  const uncertain = conditional || enabled === undefined;
+  return attributes.every((tokens) => {
+    const [name, value, literal] = tokens;
     if (!name) return false;
-    if (name.text === 'cfg_attr')
-      return value?.type === 'token_tree' && cfgAttrPreservesModule(value);
+    const key = canonicalRustIdent(name.text);
+    if (key === 'cfg_attr')
+      return value?.type === 'token_tree' && collectCfgPaths(value, paths, uncertain);
+    if (key === 'cfg')
+      return value?.type === 'token_tree' && cfgPredicate(cfgOperands(value)[0] ?? []) === true;
+    if (key === 'path')
+      return tokens.length === 3 && value.text === '=' && addModulePath(paths, literal, uncertain);
     return (
-      name.text !== 'path' &&
-      name.text !== 'cfg' &&
-      NON_EXPANDING_ATTRIBUTES.has(name.text) &&
+      NON_EXPANDING_ATTRIBUTES.has(key) &&
       (value === undefined || value.type === 'token_tree' || value.text === '=')
     );
   });
 }
 
-/** Module discovery facts retained by the single-file parser. A dynamic or
- * malformed path cannot establish a relationship to a conventional file. */
-export function rustModuleDeclarations(root: Parser.SyntaxNode): readonly RustModuleDeclaration[] {
+/** The scanner may cover several possible files for an unknown build configuration.
+ * Resolution requires a single path, so it skips those ambiguous declarations. */
+export function rustModuleDeclarations(
+  root: Parser.SyntaxNode,
+  { includeConditionalPaths = false } = {},
+): readonly RustModuleDeclaration[] {
   const declarations: RustModuleDeclaration[] = [];
   forEachModuleItem(root, (item, owner) => {
     if (item.type !== 'mod_item') return;
     const name = moduleName(item);
     if (name === undefined) return;
-    const attrs: Parser.SyntaxNode[] = [];
-    for (let node = item.previousNamedSibling; node; node = node.previousNamedSibling) {
-      if (node.type === 'line_comment' || node.type === 'block_comment') continue;
-      if (node.type !== 'attribute_item') break;
-      const attribute = node.namedChildren[0];
-      if (attribute !== undefined) attrs.push(attribute);
+    const paths: ModulePaths = {};
+    for (const attr of outerAttributes(item)) {
+      const key = canonicalRustIdent(attr.firstNamedChild?.text ?? '');
+      if (key === 'path' && !addModulePath(paths, attr.childForFieldName('value'))) return;
+      if (key === 'cfg_attr' && !collectCfgPaths(attr.childForFieldName('arguments'), paths))
+        return;
     }
-    if (
-      attrs.some(
-        (attr) =>
-          attr.firstNamedChild?.text === 'cfg_attr' &&
-          !cfgAttrPreservesModule(attr.childForFieldName('arguments')),
-      )
-    )
-      return;
-    const overrides = attrs.filter((attr) => attr.namedChildren[0]?.text === 'path');
-    const value = overrides[0]?.childForFieldName('value')?.text;
-    const override = value === undefined ? undefined : literalPath(value);
-    if (overrides.length > 1 || (overrides.length === 1 && override === undefined)) return;
+    const inline = item.childForFieldName('body') !== null;
+    if (paths.conditional) {
+      if (!includeConditionalPaths) return;
+      for (const path of paths.conditional) declarations.push({ owner, name, inline, path });
+    }
     declarations.push({
       owner,
       name,
-      inline: item.childForFieldName('body') !== null,
-      ...(override === undefined ? {} : { path: override }),
+      inline,
+      ...(paths.explicit === undefined ? {} : { path: paths.explicit }),
     });
   });
   return declarations;
@@ -465,7 +485,7 @@ export function rustModuleFiles(
         if (attribute.namedChildren[0]?.text !== 'path') continue;
         const value = attribute.childForFieldName('value');
         if (!value || override !== undefined) return undefined;
-        override = literalPath(value.text);
+        override = rustStringValue(value);
         if (override === undefined || path.posix.isAbsolute(override) || override.includes('\\'))
           return undefined;
       }

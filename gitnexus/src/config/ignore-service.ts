@@ -420,6 +420,8 @@ export interface IgnoreOptions {
   noGlobalIgnore?: boolean;
   /** Fail repository-control reloads closed so long-lived watchers keep their prior predicate. */
   strictRepoControlFiles?: boolean;
+  /** Use the same byte limit for declaration sources as for the enclosing scan. */
+  maxFileSizeBytes?: number;
 }
 
 export const loadIgnoreRules = async (
@@ -513,6 +515,7 @@ export const createWatchIgnorePredicate = async (repoPath: string, options?: Ign
   };
   return Object.assign(predicate, {
     declarationCoverageChanged: policy.declarationCoverageChanged,
+    watchesDeclarationPresence: policy.watchesDeclarationPresence,
   });
 };
 
@@ -549,9 +552,11 @@ async function createPathPolicy(repoPath: string, options?: IgnoreOptions) {
         : shouldIgnorePath(rel);
     },
     shouldIgnorePath,
+    options?.maxFileSizeBytes,
   );
   return {
     declarationCoverageChanged: declarations.coverageChanged,
+    watchesDeclarationPresence: declarations.watchesPresence,
     ignored(rel: string, directory: boolean, watching = false): boolean {
       if (!rel) return false;
       const decision = userRule(rel, directory);

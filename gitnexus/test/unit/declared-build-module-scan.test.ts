@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import Parser from 'tree-sitter';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWatchIgnorePredicate } from '../../src/config/ignore-service.js';
 import { walkRepositoryPaths } from '../../src/core/ingestion/filesystem-walker.js';
@@ -71,6 +72,104 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     expect(ignored('src/build/cache', true)).toBe(true);
     expect(ignored('src/build/copied.rs')).toBe(true);
     expect(ignored('public/build', true)).toBe(true);
+  });
+
+  it('parses each declaration once per watch snapshot and skips unrelated outputs', async () => {
+    const parse = vi.spyOn(Parser.prototype, 'parse');
+    try {
+      const ignored = await createWatchIgnorePredicate(repo);
+      expect(ignored(child)).toBe(false);
+      expect(ignored('src/build/copied.rs')).toBe(true);
+      expect(ignored('src/build/cache', true)).toBe(true);
+      expect(parse).toHaveBeenCalledTimes(2);
+
+      await fs.writeFile(path.join(repo, 'src/build.rs'), 'mod copied;\n');
+      expect(ignored.declarationCoverageChanged('src/build.rs')).toBe(true);
+      expect(ignored(child)).toBe(true);
+      expect(ignored('src/build/copied.rs')).toBe(false);
+      expect(parse).toHaveBeenCalledTimes(4);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
+  it('uses the recorded size limit when replaying a scan for status', async () => {
+    await fs.unlink(path.join(repo, 'src/build.rs'));
+    const owner = 'src/build/mod.rs';
+    await fs.writeFile(path.join(repo, owner), 'mod proof;\n//' + 'x'.repeat(600 * 1024));
+    vi.stubEnv('GITNEXUS_MAX_FILE_SIZE', '512');
+    try {
+      const scan = async (maxFileSizeBytes: number) =>
+        (await walkRepositoryPaths(repo, undefined, { maxFileSizeBytes, quiet: true }))
+          .map((file) => file.path)
+          .filter((file) => file.startsWith('src/build/'))
+          .sort();
+      expect(await scan(1024 * 1024)).toEqual([owner, child]);
+      vi.stubEnv('GITNEXUS_MAX_FILE_SIZE', '1024');
+      expect(await scan(512 * 1024)).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('uses the declaring file for literal child paths and the module directory for plain mod', async () => {
+    const root = path.join(repo, 'src/main.rs');
+    const owner = path.join(repo, 'src/build.rs');
+    const copied = 'src/build/copied.rs';
+    await fs.writeFile(root, '#[path = "build.rs"] mod build; fn main() {}\n');
+    await fs.writeFile(owner, 'mod proof;\n#[path = "build/copied.rs"] mod chosen;\n');
+    await fs.writeFile(path.join(repo, 'src/proof.rs'), 'pub fn read() {}\n');
+    const ignored = await createWatchIgnorePredicate(repo);
+    expect(ignored(child)).toBe(true);
+    expect(ignored(copied)).toBe(false);
+    const files = (await walkRepositoryPaths(repo)).map((file) => file.path);
+    expect(files).toContain('src/proof.rs');
+    expect(files).toContain(copied);
+    expect(files).not.toContain(child);
+
+    // A second crate root can reach the same file via implicit lookup.
+    await fs.writeFile(path.join(repo, 'src/lib.rs'), 'mod build;\n');
+    expect(ignored.declarationCoverageChanged('src/lib.rs')).toBe(true);
+    expect(ignored(child)).toBe(false);
+    expect(ignored(copied)).toBe(false);
+  });
+
+  it('selects literal paths without falling back to competing files', async () => {
+    const owner = 'src/build/mod.rs';
+    const copied = 'src/build/copied.rs';
+    await fs.writeFile(
+      path.join(repo, 'src/main.rs'),
+      '#[cfg_attr(all(), cfg_attr(not(any()), path = "b\\u{75}ild/mod.rs"))] mod renamed;\n',
+    );
+    await fs.writeFile(path.join(repo, owner), '#[path = r#"copied.rs"#] pub mod proof;\n');
+    const ignored = await createWatchIgnorePredicate(repo);
+    expect(ignored(owner)).toBe(false);
+    expect(ignored(copied)).toBe(false);
+    expect(ignored(child)).toBe(true);
+    const files = (await walkRepositoryPaths(repo)).map((file) => file.path);
+    expect(files).toContain(owner);
+    expect(files).toContain(copied);
+    expect(files).not.toContain(child);
+    await fs.writeFile(path.join(repo, owner), '#[cfg_attr(any(), path="missing.rs")] mod proof;');
+    expect(ignored.declarationCoverageChanged(owner)).toBe(true);
+    expect(ignored(copied)).toBe(true);
+    expect(ignored(child)).toBe(false);
+  });
+
+  it('keeps ignored, redirected and undeclared output trees pruned', async () => {
+    const root = path.join(repo, 'src/main.rs');
+    await fs.unlink(path.join(repo, 'src/build.rs'));
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod proof;\n');
+    await fs.writeFile(root, '#[cfg_attr(all(), path = "elsewhere.rs")] mod build;\n');
+    expect((await createWatchIgnorePredicate(repo))('src/build', true)).toBe(true);
+    await fs.writeFile(root, 'mod build;\n');
+    await fs.writeFile(path.join(repo, '.gitnexusignore'), child + '\n');
+    await fs.writeFile(
+      path.join(repo, 'src/build/mod.rs'),
+      '#[path = "proof.rs"] mod chosen;\n#[path = "../elsewhere.rs"] mod elsewhere;\n',
+    );
+    expect((await createWatchIgnorePredicate(repo))(child)).toBe(true);
+    expect((await walkRepositoryPaths(repo)).map((file) => file.path)).not.toContain(child);
   });
 
   it('initializes and refreshes watch declarations without loading the ingestion providers', async () => {
@@ -206,10 +305,11 @@ pub fn mapped_marker() -> &'static str { "src/build/mod.rs" }
     await fs.writeFile(path.join(repo, 'src/build.rs'), 'mod proof;');
     expect(ignored.declarationCoverageChanged('src/build.rs')).toBe(true);
     expect(ignored(child)).toBe(true);
-    expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).not.toContain(child);
-    expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).not.toContain(
-      'src/build/mod.rs',
-    );
+    const scanned = (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+    expect(scanned).not.toContain(child);
+    expect(scanned).not.toContain('src/build/mod.rs');
+    // The ordinary source remains searchable even if it cannot own the module.
+    expect(scanned).toContain('src/build.rs');
     // Keep watching the conflicting owner so removing it can restore coverage.
     expect(ignored('src/build/mod.rs')).toBe(false);
     await fs.unlink(path.join(repo, 'src/build.rs'));

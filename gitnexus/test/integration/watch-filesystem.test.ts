@@ -67,6 +67,64 @@ describe('watch filesystem integration', () => {
     expect(batches.flat()).not.toContain('src/build/output.rs');
   });
 
+  it.each([
+    ['.gitignore', 'src/build.rs'],
+    ['.gitnexusignore', 'src/build.rs'],
+    ['.gitignore', 'src/build/mod.rs'],
+    ['.gitnexusignore', 'src/build/'],
+  ])('tracks the presence of a competing owner excluded by %s (%s)', async (control, rule) => {
+    const repo = await makeRepo();
+    const excluded = rule.endsWith('/') ? rule + 'mod.rs' : rule;
+    const child = 'src/build/part.rs';
+    const owner = path.join(repo, excluded);
+    const marker = path.join(repo, 'marker.ts');
+    await fs.mkdir(path.join(repo, 'src/build'), { recursive: true });
+    await fs.writeFile(path.join(repo, control), rule + '\n');
+    await fs.writeFile(path.join(repo, 'src/lib.rs'), 'mod build;\n');
+    await fs.writeFile(path.join(repo, 'src/build.rs'), 'mod part;\n');
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod part;\n');
+    await fs.writeFile(path.join(repo, child), 'pub fn read() {}\n');
+    await fs.writeFile(marker, 'export {};\n');
+    const events: string[] = [];
+    loops.push(
+      await startWatchFileLoop(
+        repo,
+        30,
+        async (paths) => {
+          events.push(...paths);
+        },
+        (error) => {
+          throw error;
+        },
+      ),
+    );
+
+    // Changes to ignored content cannot remove the conflict.
+    await fs.writeFile(owner, 'mod other;\n');
+    await fs.writeFile(marker, 'export const first = 1;\n');
+    await waitFor(() => events.includes('marker.ts'));
+    expect(events).not.toContain(excluded);
+
+    await fs.unlink(owner);
+    await waitFor(() => events.includes(excluded));
+    await fs.writeFile(path.join(repo, child), 'pub fn selected() {}\n');
+    if (rule.endsWith('/')) {
+      await fs.writeFile(marker, 'export const ignored = 0;\n');
+      await waitFor(() => events.filter((file) => file === 'marker.ts').length === 2);
+      expect(events).not.toContain(child);
+    } else {
+      await waitFor(() => events.includes(child));
+    }
+
+    events.length = 0;
+    await fs.writeFile(owner, 'mod part;\n');
+    await waitFor(() => events.includes(excluded));
+    await fs.writeFile(path.join(repo, child), 'pub fn ambiguous() {}\n');
+    await fs.writeFile(marker, 'export const second = 2;\n');
+    await waitFor(() => events.includes('marker.ts'));
+    expect(events).not.toContain(child);
+  });
+
   it('fails startup and closes the watcher when the initial analysis fails', async () => {
     const repo = await makeRepo();
     const onError = vi.fn();
