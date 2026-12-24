@@ -365,7 +365,8 @@ export const zhCN = {
   'help.option.publish.id': '覆盖注册表 id（默认使用 origin remote）',
   'help.option.repo.targetOmitOne': '目标仓库（仅有一个已索引仓库时可省略）',
   'help.option.query.expandFiles': '扩展文件候选并排序（默认 5，--limit 1–20）',
-  'tool.query.expandOptions': '--expand-files 仅支持单个仓库，不能与 --content 同用，数量限制为 1 到 20。',
+  'tool.query.expandOptions':
+    '--expand-files 仅支持单个仓库，不能与 --content 同用，数量限制为 1 到 20。',
   'tool.query.expandPartial': '文件扩展不完整，仅显示原始查询候选。',
   'help.option.query.context': '用于提升排序质量的任务上下文',
   'help.option.query.goal': '你想查找的目标',

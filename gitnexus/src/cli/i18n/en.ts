@@ -405,7 +405,8 @@ export const en = {
   'help.option.publish.id': 'Override the registry id (defaults to the origin remote)',
   'help.option.repo.targetOmitOne': 'Target repository (omit if only one indexed)',
   'help.option.query.expandFiles': 'Expand and rank file pointers (default 5, --limit 1–20)',
-  'tool.query.expandOptions': '--expand-files requires a single repository, no --content and a limit from 1 to 20.',
+  'tool.query.expandOptions':
+    '--expand-files requires a single repository, no --content and a limit from 1 to 20.',
   'tool.query.expandPartial': 'File expansion incomplete. Showing original query candidates only.',
   'help.option.query.context': 'Task context to improve ranking',
   'help.option.query.goal': 'What you want to find',
