@@ -3206,6 +3206,64 @@
       }
     ]
   },
+  "inline/with-async-enter-result": {
+    "entry": "import app, asyncio\nassert asyncio.run(app.save_async()) == asyncio.run(app.save_dual_async()) == 'AsyncSession.commit'\nassert app.save_dual() == 'DualSession.commit'",
+    "sites": 7,
+    "edges": 7
+  },
+  "inline/with-enter-result": {
+    "entry": "import app\nassert app.save_plain() == app.save_with() == app.save_with_pool() == 'Session.commit'",
+    "sites": 7,
+    "edges": 7
+  },
+  "inline/with-implicit-self-entry": {
+    "entry": "import app, asyncio\nassert app.save() == app.save_unproven() == 'Session.commit'\nassert app.save_inherited() == 'AuditedSession.commit'\nassert asyncio.run(app.save_async()) == 'AsyncSession.commit'",
+    "sites": 9,
+    "edges": 9,
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "59:15",
+        "end": "59:25",
+        "target": "app.py#8:4",
+        "reason": "Lease.__enter__ has no return annotation and returns a field, so the index has no proof of the value it hands out.",
+        "product": "product/context-managers.ts#types the target by an unannotated entry that returns its receiver"
+      }
+    ]
+  },
+  "inline/with-generator-manager": {
+    "compilerExclusion": "contextlib replaces each decorated generator function with its own wrapper. CPython observes the call entering that wrapper, which the fixture does not declare, while the graph links the call to the function written under the decorator. Product checks pin the method called on every target.",
+    "product": "product/context-managers.ts#types the target of a generator-based manager by the value it yields"
+  },
+  "inline/module-call-assignments": {
+    "entry": "import app\napp.extend_sessions()\napp.cancel_opening()",
+    "sites": 6,
+    "edges": 6,
+    "negativeSites": [
+      { "file": "app.py", "start": "6:4", "end": "6:33", "status": "external" },
+      { "file": "app.py", "start": "11:4", "end": "11:19", "status": "external" }
+    ]
+  },
+  "inline/with-reused-target": {
+    "entry": "import app\nfor save in (app.save_twice, app.save_before, app.save_after, app.save_over_local, app.save_in_closure):\n    save()\napp.save_loop([app.Pool()])",
+    "sites": 22,
+    "edges": 22
+  },
+  "inline/with-manager-expressions": {
+    "entry": "import app\nservice = app.Service()\npool = app.Pool()\nresults = [service.save_field(), service.save_method(), app.save_factory(), app.save_module_class(), app.save_parameter(pool), app.save_local(), app.save_parenthesized(), app.save_second_item(pool), app.save_after_body(), app.save_over_manager(pool), app.save_opaque()]\nassert set(results) == {'Session.commit'}",
+    "sites": 24,
+    "edges": 24,
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "67:15",
+        "end": "67:25",
+        "target": "db.py#2:4",
+        "reason": "Opaque.__enter__ has no return annotation, so the index has no proof of the value it hands out.",
+        "product": "product/context-managers.ts#types the target for every form of manager expression"
+      }
+    ]
+  },
   "lang-resolution/python-abstract-dispatch": {
     "entry": "from app import process; process()",
     "sites": 3,
@@ -4484,22 +4542,6 @@
       }
     ],
     "declines": [
-      {
-        "file": "app.py",
-        "start": "52:8",
-        "end": "52:16",
-        "target": "app.py#16:4",
-        "reason": "The unannotated context manager target does not carry the return type of __enter__.",
-        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
-      },
-      {
-        "file": "app.py",
-        "start": "58:8",
-        "end": "58:16",
-        "target": "app.py#16:4",
-        "reason": "The context manager binds a fresh value whose type is unknown to the index.",
-        "product": "product/parameter-shadowing.ts#Python parameter shadowing (#4483)"
-      },
       {
         "file": "app.py",
         "start": "118:4",

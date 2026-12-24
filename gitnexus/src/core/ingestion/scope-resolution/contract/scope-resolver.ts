@@ -2714,6 +2714,14 @@ export interface ScopeResolver {
   readonly castsAreTypeAssertions?: boolean;
 
   /**
+   * Optional: does this binding hold the result of a method the language itself
+   * calls on another call's result? `models.Pool().open` then names no member of
+   * the namespace `models`, and is typed by following the calls. Default: a type
+   * that starts with a namespace names one of its members.
+   */
+  readonly bindsImplicitCallResult?: (binding: TypeRef) => boolean;
+
+  /**
    * Optional: detect structural (duck-typing) interface implementations.
    * Languages like Go use structural typing — a struct satisfies an
    * interface if its method set is a superset, without an explicit

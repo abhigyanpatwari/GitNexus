@@ -43,20 +43,12 @@ const rows: readonly Row[] = [
   ]),
   expectedCalls('control-loop', 'control_loop', [pyM('PUser.save')]),
   expectedCalls('for-loop-rebinding', 'loop_rebind', [pyM('Address.before'), pyM('PUser.save')]),
-  // Wants PUser.save.
-  expectedCalls(
-    'control-with',
-    'control_with',
-    [`Class:${PY_FILE}:PUser`],
-    'with-as targets are untyped even without shadowing',
-  ),
-  // Wants PUser.save. The parameter's type does not leak; the call is untyped.
-  expectedCalls(
-    'with-as-rebinding',
-    'with_as',
-    [pyM('Address.before'), `Class:${PY_FILE}:PUser`],
-    'with-as targets are untyped even without shadowing (control-with)',
-  ),
+  expectedCalls('control-with', 'control_with', [`Class:${PY_FILE}:PUser`, pyM('PUser.save')]),
+  expectedCalls('with-as-rebinding', 'with_as', [
+    `Class:${PY_FILE}:PUser`,
+    pyM('Address.before'),
+    pyM('PUser.save'),
+  ]),
   // Each call-result assignment owns the name from its own end on.
   expectedCalls('successive-call-results', 'reassign_calls', [
     pyM('Address.save'),

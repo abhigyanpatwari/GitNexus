@@ -28,6 +28,23 @@ and no same-named call to a different owner. WRONG-TARGET records incorrect edge
 
 All applicable measured cells resolve, including awaited, indexed and decorated-field receivers. The row does not establish support for every dynamic Python expression or every cross-module binding.
 
+## Context manager targets
+
+`with EXPR as x` types `x` by what `EXPR.__enter__()` returns, and `async with`
+by what awaiting `EXPR.__aenter__()` returns. The return annotation decides. An
+unannotated entry method is typed only when it returns its own receiver.
+A function decorated with `contextlib.contextmanager` or `asynccontextmanager`
+types `x` by the first argument of its `Iterator` or `Generator` annotation.
+
+When a `with` target reuses a local variable's name, each call reads the binding
+that precedes it.
+
+`x` stays untyped when the entry method returns anything else without an
+annotation, and when a decorated generator has no annotation. The entry call
+itself adds no `CALLS` edge.
+[Context manager regressions](../../gitnexus/tools/compiler-conformance/python/product/context-managers.ts)
+cover these forms.
+
 ## Value reads and callable arguments
 
 Bare names produce `ACCESSES` edges in binary, comparison and boolean expressions,
