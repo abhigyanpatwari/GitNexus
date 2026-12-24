@@ -1,4 +1,4 @@
-import { READ_ONLY_TOOL_ANNOTATIONS, type GITNEXUS_TOOLS } from './tools.js';
+import { GROUP_HELP_SECTION, READ_ONLY_TOOL_ANNOTATIONS, type GITNEXUS_TOOLS } from './tools.js';
 
 type GitNexusTool = (typeof GITNEXUS_TOOLS)[number];
 
@@ -121,16 +121,27 @@ export function filterMcpReadOnlyResourceContent(content: string, readOnly: bool
 
 /** Shared with repository-policy.ts so both policies scrub identically. */
 export function scrubGroupDescription(description: string): string {
-  return description
-    .replace(/\nGROUP MODE:[\s\S]*?(?=\n\n[A-Z][A-Z ()-]*:|$)/gu, '')
-    .replace(/\nCROSS-REPO \(experimental\):[\s\S]*?(?=\n\n[A-Z][A-Z ()-]*:|$)/gu, '')
-    .replace(/\nDESTINATION TRACE \(cross-repo\):[\s\S]*?(?=\n\n[A-Z][A-Z ()-]*:|$)/gu, '');
+  return description.split(GROUP_HELP_SECTION, 1)[0];
+}
+
+/** The listed keys also validate calls. Keep accepted options, but explain when they do nothing. */
+export function singleRepositoryProperties(tool: GitNexusTool) {
+  const properties = { ...tool.inputSchema.properties };
+  delete properties.subgroup;
+  delete properties.crossDepth;
+  for (const key of tool.name === 'trace' ? ['pdg', 'limit'] : ['service']) {
+    const property = properties[key];
+    if (property) {
+      properties[key] = { ...property, description: 'Ignored for single-repository calls.' };
+    }
+  }
+  return properties;
 }
 
 export function toolForReadOnlyMcp(tool: GitNexusTool, readOnly: boolean): GitNexusTool {
   if (!readOnly) return tool;
 
-  const properties = { ...tool.inputSchema.properties };
+  const properties = singleRepositoryProperties(tool);
   const repo = properties.repo;
   if (repo && typeof repo === 'object') {
     properties.repo = {
@@ -141,9 +152,6 @@ export function toolForReadOnlyMcp(tool: GitNexusTool, readOnly: boolean): GitNe
           : 'Indexed repository name or path. Group-mode values beginning with @ are unavailable in MCP read-only mode.',
     };
   }
-  delete properties.subgroup;
-  delete properties.crossDepth;
-
   if (tool.name === 'rename') {
     // Preview-only listing: a schema-validating client cannot even form a
     // dry_run:false call, and the annotations stop advertising a destructive tool.

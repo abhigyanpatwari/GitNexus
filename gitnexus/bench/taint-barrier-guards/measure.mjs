@@ -2,7 +2,7 @@
  * Build-free barrier-guard scaling bench (#3913).
  *
  * Prepares site safety, matching, and reaching-defs off the clock, then times
- * `computeTaintFlows` only over guarded vs unguarded synthetic corpora at two
+ * `computeTaintFlows` only over guarded, reentrant and unguarded corpora at two
  * sizes. Reports a scaling ratio `(t_large/t_small)/(N_large/N_small)` and an
  * order-independent finding-count fingerprint so `--check` gates both cost and
  * correctness (guarded corpus stays clean; unguarded keeps findings).
@@ -33,6 +33,7 @@ const SMALL = 48;
 const LARGE = 192;
 const WARMUP = 1;
 const REPS = 5;
+const CHECK = process.argv.includes('--check');
 
 const SPEC = {
   sources: TS_JS_TAINT_MODEL.sources,
@@ -41,13 +42,17 @@ const SPEC = {
 };
 
 function corpus(kind, n) {
+  const loopAction = kind === 'guarded' ? 'exec(key);\n    break;' : 'exec(key);';
   const parts = [
     String.raw`function isValidHostName(h: string) { return /^[a-z0-9.-]+(?![\s\S])/i.test(h); }`,
     // Value-vouching key check (not proto-only — those are excluded from barriers).
     String.raw`function isValidKey(key: string) { return /^[a-z0-9._-]+(?![\s\S])/i.test(key); }`,
   ];
   for (let i = 0; i < n; i++) {
-    if (kind === 'guarded') {
+    if (kind === 'guarded' || kind === 'reentrant') {
+      // Keep the original reentrant loop. A call inside it may have effects
+      // before a later iteration (#4424). The first-match loop cannot reenter
+      // after the call, so it also exercises the clean continue guard.
       parts.push(`
 function handler${i}(req: any) {
   const hostname = req.body;
@@ -59,7 +64,7 @@ function set${i}(req: any) {
   const keys = String(path).split(".");
   for (const key of keys) {
     if (!isValidKey(key)) continue;
-    exec(key);
+    ${loopAction}
   }
 }
 function write${i}(req: any) {
@@ -108,7 +113,19 @@ function buildCfgs(source) {
   return fns.map((fn) => bound.buildFunctionCfg(fn, 'bench.ts')).filter((cfg) => cfg !== undefined);
 }
 
-function analyzeAll(cfgs) {
+// A finding moved from a loop to an early return leaves the totals unchanged.
+function checkFindingsByFunction(prepared, kind, n) {
+  const counts = new Map(prepared.map(({ cfg, findings }) => [cfg.functionName, findings]));
+  const writer = kind === 'unguarded' ? 1 : 0;
+  const loop = kind === 'guarded' ? 0 : 1;
+  for (let i = 0; i < n; i++) {
+    assert.equal(counts.get(`handler${i}`), writer, `${kind}/${n}: handler${i}`);
+    assert.equal(counts.get(`set${i}`), loop, `${kind}/${n}: set${i}`);
+    assert.equal(counts.get(`write${i}`), writer, `${kind}/${n}: write${i}`);
+  }
+}
+
+function analyzeAll(cfgs, kind, n) {
   const importIndex = buildTaintImportIndex([]);
   const validators = resolveVisibleValidators(cfgs, []);
   const barrierOptions = validators.length > 0 ? { validators } : undefined;
@@ -122,17 +139,21 @@ function analyzeAll(cfgs) {
     const matches = matchFunctionSites(cfg, SPEC, importIndex);
     if (!matches.hasSource || !matches.hasSink) continue;
     const defUse = computeReachingDefs(cfg);
-    prepared.push({ cfg, matches, defUse });
+    prepared.push({ cfg, matches, defUse, findings: undefined });
   }
   const t0 = performance.now();
-  for (const { cfg, matches, defUse } of prepared) {
+  for (const entry of prepared) {
+    const { cfg, matches, defUse } = entry;
     const flows = computeTaintFlows(cfg, defUse, matches, undefined, undefined, barrierOptions);
     if (flows.status !== 'computed') continue;
     analyzed++;
-    findings += flows.findings.length;
+    entry.findings = flows.findings.length;
+    findings += entry.findings;
     kills += flows.kills.length;
   }
-  return { ms: performance.now() - t0, findings, kills, analyzed };
+  const ms = performance.now() - t0;
+  if (CHECK) checkFindingsByFunction(prepared, kind, n);
+  return { ms, findings, kills, analyzed };
 }
 
 function median(xs) {
@@ -146,7 +167,7 @@ function measureArm(kind, n) {
   const samples = [];
   let last;
   for (let i = 0; i < WARMUP + REPS; i++) {
-    last = analyzeAll(cfgs);
+    last = analyzeAll(cfgs, kind, n);
     if (i >= WARMUP) samples.push(last.ms);
   }
   const fingerprint = crypto
@@ -166,7 +187,7 @@ function measureArm(kind, n) {
 
 function run() {
   const report = {};
-  for (const kind of ['guarded', 'unguarded']) {
+  for (const kind of ['guarded', 'reentrant', 'unguarded']) {
     const small = measureArm(kind, SMALL);
     const large = measureArm(kind, LARGE);
     report[kind] = {
@@ -180,7 +201,7 @@ function run() {
 
 const report = run();
 
-if (process.argv.includes('--check')) {
+if (CHECK) {
   const baseline = JSON.parse(fs.readFileSync(BASELINE_PATH, 'utf8'));
   const byLocale = (a, b) => a.localeCompare(b);
   assert.deepEqual(Object.keys(report).sort(byLocale), Object.keys(baseline).sort(byLocale));
@@ -207,6 +228,8 @@ if (process.argv.includes('--check')) {
   // Correctness: guarded stays clean; unguarded keeps findings.
   assert.equal(report.guarded.small.findings, 0);
   assert.equal(report.guarded.large.findings, 0);
+  assert.equal(report.reentrant.small.findings, SMALL);
+  assert.equal(report.reentrant.large.findings, LARGE);
   assert.ok(report.unguarded.small.findings > 0);
   assert.ok(report.unguarded.large.findings > 0);
 }

@@ -226,6 +226,9 @@ const TARGET_JOBS_PER_WORKER = 3;
 /** Floor for a derived sub-batch so jobs don't shrink to per-file IPC churn. */
 const MIN_SUB_BATCH_BYTES = 256 * 1024;
 
+/** For two small edits, starting another parser costs more than parsing both files. */
+const SMALL_EDIT_BYTES = 8 * 1024;
+
 /**
  * Source bytes an open round may HOLD — cache hits and misses alike — before
  * it is dispatched and drained.
@@ -685,8 +688,7 @@ export async function runChunkedParseAndResolve(
   // should not become the literal thread count. This bounds `--workers` and the
   // env var identically, keeping the parity above intact. Note it does NOT
   // shrink an incremental re-analyze: `totalParseable` counts every parseable
-  // file in the scan, not the changed ones, so a warm run of a large repo still
-  // spawns the full requested pool.
+  // file in the scan. The final round can further limit startup to the work left.
   const workerResources = options?.workerResources;
   if (
     totalParseable > 0 &&
@@ -795,7 +797,7 @@ export async function runChunkedParseAndResolve(
   // env=0 / `skipWorkers`) threw above, so for any repo with parseable files
   // the pool is always the parse path.
   let workerPool: WorkerPool | undefined;
-  const getOrCreateWorkerPool = (): WorkerPool => {
+  const getOrCreateWorkerPool = (size: number): WorkerPool => {
     if (workerPool) return workerPool;
     try {
       // Reuse the exact entry captured before cache lookup. Direct pipeline
@@ -808,7 +810,7 @@ export async function runChunkedParseAndResolve(
       // declared below but this closure only runs from inside the chunk loop,
       // after it is initialized; `undefined` drives the worker no-store
       // fallback (return ParsedFiles in the result).
-      workerPool = createWorkerPool(workerUrl, effectivePoolSize, {
+      workerPool = createWorkerPool(workerUrl, size, {
         ...(workerResources
           ? { heapLimitMb: workerResources.workerHeapMb, requireDrain: true }
           : {}),
@@ -1229,7 +1231,20 @@ export async function runChunkedParseAndResolve(
           filePath,
         );
       };
-      const activeWorkerPool = getOrCreateWorkerPool();
+      // Only the final round tells us how many misses remain. Earlier rounds
+      // keep full capacity for any additional files queued later.
+      const finalRound = entries.at(-1)?.chunkIdx === numChunks - 1;
+      const smallEditPair =
+        finalRound &&
+        roundFiles === 2 &&
+        parseCacheHitFileCount > 0 &&
+        misses.every(({ chunkFiles }) =>
+          chunkFiles.every((file) => Buffer.byteLength(file.content) <= SMALL_EDIT_BYTES),
+        );
+      const remainingWorkers = finalRound
+        ? Math.min(effectivePoolSize, roundFiles)
+        : effectivePoolSize;
+      const activeWorkerPool = getOrCreateWorkerPool(smallEditPair ? 1 : remainingWorkers);
       if (verboseThroughputLog) {
         logger.info(
           `🚚 round: ${misses.length} chunk(s) ${firstIdx + 1}-${lastIdx + 1}/${numChunks}, ` +

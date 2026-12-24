@@ -6,7 +6,9 @@
  * queries (TypeScript grammar has interface/type nodes), and language ID.
  */
 
+import { findTypeScriptEndpoints } from './typescript/socketio.js';
 import { SupportedLanguages } from 'gitnexus-shared';
+import { shebangClassifier } from '../utils/shebang.js';
 import { isBuiltin } from 'node:module';
 import type Parser from 'tree-sitter';
 import { blockCallableIdentity, unboundCallableName } from './typescript/unbound-callables.js';
@@ -667,11 +669,13 @@ const httpExtraction = {
 };
 
 export const typescriptProvider = defineLanguage({
+  socketIoEndpoints: findTypeScriptEndpoints,
   id: SupportedLanguages.TypeScript,
   rename: typescriptRenameProvider,
   extensions: ['.ts', '.tsx', '.mts', '.cts'],
   isResolutionConfigFile: isJsResolutionConfigFile,
   readResolutionConfigFiles: jsResolutionConfigFilesRead,
+  ...shebangClassifier(/^(ts-node|tsx)$/),
   entryPointPatterns: [/^use[A-Z]/],
   astFrameworkPatterns: [
     {
@@ -784,11 +788,13 @@ export const typescriptProvider = defineLanguage({
 });
 
 export const javascriptProvider = defineLanguage({
+  socketIoEndpoints: findTypeScriptEndpoints,
   id: SupportedLanguages.JavaScript,
   rename: typescriptRenameProvider,
   extensions: ['.js', '.jsx', '.mjs', '.cjs'],
   isResolutionConfigFile: isJsResolutionConfigFile,
   readResolutionConfigFiles: jsResolutionConfigFilesRead,
+  ...shebangClassifier(/^(node|nodejs)$/),
   entryPointPatterns: [/^use[A-Z]/],
   astFrameworkPatterns: [
     {

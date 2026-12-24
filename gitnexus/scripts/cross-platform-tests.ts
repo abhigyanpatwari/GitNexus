@@ -336,6 +336,8 @@ const SPAWN_CLI = [
   // check its real V8 nudge and the zero-fill flag spellings.
   'test/unit/tree-sitter/native-tree-release.test.ts',
   'test/integration/cli-e2e.test.ts',
+  'test/integration/deferred-graph-search.test.ts',
+  'test/integration/analyze-http-embedding-phases.test.ts',
   'test/integration/cli-limit-e2e.test.ts',
   'test/integration/hooks-e2e.test.ts',
   'test/integration/skills-e2e.test.ts',
@@ -444,6 +446,8 @@ const FILESYSTEM = [
   // The deletion-guard cases in this file require real Windows path semantics.
   'test/unit/canonicalize-path-long-path-prefix.test.ts',
   'test/unit/storage-resolver.test.ts',
+  // The denied-directory case uses icacls and runs only on Windows.
+  'test/unit/storage-writable-preflight-os.test.ts',
   // Dart package metadata is captured during the shared scan on every platform.
   'test/unit/dart-package-imports.test.ts',
   // Cargo membership uses path normalization, descriptor validation, symlinks,

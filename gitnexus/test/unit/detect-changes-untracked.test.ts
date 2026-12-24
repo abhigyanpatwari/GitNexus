@@ -73,6 +73,18 @@ describe('detect_changes scope all — untracked source omission (#4177)', () =>
     expect(result.summary.message).toMatch(/No tracked changes vs HEAD/);
   });
 
+  it('names an untracked extensionless script, also from a nested worktree path', async () => {
+    const nested = path.join(repoDir, 'src');
+    mkdirSync(nested);
+    writeFileSync(path.join(repoDir, 'tool'), '#!/usr/bin/env python3\nprint(1)\n');
+    writeFileSync(path.join(repoDir, 'NOTES'), 'plain text\n');
+    for (const worktree of [repoDir, nested]) {
+      expect(await backend.callTool('detect_changes', { ...params, worktree })).toMatchObject({
+        omitted_untracked_sources: ['tool'],
+      });
+    }
+  });
+
   it('keeps a pristine tracked tree as a plain clean result', async () => {
     const result = (await backend.callTool('detect_changes', params)) as {
       summary: { message?: string };

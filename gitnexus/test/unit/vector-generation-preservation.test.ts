@@ -9,7 +9,7 @@ import {
   publishPreparedAnalysis,
 } from '../../src/core/analysis-publication.js';
 import { loadMeta, saveMeta } from '../../src/storage/repo-manager.js';
-import { selectVectorGeneration } from '../../src/storage/vector-generation.js';
+import { selectVectorGeneration, deferredFailure } from '../../src/storage/vector-generation.js';
 import { readIndexCapabilities } from '../../src/storage/index-capabilities.js';
 import { readEmbeddingJobProgress } from '../../src/storage/embedding-job-progress.js';
 import { publicOpsProgress } from '../../src/server/ops-snapshot.js';
@@ -279,4 +279,169 @@ describe('legacy-only metadata publication', () => {
     expect(published?.vectorGeneration).toBeUndefined();
     expect(published?.embeddingDims).toBe(4);
   });
+});
+
+describe('selectVectorGeneration deferred/skipped guards', () => {
+  it('reports embedding-node-limit when embeddings were skipped', async () => {
+    const f = await fixture();
+    const meta = (await loadMeta(f.root))!;
+    expect(
+      selectVectorGeneration(
+        f.root,
+        {
+          ...meta,
+          embeddingSkipped: { reason: 'node-limit', nodeCount: 10, nodeLimit: 5 },
+        } as RepoMeta,
+        f.graph,
+        10000,
+      ),
+    ).toMatchObject({ kind: 'unavailable', reason: 'embedding-node-limit' });
+  });
+
+  it('reports embedding-pending when embeddings are deferred', async () => {
+    const f = await fixture();
+    const meta = (await loadMeta(f.root))!;
+    expect(
+      selectVectorGeneration(
+        f.root,
+        { ...meta, embeddingDeferred: true } as RepoMeta,
+        f.graph,
+        10000,
+      ),
+    ).toMatchObject({ kind: 'unavailable', reason: 'embedding-pending' });
+  });
+});
+
+describe('deferredFailure', () => {
+  it('returns undefined when not deferred/skipped/missing ids', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-dfail-'));
+    try {
+      expect(await deferredFailure(dir, null)).toBeUndefined();
+      expect(await deferredFailure(dir, { embeddingDeferred: false } as any)).toBeUndefined();
+      expect(
+        await deferredFailure(dir, { embeddingDeferred: true, embeddingSkipped: {} } as any),
+      ).toBeUndefined();
+      expect(
+        await deferredFailure(dir, {
+          embeddingDeferred: true,
+          graphGeneration: { id: 'a'.repeat(32) },
+        } as any),
+      ).toBeUndefined();
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns command when failed attempt matches generation and identity', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-dfail-'));
+    try {
+      const generation = 'a'.repeat(32);
+      const identity = 'b'.repeat(64);
+      const snapshot = path.join(dir, `embedding-snapshot.${generation}`);
+      await fs.mkdir(snapshot, { recursive: true });
+      const { writeEmbeddingJobRecord } = await import('../../src/storage/embedding-job.js');
+      await writeEmbeddingJobRecord(snapshot, 'attempt.json', {
+        version: 1,
+        graphGeneration: generation,
+        vectorIdentity: identity,
+        state: 'failed',
+      });
+      const msg = await deferredFailure(dir, {
+        repoPath: "/tmp/repo's",
+        branch: "feat/x'y",
+        embeddingDeferred: true,
+        graphGeneration: { id: generation },
+        deferredVectorIdentity: identity,
+      } as any);
+      expect(msg).toContain('Deferred embedding attempt failed. Run:');
+      expect(msg).toContain('--generation ' + generation);
+      expect(msg).toContain('embeddings sync');
+      if (process.platform === 'win32') {
+        expect(msg).toContain(`"/tmp/repo's" --branch "feat/x'y"`);
+      } else {
+        expect(msg).toContain(`'/tmp/repo'\\''s' --branch 'feat/x'\\''y'`);
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns undefined when attempt does not match or is missing', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-dfail-'));
+    try {
+      const generation = 'a'.repeat(32);
+      const identity = 'b'.repeat(64);
+      const snapshot = path.join(dir, `embedding-snapshot.${generation}`);
+      await fs.mkdir(snapshot, { recursive: true });
+      const { writeEmbeddingJobRecord } = await import('../../src/storage/embedding-job.js');
+      await writeEmbeddingJobRecord(snapshot, 'attempt.json', {
+        version: 1,
+        graphGeneration: generation,
+        vectorIdentity: identity,
+        state: 'running',
+      });
+      const msg = await deferredFailure(dir, {
+        repoPath: '/tmp/repo',
+        embeddingDeferred: true,
+        graphGeneration: { id: generation },
+        deferredVectorIdentity: identity,
+      } as any);
+      expect(msg).toBeUndefined();
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    {
+      name: 'double quotes and dollar interpolation',
+      repoPath: 'C:\\tmp\\$repo$(x)',
+      branch: 'feature/"x',
+      expected: "embeddings sync 'C:\\tmp\\$repo$(x)' --branch 'feature/\"x'",
+    },
+    {
+      name: 'percent expansion',
+      repoPath: 'C:\\%TEMP%\\repo',
+      branch: 'main',
+      expected: "embeddings sync 'C:\\%TEMP%\\repo' --branch 'main'",
+    },
+    {
+      name: 'dollar interpolation',
+      repoPath: 'C:\\repo$HOME\\x',
+      branch: 'feat/$name',
+      expected: "embeddings sync 'C:\\repo$HOME\\x' --branch 'feat/$name'",
+    },
+  ])(
+    'uses PowerShell quoting on win32 when values contain $name',
+    async ({ repoPath, branch, expected }) => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-dfail-'));
+      const original = process.platform;
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        const generation = 'a'.repeat(32);
+        const identity = 'b'.repeat(64);
+        const snapshot = path.join(dir, `embedding-snapshot.${generation}`);
+        await fs.mkdir(snapshot, { recursive: true });
+        const { writeEmbeddingJobRecord } = await import('../../src/storage/embedding-job.js');
+        await writeEmbeddingJobRecord(snapshot, 'attempt.json', {
+          version: 1,
+          graphGeneration: generation,
+          vectorIdentity: identity,
+          state: 'failed',
+        });
+        const msg = await deferredFailure(dir, {
+          repoPath,
+          branch,
+          embeddingDeferred: true,
+          graphGeneration: { id: generation },
+          deferredVectorIdentity: identity,
+        } as any);
+        expect(msg).toContain('Deferred embedding attempt failed. Run (PowerShell):');
+        expect(msg).toContain(expected);
+      } finally {
+        Object.defineProperty(process, 'platform', { value: original, configurable: true });
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

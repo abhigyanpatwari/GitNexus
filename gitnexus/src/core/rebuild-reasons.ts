@@ -19,6 +19,7 @@ export const REBUILD_REASON_KEYS = [
   'skills',
   'parse-cache-bypass',
   'drop-embeddings',
+  'defer-embeddings',
   'interrupted-rebuild',
   'private-graph-unavailable',
   'shared-store-missing-graph',

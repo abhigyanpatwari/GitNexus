@@ -97,7 +97,7 @@ export const getLanguageFromFilename = (filename: string): SupportedLanguages | 
   }
 
   // Ruby extensionless files (Rakefile, Gemfile, etc.)
-  const basename = filename.split('/').pop() || filename;
+  const basename = filename.split(/[\\/]/).pop() || filename;
   if (RUBY_EXTENSIONLESS_FILES.has(basename)) {
     return SupportedLanguages.Ruby;
   }

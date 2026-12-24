@@ -16,8 +16,14 @@ import {
 } from '../storage/index-lock.js';
 import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
 import { ensurePrivateSharedGraph } from '../core/shared-store-analyze.js';
-import { resolveGraphPath } from '../storage/shared-store.js';
+import { resolveGraphPath, storeRootOfCheckoutSlot } from '../storage/shared-store.js';
 import { readEmbeddingJobProgress } from '../storage/embedding-job-progress.js';
+import {
+  deferredFailure,
+  metadataMatchesGraph,
+  selectVectorGeneration,
+} from '../storage/vector-generation.js';
+import { getExactScanLimit } from '../core/platform/capabilities.js';
 import { readIndexCapabilities } from '../storage/index-capabilities.js';
 import {
   reclaimAfterSlotRemoval,
@@ -64,12 +70,13 @@ import {
   isFullSourceAvailable,
 } from '../core/content-retention.js';
 import { getFtsDisabledReason, type FtsDisabledReason } from '../core/search/fts-policy.js';
-import { LocalBackend } from '../mcp/local/local-backend.js';
+import { BranchNotIndexedError, LocalBackend } from '../mcp/local/local-backend.js';
 import { installServeMcpAuth, mountMCPEndpoints } from './mcp-http.js';
 import { fileURLToPath } from 'url';
 import { isTerminalJobStatus, JobManager } from './analyze-job.js';
 import { mountSSEProgress } from './sse-progress.js';
 import { projectAnalysisPhaseProgress } from '../core/analysis-progress.js';
+import type { AnalysisEmbeddingPhaseOptions } from '../core/analysis-embedding-phase.js';
 import { assertString, BadRequestError, createRouteLimiter } from './validation.js';
 import { parseGrepQuery, GREP_TIME_BUDGET_MS } from './grep-params.js';
 import { runGrepScanInWorker } from './grep-scan.js';
@@ -898,6 +905,112 @@ function readOnlyFtsOptions(skipFts?: true): { readOnly: true; skipFts?: true } 
   return skipFts ? { readOnly: true, skipFts: true } : { readOnly: true };
 }
 
+interface SearchGraph {
+  lbugPath: string;
+  metadataDirectory: string;
+  sharedGraph: boolean;
+}
+
+async function prepareSemanticSearch(
+  mode: string,
+  { lbugPath, metadataDirectory, sharedGraph }: SearchGraph,
+): Promise<{
+  semanticLane?: Parameters<typeof hybridSearch>[3];
+  semanticWarning?: string;
+  vectorStatus?: 'pending' | 'failed' | 'skipped';
+  vectorError?: string;
+  vectorSkip?: unknown;
+}> {
+  if (mode === 'bm25') return {};
+
+  // Recheck the receipt inside the DB session. An immutable graph may outlive
+  // the checkout receipt that selected it, even when it has legacy vectors.
+  const metadata = await loadMeta(metadataDirectory);
+  if (sharedGraph && (!metadata || !metadataMatchesGraph(metadataDirectory, metadata, lbugPath))) {
+    return {
+      semanticWarning: 'Semantic search unavailable: the checkout vector receipt is unverified.',
+    };
+  }
+
+  const selection = selectVectorGeneration(
+    metadataDirectory,
+    metadata,
+    lbugPath,
+    getExactScanLimit(),
+  );
+  if (selection.kind === 'unavailable') {
+    const semanticWarning = `Semantic search unavailable (${selection.reason}).`;
+    if (selection.reason === 'embedding-node-limit') {
+      return { semanticWarning, vectorStatus: 'skipped', vectorSkip: metadata?.embeddingSkipped };
+    }
+    if (selection.reason === 'embedding-pending') {
+      const vectorError = await deferredFailure(metadataDirectory, metadata);
+      if (vectorError) {
+        return {
+          semanticWarning: 'Semantic search unavailable because the last embedding attempt failed.',
+          vectorStatus: 'failed',
+          vectorError,
+        };
+      }
+      return { semanticWarning, vectorStatus: 'pending' };
+    }
+    return { semanticWarning };
+  }
+
+  if (!(await import('../core/embeddings/embedder.js')).isEmbedderReady()) {
+    return { semanticWarning: 'Semantic search unavailable: the embedder is not ready.' };
+  }
+
+  // Legacy graphs also need the vector-space gate: omitting the
+  // snapshot would let old unchecked GPU vectors bypass validation.
+  const snapshot = { metadataDirectory, metadata, graphPath: lbugPath };
+  const semanticLane = async (execute: typeof executeQuery, text: string, count = 10) => {
+    const { semanticSearch } = await import('../core/embeddings/embedding-pipeline.js');
+    return semanticSearch(execute, text, count, undefined, snapshot, async (input) =>
+      (await import('../mcp/core/embedder.js')).embedQuery(input),
+    );
+  };
+  return { semanticLane };
+}
+
+function searchWarning(
+  results: {
+    ftsAvailable?: boolean;
+    ftsQueryErrors: readonly string[];
+    ftsMissingIndexes: readonly string[];
+    semanticWarning?: string;
+  },
+  ftsDisabledReason?: FtsDisabledReason,
+): string {
+  const warnings: string[] = [];
+  if (results.ftsQueryErrors.length && !ftsDisabledReason) {
+    logger.warn(
+      { errors: results.ftsQueryErrors.map(redactPaths) },
+      'HTTP search keyword lane reported FTS query errors',
+    );
+    warnings.push(
+      results.ftsAvailable
+        ? 'FTS keyword search partially failed; some keyword matches may be missing. See server logs for details.'
+        : 'FTS keyword search failed; results do not include keyword matches. See server logs for details.',
+    );
+  } else if (results.ftsAvailable === false) {
+    warnings.push(ftsDegradedWarning(undefined, ftsDisabledReason));
+  }
+  if (
+    !ftsDisabledReason &&
+    results.ftsMissingIndexes.length &&
+    (results.ftsAvailable || results.ftsQueryErrors.length)
+  ) {
+    warnings.push(
+      'FTS keyword search is incomplete: missing configured indexes (' +
+        results.ftsMissingIndexes.join(', ') +
+        '). Results may be missing matches from those node types. Run `gitnexus analyze --repair-fts`.',
+    );
+  }
+  if (results.semanticWarning) warnings.push(results.semanticWarning);
+  return warnings.join(' ');
+}
+
 /**
  * The server's `resolveRepo` returns `{ __timedOut: true, repoName }` when it
  * waited the full hold-queue window for an in-flight analysis. Every route
@@ -1514,6 +1627,43 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     await handleQueryRequest(req, res, resolveRepo);
   });
 
+  const resolveSearchGraph = async (
+    req: express.Request,
+    res: express.Response,
+  ): Promise<SearchGraph | undefined> => {
+    const rawBranch = req.query.branch ?? req.body.branch;
+    const branch =
+      rawBranch === undefined
+        ? undefined
+        : validateBranchName(assertString(rawBranch, 'branch'), 'branch');
+    // A published branch can be the only index. Resolve the owner first and
+    // let the backend validate the selected branch instead of the flat slot.
+    const entry = await resolveRepo(requestedRepo(req), false, req, {
+      validateStorage: branch === undefined,
+    });
+    if (!entry) {
+      res.status(404).json({ error: 'Repository not found' });
+      return;
+    }
+    if (respondIfAnalysisPending(entry, res)) return;
+    const scoped = branch ? await backend.resolveRepo(entry.path, branch) : undefined;
+    if (branch && !scoped) {
+      res.status(404).json({ error: `Branch not indexed: ${branch}` });
+      return;
+    }
+    const storagePath = scoped?.storagePath ?? entry.storagePath;
+    const lbugPath = scoped?.lbugPath ?? resolveGraphPath(storagePath);
+    const graphDirectory = path.dirname(lbugPath);
+    const storeRoot = storeRootOfCheckoutSlot(storagePath);
+    // A scoped handle may already reference an immutable graph while the
+    // flat checkout moves. Identify shared graphs by their store layout,
+    // not by comparing against a second resolution of the checkout pointer.
+    const sharedGraph =
+      !!storeRoot &&
+      path.relative(path.join(storeRoot, 'commits'), path.dirname(graphDirectory)) === '';
+    return { lbugPath, sharedGraph, metadataDirectory: sharedGraph ? storagePath : graphDirectory };
+  };
+
   // Search (supports mode: 'hybrid' | 'semantic' | 'bm25', and optional enrichment)
   app.post('/api/search', async (req, res) => {
     try {
@@ -1523,15 +1673,10 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         return;
       }
 
-      const entry = await resolveRepo(requestedRepo(req));
-      if (!entry) {
-        res.status(404).json({ error: 'Repository not found' });
-        return;
-      }
-      if (respondIfAnalysisPending(entry, res)) return;
-      const lbugPath = resolveGraphPath(entry.storagePath);
+      const graph = await resolveSearchGraph(req, res);
+      if (!graph) return;
       const parsedLimit = Number(req.body.limit ?? 10);
-      const { ftsDisabledReason, skipFts } = await loadFtsSession(entry.storagePath);
+      const { ftsDisabledReason, skipFts } = await loadFtsSession(graph.metadataDirectory);
       const limit = Number.isFinite(parsedLimit)
         ? Math.max(1, Math.min(100, Math.trunc(parsedLimit)))
         : 10;
@@ -1539,31 +1684,16 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       const enrich: boolean = req.body.enrich !== false; // default true
 
       const results = await withLbugDb(
-        lbugPath,
+        graph.lbugPath,
         async () => {
           let searchResults: any[];
           let ftsAvailable: boolean | undefined;
           let ftsQueryErrors: readonly string[] = [];
           let ftsMissingIndexes: readonly string[] = [];
-          const metadata = mode === 'bm25' ? null : await loadMeta(entry.storagePath);
-          // Legacy graphs also need the vector-space gate: omitting the
-          // snapshot would let old unchecked GPU vectors bypass validation.
-          const snapshot = { metadataDirectory: entry.storagePath, metadata, graphPath: lbugPath };
-          const semanticReady =
-            mode !== 'bm25' && (await import('../core/embeddings/embedder.js')).isEmbedderReady();
-          const semanticWarning =
-            mode !== 'bm25' && !semanticReady
-              ? 'Semantic search unavailable: the embedder is not ready.'
-              : undefined;
-          const semanticLane = async (execute: typeof executeQuery, text: string, count = 10) => {
-            const { semanticSearch } = await import('../core/embeddings/embedding-pipeline.js');
-            return semanticSearch(execute, text, count, undefined, snapshot, async (input) =>
-              (await import('../mcp/core/embedder.js')).embedQuery(input),
-            );
-          };
+          const { semanticLane, ...status } = await prepareSemanticSearch(mode, graph);
 
           if (mode === 'semantic') {
-            searchResults = semanticReady ? await semanticLane(executeQuery, query, limit) : [];
+            searchResults = semanticLane ? await semanticLane(executeQuery, query, limit) : [];
             // Normalize semantic results to HybridSearchResult shape
             searchResults = searchResults.map((r: any, i: number) => ({
               ...r,
@@ -1571,7 +1701,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
               rank: i + 1,
               sources: ['semantic'],
             }));
-          } else if (!semanticReady) {
+          } else if (!semanticLane) {
             // Both an explicit BM25 request and a hybrid fallback use only keyword search.
             const ftsResponse = await searchFTSFromLbug(query, limit, undefined, ftsDisabledReason);
             ftsAvailable = ftsResponse.ftsAvailable;
@@ -1596,7 +1726,12 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             ftsMissingIndexes = hybrid.ftsMissingIndexes;
           }
 
-          const diagnostics = { ftsAvailable, ftsQueryErrors, ftsMissingIndexes, semanticWarning };
+          const diagnostics = {
+            ftsAvailable,
+            ftsQueryErrors,
+            ftsMissingIndexes,
+            ...status,
+          };
           if (!enrich) return { searchResults, ...diagnostics };
 
           // Server-side enrichment: add connections, cluster, processes per result
@@ -1688,36 +1823,23 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         readOnlyFtsOptions(skipFts),
       );
       const response: any = { results: results.searchResults ?? results };
-      if (results.ftsQueryErrors?.length && !ftsDisabledReason) {
-        logger.warn(
-          { errors: results.ftsQueryErrors.map(redactPaths) },
-          'HTTP search keyword lane reported FTS query errors',
-        );
-        response.warning = results.ftsAvailable
-          ? 'FTS keyword search partially failed; some keyword matches may be missing. See server logs for details.'
-          : 'FTS keyword search failed; results do not include keyword matches. See server logs for details.';
-      } else if (results.ftsAvailable === false) {
-        response.warning = ftsDegradedWarning(undefined, ftsDisabledReason);
-      }
-      if (
-        !ftsDisabledReason &&
-        results.ftsMissingIndexes?.length &&
-        (results.ftsAvailable || results.ftsQueryErrors?.length)
-      ) {
-        const missingIndexes = results.ftsMissingIndexes.join(', ');
-        const repairWarning =
-          'FTS keyword search is incomplete: missing configured indexes (' +
-          missingIndexes +
-          '). Results may be missing matches from those node types. Run `gitnexus analyze --repair-fts`.';
-        response.warning = [response.warning, repairWarning].filter(Boolean).join(' ');
-      }
-      if (results.semanticWarning) {
-        response.warning = [response.warning, results.semanticWarning].filter(Boolean).join(' ');
-      }
+      if (results.vectorSkip) response.vectorSkip = results.vectorSkip;
+      if (results.vectorStatus) response.vectorStatus = results.vectorStatus;
+      if (results.vectorError) response.vectorError = results.vectorError;
+      const warning = searchWarning(results, ftsDisabledReason);
+      if (warning) response.warning = warning;
       res.json(response);
     } catch (err: any) {
       if (sendStorageRequirementHttp(err, res)) return;
-      res.status(500).json(httpErrorBody(err, 'Search failed'));
+      let status: number;
+      if (err instanceof BranchNotIndexedError) {
+        status = 404;
+      } else if (err instanceof InvalidBranchError) {
+        status = 400;
+      } else {
+        status = statusFromError(err);
+      }
+      res.status(status).json(httpErrorBody(err, 'Search failed'));
     }
   });
 
@@ -2163,6 +2285,15 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     requireTrustedOrigin,
     async (req, res) => {
       try {
+        const rawBranch = req.query.branch ?? req.body.branch;
+        const rawGeneration = req.query.generation ?? req.body.generation;
+        if (rawBranch !== undefined || rawGeneration !== undefined) {
+          res.status(400).json({
+            error:
+              'POST /api/embed does not support branch or generation targeting. Use `gitnexus embeddings sync <repo> --branch <branch> --generation <id>` for a specific graph.',
+          });
+          return;
+        }
         const entry = await resolveRepo(requestedRepo(req));
         if (!entry) {
           res.status(404).json({ error: 'Repository not found' });
@@ -2229,6 +2360,12 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             );
             embedController.signal.throwIfAborted();
             const metadata = await loadMeta(storagePath);
+            if (metadata?.embeddingSkipped) {
+              const { nodeCount, nodeLimit } = metadata.embeddingSkipped;
+              throw new Error(
+                `Embeddings skipped: ${nodeCount} graph nodes exceed the ${nodeLimit}-node limit. Re-run analyze with a higher limit or --embeddings 0.`,
+              );
+            }
             if (
               metadata?.embeddingCheckpoint &&
               Object.hasOwn(metadata.embeddingCheckpoint, 'recovery')
@@ -2247,9 +2384,10 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             await requireRegisteredStoragePath(entry, STATUS_STORAGE_REQUIREMENTS);
             const { runAnalysisEmbeddingPhase } =
               await import('../core/analysis-embedding-phase.js');
-            await runAnalysisEmbeddingPhase({
-              metadataDirectory: storagePath,
-              graphPath: lbugPath,
+            const phaseOptions: Omit<
+              AnalysisEmbeddingPhaseOptions,
+              'metadataDirectory' | 'graphPath'
+            > = {
               resources,
               nodeLimit: 0,
               expectedGeneration: metadata?.graphGeneration?.id,
@@ -2276,7 +2414,47 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
                 },
                 onLog: (message) => logger.info({ repo: entry.name }, message),
               },
-            });
+            };
+            if (metadata?.embeddingDeferred) {
+              // Use the same generation-owned snapshot, lease and journal as
+              // CLI sync. The online graph stays queryable during paid work.
+              const currentMeta = await loadMeta(storagePath);
+              if (
+                !currentMeta?.graphGeneration ||
+                currentMeta.graphGeneration?.id !== metadata.graphGeneration?.id ||
+                !currentMeta.embeddingDeferred ||
+                currentMeta.incrementalInProgress ||
+                currentMeta.graphWriteCollapsed
+              )
+                throw new Error(
+                  'Deferred embedding graph is no longer available; run gitnexus analyze first.',
+                );
+              const { syncDeferredVectors } =
+                await import('../core/embeddings/deferred-vector-publication.js');
+              await syncDeferredVectors(
+                storagePath,
+                currentMeta,
+                lbugPath,
+                slotLock,
+                (metadataDirectory, graphPath, beforeProviderBatch) =>
+                  runAnalysisEmbeddingPhase({
+                    ...phaseOptions,
+                    metadataDirectory,
+                    graphPath,
+                    beforeProviderBatch,
+                    // The public graph is already published; refresh only
+                    // after the private vectors have been sealed and adopted.
+                    callbacks: { ...phaseOptions.callbacks, onGraphPublished: undefined },
+                  }),
+                { signal: embedController.signal },
+              );
+            } else {
+              await runAnalysisEmbeddingPhase({
+                ...phaseOptions,
+                metadataDirectory: storagePath,
+                graphPath: lbugPath,
+              });
+            }
             await backend.init();
             const current = embedJobManager.getJob(job.id);
             if (current && !isTerminalJobStatus(current.status))

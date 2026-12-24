@@ -164,6 +164,9 @@ export interface LanguageTypeConfig {
    *  short-circuiting the call for all other node types. When absent, every node is passed to
    *  extractPatternBinding (legacy behaviour). */
   patternBindingNodeTypes?: ReadonlySet<string>;
+  /** Complete set of node types accepted by scanConstructorBinding.
+   *  Omit when the scanner needs to see every node. */
+  constructorBindingNodeTypes?: ReadonlySet<string>;
   /** Extract a (varName → typeName) binding from a declaration node */
   extractDeclaration: TypeBindingExtractor;
   /** Extract a (varName → typeName) binding from a parameter node */
@@ -174,7 +177,7 @@ export interface LanguageTypeConfig {
    *  Receives classNames — the set of class/struct names visible in the current file's AST. */
   extractInitializer?: InitializerExtractor;
   /** Scan for untyped `var = callee()` assignments for return-type inference.
-   *  Called on every AST node during buildTypeEnv walk; returns undefined for non-matches.
+   *  Called on constructorBindingNodeTypes, or every node when that set is absent.
    *  The callee binding is unverified — the caller must confirm against the SymbolTable. */
   scanConstructorBinding?: ConstructorBindingScanner;
   /** Extract loop variable → type binding from a for-each AST node. */

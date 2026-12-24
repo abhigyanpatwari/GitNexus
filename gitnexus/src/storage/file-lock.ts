@@ -8,6 +8,7 @@ import { isProcessAlive, readProcessStartTimeCached } from '../utils/process-ide
 const HOSTNAME = os.hostname();
 
 export interface FileLockOptions {
+  createParent?: boolean;
   retries?: number;
   retryDelayMs?: number;
   pid?: number;
@@ -55,7 +56,8 @@ export async function acquireFileLock(
     throw new Error(`Unable to determine process start time for file lock owner pid ${owner.pid}.`);
   }
 
-  await fs.mkdir(path.dirname(resolvedPath), { recursive: true });
+  if (options.createParent !== false)
+    await fs.mkdir(path.dirname(resolvedPath), { recursive: true });
   const pendingPath = `${resolvedPath}.pending-${owner.ownerId}`;
   await fs.writeFile(pendingPath, `${JSON.stringify(owner)}\n`, { encoding: 'utf-8', flag: 'wx' });
 
@@ -102,6 +104,8 @@ async function reclaimStaleLock(
   let releaseReclaimGuard: () => Promise<void>;
   try {
     releaseReclaimGuard = await acquireFileLock(reclaimGuardPath, {
+      // An existing lock is being probed; its parent may have been retired.
+      createParent: false,
       pid: guardOwner.pid,
       processStartTime: guardOwner.processStartTime,
       hostname: guardOwner.hostname,

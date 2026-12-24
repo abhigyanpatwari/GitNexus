@@ -327,11 +327,9 @@ function isConstructionSelectorHop(
   );
 }
 
-/** Escape a literal for embedding in a RegExp. The construction keyword comes
- *  from a language provider, so it is not user input, but a keyword containing
- *  a metacharacter would otherwise silently build a wrong pattern. */
-function escapeForRegExp(literal: string): string {
-  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** The provider's literal keyword must be a whole token, even before a tab or newline. */
+function startsWithConstructionKeyword(text: string, keyword: string): boolean {
+  return text.startsWith(keyword) && /\s/.test(text.charAt(keyword.length));
 }
 
 /**
@@ -364,17 +362,8 @@ function resolveConstructionExpressionClass(
   if (syntax === undefined && !typeApplication) return undefined;
 
   let calleeName: string | undefined;
-  // The keyword is separated from the type by whatever trivia the source
-  // used — `new Service`, `new\tService`, or a line break — so match the
-  // keyword as a whole token followed by at least one whitespace character
-  // rather than by exactly one space (#2708). `newService()` keeps failing
-  // the match, which is the point: it is an ordinary call.
-  const keywordMatch =
-    syntax?.keyword === undefined
-      ? null
-      : new RegExp(`^${escapeForRegExp(syntax.keyword)}\\s+`).exec(fnExpr);
-  if (keywordMatch !== null) {
-    calleeName = fnExpr.slice(keywordMatch[0].length).trim();
+  if (syntax?.keyword !== undefined && startsWithConstructionKeyword(fnExpr, syntax.keyword)) {
+    calleeName = fnExpr.slice(syntax.keyword.length).trim();
   } else if (syntax?.bare === true || typeApplication) {
     calleeName = fnExpr;
   }
@@ -797,6 +786,7 @@ function rangeWithin(inner: Range, outer: Range): boolean {
 
 interface MemberCall {
   readonly invoked: boolean;
+  readonly awaited?: boolean;
   readonly bound?: MethodResultLookup;
   /** A known invocation can still lack an implicitly bound instance. */
   readonly instanceBound?: boolean;
@@ -882,8 +872,18 @@ function declaredMemberResult(
   const [method] = methods;
   const exact = method && lookup.index.declaredReturnTypeByCallableId.get(method.nodeId);
   const captured = findHoistedBindingInAncestors(scope, lookup.name, lookup.scopes, methods);
-  // The lexical capture carries the provider's normalized value type (a container
-  // may expose its element there). Strict overload lookup uses the selected signature.
+  // Some providers normalize an awaited result in the lexical capture while
+  // keeping its wrapper on the signature. Use that value only at an await,
+  // with a single matching declaration and its original spelling as evidence.
+  if (
+    lookup.call.awaited &&
+    methods.length === 1 &&
+    captured?.source === 'return-annotation' &&
+    exact !== undefined &&
+    captured.declaredSpelling === exact.rawName
+  )
+    return captured;
+  // Strict overload lookup otherwise uses the selected signature.
   return lookup.options.hoistedTypeBindingsRequireOwner ? (exact ?? captured) : (captured ?? exact);
 }
 
@@ -1103,14 +1103,9 @@ function typeOfMemberOnClass(
   scopes: ScopeResolutionIndexes,
   index: WorkspaceResolutionIndex,
   options: ResolveCompoundReceiverOptions,
-  invoked = true,
-  inferredResult?: MethodResultLookup,
+  call: MemberCall,
 ): FoldState | undefined {
-  const member = memberResult(owner, memberName, scopes, index, options, {
-    invoked,
-    bound: inferredResult ?? options.invokedMethodResult,
-    instanceBound: inferredResult !== undefined,
-  });
+  const member = memberResult(owner, memberName, scopes, index, options, call);
   if (!member) return undefined;
   if (isMethodResultOwner(member))
     return {
@@ -1118,7 +1113,7 @@ function typeOfMemberOnClass(
       declaredType: member.qualifiedName,
       declaredAtScope: index.classScopeByDefId.get(member.nodeId)?.id,
     };
-  return declaredMemberState(owner, member, scopes, options, invoked);
+  return declaredMemberState(owner, member, scopes, options, call.invoked);
 }
 
 /** What one index step yields: the element type as written, and the scope it
@@ -1703,7 +1698,8 @@ function foldReceiverChainState(
   const callsOnValue = inferredResultForCallChain(chain, inScope, scopes, options);
 
   let indexOrdinal = 0;
-  for (const step of chain.steps) {
+  for (let i = 0; i < chain.steps.length; i++) {
+    const step = chain.steps[i];
     // A position whose declared type named no class can only be advanced by an
     // unwrapping step. Folding an ordinary member off it would look the member
     // up on the PREVIOUS class — a wrong owner, silently.
@@ -1783,15 +1779,12 @@ function foldReceiverChainState(
     // get here.
     if (options.constructionSyntax?.selector === step.name) return undefined;
     if (current.def === undefined) return undefined;
-    const next = typeOfMemberOnClass(
-      current.def,
-      step.name,
-      scopes,
-      index,
-      options,
-      step.kind === 'call',
-      callsOnValue,
-    );
+    const next = typeOfMemberOnClass(current.def, step.name, scopes, index, options, {
+      invoked: step.kind === 'call',
+      awaited: step.kind === 'call' && chain.steps[i + 1]?.kind === 'await',
+      bound: callsOnValue ?? options.invokedMethodResult,
+      instanceBound: callsOnValue !== undefined,
+    });
     if (next === undefined) return undefined;
     current = next;
   }
@@ -1896,10 +1889,8 @@ export function resolveCompoundReceiverClass(
   const text = receiverText.trim();
   if (text.length === 0) return undefined;
   if (options.namespaceTargetsAt !== undefined) {
-    options = {
-      ...options,
-      namespaceTargets: options.namespaceTargetsAt(inScope, options.lookupPosition),
-    };
+    const namespaceTargets = options.namespaceTargetsAt(inScope, options.lookupPosition);
+    if (namespaceTargets !== options.namespaceTargets) options = { ...options, namespaceTargets };
   }
   const fieldFallback = options.fieldFallback ?? true;
 
@@ -1954,7 +1945,7 @@ export function resolveCompoundReceiverClass(
       assertionCasts &&
       stripped.castType !== undefined &&
       keyword !== undefined &&
-      new RegExp(String.raw`^${escapeForRegExp(keyword)}\s+`).test(workingText)
+      startsWithConstructionKeyword(workingText, keyword)
     ) {
       const built = resolveCompoundReceiverClass(
         workingText,
@@ -2168,7 +2159,7 @@ export function resolveCompoundReceiverClass(
     // the type is qualified (`new ns.Service()`), so it must be resolved before
     // the dot-split below routes it into member resolution (#2708).
     const keyword = options.constructionSyntax?.keyword;
-    if (keyword !== undefined && new RegExp(`^${escapeForRegExp(keyword)}\\s`).test(fnExpr)) {
+    if (keyword !== undefined && startsWithConstructionKeyword(fnExpr, keyword)) {
       return resolveConstructionExpressionClass(fnExpr, inScope, scopes, index, options);
     }
 

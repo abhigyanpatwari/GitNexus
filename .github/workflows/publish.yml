@@ -805,6 +805,24 @@ jobs:
           echo "vtag verified: ${VTAG} (mode=${MODE})"
           echo "vtag=${VTAG}" >> "$GITHUB_OUTPUT"
 
+      # Without an explicit baseline, GitHub stops finding the last stable
+      # release after about 50 RCs and lists the whole repository history.
+      # Use the previous RC of this version, or else the last stable release.
+      - name: Resolve release notes baseline
+        id: notes-baseline
+        shell: bash
+        env:
+          VTAG: ${{ steps.vtag-gate.outputs.vtag }}
+        run: |
+          set -euo pipefail
+          BASE="${VTAG%-rc.*}"
+          PREVIOUS="$(git tag --list 'v*' \
+            | grep -xE "v[0-9]+\.[0-9]+\.[0-9]+|${BASE//./\\.}-rc\.[0-9]+" \
+            | sort -V \
+            | awk -v tag="$VTAG" '$0 == tag { print previous } { previous = $0 }')"
+          echo "Release notes baseline: ${PREVIOUS:-none}"
+          echo "previous=$PREVIOUS" >> "$GITHUB_OUTPUT"
+
       # npm Trusted Publishing (GA'd 2025-07-31). OIDC authentication only
       # engages when no npm credential is configured anywhere — the absence
       # is the signal. Two upstream behaviors had to be neutralized for
@@ -877,10 +895,11 @@ jobs:
           generate_release_notes: >-
             ${{ needs.route.outputs.mode == 'rc'
                 || steps.changelog.outputs.fallback == 'true' }}
+          previous_tag: ${{ steps.notes-baseline.outputs.previous }}
           body: >-
             ${{ needs.route.outputs.mode == 'rc' && format(
               'Automated release candidate build from `main`.{0}{0}**npm:** `npm install gitnexus@rc`{0}**Version:** `{1}`{0}**Target base:** `{2}` (rc #{3}){0}**Source commit (main):** {4}{0}**Release commit (versioned tree):** {5}{0}{0}Release candidates are pre-stable builds intended for early testing. Stable releases remain on the `latest` dist-tag.',
-              '\n',
+              fromJSON('"\n"'),
               steps.rc-version.outputs.rc_version,
               steps.rc-version.outputs.base,
               steps.rc-version.outputs.rc_n,

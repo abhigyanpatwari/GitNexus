@@ -8,6 +8,9 @@ const incrementalFetchRoutesTest = 'test/integration/incremental-fetch-routes.te
 // Keep native tests in exactly one project (TESTING.md).
 const RESUMABLE_ANALYSIS_NATIVE_TESTS = [
   'test/integration/embedding-input-isolation.test.ts',
+  'test/integration/deferred-graph-search.test.ts',
+  'test/integration/deferred-vector-publication.test.ts',
+  'test/integration/analyze-http-embedding-phases.test.ts',
   'test/integration/embedding-vector-store.test.ts',
   'test/integration/legacy-vector-reuse-index.test.ts',
   'test/integration/legacy-vector-export.test.ts',
@@ -40,6 +43,7 @@ const LBUG_DB_TESTS = [
   'test/integration/incremental-method-integrity.test.ts',
   incrementalFetchRoutesTest,
   'test/integration/fetch-url-base-incremental.test.ts',
+  'test/integration/shebang-script-rename.test.ts',
   'test/integration/server-route-hook-config.test.ts',
   'test/integration/query-symbol-integrity.test.ts',
   'test/integration/mcp-index-generation.test.ts',
@@ -97,6 +101,7 @@ const LBUG_DB_TESTS = [
   'test/integration/embedding-chunking-lifecycle.test.ts',
   'test/integration/group/manifest-resolve-symbol-2325.test.ts',
   'test/integration/group/manifest-synthetic-impact-lbug.test.ts',
+  'test/integration/group/socketio-sync.test.ts',
   'test/integration/group/http-route-resolve-symbol.test.ts',
   'test/integration/group/sync-extraction-lease.test.ts',
   'test/integration/group/graphql-resolve-symbol.test.ts',

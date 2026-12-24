@@ -202,40 +202,40 @@
     }
   },
   "countArm": {
-    "callDrops": 331,
-    "totalDropsAllKinds": 557,
+    "callDrops": 416,
+    "totalDropsAllKinds": 664,
     "bySiteKind": {
-      "call": 331,
-      "read": 226
+      "call": 416,
+      "read": 248
     },
     "callDropsByExtension": {
-      ".go": 116,
-      ".java": 63,
-      ".py": 30,
+      ".go": 126,
+      ".py": 84,
+      ".java": 68,
       ".ts": 25,
       ".php": 21,
       ".R": 21,
       ".kt": 18,
+      ".rs": 12,
       ".zig": 10,
+      ".cs": 8,
+      ".swift": 8,
       ".js": 7,
       ".tsx": 6,
-      ".rs": 6,
-      ".cs": 5,
-      ".swift": 1,
-      ".dart": 1,
-      ".kts": 1
+      ".kts": 1,
+      ".dart": 1
     },
     "callDropsByShape": {
-      "chain-unwrap": 133,
-      "chain-field": 68,
-      "no-chain": 50,
-      "<<unclassified>>": 44,
+      "chain-unwrap": 141,
+      "no-chain": 109,
+      "chain-field": 78,
+      "<<unclassified>>": 52,
       "chain-call": 36
     },
     "callDropsByOrigin": {
-      "in-program": 183,
-      "unknown": 92,
-      "<<unclassified>>": 33,
+      "in-program": 197,
+      "unknown": 155,
+      "<<unclassified>>": 41,
       "external": 23
     }
   }
