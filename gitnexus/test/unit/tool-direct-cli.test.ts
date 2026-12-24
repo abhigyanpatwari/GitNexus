@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const initMock = vi.fn();
 const callToolMock = vi.fn();
 const disconnectMock = vi.fn();
-const selectRepoMock = vi.fn();
+const queryCompactMock = vi.fn();
 const writeSyncMock = vi.fn();
 
 vi.mock('../../src/mcp/local/local-backend.js', () => ({
@@ -11,7 +11,7 @@ vi.mock('../../src/mcp/local/local-backend.js', () => ({
     init = initMock;
     callTool = callToolMock;
     disconnect = disconnectMock;
-    selectToolRepository = selectRepoMock;
+    queryCompact = queryCompactMock;
   },
 }));
 
@@ -84,6 +84,7 @@ describe('direct CLI tool commands', () => {
     vi.resetModules();
     initMock.mockReset();
     callToolMock.mockReset();
+    queryCompactMock.mockReset();
     disconnectMock.mockReset();
     writeSyncMock.mockReset();
     process.exitCode = undefined;
@@ -284,33 +285,45 @@ describe('direct CLI tool commands', () => {
     expect(process.exitCode).toBe(1);
   });
 
-  it('changes only the display for a compact query and keeps partial failures visible', async () => {
+  it('expands only compact queries and keeps partial failures visible at any display limit', async () => {
     const { queryCommand } = await import('../../src/cli/tool.js');
     const repo = process.cwd();
-    selectRepoMock.mockResolvedValue({ repoPath: repo });
     const payload = {
-      process_symbols: [{ name: 'flush', filePath: 'buffer.ts', startLine: 7 }],
+      process_symbols: [{ name: 'flush', filePath: 'worker.ts', startLine: 7 }],
       definitions: [{ name: 'next', filePath: 'other.ts' }],
       partial: true,
       warning: 'FTS degraded',
     };
     callToolMock.mockResolvedValue(payload);
+    queryCompactMock.mockResolvedValue({
+      root: repo,
+      result: {
+        ...payload,
+        compactCandidates: { filePaths: ['buffer.json'], symbols: [], exactSymbols: [] },
+      },
+    });
     await queryCommand('buffer', { repo, branch: 'dev' });
     expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toEqual(payload);
+    expect(queryCompactMock).not.toHaveBeenCalled();
     process.exitCode = undefined;
     await queryCommand('buffer', { repo: 'example', branch: 'dev', compact: true, limit: '1' });
-    expect(selectRepoMock).toHaveBeenCalledWith('example', 'dev', { allowCwdDefault: true });
-    expect(callToolMock.mock.calls[1]).toEqual(callToolMock.mock.calls[0]);
-    expect(writeSyncMock.mock.calls[1][1]).toBe(
-      'Partial results\nFTS degraded\nbuffer.ts:7 flush\n',
-    );
+    await queryCommand('buffer', { repo: 'example', branch: 'dev', compact: true, limit: '20' });
+    expect(queryCompactMock).toHaveBeenCalledWith({
+      search_query: 'buffer',
+      repo: 'example',
+      branch: 'dev',
+    });
+    expect(queryCompactMock.mock.calls[1]).toEqual(queryCompactMock.mock.calls[0]);
+    expect(callToolMock).toHaveBeenCalledTimes(1);
+    expect(writeSyncMock.mock.calls[1][1]).toBe('Partial results\nFTS degraded\nbuffer.json\n');
+    expect(writeSyncMock.mock.calls[2][1]).toContain('worker.ts:7 flush');
     expect(process.exitCode).toBe(1);
-    expect(disconnectMock).toHaveBeenCalledTimes(2);
+    expect(disconnectMock).toHaveBeenCalledTimes(3);
   });
 
   it('preserves selection failures without dispatching a compact query', async () => {
     const { queryCommand } = await import('../../src/cli/tool.js');
-    selectRepoMock.mockRejectedValueOnce(new Error('missing branch'));
+    queryCompactMock.mockRejectedValueOnce(new Error('missing branch'));
     await queryCommand('buffer', { compact: true, branch: 'missing' });
     expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toEqual({ error: 'missing branch' });
     expect(callToolMock).not.toHaveBeenCalled();
@@ -324,8 +337,10 @@ describe('direct CLI tool commands', () => {
     callToolMock.mockResolvedValueOnce(group);
     await queryCommand('buffer', { repo: '@team', compact: true });
     expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toEqual(group);
-    selectRepoMock.mockResolvedValueOnce({ repoPath: process.cwd() });
-    callToolMock.mockResolvedValueOnce({ error: 'failed', recoverySuggestion: 'retry' });
+    queryCompactMock.mockResolvedValueOnce({
+      root: process.cwd(),
+      result: { error: 'failed', recoverySuggestion: 'retry' },
+    });
     await queryCommand('buffer', { compact: true });
     expect(JSON.parse(writeSyncMock.mock.calls[1][1])).toEqual({
       error: 'failed',

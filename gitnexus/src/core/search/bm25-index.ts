@@ -45,6 +45,8 @@ export interface BM25SearchResult {
 
 export interface FTSSearchResponse {
   results: BM25SearchResult[];
+  /** Optional ranking from File FTS before symbol scores are merged into it. */
+  filePaths?: string[];
   /** True when an index query succeeded, or every searchable table is proven empty. */
   ftsAvailable: boolean;
   /**
@@ -70,8 +72,15 @@ export interface FTSSearchResponse {
  * fails under `strict: false`). `rows` present means success; `rows` absent
  * means failure, with `benign`/`message` describing why.
  */
+interface FTSHit {
+  filePath: string;
+  name?: string;
+  score: number;
+  nodeId: string;
+}
+
 interface FTSQueryOutcome {
-  rows?: Array<{ filePath: string; score: number; nodeId: string }>;
+  rows?: FTSHit[];
   benign?: boolean;
   message?: string;
 }
@@ -129,6 +138,7 @@ async function queryFTSViaExecutor(
  * @param limit - Maximum results
  * @param repoId - If provided, queries will be routed via the MCP connection pool
  * @param disabledReason - Explicit FTS opt-out recorded for this index; short-circuits the search
+ * @param filePathLimit - Also retain this many File-only hits for compact query
  * @returns Ranked search results from FTS indexes
  */
 export const searchFTSFromLbug = async (
@@ -136,6 +146,7 @@ export const searchFTSFromLbug = async (
   limit: number = 20,
   repoId?: string,
   disabledReason?: FtsDisabledReason,
+  filePathLimit = 0,
 ): Promise<FTSSearchResponse> => {
   if (disabledReason) return { results: [], ftsAvailable: false };
   // Applied once, up front, so every downstream branch searches with the
@@ -155,7 +166,7 @@ export const searchFTSFromLbug = async (
       ? applyCjkSegmentationIfEnabled(query)
       : query,
   );
-  const resultsByIndex: any[][] = [];
+  const resultsByIndex = new Map<string, FTSHit[]>();
   let queriesSucceeded = 0;
   let allTablesEmpty = false;
   const nonBenignErrors: string[] = [];
@@ -191,7 +202,7 @@ export const searchFTSFromLbug = async (
       const outcome = await queryFTSViaExecutor(executor, table, indexName, searchQuery, limit);
       if (outcome.rows) {
         queriesSucceeded++;
-        resultsByIndex.push(outcome.rows);
+        resultsByIndex.set(table, outcome.rows);
       } else if (outcome.benign) {
         missingIndexes.push(`${table}.${indexName}`);
       } else {
@@ -209,7 +220,7 @@ export const searchFTSFromLbug = async (
       try {
         const result = await queryFTS(table, indexName, searchQuery, limit, false, 'throw');
         queriesSucceeded++;
-        resultsByIndex.push(result);
+        resultsByIndex.set(table, result);
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         if (classifyFtsQueryError(message) === 'missing-index') {
@@ -226,7 +237,7 @@ export const searchFTSFromLbug = async (
   // Collect all node scores per filePath to track which nodes actually matched
   const fileNodeScores = new Map<string, Array<{ score: number; nodeId: string }>>();
 
-  const addResults = (results: any[]) => {
+  const addResults = (results: FTSHit[]) => {
     for (const r of results) {
       assertSymbolIdentity(r.nodeId);
       assertIdentityFields(r.name, r.filePath);
@@ -235,7 +246,7 @@ export const searchFTSFromLbug = async (
     }
   };
 
-  for (const results of resultsByIndex) addResults(results);
+  for (const results of resultsByIndex.values()) addResults(results);
 
   // Sum the top-3 highest-scoring nodes per file and collect their nodeIds.
   // Summing all nodes naively inflates scores for files with many mediocre
@@ -262,6 +273,11 @@ export const searchFTSFromLbug = async (
       rank: index + 1,
       nodeIds: r.nodeIds,
     })),
+    ...(filePathLimit > 0 && {
+      filePaths: (resultsByIndex.get('File') ?? [])
+        .slice(0, filePathLimit)
+        .map((row) => row.filePath),
+    }),
     ftsAvailable,
     ...(nonBenignErrors.length > 0 && { nonBenignErrors }),
     ...(missingIndexes.length > 0 && { missingIndexes }),
