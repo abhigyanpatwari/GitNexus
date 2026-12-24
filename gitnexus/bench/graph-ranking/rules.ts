@@ -55,10 +55,10 @@ function sharedBase(edges: Link[], paths: string[]) {
 // filename or infer another hop from a barrel module.
 function relevantImports(edges: Link[], paths: string[], root: string, terms: string[]) {
   const targets = new Set(edges.filter((e) => e.source === root).map((e) => e.target));
-  const meaningful = terms.filter((term) => !stem(root).includes(term));
+  const rootTerms = new Set(stem(root));
+  const meaningful = new Set(terms.filter((term) => !rootTerms.has(term)));
   return paths.filter(
-    (path) =>
-      targets.has(path) && path !== root && stem(path).some((word) => meaningful.includes(word)),
+    (path) => targets.has(path) && path !== root && stem(path).some((word) => meaningful.has(word)),
   );
 }
 
