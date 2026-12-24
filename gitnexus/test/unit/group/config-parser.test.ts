@@ -399,3 +399,58 @@ it('preserves valid Socket.IO server paths containing dots', () => {
   );
   expect(config.socketio_servers).toEqual({ [file]: 'https://events.example' });
 });
+
+it('rejects manual links of type laravel_queue', () => {
+  const yaml = `
+version: 1
+name: test
+repos:
+  a: repo-a
+  b: repo-b
+links:
+  - from: a
+    to: b
+    type: laravel_queue
+    contract: '["east","Emails"]'
+    role: provider
+`;
+  expect(() => parseGroupConfig(yaml)).toThrow(/laravel_queue/);
+});
+
+it('normalizes laravel_queues appRoot and trims brokerId', () => {
+  const yaml = `
+version: 1
+name: test
+repos:
+  a: repo-a
+laravel_queues:
+  a:
+    "./":
+      redis: "  east-broker  "
+    './apps\\billing/':
+      sqs: "  billing-broker "
+`;
+  const config = parseGroupConfig(yaml);
+  expect(config.laravel_queues).toEqual({
+    a: {
+      '': { redis: 'east-broker' },
+      'apps/billing': { sqs: 'billing-broker' },
+    },
+  });
+});
+
+it('rejects duplicate laravel_queues app roots after normalization', () => {
+  const yaml = `
+version: 1
+name: test
+repos:
+  a: repo-a
+laravel_queues:
+  a:
+    "":
+      redis: east-broker
+    ".":
+      sqs: other-broker
+`;
+  expect(() => parseGroupConfig(yaml)).toThrow(/Duplicate laravel_queues app root/);
+});

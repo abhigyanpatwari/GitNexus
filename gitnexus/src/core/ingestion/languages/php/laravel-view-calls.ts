@@ -21,6 +21,7 @@ import { STATIC_VIEW_NAME_RE } from './blade-views.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
 import { splitNamespaceUseDeclaration } from './import-decomposer.js';
+import { asciiLowerCase } from './qualified-function.js';
 
 export type LaravelViewCallKind = 'helper' | 'facade' | 'response' | 'route';
 
@@ -64,32 +65,61 @@ const newScope = (start: number, end: number, name: string): NamespaceScope => (
   declaredFunctions: new Set(),
 });
 
-/** Record a block-level statement's imports and function declarations. */
+const SKIP_FUNCTION_SCAN_SUBTREE = new Set([
+  'class_declaration',
+  'interface_declaration',
+  'trait_declaration',
+  'enum_declaration',
+  'anonymous_class',
+  'function_definition',
+  'method_declaration',
+  'anonymous_function',
+  'arrow_function',
+  'namespace_definition',
+  'namespace_use_declaration',
+]);
+
+/** Record a block-level statement's imports and namespace-level (including conditional) function declarations. */
 const recordStatement = (scope: NamespaceScope, statement: SyntaxNode): void => {
-  if (statement.type === 'function_definition') {
-    const name = statement.childForFieldName('name')?.text;
-    if (name) scope.declaredFunctions.add(name.toLowerCase());
+  if (statement.type === 'namespace_use_declaration') {
+    for (const match of splitNamespaceUseDeclaration(statement)) {
+      const source = match['@import.source']?.text;
+      const local = match['@import.alias']?.text ?? match['@import.name']?.text;
+      if (!source || !local) continue;
+      // `symbol-kind` survives aliasing (`use function X\view as v` has kind
+      // `alias` but symbol-kind `function`), so it decides the table.
+      const symbolKind = match['@import.symbol-kind']?.text;
+      if (symbolKind === 'const') continue;
+      const target = symbolKind === 'function' ? scope.functions : scope.classes;
+      target.set(local.toLowerCase(), normalize(source));
+    }
     return;
   }
-  if (statement.type !== 'namespace_use_declaration') return;
-  for (const match of splitNamespaceUseDeclaration(statement)) {
-    const source = match['@import.source']?.text;
-    const local = match['@import.alias']?.text ?? match['@import.name']?.text;
-    if (!source || !local) continue;
-    // `symbol-kind` survives aliasing (`use function X\view as v` has kind
-    // `alias` but symbol-kind `function`), so it decides the table.
-    const symbolKind = match['@import.symbol-kind']?.text;
-    if (symbolKind === 'const') continue;
-    const target = symbolKind === 'function' ? scope.functions : scope.classes;
-    target.set(local.toLowerCase(), normalize(source));
+
+  const stack: SyntaxNode[] = [statement];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (node === undefined) continue;
+    if (node.type === 'function_definition') {
+      const name = node.childForFieldName('name')?.text;
+      if (name) scope.declaredFunctions.add(name.toLowerCase());
+      continue;
+    }
+    if (SKIP_FUNCTION_SCAN_SUBTREE.has(node.type)) continue;
+    for (let i = node.namedChildCount - 1; i >= 0; i--) {
+      const child = node.namedChild(i);
+      if (child !== null) stack.push(child);
+    }
   }
 };
+
+export type PhpNamespaceScope = NamespaceScope;
 
 /**
  * The file's namespace blocks: braced `namespace X { … }` bodies, the stretch
  * after each statement-form `namespace X;`, and the global code before any.
  */
-const namespaceScopes = (root: SyntaxNode): NamespaceScope[] => {
+export const computePhpNamespaceScopes = (root: SyntaxNode): NamespaceScope[] => {
   const scopes: NamespaceScope[] = [];
   let current = newScope(root.startIndex, root.endIndex, '');
   scopes.push(current);
@@ -324,6 +354,57 @@ const viewCallAt = (
   return call;
 };
 
+/**
+ * Whether a call expression names the PHP global function `functionName`,
+ * respecting `shadowedBy` against same-file namespace blocks and any cross-file
+ * `declaredFunctions` (ASCII-lowercased backslash FQNs).
+ */
+export const matchPhpGlobalFunction = (
+  nameNode: SyntaxNode,
+  functionName: string,
+  scopesOrRoot: readonly PhpNamespaceScope[] | SyntaxNode,
+  declaredFunctions?: ReadonlySet<string>,
+): GlobalFunctionMatch => {
+  const scopes: readonly PhpNamespaceScope[] = Array.isArray(scopesOrRoot)
+    ? scopesOrRoot
+    : computePhpNamespaceScopes(scopesOrRoot as SyntaxNode);
+  const scope = scopeAt(scopes, nameNode);
+  const match = globalFunctionMatch(nameNode, functionName, scope);
+  if (match === null) return null;
+  for (const candidate of match.shadowedBy) {
+    const lowerCandidate = asciiLowerCase(candidate);
+    if (declaredFunctions?.has(lowerCandidate)) return null;
+    const sep = lowerCandidate.lastIndexOf('\\');
+    const candNs = sep < 0 ? '' : lowerCandidate.slice(0, sep);
+    const candFn = sep < 0 ? lowerCandidate : lowerCandidate.slice(sep + 1);
+    if (scopes.some((s) => asciiLowerCase(s.name) === candNs && s.declaredFunctions.has(candFn))) {
+      return null;
+    }
+  }
+  return match;
+};
+
+/** Whether a call expression names the PHP global function `functionName` (Laravel helper ownership). */
+export const matchesPhpGlobalFunction = (
+  nameNode: SyntaxNode,
+  functionName: string,
+  scopesOrRoot: readonly PhpNamespaceScope[] | SyntaxNode,
+  declaredFunctions?: ReadonlySet<string>,
+): boolean =>
+  matchPhpGlobalFunction(nameNode, functionName, scopesOrRoot, declaredFunctions) !== null;
+
+/** Top-level function FQNs (ASCII-lowercased, backslash-joined) declared in `scopes`. */
+export const declaredPhpFunctionFqns = (scopes: readonly PhpNamespaceScope[]): string[] => {
+  const fqns: string[] = [];
+  for (const scope of scopes) {
+    const ns = asciiLowerCase(scope.name);
+    for (const fn of scope.declaredFunctions) {
+      fqns.push(ns === '' ? fn : `${ns}\\${fn}`);
+    }
+  }
+  return fqns;
+};
+
 /** Every view-render call in a PHP file, in source order. */
 export const extractLaravelViewCalls = (tree: Parser.Tree): LaravelViewCall[] => {
   const nodes = tree.rootNode.descendantsOfType([
@@ -332,7 +413,7 @@ export const extractLaravelViewCalls = (tree: Parser.Tree): LaravelViewCall[] =>
     'member_call_expression',
   ]);
   if (!nodes.length) return [];
-  const scopes = namespaceScopes(tree.rootNode);
+  const scopes = computePhpNamespaceScopes(tree.rootNode);
   const calls: LaravelViewCall[] = [];
   for (const node of nodes) {
     const call = viewCallAt(node, scopes);

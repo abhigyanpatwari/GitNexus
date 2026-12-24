@@ -18,7 +18,11 @@
 import type { PipelineProgress, SupportedLanguages } from 'gitnexus-shared';
 import { createKnowledgeGraph } from '../graph/graph.js';
 import { createRelationshipIntegrityCollector } from '../graph/relationship-integrity.js';
-import { getProviderForFile } from './languages/index.js';
+import {
+  getProviderForFile,
+  laravelDestinationsPhase,
+  symfonyConfigPhase,
+} from './languages/index.js';
 import type { KnowledgeGraph } from '../graph/types.js';
 import type { RouteHookConfig } from './language-provider.js';
 import { GLOBAL_NAME_FALLBACK_REASON } from '../graph/edge-reasons.js';
@@ -49,7 +53,6 @@ import {
   taintSummariesPhase,
   callSummariesPhase,
   mroPhase,
-  symfonyConfigPhase,
   diPhase,
   communitiesPhase,
   processesPhase,
@@ -350,7 +353,7 @@ export interface PipelineOptions {
  *
  *   scan → structure → [springConfig, markdown, cobol] → parse → [routes, tools, orm, templateLinks]
  *     → crossFile → scopeResolution → [springAutoConfiguration, springAop,
- *       springDestinations] → pruneLocalSymbols
+ *       laravelDestinations, springDestinations] → pruneLocalSymbols
  *     → mro → springAopInheritance → di → communities → processes
  *   parse → symfonyConfig
  *
@@ -380,6 +383,8 @@ export function buildPhaseList(options?: PipelineOptions): PipelinePhase[] {
       .register(scopeResolutionPhase)
       .register(springAutoConfigurationPhase)
       .register(springAopPhase)
+      // Laravel queue/event destinations (PHP-owned; runs after scopeResolution).
+      .register(laravelDestinationsPhase)
       // Async messaging overlay. Must follow scopeResolution twice over: the
       // owner Method/Function nodes have to exist, and each provider's
       // `applyCaptureSideChannel` has to have restored the messaging facts onto

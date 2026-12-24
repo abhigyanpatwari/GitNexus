@@ -397,6 +397,8 @@ export class ManifestExtractor {
         return `thrift::${contract}`;
       case 'topic':
         return `topic::${contract}`;
+      case 'laravel_queue':
+        return contract.startsWith('laravel-queue::') ? contract : `laravel-queue::${contract}`;
       case 'lib':
         return `lib::${contract}`;
       case 'custom':

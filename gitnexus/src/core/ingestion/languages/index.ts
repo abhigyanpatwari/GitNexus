@@ -36,6 +36,10 @@ import { zigProvider } from './zig.js';
 // Register framework-specific DI without exposing provider paths to the pipeline.
 export { symfonyDiResolver } from './php/symfony.js';
 export { symfonyConfigPhase, type SymfonyConfigOutput } from './php/symfony-config.js';
+export {
+  laravelDestinationsPhase,
+  type LaravelDestinationsOutput,
+} from './php/laravel-destinations-phase.js';
 
 export const providers = {
   [SupportedLanguages.JavaScript]: javascriptProvider,

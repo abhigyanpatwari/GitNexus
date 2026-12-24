@@ -7,11 +7,14 @@ export type ContractType =
   | 'thrift'
   | 'dubbo'
   | 'topic'
+  | 'laravel_queue'
   | 'socketio'
   | 'lib'
   | 'custom'
   | 'include';
 export type ManifestContractType = Exclude<ContractType, 'graphql' | 'dubbo' | 'socketio'>;
+/** Group operator mapping: member → app root → Laravel connection → physical broker id. */
+export type LaravelQueuesMapping = Record<string, Record<string, Record<string, string>>>;
 export type MatchType = 'exact' | 'manifest' | 'wildcard';
 export type ContractRole = 'provider' | 'consumer';
 
@@ -22,6 +25,7 @@ export interface GroupConfig {
   repos: Record<string, string>;
   links: GroupManifestLink[];
   packages: Record<string, Record<string, string>>;
+  laravel_queues?: LaravelQueuesMapping;
   socketio_servers?: Record<string, string>;
   detect: DetectConfig;
   matching: MatchingConfig;
@@ -44,6 +48,7 @@ export interface DetectConfig {
   thrift: boolean;
   dubbo?: boolean;
   topics: boolean;
+  laravel_queues?: boolean;
   socketio?: boolean;
   includes: boolean;
   workspace_deps: boolean;

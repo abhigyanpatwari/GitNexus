@@ -39,6 +39,7 @@ const DEFAULT_DETECT = {
   socketio: false,
   includes: false,
   workspace_deps: false,
+  laravel_queues: false,
 };
 
 const DEFAULT_MATCHING = {
@@ -138,6 +139,11 @@ export function parseGroupConfig(yamlContent: string): GroupConfig {
     if (!link.to || !repoPaths.has(link.to as string)) {
       throw new Error(`links[${i}].to "${link.to}" does not match any repo path in group`);
     }
+    if (link.type === 'laravel_queue') {
+      throw new Error(
+        `links[${i}].type "laravel_queue" is not supported for manual links; use detect.laravel_queues and laravel_queues instead`,
+      );
+    }
     if (!VALID_CONTRACT_TYPES.includes(link.type as ManifestContractType)) {
       throw new Error(
         `links[${i}].type "${link.type}" is invalid. Expected: ${VALID_CONTRACT_TYPES.join(', ')}`,
@@ -165,6 +171,7 @@ export function parseGroupConfig(yamlContent: string): GroupConfig {
   const detect = parseDetect(raw.detect);
   const matching = { ...DEFAULT_MATCHING, ...((raw.matching as object) || {}) };
   const packages = (raw.packages as Record<string, Record<string, string>>) || {};
+  const laravel_queues = parseLaravelQueues(raw.laravel_queues, repoPaths);
 
   return {
     ...(raw.socketio_servers === undefined
@@ -176,9 +183,60 @@ export function parseGroupConfig(yamlContent: string): GroupConfig {
     repos,
     links,
     packages,
+    ...(Object.keys(laravel_queues).length === 0 ? {} : { laravel_queues }),
     detect,
     matching,
   };
+}
+
+function normalizeLaravelAppRoot(rawRoot: string): string {
+  let norm = rawRoot.trim().replaceAll('\\', '/').replace(/\/+/g, '/');
+  while (norm.startsWith('./')) norm = norm.slice(2);
+  norm = norm.replace(/\/+$/, '');
+  return norm === '.' ? '' : norm;
+}
+
+function parseLaravelQueues(
+  raw: unknown,
+  repoPaths: ReadonlySet<string>,
+): Record<string, Record<string, Record<string, string>>> {
+  if (raw === undefined) return {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('laravel_queues must be a mapping');
+  }
+  const out: Record<string, Record<string, Record<string, string>>> = {};
+  for (const [member, apps] of Object.entries(raw as Record<string, unknown>)) {
+    if (!repoPaths.has(member)) {
+      throw new Error(`laravel_queues member "${member}" does not match any repo path in group`);
+    }
+    if (!apps || typeof apps !== 'object' || Array.isArray(apps)) {
+      throw new Error(`laravel_queues["${member}"] must be a mapping of app roots`);
+    }
+    const appMap: Record<string, Record<string, string>> = {};
+    for (const [appRoot, connections] of Object.entries(apps as Record<string, unknown>)) {
+      if (!connections || typeof connections !== 'object' || Array.isArray(connections)) {
+        throw new Error(`laravel_queues["${member}"]["${appRoot}"] must be a mapping`);
+      }
+      const normalizedRoot = normalizeLaravelAppRoot(appRoot);
+      if (Object.prototype.hasOwnProperty.call(appMap, normalizedRoot)) {
+        throw new Error(
+          `Duplicate laravel_queues app root "${appRoot}" (normalized to "${normalizedRoot}") for member "${member}"`,
+        );
+      }
+      const connMap: Record<string, string> = {};
+      for (const [connection, brokerId] of Object.entries(connections as Record<string, unknown>)) {
+        if (typeof brokerId !== 'string' || brokerId.trim() === '') {
+          throw new Error(
+            `laravel_queues["${member}"]["${appRoot}"]["${connection}"] must be a non-empty broker id string`,
+          );
+        }
+        connMap[connection] = brokerId.trim();
+      }
+      appMap[normalizedRoot] = connMap;
+    }
+    out[member] = appMap;
+  }
+  return out;
 }
 
 export class GroupNotFoundError extends Error {

@@ -1,0 +1,194 @@
+/**
+ * Per-analysis Laravel queue/event destination evidence under Composer-admitted
+ * application roots.
+ */
+import { readSafeBounded } from '../../../group/extractors/fs-utils.js';
+import {
+  emitLaravelDestinationSitesOnGraph,
+  normalizeLaravelAppRoot,
+  type LaravelDestinationSite,
+  type LaravelDestinationsOutput,
+} from '../../frameworks/laravel/destinations.js';
+import type { ParseOutput } from '../../pipeline-phases/parse.js';
+import type { ScopeResolutionOutput } from '../../scope-resolution/pipeline/phase.js';
+import type { PipelineContext, PipelinePhase, PhaseResult } from '../../pipeline-phases/types.js';
+import { getPhaseOutput } from '../../pipeline-phases/types.js';
+import {
+  discoverAdmittedLaravelApps,
+  normalizeLaravelFqn,
+  phpFileInAppRoot,
+  type AdmittedLaravelApp,
+} from './laravel-app-roots.js';
+import {
+  extractLaravelDestinationFacts,
+  linkLaravelJobHandlers,
+  type LaravelAppExtractionContext,
+  type LaravelClassBaseEdge,
+  type LaravelDestinationCapture,
+  type LaravelJobHandlerCapture,
+  type LaravelListenerHandleCapture,
+} from './laravel-destinations.js';
+import { asciiLowerCase } from './qualified-function.js';
+import { getPhpParser } from './query.js';
+import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { readQueueConfigForApp, type LaravelQueueAppConfig } from './laravel-queue-config.js';
+
+const MAX_PHP_BYTES = 2 * 1024 * 1024;
+
+export type { LaravelDestinationsOutput };
+
+function longestAdmittedRoot(filePath: string, roots: readonly string[]): string | null {
+  const normalized = filePath.replaceAll('\\', '/');
+  let best: string | null = null;
+  for (const root of roots) {
+    if (!phpFileInAppRoot(normalized, root)) continue;
+    if (best === null || root.length > best.length) best = root;
+  }
+  return best;
+}
+
+function emptyQueueConfig(): LaravelQueueAppConfig {
+  return { defaultConnection: null, driversByConnection: new Map() };
+}
+
+function propagateInheritedJobClasses(
+  declaredJobs: Set<string>,
+  bases: readonly LaravelClassBaseEdge[],
+): void {
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const edge of bases) {
+      if (declaredJobs.has(edge.baseFqn) && !declaredJobs.has(edge.childFqn)) {
+        declaredJobs.add(edge.childFqn);
+        changed = true;
+      }
+    }
+  }
+}
+
+export const laravelDestinationsPhase: PipelinePhase<LaravelDestinationsOutput> = {
+  name: 'laravelDestinations',
+  deps: ['parse', 'scopeResolution'],
+
+  async execute(
+    ctx: PipelineContext,
+    deps: ReadonlyMap<string, PhaseResult<unknown>>,
+  ): Promise<LaravelDestinationsOutput> {
+    getPhaseOutput<ScopeResolutionOutput>(deps, 'scopeResolution');
+    const { allPaths } = getPhaseOutput<ParseOutput>(deps, 'parse');
+    const admitted = await discoverAdmittedLaravelApps(ctx.repoPath, allPaths);
+    if (admitted.size === 0) return { sites: [] };
+
+    const roots = [...admitted.keys()];
+    const queueByRoot = new Map<string, LaravelQueueAppConfig>();
+    const declaredJobsByRoot = new Map<string, Set<string>>();
+    const classBasesByRoot = new Map<string, LaravelClassBaseEdge[]>();
+    const declaredFunctionsByRoot = new Map<string, Set<string>>();
+    for (const root of roots) {
+      const normalizedRoot = normalizeLaravelAppRoot(root);
+      const cfg = await readQueueConfigForApp(ctx.repoPath, root);
+      queueByRoot.set(root, cfg ?? emptyQueueConfig());
+      declaredJobsByRoot.set(normalizedRoot, new Set());
+      classBasesByRoot.set(normalizedRoot, []);
+      declaredFunctionsByRoot.set(normalizedRoot, new Set());
+    }
+
+    const parser = getPhpParser();
+    const rawSites: LaravelDestinationCapture[] = [];
+    const jobHandlers: LaravelJobHandlerCapture[] = [];
+    const listenerHandles: LaravelListenerHandleCapture[] = [];
+
+    for (const filePath of allPaths) {
+      if (!filePath.endsWith('.php')) continue;
+      const appRoot = longestAdmittedRoot(filePath, roots);
+      if (appRoot === null) continue;
+      const app: AdmittedLaravelApp | undefined = admitted.get(appRoot);
+      if (app === undefined) continue;
+
+      const source = await readSafeBounded(ctx.repoPath, filePath, MAX_PHP_BYTES);
+      if (source === null) continue;
+      const php = source.trimStart().startsWith('<?') ? source : `<?php\n${source}`;
+      const tree = parseSourceSafe(parser, php);
+
+      const normalizedRoot = normalizeLaravelAppRoot(appRoot);
+      const extractionCtx: LaravelAppExtractionContext = {
+        appRoot: normalizedRoot,
+        queueConfig: queueByRoot.get(appRoot) ?? emptyQueueConfig(),
+        registeredProviders: app.registeredProviders,
+      };
+      const extraction = extractLaravelDestinationFacts(tree.rootNode, filePath, extractionCtx);
+      rawSites.push(...extraction.sites);
+      jobHandlers.push(...extraction.jobHandlers);
+      listenerHandles.push(...extraction.listenerHandles);
+
+      const rootJobs = declaredJobsByRoot.get(normalizedRoot);
+      if (rootJobs !== undefined) {
+        for (const jobFqn of extraction.declaredJobFqns) rootJobs.add(jobFqn);
+      }
+      classBasesByRoot.get(normalizedRoot)?.push(...extraction.classBases);
+      const rootFns = declaredFunctionsByRoot.get(normalizedRoot);
+      if (rootFns !== undefined) {
+        for (const fnFqn of extraction.declaredFunctions) rootFns.add(fnFqn);
+      }
+    }
+
+    for (const [normalizedRoot, rootJobs] of declaredJobsByRoot) {
+      propagateInheritedJobClasses(rootJobs, classBasesByRoot.get(normalizedRoot) ?? []);
+    }
+
+    const jobHandlerKeys = new Set(
+      jobHandlers.map(
+        (h) => `${normalizeLaravelAppRoot(h.appRoot)}\0${normalizeLaravelFqn(h.jobFqn)}`,
+      ),
+    );
+    for (const cap of listenerHandles) {
+      const normalizedRoot = normalizeLaravelAppRoot(cap.appRoot);
+      const jobKey = normalizeLaravelFqn(cap.classFqn);
+      const fullKey = `${normalizedRoot}\0${jobKey}`;
+      if (declaredJobsByRoot.get(normalizedRoot)?.has(jobKey) && !jobHandlerKeys.has(fullKey)) {
+        jobHandlerKeys.add(fullKey);
+        jobHandlers.push({
+          appRoot: normalizedRoot,
+          jobFqn: cap.classFqn,
+          filePath: cap.filePath,
+          ownerScopeId: `${cap.filePath}:${cap.classFqn}:handle`,
+          ownerRange: cap.ownerRange,
+        });
+      }
+    }
+
+    const unshadowedSites = rawSites.filter((site) => {
+      if (site.shadowedBy === undefined) return true;
+      const rootFns = declaredFunctionsByRoot.get(normalizeLaravelAppRoot(site.appRoot ?? ''));
+      if (rootFns === undefined) return true;
+      return !site.shadowedBy.some((candidate) => rootFns.has(asciiLowerCase(candidate)));
+    });
+
+    const handleByListenerFqn = new Map<string, LaravelListenerHandleCapture>();
+    for (const cap of listenerHandles) {
+      const key = `${normalizeLaravelAppRoot(cap.appRoot)}\0${normalizeLaravelFqn(cap.classFqn)}`;
+      handleByListenerFqn.set(key, cap);
+    }
+
+    const patchedSites = unshadowedSites.map((site) => {
+      if (!site.edgeReason.startsWith('laravel-event:listen:')) return site;
+      const listener = site.edgeReason.slice('laravel-event:listen:'.length);
+      const key = `${normalizeLaravelAppRoot(site.appRoot ?? '')}\0${normalizeLaravelFqn(listener)}`;
+      const handle = handleByListenerFqn.get(key);
+      return handle === undefined
+        ? site
+        : { ...site, filePath: handle.filePath, ownerRange: handle.ownerRange };
+    });
+
+    const linked = linkLaravelJobHandlers(patchedSites, jobHandlers, declaredJobsByRoot);
+    const sites: LaravelDestinationSite[] = linked.map(
+      ({ appRoot: _appRoot, connection: _connection, shadowedBy: _shadowedBy, ...site }) => ({
+        ...site,
+        resolutionVia: site.resolutionVia ?? 'laravel-static',
+      }),
+    );
+    emitLaravelDestinationSitesOnGraph(ctx, sites);
+    return { sites };
+  },
+};

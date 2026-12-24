@@ -111,6 +111,8 @@ export function normalizeContractId(id: string): string {
     }
     case 'topic':
       return `topic::${rest.trim().toLowerCase()}`;
+    case 'laravel-queue':
+      return id;
     case 'lib':
       return `lib::${rest.toLowerCase()}`;
     case 'include':
