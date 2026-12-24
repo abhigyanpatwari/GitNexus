@@ -30,13 +30,15 @@ interface GraphStateContextValue {
   graphMode: GraphMode;
   setGraphMode: (mode: GraphMode) => void;
   /**
-   * Node count of the connected repo when in chat-only mode (from the connect
+   * Node and edge counts of the connected repo in chat-only mode (from the connect
    * result's repo stats), or null when unknown. Used to size and gate the
    * chat-only empty-state notice and its "load anyway" warning without waiting
    * on the async `availableRepos` list. See #2178.
    */
   chatOnlyNodeCount: number | null;
+  chatOnlyEdgeCount: number | null;
   setChatOnlyNodeCount: (count: number | null) => void;
+  setChatOnlyEdgeCount: (count: number | null) => void;
 }
 
 const GraphStateContext = createContext<GraphStateContextValue | null>(null);
@@ -51,6 +53,7 @@ export const GraphStateProvider = ({ children }: { children: ReactNode }) => {
   const [graphViewMode, setGraphViewMode] = useState<'force' | 'tree' | 'circles'>('force');
   const [graphMode, setGraphMode] = useState<GraphMode>('full');
   const [chatOnlyNodeCount, setChatOnlyNodeCount] = useState<number | null>(null);
+  const [chatOnlyEdgeCount, setChatOnlyEdgeCount] = useState<number | null>(null);
 
   const toggleLabelVisibility = useCallback((label: NodeLabel) => {
     setVisibleLabels((prev) =>
@@ -83,7 +86,9 @@ export const GraphStateProvider = ({ children }: { children: ReactNode }) => {
       graphMode,
       setGraphMode,
       chatOnlyNodeCount,
+      chatOnlyEdgeCount,
       setChatOnlyNodeCount,
+      setChatOnlyEdgeCount,
     }),
     [
       graph,
@@ -95,6 +100,7 @@ export const GraphStateProvider = ({ children }: { children: ReactNode }) => {
       graphViewMode,
       graphMode,
       chatOnlyNodeCount,
+      chatOnlyEdgeCount,
     ],
   );
 
