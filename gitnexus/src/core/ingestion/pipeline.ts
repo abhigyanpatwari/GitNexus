@@ -50,6 +50,7 @@ import {
   callSummariesPhase,
   mroPhase,
   symfonyConfigPhase,
+  laravelConfigPhase,
   diPhase,
   communitiesPhase,
   processesPhase,
@@ -395,6 +396,7 @@ export function buildPhaseList(options?: PipelineOptions): PipelinePhase[] {
       .register(springAopInheritancePhase, { enabledWhen: (o) => !o.skipGraphPhases })
       // Symfony services.yaml aliases → preferred providers for PHP INJECTS (#1857).
       .register(symfonyConfigPhase, { enabledWhen: (o) => !o.skipGraphPhases })
+      .register(laravelConfigPhase, { enabledWhen: (o) => !o.skipGraphPhases })
       .register(diPhase, { enabledWhen: (o) => !o.skipGraphPhases })
       .register(communitiesPhase, {
         enabledWhen: (o) => !o.skipGraphPhases && o.skipDerivedGraphPhases !== true,
