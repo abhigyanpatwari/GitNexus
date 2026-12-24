@@ -25,6 +25,7 @@ import {
 import { defaultSymfonyProvider, SYMFONY_DI_PROVIDER_PROPERTY } from './symfony.js';
 import {
   ILLUMINATE_SUPPORT_SERVICE_PROVIDER_FQN,
+  classHasDirectRegisterMethod,
   extractLaravelBindingsFromRegisteredProvider,
   finalizeLaravelBindingsAcrossProviders,
   parseRegisteredProvidersFromTree,
@@ -201,6 +202,7 @@ function createCachedPhpReader(repoPath: string) {
   const sources = new Map<string, string | null>();
   const trees = new Map<string, ReturnType<typeof parsePhpFile>>();
   const baseFqns = new Map<string, string | null>();
+  const directRegisterCache = new Map<string, boolean>();
 
   async function readSource(filePath: string): Promise<string | null> {
     if (sources.has(filePath)) return sources.get(filePath) ?? null;
@@ -226,64 +228,108 @@ function createCachedPhpReader(repoPath: string) {
     return base;
   }
 
-  return { readSource, parseCached, directBaseFqn };
+  function hasDirectRegister(filePath: string, source: string, classFqn: string): boolean {
+    const key = `${filePath}\0${asciiLowerCase(classFqn)}`;
+    const cached = directRegisterCache.get(key);
+    if (cached !== undefined) return cached;
+    const has = classHasDirectRegisterMethod(source, classFqn, () => parseCached(filePath, source));
+    directRegisterCache.set(key, has);
+    return has;
+  }
+
+  return { readSource, parseCached, directBaseFqn, hasDirectRegister };
 }
 
 const ILLUMINATE_PROVIDER_KEY = asciiLowerCase(ILLUMINATE_SUPPORT_SERVICE_PROVIDER_FQN);
 
-async function providerExtendsServiceProviderInApp(
+interface ProviderRegisterTarget {
+  readonly filePath: string;
+  readonly fqn: string;
+}
+
+interface ProviderInheritanceMemoEntry {
+  readonly verified: boolean;
+  readonly registerOwner: ProviderRegisterTarget | null;
+}
+
+async function resolveRegisteredProviderInApp(
   project: LaravelProject,
   startFilePath: string,
   startFqn: string,
   reader: ReturnType<typeof createCachedPhpReader>,
-  memo: Map<string, boolean>,
-): Promise<boolean> {
+  memo: Map<string, ProviderInheritanceMemoEntry>,
+): Promise<ProviderInheritanceMemoEntry> {
   const visited = new Set<string>();
-  const pathKeys: string[] = [];
+  const pathNodes: Array<{
+    readonly key: string;
+    readonly filePath: string;
+    readonly fqn: string;
+    readonly hasDirectRegister: boolean;
+  }> = [];
   let currentFilePath = startFilePath;
   let currentFqn = startFqn;
-  let result = false;
+  let verified = false;
+  let tailOwner: ProviderRegisterTarget | null = null;
 
   while (true) {
     const key = `${currentFilePath}\0${normalizeBindingKey(currentFqn)}`;
     const cached = memo.get(key);
     if (cached !== undefined) {
-      result = cached;
+      verified = cached.verified;
+      tailOwner = cached.registerOwner;
       break;
     }
     if (visited.has(key)) {
-      result = false;
+      verified = false;
       break;
     }
     visited.add(key);
-    pathKeys.push(key);
 
     const raw = await reader.readSource(currentFilePath);
     if (raw === null) {
-      result = false;
+      verified = false;
       break;
     }
+    const hasDirectRegister = reader.hasDirectRegister(currentFilePath, raw, currentFqn);
+    pathNodes.push({ key, filePath: currentFilePath, fqn: currentFqn, hasDirectRegister });
+
     const base = reader.directBaseFqn(currentFilePath, raw, currentFqn);
     if (base === null) {
-      result = false;
+      verified = false;
       break;
     }
     if (normalizeBindingKey(base) === ILLUMINATE_PROVIDER_KEY) {
-      result = true;
+      verified = true;
       break;
     }
     const parentNode = uniqueClassInApp(project, base);
     const parentFile = parentNode?.properties.filePath;
     if (typeof parentFile !== 'string') {
-      result = false;
+      verified = false;
       break;
     }
     currentFilePath = parentFile;
     currentFqn = base;
   }
 
-  for (const key of pathKeys) memo.set(key, result);
-  return result;
+  if (!verified) {
+    const failed: ProviderInheritanceMemoEntry = { verified: false, registerOwner: null };
+    for (const node of pathNodes) memo.set(node.key, failed);
+    return failed;
+  }
+
+  let owner = tailOwner;
+  for (let i = pathNodes.length - 1; i >= 0; i--) {
+    const node = pathNodes[i]!;
+    if (node.hasDirectRegister) {
+      owner = { filePath: node.filePath, fqn: node.fqn };
+    }
+    memo.set(node.key, { verified: true, registerOwner: owner });
+  }
+  const first = pathNodes[0];
+  return first
+    ? (memo.get(first.key) ?? { verified: true, registerOwner: owner })
+    : { verified: true, registerOwner: owner };
 }
 
 export async function loadLaravelBindingsForProvider(
@@ -313,7 +359,8 @@ export const laravelConfigPhase: PipelinePhase<LaravelConfigOutput> = {
     const rootOf = applicationRootResolver((dir) => projects.has(dir));
     const providerClassIds = new Map<string, string>();
     const reader = createCachedPhpReader(ctx.repoPath);
-    const inheritanceMemoByApp = new Map<string, Map<string, boolean>>();
+    const inheritanceMemoByApp = new Map<string, Map<string, ProviderInheritanceMemoEntry>>();
+    const extractedOwnersByApp = new Map<string, Set<string>>();
 
     ctx.graph.forEachNode((node) => {
       if (node.properties.language !== SupportedLanguages.PHP) return;
@@ -338,27 +385,39 @@ export const laravelConfigPhase: PipelinePhase<LaravelConfigOutput> = {
       const qn = providerNode.properties.qualifiedName;
       if (typeof qn !== 'string' || qn.length === 0) continue;
       const providerFqn = normalizeQualifiedName(qn.replace(/^\\+/, ''));
-      const project = projects.get(root)!;
+      const project = projects.get(root);
+      if (!project) continue;
       let memo = inheritanceMemoByApp.get(root);
       if (!memo) {
         memo = new Map();
         inheritanceMemoByApp.set(root, memo);
       }
-      const verified = await providerExtendsServiceProviderInApp(
+      const resolved = await resolveRegisteredProviderInApp(
         project,
         filePath,
         providerFqn,
         reader,
         memo,
       );
-      if (!verified) continue;
-      const raw = await reader.readSource(filePath);
-      if (raw === null) continue;
+      if (!resolved.verified || !resolved.registerOwner) continue;
+      const ownerKey = `${resolved.registerOwner.filePath}\0${normalizeBindingKey(resolved.registerOwner.fqn)}`;
+      let extractedOwners = extractedOwnersByApp.get(root);
+      if (!extractedOwners) {
+        extractedOwners = new Set();
+        extractedOwnersByApp.set(root, extractedOwners);
+      }
+      if (extractedOwners.has(ownerKey)) continue;
+      extractedOwners.add(ownerKey);
+
+      const ownerRaw = await reader.readSource(resolved.registerOwner.filePath);
+      if (ownerRaw === null) continue;
+      const ownerFilePath = resolved.registerOwner.filePath;
+      const ownerFqn = resolved.registerOwner.fqn;
       const extraction = extractLaravelBindingsFromRegisteredProvider(
-        raw,
-        filePath,
-        providerFqn,
-        () => reader.parseCached(filePath, raw),
+        ownerRaw,
+        ownerFilePath,
+        ownerFqn,
+        () => reader.parseCached(ownerFilePath, ownerRaw),
         { verifiedServiceProvider: true },
       );
       project.providerExtractions.push(extraction);

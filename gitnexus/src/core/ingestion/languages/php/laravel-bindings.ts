@@ -70,6 +70,43 @@ function extendsBaseFqn(decl: SyntaxNode, scopedImports: ScopedPhpImports): stri
   return resolveType(nameNode.text, nameContextAt(decl, scopedImports));
 }
 
+function findClassDeclaration(
+  tree: { rootNode: SyntaxNode },
+  classFqn: string,
+  scopedImports: ScopedPhpImports,
+): SyntaxNode | null {
+  const target = asciiLowerCase(normalizeQualifiedName(classFqn.replace(/^\\+/, '')));
+  for (const decl of tree.rootNode.descendantsOfType(['class_declaration'])) {
+    const fqn = classDeclarationFqn(decl, scopedImports);
+    if (fqn !== null && asciiLowerCase(fqn) === target) return decl;
+  }
+  return null;
+}
+
+function directRegisterMethods(decl: SyntaxNode): SyntaxNode[] {
+  const classBody = decl.childForFieldName('body');
+  if (!classBody) return [];
+  const methods: SyntaxNode[] = [];
+  for (const method of classBody.namedChildren) {
+    if (method.type !== 'method_declaration') continue;
+    const name = method.childForFieldName('name')?.text ?? '';
+    if (asciiLowerCase(name) === 'register') methods.push(method);
+  }
+  return methods;
+}
+
+/** Whether `classFqn` in `source` declares its own direct `register()` method. */
+export function classHasDirectRegisterMethod(
+  source: string,
+  classFqn: string,
+  parse: (source: string) => { rootNode: SyntaxNode },
+): boolean {
+  const tree = parse(source);
+  const scopedImports = scopedImportsFromTree(tree);
+  const decl = findClassDeclaration(tree, classFqn, scopedImports);
+  return decl !== null && directRegisterMethods(decl).length > 0;
+}
+
 /** Lexical `extends` FQN for one class in `source` (imports only; no vendor file). */
 export function providerDirectBaseFqn(
   source: string,
@@ -78,13 +115,8 @@ export function providerDirectBaseFqn(
 ): string | null {
   const tree = parse(source);
   const scopedImports = scopedImportsFromTree(tree);
-  const target = asciiLowerCase(normalizeQualifiedName(providerFqn.replace(/^\\+/, '')));
-  for (const decl of tree.rootNode.descendantsOfType(['class_declaration'])) {
-    const fqn = classDeclarationFqn(decl, scopedImports);
-    if (fqn === null || asciiLowerCase(fqn) !== target) continue;
-    return extendsBaseFqn(decl, scopedImports);
-  }
-  return null;
+  const decl = findClassDeclaration(tree, providerFqn, scopedImports);
+  return decl ? extendsBaseFqn(decl, scopedImports) : null;
 }
 
 /** Lexical `extends` target for one registered provider class (imports only; no vendor file). */
@@ -270,37 +302,78 @@ function containerCall(
   return null;
 }
 
-function firstArgExpression(args: SyntaxNode | null | undefined): SyntaxNode | null {
-  if (!args) return null;
-  for (const child of args.namedChildren) {
-    if (child.type !== 'argument') continue;
-    const value = child.namedChildren.find((n) => n.type !== 'comment');
-    if (value) return value;
-  }
-  return null;
+interface ContainerCallArgs {
+  readonly abstractNode: SyntaxNode | null;
+  readonly concreteNode: SyntaxNode | null;
+  readonly invalid: boolean;
 }
 
-function secondArgExpression(args: SyntaxNode | null | undefined): SyntaxNode | null {
-  if (!args) return null;
-  let seen = 0;
+function containerCallArguments(
+  args: SyntaxNode | null | undefined,
+  kind: LaravelContainerMethod,
+): ContainerCallArgs {
+  if (!args) return { abstractNode: null, concreteNode: null, invalid: false };
+  const secondParamName = kind === 'instance' ? 'instance' : 'concrete';
+  const seenNames = new Set<string>();
+  let positionalIndex = 0;
+  let seenNamed = false;
+  let abstractNode: SyntaxNode | null = null;
+  let concreteNode: SyntaxNode | null = null;
+  let invalid = false;
+
   for (const child of args.namedChildren) {
+    if (child.type === 'comment') continue;
+    if (child.type === 'variadic_placeholder') {
+      return { abstractNode: null, concreteNode: null, invalid: true };
+    }
     if (child.type !== 'argument') continue;
-    const value = child.namedChildren.find((n) => n.type !== 'comment');
-    if (!value) continue;
-    if (seen === 1) return value;
-    seen++;
+
+    const nameNode = child.childForFieldName('name');
+    const value = child.namedChildren.find((n) => n.type !== 'comment' && n.id !== nameNode?.id);
+    if (!value || value.type === 'variadic_unpacking') {
+      invalid = true;
+      continue;
+    }
+
+    if (nameNode) {
+      seenNamed = true;
+      const paramName = nameNode.text;
+      if (seenNames.has(paramName)) {
+        if (paramName === 'abstract') abstractNode = null;
+        invalid = true;
+        continue;
+      }
+      seenNames.add(paramName);
+      if (paramName === 'abstract') {
+        abstractNode = value;
+      } else if (paramName === secondParamName) {
+        concreteNode = value;
+      } else {
+        invalid = true;
+      }
+    } else {
+      if (seenNamed) {
+        invalid = true;
+        continue;
+      }
+      if (positionalIndex === 0) {
+        abstractNode = value;
+        seenNames.add('abstract');
+      } else if (positionalIndex === 1) {
+        concreteNode = value;
+        seenNames.add(secondParamName);
+      }
+      positionalIndex++;
+    }
   }
-  return null;
+
+  return { abstractNode, concreteNode: invalid ? null : concreteNode, invalid };
 }
 
-function abstractFqnFromContainerCall(call: SyntaxNode, context: PhpNameContext): string | null {
-  const nameNode = call.childForFieldName('name');
-  const method = nameNode?.text;
-  if (!method) return null;
-  const receiver = call.childForFieldName('object');
-  if (containerCall(method, receiver) === null) return null;
-  const args = call.childForFieldName('arguments');
-  const abstractNode = firstArgExpression(args);
+function abstractFqnFromNode(
+  abstractNode: SyntaxNode | null,
+  context: PhpNameContext,
+): string | null {
   if (!abstractNode || abstractNode.type !== 'class_constant_access_expression') return null;
   const abstractRaw = classConstantReferenceText(abstractNode);
   if (abstractRaw === null) return null;
@@ -334,11 +407,12 @@ function bindingFromCall(
   const kind = containerCall(method, receiver);
   if (kind === null) return null;
 
-  const args = call.childForFieldName('arguments');
-  const abstractFqn = abstractFqnFromContainerCall(call, context);
+  const parsedArgs = containerCallArguments(call.childForFieldName('arguments'), kind);
+  if (parsedArgs.invalid) return null;
+  const abstractFqn = abstractFqnFromNode(parsedArgs.abstractNode, context);
   if (abstractFqn === null) return null;
 
-  const concreteNode = secondArgExpression(args);
+  const concreteNode = parsedArgs.concreteNode;
   if (!concreteNode) return null;
 
   const implementationRaw = concreteImplementationRaw(concreteNode, kind);
@@ -366,14 +440,18 @@ function collectRegisterBindings(
       const method = nameNode?.text;
       const receiver = node.childForFieldName('object');
       const kind = method ? containerCall(method, receiver) : null;
-      const abstractFqn = kind !== null ? abstractFqnFromContainerCall(node, context) : null;
-      if (abstractFqn !== null) {
+      const parsedArgs =
+        kind !== null
+          ? containerCallArguments(node.childForFieldName('arguments'), kind)
+          : undefined;
+      const abstractFqn = parsedArgs ? abstractFqnFromNode(parsedArgs.abstractNode, context) : null;
+      if (abstractFqn !== null && parsedArgs !== undefined) {
         const abstractKey = abstractBindingKeyFromFqn(abstractFqn);
-        const args = node.childForFieldName('arguments');
-        const concreteNode = secondArgExpression(args);
+        const concreteNode = parsedArgs.concreteNode;
         const opaque =
           kind !== null &&
-          (concreteNode === null ||
+          (parsedArgs.invalid ||
+            concreteNode === null ||
             isOpaqueConcrete(concreteNode, kind) ||
             isUnderConditional(node));
         const binding =
@@ -469,12 +547,7 @@ function collectClassRegisterBindings(
   bindings: LaravelStaticBinding[],
   uncertainAbstracts: Set<string>,
 ): void {
-  const classBody = decl.childForFieldName('body');
-  if (!classBody) return;
-  for (const method of classBody.namedChildren) {
-    if (method.type !== 'method_declaration') continue;
-    const name = method.childForFieldName('name')?.text.toLowerCase();
-    if (name !== 'register') continue;
+  for (const method of directRegisterMethods(decl)) {
     const body = method.childForFieldName('body');
     if (!body) continue;
     const collected = collectRegisterBindings(body, filePath, scopedImports);
