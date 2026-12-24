@@ -408,9 +408,10 @@ describe('R_QUERIES: argument matching of the class-defining calls', () => {
 
 /**
  * The S4 and RefClass constructors and `setGeneric` / `setMethod` are recognised as a bare
- * callee and as `methods::` / `base::` qualified, in the query and in the field and method
- * extractors alike. A function of another package that shares a name (`mypkg::setClass`) is not
- * the methods one. Each case is paired with its unqualified control.
+ * callee and as `methods::` qualified, in the query and in the field and method extractors
+ * alike. A function of another package that shares a name (`mypkg::setClass`) is not the
+ * methods one, and `base` exports none of them, so `base::setClass` is an error in R. Each case
+ * is paired with its unqualified control.
  */
 describe('R_QUERIES: namespace-qualified S4 constructors', () => {
   it.each([
@@ -433,7 +434,7 @@ describe('R_QUERIES: namespace-qualified S4 constructors', () => {
   ])('%s: a methods::-qualified call gives what the bare call gives', (name, bare, expected) => {
     expect(definitions(bare)).toEqual(expected);
     expect(definitions(bare.replace(name, `methods::${name}`))).toEqual(expected);
-    expect(definitions(bare.replace(name, `base::${name}`))).toEqual(expected);
+    expect(definitions(bare.replace(name, `base::${name}`))).toEqual([]);
   });
 
   it.each(['setClass', 'setRefClass', 'setGeneric', 'setMethod'])(
@@ -454,10 +455,12 @@ describe('R_QUERIES: namespace-qualified S4 constructors', () => {
     expect(fields.isTypeDeclaration(callOf(slots))).toBe(true);
     expect(fields.isTypeDeclaration(callOf(`methods::${slots}`))).toBe(true);
     expect(fields.isTypeDeclaration(callOf(`mypkg::${slots}`))).toBe(false);
+    expect(fields.isTypeDeclaration(callOf(`base::${slots}`))).toBe(false);
     const method = 'setMethod("f", "A", function(x) 1)';
     expect(getRTopLevelMethodOwnerName(callOf(method))).toBe('A');
     expect(getRTopLevelMethodOwnerName(callOf(`methods::${method}`))).toBe('A');
     expect(getRTopLevelMethodOwnerName(callOf(`mypkg::${method}`))).toBe(null);
+    expect(getRTopLevelMethodOwnerName(callOf(`base::${method}`))).toBe(null);
   });
 
   it('R6::R6Class, by contrast, is recognised', () => {

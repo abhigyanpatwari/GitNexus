@@ -26,7 +26,8 @@
  * name (`Cl = "A"`) is modelled for the methods-package calls (`setClass`, `setRefClass`,
  * `setGeneric`, `setMethod`, `new`; see {@link getRMatchedArgument}); for `library`, `require`
  * and `source` a possible abbreviation rules out a positional guess. All of these calls are matched
- * bare or qualified with `methods::` / `base::` ({@link rBaseCalleeName}).
+ * bare or qualified with the package that exports them, `methods::` for the methods-package calls
+ * and `base::` for the import calls ({@link rBaseCalleeName}).
  *
  * The same matching decides which unnamed argument carries a class's members by position:
  * `setClass("A", representation(x = "numeric"))` (the second formal, `representation`),
@@ -290,8 +291,29 @@ const CLASS_CALL_FORMALS: Readonly<Record<string, readonly string[]>> = {
 };
 
 /**
+ * The package that exports each function the provider reads under a `::` qualifier. R looks
+ * `pkg::name` up among the exports of `pkg` only, so `base::setClass(...)` and
+ * `methods::library(...)` are errors, not calls of these functions.
+ */
+const EXPORTING_PACKAGE: Readonly<Record<string, 'base' | 'methods'>> = {
+  setClass: 'methods',
+  setRefClass: 'methods',
+  setGeneric: 'methods',
+  setMethod: 'methods',
+  new: 'methods',
+  library: 'base',
+  require: 'base',
+  source: 'base',
+};
+
+/** Whether `qualifier::name` is one of the functions above. */
+function isRExportedBy(qualifier: string, name: string): boolean {
+  return Object.hasOwn(EXPORTING_PACKAGE, name) && EXPORTING_PACKAGE[name] === qualifier;
+}
+
+/**
  * The name of the function `call` calls when it is written bare (`setClass(...)`) or qualified
- * with the base package that owns it (`methods::setClass(...)`, `base::library(...)`), else null.
+ * with the package that exports it (`methods::setClass(...)`, `base::library(...)`), else null.
  * `mypkg::setClass(...)` is a function of that package, not the methods one, and `:::` is not
  * read.
  */
@@ -304,14 +326,14 @@ export function rBaseCalleeName(call: SyntaxNode): string | null {
   const name = callee.childForFieldName('rhs');
   if (qualifier?.type !== 'identifier' || name?.type !== 'identifier') return null;
   if (callee.children.some((child) => child.type === ':::')) return null;
-  return qualifier.text === 'methods' || qualifier.text === 'base' ? name.text : null;
+  return isRExportedBy(qualifier.text, name.text) ? name.text : null;
 }
 
 /**
  * The callee of a call-matching query pattern, bare or qualified with `::`: the capture `@name`
  * is the function's own name in both. The qualifier is captured as `@_qual` and is NOT tested in
  * the query (a predicate on a capture that a bare callee leaves unset never passes);
- * {@link isRForeignQualifier} drops the matches whose qualifier is not `methods` or `base`.
+ * {@link isRForeignQualifier} drops the matches whose qualifier does not export the name.
  * The caller adds the `#match?` on the capture.
  */
 export function rCalleePattern(capture: string): string {
@@ -324,9 +346,11 @@ export function rCalleePattern(capture: string): string {
   ]`;
 }
 
-/** Whether a match's `@_qual` capture names a package other than `methods` or `base`. */
-function isRForeignQualifier(qualifier: { readonly text: string } | undefined): boolean {
-  return qualifier !== undefined && qualifier.text !== 'methods' && qualifier.text !== 'base';
+/** Whether a match's `@_qual` capture names a package that does not export the qualified name. */
+function isRForeignQualifier(qualifier: SyntaxNode | undefined): boolean {
+  if (qualifier === undefined) return false;
+  const name = qualifier.parent?.childForFieldName('rhs');
+  return !name || !isRExportedBy(qualifier.text, name.text);
 }
 
 /** The formal whose value lists a class's members, and the formals of the call that has it. */

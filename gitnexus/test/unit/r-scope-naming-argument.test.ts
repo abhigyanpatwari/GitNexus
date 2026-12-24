@@ -154,6 +154,14 @@ describe('R scope query: methods:: and base:: qualified calls', () => {
     expect(importSources('base::library(pkg, exclude = f)')).toEqual([]);
   });
 
+  it('does not read a qualifier under which R does not find the function', () => {
+    expect(classNames('base::setClass("A")')).toEqual([]);
+    expect(classNames('base::setRefClass("A")')).toEqual([]);
+    expect(importSources('methods::library(pkg)')).toEqual([]);
+    expect(importSources('methods::require("pkg")')).toEqual([]);
+    expect(importSources('methods::source("a.R")')).toEqual([]);
+  });
+
   it('does not read a call of another package of the same name', () => {
     expect(classNames('mypkg::setClass("A")')).toEqual([]);
     expect(classNames('mypkg::setRefClass("A")')).toEqual([]);
