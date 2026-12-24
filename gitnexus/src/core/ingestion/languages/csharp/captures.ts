@@ -66,6 +66,7 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { indexBindingDigest } from '../../utils/receiver-chain-codec.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { conditionalBindingReceiver, writtenExpression } from '../../utils/conditional-access.js';
 import { collectModifierTexts } from '../../field-extractors/configs/helpers.js';
 
 const RESTRICTED_ACCESS = new Set(['private', 'protected', 'internal']);
@@ -102,7 +103,11 @@ function publicGetter(node: SyntaxNode): boolean {
 }
 
 /** Every indexer participates in ambiguity checks, including unreadable or multi-key overloads. */
-function captureCsharpIndexer(group: Record<string, Capture>, node: SyntaxNode | undefined): void {
+function captureCsharpIndexer(
+  group: Record<string, Capture>,
+  node: SyntaxNode | undefined,
+  conditional: ReadonlySet<number>,
+): void {
   if (node?.type !== 'indexer_declaration') return;
   const parameters =
     node
@@ -116,7 +121,7 @@ function captureCsharpIndexer(group: Record<string, Capture>, node: SyntaxNode |
   );
   // A conditional branch can hide an alternative declaration. Partial
   // owners are checked as a group once every file has been captured.
-  if (node.parent?.type !== 'declaration_list') return;
+  if (conditional.has(node.id)) return;
   const type = node.childForFieldName('type');
   if (type && publicGetter(node))
     group['@declaration.field-type'] = nodeToCapture('@declaration.field-type', type);
@@ -471,6 +476,16 @@ function captureGetterRestriction(captures: Record<string, Capture>, property?: 
     );
 }
 
+/** A receiver after a `?` keeps the text it is written with: `a?.B()`, not `.B()`. */
+function receiverCapture(node: SyntaxNode): Capture {
+  const tag = '@reference.receiver';
+  const capture = nodeToCapture(tag, node);
+  const { start, text } = writtenExpression(node);
+  if (start === node) return capture;
+  const { startLine, startCol } = syntheticCapture(tag, start, '').range;
+  return { ...capture, range: { ...capture.range, startLine, startCol }, text };
+}
+
 function groupCsharpCaptures(
   captures: readonly { name: string; node: SyntaxNode }[],
   declarations: ReturnType<typeof synthesizeCsharpLocalDeclarations>['declarations'],
@@ -481,10 +496,15 @@ function groupCsharpCaptures(
     const tag = '@' + name;
     if (tag === '@type-binding.alias' && declarations.projectedForeach.has(node.id))
       return undefined;
-    const source =
-      tag === '@reference.receiver' ? (declarations.qualifiedReceivers.get(node.id) ?? node) : node;
-    grouped[tag] = nodeToCapture(tag, source);
-    nodeMap[tag] = source;
+    grouped[tag] = nodeToCapture(tag, node);
+    nodeMap[tag] = node;
+  }
+  const callee = nodeMap['@reference.call.member']?.childForFieldName('function');
+  const receiver = nodeMap['@reference.receiver'] ?? (callee && conditionalBindingReceiver(callee));
+  if (receiver) {
+    const source = declarations.qualifiedReceivers.get(receiver.id) ?? receiver;
+    grouped['@reference.receiver'] = receiverCapture(source);
+    nodeMap['@reference.receiver'] = source;
   }
   captureGetterRestriction(grouped, nodeMap['@declaration.property']);
   return captures.length ? { grouped, nodeMap } : undefined;
@@ -495,6 +515,7 @@ function appendCsharpDeclarationFacts(
   nodeMap: Record<string, SyntaxNode>,
   extensionFacts: ReturnType<typeof beginExtensionFacts>,
   indexerBases: ReturnType<typeof beginIndexerBases>,
+  conditionalIndexers: ReadonlySet<number>,
 ): void {
   recordExtensionDeclaration(extensionFacts, nodeMap);
   const member = nodeMap['@declaration.method'] ?? nodeMap['@declaration.property'];
@@ -510,7 +531,7 @@ function appendCsharpDeclarationFacts(
       primitiveOwner.type === 'property_declaration')
   )
     recordPrimitiveIndexValue(indexerBases, primitiveOwner, nodeMap['@declaration.name']);
-  captureCsharpIndexer(grouped, nodeMap['@declaration.property']);
+  captureCsharpIndexer(grouped, nodeMap['@declaration.property'], conditionalIndexers);
 }
 
 export function emitCsharpScopeCaptures(
@@ -556,7 +577,13 @@ export function emitCsharpScopeCaptures(
     const match = groupCsharpCaptures(m.captures, localDeclarations.declarations);
     if (!match) continue;
     const { grouped, nodeMap } = match;
-    appendCsharpDeclarationFacts(grouped, nodeMap, extensionFacts, indexerBases);
+    appendCsharpDeclarationFacts(
+      grouped,
+      nodeMap,
+      extensionFacts,
+      indexerBases,
+      localDeclarations.declarations.conditionalIndexers,
+    );
     extendFileNamespace(grouped, nodeMap, tree.rootNode);
     const callTag = (
       ['@reference.call.free', '@reference.call.member', '@reference.call.constructor'] as const
@@ -607,8 +634,8 @@ function captureProjectedReturn(
 type CaptureGroup = Record<string, Capture>;
 type CaptureNodes = Record<string, SyntaxNode>;
 
-// The grammar stops a file-scoped namespace at its semicolon, but everything
-// that follows it in the compilation unit belongs to the same lexical scope.
+// A file-scoped namespace node ends at its last declaration. Its scope reaches the
+// end of the file, as the comments and directives that follow still belong to it.
 function extendFileNamespace(group: CaptureGroup, nodes: CaptureNodes, root: SyntaxNode): void {
   const namespace = group['@scope.namespace'];
   if (!namespace || nodes['@scope.namespace']?.type !== 'file_scoped_namespace_declaration') return;
@@ -1519,7 +1546,6 @@ function shadowNames(scope: SyntaxNode): ReadonlySet<string> {
     'recursive_pattern',
     'list_pattern',
     'parenthesized_variable_designation',
-    'tuple_pattern',
     'var_pattern',
     'local_function_statement',
     'type_parameter',
