@@ -564,15 +564,22 @@ export async function callLLM(
   if (choice?.finish_reason === 'length') {
     throw truncatedResponseError(config.maxTokens, chatCompletionsStream.truncationReason);
   }
-  if (!choice?.message?.content) {
+  const content = stripLeadingThinkBlock(choice?.message?.content ?? '');
+  if (!content) {
     throw new Error('LLM returned empty response');
   }
 
   return {
-    content: choice.message.content,
+    content,
     promptTokens: json.usage?.prompt_tokens,
     completionTokens: json.usage?.completion_tokens,
   };
+}
+
+// Some OpenAI-compatible servers return a reasoning model's thinking inline,
+// ahead of the answer. Only a leading block is removed: a page may quote the tag.
+function stripLeadingThinkBlock(content: string): string {
+  return content.replace(/^\s*<think>[\s\S]*?<\/think>\s*/, '');
 }
 
 interface LLMRequest {
@@ -769,6 +776,8 @@ interface StreamProtocol {
   truncationReason: string;
   /** When set, EOF before this terminal event means the response is incomplete. */
   completionEvent?: string;
+  /** Strip a leading `<think>…</think>` block from the assembled text. */
+  stripLeadingThinkBlock?: boolean;
 }
 
 /** OpenAI-compatible chat completions chunks. */
@@ -822,6 +831,7 @@ const chatCompletionsStream: StreamProtocol = {
     };
   },
   truncationReason: 'finish_reason "length"',
+  stripLeadingThinkBlock: true,
 };
 
 /** Anthropic Messages API events. Thinking deltas are not part of the answer. */
@@ -959,9 +969,10 @@ async function readSSEStream(
     throw new Error(`LLM stream ended before ${protocol.completionEvent} and is incomplete.`);
   }
 
-  if (!content) {
+  const answer = protocol.stripLeadingThinkBlock ? stripLeadingThinkBlock(content) : content;
+  if (!answer) {
     throw new Error('LLM returned empty streaming response');
   }
 
-  return { content };
+  return { content: answer };
 }
