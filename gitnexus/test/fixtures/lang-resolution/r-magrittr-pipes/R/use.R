@@ -59,6 +59,7 @@ bare_tee_user <- function(x) {
   x %T>% f
 }
 
+# `%$%` reads a bare name (a column of x, or the function itself) and calls nothing.
 bare_expose_user <- function(x) {
   x %$% f
 }

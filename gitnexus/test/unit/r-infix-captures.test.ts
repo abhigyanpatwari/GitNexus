@@ -76,7 +76,7 @@ describe('R infix operator call sites', () => {
 });
 
 describe('R bare magrittr stage call sites', () => {
-  it.each(['%>%', '%<>%', '%T>%', '%$%'])('mints a call site for the bare stage of %s', (op) => {
+  it.each(['%>%', '%<>%', '%T>%'])('mints a call site for the bare stage of %s', (op) => {
     expect(freeCalls(`x ${op} f`)).toContain('f @ f');
   });
 
@@ -89,6 +89,11 @@ describe('R bare magrittr stage call sites', () => {
       'g @ g',
       'f @ f',
     ]);
+  });
+
+  it('mints none for a bare name after `%$%`, which R reads and does not call', () => {
+    expect(freeCalls('x %$% f')).toEqual(['`%$%` @ x %$% f']);
+    expect(freeCalls('x %$% f(a)').filter((s) => !s.startsWith('`'))).toEqual(['f @ f(a)']);
   });
 
   it('mints no extra site for a stage written as a call', () => {

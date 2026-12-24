@@ -124,7 +124,7 @@ describe('R queries: only an assignment declares a definition', () => {
       const INFIX_PATTERN = 'operator: "special" @reference.name) @reference.call.free';
       const PIPE_STAGE_PATTERN = [
         'operator: "special" @_pipe',
-        '  (#match? @_pipe "^%(>|<>|T>|[$])%$")',
+        '  (#match? @_pipe "^%(>|<>|T>)%$")',
         '  rhs: (identifier) @reference.name @reference.call.free)',
       ].join('\n');
       const head = (body: string) => body.split('\n\n')[0].trim();

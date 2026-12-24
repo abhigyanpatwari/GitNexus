@@ -1602,10 +1602,13 @@ describe('R magrittr pipes', () => {
     expect(edgesFrom('bare_mixed_user')).toEqual([FALLBACK('f'), FALLBACK('g')]);
   });
 
-  it('links a bare stage after `%<>%`, `%T>%` and `%$%`', () => {
+  it('links a bare stage after `%<>%` and `%T>%`', () => {
     expect(edgesFrom('bare_assign_user')).toEqual([FALLBACK('f')]);
     expect(edgesFrom('bare_tee_user')).toEqual([FALLBACK('f')]);
-    expect(edgesFrom('bare_expose_user')).toEqual([FALLBACK('f')]);
+  });
+
+  it('gives a bare name after `%$%` no edge: R reads it and does not call it', () => {
+    expect(edgesFrom('bare_expose_user')).toEqual([]);
   });
 
   it('makes no duplicate edge for the parenthesised form', () => {
