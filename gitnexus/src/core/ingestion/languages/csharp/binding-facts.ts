@@ -99,10 +99,18 @@ function hasImplicitDefaultConstructor(decl: SyntaxNode): boolean {
   );
 }
 
-function topLevelVisibility(decl: SyntaxNode): InvocationFacts['topLevelVisibility'] {
+/** Whether a type is declared in a namespace or in the file, not inside another type. */
+export function isTopLevelType(decl: SyntaxNode): boolean {
   const parent = decl.parent;
-  if (parent?.type !== 'compilation_unit' && parent?.parent?.type !== 'namespace_declaration')
-    return undefined;
+  return (
+    parent?.type === 'compilation_unit' ||
+    parent?.type === 'file_scoped_namespace_declaration' ||
+    parent?.parent?.type === 'namespace_declaration'
+  );
+}
+
+function topLevelVisibility(decl: SyntaxNode): InvocationFacts['topLevelVisibility'] {
+  if (!isTopLevelType(decl)) return undefined;
   const modifiers = collectModifierTexts(decl);
   if (modifiers.has('file')) return 'file';
   return modifiers.has('public') ? 'public' : 'internal';

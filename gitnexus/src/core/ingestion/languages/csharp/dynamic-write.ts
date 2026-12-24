@@ -1,5 +1,9 @@
 import type { CaptureMatch } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  conditionalAccessResult,
+  conditionalBindingReceiver,
+} from '../../utils/conditional-access.js';
 import { canonicalName } from './identifiers.js';
 
 const OPEN_PROPERTY = new Set(['virtual', 'abstract', 'override']);
@@ -81,9 +85,7 @@ type Effect = 'none' | 'unknown' | SlotRead;
 function directRead(call: SyntaxNode, slot: string): SlotRead | undefined {
   const target = call.childForFieldName('function');
   const receiver =
-    target?.type === 'conditional_access_expression'
-      ? target.firstNamedChild
-      : (target?.childForFieldName('expression') ?? null);
+    target && (target.childForFieldName('expression') ?? conditionalBindingReceiver(target));
   const name = slotName(receiver);
   return receiver && name && canonicalName(name.text) === slot
     ? { call, receiver, name }
@@ -102,13 +104,14 @@ function firstEffect(value: SyntaxNode, slot: string, lookup: Lookup, depth = 0)
   }
   if (value.type === 'parenthesized_expression' && value.firstNamedChild)
     return firstEffect(value.firstNamedChild, slot, lookup, depth + 1);
-  if (value.type !== 'invocation_expression') return 'unknown';
-  const direct = directRead(value, slot);
+  const call = conditionalAccessResult(value);
+  if (call.type !== 'invocation_expression') return 'unknown';
+  const direct = directRead(call, slot);
   if (direct) return direct; // C# evaluates a member's receiver before its arguments.
-  const fn = value.childForFieldName('function');
+  const fn = call.childForFieldName('function');
   if (fn?.type !== 'identifier' || lookup(fn)?.type === 'property_declaration') return 'unknown';
   // The first argument runs before the method. Converting a preceding argument can call a user operator.
-  const arg = value
+  const arg = call
     .childForFieldName('arguments')
     ?.namedChildren.find((child) => child.type === 'argument');
   const effect = arg?.lastNamedChild && firstEffect(arg.lastNamedChild, slot, lookup, depth + 1);
