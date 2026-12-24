@@ -477,7 +477,7 @@ describe('Laravel transitive base provider resolution in laravelConfigPhase', ()
 
   function runDeps(allPaths: string[]): ReadonlyMap<string, PhaseResult<unknown>> {
     const parseResult: PhaseResult<ParseOutput> = {
-      status: 'completed',
+      phaseName: 'parse',
       durationMs: 0,
       output: {
         allPaths,
