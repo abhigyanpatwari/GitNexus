@@ -178,6 +178,190 @@ class AppServiceProvider extends ServiceProvider {
     );
     expect(bindings).toEqual([]);
   });
+
+  it('scopes use imports per PHP namespace block and prevents cross-namespace alias leaks', () => {
+    const braced = `<?php
+namespace App\\First {
+  use Illuminate\\Support\\ServiceProvider;
+  use App\\Wrong\\Logger as LogAlias;
+  use App\\Wrong\\Impl as ImplAlias;
+  class FirstProvider extends ServiceProvider {
+    public function register(): void {
+      $this->app->bind(LogAlias::class, ImplAlias::class);
+    }
+  }
+}
+namespace App\\Second {
+  use Illuminate\\Support\\ServiceProvider;
+  use App\\Contracts\\Logger as LogAlias;
+  use App\\Services\\Audit as ImplAlias;
+  class SecondProvider extends ServiceProvider {
+    public function register(): void {
+      $this->app->bind(LogAlias::class, ImplAlias::class);
+    }
+  }
+}`;
+    const second = extractLaravelBindingsFromSource(
+      braced,
+      'providers.php',
+      parse,
+      'App.Second.SecondProvider',
+    );
+    expect(second.bindings).toEqual([
+      {
+        abstractFqn: 'App.Contracts.Logger',
+        implementationFqn: 'App.Services.Audit',
+        method: 'bind',
+        filePath: 'providers.php',
+      },
+    ]);
+
+    const unbraced = `<?php
+namespace App\\First;
+use Illuminate\\Support\\ServiceProvider;
+use App\\Wrong\\Logger as LogAlias;
+use App\\Wrong\\Impl as ImplAlias;
+class FirstProvider extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(LogAlias::class, ImplAlias::class);
+  }
+}
+
+namespace App\\Second;
+use Illuminate\\Support\\ServiceProvider;
+use App\\Contracts\\Logger as LogAlias;
+class SecondProvider extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(LogAlias::class, LocalImpl::class);
+  }
+}`;
+    const unbracedSecond = extractLaravelBindingsFromSource(
+      unbraced,
+      'unbraced.php',
+      parse,
+      'App.Second.SecondProvider',
+    );
+    // LogAlias resolves to Second's import, while unimported LocalImpl stays in App.Second (not App.Wrong).
+    expect(unbracedSecond.bindings).toEqual([
+      {
+        abstractFqn: 'App.Contracts.Logger',
+        implementationFqn: 'App.Second.LocalImpl',
+        method: 'bind',
+        filePath: 'unbraced.php',
+      },
+    ]);
+
+    const providersConfig = `<?php
+namespace Config\\One {
+  use App\\Providers\\WrongProvider as P;
+}
+namespace Config\\Two {
+  use App\\Providers\\RealProvider as P;
+  return [P::class];
+}`;
+    expect(
+      parseRegisteredProvidersFromTree(parse(providersConfig), 'bootstrap/providers.php'),
+    ).toEqual(['App.Providers.RealProvider']);
+  });
+
+  it('treats bindings inside for, foreach, while, do-while, try, ternary, and short-circuit RHS as uncertain', () => {
+    const loopCases: Array<[string, string]> = [
+      [
+        'for',
+        'for ($i = 0; $i < 1; $i++) { $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class); }',
+      ],
+      [
+        'foreach',
+        'foreach ($items as $item) { $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class); }',
+      ],
+      [
+        'while',
+        'while ($cond) { $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class); }',
+      ],
+      [
+        'do-while',
+        'do { $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class); } while ($cond);',
+      ],
+      [
+        'try',
+        'try { $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class); } catch (\\Throwable $e) {}',
+      ],
+      [
+        'ternary',
+        '$cond ? $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class) : null;',
+      ],
+      [
+        'short-circuit',
+        '$cond && $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);',
+      ],
+    ];
+    for (const [, stmt] of loopCases) {
+      const source = `<?php namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class AppServiceProvider extends ServiceProvider {
+  public function register(): void {
+    ${stmt}
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+    $this->app->singleton(\\App\\Contracts\\Clock::class, \\App\\Services\\SystemClock::class);
+  }
+}`;
+      const res = extractLaravelBindingsFromSource(
+        source,
+        'app/Providers/AppServiceProvider.php',
+        parse,
+        'App.Providers.AppServiceProvider',
+      );
+      expect(res.uncertainAbstracts.has('app.contracts.logger')).toBe(true);
+      expect(res.bindings.map((b) => [b.abstractFqn, b.implementationFqn])).toEqual([
+        ['App.Contracts.Clock', 'App.Services.SystemClock'],
+      ]);
+    }
+  });
+
+  it('ignores registrations inside uninvoked closures, arrow functions, nested functions, and anonymous classes', () => {
+    const source = `<?php namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class AppServiceProvider extends ServiceProvider {
+  public function register(): void {
+    $fn = function () {
+      $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);
+    };
+    $this->helper(fn () => $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class));
+    function innerHelper() {
+      $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);
+    }
+    $anon = new class {
+      public function register(): void {
+        $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);
+      }
+    };
+    $this->app->bind(\\App\\Contracts\\Cache::class, function () {
+      $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);
+      return new \\App\\Services\\ArrayCache();
+    });
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+  }
+
+  public function boot(): void {
+    $helper = new class {
+      public function register(): void {
+        $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);
+      }
+    };
+  }
+}`;
+    const res = extractLaravelBindingsFromSource(
+      source,
+      'app/Providers/AppServiceProvider.php',
+      parse,
+      'App.Providers.AppServiceProvider',
+    );
+    expect(res.uncertainAbstracts.has('app.contracts.cache')).toBe(true);
+    expect(res.uncertainAbstracts.has('app.contracts.logger')).toBe(false);
+    expect(res.bindings.map((b) => [b.abstractFqn, b.implementationFqn])).toEqual([
+      ['App.Contracts.Logger', 'App.Services.Audit'],
+    ]);
+  });
 });
 
 describe('Laravel constructor matches', () => {

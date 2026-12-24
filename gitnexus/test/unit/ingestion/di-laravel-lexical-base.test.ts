@@ -74,4 +74,35 @@ class AppServiceProvider extends \\Illuminate\\Support\\ServiceProvider {
     ).toBe(true);
     expect(ILLUMINATE_SUPPORT_SERVICE_PROVIDER_FQN).toBe('Illuminate.Support.ServiceProvider');
   });
+
+  it('does not leak Illuminate ServiceProvider import from a sibling namespace block', () => {
+    const source = `<?php
+namespace App\\Other {
+  use Illuminate\\Support\\ServiceProvider;
+  class OtherProvider extends ServiceProvider {}
+}
+namespace App\\Providers {
+  use App\\Support\\ServiceProvider;
+  class AppServiceProvider extends ServiceProvider {
+    public function register(): void {
+      $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+    }
+  }
+}`;
+    expect(
+      providerExtendsIlluminateSupportServiceProvider(
+        source,
+        'App.Providers.AppServiceProvider',
+        parse,
+      ),
+    ).toBe(false);
+    expect(
+      extractLaravelBindingsFromRegisteredProvider(
+        source,
+        'app/Providers/AppServiceProvider.php',
+        'App.Providers.AppServiceProvider',
+        parse,
+      ).bindings,
+    ).toEqual([]);
+  });
 });
