@@ -60,6 +60,15 @@ function bindingPreferenceReason(method: string, abstractFqn: string): string {
   return `Laravel container ${method} ${abstractFqn}`;
 }
 
+function setOwnStringProperty(target: Record<string, string>, key: string, value: string): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
 export function mergePhpBindingProviderAlias(
   existing: DiProviderMatch,
   abstractFqn: string,
@@ -67,9 +76,13 @@ export function mergePhpBindingProviderAlias(
 ): DiProviderMatch {
   const reason = bindingPreferenceReason(method, abstractFqn);
   const aliasSet = new Set([...(existing.providedTypeAliases ?? []), abstractFqn]);
-  const preferenceByType = { ...existing.preferenceByType };
-  preferenceByType[abstractFqn] = reason;
-  preferenceByType[normalizeSymfonyInjectionType(abstractFqn) ?? abstractFqn] = reason;
+  const preferenceByType: Record<string, string> = { ...existing.preferenceByType };
+  setOwnStringProperty(preferenceByType, abstractFqn, reason);
+  setOwnStringProperty(
+    preferenceByType,
+    normalizeSymfonyInjectionType(abstractFqn) ?? abstractFqn,
+    reason,
+  );
   return {
     ...existing,
     providedTypeAliases: [...aliasSet],

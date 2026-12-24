@@ -24,9 +24,11 @@ import {
 } from './laravel.js';
 import { defaultSymfonyProvider, SYMFONY_DI_PROVIDER_PROPERTY } from './symfony.js';
 import {
+  ILLUMINATE_SUPPORT_SERVICE_PROVIDER_FQN,
   extractLaravelBindingsFromRegisteredProvider,
   finalizeLaravelBindingsAcrossProviders,
   parseRegisteredProvidersFromTree,
+  providerDirectBaseFqn,
   type LaravelProviderBindingExtraction,
   type LaravelStaticBinding,
 } from './laravel-bindings.js';
@@ -195,6 +197,95 @@ function applyBindings(project: LaravelProject, root: string): { found: number; 
   return { found: project.bindings.length, applied };
 }
 
+function createCachedPhpReader(repoPath: string) {
+  const sources = new Map<string, string | null>();
+  const trees = new Map<string, ReturnType<typeof parsePhpFile>>();
+  const baseFqns = new Map<string, string | null>();
+
+  async function readSource(filePath: string): Promise<string | null> {
+    if (sources.has(filePath)) return sources.get(filePath) ?? null;
+    const raw = await readSafeBounded(repoPath, filePath, MAX_CONFIG_FILE_BYTES);
+    sources.set(filePath, raw);
+    return raw;
+  }
+
+  function parseCached(filePath: string, source: string) {
+    let tree = trees.get(filePath);
+    if (!tree) {
+      tree = parsePhpFile(source);
+      trees.set(filePath, tree);
+    }
+    return tree;
+  }
+
+  function directBaseFqn(filePath: string, source: string, classFqn: string): string | null {
+    const key = `${filePath}\0${asciiLowerCase(classFqn)}`;
+    if (baseFqns.has(key)) return baseFqns.get(key) ?? null;
+    const base = providerDirectBaseFqn(source, classFqn, () => parseCached(filePath, source));
+    baseFqns.set(key, base);
+    return base;
+  }
+
+  return { readSource, parseCached, directBaseFqn };
+}
+
+const ILLUMINATE_PROVIDER_KEY = asciiLowerCase(ILLUMINATE_SUPPORT_SERVICE_PROVIDER_FQN);
+
+async function providerExtendsServiceProviderInApp(
+  project: LaravelProject,
+  startFilePath: string,
+  startFqn: string,
+  reader: ReturnType<typeof createCachedPhpReader>,
+  memo: Map<string, boolean>,
+): Promise<boolean> {
+  const visited = new Set<string>();
+  const pathKeys: string[] = [];
+  let currentFilePath = startFilePath;
+  let currentFqn = startFqn;
+  let result = false;
+
+  while (true) {
+    const key = normalizeBindingKey(currentFqn);
+    const cached = memo.get(key);
+    if (cached !== undefined) {
+      result = cached;
+      break;
+    }
+    if (visited.has(key)) {
+      result = false;
+      break;
+    }
+    visited.add(key);
+    pathKeys.push(key);
+
+    const raw = await reader.readSource(currentFilePath);
+    if (raw === null) {
+      result = false;
+      break;
+    }
+    const base = reader.directBaseFqn(currentFilePath, raw, currentFqn);
+    if (base === null) {
+      result = false;
+      break;
+    }
+    if (normalizeBindingKey(base) === ILLUMINATE_PROVIDER_KEY) {
+      result = true;
+      break;
+    }
+    const parentNode = uniqueClassInApp(project, base);
+    const parentFile = parentNode?.properties.filePath;
+    if (typeof parentFile !== 'string') {
+      result = false;
+      break;
+    }
+    currentFilePath = parentFile;
+    currentFqn = base;
+  }
+
+  for (const key of pathKeys) memo.set(key, result);
+  return result;
+}
+
 export async function loadLaravelBindingsForProvider(
   repoPath: string,
   filePath: string,
@@ -221,6 +312,8 @@ export const laravelConfigPhase: PipelinePhase<LaravelConfigOutput> = {
 
     const rootOf = applicationRootResolver((dir) => projects.has(dir));
     const providerClassIds = new Map<string, string>();
+    const reader = createCachedPhpReader(ctx.repoPath);
+    const inheritanceMemoByApp = new Map<string, Map<string, boolean>>();
 
     ctx.graph.forEachNode((node) => {
       if (node.properties.language !== SupportedLanguages.PHP) return;
@@ -245,8 +338,29 @@ export const laravelConfigPhase: PipelinePhase<LaravelConfigOutput> = {
       const qn = providerNode.properties.qualifiedName;
       if (typeof qn !== 'string' || qn.length === 0) continue;
       const providerFqn = normalizeQualifiedName(qn.replace(/^\\+/, ''));
-      const extraction = await loadLaravelBindingsForProvider(ctx.repoPath, filePath, providerFqn);
       const project = projects.get(root)!;
+      let memo = inheritanceMemoByApp.get(root);
+      if (!memo) {
+        memo = new Map();
+        inheritanceMemoByApp.set(root, memo);
+      }
+      const verified = await providerExtendsServiceProviderInApp(
+        project,
+        filePath,
+        providerFqn,
+        reader,
+        memo,
+      );
+      if (!verified) continue;
+      const raw = await reader.readSource(filePath);
+      if (raw === null) continue;
+      const extraction = extractLaravelBindingsFromRegisteredProvider(
+        raw,
+        filePath,
+        providerFqn,
+        () => reader.parseCached(filePath, raw),
+        { verifiedServiceProvider: true },
+      );
       project.providerExtractions.push(extraction);
     }
 

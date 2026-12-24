@@ -352,8 +352,8 @@ export interface PipelineOptions {
  *   scan → structure → [springConfig, markdown, cobol] → parse → [routes, tools, orm, templateLinks]
  *     → crossFile → scopeResolution → [springAutoConfiguration, springAop,
  *       springDestinations] → pruneLocalSymbols
- *     → mro → springAopInheritance → di → communities → processes
- *   parse → symfonyConfig
+ *     → mro → springAopInheritance → symfonyConfig → laravelConfig → di → communities → processes
+ *   parse → symfonyConfig → laravelConfig
  *
  * To add a new phase: create a file in pipeline-phases/, export the phase
  * object, and `.register()` it at the appropriate position below. Opt-in

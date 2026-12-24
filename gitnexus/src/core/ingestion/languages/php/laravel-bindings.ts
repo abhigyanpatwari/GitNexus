@@ -70,23 +70,34 @@ function extendsBaseFqn(decl: SyntaxNode, scopedImports: ScopedPhpImports): stri
   return resolveType(nameNode.text, nameContextAt(decl, scopedImports));
 }
 
+/** Lexical `extends` FQN for one class in `source` (imports only; no vendor file). */
+export function providerDirectBaseFqn(
+  source: string,
+  providerFqn: string,
+  parse: (source: string) => { rootNode: SyntaxNode },
+): string | null {
+  const tree = parse(source);
+  const scopedImports = scopedImportsFromTree(tree);
+  const target = asciiLowerCase(normalizeQualifiedName(providerFqn.replace(/^\\+/, '')));
+  for (const decl of tree.rootNode.descendantsOfType(['class_declaration'])) {
+    const fqn = classDeclarationFqn(decl, scopedImports);
+    if (fqn === null || asciiLowerCase(fqn) !== target) continue;
+    return extendsBaseFqn(decl, scopedImports);
+  }
+  return null;
+}
+
 /** Lexical `extends` target for one registered provider class (imports only; no vendor file). */
 export function providerExtendsIlluminateSupportServiceProvider(
   source: string,
   providerFqn: string,
   parse: (source: string) => { rootNode: SyntaxNode },
 ): boolean {
-  const tree = parse(source);
-  const scopedImports = scopedImportsFromTree(tree);
-  const target = asciiLowerCase(normalizeQualifiedName(providerFqn.replace(/^\\+/, '')));
-  const want = asciiLowerCase(ILLUMINATE_SUPPORT_SERVICE_PROVIDER_FQN);
-  for (const decl of tree.rootNode.descendantsOfType(['class_declaration'])) {
-    const fqn = classDeclarationFqn(decl, scopedImports);
-    if (fqn === null || asciiLowerCase(fqn) !== target) continue;
-    const base = extendsBaseFqn(decl, scopedImports);
-    return base !== null && asciiLowerCase(base) === want;
-  }
-  return false;
+  const base = providerDirectBaseFqn(source, providerFqn, parse);
+  return (
+    base !== null &&
+    asciiLowerCase(base) === asciiLowerCase(ILLUMINATE_SUPPORT_SERVICE_PROVIDER_FQN)
+  );
 }
 
 function abstractBindingKeyFromFqn(fqn: string): string {
@@ -253,8 +264,9 @@ function containerCall(
   method: string,
   receiver: SyntaxNode | null | undefined,
 ): LaravelContainerMethod | null {
-  if (!CONTAINER_METHODS.has(method as LaravelContainerMethod)) return null;
-  if (isThisVariable(receiver) || isThisApp(receiver)) return method as LaravelContainerMethod;
+  const normalized = asciiLowerCase(method) as LaravelContainerMethod;
+  if (!CONTAINER_METHODS.has(normalized)) return null;
+  if (isThisVariable(receiver) || isThisApp(receiver)) return normalized;
   return null;
 }
 
@@ -471,9 +483,15 @@ export function extractLaravelBindingsFromRegisteredProvider(
   filePath: string,
   providerFqn: string,
   parse: (source: string) => { rootNode: SyntaxNode },
+  options?: { readonly verifiedServiceProvider?: boolean },
 ): LaravelProviderBindingExtraction {
   const empty: LaravelProviderBindingExtraction = { bindings: [], uncertainAbstracts: new Set() };
-  if (!providerExtendsIlluminateSupportServiceProvider(source, providerFqn, parse)) return empty;
+  if (
+    options?.verifiedServiceProvider !== true &&
+    !providerExtendsIlluminateSupportServiceProvider(source, providerFqn, parse)
+  ) {
+    return empty;
+  }
   const tree = parse(source);
   const scopedImports = scopedImportsFromTree(tree);
   const target = asciiLowerCase(normalizeQualifiedName(providerFqn.replace(/^\\+/, '')));
