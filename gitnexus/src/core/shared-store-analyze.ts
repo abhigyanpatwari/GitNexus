@@ -21,7 +21,7 @@ import { processDetectionCoverageStatus } from './ingestion/process-detection-bu
 import { existsSync, constants as fsConstants } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
-import { acquireIndexLock, requireExclusiveIndexLock } from '../storage/index-lock.js';
+import { acquireIndexLock } from '../storage/index-lock.js';
 import {
   commitDistanceToHead,
   getRemoteUrl,
@@ -52,6 +52,7 @@ import {
   type SharedStoreLayout,
 } from '../storage/shared-store.js';
 import {
+  acquireSharedMemberRetirement,
   GRAPH_CLONE_MARKER,
   type GraphCloneKind,
   reclaimAfterSlotRemoval,
@@ -351,7 +352,10 @@ const seedFromLocalIndex = async (
     sourceGraph = resolveGraphPath(source);
     if ((await inspectLbugSidecars(sourceGraph)).kind !== 'clean') return false;
     if (
-      (locked.embeddingJob || locked.embeddingCheckpoint || locked.legacyVectorSource) &&
+      (locked.embeddingJob ||
+        locked.embeddingCheckpoint ||
+        locked.embeddingDeferred ||
+        locked.legacyVectorSource) &&
       registryPathEquals(canonicalizePath(locked.repoPath), canonicalizePath(repoPath))
     )
       throw new Error(
@@ -359,7 +363,9 @@ const seedFromLocalIndex = async (
       );
     // Legacy checkpoints can mark partial vectors or reference a separate recovery
     // graph. Neither can be certified by copying only the current graph to a sibling.
-    if (locked.embeddingCheckpoint) return false;
+    // Deferred embeddings are still owed to this checkout, so they block seeding too.
+    // A node-limit skip (`embeddingSkipped`) owes nothing and does not.
+    if (locked.embeddingCheckpoint || locked.embeddingDeferred) return false;
     await fs.mkdir(slot, { recursive: true });
     meta = await retainSharedMetadata(source, slot, locked, true);
     try {
@@ -542,7 +548,9 @@ export const publishSharedGraph = async (
     builtClean &&
     // Embeddings still owed stay with this checkout, which finishes them; a
     // commit graph never changes, so a shared copy would stay short for good.
+    // A node-limit skip (`embeddingSkipped`) owes nothing, so it does not block sharing.
     !meta.embeddingCheckpoint &&
+    !meta.embeddingDeferred &&
     // A migration receipt owns historical vectors in this private slot. Do
     // not replace its graph or strip that evidence before migration finishes.
     !Object.hasOwn(meta, 'legacyVectorSource') &&
@@ -810,9 +818,8 @@ export const optedInSlotToLeave = async (repoPath: string): Promise<string | und
 
 /**
  * After a successful `--no-share` run: re-register the checkout at its new
- * storage and delete its old store slot, both under the old slot's index lock
- * so an analyze still running on that slot cannot re-register it afterwards
- * or write into a deleted directory. Then reclaim what only that slot used.
+ * storage and delete its old store slot. Lock the whole member while checking
+ * snapshot leases, which outlive the online locks during provider requests.
  */
 export const leaveSharedStore = async (
   repoPath: string,
@@ -820,17 +827,32 @@ export const leaveSharedStore = async (
   newStoragePath: string,
   log: Log,
 ): Promise<void> => {
-  const lock = await acquireIndexLock(previousSlot);
+  const storeRoot = storeRootOfCheckoutSlot(previousSlot);
+  if (!storeRoot) throw new Error(`Cannot verify shared store for ${previousSlot}.`);
+  const retirement = await acquireSharedMemberRetirement(storeRoot, previousSlot);
   try {
-    requireExclusiveIndexLock(lock, `Cannot acquire the index lock at ${previousSlot}.`);
+    const { hasActiveDeferredWorker } = await import('../storage/deferred-embedding-snapshot.js');
+    const { activeDeferredReaders } = await import('../storage/deferred-vector-readers.js');
+    for (const directory of retirement.directories) {
+      if (await hasActiveDeferredWorker(directory)) {
+        throw new Error(
+          'Deferred embedding worker is still active for this slot; retry --no-share after it finishes.',
+        );
+      }
+      if ((await activeDeferredReaders(directory)).length) {
+        throw new Error(
+          'Deferred vector readers are still active for this slot. Retry --no-share after they finish.',
+        );
+      }
+    }
     await registerLeftStore(repoPath, newStoragePath);
     await removeSharedStorePointer(repoPath);
-    // Last: the file lock backend keeps its lock file inside this directory.
     await fs.rm(previousSlot, { recursive: true, force: true });
+    await reclaimAfterSlotRemoval(previousSlot);
   } finally {
-    lock.release();
+    retirement.releaseSlots();
+    await retirement.releaseGates();
   }
-  await reclaimAfterSlotRemoval(previousSlot);
   log(`Shared store: left ${previousSlot}.`);
 };
 

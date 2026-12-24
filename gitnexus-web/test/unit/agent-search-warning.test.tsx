@@ -118,7 +118,6 @@ describe('agent search diagnostics', () => {
     { name: 'matches', results: [match], expected: 'authenticate' },
     { name: 'no matches', results: [], expected: 'Semantic search returned no results' },
   ])('forwards a warning for semantic Cypher $name if provided', async ({ results, expected }) => {
-    // Forward compatibility: the current server does not emit warnings in semantic mode.
     const fetchMock = vi.fn<typeof fetch>(async () => Response.json({ results, warning }));
     vi.stubGlobal('fetch', fetchMock);
     const tool = await initializeTool('cypher');
@@ -141,6 +140,68 @@ describe('agent search diagnostics', () => {
       repo: '/work/app',
     });
   });
+
+  const retry = "gitnexus embeddings sync '/work/app' --branch 'feature' --generation abc123";
+  const failed = {
+    vectorStatus: 'failed',
+    vectorError: `Deferred embedding attempt failed. Run: ${retry}`,
+    warning: 'Semantic search unavailable because the last embedding attempt failed.',
+  };
+  const vectorQuery = { query: 'authentication', cypher: 'RETURN {{QUERY_VECTOR}}' };
+
+  it.each([
+    {
+      status: 'pending',
+      response: { vectorStatus: 'pending' },
+      expected: 'embeddings are pending',
+    },
+    { status: 'failed', response: failed, expected: retry },
+    {
+      status: 'skipped',
+      response: { vectorStatus: 'skipped', vectorSkip: { reason: 'node-limit' } },
+      expected: 'node-limit',
+    },
+  ])(
+    'explains $status vectors instead of reporting an empty Cypher match',
+    async ({ response, expected }) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => Response.json({ results: [], ...response })),
+      );
+      const tool = await initializeTool('cypher');
+      const output = await tool.invoke(vectorQuery);
+      expect(output).toContain(expected);
+      expect(output).not.toMatch(/keyword-only|returned no results/i);
+    },
+  );
+
+  it('reports an empty completed semantic query without speculating about embeddings', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ results: [] })),
+    );
+    const tool = await initializeTool('cypher');
+    expect(await tool.invoke(vectorQuery)).toBe('Semantic search returned no results.');
+  });
+
+  it.each(['search', 'cypher'] as const)(
+    'keeps matches and exact retry instructions for %s',
+    async (name) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => Response.json({ results: [match], ...failed })),
+      );
+      const tool = await initializeTool(name);
+      const output = await tool.invoke(
+        name === 'search' ? { query: vectorQuery.query } : vectorQuery,
+      );
+      expect(output).toContain('authenticate');
+      expect(output).toContain(failed.warning);
+      expect(output).toContain(`${failed.vectorError}\n`);
+      expect(output).toContain('embeddings failed');
+      expect(output.includes('keyword-only')).toBe(name === 'search');
+    },
+  );
 
   it('keeps the array result contract for non-agent search callers', async () => {
     vi.stubGlobal(

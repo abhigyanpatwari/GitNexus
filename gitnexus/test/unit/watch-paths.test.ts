@@ -12,6 +12,7 @@ import {
 
 vi.mock('../../src/core/analysis-host-resources.js', () => ({
   analysisMayEmbed: vi.fn(async () => false),
+  analysisMayExportLegacyVectors: vi.fn(async () => false),
   analysisSupervisorReservation: () => 192 * 1024 ** 2,
   resolveHostAnalysisResources: vi.fn(() => ({ mainHeapMb: 512 })),
 }));
@@ -278,6 +279,8 @@ describe('watch path selection', () => {
 
     const unsupportedCliOptions: Array<[Parameters<typeof resolveWatchOptions>[1], string]> = [
       [{ embeddings: true }, '--embeddings'],
+      [{ dropEmbeddings: true }, '--drop-embeddings'],
+      [{ sourceWorktree: '/linked' }, '--source-worktree'],
       [{ defaultBranch: 'develop' }, '--default-branch'],
       [{ skipAgentsMd: true }, '--skip-agents-md'],
       [{ skipSkills: true }, '--skip-skills'],

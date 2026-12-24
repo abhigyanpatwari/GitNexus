@@ -10,7 +10,7 @@ import {
   resolveDetectChangesScope,
   type DetectChangesSelection,
 } from '../../core/detect-changes-scope.js';
-import { resolveGraphPath } from '../../storage/shared-store.js';
+import { resolveGraphPath, storeRootOfCheckoutSlot } from '../../storage/shared-store.js';
 import { BRANCHES_DIR, branchSlug } from '../../storage/branch-index.js';
 import { mapPool } from '../../storage/map-pool.js';
 import { DiscoveryMetadataCache } from '../../storage/storage-resolver.js';
@@ -149,7 +149,11 @@ import {
   embeddingDimsMismatch,
 } from '../../core/lbug/schema.js';
 import { getExactScanLimit } from '../../core/platform/capabilities.js';
-import { metadataMatchesGraph, selectVectorGeneration } from '../../storage/vector-generation.js';
+import {
+  metadataMatchesGraph,
+  selectVectorGeneration,
+  deferredFailure,
+} from '../../storage/vector-generation.js';
 import { classifyIndexedImages, loadIndexedFileHashes } from '../../storage/indexed-image.js';
 import { PhaseTimer } from '../../core/search/phase-timer.js';
 import { ftsDegradedWarning, ftsQueryFailedWarning } from '../../core/search/fts-indexes.js';
@@ -1434,6 +1438,18 @@ interface RepoHandle {
   generationUnknown?: boolean;
 }
 
+export function needsBranchRefresh(
+  handle: RepoHandle,
+  branch: string,
+  flatBranch?: string,
+): boolean {
+  if (flatBranch === branch) return false;
+  // A readable, different label contradicts the cached owner. With no
+  // readable label, legacy flat slots still use the cached branch.
+  if (handle.branch === branch) return Boolean(flatBranch);
+  return !handle.branches?.some((summary) => summary.branch === branch);
+}
+
 /** Resolve symlinks for path comparison; falls back to path.resolve on error.
  * Uses `realpathSync.native` (not the pure-JS `realpathSync`) so that Windows
  * 8.3 short names (e.g. RUNNER~1 → runneradmin) are expanded to long form,
@@ -2233,6 +2249,8 @@ interface PoolObservedState {
   metadata?: Awaited<ReturnType<typeof loadMeta>>;
 }
 
+export class BranchNotIndexedError extends Error {}
+
 /** The line fields of one symbol position in a `trace` result. */
 interface TraceLines {
   startLine?: number | null;
@@ -2986,12 +3004,25 @@ export class LocalBackend {
     // The flat slot's own metadata, not the graph's directory: a shared-store
     // checkout's graph sits in a commit directory whose metadata carries no
     // branch label (#3352).
-    const flatMeta = await loadMeta(handle.storagePath);
-    if (flatMeta?.branch && flatMeta.branch === branch) {
+    let flatMeta = await loadMeta(handle.storagePath);
+    if (needsBranchRefresh(handle, branch, flatMeta?.branch)) {
+      // A running server may have cached this repo before another process
+      // published its first pin. Use the fresh summary on this request.
+      await refreshOnce();
+      const current = this.repos.get(handle.id);
+      if (current?.repoPath === handle.repoPath && current.storagePath === handle.storagePath) {
+        handle = current;
+        // Publication can restamp the flat slot while the registry refresh is in flight.
+        flatMeta = await loadMeta(handle.storagePath);
+      }
+    }
+
+    if (flatMeta?.branch === branch) {
       // The disk meta decides routing, so it also supplies the metadata —
       // the cached handle's label/commit/stats can predate the restamp.
       return {
         ...handle,
+        lbugPath: resolveGraphPath(handle.storagePath, flatMeta),
         branch: flatMeta.branch,
         indexedAt: flatMeta.indexedAt ?? handle.indexedAt,
         lastCommit: flatMeta.lastCommit ?? handle.lastCommit,
@@ -3034,12 +3065,7 @@ export class LocalBackend {
       await refreshOnce();
     }
 
-    if (handle.branch && handle.branch === branch) {
-      // No readable flat meta (missing/corrupt — loadMeta → null): keep the
-      // pre-#2354 trust in the cached label (#2106 R4 legacy shapes). A
-      // readable meta that names another branch means the label is stale.
-      if (!flatMeta?.branch) return handle;
-    }
+    if (handle.branch === branch && !flatMeta?.branch) return handle;
 
     // Every miss refreshes once before erroring: newly-pinned branches and
     // restamped labels the cached handle predates become resolvable on the
@@ -3058,7 +3084,7 @@ export class LocalBackend {
     const available = indexed.length > 0 ? indexed.join(', ') : '(workspace only)';
     // Post-#2354 a bare `analyze --branch <X>` refuses to run unless X is
     // checked out, so the guidance must lead with the checkout (#2364 F6).
-    throw new Error(
+    throw new BranchNotIndexedError(
       `Branch "${branch}" is not indexed for "${handle.name}". ` +
         `Indexed branches: ${available}. The workspace index follows the ` +
         `checked-out branch — check out "${branch}" and re-run: gitnexus analyze ` +
@@ -5182,7 +5208,25 @@ export class LocalBackend {
             'Semantic search is unavailable because the graph generation is unverified. Run gitnexus analyze; graph and keyword search remain available.';
         return [];
       }
-      const metadata = await this.readToolMetadata(repo);
+      let metadata = await this.readToolMetadata(repo);
+      let metadataDirectory = path.dirname(repo.lbugPath);
+      const storeRoot = repo.storagePath ? storeRootOfCheckoutSlot(repo.storagePath) : null;
+      if (
+        storeRoot &&
+        path.relative(path.join(storeRoot, 'commits'), path.dirname(metadataDirectory)) === ''
+      ) {
+        // The immutable graph can be shared while vector receipts belong to
+        // this checkout. Only use its receipt if it still names this graph.
+        const checkoutMeta = await loadOptionalMeta(repo.storagePath);
+        if (!checkoutMeta || !metadataMatchesGraph(repo.storagePath, checkoutMeta, repo.lbugPath)) {
+          if (degraded)
+            degraded.reason =
+              'Semantic search is unavailable because the checkout vector receipt is unverified. Graph and keyword search remain available.';
+          return [];
+        }
+        metadata = checkoutMeta;
+        metadataDirectory = repo.storagePath;
+      }
       if (repo.generationUnknown) {
         if (degraded)
           degraded.reason =
@@ -5190,16 +5234,24 @@ export class LocalBackend {
         return [];
       }
       const selection = selectVectorGeneration(
-        path.dirname(repo.lbugPath),
+        metadataDirectory,
         metadata,
         repo.lbugPath,
         getExactScanLimit(),
       );
       if (selection.kind === 'unavailable') {
-        if (degraded && selection.reason === 'embedding-pending')
-          degraded.reason =
-            'Semantic search is unavailable while embeddings are pending. Run gitnexus analyze to resume; graph and keyword search remain available.';
-        else if (degraded && selection.reason !== 'embeddings-unavailable')
+        if (degraded && selection.reason === 'embedding-pending') {
+          const failure = await deferredFailure(metadataDirectory, metadata);
+          if (failure) {
+            degraded.reason = `${failure} Graph and keyword search remain available.`;
+          } else if (metadata?.embeddingDeferred) {
+            degraded.reason =
+              'Embeddings are pending for this graph. Graph and keyword search remain available.';
+          } else {
+            degraded.reason =
+              'Semantic search is unavailable while embeddings are pending. Run gitnexus analyze to resume; graph and keyword search remain available.';
+          }
+        } else if (degraded && selection.reason !== 'embeddings-unavailable')
           degraded.reason = `Semantic search is unavailable (${selection.reason}). Run gitnexus analyze; graph and keyword search remain available.`;
         return [];
       }
@@ -5211,7 +5263,7 @@ export class LocalBackend {
         const { searchVectorGeneration } =
           await import('../../core/embeddings/vector-generation-search.js');
         const chunks = await searchVectorGeneration(
-          { metadataDirectory: path.dirname(repo.lbugPath), metadata, graphPath: repo.lbugPath },
+          { metadataDirectory, metadata, graphPath: repo.lbugPath },
           async () => {
             const { embedQuery, getEmbeddingDims } = await import('../core/embedder.js');
             const queryVec = await embedQuery(query);
