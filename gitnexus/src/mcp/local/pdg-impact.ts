@@ -1428,16 +1428,17 @@ export function validateImpactMode(rawMode: unknown): { mode: ImpactMode } | { e
 }
 
 /**
- * Validate impact's `direction`. Absent is left to the caller's default; any
- * other value than "upstream" or "downstream" is a hard error. The traversal
- * branches on `direction === 'upstream'` / `=== 'downstream'`, so an unknown
- * value (e.g. "Upstream") silently ran a partial walk and reported its count
- * and risk as if they answered the question that was asked.
+ * Validate impact's `direction`. Absent means "upstream", the CLI default and
+ * the "what breaks if I change X" question; any other value than "upstream" or
+ * "downstream" is a hard error. The traversal branches on
+ * `direction === 'upstream'`, so an unknown or absent value used to run the
+ * downstream walk silently and report its count and risk as if they answered
+ * the question that was asked.
  */
 export function validateImpactDirection(
   rawDirection: unknown,
-): { direction: 'upstream' | 'downstream' | undefined } | { error: string } {
-  if (rawDirection === undefined) return { direction: undefined };
+): { direction: 'upstream' | 'downstream' } | { error: string } {
+  if (rawDirection === undefined) return { direction: 'upstream' };
   if (rawDirection === 'upstream' || rawDirection === 'downstream') {
     return { direction: rawDirection };
   }

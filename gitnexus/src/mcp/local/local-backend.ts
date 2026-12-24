@@ -8643,7 +8643,7 @@ export class LocalBackend {
   private async _impactImpl(repo: RepoHandle, params: ImpactParams): Promise<any> {
     await this.ensureInitialized(repo);
 
-    const { target, direction } = params;
+    const { target } = params;
 
     // ── Dispatch order (KTD5) ──────────────────────────────────────────
     // (1) Validate `mode`. Absent/'callgraph' → unchanged path; 'pdg' → the
@@ -8655,7 +8655,7 @@ export class LocalBackend {
       return {
         error: modeResult.error,
         target: { name: target },
-        direction,
+        direction: params.direction,
         impactedCount: 0,
         risk: 'UNKNOWN',
       };
@@ -8663,16 +8663,17 @@ export class LocalBackend {
     const mode = modeResult.mode;
     // A typo'd direction must not quietly run a partial walk (see
     // validateImpactDirection): fail before any traversal, like mode.
-    const directionResult = validateImpactDirection(direction);
+    const directionResult = validateImpactDirection(params.direction);
     if ('error' in directionResult) {
       return {
         error: directionResult.error,
         target: { name: target },
-        direction,
+        direction: params.direction,
         impactedCount: 0,
         risk: 'UNKNOWN',
       };
     }
+    const direction = directionResult.direction;
 
     // #2279: some MCP client/agent adapters serialize an *omitted* optional
     // numeric field as `0` rather than dropping it, so callgraph calls arrive

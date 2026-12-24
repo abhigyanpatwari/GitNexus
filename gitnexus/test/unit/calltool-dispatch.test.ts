@@ -3359,6 +3359,23 @@ describe('LocalBackend impact mode (KTD1/KTD5/KTD12)', () => {
     },
   );
 
+  it('omitted direction walks upstream and reports it, like the CLI default', async () => {
+    resolveSingleTarget();
+    const bfsSpy = vi.spyOn(
+      backend as unknown as { _runImpactBFS: LocalBackend['_runImpactBFS'] },
+      '_runImpactBFS',
+    );
+    const omitted = await backend.callTool('impact', { target: 'main' });
+    expect(bfsSpy).toHaveBeenCalledTimes(1);
+    // The walk branches on direction === 'upstream'; an absent value ran the
+    // downstream walk and returned its count with no direction in the result.
+    expect(bfsSpy.mock.calls[0][3]).toBe('upstream');
+    expect(omitted.error).toBeUndefined();
+    expect(omitted.direction).toBe('upstream');
+    const upstream = await backend.callTool('impact', { target: 'main', direction: 'upstream' });
+    expect(omitted).toEqual(upstream);
+  });
+
   it.each([['callgraph'], [undefined]])(
     'line param with mode:%j → structured {error} (line is PDG-only), never a callgraph result',
     async (mode) => {
