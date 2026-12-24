@@ -10,6 +10,7 @@ import { getRClassNameArgument } from '../field-extractors/r.js';
 import { isRLeftAssignment } from '../languages/r/assignment.js';
 import { isR6ClassCall } from '../languages/r/r6-self.js';
 import { rBareName } from '../languages/r/bare-name.js';
+import { rBaseCalleeName } from '../languages/r/naming-argument.js';
 
 /**
  * R type extractor — roxygen2 annotation parsing.
@@ -121,10 +122,8 @@ const declaredClassName = (node: SyntaxNode): string | undefined => {
     return isR6ClassCall(rhs) ? rBareName(lhs.text) : undefined;
   }
   if (node.type !== 'call') return undefined;
-  const fn = node.childForFieldName('function');
-  if (fn?.type !== 'identifier' || (fn.text !== 'setClass' && fn.text !== 'setRefClass')) {
-    return undefined;
-  }
+  const callee = rBaseCalleeName(node);
+  if (callee !== 'setClass' && callee !== 'setRefClass') return undefined;
   // The class name is the argument that takes the `Class` formal, by name or else
   // the first unnamed one; `contains = "Base"` ahead of `Class = "A"` is not it.
   const args = node.childForFieldName('arguments');
@@ -276,7 +275,7 @@ const scanConstructorBinding: ConstructorBindingScanner = (node) => {
   }
 
   // S4 pattern: obj <- new("ClassName", ...)
-  if (fn.type === 'identifier' && fn.text === 'new') {
+  if (rBaseCalleeName(rhs) === 'new') {
     // `new(Class, ...)`: the class is the argument that takes the `Class` formal.
     const args = rhs.childForFieldName('arguments');
     const className = args && getRClassNameArgument(args);

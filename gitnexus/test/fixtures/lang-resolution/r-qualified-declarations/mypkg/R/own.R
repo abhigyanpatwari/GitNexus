@@ -1,0 +1,1 @@
+setClass <- function(name) name

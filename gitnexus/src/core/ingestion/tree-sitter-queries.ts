@@ -22,6 +22,7 @@ import {
 import { browserRequestQuery } from './languages/typescript/browser-request.js';
 import { callableFieldQuery } from './languages/typescript/callable-fields.js';
 import { unboundCallableQuery } from './languages/typescript/unbound-callables.js';
+import { rCalleePattern } from './languages/r/naming-argument.js';
 import {
   literalPropertyKeyQuery,
   methodPropertyKeyQuery,
@@ -3015,7 +3016,7 @@ export const R_QUERIES = `
 ; unbounded run of leading comments and named arguments without a repeated
 ; sibling group, which is quadratic in the argument count.
 (call
-  function: (identifier) @_fn
+  function: ${rCalleePattern('_fn')}
   (#match? @_fn "^(setClass|setRefClass)$")
   arguments: (arguments
     (argument
@@ -3086,7 +3087,7 @@ export const R_QUERIES = `
 ; The call itself, assigned or not: \`Person <- setRefClass(...)\` and a bare
 ; \`setRefClass(...)\` define the same methods.
 (call
-  function: (identifier) @_refFn
+  function: ${rCalleePattern('_refFn')}
   (#match? @_refFn "^setRefClass$")
   arguments: (arguments
     (argument
@@ -3102,7 +3103,7 @@ export const R_QUERIES = `
 
 ; ── S4 setGeneric() (generic function declaration) ───────────────────────────
 (call
-  function: (identifier) @_fn
+  function: ${rCalleePattern('_fn')}
   (#match? @_fn "^setGeneric$")
   arguments: (arguments
     (argument
@@ -3111,7 +3112,7 @@ export const R_QUERIES = `
 
 ; ── S4 setMethod() (method implementation for a class) ──────────────────────
 (call
-  function: (identifier) @_fn
+  function: ${rCalleePattern('_fn')}
   (#match? @_fn "^setMethod$")
   arguments: (arguments
     (argument
@@ -3184,7 +3185,7 @@ export const R_QUERIES = `
 
 ; ── S4 slots / representation ────────────────────────────────────────────────
 (call
-  function: (identifier) @_fn
+  function: ${rCalleePattern('_fn')}
   (#match? @_fn "^(setClass|setRefClass)$")
   arguments: (arguments
     (argument
@@ -3203,7 +3204,7 @@ export const R_QUERIES = `
 ; The callee is captured as @_vecOwner, not @_fn, so these string captures are not
 ; mistaken for the class-naming argument by isRNonNamingArgumentCapture.
 (call
-  function: (identifier) @_vecOwner
+  function: ${rCalleePattern('_vecOwner')}
   (#match? @_vecOwner "^(setClass|setRefClass)$")
   arguments: (arguments
     (argument
@@ -3217,6 +3218,122 @@ export const R_QUERIES = `
             !name
             value: (string
               content: (string_content) @name)) @definition.property)))))
+
+; ── Members listed by position ───────────────────────────────────────────────
+; \`setClass("A", representation(x = "numeric"))\`, \`setRefClass("A", list(x = "numeric"))\` and
+; \`R6Class("X", list(...))\` pass the member list as the second unnamed argument. The patterns
+; below match EVERY unnamed argument whose value is a list-like call and capture it as
+; @_positional (or @_positionalVec); the provider's \`shouldSkipDefinitionCapture\` keeps a match
+; only when R would bind that argument to the member formal (\`rPositionalMemberFormal\`, in
+; languages/r/naming-argument.ts), which a query cannot decide without a quadratic sibling group.
+; The callee is never captured as @_fn, so these matches are not read as class-naming strings.
+
+; ── R6 methods by position, via namespace and bare call ──────────────────────
+(binary_operator
+  lhs: (identifier) @_class
+  operator: ["<-" "<<-" "="]
+  rhs: (call
+    function: (namespace_operator
+      lhs: (identifier) @_r6pkg
+      (#eq? @_r6pkg "R6")
+      rhs: (identifier) @_nsfn3
+      (#match? @_nsfn3 "^R6Class$"))
+    arguments: (arguments
+      (argument
+        !name
+        value: (call
+          function: (identifier) @_listfn
+          (#match? @_listfn "^list$")
+          arguments: (arguments
+            (argument
+              name: (identifier) @name
+              value: (function_definition)) @definition.method))) @_positional)))
+
+(binary_operator
+  lhs: (identifier) @_class2
+  operator: ["<-" "<<-" "="]
+  rhs: (call
+    function: (identifier) @_r6fn3
+    (#match? @_r6fn3 "^R6Class$")
+    arguments: (arguments
+      (argument
+        !name
+        value: (call
+          function: (identifier) @_listfn2
+          (#match? @_listfn2 "^list$")
+          arguments: (arguments
+            (argument
+              name: (identifier) @name
+              value: (function_definition)) @definition.method))) @_positional)))
+
+; ── R6 fields by position, via namespace and bare call ───────────────────────
+(binary_operator
+  lhs: (identifier) @_class
+  operator: ["<-" "<<-" "="]
+  rhs: (call
+    function: (namespace_operator
+      lhs: (identifier) @_r6pkg
+      (#eq? @_r6pkg "R6")
+      rhs: (identifier) @_nsfn4
+      (#match? @_nsfn4 "^R6Class$"))
+    arguments: (arguments
+      (argument
+        !name
+        value: (call
+          function: (identifier) @_listfn
+          (#match? @_listfn "^list$")
+          arguments: (arguments
+            (argument
+              name: (identifier) @name
+              value: ${R6_FIELD_VALUE} @_val) @definition.property))) @_positional)))
+
+(binary_operator
+  lhs: (identifier) @_class2
+  operator: ["<-" "<<-" "="]
+  rhs: (call
+    function: (identifier) @_r6fn4
+    (#match? @_r6fn4 "^R6Class$")
+    arguments: (arguments
+      (argument
+        !name
+        value: (call
+          function: (identifier) @_listfn2
+          (#match? @_listfn2 "^list$")
+          arguments: (arguments
+            (argument
+              name: (identifier) @name
+              value: ${R6_FIELD_VALUE} @_val2) @definition.property))) @_positional)))
+
+; ── S4 slots / RefClass fields by position ───────────────────────────────────
+(call
+  function: ${rCalleePattern('_posOwner')}
+  (#match? @_posOwner "^(setClass|setRefClass)$")
+  arguments: (arguments
+    (argument
+      !name
+      value: (call
+        function: (identifier) @_listfn
+        (#match? @_listfn "^(list|representation|c)$")
+        arguments: (arguments
+          (argument
+            name: (identifier) @name) @definition.property))) @_positional))
+
+; An unnamed character vector in the member list names RefClass fields (class ANY); in
+; \`representation\` an unnamed string is a superclass, which the provider filter rules out.
+(call
+  function: ${rCalleePattern('_posVecOwner')}
+  (#match? @_posVecOwner "^(setClass|setRefClass)$")
+  arguments: (arguments
+    (argument
+      !name
+      value: (call
+        function: (identifier) @_posVecFn
+        (#match? @_posVecFn "^c$")
+        arguments: (arguments
+          (argument
+            !name
+            value: (string
+              content: (string_content) @name)) @definition.property))) @_positionalVec))
 `;
 
 import { SupportedLanguages } from 'gitnexus-shared';

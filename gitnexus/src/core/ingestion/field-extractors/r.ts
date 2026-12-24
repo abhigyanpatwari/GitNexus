@@ -6,9 +6,10 @@
  * generic config-driven factory cannot navigate the AST.
  *
  * Handles:
- * - R6 fields: non-function entries in public/private list()
+ * - R6 fields: non-function entries in public/private list(), or in the positional `public` list
  * - R5 fields: setRefClass("Foo", fields = list(name = "character"))
- * - S4 representation/slots: setClass("Foo", representation(name = "character"))
+ * - S4 representation/slots: setClass("Foo", representation(name = "character")), by name or
+ *   by position
  */
 
 import type { SyntaxNode } from '../utils/ast-helpers.js';
@@ -16,7 +17,12 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { BaseFieldExtractor } from '../field-extractor.js';
 import { isRLeftAssignment } from '../languages/r/assignment.js';
 import { isR6ClassCall } from '../languages/r/r6-self.js';
-import { isRNamingArgument, rArgumentName } from '../languages/r/naming-argument.js';
+import {
+  isRNamingArgument,
+  rArgumentName,
+  rBaseCalleeName,
+  rPositionalMemberFormal,
+} from '../languages/r/naming-argument.js';
 import type {
   FieldExtractorContext,
   ExtractedFields,
@@ -65,7 +71,7 @@ export class RFieldExtractor extends BaseFieldExtractor {
       if (!arg || arg.type !== 'argument') continue;
 
       const sectionNode = arg.childForFieldName('name');
-      const section = sectionNode ? rArgumentName(sectionNode) : undefined;
+      const section = sectionNode ? rArgumentName(sectionNode) : rPositionalMemberFormal(arg);
       if (section !== 'public' && section !== 'private') continue;
 
       const visibility: FieldVisibility = section === 'private' ? 'private' : 'public';
@@ -123,7 +129,8 @@ export class RFieldExtractor extends BaseFieldExtractor {
       if (!arg || arg.type !== 'argument') continue;
 
       const paramNode = arg.childForFieldName('name');
-      const paramName = paramNode ? rArgumentName(paramNode) : undefined;
+      // `setClass("A", representation(...))`, `setRefClass("A", list(...))`: by position.
+      const paramName = paramNode ? rArgumentName(paramNode) : rPositionalMemberFormal(arg);
       if (paramName !== 'representation' && paramName !== 'slots' && paramName !== 'fields')
         continue;
 
@@ -241,11 +248,10 @@ function isR6Class(node: SyntaxNode): boolean {
   return rhs !== null && isR6ClassCall(rhs);
 }
 
-/** Check if a call node is setClass() or setRefClass(). */
+/** Check if a call node is setClass() or setRefClass(), bare or `methods::`-qualified. */
 function isS4Class(node: SyntaxNode): boolean {
-  if (node.type !== 'call') return false;
-  const fn = node.childForFieldName('function');
-  return fn?.type === 'identifier' && (fn.text === 'setClass' || fn.text === 'setRefClass');
+  const callee = rBaseCalleeName(node);
+  return callee === 'setClass' || callee === 'setRefClass';
 }
 
 /** Infer a basic type from an R6 field default value. */

@@ -11,9 +11,11 @@
  *
  * R specifics encoded here:
  *
- *   - Every `binary_operator` pattern is an assignment: `operator: ["<-" "<<-" "="]`
- *     (see `assignment.ts`). The grammar uses one node for every infix operator, so
- *     without it `x + R6Class(...)` or `x == function() 1` would declare something.
+ *   - Every `binary_operator` pattern is an assignment (`operator: ["<-" "<<-" "="]`, see
+ *     `assignment.ts`) except one: the infix call `a %op% b` (`operator: "special"`), which
+ *     only mints a call site and declares nothing. The grammar uses one node for every infix
+ *     operator, so without the constraint `x + R6Class(...)` or `x == function() 1` would
+ *     declare something.
  *
  *   - A Class scope spans the ENTIRE `R6Class(...)`/`setClass(...)` call
  *     (the whole `binary_operator` for the `name <- R6Class(...)` shape),
@@ -28,7 +30,8 @@
  *     graph node the legacy extractor already created.
  *
  *   - `@declaration.method` anchors on the `name = function(...)` ARGUMENT
- *     inside `public =`/`private =`/`active =`/`methods = list(...)`.
+ *     inside `public =`/`private =`/`active =`/`methods = list(...)`, or inside the second
+ *     unnamed argument of `R6Class("X", list(...))` (the positional `public`).
  *
  *   - A def is owned by the innermost scope whose range EQUALS its anchor
  *     range (`scope-extractor.ts` Pass 2), and `resolveCallerGraphId` walks
@@ -90,6 +93,7 @@
 import Parser from 'tree-sitter';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { getLanguageGrammar } from '../../../tree-sitter/parser-loader.js';
+import { rCalleePattern } from './naming-argument.js';
 
 /**
  * Exported for `value-ref-dispatchability.test.ts`-style whole-query readers.
@@ -125,7 +129,7 @@ export const R_SCOPE_QUERY = `
 
 ;; S4/R5 class (setClass(...) / setRefClass(...)) — scope spans the whole call.
 (call
-  function: (identifier) @_s4_scope
+  function: ${rCalleePattern('_s4_scope')}
   (#match? @_s4_scope "^(setClass|setRefClass)$")) @scope.class
 
 ;; Braces that R evaluates in an environment of their own (\`local({...})\`, \`with(data, {...})\`,
@@ -193,7 +197,7 @@ export const R_SCOPE_QUERY = `
     (#match? @_r6bare_decl "^R6Class$"))) @declaration.class
 
 (call
-  function: (identifier) @_s4_decl
+  function: ${rCalleePattern('_s4_decl')}
   (#match? @_s4_decl "^(setClass|setRefClass)$")
   arguments: (arguments
     (argument
@@ -243,11 +247,51 @@ export const R_SCOPE_QUERY = `
               name: (identifier) @declaration.name
               value: (function_definition)) @declaration.method))))))
 
+;; R6 methods by position: R6Class("X", list(...)) binds the second unnamed argument to \`public\`.
+;; Every unnamed list(...) argument is captured as @_positional; \`isRNonNamingScopeMatch\` keeps
+;; only the one R matches to that formal (\`rPositionalMemberFormal\`, naming-argument.ts).
+(binary_operator
+  lhs: (identifier) @_class3
+  operator: ["<-" "<<-" "="]
+  rhs: (call
+    function: (namespace_operator
+      lhs: (identifier) @_r6pkg
+      (#eq? @_r6pkg "R6")
+      rhs: (identifier) @_r6ns_m3
+      (#match? @_r6ns_m3 "^R6Class$"))
+    arguments: (arguments
+      (argument
+        !name
+        value: (call
+          function: (identifier) @_listfn4
+          (#match? @_listfn4 "^list$")
+          arguments: (arguments
+            (argument
+              name: (identifier) @declaration.name
+              value: (function_definition)) @declaration.method))) @_positional)))
+
+(binary_operator
+  lhs: (identifier) @_class4
+  operator: ["<-" "<<-" "="]
+  rhs: (call
+    function: (identifier) @_r6bare_m3
+    (#match? @_r6bare_m3 "^R6Class$")
+    arguments: (arguments
+      (argument
+        !name
+        value: (call
+          function: (identifier) @_listfn5
+          (#match? @_listfn5 "^list$")
+          arguments: (arguments
+            (argument
+              name: (identifier) @declaration.name
+              value: (function_definition)) @declaration.method))) @_positional)))
+
 ;; R5 methods (inside setRefClass(... methods = list(...))) — the call itself, assigned
 ;; or not, so \`setRefClass("A", methods = list(...))\` defines them like
 ;; \`A <- setRefClass(...)\`.
 (call
-  function: (identifier) @_refFn_m
+  function: ${rCalleePattern('_refFn_m')}
   (#match? @_refFn_m "^setRefClass$")
   arguments: (arguments
     (argument
@@ -277,7 +321,7 @@ export const R_SCOPE_QUERY = `
 
 ;; source("path.R") — side-effect: establishes a file dependency, binds no name.
 (call
-  function: (identifier) @_srcfn
+  function: ${rCalleePattern('_srcfn')}
   (#match? @_srcfn "^source$")
   arguments: (arguments
     (argument
@@ -286,7 +330,7 @@ export const R_SCOPE_QUERY = `
 ;; library("pkg") / require("pkg") — wildcard: the exported names of the
 ;; named local package become visible (rScopeResolver.expandsWildcardTo).
 (call
-  function: (identifier) @_libfn
+  function: ${rCalleePattern('_libfn')}
   (#match? @_libfn "^(library|require)$")
   arguments: (arguments
     (argument
@@ -335,7 +379,7 @@ export const R_SCOPE_QUERY = `
 ;; ── References — heritage: S4 contains= (single parent, incl. "VIRTUAL") ──
 
 (call
-  function: (identifier) @_s4h1
+  function: ${rCalleePattern('_s4h1')}
   (#match? @_s4h1 "^(setClass|setRefClass)$")
   arguments: (arguments
     (argument
@@ -347,7 +391,7 @@ export const R_SCOPE_QUERY = `
 ;; ── References — heritage: S4 contains=c(...) (multiple parents) ──────────
 
 (call
-  function: (identifier) @_s4h2
+  function: ${rCalleePattern('_s4h2')}
   (#match? @_s4h2 "^(setClass|setRefClass)$")
   arguments: (arguments
     (argument
@@ -367,6 +411,23 @@ export const R_SCOPE_QUERY = `
 ;; an assignment target (foo(x) <- v), see isRReplacementCall in assignment.ts.
 (call
   function: (identifier) @reference.name) @reference.call.free
+
+;; Infix calls: a %op% b calls the function named %op%. The grammar gives every %...% operator (the base
+;; %in%, %o%, %*%, %%, %/% and the pipe %>% included) the same token, so a site is minted for each;
+;; it binds only when the repository defines a function of that name, as for any other free call.
+;; The definition keeps its backticks as written; the name is compared through rBareName.
+(binary_operator
+  operator: "special" @reference.name) @reference.call.free
+
+;; Bare magrittr stage: in x %>% f the stage f is an identifier, not a call, so the free-call
+;; pattern above never sees it. The identifier is both the name and the anchor, so the site is
+;; one call of f (a stage written f() is a call and is matched above, not here). Pipes only:
+;; a %in% b does not call b. Nor does x %$% f: %$% evaluates its right-hand side with the
+;; left-hand side's names in scope, so a bare name there is read, never called.
+(binary_operator
+  operator: "special" @_pipe
+  (#match? @_pipe "^%(>|<>|T>)%$")
+  rhs: (identifier) @reference.name @reference.call.free)
 
 ;; Namespaced calls: pkg::func() and pkg:::func(). The whole namespace_operator
 ;; is captured as the qualified name so the qualifier survives the parse cache.
