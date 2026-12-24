@@ -1,0 +1,129 @@
+import { describe, expect, it } from 'vitest';
+import Parser from 'tree-sitter';
+import PHP from 'tree-sitter-php';
+import {
+  dbFacadeTableLiteral,
+  extractPhpOrmFileFacts,
+  resolvePhpOrmQueries,
+} from '../../src/core/ingestion/languages/php/eloquent-orm.js';
+import {
+  ormGraphIdentitySuffix,
+  ormTargetKeyForTable,
+  parseOrmTargetKey,
+} from '../../src/core/ingestion/languages/php/eloquent-target-key.js';
+import { generateId } from '../../src/lib/utils.js';
+import { assertValidGraphNodeId } from '../../src/core/graph/node-identity.js';
+
+const parser = new Parser();
+parser.setLanguage(PHP.php_only);
+const parse = (source: string) => parser.parse(source);
+
+describe('ormTargetKey framing', () => {
+  it('is injective across app/table boundaries (no pipe collision)', () => {
+    const a = ormTargetKeyForTable('apps/a|suffix', 'tbl');
+    const b = ormTargetKeyForTable('apps/a', 'suffix|tbl');
+    expect(a).not.toBe(b);
+    expect(parseOrmTargetKey(a)).toEqual({ app: 'apps/a|suffix', table: 'tbl' });
+    expect(parseOrmTargetKey(b)).toEqual({ app: 'apps/a', table: 'suffix|tbl' });
+  });
+
+  it('rejects NUL in components', () => {
+    expect(() => ormTargetKeyForTable('apps/a', 'bad\u0000')).toThrow();
+  });
+
+  it('splits multi-app same display table for graph ids', () => {
+    const ka = ormGraphIdentitySuffix(ormTargetKeyForTable('apps/one', 'shared'));
+    const kb = ormGraphIdentitySuffix(ormTargetKeyForTable('apps/two', 'shared'));
+    expect(generateId('CodeElement', ka)).not.toBe(generateId('CodeElement', kb));
+  });
+
+  it('framed keys survive graph node id validation (persisted COPY)', () => {
+    const suffix = ormGraphIdentitySuffix(ormTargetKeyForTable('apps/a|suffix', 'tbl'));
+    assertValidGraphNodeId(generateId('CodeElement', suffix), 'test');
+  });
+});
+
+describe('DB facade named args', () => {
+  it('ignores optional as named arg when table is present', () => {
+    const tree = parse(`<?php
+namespace App\\Http;
+use Illuminate\\Support\\Facades\\DB;
+class C { function x() { DB::table(table: 'users', as: 'u'); } }
+`);
+    const call = tree.rootNode.descendantsOfType(['scoped_call_expression'])[0];
+    expect(dbFacadeTableLiteral(call)).toBe('users');
+  });
+
+  it('does not treat as alone as table name', () => {
+    const tree = parse(`<?php
+namespace App\\Http;
+use Illuminate\\Support\\Facades\\DB;
+class C { function x() { DB::table(as: 'users'); } }
+`);
+    const call = tree.rootNode.descendantsOfType(['scoped_call_expression'])[0];
+    expect(dbFacadeTableLiteral(call)).toBeNull();
+  });
+
+  it('resolves import alias Database for facade calls', () => {
+    const facts = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use Illuminate\\Support\\Facades\\DB as Database;
+class C { function x() { Database::table('t'); } }
+`),
+      'app/Http/C.php',
+    )!;
+    expect(facts.querySites[0]?.tableLiteral).toBe('t');
+  });
+});
+
+describe('ancestor method overrides', () => {
+  const ROOT = { composerJsonPaths: ['composer.json'] as const };
+
+  it('blocks child with literal $table when parent declares getTable', () => {
+    const models = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class Base extends Model {
+  protected $table = 'parent_tbl';
+  public function getTable() { return 'dynamic'; }
+}
+class Child extends Base { protected $table = 'child_tbl'; }
+`),
+      'app/Models/Child.php',
+    )!;
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\Child;
+class C { function x() { Child::where('a',1); } }
+`),
+      'app/Http/C.php',
+    )!;
+    expect(resolvePhpOrmQueries([models, caller!], ROOT)).toHaveLength(0);
+  });
+
+  it('blocks case-insensitive WHERE override on leaf', () => {
+    const models = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class User extends Model {
+  protected $table = 'users';
+  public static function WHERE() {}
+}
+`),
+      'app/Models/User.php',
+    )!;
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\User;
+class C { function x() { User::where('a',1); } }
+`),
+      'app/Http/C.php',
+    )!;
+    expect(resolvePhpOrmQueries([models, caller!], ROOT)).toHaveLength(0);
+  });
+});

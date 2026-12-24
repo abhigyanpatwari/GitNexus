@@ -1,0 +1,297 @@
+import { describe, expect, it } from 'vitest';
+import Parser from 'tree-sitter';
+import PHP from 'tree-sitter-php';
+import {
+  composerApplicationKey,
+  extractPhpOrmFileFacts,
+  resolvePhpOrmQueries,
+} from '../../src/core/ingestion/languages/php/eloquent-orm.js';
+import { laravelConventionTableName } from '../../src/core/ingestion/languages/php/eloquent-table-name.js';
+
+const parser = new Parser();
+parser.setLanguage(PHP.php_only);
+
+const parse = (source: string) => parser.parse(source);
+
+const ROOT_COMPOSER = { composerJsonPaths: ['composer.json'] as const };
+
+describe('extractPhpOrmFileFacts — scoped imports (not file-wide)', () => {
+  it('does not treat a class import in namespace A as visible in namespace B', () => {
+    const factsA = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\A;
+use Illuminate\\Database\\Eloquent\\Model;
+class LocalModel extends Model { protected $table = 'a_table'; }
+`),
+      'app/A/Local.php',
+    );
+    const factsB = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\B;
+class Caller {
+    public function go() { Ghost::where('x', 1); }
+}
+`),
+      'app/B/Caller.php',
+    );
+    expect(factsA).not.toBeNull();
+    expect(factsB).not.toBeNull();
+    const resolved = resolvePhpOrmQueries([factsA!, factsB!], ROOT_COMPOSER);
+    expect(resolved.some((r) => r.method === 'where' && r.model === 'a_table')).toBe(false);
+  });
+});
+
+describe('resolvePhpOrmQueries — cross-file model and facade', () => {
+  it('resolves imported model alias, custom $table, convention table, and DB facade to one table', () => {
+    const modelFacts = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class User extends Model {
+    protected $table = 'app_users';
+}
+`),
+      'app/Models/User.php',
+    );
+    const orderFacts = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class Order extends Model {}
+`),
+      'app/Models/Order.php',
+    );
+    const ctrlFacts = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\User;
+use App\\Models\\Order as ShopOrder;
+use Illuminate\\Support\\Facades\\DB;
+class OrderController {
+    public function index() {
+        User::where('active', 1)->first();
+        User::create(['name' => 'a']);
+        ShopOrder::find(1);
+        DB::table('app_users')->select('id');
+    }
+}
+`),
+      'app/Http/OrderController.php',
+    );
+    const resolved = resolvePhpOrmQueries([modelFacts!, orderFacts!, ctrlFacts!], ROOT_COMPOSER);
+    const tables = resolved.map((r) => ({ file: r.filePath, model: r.model, method: r.method }));
+    expect(tables).toContainEqual({
+      file: 'app/Http/OrderController.php',
+      model: 'app_users',
+      method: 'where',
+    });
+    expect(tables).toContainEqual({
+      file: 'app/Http/OrderController.php',
+      model: 'app_users',
+      method: 'create',
+    });
+    expect(tables).toContainEqual({
+      file: 'app/Http/OrderController.php',
+      model: 'orders',
+      method: 'find',
+    });
+    expect(tables).toContainEqual({
+      file: 'app/Http/OrderController.php',
+      model: 'app_users',
+      method: 'table',
+    });
+  });
+
+  it('accepts extends via imported Model alias', () => {
+    const facts = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model as EloquentModel;
+class Post extends EloquentModel { protected $table = 'posts'; }
+`),
+      'app/Models/Post.php',
+    );
+    expect(facts?.classRecords).toHaveLength(1);
+    const resolved = resolvePhpOrmQueries(
+      [
+        facts!,
+        extractPhpOrmFileFacts(
+          parse(`<?php
+namespace App\\Http;
+use App\\Models\\Post;
+class P { function x() { Post::where('a',1); } }
+`),
+          'app/Http/P.php',
+        )!,
+      ],
+      ROOT_COMPOSER,
+    );
+    expect(resolved).toContainEqual(
+      expect.objectContaining({ model: 'posts', method: 'where', orm: 'eloquent' }),
+    );
+  });
+});
+
+describe('resolvePhpOrmQueries — negatives', () => {
+  it('skips non-Model class, wrong DB owner, and dynamic table', () => {
+    const plain = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App;
+class User { public static function where() {} }
+`),
+      'app/User.php',
+    );
+    const badDb = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App;
+use App\\Support\\FakeDb as DB;
+class C { function x() { DB::table('t'); } }
+`),
+      'app/C.php',
+    );
+    const dynamic = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App;
+use Illuminate\\Support\\Facades\\DB;
+class D { function x($t) { DB::table($t); } }
+`),
+      'app/D.php',
+    );
+    const batch = [plain, badDb, dynamic].filter((f): f is NonNullable<typeof f> => f != null);
+    const resolved = resolvePhpOrmQueries(batch, ROOT_COMPOSER);
+    expect(resolved).toHaveLength(0);
+  });
+
+  it('does not treat query() or with() alone as executed queries', () => {
+    const facts = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\User;
+class Q {
+  function a() { User::query(); }
+  function b() { User::with('posts'); }
+}
+`),
+      'app/Http/Q.php',
+    );
+    const model = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class User extends Model { protected $table = 'users'; }
+`),
+      'app/Models/User.php',
+    );
+    expect(facts?.querySites ?? []).toHaveLength(0);
+    expect(resolvePhpOrmQueries([model!, facts!], ROOT_COMPOSER)).toHaveLength(0);
+  });
+
+  it('omits models with unknown $table or explicit $connection', () => {
+    const dynamicTable = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class User extends Model { protected $table; }
+`),
+      'apps/a/Models/User.php',
+    );
+    const customConn = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class Order extends Model { protected $connection = 'analytics'; }
+`),
+      'apps/a/Models/Order.php',
+    );
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\User;
+use App\\Models\\Order;
+class C {
+  function x() {
+    User::where('a', 1);
+    Order::find(1);
+  }
+}
+`),
+      'apps/a/Http/C.php',
+    );
+    const resolved = resolvePhpOrmQueries([dynamicTable!, customConn!, caller!], {
+      composerJsonPaths: ['apps/a/composer.json'],
+    });
+    expect(resolved).toHaveLength(0);
+  });
+
+  it('does not conflate conflicting table identity for the same FQCN in one app', () => {
+    const a = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class User extends Model { protected $table = 'users_a'; }
+`),
+      'apps/a/Models/User.php',
+    );
+    const b = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class User extends Model { protected $table = 'users_b'; }
+`),
+      'apps/a/Legacy/User.php',
+    );
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\User;
+class C { function x() { User::where('x', 1); } }
+`),
+      'apps/a/Http/C.php',
+    );
+    const resolved = resolvePhpOrmQueries([a!, b!, caller!], {
+      composerJsonPaths: ['apps/a/composer.json'],
+    });
+    expect(resolved).toHaveLength(0);
+  });
+
+  it('keeps facade and model queries on the same table target', () => {
+    const model = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class User extends Model { protected $table = 'shared_tbl'; }
+`),
+      'app/Models/User.php',
+    );
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\User;
+use Illuminate\\Support\\Facades\\DB;
+class C {
+  function x() {
+    User::where('a', 1);
+    DB::table('shared_tbl')->get();
+  }
+}
+`),
+      'app/Http/C.php',
+    );
+    const resolved = resolvePhpOrmQueries([model!, caller!], ROOT_COMPOSER);
+    expect(resolved.map((r) => r.model)).toEqual(['shared_tbl', 'shared_tbl']);
+  });
+});
+
+describe('composerApplicationKey', () => {
+  it('chooses the longest matching composer root', () => {
+    const paths = ['composer.json', 'apps/shop/composer.json'] as const;
+    expect(composerApplicationKey('apps/shop/app/Models/User.php', paths)).toBe('apps/shop');
+    expect(composerApplicationKey('app/Models/User.php', paths)).toBe('.');
+  });
+});
+
+describe('laravelConventionTableName (re-export)', () => {
+  it('matches dedicated table-name helper', () => {
+    expect(laravelConventionTableName('OrderItem')).toBe('order_items');
+  });
+});

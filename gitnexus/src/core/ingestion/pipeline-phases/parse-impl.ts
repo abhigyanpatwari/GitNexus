@@ -44,7 +44,11 @@ import {
   persistParsedFileChunk,
   loadParsedFilesForPaths,
 } from '../../../storage/parsedfile-store.js';
-import type { ParseWorkerInput, ParseWorkerResult } from '../workers/parse-worker.js';
+import type {
+  ExtractedOrmFileFacts,
+  ParseWorkerInput,
+  ParseWorkerResult,
+} from '../workers/parse-worker.js';
 import {
   decodeFileResultSection,
   type EncodedFileResult,
@@ -877,6 +881,7 @@ export async function runChunkedParseAndResolve(
   const allToolDefs: ExtractedToolDef[] = [];
   const allViewRenderCalls: ExtractedViewRenderCall[] = [];
   const allORMQueries: ExtractedORMQuery[] = [];
+  const allOrmFileFacts: ExtractedOrmFileFacts[] = [];
   // Aggregated per-file ParsedFile artifacts produced by workers' calls
   // to `extractParsedFile`. Threaded through to the scope-resolution
   // phase so it can SKIP its own re-extraction on cache hits — this is
@@ -1112,6 +1117,9 @@ export async function runChunkedParseAndResolve(
         for (const item of chunkWorkerData.viewRenderCalls ?? []) allViewRenderCalls.push(item);
         if (chunkWorkerData.ormQueries?.length) {
           for (const item of chunkWorkerData.ormQueries) allORMQueries.push(item);
+        }
+        if (chunkWorkerData.ormFileFacts?.length) {
+          for (const item of chunkWorkerData.ormFileFacts) allOrmFileFacts.push(item);
         }
       }
 
@@ -2181,6 +2189,27 @@ export async function runChunkedParseAndResolve(
     selectedRoutes,
     mountedRouteCollisions,
   );
+  if (allOrmFileFacts.length > 0) {
+    const composerJsonPaths = allPaths.filter((p) => p.endsWith('composer.json'));
+    const byResolver = new Map<
+      NonNullable<LanguageProvider['resolveOrmQueries']>,
+      ExtractedOrmFileFacts[]
+    >();
+    for (const facts of allOrmFileFacts) {
+      const resolve = getProviderForFile(facts.filePath)?.resolveOrmQueries;
+      if (!resolve) continue;
+      let batch = byResolver.get(resolve);
+      if (!batch) {
+        batch = [];
+        byResolver.set(resolve, batch);
+      }
+      batch.push(facts);
+    }
+    for (const [resolve, batches] of byResolver) {
+      for (const row of resolve(batches, { composerJsonPaths })) allORMQueries.push(row);
+    }
+  }
+
   return {
     exportedTypeMap,
     allFetchCalls,

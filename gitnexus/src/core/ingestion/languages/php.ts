@@ -23,6 +23,7 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { shebangClassifier } from '../utils/shebang.js';
 import { phpRenameProvider } from './php/rename.js';
 import { extractLaravelViewCalls } from './php/laravel-view-calls.js';
+import { extractPhpOrmFileFacts, resolvePhpOrmQueries } from './php/eloquent-orm.js';
 import { bladeTemplateLinker } from './php/blade-views.js';
 import { createClassExtractor } from '../class-extractors/generic.js';
 import { phpNamespaceOf } from './php/captures.js';
@@ -368,6 +369,8 @@ export const phpProvider = defineLanguage({
   applyRouteRequireContexts: applyPhpRouterRequireContexts,
 
   extractViewRenderCalls: extractLaravelViewCalls,
+  extractOrmFileFacts: extractPhpOrmFileFacts,
+  resolveOrmQueries: resolvePhpOrmQueries,
   templateLinker: bladeTemplateLinker,
   builtInNames: BUILT_INS,
   // ── RFC #909 Ring 3: scope-based resolution hooks ──────────────────────

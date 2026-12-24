@@ -19,8 +19,15 @@ import type Parser from 'tree-sitter';
 import type { ViewRenderSite } from '../../language-provider.js';
 import { STATIC_VIEW_NAME_RE } from './blade-views.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { normalizeQualifiedName } from '../../utils/qualified-name.js';
-import { splitNamespaceUseDeclaration } from './import-decomposer.js';
+import {
+  namespaceScopes,
+  normalizePhpFqn,
+  type NamespaceScope,
+  resolvePhpClassRef,
+  scopeAt,
+} from './namespace-scopes.js';
+import { namedOrPositionalArgument } from './call-argument.js';
+import { staticPhpStringLiteral } from './static-literal.js';
 
 export type LaravelViewCallKind = 'helper' | 'facade' | 'response' | 'route';
 
@@ -28,100 +35,7 @@ export interface LaravelViewCall extends ViewRenderSite {
   kind: LaravelViewCallKind;
 }
 
-/**
- * A name in dot-joined, lowercase form: `\Illuminate\Support\Facades\View`
- * → `illuminate.support.facades.view`. Lowercase because PHP function, class
- * and method names are case-insensitive.
- */
-const normalize = (text: string): string => normalizeQualifiedName(text).toLowerCase();
-
-/**
- * What one namespace block says about names: whether it is a named
- * namespace, its `use` imports (classes and functions apart, as PHP keeps
- * them), and the functions it declares itself. `use` imports and unqualified
- * names are scoped to their namespace block, so each block gets its own.
- */
-interface NamespaceScope {
-  /** Byte range of the block's statements. */
-  start: number;
-  end: number;
-  /** The block's namespace as written (`App\Http`), `''` for the global namespace. */
-  name: string;
-  /** Local class alias (lowercase) → imported class (normalized). */
-  classes: Map<string, string>;
-  /** Local function alias (lowercase) → imported function (normalized). */
-  functions: Map<string, string>;
-  /** Functions declared at the top of this block (lowercase). */
-  declaredFunctions: Set<string>;
-}
-
-const newScope = (start: number, end: number, name: string): NamespaceScope => ({
-  start,
-  end,
-  name,
-  classes: new Map(),
-  functions: new Map(),
-  declaredFunctions: new Set(),
-});
-
-/** Record a block-level statement's imports and function declarations. */
-const recordStatement = (scope: NamespaceScope, statement: SyntaxNode): void => {
-  if (statement.type === 'function_definition') {
-    const name = statement.childForFieldName('name')?.text;
-    if (name) scope.declaredFunctions.add(name.toLowerCase());
-    return;
-  }
-  if (statement.type !== 'namespace_use_declaration') return;
-  for (const match of splitNamespaceUseDeclaration(statement)) {
-    const source = match['@import.source']?.text;
-    const local = match['@import.alias']?.text ?? match['@import.name']?.text;
-    if (!source || !local) continue;
-    // `symbol-kind` survives aliasing (`use function X\view as v` has kind
-    // `alias` but symbol-kind `function`), so it decides the table.
-    const symbolKind = match['@import.symbol-kind']?.text;
-    if (symbolKind === 'const') continue;
-    const target = symbolKind === 'function' ? scope.functions : scope.classes;
-    target.set(local.toLowerCase(), normalize(source));
-  }
-};
-
-/**
- * The file's namespace blocks: braced `namespace X { … }` bodies, the stretch
- * after each statement-form `namespace X;`, and the global code before any.
- */
-const namespaceScopes = (root: SyntaxNode): NamespaceScope[] => {
-  const scopes: NamespaceScope[] = [];
-  let current = newScope(root.startIndex, root.endIndex, '');
-  scopes.push(current);
-  for (const statement of root.namedChildren) {
-    if (statement.type !== 'namespace_definition') {
-      recordStatement(current, statement);
-      continue;
-    }
-    const name = statement.childForFieldName('name')?.text.trim() ?? '';
-    const body = statement.childForFieldName('body');
-    if (body) {
-      const block = newScope(body.startIndex, body.endIndex, name);
-      for (const inner of body.namedChildren) recordStatement(block, inner);
-      scopes.push(block);
-    } else {
-      current.end = statement.startIndex;
-      current = newScope(statement.endIndex, root.endIndex, name);
-      scopes.push(current);
-    }
-  }
-  return scopes;
-};
-
-/** The innermost namespace block holding `node`. */
-const scopeAt = (scopes: readonly NamespaceScope[], node: SyntaxNode): NamespaceScope => {
-  let found: NamespaceScope | undefined;
-  for (const scope of scopes) {
-    if (node.startIndex < scope.start || node.startIndex >= scope.end) continue;
-    if (found === undefined || scope.end - scope.start < found.end - found.start) found = scope;
-  }
-  return found ?? scopes[0];
-};
+const normalize = normalizePhpFqn;
 
 /** A call taken for the global function, with the project functions that could shadow it. */
 type GlobalFunctionMatch = { shadowedBy: string[] } | null;
@@ -167,17 +81,8 @@ const globalFunctionMatch = (
  */
 const isFacade = (ref: SyntaxNode, name: string, scope: NamespaceScope): boolean => {
   const facade = `illuminate.support.facades.${name}`;
-  const raw = ref.text.trim();
-  const written = normalize(raw);
-  if (raw.startsWith('\\')) return written === facade || written === name;
-  const [first, ...rest] = written.split('.');
-  const imported = scope.classes.get(first);
-  if (imported !== undefined) {
-    const resolved = [imported, ...rest].join('.');
-    return resolved === facade || resolved === name;
-  }
-  if (scope.name !== '') return false;
-  return written === facade || written === name;
+  const resolved = resolvePhpClassRef(ref, scope);
+  return resolved === facade || resolved === name;
 };
 
 /**
@@ -186,85 +91,11 @@ const isFacade = (ref: SyntaxNode, name: string, scope: NamespaceScope): boolean
  * names are case-sensitive). Undefined once an argument is unpacked
  * (`...$args`), whose values are only known at runtime.
  */
-const viewArgument = (call: SyntaxNode, index: number): SyntaxNode | undefined => {
-  const args = call.childForFieldName('arguments');
-  if (!args) return undefined;
-  let position = 0;
-  for (const arg of args.namedChildren) {
-    if (arg.type !== 'argument') continue;
-    if (arg.children.some((c) => c.type === '...')) return undefined;
-    const name = arg.childForFieldName('name')?.text;
-    const value = arg.namedChildren.at(-1);
-    if (name !== undefined) {
-      if (name === 'view') return value;
-    } else if (position++ === index) {
-      return value;
-    }
-  }
-  return undefined;
-};
+const viewArgument = (call: SyntaxNode, index: number): SyntaxNode | undefined =>
+  namedOrPositionalArgument(call, 'view', index);
 
 /** Single-character PHP escapes. Single-quoted strings only ever hold `\'` and `\\`. */
-const SIMPLE_ESCAPES = new Map([
-  ['n', '\n'],
-  ['t', '\t'],
-  ['r', '\r'],
-  ['v', '\v'],
-  ['e', '\x1b'],
-  ['f', '\f'],
-  ['\\', '\\'],
-  ['$', '$'],
-  ['"', '"'],
-  ["'", "'"],
-]);
-const OCTAL_ESCAPE_RE = /^[0-7]{1,3}$/;
-const HEX_ESCAPE_RE = /^x[0-9a-f]{1,2}$/i;
-const UNICODE_ESCAPE_RE = /^u\{([0-9a-f]+)\}$/i;
-
-/**
- * What a PHP escape sequence stands for (`\x2e` → `.`, `\056` → `.`,
- * `\u{2E}` → `.`), or null for one this does not decode. Byte values above
- * 0x7f come out as single characters; a view name rejects them either way.
- */
-const decodeEscape = (sequence: string): string | null => {
-  const body = sequence.slice(1);
-  const simple = SIMPLE_ESCAPES.get(body);
-  if (simple !== undefined) return simple;
-  if (OCTAL_ESCAPE_RE.test(body)) return String.fromCodePoint(Number.parseInt(body, 8) & 0xff);
-  if (HEX_ESCAPE_RE.test(body)) return String.fromCodePoint(Number.parseInt(body.slice(1), 16));
-  const unicode = UNICODE_ESCAPE_RE.exec(body);
-  const codePoint = unicode ? Number.parseInt(unicode[1], 16) : Number.NaN;
-  return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : null;
-};
-
-/**
- * The value one part of a string literal contributes: its text, or its
- * decoded escape. Null for interpolation (`$x`, `{$x}`), which stays unresolved.
- * Tree-sitter only marks `\'` and `\\` as escapes inside single quotes, so
- * `'admin\x2eusers'` keeps its backslash, as in PHP.
- */
-const stringPartValue = (part: SyntaxNode): string | null => {
-  if (part.type === 'string_content') return part.text;
-  if (part.type === 'escape_sequence') return decodeEscape(part.text);
-  return null;
-};
-
-/**
- * The value of a string literal with no interpolation, with its escapes
- * decoded as PHP does, so `"admin\x2eusers"` is `admin.users`; null otherwise.
- * `"{$x}.nav"` has a variable part, and `'a' . $b` is a binary expression,
- * so both fail. An unknown escape such as `\q` stays in the text, as in PHP.
- */
-const staticString = (node: SyntaxNode | undefined): string | null => {
-  if (!node || (node.type !== 'string' && node.type !== 'encapsed_string')) return null;
-  let value = '';
-  for (const part of node.namedChildren) {
-    const text = stringPartValue(part);
-    if (text === null) return null;
-    value += text;
-  }
-  return value;
-};
+const staticString = staticPhpStringLiteral;
 
 /** Which argument names the view for this call, and what kind of call it is. */
 type CallMatch = { kind: LaravelViewCallKind; argIndex: number; shadowedBy?: string[] } | null;

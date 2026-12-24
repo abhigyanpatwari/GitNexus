@@ -23,6 +23,7 @@ import type {
   ExtractedToolDef,
   ExtractedViewRenderCall,
   FileScopeBindings,
+  ExtractedOrmFileFacts,
   ExtractedORMQuery,
   FetchWrapperDef,
 } from './workers/parse-worker.js';
@@ -55,6 +56,7 @@ export interface WorkerExtractedData {
   toolDefs: ExtractedToolDef[];
   viewRenderCalls: ExtractedViewRenderCall[];
   ormQueries: ExtractedORMQuery[];
+  ormFileFacts: ExtractedOrmFileFacts[];
   /** Project-wide Spring class/interface views for the #2288 inheritance pass. */
   springTypes: SharedSpringType[];
   routeRequireBindings: ExtractedRouteRequireBinding[];
@@ -215,6 +217,7 @@ export const mergeChunkResults = (
   const allRouteRequireBindings: ExtractedRouteRequireBinding[] = [];
   const allToolDefs: ExtractedToolDef[] = [];
   const allORMQueries: ExtractedORMQuery[] = [];
+  const allOrmFileFacts: ExtractedOrmFileFacts[] = [];
   const fileScopeBindingsByFile: FileScopeBindings[] = [];
   const allParsedFiles: ParsedFile[] = [];
   const allViewRenderCalls: ExtractedViewRenderCall[] = [];
@@ -297,6 +300,7 @@ export const mergeChunkResults = (
     for (const item of result.toolDefs) allToolDefs.push(item);
     for (const item of result.viewRenderCalls ?? []) allViewRenderCalls.push(item);
     if (result.ormQueries) for (const item of result.ormQueries) allORMQueries.push(item);
+    if (result.ormFileFacts) for (const item of result.ormFileFacts) allOrmFileFacts.push(item);
     if (result.fileScopeBindings)
       for (const item of result.fileScopeBindings) fileScopeBindingsByFile.push(item);
     if (result.parsedFiles) for (const item of result.parsedFiles) allParsedFiles.push(item);
@@ -335,6 +339,7 @@ export const mergeChunkResults = (
     toolDefs: byFilePath(allToolDefs),
     viewRenderCalls: byFilePath(allViewRenderCalls),
     ormQueries: byFilePath(allORMQueries),
+    ormFileFacts: byFilePath(allOrmFileFacts),
     springTypes: byFilePath(allSpringTypes),
     routeRequireBindings: byFilePath(allRouteRequireBindings),
     fileScopeBindings: byFilePath(fileScopeBindingsByFile),

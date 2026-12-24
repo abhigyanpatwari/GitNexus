@@ -62,6 +62,8 @@ import type {
 import type { FetchUrlBase, FetchUrlConstant } from './route-extractors/fetch-url-base.js';
 import type {
   ExtractedDecoratorRoute,
+  ExtractedOrmFileFacts,
+  ExtractedORMQuery,
   ExtractedToolDef,
   FetchMountEvidence,
   ExtractedViewRenderCall,
@@ -858,6 +860,22 @@ interface LanguageProviderConfig {
    *  template-links phase links that callable (or the file, outside any callable) to the
    *  template. Default: undefined. */
   readonly extractViewRenderCalls?: (tree: Parser.Tree) => ViewRenderSite[];
+
+  /**
+   * Extract per-file ORM evidence (model declarations and query call sites) from
+   * a parsed file. Facts are aggregated across files; {@link resolveOrmQueries}
+   * emits resolved rows for the generic ORM phase. Optional for parse-cache.
+   */
+  readonly extractOrmFileFacts?: (
+    tree: Parser.Tree,
+    filePath: string,
+  ) => ExtractedOrmFileFacts | null;
+
+  /** Resolve aggregated {@link extractOrmFileFacts} output into ORM query rows. */
+  readonly resolveOrmQueries?: (
+    fileFacts: readonly ExtractedOrmFileFacts[],
+    context?: { composerJsonPaths?: readonly string[] },
+  ) => ExtractedORMQuery[];
 
   /**
    * Template files this provider's frameworks own, read as text, and the files
