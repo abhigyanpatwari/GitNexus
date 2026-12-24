@@ -116,6 +116,11 @@ class LocalDeclarations {
   private readonly outputs = new Map<number, { call: SyntaxNode; route: string }>();
   private readonly names = new Map<number, Map<string, SyntaxNode>>();
 
+  recordIndexers(members: readonly SyntaxNode[]): void {
+    for (const indexer of conditionalMembers(members, 'indexer_declaration'))
+      this.conditionalIndexers.add(indexer.id);
+  }
+
   record(name: SyntaxNode, declaration: SyntaxNode, scope = owner(declaration)) {
     if (!scope) return;
     let names = this.names.get(scope.id);
@@ -640,9 +645,7 @@ export function synthesizeCsharpLocalDeclarations(root: SyntaxNode, filePath: st
     }
     if (node.type === 'identifier' && node.parent?.type === 'parenthesized_variable_designation')
       declarations.record(node, node);
-    if (node.type === 'declaration_list')
-      for (const indexer of conditionalMembers(node.namedChildren, 'indexer_declaration'))
-        declarations.conditionalIndexers.add(indexer.id);
+    if (node.type === 'declaration_list') declarations.recordIndexers(node.namedChildren);
     if (BINDING_NODES.has(node.type)) work.push(node);
   });
   const bindings = work.flatMap((node) => bindingsFor(node, declarations, filePath));

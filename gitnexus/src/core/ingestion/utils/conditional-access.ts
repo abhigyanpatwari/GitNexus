@@ -24,18 +24,13 @@ function isBinding(node: SyntaxNode): boolean {
   return node.type === MEMBER_BINDING || node.type === ELEMENT_BINDING;
 }
 
-/** What follows the `?` of an access. */
-function continuation(access: SyntaxNode): SyntaxNode | undefined {
-  return access.namedChildren.filter((child) => !child.isExtra).at(-1);
-}
-
 /** The part after the last `?`, which decides what kind of value an access yields:
  *  the call `.C()` for `a?.B()?.C()`. Any other node is returned as it is. */
 export function conditionalAccessResult(node: SyntaxNode): SyntaxNode {
   let result = node;
   while (isConditionalAccess(result)) {
-    const next = continuation(result);
-    if (next === undefined) break;
+    const next = result.lastNamedChild;
+    if (next === null) break;
     result = next;
   }
   return result;
@@ -64,7 +59,7 @@ function accessIndex(tree: SyntaxNode['tree']): AccessIndex {
   for (const access of tree.rootNode.descendantsOfType(CONDITIONAL_ACCESS)) {
     const condition = access.childForFieldName('condition');
     const chain: SyntaxNode[] = [];
-    let head: SyntaxNode | null = continuation(access) ?? null;
+    let head = access.lastNamedChild;
     for (; head !== null && !isBinding(head); head = head.firstChild) chain.push(head);
     if (condition === null || head === null) continue;
     index.receivers.set(head.id, condition);

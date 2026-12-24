@@ -75,21 +75,24 @@ function hiddenBranches(root: SyntaxNode): SyntaxNode[] {
     const list = parent?.type === FILE_NAMESPACE ? parent.parent : parent;
     if (list && ITEM_LISTS.has(list.type)) lists.set(list.id, list);
   }
+  return [...lists.values()].flatMap(closedGroups).sort((a, b) => a.startIndex - b.startIndex);
+}
+
+/** The `preproc_else` token of every group that opens and closes in one list. */
+function closedGroups(list: SyntaxNode): SyntaxNode[] {
   const tokens: SyntaxNode[] = [];
-  for (const list of lists.values()) {
-    let groups: (SyntaxNode | undefined)[] = [];
-    for (const node of list.namedChildren.flatMap(listItems)) {
-      // A group around the namespace header offers other headers, not items.
-      if (node.type === FILE_NAMESPACE) groups = [];
-      else if (node.type === 'preproc_if') groups.push(undefined);
-      else if (node.type === 'preproc_else' && groups.length) groups[groups.length - 1] = node;
-      else if (node.type === 'preproc_endif') {
-        const token = groups.pop();
-        if (token) tokens.push(token);
-      }
+  let groups: (SyntaxNode | undefined)[] = [];
+  for (const node of list.namedChildren.flatMap(listItems)) {
+    // A group around the namespace header offers other headers, not items.
+    if (node.type === FILE_NAMESPACE) groups = [];
+    else if (node.type === 'preproc_if') groups.push(undefined);
+    else if (node.type === 'preproc_else' && groups.length) groups[groups.length - 1] = node;
+    else if (node.type === 'preproc_endif') {
+      const token = groups.pop();
+      if (token) tokens.push(token);
     }
   }
-  return tokens.sort((a, b) => a.startIndex - b.startIndex);
+  return tokens;
 }
 
 /** A file-scoped namespace ends at its last declaration, so directives after that
