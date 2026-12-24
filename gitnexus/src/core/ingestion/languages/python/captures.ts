@@ -37,6 +37,7 @@ import {
   synthesizeConstructorFieldTypeBindings,
   synthesizeReceiverTypeBinding,
 } from './receiver-binding.js';
+import { synthesizeEntryReceiverResult, typeByContextManagerEntry } from './context-managers.js';
 import { pythonResourceLifetime } from './resource-lifetime.js';
 import { synthesizeDependsReferences } from './depends-references.js';
 import { computePythonArityMetadata } from './arity-metadata.js';
@@ -198,6 +199,7 @@ export function emitPythonScopeCaptures(
     if (Object.keys(grouped).length === 0) continue;
 
     narrowForTargetAnchor(grouped, nodeMap['@type-binding.alias']);
+    typeByContextManagerEntry(grouped, nodeMap['@_context-manager']);
 
     const bareRead = nodeMap['@reference.read.identifier'];
     if (bareRead !== undefined && isPythonTypeAnnotation(bareRead)) continue;
@@ -319,6 +321,8 @@ export function emitPythonScopeCaptures(
         }
         const synth = synthesizeReceiverTypeBinding(fnNode);
         if (synth !== null) out.push(synth);
+        const entryResult = synthesizeEntryReceiverResult(fnNode);
+        if (entryResult !== null) out.push(entryResult);
         out.push(...synthesizeConstructorFieldTypeBindings(fnNode));
         for (const depRef of synthesizeDependsReferences(fnNode)) {
           out.push(depRef);
@@ -418,12 +422,15 @@ export function emitPythonScopeCaptures(
             !dependsCalleeSites.has(`${value.range.startLine}:${value.range.startCol}`)
           );
         });
-  const lexicalCaptures = confineBranchRebindings(
-    applyPythonLexicalBindings(
-      references,
+  const lexicalCaptures = spanReusedWithTargets(
+    confineBranchRebindings(
+      applyPythonLexicalBindings(
+        references,
+        tree.rootNode,
+        filePath,
+        notebookSegments === undefined ? undefined : (range) => remapRange(range, notebookSegments),
+      ),
       tree.rootNode,
-      filePath,
-      notebookSegments === undefined ? undefined : (range) => remapRange(range, notebookSegments),
     ),
     tree.rootNode,
   );
@@ -519,12 +526,17 @@ function pythonSettledArms(boundTypes: ReadonlyMap<number, ReadonlySet<string>>)
   };
 }
 
-function pythonResume(match: CaptureMatch, out: CaptureMatch[]) {
-  // Each continuation carries only the binding, never the match's other facts.
+/** The match's type binding alone, without the other facts it carries. */
+function typeBindingOnly(match: CaptureMatch): CaptureMatch {
   const binding: Record<string, Capture> = {};
   for (const [key, capture] of Object.entries(match))
     if (key.startsWith('@type-binding.') || key.startsWith('@type.') || key.startsWith('@binding.'))
       binding[key] = capture;
+  return binding;
+}
+
+function pythonResume(match: CaptureMatch, out: CaptureMatch[]) {
+  const binding = typeBindingOnly(match);
   /** The binding again from the end of `from` to the end of `until`. */
   return (from: SyntaxNode, typed: boolean, until: SyntaxNode | undefined): void => {
     out.push({
@@ -677,6 +689,53 @@ function confineBranchRebindings(
     pythonBranchContinuations(splits, declaration, settles, resume, awaited);
   }
   return out;
+}
+
+/**
+ * Let each binding of a reused `with` target own the name from its own end on.
+ * A scope keeps one type per name, so without these spans `with A() as s: ...`
+ * followed by `with B() as s: ...` types only the calls after the last one. The
+ * scope's own type stays, for a nested function that reads the name later.
+ */
+function spanReusedWithTargets(
+  matches: readonly CaptureMatch[],
+  root: SyntaxNode,
+): readonly CaptureMatch[] {
+  const bindingsByName = new Map<string, CaptureMatch[]>();
+  for (const match of matches) {
+    const name = match['@type-binding.name']?.text;
+    const scope = match['@binding.scope']?.text;
+    if (name === undefined || scope === undefined) continue;
+    const key = `${scope}\n${name}`;
+    const bindings = bindingsByName.get(key);
+    if (bindings === undefined) bindingsByName.set(key, [match]);
+    else bindings.push(match);
+  }
+  const extent = nodeToCapture('@type-binding.extent', root);
+  const spans = [...bindingsByName.values()]
+    .filter(isReusedWithTarget)
+    .flat()
+    .map((match) => ({ ...typeBindingOnly(match), '@type-binding.extent': extent }));
+  return spans.length === 0 ? matches : [...matches, ...spans];
+}
+
+/** A declared type outranks every write, and a parameter's rebindings already
+ * have their spans (`confineBranchRebindings`). */
+function isReusedWithTarget(bindings: readonly CaptureMatch[]): boolean {
+  return (
+    bindings.length > 1 &&
+    bindings.some((match) => match['@_context-manager'] !== undefined) &&
+    bindings.every(isUnconfinedInferredBinding)
+  );
+}
+
+function isUnconfinedInferredBinding(match: CaptureMatch): boolean {
+  return (
+    (match['@type-binding.constructor'] ?? match['@type-binding.alias']) !== undefined &&
+    match['@type-binding.extent'] === undefined &&
+    match['@type-binding.resume'] === undefined &&
+    NON_LOCAL_BINDING_TAGS.every((tag) => match[tag] === undefined)
+  );
 }
 
 /** The names a written type reads (`models.User`, `list[User]`, `"User"`). */

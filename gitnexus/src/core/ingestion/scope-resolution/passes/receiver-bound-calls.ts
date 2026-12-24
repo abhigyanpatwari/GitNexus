@@ -432,6 +432,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'hoistedTypeBindingsRequireOwner'
   | 'stripReceiverCastExpressions'
   | 'castsAreTypeAssertions'
+  | 'bindsImplicitCallResult'
   | 'constructionSyntax'
   | 'isTypeApplicationCall'
   | 'stripTypePreservingDecoration'
@@ -3504,7 +3505,11 @@ function emitReceiverBoundCallsInPass(
       // Also handles compound member-call rawNames (`city → addr.get_city()`)
       // where the rawName includes both `.` and `()` — Ruby's
       // member-call-return captures produce this shape.
-      if (typeRef !== undefined && chainHead !== undefined && bindingNamespaceFiles === undefined) {
+      if (
+        typeRef !== undefined &&
+        chainHead !== undefined &&
+        (bindingNamespaceFiles === undefined || provider.bindsImplicitCallResult?.(typeRef))
+      ) {
         sourceBindingGrounded = true;
         // A constructor-inferred binding records the callee of an actual call.
         // Looking up that spelling as a field first can bind an inherited method's

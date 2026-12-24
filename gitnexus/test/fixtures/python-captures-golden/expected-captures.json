@@ -768,8 +768,8 @@
     "digest": "0ed915281c00a7e77703cb8b858df72dd4d50bb395217149a7f5211de62840b9"
   },
   "python-parameter-shadowing/app.py": {
-    "captureGroups": 1265,
-    "digest": "1b44abe6e579239fa2a6cd74db43caec7722dcf3296ccf988724cd24de264ebb"
+    "captureGroups": 1267,
+    "digest": "19cc1d908cbe7bbc7a0d1283a197b1a786b6bec46b9e5cbd4f597f408c7dd233"
   },
   "python-parent-resolution/models/__init__.py": {
     "captureGroups": 1,

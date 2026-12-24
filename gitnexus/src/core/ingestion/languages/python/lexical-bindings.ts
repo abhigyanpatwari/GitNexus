@@ -14,6 +14,7 @@ import { splitImportStatement } from './import-decomposer.js';
 import { interpretPythonImport, interpretPythonTypeBinding, PY_NAME } from './interpret.js';
 import { reconcilePythonImportClaims, type PythonImportClaim } from './import-claims.js';
 import { pythonAnnotationNames, pythonSelfReturnClassName } from './receiver-binding.js';
+import { pythonGeneratorManager, type PythonStandardExport } from './context-managers.js';
 import { guardedCapture } from './branch-flow.js';
 import { parameterBranchArms } from './branch-arms.js';
 
@@ -23,7 +24,11 @@ const COMPREHENSIONS = new Set([
   'dictionary_comprehension',
   'generator_expression',
 ]);
-const TYPING_MODULES = new Set(['typing', 'typing_extensions']);
+/** PEP 673 `Self`. */
+const TYPING_SELF: PythonStandardExport = {
+  modules: new Set(['typing', 'typing_extensions']),
+  name: 'Self',
+};
 const CONDITIONAL = new Set([
   'if_statement',
   'for_statement',
@@ -646,18 +651,24 @@ export function applyPythonLexicalBindings(
     }
     return false;
   };
-  /** Is `written` (`Self`, `typing.Self`, quoted or not) typing's PEP 673 `Self`
-   *  as seen from `from`? The nearest environment that binds its first name
-   *  must bind it only by imports (every claim is one) of typing's `Self`, or
-   *  of typing itself. `try: from typing import Self` / `except ImportError:
-   *  from typing_extensions import Self` qualifies. An eager annotation is
-   *  evaluated at the `def` (`at`) and sees only the bindings made before it;
-   *  a deferred one (no `at`) sees every binding, as of module end. Module and
-   *  class bodies look a name up as they run, so one they bind only after the
-   *  `def` is read from further out. A function fixes its local names when it
-   *  is compiled: a name it binds anywhere is unbound at the `def` until bound
-   *  (NameError), and the enclosing binding is never read. */
-  const namesTypingSelf = (from: Environment, written: string, at?: Range): boolean => {
+  /** Does `written` (`Self`, `typing.Self`, quoted or not) name the `standard`
+   *  export as seen from `from`? The nearest environment that binds its first
+   *  name must bind it only by imports (every claim is one) of that export, or
+   *  of its module. `try: from typing import Self` / `except ImportError:
+   *  from typing_extensions import Self` qualifies. A decorator or an eager
+   *  annotation is evaluated at the `def` (`at`) and sees only the bindings
+   *  made before it; a deferred annotation (no `at`) sees every binding, as of
+   *  module end. Module and class bodies look a name up as they run, so one
+   *  they bind only after the `def` is read from further out. A function fixes
+   *  its local names when it is compiled: a name it binds anywhere is unbound
+   *  at the `def` until bound (NameError), and the enclosing binding is never
+   *  read. */
+  const namesStandardExport = (
+    from: Environment,
+    written: string,
+    standard: PythonStandardExport,
+    at?: Range,
+  ): boolean => {
     const [head = '', member] = pythonAnnotationNames(written);
     const visible = (claim: NameClaim) => at === undefined || availableAt(claim, at);
     for (let env: Environment | undefined = from; env; env = env.parent) {
@@ -672,16 +683,20 @@ export function applyPythonLexicalBindings(
         imports.every(({ identity }) => {
           const [kind, target, imported] = JSON.parse(identity) as string[];
           return (
-            TYPING_MODULES.has(target ?? '') &&
+            standard.modules.has(target ?? '') &&
             (member === undefined
-              ? kind !== 'namespace' && imported === 'Self'
-              : kind === 'namespace' && member === 'Self')
+              ? kind !== 'namespace' && imported === standard.name
+              : kind === 'namespace' && member === standard.name)
           );
         })
       );
     }
     return false;
   };
+  const generatorManagerDefinedIn = (env: Environment, fnNode: SyntaxNode) =>
+    pythonGeneratorManager(fnNode, (decorator, standard) =>
+      namesStandardExport(env, decorator, standard, mapRange(range(fnNode))),
+    );
   const policyFor = (env: Environment) => ({
     allowImplicitReceiver: false,
     callerScopeIsAuthoritative: true,
@@ -916,7 +931,7 @@ export function applyPythonLexicalBindings(
         const selfClass =
           spelledSelf !== null &&
           env.parent !== undefined &&
-          namesTypingSelf(env.parent, selfWritten, selfAt)
+          namesStandardExport(env.parent, selfWritten, TYPING_SELF, selfAt)
             ? spelledSelf
             : null;
         if (selfClass !== null) {
@@ -927,8 +942,21 @@ export function applyPythonLexicalBindings(
             '',
           );
         }
+        const generatorManager =
+          match['@type-binding.return'] && env.parent
+            ? generatorManagerDefinedIn(env.parent, node)
+            : undefined;
+        if (generatorManager) {
+          extra['@type-binding.type'] = syntheticCapture(
+            '@type-binding.type',
+            node,
+            generatorManager.managerType,
+          );
+        }
+        const receiverRelative =
+          selfClass !== null || match['@type-binding.receiver-relative'] !== undefined;
         const lookupEnv =
-          selfClass === null &&
+          !receiverRelative &&
           (match['@type-binding.parameter'] || match['@type-binding.return']) &&
           env.parent
             ? env.parent
@@ -949,7 +977,7 @@ export function applyPythonLexicalBindings(
         const written = match['@type-binding.type']?.text.trim() ?? '';
         const lookedUp =
           (match['@type-binding.parameter'] || match['@type-binding.return']) &&
-          interpretPythonTypeBinding(match)?.rawTypeName;
+          (generatorManager?.yielded ?? interpretPythonTypeBinding(match)?.rawTypeName);
         if (lookedUp && (futureAnnotations || isQuoted(written) || isQuoted(lookedUp))) {
           const unquoted = isQuoted(lookedUp) ? lookedUp.slice(1, -1) : lookedUp;
           const [head = ''] = unquoted.split(/[.[]/, 1);

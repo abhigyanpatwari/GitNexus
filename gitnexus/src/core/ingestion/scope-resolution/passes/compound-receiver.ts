@@ -147,6 +147,9 @@ interface ResolveCompoundReceiverOptions {
    * matches the returned class and reads the arguments off that spelling.
    */
   readonly recordReceiverType?: ReceiverTypeRecorder;
+  /** Receives the type of the whole expression when that type names no class
+   *  here. Only `elementTypeOf` can describe the members of such a type. */
+  readonly recordUnresolvedType?: (type: TypeRef) => void;
   /** Owners of declaration-anchored types under this provider's lookup hooks.
    *  A receiver pass may share this map while its scope bindings are immutable. */
   readonly declaredReceiverOwners?: WeakMap<TypeRef, SymbolDefinition | null>;
@@ -301,6 +304,7 @@ interface ResolveCompoundReceiverOptions {
 type TypeLookupOptions = Pick<
   ResolveCompoundReceiverOptions,
   | 'recordReceiverType'
+  | 'recordUnresolvedType'
   | 'onNameFallback'
   | 'qualifiedTypeSpellings'
   | 'qualifiedTypeLookupSpelling'
@@ -769,6 +773,7 @@ function classOfReturnType(
       def = resolveQualifiedClassSpelling(retType.declaredAtScope, retType.rawName, scopes, lookup);
     }
   }
+  if (def === undefined) options.recordUnresolvedType?.(retType);
   const record = options.recordReceiverType;
   if (def === undefined || record === undefined) return def;
   return noteReceiverType(record, erasedTypeApplication(retType) ?? retType.rawName, def);
@@ -2052,6 +2057,7 @@ export function resolveCompoundReceiverClass(
 
       const viaTb = classOfDeclaredType(tb, scopes, options, options.stripTypePreservingDecoration);
       if (viaTb !== undefined) return viaTb;
+      options.recordUnresolvedType?.(tb);
 
       // A written type that names no class is not a callable alias. Appending
       // () would turn an unresolved annotation into an invented invocation.
@@ -2212,15 +2218,25 @@ export function resolveCompoundReceiverClass(
     // type on that class scope (or the MRO).
     const objExpr = fnExpr.slice(0, lastDot);
     const methodName = fnExpr.slice(lastDot + 1);
+    let unresolvedObjectType: TypeRef | undefined;
     const objClass = resolveCompoundReceiverClass(
       objExpr,
       inScope,
       scopes,
       index,
-      options,
+      {
+        ...options,
+        recordUnresolvedType: (type) => {
+          unresolvedObjectType ??= type;
+        },
+      },
       depth + 1,
     );
     if (objClass === undefined) {
+      const accessed =
+        unresolvedObjectType &&
+        classOfAccessedElement(unresolvedObjectType, methodName, scopes, options);
+      if (accessed !== undefined) return accessed ?? undefined;
       // A verified namespace-qualified bare constructor is syntactically
       // indistinguishable from an untyped member call here. Only the namespace
       // map makes the constructor interpretation safe.
@@ -2330,6 +2346,8 @@ export function resolveCompoundReceiverClass(
   // (method return-type). We accept both on each hop because class
   // scopes store both method return types and field types under
   // `typeBindings` keyed by the member name.
+  // The walk types each segment in turn, and none of them is the whole chain.
+  if (options.recordUnresolvedType) options = { ...options, recordUnresolvedType: undefined };
   const parts = splitChainAtTopLevel(workingText);
   const receiverChain =
     depth === 0
@@ -2377,21 +2395,8 @@ export function resolveCompoundReceiverClass(
       }
       prefixType = cur;
     }
-    if (prefixType !== undefined) {
-      // `rawName`, not `declaredSpelling`, and deliberately: the accessor route
-      // only fires on a multi-arg container (`Dictionary<K,V>`), which every
-      // provider's capture-time normalization leaves ALONE — so the two are the
-      // same string here, and reading the spelling would change nothing except
-      // to widen an unmeasured surface.
-      const elemName = options.elementTypeOf(prefixType.rawName, { kind: 'accessor', name: last });
-      if (elemName !== undefined) {
-        return findClassBindingInScope(prefixType.declaredAtScope, elemName, scopes, undefined, {
-          onNameFallback: options.onNameFallback,
-          position: prefixType.lookupPosition,
-          purpose: prefixType.lookupPurpose ?? 'type',
-        });
-      }
-    }
+    const accessed = prefixType && classOfAccessedElement(prefixType, last, scopes, options);
+    if (accessed !== undefined) return accessed ?? undefined;
   }
 
   const head = parts[0];
@@ -2574,6 +2579,34 @@ export function resolveCompoundReceiverClass(
     currentIsClassConstant = false;
   }
   return currentClass;
+}
+
+/**
+ * The class a member of a container type yields, by the provider's accessor
+ * route. `null` when the provider names an element that is no class here, and
+ * `undefined` when the member is no accessor of that type.
+ *
+ * `rawName`, not `declaredSpelling`, and deliberately: the accessor route only
+ * fires on a type application every provider's capture-time normalization
+ * leaves ALONE (`Dictionary<K,V>`), so the two are the same string here, and
+ * reading the spelling would change nothing except to widen an unmeasured
+ * surface.
+ */
+function classOfAccessedElement(
+  container: TypeRef,
+  member: string,
+  scopes: ScopeResolutionIndexes,
+  options: ResolveCompoundReceiverOptions,
+): SymbolDefinition | null | undefined {
+  const element = options.elementTypeOf?.(container.rawName, { kind: 'accessor', name: member });
+  if (element === undefined) return undefined;
+  return (
+    findClassBindingInScope(container.declaredAtScope, element, scopes, undefined, {
+      onNameFallback: options.onNameFallback,
+      position: container.lookupPosition,
+      purpose: container.lookupPurpose ?? 'type',
+    }) ?? null
+  );
 }
 
 /**
