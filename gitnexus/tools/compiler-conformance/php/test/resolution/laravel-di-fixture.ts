@@ -1,4 +1,4 @@
-/** Minimal Laravel DI layout shared by blackbox, warm-cache, and incremental gates. */
+/** Minimal Laravel DI layout shared by the warm-cache and incremental gates. */
 export const laravelDiCoreFiles: Record<string, string> = {
   artisan: '',
   'composer.json': JSON.stringify({ require: { 'laravel/framework': '^11.0' } }),

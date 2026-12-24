@@ -307,10 +307,19 @@ function abstractFqnFromContainerCall(call: SyntaxNode, context: PhpNameContext)
   return resolveType(abstractRaw, context);
 }
 
+function concreteImplementationRaw(
+  concreteNode: SyntaxNode,
+  kind: LaravelContainerMethod,
+): string | null {
+  if (kind === 'instance') return classFromCreation(concreteNode);
+  if (concreteNode.type === 'class_constant_access_expression') {
+    return classConstantReferenceText(concreteNode);
+  }
+  return null;
+}
+
 function isOpaqueConcrete(concreteNode: SyntaxNode, kind: LaravelContainerMethod): boolean {
-  if (kind === 'instance') return classFromCreation(concreteNode) === null;
-  if (concreteNode.type === 'class_constant_access_expression') return false;
-  return true;
+  return concreteImplementationRaw(concreteNode, kind) === null;
 }
 
 function bindingFromCall(
@@ -330,14 +339,9 @@ function bindingFromCall(
   if (abstractFqn === null) return null;
 
   const concreteNode = secondArgExpression(args);
-  if (!concreteNode || isOpaqueConcrete(concreteNode, kind)) return null;
+  if (!concreteNode) return null;
 
-  let implementationRaw: string | null = null;
-  if (kind === 'instance') {
-    implementationRaw = classFromCreation(concreteNode);
-  } else {
-    implementationRaw = classConstantReferenceText(concreteNode);
-  }
+  const implementationRaw = concreteImplementationRaw(concreteNode, kind);
   if (implementationRaw === null) return null;
   const implementationFqn = resolveType(implementationRaw, context);
   if (implementationFqn === null) return null;
@@ -372,11 +376,12 @@ function collectRegisterBindings(
           (concreteNode === null ||
             isOpaqueConcrete(concreteNode, kind) ||
             isUnderConditional(node));
-        if (opaque) uncertainAbstracts.add(abstractKey);
-        else if (isDirectRegisterStatement(node)) {
-          const binding = bindingFromCall(node, context, filePath);
-          if (binding) bindings.push(binding);
-        }
+        const binding =
+          !opaque && isDirectRegisterStatement(node)
+            ? bindingFromCall(node, context, filePath)
+            : null;
+        if (opaque || binding === null) uncertainAbstracts.add(abstractKey);
+        else bindings.push(binding);
       }
     }
     for (const child of node.namedChildren) stack.push(child);

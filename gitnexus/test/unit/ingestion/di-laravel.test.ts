@@ -388,7 +388,7 @@ class AppServiceProvider extends ServiceProvider {
   public function register(): void {
     $this->app->BIND(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
     $this->app->Singleton(\\App\\Contracts\\Clock::class, \\App\\Services\\SystemClock::class);
-    $this->INSTANCE(\\App\\Contracts\\Config::class, new \\App\\Services\\InlineConfig());
+    $this->app->INSTANCE(\\App\\Contracts\\Config::class, new \\App\\Services\\InlineConfig());
     $this->APP->bind(\\App\\Contracts\\Ignored::class, \\App\\Services\\IgnoredImpl::class);
   }
 }`;
@@ -406,6 +406,25 @@ class AppServiceProvider extends ServiceProvider {
       ]),
     );
     expect(bindings).toHaveLength(3);
+  });
+
+  it('treats non-::class class constant access concrete bindings as opaque and poisons competing bindings', () => {
+    const source = `<?php namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class AppServiceProvider extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::SERVICE_CLASS);
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);
+  }
+}`;
+    const res = extractLaravelBindingsFromSource(
+      source,
+      'app/Providers/AppServiceProvider.php',
+      parse,
+      'App.Providers.AppServiceProvider',
+    );
+    expect(res.bindings).toEqual([]);
+    expect(res.uncertainAbstracts.has('app.contracts.logger')).toBe(true);
   });
 });
 
