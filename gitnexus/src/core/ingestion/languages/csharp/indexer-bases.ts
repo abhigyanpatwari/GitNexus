@@ -52,14 +52,16 @@ function recordGenericParameters(facts: IndexerFacts, formals?: SyntaxNode): voi
     });
 }
 
-/** A preprocessor symbol is a build input. An indexer or conversion in a
- * conditional branch can be present in the compiler's active declaration. */
-function containsMember(node: SyntaxNode, kind: string): boolean {
-  return (
-    node.type === kind ||
-    (node.type.startsWith('preproc_') &&
-      node.namedChildren.some((child) => containsMember(child, kind)))
-  );
+/** The `kind` members between `#if` and `#endif`. A preprocessor symbol is a build
+ * input, so the compiler's active declaration may lack them. The grammar lists
+ * directives beside the members they enclose. */
+export function conditionalMembers(members: readonly SyntaxNode[], kind: string): SyntaxNode[] {
+  let depth = 0;
+  return members.filter((member) => {
+    if (member.type === 'preproc_if') depth++;
+    else if (member.type === 'preproc_endif') depth--;
+    return depth > 0 && member.type === kind;
+  });
 }
 
 export function recordIndexerBase(
@@ -95,12 +97,7 @@ export function recordIndexerBase(
       facts.indexerBases[key] = undefined;
   }
   const members = owner.childForFieldName('body')?.namedChildren;
-  if (
-    members?.some(
-      (member) =>
-        member.type.startsWith('preproc_') && containsMember(member, 'indexer_declaration'),
-    )
-  )
+  if (members && conditionalMembers(members, 'indexer_declaration').length)
     facts.indexerBases[key] = null;
   recordConversions(facts, key, members);
   if (facts.indexerBases[key] === '' && members) {
@@ -178,16 +175,15 @@ export function csharpRootSliceResult(scope: Scope, tree: ScopeTree): string | u
 function recordConversions(
   facts: IndexerFacts,
   owner: string,
-  members: readonly SyntaxNode[] | undefined,
+  members: readonly SyntaxNode[] = [],
 ): void {
-  const relevant = members?.filter((node) =>
-    containsMember(node, 'conversion_operator_declaration'),
-  );
-  if (!relevant?.length) return;
+  const kind = 'conversion_operator_declaration';
+  const conversions = members.filter((node) => node.type === kind);
+  if (!conversions.length) return;
   facts.conversionOwners[owner] = true;
+  if (conditionalMembers(members, kind).length) return;
   const results: string[] = [];
-  for (const node of relevant) {
-    if (node.type !== 'conversion_operator_declaration') return;
+  for (const node of conversions) {
     if (!node.children.some((child) => child.type === 'implicit')) continue;
     const target = node.childForFieldName('type')?.text;
     if (!target || !isCsharpReservedTypeKeyword(target)) return;
