@@ -62,6 +62,79 @@ it.each([
   expect(entries).toContain('<T: Base>');
 });
 
+describe('null-conditional access', () => {
+  const captures = (body: string) =>
+    emitCsharpScopeCaptures(`class C { void M(A a) { ${body} } }`, 'C.cs');
+
+  it.each([
+    ['a?.B();', { B: 'a' }],
+    ['a?.B<int>();', { B: 'a' }],
+    ['a?.B().C();', { B: 'a', C: 'a?.B()' }],
+    ['a?.B()?.C();', { B: 'a', C: 'a?.B()' }],
+    ['a?.B()?.C().D();', { B: 'a', C: 'a?.B()', D: 'a?.B()?.C()' }],
+    ['a?.F.B();', { B: 'a?.F' }],
+    ['a?[0].B();', { B: 'a?[0]' }],
+    ['x.Y(z)?.B();', { Y: 'x', B: 'x.Y(z)' }],
+    ['var x = a?.F ?? b?.B();', { B: 'b' }],
+    ['a?.B(b?.C().D());', { B: 'a', C: 'b', D: 'b?.C()' }],
+  ])('reads every call receiver as written in %s', (body, expected) => {
+    const calls = captures(body).filter((match) => match['@reference.call.member']);
+    const receivers = calls.map((match) => [
+      match['@reference.name']?.text,
+      match['@reference.receiver']?.text,
+    ]);
+    expect(Object.fromEntries(receivers)).toEqual(expected);
+    expect(receivers).toHaveLength(Object.keys(expected).length);
+  });
+
+  // Climbing to the `?` from every link is cubic: 31 s for half this length, so the
+  // test would time out. One index for each tree reads 400 links in 0.2 s.
+  it('reads the receivers of a long chain without a climb from every link', () => {
+    const receivers = captures(`a?.B()${'.B()'.repeat(800)};`)
+      .filter((match) => match['@reference.call.member'])
+      .map((match) => match['@reference.receiver']?.text.length);
+    const expected = Array.from({ length: 800 }, (_, link) => 'a?.B()'.length + 4 * link);
+    expect(receivers.sort((a = 0, b = 0) => a - b)).toEqual(['a'.length, ...expected]);
+  });
+
+  it.each([
+    'var u = a?.F.Get();',
+    'var u = await a?.F.Get();',
+    'var u = a?.F()?.G.Get();',
+    'var u = a?.F()?.G()?.H.Get();',
+  ])('types a local from the last member call in %s', (body) => {
+    const aliases = captures(body).filter((match) => match['@type-binding.alias']);
+    expect(aliases.map((match) => match['@type-binding.type']?.text)).toEqual(['Get']);
+  });
+});
+
+it('types an indexer only outside conditional code', () => {
+  const source = `#if OUTER
+class C {
+  public int this[int i] => i;
+#if NET
+#if X64
+  public long this[long i] => i;
+#endif
+  public string this[string s] => s;
+#endif
+  public char this[char c] => c;
+}
+#endif`;
+  const types = emitCsharpScopeCaptures(source, 'Indexers.cs')
+    .filter((match) => match['@declaration.parameter-types'])
+    .map((match) => [
+      match['@declaration.parameter-types']?.text,
+      match['@declaration.field-type']?.text,
+    ]);
+  expect(types).toEqual([
+    ['["int"]', 'int'],
+    ['["long"]', undefined],
+    ['["string"]', undefined],
+    ['["char"]', 'char'],
+  ]);
+});
+
 function ctorRefs(src: string) {
   return emitCsharpScopeCaptures(src, 'C.cs')
     .filter((m) => m['@reference.call.constructor'] !== undefined)
