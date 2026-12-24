@@ -245,7 +245,7 @@ async function providerExtendsServiceProviderInApp(
   let result = false;
 
   while (true) {
-    const key = normalizeBindingKey(currentFqn);
+    const key = `${currentFilePath}\0${normalizeBindingKey(currentFqn)}`;
     const cached = memo.get(key);
     if (cached !== undefined) {
       result = cached;

@@ -442,9 +442,12 @@ describe('Laravel constructor matches', () => {
         language: SupportedLanguages.PHP,
       },
     });
-    const node = graph.getNode(classId)!;
-    const provider = createPhpBindingProvider(node, '__proto__', 'bind')!;
+    const node = graph.getNode(classId);
+    expect(node).toBeDefined();
+    if (!node) return;
+    const provider = createPhpBindingProvider(node, '__proto__', 'bind');
     expect(provider).not.toBeNull();
+    if (!provider) return;
     expect(Object.prototype.hasOwnProperty.call(provider.preferenceByType, '__proto__')).toBe(true);
     expect(Object.getOwnPropertyDescriptor(provider.preferenceByType, '__proto__')?.value).toBe(
       'Laravel container bind __proto__',
@@ -458,7 +461,9 @@ describe('Laravel constructor matches', () => {
       declaredByNodeId: classId,
       preferenceByType: {},
     };
-    const merged = phpDiResolver.matchProvider(node)!;
+    const merged = phpDiResolver.matchProvider(node);
+    expect(merged).not.toBeNull();
+    if (!merged) return;
     expect(Object.prototype.hasOwnProperty.call(merged.preferenceByType, '__proto__')).toBe(true);
     expect(Object.getPrototypeOf(merged.preferenceByType)).toBe(Object.prototype);
   });
@@ -659,4 +664,154 @@ class SubBaseProvider extends ServiceProvider {}`,
       await fs.rm(repoPath, { recursive: true, force: true });
     }
   });
+
+  it.each([
+    ['DUP_GOOD_FIRST', ['good', 'bad'] as const],
+    ['DUP_BAD_FIRST', ['bad', 'good'] as const],
+  ])(
+    'keys provider inheritance memo by file path when duplicate provider FQNs exist (%s)',
+    async (_label, order) => {
+      const files = {
+        artisan: '',
+        'composer.json': JSON.stringify({ require: { 'laravel/framework': '^11.0' } }),
+        'bootstrap/providers.php': `<?php return [App\\Providers\\DupProvider::class];`,
+        'app/Providers/Good.php': `<?php
+namespace App\\Providers;
+use Illuminate\\Support\\ServiceProvider;
+class DupProvider extends ServiceProvider {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Audit::class);
+  }
+}`,
+        'app/Providers/Bad.php': `<?php
+namespace App\\Providers;
+class DupProvider extends \\stdClass {
+  public function register(): void {
+    $this->app->bind(\\App\\Contracts\\Clock::class, \\App\\Services\\SystemClock::class);
+  }
+}`,
+      };
+      const repoPath = await writeRepo(files);
+      try {
+        const graph = createKnowledgeGraph();
+        for (const kind of order) {
+          const filePath = kind === 'good' ? 'app/Providers/Good.php' : 'app/Providers/Bad.php';
+          graph.addNode({
+            id: generateId('Class', `${filePath}:DupProvider`),
+            label: 'Class',
+            properties: {
+              name: 'DupProvider',
+              qualifiedName: 'App\\Providers\\DupProvider',
+              filePath,
+              language: SupportedLanguages.PHP,
+            },
+          });
+        }
+        const auditId = generateId('Class', 'Audit');
+        const clockImplId = generateId('Class', 'SystemClock');
+        const reportId = generateId('Class', 'Report');
+        const reportCtorId = generateId('Method', 'Report.__construct');
+        const clockUserId = generateId('Class', 'ClockUser');
+        const clockCtorId = generateId('Method', 'ClockUser.__construct');
+        graph.addNode({
+          id: auditId,
+          label: 'Class',
+          properties: {
+            name: 'Audit',
+            qualifiedName: 'App\\Services\\Audit',
+            filePath: 'app/Services/Audit.php',
+            language: SupportedLanguages.PHP,
+          },
+        });
+        graph.addNode({
+          id: clockImplId,
+          label: 'Class',
+          properties: {
+            name: 'SystemClock',
+            qualifiedName: 'App\\Services\\SystemClock',
+            filePath: 'app/Services/SystemClock.php',
+            language: SupportedLanguages.PHP,
+          },
+        });
+        graph.addNode({
+          id: reportId,
+          label: 'Class',
+          properties: {
+            name: 'Report',
+            qualifiedName: 'App\\Report',
+            filePath: 'app/Report.php',
+            language: SupportedLanguages.PHP,
+          },
+        });
+        graph.addNode({
+          id: reportCtorId,
+          label: 'Method',
+          properties: {
+            name: '__construct',
+            filePath: 'app/Report.php',
+            language: SupportedLanguages.PHP,
+            symfonyParameterTypes: ['App.Contracts.Logger'],
+          },
+        });
+        graph.addRelationship({
+          id: generateId('HAS_METHOD', 'Report->ctor'),
+          sourceId: reportId,
+          targetId: reportCtorId,
+          type: 'HAS_METHOD',
+          confidence: 1,
+          reason: 'test',
+        });
+        graph.addNode({
+          id: clockUserId,
+          label: 'Class',
+          properties: {
+            name: 'ClockUser',
+            qualifiedName: 'App\\ClockUser',
+            filePath: 'app/ClockUser.php',
+            language: SupportedLanguages.PHP,
+          },
+        });
+        graph.addNode({
+          id: clockCtorId,
+          label: 'Method',
+          properties: {
+            name: '__construct',
+            filePath: 'app/ClockUser.php',
+            language: SupportedLanguages.PHP,
+            symfonyParameterTypes: ['App.Contracts.Clock'],
+          },
+        });
+        graph.addRelationship({
+          id: generateId('HAS_METHOD', 'ClockUser->ctor'),
+          sourceId: clockUserId,
+          targetId: clockCtorId,
+          type: 'HAS_METHOD',
+          confidence: 1,
+          reason: 'test',
+        });
+
+        const allPaths = [
+          ...Object.keys(files),
+          'app/Services/Audit.php',
+          'app/Services/SystemClock.php',
+          'app/Report.php',
+          'app/ClockUser.php',
+        ];
+        const out = await laravelConfigPhase.execute(ctxFor(graph, repoPath), runDeps(allPaths));
+        expect(out).toEqual({ bindingsFound: 1, bindingsApplied: 1 });
+        expect(graph.getNode(auditId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY]).toBeDefined();
+        expect(
+          graph.getNode(clockImplId)?.properties[LARAVEL_DI_PROVIDER_PROPERTY],
+        ).toBeUndefined();
+        expect(
+          graph.getNode(reportCtorId)?.properties[LARAVEL_DI_CONSTRUCTOR_ENABLED_PROPERTY],
+        ).toBe(true);
+        expect(
+          graph.getNode(clockCtorId)?.properties[LARAVEL_DI_CONSTRUCTOR_ENABLED_PROPERTY],
+        ).toBeUndefined();
+      } finally {
+        await fs.rm(repoPath, { recursive: true, force: true });
+      }
+    },
+  );
 });
