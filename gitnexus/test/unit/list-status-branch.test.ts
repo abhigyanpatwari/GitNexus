@@ -157,6 +157,246 @@ describe('list branch rendering (#2106)', () => {
   });
 });
 
+describe('list --json (#1533)', () => {
+  it('prints every registry row as one JSON line with list_repos field names', async () => {
+    vi.mocked(listRegisteredRepos).mockResolvedValue([
+      {
+        name: 'helix-db',
+        path: '/app/data/repos/HelixDB__helix-db',
+        storagePath: '/app/data/repos/HelixDB__helix-db/.gitnexus',
+        indexedAt: '2026-06-10T12:00:00.000Z',
+        lastCommit: 'b776c7b0',
+        remoteUrl: 'https://github.com/HelixDB/helix-db.git',
+        stats: { files: 4, nodes: 5, edges: 6 },
+        branch: 'main',
+        branches: [
+          {
+            branch: 'feature/x',
+            indexedAt: '2026-06-10T13:00:00.000Z',
+            lastCommit: 'bbbbbbb2',
+            stats: { files: 1, nodes: 1, edges: 1 },
+          },
+        ],
+        shareOptOut: true,
+      },
+      {
+        name: 'solo',
+        path: '/solo',
+        storagePath: '/solo/.gitnexus',
+        indexedAt: '2026-06-11T08:00:00.000Z',
+        lastCommit: 'ccccccc3',
+        branches: [],
+      },
+    ]);
+
+    await listCommand({ json: true });
+
+    expect(logSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(output())).toEqual({
+      schemaVersion: 1,
+      repositories: [
+        {
+          name: 'helix-db',
+          path: '/app/data/repos/HelixDB__helix-db',
+          storagePath: '/app/data/repos/HelixDB__helix-db/.gitnexus',
+          indexedAt: '2026-06-10T12:00:00.000Z',
+          lastCommit: 'b776c7b0',
+          remoteUrl: 'https://github.com/HelixDB/helix-db.git',
+          stats: { files: 4, nodes: 5, edges: 6 },
+          branch: 'main',
+          branches: [
+            { branch: 'feature/x', indexedAt: '2026-06-10T13:00:00.000Z', lastCommit: 'bbbbbbb2' },
+          ],
+        },
+        {
+          name: 'solo',
+          path: '/solo',
+          storagePath: '/solo/.gitnexus',
+          indexedAt: '2026-06-11T08:00:00.000Z',
+          lastCommit: 'ccccccc3',
+        },
+      ],
+    });
+  });
+
+  it('prints an empty list instead of the analyze hint when nothing is indexed', async () => {
+    vi.mocked(listRegisteredRepos).mockResolvedValue([]);
+
+    await listCommand({ json: true });
+
+    expect(logSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(output())).toEqual({ schemaVersion: 1, repositories: [] });
+  });
+
+  it('reports a registry it cannot read as an error, not as an empty list', async () => {
+    // The reader behind the listing swallows this failure and returns no row,
+    // which a script would take for every repository being gone.
+    const message = '/home/u/.gitnexus/registry.json is not valid JSON (registry is corrupt)';
+    vi.mocked(readRegistryStrict).mockRejectedValueOnce(new Error(message));
+    vi.mocked(listRegisteredRepos).mockResolvedValue([]);
+    const exitCode = process.exitCode;
+
+    try {
+      await listCommand({ json: true });
+
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(output())).toEqual({
+        schemaVersion: 1,
+        error: 'registry-unreadable',
+        message,
+      });
+      expect(process.exitCode).toBe(1);
+      expect(listRegisteredRepos).not.toHaveBeenCalled();
+    } finally {
+      process.exitCode = exitCode;
+      // A rejection the command did not consume would reach the next test.
+      vi.mocked(readRegistryStrict).mockReset();
+    }
+  });
+
+  it('validates the rows of the strict read and reads the registry once', async () => {
+    // A second, lenient read could come back empty if the file broke in between.
+    const rows = [
+      {
+        name: 'solo',
+        path: '/solo',
+        storagePath: '/solo/.gitnexus',
+        indexedAt: '2026-06-11T08:00:00.000Z',
+        lastCommit: 'ccccccc3',
+      },
+    ];
+    vi.mocked(readRegistryStrict).mockResolvedValueOnce(rows);
+    vi.mocked(listRegisteredRepos).mockResolvedValue(rows);
+
+    try {
+      await listCommand({ json: true });
+
+      expect(listRegisteredRepos).toHaveBeenCalledTimes(1);
+      expect(listRegisteredRepos).toHaveBeenCalledWith({ validate: true, entries: rows });
+    } finally {
+      vi.mocked(readRegistryStrict).mockReset();
+    }
+  });
+
+  it.each([
+    { label: 'an object', branches: { length: 1 } },
+    { label: 'a string', branches: 'main' },
+    { label: 'a list with no branch row', branches: [null, 'main', { indexedAt: 'x' }] },
+  ])('leaves out `branches` when the registry holds $label there', async ({ branches }) => {
+    // The registry reader checks what identifies a repository, not this field.
+    vi.mocked(listRegisteredRepos).mockResolvedValue([
+      {
+        name: 'solo',
+        path: '/solo',
+        storagePath: '/solo/.gitnexus',
+        indexedAt: '2026-06-11T08:00:00.000Z',
+        lastCommit: 'ccccccc3',
+        branches,
+      } as unknown as Awaited<ReturnType<typeof listRegisteredRepos>>[number],
+    ]);
+
+    await listCommand({ json: true });
+
+    expect(JSON.parse(output()).repositories).toEqual([
+      {
+        name: 'solo',
+        path: '/solo',
+        storagePath: '/solo/.gitnexus',
+        indexedAt: '2026-06-11T08:00:00.000Z',
+        lastCommit: 'ccccccc3',
+      },
+    ]);
+  });
+
+  it('keeps the branch rows it can read next to one it cannot', async () => {
+    vi.mocked(listRegisteredRepos).mockResolvedValue([
+      {
+        name: 'solo',
+        path: '/solo',
+        storagePath: '/solo/.gitnexus',
+        indexedAt: '2026-06-11T08:00:00.000Z',
+        lastCommit: 'ccccccc3',
+        branches: [
+          null,
+          { branch: 'feature/x', indexedAt: '2026-06-10T13:00:00.000Z', lastCommit: 'bbbbbbb2' },
+        ],
+      } as unknown as Awaited<ReturnType<typeof listRegisteredRepos>>[number],
+    ]);
+
+    await listCommand({ json: true });
+
+    expect(JSON.parse(output()).repositories[0].branches).toEqual([
+      { branch: 'feature/x', indexedAt: '2026-06-10T13:00:00.000Z', lastCommit: 'bbbbbbb2' },
+    ]);
+  });
+
+  it('drops a branch row whose name, date or commit is not a string', async () => {
+    vi.mocked(listRegisteredRepos).mockResolvedValue([
+      {
+        name: 'solo',
+        path: '/solo',
+        storagePath: '/solo/.gitnexus',
+        indexedAt: '2026-06-11T08:00:00.000Z',
+        lastCommit: 'ccccccc3',
+        branches: [
+          { branch: 7, indexedAt: '2026-06-10T13:00:00.000Z', lastCommit: 'ddddddd4' },
+          { branch: 'main', indexedAt: 42, lastCommit: 'aaaaaaa1' },
+          { branch: 'dev', indexedAt: '2026-06-10T13:00:00.000Z', lastCommit: null },
+          { branch: 'feature/x', indexedAt: '2026-06-10T13:00:00.000Z', lastCommit: 'bbbbbbb2' },
+        ],
+      } as unknown as Awaited<ReturnType<typeof listRegisteredRepos>>[number],
+    ]);
+
+    await listCommand({ json: true });
+
+    expect(JSON.parse(output()).repositories[0].branches).toEqual([
+      { branch: 'feature/x', indexedAt: '2026-06-10T13:00:00.000Z', lastCommit: 'bbbbbbb2' },
+    ]);
+  });
+
+  it('prints a field only under the type the contract gives it', async () => {
+    // The registry reader checks `name`, `path` and `storagePath`; the rest
+    // reaches the command as the file has it.
+    vi.mocked(listRegisteredRepos).mockResolvedValue([
+      {
+        name: 'solo',
+        path: '/solo',
+        storagePath: '/solo/.gitnexus',
+        indexedAt: 42,
+        lastCommit: null,
+        remoteUrl: 7,
+        branch: {},
+        stats: { files: 4, nodes: '5', edges: 6, communities: Infinity, processes: NaN },
+      },
+      { name: 'duo', path: '/duo', storagePath: '/duo/.gitnexus', stats: 'none' },
+    ] as unknown as Awaited<ReturnType<typeof listRegisteredRepos>>);
+
+    await listCommand({ json: true });
+
+    expect(JSON.parse(output()).repositories).toEqual([
+      {
+        name: 'solo',
+        path: '/solo',
+        storagePath: '/solo/.gitnexus',
+        stats: { files: 4, edges: 6 },
+      },
+      { name: 'duo', path: '/duo', storagePath: '/duo/.gitnexus' },
+    ]);
+  });
+
+  it('leaves the plain listing on the reader it had', async () => {
+    vi.mocked(listRegisteredRepos).mockResolvedValue([]);
+    const exitCode = process.exitCode;
+
+    await listCommand();
+
+    expect(readRegistryStrict).not.toHaveBeenCalled();
+    expect(listRegisteredRepos).toHaveBeenCalledWith({ validate: true });
+    expect(output()).toContain('No indexed repositories found.');
+    expect(process.exitCode).toBe(exitCode);
+  });
+});
+
 describe('status branch rendering (#2106)', () => {
   const baseRepo = {
     repoPath: '/repo',
