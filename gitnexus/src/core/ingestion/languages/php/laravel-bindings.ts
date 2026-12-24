@@ -161,7 +161,7 @@ function classDeclarationFqn(decl: SyntaxNode, scopedImports: ScopedPhpImports):
 
 const CONDITIONAL_ANCESTORS = new Set([
   'if_statement',
-  'elseif_clause',
+  'else_if_clause',
   'else_clause',
   'switch_statement',
   'case_statement',
@@ -211,10 +211,17 @@ function isUnderConditional(call: SyntaxNode): boolean {
   let current: SyntaxNode | null = call.parent;
   while (current !== null) {
     if (CONDITIONAL_ANCESTORS.has(current.type)) return true;
-    if (current.type === 'binary_expression') {
+    if (
+      current.type === 'binary_expression' ||
+      current.type === 'augmented_assignment_expression'
+    ) {
       const op = current.childForFieldName('operator')?.text.toLowerCase();
       const right = current.childForFieldName('right');
-      if (op && SHORT_CIRCUIT_OPERATORS.has(op) && right && child.id === right.id) {
+      const shortCircuits =
+        current.type === 'binary_expression'
+          ? op !== undefined && SHORT_CIRCUIT_OPERATORS.has(op)
+          : op === '??=';
+      if (shortCircuits && right && child.id === right.id) {
         return true;
       }
     }

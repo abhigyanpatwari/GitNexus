@@ -294,6 +294,10 @@ namespace Config\\Two {
         'short-circuit',
         '$cond && $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);',
       ],
+      [
+        'null-coalesce-assign',
+        '$cached ??= $this->app->bind(\\App\\Contracts\\Logger::class, \\App\\Services\\Debug::class);',
+      ],
     ];
     for (const [, stmt] of loopCases) {
       const source = `<?php namespace App\\Providers;
