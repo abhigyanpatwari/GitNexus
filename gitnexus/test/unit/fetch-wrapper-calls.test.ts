@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest';
 import Parser from 'tree-sitter';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
-import { createFetchWrapperContext } from '../../src/core/ingestion/route-extractors/fetch-wrapper.js';
+import {
+  browserRequest,
+  browserRequestQuery,
+} from '../../src/core/ingestion/languages/typescript/browser-request.js';
+import { createFetchWrapperContext } from '../../src/core/ingestion/languages/typescript/fetch-wrapper.js';
 import { buildFetchWrapperIndex } from '../../src/core/ingestion/route-extractors/fetch-wrapper-index.js';
 import { normalizeFetchURL } from '../../src/core/ingestion/route-extractors/nextjs.js';
 
@@ -17,6 +21,12 @@ const grammars = [
   ['TypeScript', TypeScript.typescript, typescriptProvider],
   ['TSX', TypeScript.tsx, typescriptProvider],
 ] as const;
+
+// A request never sends its fragment, so `/first#one` reaches the route `/first`, at every index.
+it('drops the written fragment at every index when mapping wrapper URLs', () => {
+  const urls = ['/first#one', '/second#two', '/third?q=1#three'];
+  expect(urls.map(normalizeFetchURL)).toEqual(['/first', '/second', '/third']);
+});
 
 function harness(grammar: (typeof grammars)[number][1], provider: (typeof grammars)[number][2]) {
   const parser = new Parser();
@@ -44,6 +54,174 @@ function harness(grammar: (typeof grammars)[number][1], provider: (typeof gramma
 for (const [name, grammar, provider] of grammars) {
   describe(`${name} fetch wrapper calls`, () => {
     const { context, extract } = harness(grammar, provider);
+
+    it('skips comments before a browser URL without capturing a payload or protocol', () => {
+      const { root, context: http } = context(`
+        navigator.sendBeacon(/* target */ '/api/report', data);
+        window.navigator.sendBeacon?.(// URL
+          '/api/ping', data);
+        new WebSocket(/* host */ /* path */ 'wss://example.org/api/live');
+        new WebSocket(/* server */ \`\${proto}://\${location.host}/api/stream\`);
+        new WebSocket(\`wss://\${host}:\${port}/api/live\`);
+        new WebSocket(\`ws://localhost:\${port}/api/rooms/\${id}\`);
+        new WebSocket(\`wss://\${host}:8443/api/live\`);
+        new WebSocket(\`wss://\${host}:\${port}?next=/api/decoy\`);
+        new WebSocket(\`wss://\${host}:\${port}//api/decoy\`);
+        navigator.sendBeacon('\\x2fapi\\u002freport', data);
+        globalThis.navigator.sendBeacon("\\x2f", data);
+        navigator.sendBeacon('/api/\\x72eport', data);
+        new WebSocket('wss://example.org\\u002fapi\\x2flive');
+        new WebSocket(\`wss://\${host}\\x2fapi/rooms/\${id}\\u002fjoin\`);
+        navigator.sendBeacon(\`\\x2fapi/\${id}\\x2fsave\`, data);
+        navigator.sendBeacon('/api/\\044', '/api/decoy');
+        navigator.sendBeacon(/* target */ url, /* payload */ '/api/decoy');
+        new WebSocket(url, /* protocol */ '/api/decoy');
+        function masked(navigator) { navigator.sendBeacon('/api/shadow', data); }
+      `);
+      const query = new Parser.Query(grammar, browserRequestQuery);
+      const requests = query.matches(root).map(({ captures }) => {
+        const transport = captures.find((c) => c.name === 'route.transport')?.node;
+        if (!transport) throw new Error('Missing browser transport');
+        const argument = captures.find(
+          (c) => c.name === 'route.url' || c.name === 'route.template_url',
+        )?.node;
+        return browserRequest(transport, argument, http.bindings);
+      });
+      expect(requests).toEqual([
+        { fetchURL: '/api/report', httpMethod: 'POST' },
+        { fetchURL: '/api/ping', httpMethod: 'POST' },
+        { fetchURL: '/api/live', httpMethod: 'GET' },
+        { fetchURL: '`/api/stream`', httpMethod: 'GET' },
+        { fetchURL: '`/api/live`', httpMethod: 'GET' },
+        { fetchURL: '`/api/rooms/${id}`', httpMethod: 'GET' },
+        { fetchURL: '`/api/live`', httpMethod: 'GET' },
+        { fetchURL: '`wss://${host}:${port}?next=/api/decoy`', httpMethod: 'GET' },
+        { fetchURL: '`wss://${host}:${port}//api/decoy`', httpMethod: 'GET' },
+        { fetchURL: '/api/report', httpMethod: 'POST' },
+        { fetchURL: '/', httpMethod: 'POST' },
+        { fetchURL: '/api/report', httpMethod: 'POST' },
+        { fetchURL: '/api/live', httpMethod: 'GET' },
+        { fetchURL: '`/api/rooms/${id}/join`', httpMethod: 'GET' },
+        { fetchURL: '`/api/${id}/save`', httpMethod: 'POST' },
+        { fetchURL: '', httpMethod: 'POST' },
+        { fetchURL: '', httpMethod: 'POST' },
+        { fetchURL: '', httpMethod: 'GET' },
+        undefined,
+      ]);
+    });
+
+    it('decodes platform and property identifiers and static template escapes', () => {
+      const source = 'w\\u0078.re\\u0071uest({ url: `\\x2Fapi`, method: `P\\x55T` });';
+      expect(extract(source)).toMatchObject([
+        { optionsCall: 'platform', fetchURL: '/api', httpMethod: 'PUT' },
+      ]);
+      expect(extract('function f(wx) {' + source + '}')).toMatchObject([
+        { optionsCall: 'wrapper' },
+      ]);
+    });
+
+    it('tracks function properties with the same zero-based owner rows as graph spans', () => {
+      const { context: app } = context(
+        `App({
+        refresh: function () { wx.login({ success() { wx.request({ url: '/get' }); } }); },
+        retry: () => wx.request({ url: '/retry' })
+      });`,
+        'app.js',
+        3,
+      );
+      expect(app.miniProgram()?.appMethods).toEqual([
+        { name: 'refresh', line: 4 },
+        { name: 'retry', line: 5 },
+      ]);
+      expect(app.calls().map(({ ownerLine }) => ownerLine)).toEqual([4, 5]);
+    });
+
+    it('recognizes escaped Mini Program globals without a literal App in the source', () => {
+      const { context: app } = context(
+        String.raw`\u0041pp({ refresh() {} });
+get\u{41}pp().refresh();`,
+        'app.js',
+      );
+      expect(app.miniProgram()).toEqual({
+        appMethods: [{ name: 'refresh', line: 0 }],
+        calls: [{ name: 'refresh', line: 1, column: 0 }],
+      });
+    });
+
+    it('leaves ordinary method calls out of Mini Program facts', () => {
+      const { context: page } = context('session().refresh();');
+      expect(page.miniProgram()).toBeUndefined();
+    });
+
+    it('decodes the literal parts of interpolated URLs while preserving substitutions', () => {
+      const source = 'wx.request({url: `\\x2Fapi/${id}\\x2Fdetail`})';
+      expect(extract(source)).toMatchObject([{ fetchURL: '/api/${id}/detail' }]);
+    });
+
+    it('uses the effective URL and verb when later option keys contain escapes', () => {
+      const source = String.raw`wx.request({url:'/old', u\u0072l:'/new', method:'GET', 'meth\x6fd':'POST'})`;
+      expect(extract(source)).toMatchObject([{ fetchURL: '/new', httpMethod: 'POST' }]);
+    });
+
+    it.each([
+      ["{...options, url: options.url, method: 'patch'}", 'PATCH'],
+      ["{url: options.url, method: ''}", ''],
+      ["{method: 'PATCH', ...options, url: options.url}", undefined],
+      ['{url: options.url, method: options.method}', undefined],
+      [String.raw`{url: options.u\u0072l, method: options.m\u0065thod}`, undefined],
+    ])('tracks the last proven verb in %s', (body, method) => {
+      const { root, context: ctx } = context(`function send(options) { wx.request(${body}); }`);
+      const facts = ctx.facts(root.namedChildren[0]);
+      expect(facts?.forwardsOptions).toBe(true);
+      expect(facts?.optionsMethod).toBe(method);
+    });
+
+    it('does not choose one verb for conflicting wrapper sinks', () => {
+      const { root, context: ctx } = context(`function send(options) {
+        wx.request(options);
+        wx.request({url: options.url, method: 'POST'});
+      }`);
+      expect(ctx.facts(root.namedChildren[0])?.forwardsOptions).not.toBe(true);
+    });
+
+    it('decodes escaped request literals and resolves shorthand options by binding', () => {
+      const source = String.raw`
+        const url = '/item\x73';
+        const method = 'P\u004fST';
+        wx.request({ url, method });
+        wx.request({ url: '/second', method: 'P\x55T' });
+      `;
+      expect(extract(source)).toMatchObject([
+        { fetchURL: '/items', httpMethod: 'POST' },
+        { fetchURL: '/second', httpMethod: 'PUT' },
+      ]);
+    });
+
+    it('retains the last method of an App literal and respects later value overrides', () => {
+      const { context: app } = context(
+        `App({
+        refresh() {},
+        reset() {},
+        refresh() {},
+        reset: false
+      })`,
+        'app.js',
+      );
+      expect(app.miniProgram()?.appMethods).toEqual([{ name: 'refresh', line: 3 }]);
+    });
+
+    it.each([
+      'options.url = "/other"',
+      'options["method"] = "POST"',
+      'delete options.url',
+      'Object.assign(options, {url:"/other"})',
+      'const alias = options; alias.url = "/other"',
+    ])('refuses to forward mutated options through %s', (write) => {
+      const { root, context: ctx } = context(
+        `function send(options) { ${write}; wx.request(options); }`,
+      );
+      expect(ctx.facts(root.namedChildren[0])?.forwardsOptions).not.toBe(true);
+    });
 
     it.each([
       {
@@ -490,6 +668,69 @@ for (const [name, grammar, provider] of grammars.slice(1)) {
         const load: typeof doRequest<string> = makeLoader<string>('/api/things');
       `).map((call) => call.functionName),
       ).toEqual(['makeLoader']);
+    });
+
+    it('unwraps void fn<T>(...) calls and normalizes query strings to routes', () => {
+      const calls = extract(`
+        void readJson<{ ok?: boolean }>('/api/stories?from=0&n=60', '/api/stories');
+        void readJson<{ ok?: boolean }>(\`/api/for?t=\${x}\`, '/api/for');
+      `);
+      expect(calls.map((call) => [call.functionName, normalizeFetchURL(call.fetchURL)])).toEqual([
+        ['readJson', '/api/stories'],
+        ['readJson', '/api/for'],
+      ]);
+    });
+
+    it('resolves single-init local const string/template URL arguments while ignoring reassigned bindings', () => {
+      const calls = extract(`
+        function load(q: string) {
+          const what = \`/api/family-summary?\${q}\`;
+          let reassigned = '/api/first';
+          reassigned = '/api/second';
+          readJson(reassigned);
+          return readJson(what, what);
+        }
+      `);
+      expect(calls.map((call) => [call.functionName, normalizeFetchURL(call.fetchURL)])).toEqual([
+        ['readJson', '/api/family-summary'],
+      ]);
+    });
+
+    it('respects initialization order and the binding visible to a deferred call', () => {
+      const calls = extract(`
+        readJson(later);
+        function load() { return readJson(later); }
+        function nested(later: string) { return readJson(later); }
+        const later = '/api/deferred';
+        const premature = after;
+        const after = '/api/uninitialized';
+        readJson(premature);
+      `);
+      expect(calls.map((call) => [call.functionName, call.fetchURL, call.lineNumber])).toEqual([
+        ['readJson', '/api/deferred', 3],
+      ]);
+    });
+
+    it('does not treat void value expressions as their string operand', () => {
+      const calls = extract(`
+        const path = void '/api/hidden';
+        readJson(path);
+      `);
+      expect(calls).toEqual([]);
+    });
+
+    it('follows chained single-init const aliases and guards against alias cycles', () => {
+      const calls = extract(`
+        const base = '/api/chained';
+        const alias = base;
+        readJson(alias);
+        const a = b;
+        const b = a;
+        readJson(a);
+      `);
+      expect(calls.map((call) => [call.functionName, normalizeFetchURL(call.fetchURL)])).toEqual([
+        ['readJson', '/api/chained'],
+      ]);
     });
   });
 }

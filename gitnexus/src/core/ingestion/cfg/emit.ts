@@ -32,7 +32,13 @@ import { DEFAULT_PDG_MAX_SITES_PER_STATEMENT } from './visitors/call-site-harves
 import { calleeIdPosKey } from '../scope-resolution/graph-bridge/callee-id-sink.js';
 import { encodeReachingDefReasonPairs } from './reaching-def-reason-codec.js';
 import { CALLEES_TRUNCATED_SENTINEL, CALLEE_ID_SEP } from './callee-cell-format.js';
-import type { BasicBlockData, BindingEntry, FunctionCfg } from './types.js';
+import type {
+  BasicBlockData,
+  BindingEntry,
+  BlockWithCallRanges,
+  CallSourceRange,
+  FunctionCfg,
+} from './types.js';
 
 /**
  * Cell-format constants live in the LEAF module `callee-cell-format.ts` and are
@@ -303,6 +309,48 @@ export function calleesOfBlock(block: BasicBlockData): string {
   return [...names].sort().join(' ');
 }
 
+type ResolvedCallMap = ReadonlyMap<string, ReadonlySet<string>>;
+
+interface CallPosition {
+  readonly line: number;
+  readonly column: number;
+  readonly ids: ReadonlySet<string>;
+}
+
+const startsBefore = (pos: CallPosition, line: number, column: number) =>
+  pos.line < line || (pos.line === line && pos.column < column);
+
+function sortedCallPositions(fileMap?: ResolvedCallMap): CallPosition[] {
+  return Array.from(fileMap ?? [], ([at, ids]) => {
+    const [line, column] = at.split(':').map(Number);
+    return { line, column, ids };
+  }).sort((a, b) => a.line - b.line || a.column - b.column);
+}
+
+/** Index of the first position at or after the given line and column. */
+function firstPositionFrom(positions: readonly CallPosition[], line: number, column: number) {
+  let low = 0;
+  let high = positions.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (startsBefore(positions[mid], line, column)) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+/** Build the ordered position index lazily. Ordinary call sites still use exact map lookups. */
+function callsInSourceRange(fileMap?: ResolvedCallMap) {
+  let positions: readonly CallPosition[] | undefined;
+  return ([startLine, startCol, endLine, endCol]: CallSourceRange, into: Set<string>) => {
+    positions ??= sortedCallPositions(fileMap);
+    for (let i = firstPositionFrom(positions, startLine, startCol); i < positions.length; i++) {
+      if (!startsBefore(positions[i], endLine, endCol)) break;
+      for (const id of positions[i].ids) into.add(id);
+    }
+  };
+}
+
 /**
  * Tab-joined ({@link CALLEE_ID_SEP}), sorted, de-duplicated RESOLVED callee symbol ids invoked
  * directly in a block — the SOUND parallel to {@link calleesOfBlock}'s leaf
@@ -330,11 +378,16 @@ export function calleesOfBlock(block: BasicBlockData): string {
  * contributes no id (graceful, never throws).
  */
 export function calleeIdsOfBlock(
-  block: BasicBlockData,
-  fileMap: ReadonlyMap<string, ReadonlySet<string>> | undefined,
+  block: BlockWithCallRanges,
+  fileMap: ResolvedCallMap | undefined,
+  appendRange = callsInSourceRange(fileMap),
 ): string {
   if (fileMap === undefined) return '';
   const ids = new Set<string>();
+  // A range covers a span whose calls become known only after resolution. Its
+  // provider resolves just the calls its evaluation reaches, never one inside
+  // a nested function-like body, so these ids keep the exclusion above.
+  for (const range of block.resolvedCallRanges ?? []) appendRange(range, ids);
   for (const stmt of block.statements ?? []) {
     // Mirror calleesOfBlock's cap signal: an over-cap statement dropped sites,
     // so the id list is INCOMPLETE — flag the block callee-unknown (R7).
@@ -342,12 +395,9 @@ export function calleeIdsOfBlock(
       ids.add(CALLEES_TRUNCATED_SENTINEL);
     }
     for (const site of stmt.sites ?? []) {
-      if (site.kind === 'member-read') continue;
       const at = site.at;
-      if (!at) continue;
-      const resolved = fileMap.get(calleeIdPosKey(at[0], at[1]));
-      if (resolved === undefined) continue;
-      for (const id of resolved) ids.add(id);
+      if (site.kind === 'member-read' || !at) continue;
+      for (const id of fileMap.get(calleeIdPosKey(at[0], at[1])) ?? []) ids.add(id);
     }
   }
   return [...ids].sort().join(CALLEE_ID_SEP);
@@ -360,6 +410,7 @@ export function emitFileCfgs(
   onWarn?: (message: string) => void,
   calleeIdMap?: ReadonlyMap<string, ReadonlySet<string>>,
 ): CfgEmitResult {
+  const appendRange = callsInSourceRange(calleeIdMap);
   const result: CfgEmitResult = { blocks: 0, edges: 0, droppedEdges: 0, cappedFunctions: 0 };
   const cap = maxEdgesPerFunction > 0 ? maxEdgesPerFunction : Infinity;
 
@@ -385,7 +436,7 @@ export function emitFileCfgs(
           // `callees`, joined from the U2 map by each site's exact `at`
           // position (#2227 follow-up U3). Absent map (pdg off / no captures)
           // ⇒ `''`, and the bridge falls back to the leaf-name match (R3).
-          calleeIds: calleeIdsOfBlock(b, calleeIdMap),
+          calleeIds: calleeIdsOfBlock(b, calleeIdMap, appendRange),
           ...(cfg.ownerId === undefined ? {} : { ownerId: cfg.ownerId }),
         },
       });

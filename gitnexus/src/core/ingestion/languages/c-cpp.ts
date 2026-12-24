@@ -1,5 +1,14 @@
+import { declaredCppMethodObject } from './cpp/captures.js';
+import { cppReceiverQualifier } from './cpp/implicit-object.js';
+import {
+  findCppFunctionDeclarator,
+  resolveCppDetachedOwnerName,
+  unwrapCppQualifiedNameNode,
+  conversionDeclaratorName,
+} from './cpp/detached-member-owner.js';
 import { cppRenameProvider } from './cpp/rename.js';
 import { cRenameProvider } from './c/rename.js';
+import { isCFamilyResolutionConfigFile } from './c/resolution-config.js';
 /**
  * C and C++ language providers.
  *
@@ -198,37 +207,7 @@ const cCppExtractFunctionName = (
   let label: NodeLabel = 'Function';
 
   // C/C++: function_definition -> [pointer_declarator ->] function_declarator -> qualified_identifier/identifier
-  // Unwrap pointer_declarator / reference_declarator wrappers to reach function_declarator
-  let declarator = node.childForFieldName?.('declarator');
-  if (!declarator) {
-    for (let i = 0; i < node.childCount; i++) {
-      const c = node.child(i);
-      if (c?.type === 'function_declarator') {
-        declarator = c;
-        break;
-      }
-    }
-  }
-  while (
-    declarator &&
-    (declarator.type === 'pointer_declarator' || declarator.type === 'reference_declarator')
-  ) {
-    let nextDeclarator = declarator.childForFieldName?.('declarator');
-    if (!nextDeclarator) {
-      for (let i = 0; i < declarator.childCount; i++) {
-        const c = declarator.child(i);
-        if (
-          c?.type === 'function_declarator' ||
-          c?.type === 'pointer_declarator' ||
-          c?.type === 'reference_declarator'
-        ) {
-          nextDeclarator = c;
-          break;
-        }
-      }
-    }
-    declarator = nextDeclarator;
-  }
+  const declarator = findCppFunctionDeclarator(node);
   if (declarator) {
     let innerDeclarator = declarator.childForFieldName?.('declarator');
     if (!innerDeclarator) {
@@ -248,16 +227,7 @@ const cCppExtractFunctionName = (
     }
 
     if (innerDeclarator?.type === 'qualified_identifier') {
-      let nameNode = innerDeclarator.childForFieldName?.('name');
-      if (!nameNode) {
-        for (let i = 0; i < innerDeclarator.childCount; i++) {
-          const c = innerDeclarator.child(i);
-          if (c?.type === 'identifier' || c?.type === 'operator_name') {
-            nameNode = c;
-            break;
-          }
-        }
-      }
+      const nameNode = unwrapCppQualifiedNameNode(innerDeclarator);
       if (nameNode?.text) {
         funcName = nameNode.text;
         label = 'Method';
@@ -280,16 +250,7 @@ const cCppExtractFunctionName = (
         }
       }
       if (nestedId?.type === 'qualified_identifier') {
-        let nameNode = nestedId.childForFieldName?.('name');
-        if (!nameNode) {
-          for (let i = 0; i < nestedId.childCount; i++) {
-            const c = nestedId.child(i);
-            if (c?.type === 'identifier' || c?.type === 'operator_name') {
-              nameNode = c;
-              break;
-            }
-          }
-        }
+        const nameNode = unwrapCppQualifiedNameNode(nestedId);
         if (nameNode?.text) {
           funcName = nameNode.text;
           label = 'Method';
@@ -348,12 +309,22 @@ const cppLabelOverride: NonNullable<LanguageProvider['labelOverride']> = (
   defaultLabel,
 ) => {
   if (defaultLabel !== 'Function') return defaultLabel;
+  // Unlike a direct inline method, the declarator of a member template is
+  // captured as an identifier under template_declaration. There is no sibling
+  // method capture to keep. A friend declaration has a different parent.
+  const template = functionNode.parent;
+  if (
+    template?.type === 'template_declaration' &&
+    template.parent?.type === 'field_declaration_list'
+  )
+    return 'Method';
   return isCppInsideClassOrStruct(functionNode) ? null : defaultLabel;
 };
 
 export const cProvider = defineLanguage({
   rename: cRenameProvider,
   id: SupportedLanguages.C,
+  isResolutionConfigFile: isCFamilyResolutionConfigFile,
   extensions: ['.c'],
   entryPointPatterns: [
     /^main$/,
@@ -442,8 +413,10 @@ export const cProvider = defineLanguage({
 
 export const cppProvider = defineLanguage({
   overloadsFreeFunctions: true,
+  receiverQualifier: (node) => cppReceiverQualifier(declaredCppMethodObject(node)),
   rename: cppRenameProvider,
   id: SupportedLanguages.CPlusPlus,
+  isResolutionConfigFile: isCFamilyResolutionConfigFile,
   // CUDA files route through tree-sitter-cpp as a conservative C++-subset parser:
   // definitions still extract, but CUDA launch syntax (`<<< >>>`) is not modeled as calls.
   extensions: ['.cpp', '.cc', '.cxx', '.h', '.hpp', '.hxx', '.hh', '.cu', '.cuh'],
@@ -486,6 +459,14 @@ export const cppProvider = defineLanguage({
     },
   ] satisfies AstFrameworkPatternConfig[],
   treeSitterQueries: CPP_QUERIES,
+  declaratorName(declarator) {
+    if (declarator.parent?.type !== 'function_declarator')
+      return conversionDeclaratorName(declarator);
+    const name = unwrapCppQualifiedNameNode(declarator);
+    return name && ['identifier', 'operator_name', 'destructor_name'].includes(name.type)
+      ? name
+      : null;
+  },
   preprocessSource: stripUeMacros,
   typeConfig: cCppConfig,
   exportChecker: cCppExportChecker,
@@ -496,6 +477,7 @@ export const cppProvider = defineLanguage({
     ...cppMethodConfig,
     extractFunctionName: cCppExtractFunctionName,
   }),
+  resolveDetachedOwnerName: resolveCppDetachedOwnerName,
   variableExtractor: createVariableExtractor(cppVariableConfig),
   classExtractor: cppClassExtractor,
   // ── Doxygen doc comment → description (issue #2270) ──

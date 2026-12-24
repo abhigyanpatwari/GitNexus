@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from workflow_bench.review_scoring import REVIEW_SCORING_POLICY
+
 
 def scored_review_row(**overrides: Any) -> dict[str, Any]:
     """One admissible review cell, with zero-valued metrics written out."""
@@ -23,6 +25,7 @@ def scored_review_row(**overrides: Any) -> dict[str, Any]:
         "review_evidence_valid": True,
         "review_score": {"weighted_f1": 0.5},
         "review_weighted_f1": 0.5,
+        "review_scoring_policy": REVIEW_SCORING_POLICY,
         "review_true_positives": 1,
         "review_false_positives": 0,
         "review_false_negatives": 0,

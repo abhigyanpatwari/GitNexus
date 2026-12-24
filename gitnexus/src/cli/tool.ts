@@ -18,8 +18,9 @@ import { resolveDetectChangesScope } from '../core/detect-changes-scope.js';
 
 import { writeSync } from 'node:fs';
 import { LocalBackend, VALID_NODE_LABELS } from '../mcp/local/local-backend.js';
-import { cliErrorKey, cliWarnKey } from './cli-message.js';
+import { cliError, cliErrorKey, cliWarnKey } from './cli-message.js';
 import { formatDetectChangesResult } from './detect-changes-format.js';
+import { IntegerOptionError, parseIntegerOption } from './int-option.js';
 import {
   ImpactBudgetExceededError,
   shapeImpactForAgent,
@@ -95,8 +96,7 @@ function output<T>(data: T, render?: (data: T) => string): void {
   }
   // Every tool command routes its result through here, so this is the one place
   // that keeps scripted callers honest — `gitnexus impact … && <edit>` and
-  // `gitnexus detect-changes && git commit` must not proceed on a result that
-  // did not complete. Two shapes say so, and both exit non-zero:
+  // `gitnexus detect-changes && git commit` must stop on any of these results.
   //
   //   • `error` — a backend failure, returned as a payload rather than thrown
   //     (#2469).
@@ -108,19 +108,45 @@ function output<T>(data: T, render?: (data: T) => string): void {
   //     caller set and an under-ranked risk, on the tool AGENTS.md makes a MUST
   //     gate before every edit.
   //
-  // One code for both, because `&&` cannot tell two apart and a "softer" code
-  // for `partial` would invite exempting it again.
+  //   • `process_coverage` — detection hit a limit or the current graph's
+  //     coverage could not be verified, even if the diff itself is complete.
   //
   // NOT here: `truncated`, where only the LISTING is capped while the counts and
   // risk are computed over the full set — the verdict is sound, so failing on it
   // would fire on every large-but-healthy diff. Nor `partialProbe`, a narrower
   // per-candidate flag on ambiguous impact targets.
   if (data && typeof data === 'object') {
-    const payload = data as { error?: unknown; partial?: unknown };
+    const payload = data as {
+      error?: unknown;
+      partial?: unknown;
+      process_coverage?: { status?: unknown };
+    };
     const failed =
       (typeof payload.error === 'string' && payload.error.trim().length > 0) ||
-      payload.partial === true;
+      payload.partial === true ||
+      payload.process_coverage?.status === 'incomplete' ||
+      payload.process_coverage?.status === 'unknown';
     if (failed) process.exitCode = 1;
+  }
+}
+
+/**
+ * Some `callTool` failures throw instead of returning an `error` payload: an
+ * unknown `--repo`, or a `--branch` that was never indexed. Uncaught, they end
+ * the command on a Node stack trace. Report them as that payload, which
+ * `output()` prints and fails on like any other backend error.
+ */
+async function callToolOrError(
+  backend: LocalBackend,
+  method: string,
+  params: Record<string, unknown>,
+): ReturnType<LocalBackend['callTool']> {
+  try {
+    return await backend.callTool(method, params);
+  } catch (error) {
+    // `output()` fails only on a non-blank `error`.
+    const message = error instanceof Error ? error.message : String(error);
+    return { error: message.trim() ? message : `${method} failed` };
   }
 }
 
@@ -171,7 +197,7 @@ export async function queryCommand(
 
   const backend = await getBackend();
   try {
-    const result = await backend.callTool('query', {
+    const result = await callToolOrError(backend, 'query', {
       // #2175: canonical param is search_query; the backend still accepts legacy "query".
       search_query: resolvedQuery,
       task_context: options?.context,
@@ -217,7 +243,7 @@ export async function contextCommand(
 
   const limit = parseLimit(options?.limit);
   const backend = await getBackend();
-  const result = await backend.callTool('context', {
+  const result = await callToolOrError(backend, 'context', {
     name: name || undefined,
     uid: options?.uid,
     file_path: options?.file,
@@ -244,6 +270,26 @@ export async function contextCommand(
     if (Array.isArray(result.processes)) result.processes = result.processes.slice(0, limit);
   }
   output(result);
+}
+
+/** Parse a numeric tool flag before loading an index or running a tool. */
+function parsePositiveToolInteger(
+  raw: string | undefined,
+  flag: '--depth' | '--line',
+  usage: 'tool.usage.impact' | 'tool.usage.trace',
+): number | undefined {
+  if (raw === undefined) return undefined;
+  try {
+    // Preserve the CLI's existing acceptance of zero-padded decimal values.
+    const normalized = raw.trim().replace(/^0+(?=\d)/, '');
+    return parseIntegerOption(normalized, flag, { minimum: 1 });
+  } catch (err) {
+    if (!(err instanceof IntegerOptionError)) throw err;
+    // English reason as for analyze's integer flags; the usage line stays localized.
+    cliError(err.message);
+    cliErrorKey(usage);
+    process.exit(1);
+  }
 }
 
 export async function impactCommand(
@@ -278,6 +324,8 @@ export async function impactCommand(
     cliErrorKey('tool.usage.impact');
     process.exit(1);
   }
+  const maxDepth = parsePositiveToolInteger(options?.depth, '--depth', 'tool.usage.impact');
+  const line = parsePositiveToolInteger(options?.line, '--line', 'tool.usage.impact');
   // Soft-validate --kind: an unknown kind is a no-op hint (the backend scores
   // it but it matches nothing), so warn and proceed rather than rejecting —
   // parity with the lenient MCP surface and forward-compatible with new labels.
@@ -289,12 +337,6 @@ export async function impactCommand(
     const backend = await getBackend();
     const parsedLimit = parseLimit(options?.limit);
     const parsedOffset = parseOffset(options?.offset);
-    // `--line` is a PDG-only statement anchor (1-based source line). Parse it to
-    // an integer when provided and thread it ONLY when present, so the backend's
-    // line-without-pdg / non-positive-integer validation fires on the real value
-    // rather than on a silently-dropped flag. A non-numeric `--line` parses to
-    // NaN, which the backend rejects as a non-positive integer (loud, not silent).
-    const parsedLine = options?.line !== undefined ? parseInt(options.line, 10) : undefined;
     const maxTokens = resolveMcpMaxTokens('impact', { maxTokens: options?.maxTokens }, {});
     const impactArgs = withImpactAgentDefaults({
       target: target || undefined,
@@ -306,8 +348,8 @@ export async function impactCommand(
       // and treats the default 'callgraph' identically to an omitted mode.
       mode: options?.mode,
       // PDG-only statement anchor — forwarded only when --line was given.
-      ...(parsedLine !== undefined ? { line: parsedLine } : {}),
-      maxDepth: options?.depth ? parseInt(options.depth, 10) : undefined,
+      ...(line !== undefined ? { line } : {}),
+      maxDepth,
       includeTests: options?.includeTests ?? false,
       repo: options?.repo,
       branch: options?.branch,
@@ -364,7 +406,7 @@ export async function cypherCommand(
 
   const limit = parseLimit(options?.limit);
   const backend = await getBackend();
-  const result = await backend.callTool('cypher', {
+  const result = await callToolOrError(backend, 'cypher', {
     // #2175: canonical param is statement; the backend still accepts legacy "query".
     statement: query,
     repo: options?.repo,
@@ -406,12 +448,16 @@ export async function detectChangesCommand(options?: {
   }
   const limit = parseLimit(options?.limit);
   const backend = await getBackend();
-  const result = await backend.callTool('detect_changes', {
+  const result = await callToolOrError(backend, 'detect_changes', {
     scope: selection.scope,
     base_ref: options?.baseRef,
     repo: options?.repo,
     branch: options?.branch,
   });
+  const coverageStatus = result.process_coverage?.status;
+  if (!['complete', 'incomplete', 'unknown'].includes(coverageStatus)) {
+    result.process_coverage = { status: 'unknown', reason: 'missing' };
+  }
   if (limit !== undefined) {
     if (Array.isArray(result.changed_symbols))
       result.changed_symbols = result.changed_symbols.slice(0, limit);
@@ -517,15 +563,7 @@ export async function traceCommand(
     cliErrorKey('tool.usage.trace');
     process.exit(1);
   }
-  // Reject a non-numeric / non-positive --depth up front rather than forwarding
-  // NaN (which the backend would silently treat as the default).
-  if (options?.depth !== undefined) {
-    const parsedDepth = Number(options.depth);
-    if (!Number.isInteger(parsedDepth) || parsedDepth < 1) {
-      cliErrorKey('tool.usage.trace');
-      process.exit(1);
-    }
-  }
+  const maxDepth = parsePositiveToolInteger(options?.depth, '--depth', 'tool.usage.trace');
 
   try {
     const backend = await getBackend();
@@ -537,7 +575,7 @@ export async function traceCommand(
       to: to || undefined,
       to_uid: options?.toUid,
       to_file: options?.toFile,
-      maxDepth: options?.depth ? parseInt(options.depth, 10) : undefined,
+      maxDepth,
       includeTests: options?.includeTests ?? false,
       repo: options?.repo,
       branch: options?.branch,

@@ -250,6 +250,24 @@ describe('TS/JS def/use harvest — exclusions (KTD4)', () => {
     expect(facts.some((f) => f.defs.includes(g))).toBe(true);
   });
 
+  it.each([
+    ['async function declaration', 'async function g() { var inner = 2; outer = 3; use(outer); }'],
+    [
+      'async generator declaration',
+      'async function* g() { var inner = 2; outer = 3; use(outer); }',
+    ],
+  ])('an %s is opaque like any nested function and its name still binds', (_label, decl) => {
+    // The grammar has no node type of its own for these: `async` is a token of
+    // `function_declaration` / `generator_function_declaration`, both listed above.
+    const cfg = cfgOf(`function f() { let outer = 1; ${decl} g(); }`);
+    const outer = bindingIdx(cfg, 'outer');
+    const facts = allFacts(cfg);
+    expect(bindingIdxs(cfg, 'inner')).toHaveLength(0);
+    expect(facts.filter((f) => f.defs.includes(outer))).toHaveLength(1);
+    expect(facts.some((f) => f.uses.includes(outer))).toBe(false);
+    expect(defsOf(cfg)).toContain(bindingIdx(cfg, 'g'));
+  });
+
   it('member/property writes are not defs; their identifiers are uses', () => {
     const cfg = cfgOf(`function f(obj, q) {
       this.x = 1;
@@ -690,6 +708,16 @@ describe('M3 U1 — taint-site harvest: member reads', () => {
     expect(siteFact(cfg, 1).sites).toEqual([
       { kind: 'member-read', object: bindingIdx(cfg, 'req'), property: 'body' },
     ]);
+  });
+
+  it('a read past the property is marked deeper, also when deduped with a plain read', () => {
+    const nested = cfgOf(`function f(req) { exec(req.body.cmd); }`);
+    const read = siteFact(nested, 1).sites?.find((s) => s.kind === 'member-read');
+    expect(read).toMatchObject({ property: 'body', deeper: true });
+    const both = cfgOf(`function f(req) { exec(req.body + req.body.cmd); }`);
+    const reads = (siteFact(both, 1).sites ?? []).filter((s) => s.kind === 'member-read');
+    expect(reads).toHaveLength(1);
+    expect(reads[0].deeper).toBe(true);
   });
 });
 

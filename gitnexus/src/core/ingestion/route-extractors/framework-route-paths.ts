@@ -2,6 +2,7 @@ import type { LanguageProvider } from '../language-provider.js';
 import { resolveFrameworkRouteFacts } from './framework-route-resolver.js';
 import { normalizeExtractedRoutePath } from './route-path.js';
 import type {
+  FrameworkExpression,
   FrameworkImportResolver,
   FrameworkRoute,
   FrameworkRouteFacts,
@@ -10,6 +11,47 @@ import type {
 
 /** Each connected mount component either finishes or contributes no routes. */
 export const FRAMEWORK_MOUNT_EXPANSION_LIMIT = 10_000;
+
+/** Compare registrations only when they share a router and a lexical block. */
+export function precedesOnStack(first: FrameworkRoute, second: FrameworkRoute): boolean {
+  const a = first.headOrder;
+  const b = second.headOrder;
+  if (!a || !b) return false;
+  return a.stack === b.stack && a.offset < b.offset;
+}
+
+function sameBinding(a: FrameworkExpression | undefined, b: FrameworkExpression | undefined) {
+  return a?.kind === 'binding' && b?.kind === 'binding' && a.id === b.id;
+}
+
+/** Break ties between registrations for the same method and served URL. */
+export function preferFrameworkRegistration(
+  next: FrameworkRoute,
+  previous: FrameworkRoute,
+): boolean {
+  if (precedesOnStack(next, previous)) return true;
+  // A conditional duplicate cannot erase a known GET fallback. Keep the first
+  // explicit HEAD unless an earlier slot on its own stack is proven.
+  if (!next.headOrder || next.httpMethod !== 'GET' || next.filePath !== previous.filePath)
+    return false;
+  if (!next.frameworkReceiverId || next.frameworkReceiverId !== previous.frameworkReceiverId)
+    return false;
+  const candidate = next.frameworkCall;
+  const current = previous.frameworkCall;
+  if (
+    !candidate?.position ||
+    !current ||
+    !sameBinding(candidate.arguments.at(-1), current.arguments.at(-1))
+  )
+    return false;
+  if (!previous.headOrder) return true;
+  // A later call whose block started before the nested block is outside that guard.
+  return (
+    !!current.position &&
+    candidate.position.block < current.position.block &&
+    candidate.position.offset > current.position.offset
+  );
+}
 
 export function composeFrameworkRoutePaths(
   resolved: ResolvedFrameworkRoutes,
@@ -89,6 +131,7 @@ export function composeFrameworkRoutePaths(
     for (const prefix of paths) {
       const route = {
         ...registration.route,
+        frameworkReceiverId: registration.receiverId,
         routePath: normalizeExtractedRoutePath(registration.route.routePath, prefix),
       };
       const key = JSON.stringify([
@@ -98,7 +141,15 @@ export function composeFrameworkRoutePaths(
         route.routePath,
         route.handlerName,
       ]);
-      routes.set(key, route);
+      // Identical calls on the same line can occupy different router slots.
+      // Keep the existing last-write behavior when neither carries an order.
+      const previous = routes.get(key);
+      if (
+        !previous ||
+        (!previous.headOrder && !route.headOrder) ||
+        preferFrameworkRegistration(route, previous)
+      )
+        routes.set(key, route);
     }
   }
   return [...routes.values()].sort(
@@ -114,15 +165,31 @@ export function composeFrameworkRoutePaths(
 export function resolveFrameworkRoutePaths(
   files: readonly FrameworkRouteFacts[],
   resolveImportTargets: FrameworkImportResolver,
+  acceptsOptionalParameters?: (importer: string) => boolean,
+  registrationSites?: Set<string>,
 ): FrameworkRoute[] {
-  return composeFrameworkRoutePaths(resolveFrameworkRouteFacts(files, resolveImportTargets));
+  const resolved = resolveFrameworkRouteFacts(
+    files,
+    resolveImportTargets,
+    acceptsOptionalParameters,
+    registrationSites,
+  );
+  return composeFrameworkRoutePaths(resolved);
 }
 
+type RouteFactInputs = Parameters<NonNullable<LanguageProvider['resolveRouteFacts']>>;
+/** The parse pass can collect registration sites independently of the URLs a provider returns. */
+export type RouteFactContext = RouteFactInputs[1] & { readonly registrationSites?: Set<string> };
+
 /** The same function identity intentionally groups JS/TS/TSX facts together. */
-export const resolveProjectFrameworkRouteFacts: NonNullable<
-  LanguageProvider['resolveRouteFacts']
-> = (files, context) =>
+export const resolveProjectFrameworkRouteFacts = (
+  files: RouteFactInputs[0],
+  context: RouteFactContext,
+  acceptsOptionalParameters?: (importer: string) => boolean,
+) =>
   resolveFrameworkRoutePaths(
     files.map(({ facts }) => facts as FrameworkRouteFacts),
     context.resolveImportTargets,
+    acceptsOptionalParameters,
+    context.registrationSites,
   );

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { contentHashForNode } from '../../src/core/embeddings/embedding-pipeline.js';
 import { DEFAULT_EMBEDDING_CONFIG, type EmbeddableNode } from '../../src/core/embeddings/types.js';
+import { LOCAL_EMBEDDING_VALIDATION_VERSION } from '../../src/core/embeddings/embedding-job-identity.js';
 
 const sidecarEmbedBatchMock = vi.hoisted(() => vi.fn());
 
@@ -71,6 +72,7 @@ describe('local embedding model selection', () => {
       model: 'Xenova/bge-base-en-v1.5',
       dimensions: 768,
       provider: 'local',
+      runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION,
     });
   });
 
@@ -93,6 +95,19 @@ describe('local embedding model selection', () => {
 
     const result = await embedBatch(['a', 'b']);
     expect(result.map((vec) => vec.length)).toEqual([768, 768]);
+  });
+
+  it('resolves deferred publication identity without parsing embedding thread config', () => {
+    const previous = process.env.GITNEXUS_EMBEDDING_THREADS;
+    process.env.GITNEXUS_EMBEDDING_THREADS = 'not-a-number';
+    try {
+      expect(() => resolveEmbeddingIdentity()).not.toThrow();
+      expect(resolveEmbeddingIdentity().model).toBe(DEFAULT_EMBEDDING_CONFIG.modelId);
+      expect(resolveEmbeddingIdentity().provider).toBe('local');
+    } finally {
+      if (previous === undefined) delete process.env.GITNEXUS_EMBEDDING_THREADS;
+      else process.env.GITNEXUS_EMBEDDING_THREADS = previous;
+    }
   });
 
   it('changes the content hash for a custom model only', () => {

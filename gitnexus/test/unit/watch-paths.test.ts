@@ -12,6 +12,7 @@ import {
 
 vi.mock('../../src/core/analysis-host-resources.js', () => ({
   analysisMayEmbed: vi.fn(async () => false),
+  analysisMayExportLegacyVectors: vi.fn(async () => false),
   analysisSupervisorReservation: () => 192 * 1024 ** 2,
   resolveHostAnalysisResources: vi.fn(() => ({ mainHeapMb: 512 })),
 }));
@@ -145,6 +146,33 @@ describe('watch path selection', () => {
     expect(ignored(path.resolve(repoPath, '..', 'outside.ts'))).toBe(true);
   });
 
+  it('respects nested gitignore scope and GitNexus overrides', async () => {
+    await fs.mkdir(path.join(repoPath, 'pkg'));
+    await fs.writeFile(path.join(repoPath, '.gitignore'), '*.tmp.ts\n');
+    await fs.writeFile(
+      path.join(repoPath, 'pkg', '.gitignore'),
+      '!*.tmp.ts\nblocked.ts\noverridden.ts\n!node_modules/\n',
+    );
+    await fs.writeFile(
+      path.join(repoPath, '.gitnexusignore'),
+      'pkg/excluded.tmp.ts\n!pkg/overridden.ts\n',
+    );
+
+    const ignore = await createWatchIgnorePredicate(repoPath, { noGitignore: false });
+    expect(ignore('pkg/keep.tmp.ts')).toBe(false);
+    expect(ignore('pkg/excluded.tmp.ts')).toBe(true);
+    expect(ignore('other/keep.tmp.ts')).toBe(true);
+    expect(ignore('pkg/blocked.ts')).toBe(true);
+    expect(ignore('other/blocked.ts')).toBe(false);
+    expect(ignore('pkg/overridden.ts')).toBe(false);
+    expect(ignore('pkg/node_modules', true)).toBe(true);
+
+    const ignoreWithoutGit = await createWatchIgnorePredicate(repoPath, { noGitignore: true });
+    expect(ignoreWithoutGit('pkg/blocked.ts')).toBe(false);
+    expect(ignoreWithoutGit('other/keep.tmp.ts')).toBe(false);
+    expect(ignoreWithoutGit('pkg/excluded.tmp.ts')).toBe(true);
+  });
+
   it('does not partially mutate environment state when a reloaded config is invalid', async () => {
     const names = [
       'GITNEXUS_MAX_FILE_SIZE',
@@ -180,6 +208,46 @@ describe('watch path selection', () => {
     }
   });
 
+  it.each(['', '   ', '\t'])(
+    'rejects a blank --name %j before it changes the environment',
+    async (name) => {
+      const names = [
+        'GITNEXUS_MAX_FILE_SIZE',
+        'GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS',
+        'GITNEXUS_VERBOSE',
+      ] as const;
+      for (const variable of names) vi.stubEnv(variable, process.env[variable]);
+      const baseline = { maxFileSize: undefined, workerTimeout: undefined, verbose: undefined };
+      try {
+        const before = names.map((variable) => process.env[variable]);
+
+        await expect(
+          resolveWatchOptions(repoPath, { name, maxFileSize: '2048' }, baseline),
+        ).rejects.toThrow('--name must not be empty.');
+
+        expect(names.map((variable) => process.env[variable])).toEqual(before);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it('keeps a usable --name for the registry', async () => {
+    const names = [
+      'GITNEXUS_MAX_FILE_SIZE',
+      'GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS',
+      'GITNEXUS_VERBOSE',
+    ] as const;
+    for (const variable of names) vi.stubEnv(variable, process.env[variable]);
+    const baseline = { maxFileSize: undefined, workerTimeout: undefined, verbose: undefined };
+    try {
+      const resolved = await resolveWatchOptions(repoPath, { name: 'api' }, baseline);
+      expect(resolved.registryName).toBe('api');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('ignores unsupported repository defaults but rejects explicit unsupported CLI flags', async () => {
     await fs.writeFile(
       path.join(repoPath, '.gitnexusrc'),
@@ -211,6 +279,8 @@ describe('watch path selection', () => {
 
     const unsupportedCliOptions: Array<[Parameters<typeof resolveWatchOptions>[1], string]> = [
       [{ embeddings: true }, '--embeddings'],
+      [{ dropEmbeddings: true }, '--drop-embeddings'],
+      [{ sourceWorktree: '/linked' }, '--source-worktree'],
       [{ defaultBranch: 'develop' }, '--default-branch'],
       [{ skipAgentsMd: true }, '--skip-agents-md'],
       [{ skipSkills: true }, '--skip-skills'],

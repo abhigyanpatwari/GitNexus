@@ -2,6 +2,7 @@
 
 import { SupportedLanguages } from 'gitnexus-shared';
 import type { ClassExtractionConfig } from '../../class-types.js';
+import { createCollisionQualifiedClassExtractor } from '../collision-qualified.js';
 import { synthesizeJavaTypeIdentity } from '../../utils/ast-helpers.js';
 
 // ---------------------------------------------------------------------------
@@ -67,6 +68,8 @@ export const kotlinClassConfig: ClassExtractionConfig = {
   ancestorScopeNodeTypes: ['class_declaration', 'object_declaration', 'companion_object'],
   extractType(node) {
     if (node.type !== 'class_declaration') return undefined;
-    return node.children.some((child) => child?.text === 'interface') ? 'Interface' : 'Class';
+    return node.children.some((child) => child?.type === 'interface') ? 'Interface' : 'Class';
   },
 };
+
+export const kotlinClassIdentity = createCollisionQualifiedClassExtractor(kotlinClassConfig);

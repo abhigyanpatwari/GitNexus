@@ -93,6 +93,65 @@ describe('Java lossless overload argument facts', () => {
     );
   });
 
+  for (const [initializer, spelling] of [
+    ['new Item()', 'Item'],
+    ['new Item(1, "x")', 'Item'],
+    ['new Outer.Item()', 'Outer.Item'],
+    ['new Box<String>()', 'Box<String>'],
+  ] as const) {
+    it(`types a var local from ${initializer}`, () => {
+      const facts = capture(`class A { void run() { var item = ${initializer}; use(item); } }`);
+      assert.partialDeepStrictEqual(facts.calls.find((call) => call.name === 'use')!.arguments, [
+        { kind: 'typed', spelling, at: { startLine: 1 } },
+      ]);
+    });
+  }
+
+  for (const initializer of [
+    'new Item() { }',
+    'new Box<>()',
+    'new Box</* inferred */>()',
+    'outer.new Item()',
+    'new Item[1]',
+    'create()',
+    'other',
+  ]) {
+    it(`leaves a var local from ${initializer} unknown`, () => {
+      const facts = capture(`class A { void run() { var item = ${initializer}; use(item); } }`);
+      assert.deepEqual(facts.calls.find((call) => call.name === 'use')!.arguments, [
+        { kind: 'unknown' },
+      ]);
+    });
+  }
+
+  it('drops comments from the type a var local takes', () => {
+    const facts = capture(`class A { void run() {
+      var box = new Box</* note */ String>();
+      var item = new Outer./* note */Item();
+      use(box, item);
+    } }`);
+    const spellings = facts.calls
+      .find((call) => call.name === 'use')!
+      .arguments.map((argument) =>
+        argument.kind === 'typed' ? argument.spelling.replaceAll(/\s+/g, '') : argument.kind,
+      );
+    assert.deepEqual(spellings, ['Box<String>', 'Outer.Item']);
+  });
+
+  it('keeps var locals inside their own scope', () => {
+    const facts = capture(`class A {
+      Long value;
+      void blocks() { { var value = new Item(); use(value); } use(value); }
+    }`);
+    assert.partialDeepStrictEqual(
+      facts.calls.filter((call) => call.name === 'use').map((call) => call.arguments[0]),
+      [
+        { kind: 'typed', spelling: 'Item' },
+        { kind: 'typed', spelling: 'Long' },
+      ],
+    );
+  });
+
   it('uses an explicit this field declaration despite a local with the same name', () => {
     const facts = capture(
       'class A { Long value; void run(String value) { use(value); use(this.value); } }',

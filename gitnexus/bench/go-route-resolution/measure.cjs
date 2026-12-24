@@ -174,11 +174,11 @@ async function main() {
           handlerReceiver: { kind: 'type', name },
         });
       }
-      // Worker ownership uses the method's file, deliberately different from
-      // the struct's file. A canonical-owner-only lookup would lose every hit.
+      // Workers record the receiver name before workspace ownership resolves.
+      // Keep the method in a different file from its struct.
       const file = `${dir}/methods.go`;
       model.symbols.add(file, 'Do', `Method:${file}:Handler.Do`, 'Method', {
-        ownerId: `Struct:${file}:Handler`,
+        qualifiedName: 'Handler.Do',
       });
       for (const name of ['Handle', 'NewHandler']) {
         model.symbols.add(file, name, `Function:${file}:${name}`, 'Function', {

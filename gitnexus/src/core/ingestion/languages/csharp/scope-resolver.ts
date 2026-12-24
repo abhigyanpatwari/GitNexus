@@ -6,21 +6,48 @@
  * canonical shape.
  */
 
-import type { ParsedFile, ScopeId } from 'gitnexus-shared';
-import { CLASS_KINDS, SupportedLanguages } from 'gitnexus-shared';
-import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
+import { resolveCsharpIndexedInvocation } from './indexed-invocations.js';
+import { qualifiedAwaitedResult } from './interpret.js';
+import { reportExplicitInvocations } from './explicit-invocations.js';
+import type { ParsedFile, ScopeId, TypeRef } from 'gitnexus-shared';
+import { CLASS_KINDS, makeScopeId, SupportedLanguages } from 'gitnexus-shared';
+import { csharpStorageMro, mirrorCsharpInheritedStorage } from './inherited-storage.js';
+import { compareCodeUnits } from '../../../../lib/utils.js';
+import type { KnowledgeGraph } from '../../../graph/types.js';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
+import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import {
   populateClassOwnedMembers,
   resolveSameNamespaceInheritanceBase,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
-import { populateCsharpNamespacePrefixes } from './qualified-type-names.js';
+import {
+  constructorNamesFor,
+  csharpTypeDeclarations,
+  csharpQualifiedHeritageTypePattern,
+  csharpTupleTypeOperands,
+  csharpOverrideTypeNeedsScope,
+  csharpFrameworkTypeNeedsScope,
+  resolveCsharpQualifiedConstructor,
+  populateCsharpNamespacePrefixes,
+} from './qualified-type-names.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import {
   canonicalizeWorkspaceBindings,
   canonicalModuleExports,
 } from '../../scope-resolution/scope/canonicalize-bindings.js';
-import { canonicalName } from './identifiers.js';
+import {
+  normalizeCsharpNullableSignature,
+  specializeCsharpNullableFormal,
+} from './nullable-heritage.js';
+import {
+  canonicalName,
+  csharpSystemKeyword,
+  CSHARP_PREDEFINED_TYPE_ALIASES,
+} from './identifiers.js';
+import { indexCsharpStaticValues } from './static-index-values.js';
+import { indexCsharpIndexerBases } from './indexer-bases.js';
 import { csharpProvider } from '../csharp.js';
 import {
   csharpArityCompatibility,
@@ -28,20 +55,167 @@ import {
   resolveCsharpImportTarget,
   type CsharpResolveContext,
 } from './index.js';
-import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
+import { prepareCsharpCallTypes, resolveUtf8FreeCall, resolveUtf8MemberCall } from './utf8-call.js';
+import { csharpIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
-import { unwrapCsharpElementType } from './accessor-unwrap.js';
+import { unwrapCsharpElementType, validateCsharpIndexElement } from './accessor-unwrap.js';
+import { csharpCallResultElementType, csharpProjectedReceiverOwner } from './call-result-types.js';
+import { populateCsharpDelegateInputs } from './delegate-inputs.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
+import { populateCsharpArgumentTypes } from './member-arguments.js';
+import {
+  rejectConstructedTypeConstraint,
+  resolveCsharpReceiverChain,
+} from './constructed-member.js';
+import { populateCsharpConversionShapes } from './conversion-shapes.js';
+import { markNativeIntegerParameters } from './native-integers.js';
+import {
+  csharpConversionRank,
+  rejectCsharpUnqualifiedArguments,
+  resolveCsharpArrayMember,
+  resolveCsharpExtensionMember,
+  selectCsharpExtensionReceiver,
+} from './extension-methods.js';
+import { resolveCsharpConstruction, resolveCsharpNamedCall } from './invocation-members.js';
 
 const declarationImports = new WeakMap<
   readonly ParsedFile[],
   ReadonlyMap<string, readonly string[]>
 >();
 
+function filesByDeclaration(
+  parsedFiles: readonly ParsedFile[],
+): ReadonlyMap<string, readonly string[]> {
+  const cached = declarationImports.get(parsedFiles);
+  if (cached) return cached;
+  const filesByName = new Map<string, Set<string>>();
+  for (const parsed of parsedFiles) {
+    for (const def of parsed.localDefs) {
+      if (!CLASS_KINDS.includes(def.type) && def.type !== 'Namespace') continue;
+      const qualified =
+        def.namespacePrefix && !def.qualifiedName?.startsWith(def.namespacePrefix + '.')
+          ? def.namespacePrefix + '.' + def.qualifiedName
+          : def.qualifiedName;
+      if (!qualified) continue;
+      const key = qualified.replaceAll('@', '');
+      const paths = filesByName.get(key) ?? new Set<string>();
+      paths.add(parsed.filePath);
+      filesByName.set(key, paths);
+    }
+  }
+  const declarations = new Map(
+    [...filesByName].map(([name, paths]) => [name, [...paths].sort(compareCodeUnits)]),
+  );
+  declarationImports.set(parsedFiles, declarations);
+  return declarations;
+}
+
+function* partialPrimaries(files: readonly ParsedFile[]) {
+  for (const file of files) {
+    for (const scope of file.scopes) {
+      if (scope.kind !== 'Class') continue;
+      const primary = scope.ownedDefs.find(
+        (def) =>
+          def.type === 'Constructor' && def.valueNamespaceRestrictions?.includes('partial-primary'),
+      );
+      if (primary) yield { file, scopeId: scope.id, primary };
+    }
+  }
+}
+
+function completePrimaryVisibility(
+  graph: KnowledgeGraph,
+  files: readonly ParsedFile[],
+  lookup: GraphNodeLookup,
+  config?: CsharpResolutionConfig,
+): void {
+  for (const { file, scopeId, primary } of partialPrimaries(files)) {
+    const id = resolveDefGraphId(file.filePath, primary, lookup);
+    const node = id ? graph.getNode(id) : undefined;
+    if (node?.label !== 'Constructor') continue;
+    const visibility = constructorNamesFor(files, config).primaryVisibility(file, scopeId);
+    if (visibility) node.properties.visibility = visibility;
+    else delete node.properties.visibility;
+  }
+}
+
+type AwaitedOwner = { scope: ScopeId; spelling: string; uniqueMethod: boolean };
+const awaitedResultOwners = new WeakMap<
+  ScopeResolutionIndexes,
+  ReadonlyMap<string, AwaitedOwner>
+>();
+
+// Inferred locals copy the return binding, and disk scopes deserialize it.
+// Both preserve the producer's lookup position even when the local range changes.
+function returnDeclarationKey(ref: TypeRef): string | undefined {
+  const pos = ref.lookupPosition;
+  return pos && `${ref.declaredAtScope}:${pos.startLine}:${pos.startCol}`;
+}
+
+// The module has only one return slot per name. A local copied from that slot
+// does not prove which overload or declaring class supplied the return.
+function uniqueMethodNames(file: ParsedFile): Map<string, boolean> {
+  const names = new Map<string, boolean>();
+  for (const def of file.localDefs) {
+    if (def.type !== 'Method' || !def.qualifiedName) continue;
+    const name = canonicalName(def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1));
+    names.set(name, !names.has(name));
+  }
+  return names;
+}
+
+// A missing or ambiguous owner must block the ordinary short-name fallback.
+function awaitedResultOwner(groups: ReturnType<typeof csharpTypeDeclarations>) {
+  if (groups?.length !== 1 || groups[0].length !== 1) return null;
+  const owner = groups[0][0];
+  const spelling = owner.qualifiedName?.split('.').at(-1);
+  if (!owner.declarationRange || !spelling) return null;
+  const scope = makeScopeId({
+    filePath: owner.filePath,
+    kind: 'Class',
+    range: owner.declarationRange,
+  });
+  return { scope, spelling };
+}
+
+/** Method returns are hoisted to the module. Resolve their written qualifiers
+ * at the declaration, where aliases and enclosing namespaces are visible. */
+function populateAwaitedResultTypes(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+  config: unknown,
+): void {
+  const owners = new Map<string, AwaitedOwner>();
+  for (const file of files) {
+    const module = file.scopes.find((scope) => scope.id === file.moduleScope);
+    if (!module) continue;
+    let unique: Map<string, boolean> | undefined;
+    for (const [name, ref] of module.typeBindings) {
+      const result = qualifiedAwaitedResult(ref);
+      if (result === undefined) continue;
+      const method =
+        ref.bindingRange &&
+        makeScopeId({ filePath: file.filePath, kind: 'Function', range: ref.bindingRange });
+      const groups = method && csharpTypeDeclarations(result, file, method, files, config);
+      const owner = awaitedResultOwner(groups);
+      const key = returnDeclarationKey(ref);
+      if (!key || !owner) continue;
+      unique ??= uniqueMethodNames(file);
+      owners.set(key, { ...owner, uniqueMethod: unique.get(name) === true });
+    }
+  }
+  if (owners.size) awaitedResultOwners.set(indexes, owners);
+}
+
 const csharpScopeResolver: ScopeResolver = {
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
-  populateWorkspaceReferences: (parsedFiles) =>
-    canonicalizeWorkspaceBindings(parsedFiles, canonicalName),
+  populateWorkspaceReferences: (parsedFiles, context) => {
+    canonicalizeWorkspaceBindings(parsedFiles, canonicalName);
+    populateCsharpDelegateInputs(parsedFiles, context.resolutionConfig);
+    markNativeIntegerParameters(parsedFiles, context.resolutionConfig, context.fileContents);
+    populateCsharpArgumentTypes(parsedFiles, context.resolutionConfig);
+    populateCsharpConversionShapes(parsedFiles, context.resolutionConfig);
+  },
   // Construction is keyword-prefixed: `new Service(db).doWork()` (#2708).
   constructionSyntax: { keyword: 'new' },
   language: SupportedLanguages.CSharp,
@@ -55,27 +229,7 @@ const csharpScopeResolver: ScopeResolver = {
     // Prefer the already-extracted namespace identity; file suffixes are only
     // the fallback for imports with no source declaration in this workspace.
     const target = targetRaw.replace(/^global::/, '').replace(/@/g, '');
-    let declarations = context && declarationImports.get(context.parsedFiles);
-    if (context && !declarations) {
-      const filesByName = new Map<string, Set<string>>();
-      for (const parsed of context.parsedFiles) {
-        for (const def of parsed.localDefs) {
-          if (!CLASS_KINDS.includes(def.type) && def.type !== 'Namespace') continue;
-          const qualified =
-            def.namespacePrefix && !def.qualifiedName?.startsWith(def.namespacePrefix + '.')
-              ? def.namespacePrefix + '.' + def.qualifiedName
-              : def.qualifiedName;
-          if (!qualified) continue;
-          const key = qualified.replace(/@/g, '');
-          const paths = filesByName.get(key) ?? new Set<string>();
-          paths.add(parsed.filePath);
-          filesByName.set(key, paths);
-        }
-      }
-      declarations = new Map([...filesByName].map(([name, paths]) => [name, [...paths].sort()]));
-      declarationImports.set(context.parsedFiles, declarations);
-    }
-    const exactFiles = declarations?.get(target);
+    const exactFiles = context && filesByDeclaration(context.parsedFiles).get(target);
     if (exactFiles?.length) return exactFiles;
     const config = resolutionConfig as CsharpResolutionConfig | undefined;
     const ws: CsharpResolveContext = {
@@ -101,8 +255,18 @@ const csharpScopeResolver: ScopeResolver = {
   // contract is (callsite, def).
   arityCompatibility: (callsite, def) => csharpArityCompatibility(def, callsite),
 
-  buildMro: (graph, parsedFiles, nodeLookup) =>
-    buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),
+  qualifiedHeritageTypePattern: csharpQualifiedHeritageTypePattern,
+  heritageTypeOperands: csharpTupleTypeOperands,
+  resolveQualifiedConstructor: resolveCsharpQualifiedConstructor,
+  resolveConstructorCall: resolveCsharpConstruction,
+  needsScopedOverrideType: csharpOverrideTypeNeedsScope,
+  needsHeritageTypeNormalization: (type) =>
+    type.includes('[') || type.includes('(') || csharpFrameworkTypeNeedsScope(type),
+  specializeNullableHeritageFormal: specializeCsharpNullableFormal,
+  normalizeNullableHeritageSignature: normalizeCsharpNullableSignature,
+
+  buildMro: csharpStorageMro,
+  mirrorNamespaceTypeBindings: mirrorCsharpInheritedStorage,
 
   populateOwners: (parsed: ParsedFile) => {
     populateClassOwnedMembers(parsed);
@@ -121,7 +285,51 @@ const csharpScopeResolver: ScopeResolver = {
   // declared in `namespace X` visible to other files declaring the
   // same namespace, without any `using` directive. See
   // `namespace-siblings.ts` for the implementation.
-  populateNamespaceSiblings: populateCsharpNamespaceSiblings,
+  populateNamespaceSiblings: (files, indexes, inputs) => {
+    prepareCsharpCallTypes(files, indexes, inputs);
+    populateAwaitedResultTypes(files, indexes, inputs.resolutionConfig);
+    indexCsharpIndexerBases(files, indexes.scopeTree);
+    indexCsharpStaticValues(files, indexes.scopeTree);
+  },
+
+  // Extension methods: `order.WithTax(rate)` dispatches to a static
+  // `WithTax(this Order order, decimal rate)` in an imported static class when
+  // `Order` declares no applicable member of that name. See
+  // `extension-methods.ts` for the lookup rules.
+  resolveReceiverMember: (owner, name, site, scopes, model, exclude) => {
+    const literal = resolveUtf8MemberCall(owner, name, site, scopes, model, exclude);
+    if (literal && literal.kind !== 'inapplicable') return literal;
+    const constraint = rejectConstructedTypeConstraint(owner, site, scopes);
+    if (constraint) return constraint;
+    const indexed = () => resolveCsharpIndexedInvocation(owner, name, site, scopes, model);
+    // Extension lookup can return its input rejection unchanged. Supply the
+    // indexed member's evidence there too, while still allowing an extension.
+    const rejection = literal && (indexed() ?? literal);
+    return (
+      resolveCsharpExtensionMember(owner, name, site, scopes, model, rejection) ??
+      rejection ??
+      indexed()
+    );
+  },
+  resolveUnqualifiedCall: (site, scopes, model) =>
+    resolveUtf8FreeCall(site, scopes) ??
+    rejectCsharpUnqualifiedArguments(site, scopes, model) ??
+    resolveCsharpNamedCall(site, scopes, model),
+  resolveDeclaredReceiverMember: resolveCsharpArrayMember,
+  resolveReceiverChainOwner: resolveCsharpReceiverChain,
+  selectReceiverTypeOwner: (...args) => {
+    // A null projection rules out a concrete owner. Only an unhandled
+    // receiver can fall through to aliases and extension lookup.
+    const owner = csharpProjectedReceiverOwner(...args);
+    return owner === undefined ? selectCsharpExtensionReceiver(...args) : owner;
+  },
+  // Also run it for compound receivers (`cart.Current.WithTax(..)`,
+  // `cart.Latest().IsLarge()`); the hook declines for `base.` itself.
+  receiverMemberLookupCoversAllCalls: true,
+
+  // Keep uncertain arguments opaque when comparing ordinary overloads.
+  conversionRankFn: csharpConversionRank,
+  isBareConstructorCandidatePlausible: csharpIsGlobalNameFallbackPlausible,
 
   // The inheritance pre-pass runs before those siblings exist, so a base
   // declared in another file of the SAME named namespace binds here. Exact
@@ -158,6 +366,9 @@ const csharpScopeResolver: ScopeResolver = {
     return false;
   },
 
+  // A method with the same name elsewhere cannot supply a missing receiver.
+  reportUnboundReceiverCalls: true,
+
   // C# is statically typed — type information is reliable. Field-
   // fallback heuristic stays off (the type-binding layer already
   // produces precise owner types); return-type propagation on is fine
@@ -169,6 +380,8 @@ const csharpScopeResolver: ScopeResolver = {
   // to the value / key element type. Other languages use method-call
   // syntax for the same access and leave this hook undefined.
   elementTypeOf: unwrapCsharpElementType,
+  callResultElementType: csharpCallResultElementType,
+  indexValidationElementType: validateCsharpIndexElement,
 
   // C# matches legacy DAG by collapsing member-call CALLS edges to
   // `(caller, target)` — multiple `g.Greet(...)` sites from Main
@@ -181,6 +394,20 @@ const csharpScopeResolver: ScopeResolver = {
   // files. The compound-receiver walker needs to walk up from the
   // class scope to find them; see the contract field for rationale.
   hoistTypeBindingsToModule: true,
+  // A module slot is shared by same-named methods. The declared result
+  // must belong to the receiver at this particular step of a call chain.
+  hoistedTypeBindingsRequireOwner: true,
+  qualifiedTypeLookupSpelling: (ref, indexes) => {
+    if (qualifiedAwaitedResult(ref) === undefined) return undefined;
+    const key = returnDeclarationKey(ref);
+    if (!key || !indexes) return null;
+    const owner = awaitedResultOwners.get(indexes)?.get(key);
+    if (!owner) return null;
+    const atDeclaration =
+      ref.bindingRange?.startLine === ref.lookupPosition?.startLine &&
+      ref.bindingRange?.startCol === ref.lookupPosition?.startCol;
+    return atDeclaration || owner.uniqueMethod ? owner : null;
+  },
 
   // `IValidator<string>` and `IValidator<String>` are one instantiation, so the
   // dispatch fan-out must not read them as two (#2912). See the alias table.
@@ -189,8 +416,10 @@ const csharpScopeResolver: ScopeResolver = {
   // Razor views stay out of the C# parser. Bind literal ViewComponent names
   // only onto in-repo classes (Spring-style: skip the SDK type, hop to the
   // workspace implementor).
-  emitPostResolutionEdges: (graph, parsedFiles, nodeLookup, _indexes, ctx) => {
+  emitPostResolutionEdges: (graph, parsedFiles, nodeLookup, indexes, ctx) => {
+    reportExplicitInvocations(parsedFiles, indexes, nodeLookup, ctx.recordResolutionOutcome);
     const config = ctx.resolutionConfig as CsharpResolutionConfig | undefined;
+    completePrimaryVisibility(graph, parsedFiles, nodeLookup, config);
     emitRazorViewComponentEdges(
       graph,
       parsedFiles,
@@ -200,6 +429,8 @@ const csharpScopeResolver: ScopeResolver = {
     );
   },
 };
+
+const CSHARP_SYSTEM_QUALIFIER = /^(?:global::)?System\./;
 
 /**
  * C# predefined type aliases — the 15 keywords the language defines as exact
@@ -223,35 +454,6 @@ const csharpScopeResolver: ScopeResolver = {
  * shape that is rare on its own terms, i.e. exactly the pre-#2912 fan-out for
  * that pair and no worse.
  */
-const CSHARP_PREDEFINED_TYPE_ALIASES: ReadonlyMap<string, string> = new Map([
-  ['bool', 'Boolean'],
-  ['byte', 'Byte'],
-  ['sbyte', 'SByte'],
-  ['char', 'Char'],
-  ['decimal', 'Decimal'],
-  ['double', 'Double'],
-  ['float', 'Single'],
-  ['int', 'Int32'],
-  ['uint', 'UInt32'],
-  ['long', 'Int64'],
-  ['ulong', 'UInt64'],
-  ['short', 'Int16'],
-  ['ushort', 'UInt16'],
-  ['nint', 'IntPtr'],
-  ['nuint', 'UIntPtr'],
-  ['object', 'Object'],
-  ['string', 'String'],
-]);
-
-/** The BCL simple names the keywords alias. A spelling that reduces to one of
- *  these IS the predefined type; anything else that merely happens to sit in
- *  `System` is an ordinary type and keeps its qualifier. */
-const CSHARP_PREDEFINED_TYPE_NAMES: ReadonlySet<string> = new Set(
-  CSHARP_PREDEFINED_TYPE_ALIASES.values(),
-);
-
-const CSHARP_SYSTEM_QUALIFIER = /^(?:global::)?System\./;
-
 function normalizeCsharpTypeArgument(name: string): string {
   const named = name.trim();
   // A keyword answers immediately: `string` → `String`.
@@ -270,7 +472,7 @@ function normalizeCsharpTypeArgument(name: string): string {
   // written instead, which sends it to the identity comparison — the step that
   // can actually tell two declarations apart.
   const bare = named.replace(CSHARP_SYSTEM_QUALIFIER, '');
-  return bare !== named && CSHARP_PREDEFINED_TYPE_NAMES.has(bare) ? bare : named;
+  return bare !== named && csharpSystemKeyword('System.' + bare) !== undefined ? bare : named;
 }
 
 export { csharpScopeResolver };

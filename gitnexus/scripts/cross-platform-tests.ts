@@ -206,6 +206,7 @@ const LBUG_NATIVE = [
   'test/integration/dangling-owner-edges.test.ts',
   'test/integration/impact-private-type-file-seed.test.ts',
   'test/integration/impact-private-type-source.test.ts',
+  'test/integration/impact-swift-module-import.test.ts',
   // Inline-handler findings must survive native persistence and cold explain
   // readers on each OS; passing the Ubuntu-only taint suite is insufficient.
   'test/integration/taint-explain.test.ts',
@@ -256,11 +257,14 @@ const LBUG_NATIVE = [
   'test/integration/lbug-interrupted-checkpoint-recovery.test.ts',
   'test/integration/lbug-checkpoint-accounting.test.ts',
   'test/integration/lbug-rel-copy-page-padding.test.ts',
+  'test/integration/lbug-incremental-routes.test.ts',
   'test/integration/lbug-incremental-search.test.ts',
   // Retained identities and reader metadata must agree on every native platform.
   'test/integration/incremental-method-integrity.test.ts',
-  'test/integration/go-incremental-method-owners.test.ts',
+  'test/integration/incremental-fetch-routes.test.ts',
+  'test/integration/fetch-url-base-incremental.test.ts',
   'test/integration/query-symbol-integrity.test.ts',
+  'test/integration/shape-check-value-keys-e2e.test.ts',
   'test/integration/mcp-index-generation.test.ts',
   // A real refresh worker must preserve active readers or report native contention.
   'test/integration/mcp-refresh-index-e2e.test.ts',
@@ -332,6 +336,8 @@ const SPAWN_CLI = [
   // check its real V8 nudge and the zero-fill flag spellings.
   'test/unit/tree-sitter/native-tree-release.test.ts',
   'test/integration/cli-e2e.test.ts',
+  'test/integration/deferred-graph-search.test.ts',
+  'test/integration/analyze-http-embedding-phases.test.ts',
   'test/integration/cli-limit-e2e.test.ts',
   'test/integration/hooks-e2e.test.ts',
   'test/integration/skills-e2e.test.ts',
@@ -398,6 +404,10 @@ const SPAWN_CLI = [
   // tree-sitter grammars at import time. The offender regexes match grammar
   // paths with either separator, which only the Windows runner proves.
   'test/integration/optional-grammars/registry-import-closure.test.ts',
+  // Spawns `bash` to exercise the rc-guard release-subject regex under real
+  // nocasematch semantics; bash availability/behavior differs on Windows and
+  // macOS runners, so the suite must cover it beyond the Ubuntu full run.
+  'test/unit/publish-rc-guard.test.ts',
 ];
 
 // Worker threads tests — exercise real worker_threads which have
@@ -412,13 +422,8 @@ const WORKER_THREADS = [
   'test/unit/community-processor.test.ts',
   'test/integration/worker-pool.test.ts',
   'test/integration/worker-pool-admission.test.ts',
-  'test/integration/class-expression-owners.test.ts',
   'test/integration/parse-impl-quarantine-cache-skip.test.ts',
-  // Real parse workers and both on-disk parse stores must retain lexical
-  // local-import ownership on each platform's native grammar/runtime pair.
-  'test/integration/local-import-worker-parity.test.ts',
-  'test/integration/resolvers/local-import-persistence.test.ts',
-  // The same worker and store path for fetch-wrapper facts and their resolution.
+  // Fetch-wrapper facts and their resolution through workers and both stores.
   'test/integration/resolvers/fetch-wrapper-persistence.test.ts',
 ];
 
@@ -441,10 +446,10 @@ const FILESYSTEM = [
   // The deletion-guard cases in this file require real Windows path semantics.
   'test/unit/canonicalize-path-long-path-prefix.test.ts',
   'test/unit/storage-resolver.test.ts',
+  // The denied-directory case uses icacls and runs only on Windows.
+  'test/unit/storage-writable-preflight-os.test.ts',
   // Dart package metadata is captured during the shared scan on every platform.
   'test/unit/dart-package-imports.test.ts',
-  // Verify the same capture is reused by native parsing and scope resolution.
-  'test/integration/resolvers/dart.test.ts',
   // Cargo membership uses path normalization, descriptor validation, symlinks,
   // and Rust native parsing (including long Windows source strings).
   'test/unit/scope-resolution/rust-cargo-targets.test.ts',
@@ -485,7 +490,7 @@ const FILESYSTEM = [
   // Auto-sync reads a cloned `.gitnexusrc` through the symlink/hard-link guard,
   // and clone recovery uses real `git` plus temp dirs. Ubuntu coverage alone
   // would never create the Windows file symlink (`type: 'file'`) or run the
-  // git-config failure path on windows-latest / macos-latest.
+  // git-config failure path on windows-latest / macos-26.
   'test/unit/gitnexus-rc-embeddings.test.ts',
   'test/unit/git-clone.test.ts',
 ];

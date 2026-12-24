@@ -63,6 +63,7 @@
 
 import type { CaptureMatch, ParameterTypeClass } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from './ast-helpers.js';
+import type { NamedTree } from './named-tree.js';
 
 export interface CallableCaptureSignature {
   readonly parameterCount?: number;
@@ -147,6 +148,8 @@ export interface CallableFlowCaptureOptions {
    */
   readonly bareNamesAreCalls?: boolean;
   readonly callSiteNode?: (node: SyntaxNode) => SyntaxNode | undefined;
+  /** A call or construction whose result is the callable it was given, such as a cast. */
+  readonly returnsItsCallable?: (node: SyntaxNode) => boolean;
   /** Emit a canonical call ReferenceSite when the provider query omits variable calls. */
   readonly emitCanonicalInvokeReference?: boolean;
   readonly extractCallableReference?: (node: SyntaxNode) =>
@@ -265,11 +268,10 @@ interface ValueBindingIndex {
  * `typescript-deep-chain` benchmark case guards that one).
  */
 export function synthesizeCallableFlowCaptures(
-  root: SyntaxNode,
+  source: SyntaxNode | NamedTree,
   options: CallableFlowCaptureOptions,
 ): readonly CaptureMatch[] {
-  const parentById = new Map<number, SyntaxNode>();
-  const nodes = collectNodes(root, parentById);
+  const { nodes, parentById } = 'nodes' in source ? source : collectNodes(source);
   const functions = collectFunctions(nodes, parentById, options);
   const knownCallableNames = new Set(functions.map((fn) => fn.name));
   const assignments = collectAssignments(nodes, options);
@@ -301,14 +303,15 @@ export function synthesizeCallableFlowCaptures(
   return out;
 }
 
-/** Every named node in document order; also records each one's parent into
- *  `parentById` (see `ValueBindingIndex.parentById`). */
-function collectNodes(root: SyntaxNode, parentById: Map<number, SyntaxNode>): SyntaxNode[] {
-  const out: SyntaxNode[] = [];
+/** Providers without a shared walk need only the nodes and parents. */
+function collectNodes(root: SyntaxNode) {
+  const nodes: SyntaxNode[] = [];
+  const parentById = new Map<number, SyntaxNode>();
   const stack: SyntaxNode[] = [root];
   while (stack.length > 0) {
     const node = stack.pop()!;
-    out.push(node);
+    nodes.push(node);
+    if (node.namedChildCount === 0) continue;
     const children = node.namedChildren;
     for (let i = children.length - 1; i >= 0; i--) {
       const child = children[i];
@@ -317,7 +320,7 @@ function collectNodes(root: SyntaxNode, parentById: Map<number, SyntaxNode>): Sy
       stack.push(child);
     }
   }
-  return out;
+  return { nodes, parentById };
 }
 
 function collectFunctions(
@@ -1064,8 +1067,15 @@ function emitCallFacts(
     directCallMemberParts(call, valueBindings, options) ??
     memberParts(calleeNode, valueBindings, options);
   const callee = operandSyntax(calleeNode, options, false, undefined, valueBindings);
+  // A call/new/composite result is a produced value. Its terminal identifier
+  // may be a visible value binding (`f(v)(2)` → `v`) but is not the callee
+  // cell; treating it as one mints an outer invoke that shares a start
+  // position with the inner call and drops the inner CALLS edge (#4739).
+  // Subscripts (`tbl[i]()`) and identifier cells (`fn(2)`) stay eligible.
   const calleeIsValueBinding =
-    callee !== undefined && isVisibleValueBinding(call, callee.name, valueBindings, options);
+    callee !== undefined &&
+    isVisibleValueBinding(call, callee.name, valueBindings, options) &&
+    !producesOtherValue(coreOperandNode(calleeNode, options), options);
   // A direct callee NAME exists only when the call spells its callee as a
   // designator (`f(x)`, `ns.f(x)`). A receiver-less member (Zig's decl
   // literal `.init(x)`, whose receiver is an inferred type) or a computed
@@ -1451,9 +1461,7 @@ function operandSyntax(
   }
   const isQualified =
     id.id !== node.id && hasMultipleIdentifierLeaves(node, options, bindings?.identifierLeavesById);
-  const valueProducingExpression = /call|invocation|creation|new_expression|composite_literal/.test(
-    node.type,
-  );
+  const valueProducingExpression = isValueProducingExpression(node);
   return {
     name: id.text,
     node: id,
@@ -1479,12 +1487,37 @@ function asCallableDesignator(operand: OperandSyntax): OperandSyntax {
   return { ...operand, expressionKind: 'callable-designator' };
 }
 
+/** Strip paren/await/pointer wrappers so the remaining node is what
+ *  `operandSyntax` classifies as the callee expression. */
+function coreOperandNode(input: SyntaxNode, options: CallableFlowCaptureOptions): SyntaxNode {
+  let node = input;
+  for (let guard = 0; guard < 16; guard++) {
+    if (options.functionNodeTypes.has(node.type)) return node;
+    const wrapped = wrappedExpression(node);
+    if (wrapped === null) break;
+    node = wrapped;
+  }
+  return node;
+}
+
+/** A result that is not its own argument handed back, as a provider's cast or forward is. */
+function producesOtherValue(node: SyntaxNode, options: CallableFlowCaptureOptions): boolean {
+  return isValueProducingExpression(node) && options.returnsItsCallable?.(node) !== true;
+}
+
+/** Call/new/composite nodes yield a value; their inner identifier is not a callee cell. */
+function isValueProducingExpression(node: SyntaxNode): boolean {
+  return /call|invocation|creation|new_expression|composite_literal/.test(node.type);
+}
+
 function wrappedExpression(node: SyntaxNode): SyntaxNode | null {
-  const field =
-    node.childForFieldName('argument') ??
-    node.childForFieldName('expression') ??
-    node.childForFieldName('value');
-  if (field !== null && field.id !== node.id && node.namedChildCount === 1) return field;
+  if (node.namedChildCount === 1) {
+    const field =
+      node.childForFieldName('argument') ??
+      node.childForFieldName('expression') ??
+      node.childForFieldName('value');
+    if (field !== null && field.id !== node.id) return field;
+  }
   // `await` is a wrapper, not a callee: tree-sitter-typescript parses
   // `await f<T>(x)` as `call_expression(function: await_expression(f), …)`,
   // and `await_expression` carries its operand without a field name, so the
@@ -1504,10 +1537,18 @@ function wrappedExpression(node: SyntaxNode): SyntaxNode | null {
 }
 
 function unaryOperator(node: SyntaxNode): string | undefined {
-  for (const child of node.children) {
-    if (child.text === '&' || child.text === '*') return child.text;
+  // For short operands, skip child wrappers when no operator is present.
+  // Scanning entire nested arguments at every level would be quadratic.
+  const raw = node.text;
+  if (raw.length <= 64) {
+    if (countOperandNodeVisits) operatorScanLength += raw.length;
+    if (!raw.includes('&') && !raw.includes('*')) return undefined;
   }
-  const trimmed = node.text.trimStart();
+  for (const child of node.children) {
+    const text = child.text;
+    if (text === '&' || text === '*') return text;
+  }
+  const trimmed = raw.trimStart();
   if (trimmed.startsWith('&')) return '&';
   if (trimmed.startsWith('*')) return '*';
   return undefined;
@@ -1574,16 +1615,21 @@ function bindingIdentifier(
 
 /** Operation count for the depth-linearity test (test hook). */
 let operandNodeVisits = 0;
+let operatorScanLength = 0;
 let countOperandNodeVisits = false;
 
-/** Subtree nodes the operand search has entered since the last reset. */
-export function getCallableFlowCaptureStats(): { operandNodeVisits: number } {
-  return { operandNodeVisits };
+/** Nodes visited and total length of the spans searched for unary operators. */
+export function getCallableFlowCaptureStats(): {
+  operandNodeVisits: number;
+  operatorScanLength: number;
+} {
+  return { operandNodeVisits, operatorScanLength };
 }
 
 /** Clear counters; tests opt in with `true` and disable again in `finally`. */
 export function resetCallableFlowCaptureStats(enabled = false): void {
   operandNodeVisits = 0;
+  operatorScanLength = 0;
   countOperandNodeVisits = enabled;
 }
 

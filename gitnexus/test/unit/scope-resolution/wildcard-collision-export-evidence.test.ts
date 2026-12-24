@@ -18,8 +18,10 @@
  * collides nor binds. Without evidence the prior behaviour is unchanged.
  */
 import { describe, it, expect } from 'vitest';
-import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedImport, ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { finalizeScopeModel } from '../../../src/core/ingestion/finalize-orchestrator.js';
+
+import { lookupNameClaim } from '../../../src/core/ingestion/scope-resolution/scope/walkers.js';
 
 const mkScope = (id: ScopeId, filePath: string): Scope => ({
   id,
@@ -283,5 +285,181 @@ describe('export * collisions with export evidence', () => {
     );
     expect(vars.ambiguous).toEqual([]);
     expect(vars.edge?.targetDefId).toBe('def:a.alpha');
+  });
+});
+
+/**
+ * A provider that keeps namespaces apart (`wildcardCollisionNamespaces`) refuses
+ * a wildcard collision only in the namespace it happens in: `x` collides as a
+ * value (v1, v2) but stays an unambiguous type (t), and the barrel's re-export
+ * closure must still carry that type to a wildcard importer.
+ */
+describe('wildcard collisions confined to their namespace', () => {
+  const byKind = (d: SymbolDefinition): readonly string[] =>
+    d.type === 'Class' ? ['type'] : ['value'];
+
+  it('audits only the namespaces still ambiguous after an inherited explicit export', () => {
+    const sources = ['left', 'right', 'chosen'].map((name) =>
+      mkFile(name, {
+        localDefs: [
+          def(name + ':value', name, 'Function', 'x'),
+          ...(name === 'chosen' ? [] : [def(name + ':type', name, 'Class', 'x')]),
+        ],
+      }),
+    );
+    const publish = (targetRaw: string): ParsedImport => ({
+      kind: 'reexport',
+      importedName: 'x',
+      localName: 'x',
+      targetRaw,
+    });
+    const middle = mkFile('middle', { parsedImports: [publish('chosen')] });
+    const barrel = mkFile('barrel', {
+      parsedImports: [
+        publish('middle'),
+        { kind: 'wildcard', targetRaw: 'left' },
+        { kind: 'wildcard', targetRaw: 'right' },
+      ],
+    });
+    const result = finalizeScopeModel([...sources, middle, barrel], {
+      hooks: {
+        resolveImportTarget: (name) => name,
+        wildcardCollisionIsAmbiguous: true,
+        wildcardCollisionNamespaces: byKind,
+        filterWildcardNames: (_scope, names) => names,
+      },
+    });
+    expect(
+      result.imports.edgesAt(barrel.moduleScope)?.find((edge) => edge.kind === 'reexport')
+        ?.targetDefId,
+    ).toBe('chosen:value');
+    expect(result.stats.ambiguousWildcardExports).toEqual([
+      { filePath: 'barrel', name: 'x', candidateDefIds: ['left:type', 'right:type'] },
+    ]);
+  });
+
+  function throughBarrel(namespaces?: (d: SymbolDefinition) => readonly string[]) {
+    const sources = [
+      mkFile('v1', { localDefs: [def('v1:x', 'v1', 'Function', 'x')] }),
+      mkFile('v2', { localDefs: [def('v2:x', 'v2', 'Function', 'x')] }),
+      mkFile('t', { localDefs: [def('t:x', 't', 'Class', 'x')] }),
+    ];
+    const barrel = mkFile('barrel', {
+      parsedImports: sources.map((file) => ({ kind: 'wildcard', targetRaw: file.filePath })),
+    });
+    const consumer = mkFile('consumer', {
+      parsedImports: [{ kind: 'wildcard', targetRaw: 'barrel' }],
+    });
+    const out = finalizeScopeModel([...sources, barrel, consumer], {
+      hooks: {
+        resolveImportTarget: (targetRaw) => targetRaw,
+        wildcardCollisionIsAmbiguous: true,
+        filterWildcardNames: (_scope, names) => names,
+        wildcardCollisionNamespaces: namespaces,
+      },
+    });
+    return {
+      bound: (out.imports.edgesAt(consumer.moduleScope) ?? []).map((edge) => edge.targetDefId),
+      refused: out.stats.ambiguousWildcardExports.map((x) => [x.name, [...x.candidateDefIds]]),
+    };
+  }
+
+  it('republishes the unambiguous type while refusing the colliding values', () => {
+    const { bound, refused } = throughBarrel(byKind);
+    expect(bound).toEqual(['t:x']);
+    expect(refused).toEqual([['x', ['v1:x', 'v2:x']]]);
+  });
+
+  it('without namespaces, refuses the name whole, as before', () => {
+    const { bound, refused } = throughBarrel();
+    expect(bound).toEqual([undefined]);
+    expect(refused).toEqual([['x', ['v1:x', 'v2:x', 't:x']]]);
+  });
+
+  it('retains unambiguous type half when multi-namespace tuple struct collides in value namespace', () => {
+    const withTuple = (d: SymbolDefinition): readonly string[] =>
+      d.type === 'Struct' ? ['type', 'value'] : ['value'];
+    const s = mkFile('s', { localDefs: [def('s:M', 's', 'Struct', 'Meters')] });
+    const f = mkFile('f', { localDefs: [def('f:M', 'f', 'Function', 'Meters')] });
+    const directConsumer = mkFile('direct', {
+      parsedImports: [
+        { kind: 'wildcard', targetRaw: 's' },
+        { kind: 'wildcard', targetRaw: 'f' },
+      ],
+    });
+    const barrel = mkFile('barrel', {
+      parsedImports: [
+        { kind: 'wildcard', targetRaw: 's' },
+        { kind: 'wildcard', targetRaw: 'f' },
+      ],
+    });
+    const barrelConsumer = mkFile('barrel_consumer', {
+      parsedImports: [{ kind: 'wildcard', targetRaw: 'barrel' }],
+    });
+    const out = finalizeScopeModel([s, f, directConsumer, barrel, barrelConsumer], {
+      hooks: {
+        resolveImportTarget: (targetRaw) => targetRaw,
+        wildcardCollisionIsAmbiguous: true,
+        filterWildcardNames: (_scope, names) => names,
+        wildcardCollisionNamespaces: withTuple,
+      },
+    });
+    for (const consumer of [directConsumer, barrelConsumer]) {
+      const lookup = (purpose: 'type' | 'value') =>
+        lookupNameClaim(consumer.moduleScope, 'Meters', out, { purpose }).bindings.map(
+          (b) => b.def.nodeId,
+        );
+      expect(lookup('type')).toEqual(['s:M']);
+      expect(lookup('value')).toEqual([]);
+      expect(
+        lookupNameClaim(consumer.moduleScope, 'Meters', out, { purpose: 'value' }).imports,
+      ).toEqual([]);
+      expect(
+        (out.imports.edgesAt(consumer.moduleScope) ?? []).find((edge) => edge.targetDefId === 's:M')
+          ?.bindingNamespaces,
+      ).toEqual(['type']);
+    }
+    const directEdges = out.imports.edgesAt(directConsumer.moduleScope) ?? [];
+    expect(
+      directEdges.filter((e) => e.targetDefId !== undefined).map((e) => e.targetDefId),
+    ).toEqual(['s:M']);
+    expect(directEdges.filter((e) => e.targetDefId === undefined).map((e) => e.targetFile)).toEqual(
+      ['f'],
+    );
+    expect(
+      (out.imports.edgesAt(barrelConsumer.moduleScope) ?? []).map((e) => e.targetDefId),
+    ).toEqual(['s:M']);
+    expect(out.stats.ambiguousWildcardExports.map((x) => [x.name, [...x.candidateDefIds]])).toEqual(
+      [
+        ['Meters', ['s:M', 'f:M']],
+        ['Meters', ['s:M', 'f:M']],
+      ],
+    );
+  });
+
+  it('keeps the file-level wildcard edge when visibility filters every offered name', () => {
+    const hidden = mkFile('hidden', {
+      localDefs: [def('hidden:secret', 'hidden', 'Function', 'secret')],
+    });
+    const consumer = mkFile('consumer', {
+      parsedImports: [{ kind: 'wildcard', targetRaw: 'hidden', reexportsName: false }],
+    });
+    const checked: [string, string][] = [];
+    const out = finalizeScopeModel([hidden, consumer], {
+      hooks: {
+        resolveImportTarget: (targetRaw) => targetRaw,
+        wildcardCollisionIsAmbiguous: true,
+        filterWildcardNames: (_scope, names) => names,
+        wildcardCollisionNamespaces: (definition, importingFile) => {
+          checked.push([definition.nodeId, importingFile]);
+          return [];
+        },
+      },
+    });
+    expect(checked).toContainEqual(['hidden:secret', consumer.filePath]);
+    const edges = out.imports.edgesAt(consumer.moduleScope) ?? [];
+    expect(
+      edges.map((e) => ({ kind: e.kind, targetFile: e.targetFile, targetDefId: e.targetDefId })),
+    ).toEqual([{ kind: 'wildcard-expanded', targetFile: 'hidden', targetDefId: undefined }]);
   });
 });

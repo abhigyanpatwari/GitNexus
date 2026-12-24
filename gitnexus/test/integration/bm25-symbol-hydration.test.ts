@@ -28,7 +28,7 @@ withTestLbugDB(
         const symbols = await executeParameterized(
           handle.repoId,
           `MATCH (n) WHERE n.id IN $nodeIds
-           RETURN n.id AS id, n.name AS name, labels(n)[0] AS type,
+           RETURN n.id AS id, n.name AS name, labels(n) AS type,
                   n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
            ORDER BY startLine, id`,
           { nodeIds: hit.nodeIds },
@@ -38,7 +38,6 @@ withTestLbugDB(
             ...symbols.map(({ id, ...symbol }) => ({
               nodeId: id,
               ...symbol,
-              type: symbol.type || undefined,
               bm25Score: hit.score,
             })),
           );

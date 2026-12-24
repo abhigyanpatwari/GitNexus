@@ -1,6 +1,14 @@
 // Centralized UI and provider defaults to reduce magic numbers and duplicated URLs.
 export const ERROR_RESET_DELAY_MS = 3000;
 export const BACKEND_URL_DEBOUNCE_MS = 500;
+/** Re-check delays after a failed query-readiness probe while connected: 3 s doubling to 30 s, about 5 min in total. */
+export const QUERY_READINESS_RETRY_DELAYS_MS: readonly number[] = [
+  3_000,
+  6_000,
+  12_000,
+  24_000,
+  ...new Array<number>(9).fill(30_000),
+];
 
 /**
  * A root-relative injected backend (`/`, or `/prefix`) resolved against the

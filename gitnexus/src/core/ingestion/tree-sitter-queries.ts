@@ -14,8 +14,31 @@
 import {
   ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
   DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE,
+  JS_INITIALIZER_WRAPPERS,
+  TS_INITIALIZER_WRAPPERS,
+  lexicalHocDefinitionQuery,
+  wrappedCallableDeclarationQueries,
 } from './ts-js-hoc-utils.js';
+import { browserRequestQuery } from './languages/typescript/browser-request.js';
+import { callableFieldQuery } from './languages/typescript/callable-fields.js';
 import { unboundCallableQuery } from './languages/typescript/unbound-callables.js';
+import {
+  literalPropertyKeyQuery,
+  methodPropertyKeyQuery,
+} from './languages/typescript/identifiers.js';
+
+// An anonymous default class takes its ESM export name in both grammars.
+const anonymousDefaultClassQuery = `
+(export_statement "default" @name value: (class !name) @definition.class)
+(parenthesized_expression (class !name) @definition.class)
+`;
+
+const wrappedDefinitions = wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, {
+  name: '@name',
+  fn: '',
+  definition: ' @definition.function',
+  exportVariants: true,
+});
 
 // TypeScript queries - works with tree-sitter-typescript
 export const TYPESCRIPT_QUERIES = `
@@ -23,8 +46,9 @@ ${unboundCallableQuery('definition.function')}
 (class_declaration
   name: (type_identifier) @name) @definition.class
 
-; Named class expressions own members just like declarations. Anonymous
-; expressions have no name and deliberately do not match this pattern.
+${anonymousDefaultClassQuery}
+
+; Named class expressions own members just like declarations.
 (class
   name: (type_identifier) @name) @definition.class
 
@@ -33,6 +57,12 @@ ${unboundCallableQuery('definition.function')}
 
 (interface_declaration
   name: (type_identifier) @name) @definition.interface
+
+(enum_declaration name: (identifier) @name) @definition.enum
+(enum_body (property_identifier) @name @definition.property)
+(enum_body (string) @name @name.literal @definition.property)
+(enum_assignment name: [(property_identifier) (private_property_identifier)] @name) @definition.property
+(enum_assignment name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal) @definition.property
 
 ; Type aliases (A4). TypeScript was the only language whose aliases minted no
 ; node: Rust (type_item), Kotlin (type_alias), Swift (typealias_declaration)
@@ -88,6 +118,12 @@ ${unboundCallableQuery('definition.function')}
 (method_definition
   name: (private_property_identifier) @name) @definition.method
 
+; Literal class and interface keys take their name from the provider so that
+; escaped strings and different numeric spellings resolve to the same key.
+[(method_definition name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal)
+ (method_signature name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal)
+ (abstract_method_signature name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal)] @definition.method
+
 ; Abstract method signatures in abstract classes
 (abstract_method_signature
   name: (property_identifier) @name) @definition.method
@@ -99,12 +135,12 @@ ${unboundCallableQuery('definition.function')}
 (lexical_declaration
   (variable_declarator
     name: (identifier) @name
-    value: (arrow_function))) @definition.function
+    value: (arrow_function) @callable)) @definition.function
 
 (lexical_declaration
   (variable_declarator
     name: (identifier) @name
-    value: (function_expression))) @definition.function
+    value: (function_expression) @callable)) @definition.function
 
 ; Generator EXPRESSIONS bound to a name (\`const g = function* () {}\`). Without
 ; these, the binding emitted a \`Const\` node rather than a \`Function\` one, so
@@ -116,25 +152,25 @@ ${unboundCallableQuery('definition.function')}
 (lexical_declaration
   (variable_declarator
     name: (identifier) @name
-    value: (generator_function))) @definition.function
+    value: (generator_function) @callable)) @definition.function
 
 (export_statement
   declaration: (lexical_declaration
     (variable_declarator
       name: (identifier) @name
-      value: (arrow_function)))) @definition.function
+      value: (arrow_function) @callable))) @definition.function
 
 (export_statement
   declaration: (lexical_declaration
     (variable_declarator
       name: (identifier) @name
-      value: (function_expression)))) @definition.function
+      value: (function_expression) @callable))) @definition.function
 
 (export_statement
   declaration: (lexical_declaration
     (variable_declarator
       name: (identifier) @name
-      value: (generator_function)))) @definition.function
+      value: (generator_function) @callable))) @definition.function
 
 ; \`var\` closure bindings (#2693). The lexical rules above cover const/let;
 ; \`var\` is a different grammar node, so \`var f = (x) => x\` kept a Variable
@@ -200,9 +236,10 @@ ${unboundCallableQuery('definition.function')}
 ; HOC-wrapped pair values: procedure.mutation(async ({ input }) => { ... }).
 ; tRPC, Express route definitions, and similar frameworks use this pattern where
 ; an object property's value is a call_expression wrapping an arrow/function callback.
-; Mirrors the registry-primary patterns in languages/typescript/query.ts.
+; Share the two key forms. Keep callback forms separate so a call containing
+; both an arrow and a function expression emits both matches.
 ((pair
-  key: (property_identifier) @name
+  key: [(property_identifier) @name (string (string_fragment) @name)]
   value: (call_expression
     function: (identifier) @hoc
     arguments: (arguments
@@ -210,7 +247,7 @@ ${unboundCallableQuery('definition.function')}
   ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
-  key: (property_identifier) @name
+  key: [(property_identifier) @name (string (string_fragment) @name)]
   value: (call_expression
     function: (identifier) @hoc
     arguments: (arguments
@@ -221,7 +258,7 @@ ${unboundCallableQuery('definition.function')}
 ; '{ visible: items.filter(item => item.active) }' is a Const holding an
 ; array, not a Function — same exclusion as the HOC variable rules below.
 ((pair
-  key: (property_identifier) @name
+  key: [(property_identifier) @name (string (string_fragment) @name)]
   value: (call_expression
     function: (member_expression
       property: (property_identifier) @callee)
@@ -230,46 +267,7 @@ ${unboundCallableQuery('definition.function')}
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
-  key: (property_identifier) @name
-  value: (call_expression
-    function: (member_expression
-      property: (property_identifier) @callee)
-    arguments: (arguments
-      (function_expression))))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
-
-; String-key pair variants: { 'create': procedure.mutation(async () => ...) }.
-; Mirrors the string-key rules in languages/typescript/query.ts so both
-; pipelines attribute quoted-key procedures identically. Quoted-key identifier
-; callees ({ 'handler': wrap(() => {}) }) match these string-key rules, not
-; the identifier-key block above.
-((pair
-  key: (string (string_fragment) @name)
-  value: (call_expression
-    function: (identifier) @hoc
-    arguments: (arguments
-      (arrow_function))))
-  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
-
-((pair
-  key: (string (string_fragment) @name)
-  value: (call_expression
-    function: (identifier) @hoc
-    arguments: (arguments
-      (function_expression))))
-  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
-
-((pair
-  key: (string (string_fragment) @name)
-  value: (call_expression
-    function: (member_expression
-      property: (property_identifier) @callee)
-    arguments: (arguments
-      (arrow_function))))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
-
-((pair
-  key: (string (string_fragment) @name)
+  key: [(property_identifier) @name (string (string_fragment) @name)]
   value: (call_expression
     function: (member_expression
       property: (property_identifier) @callee)
@@ -283,7 +281,7 @@ ${unboundCallableQuery('definition.function')}
 ; nested-HOC rule (memo(forwardRef(...)) must stay a Variable).
 ; Mirrors languages/typescript/query.ts.
 ((pair
-  key: (property_identifier) @name
+  key: [(property_identifier) @name (string (string_fragment) @name)]
   value: (call_expression
     function: (identifier) @hoc
     arguments: (arguments
@@ -294,7 +292,7 @@ ${unboundCallableQuery('definition.function')}
   ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
-  key: (property_identifier) @name
+  key: [(property_identifier) @name (string (string_fragment) @name)]
   value: (call_expression
     function: (identifier) @hoc
     arguments: (arguments
@@ -305,7 +303,7 @@ ${unboundCallableQuery('definition.function')}
   ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
-  key: (property_identifier) @name
+  key: [(property_identifier) @name (string (string_fragment) @name)]
   value: (call_expression
     function: (member_expression
       property: (property_identifier) @callee)
@@ -317,53 +315,7 @@ ${unboundCallableQuery('definition.function')}
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
-  key: (property_identifier) @name
-  value: (call_expression
-    function: (member_expression
-      property: (property_identifier) @callee)
-    arguments: (arguments
-      (call_expression
-        function: (identifier)
-        arguments: (arguments
-          (function_expression))))))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
-
-((pair
-  key: (string (string_fragment) @name)
-  value: (call_expression
-    function: (identifier) @hoc
-    arguments: (arguments
-      (call_expression
-        function: (identifier)
-        arguments: (arguments
-          (arrow_function))))))
-  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
-
-((pair
-  key: (string (string_fragment) @name)
-  value: (call_expression
-    function: (identifier) @hoc
-    arguments: (arguments
-      (call_expression
-        function: (identifier)
-        arguments: (arguments
-          (function_expression))))))
-  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
-
-((pair
-  key: (string (string_fragment) @name)
-  value: (call_expression
-    function: (member_expression
-      property: (property_identifier) @callee)
-    arguments: (arguments
-      (call_expression
-        function: (identifier)
-        arguments: (arguments
-          (arrow_function))))))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
-
-((pair
-  key: (string (string_fragment) @name)
+  key: [(property_identifier) @name (string (string_fragment) @name)]
   value: (call_expression
     function: (member_expression
       property: (property_identifier) @callee)
@@ -391,41 +343,7 @@ ${unboundCallableQuery('definition.function')}
 ; being classified as a Function when it's actually a Const holding an array.
 ; Direct identifier calls and member expressions on non-array-methods (like
 ; React.memo) are still matched.
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (identifier)
-      arguments: (arguments
-        (arrow_function))))) @definition.function
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (identifier)
-      arguments: (arguments
-        (function_expression))))) @definition.function
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (member_expression
-        property: (property_identifier) @callee)
-      arguments: (arguments
-        (arrow_function))))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (member_expression
-        property: (property_identifier) @callee)
-      arguments: (arguments
-        (function_expression))))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
+${lexicalHocDefinitionQuery}
 
 (export_statement
   declaration: (lexical_declaration
@@ -505,6 +423,12 @@ ${unboundCallableQuery('definition.function')}
       arguments: (arguments
         (function_expression))))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
+
+; Wrapped callable initializers (#323): \`const F = (fn)\`, \`fn as T\`,
+; \`fn satisfies T\`, \`((p) => ...) as FC\`, \`forwardRef((p, r) => ...) as FC\`.
+; The shapes of the plain and HOC-wrapped rules above under one wrapper
+; chain (\`TS_INITIALIZER_WRAPPERS\`), with the same anchors.
+${wrappedDefinitions}
 
 ; HOC-wrapped default exports: \`export default defineEventHandler(async (e) => { ... })\`.
 ; The worker rewrites the wrapper-derived @name to a file-derived symbol name
@@ -681,21 +605,7 @@ ${unboundCallableQuery('definition.function')}
 ; that convention for closure bindings in every language. Anchored on
 ; public_field_definition — the same node the property rules use — so the
 ; parse-worker dedup collapses the pair (callable ranks highest).
-(public_field_definition
-  name: (property_identifier) @name
-  value: (arrow_function)) @definition.method
-
-(public_field_definition
-  name: (property_identifier) @name
-  value: (function_expression)) @definition.method
-
-(public_field_definition
-  name: (private_property_identifier) @name
-  value: (arrow_function)) @definition.method
-
-(public_field_definition
-  name: (private_property_identifier) @name
-  value: (function_expression)) @definition.method
+${callableFieldQuery('public_field_definition', 'graph')}
 
 ; CJS property-assignment exports (#2723) — see JAVASCRIPT_QUERIES for the
 ; rationale and for why the receiver is pinned to \`exports\`/\`module.exports\`.
@@ -781,6 +691,8 @@ ${unboundCallableQuery('definition.function')}
   arguments: (arguments
     (string (string_fragment) @route.url))) @route.fetch
 
+${browserRequestQuery}
+
 ; axios.get/post/put/delete/patch('/path'), $.get/post/ajax({url:'/path'})
 (call_expression
   function: (member_expression
@@ -802,9 +714,15 @@ ${unboundCallableQuery('definition.function')}
     (string (string_fragment) @express_route.path))) @express_route
 `;
 
+export const TYPESCRIPT_QUERIES_WITHOUT_WRAPPED_CALLABLES = TYPESCRIPT_QUERIES.replace(
+  wrappedDefinitions,
+  '',
+);
+
 // JavaScript queries - works with tree-sitter-javascript
 export const JAVASCRIPT_QUERIES = `
 ${unboundCallableQuery('definition.function')}
+${anonymousDefaultClassQuery}
 (class_declaration
   name: (identifier) @name) @definition.class
 
@@ -820,6 +738,9 @@ ${unboundCallableQuery('definition.function')}
 (method_definition
   name: (property_identifier) @name) @definition.method
 
+(method_definition
+  name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal) @definition.method
+
 ; ES2022 #private methods
 (method_definition
   name: (private_property_identifier) @name) @definition.method
@@ -827,12 +748,12 @@ ${unboundCallableQuery('definition.function')}
 (lexical_declaration
   (variable_declarator
     name: (identifier) @name
-    value: (arrow_function))) @definition.function
+    value: (arrow_function) @callable)) @definition.function
 
 (lexical_declaration
   (variable_declarator
     name: (identifier) @name
-    value: (function_expression))) @definition.function
+    value: (function_expression) @callable)) @definition.function
 
 ; Generator EXPRESSIONS bound to a name (\`const g = function* () {}\`). Without
 ; these, the binding emitted a \`Const\` node rather than a \`Function\` one, so
@@ -1164,41 +1085,7 @@ ${unboundCallableQuery('definition.function')}
 ; are mirrored so JS code that uses \`var\` (or transpiler output) gets the
 ; same attribution as the registry-primary path.
 ; Excludes common array methods (map, filter, reduce, etc.) to avoid false positives.
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (identifier)
-      arguments: (arguments
-        (arrow_function))))) @definition.function
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (identifier)
-      arguments: (arguments
-        (function_expression))))) @definition.function
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (member_expression
-        property: (property_identifier) @callee)
-      arguments: (arguments
-        (arrow_function))))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (member_expression
-        property: (property_identifier) @callee)
-      arguments: (arguments
-        (function_expression))))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
+${lexicalHocDefinitionQuery}
 
 (export_statement
   declaration: (lexical_declaration
@@ -1277,6 +1164,12 @@ ${unboundCallableQuery('definition.function')}
       arguments: (arguments
         (function_expression))))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
+
+; Parenthesized callable initializers (#323): \`const F = (fn)\` and
+; \`const F = (forwardRef((p, r) => ...))\`. The shapes of the plain and
+; HOC-wrapped rules above under parentheses (\`JS_INITIALIZER_WRAPPERS\`),
+; with the same anchors.
+${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@name', fn: '', definition: ' @definition.function', exportVariants: true })}
 
 ; HOC-wrapped default exports (JS parity with TS patterns above).
  (export_statement
@@ -1427,21 +1320,7 @@ ${unboundCallableQuery('definition.function')}
 
 ; Closure-valued class fields (#2693) — see the TypeScript block for why these
 ; are Method rather than Property.
-(field_definition
-  property: (property_identifier) @name
-  value: (arrow_function)) @definition.method
-
-(field_definition
-  property: (property_identifier) @name
-  value: (function_expression)) @definition.method
-
-(field_definition
-  property: (private_property_identifier) @name
-  value: (arrow_function)) @definition.method
-
-(field_definition
-  property: (private_property_identifier) @name
-  value: (function_expression)) @definition.method
+${callableFieldQuery('field_definition', 'graph')}
 
 ; Write access: obj.field = value
 (assignment_expression
@@ -1476,6 +1355,8 @@ ${unboundCallableQuery('definition.function')}
   function: (identifier) @_wrapper_fn (#match? @_wrapper_fn "^(api(Fetch|Get|Post|Put|Delete|Patch|Request)|fetch(API|JSON|Data|Endpoint|Resource|Url)|http(Fetch|Get|Post|Put|Delete|Patch|Request))$")
   arguments: (arguments
     (string (string_fragment) @route.url))) @route.fetch
+
+${browserRequestQuery}
 
 ; axios.get/post, $.get/post/ajax
 (call_expression
@@ -1626,6 +1507,9 @@ export const JAVA_QUERIES = `
   declarator: (variable_declarator
     name: (identifier) @name)) @definition.property
 
+; Enum constants are implicit static final fields of the enum
+(enum_constant name: (identifier) @name @definition.property)
+
 ; Imports - capture any import declaration child as source
 (import_declaration (_) @import.source) @import
 
@@ -1721,7 +1605,8 @@ export const GO_QUERIES = `
 ; Functions & Methods
 (function_declaration name: (identifier) @name) @definition.function
 (method_declaration name: (field_identifier) @name) @definition.method
-(method_elem name: (field_identifier) @name) @definition.method
+(type_spec type: (interface_type
+  (method_elem name: (field_identifier) @name) @definition.method))
 
 ; Types
 ;
@@ -1838,30 +1723,33 @@ export const CPP_QUERIES = `
 ; Functions & Methods (direct declarator)
 (function_definition declarator: (function_declarator declarator: (identifier) @name)) @definition.function
 (function_definition declarator: (function_declarator declarator: (operator_name) @name)) @definition.function
-(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (identifier) @name))) @definition.method
-(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (operator_name) @name))) @definition.method
 
 ; Functions/methods returning pointers (pointer_declarator wraps function_declarator)
 (function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name))) @definition.function
-(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier name: (identifier) @name)))) @definition.method
 
 ; Functions/methods returning double pointers (nested pointer_declarator)
 (function_definition declarator: (pointer_declarator declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name)))) @definition.function
-(function_definition declarator: (pointer_declarator declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier name: (identifier) @name))))) @definition.method
 
 ; Functions/methods returning references (reference_declarator wraps function_declarator)
 (function_definition declarator: (reference_declarator (function_declarator declarator: (identifier) @name))) @definition.function
 (function_definition declarator: (reference_declarator (function_declarator declarator: (operator_name) @name))) @definition.function
-(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (identifier) @name)))) @definition.method
-(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (operator_name) @name)))) @definition.method
 
-; Destructors (destructor_name is distinct from identifier in tree-sitter-cpp)
-(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (destructor_name) @name))) @definition.method
+; Resolve the terminal method name at any namespace or class depth. Conversion
+; operators have no function_declarator wrapper in the C++ grammar.
+(function_definition declarator: (qualified_identifier) @name.declarator) @definition.method
+(function_definition declarator: (function_declarator declarator: (qualified_identifier) @name.declarator)) @definition.method
+(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier) @name.declarator))) @definition.method
+(function_definition declarator: (pointer_declarator declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier) @name.declarator)))) @definition.method
+(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier) @name.declarator))) @definition.method
 
 ; Function declarations / prototypes (common in headers)
 (declaration declarator: (function_declarator declarator: (identifier) @name)) @definition.function
 (declaration declarator: (function_declarator declarator: (operator_name) @name)) @definition.function
 (declaration declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name))) @definition.function
+(declaration declarator: (reference_declarator (function_declarator declarator: (identifier) @name))) @definition.function
+; Functions returning a reference to a pointer: T*& f()
+(function_definition declarator: (pointer_declarator declarator: (reference_declarator (function_declarator declarator: (identifier) @name)))) @definition.function
+(declaration declarator: (pointer_declarator declarator: (reference_declarator (function_declarator declarator: (identifier) @name)))) @definition.function
 (declaration declarator: (reference_declarator (function_declarator declarator: (operator_name) @name))) @definition.function
 
 ; Class/struct data member fields (Address address; int count;)
@@ -1894,6 +1782,14 @@ export const CPP_QUERIES = `
   (function_definition
     declarator: (function_declarator
       declarator: [(field_identifier) (identifier) (operator_name) (destructor_name)] @name)) @definition.method)
+
+; Inline/declared conversion operators (operator double() const { ... } / operator double() const;)
+(field_declaration_list
+  (function_definition
+    declarator: (operator_cast) @name) @definition.method)
+(field_declaration_list
+  (declaration
+    declarator: (operator_cast) @name) @definition.method)
 
 ; Inline class methods returning a pointer type (User* lookup(int id) { ... })
 (field_declaration_list
@@ -1993,6 +1889,7 @@ export const CSHARP_QUERIES = `
 
 ; Primary constructors (C# 12): class User(string name, int age) { }
 (class_declaration name: (identifier) @name (parameter_list) @definition.constructor)
+(struct_declaration name: (identifier) @name (parameter_list) @definition.constructor)
 (record_declaration name: (identifier) @name (parameter_list) @definition.constructor)
 
 ; Using

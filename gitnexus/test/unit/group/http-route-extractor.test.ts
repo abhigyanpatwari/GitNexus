@@ -9,6 +9,7 @@ import {
 } from '../../../src/core/group/extractors/http-route-extractor.js';
 import { getPluginForFile } from '../../../src/core/group/extractors/http-patterns/index.js';
 import type { RepoHandle } from '../../../src/core/group/types.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 describe('HttpRouteExtractor', () => {
   let tmpDir: string;
@@ -1718,6 +1719,45 @@ export default router;
       ).toBeDefined();
     });
 
+    it('extracts Express providers whose paths are same-file module constants', async () => {
+      const dir = path.join(tmpDir, 'express-constant-paths');
+      fs.mkdirSync(path.join(dir, 'src/routes'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/routes/users.ts'),
+        `
+import { Router } from 'express';
+const router = Router();
+const BASE = '/api/v1';
+const ROUTES = { USERS: '/api/v1/users' } as const;
+
+router.get(ROUTES.USERS, listUsers);
+router.delete(BASE + '/users/:id', removeUser);
+router.get('/num/' + 2, listUsers);
+const OPTIONAL = '/books/:id?';
+try { router.get(OPTIONAL, listUsers); } catch {}
+const MUTABLE = { A: '/stale' };
+\\u004dUTABLE.A = '/current';
+router.get(MUTABLE.A, listUsers);
+const DOUBLE = '/only//double';
+router.get(DOUBLE, listUsers);
+function scoped() {
+  const BASE = '/shadowed';
+  router.get(BASE, handler);
+}
+
+export default router;
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      expect(
+        contracts
+          .filter((c) => c.role === 'provider')
+          .map((c) => c.contractId)
+          .sort(),
+      ).toEqual(['http::DELETE::/api/v1/users/{param}', 'http::GET::/api/v1/users']);
+    });
+
     it('dedupes source-only providers by contract id', async () => {
       const dir = path.join(tmpDir, 'source-only-same-contract-id');
       fs.mkdirSync(path.join(dir, 'src/routes'), { recursive: true });
@@ -1876,6 +1916,124 @@ export const deleteUser = (id: string) => axios.delete(\`/api/users/\${id}\`);
       expect(
         consumers.find((c) => c.contractId === 'http::DELETE::/api/users/{param}'),
       ).toBeDefined();
+    });
+
+    // The substitution ends at the `}` its syntax closes. Node evaluates each template: a brace in
+    // an index or a comment is not part of the URL, one added to the value is.
+    it.each([
+      ['a closing brace in an index', 'sizes["}"]', '/files/d/x', 'http::GET::/files/{param}/x'],
+      ['a closing brace in a comment', 'dir /* } */', '/files/d/x', 'http::GET::/files/{param}/x'],
+      [
+        'a closing brace added to the value',
+        'dir + "}"',
+        '/files/d}/x',
+        'http::GET::/files/{param}}/x',
+      ],
+      [
+        'a closing brace added by a nested template',
+        'dir + `${"}"}`',
+        '/files/d}/x',
+        'http::GET::/files/{param}}/x',
+      ],
+      // The slash after `++` is a division or the start of a regular expression, and the text does
+      // not say which: the scanner declines it, and the consumer path is withheld as a whole.
+      ['text the scanner cannot read', "n++ / 2 + 'x'", '/files/0.5x/x', undefined],
+    ])(
+      'reads a substitution with %s as one parameter or none',
+      async (label, expression, url, id) => {
+        const evaluated = new Function(
+          'dir',
+          'sizes',
+          'n',
+          `return \`/files/\${${expression}}/x\`;`,
+        )('d', { '}': 'd' }, 1);
+        expect(evaluated).toBe(url);
+        const dir = path.join(tmpDir, `axios-substitution-${label.replaceAll(' ', '-')}`);
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src/api.ts'),
+          `import axios from 'axios';\nexport const get = (dir: string) => axios.get(\`/files/\${${expression}}/x\`);\n`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(contracts.filter((c) => c.role === 'consumer').map((c) => c.contractId)).toEqual(
+          id ? [id] : [],
+        );
+      },
+    );
+
+    it('does NOT detect a wrapped client (request.get) without configured aliases', async () => {
+      const dir = path.join(tmpDir, 'wrapped-no-alias');
+      fs.mkdirSync(path.join(dir, 'api'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'api/user.js'),
+        `
+import request from '@/utils/request.js';
+export function getUsers() { return request.get('/api/users'); }
+`,
+      );
+
+      // Default extractor (no aliases): only built-in clients (axios) are
+      // recognized, so the wrapped \`request.get\` must NOT become a consumer.
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+      expect(consumers.find((c) => c.contractId === 'http::GET::/api/users')).toBeUndefined();
+    });
+
+    it('detects a wrapped client (request.get) when opted in via http_client_aliases', async () => {
+      const dir = path.join(tmpDir, 'wrapped-with-alias');
+      fs.mkdirSync(path.join(dir, 'api'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'api/user.js'),
+        `
+import request from '@/utils/request.js';
+export function getUsers() { return request.get('/api/users'); }
+export function removeUser(id) { return request.delete(\`/api/users/\${id}\`); }
+`,
+      );
+
+      // Extractor configured with the wrapper name (mirrors group.yaml
+      // \`detect.http_client_aliases: [request]\`).
+      const aliasExtractor = new HttpRouteExtractor(['request']);
+      const contracts = await aliasExtractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      const getRoute = consumers.find((c) => c.contractId === 'http::GET::/api/users');
+      expect(getRoute).toBeDefined();
+      expect(getRoute?.meta.framework).toBe('request');
+      expect(
+        consumers.find((c) => c.contractId === 'http::DELETE::/api/users/{param}'),
+      ).toBeDefined();
+    });
+
+    it('isolates aliases by group while retaining proven clients across TS and TSX', async () => {
+      fs.writeFileSync(
+        path.join(tmpDir, 'client.ts'),
+        `import axios from 'axios';
+const api = axios.create();
+const path = '/not-a-literal';
+api.get('/users');
+request.post('wx/login');
+request.get(path);`,
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'view.tsx'),
+        "export const save = () => http.patch('/orders');",
+      );
+      const repo = makeRepo(tmpDir);
+      const [first, second, defaults] = await Promise.all([
+        new HttpRouteExtractor([' request ', 'request']).extract(null, tmpDir, repo),
+        new HttpRouteExtractor(['http']).extract(null, tmpDir, repo),
+        extractor.extract(null, tmpDir, repo),
+      ]);
+      expect(first.map((c) => c.contractId).sort()).toEqual([
+        'http::GET::/users',
+        'http::POST::/wx/login',
+      ]);
+      expect(second.map((c) => c.contractId).sort()).toEqual([
+        'http::GET::/users',
+        'http::PATCH::/orders',
+      ]);
+      expect(defaults.map((c) => c.contractId)).toEqual(['http::GET::/users']);
     });
 
     it('extracts jQuery $.get and $.post shorthand', async () => {
@@ -2054,6 +2212,84 @@ export async function literalSentinelSegment() {
       expect(
         consumers.find((c) => c.contractId === 'http::GET::/api/__gitnexus_http_param__'),
       ).toBeDefined();
+    });
+
+    it('keeps URI-template variables in absolute consumer URLs as {param}', async () => {
+      const dir = path.join(tmpDir, 'absolute-uri-template');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/customers.ts'),
+        `
+export async function getOwner() {
+  return fetch('http://customers-service/owners/{ownerId}');
+}
+export async function getPet() {
+  return fetch('http://customers-service/owners/{ownerId}/pets/{petId}');
+}
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      expect(consumers.map((c) => c.contractId).sort()).toEqual([
+        'http::GET::/owners/{param}',
+        'http::GET::/owners/{param}/pets/{param}',
+      ]);
+    });
+
+    it('keeps absolute consumer URLs without variables unchanged', async () => {
+      const dir = path.join(tmpDir, 'absolute-no-template');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/customers.ts'),
+        `
+export async function listOwners() {
+  return fetch('http://customers-service/owners/all');
+}
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      expect(consumers.map((c) => c.contractId)).toEqual(['http::GET::/owners/all']);
+    });
+
+    it('removes dot segments when the authority has a URI-template variable', async () => {
+      const dir = path.join(tmpDir, 'absolute-templated-authority-dot-segments');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/customers.ts'),
+        `
+export async function listOwners() {
+  return fetch('http://{tenant}.example/prefix/../owners');
+}
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      expect(consumers.map((c) => c.contractId)).toEqual(['http::GET::/owners']);
+    });
+
+    it('keeps path variables as {param} when the authority has a URI-template variable', async () => {
+      const dir = path.join(tmpDir, 'absolute-templated-authority-path-vars');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/customers.ts'),
+        `
+export async function getOwner() {
+  return fetch('http://{tenant}.example/owners/{ownerId}');
+}
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      expect(consumers.map((c) => c.contractId)).toEqual(['http::GET::/owners/{param}']);
     });
 
     it('does not mint HTTP consumers for ungated .request({ url }) helpers', async () => {
@@ -2874,8 +3110,9 @@ interface InventoryClient {
       },
     );
 
-    itKotlinConsumer('applies @FeignClient(path) and @RequestMapping prefixes', async () => {
-      // One interface per file — the real-world layout (e.g. InventoryClient.kt).
+    itKotlinConsumer('rejects type-level MVC mappings on Feign clients', async () => {
+      // OpenFeign rejects PrecedenceClient. InventoryClient fails Kotlin compilation
+      // because the named path argument requires an array.
       const dir = path.join(tmpDir, 'kotlin-feign-prefix');
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
       fs.writeFileSync(
@@ -2912,13 +3149,8 @@ interface InventoryClient {
       const contracts = await extractor.extract(null, dir, makeRepo(dir));
       const consumers = contracts.filter((c) => c.role === 'consumer');
 
-      // @FeignClient(path) wins over @RequestMapping.
-      expect(consumers.find((c) => c.contractId === 'http::GET::/feign-path/orders')).toBeDefined();
+      expect(consumers).toEqual([]);
       expect(consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders')).toBeUndefined();
-      // @RequestMapping is the fallback prefix when there is no @FeignClient(path).
-      expect(
-        consumers.find((c) => c.contractId === 'http::GET::/api/inventory/{param}'),
-      ).toBeDefined();
     });
 
     itKotlinConsumer(
@@ -3048,12 +3280,8 @@ interface AiClient {
     });
 
     itKotlinConsumer(
-      'applies the @RequestMapping interface prefix to @RequestLine consumers (no @FeignClient path) — #2254 P2 parity',
+      'rejects a type-level MVC mapping on a Feign client using RequestLine',
       async () => {
-        // Parity with java.ts, which merges the @RequestMapping prefix into
-        // feignPrefixByInterfaceId: an interface with @RequestMapping("/orders")
-        // and a @RequestLine method (no @FeignClient(path)) must apply the prefix.
-        // Kotlin previously dropped it (PR #2254 tri-review, kotlin.ts:978).
         const dir = path.join(tmpDir, 'kotlin-request-line-rm-prefix');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
         fs.writeFileSync(
@@ -3075,21 +3303,13 @@ interface OrderClient {
         const contracts = await extractor.extract(null, dir, makeRepo(dir));
         const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        expect(
-          consumers.find(
-            (c) =>
-              c.contractId === 'http::GET::/orders/{param}' &&
-              c.meta.framework === 'openfeign' &&
-              c.confidence === 0.75,
-          ),
-        ).toBeDefined();
-        // The un-prefixed form must NOT be emitted (the prefix was applied).
+        expect(consumers).toEqual([]);
         expect(consumers.find((c) => c.contractId === 'http::GET::/{param}')).toBeUndefined();
       },
     );
 
     itKotlinConsumer(
-      'prefers @FeignClient(path) over @RequestMapping for @RequestLine consumers',
+      'rejects a type-level MVC mapping after a Feign client path on a RequestLine interface',
       async () => {
         const dir = path.join(tmpDir, 'kotlin-request-line-feign-path-wins');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
@@ -3112,10 +3332,7 @@ interface OrderClient {
         const contracts = await extractor.extract(null, dir, makeRepo(dir));
         const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        // @FeignClient(path) wins over @RequestMapping (parity with the @GetMapping path).
-        expect(
-          consumers.find((c) => c.contractId === 'http::GET::/feign-path/orders/{param}'),
-        ).toBeDefined();
+        expect(consumers).toEqual([]);
         expect(
           consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders/{param}'),
         ).toBeUndefined();
@@ -3291,16 +3508,12 @@ interface MalformedClient {
       },
     );
 
-    itKotlinConsumer(
-      'prefers @FeignClient(path) over @RequestMapping when @RequestMapping appears first (Kotlin)',
-      async () => {
-        // Source-order independence twin: @FeignClient(path) wins even when
-        // @RequestMapping is the first annotation.
-        const dir = path.join(tmpDir, 'kotlin-feign-prefix-precedence-reversed');
-        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-        fs.writeFileSync(
-          path.join(dir, 'src', 'ReversedClient.kt'),
-          `package com.example
+    itKotlinConsumer('rejects a type-level MVC mapping before a Feign client path', async () => {
+      const dir = path.join(tmpDir, 'kotlin-feign-prefix-precedence-reversed');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src', 'ReversedClient.kt'),
+        `package com.example
 import org.springframework.cloud.openfeign.FeignClient
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.RequestMapping
@@ -3312,19 +3525,14 @@ interface ReversedClient {
     fun getOrders(): Any
 }
 `,
-        );
+      );
 
-        const contracts = await extractor.extract(null, dir, makeRepo(dir));
-        const consumers = contracts.filter((c) => c.role === 'consumer');
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        expect(
-          consumers.find((c) => c.contractId === 'http::GET::/feign-path/orders'),
-        ).toBeDefined();
-        expect(
-          consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders'),
-        ).toBeUndefined();
-      },
-    );
+      expect(consumers).toEqual([]);
+      expect(consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders')).toBeUndefined();
+    });
 
     itKotlinConsumer(
       'classifies a @RestController class as provider and a @FeignClient interface as consumer',
@@ -3516,11 +3724,8 @@ class WarehouseController(private val svc: Svc) : com.example.WarehouseApi {
     );
 
     itKotlinConsumer(
-      'a @FeignClient API interface implemented by a controller yields both a consumer and a provider',
+      'keeps the implementing controller route when OpenFeign rejects its interface',
       async () => {
-        // catalog-service pattern: an `api` module publishes a @FeignClient contract that
-        // the service's own @RestController implements. The interface is the
-        // client SDK (consumer); the implementing controller is the provider.
         const dir = path.join(tmpDir, 'kotlin-feign-api-implemented');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
         fs.writeFileSync(
@@ -3554,14 +3759,7 @@ class WarehouseController(private val svc: Svc) : WarehouseApi {
         const providers = contracts.filter((c) => c.role === 'provider');
         const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        // Interface (published @FeignClient client SDK) → consumer.
-        expect(
-          consumers.find(
-            (c) =>
-              c.contractId === 'http::GET::/warehouses/{param}/stock' &&
-              c.meta.framework === 'openfeign',
-          ),
-        ).toBeDefined();
+        expect(consumers).toEqual([]);
         // Implementing @RestController → provider (route inherited from the interface).
         expect(
           providers.find(
@@ -4104,11 +4302,10 @@ class VersionedController {
     );
 
     itKotlinConsumer(
-      'combines a Kotlin controller class prefix with an inherited interface prefix',
+      'uses a Kotlin controller class prefix in place of the interface prefix',
       async () => {
         // Interface-based controller where BOTH the controller and the interface
-        // carry a class-level @RequestMapping: the inherited route must be prefixed
-        // by the controller prefix too (parity with java.ts joinInheritedSpringPath).
+        // carry a class-level @RequestMapping: Spring uses the controller's alone (#4541).
         const dir = path.join(tmpDir, 'kotlin-controller-prefix-inherit');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
         fs.writeFileSync(
@@ -4143,18 +4340,218 @@ class WidgetController : WidgetApi {
         expect(
           providers.find(
             (c) =>
-              c.contractId === 'http::GET::/api/v1/{param}' &&
+              c.contractId === 'http::GET::/api/{param}' &&
               c.symbolRef.filePath.endsWith('WidgetController.kt'),
           ),
         ).toBeDefined();
       },
     );
 
+    // Spring MVC applies a class-level @RequestMapping prefix to an inherited handler, so a
+    // route published without a prefix the collector cannot read is one the application does
+    // not serve. Mirrors the Java rule (`prefixUnreadable`): a prefix with no readable arm
+    // publishes nothing, and one with a readable arm publishes under that arm only (Spring
+    // registers the handler under `/a` as well as under the constant's value).
+    describe.each([
+      ['a constant', '@RequestMapping(Paths.BASE)', []],
+      ['a placeholder', String.raw`@RequestMapping("\${api.base}")`, []],
+      ['a constant element', '@RequestMapping(["/a", Paths.BASE])', ['http::GET::/a/items']],
+      [
+        'a placeholder element',
+        String.raw`@RequestMapping(["/a", "\${api.base}"])`,
+        ['http::GET::/a/items'],
+      ],
+      ['arrayOf with a constant', '@RequestMapping(path = arrayOf(Paths.BASE))', []],
+    ])('a Kotlin class prefix that is %s', (_label, mapping, published) => {
+      const write = async (name: string, iface: string, controller: string) => {
+        const dir = path.join(tmpDir, name);
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Api.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+${iface}
+interface Api {
+    @GetMapping("/items")
+    fun list(): Any
+}
+`,
+        );
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Ctl.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RestController
+${controller}
+class Ctl : Api {
+    override fun list(): Any = TODO()
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        return contracts.filter((c) => c.role === 'provider').map((c) => c.contractId);
+      };
+
+      itKotlinConsumer('publishes only its readable arms on the controller', async () => {
+        expect(await write('kotlin-unreadable-controller-prefix', '', mapping)).toEqual(published);
+      });
+
+      itKotlinConsumer('publishes only its readable arms on the interface', async () => {
+        expect(await write('kotlin-unreadable-interface-prefix', mapping, '')).toEqual(published);
+      });
+    });
+
+    // Spring takes the controller's own mapping first, so the interface prefix never shows (#4541).
+    itKotlinConsumer.each([
+      [
+        'two paths',
+        '@RequestMapping(["/a", "/b"])',
+        ['http::GET::/a/items', 'http::GET::/b/items'],
+      ],
+      ['no path', '@RequestMapping', ['http::GET::/items']],
+      ['no mapping', '', ['http::GET::/v1/items']],
+    ])(
+      'publishes a prefixed Kotlin interface route under a controller with %s',
+      async (label, mapping, expected) => {
+        const dir = path.join(tmpDir, `kotlin-readable-prefixes-${label.replace(' ', '-')}`);
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Api.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RequestMapping("/v1")
+interface Api {
+    @GetMapping("/items")
+    fun list(): Any
+}
+`,
+        );
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Ctl.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RestController
+${mapping}
+class Ctl : Api {
+    override fun list(): Any = TODO()
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(
+          contracts
+            .filter((c) => c.role === 'provider')
+            .map((c) => c.contractId)
+            .sort(compareCodeUnits),
+        ).toEqual(expected);
+      },
+    );
+
+    // Every spelling of a literal class-level path still publishes the inherited route under it:
+    // `value =` and `path =` are aliases, a collection or `arrayOf` lists paths, and a non-path
+    // argument such as `method =` is not part of the prefix.
+    describe.each([
+      ['value = a collection', '@RequestMapping(value = ["/a"])', ['http::GET::/a/items']],
+      ['path = arrayOf', '@RequestMapping(path = arrayOf("/a"))', ['http::GET::/a/items']],
+      [
+        'a path with a method member',
+        '@RequestMapping("/a", method = [RequestMethod.GET])',
+        ['http::GET::/a/items'],
+      ],
+      [
+        'two literal paths',
+        '@RequestMapping(["/a", "/b"])',
+        ['http::GET::/a/items', 'http::GET::/b/items'],
+      ],
+      ['no argument at all', '@RequestMapping', ['http::GET::/items']],
+    ])('a Kotlin class prefix written as %s', (_label, mapping, expected) => {
+      itKotlinConsumer('publishes the inherited route under every path', async () => {
+        const dir = path.join(
+          tmpDir,
+          `kotlin-prefix-spelling-${expected.length}-${mapping.length}`,
+        );
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Api.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+interface Api {
+    @GetMapping("/items")
+    fun list(): Any
+}
+`,
+        );
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Ctl.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RestController
+${mapping}
+class Ctl : Api {
+    override fun list(): Any = TODO()
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(
+          contracts
+            .filter((c) => c.role === 'provider')
+            .map((c) => c.contractId)
+            .sort(compareCodeUnits),
+        ).toEqual(expected);
+      });
+    });
+
+    itKotlinConsumer(
+      'gives a Kotlin Feign client with a type-level mapping no consumer, and one without a path the bare route',
+      async () => {
+        const dir = path.join(tmpDir, 'kotlin-feign-blocked-and-bare');
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Clients.kt'),
+          `package com.example
+import org.springframework.cloud.openfeign.FeignClient
+import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.RequestMapping
+import feign.RequestLine
+
+@FeignClient(name = "mapped")
+@RequestMapping("/m")
+interface MappedClient {
+    @GetMapping("/blocked")
+    fun blocked(): String
+
+    @RequestLine("GET /blocked-line")
+    fun blockedLine(): String
+}
+
+@FeignClient(name = "bare")
+interface BareClient {
+    @GetMapping("/bare")
+    fun bare(): String
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(
+          contracts
+            .filter((c) => c.role === 'consumer')
+            .map((c) => c.contractId)
+            .sort(compareCodeUnits),
+        ).toEqual(['http::GET::/bare']);
+      },
+    );
+
     itKotlinConsumer(
       'does not double a shared prefix when a Kotlin controller repeats the interface prefix',
       async () => {
-        // #2057 parity: controller prefix == interface prefix must not be prepended
-        // twice (no /shared/shared/...).
+        // #2057: the same prefix on both sides appears once (no /shared/shared/...).
         const dir = path.join(tmpDir, 'kotlin-controller-prefix-dedup');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
         fs.writeFileSync(
@@ -4194,11 +4591,10 @@ class LedgerController : LedgerApi {
     );
 
     itKotlinConsumer(
-      'still combines distinct inherited Kotlin prefixes that share a leading segment',
+      'uses the Kotlin controller prefix when the interface prefix shares a leading segment',
       async () => {
         // Twin of the Java 'shared leading segment' case: controller @RequestMapping("/open")
-        // + interface @RequestMapping("/open/ai") must combine to /open/open/ai/query, NOT
-        // dedup to /open/ai/query (the dedup only fires on an exact prefix match).
+        // replaces interface @RequestMapping("/open/ai"), so Spring serves /open/query (#4541).
         const dir = path.join(tmpDir, 'kotlin-shared-leading-prefix');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
         fs.writeFileSync(
@@ -4230,10 +4626,7 @@ class DataReleaseController : DataReleaseApi {
 
         const contracts = await extractor.extract(null, dir, makeRepo(dir));
         const providers = contracts.filter((c) => c.role === 'provider');
-        expect(
-          providers.find((c) => c.contractId === 'http::GET::/open/open/ai/query'),
-        ).toBeDefined();
-        expect(providers.find((c) => c.contractId === 'http::GET::/open/ai/query')).toBeUndefined();
+        expect(providers.map((c) => c.contractId)).toEqual(['http::GET::/open/query']);
       },
     );
 
@@ -4874,6 +5267,51 @@ async def standalone():
   });
 
   describe('consumer extraction — graph-first (Strategy A)', () => {
+    it.each([false, true])(
+      'loads a constructor-owned request with per-file fallback %s',
+      async (fallback) => {
+        const filePath = 'client.js';
+        const uid = 'Constructor:client.js:Client.constructor';
+        fs.writeFileSync(
+          path.join(tmpDir, filePath),
+          "const API = '/api';\nexport class Client { constructor() { this.ready = fetch(`${API}/users`); } }",
+        );
+        const rows = async (query: string) => {
+          if (query.includes("'FETCHES'"))
+            return [
+              {
+                fileId: 'File:client.js',
+                filePath,
+                routeId: 'Route:GET /api/users',
+                routePath: '/api/users',
+                // The ingestion writes a site only for a request linked under its base.
+                fetchReason: `fetch-url-match|via:${uid}|site:2:51:GET:${uid}|base:API=/api`,
+              },
+            ];
+          if (fallback && query.includes('UNWIND $filePaths'))
+            throw new Error('use the single-file query');
+          return query.includes('MATCH (sym:Constructor)')
+            ? [
+                {
+                  uid,
+                  filePath,
+                  name: 'constructor',
+                  startLine: 0,
+                  endLine: 0,
+                  labels: ['Constructor'],
+                },
+              ]
+            : [];
+        };
+        const contracts = await extractor.extract(rows, tmpDir, makeRepo(tmpDir));
+        expect(contracts.find((c) => c.role === 'consumer')).toMatchObject({
+          contractId: 'http::GET::/api/users',
+          symbolName: 'constructor',
+          symbolUid: uid,
+        });
+      },
+    );
+
     it('extracts consumers from FETCHES graph edges, resolved to the containing fn', async () => {
       const dir = path.join(tmpDir, 'graph-consumers');
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
@@ -4923,6 +5361,342 @@ async def standalone():
       expect(consumers[0].confidence).toBe(0.9);
       expect(consumers[0].symbolName).toBe('fetchUsers');
       expect(consumers[0].symbolUid).toBe('uid-fn-fetch');
+    });
+
+    describe('requests identified by the evidence on a FETCHES edge', () => {
+      // The ingestion links `${API_BASE}/orders` to `/api/orders` when the base
+      // holds `/api`, and names the base on the edge: `|base:API_BASE=/api`.
+      const contractsOf = async (
+        name: string,
+        source: string,
+        edges: [routePath: string, reason?: string][],
+        symbols: [uid: string, symbolName: string, startLine: number, endLine: number][],
+        withUid = false,
+      ) => {
+        const dir = path.join(tmpDir, name);
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(dir, 'src/client.ts'), source);
+        const mockDbExecutor = async (query: string) => {
+          if (query.includes('HANDLES_ROUTE')) return [];
+          if (query.includes('FETCHES'))
+            return edges.map(([routePath, reason]) => ({
+              fileId: 'file-uid-client',
+              filePath: 'src/client.ts',
+              routePath,
+              routeId: `route-uid-${routePath}`,
+              fetchReason: reason,
+            }));
+          if (query.includes('UNION ALL') && String(query).includes('filePath'))
+            return symbols.map(([uid, symbolName, startLine, endLine]) => ({
+              uid,
+              name: symbolName,
+              filePath: 'src/client.ts',
+              startLine,
+              endLine,
+              labels: ['Function'],
+            }));
+          return [];
+        };
+        const contracts = await extractor.extract(mockDbExecutor, dir, makeRepo(dir));
+        return contracts
+          .filter((c) => c.role === 'consumer' && c.meta.extractionStrategy === 'graph_assisted')
+          .map((c) =>
+            withUid ? [c.contractId, c.symbolName, c.symbolUid] : [c.contractId, c.symbolName],
+          )
+          .sort();
+      };
+
+      it('uses the recorded method and owner when a literal or omitted id changes the path', async () => {
+        const source = [
+          "function save() { return fetch('/users/alice', { method: 'POST' }); }",
+          "function order() { return fetch('/orders', { method: 'POST' }); }",
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'parameter-sites',
+            source,
+            [
+              ['/users/{id}', 'fetch-url-match|via:save-id|site:1:25:POST:save-id'],
+              ['/orders/:id?', 'fetch-url-match|via:order-id|site:2:26:POST:order-id'],
+            ],
+            [
+              ['save-id', 'save', 0, 0],
+              ['order-id', 'order', 1, 1],
+            ],
+            true,
+          ),
+        ).toEqual([
+          ['http::POST::/orders/{param}', 'order', 'order-id'],
+          ['http::POST::/users/{param}', 'save', 'save-id'],
+        ]);
+      });
+
+      it('gives the contract the method and the function of its request', async () => {
+        const source = [
+          "import { API_BASE } from './constants';",
+          'export async function createOrder(body: string) {',
+          "  return fetch(`${API_BASE}/orders`, { method: 'POST', body });",
+          '}',
+          'export async function dropHealth() {',
+          "  return fetch('/health', { method: 'DELETE' });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-single',
+            source,
+            [
+              ['/api/orders', 'fetch-url-match|via:uid-create|base:API_BASE=/api'],
+              // The URL as written reaches this route: the edge names no base.
+              ['/orders', 'fetch-url-match|via:uid-create'],
+              // No request of the file opens with `API_BASE` and ends on `/health`.
+              ['/api/health', 'fetch-url-match|base:API_BASE=/api'],
+            ],
+            [['uid-create', 'createOrder', 2, 4]],
+          ),
+        ).toEqual([
+          ['http::GET::/api/health', 'fetch'],
+          ['http::POST::/api/orders', 'createOrder'],
+          ['http::POST::/orders', 'createOrder'],
+        ]);
+      });
+
+      it('tells two bases with one written path apart by the name on the edge', async () => {
+        const source = [
+          "import { API, ADMIN } from './constants';",
+          'export async function createOrder(body: string) {',
+          "  return fetch(`${API}/orders`, { method: 'POST', body });",
+          '}',
+          'export async function removeOrders() {',
+          "  return fetch(`${ADMIN}/orders`, { method: 'DELETE' });",
+          '}',
+          'export async function replaceRoot(body: string) {',
+          "  return fetch(`${ API }/`, { method: 'PUT', body });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-two-names',
+            source,
+            [
+              ['/api/orders', 'fetch-url-match|base:API=/api'],
+              ['/admin/orders', 'fetch-url-match|base:ADMIN=/admin'],
+              // The route at the base path itself, requested as `${API}/`.
+              ['/api', 'fetch-url-match|base:API=/api'],
+            ],
+            [
+              ['uid-create', 'createOrder', 2, 4],
+              ['uid-remove', 'removeOrders', 5, 7],
+              ['uid-root', 'replaceRoot', 8, 10],
+            ],
+          ),
+        ).toEqual([
+          ['http::DELETE::/admin/orders', 'removeOrders'],
+          ['http::POST::/api/orders', 'createOrder'],
+          ['http::PUT::/api', 'replaceRoot'],
+        ]);
+      });
+
+      // The edge writes a base as `<name>=<path>`. A path is made of `[\w.~@%-]` only, so it holds
+      // no `=`; a name is the written text of the substitution and may, so the last `=` splits.
+      it('reads a base whose name holds an equals sign', async () => {
+        const source = [
+          'export async function load() {',
+          "  return fetch(`${cfg.get('a=b')}/orders`, { method: 'POST' });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-equals-name',
+            source,
+            [['/api/orders', "fetch-url-match|base:cfg.get('a=b')=/api"]],
+            [['uid-load', 'load', 0, 2]],
+          ),
+        ).toEqual([['http::POST::/api/orders', 'load']]);
+      });
+
+      it('guesses no method when the edge has two requests', async () => {
+        const source = [
+          'export async function createOrder(body: string) {',
+          "  return fetch('/api/orders', { method: 'POST', body });",
+          '}',
+          'export async function removeOrders(API: string) {',
+          "  return fetch(`${API}/orders`, { method: 'DELETE' });",
+          '}',
+          'export async function patchItems(API: string) {',
+          "  return fetch(`${API}/items`, { method: 'PATCH' });",
+          '}',
+          'export async function dropItems(API: string) {',
+          "  return fetch(`${API}/items`, { method: 'DELETE' });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-ambiguous',
+            source,
+            [
+              // One request written in full, one under the base: two candidates.
+              ['/api/orders', 'fetch-url-match|base:API=/api'],
+              // Two requests open with the name the edge gives, in two functions.
+              ['/api/items', 'fetch-url-match|base:API=/api'],
+            ],
+            [
+              ['uid-create', 'createOrder', 1, 3],
+              ['uid-remove', 'removeOrders', 4, 6],
+              ['uid-patch', 'patchItems', 7, 9],
+              ['uid-drop', 'dropItems', 10, 12],
+            ],
+          ),
+        ).toEqual([
+          ['http::GET::/api/items', 'fetch'],
+          ['http::GET::/api/orders', 'fetch'],
+        ]);
+      });
+
+      it('keeps two functions of one name in one file as two consumers of one route', async () => {
+        // A method in each of two classes: one name, one file, two symbols.
+        const source = [
+          'class Orders {',
+          '  load(API: string) { return fetch(`${API}/orders`); }',
+          '}',
+          'class Archive {',
+          '  load(API: string) { return fetch(`${API}/orders`); }',
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-same-name',
+            source,
+            [
+              [
+                '/api/orders',
+                'fetch-url-match|fetches:2|via:uid-orders|via:uid-archive|site:2:30::uid-orders|site:5:30::uid-archive|base:API=/api',
+              ],
+            ],
+            [
+              ['uid-orders', 'load', 1, 3],
+              ['uid-archive', 'load', 4, 6],
+            ],
+            true,
+          ),
+        ).toEqual([
+          ['http::GET::/api/orders', 'load', 'uid-archive'],
+          ['http::GET::/api/orders', 'load', 'uid-orders'],
+        ]);
+      });
+
+      it('gives one consumer to a function that sends one URL twice', async () => {
+        // The edge lists each send. They are one consumer: one function, one request.
+        const source = 'export async function send(API: string) { fetch(`${API}/orders`); }\n';
+        expect(
+          await contractsOf(
+            'base-sends-twice',
+            source,
+            [
+              [
+                '/api/orders',
+                'fetch-url-match|fetches:2|via:uid-send|site:1:9::uid-send|site:1:9::uid-send|base:API=/api',
+              ],
+            ],
+            [['uid-send', 'send', 0, 1]],
+            true,
+          ),
+        ).toEqual([['http::GET::/api/orders', 'send', 'uid-send']]);
+      });
+
+      it('falls back to GET for a recorded request whose method no one proves', async () => {
+        // `verb` is not a literal, so the request has no proved method and the scanner
+        // reports no detection for it; the edge still records the site.
+        const source = [
+          'export async function send(API: string, verb: string) {',
+          '  return fetch(`${API}/orders`, { method: verb });',
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-unproved-method',
+            source,
+            [['/api/orders', 'fetch-url-match|via:uid-send|site:1:9::uid-send|base:API=/api']],
+            [['uid-send', 'send', 0, 2]],
+          ),
+        ).toEqual([['http::GET::/api/orders', 'send']]);
+      });
+
+      it('keeps the proved method of a request listed once without it', async () => {
+        // No detection at the site: the request is sent by a wrapper. Its reading as written
+        // proves no method, the one under the base proves POST.
+        const source = 'export async function send() {}\n';
+        expect(
+          await contractsOf(
+            'base-proved-elsewhere',
+            source,
+            [
+              [
+                '/api/orders',
+                'fetch-url-match|via:uid-send|site:9:9::uid-send|site:9:9:POST:uid-send|base:API=/api',
+              ],
+            ],
+            [['uid-send', 'send', 0, 0]],
+          ),
+        ).toEqual([['http::POST::/api/orders', 'send']]);
+      });
+
+      it('gives a request written with a fragment the method and function of its route', async () => {
+        const source = [
+          'export async function save(body: string) {',
+          "  return fetch('/api/orders#top', { method: 'POST', body });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'fragment-plain',
+            source,
+            [['/api/orders', 'fetch-url-match|via:uid-save']],
+            [['uid-save', 'save', 0, 2]],
+          ),
+        ).toEqual([['http::POST::/api/orders', 'save']]);
+      });
+
+      it('leaves an edge that names no base to the requests written with its path', async () => {
+        // No base path in this file: `CDN` and `HOST` are origins, and the edges
+        // come from the requests written in full, as before.
+        const source = [
+          'export async function submit(CDN: string, HOST: string) {',
+          "  await fetch(`${CDN}/orders`, { method: 'DELETE' });",
+          "  await fetch(`${HOST}/`, { method: 'DELETE' });",
+          "  return fetch('/api/orders', { method: 'POST' });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-none',
+            source,
+            [
+              ['/api/orders', 'fetch-url-match|via:uid-submit'],
+              // An edge of another base does not make `CDN` one.
+              ['/api/items', 'fetch-url-match|base:API=/api'],
+              // Nor does a field of another kind, whatever it holds.
+              ['/cdn/orders', 'fetch-url-match|from:CDN=/cdn'],
+              // An edge without a reason names none.
+              ['/cdn/items'],
+            ],
+            [['uid-submit', 'submit', 1, 5]],
+          ),
+        ).toEqual([
+          ['http::GET::/api/items', 'fetch'],
+          ['http::GET::/cdn/items', 'fetch'],
+          ['http::GET::/cdn/orders', 'fetch'],
+          ['http::POST::/api/orders', 'submit'],
+        ]);
+      });
     });
 
     it('supplements graph consumers with source-scan consumers from other files', async () => {

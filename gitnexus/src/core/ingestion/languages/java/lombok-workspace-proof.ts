@@ -45,13 +45,33 @@ const TYPE_NODES = new Set([
   'record_declaration',
   'annotation_type_declaration',
 ]);
-/** Whitespace or a comment, as Java allows between `@`, name parts and dots. */
-const GAP = String.raw`(?:\s|/\*[\s\S]*?\*/|//[^\n]*)*`;
+/**
+ * Whitespace or a comment, as Java allows between `@`, name parts and dots.
+ * Each comment has one extent, as in javac: a block comment ends at its first
+ * `*\/` and a line comment at the end of its line (CR, LF or CRLF). Letting a
+ * line comment stop early, or a block comment run on to a later `*\/`, gave a
+ * failed match an exponential number of ways to split `@Slf4j` followed by a
+ * `////` separator line or a run of block comments, and analyze never left the
+ * scan (#4447).
+ */
+const GAP = String.raw`(?:\s|/\*(?:[^*]|\*(?!/))*\*/|//[^\r\n]*(?=\r\n|\r|\n|$))*`;
 const NAME_PART = `[${JAVA_IDENTIFIER_PART_CHARS}]+`;
 const ANNOTATION_NAME = new RegExp(
   String.raw`@${GAP}(${NAME_PART}(?:${GAP}\.${GAP}${NAME_PART})*)`,
   'gu',
 );
+
+/**
+ * Each annotation name written in a Java source, with the offset of its `@`.
+ * Comments may sit between `@`, the name parts and the dots (`@/*c*\/Value`);
+ * the name comes back without them.
+ */
+export function* writtenJavaAnnotationNames(
+  source: string,
+): Generator<{ readonly name: string; readonly index: number }> {
+  for (const match of source.matchAll(ANNOTATION_NAME))
+    yield { name: stripGaps(match[1]!), index: match.index };
+}
 const rangeKey = (range: Range) =>
   `${range.startLine}:${range.startCol}:${range.endLine}:${range.endCol}`;
 const nodeRange = (node: Parser.SyntaxNode): Range => ({
@@ -481,9 +501,8 @@ export function reconcileJavaLombokWorkspaceProof(
     const linesByRoot = new Map<string, number[]>();
     let cursor = 0,
       line = 1;
-    // Comments may sit between `@`, the name parts and the dots: `@/*c*/Value`.
-    for (const match of source.matchAll(ANNOTATION_NAME)) {
-      const name = stripGaps(match[1]!);
+    for (const match of writtenJavaAnnotationNames(source)) {
+      const name = match.name;
       if (!LOMBOK_ANNOTATION_NAMES.has(name.split('.').pop()!)) continue;
       // One forward scan for every relevant annotation, never prefix slicing
       // per site. Tree-sitter rows and this filter both advance on LF.

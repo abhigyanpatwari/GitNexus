@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import manifest from '../../../package.json' with { type: 'json' };
 import type { FixtureProfile } from '../facet/fixture-profile.js';
 import { compareFixtureProfiles } from '../facet/fixture-profile.js';
 import { sortedUnique } from '../util.js';
@@ -58,12 +59,15 @@ export async function runFixtureClones(
   if (Object.keys(sources).length === 0)
     return {
       tool: 'jscpd',
-      version: '5.4.3 (not run: no captured sources)',
+      version: `${manifest.devDependencies.jscpd} (not run: no captured sources)`,
       sourceCount: 0,
       clones: [],
     };
   mkdirSync(outDir, { recursive: true });
-  const root = mkdtempSync(path.join(outDir, 'sources-'));
+  // jscpd reports canonical file paths, so canonicalize the root it is
+  // compared against: an outDir under a symlink (macOS /var -> /private/var)
+  // otherwise resolves every clone outside the root and rejects its span.
+  const root = realpathSync(mkdtempSync(path.join(outDir, 'sources-')));
   for (const [key, files] of Object.entries(sources)) {
     if (!/^[a-f0-9]{40}$/.test(key)) throw new Error('invalid fixture source key');
     for (const [file, content] of files) {
@@ -85,7 +89,9 @@ export async function runFixtureClones(
   const version = (
     await execute(process.execPath, [executable, '--version'], { maxBuffer: 1_000_000 })
   ).stdout.trim();
-  return scanFixtureClones(sources, root, [root], outDir, executable, version);
+  const recheck: [string, string][] = [];
+  const run = await scanFixtureClones(sources, root, [root], outDir, executable, version, recheck);
+  return verifyFixtureClonePairs(sources, run, recheck, path.join(outDir, 'rechecked'), executable);
 }
 
 async function scanFixtureClones(
@@ -95,6 +101,7 @@ async function scanFixtureClones(
   outDir: string,
   executable: string,
   version: string,
+  recheck?: [string, string][],
 ): Promise<CloneRun> {
   mkdirSync(outDir, { recursive: true });
   const config = path.join(outDir, 'jscpd-config.json');
@@ -147,14 +154,9 @@ async function scanFixtureClones(
     const [source, ...parts] = relative.split('/');
     const file = parts.join('/');
     const content = sources[source]?.find(([name]) => name === file)?.[1];
-    if (
-      content === undefined ||
-      !Number.isInteger(item.startLoc?.position) ||
-      !Number.isInteger(item.endLoc?.position) ||
-      item.startLoc.position < 0 ||
-      item.endLoc.position < item.startLoc.position ||
-      item.endLoc.position > Buffer.byteLength(content)
-    )
+    const size = content === undefined ? -1 : Buffer.byteLength(content);
+    const inBounds = (offset: number) => Number.isInteger(offset) && offset >= 0 && offset <= size;
+    if (!inBounds(item.startLoc?.position) || !inBounds(item.endLoc?.position))
       throw new Error('invalid jscpd source span');
     return {
       source,
@@ -165,24 +167,35 @@ async function scanFixtureClones(
       endLine: item.end,
     };
   };
-  const clones = report.duplicates
-    .map((value): FixtureClone => {
-      const item = value as {
-        firstFile: unknown;
-        secondFile: unknown;
-        kind: string;
-        similarity?: number;
-        tokens: number;
-      };
-      return {
-        a: span(item.firstFile),
-        b: span(item.secondFile),
+  const clones: FixtureClone[] = [];
+  for (const value of report.duplicates) {
+    const item = value as {
+      firstFile: unknown;
+      secondFile: unknown;
+      kind: string;
+      method?: string;
+      similarity?: number;
+      tokens: number;
+    };
+    const a = span(item.firstFile);
+    const b = span(item.secondFile);
+    if (a.end < a.start || b.end < b.start) {
+      // jscpd can join gaps in reverse order in a large corpus. Only a fresh two-input
+      // scan can supply evidence for this pair. A reversed span there still fails.
+      if (!recheck || item.kind !== 'similar' || item.method !== 'gap' || a.source === b.source)
+        throw new Error('invalid jscpd source span');
+      recheck.push([a.source, b.source]);
+      continue;
+    }
+    if (a.source !== b.source)
+      clones.push({
+        a,
+        b,
         kind: item.kind,
         similarity: Math.max(0, Math.min(1, item.similarity ?? 1)),
         tokens: item.tokens,
-      };
-    })
-    .filter((clone) => clone.a.source !== clone.b.source);
+      });
+  }
   clones.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
   return {
     tool: 'jscpd',
@@ -243,7 +256,11 @@ export async function verifyFixtureClonePairs(
       }
     }),
   );
-  return { ...run, verifiedPairs: unique.length, clones: run.clones.concat(...found) };
+  return {
+    ...run,
+    verifiedPairs: (run.verifiedPairs ?? 0) + unique.length,
+    clones: run.clones.concat(...found),
+  };
 }
 
 /** Retrieve candidates from overlapping representative spans, without claiming a match. */

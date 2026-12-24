@@ -1612,16 +1612,17 @@ export function mutationTarget(
   scope: MutationScope,
   scopes: readonly GroupScope[],
   pairs: readonly CandidatePair[],
-  verdictOf: ReadonlyMap<string, FingerprintVerdict>,
+  fingerprints: () => ReadonlyMap<string, FingerprintVerdict>,
   executedFiles: (test: string) => readonly string[] | null,
   mutationEligible: (test: string) => boolean,
 ): MutationTarget {
   if (scope === 'none') return { scopes: [], pairs: [] };
+  const verdictOf = scope === 'possible-duplicates' ? fingerprints() : null;
   const kept = pairs.filter(
     (pair) =>
       mutationEligible(pair.a) &&
       mutationEligible(pair.b) &&
-      (scope === 'all' || verdictOf.get(pairKey(pair.a, pair.b)) === 'possible-duplicate'),
+      (verdictOf === null || verdictOf.get(pairKey(pair.a, pair.b)) === 'possible-duplicate'),
   );
   const testsOf = new Map<string, Set<string>>();
   for (const pair of kept) {
@@ -1750,7 +1751,7 @@ export function scanLayer0(repoRoot: string, eligibleFiles: readonly string[]): 
   )
     .split('\n')
     .filter(Boolean);
-  const eligible = new Set(eligibleFiles.map(fromPackagePath));
+  const eligible = new Set(eligibleFiles.map((file) => fromPackagePath(file)));
   const files = sortedUnique([...listed.filter(isTestSupportFile), ...eligible]).flatMap(
     (file): SourceFile[] => {
       try {
@@ -2071,6 +2072,49 @@ export interface PlanStageOptions {
   changedSince: string | null;
 }
 
+function planIsolationCandidates(
+  input: Pick<VerdictAssembly, 'work' | 'layer2' | 'scopes' | 'pairs' | 'mutationEligible'>,
+  rowDeletion: readonly RowDeletionPlan[],
+): Set<string> {
+  // The verdict engine lists every weak disqualifier even for an unscheduled pair: a pair with one
+  // that no later stage can lift (anything but the hook stratum, which needs the runs) never
+  // reaches isolation, so it adds no isolation cost to the estimate.
+  const rowPlans = new Map(rowDeletion.map((entry) => [pairKey(entry.a, entry.b), entry]));
+  const planTime = computeVerdicts(
+    assembleVerdictInput({
+      ...input,
+      schedules: input.pairs.map(
+        (pair): PairSchedule => ({
+          ...pair,
+          status: 'inconclusive',
+          reason: 'not-scheduled',
+          shard: null,
+          detail: null,
+        }),
+      ),
+      stages: {
+        isolation: () => BEST_ISOLATION,
+        rowDeletion: (key) => {
+          const entry = rowPlans.get(key);
+          if (entry === undefined) return null;
+          return entry.status === 'inconclusive'
+            ? { outcome: 'inconclusive', reasons: entry.reasons }
+            : { outcome: entry.status === 'planned' ? 'symmetric' : 'not-applicable', reasons: [] };
+        },
+        staticValueFlow: () => BEST_STATIC,
+        trace: () => BEST_TRACE,
+      },
+      observations: { explicit: [], universes: [] },
+      degraded: [],
+    }),
+  );
+  return new Set(
+    [...planTime.pairs, ...planTime.kept]
+      .filter((verdict) => verdict.disqualifiers.every((entry) => entry.kind === 'hook-stratum'))
+      .map((verdict) => pairKey(verdict.a, verdict.b)),
+  );
+}
+
 /** The plan stage; see the module comment. */
 export async function runPlanStage(
   ctx: StageContext,
@@ -2144,7 +2188,7 @@ export async function runPlanStage(
     `plan: Layer 1 runs ${layer1.length} of ${eligibility.fingerprintFiles.length} test files` +
       skippedNote(eligibility.fingerprintFiles.length - layer1.length, changed !== null),
   );
-  const { work } = await timed('layer 1', async () =>
+  const { work } = await timed('layer 1', () =>
     slices === null
       ? runCoverage({
           repoRoot,
@@ -2241,47 +2285,6 @@ export async function runPlanStage(
       test.provenance.known ? test.provenance.executedFiles : null,
     ]),
   );
-  // The verdict engine lists every weak disqualifier even for an unscheduled pair: a pair with one
-  // that no later stage can lift (anything but the hook stratum, which needs the runs) never
-  // reaches isolation, so it adds no isolation cost to the estimate.
-  const rowPlans = new Map(rowDeletion.map((entry) => [pairKey(entry.a, entry.b), entry]));
-  const planTime = computeVerdicts(
-    assembleVerdictInput({
-      work,
-      layer2: layer2.tests,
-      scopes,
-      pairs: candidates.pairs,
-      schedules: candidates.pairs.map(
-        (pair): PairSchedule => ({
-          ...pair,
-          status: 'inconclusive',
-          reason: 'not-scheduled',
-          shard: null,
-          detail: null,
-        }),
-      ),
-      stages: {
-        isolation: () => BEST_ISOLATION,
-        rowDeletion: (key) => {
-          const entry = rowPlans.get(key);
-          if (entry === undefined) return null;
-          return entry.status === 'inconclusive'
-            ? { outcome: 'inconclusive', reasons: entry.reasons }
-            : { outcome: entry.status === 'planned' ? 'symmetric' : 'not-applicable', reasons: [] };
-        },
-        staticValueFlow: () => BEST_STATIC,
-        trace: () => BEST_TRACE,
-      },
-      observations: { explicit: [], universes: [] },
-      degraded: [],
-      mutationEligible: new Set(eligibility.files),
-    }),
-  );
-  const strongCapable = new Set(
-    [...planTime.pairs, ...planTime.kept]
-      .filter((verdict) => verdict.disqualifiers.every((entry) => entry.kind === 'hook-stratum'))
-      .map((verdict) => pairKey(verdict.a, verdict.b)),
-  );
   const model = scenarioCostModel({
     concurrency: options.concurrency,
     speedFactor: options.speedFactor,
@@ -2292,7 +2295,7 @@ export async function runPlanStage(
     options.mutation,
     scopes,
     candidates.pairs,
-    fingerprintVerdictsOf(work, layer2.tests, candidates.pairs, () => null),
+    () => fingerprintVerdictsOf(work, layer2.tests, candidates.pairs, () => null),
     (test) => executed.get(test) ?? null,
     mutationEligibleTest(eligibility.files),
   );
@@ -2300,6 +2303,20 @@ export async function runPlanStage(
     `plan: mutation ${options.mutation}: ${target.scopes.length} of ${scopes.length} groups, ` +
       `${target.pairs.length} of ${candidates.pairs.length} pairs`,
   );
+  // Only mutation shards need a provisional isolation estimate. The merge still
+  // computes the final fingerprint for every candidate pair.
+  const strongCapable = target.pairs.length
+    ? planIsolationCandidates(
+        {
+          work,
+          layer2: layer2.tests,
+          scopes,
+          pairs: candidates.pairs,
+          mutationEligible: new Set(eligibility.files),
+        },
+        rowDeletion,
+      )
+    : new Set<string>();
   const isolationCandidates: string[] = [];
   const { shardPlan, estimates, shardsNeeded, shardsCapped } = planShards({
     scopes: target.scopes,
@@ -3256,13 +3273,18 @@ export async function runValueFlowStage(
   const view = valueFlowView(result, manifest.digest);
   if (plan.mutation !== 'all') {
     // The target after the trace: a usable trace decides more pairs, so the target narrows.
-    const traceOf = new Map(view.traceOf);
     const facts = replanFactsOf(repoRoot, work);
     const target = mutationTarget(
       plan.mutation,
       plan.shardPlan.groups,
       plan.pairs,
-      fingerprintVerdictsOf(work, layer2.tests, plan.pairs, (key) => traceOf.get(key) ?? null),
+      () =>
+        fingerprintVerdictsOf(
+          work,
+          layer2.tests,
+          plan.pairs,
+          (key) => view.traceOf.get(key) ?? null,
+        ),
       facts.executedFiles,
       mutationEligibleTest(plan.eligibility.files),
     );

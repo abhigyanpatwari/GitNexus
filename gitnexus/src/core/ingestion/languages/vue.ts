@@ -26,6 +26,7 @@ import { typescriptFieldExtractor } from '../field-extractors/typescript.js';
 import {
   BUILT_INS as TS_BUILT_INS,
   EXTERNAL_RECEIVER_NAMES as TS_EXTERNAL_RECEIVER_NAMES,
+  typescriptProvider,
 } from './typescript.js';
 import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { typescriptVariableConfig } from '../variable-extractors/configs/typescript-javascript.js';
@@ -42,10 +43,16 @@ import {
   resolveTsImportTarget,
 } from './typescript/index.js';
 import { emitVueScopeCaptures } from './vue/captures.js';
+import { extractFrameworkRouteFacts } from './typescript/framework-constant-paths.js';
+import { requestLocations } from '../route-extractors/request-site.js';
 import { getTsParser } from './typescript/query.js';
 import { createTypeScriptCfgVisitor } from '../cfg/visitors/typescript.js';
 import { vueRenameProvider } from './vue/rename.js';
 import { extractVueScript } from '../vue-sfc-extractor.js';
+import {
+  isJsResolutionConfigFile,
+  jsResolutionConfigFilesRead,
+} from './typescript/resolution-config-files.js';
 
 const VUE_SPECIFIC_BUILT_INS = [
   'ref',
@@ -88,14 +95,35 @@ export const vueProvider = defineLanguage({
   rename: vueRenameProvider,
   referenceSourceText: (sourceText) => extractVueScript(sourceText)?.scriptContent,
   extensions: ['.vue'],
+  isResolutionConfigFile: isJsResolutionConfigFile,
+  readResolutionConfigFiles: jsResolutionConfigFilesRead,
   entryPointPatterns: [],
   astFrameworkPatterns: [],
   treeSitterQueries: TYPESCRIPT_QUERIES,
+  // Imports use the combined script's coordinates. Published sites use the source file.
+  extractRouteFacts: (
+    tree,
+    file,
+    lineOffset,
+    locations = requestLocations((row) => row + lineOffset),
+  ) => extractFrameworkRouteFacts(tree, file, 0, undefined, locations),
+  resolveRouteFacts: typescriptProvider.resolveRouteFacts,
+  resolveRouteMounts: typescriptProvider.resolveRouteMounts,
+  mroStrategy: typescriptProvider.mroStrategy,
   typeConfig: typescriptConfig,
   exportChecker: tsExportChecker,
   callExtractor: createCallExtractor(typescriptCallConfig),
   fieldExtractor: typescriptFieldExtractor,
+  // Script fields use TypeScript literal keys. Leave signature extraction
+  // to the scope pass so existing Vue method IDs keep their original form.
+  methodExtractor: {
+    language: SupportedLanguages.Vue,
+    isTypeDeclaration: () => false,
+    extract: () => null,
+    extractFunctionName: typescriptProvider.methodExtractor?.extractFunctionName,
+  },
   variableExtractor: createVariableExtractor(typescriptVariableConfig),
+  shouldSkipDefinitionCapture: typescriptProvider.shouldSkipDefinitionCapture,
   classExtractor: vueClassExtractor,
   resolveContainerTypeOwner: resolveTsJsContainerTypeOwner,
   builtInNames: VUE_BUILT_INS,
@@ -108,6 +136,7 @@ export const vueProvider = defineLanguage({
   cfgVisitor: createTypeScriptCfgVisitor(),
   // Scope-resolution pipeline hooks (RFC #909 Ring 3)
   emitScopeCaptures: emitVueScopeCaptures,
+  collectCaptureSideChannel: typescriptProvider.collectCaptureSideChannel,
   selectEmbeddedGrammar: (lang) =>
     getTsParser(lang === 'jsx' || lang === 'tsx' ? 'embedded.tsx' : 'embedded.ts').getLanguage(),
   interpretImport: interpretTsImport,
@@ -115,6 +144,7 @@ export const vueProvider = defineLanguage({
   bindingScopeFor: tsBindingScopeFor,
   importOwningScope: tsImportOwningScope,
   receiverBinding: tsReceiverBinding,
+  scopeOwnsReceivers: typescriptProvider.scopeOwnsReceivers,
   mergeBindings: (_scope, bindings) => typescriptMergeBindings(bindings),
   arityCompatibility: typescriptArityCompatibility,
   resolveImportTarget: resolveTsImportTarget,

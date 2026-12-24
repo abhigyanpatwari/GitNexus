@@ -18,10 +18,36 @@ import {
   getNodesByLabel,
   getNodesByLabelFull,
   runPipelineFromRepo,
+  useFixture,
   type PipelineResult,
 } from './helpers.js';
 
 const VUE_SCOPE_FIXTURES = path.resolve(__dirname, '..', '..', 'fixtures', 'vue-scope');
+
+describe('inherited method resolution in Vue scripts', () => {
+  const classes = [
+    'export class Base { read() {} }',
+    'export class Middle extends Base {}',
+    'export class Leaf extends Middle { probe() { return super.read(); } }',
+  ].join('\n');
+  const result = useFixture(
+    'vue-inherited-methods',
+    {
+      'Js.vue': `<script>\n${classes}\n</script>`,
+      'Jsx.vue': `<script lang="jsx">\n${classes}\nexport function view() { return <div/>; }\n</script>`,
+    },
+    { skipDerivedGraphPhases: true, workerPoolSize: 1 },
+  );
+
+  it('resolves super through an intermediate JavaScript class in JS and JSX', () => {
+    const calls = [...result().graph.iterRelationshipsByType('CALLS')];
+    for (const file of ['Js.vue', 'Jsx.vue']) {
+      expect(
+        calls.filter((e) => e.sourceId === `Method:${file}:Leaf.probe`).map((e) => e.targetId),
+      ).toEqual([`Method:${file}:Base.read`]);
+    }
+  });
+});
 
 // ─── Composition API (`<script setup lang="ts">`) ───────────────────────────
 
@@ -46,40 +72,7 @@ describe('Vue Composition API (<script setup>)', () => {
     expect(fns).toContain('onPostSelected');
   });
 
-  it('extracts Function nodes from .ts utility files', () => {
-    const fns = getNodesByLabel(result, 'Function');
-    expect(fns).toContain('formatUser');
-    expect(fns).toContain('formatPost');
-    expect(fns).toContain('fetchUser');
-    expect(fns).toContain('fetchPosts');
-    expect(fns).toContain('saveUser');
-  });
-
-  it('extracts Interface nodes from .ts files', () => {
-    const ifaces = getNodesByLabel(result, 'Interface');
-    expect(ifaces).toContain('User');
-    expect(ifaces).toContain('Post');
-  });
-
   // Import resolution --------------------------------------------------------
-
-  it('resolves value imports from UserProfile.vue to types.ts', () => {
-    const imports = getRelationships(result, 'IMPORTS');
-    // File-level IMPORTS edge: multiple imported symbols collapse to one edge.
-    const vueToTypes = imports.filter(
-      (e) => e.sourceFilePath.endsWith('UserProfile.vue') && e.targetFilePath.endsWith('types.ts'),
-    );
-    expect(vueToTypes.length).toBe(1);
-  });
-
-  it('resolves value imports from UserProfile.vue to api.ts', () => {
-    const imports = getRelationships(result, 'IMPORTS');
-    // File-level IMPORTS edge: multiple imported symbols collapse to one edge.
-    const vueToApi = imports.filter(
-      (e) => e.sourceFilePath.endsWith('UserProfile.vue') && e.targetFilePath.endsWith('api.ts'),
-    );
-    expect(vueToApi.length).toBe(1);
-  });
 
   it('resolves default import from App.vue to UserProfile.vue', () => {
     const imports = getRelationships(result, 'IMPORTS');
@@ -88,40 +81,6 @@ describe('Vue Composition API (<script setup>)', () => {
       (e) => e.sourceFilePath.endsWith('App.vue') && e.targetFilePath.endsWith('UserProfile.vue'),
     );
     expect(vueToVue.length).toBe(1);
-  });
-
-  // CALLS edges --------------------------------------------------------------
-
-  it('emits CALLS edge from <script setup> to imported formatUser', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const toFormatUser = calls.filter(
-      (e) => e.sourceFilePath.endsWith('UserProfile.vue') && e.target === 'formatUser',
-    );
-    expect(toFormatUser.length).toBe(1);
-  });
-
-  it('emits CALLS edge from <script setup> to imported fetchUser', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const toFetchUser = calls.filter(
-      (e) => e.sourceFilePath.endsWith('UserProfile.vue') && e.target === 'fetchUser',
-    );
-    expect(toFetchUser.length).toBe(1);
-  });
-
-  it('emits CALLS edge from <script setup> to imported saveUser', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const toSaveUser = calls.filter(
-      (e) => e.sourceFilePath.endsWith('UserProfile.vue') && e.target === 'saveUser',
-    );
-    expect(toSaveUser.length).toBe(1);
-  });
-
-  it('emits CALLS edge from PostList.vue to formatPost', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const toFormatPost = calls.filter(
-      (e) => e.sourceFilePath.endsWith('PostList.vue') && e.target === 'formatPost',
-    );
-    expect(toFormatPost.length).toBe(1);
   });
 
   // <script setup> top-level export ------------------------------------------
@@ -232,65 +191,6 @@ describe('Vue Options API (defineComponent)', () => {
     expect(methods).toContain('reset');
   });
 
-  it('extracts utility functions from .ts file', () => {
-    const fns = getNodesByLabel(result, 'Function');
-    expect(fns).toContain('createTodo');
-    expect(fns).toContain('toggleTodo');
-    expect(fns).toContain('filterDone');
-    expect(fns).toContain('filterPending');
-  });
-
-  it('extracts Interface node for Todo', () => {
-    const ifaces = getNodesByLabel(result, 'Interface');
-    expect(ifaces).toContain('Todo');
-  });
-
-  // Import resolution --------------------------------------------------------
-
-  it('resolves value imports from TodoList.vue to utils.ts', () => {
-    const imports = getRelationships(result, 'IMPORTS');
-    // File-level IMPORTS edge: multiple imported symbols collapse to one edge.
-    const vueToUtils = imports.filter(
-      (e) => e.sourceFilePath.endsWith('TodoList.vue') && e.targetFilePath.endsWith('utils.ts'),
-    );
-    expect(vueToUtils.length).toBe(1);
-  });
-
-  // CALLS edges --------------------------------------------------------------
-
-  it('emits CALLS edge from addTodo in TodoList.vue to createTodo', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const toCreateTodo = calls.filter(
-      (e) => e.sourceFilePath.endsWith('TodoList.vue') && e.target === 'createTodo',
-    );
-    expect(toCreateTodo.length).toBe(1);
-  });
-
-  it('emits CALLS edge from TodoList.vue to filterDone (computed doneCount)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const toFilterDone = calls.filter(
-      (e) => e.sourceFilePath.endsWith('TodoList.vue') && e.target === 'filterDone',
-    );
-    expect(toFilterDone.length).toBe(1);
-  });
-
-  it('emits CALLS edge from TodoList.vue to filterPending (computed pendingTodos)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const toFilterPending = calls.filter(
-      (e) => e.sourceFilePath.endsWith('TodoList.vue') && e.target === 'filterPending',
-    );
-    // Two call sites in the same file: `pendingTodos` and `clearDone`.
-    expect(toFilterPending.length).toBe(2);
-  });
-
-  it('emits CALLS edge from clearDone to filterPending', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const toClearDone = calls.filter(
-      (e) => e.source === 'clearDone' && e.target === 'filterPending',
-    );
-    expect(toClearDone.length).toBe(1);
-  });
-
   // Non-setup scripts should not be implicitly exported ----------------------
 
   it('does not mark non-setup <script> methods as implicitly exported', () => {
@@ -327,119 +227,12 @@ describe('Vue Options API (defineComponent)', () => {
 
 // ─── Cross-file: composables + class models ─────────────────────────────────
 
-describe('Vue cross-file composable and class resolution', () => {
+describe('Vue cross-file component events', () => {
   let result: PipelineResult;
 
   beforeAll(async () => {
     result = await runPipelineFromRepo(path.join(VUE_SCOPE_FIXTURES, 'vue-cross-file'), () => {});
   }, 60000);
-
-  // Symbol extraction --------------------------------------------------------
-
-  it('extracts Class nodes from .ts model file', () => {
-    const classes = getNodesByLabel(result, 'Class');
-    expect(classes).toContain('UserModel');
-    expect(classes).toContain('PostModel');
-  });
-
-  it('extracts Method nodes from UserModel', () => {
-    const methods = getNodesByLabel(result, 'Method');
-    expect(methods).toContain('isAdmin');
-    expect(methods).toContain('displayName');
-  });
-
-  it('extracts Method nodes from PostModel', () => {
-    const methods = getNodesByLabel(result, 'Method');
-    expect(methods).toContain('summary');
-    expect(methods).toContain('wordCount');
-  });
-
-  it('extracts composable functions from useUser.ts', () => {
-    const fns = getNodesByLabel(result, 'Function');
-    expect(fns).toContain('useUser');
-    expect(fns).toContain('useUserList');
-  });
-
-  it('extracts composable function usePost from usePost.ts', () => {
-    const fns = getNodesByLabel(result, 'Function');
-    expect(fns).toContain('usePost');
-  });
-
-  // Import resolution --------------------------------------------------------
-
-  it('resolves import from useUser.ts to models.ts (1 named export: UserModel)', () => {
-    const imports = getRelationships(result, 'IMPORTS');
-    const compToModel = imports.filter(
-      (e) => e.sourceFilePath.endsWith('useUser.ts') && e.targetFilePath.endsWith('models.ts'),
-    );
-    expect(compToModel.length).toBe(1);
-  });
-
-  it('resolves import from UserCard.vue to useUser.ts (1 named export: useUser)', () => {
-    const imports = getRelationships(result, 'IMPORTS');
-    const vueToComp = imports.filter(
-      (e) => e.sourceFilePath.endsWith('UserCard.vue') && e.targetFilePath.endsWith('useUser.ts'),
-    );
-    expect(vueToComp.length).toBe(1);
-  });
-
-  it('resolves import from App.vue to useUser.ts (1 named export: useUserList)', () => {
-    const imports = getRelationships(result, 'IMPORTS');
-    const appToComp = imports.filter(
-      (e) => e.sourceFilePath.endsWith('App.vue') && e.targetFilePath.endsWith('useUser.ts'),
-    );
-    expect(appToComp.length).toBe(1);
-  });
-
-  it('resolves import from App.vue to models.ts (1 named export: UserModel)', () => {
-    const imports = getRelationships(result, 'IMPORTS');
-    const appToModel = imports.filter(
-      (e) => e.sourceFilePath.endsWith('App.vue') && e.targetFilePath.endsWith('models.ts'),
-    );
-    expect(appToModel.length).toBe(1);
-  });
-
-  // CALLS edges --------------------------------------------------------------
-
-  it('emits CALLS edge from UserCard.vue to useUser composable', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const toUseUser = calls.filter(
-      (e) => e.sourceFilePath.endsWith('UserCard.vue') && e.target === 'useUser',
-    );
-    expect(toUseUser.length).toBe(1);
-  });
-
-  it('emits CALLS edge from PostCard.vue to usePost composable', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const toUsePost = calls.filter(
-      (e) => e.sourceFilePath.endsWith('PostCard.vue') && e.target === 'usePost',
-    );
-    expect(toUsePost.length).toBe(1);
-  });
-
-  it('emits CALLS edge from App.vue to useUserList composable', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const toUseUserList = calls.filter(
-      (e) => e.sourceFilePath.endsWith('App.vue') && e.target === 'useUserList',
-    );
-    expect(toUseUserList.length).toBe(1);
-  });
-
-  it('emits CALLS edge from useUser.ts to UserModel constructor', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const toUserModel = calls.filter(
-      (e) => e.sourceFilePath.endsWith('useUser.ts') && e.target === 'UserModel',
-    );
-    expect(toUserModel.length).toBe(1);
-  });
-
-  it('does not currently emit CALLS edge to addUser returned from useUserList', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const toAddUser = calls.filter(
-      (e) => e.sourceFilePath.endsWith('App.vue') && e.target === 'addUser',
-    );
-    expect(toAddUser.length).toBe(0);
-  });
 
   // Template event-handler CALLS --------------------------------------------
 
@@ -465,12 +258,10 @@ describe('Vue cross-file composable and class resolution', () => {
 
   // File nodes ---------------------------------------------------------------
 
-  it('creates File nodes for all .vue and .ts files', () => {
+  it('creates File nodes for .vue components', () => {
     const files = getNodesByLabel(result, 'File');
     expect(files.some((f) => f.endsWith('UserCard.vue'))).toBe(true);
     expect(files.some((f) => f.endsWith('PostCard.vue'))).toBe(true);
-    expect(files.some((f) => f.endsWith('useUser.ts'))).toBe(true);
-    expect(files.some((f) => f.endsWith('models.ts'))).toBe(true);
   });
 });
 

@@ -1,12 +1,15 @@
 import { createHash } from 'node:crypto';
 import { getEmbeddingDimensions } from './embedder.js';
-import { resolveEmbeddingConfig } from './config.js';
+import { resolveLocalEmbeddingModelId } from './config.js';
 import { isHttpMode, safeUrl } from './http-client.js';
+import { LOCAL_EMBEDDING_VALIDATION_VERSION } from './embedding-job-identity.js';
 
 export interface EmbeddingIdentity {
   model: string;
   dimensions: number;
   provider: string;
+  /** Absent on local vectors created before CPU-reference validation. */
+  runtimeVersion?: string;
 }
 
 /**
@@ -25,8 +28,9 @@ export function resolveEmbeddingIdentity(): EmbeddingIdentity {
   return {
     model: httpMode
       ? (process.env.GITNEXUS_EMBEDDING_MODEL as string)
-      : resolveEmbeddingConfig().modelId,
+      : resolveLocalEmbeddingModelId(),
     dimensions: getEmbeddingDimensions(),
     provider,
+    ...(httpMode ? {} : { runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION }),
   };
 }

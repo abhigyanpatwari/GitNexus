@@ -29,6 +29,7 @@ import { cliError, cliInfo, cliWarn } from './cli-message.js';
 import { parseIntegerOption } from './int-option.js';
 import {
   analysisMayEmbed,
+  analysisMayExportLegacyVectors,
   analysisSupervisorReservation,
   resolveHostAnalysisResources,
 } from '../core/analysis-host-resources.js';
@@ -64,9 +65,14 @@ export function isRelevantWatchPath(filePath: string): boolean {
   );
 }
 
-function isIgnoreControlPath(filePath: string): boolean {
-  const normalized = posixWatchPath(filePath);
-  return normalized === '.gitignore' || normalized === '.gitnexusignore';
+function isGitIgnorePath(filePath: string): boolean {
+  return path.posix.basename(posixWatchPath(filePath)) === '.gitignore';
+}
+
+function isIgnoreControlPath(filePath: string, noGitignore: boolean): boolean {
+  return (
+    posixWatchPath(filePath) === '.gitnexusignore' || (!noGitignore && isGitIgnorePath(filePath))
+  );
 }
 
 /**
@@ -115,19 +121,14 @@ function positiveInteger(
   return parsed;
 }
 
-export async function resolveWatchOptions(
-  repoPath: string,
-  cli: WatchCliOptions,
-  baseline: WatchEnvironmentBaseline,
-  reportIgnoredConfig: (names: readonly string[]) => void = () => {},
-): Promise<CoreAnalyzeOptions> {
-  const config = (await loadAnalyzeConfigStrict(repoPath)) ?? {};
-  const merged = mergeAnalyzeOptions(cli, config);
+function validateWatchCliOptions(cli: WatchCliOptions): void {
   const unsupported = [
     ['--force', cli.force],
     ['--no-parse-cache', cli.parseCache === false],
     ['--repair-fts', cli.repairFts],
     ['--embeddings', cli.embeddings],
+    ['--source-worktree', cli.sourceWorktree],
+    ['--defer-embeddings', cli.deferEmbeddings],
     ['--drop-embeddings', cli.dropEmbeddings],
     ['--skills', cli.skills],
     ['--default-branch', cli.defaultBranch],
@@ -159,6 +160,17 @@ export async function resolveWatchOptions(
       `analyze --watch does not support ${unsupported.map(([name]) => name).join(', ')}`,
     );
   }
+}
+
+export async function resolveWatchOptions(
+  repoPath: string,
+  cli: WatchCliOptions,
+  baseline: WatchEnvironmentBaseline,
+  reportIgnoredConfig: (names: readonly string[]) => void = () => {},
+): Promise<CoreAnalyzeOptions> {
+  validateWatchCliOptions(cli);
+  const config = (await loadAnalyzeConfigStrict(repoPath)) ?? {};
+  const merged = mergeAnalyzeOptions(cli, config);
   reportIgnoredConfig(
     [
       ['embeddings', config.embeddings],
@@ -182,6 +194,10 @@ export async function resolveWatchOptions(
   );
   const branch =
     merged.branch === undefined ? undefined : validateBranchName(merged.branch, '--branch');
+  // Same refusal as a one-shot analyze: a blank name must not reach the registry.
+  if (merged.name?.trim() === '') {
+    throw new Error('--name must not be empty.');
+  }
   const workerPoolSize = positiveInteger(merged.workers, '--workers');
   const workerTimeoutSeconds = positiveInteger(merged.workerTimeout, 'workerTimeout');
   const maxFileSize = positiveInteger(merged.maxFileSize, 'maxFileSize', MAX_FILE_SIZE_KB);
@@ -204,6 +220,7 @@ export async function resolveWatchOptions(
       Math.ceil(getHeapStatistics().heap_size_limit / 1024 ** 2),
     workers: workerPoolSize,
     includeEmbeddings: await analysisMayEmbed(repoPath, { branch }),
+    includeVectorExport: await analysisMayExportLegacyVectors(repoPath, { branch, watch: true }),
     supervisorBytes:
       process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES === undefined
         ? analysisSupervisorReservation()
@@ -318,18 +335,25 @@ export async function startWatchFileLoop(
   onWatcherError: (error: unknown) => void = (error) => onError(error, []),
   /** Absolute `GITNEXUS_RC` path; its edits, replacements and removal reload config. */
   externalConfigPath?: string,
+  /** Use the same Git ignore policy for filtering paths and reloading controls. */
+  noGitignore = Boolean(process.env.GITNEXUS_NO_GITIGNORE),
 ): Promise<WatchFileLoop> {
   const watch = await loadWatch();
-  let ignorePath = await createWatchIgnorePredicate(repoPath);
+  const isIgnoreControl = (filePath: string) => isIgnoreControlPath(filePath, noGitignore);
+  let ignorePath = await createWatchIgnorePredicate(repoPath, { noGitignore });
   let ignoreControlValid = true;
   let rearmPending = false;
   let closed = false;
   const queue = new WatchRefreshQueue(
     async (paths) => {
-      if (paths.some(isIgnoreControlPath) || !ignoreControlValid) {
+      if (
+        paths.some(isIgnoreControl) ||
+        paths.some(ignorePath.declarationCoverageChanged) ||
+        !ignoreControlValid
+      ) {
         const retryingInvalidControls = !ignoreControlValid;
         try {
-          ignorePath = await createWatchIgnorePredicate(repoPath);
+          ignorePath = await createWatchIgnorePredicate(repoPath, { noGitignore });
           ignoreControlValid = true;
           rearmPending = true;
         } catch (error) {
@@ -359,7 +383,7 @@ export async function startWatchFileLoop(
       maxWaitMs: Math.max(2_000, debounceMs * 10),
       maxPendingPaths: 1_000,
       holdEventsUntilInitialRefresh: true,
-      isPriorityPath: (filePath) => isIgnoreControlPath(filePath) || isConfigControlPath(filePath),
+      isPriorityPath: (filePath) => isIgnoreControl(filePath) || isConfigControlPath(filePath),
     },
   );
 
@@ -372,10 +396,15 @@ export async function startWatchFileLoop(
       ignored: (candidate, stats) => {
         const relative = repoRelativeWatchPath(repoPath, candidate);
         if (relative !== null && isAnalyzerOwnedWatchPath(relative)) return true;
-        if (relative !== null && (isIgnoreControlPath(relative) || isConfigControlPath(relative))) {
+        if (relative !== null && isGitIgnorePath(relative)) return noGitignore;
+        if (relative !== null && (isIgnoreControl(relative) || isConfigControlPath(relative))) {
           return false;
         }
-        return ignorePath(candidate, stats?.isDirectory() ?? false);
+        // Chokidar may ask before lstat. A directory-only rule or negation
+        // must not prematurely prune the other interpretation of the path.
+        return stats
+          ? ignorePath(candidate, stats.isDirectory())
+          : ignorePath(candidate, false) && ignorePath(candidate, true);
       },
     });
     // Events from an instance being retired are kept: they overlap with the
@@ -506,6 +535,7 @@ export async function watchCommandWithRunnerIdentity(
     }
     const repoPath = await fs.realpath(requestedRepoPath);
     try {
+      validateWatchCliOptions(cliOptions);
       const manualHeap = usesManualAnalysisHeap(cliOptions.memoryBudget);
       const manual = manualHeap ? manualHeapAdmission() : {};
       const admission = resolveHostAnalysisResources({
@@ -517,6 +547,10 @@ export async function watchCommandWithRunnerIdentity(
         mainHeapLimitMb: manual.mainHeapLimitMb,
         workers: positiveInteger(cliOptions.workers, '--workers'),
         includeEmbeddings: await analysisMayEmbed(repoPath, { branch: cliOptions.branch }),
+        includeVectorExport: await analysisMayExportLegacyVectors(repoPath, {
+          branch: cliOptions.branch,
+          watch: true,
+        }),
         supervisorBytes:
           process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES === undefined
             ? analysisSupervisorReservation()

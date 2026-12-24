@@ -19,7 +19,8 @@
  */
 
 import path from 'node:path';
-import rateLimit, { type RateLimitRequestHandler, ipKeyGenerator } from 'express-rate-limit';
+import { ipKeyGenerator, rateLimit as expressRateLimit } from 'express-rate-limit';
+import type { RateLimitRequestHandler } from 'express-rate-limit';
 import type { Request } from 'express';
 
 /**
@@ -149,7 +150,7 @@ export interface RouteLimiterOverrides {
  * deterministic.
  */
 export function createRouteLimiter(opts?: RouteLimiterOverrides): RateLimitRequestHandler {
-  return rateLimit({
+  return expressRateLimit({
     windowMs: 60 * 1000,
     limit: DEFAULT_RATE_LIMIT_RPM,
     standardHeaders: 'draft-7',

@@ -8,16 +8,18 @@ const os = require('node:os');
 const { join, resolve } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { loadBaselineClosure, moduleStem } = require('./baseline-closure.cjs');
+const { harnessModules, measuredSources } = require('./sources.cjs');
 
 const ROOT = resolve(__dirname, '../../..');
 const SOURCE = resolve(process.env.BENCH_SOURCE_ROOT ?? ROOT, 'gitnexus');
 const SETTINGS = JSON.parse(readFileSync(join(__dirname, 'baseline.json'), 'utf8'));
 const FILE = 'bench.ts';
+const MODULES = harnessModules(SOURCE);
 const hash = (identities) =>
   createHash('sha256')
     .update([...identities].sort().join('\n'))
     .digest('hex');
-const load = (file) => import(pathToFileURL(join(SOURCE, 'src', file)).href);
+const load = (file) => import(pathToFileURL(join(SOURCE, file)).href);
 const args = process.argv.slice(2);
 const check = args.includes('--check');
 const verifyOnly = args.includes('--verify');
@@ -52,27 +54,17 @@ function sourceMetadata() {
     encoding: 'utf8',
   }).trim();
   const status = execFileSync('git', ['status', '--porcelain'], { cwd: SOURCE, encoding: 'utf8' });
-  const files = [
-    '../gitnexus-shared/src/scope-resolution/position-index.ts',
-    '../gitnexus-shared/src/scope-resolution/name-claims.ts',
-    'src/core/ingestion/route-extractors/fetch-wrapper.ts',
-    'src/core/ingestion/route-extractors/fetch-wrapper-index.ts',
-    'src/core/ingestion/route-extractors/framework-route-facts.ts',
-    'src/core/ingestion/route-extractors/lexical-bindings.ts',
-    'src/core/ingestion/pipeline-phases/routes.ts',
-  ];
+  const files = measuredSources(SOURCE);
   return {
     revision,
     dirty: status.trim().length > 0,
     measuredSourceHashes: Object.fromEntries(
-      files
-        .filter((file) => existsSync(join(SOURCE, file)))
-        .map((file) => [
-          file,
-          createHash('sha256')
-            .update(readFileSync(join(SOURCE, file)))
-            .digest('hex'),
-        ]),
+      files.map((file) => [
+        file,
+        createHash('sha256')
+          .update(readFileSync(join(SOURCE, file)))
+          .digest('hex'),
+      ]),
     ),
   };
 }
@@ -291,14 +283,12 @@ async function main() {
   ] = await Promise.all([
     import('tree-sitter'),
     import('tree-sitter-typescript'),
-    load('core/ingestion/languages/typescript.ts'),
-    load('core/ingestion/scope-extractor-bridge.ts'),
-    load('core/ingestion/route-extractors/framework-route-facts.ts'),
-    load('core/ingestion/route-extractors/framework-route-resolver.ts'),
-    import(
-      pathToFileURL(join(SOURCE, '../gitnexus-shared/src/scope-resolution/position-index.ts')).href
-    ),
-    load('core/ingestion/route-extractors/fetch-wrapper.ts'),
+    load(MODULES.provider),
+    load(MODULES.bridge),
+    load(MODULES.framework),
+    load(MODULES.resolver),
+    load(MODULES.positionIndex),
+    load(MODULES.wrapper),
   ]);
   const parser = new Parser();
   parser.setLanguage(TypeScript.typescript);
@@ -459,12 +449,11 @@ async function main() {
       };
     });
   }
-  const classifierPath = 'core/ingestion/route-extractors/fetch-wrapper-index.ts';
-  const classifierAvailable = existsSync(join(SOURCE, 'src', classifierPath));
+  const classifierAvailable = existsSync(join(SOURCE, MODULES.classifier));
   let classifier;
   if (!selected || ['reverse-chain', 'name-collisions'].includes(selected)) {
     classifier = classifierAvailable
-      ? (await load(classifierPath)).buildFetchWrapperIndex
+      ? (await load(MODULES.classifier)).buildFetchWrapperIndex
       : loadBaselineClosure(SOURCE);
     assert.equal(typeof classifier, 'function', 'missing wrapper classifier');
   }

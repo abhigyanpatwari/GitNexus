@@ -1,6 +1,9 @@
+import path from 'node:path';
+import { pinDeferredVector, vectorReadIsCurrent } from '../../storage/deferred-vector-readers.js';
+import { isMissingFilesystemError } from '../../storage/repo-meta.js';
 import type { RepoMeta } from '../../storage/repo-meta.js';
-import { createHash } from 'node:crypto';
 import type { EmbeddingIdentity } from './embedding-identity.js';
+import { embeddingVectorIdentity, legacyVectorsServable } from './embedding-job-identity.js';
 import {
   assertOwnedVectorGeneration,
   selectVectorGeneration,
@@ -45,20 +48,54 @@ export async function searchVectorGeneration(
     snapshot.graphPath,
     exactLimit,
   );
-  if (selected.kind === 'legacy') return null;
+  if (selected.kind === 'legacy') {
+    if (!legacyVectorsServable(await resolveIdentity())) {
+      logger.warn(
+        'Local embedding validation changed; run analyze --embeddings to rebuild. Existing vectors are retained.',
+      );
+      return [];
+    }
+    return null;
+  }
   if (selected.kind !== 'ready') return [];
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000 || !Number.isFinite(maxDistance))
     throw new Error('Invalid vector search bounds');
+  const identity = await resolveIdentity();
+  if (embeddingVectorIdentity(identity) !== selected.generation.vectorIdentity) {
+    logger.warn(
+      'Embedding vector space changed; run analyze --embeddings to rebuild. Existing vectors are retained.',
+    );
+    return [];
+  }
   const dbPath = selected.path;
   const artifactIdentity = selected.generation.artifactIdentity ?? selected.generation.identity;
-  const release = pinRepo(dbPath);
-  try {
+  // Deferred workers publish a private artifact incarnation. Older completed
+  // receipts also carried the deferred model stamp after publication.
+  const deferred =
+    snapshot.metadata &&
+    (snapshot.metadata.deferredVectorIdentity ||
+      artifactIdentity !== selected.generation.identity ||
+      (snapshot.metadata.vectorGeneration &&
+        path.basename(path.dirname(snapshot.metadataDirectory)) === 'branches'))
+      ? snapshot.metadata
+      : undefined;
+  const open = async () => {
     await assertOwnedVectorGeneration(snapshot.metadataDirectory, artifactIdentity);
     await initLbug(dbPath, dbPath, {
       kind: 'vector',
       bufferPoolBytes: 64 * 1024 * 1024,
       threads: 2,
     });
+  };
+  let unpin: (() => Promise<void>) | undefined;
+  const release = pinRepo(dbPath);
+  try {
+    if (deferred) {
+      unpin = await pinDeferredVector(snapshot.metadataDirectory, deferred, open);
+      if (!unpin) return [];
+    } else {
+      await open();
+    }
     const execute = (query: string, parameters: Record<string, unknown> = {}) =>
       executeParameterized(dbPath, query, parameters);
     const artifact = await execute(
@@ -84,11 +121,6 @@ export async function searchVectorGeneration(
         return false;
       }));
     if (!annReady && selected.generation.chunks > exactLimit) return [];
-    const identity = await resolveIdentity();
-    const vectorIdentity = createHash('sha256')
-      .update(JSON.stringify([identity.provider, identity.model, identity.dimensions]))
-      .digest('hex');
-    if (vectorIdentity !== selected.generation.vectorIdentity) return [];
     // Neither a metadata pointer nor a timestamp alone authorizes a model call.
     const query = await embed();
     if (
@@ -132,7 +164,19 @@ export async function searchVectorGeneration(
         return true;
       })
       .slice(0, limit);
+  } catch (error) {
+    if (deferred && isMissingFilesystemError(error)) {
+      if (await vectorReadIsCurrent(snapshot.metadataDirectory, deferred)) {
+        logger.warn(
+          { err: error },
+          'Deferred vector artifact missing while metadata is still current; treating as unavailable',
+        );
+      }
+      return [];
+    }
+    throw error;
   } finally {
     release();
+    await unpin?.();
   }
 }

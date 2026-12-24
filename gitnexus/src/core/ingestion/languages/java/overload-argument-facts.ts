@@ -244,6 +244,21 @@ function typeParameters(node: SyntaxNode): string[] {
   );
 }
 
+/** The type a `var` local takes from `new T(...)` (JLS 14.4.1). An anonymous
+ * class, a diamond and a qualified `outer.new T()` do not spell that type. */
+function constructedType(value: SyntaxNode | null): string | undefined {
+  if (value?.type !== 'object_creation_expression' || value.child(0)?.type !== 'new')
+    return undefined;
+  if (constructorInvocationForm(value) !== 'new') return undefined;
+  const type = value.childForFieldName('type');
+  if (type === null) return undefined;
+  const diamond = type.namedChildren.some(
+    (child) =>
+      child.type === 'type_arguments' && !child.namedChildren.some((argument) => !argument.isExtra),
+  );
+  return diamond ? undefined : javaTypeTextWithoutTrivia(type);
+}
+
 function modifiers(node: SyntaxNode): string[] {
   return (
     node.namedChildren
@@ -490,7 +505,7 @@ export function captureJavaOverloadFacts(
         addBinding(
           node.childForFieldName('name')?.text,
           type?.text === 'var'
-            ? undefined
+            ? constructedType(node.childForFieldName('value'))
             : type?.text === undefined
               ? undefined
               : type.text + dimensions,

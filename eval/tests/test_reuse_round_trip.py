@@ -28,6 +28,7 @@ import pytest
 from workflow_bench import runner
 from workflow_bench.proposer_sandbox import redact_text
 from workflow_bench.model_gateway import credential_secrets
+from workflow_bench.review_scoring import REVIEW_SCORING_POLICY
 from workflow_bench.runner_sessions import PARENT_EVENT_STREAM_SOURCE
 from workflow_bench.comparator_reuse import (
     ComparatorReuseExpectation,
@@ -86,6 +87,7 @@ def emitted_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, An
             "review_evidence_valid": True,
             "review_score": {"weighted_f1": 0.5},
             "review_weighted_f1": 0.5,
+            "review_scoring_policy": REVIEW_SCORING_POLICY,
             "skill_invoked": True,
             "skill_digest": "skill-digest",
             "transcript_missing": False,

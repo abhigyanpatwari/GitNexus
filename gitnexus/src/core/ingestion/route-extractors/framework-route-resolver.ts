@@ -4,31 +4,124 @@ import type {
   FrameworkExpression,
   FrameworkImportResolver,
   FrameworkMount,
+  FrameworkPaths,
   FrameworkRouteFacts,
   ResolvedFrameworkRoutes,
 } from './framework-route-types.js';
+import type { ExtractedFetchCall } from '../workers/parse-worker.js';
+import { registrationSiteKey } from './request-site.js';
 
-const VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'all']);
+const VERBS = new Set(['get', 'head', 'options', 'post', 'put', 'delete', 'patch', 'all']);
+const EXPRESS_FACTORY_NAMES = new Set(['default', '*', 'require']);
+const NAMESPACE_NAMES = new Set(['*', 'require']);
+
+/** GET handlers that can serve HEAD when no explicit HEAD mapping takes priority. */
+export function servesHeadViaGet(source: string): boolean {
+  return (
+    source === 'decorator-express.get' ||
+    source === 'decorator-router.get' ||
+    source === 'decorator-GetMapping' ||
+    source === 'decorator-RequestMapping'
+  );
+}
+
+/** Both captures use the same source coordinates, even across embedded script blocks. */
+export function withoutRouteRegistrations(
+  calls: readonly ExtractedFetchCall[],
+  registrations: ReadonlySet<string>,
+): ExtractedFetchCall[] {
+  return calls.filter(
+    (call) =>
+      !call.requestSite || !registrations.has(registrationSiteKey(call.filePath, call.requestSite)),
+  );
+}
+
+function externalFrameworkImport(
+  source: string,
+  name: string,
+  optional: boolean,
+): Value | undefined {
+  if (source === 'express') {
+    const optionalParameters = optional || undefined;
+    if (name === 'Router') return { kind: 'factory', framework: 'router', optionalParameters };
+    if (EXPRESS_FACTORY_NAMES.has(name))
+      return { kind: 'factory', framework: 'express', optionalParameters };
+  }
+  if (source === 'hono') {
+    if (name === 'Hono') return { kind: 'factory', framework: 'hono' };
+    if (NAMESPACE_NAMES.has(name)) return { kind: 'module', filePath: 'package:hono' };
+  }
+  return undefined;
+}
+
+/**
+ * The paths a registration publishes, or `null` or `undefined` when it is withheld. Hono accepts
+ * every path it can read. For Express, a path that only Express 4 accepts is published when the
+ * manifest shows Express 4, and withheld otherwise.
+ */
+function pathsFor(
+  paths: FrameworkPaths | null,
+  allocation: FrameworkAllocation,
+): string[] | null | undefined {
+  if (!paths) return undefined;
+  if (Array.isArray(paths)) return paths;
+  if (
+    allocation.kind === 'hono' ||
+    (allocation.optionalParameters &&
+      (paths.express === 'optional-parameter' || paths.express === 'rejected-literal'))
+  )
+    return paths.hono;
+  return paths.express === 'unknown' ? undefined : null;
+}
+
 const MAX_RESOLUTION_DEPTH = 128;
 const MAX_RESOLUTION_STEPS = 10_000;
 type Value =
-  | { kind: 'factory'; framework: 'express' | 'router' | 'hono' }
+  | { kind: 'factory'; framework: 'express' | 'router' | 'hono'; optionalParameters?: true }
   | { kind: 'module'; filePath: string }
   | { kind: 'instance'; allocation: FrameworkAllocation }
-  | { kind: 'builder'; receiverId: string; paths: string[] }
+  | { kind: 'builder'; receiverId: string; id: string; paths: string[] }
   | { kind: 'array'; elements: (Value | undefined)[] }
   | { kind: 'handler'; fn?: string };
+
+/** The paths a call registers or mounts, or `null` or `undefined` when the registration is withheld. */
+function instanceCallPaths(
+  receiver: Value | undefined,
+  paths: FrameworkPaths | null,
+): string[] | null | undefined {
+  return receiver?.kind === 'instance' ? pathsFor(paths, receiver.allocation) : undefined;
+}
+
+/**
+ * `use` and the verb methods return the application, so a call chained after one whose own path is
+ * withheld still registers: only that registration's path stays withheld. A call after a
+ * registration that throws never ran. Express 5 throws on a path that is version-sensitive
+ * (`/ab+cd`, `/:id?`), written as a constant or as a literal, so the chain goes on only when the
+ * manifest shows Express 4, whichever way the path is written. A plain, absent or unknown path
+ * (`/v{1}`, `/:índice`) does not throw and does not end the chain. Hono accepts every path it can read.
+ * A path read before its declaration has run (`throws`) ends the chain for every framework.
+ */
+function chainContinues(paths: FrameworkPaths | null, allocation: FrameworkAllocation): boolean {
+  if (!paths || Array.isArray(paths)) return true;
+  if (paths.express === 'throws') return false;
+  return (
+    allocation.kind === 'hono' ||
+    paths.express === 'unknown' ||
+    allocation.optionalParameters === true
+  );
+}
+
 type ExportResult = { found: boolean; value?: Value };
 const keyOf = (value: Value): string => {
   switch (value.kind) {
     case 'factory':
-      return `factory:${value.framework}`;
+      return `factory:${value.framework}:${!!value.optionalParameters}`;
     case 'module':
       return `module:${value.filePath}`;
     case 'instance':
       return `instance:${value.allocation.id}`;
     case 'builder':
-      return `builder:${value.receiverId}:${JSON.stringify(value.paths)}`;
+      return `builder:${value.id}`;
     case 'array':
       return `array:${value.elements.map((element) => element && keyOf(element)).join(',')}`;
     case 'handler':
@@ -40,8 +133,20 @@ const keyOf = (value: Value): string => {
 export function resolveFrameworkRouteFacts(
   files: readonly FrameworkRouteFacts[],
   resolveImportTargets: FrameworkImportResolver,
+  acceptsOptionalParameters?: (importer: string) => boolean,
+  registrationSites?: Set<string>,
 ): ResolvedFrameworkRoutes {
   const byFile = new Map(files.map((file) => [file.filePath, file]));
+  const builders = new Map<
+    string,
+    { filePath: string; position: NonNullable<FrameworkCallFact['position']> }
+  >();
+  for (const file of files) {
+    for (const { method, position } of file.calls) {
+      if (method === 'route' && position)
+        builders.set(`${file.filePath}:${position.offset}`, { filePath: file.filePath, position });
+    }
+  }
   const bindings = new Map<string, { filePath: string; values: FrameworkExpression[] }>();
   const invalidBindings = new Set(files.flatMap((file) => file.invalidBindings));
   for (const file of files)
@@ -196,18 +301,11 @@ export function resolveFrameworkRouteFacts(
     const target = targetFor(filePath, source);
     if (!target) {
       if (moduleTargets.get(`${filePath}\0${source}`)?.length) return undefined;
-      if (source === 'express') {
-        if (name === 'Router') return { kind: 'factory', framework: 'router' };
-        if (name === 'default' || name === '*' || name === 'require')
-          return { kind: 'factory', framework: 'express' };
-        return undefined;
-      }
-      if (source === 'hono') {
-        if (name === 'Hono') return { kind: 'factory', framework: 'hono' };
-        if (name === '*' || name === 'require') return { kind: 'module', filePath: 'package:hono' };
-        return undefined;
-      }
-      return undefined;
+      return externalFrameworkImport(
+        source,
+        name,
+        source === 'express' && acceptsOptionalParameters?.(filePath),
+      );
     }
     if (name === '*') return { kind: 'module', filePath: target };
     if (name === 'require') {
@@ -227,7 +325,7 @@ export function resolveFrameworkRouteFacts(
     depth: number,
   ): Value | undefined => {
     if (value?.kind === 'factory' && value.framework === 'express') {
-      if (name === 'Router') return { kind: 'factory', framework: 'router' };
+      if (name === 'Router') return { ...value, framework: 'router' };
       if (name === 'default') return value;
     }
     if (value?.kind === 'module') {
@@ -298,22 +396,25 @@ export function resolveFrameworkRouteFacts(
         if (callee?.kind === 'factory' && (callee.framework !== 'hono' || expression.construct)) {
           const allocation: FrameworkAllocation = {
             id: expression.id,
+            optionalParameters: callee.optionalParameters,
             kind: callee.framework === 'express' ? 'app' : callee.framework,
           };
           value = { kind: 'instance', allocation };
           if (!invalidValues.has(keyOf(value))) allocations.set(allocation.id, allocation);
         } else if (memberCallee && !expression.construct) {
           const method = memberCallee.name;
+          const paths = instanceCallPaths(receiver, expression.paths);
           if (
             receiver?.kind === 'instance' &&
             receiver.allocation.kind !== 'hono' &&
             method === 'route' &&
-            expression.paths
+            paths
           ) {
             value = {
               kind: 'builder',
+              id: expression.id,
               receiverId: receiver.allocation.id,
-              paths: expression.paths,
+              paths,
             };
           } else if (
             receiver?.kind === 'builder' &&
@@ -323,16 +424,9 @@ export function resolveFrameworkRouteFacts(
             value = receiver;
           else if (
             receiver?.kind === 'instance' &&
-            VERBS.has(method) &&
-            expression.argumentCount >= 2 &&
-            expression.paths
-          )
-            value = receiver;
-          else if (
-            receiver?.kind === 'instance' &&
-            receiver.allocation.kind !== 'hono' &&
-            method === 'use' &&
-            expression.argumentCount >= 1
+            chainContinues(expression.paths, receiver.allocation) &&
+            ((VERBS.has(method) && expression.argumentCount >= 2) ||
+              (method === 'use' && expression.argumentCount >= 1))
           )
             value = receiver;
         }
@@ -372,7 +466,7 @@ export function resolveFrameworkRouteFacts(
     if (value) {
       invalidValues.add(keyOf(value));
       if (value.kind === 'factory' && value.framework === 'express')
-        invalidValues.add('factory:router');
+        invalidValues.add(keyOf({ ...value, framework: 'router' }));
     }
   cache.clear();
   allocations.clear();
@@ -431,7 +525,7 @@ export function resolveFrameworkRouteFacts(
         : [];
   const sitesOf = new Map<
     string,
-    { filePath: string; arguments: FrameworkExpression[]; paths: (string[] | null)[] }[]
+    { filePath: string; arguments: FrameworkExpression[]; paths: (FrameworkPaths | null)[] }[]
   >();
   for (const file of files)
     for (const invocation of forwardingNames.size ? file.invocations : []) {
@@ -444,7 +538,7 @@ export function resolveFrameworkRouteFacts(
     }
   interface Target {
     receiver: Value | undefined;
-    paths: string[] | null;
+    paths: FrameworkPaths | null;
     /** Evaluates an argument of the call, through the site for a forwarded parameter. */
     argument: (expression: FrameworkExpression) => Value | undefined;
   }
@@ -513,12 +607,14 @@ export function resolveFrameworkRouteFacts(
       if (values.some((value) => value === undefined))
         result.mounts.push(...(uncertainMounts.get(call) ?? []));
       const first = values[0];
-      const prefixes =
-        callPaths ??
-        (first?.kind === 'handler' ||
-        (first?.kind === 'instance' && first.allocation.kind !== 'hono')
-          ? ['']
-          : null);
+      // Only a call with no path argument (`app.use(child)`) mounts at the root. A path that is
+      // written but cannot be read for this framework withholds the child's routes.
+      const startsWithMiddleware =
+        first?.kind === 'handler' ||
+        (first?.kind === 'instance' && first.allocation.kind !== 'hono');
+      let prefixes: string[] | null = null;
+      if (callPaths) prefixes = pathsFor(callPaths, receiver.allocation) ?? null;
+      else if (startsWithMiddleware) prefixes = [''];
       for (const child of values)
         if (child?.kind === 'instance' && child.allocation.kind !== 'hono') {
           result.mounts.push({
@@ -533,7 +629,9 @@ export function resolveFrameworkRouteFacts(
     const builder = receiver.kind === 'builder';
     if (receiver.kind !== 'instance' && !builder) return;
     if (call.arguments.length < (builder ? 1 : 2)) return;
-    const paths = builder ? receiver.paths : callPaths;
+    // A server registration stays a registration even if its path or mount is withheld.
+    if (call.methodSite) registrationSites?.add(registrationSiteKey(filePath, call.methodSite));
+    const paths = builder ? receiver.paths : pathsFor(callPaths, receiver.allocation);
     if (!paths) return;
     const framework =
       receiver.kind === 'instance' && receiver.allocation.kind === 'hono' ? 'hono' : 'express';
@@ -554,12 +652,27 @@ export function resolveFrameworkRouteFacts(
           evaluate(handler, filePath)?.kind === 'handler'))
         ? call.handlerName
         : undefined;
+    const receiverId = builder ? receiver.receiverId : receiver.allocation.id;
+    const site = builder ? builders.get(receiver.id) : { filePath, position: call.position };
+    // A saved builder reserves its slot on creation, but the verb may be guarded separately.
+    const headOrder =
+      framework === 'express' &&
+      (call.method === 'get' || call.method === 'head') &&
+      call.position &&
+      site?.filePath === filePath &&
+      site.position?.block === call.position.block
+        ? {
+            stack: `${receiverId}\0${site.filePath}\0${site.position.block}`,
+            offset: site.position.offset,
+          }
+        : undefined;
     for (const routePath of paths)
       result.registrations.push({
-        receiverId: builder ? receiver.receiverId : receiver.allocation.id,
+        receiverId,
         framework,
         route: {
           frameworkCall: call,
+          ...(headOrder && { headOrder }),
           filePath,
           routePath,
           httpMethod: call.method === 'all' ? '*' : call.method.toUpperCase(),

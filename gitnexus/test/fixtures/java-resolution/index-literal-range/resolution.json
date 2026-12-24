@@ -1,0 +1,6 @@
+{
+  "diagnostics": {"compiler.err.int.number.too.large": 1},
+  "calls": [
+    {"caller": "wrongRange", "member": "save", "source": ["Keys.java#3:2"], "targets": 0}
+  ]
+}

@@ -68,6 +68,15 @@ describe('parseIntegerOption', () => {
     ).toThrow('--timeout is too large');
   });
 
+  it('accepts the maximum and rejects the value above it', () => {
+    expect(parseIntegerOption('2147483', '--timeout', { minimum: 1, maximum: 2147483 })).toBe(
+      2147483,
+    );
+    expect(() =>
+      parseIntegerOption('2147484', '--timeout', { minimum: 1, maximum: 2147483 }),
+    ).toThrow('--timeout is too large');
+  });
+
   it('rejects a value above the safe-integer bound without a scale', () => {
     expect(() => parseIntegerOption('9007199254740992', '--workers', { minimum: 1 })).toThrow(
       '--workers is too large',

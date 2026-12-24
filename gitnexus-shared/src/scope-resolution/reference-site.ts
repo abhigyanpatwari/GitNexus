@@ -22,7 +22,7 @@
  */
 
 import type { ParameterTypeClass } from './symbol-definition.js';
-import type { Range, ScopeId } from './types.js';
+import type { Callsite, DefId, Range, ScopeId, SourcePosition } from './types.js';
 
 /**
  * What kind of usage this reference represents — the graph-edge kind
@@ -67,6 +67,9 @@ export type ReferenceKind =
  */
 export type CallForm = 'free' | 'member' | 'constructor' | 'index';
 
+/** Mirrors the source element positions. Null denotes an element with no known constant. */
+type ElementConstants = readonly (string | null | ElementConstants)[];
+
 export interface ReferenceSite {
   /** Exact identifier capture; atRange still describes the whole expression. */
   readonly nameRange?: Range;
@@ -76,6 +79,8 @@ export interface ReferenceSite {
   /** Lexical lookup anchor when it differs from the reference's structural owner. */
   readonly lookupScope?: ScopeId;
   readonly lookupPurpose?: import('./types.js').LookupPurpose;
+  /** The inheritance clause distinguishes extension from implementation at this site. */
+  readonly heritageKind?: 'EXTENDS' | 'IMPLEMENTS';
   /** The name being referenced (e.g., `'save'`, `'User'`, `'count'`). */
   readonly name: string;
   /**
@@ -110,9 +115,9 @@ export interface ReferenceSite {
    * whose `@reference.inherits` anchor spans the whole base gets this for free,
    * and one whose anchor is the bare name simply leaves it absent.
    *
-   * ABSENT MEANS UNKNOWN, never "not generic" — the two are indistinguishable
-   * here, and only the first is safe to act on. Consumers must fail OPEN on
-   * absence (keep the target), matching `SymbolDefinition.typeParameters`.
+   * An explicit empty list confirms a bare base and allows its declared
+   * defaults to apply. An absent list can represent a bare base or missing
+   * capture data. Consumers then retain the target without specializing it.
    */
   readonly typeArguments?: readonly string[];
   /** Source-text range of this reference. */
@@ -126,13 +131,31 @@ export interface ReferenceSite {
   readonly kind: ReferenceKind;
   /** Set when `kind === 'call'`. */
   readonly callForm?: CallForm;
+  /** A constructor delegates to its own type or initializes its declared base. */
+  readonly constructorInitializer?: 'self' | 'base';
   /**
    * Explicit receiver for dotted calls (`user.save()` → `{ name: 'user' }`).
    * Passed through to `Registry.lookup.explicitReceiver`.
    */
-  readonly explicitReceiver?: { readonly name: string };
+  readonly explicitReceiver?: {
+    readonly name: string;
+    /** Exact type of a receiver expression. Null means its value type could not be established. */
+    readonly typeId?: DefId | null;
+    /** False for temporary values that cannot supply an address to a member call. */
+    readonly addressable?: false;
+  };
   /** Argument count at the call site; used by `provider.arityCompatibility`. */
   readonly arity?: number;
+  /** Explicit argument labels in source order. */
+  readonly namedArguments?: readonly string[];
+  /** Zero-based source positions of the labels in a mixed positional/named argument list. */
+  readonly namedArgumentPositions?: readonly number[];
+  /** A lambda outside the parentheses binds the final parameter. */
+  readonly hasTrailingLambda?: true;
+  /** The sole argument is a scalar literal, proving it cannot be a function value. */
+  readonly singleScalarLiteral?: true;
+  /** Placement of array spreads in the call's direct argument list. */
+  readonly spreadArguments?: NonNullable<Callsite['spreadArguments']>;
   /**
    * Object-literal key under which a `value-ref` site registers its value
    * (`{ emitScopeCaptures: emitHook }` → `'emitScopeCaptures'`; shorthand
@@ -141,6 +164,24 @@ export interface ReferenceSite {
    * functions (#2437). Only set for `kind === 'value-ref'`.
    */
   readonly propertyKey?: string;
+  /** RHS of the immediately preceding member assignment for a direct JS/TS call. */
+  readonly precedingMemberWrite?: Range;
+  /**
+   * Object a `value-ref` site is assigned onto, when the source names it
+   * (`api.getUser = getUser` → `{ name: 'api' }`). Property dispatch then
+   * connects `x.getUser()` only when `x` binds the same declaration, instead
+   * of every function registered under `getUser`. Absent for object literals.
+   */
+  readonly propertyOwner?: {
+    /** An empty name represents a computed owner that cannot be bound. */
+    readonly name: string;
+    /** A standalone assignment directly in a module or function body. */
+    readonly straightLine?: 'standalone' | 'consecutive';
+    /** A loop can revisit an earlier source position in this scope. */
+    readonly loop?: Range;
+    /** The assigned expression names no function. Its site has an empty name and no nameRange. */
+    readonly unknownValue?: true;
+  };
   /**
    * Inferred argument types at the call site, one per argument. An
    * empty-string entry means "unknown" — consumers narrowing overload
@@ -149,6 +190,47 @@ export interface ReferenceSite {
    * (C#: `42` → `'int'`, `"alice"` → `'string'`).
    */
   readonly argumentTypes?: readonly string[];
+  /** Source facts aligned with argumentTypes when a call names an argument, uses
+   * an explicit passing mode, or supplies a known integral constant. */
+  readonly argumentDetails?: readonly {
+    readonly name?: string;
+    readonly mode?: string;
+    /** The source expression is invalid in its evaluation context. */
+    readonly invalidReason?: string;
+    /** Values of distinct expression arms that must each convert to a candidate parameter. */
+    readonly constantBranches?: readonly [string, string];
+    /** The operand borrows storage whose lifetime ends in the caller. */
+    readonly stackAllocated?: true;
+    /** Signed base-ten integer, kept as text across the parse cache. */
+    readonly constantValue?: string;
+    /** Integral constants of an aggregate expression, including nested elements. */
+    readonly elementConstants?: ElementConstants;
+    /** A contextual type name that must denote a builtin for the captured conversion to hold. */
+    readonly requiredBuiltin?: string;
+    /** Ordered conversions whose validity depends on declarations at the call site. */
+    readonly conversion?: {
+      readonly source: string;
+      /** Value of an integral constant before the first conversion. */
+      readonly sourceInteger?: string;
+      /** The first integral conversion explicitly allows wrapping on overflow. */
+      readonly sourceUnchecked?: true;
+      /** The original operand reads storage at runtime. */
+      readonly sourceVariable?: true;
+      /** Source construction that must bind before its value has this type. */
+      readonly sourceCall?: SourcePosition;
+      readonly steps: readonly { readonly target: string; readonly conditional?: true }[];
+    };
+    /** A simple source operand whose declaration needs workspace lookup. */
+    readonly lookup?: {
+      readonly name: string;
+      readonly kind: 'value' | 'call' | 'sequence';
+      /** Static operand type for a source-dependent invocation or projection. */
+      readonly inputType?: string;
+      readonly qualifier?: string;
+      /** The expression's built-in type when no ordinary declaration shadows it. */
+      readonly fallbackType?: string;
+    };
+  }[];
   /**
    * Optional per-argument type-shape sidecar for languages that need
    * cv/ref/pointer distinctions during constraint filtering. This is
@@ -171,6 +253,9 @@ export interface ReferenceSite {
    * majority of sites — the field costs nothing where it is not needed.
    */
   readonly receiverChain?: string;
+  /** Zero-based index among the subscript steps of a receiver, in source
+   * order. Present only on the temporary call site used for index lookup. */
+  readonly indexOrdinal?: number;
   /**
    * This site sits in CALLEE position: it is the expression being invoked by an
    * enclosing call, not a value the program otherwise consumes. Only ever set on
@@ -244,16 +329,15 @@ export interface ReferenceSite {
  * (`extractMixedChain`) walks a tree-sitter AST and so must stay in the
  * analyzer, but the shape it yields crosses into resolution.
  */
-/**
- * One hop in a receiver chain.
- *
- * `field` and `call` carry the member name they reach. `await` and `index` are
- * NAME-FREE: the call step already holds the method name for an awaited call,
- * and a subscript has no member name at all — an index expression's key is a
- * value, not an identifier the resolver could look up. The codec encodes them
- * as a bare sigil and rejects any trailing characters, so the encoder's
- * non-empty-name guard stays live for exactly the two kinds it was written for.
- */
+/** A provider's literal classification or a lexical name to look up at the
+ * subscript. The cache uses a digest for names a chain segment cannot represent. */
+export type IndexOperand =
+  | { readonly kind: 'literal' | 'binding' | 'binding-digest'; readonly value: string }
+  | { readonly kind: 'rejected' };
+
+/** One hop in a receiver chain. An index with no operand evidence preserves
+ * the provider's ordinary element lookup. */
 export type MixedChainStep =
   | { kind: 'field' | 'call'; name: string }
-  | { kind: 'await' | 'index'; name?: undefined };
+  | { kind: 'await'; name?: undefined }
+  | { kind: 'index'; name?: undefined; operand?: IndexOperand };

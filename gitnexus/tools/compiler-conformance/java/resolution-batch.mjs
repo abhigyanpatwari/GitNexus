@@ -18,6 +18,7 @@ const contracts = {
   'lombok-contracts': () => import('./lombok-contracts.mjs').then((m) => m.checkLombokContracts()),
   'overload-contracts': () =>
     import('./overload-contracts.mjs').then((m) => m.checkOverloadContracts()),
+  'index-contracts': () => import('./index-contracts.mjs').then((m) => m.checkIndexContracts()),
 };
 if (batch.contract) {
   await contracts[batch.contract]();

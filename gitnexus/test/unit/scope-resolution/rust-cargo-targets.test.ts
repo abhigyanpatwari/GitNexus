@@ -5,6 +5,9 @@ import path from 'node:path';
 import {
   cargoTargetRoots,
   loadRustCargoTargets,
+  loadRustResolutionConfig,
+  rustCargoImportedModules,
+  rustCargoMayImportCrate,
   rustFilesShareCargoTarget,
   rustImportNamesCargoRoot,
 } from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
@@ -30,6 +33,53 @@ function fixture(files: Record<string, string>): string {
 }
 
 describe('Cargo manifest target metadata', () => {
+  it('keeps possible crate names without guessing module ownership after unknown expansion', async () => {
+    const root = fixture({
+      'Cargo.toml':
+        PACKAGE +
+        '[dependencies]\nother-crate = { package = "other-crate", version = "1" }\nvendor = { package = "tool", version = "1" }\n',
+      'src/lib.rs': '#[custom_macro] mod helper;',
+      'src/helper.rs': 'pub fn run() {}',
+    });
+    expect(await loadRustCargoTargets(root)).toBeUndefined();
+    const config = await loadRustResolutionConfig(root);
+    expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'vendor')).toBe(true);
+    expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'other_crate')).toBe(true);
+    expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'hidden')).toBe(false);
+    expect(rustFilesShareCargoTarget(config, 'src/lib.rs', 'src/helper.rs')).toBeUndefined();
+    expect(rustCargoImportedModules(config, 'src/lib.rs', ['vendor'], '', true)).toBeUndefined();
+  });
+
+  it.each(['"1"', '{ git = "https://example.invalid/upstream" }', '{ path = "../missing" }'])(
+    'allows an unknown library name for an unindexed dependency %s without inventing a target',
+    async (dependency) => {
+      const root = fixture({
+        'Cargo.toml': `${PACKAGE}[dependencies]\nupstream = ${dependency}\n`,
+        'src/lib.rs': '',
+        'build.rs': 'fn main() {}',
+      });
+      const config = await loadRustCargoTargets(root);
+      expect(config).toBeDefined();
+      expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'public_api')).toBe(true);
+      expect(rustCargoMayImportCrate(config, 'build.rs', 'public_api')).toBe(false);
+      expect(rustImportNamesCargoRoot(config, 'src/lib.rs', 'src/lib.rs', 'public_api')).toBe(
+        false,
+      );
+    },
+  );
+
+  it('preserves possible custom library names when the module walk stops', async () => {
+    const root = fixture({
+      'Cargo.toml': `${PACKAGE}[dependencies]\nupstream = "1"\n`,
+      'src/lib.rs': '#[custom_macro] mod helper;',
+      'src/helper.rs': 'pub fn run() {}',
+    });
+    expect(await loadRustCargoTargets(root)).toBeUndefined();
+    const config = await loadRustResolutionConfig(root);
+    expect(config).toBeDefined();
+    expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'public_api')).toBe(true);
+  });
+
   it.each(['2015', '2018'])(
     'keeps relative use lookup consistent with Cargo edition %s',
     async (edition) => {
@@ -68,7 +118,21 @@ describe('Cargo manifest target metadata', () => {
     const imports = emitRustScopeCaptures(`use ${keyword}::*;`, 'fixture.rs')
       .map(interpretRustImport)
       .filter((entry) => entry !== null);
-    expect(imports).toEqual([{ kind: 'wildcard', targetRaw: keyword }]);
+    // A private glob republishes only within its module (`self`).
+    expect(imports).toEqual([
+      { kind: 'wildcard', targetRaw: keyword, restrictedVisibility: 'self' },
+    ]);
+  });
+
+  it.each([
+    ['pub use m::*;', [{ kind: 'wildcard', targetRaw: 'm' }]],
+    ['pub(crate) use m::*;', [{ kind: 'wildcard', targetRaw: 'm', restrictedVisibility: 'crate' }]],
+    ['use m::*;', [{ kind: 'wildcard', targetRaw: 'm', restrictedVisibility: 'self' }]],
+  ])('preserves each glob re-export visibility: %s', (src, expected) => {
+    const imports = emitRustScopeCaptures(src, 'fixture.rs')
+      .map(interpretRustImport)
+      .filter((entry) => entry !== null);
+    expect(imports).toEqual(expected);
   });
   const files = new Set([
     'src/lib.rs',
@@ -280,6 +344,26 @@ describe('Rust module membership', () => {
     expect(await loadRustCargoTargets(dir)).toBeUndefined();
   });
 
+  // A glob shadows `println!` or a derive only with a macro its in-crate target,
+  // or a glob there, supplies; an unknown target may supply one.
+  it.each([
+    ['pub fn helper() {}', '', true],
+    ['', '', true],
+    ['pub use crate::n::*;', 'pub fn x() {}', true],
+    ['pub use custom::println;', '', false],
+    ['pub use custom::Debug;', '', false],
+    ['pub use custom::*;', '', false],
+    ['pub use crate::n::*;', 'pub use custom::println;', false],
+  ])('a glob of m.rs %j (n.rs %j) keeps Cargo metadata: %s', async (m, n, loads) => {
+    const dir = fixture({
+      'Cargo.toml': PACKAGE,
+      'src/lib.rs': 'mod m; mod n; use m::*; #[derive(Debug)] struct S; fn f() { println!(); }',
+      'src/m.rs': m,
+      'src/n.rs': n,
+    });
+    expect((await loadRustCargoTargets(dir)) !== undefined).toBe(loads);
+  });
+
   it('does not assume a child-module macro is std when its parent shadows that name', async () => {
     const dir = fixture({
       'Cargo.toml': PACKAGE,
@@ -324,6 +408,7 @@ describe('Rust module membership', () => {
         'consumer/src/lib.rs': '',
       });
       const config = await loadRustCargoTargets(dir);
+      expect(rustCargoMayImportCrate(config, 'consumer/src/lib.rs', 'unrelated')).toBe(false);
       expect(
         rustImportNamesCargoRoot(
           config,
@@ -668,5 +753,26 @@ describe('Rust module membership', () => {
     const config = await loadRustCargoTargets(dir);
     expect(replaced).toBe(true);
     expect(rustFilesShareCargoTarget(config, 'src/lib.rs', 'tests/helper.rs')).toBeUndefined();
+  });
+
+  it('admits unshadowed raw standard-library globs and macro prefixes', async () => {
+    const dir = fixture({
+      'Cargo.toml': PACKAGE,
+      'src/main.rs': 'use r#std::*;\nfn f() { println!("hi"); r#std::println!("ok"); }\n',
+      'tests/helper.rs': '',
+    });
+    const config = await loadRustCargoTargets(dir);
+    expect(rustFilesShareCargoTarget(config, 'src/main.rs', 'tests/helper.rs')).toBe(false);
+  });
+
+  it('keeps shadowed raw standard-library globs unproven', async () => {
+    const dir = fixture({
+      'Cargo.toml': PACKAGE,
+      'src/main.rs': 'use ext as r#std;\nuse r#std::*;\nfn f() { println!("hi"); }\n',
+      'tests/helper.rs': '',
+    });
+    expect(
+      rustFilesShareCargoTarget(await loadRustCargoTargets(dir), 'src/main.rs', 'tests/helper.rs'),
+    ).toBeUndefined();
   });
 });

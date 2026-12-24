@@ -1,0 +1,45 @@
+[
+  {
+    "project": "c-local-linkage",
+    "families": ["mark"],
+    "sites": 4,
+    "edges": 2
+  },
+  {
+    "project": "c-prototypes",
+    "families": ["normalize"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "c-typed-arguments",
+    "families": ["readValue", "transform"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "c-recursive",
+    "families": ["sum"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "c-invalid-arity",
+    "families": ["measure"],
+    "sites": 3,
+    "edges": 1,
+    "diagnostics": ["too few arguments", "too many arguments"]
+  },
+  {
+    "project": "c-variadic",
+    "families": ["count"],
+    "sites": 4,
+    "edges": 3
+  },
+  {
+    "project": "c-indexed-members",
+    "families": ["read"],
+    "sites": 2,
+    "edges": 2
+  }
+]

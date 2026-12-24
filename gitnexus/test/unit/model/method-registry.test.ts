@@ -37,6 +37,27 @@ describe('MethodRegistry — basic lookup', () => {
     expect(reg.lookupMethodByOwner('class:User', 'save')).toBe(def);
   });
 
+  it('preserves overloads and arity selection across a second method name', () => {
+    const reg = createMethodRegistry();
+    const zero = makeMethod({ nodeId: 'save()', parameterCount: 0 });
+    const one = makeMethod({ nodeId: 'save(path)', parameterCount: 1 });
+    const two = makeMethod({ nodeId: 'save(path,mode)', parameterCount: 2 });
+    reg.register('User', 'save', zero);
+    reg.register('User', 'save', one);
+    const saves = reg.lookupAllByOwner('User', 'save');
+    expect(reg.lookupMethodByOwner('User', 'load')).toBeUndefined();
+
+    reg.register('User', 'load', makeMethod({ nodeId: 'load()' }));
+    reg.register('User', 'save', two);
+    expect(reg.lookupAllByOwner('User', 'save')).toBe(saves);
+    expect(saves).toEqual([zero, one, two]);
+    expect(reg.lookupMethodByName('save')).toEqual(saves);
+    expect(reg.lookupMethodByOwner('User', 'save', 1)).toBe(one);
+    reg.clear();
+    expect(reg.lookupAllByOwner('User', 'load')).toEqual([]);
+    expect(reg.lookupMethodByName('save')).toEqual([]);
+  });
+
   it('isolates methods by ownerNodeId — same method name on two classes does not collide', () => {
     const reg = createMethodRegistry();
     const userSave = makeMethod({ nodeId: 'method:User.save' });

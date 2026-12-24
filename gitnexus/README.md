@@ -91,6 +91,20 @@ codex plugin marketplace add abhigyanpatwari/GitNexus
 
 > **Codex notes:** SessionStart is intentionally not registered — Codex reads [AGENTS.md natively](https://developers.openai.com/codex/guides/agents-md), which already carries the GitNexus context block. Newly installed hooks need a one-time approval in Codex via `/hooks` before they run. Pick **one** install route (`gitnexus setup -c codex` **or** the plugin): plugin hooks load alongside `~/.codex/hooks.json`, so installing both can fire duplicate hooks per tool call.
 
+#### Codex can read resources but reports `unsupported call`
+
+In a fresh Codex session, ask it to discover the GitNexus `list_repos` tool and call it with `{}`. Even an empty repository list confirms that Codex reached the tool. Reading `gitnexus://repo/{name}/context` exercises a separate MCP request.
+
+To capture the tool name and dispatch result, run this from your repository:
+
+```bash
+codex exec --json "Discover the GitNexus list_repos tool and call it with {}."
+```
+
+Look for a completed `mcp_tool_call` event with server `gitnexus` and tool `list_repos`. If Codex reports `unsupported call`, include the exact rejected name, your Codex and GitNexus versions, and the model/provider in the issue. Share only the relevant redacted event or error line.
+
+If you use a Responses API proxy, check how it forwards the discovered tool. With Codex CLI 0.153.4, discovery returned `list_repos` in namespace `mcp__gitnexus`. A function call carrying that namespace and name reached GitNexus. Sending `mcp__gitnexus__list_repos` as a single function name produced `unsupported call` before dispatch.
+
 ### Factory (Droid) (full support — MCP + skills + hooks)
 
 `gitnexus setup -c droid` writes the MCP server to `~/.factory/mcp.json` and installs skills to
@@ -396,6 +410,52 @@ projects:
 
 `pdg` is configured per project. `pdg: true` builds and maintains the full CFG, control-dependence, reaching-definition, and taint layers on both initial and incremental analyses. Auto-sync requests staged atomic incremental publication where the analyzer supports it: the old graph remains available to readers until the replacement succeeds, and analysis errors are recorded while the old graph remains intact. Unsupported paths retain the analyzer's existing in-place behavior. Untouched configs that omit `pdg` preserve the existing index mode and cannot silently strip PDG data. Do not paste `pdg: false` from this example onto an existing watch file unless you intend to drop PDG. An explicit `pdg: false` disables PDG and emits a warning before a successful rebuild removes those layers. `overwrite_local_changes` defaults to `false`; a dirty local clone is skipped with an error log, while `true` allows branch fallback to replace local changes and additionally discards untracked files and directories in the clone after checkout — ignored paths, including GitNexus's own `.gitnexus/` storage, are preserved. `max_concurrency` defaults to `1` and is capped at runtime by `floor(availableMemoryGB / 2)` with a minimum of `1`; the effective value is printed at the start of each loop. Each analysis worker's heap cap is the machine-wide cap divided by the number of repositories analyzed in parallel, so concurrent workers share one memory budget instead of each claiming the whole machine. `analyze_failure_threshold` defaults to `3`, must be at least `2`, and pauses repeated failures only for the same repo branch, commit, and requested PDG mode; a new commit, a PDG mode change, or `gitnexus auto-sync reset` clears the block and allows analysis again. Repositories are registered and added to groups by their full remote identity (`host/namespace/repo`), so repositories with the same basename remain distinct. Use `branches` to try branches in order; legacy `branch` remains supported, but the two fields cannot be set together. If all branches are unavailable or time out, watch logs an error, records the repo status, and skips that repo for the loop. Leave `group_name` empty or omit it to skip group add/sync for that project; otherwise create the group first with `gitnexus group create <name>`. `$GITNEXUS_HOME/watch/project_commit_info.txt` is for inspection only; GitNexus stores machine state separately in `$GITNEXUS_HOME/watch/auto-sync-state.json`.
 
+For JavaScript and TypeScript HTTP wrappers, list their identifiers in the group's `group.yaml`.
+The following setting lets `gitnexus group sync` match calls such as `request.get('/api/users')`
+and `http.post('/orders')` to routes in other repositories.
+
+```yaml
+detect:
+  http_client_aliases: [request, http]
+```
+
+The list defaults to empty. Aliases match by name across the group for `get`, `post`, `put`,
+`patch` and `delete` calls with a string or template literal. Choose names that are specific
+to HTTP clients to avoid counting unrelated calls. Built-in client detection still applies.
+
+Socket.IO detection is opt-in. In the group's `group.yaml`, map the JavaScript or TypeScript
+server source file (group member path + repo-relative file) to its public origin:
+
+```yaml
+detect:
+  socketio: true
+socketio_servers:
+  relay/src/server.ts: https://events.example
+```
+
+Run `gitnexus group sync <name>`. Incoming events link Python, JavaScript and TypeScript client emits to
+server-side socket listeners. Outgoing events link server broadcasts to JavaScript and TypeScript
+client listeners, including registrations in React effects. Each exact match
+uses the event name, direction, server origin and namespace. Group impact uses
+the indexed file UID for each endpoint.
+
+This detector supports literal event names, a single raw Socket.IO `Server`
+per configured server file (`new Server()`, `new Server(portLiteral)` or
+`new Server(httpServer)` with a stable Node HTTP(S) `createServer` binding),
+inline connection handlers, and the default namespace or literal `server.of('/jobs')`.
+The client origin comes from a literal Python `client.connect(...)` or TypeScript
+`io('https://events.example/jobs')`. An inline options object containing recognized
+options such as `{ reconnection: true }` also preserves this match. An unknown
+options object or a spread may change the transport path and leaves the contract
+unmatched. Ambiguous origins also leave the client contract
+unmatched. JavaScript and TypeScript support named and default client imports
+and treat `emitWithAck` as a send. Room sends via `.to(...)` and
+`socket.broadcast.emit` identify possible recipients within the namespace.
+The detector cannot establish room membership or actual delivery. It skips
+`connect`, `disconnect` and catch-all `onAny` handlers, which have no specific
+application event to match. Custom transport paths and NestJS decorators
+remain unsupported.
+
 GraphQL contract matching is opt-in in the group's `group.yaml`:
 
 ```yaml
@@ -522,14 +582,17 @@ entirely (logged as `skipping package with N files`) and every file in them is
 marked visibility-incomplete. `GITNEXUS_MAX_INJECTED_SIBLINGS` does not lift
 that skip — including at `0`.
 
-## Wildcard Import Storage
+## Import Storage
 
-For Java, an on-demand import (`import pkg.*;`) is stored once per statement
-and once per package, not once per importing file and package file. This
-changes memory use only; the graph is the same. Set
+Imports that name no single file are stored once per statement and once per
+imported file list, not once per importing file and imported file: a Java
+on-demand import (`import pkg.*;`) and a Swift module import (`import X`).
+This changes memory use only; the graph is the same. Set
 `GITNEXUS_DISABLE_IMPORT_GROUPS=1` to store one import edge per imported file
 again, for example to compare memory or to rule the grouped form out while
-investigating a result.
+investigating a result. The flag changes in-memory storage only: the persisted
+`IMPORTS` edges of a Swift `import X`, which keep only the module files the
+importer reaches, are the same with and without it.
 
 ```bash
 export GITNEXUS_DISABLE_IMPORT_GROUPS=1
@@ -593,17 +656,28 @@ Installed automatically by both `gitnexus analyze` (per-repo) and `gitnexus setu
   LadybugDB native binary ships as a prebuild against that floor, so on an older host it cannot
   load and reinstalling does not help — see
   [Linux: `GLIBC_2.34' not found`](#linux-glibc_234-not-found).
+- **macOS and Linux: OpenSSL 3** (`libssl.3.dylib` / `libcrypto.3.dylib` on macOS,
+  `libssl.so.3` / `libcrypto.so.3` on Linux). The LadybugDB native binary loads these libraries
+  from the host. See
+  [macOS/Linux: missing shared library (OpenSSL 3)](#macoslinux-missing-shared-library-openssl-3).
 - **Windows, for full-text search:** the Microsoft Visual C++ 2015-2022 Redistributable (x64) _and_
   OpenSSL 3 (`libssl-3-x64.dll`, `libcrypto-3-x64.dll`) resolvable on `PATH` — see
   [Windows: full-text search unavailable](#windows-full-text-search-unavailable).
 
 ## Release candidates
 
-Stable releases publish to the default `latest` dist-tag. When a pull request
-with non-documentation changes merges into `main`, an automated workflow also
-publishes a prerelease build under the `rc` dist-tag, so early adopters can
-try in-flight fixes without waiting for the next stable cut. (Docs-only
-merges are skipped.)
+A merge to `main` does not publish a package. Run `npm view gitnexus dist-tags`
+to see which versions are available on npm.
+
+- **Stable (`latest`)** — Maintainers trigger a stable release by pushing a
+  `vX.Y.Z` tag. To check whether a fix has shipped, look up the version shown
+  under `latest` in the [release notes](https://github.com/abhigyanpatwari/GitNexus/releases).
+  To keep that version, replace `X.Y.Z` in `npm install -g gitnexus@X.Y.Z`
+  with the exact version number.
+- **Release candidate (`rc`)** — Maintainers manually start the
+  [Publish workflow](https://github.com/abhigyanpatwari/GitNexus/blob/main/.github/workflows/publish.yml)
+  on `main` to test changes before a stable release. Publishing an RC leaves
+  `latest` unchanged.
 
 ```bash
 # Try the latest release candidate (pre-stable — may change at any time)
@@ -612,13 +686,9 @@ npm install -g gitnexus@rc
 npx gitnexus@rc analyze
 ```
 
-Release-candidate versions follow the standard semver prerelease format
-`X.Y.Z-rc.N`, where `X.Y.Z` is the next stable target (bumped from the
-current `latest` by patch by default; `minor` or `major` when kicking off a
-bigger cycle) and `N` increments per published rc. Example sequence:
-`1.6.2-rc.1`, `1.6.2-rc.2`, …, then once `1.6.2` ships stable,
-`1.6.3-rc.1`. See the [Releases page](https://github.com/abhigyanpatwari/GitNexus/releases)
-for the full list; stable `latest` is unaffected.
+In `X.Y.Z-rc.N`, `X.Y.Z` is the target version and `N` identifies the candidate.
+The [release process](https://github.com/abhigyanpatwari/GitNexus/blob/main/CONTRIBUTING.md#releases)
+explains how maintainers select the target and which checks run before publication.
 
 ## Update notifications
 
@@ -714,6 +784,61 @@ pnpm add -g --allow-build=@ladybugdb/core --allow-build=gitnexus --allow-build=t
 gitnexus serve
 ```
 
+### WSL: Windows native binary (invalid ELF header)
+
+When Linux Node.js under WSL attempts to load a Windows-built LadybugDB
+native binary (`lbugjs.node`), the load can fail with `invalid ELF header`.
+
+This can happen when WSL inherits Windows npm executable paths or when
+Windows and Linux share the same `node_modules` directory.
+
+A non-interactive WSL launch used by an MCP client may resolve a different
+executable than your interactive Linux shell.
+
+Inside WSL, check the selected executables and npm installation prefix:
+
+```bash
+command -v node
+node -p process.platform
+command -v npm
+npm config get prefix
+command -v gitnexus
+```
+
+From Windows PowerShell, you can also inspect non-interactive resolution:
+
+```powershell
+wsl.exe bash -lc 'command -v node; node -p process.platform; command -v npm; npm config get prefix; command -v gitnexus'
+```
+
+Use the same WSL distribution and user as your MCP configuration when
+comparing these results.
+
+If `command -v gitnexus` prints nothing, GitNexus is not available on
+that shell's `PATH`. The command exits with status 1.
+
+Ensure Node.js and npm belong to Linux and npm uses a Linux-owned
+installation prefix before installing GitNexus inside WSL:
+
+```bash
+npm install -g gitnexus
+hash -r
+command -v gitnexus
+```
+
+If GitNexus still resolves to a Windows installation, place the Linux npm
+global executable directory before Windows npm directories on `PATH`,
+or configure the MCP launch command to use the Linux installation explicitly.
+
+Do not attempt to repair the Windows native addon from Linux. Keep separate
+Windows and Linux installations and independently installed dependencies.
+Do not share `node_modules` between operating systems.
+
+A Windows-mounted path alone does not establish binary incompatibility,
+and `invalid ELF header` can also have other causes.
+
+See [#1220](https://github.com/abhigyanpatwari/GitNexus/issues/1220).
+
 ### Linux: `GLIBC_2.34' not found`
 
 ```
@@ -734,6 +859,33 @@ newer C library:
 
 `gitnexus doctor` reports the required and detected glibc versions when this happens
 ([#2672](https://github.com/abhigyanpatwari/GitNexus/issues/2672)).
+
+### macOS/Linux: missing shared library (OpenSSL 3)
+
+```
+LadybugDB native binary (lbugjs.node) exists but failed to load:
+  dlopen(.../lbugjs.node, 0x0001): Library not loaded: @rpath/libssl.3.dylib
+```
+
+On Linux the loader reports `libssl.so.3: cannot open shared object file: No such file or directory`.
+Either loader can also name the corresponding `libcrypto` library. The LadybugDB addon links both
+libraries from the host. On macOS it looks in the Homebrew (`/opt/homebrew/opt/openssl@3/lib`,
+`/usr/local/opt/openssl@3/lib`) and MacPorts (`/opt/local/lib`) locations. Homebrew's `openssl@4`
+does not supply the OpenSSL 3 libraries.
+
+**Reinstalling does not help** — every download delivers the same prebuilt binary. Install the
+runtime instead:
+
+- macOS (Homebrew): `brew install openssl@3`
+- macOS (MacPorts): `sudo port install openssl3`
+- Linux: install your distribution's OpenSSL 3 runtime package. Examples include `libssl3` on
+  Debian 12 and Ubuntu 22.04, `libssl3t64` on Ubuntu 24.04+, and `openssl-libs` on
+  RHEL/Rocky/Alma 9+ and Fedora.
+
+For other library names, install the package that supplies the named file. If it is already
+installed in a nonstandard directory, add that directory to `LD_LIBRARY_PATH` on Linux or
+`DYLD_LIBRARY_PATH` on macOS. `gitnexus doctor` reports the library named by the loader
+([#4280](https://github.com/abhigyanpatwari/GitNexus/issues/4280)).
 
 ### Windows: full-text search unavailable
 
@@ -862,9 +1014,12 @@ workers, not a worker bug (#2649).
 
 If analyze says the repository doesn't fit, do what the message says:
 
-- **The machine has more memory to give** (a `NODE_OPTIONS`
-  `--max-old-space-size` pin from your environment is holding analyze back):
-  re-run without the pin — no flags needed.
+- **Resource admission sized the main heap.** The warning reports any explicit
+  `GITNEXUS_LBUG_BUFFER_POOL_SIZE` reservation in whole MiB. Lower its value
+  in bytes or unset it for automatic pool sizing. To request a larger main
+  heap, use `--memory-budget` and raise `--resource-budget` if needed.
+- **A Node flag pins the heap.** Remove `--max-old-space-size` from
+  `NODE_OPTIONS` or the Node command line and rerun analyze.
 - **The machine is the ceiling**: shrink the scope (exclude generated or
   vendored directories, below) or use a machine with more RAM.
 

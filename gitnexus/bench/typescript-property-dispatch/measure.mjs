@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { inSeries } from '../../src/lib/utils.ts';
 import { runBenchmarkTool } from '../lib/benchmark-tools.mjs';
 import { compareCodeUnits, fingerprintIds, rotatingSamples } from '../lib/identity-guard.mjs';
 
@@ -36,7 +37,9 @@ function makeFixture(temporary, shape) {
   );
   const calls = Array.from(
     { length: shape.sites },
-    (_, i) => `export function run${i}(worker: Worker) { worker.execute(); }\n`,
+    (_, i) =>
+      `export function run${i}(worker: Worker) { worker.execute(); }\n` +
+      `export function runDynamic${i}(worker: any) { worker.execute(); }\n`,
   );
   const sources = {
     'worker.ts': owner,
@@ -72,7 +75,9 @@ function expectedTargets(shape, cap) {
     const source = `Function:app.ts:run${i}`;
     expectedExact.push(`${source}->Method:worker.ts:Worker.execute#0`);
     if (shape.registrations <= cap) {
-      for (const plugin of plugins) expectedSpeculative.push(`${source}->${plugin}`);
+      for (const plugin of plugins) {
+        expectedSpeculative.push(`Function:app.ts:runDynamic${i}->${plugin}`);
+      }
     }
   }
   return { plugins, expectedExact, expectedSpeculative };
@@ -147,7 +152,8 @@ try {
     });
     return { index, round, output, elapsed: performance.now() - started };
   });
-  for await (const { index, round, output, elapsed } of samples) {
+  await inSeries(samples, async (sample) => {
+    const { index, round, output, elapsed } = await sample;
     assert.deepEqual(output.scopeExtractionFailures ?? [], []);
     assert.equal(output.usedWorkerPool, true);
     assert.equal(output.reparsedFileCount, 3);
@@ -157,7 +163,7 @@ try {
       assert.deepEqual(graph, reports[index].graph);
       reports[index].samplesMs.push(elapsed);
     }
-  }
+  });
   const contract = {
     cap,
     shapes: Object.fromEntries(

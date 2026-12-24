@@ -16,13 +16,20 @@
  *
  * Same-package access never reaches this hook: bare names come from the
  * package-sibling and dot-import channels, which decide their own visibility.
- * Methods and fields are not module-scope bindings and are not consulted.
+ * Receiver methods can be recorded in the file scope before owners are linked.
+ * Neither those methods nor fields are members of the package namespace.
  */
 
 import type { SymbolDefinition } from 'gitnexus-shared';
 import { goSimpleName, isExportedGoName } from './name-fallback-visibility.js';
 
+/** The Go parser can record an unqualified method name before attaching its owner. */
+export function isGoReceiverMember(def: SymbolDefinition): boolean {
+  return def.type === 'Method' || def.type === 'Property';
+}
+
 export function goIsNamespaceMemberVisible(ctx: { readonly member: SymbolDefinition }): boolean {
+  if (isGoReceiverMember(ctx.member)) return false;
   const simpleName = goSimpleName(ctx.member);
   // No identifier to read the case of is an unanswered question, not a refusal.
   return simpleName === '' || isExportedGoName(simpleName);

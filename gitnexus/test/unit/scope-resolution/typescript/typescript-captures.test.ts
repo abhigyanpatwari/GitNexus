@@ -13,7 +13,12 @@
  * `typescript-hooks.test.ts` alongside Units 3–5.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { parseSourceSafe } from '../../../../src/core/tree-sitter/safe-parse.js';
+import { getTsParser } from '../../../../src/core/ingestion/languages/typescript/query.js';
+import { synthesizeTsLocalImports } from '../../../../src/core/ingestion/languages/typescript/local-loaders.js';
+import { isRegistrationHandle } from '../../../../src/core/ingestion/ts-js-hoc-utils.js';
+import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import { emitTsScopeCaptures } from '../../../../src/core/ingestion/languages/typescript/captures.js';
 
 function tagsFor(src: string): string[][] {
@@ -352,6 +357,91 @@ describe('emitTsScopeCaptures — imports (decomposed)', () => {
 });
 
 describe('emitTsScopeCaptures — type bindings', () => {
+  it.each([
+    '(flag ? new Repo() : new User())',
+    '(factory())',
+    '(new models[key].Repo())',
+    '(new (flag ? models : other).Repo())',
+    '(new (factory()).Repo())',
+  ])('does not infer a concrete constructor from %s', (initializer) => {
+    expect(
+      findMatch(`const result = ${initializer};`, (tags) =>
+        tags.includes('@type-binding.constructor'),
+      ),
+    ).toBeUndefined();
+  });
+
+  it('records the identifiers of a statically qualified constructor', () => {
+    const binding = findMatch('const value = (new models /* namespace */ . User());', (tags) =>
+      tags.includes('@type-binding.constructor'),
+    );
+    expect(binding?.['@type-binding.type'].text).toBe('models.User');
+  });
+
+  it.each(['test.ts', 'test.tsx'])('keeps a direct cast on a member constructor in %s', (file) => {
+    const captures = emitTsScopeCaptures('const value = new models.User() as User;', file);
+    const targets = (tag: string) =>
+      captures
+        .filter((match) => match[tag] && match['@type-binding.name']?.text === 'value')
+        .map((match) => match['@type-binding.type'].text);
+
+    expect(targets('@type-binding.assertion')).toEqual(['User']);
+    expect(targets('@type-binding.constructor')).toEqual(['models.User']);
+  });
+
+  it.each(['test.ts', 'test.tsx'])('walks comments in a const assertion once in %s', (file) => {
+    const source = `const value = (new models.User() as ${'/*comment*/'.repeat(64)} const);`;
+    const tree = getTsParser(file).parse(source);
+    if (!tree) throw new Error('Expected an assertion syntax tree');
+    const comment = tree.rootNode.descendantsOfType('comment')[0];
+    const previous = vi.spyOn(
+      Object.getPrototypeOf(comment) as typeof comment,
+      'previousNamedSibling',
+      'get',
+    );
+    try {
+      const captures = emitTsScopeCaptures(source, file, tree);
+      expect(
+        captures
+          .filter((m) => m['@type-binding.constructor'])
+          .map((m) => m['@type-binding.type'].text),
+      ).toEqual(['models.User']);
+      expect(captures.some((m) => m['@type-binding.assertion'])).toBe(false);
+      expect(previous).not.toHaveBeenCalled();
+    } finally {
+      previous.mockRestore();
+    }
+  });
+
+  it.each(['order.ts', 'order.tsx'])(
+    'orders reversed blocks of destructured bindings in %s',
+    (file) => {
+      const fields = Array.from({ length: 64 }, (_, i) => `field${i}:a`).join(',');
+      const source = [
+        'var a = (new User());',
+        'var {' + fields + '} = left;',
+        '\n'.repeat(255),
+        'var {' + fields + '} = right;',
+      ].join('\n');
+      const sort = vi.spyOn(Array.prototype, 'sort');
+      try {
+        const captures = emitTsScopeCaptures(source, file);
+        const bindings = captures.filter(
+          (match) => match['@type-binding.name']?.text === 'a' && match['@type-binding.type'],
+        );
+        expect(bindings.map((match) => match['@type-binding.type'].text)).toEqual([
+          'User',
+          ...['left', 'right'].flatMap((receiver) =>
+            Array.from({ length: 64 }, (_, i) => `${receiver}.field${i}`),
+          ),
+        ]);
+        expect(sort.mock.contexts.some((array) => array[0]?.['@type-binding.name'])).toBe(false);
+      } finally {
+        sort.mockRestore();
+      }
+    },
+  );
+
   it('captures parameter annotations (object types)', () => {
     // Primitive annotations (`x: number`) fire separately via the
     // predefined_type pattern; object-typed parameters are what the
@@ -474,6 +564,92 @@ describe('emitTsScopeCaptures — type bindings', () => {
     expect(m!['@type-binding.name'].text).toBe('u');
     expect(m!['@type-binding.type'].text).toBe('users');
   });
+
+  it('marks a `var` that redeclares its own parameter a write, with no claim of its own', () => {
+    // `var` is function-scoped: it names the parameter's variable (#4483).
+    const src = [
+      'function f(x: Base, xs: Sub[]) {',
+      '  var x = new Sub();',
+      '  for (var x of xs) {}',
+      '  var y = new Sub();',
+      '  function inner() { var x = new Sub(); }',
+      '}',
+    ].join('\n');
+    const matches = emitTsScopeCaptures(src, 'test.ts');
+    const facts = matches
+      .filter((m) => m['@type-binding.name']?.text === 'x' && !m['@type-binding.parameter'])
+      .map((m) => [m['@type-binding.name'].range.startLine, !!m['@type-binding.write']]);
+    // The inner function's `var x` declares its own variable.
+    expect(facts).toEqual([
+      [2, true],
+      [3, true],
+      [5, false],
+    ]);
+    const y = matches.find((m) => m['@type-binding.name']?.text === 'y');
+    expect(y?.['@type-binding.write']).toBeUndefined();
+    const claims = (scope: string) => {
+      const m = matches.find((match) => match['@scope.function']?.text.startsWith(scope));
+      return JSON.parse(m?.['@scope.name-claims']?.text ?? '[]') as Array<{
+        name: string;
+        isParameter?: true;
+      }>;
+    };
+    expect(claims('function f').filter((c) => c.name === 'x')).toEqual([
+      expect.objectContaining({ isParameter: true }),
+    ]);
+    expect(claims('function inner').filter((c) => c.name === 'x')).toHaveLength(1);
+  });
+
+  it('preserves typed destructured parameters while dropping their assignment facts', () => {
+    const src = [
+      'function f({ x }: { x: Base }, { y }: Props, { z }, xs: Sub[]) {',
+      '  var x = new Sub();',
+      '  x = new Sub();',
+      '  for (x of xs) {}',
+      '  if (xs) { y = new Sub(); }',
+      '  { let y = new Sub(); }',
+      '  z = new Sub();',
+      '}',
+    ].join('\n');
+    const matches = emitTsScopeCaptures(src, 'test.ts');
+    const carrier = matches.find(
+      (m) => m['@type-binding.parameter'] && m['@type-binding.type']?.text === 'Props',
+    )?.['@type-binding.name']?.text;
+    expect(carrier).toBeDefined();
+    const facts = matches
+      .filter((m) => ['x', 'y', 'z'].includes(m['@type-binding.name']?.text ?? ''))
+      .map((m) => [
+        m['@type-binding.name'].text,
+        m['@type-binding.name'].range.startLine,
+        m['@type-binding.type']?.text,
+        !!m['@type-binding.parameter'],
+        !!m['@type-binding.write'],
+      ]);
+    // The block's local y and the write to untyped z keep their own facts.
+    expect(facts).toEqual([
+      ['y', 6, 'Sub', false, false],
+      ['z', 7, 'Sub', false, true],
+      ['x', 1, 'Base', true, false],
+      ['y', 1, `${carrier}.y`, true, false],
+    ]);
+  });
+
+  it('drops the type facts of a write that spells the destructured parameter differently', () => {
+    // An escaped name and its plain spelling are one variable (#4483).
+    for (const src of [
+      String.raw`function f({ \u0078 }: { x: Base }) { x = new Sub(); }`,
+      String.raw`function f({ x }: { x: Base }) { \u0078 = new Sub(); }`,
+    ]) {
+      const facts = emitTsScopeCaptures(src, 'test.ts').filter((m) => m['@type-binding.name']);
+      expect(facts).toHaveLength(1);
+      expect(facts[0]).toMatchObject({
+        '@type-binding.name': { text: 'x' },
+        '@type-binding.type': { text: 'Base' },
+        '@type-binding.parameter': expect.anything(),
+      });
+      expect(facts[0]['@type-binding.write']).toBeUndefined();
+    }
+  });
 });
 
 describe('emitTsScopeCaptures — references', () => {
@@ -490,6 +666,28 @@ describe('emitTsScopeCaptures — references', () => {
     expect(m).toBeDefined();
     expect(m!['@reference.name'].text).toBe('method');
     expect(m!['@reference.receiver'].text).toBe('obj');
+  });
+
+  it.each([
+    'svc!',
+    '(svc)',
+    '(svc)!',
+    '((svc)!)',
+    '(/* leading */ svc)',
+    '(svc! /* trailing */)',
+    '((((svc))))',
+    '((((/* checked */ svc)!)))',
+  ])('captures the name and original range of the receiver in %s.run()', (expression) => {
+    const call = findMatch(`${expression}.run();`, (tags) =>
+      tags.includes('@reference.call.member'),
+    );
+    expect(call).toMatchObject({
+      '@reference.name': { text: 'run' },
+      '@reference.receiver': {
+        text: 'svc',
+        range: { startLine: 1, startCol: 0, endLine: 1, endCol: expression.length },
+      },
+    });
   });
 
   it('captures `this.method()` — this is a named node, receiver captured via (_)', () => {
@@ -795,28 +993,24 @@ export async function run(token: string) {
   return [a, b];
 }
 `;
-  const argumentFacts = () =>
-    emitTsScopeCaptures(src, 'test.ts')
+  it.each([
+    ['@reference.call.free', 'verifyToken', 'verifyToken'],
+    ['@reference.call.member', 'verify', undefined],
+  ] as const)('links the callable argument to its %s site', (kind, name, directCallee) => {
+    const matches = emitTsScopeCaptures(src, 'test.ts');
+    const call = matches.find((m) => m[kind] && m['@reference.name']?.text === name)?.[kind];
+    expect(call).toBeDefined();
+    const argumentsAtCalls = matches
       .filter((m) => m['@callable-flow.argument'] !== undefined)
       .map((m) => ({
-        call: m['@callable-flow.argument']!.text,
+        range: m['@callable-flow.argument']!.range,
         source: m['@callable-flow.source']!.text,
         directCallee: m['@callable-flow.direct-callee-name']?.text,
       }));
-
-  it('an awaited generic DIRECT call keeps its direct-callee-name', () => {
-    expect(argumentFacts()).toContainEqual({
-      call: 'await verifyToken<string>(token, () => {})',
+    expect(argumentsAtCalls).toContainEqual({
+      range: call?.range,
       source: '<anonymous>',
-      directCallee: 'verifyToken',
-    });
-  });
-
-  it('an awaited generic MEMBER call has no direct-callee-name', () => {
-    expect(argumentFacts()).toContainEqual({
-      call: 'await svc.verify<string>(token, () => {})',
-      source: '<anonymous>',
-      directCallee: undefined,
+      directCallee,
     });
   });
 });
@@ -855,5 +1049,83 @@ export async function run() {
 }
 `),
     ).toEqual(['pending']);
+  });
+});
+
+it('shares registration facts across a same-source grammar fallback and clears them on scope re-extraction', () => {
+  const source = 'const timer = setTimeout(() => {}, 0);';
+  const workerTree = parseSourceSafe(getTsParser('fallback.tsx'), source);
+  const binding = workerTree.rootNode.descendantsOfType('variable_declarator')[0];
+  emitTsScopeCaptures(source, 'fallback.ts', workerTree);
+  expect(isRegistrationHandle(binding)).toBe(true);
+  const otherSource = 'const timer = wrapper(() => {}, 0);';
+  const unrelated = parseSourceSafe(getTsParser('fallback.tsx'), otherSource);
+  emitTsScopeCaptures(source, 'fallback.ts', unrelated);
+  expect(isRegistrationHandle(unrelated.rootNode.descendantsOfType('variable_declarator')[0])).toBe(
+    false,
+  );
+  synthesizeTsLocalImports(workerTree.rootNode, 'fallback.ts', []);
+  expect(isRegistrationHandle(binding)).toBe(false);
+});
+
+describe('TypeScript index keys captured from module declarations', () => {
+  const declarations = `
+    class Box {}
+    const slot = 2, flag = true, object = {}, token = Symbol(), list = [], fn = () => 1;
+    let mutable = 4;
+    function bool() { return false; }
+    function numeric(): number { return 1; }
+    function opaque(): Box { return new Box(); }
+    async function later() { return true; }
+    declare function external(): number;
+    function multiple() { const n = 2; return n; }
+    enum Choice { First }
+  `;
+  function operand(body: string) {
+    const source = declarations + '\nexport function read(rows: any, key: number) {' + body + '}';
+    const call = emitTsScopeCaptures(source, 'index.ts').find(
+      (m) => m['@reference.name']?.text === 'save',
+    );
+    const chain = decodeReceiverChain(call?.['@reference.receiver-chain']?.text);
+    expect(chain?.baseReceiverName).toBe('rows');
+    const step = chain?.steps[0];
+    expect(step?.kind).toBe('index');
+    return step?.kind === 'index' ? step.operand : undefined;
+  }
+
+  it.each([
+    ['slot', 'n:p:2'],
+    ['flag', 'boolean'],
+    ['object', 'object'],
+    ['list', 'object'],
+    ['fn', 'object'],
+    ['token', '<global>.symbol'],
+    ['Box', 'object'],
+    ['new Box()', 'object'],
+    ['bool()', 'boolean'],
+    ['numeric()', 'number'],
+    ['Choice.First', '<enum>.Choice.First'],
+  ])('captures the key supplied by %s', (expression, value) => {
+    expect(operand(`return rows[${expression}].save();`)).toEqual({ kind: 'literal', value });
+  });
+
+  it.each(['mutable', 'later()', 'opaque()', 'external()', 'multiple()', '+flag'])(
+    'leaves the key unknown for %s',
+    (expression) => {
+      expect(operand(`return rows[${expression}].save();`)).toBeUndefined();
+    },
+  );
+
+  it('preserves a signed numeric constant and the binding that shadows a module value', () => {
+    expect(operand('return rows[-slot].save();')).toEqual(operand('return rows[-2].save();'));
+    expect(operand('const other = 1; return (() => rows[flag].save())();')).toEqual({
+      kind: 'literal',
+      value: 'boolean',
+    });
+    expect(operand('return ((flag: number) => rows[flag].save())(3);')).toEqual({
+      kind: 'binding',
+      value: 'flag',
+    });
+    expect(operand('return rows[key].save();')).toEqual({ kind: 'binding', value: 'key' });
   });
 });

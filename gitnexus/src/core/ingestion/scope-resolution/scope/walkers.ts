@@ -21,6 +21,8 @@
  */
 
 import {
+  importEdgeFiles,
+  importEdgeNamesFiles,
   importNameFiltersAllow,
   importTargetDirectory,
   lookupLexicalName,
@@ -30,6 +32,7 @@ import type {
   NameLookupOptions,
   NameClaimResult,
   BindingRef,
+  ImportEdge,
   ParsedFile,
   Scope,
   ScopeId,
@@ -49,8 +52,9 @@ import {
   extractTemplateArguments,
   stripTemplateArguments,
 } from '../../utils/template-arguments.js';
+import { parameterDelimiters } from '../../utils/type-parameters.js';
 import { definitionIdPosition } from '../utils/definition-id.js';
-import { cachedNameLookupStart } from './name-lookup-cache.js';
+import { cachedNameClaim, cachedNameLookupStart } from './name-lookup-cache.js';
 
 const EMPTY_BINDINGS: readonly BindingRef[] = Object.freeze([]);
 
@@ -81,12 +85,26 @@ export function lookupNameClaim(
   scopes: ScopeResolutionIndexes,
   options: IndexedNameLookupOptions = {},
 ): NameClaimResult {
+  if (options.classCandidateFilter || options.expandLocalBindings)
+    return resolveIndexedName(startScope, name, scopes, options);
+  return cachedNameClaim(scopes, startScope, name, options, () =>
+    resolveIndexedName(startScope, name, scopes, options),
+  );
+}
+
+function resolveIndexedName(
+  startScope: ScopeId,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  options: IndexedNameLookupOptions,
+): NameClaimResult {
   return lookupLexicalName(
     cachedNameLookupStart(startScope, name, scopes, options.skipEnclosingClasses),
     name,
     {
       scopes: scopes.scopeTree,
-      importsAt: (scope) => scopes.imports?.edgesAt(scope.id) ?? scope.imports,
+      // A grouped module import is one statement edge here (`statementsAt`).
+      importsAt: (scope) => scopes.imports?.statementsAt(scope.id) ?? scope.imports,
       bindingsAt: (scope, spelling) => {
         const local = compatibleClassBindings(
           scope.bindings.get(spelling) ?? EMPTY_BINDINGS,
@@ -385,10 +403,48 @@ export function isShapeLike(t: string): boolean {
  * them for an owned-but-unbound receiver is how a static method or a
  * detached callback acquires a fabricated one.
  */
+export type OwnedReceiverStatus =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'unbound' }
+  | { readonly kind: 'class-static'; readonly scope: Scope };
+
+/**
+ * Inspect the nearest scope on `startScope`'s chain that determines ownership of
+ * `receiverName` (`Scope.typeBindings` or `Scope.ownsReceivers`):
+ *   - `'none'`: a scope binds `receiverName` in `typeBindings` or no scope owns it.
+ *   - `{ kind: 'class-static', scope }`: the nearest owning scope carries
+ *     `lookupPolicy.ownsClassStaticReceiver === true` (without a type binding),
+ *     meaning `receiverName` denotes the enclosing class's static side.
+ *   - `'unbound'`: the nearest owning scope claims `receiverName` without a type
+ *     binding or class-static policy — definitively unresolvable.
+ */
+export function inspectOwnedReceiver(
+  startScope: ScopeId,
+  receiverName: string,
+  scopes: ScopeResolutionIndexes,
+): OwnedReceiverStatus {
+  let currentId: ScopeId | null = startScope;
+  const visited = new Set<ScopeId>();
+  while (currentId !== null) {
+    if (visited.has(currentId)) return { kind: 'none' };
+    visited.add(currentId);
+    const scope = scopes.scopeTree.getScope(currentId);
+    if (scope === undefined) return { kind: 'none' };
+    if (scope.typeBindings.has(receiverName)) return { kind: 'none' };
+    if (scope.ownsReceivers?.has(receiverName) === true) {
+      return scope.lookupPolicy?.ownsClassStaticReceiver === true
+        ? { kind: 'class-static', scope }
+        : { kind: 'unbound' };
+    }
+    currentId = scope.parent;
+  }
+  return { kind: 'none' };
+}
+
 /**
  * True when `receiverName` is DEFINITIVELY unresolvable at `startScope`:
  * a scope on the chain declares it owns that receiver (`Scope.ownsReceivers`)
- * and carries no type binding for it (#2701).
+ * and carries no type binding (or class-static receiver policy) for it (#2701).
  *
  * This is a stronger statement than `findReceiverTypeBinding` returning
  * `undefined`, which only means "no type found" — an ordinary miss that later
@@ -407,18 +463,7 @@ export function isReceiverOwnedButUnbound(
   receiverName: string,
   scopes: ScopeResolutionIndexes,
 ): boolean {
-  let currentId: ScopeId | null = startScope;
-  const visited = new Set<ScopeId>();
-  while (currentId !== null) {
-    if (visited.has(currentId)) return false;
-    visited.add(currentId);
-    const scope = scopes.scopeTree.getScope(currentId);
-    if (scope === undefined) return false;
-    if (scope.typeBindings.has(receiverName)) return false;
-    if (scope.ownsReceivers?.has(receiverName) === true) return true;
-    currentId = scope.parent;
-  }
-  return false;
+  return inspectOwnedReceiver(startScope, receiverName, scopes).kind === 'unbound';
 }
 
 /**
@@ -463,7 +508,7 @@ export function isNamespaceNameShadowed(
   if (hasExplicitNameClaim(claim, rootName)) {
     return !claim.imports.some(
       (edge) =>
-        edge.kind === 'namespace' && edge.targetFile !== null && edge.linkStatus !== 'unresolved',
+        edge.kind === 'namespace' && importEdgeNamesFiles(edge) && edge.linkStatus !== 'unresolved',
     );
   }
   let currentId: ScopeId | null = inScope;
@@ -603,32 +648,21 @@ export function findReceiverTypeBinding(
 }
 
 /**
- * The scope that stopped the receiver walk for `receiverName` ONLY because it
- * lists the name in `Scope.lexicalNames` and gives it no type: an untyped
- * parameter, local, catch or pattern variable (DART-11).
- *
- * `findReceiverTypeBinding` already honours that stop. The shared claim walk
- * treats a lexical name as ownership, so it returns `undefined` there instead
- * of climbing to an enclosing scope's binding of the same spelling, and it
- * skips the namespace and workspace fallbacks. What `undefined` cannot say is
- * WHY. This answers it, so a caller can record the decline instead of letting
- * a later, name-only route treat the site as an ordinary miss.
- *
- * Deliberately narrow. Returns `undefined` when the owning scope also carries
- * a type, a value binding or an import for the name (those are answers, not
- * stops), and when explicit name claims decide the name: claims are the
- * provider's own ownership model and govern instead of `lexicalNames`.
- * `scope.bindings` is never read as a binder signal on its own, because it
- * also holds imports, classes and functions.
+ * Identify the lexical binder responsible for an unresolved receiver. The
+ * member pass can also supply a value whose class it already tried to resolve.
+ * Compare that fact to the winning write so earlier or outer bindings cannot
+ * turn an ordinary missing member into an untyped-receiver refusal.
  */
 export function findUntypedReceiverBinder(
   startScope: ScopeId,
   receiverName: string,
   scopes: ScopeResolutionIndexes,
   options?: NameLookupOptions,
+  unresolvedValue?: TypeRef,
 ): Scope | undefined {
   const claim = lookupNameClaim(startScope, receiverName, scopes, options);
   const scope = claim.scope;
+  if (claim.fromTakeover && claim.typeBinding === unresolvedValue) return scope;
   const localCallable =
     claim.bindings.length > 0 &&
     claim.bindings.every(
@@ -638,7 +672,7 @@ export function findUntypedReceiverBinder(
     scope === undefined ||
     (claim.status !== 'blocked' && !localCallable) ||
     claim.typeBinding !== undefined ||
-    claim.claims.length > 0 ||
+    claim.claims.some((entry) => entry.kind !== 'binding' || !entry.isParameter) ||
     (claim.bindings.length > 0 && !localCallable) ||
     claim.imports.length > 0 ||
     scope.lexicalNames?.has(receiverName) !== true
@@ -870,6 +904,10 @@ function typeParameterNamesInScope(
     const id = chain[i]!;
     const scope = scopes.scopeTree.getScope(id);
     let own: Set<string> | undefined;
+    if (scope?.typeParameters?.length) {
+      own = new Set(inherited);
+      for (const parameter of scope.typeParameters) own.add(parameter.name);
+    }
     for (const def of scope?.ownedDefs ?? []) {
       if (def.typeParameters === undefined) continue;
       if (scope === undefined || !declarationOpenedScope(def, scope)) continue;
@@ -937,6 +975,8 @@ function typeParameterAt(
   while (cursor !== null && !seen.has(cursor)) {
     seen.add(cursor);
     const scope = scopes.scopeTree.getScope(cursor);
+    const local = scope?.typeParameters?.find((parameter) => parameter.name === name);
+    if (local) return local;
     for (const def of scope?.ownedDefs ?? []) {
       const hit = def.typeParameters?.find((parameter) => parameter.name === name);
       if (hit !== undefined) return hit;
@@ -1006,7 +1046,38 @@ export type ClassBindingLookup = IndexedNameLookupOptions & {
    * Read by nothing else; absent (the default) leaves every lookup unchanged.
    */
   readonly qualifiedTypeSpellings?: boolean;
+  /**
+   * `ScopeResolver.matchTemplateSpecializations`. When supplied, parameterized
+   * class lookups delegate specialization selection (and partial ordering) to
+   * the language hook. An empty selection allows a primary declaration
+   * fallback. An ambiguous selection ends lookup.
+   */
+  readonly matchTemplateSpecializations?: (
+    candidates: readonly SymbolDefinition[],
+    wantedArgs: readonly string[],
+    context: {
+      readonly scopeId: ScopeId;
+      readonly scopes: ScopeResolutionIndexes;
+    },
+  ) => readonly SymbolDefinition[] | 'ambiguous';
 };
+
+/** Filter a workspace name before testing uniqueness; explicit bindings use the full index. */
+export function qualifiedNameFallbackIds(
+  name: string,
+  fromScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): readonly string[] {
+  const ids = scopes.qualifiedNames.get(name);
+  const files = scopes.nameFallbackFiles;
+  if (files === undefined || ids.length === 0) return ids;
+  const caller = scopes.scopeTree.getScope(fromScope)?.filePath;
+  if (caller === undefined || !files.has(caller)) return [];
+  return ids.filter((id) => {
+    const def = scopes.defs.get(id);
+    return def !== undefined && files.has(def.filePath);
+  });
+}
 
 export function findClassBindingInScope(
   startScope: ScopeId,
@@ -1059,11 +1130,7 @@ export function findClassBindingInScope(
       // A selected namespace import licenses types only from its target files.
       // A non-namespace or unresolved owner still blocks the global name index.
       const targetFiles = new Set(
-        rootClaim.imports.flatMap((edge) =>
-          edge.kind === 'namespace' && edge.targetFile !== null && edge.linkStatus !== 'unresolved'
-            ? [edge.namespaceTargetFile ?? edge.targetFile]
-            : [],
-        ),
+        rootClaim.imports.flatMap((edge) => namespaceLicensedFiles(edge, scopes)),
       );
       const candidates = new Map<string, SymbolDefinition>();
       const memberName = receiverName.slice(rootName.length).replace(/^[.:]+/, '');
@@ -1104,11 +1171,8 @@ export function findClassBindingInScope(
           candidates.set(def.nodeId, def);
       }
       for (const spelling of [receiverName, memberName]) {
-        for (const id of scopes.qualifiedNames.get(spelling)) {
-          const def = scopes.defs.get(id);
+        for (const def of classDefsByQualifiedName(spelling, scopes)) {
           if (
-            def !== undefined &&
-            isClassLike(def.type) &&
             targetFiles.has(def.filePath) &&
             scopes.moduleExports === undefined &&
             !scopes.namespaceExportsByFile?.has(def.filePath) &&
@@ -1136,7 +1200,7 @@ export function findClassBindingInScope(
   // Constructor-form free calls opt out — a unique type name is a guess,
   // not proof the type is in scope (see `ClassBindingLookup`).
   if (lookup?.uniqueQualifiedNameFallback !== false) {
-    const qnames = scopes.qualifiedNames.get(receiverName);
+    const qnames = qualifiedNameFallbackIds(receiverName, startScope, scopes);
     if (qnames.length === 1) {
       const def = scopes.defs.get(qnames[0]!);
       if (
@@ -1154,7 +1218,7 @@ export function findClassBindingInScope(
     if (receiverName.includes('.')) {
       const simple = receiverName.slice(receiverName.lastIndexOf('.') + 1);
       if (simple.length > 0 && simple !== receiverName) {
-        const simpleIds = scopes.qualifiedNames.get(simple);
+        const simpleIds = qualifiedNameFallbackIds(simple, startScope, scopes);
         if (simpleIds.length === 1) {
           const def = scopes.defs.get(simpleIds[0]!);
           if (
@@ -1245,19 +1309,65 @@ function carriesOwnTemplateArguments(def: SymbolDefinition): boolean {
   return def.templateArguments !== undefined && def.templateArguments.length > 0;
 }
 
+const classDefsByName = new WeakMap<
+  ScopeResolutionIndexes['qualifiedNames'],
+  Map<string, readonly SymbolDefinition[]>
+>();
+const NO_DEFS: readonly SymbolDefinition[] = [];
+
 /** Class-like defs registered in the workspace-wide qualified-name index under
  *  `name`. Workspace-WIDE: no scope filtering, so a caller must treat this as
- *  the weaker source and prefer lexically visible candidates. */
+ *  the weaker source and prefer lexically visible candidates.
+ *
+ *  Thousands of fields and methods can share one name, and each access to such
+ *  a member asks here. The index never changes, so scan each name once. */
 function classDefsByQualifiedName(
   name: string,
   scopes: ScopeResolutionIndexes,
 ): readonly SymbolDefinition[] {
-  const out: SymbolDefinition[] = [];
-  for (const id of scopes.qualifiedNames.get(name)) {
-    const def = scopes.defs.get(id);
-    if (def !== undefined && isClassLike(def.type)) out.push(def);
+  const ids = scopes.qualifiedNames.get(name);
+  if (ids.length === 0) return NO_DEFS;
+  let byName = classDefsByName.get(scopes.qualifiedNames);
+  if (byName === undefined) {
+    byName = new Map();
+    classDefsByName.set(scopes.qualifiedNames, byName);
   }
-  return out;
+  let found = byName.get(name);
+  if (found === undefined) {
+    found = ids.flatMap((id) => {
+      const def = scopes.defs.get(id);
+      return def !== undefined && isClassLike(def.type) ? [def] : [];
+    });
+    byName.set(name, found);
+  }
+  return found;
+}
+
+function extractRawTemplateArguments(rawClassName: string): readonly string[] | undefined {
+  const open = rawClassName.indexOf('<');
+  if (open < 0) return;
+  let start = open + 1;
+  const args: string[] = [];
+  for (const end of parameterDelimiters(rawClassName, start)) {
+    const part = rawClassName.slice(start, end).trim();
+    if (part) args.push(part);
+    if (rawClassName[end] === '>') return args.length ? args : undefined;
+    start = end + 1;
+  }
+  return undefined;
+}
+
+function selectMatchingTemplateSpecializations(
+  candidates: readonly SymbolDefinition[],
+  rawWantedArgs: readonly string[],
+  scopeId: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  lookup: ClassBindingLookup | undefined,
+): readonly SymbolDefinition[] | 'ambiguous' {
+  if (lookup?.matchTemplateSpecializations !== undefined) {
+    return lookup.matchTemplateSpecializations(candidates, rawWantedArgs, { scopeId, scopes });
+  }
+  return matchingTemplateArguments(candidates, rawWantedArgs.map(normalizeTemplateArgToken));
 }
 
 /** Defs from `candidates` whose own template arguments equal `wantedArgs`
@@ -1504,29 +1614,37 @@ export function resolveClassBindingForName(
   const baseClaim = lookupNameClaim(scopeId, baseName, scopes, { purpose: 'type', ...lookup });
   if (lexical.length === 0 && hasExplicitNameClaim(baseClaim, baseName)) return undefined;
 
-  const wantedArgs = extractTemplateArguments(rawClassName)?.map(normalizeTemplateArgToken);
-  if (wantedArgs !== undefined && wantedArgs.length > 0) {
+  const rawWantedArgs =
+    lookup?.matchTemplateSpecializations !== undefined
+      ? extractRawTemplateArguments(rawClassName)
+      : extractTemplateArguments(rawClassName);
+  if (rawWantedArgs?.length) {
     // LEXICAL FIRST. The workspace-wide index is not scoped, so matching against
     // it up front let a field inside `namespace N` be answered by the GLOBAL
     // `Box<bool>` — or, when both namespaces declare one, by neither: two
     // matches, a decline, and a fall through to whatever base-name declaration
     // the walk reached first. Candidates the scope chain actually offers are
     // ranked ahead of it, exactly as every other lookup in this file does.
-    const lexicalMatches = matchingTemplateArguments(
+    let matches = selectMatchingTemplateSpecializations(
       classBindingsVisibleFrom(lexical, baseName, scopes),
-      wantedArgs,
+      rawWantedArgs,
+      scopeId,
+      scopes,
+      lookup,
     );
-    if (lexicalMatches.length === 1) return lexicalMatches[0];
-    if (lexicalMatches.length === 0) {
-      // Workspace-wide fallback — consulted ONLY when the scope chain offered no
-      // exact match, which is how a declaration specialized in a different file
-      // than the one instantiating it still binds.
-      const indexMatches = matchingTemplateArguments(
+    // Consult the workspace only if no specialization was visible in the
+    // scope chain. A lexical tie must stay ambiguous.
+    if (matches !== 'ambiguous' && matches.length === 0) {
+      matches = selectMatchingTemplateSpecializations(
         classDefsByQualifiedName(baseName, scopes),
-        wantedArgs,
+        rawWantedArgs,
+        scopeId,
+        scopes,
+        lookup,
       );
-      if (indexMatches.length === 1) return indexMatches[0];
     }
+    if (matches === 'ambiguous') return undefined;
+    if (matches.length === 1) return matches[0];
   }
 
   // ── Base-name route ────────────────────────────────────────────────────────
@@ -1550,7 +1668,7 @@ function qualifiedSpellingFallback(
   lookup: ClassBindingLookup | undefined,
 ): SymbolDefinition | undefined {
   return lookup?.qualifiedTypeSpellings === true
-    ? resolveQualifiedClassSpelling(scopeId, rawClassName, scopes)
+    ? resolveQualifiedClassSpelling(scopeId, rawClassName, scopes, lookup)
     : undefined;
 }
 
@@ -1576,16 +1694,100 @@ export function resolveQualifiedClassSpelling(
   scopeId: string,
   rawClassName: string,
   scopes: ScopeResolutionIndexes,
+  lookup?: ClassBindingLookup,
 ): SymbolDefinition | undefined {
   const normalized = stripTrailingTypeArguments(normalizeQualifiedName(rawClassName));
   const dot = normalized.indexOf('.');
   if (dot <= 0) return undefined;
   if (bindsTypeParameter(scopeId, normalized.slice(0, dot), scopes)) return undefined;
-  return resolveQualifiedInheritanceBase(
+  const enclosingClass = findEnclosingClassDef(scopeId, scopes);
+  const unique = resolveQualifiedInheritanceBase(scopeId, rawClassName, scopes, enclosingClass);
+  // Inheritance lookup strips arguments. A sole specialization still needs
+  // to match the instantiation at this site.
+  if (!rawClassName.includes('<') || (unique && !carriesOwnTemplateArguments(unique)))
+    return unique;
+
+  const rawWantedArgs =
+    lookup?.matchTemplateSpecializations !== undefined
+      ? extractRawTemplateArguments(rawClassName)
+      : extractTemplateArguments(rawClassName);
+  if (rawWantedArgs === undefined || rawWantedArgs.length === 0) return undefined;
+
+  const candidates = unique
+    ? [unique]
+    : qualifiedClassCandidatesInNamespace(
+        scopeId,
+        rawClassName,
+        normalized,
+        scopes,
+        enclosingClass,
+      );
+  if (candidates.length === 0) return undefined;
+
+  const specMatches = selectMatchingTemplateSpecializations(
+    candidates,
+    rawWantedArgs,
     scopeId,
-    rawClassName,
     scopes,
-    findEnclosingClassDef(scopeId, scopes),
+    lookup,
+  );
+  if (specMatches === 'ambiguous') return undefined;
+  if (specMatches.length === 1) return specMatches[0];
+  return theInstantiationAgnosticDeclaration(candidates);
+}
+
+// Prefer a relative name inside its enclosing class. A different namespace
+// must keep the raw key first so same-tail local bindings do not win.
+function qualifiedClassKeys(
+  normalized: string,
+  normParts: readonly string[],
+  enclosing: readonly string[],
+): string[] {
+  const isRelativeToEnclosing =
+    enclosing.length > 0 && normParts.length > 0 && normParts[0] === enclosing.at(-1);
+  const keys: string[] = [];
+  if (!isRelativeToEnclosing) keys.push(normalized);
+  for (let i = enclosing.length; i >= 1; i--) {
+    keys.push([...enclosing.slice(0, i), normalized].join('.'));
+  }
+  if (!keys.includes(normalized)) keys.push(normalized);
+  return keys;
+}
+
+function qualifiedClassCandidatesInNamespace(
+  startScope: ScopeId,
+  rawQualifiedName: string,
+  normalized: string,
+  scopes: ScopeResolutionIndexes,
+  enclosingClassDef?: SymbolDefinition,
+): readonly SymbolDefinition[] {
+  const isRootAnchored = /^\s*::/.test(rawQualifiedName);
+  const enclosing = isRootAnchored
+    ? []
+    : enclosingScopeSegments(startScope, scopes, enclosingClassDef);
+  const normParts = splitQualifiedName(normalized);
+  for (const key of qualifiedClassKeys(normalized, normParts, enclosing)) {
+    const defs = classDefsByQualifiedName(key, scopes);
+    if (defs.length > 0) return defs;
+  }
+
+  return classesWithNamespacePrefix(normParts, scopes, isRootAnchored);
+}
+
+function classesWithNamespacePrefix(
+  normParts: readonly string[],
+  scopes: ScopeResolutionIndexes,
+  isRootAnchored: boolean,
+): readonly SymbolDefinition[] {
+  const tail = normParts.at(-1);
+  const qualifier = normParts.slice(0, -1).join('.');
+  if (tail === undefined || qualifier.length === 0) return [];
+  // A leading :: requires the whole namespace. Only a relative qualifier can
+  // omit outer segments, including when choosing a template specialization.
+  return classDefsByQualifiedName(tail, scopes).filter(
+    (def) =>
+      def.namespacePrefix === qualifier ||
+      (!isRootAnchored && def.namespacePrefix?.endsWith(`.${qualifier}`)),
   );
 }
 
@@ -1749,55 +1951,17 @@ export function resolveQualifiedInheritanceBase(
   // inside `namespace A` → `B.Foo`, not `A.Foo`), try the raw normalized key
   // FIRST so same-tail local bindings don't win (#2046 / #1991).
   const normParts = splitQualifiedName(normalized);
-  const isRelativeToEnclosing =
-    enclosing.length > 0 &&
-    normParts.length > 0 &&
-    normParts[0] === enclosing[enclosing.length - 1];
-  const keys: string[] = [];
-  if (!isRelativeToEnclosing) {
-    keys.push(normalized);
-  }
-  for (let i = enclosing.length; i >= 1; i--) {
-    keys.push([...enclosing.slice(0, i), normalized].join('.'));
-  }
-  if (!keys.includes(normalized)) {
-    keys.push(normalized);
-  }
+  for (const key of qualifiedClassKeys(normalized, normParts, enclosing)) {
+    const candidates = classDefsByQualifiedName(key, scopes);
+    if (candidates.length === 0) continue;
+    if (candidates.length === 1) return candidates[0];
 
-  for (const key of keys) {
-    const ids = scopes.qualifiedNames.get(key);
-    if (ids.length === 0) continue;
-    let unique: SymbolDefinition | undefined;
-    let count = 0;
-    for (const id of ids) {
-      const def = scopes.defs.get(id);
-      if (def !== undefined && isClassLike(def.type)) {
-        unique = def;
-        count++;
-      }
-    }
-    if (count === 1) return unique;
-    if (count > 1) {
-      // #1993: same-tail bases collide at this namespace-omitted key (`NS1::A::Inner`
-      // and `NS2::A::Inner` both key `A.Inner`). Break the tie with the bridge's
-      // `namespacePrefix` sidecar — prefer the candidate in the SAME enclosing
-      // namespace as the deriving class. Bridge-held: `def.qualifiedName` and the
-      // index keys are untouched; still refuse when the sidecar can't pick a unique.
-      const childPrefix = enclosingClassDef?.namespacePrefix;
-      if (childPrefix !== undefined && childPrefix.length > 0) {
-        let nsUnique: SymbolDefinition | undefined;
-        let nsCount = 0;
-        for (const id of ids) {
-          const def = scopes.defs.get(id);
-          if (def !== undefined && isClassLike(def.type) && def.namespacePrefix === childPrefix) {
-            nsUnique = def;
-            nsCount++;
-          }
-        }
-        if (nsCount === 1) return nsUnique;
-      }
-      return undefined; // genuine tie → refuse, don't guess
-    }
+    // #1993: break ties only when a single candidate shares the deriving
+    // class's namespace. A genuine tie must stop the search at this key.
+    const childPrefix = enclosingClassDef?.namespacePrefix;
+    if (!childPrefix) return undefined;
+    const local = candidates.filter((candidate) => candidate.namespacePrefix === childPrefix);
+    return local.length === 1 ? local[0] : undefined;
   }
 
   // Qualifier-vs-sidecar fallback (#2046). Languages whose class `qualifiedName`
@@ -1806,25 +1970,8 @@ export function resolveQualifiedInheritanceBase(
   // same-tail collision by matching the explicit qualifier (`B`) against each
   // candidate's `namespacePrefix` sidecar. Commit only on a unique match — a
   // still-ambiguous qualifier refuses (never guesses a wrong EXTENDS/CALLS edge).
-  const tail = normParts[normParts.length - 1];
-  const qualifier = normParts.slice(0, -1).join('.');
-  if (tail !== undefined && qualifier.length > 0) {
-    const tailIds = scopes.qualifiedNames.get(tail);
-    let qUnique: SymbolDefinition | undefined;
-    let qCount = 0;
-    for (const id of tailIds) {
-      const def = scopes.defs.get(id);
-      if (def === undefined || !isClassLike(def.type)) continue;
-      const np = def.namespacePrefix;
-      if (np === undefined || np.length === 0) continue;
-      if (np === qualifier || np.endsWith(`.${qualifier}`)) {
-        qUnique = def;
-        qCount++;
-      }
-    }
-    if (qCount === 1) return qUnique;
-  }
-  return undefined;
+  const matches = classesWithNamespacePrefix(normParts, scopes, isRootAnchored);
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 /**
@@ -1886,8 +2033,8 @@ export function resolveAmbiguousInheritanceBaseViaImports(
   // class qualifiedName IS the simple name (C++, C#, etc.) this is the full
   // candidate set. A single candidate is not "ambiguous" — leave it to the
   // existing single-match fast path (this fallback shouldn't have been called).
-  const candidateIds = scopes.qualifiedNames.get(baseName);
-  if (candidateIds.length < 2) return undefined;
+  if (classDefsByQualifiedName(baseName, scopes).length < 2) return undefined;
+  const candidateIds = qualifiedNameFallbackIds(baseName, startScope, scopes);
   const candidates: SymbolDefinition[] = [];
   for (const id of candidateIds) {
     const def = scopes.defs.get(id);
@@ -1976,10 +2123,15 @@ export function resolveSameNamespaceInheritanceBase(
  *
  * Exact imported file (`#include "user.h"`) and a finalize-resolved
  * `targetDefId` (named `use` / `pub use` followed to the def) are
- * precise. An import that *names* this class (`targetExportedName`)
- * is also precise — a barrel's `targetFile` is the re-exporting module,
- * not the defining file. A sibling-file import of a *different* name
- * is not: `use crate::a::bar` does not make `Foo` in `a/foo.rs` visible.
+ * precise, and a linked import grounds only the definition it links. An
+ * unlinked import that *names* this class (`targetExportedName`) is also
+ * precise — a barrel's `targetFile` is the re-exporting module, not the
+ * defining file — except a namespace import, whose exported name is the
+ * module's: it grounds only through the files it reaches or the definition
+ * it binds, so a class of an unrelated module that shares the module's name
+ * (or the name a linked import binds) is not grounded. A sibling-file
+ * import of a *different* name is not: `use crate::a::bar` does not make
+ * `Foo` in `a/foo.rs` visible.
  *
  * Directory-only matching is intentionally omitted. The same-directory
  * tier on `resolveAmbiguousInheritanceBaseViaImports` is for picking
@@ -1997,9 +2149,24 @@ export function isClassFileImportGrounded(
   if (callerFile !== undefined && classDef.filePath === callerFile) return true;
   if (callerModule === null) return false;
   if (scopes.imports.reaches(callerModule, classDef.filePath)) return true;
-  for (const edge of scopes.imports.edgesAt(callerModule) ?? []) {
-    if (edge.targetDefId !== undefined && edge.targetDefId === classDef.nodeId) return true;
+  const statements = scopes.imports.statementsAt(callerModule) ?? [];
+  // A statement linked through any of its files names that definition: it
+  // is evidence for it, and for no other class of the same name, also
+  // through the statement's other (unresolved) files.
+  const linked = new Set<string>();
+  for (const edge of statements) {
+    if (edge.targetDefId === undefined) continue;
+    if (edge.targetDefId === classDef.nodeId) return true;
+    linked.add(importStatementKey(edge));
+  }
+  for (const edge of statements) {
+    if (edge.targetDefId !== undefined || linked.has(importStatementKey(edge))) continue;
+    // A namespace import names a module, not a definition: a class named like
+    // the module is not evidence (a grouped statement binds no name at all).
+    // It grounds a class only through a file it reaches (above) or the
+    // definition it binds (`targetDefId`).
     if (
+      edge.kind !== 'namespace' &&
       edge.targetFile !== null &&
       importedName.length > 0 &&
       edge.targetExportedName === importedName
@@ -2007,6 +2174,24 @@ export function isClassFileImportGrounded(
       return true;
   }
   return false;
+}
+
+/** The files a selected namespace import licenses types from: the module
+ *  object it forwards, or the files it names; none for any other import. */
+function namespaceLicensedFiles(
+  edge: ImportEdge,
+  scopes: ScopeResolutionIndexes,
+): readonly string[] {
+  if (edge.kind !== 'namespace' || edge.linkStatus === 'unresolved') return [];
+  if (edge.targetFile !== null && edge.namespaceTargetFile !== undefined)
+    return [edge.namespaceTargetFile];
+  return importEdgeFiles(edge, scopes.imports);
+}
+
+/** One import statement: its local name at its position. The per-file edges
+ *  and groups of one statement share both. */
+function importStatementKey(edge: ImportEdge): string {
+  return `${edge.localName}\u0000${edge.atRange?.startLine ?? ''}:${edge.atRange?.startCol ?? ''}`;
 }
 
 /**
@@ -2252,7 +2437,7 @@ export function populateClassOwnedMembers(parsed: ParsedFile): void {
   const qualify = (def: SymbolDefinition, classDef: SymbolDefinition): void => {
     const q = def.qualifiedName;
     if (q === undefined || q.length === 0) return;
-    if (q.includes('.')) return; // already qualified (dotted)
+    if (q.includes('.') && q !== def.literalMemberName) return; // already qualified
     // A synthesized anonymous-class def (Java `$`-chain binary name,
     // #2550/#2555 — `M3$2`, `EnumWrap$Mode$1`) already carries its
     // COMPLETE name. Prefixing it (`M3.M3$2`) desyncs from the
@@ -2418,6 +2603,7 @@ export function tagNamespacePrefixes(
 export function findEnclosingClassDef(
   startScope: ScopeId,
   scopes: ScopeResolutionIndexes,
+  options?: { readonly stopAtUnnamedClass?: boolean },
 ): SymbolDefinition | undefined {
   let currentId: ScopeId | null = startScope;
   const visited = new Set<ScopeId>();
@@ -2429,6 +2615,7 @@ export function findEnclosingClassDef(
     if (scope.kind === 'Class') {
       const cd = scope.ownedDefs.find((d) => isClassLike(d.type));
       if (cd !== undefined) return cd;
+      if (options?.stopAtUnnamedClass === true) return undefined;
     }
     currentId = scope.parent;
   }
@@ -2556,7 +2743,8 @@ export function namespaceImportAllowsMember(
 ): boolean {
   const imports = lookupNameClaim(inScope, prefix, scopes, { position }).imports.filter(
     (edge) =>
-      edge.kind === 'namespace' && (targetFile === undefined || edge.targetFile === targetFile),
+      edge.kind === 'namespace' &&
+      (targetFile === undefined || importEdgeFiles(edge, scopes.imports).includes(targetFile)),
   );
   return (
     imports.length === 0 || imports.some((edge) => importNameFiltersAllow(edge.nameFilters, member))

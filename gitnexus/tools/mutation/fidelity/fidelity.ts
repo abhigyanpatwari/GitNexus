@@ -275,7 +275,7 @@ export function locateModule(module: string, side: Side, roots: Roots): LocatedM
   const file = (bare.startsWith('file://') ? fileURLToPath(bare) : bare).replace(/\\/g, '/');
   if (!path.posix.isAbsolute(file)) return { key: module, kind: 'other', origin: 'none' };
   if (isHarnessModule(file)) return { key: file, kind: 'harness', origin: 'none' };
-  // The runner plugin, and the setup file next to it, load from the prepared copy (KTD16 layout).
+  // The plugin loads from the prepared copy. Vitest loads its setup file inside the sandbox.
   const pluginTools = path.posix.join(roots.preparedRoot, 'gitnexus', 'tools');
   if (side === 'run' && isUnder(pluginTools, file) && !isUnder(roots.sandbox, file)) {
     return { key: file, kind: 'harness', origin: 'prepared-copy' };
@@ -585,7 +585,7 @@ export const formatDifference = (difference: GateDifference): string =>
 // ── Runs ──────────────────────────────────────────────────────────────────
 
 /** A production file outside every accepted file's import closure (checked at run time). */
-export const UNCOVERED_MUTATE_TARGET = 'gitnexus/src/core/ingestion/utils/verbose.ts';
+export const UNCOVERED_MUTATE_TARGET = 'gitnexus/src/cli/format-symbol.ts';
 export const FIDELITY_CONFIG = 'tools/mutation/fidelity/vitest.fidelity.config.ts';
 export const RUN_PROJECT = 'mutation';
 export const BASE_CONFIG = 'vitest.config.ts';

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
+import { inSeries } from '../../src/lib/utils.ts';
 import { runBenchmarkTool } from '../lib/benchmark-tools.mjs';
 import { compareCodeUnits, fingerprintIds, rotatingSamples } from '../lib/identity-guard.mjs';
 import { addModuleFixtures, barrelEdit } from './module-fixtures.mjs';
@@ -42,16 +43,16 @@ const mapCases = [
   ['nested', 'for (const [{ pair: [a, b] }, value] of entries) value.save();', ['Value']],
   ['defaultKey', 'for (const [key = new Key(), value,] of entries) value.save();', ['Value']],
   ['asyncElision', 'for await (const [, value] of entries) value.save();', ['Value']],
-  ['otherIterable', 'for (const [, value] of entries) value.save();', []],
+  ['otherIterable', 'for (const [, value] of entries) value.save();', ['Value']],
 ];
 const guardCases = [
   ['guarded', 'if (repo instanceof Key) repo.save();', ['Key.save']],
-  ['afterGuard', 'if (repo instanceof Key) void repo; repo.save();', []],
-  ['elseGuard', 'if (repo instanceof Key) void repo; else repo.save();', []],
+  ['afterGuard', 'if (repo instanceof Key) void repo; repo.save();', ['Key.save']],
+  ['elseGuard', 'if (repo instanceof Key) void repo; else repo.save();', ['Value.save']],
   [
     'afterWrite',
     'if (repo instanceof Key) { repo.prepare(); repo = new Value(); repo.save(); }',
-    ['Key.prepare'],
+    ['Key.prepare', 'Value.save'],
   ],
   [
     'shadowWrite',
@@ -281,7 +282,8 @@ try {
     const pipeline = await runPipelineFromRepo(root, () => {}, pipelineOptions);
     return { index, round, pipeline, elapsed: performance.now() - started };
   });
-  for await (const { index, round, pipeline, elapsed } of samples) {
+  await inSeries(samples, async (sample) => {
+    const { index, round, pipeline, elapsed } = await sample;
     const { inputs, expected, families } = fixtures[index];
     assert.equal(pipeline.reparsedFileCount, inputs.length);
     assert.equal(pipeline.usedWorkerPool, true);
@@ -291,7 +293,7 @@ try {
       results[index].quality = quality;
       results[index].graphFingerprint = graphFingerprint(pipeline.graph);
     } else assert.deepEqual(quality, results[index].quality, 'repeated pipeline target drift');
-  }
+  });
 
   const storage = path.join(temporary, 'cache');
   fs.mkdirSync(storage);

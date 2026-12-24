@@ -12,17 +12,36 @@
  * the 2 booleans, and register in `scope-resolution/pipeline/registry.ts`.
  */
 
+import { emitPythonLifetimes, pythonLifetimeBindingSites } from './resource-lifetime-resolution.js';
 import type { ParsedFile, ReferenceSite, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
+import { stripTrailingCallSuffix } from '../../utils/template-arguments.js';
+import { extractElementTypeFromString } from '../../type-extractors/shared.js';
+import {
+  pythonInvocationRejection,
+  registerInvocationFacts,
+  resolvePythonPropertyInvocation,
+  resolvePythonSubscript,
+} from './invocation.js';
+import { isValueDefinitionLabel } from '../../utils/ast-helpers.js';
 import { buildMro, c3LinearizeStrategy } from '../../scope-resolution/passes/mro.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type {
   ArityVerdict,
   ScopeResolver,
 } from '../../scope-resolution/contract/scope-resolver.js';
-import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import {
+  registerPythonKeyDefinitions,
+  INDEXED_CONTAINERS,
+  pythonIndexedElement,
+  pythonStandardContainer,
+  pythonIndexedTypeName,
+  pythonNamedIndexValidation,
+} from './index-declarations.js';
 import { pythonProvider } from '../python.js';
+import { pythonResultType } from './interpret.js';
 import { expandPythonWildcardNames, pythonModuleExports } from './expand-wildcards.js';
+import { pythonUnionClasses } from './union-receiver.js';
 import {
   isPythonImportedModule,
   pythonNamespaceReceiverPaths,
@@ -33,6 +52,9 @@ import {
   type PythonResolveContext,
 } from './index.js';
 import {
+  registerPythonImplicitMethodResults,
+  pythonCallBindsToMember,
+  resolvePythonChainedMember,
   pythonSubtypeCallPositionalCount,
   pythonSubtypePositionalCapacity,
 } from './subtype-dispatch.js';
@@ -77,6 +99,8 @@ export function pythonMissingReceiverSubtypeCandidateCompatibility(
 }
 
 const pythonScopeResolver: ScopeResolver = {
+  postResolutionBindingSites: pythonLifetimeBindingSites,
+  emitPostResolutionEdges: emitPythonLifetimes,
   // A free call naming a class constructs it: `Service(db).do_work()` (#2708).
   constructionSyntax: { bare: true },
   language: SupportedLanguages.Python,
@@ -90,7 +114,48 @@ const pythonScopeResolver: ScopeResolver = {
   createReceiverNamespaceResolver: createPythonReceiverNamespaceResolver,
   ownedMembersBindAtModuleScope: false,
   suppressReceiverLookup: (typeRef) => typeRef.source === 'decorator-unknown',
+  // Only awaited sites need the exact callee's return. Leave ordinary
+  // constructors and module accessors on their existing resolution paths.
+  callResultAssignmentApplies: ({ element }) =>
+    element === 'await' || element === 'await-iteration',
+  callResultElementType(_callee, returned, route, indexes) {
+    const spelling = pythonResultType(returned.declaredSpelling ?? returned.rawName);
+    const name = pythonIndexedTypeName(spelling);
+    if (route === 'await') {
+      return name
+        ? { ...returned, rawName: name, declaredSpelling: spelling }
+        : { ...returned, rawName: spelling };
+    }
+    // Iterating a mapping yields its keys. Indexing still selects its values.
+    if (route !== 'await-iteration' || !name) return;
+    const container = pythonStandardContainer(
+      name,
+      {
+        indexes,
+        scope: returned.declaredAtScope,
+        position: returned.lookupPosition,
+      },
+      'iteration',
+    );
+    if (!container) return;
+    // A fixed tuple can yield different types at different positions.
+    if (
+      /(?:^|\.)[Tt]uple$/.test(container) &&
+      spelling.includes(',') &&
+      !/,\s*\.\.\.\s*\]$/.test(spelling)
+    )
+      return;
+    const rawName = extractElementTypeFromString(spelling, 'first');
+    if (!rawName) return;
+    const { declaredSpelling: _container, ...element } = returned;
+    return { ...element, rawName };
+  },
   languageProvider: pythonProvider,
+  populateNamespaceSiblings(files, scopes) {
+    registerPythonImplicitMethodResults(files, scopes);
+    registerInvocationFacts(files, scopes);
+    registerPythonKeyDefinitions(files, scopes.scopeTree);
+  },
   importEdgeReason: 'python-scope: import',
 
   resolveImportTarget: (targetRaw, fromFile, allFilePaths, _resolutionConfig, context) => {
@@ -141,7 +206,25 @@ const pythonScopeResolver: ScopeResolver = {
 
   applyCaptureSideChannel: applyPythonCaptureSideChannel,
 
-  isSuperReceiver: (text) => /^super\s*\(/.test(text),
+  // Only the first selector in super().build().run() dispatches on the parent.
+  isSuperReceiver: (text) =>
+    text.startsWith('super') && text.endsWith(')') && stripTrailingCallSuffix(text) === 'super',
+
+  resolveReceiverMember(owner, name, site, scopes, model, excludeMember) {
+    if (site.callForm === 'index') return resolvePythonSubscript(owner, name, scopes, model);
+    return (
+      resolvePythonPropertyInvocation(owner, name, site, scopes, model) ??
+      resolvePythonChainedMember(owner, name, site, scopes, model, excludeMember)
+    );
+  },
+  receiverMemberLookupCoversAllCalls: true,
+
+  // A variable or field identifies storage. Its callable value needs a
+  // separate target before that declaration can appear in the call graph.
+  invocationRejection: (target, site, filePath, scopes) =>
+    isValueDefinitionLabel(target.type) || target.type === 'Property'
+      ? 'unknown'
+      : pythonInvocationRejection(target, site, filePath, scopes),
 
   // A mixin may call a method supplied only by its eventual concrete class.
   // Resolve the callable that DEFINED the binding, rather than the innermost
@@ -166,12 +249,43 @@ const pythonScopeResolver: ScopeResolver = {
   // `cfg['k'].run()` on a `__getitem__`-bearing class from folding onto the
   // class itself. Answering the route at all is what keeps `repos[0].save()`
   // resolving.
-  elementTypeOf: indexOnlyElementType,
+  elementTypeOf: pythonIndexedElement,
+  indexValidationElementType: pythonNamedIndexValidation,
+  indexedTypeName: pythonIndexedTypeName,
+  qualifiedTypeLookupSpelling(ref, scopes) {
+    // Keep the full workspace path, including the local module alias. Only
+    // an unambiguous external import can establish a standard container.
+    if (!scopes || !ref.rawName.includes('.') || !ref.declaredSpelling?.includes('[')) return;
+    return pythonStandardContainer(ref.rawName, {
+      indexes: scopes,
+      scope: ref.declaredAtScope,
+      position: ref.lookupPosition,
+    });
+  },
+  subscriptMemberName: '__getitem__',
+  // A class in another module cannot shadow a built-in by name alone.
+  // Explicit imports have already been considered by lexical lookup.
+  isGlobalNameFallbackPlausible({ site, candidate, callerParsed }) {
+    if (candidate.type !== 'Class' || site.rawQualifiedName || !INDEXED_CONTAINERS.has(site.name))
+      return true;
+    return candidate.filePath === callerParsed.filePath;
+  },
 
-  // Python is dynamically typed — field-fallback heuristic on, return-
-  // type propagation across imports on. Both default to true; listed
-  // explicitly here for documentation.
-  fieldFallbackOnMethodLookup: true,
+  // `server: AsyncServer | SyncServer` names two classes. The receiver pass
+  // binds a member call on it only when both arms reach the same declaration.
+  unionMembersOf: (spelling, context) => {
+    const arms = pythonUnionClasses(spelling, context);
+    if (!arms) return undefined;
+    return {
+      arms,
+      acceptsMember: (candidate) =>
+        pythonCallBindsToMember(context.callerFile, context.site, candidate) === 'compatible',
+    };
+  },
+
+  // An attribute's methods are reachable only when the expression traverses it.
+  fieldFallbackOnMethodLookup: false,
+  uniqueNamePropertyFallback: true,
   propagatesReturnTypesAcrossImports: true,
 };
 

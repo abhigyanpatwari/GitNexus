@@ -43,6 +43,33 @@ function fixture() {
 }
 
 describe('timing-based CI sharding', () => {
+  it('isolates the long database suite only on a Windows cold start', async () => {
+    const { root, specs, split } = fixture();
+    const slow = {
+      moduleId: path.join(root, 'test/unit/incremental-write-integrity.test.ts'),
+      project: { name: 'lbug-db', config: { fileParallelism: false } },
+    } as unknown as TestSpecification;
+    specs[0] = slow;
+    vi.stubEnv('GITNEXUS_SHARD_PROFILE', 'windows-latest');
+    const cold = await split();
+    expect(cold.find((bin) => bin.includes(slow))).toEqual([slow]);
+    expect(cold.flat()).toHaveLength(specs.length);
+    expect(new Set(cold.flat())).toEqual(new Set(specs));
+
+    writeFileSync(
+      path.join(root, '.vitest/timings/windows-latest.json'),
+      JSON.stringify({
+        'lbug-db:test/unit/incremental-write-integrity.test.ts': 10,
+        'native:b.test.ts': 10,
+        'native:c.test.ts': 10,
+        'native:d.test.ts': 10,
+      }),
+    );
+    expect((await split()).map((bin) => bin.length)).toEqual([2, 2]);
+    vi.stubEnv('GITNEXUS_SHARD_PROFILE', 'macos-26');
+    expect((await split()).map((bin) => bin.length)).toEqual([2, 2]);
+  });
+
   it('learns from measured durations instead of putting both slow files on one shard', async () => {
     const { specs, history, split } = fixture();
     history('coverage', [10000, 10, 9000, 10]);
@@ -59,12 +86,12 @@ describe('timing-based CI sharding', () => {
   it('keeps platform histories separate and gives independent runners identical partitions', async () => {
     const { specs, history, split } = fixture();
     history('windows-latest', [10000, 10, 9000, 10]);
-    history('macos-latest', [9000, 10000, 10, 10]);
+    history('macos-26', [9000, 10000, 10, 10]);
     vi.stubEnv('GITNEXUS_SHARD_PROFILE', 'windows-latest');
     const windows = await split();
     expect(await split()).toEqual(windows);
     expect(windows.some((bin) => bin.includes(specs[0]) && bin.includes(specs[2]))).toBe(false);
-    vi.stubEnv('GITNEXUS_SHARD_PROFILE', 'macos-latest');
+    vi.stubEnv('GITNEXUS_SHARD_PROFILE', 'macos-26');
     const mac = await split();
     expect(mac.some((bin) => bin.includes(specs[0]) && bin.includes(specs[1]))).toBe(false);
     expect(mac).not.toEqual(windows);

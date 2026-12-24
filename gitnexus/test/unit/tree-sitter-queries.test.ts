@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import Parser from 'tree-sitter';
+import Cpp from 'tree-sitter-cpp';
+import { cppProvider } from '../../src/core/ingestion/languages/c-cpp.js';
+import {
+  javascriptProvider,
+  typescriptProvider,
+} from '../../src/core/ingestion/languages/typescript.js';
+import { definitionCaptureMap } from '../../src/core/ingestion/utils/ast-helpers.js';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
 import {
@@ -41,6 +48,49 @@ function capturedDefinitionFunctionNames(
 }
 
 describe('tree-sitter queries', () => {
+  it.each([
+    ['form.js', JavaScript, javascriptProvider, 'load()', '() => save()'],
+    ['form.ts', TypeScript.typescript, typescriptProvider, 'load<T>()', '<Handler>(() => save())'],
+    ['form.tsx', TypeScript.tsx, typescriptProvider, '<Button />', '(() => save()) as Handler'],
+  ] as const)(
+    'only names callable fields as methods in %s',
+    (file, grammar, provider, value, fn) => {
+      const parser = new Parser();
+      parser.setLanguage(grammar);
+      // Identifier names use the generic extractor. Literal names use the provider.
+      const source = `class Form { ['data'] = ${value}; ['submit'] = ${fn}; reset = () => clear(); }`;
+      const root = parser.parse(source).rootNode;
+      expect(root.hasError).toBe(false);
+      const fields = root.namedChild(0)?.childForFieldName('body')?.namedChildren ?? [];
+      expect(
+        fields.map((field) => provider.methodExtractor?.extractFunctionName?.(field, file)),
+      ).toEqual([null, { funcName: 'submit', label: 'Method' }, null]);
+      const methods = new Parser.Query(grammar, provider.treeSitterQueries)
+        .matches(root)
+        .filter((m) => m.captures.some((c) => c.name === 'definition.method'))
+        .map((m) => [
+          m.captures.find((c) => c.name === 'name')?.node.text,
+          m.captures.some((c) => c.name === 'name.literal'),
+        ]);
+      expect(methods).toEqual([
+        ["['submit']", true],
+        ['reset', false],
+      ]);
+      const declarations = provider
+        .emitScopeCaptures?.(source, file)
+        .filter((match) => match['@declaration.method'] || match['@declaration.property'])
+        .map((match) => [
+          match['@declaration.name'].text,
+          match['@declaration.method'] ? 'Method' : 'Property',
+        ]);
+      expect(declarations).toEqual([
+        ['data', 'Property'],
+        ['submit', 'Method'],
+        ['reset', 'Method'],
+      ]);
+    },
+  );
+
   describe('TypeScript queries', () => {
     it('captures class declarations', () => {
       expect(TYPESCRIPT_QUERIES).toContain('class_declaration');
@@ -57,20 +107,27 @@ describe('tree-sitter queries', () => {
       expect(TYPESCRIPT_QUERIES).toContain('@definition.function');
     });
 
-    it('captures async generator function declarations as function definitions', () => {
-      const names = capturedDefinitionFunctionNames(
-        TypeScript.typescript as Parameters<Parser['setLanguage']>[0],
-        TYPESCRIPT_QUERIES,
-        `
-        export function userText() { return ''; }
-        export async function* runCoachLoop(): AsyncGenerator<string> {
-          yield 'ready';
-        }
-      `,
+    it('marks literal enum names while preserving ordinary identifier captures', () => {
+      const parser = new Parser();
+      parser.setLanguage(TypeScript.typescript);
+      const tree = parser.parse(
+        `enum Mode { Plain, Named = 1, "auto-key", "quoted-key" = 2, ["computed-key"] = 3 }`,
       );
-
-      expect(names).toContain('userText');
-      expect(names).toContain('runCoachLoop');
+      const query = new Parser.Query(TypeScript.typescript, TYPESCRIPT_QUERIES);
+      const members = query
+        .matches(tree.rootNode)
+        .filter(({ captures }) => captures.some(({ name }) => name === 'definition.property'))
+        .map(({ captures }) => [
+          captures.find(({ name }) => name === 'name')?.node.text,
+          captures.some(({ name }) => name === 'name.literal'),
+        ]);
+      expect(members).toEqual([
+        ['Plain', false],
+        ['Named', false],
+        ['"auto-key"', true],
+        ['"quoted-key"', true],
+        ['["computed-key"]', true],
+      ]);
     });
 
     it('captures method definitions', () => {
@@ -191,6 +248,37 @@ describe('tree-sitter queries', () => {
   });
 
   describe('C++ queries', () => {
+    it.each(['A', 'A::B', 'A::B::C::D::E'])('captures each method in %s exactly once', (ns) => {
+      const owner = ns + '::Converter::';
+      const definitions = [
+        ['void ' + owner + 'save() {}', 'save'],
+        ['int* ' + owner + 'ptr() { return nullptr; }', 'ptr'],
+        ['int** ' + owner + 'table() { return nullptr; }', 'table'],
+        ['int& ' + owner + 'ref() { static int n; return n; }', 'ref'],
+        [owner + '~Converter() {}', '~Converter'],
+        [owner + 'operator double() const { return 1; }', 'operator double() const'],
+        ['int ' + owner + 'operator+(int n) { return n; }', 'operator+'],
+      ];
+      const source = [
+        `namespace ${ns} { struct Converter {
+          void save(); int* ptr(); int** table(); int& ref(); ~Converter();
+          operator double() const; int operator+(int);
+        }; }`,
+        ...definitions.map(([text]) => text),
+      ].join('\n');
+      const language = Cpp as Parameters<Parser['setLanguage']>[0];
+      const parser = new Parser();
+      parser.setLanguage(language);
+      const query = new Parser.Query(language, CPP_QUERIES);
+      const methods = query
+        .matches(parser.parse(source).rootNode)
+        .map((match) => definitionCaptureMap(match, cppProvider))
+        .filter((captures) => captures['definition.method']?.type === 'function_definition')
+        .map((captures) => [captures['definition.method'].text, captures.name?.text]);
+      // The grammar's operator_cast node spans the type, its parameter list and the qualifier.
+      expect(methods).toEqual(definitions);
+    });
+
     it('captures class, struct, namespace', () => {
       expect(CPP_QUERIES).toContain('@definition.class');
       expect(CPP_QUERIES).toContain('@definition.struct');

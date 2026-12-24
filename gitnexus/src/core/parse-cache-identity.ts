@@ -1,11 +1,11 @@
 /** Parser compatibility is a content identity, independent of analyzer freshness and wire formats. */
 import {
+  type BigIntStats,
   closeSync,
   fstatSync,
   lstatSync,
   openSync,
   readSync,
-  readdirSync,
   realpathSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -37,6 +37,7 @@ export const PARSE_CACHE_BASE_FILES = [
   'core/analysis-features.ts',
   'core/embeddings/line-index.ts',
   'config/ignore-service.ts',
+  'config/declared-source-paths.ts',
   'config/repo-control-file.ts',
   'types/pipeline.ts',
   'storage/parse-cache.ts',
@@ -48,11 +49,14 @@ export const PARSE_CACHE_BASE_FILES = [
 
 /** Non-grammar parser dependencies; grammar names come from the runtime loader registry. */
 export const PARSE_CACHE_PACKAGE_INPUTS = [
+  '@babel/parser',
   'tree-sitter',
   'node-gyp-build',
   'js-yaml',
   'smol-toml',
+  'fast-xml-parser',
   'glob',
+  'minimatch',
   'ignore',
 ] as const;
 
@@ -109,13 +113,9 @@ const compare = (left: string, right: string) =>
   Buffer.compare(Buffer.from(left), Buffer.from(right));
 const slash = (value: string) => value.split(path.sep).join('/');
 
-function optionalStat(candidate: string): ReturnType<typeof lstatSync> | null {
-  try {
-    return lstatSync(candidate);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error; // EACCES, ELOOP and inspection failures are not optional absence.
-  }
+function optionalStat(candidate: string): BigIntStats | null {
+  // Missing paths are optional. Permission and traversal errors still throw.
+  return lstatSync(candidate, { bigint: true, throwIfNoEntry: false }) ?? null;
 }
 
 /** Node export conditions can select different loaders from the same package payload. */
@@ -220,21 +220,18 @@ class ParseArtifactInventory {
     }
   }
 
-  private guard(key: string, snapshot: () => unknown): unknown {
-    const state = snapshot();
+  private guard(key: string, snapshot: () => unknown, state = snapshot()): void {
     const previous = this.guards.get(key);
     if (previous && !isDeepStrictEqual(previous.state, state))
       throw new Error(`Parser artifact changed during identity capture: ${key}`);
     if (!previous) this.guards.set(key, { snapshot, state });
-    return state;
   }
 
-  inspect(candidate: string): ReturnType<typeof lstatSync> | null {
-    // Bigint nanosecond timestamps and link targets guard path resolution too.
-    this.guard(`path:${candidate}`, () => {
-      const stat = optionalStat(candidate);
-      if (!stat) return null;
-      const state = lstatSync(candidate, { bigint: true });
+  inspect(candidate: string): BigIntStats | null {
+    // Classify the exact stat recorded by the guard. A subsequent verification
+    // takes a fresh snapshot, including the resolved path and nanosecond times.
+    const snapshot = (state = optionalStat(candidate)) => {
+      if (!state) return null;
       return [
         realpathSync.native(candidate),
         state.dev,
@@ -245,8 +242,10 @@ class ParseArtifactInventory {
         state.mtimeNs,
         state.ctimeNs,
       ];
-    });
-    return optionalStat(candidate);
+    };
+    const stat = optionalStat(candidate);
+    this.guard(`path:${candidate}`, snapshot, snapshot(stat));
+    return stat;
   }
 
   private fileDigest(candidate: string): string {
@@ -300,11 +299,13 @@ class ParseArtifactInventory {
     const pending = [{ directory: root, depth: 0 }];
     while (pending.length) {
       const { directory, depth } = pending.pop()!;
-      this.guard(`directory:${directory}`, () => artifacts.snapshotDirectoryInventory(directory));
-      const entries = readdirSync(directory, { withFileTypes: true }).sort((a, b) =>
-        compare(a.name, b.name),
+      const { entries, inventory } = artifacts.readDirectoryInventory(directory);
+      this.guard(
+        `directory:${directory}`,
+        () => artifacts.snapshotDirectoryInventory(directory),
+        inventory,
       );
-      for (const entry of entries) {
+      for (const { entry } of entries) {
         if (entry.name === 'node_modules') {
           if (!packagePayload)
             throw new Error(
@@ -562,7 +563,6 @@ export function resolveParseCacheIdentity(
         build.kind === 'source' ? 'parse-impl.ts' : 'parse-impl.js',
       ),
     ).href;
-    const workerUrl = resolveParseWorkerUrl(implUrl, options.workerUrlForTest);
     const { executablePath, ...runtime } = artifacts.resolveRuntimeVariant();
     const nativePaths = options.nativeRuntimePathsForTest ?? {
       executable: executablePath,
@@ -581,7 +581,7 @@ export function resolveParseCacheIdentity(
       .map((name) => [name, process.env[name]]);
     const memoKey = JSON.stringify([
       modulePath,
-      workerUrl.href,
+      options.workerUrlForTest?.href,
       options.traversalLimits ?? {},
       runtime,
       environment,
@@ -592,7 +592,10 @@ export function resolveParseCacheIdentity(
     if (previous) {
       try {
         previous.inventory.verify();
-        if (resolveParseWorkerUrl(implUrl, options.workerUrlForTest).href !== workerUrl.href)
+        // A rebuild can replace a worker input while we check later packages.
+        // Select the worker from the current files after verifying the inventory.
+        const worker = resolveParseWorkerUrl(implUrl, options.workerUrlForTest);
+        if (worker.href !== previous.workerUrl.href)
           throw new Error('Parser worker selection changed during identity capture');
         return {
           ok: true,
@@ -603,6 +606,7 @@ export function resolveParseCacheIdentity(
         identityMemo.delete(memoKey); // Changed or unverifiable inputs must be resolved again, never reused.
       }
     }
+    const workerUrl = resolveParseWorkerUrl(implUrl, options.workerUrlForTest);
     // node-gyp-build falls back here if the package has no matching binary.
     // Keep its entire candidate tree under a location-independent logical name;
     // absence is guarded too, so a later fallback cannot reuse an old receipt.

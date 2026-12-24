@@ -18,6 +18,7 @@
 
 import type { PipelinePhase, PipelineContext, PhaseResult } from './types.js';
 import { getPhaseOutput } from './types.js';
+import type { MountedRouteCollision } from '../call-processor.js';
 import type { StructureOutput } from './structure.js';
 import type { BindingAccumulator } from '../binding-accumulator.js';
 import type { ParsedFile, SupportedLanguages } from 'gitnexus-shared';
@@ -26,6 +27,7 @@ import type {
   ExtractedRoute,
   ExtractedDecoratorRoute,
   ExtractedToolDef,
+  ExtractedViewRenderCall,
   ExtractedORMQuery,
   FetchWrapperDef,
 } from '../workers/parse-worker.js';
@@ -54,7 +56,10 @@ export interface ParseOutput {
   readonly allDecoratorRoutes: readonly ExtractedDecoratorRoute[];
   /** Exact admitted declarations that own Route nodes and handler attribution. */
   readonly selectedRoutes: ReadonlySet<ExtractedRoute | ExtractedDecoratorRoute>;
+  readonly mountedRouteCollisions?: ReadonlyMap<string, MountedRouteCollision>;
   readonly allToolDefs: readonly ExtractedToolDef[];
+  /** View-render call sites (e.g. Laravel `view('x')`), consumed by the template-links phase. */
+  readonly allViewRenderCalls: readonly ExtractedViewRenderCall[];
   readonly allORMQueries: readonly ExtractedORMQuery[];
   /** Route URL → resolved handler symbol UID (Part 2, #2138). Consumed by the
    *  routes phase to stamp `handlerSymbolId` on Route nodes. */
@@ -78,6 +83,7 @@ export interface ParseOutput {
   readonly usedWorkerPool: boolean;
   /** Files actually dispatched to parser workers after parse-cache lookup. */
   readonly reparsedFileCount: number;
+  readonly fileParseContexts: ReadonlyMap<string, string>;
   /**
    * Per-file `ParsedFile` artifacts produced by workers' calls to
    * `extractParsedFile`. Threaded through to `scopeResolutionPhase`

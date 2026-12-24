@@ -71,6 +71,7 @@ vi.mock('../../src/storage/git.js', () => ({
   getGitRoot: vi.fn((p: string) => p),
   hasGitDir: vi.fn(() => true),
   getDefaultBranch: getDefaultBranchMock,
+  linkedAnalysisSource: vi.fn((_repo: string, source: string) => source),
 }));
 
 vi.mock('../../src/core/ingestion/utils/max-file-size.js', () => ({
@@ -162,6 +163,114 @@ describe('analyzeCommand .gitnexusrc wiring (#243)', () => {
     expect(opts.defaultBranch).toBe('cli-branch');
   });
 
+  it('passes the normalized explicit default branch to the primary slot reservation', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    await analyzeCommand(dir, { indexOnly: true, defaultBranch: ' main ' });
+
+    expect(runFullAnalysisMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ defaultBranch: 'main', primaryWorktreeBranch: 'main' }),
+      expect.any(Object),
+    );
+  });
+
+  it('uses the auto-detected default for index-only primary slot reservation', async () => {
+    getDefaultBranchMock.mockReturnValue('trunk');
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    await analyzeCommand(dir, { indexOnly: true, branch: 'feature' });
+
+    expect(getDefaultBranchMock).toHaveBeenCalledWith(dir);
+    expect(runFullAnalysisMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ primaryWorktreeBranch: 'trunk' }),
+      expect.any(Object),
+    );
+  });
+
+  it('uses the configured default for index-only primary slot reservation', async () => {
+    await writeRc({ defaultBranch: 'develop', indexOnly: true });
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    await analyzeCommand(dir, { branch: 'feature' });
+
+    expect(getDefaultBranchMock).not.toHaveBeenCalled();
+    expect(runFullAnalysisMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ primaryWorktreeBranch: 'develop' }),
+      expect.any(Object),
+    );
+  });
+
+  it('uses the linked source worktree for both preflight and analysis', async () => {
+    const sourceWorktree = path.join(dir, 'worktree');
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    const { preflightAnalyzeStorage } = await import('../../src/core/analyze-write-preflight.js');
+    await analyzeCommand(dir, { indexOnly: true, branch: 'feature', sourceWorktree });
+
+    expect(preflightAnalyzeStorage).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ branch: 'feature', sourceWorktree }),
+      expect.any(Object),
+    );
+    expect(runFullAnalysisMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ sourceWorktree }),
+      expect.any(Object),
+    );
+  });
+
+  it.each([{}, { indexOnly: true, branch: 'feature' }])(
+    'rejects an explicitly empty source worktree (%o)',
+    async (options) => {
+      const { analyzeCommand } = await import('../../src/cli/analyze.js');
+      const { preflightAnalyzeStorage } = await import('../../src/core/analyze-write-preflight.js');
+      vi.mocked(preflightAnalyzeStorage).mockClear();
+      await analyzeCommand(dir, { ...options, sourceWorktree: '' });
+      expect(process.exitCode).toBe(1);
+      expect(cliErrorMock).toHaveBeenCalledWith(expect.stringMatching(/--source-worktree.*empty/));
+      expect(preflightAnalyzeStorage).not.toHaveBeenCalled();
+      expect(runFullAnalysisMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reports an invalid source worktree as a flag error', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    const { linkedAnalysisSource } = await import('../../src/storage/git.js');
+    vi.mocked(linkedAnalysisSource).mockImplementationOnce(() => {
+      throw new Error('Expected a linked source worktree of the destination repository');
+    });
+    await analyzeCommand(dir, { indexOnly: true, branch: 'feature', sourceWorktree: 'unrelated' });
+    expect(process.exitCode).toBe(1);
+    expect(cliErrorMock).toHaveBeenCalledWith(expect.stringMatching(/Invalid --source-worktree/));
+    expect(runFullAnalysisMock).not.toHaveBeenCalled();
+  });
+
+  it('passes the deferred legacy vector-only budget to core analysis', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    const host = await import('../../src/core/analysis-host-resources.js');
+    const mayExport = vi.spyOn(host, 'analysisMayExportLegacyVectors').mockResolvedValueOnce(true);
+    try {
+      await analyzeCommand(dir, { indexOnly: true, deferEmbeddings: true, force: true });
+      expect(runFullAnalysisMock).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          resources: expect.objectContaining({
+            embedding: expect.objectContaining({
+              vectorPoolBytes: expect.any(Number),
+              modelBytes: 0,
+              queueBytes: 0,
+            }),
+          }),
+        }),
+        expect.any(Object),
+      );
+      expect(
+        runFullAnalysisMock.mock.calls[0][1].resources.embedding.vectorPoolBytes,
+      ).toBeGreaterThan(0);
+    } finally {
+      mayExport.mockRestore();
+    }
+  });
+
   it('auto-detects the default branch when neither CLI nor config set it', async () => {
     // No .gitnexusrc on disk.
     getDefaultBranchMock.mockReturnValue('trunk');
@@ -226,6 +335,45 @@ describe('analyzeCommand .gitnexusrc wiring (#243)', () => {
       expect.stringMatching(/--default-branch/),
       expect.objectContaining({ recoveryHint: 'default-branch-invalid' }),
     );
+  });
+
+  // ── a blank --name ─────────────────────────────────────────────────
+  //
+  // The flag reached the registry as is. A blank name there makes the strict
+  // reader refuse the whole registry, so the next analyze of any repo fails.
+
+  it.each(['', ' ', '\t', ' \r\n '])('rejects a blank --name %j before analysis', async (name) => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+
+    await analyzeCommand(dir, { name });
+
+    expect(process.exitCode).toBe(1);
+    expect(runFullAnalysisMock).not.toHaveBeenCalled();
+    expect(cliErrorMock).toHaveBeenCalledTimes(1);
+    expect(cliErrorMock).toHaveBeenCalledWith('  --name must not be empty.\n');
+  });
+
+  it('rejects a blank --name even when .gitnexusrc holds a usable name', async () => {
+    // The flag wins over the config, so the config's name is not what would be written.
+    await writeRc({ name: 'from-config' });
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+
+    await analyzeCommand(dir, { name: '' });
+
+    expect(process.exitCode).toBe(1);
+    expect(runFullAnalysisMock).not.toHaveBeenCalled();
+    expect(cliErrorMock).toHaveBeenCalledWith('  --name must not be empty.\n');
+  });
+
+  it('hands a usable --name to the analysis as it was typed', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+
+    await analyzeCommand(dir, { name: 'api' });
+
+    expect(process.exitCode).not.toBe(1);
+    expect(cliErrorMock).not.toHaveBeenCalled();
+    expect(runFullAnalysisMock).toHaveBeenCalledTimes(1);
+    expect(runFullAnalysisMock.mock.calls[0]?.[1]).toMatchObject({ registryName: 'api' });
   });
 
   it('does not auto-detect the branch when config skips context generation (#1996)', async () => {

@@ -1,9 +1,5 @@
 # Drift guard for the shipped engineering-skill copies (#2431).
-# ci.yml carries `paths-ignore: ['**.md', ...]`, so an md-only skill edit —
-# the most common future edit to these trees — would otherwise merge without
-# gitnexus/test/unit/shipped-skills-sync.test.ts ever running, and the drift
-# would first surface in someone else's CI run. This workflow triggers
-# exactly on the guarded trees.
+# Docs-only PRs skip package coverage. Run the sync checks for shipped skills here.
 name: Skill copy sync
 
 on:
@@ -11,6 +7,7 @@ on:
     paths:
       - '.claude/skills/gitnexus-*/**'
       - '.claude/skills/gitnexus/**'
+      - '.claude/skills/pr-tri-review/**'
       - 'gitnexus/skills/**'
       - 'gitnexus-claude-plugin/skills/**'
       - 'gitnexus-cursor-integration/skills/**'
@@ -24,6 +21,7 @@ on:
     paths:
       - '.claude/skills/gitnexus-*/**'
       - '.claude/skills/gitnexus/**'
+      - '.claude/skills/pr-tri-review/**'
       - 'gitnexus/skills/**'
       - 'gitnexus-claude-plugin/skills/**'
       - 'gitnexus-cursor-integration/skills/**'
@@ -50,11 +48,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: gitnexus/package-lock.json
+      - name: Test the tri-review helper offline
+        run: node --test .claude/skills/pr-tri-review/scripts/review.test.mjs
       - name: Install gitnexus
         run: npm ci
         working-directory: gitnexus

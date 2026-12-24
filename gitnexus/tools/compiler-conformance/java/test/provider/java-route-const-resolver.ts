@@ -20,6 +20,8 @@
  *  - same-package simple-name collision floors to skip across Maven modules
  *  - FQN-qualified annotation value (4 occurrences)
  *  - unresolvable references floor to skip (never a phantom path)
+ *  - an empty-valued constant folds to `''` (success), distinct from the
+ *    `null` skip floor
  *
  * NOT covered, deliberately: the vendor alias `@WinPostMapping`. The corpus is
  * dominated by it, but Spring alias recognition is an EXACT-NAME map
@@ -40,12 +42,27 @@ import {
   foldJavaOperands,
   isJavaConstantFile,
   parseJavaConstOperands,
+  prepareJavaRouteConstants,
   resolveJavaConstant,
   resolveJavaImport,
   type RepoConstants,
-} from '../../../../../src/core/ingestion/route-extractors/java-const-resolver.js';
-import { javaProvider } from '../../../../../src/core/ingestion/languages/java.js';
-import { unquoteSpringLiteral } from '../../../../../src/core/ingestion/route-extractors/spring-shared.js';
+} from '../../../../../dist/core/ingestion/route-extractors/java-const-resolver.js';
+import { javaProvider } from '../../../../../dist/core/ingestion/languages/java.js';
+import { unquoteSpringLiteral } from '../../../../../dist/core/ingestion/route-extractors/spring-shared.js';
+import { createKnowledgeGraph } from '../../../../../dist/core/graph/graph.js';
+import type { KnowledgeGraph } from '../../../../../dist/core/graph/types.js';
+import {
+  setJavaSpringMessageProducerFacts,
+  setJavaSpringNonHttpHandlerFacts,
+} from '../../../../../dist/core/ingestion/languages/java/capture-side-channel.js';
+import {
+  springDestinationsPhase,
+  type SpringDestinationsOutput,
+} from '../../../../../dist/core/ingestion/pipeline-phases/spring-destinations.js';
+import type {
+  PhaseResult,
+  PipelineContext,
+} from '../../../../../dist/core/ingestion/pipeline-phases/types.js';
 
 const parser = new Parser();
 parser.setLanguage(Java);
@@ -296,7 +313,7 @@ describe('parseJavaConstOperands', () => {
 describe('extractSpringRoutes constant value', () => {
   it('emits routePathExpr + operands for @Mapping(CONSTS.X)', async () => {
     const { extractSpringRoutes } =
-      await import('../../../../../src/core/ingestion/route-extractors/spring.js');
+      await import('../../../../../dist/core/ingestion/languages/java/spring-routes.js');
     const tree = parser.parse(`
 package com.winning.opt.demo;
 public class DemoController {
@@ -313,7 +330,7 @@ public class DemoController {
 
   it('keeps literal routes unchanged', async () => {
     const { extractSpringRoutes } =
-      await import('../../../../../src/core/ingestion/route-extractors/spring.js');
+      await import('../../../../../dist/core/ingestion/languages/java/spring-routes.js');
     const tree = parser.parse(`
 package com.winning.opt.demo;
 public class DemoController {
@@ -643,6 +660,18 @@ public class P { public static final java.lang.String SAVE = "/api/v1/save"; }`,
       `package com.x;
 public interface P { java.lang.String SAVE = "/api/v1/save"; }`,
     ],
+    [
+      'annotation arguments between modifiers',
+      `class P { public static @SuppressWarnings({"unused", "unchecked"}) final String SAVE = "/api/v1/save"; }`,
+    ],
+    [
+      'comments between field tokens',
+      `class P { static final String /* name */ SAVE /* value */ = "/api/v1/save"; }`,
+    ],
+    [
+      'an assignment after a blank final declarator',
+      `class P { static final String FIRST, SAVE = "/api/v1/save"; static { FIRST = ""; } }`,
+    ],
   ] as const;
 
   for (const example of shapes) {
@@ -657,6 +686,11 @@ public interface P { java.lang.String SAVE = "/api/v1/save"; }`,
       assert.equal(extractJavaModuleConstants(parse(src)).literals.get('SAVE'), '/api/v1/save');
     });
   }
+
+  it('keeps U+FEFF inside Java identifiers when scanning for String fields', () => {
+    assert.equal(isJavaConstantFile('interface P { String PA\uFEFFTH = "/x"; }'), true);
+    assert.equal(isJavaConstantFile('interface P { int String\uFEFFVALUE = 1; }'), false);
+  });
 
   for (const example of [
     [
@@ -999,5 +1033,445 @@ describe('resolveJavaImport POSIX key compare', () => {
       resolveJavaImport(String.raw`a\A.java`, 'com.x.ApiPath', keys),
       String.raw`src\main\java\com\x\ApiPath.java`,
     );
+  });
+});
+
+describe('an empty fold is a success, not a skip', () => {
+  // `null` from this fold is the SKIP FLOOR: it means "a piece was
+  // unresolvable", and every caller acts on it by dropping the route. An
+  // empty-valued constant is not that case — it resolved, to the empty string.
+  // Spring reads `@GetMapping(ROOT)` with `ROOT = ""` exactly as it reads
+  // `@GetMapping("")`, and the group extractor's literal branch already keeps
+  // the latter. Collapsing the two silently lost the route for the constant
+  // spelling alone.
+  const EMPTY = 'src/main/java/com/example/Paths.java';
+
+  it('concatenating empty constants folds to the empty string', () => {
+    const repo = repoOf({
+      [EMPTY]: `package com.example;
+public class Paths {
+  public static final String A = "";
+  public static final String B = "";
+}`,
+    });
+    assert.equal(
+      foldJavaOperands(
+        EMPTY,
+        [
+          { kind: 'ref', name: 'A' },
+          { kind: 'ref', name: 'B' },
+        ],
+        repo,
+      ),
+      '',
+    );
+  });
+
+  it('still floors to skip when a piece is genuinely unresolvable', () => {
+    // The control: the two outcomes have to stay distinguishable, or the fix
+    // would trade one conflation for another.
+    const repo = repoOf({
+      [EMPTY]: `package com.example;
+public class Paths { public static final String ROOT = compute(); }`,
+    });
+    assert.equal(foldJavaOperands(EMPTY, [{ kind: 'ref', name: 'ROOT' }], repo), null);
+  });
+
+  it('floors to skip when an empty piece precedes an unresolvable one', () => {
+    // Order matters: the empty constant comes FIRST, so an empty accumulator
+    // must not mask the later failure.
+    const repo = repoOf({
+      [EMPTY]: `package com.example;
+public class Paths {
+  public static final String ROOT = "";
+  public static final String BAD = compute();
+}`,
+    });
+    assert.equal(
+      foldJavaOperands(
+        EMPTY,
+        [
+          { kind: 'ref', name: 'ROOT' },
+          { kind: 'ref', name: 'BAD' },
+        ],
+        repo,
+      ),
+      null,
+    );
+  });
+
+  it('floors to skip when there are no operands at all', () => {
+    // No operands is not a resolved-empty path: nothing was folded, so the
+    // empty accumulator must not be reported as a success.
+    const repo = repoOf({
+      [EMPTY]: `package com.example;
+public class Paths { public static final String ROOT = ""; }`,
+    });
+    assert.equal(foldJavaOperands(EMPTY, [], repo), null);
+  });
+
+  it('agrees with resolveJavaConstant, which never collapsed empty to null', () => {
+    // The binding used to disagree with itself: the single-constant resolver
+    // returns `""` (pinned by the 30-level DAG case above, whose every
+    // intermediate value is empty), and `resolveOperands` in the shared
+    // language-agnostic core returns `foldExpr` unfiltered. Only this fold
+    // collapsed.
+    const repo = repoOf({
+      [EMPTY]: `package com.example;
+public class Paths { public static final String ROOT = ""; }`,
+    });
+    assert.equal(resolveJavaConstant(EMPTY, 'ROOT', repo), '');
+    assert.equal(foldJavaOperands(EMPTY, [{ kind: 'ref', name: 'ROOT' }], repo), '');
+  });
+});
+
+describe('a Java messaging destination named by an empty constant', () => {
+  // The spring-destinations phase reaches the same fold through the provider's
+  // `foldRoutePathOperands` hook. A resolved-empty constant now folds to `''`
+  // instead of `null`, so the cascade files it as `empty-constant-address`
+  // rather than `unresolved-constant`; either way no address is minted.
+  const FILE = 'src/main/java/com/example/Orders.java';
+  const RANGE = { startLine: 4, startCol: 4, endLine: 6, endCol: 5 } as const;
+
+  async function runPhase(topic: string): Promise<{
+    output: SpringDestinationsOutput;
+    graph: KnowledgeGraph;
+  }> {
+    const moduleConstants = repoOf({
+      [FILE]: `package com.example;
+public class Orders {
+  static final String TOPIC = "${topic}";
+}`,
+    });
+    setJavaSpringNonHttpHandlerFacts(FILE, [
+      {
+        ownerScopeId: `${FILE}#consume` as never,
+        ownerFilePath: FILE,
+        ownerRange: RANGE,
+        annotations: [
+          {
+            name: 'KafkaListener',
+            line: 3,
+            text: '@KafkaListener(topics = TOPIC)',
+            args: [{ name: 'topics', text: 'TOPIC' }],
+          },
+        ],
+      },
+    ]);
+    setJavaSpringMessageProducerFacts(FILE, [
+      {
+        ownerScopeId: `${FILE}#publish` as never,
+        ownerRange: RANGE,
+        template: 'kafka',
+        receiverName: 'kafkaTemplate',
+        methodName: 'send',
+        args: [{ text: 'TOPIC' }, { text: 'payload' }],
+      },
+    ]);
+    const graph = createKnowledgeGraph();
+    const deps = new Map<string, PhaseResult<unknown>>([
+      [
+        'parse',
+        { phaseName: 'parse', durationMs: 0, output: { allPaths: [FILE], moduleConstants } },
+      ],
+      ['scopeResolution', { phaseName: 'scopeResolution', durationMs: 0, output: {} }],
+      ['springConfig', { phaseName: 'springConfig', durationMs: 0, output: {} }],
+    ]);
+    const ctx = {
+      repoPath: '/repo',
+      graph,
+      onProgress: () => {},
+      pipelineStart: 0,
+    } as unknown as PipelineContext;
+    const output = (await springDestinationsPhase.execute(ctx, deps)) as SpringDestinationsOutput;
+    return { output, graph };
+  }
+
+  const addresses = (graph: KnowledgeGraph): unknown[] =>
+    [...graph.iterNodes()]
+      .filter((node) => node.label === 'Destination' && node.properties.address !== undefined)
+      .map((node) => node.properties.address);
+
+  it('resolves a non-empty constant (the premise: the fold is reached)', async () => {
+    const { output, graph } = await runPhase('orders');
+    assert.deepEqual(output.refusalsByReason, {});
+    assert.deepEqual(addresses(graph), ['orders']);
+  });
+
+  it('refuses an empty constant as empty-constant-address and mints no address', async () => {
+    const { output, graph } = await runPhase('');
+    assert.deepEqual(output.refusalsByReason, { 'empty-constant-address': 2 });
+    assert.equal(output.resolvedDestinations, 0);
+    assert.deepEqual(addresses(graph), []);
+  });
+});
+
+describe('a constant of a same-package class needs no import (#4541)', () => {
+  // Spring MVC 6.1.14 registers `GET /x` for `@GetMapping(Consts.X)` here, with
+  // `Consts` declared in another file of package `probe7` and not imported.
+  const CONSTS = 'src/main/java/probe7/Consts.java';
+  const CTL = 'src/main/java/probe7/B3.java';
+  const CONSTS_SRC = `package probe7;
+public class Consts {
+  static final String X = "/x";
+  static final String Y = X + "/y";
+  static final String DYNAMIC = String.valueOf(1);
+  static String MUTABLE = "/mutable";
+}`;
+  const CTL_SRC = `package probe7;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class B3 {}`;
+  const ref = (name: string) => ({ kind: 'ref' as const, name });
+
+  it('records the declared package and the declared types', () => {
+    const mc = extractJavaModuleConstants(
+      parse(`package a.b;
+class Top { static class Nested {} }
+interface Other {}`),
+    );
+    assert.equal(mc.javaPackage, 'a.b');
+    assert.deepEqual([...mc.javaTopLevelTypes].sort(), ['Other', 'Top']);
+    assert.deepEqual([...mc.javaDeclaredTypes].sort(), ['Nested', 'Other', 'Top']);
+    assert.equal(extractJavaModuleConstants(parse('class C {}')).javaPackage, '');
+  });
+
+  it('does not walk up from unrelated method expressions to classify declarations', (t) => {
+    const tree = parse(`package probe7;
+class Paths {
+  static final String X = "/x";
+  static class Nested {}
+  int sum(int n) { return ${Array(256).fill('n').join('+')}; }
+}`);
+    const proto: Parser.SyntaxNode = Reflect.get(Parser, 'SyntaxNode').prototype;
+    const parent = t.mock.getter(proto, 'parent');
+    const mc = extractJavaModuleConstants(tree);
+    assert.equal(mc.literals.get('Paths.X'), '/x');
+    assert.deepEqual([...mc.javaTopLevelTypes], ['Paths']);
+    assert.ok(parent.mock.callCount() < 10, `${parent.mock.callCount()} parent reads`);
+  });
+
+  it('binds initializer references in their declaring type regardless of member order', () => {
+    const api = 'static class Api { static final String X = BASE + "/public"; }';
+    const decoy = `static class Internal {
+      static final String BASE = "/wrong";
+      static class Api { static final String X = "/private"; }
+    }`;
+    for (const members of [api + decoy, decoy + api]) {
+      const repo = repoOf({
+        [CONSTS]: `package probe7; import other.Api;
+          class Consts {
+            static final String BASE = "/api";
+            static final String USERS = BASE + "/users";
+            static final String PUBLIC = Api.X;
+            ${members}
+          }`,
+        [CTL]: CTL_SRC,
+        'other/Api.java':
+          'package other; public class Api { public static final String X = "/imported"; }',
+      });
+      assert.equal(resolveJavaConstant(CTL, 'Consts.USERS', repo), '/api/users');
+      assert.equal(resolveJavaConstant(CTL, 'Consts.Api.X', repo), '/api/public');
+      assert.equal(resolveJavaConstant(CTL, 'Consts.PUBLIC', repo), '/api/public');
+      assert.equal(resolveJavaConstant(CTL, 'Consts.Internal.Api.X', repo), '/private');
+    }
+  });
+
+  it('folds a qualified reference and a concatenation through the package', () => {
+    const repo = repoOf({ [CONSTS]: CONSTS_SRC, [CTL]: CTL_SRC });
+    assert.equal(resolveJavaConstant(CTL, 'Consts.X', repo), '/x');
+    assert.equal(resolveJavaConstant(CTL, 'Consts.Y', repo), '/x/y');
+    assert.equal(
+      foldJavaOperands(CTL, [ref('Consts.X'), { kind: 'literal', value: '/y' }], repo),
+      '/x/y',
+    );
+  });
+
+  it('sees newly competing declarations in a raw map and after another preparation', () => {
+    const repo = new Map(repoOf({ [CONSTS]: CONSTS_SRC, [CTL]: CTL_SRC }));
+    const duplicate = extractJavaModuleConstants(parse('package probe7; class Consts {}'));
+    for (const prepared of [false, true]) {
+      repo.delete('second/Other.java');
+      if (prepared) prepareJavaRouteConstants(repo);
+      assert.equal(resolveJavaConstant(CTL, 'Consts.X', repo), '/x');
+      repo.set('second/Other.java', duplicate);
+      if (prepared) prepareJavaRouteConstants(repo);
+      assert.equal(resolveJavaConstant(CTL, 'Consts.X', repo), null);
+      assert.equal(foldJavaOperands(CTL, [ref('Consts.X')], repo), null);
+    }
+  });
+
+  it('does not interpret a dot inside a directory name as a package separator', () => {
+    const repo = repoOf({
+      'src/lib.api/Consts.java': CONSTS_SRC,
+      [CTL]: 'package client; import lib.api.Consts; class B3 {}',
+    });
+    prepareJavaRouteConstants(repo);
+    assert.equal(resolveJavaConstant(CTL, 'Consts.X', repo), null);
+  });
+
+  it('finds the type by its declaration, not by its file name', () => {
+    // A package-private top-level class may live in a file named after another type.
+    const repo = repoOf({
+      'src/main/java/probe7/Holder.java': `package probe7;
+public class Holder {}
+class Consts { static final String X = "/x"; }`,
+      [CTL]: CTL_SRC,
+    });
+    assert.equal(resolveJavaConstant(CTL, 'Consts.X', repo), '/x');
+  });
+
+  it('resolves a nested constants class through its top-level type', () => {
+    const repo = repoOf({
+      'src/main/java/probe7/Paths.java': `package probe7;
+public class Paths { public static class Api { public static final String X = "/api/x"; } }`,
+      [CTL]: CTL_SRC,
+    });
+    assert.equal(resolveJavaConstant(CTL, 'Paths.Api.X', repo), '/api/x');
+  });
+
+  it('never folds a member that is missing, mutable or not a compile-time constant', () => {
+    const repo = repoOf({ [CONSTS]: CONSTS_SRC, [CTL]: CTL_SRC });
+    assert.equal(resolveJavaConstant(CTL, 'Consts.DYNAMIC', repo), null);
+    assert.equal(resolveJavaConstant(CTL, 'Consts.MUTABLE', repo), null);
+    assert.equal(resolveJavaConstant(CTL, 'Consts.MISSING', repo), null);
+    assert.equal(foldJavaOperands(CTL, [ref('Consts.X'), ref('Consts.DYNAMIC')], repo), null);
+  });
+
+  it('never takes a same-named class of another package', () => {
+    const repo = repoOf({
+      'src/main/java/probe8/Consts.java': `package probe8;
+public class Consts { static final String X = "/wrong"; }`,
+      [CTL]: CTL_SRC,
+    });
+    assert.equal(resolveJavaConstant(CTL, 'Consts.X', repo), null);
+  });
+
+  it('matches the declared package, not a path that ends like it', () => {
+    // The path ends in `probe7/Consts.java`, but the file declares `other.probe7`.
+    const repo = repoOf({
+      'lib/src/other/probe7/Consts.java': `package other.probe7;
+public class Consts { static final String X = "/wrong"; }`,
+      [CTL]: CTL_SRC,
+    });
+    assert.equal(resolveJavaConstant(CTL, 'Consts.X', repo), null);
+  });
+
+  it('floors to skip when two modules declare the type in the same package', () => {
+    const repo = repoOf({
+      'svc-a/src/main/java/probe7/Consts.java': `package probe7;
+public class Consts { static final String X = "/a"; }`,
+      'svc-b/src/main/java/probe7/Consts.java': `package probe7;
+public class Consts { static final String X = "/b"; }`,
+      'svc-a/src/main/java/probe7/B3.java': CTL_SRC,
+    });
+    assert.equal(resolveJavaConstant('svc-a/src/main/java/probe7/B3.java', 'Consts.X', repo), null);
+  });
+
+  it('floors to skip when the other module declares the type with only a non-constant member', () => {
+    // svc-b's `Consts` folds nothing (its X is computed at run time), yet it is
+    // still a second `probe7.Consts`: which one the controller binds is a
+    // classpath question, so the reference cannot be pinned to svc-a's.
+    const svcA = `package probe7;
+public class Consts { static final String X = "/a"; }`;
+    const ctl = 'svc-a/src/main/java/probe7/B3.java';
+    for (const svcB of [
+      `package probe7;
+public class Consts { static final String X = System.getProperty("x"); }`,
+      `package probe7;
+import java.util.Objects;
+public class Consts { static final String X = Objects.toString(null); }`,
+    ]) {
+      const repo = repoOf({
+        'svc-a/src/main/java/probe7/Consts.java': svcA,
+        'svc-b/src/main/java/probe7/Consts.java': svcB,
+        [ctl]: CTL_SRC,
+      });
+      assert.equal(resolveJavaConstant(ctl, 'Consts.X', repo), null);
+    }
+  });
+
+  it('lets a type declared in the referring file shadow the package type', () => {
+    const shadowing = (field: string) =>
+      repoOf({
+        [CONSTS]: CONSTS_SRC,
+        [CTL]: `package probe7;
+public class B3 { static class Consts { ${field} } }`,
+      });
+    assert.equal(
+      resolveJavaConstant(CTL, 'Consts.X', shadowing('static final String X = "/inner";')),
+      '/inner',
+    );
+    // The nested type has no constant X, so the answer is unknown, never the package's `/x`.
+    assert.equal(resolveJavaConstant(CTL, 'Consts.X', shadowing('static String X = "/m";')), null);
+    assert.equal(resolveJavaConstant(CTL, 'Consts.X', shadowing('')), null);
+  });
+
+  it('lets an explicit single-type import outrank the package type', () => {
+    const repo = repoOf({
+      [CONSTS]: CONSTS_SRC,
+      'src/main/java/other/Consts.java': `package other;
+public class Consts { public static final String X = "/imported"; }`,
+      [CTL]: `package probe7;
+import other.Consts;
+public class B3 {}`,
+    });
+    assert.equal(resolveJavaConstant(CTL, 'Consts.X', repo), '/imported');
+  });
+
+  it('does not apply in the default package', () => {
+    const repo = repoOf({
+      'Consts.java': 'public class Consts { static final String X = "/x"; }',
+      'B3.java': 'import org.springframework.web.bind.annotation.*;\npublic class B3 {}',
+    });
+    assert.equal(resolveJavaConstant('B3.java', 'Consts.X', repo), null);
+  });
+
+  it('treats an entry without declaration facts as unknown', () => {
+    // An entry from an older producer carries no package: it must not be
+    // read as the default package or any other.
+    const repo = new Map(repoOf({ [CONSTS]: CONSTS_SRC, [CTL]: CTL_SRC }));
+    const entry: Record<string, unknown> = { ...repo.get(CTL) };
+    delete entry.javaPackage;
+    delete entry.javaTopLevelTypes;
+    delete entry.javaDeclaredTypes;
+    repo.set(CTL, entry as unknown as ReturnType<typeof extractJavaModuleConstants>);
+    assert.equal(resolveJavaConstant(CTL, 'Consts.X', repo), null);
+  });
+
+  it('admits a controller with only on-demand imports when an annotation names a qualified value', () => {
+    const wildcardController = `package probe7;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class B3 { @GetMapping(Consts.X) public String single() { return "b"; } }`;
+    assert.equal(javaProvider.moduleConstantHeuristic?.(wildcardController), true);
+    // Argument syntax cannot hide a declaration in a named package.
+    for (const args of [
+      'produces = ")", value = Consts.X',
+      'produces = "\\")", value = Consts.X',
+      'produces = "a", value = { ")", Consts.X }',
+      'Consts . X',
+      'Consts /* gap */ .\n X',
+      'name = ("nested"), value = Consts.X',
+      'meta = @Meta("x"), value = Consts.X',
+      '/* ) */ value = Consts.X',
+      '// )\nvalue = Consts.X',
+    ]) {
+      assert.equal(
+        javaProvider.moduleConstantHeuristic?.(
+          `package probe7;\nimport org.springframework.web.bind.annotation.*;\n@RestController public class B3 { @GetMapping(${args}) public String x() { return ""; } }`,
+        ),
+        true,
+        args,
+      );
+    }
+    // This class can still compete with a p.C in a different module.
+    assert.equal(
+      javaProvider.moduleConstantHeuristic?.(
+        'package p;\nimport a.b.*;\n@RestController class C { @GetMapping("/x") String x() { return ""; } }',
+      ),
+      true,
+    );
+    assert.equal(javaProvider.moduleConstantHeuristic?.('import a.b.*; class C {}'), false);
   });
 });

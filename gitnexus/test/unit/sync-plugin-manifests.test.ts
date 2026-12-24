@@ -32,7 +32,11 @@ function mcpPath(dir: string): string {
   return `gitnexus-claude-plugin/skills/${dir}/mcp.json`;
 }
 
-const EXECUTABLE_MCP_FILES = [...MCP_SKILL_DIRS.map(mcpPath), FACTORY_MCP];
+const EXECUTABLE_MCP_FILES = [
+  'gitnexus-claude-plugin/.mcp.json',
+  ...MCP_SKILL_DIRS.map(mcpPath),
+  FACTORY_MCP,
+];
 
 const TOTAL_SURFACES = SURFACES.length + EXECUTABLE_MCP_FILES.length;
 

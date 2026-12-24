@@ -1,4 +1,4 @@
-import type { MixedChainStep } from 'gitnexus-shared';
+import type { IndexOperand, MixedChainStep } from 'gitnexus-shared';
 
 import type { SyntaxNode } from './ast-helpers.js';
 import { CALL_ARGUMENT_LIST_TYPES } from './ast-helpers.js';
@@ -649,8 +649,11 @@ const TRANSPARENT_RECEIVER_WRAPPERS = new Map<string, string | null | typeof SOL
   ['tuple_expression', SOLE_ELEMENT], // Swift `(await svc.getUserAsync())`
 ]);
 
+/** Guarded wrappers can read the whole receiver text to check a postfix operator. */
+const MAX_GUARDED_WRAPPER_DEPTH = 3;
+
 /** Is `node` a wrapper that denotes exactly what its operand denotes? */
-function isTransparentReceiverWrapper(node: SyntaxNode): boolean {
+function isTransparentReceiverWrapper(node: SyntaxNode, depth: number): boolean {
   // `node.type` is a native getter, and this predicate runs on every receiver
   // node. Crossing it twice for two separate table lookups measured 376 ns/check
   // against 188 ns for the single read below.
@@ -660,6 +663,7 @@ function isTransparentReceiverWrapper(node: SyntaxNode): boolean {
   // `has` probe, and one crossing of the native `node.type` getter.
   if (operator === undefined) return false;
   if (operator === null) return true;
+  if (depth >= MAX_GUARDED_WRAPPER_DEPTH) return false;
   // `(`, the element, `)`: anything more is a comma, a label or a second
   // element, and then the node is a real tuple.
   if (operator === SOLE_ELEMENT) return node.childCount === 3 && node.namedChildCount === 1;
@@ -670,22 +674,12 @@ function isTransparentReceiverWrapper(node: SyntaxNode): boolean {
   return node.text.trimEnd().endsWith(operator);
 }
 
-/**
- * Iteration bound for the wrapper peel. Its OWN constant, not `MAX_CHAIN_DEPTH`.
- *
- * The two answer unrelated questions — "how many chain hops do we type?" versus
- * "how many redundant parens might someone write?" — and sharing one number
- * meant raising the chain cap silently widened this loop as a side effect. That
- * coupling is easy to miss precisely because the shared name reads as
- * intentional. `((x))` nests twice; nothing real nests deeply.
- */
-const MAX_TRANSPARENT_WRAPPER_DEPTH = 3;
-
-/** Peel transparent wrappers off a base receiver node. */
-function unwrapTransparentReceiver(node: SyntaxNode): SyntaxNode {
+/** Follow unconditional wrappers to their operand regardless of nesting depth. */
+export function unwrapTransparentReceiver(node: SyntaxNode): SyntaxNode {
   let current = node;
-  for (let i = 0; i < MAX_TRANSPARENT_WRAPPER_DEPTH && isTransparentReceiverWrapper(current); i++) {
-    const inner = current.namedChildren?.find((c) => c !== null);
+  for (let depth = 0; isTransparentReceiverWrapper(current, depth); depth++) {
+    // Comments are named children too: `(/* note */ svc)` exposes the comment first.
+    const inner = current.namedChildren?.find((c) => c !== null && !c.type.includes('comment'));
     if (inner === undefined || inner === null) break;
     current = inner;
   }
@@ -750,8 +744,34 @@ function calleeMemberName(funcNode: SyntaxNode): string | undefined {
   return name === null ? undefined : stripTypeArguments(name).text;
 }
 
+/** False marks a subscript the provider cannot type as an element. A literal
+ * classification or binding name can be checked once the container is known. */
+export type ElementIndexEvidence = (subscript: SyntaxNode) => boolean | IndexOperand | undefined;
+
+function readIndexStep(
+  subscript: SyntaxNode,
+  evidence?: ElementIndexEvidence,
+): MixedChainStep | false {
+  const operand = evidence?.(subscript);
+  if (operand === false) return false;
+  return typeof operand === 'object' ? { kind: 'index', operand } : { kind: 'index' };
+}
+
+function conditionalReceiverStep(
+  binding: SyntaxNode | null,
+  evidence?: ElementIndexEvidence,
+): MixedChainStep | false | undefined {
+  if (binding === null) return undefined;
+  if (ELEMENT_BINDING_NODE_TYPES.has(binding.type)) return readIndexStep(binding, evidence);
+  if (!MEMBER_BINDING_NODE_TYPES.has(binding.type)) return undefined;
+  const name = binding.childForFieldName('name')?.text;
+  return name ? { kind: 'field', name } : undefined;
+}
+
 export function extractMixedChain(
   receiverNode: SyntaxNode,
+  literalIndexName?: (index: SyntaxNode | null) => string | undefined,
+  isElementIndex?: ElementIndexEvidence,
 ): { chain: MixedChainStep[]; baseReceiverName: string | undefined } | undefined {
   const chain: MixedChainStep[] = [];
   let current: SyntaxNode = receiverNode;
@@ -776,9 +796,11 @@ export function extractMixedChain(
       let methodName: string | undefined;
       let innerReceiver: SyntaxNode | null = null;
 
-      if (funcNode) {
-        methodName = calleeMemberName(funcNode);
-      }
+      if (funcNode)
+        methodName =
+          literalIndexName && funcNode.type === 'subscript_expression'
+            ? literalIndexName(funcNode.childForFieldName('index'))
+            : calleeMemberName(funcNode);
       // Kotlin/Swift: call_expression → navigation_expression
       if (!funcNode && current.type === 'call_expression') {
         const callee = current.firstNamedChild;
@@ -899,9 +921,9 @@ export function extractMixedChain(
         };
       }
     } else if (subscriptCall || SUBSCRIPT_NODE_TYPES.has(current.type)) {
-      // Name-free: a subscript key is a VALUE, not an identifier the resolver
-      // could look up, so there is no member name to record.
-      chain.unshift({ kind: 'index' });
+      const step = readIndexStep(current, isElementIndex);
+      if (step === false) return undefined;
+      chain.unshift(step);
       // Shared per-grammar table — it knows Python's `value` and Java's `array`,
       // which a locally-written ladder omitted (they worked only because the
       // container happened to be the first named child, an ordering coincidence
@@ -926,16 +948,10 @@ export function extractMixedChain(
       }
     } else if (CONDITIONAL_ACCESS_NODE_TYPES.has(current.type)) {
       // ── Null-conditional access as a receiver: `svc?.Address`, `repos?[0]` ──
-      const binding = current.lastNamedChild;
-      if (binding !== null && MEMBER_BINDING_NODE_TYPES.has(binding.type)) {
-        const name = binding.childForFieldName('name')?.text;
-        if (!name) break;
-        chain.unshift({ kind: 'field', name });
-      } else if (binding !== null && ELEMENT_BINDING_NODE_TYPES.has(binding.type)) {
-        chain.unshift({ kind: 'index' });
-      } else {
-        break;
-      }
+      const step = conditionalReceiverStep(current.lastNamedChild, isElementIndex);
+      if (step === false) return undefined;
+      if (step === undefined) break;
+      chain.unshift(step);
       const inner = conditionalAccessReceiver(current);
       if (!inner) break;
       if (isChainableReceiverNode(inner)) {

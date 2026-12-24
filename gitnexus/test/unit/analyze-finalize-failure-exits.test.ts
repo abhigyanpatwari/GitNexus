@@ -32,6 +32,10 @@ import {
   type MockInstance,
 } from 'vitest';
 
+vi.mock('../../src/core/analyze-write-preflight.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/analyze-write-preflight.js')>()),
+  preflightAnalyzeStorage: vi.fn(async () => undefined),
+}));
 vi.mock('node:v8', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:v8')>();
   const mocked = {
@@ -46,15 +50,20 @@ const {
   assertAnalysisFinalizedMock,
   isLbugReadyMock,
   AnalysisNotFinalizedError,
+  stderrWriteSpy,
 } = vi.hoisted(() => {
   class AnalysisNotFinalizedError extends Error {
     storagePath = '.gitnexus';
+    missing?: 'meta' | 'registry-entry';
   }
   return {
     runFullAnalysisMock: vi.fn(),
     assertAnalysisFinalizedMock: vi.fn(),
     isLbugReadyMock: vi.fn(() => false),
     AnalysisNotFinalizedError,
+    // analyze.ts binds process.stderr.write when it loads, so the spy has to be
+    // in place before the import below.
+    stderrWriteSpy: vi.spyOn(process.stderr, 'write'),
   };
 });
 
@@ -125,6 +134,7 @@ describe('analyzeCommand — finalize-failure must terminate, not hang (#2264 P1
       .filter((l) => !baselineUncaught.includes(l))
       .forEach((l) => process.removeListener('uncaughtException', l));
     exitSpy.mockRestore();
+    stderrWriteSpy.mockRestore();
     process.env.NODE_OPTIONS = savedNodeOptions ?? '';
     process.exitCode = 0;
   });
@@ -186,6 +196,22 @@ describe('analyzeCommand — finalize-failure must terminate, not hang (#2264 P1
       expect(assertAnalysisFinalizedMock).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    ['meta', 'Diagnostic checklist'],
+    ['registry-entry', 'If that does not clear it'],
+  ] as const)('prints the advice that fits missing=%s', async (missing, advice) => {
+    assertAnalysisFinalizedMock.mockRejectedValue(
+      Object.assign(new AnalysisNotFinalizedError('not finalized'), { missing }),
+    );
+    stderrWriteSpy.mockClear();
+    await analyzeCommand(undefined, {});
+    const stderr = stderrWriteSpy.mock.calls.map(([chunk]) => String(chunk)).join('');
+    expect(stderr).toContain(advice);
+    // A re-run cannot clear a missing registry entry: the fast path never registers.
+    expect(stderr.includes('Re-run "gitnexus analyze"')).toBe(missing === 'meta');
+    expect(process.exitCode).toBe(1);
+  });
 
   it('force-exits when native handles are still open (isLbugReady true)', async () => {
     isLbugReadyMock.mockReturnValue(true);

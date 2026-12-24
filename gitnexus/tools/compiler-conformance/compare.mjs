@@ -12,6 +12,25 @@ export function compareCodeUnits(left, right) {
   return left < right ? -1 : 1;
 }
 
+// Compare graph tuples field by field so identifier punctuation cannot merge two rows.
+export function compareStringTuples(left, right) {
+  const sharedLength = Math.min(left.length, right.length);
+  for (let index = 0; index < sharedLength; index++) {
+    const order = compareCodeUnits(left[index], right[index]);
+    if (order) return order;
+  }
+  return left.length - right.length;
+}
+
+/** Full source range carried by a persisted reference relationship, when available. */
+export function relationshipSite(relation, edge, file) {
+  if (relation !== 'CALLS' && relation !== 'USES') return;
+  const prefix = 'rel:' + relation + ':' + edge.sourceId + '->' + edge.targetId + ':';
+  if (!edge.id.startsWith(prefix)) return;
+  const span = /^(\d+:\d+):(\d+:\d+)$/.exec(edge.id.slice(prefix.length));
+  if (span) return { file, start: span[1], end: span[2] };
+}
+
 function position(value) {
   assert.ok(
     typeof value === 'string' && /^[1-9]\d*:(?:0|[1-9]\d*)$/.test(value),

@@ -1,8 +1,13 @@
 import type Parser from 'tree-sitter';
 import type { ParsedFile, ParsedImport } from 'gitnexus-shared';
 import { plainString } from './data-route-table.js';
+import { requestLocations } from './request-site.js';
 import { unboundCallableName } from '../languages/typescript/unbound-callables.js';
-import type { FrameworkExpression, FrameworkRouteFacts } from './framework-route-types.js';
+import type {
+  FrameworkExpression,
+  FrameworkPaths,
+  FrameworkRouteFacts,
+} from './framework-route-types.js';
 import {
   createLexicalBindings,
   importBindingKey,
@@ -35,10 +40,67 @@ const FUNCTION_TYPES = [
   'generator_function',
   'generator_function_declaration',
 ];
-const METHODS = new Set(['get', 'post', 'put', 'delete', 'patch', 'all', 'route', 'use']);
+// Ask the parser for the statements and expressions handled by the fact
+// collector, plus the boundaries needed to interpret them in source order.
+const ROUTE_FACT_NODES = [
+  ...LEXICAL_FUNCTION_TYPES,
+  'ERROR',
+  'import_statement',
+  'export_statement',
+  'variable_declarator',
+  'assignment_expression',
+  'augmented_assignment_expression',
+  'update_expression',
+  'for_in_statement',
+  'unary_expression',
+  'call_expression',
+];
+const METHODS = new Set([
+  'get',
+  'head',
+  'options',
+  'post',
+  'put',
+  'delete',
+  'patch',
+  'all',
+  'route',
+  'use',
+]);
 const children = (node: Node | null | undefined): Node[] =>
   node?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
 const args = (node: Node): Node[] => children(node.childForFieldName('arguments'));
+
+// Follow a fluent chain or a saved builder to its statement. Crossing a guard
+// (including an unbraced if or a short-circuit expression) loses that ordering.
+const ORDERED_REGISTRATION_PARENTS = new Set([
+  ...TRANSPARENT_EXPRESSION_TYPES,
+  'member_expression',
+  'call_expression',
+  'assignment_expression',
+  'unary_expression',
+  'sequence_expression',
+  'await_expression',
+  'expression_statement',
+  'return_statement',
+  'variable_declarator',
+  'lexical_declaration',
+  'variable_declaration',
+  'export_statement',
+]);
+
+function registrationPosition(call: Node, property: Node, method: string) {
+  if (method !== 'get' && method !== 'head' && method !== 'route') return undefined;
+  let scope = call.parent;
+  while (scope && scope.type !== 'program' && scope.type !== 'statement_block') {
+    if (!ORDERED_REGISTRATION_PARENTS.has(scope.type)) return undefined;
+    scope = scope.parent;
+  }
+  if (!scope) return undefined;
+  // A route builder is identified by the call expression's start index.
+  // Separate verb registrations in a chain instead run in property order.
+  return { block: scope.startIndex, offset: (method === 'route' ? call : property).startIndex };
+}
 
 function literalPaths(node: Node | undefined): string[] | null {
   if (!node) return null;
@@ -60,6 +122,9 @@ export function extractFrameworkRouteFacts(
   parsedFile: ParsedFile,
   lineOffset = 0,
   lexical: LexicalBindings = createLexicalBindings(parsedFile, lineOffset, tree.rootNode),
+  constantPaths?: (node: Node) => FrameworkPaths | null,
+  rejectsLiteral?: (path: string) => boolean,
+  locations = requestLocations((row) => row + lineOffset),
 ): FrameworkRouteFacts {
   const filePath = parsedFile.filePath;
   const facts: FrameworkRouteFacts = {
@@ -73,6 +138,25 @@ export function extractFrameworkRouteFacts(
     invocations: [],
   };
   const { bindingId, isGlobal, ambiguous } = lexical;
+  // A literal is read as written, and the provider says which ones Express 5 rejects, so a literal
+  // and the same text through a constant get the same judgment of the throw. A literal array is
+  // rejected as a whole when one element is: the registration throws before it adds any.
+  const literalOf = (node: Node): FrameworkPaths | null => {
+    const paths = literalPaths(node);
+    return paths && rejectsLiteral && paths.some(rejectsLiteral)
+      ? { hono: paths, express: 'rejected-literal' }
+      : paths;
+  };
+  const pathsOf = (node: Node | undefined): FrameworkPaths | null =>
+    node ? (literalOf(node) ?? constantPaths?.(node) ?? null) : null;
+  // Builders and mounts take one path argument. A verb needs a handler as well.
+  const callPaths = (method: string | undefined, arguments_: Node[]): FrameworkPaths | null => {
+    const takesPath =
+      method === 'route' ||
+      method === 'use' ||
+      (method !== undefined && METHODS.has(method) && arguments_.length >= 2);
+    return takesPath ? pathsOf(arguments_[0]) : literalPaths(arguments_[0]);
+  };
   const invalid = new Set<string>();
   const importsAtPosition = new Map<string, ParsedImport[]>();
   for (const imported of parsedFile.parsedImports) {
@@ -166,7 +250,7 @@ export function extractFrameworkRouteFacts(
           callee: expression(callee, depth + 1),
           construct: node.type === 'new_expression',
           argumentCount: arguments_.length,
-          paths: literalPaths(arguments_[0]),
+          paths: callPaths(callee?.childForFieldName('property')?.text, arguments_),
         };
       }
     }
@@ -201,14 +285,24 @@ export function extractFrameworkRouteFacts(
   let cjsUnknownWrite = false;
   const cjsShortcutExports: { name: string; value: FrameworkExpression }[] = [];
   const cjsExports: { name: string; value: FrameworkExpression }[] = [];
-  const nodes: { node: Node; enclosingFunction?: Node }[] = [{ node: tree.rootNode }];
-  while (nodes.length) {
-    const { node, enclosingFunction } = nodes.pop()!;
+  const functions: Node[] = [];
+  let errorEnd = 0;
+  for (const node of tree.rootNode.descendantsOfType(ROUTE_FACT_NODES)) {
+    const start = node.startIndex;
+    if (start < errorEnd) continue;
     const type = node.type;
-    if (type === 'ERROR') continue;
-    const childFunction = LEXICAL_FUNCTION_TYPES.has(type) ? node : enclosingFunction;
-    for (const child of children(node).reverse())
-      nodes.push({ node: child, enclosingFunction: childFunction });
+    if (type === 'ERROR') {
+      errorEnd = node.endIndex;
+      continue;
+    }
+    // Declarations can overwrite a parameter of the enclosing function.
+    // Only their children see the new function as the innermost scope.
+    let enclosingFunction = functions.at(-1);
+    while (enclosingFunction && start >= enclosingFunction.endIndex) {
+      functions.pop();
+      enclosingFunction = functions.at(-1);
+    }
+    if (LEXICAL_FUNCTION_TYPES.has(type)) functions.push(node);
     if (type === 'import_statement') {
       // ESM decomposition already carries precise aliases/type-only flags. CJS
       // imports are intentionally handled at their AST calls to guard require.
@@ -410,8 +504,9 @@ export function extractFrameworkRouteFacts(
       }
     } else if (type === 'call_expression') {
       const callee = node.childForFieldName('function');
-      const method = callee?.childForFieldName('property')?.text;
-      if (callee?.type === 'member_expression' && method && METHODS.has(method)) {
+      const property = callee?.childForFieldName('property');
+      const method = property?.text;
+      if (callee?.type === 'member_expression' && property && method && METHODS.has(method)) {
         const arguments_ = args(node);
         const handler = arguments_.at(-1);
         // An inline handler has no binding; its Function node carries the
@@ -422,11 +517,18 @@ export function extractFrameworkRouteFacts(
           receiver: expression(callee.childForFieldName('object')),
           method,
           arguments: arguments_.map((argument) => expression(argument)),
-          paths: literalPaths(arguments_[0]),
-          lineNumber: node.startPosition.row + lineOffset,
+          paths: callPaths(method, arguments_),
+          lineNumber: locations.mapRow(node.startPosition.row),
+          position: registrationPosition(node, property, method),
+          ...((method === 'head' || method === 'options') && {
+            methodSite: locations.site(property.startPosition),
+          }),
           ...(handlerName ? { handlerName } : {}),
         });
-      } else if (
+      }
+      // A namespace export can itself be named after a verb. Keep both readings
+      // until the resolver knows whether the receiver is a module or a router.
+      if (
         callee?.type === 'identifier' ||
         (callee?.type === 'member_expression' &&
           importedNames.has(callee.childForFieldName('object')?.text ?? ''))
@@ -443,7 +545,7 @@ export function extractFrameworkRouteFacts(
           const value = expression(argument);
           return CARRIER_KINDS.has(value.kind) ? value : UNKNOWN;
         });
-        const paths = positional.map((argument) => literalPaths(argument));
+        const paths = positional.map((argument) => pathsOf(argument));
         if (carried.some((value) => value !== UNKNOWN) || paths.some((path) => path !== null))
           facts.invocations.push({ callee: expression(callee), arguments: carried, paths });
       }

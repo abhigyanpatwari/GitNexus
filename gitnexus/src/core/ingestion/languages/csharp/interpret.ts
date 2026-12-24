@@ -15,7 +15,24 @@ import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'git
 
 // ─── interpretImport ──────────────────────────────────────────────────────
 
-export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | null {
+export type CsharpParsedImport = ParsedImport & {
+  readonly writtenTarget?: string;
+  readonly importsMembers?: boolean;
+  readonly externalAlias?: boolean;
+};
+
+export function interpretCsharpImport(captures: CaptureMatch): CsharpParsedImport | null {
+  const external = captures['@import.external-alias']?.text;
+  if (external) {
+    return {
+      kind: 'alias',
+      localName: external,
+      alias: external,
+      importedName: '*',
+      targetRaw: external + '::',
+      externalAlias: true,
+    };
+  }
   const kindCap = captures['@import.kind'];
   const sourceCap = captures['@import.source'];
   const nameCap = captures['@import.name'];
@@ -23,6 +40,11 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
 
   const kind = kindCap?.text;
   if (kind === undefined || sourceCap === undefined) return null;
+  const writtenTarget = captures['@import.written-target']?.text;
+  const modifiers = {
+    ...(captures['@import.global'] ? { global: true } : {}),
+    ...(writtenTarget ? { writtenTarget } : {}),
+  };
 
   switch (kind) {
     case 'namespace': {
@@ -34,6 +56,7 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
         localName: nameCap?.text ?? sourceCap.text.split('.').pop() ?? sourceCap.text,
         importedName: sourceCap.text,
         targetRaw: sourceCap.text,
+        ...modifiers,
       };
     }
     case 'alias': {
@@ -47,6 +70,7 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
         importedName,
         alias: aliasCap.text,
         targetRaw: sourceCap.text,
+        ...modifiers,
       };
     }
     case 'static': {
@@ -60,9 +84,11 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
       const lastSegment = sourceCap.text.split('.').pop() ?? sourceCap.text;
       return {
         kind: 'namespace',
+        importsMembers: true,
         localName: lastSegment,
         importedName: sourceCap.text,
         targetRaw: sourceCap.text,
+        ...modifiers,
       };
     }
     default:
@@ -77,28 +103,20 @@ export function interpretCsharpTypeBinding(captures: CaptureMatch): ParsedTypeBi
   const typeCap = captures['@type-binding.type'];
   if (nameCap === undefined || typeCap === undefined) return null;
 
-  // Other bindings retain their existing nullable, wrapper and qualifier
-  // normalization. Nullable field bindings keep wrappers as receiver types.
   const withoutNullable = stripNullable(typeCap.text.trim());
-  // Qualified nullable fields need namespace-aware type lookup. The generic
-  // receiver fallback can otherwise borrow an unrelated unique tail name.
-  // Leave these unbound until the provider can establish the written owner.
-  if (captures['@type-binding.nullable-field'] !== undefined) {
-    // Comments can contain punctuation that is not part of the type.
-    const qualificationText = withoutNullable.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, '');
-    let depth = 0;
-    for (const char of qualificationText) {
-      if (char === '<') depth++;
-      else if (char === '>') depth = Math.max(0, depth - 1);
-      // A qualifier inside a generic argument does not qualify the receiver.
-      else if (char === '.' && depth === 0) return null;
-    }
-  }
-  // A nullable wrapper field is not its element: List<User> is not User.
+  // A scoped local or dynamic store describes the receiver itself, including any array or generic wrapper.
+  if (captures['@type-binding.extent'])
+    return {
+      boundName: nameCap.text,
+      rawTypeName: withoutNullable,
+      source: 'annotation',
+      ...(captures['@csharp.dynamic-store'] ? { declaredSpelling: 'dynamic' } : {}),
+    };
   const rawType =
     captures['@type-binding.nullable-field'] !== undefined
-      ? withoutNullable
+      ? nullableFieldReceiverType(withoutNullable)
       : stripQualifier(stripGeneric(withoutNullable));
+  if (rawType === null) return null;
 
   // Anchor captures distinguish the source of the binding. Order
   // matters: more-specific anchors take precedence.
@@ -110,6 +128,32 @@ export function interpretCsharpTypeBinding(captures: CaptureMatch): ParsedTypeBi
   else if (captures['@type-binding.return'] !== undefined) source = 'return-annotation';
 
   return { boundName: nameCap.text, rawTypeName: rawType, source };
+}
+
+/** Keep the written namespace when the return capture has already unwrapped a task. */
+export function qualifiedAwaitedResult(ref: TypeRef): string | undefined {
+  if (ref.source !== 'return-annotation' || !ref.declaredSpelling) return undefined;
+  // Normalize the task wrapper only. Its result may have its own global:: qualifier.
+  const spelling = stripNullable(ref.declaredSpelling.trim()).replace(/^global::/, '');
+  if (!/(?:^|\.)(?:Value)?Task</.test(spelling)) return undefined;
+  const result = stripGeneric(spelling);
+  // The binding key is canonical (Row), but the written result may be Vendor.@Row.
+  if (result !== spelling && (result.includes('.') || result.includes('::')))
+    return stripNullable(result);
+  return undefined;
+}
+
+/** A nullable field retains its wrapper. An outer qualifier needs namespace-aware lookup. */
+function nullableFieldReceiverType(type: string): string | null {
+  // Comments and generic arguments can contain dots outside the receiver name.
+  const spelling = type.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, '');
+  let depth = 0;
+  for (const char of spelling) {
+    if (char === '<') depth++;
+    else if (char === '>') depth = Math.max(0, depth - 1);
+    else if (char === '.' && depth === 0) return null;
+  }
+  return type;
 }
 
 /** Member accesses we want to preserve through qualifier stripping.

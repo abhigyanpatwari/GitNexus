@@ -108,6 +108,45 @@ function mockProvider(hooks: Partial<ScopeExtractorHooks> = {}): ScopeExtractorH
 
 // ─── §Pass 1: scope tree construction ──────────────────────────────────────
 
+describe('parameter shape capture validation', () => {
+  const shape = { base: 'int', indirection: 'pointer', pointerDepth: 2, cv: 'const' };
+  function parsed(fields: Record<string, unknown>) {
+    const key = '@declaration.parameter-type-classes';
+    const match = declMatch('function', 'consume', 2, 0, 2, 32, {
+      [key]: cap(key, 2, 0, 2, 32, JSON.stringify([{ ...shape, ...fields }])),
+    });
+    return extract([scopeMatch('module', 1, 0, 3, 0), match], 'pointer.cpp', mockProvider())
+      .localDefs[0]?.parameterTypeClasses;
+  }
+  it('preserves the levels of a pointer to a const pointer', () => {
+    expect(parsed({ cvLevels: ['none', 'const'] })).toEqual([
+      { ...shape, cvLevels: ['none', 'const'] },
+    ]);
+  });
+  it.each(['nullPointerConstant', 'maybeNullPointerConstant', 'forwardingReference'])(
+    'keeps the flag %s only when it is true',
+    (flag) => {
+      expect(parsed({ [flag]: true })).toEqual([{ ...shape, [flag]: true }]);
+      expect(parsed({ [flag]: false })).toBeUndefined();
+      expect(parsed({ [flag]: 'yes' })).toBeUndefined();
+    },
+  );
+  it.each([
+    { cvLevels: 'const' },
+    { cvLevels: null },
+    { cvLevels: {} },
+    { cvLevels: [] },
+    { cvLevels: ['invalid', 'const'] },
+    { templateArguments: 'int' },
+    { valueCategory: 'invalid' },
+    { forwardingReference: 'yes' },
+    { pointerDepth: -1 },
+    { pointerDepth: 1.5 },
+  ])('rejects a malformed shape %j', (fields) => {
+    expect(parsed(fields)).toBeUndefined();
+  });
+});
+
 describe('Pass 1: scope tree', () => {
   it('creates a single Module scope from one @scope.module match', () => {
     const result = extract([scopeMatch('module', 1, 0, 100, 0)], 'a.ts', mockProvider());
@@ -201,12 +240,22 @@ describe('Pass 1: scope tree', () => {
   });
 
   it('synthesizes a Module scope and re-parents orphan Function when no Module is present', () => {
-    const result = extract([scopeMatch('function', 1, 0, 10, 0)], 'a.ts', mockProvider());
+    const result = extract(
+      [
+        {
+          ...scopeMatch('function', 1, 0, 10, 0),
+          '@scope.type-parameters': cap('@scope.type-parameters', 1, 0, 1, 3, '<T>'),
+        },
+      ],
+      'a.ts',
+      mockProvider(),
+    );
     const moduleScope = result.scopes.find((s) => s.kind === 'Module');
     expect(moduleScope).toBeDefined();
     const fnScope = result.scopes.find((s) => s.kind === 'Function');
     expect(fnScope).toBeDefined();
     expect(fnScope!.parent).toBe(moduleScope!.id);
+    expect(fnScope!.typeParameters).toEqual([{ name: 'T' }]);
   });
 });
 
@@ -625,6 +674,270 @@ describe('Pass 4: type bindings', () => {
   });
 });
 
+// ─── §Pass 4: parameter takeovers (#4483) ─────────────────────────────────
+
+describe('Pass 4: parameter takeovers', () => {
+  type Span = readonly [number, number, number, number];
+  const SUB_TAGS = new Set([
+    '@type-binding.extent',
+    '@type-binding.resume',
+    '@type-binding.untyped',
+    '@type-binding.write',
+  ]);
+  /** One type-binding match; the anchor text spells `name:Type:source`. */
+  const binding = (
+    tag: string,
+    spec: `${string}:${string}:${ParsedTypeBinding['source']}`,
+    [sl, sc, el, ec]: Span,
+    extent?: Span,
+  ): CaptureMatch => ({
+    [`@type-binding.${tag}`]: cap(`@type-binding.${tag}`, sl, sc, el, ec, spec),
+    ...(extent === undefined
+      ? {}
+      : { '@type-binding.extent': cap('@type-binding.extent', ...extent) }),
+  });
+  const interpretTypeBinding = (match: CaptureMatch): ParsedTypeBinding => {
+    const anchor = Object.entries(match).find(([name]) => !SUB_TAGS.has(name))[1];
+    const [boundName, rawTypeName, source] = anchor.text.split(':');
+    return { boundName, rawTypeName, source: source as ParsedTypeBinding['source'] };
+  };
+  const PARAM: Span = [5, 10, 5, 20];
+  const LOCAL: Span = [7, 4, 7, 20];
+  const fnScope = (...bindings: CaptureMatch[]): Scope => {
+    const result = extract(
+      [scopeMatch('module', 1, 0, 100, 0), scopeMatch('function', 5, 0, 20, 0), ...bindings],
+      'a.swift',
+      mockProvider({ interpretTypeBinding }),
+    );
+    return result.scopes.find((s) => s.kind === 'Function');
+  };
+
+  it('keeps the parameter and lets a later inferred local own the name after itself', () => {
+    const fn = fnScope(
+      binding('parameter', 'l:Address:parameter-annotation', PARAM),
+      binding('constructor', 'l:User:constructor-inferred', LOCAL),
+    );
+    expect(fn.typeBindings.get('l')).toMatchObject({
+      rawName: 'Address',
+      source: 'parameter-annotation',
+    });
+    const takeovers = fn.typeBindingTakeovers?.get('l');
+    expect(takeovers).toHaveLength(1);
+    expect(takeovers[0].from).toEqual({ startLine: 7, startCol: 20 });
+    expect(takeovers[0].until).toBeUndefined();
+    expect(takeovers[0].type).toMatchObject({ rawName: 'User', source: 'constructor-inferred' });
+  });
+
+  it('keeps the parameter primary even when the later local is annotated (stronger)', () => {
+    const fn = fnScope(
+      binding('parameter', 'l:Address:parameter-annotation', PARAM),
+      binding('annotation', 'l:User:annotation', LOCAL),
+    );
+    expect(fn.typeBindings.get('l')?.rawName).toBe('Address');
+    expect(fn.typeBindingTakeovers?.get('l')?.map((t) => t.type?.rawName)).toEqual(['User']);
+  });
+
+  it.each([
+    ['annotation first', ['annotation', 'constructor'] as const],
+    ['constructor first', ['constructor', 'annotation'] as const],
+  ])('folds two matches for one declaration into one takeover (%s)', (_label, order) => {
+    const specs = {
+      annotation: binding('annotation', 'l:User:annotation', LOCAL),
+      constructor: binding('constructor', 'l:Factory:constructor-inferred', LOCAL),
+    };
+    const fn = fnScope(
+      binding('parameter', 'l:Address:parameter-annotation', PARAM),
+      ...order.map((k) => specs[k]),
+    );
+    const takeovers = fn.typeBindingTakeovers?.get('l');
+    expect(takeovers).toHaveLength(1);
+    expect(takeovers[0].type).toMatchObject({ rawName: 'User', source: 'annotation' });
+  });
+
+  it('bounds a takeover by its @type-binding.extent block', () => {
+    const fn = fnScope(
+      binding('parameter', 'l:Address:parameter-annotation', PARAM),
+      binding('constructor', 'l:User:constructor-inferred', LOCAL, [6, 12, 9, 3]),
+    );
+    expect(fn.typeBindingTakeovers?.get('l')).toEqual([
+      expect.objectContaining({
+        from: { startLine: 7, startCol: 20 },
+        until: { startLine: 9, startCol: 3 },
+      }),
+    ]);
+  });
+
+  it('starts a takeover at its anchor end even when the anchor spans its whole extent', () => {
+    // A block holding one statement: the statement's initializer, or a guard's
+    // else branch, still reads the parameter.
+    const sole: Span = [8, 20, 11, 3];
+    const fn = fnScope(
+      binding('parameter', 'l:Address:parameter-annotation', PARAM),
+      binding('annotation', 'l:User:annotation', sole, sole),
+    );
+    expect(fn.typeBindingTakeovers?.get('l')).toEqual([
+      expect.objectContaining({
+        from: { startLine: 11, startCol: 3 },
+        until: { startLine: 11, startCol: 3 },
+      }),
+    ]);
+  });
+
+  it('resumes a declaration confined to a branch arm after the statement that joins it', () => {
+    const arm: Span = [6, 8, 8, 20];
+    const branch: Span = [6, 4, 10, 20];
+    const resumed: CaptureMatch = {
+      ...binding('constructor', 'l:User:constructor-inferred', LOCAL),
+      '@type-binding.resume': cap('@type-binding.resume', ...branch),
+    };
+    const fn = fnScope(
+      binding('parameter', 'l:Address:parameter-annotation', PARAM),
+      binding('constructor', 'l:User:constructor-inferred', LOCAL, arm),
+      resumed,
+    );
+    expect(fn.typeBindings.get('l')?.rawName).toBe('Address');
+    const takeovers = fn.typeBindingTakeovers?.get('l');
+    expect(takeovers?.map(({ from, until }) => ({ from, until }))).toEqual([
+      { from: { startLine: 7, startCol: 20 }, until: { startLine: 8, startCol: 20 } },
+      { from: { startLine: 10, startCol: 20 }, until: undefined },
+    ]);
+    expect(takeovers?.map((t) => t.declaration)).toEqual([
+      expect.objectContaining({ startLine: 7, startCol: 4 }),
+      expect.objectContaining({ startLine: 7, startCol: 4 }),
+    ]);
+    expect(takeovers?.map((t) => t.type?.rawName)).toEqual(['User', 'User']);
+  });
+
+  it('gives an @type-binding.untyped declaration a takeover with no type', () => {
+    const untyped: CaptureMatch = {
+      ...binding('alias', 'l:Placeholder:assignment-inferred', LOCAL),
+      '@type-binding.untyped': cap('@type-binding.untyped', ...LOCAL),
+    };
+    const fn = fnScope(binding('parameter', 'l:Address:parameter-annotation', PARAM), untyped);
+    expect(fn.typeBindings.get('l')?.rawName).toBe('Address');
+    const takeovers = fn.typeBindingTakeovers?.get('l');
+    expect(takeovers).toHaveLength(1);
+    expect(takeovers[0].from).toEqual({ startLine: 7, startCol: 20 });
+    expect('type' in takeovers[0]).toBe(false);
+  });
+
+  it('keeps the parameter across an @type-binding.write, which declares nothing', () => {
+    const write: CaptureMatch = {
+      ...binding('constructor', 'l:User:constructor-inferred', LOCAL),
+      '@type-binding.write': cap('@type-binding.write', ...LOCAL),
+    };
+    const param = binding('parameter', 'l:Address:parameter-annotation', PARAM);
+    const fn = fnScope(param, write);
+    expect(fn.typeBindings.get('l')?.rawName).toBe('Address');
+    expect(fn.typeBindingTakeovers).toBeUndefined();
+    // A later declaration still takes over; the write before it is not one.
+    const later = binding('constructor', 'l:Later:constructor-inferred', [9, 4, 9, 20]);
+    const withLater = fnScope(param, write, later);
+    expect(withLater.typeBindings.get('l')?.rawName).toBe('Address');
+    expect(withLater.typeBindingTakeovers?.get('l')?.map((t) => t.type?.rawName)).toEqual([
+      'Later',
+    ]);
+  });
+
+  it('never makes an @type-binding.untyped declaration the scope fact', () => {
+    const untyped: CaptureMatch = {
+      ...binding('alias', 'l:Placeholder:assignment-inferred', LOCAL),
+      '@type-binding.untyped': cap('@type-binding.untyped', ...LOCAL),
+    };
+    const fn = fnScope(untyped);
+    expect(fn.typeBindings.has('l')).toBe(false);
+    expect(fn.typeBindingTakeovers).toBeUndefined();
+  });
+
+  it('orders several takeovers by where they start', () => {
+    const fn = fnScope(
+      binding('constructor', 'l:Late:constructor-inferred', [12, 4, 12, 20]),
+      binding('parameter', 'l:Address:parameter-annotation', PARAM),
+      binding('constructor', 'l:Early:constructor-inferred', LOCAL, [6, 12, 9, 3]),
+    );
+    expect(fn.typeBindings.get('l')?.rawName).toBe('Address');
+    expect(fn.typeBindingTakeovers?.get('l')?.map((t) => t.type?.rawName)).toEqual([
+      'Early',
+      'Late',
+    ]);
+  });
+
+  it.each<[string, CaptureMatch[], string]>([
+    [
+      'two parameter facts',
+      [
+        binding('parameter', 'l:Address:parameter-annotation', PARAM),
+        binding('parameter', 'l:Other:parameter-annotation', [5, 24, 5, 30]),
+        binding('constructor', 'l:User:constructor-inferred', LOCAL),
+      ],
+      'Other',
+    ],
+    [
+      'a competing self fact',
+      [
+        binding('parameter', 'l:Address:parameter-annotation', PARAM),
+        binding('self', 'l:Owner:self', [6, 0, 6, 4]),
+        binding('constructor', 'l:User:constructor-inferred', LOCAL),
+      ],
+      'Owner',
+    ],
+    [
+      'a competing return annotation',
+      [
+        binding('parameter', 'l:Address:parameter-annotation', PARAM),
+        binding('return', 'l:Result:return-annotation', [6, 0, 6, 4]),
+        binding('constructor', 'l:User:constructor-inferred', LOCAL),
+      ],
+      'Result',
+    ],
+    [
+      'a local that starts before the parameter',
+      [
+        binding('parameter', 'l:Address:parameter-annotation', PARAM),
+        binding('annotation', 'l:User:annotation', [5, 2, 5, 8]),
+      ],
+      'User',
+    ],
+  ])('declines on %s, leaving the strength rule in charge', (_label, bindings, expected) => {
+    const fn = fnScope(...bindings);
+    expect(fn.typeBindings.get('l')?.rawName).toBe(expected);
+    expect(fn.typeBindingTakeovers).toBeUndefined();
+  });
+
+  it('leaves typeBindingTakeovers absent for a lone parameter', () => {
+    const fn = fnScope(binding('parameter', 'l:Address:parameter-annotation', PARAM));
+    expect(fn.typeBindings.get('l')?.rawName).toBe('Address');
+    expect('typeBindingTakeovers' in fn).toBe(false);
+  });
+
+  it('splits the facts of every spelling of one name together', () => {
+    // `func f(_ l: Address) { let `l` = User() }`: one name, two spellings.
+    const canonicalName = (name: string) => name.replace(/^`(.*)`$/, '$1');
+    const fn = extract(
+      [
+        scopeMatch('module', 1, 0, 100, 0),
+        scopeMatch('function', 5, 0, 20, 0),
+        binding('parameter', 'l:Address:parameter-annotation', PARAM),
+        binding('constructor', '`l`:User:constructor-inferred', LOCAL),
+      ],
+      'a.swift',
+      mockProvider({
+        interpretTypeBinding,
+        // The extractor reads only `canonicalName` from the rename provider.
+        rename: { canonicalName } as unknown as ScopeExtractorHooks['rename'],
+      }),
+    ).scopes.find((s) => s.kind === 'Function');
+    // Each spelling keeps the parameter before the local and the local after it.
+    for (const spelling of ['l', '`l`']) {
+      expect(fn.typeBindings.get(spelling)?.rawName).toBe('Address');
+      expect(fn.typeBindingTakeovers?.get(spelling)).toEqual([
+        expect.objectContaining({ from: { startLine: 7, startCol: 20 } }),
+      ]);
+      expect(fn.typeBindingTakeovers?.get(spelling)?.[0]?.type?.rawName).toBe('User');
+    }
+  });
+});
+
 // ─── §Pass 5: reference sites ─────────────────────────────────────────────
 
 describe('Pass 5: reference sites', () => {
@@ -739,6 +1052,26 @@ describe('Pass 5: reference sites', () => {
     expect(result.referenceSites[0]!.kind).toBe('call');
     expect(result.referenceSites[0]!.callForm).toBe('member');
     expect(result.referenceSites[0]!.explicitReceiver).toEqual({ name: 'longUserName' });
+  });
+
+  it('preserves nested element constants and rejects malformed evidence', () => {
+    const details = (elementConstants: unknown) => {
+      const types = '@reference.parameter-types';
+      const tag = '@reference.argument-details';
+      const call = refMatch('call.free', 'make', 3, 0, 3, 12, {
+        [types]: cap(types, 3, 0, 3, 12, '["pair"]'),
+        [tag]: cap(tag, 3, 0, 3, 12, JSON.stringify([{ elementConstants }])),
+      });
+      return extract([scopeMatch('module', 1, 0, 5, 0), call], 'a.ts', mockProvider())
+        .referenceSites[0]?.argumentDetails;
+    };
+    const elementConstants = [['-1', null], '0'];
+    expect(details(elementConstants)).toEqual([{ elementConstants }]);
+    for (const malformed of [null, [], [true], [1], ['1.2'], ['0', ['x']], [['1', {}]]])
+      expect(details(malformed)).toBeUndefined();
+    let deep: unknown = '1';
+    for (let depth = 0; depth < 100; depth++) deep = [deep];
+    expect(details(deep)).toBeUndefined();
   });
 
   it('parses arity from @reference.arity when present', () => {
