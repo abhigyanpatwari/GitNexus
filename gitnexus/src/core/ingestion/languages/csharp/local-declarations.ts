@@ -5,7 +5,9 @@ import {
   walkNamedTree,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
+import { conditionalAccessResult, isConditionalAccess } from '../../utils/conditional-access.js';
 import { canonicalName } from './identifiers.js';
+import { conditionalMembers } from './indexer-bases.js';
 import { dynamicWriteBinding } from './dynamic-write.js';
 import type { beginExtensionFacts } from './extension-facts.js';
 
@@ -63,7 +65,7 @@ const INTEGRAL_TYPES = new Set([
   'nint',
   'nuint',
 ]);
-const TUPLES = new Set(['tuple_pattern', 'tuple_expression']);
+const TUPLES = new Set(['parenthesized_variable_designation', 'tuple_expression']);
 
 function owner(node: SyntaxNode): SyntaxNode | null {
   for (let parent = node.parent; parent; parent = parent.parent) {
@@ -107,6 +109,8 @@ function lexicalScope(node: SyntaxNode, names: string[], anchor = node): Capture
 class LocalDeclarations {
   readonly qualifiedReceivers = new Map<number, SyntaxNode>();
   readonly projectedForeach = new Set<number>();
+  /** Indexers under `#if`: another branch may declare one with a different type. */
+  readonly conditionalIndexers = new Set<number>();
   private readonly implicitArrayElements = new Map<number, SyntaxNode | null>();
   private readonly tupleMembers = new Map<number, Map<string, SyntaxNode>>();
   private readonly outputs = new Map<number, { call: SyntaxNode; route: string }>();
@@ -399,6 +403,12 @@ interface TupleSlot {
   type: SyntaxNode | null;
 }
 
+/** The names of `var (a, b)`, which a deconstruction assigns to. */
+function deconstruction(target: SyntaxNode | null): SyntaxNode | undefined {
+  if (target?.type !== 'declaration_expression') return undefined;
+  return children(target, 'parenthesized_variable_designation')[0];
+}
+
 function* tupleSlots(
   pattern: SyntaxNode,
   rhs: SyntaxNode,
@@ -449,7 +459,8 @@ function tupleBindings(
     const name = node.type === 'declaration_expression' ? node.childForFieldName('name') : node;
     if (name?.type !== 'identifier' || name.text === '_') continue;
     // A plain identifier in an assignment tuple is an existing variable.
-    if (node.type === 'identifier' && node.parent?.type !== 'tuple_pattern') continue;
+    if (node.type === 'identifier' && node.parent?.type !== 'parenthesized_variable_designation')
+      continue;
     const type =
       explicit && explicit.type !== 'implicit_type'
         ? explicit
@@ -471,6 +482,23 @@ const INFERRED_INITIALIZERS = new Set([
   'ref_expression',
 ]);
 
+/** `var u = a?.B.GetUser()`: the query reads the callee of a plain call only. */
+function conditionalCallAlias(name: SyntaxNode, initializer: SyntaxNode): CaptureMatch[] {
+  const value = initializer.type === 'await_expression' ? initializer.lastNamedChild : initializer;
+  if (!value || !isConditionalAccess(value)) return [];
+  const callee = conditionalAccessResult(value).childForFieldName('function');
+  const member =
+    callee?.type === 'member_access_expression' ? callee.childForFieldName('name') : null;
+  if (member?.type !== 'identifier') return [];
+  return [
+    {
+      '@type-binding.alias': syntheticCapture('@type-binding.alias', initializer, ''),
+      '@type-binding.name': nodeToCapture('@type-binding.name', name),
+      '@type-binding.type': nodeToCapture('@type-binding.type', member),
+    },
+  ];
+}
+
 function inferredLocal(
   node: SyntaxNode,
   extent: SyntaxNode,
@@ -479,8 +507,9 @@ function inferredLocal(
 ): CaptureMatch[] {
   const name = node.childForFieldName('name');
   const type = declaredType(node);
-  const rhs = node.lastNamedChild;
-  if (!name || !rhs) return [];
+  const initializer = node.lastNamedChild;
+  if (!name || !initializer) return [];
+  const rhs = conditionalAccessResult(initializer);
   if (type?.type === 'nullable_type') return [designation(name, node, extent, type)];
   const base = type?.type === 'ref_type' ? type.childForFieldName('type') : type;
   if (base?.type !== 'implicit_type')
@@ -491,13 +520,15 @@ function inferredLocal(
     const concrete = inferred?.type === 'implicit_type' ? null : inferred;
     return [designation(name, node, extent, concrete)];
   }
-  if (rhs.type !== 'invocation_expression') return [];
+  const alias = conditionalCallAlias(name, initializer);
+  if (rhs.type !== 'invocation_expression') return alias;
   const args = rhs.childForFieldName('arguments');
   const actual = args && children(args, 'argument');
   const argument = actual?.length === 1 ? contents(actual[0] ?? null) : null;
   const constructed = constructedArgument(argument, filePath);
-  if (!constructed) return [];
+  if (!constructed) return alias;
   return [
+    ...alias,
     designation(name, rhs, extent, null),
     facts.project(name, rhs, JSON.stringify(constructed)),
   ];
@@ -524,14 +555,13 @@ function bindingsFor(node: SyntaxNode, facts: LocalDeclarations, filePath: strin
   if (node.type === 'declaration_expression') return outBinding(node, extent, facts, filePath);
   if (node.type === 'variable_declarator') {
     if (extent.type === 'for_statement') return headerBinding(node, extent, facts);
-    const tuple = node.firstNamedChild;
-    const rhs = node.lastNamedChild;
-    if (tuple?.type === 'tuple_pattern' && rhs) return tupleBindings(tuple, rhs, extent, facts);
     return inferredLocal(node, extent, facts, filePath);
   }
   const left = node.childForFieldName('left');
   const right = node.childForFieldName('right');
-  if (left?.type === 'tuple_expression' && right) return tupleBindings(left, right, extent, facts);
+  const pattern = left?.type === 'tuple_expression' ? left : deconstruction(left);
+  if (pattern && right)
+    return tupleBindings(pattern, conditionalAccessResult(right), extent, facts);
   return dynamicWriteBinding(node, facts.lookup, facts.qualifiedReceivers);
 }
 
@@ -608,8 +638,11 @@ export function synthesizeCsharpLocalDeclarations(root: SyntaxNode, filePath: st
       const name = node.childForFieldName('name');
       if (name) declarations.record(name, node);
     }
-    if (node.type === 'identifier' && node.parent?.type === 'tuple_pattern')
+    if (node.type === 'identifier' && node.parent?.type === 'parenthesized_variable_designation')
       declarations.record(node, node);
+    if (node.type === 'declaration_list')
+      for (const indexer of conditionalMembers(node.namedChildren, 'indexer_declaration'))
+        declarations.conditionalIndexers.add(indexer.id);
     if (BINDING_NODES.has(node.type)) work.push(node);
   });
   const bindings = work.flatMap((node) => bindingsFor(node, declarations, filePath));

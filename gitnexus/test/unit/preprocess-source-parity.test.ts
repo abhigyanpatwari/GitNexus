@@ -44,6 +44,19 @@ const FIXTURES: Partial<Record<SupportedLanguages, { filePath: string; source: s
       '',
     ].join('\n'),
   },
+  [SupportedLanguages.CSharp]: {
+    filePath: 'Fixture.cs',
+    source: [
+      'class Outer {',
+      '#if NET',
+      '  public void A() { }',
+      '#else',
+      '  public void B() { }',
+      '#endif',
+      '}',
+      '',
+    ].join('\n'),
+  },
   [SupportedLanguages.ObjectiveC]: {
     filePath: 'Marker.m',
     source: [
