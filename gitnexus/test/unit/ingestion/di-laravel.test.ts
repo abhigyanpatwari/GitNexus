@@ -499,6 +499,9 @@ describe('Laravel constructor matches', () => {
     });
     const matches = matchLaravelConstructorInjections(graph.getNode(methodId)!);
     expect(matches.map((m) => m.targetTypeName)).toEqual(['App.Contracts.Logger']);
+    expect(matches.map((m) => m.reason)).toEqual([
+      'Laravel DI: constructor autowire App.Contracts.Logger',
+    ]);
   });
 
   it('records __proto__ binding alias as an own enumerable property without prototype pollution', () => {

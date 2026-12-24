@@ -26,9 +26,12 @@ export function matchLaravelConstructorInjections(node: GraphNode): readonly DiI
       .filter((name): name is string => typeof name === 'string')
       .map((name) => asciiLowerCase(name)),
   );
-  return matchSymfonyConstructorInjections(node).filter((match) =>
-    allowed.has(asciiLowerCase(match.targetTypeName)),
-  );
+  return matchSymfonyConstructorInjections(node)
+    .filter((match) => allowed.has(asciiLowerCase(match.targetTypeName)))
+    .map((match) => ({
+      ...match,
+      reason: `Laravel DI: constructor autowire ${match.targetTypeName}`,
+    }));
 }
 
 export function defaultLaravelProvider(node: GraphNode, base: DiProviderMatch): DiProviderMatch {
