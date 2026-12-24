@@ -1,0 +1,609 @@
+/**
+ * Static Laravel container registrations from service-provider `register()` bodies.
+ */
+import type { ParsedImport } from 'gitnexus-shared';
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { phpNamespaceOf } from './captures.js';
+import { splitNamespaceUseDeclaration } from './import-decomposer.js';
+import { interpretPhpImport } from './interpret.js';
+import { asciiLowerCase, type PhpNameContext } from './qualified-function.js';
+import { normalizeQualifiedName } from '../../utils/qualified-name.js';
+import { normalizeSymfonyInjectionType } from './symfony.js';
+
+type ScopedPhpImports = ReadonlyMap<number, readonly ParsedImport[]>;
+
+function owningNamespaceId(node: SyntaxNode): number {
+  let root = node;
+  if (root.type === 'namespace_definition') return root.id;
+  while (root.parent && root.parent.type !== 'program') {
+    root = root.parent;
+    if (root.type === 'namespace_definition') return root.id;
+  }
+  for (let prev = root.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
+    if (prev.type === 'namespace_definition') return prev.id;
+  }
+  return -1;
+}
+
+function scopedImportsFromTree(tree: { rootNode: SyntaxNode }): ScopedPhpImports {
+  const byScope = new Map<number, ParsedImport[]>();
+  for (const decl of tree.rootNode.descendantsOfType(['namespace_use_declaration'])) {
+    const scopeId = owningNamespaceId(decl);
+    let list = byScope.get(scopeId);
+    if (!list) {
+      list = [];
+      byScope.set(scopeId, list);
+    }
+    for (const match of splitNamespaceUseDeclaration(decl)) {
+      const parsed = interpretPhpImport(match);
+      if (parsed) list.push(parsed);
+    }
+  }
+  return byScope;
+}
+
+function importsForNode(
+  node: SyntaxNode,
+  scopedImports: ScopedPhpImports,
+): readonly ParsedImport[] {
+  return scopedImports.get(owningNamespaceId(node)) ?? [];
+}
+
+export type LaravelContainerMethod = 'bind' | 'singleton' | 'instance';
+
+export interface LaravelStaticBinding {
+  readonly abstractFqn: string;
+  readonly implementationFqn: string;
+  readonly method: LaravelContainerMethod;
+  readonly filePath: string;
+}
+
+const CONTAINER_METHODS = new Set<LaravelContainerMethod>(['bind', 'singleton', 'instance']);
+
+export const ILLUMINATE_SUPPORT_SERVICE_PROVIDER_FQN = 'Illuminate.Support.ServiceProvider';
+
+function extendsBaseFqn(decl: SyntaxNode, scopedImports: ScopedPhpImports): string | null {
+  const baseClause = decl.namedChildren.find((child) => child.type === 'base_clause');
+  if (!baseClause) return null;
+  const nameNode = baseClause.firstNamedChild;
+  if (nameNode?.type !== 'name' && nameNode?.type !== 'qualified_name') return null;
+  return resolveType(nameNode.text, nameContextAt(decl, scopedImports));
+}
+
+function findClassDeclaration(
+  tree: { rootNode: SyntaxNode },
+  classFqn: string,
+  scopedImports: ScopedPhpImports,
+): SyntaxNode | null {
+  const target = asciiLowerCase(normalizeQualifiedName(classFqn.replace(/^\\+/, '')));
+  for (const decl of tree.rootNode.descendantsOfType(['class_declaration'])) {
+    const fqn = classDeclarationFqn(decl, scopedImports);
+    if (fqn !== null && asciiLowerCase(fqn) === target) return decl;
+  }
+  return null;
+}
+
+function directRegisterMethods(decl: SyntaxNode): SyntaxNode[] {
+  const classBody = decl.childForFieldName('body');
+  if (!classBody) return [];
+  const methods: SyntaxNode[] = [];
+  for (const method of classBody.namedChildren) {
+    if (method.type !== 'method_declaration') continue;
+    const name = method.childForFieldName('name')?.text ?? '';
+    if (asciiLowerCase(name) === 'register') methods.push(method);
+  }
+  return methods;
+}
+
+/** Whether `classFqn` in `source` declares its own direct `register()` method. */
+export function classHasDirectRegisterMethod(
+  source: string,
+  classFqn: string,
+  parse: (source: string) => { rootNode: SyntaxNode },
+): boolean {
+  const tree = parse(source);
+  const scopedImports = scopedImportsFromTree(tree);
+  const decl = findClassDeclaration(tree, classFqn, scopedImports);
+  return decl !== null && directRegisterMethods(decl).length > 0;
+}
+
+/** Lexical `extends` FQN for one class in `source` (imports only; no vendor file). */
+export function providerDirectBaseFqn(
+  source: string,
+  providerFqn: string,
+  parse: (source: string) => { rootNode: SyntaxNode },
+): string | null {
+  const tree = parse(source);
+  const scopedImports = scopedImportsFromTree(tree);
+  const decl = findClassDeclaration(tree, providerFqn, scopedImports);
+  return decl ? extendsBaseFqn(decl, scopedImports) : null;
+}
+
+/** Lexical `extends` target for one registered provider class (imports only; no vendor file). */
+export function providerExtendsIlluminateSupportServiceProvider(
+  source: string,
+  providerFqn: string,
+  parse: (source: string) => { rootNode: SyntaxNode },
+): boolean {
+  const base = providerDirectBaseFqn(source, providerFqn, parse);
+  return (
+    base !== null &&
+    asciiLowerCase(base) === asciiLowerCase(ILLUMINATE_SUPPORT_SERVICE_PROVIDER_FQN)
+  );
+}
+
+function abstractBindingKeyFromFqn(fqn: string): string {
+  return asciiLowerCase(fqn);
+}
+
+function withoutCompetingAbstracts(
+  bindings: LaravelStaticBinding[],
+  uncertainAbstracts: ReadonlySet<string> = new Set(),
+): LaravelStaticBinding[] {
+  const byAbstract = new Map<string, LaravelStaticBinding[]>();
+  for (const binding of bindings) {
+    const key = abstractBindingKeyFromFqn(binding.abstractFqn);
+    const list = byAbstract.get(key) ?? [];
+    list.push(binding);
+    byAbstract.set(key, list);
+  }
+  return bindings.filter((binding) => {
+    const key = abstractBindingKeyFromFqn(binding.abstractFqn);
+    if (uncertainAbstracts.has(key)) return false;
+    return byAbstract.get(key)!.length === 1;
+  });
+}
+
+export interface LaravelProviderBindingExtraction {
+  readonly bindings: LaravelStaticBinding[];
+  readonly uncertainAbstracts: ReadonlySet<string>;
+}
+
+export function finalizeLaravelBindingsAcrossProviders(
+  extractions: ReadonlyArray<LaravelProviderBindingExtraction>,
+): LaravelStaticBinding[] {
+  const uncertainAbstracts = new Set<string>();
+  const bindings: LaravelStaticBinding[] = [];
+  for (const extraction of extractions) {
+    bindings.push(...extraction.bindings);
+    for (const key of extraction.uncertainAbstracts) uncertainAbstracts.add(key);
+  }
+  return withoutCompetingAbstracts(bindings, uncertainAbstracts);
+}
+
+function classConstantReferenceText(node: SyntaxNode): string | null {
+  const [receiver, constant] = node.namedChildren.filter((child) => child.type !== 'comment');
+  if (constant?.text.toLowerCase() !== 'class') return null;
+  return receiver?.type === 'name' || receiver?.type === 'qualified_name' ? receiver.text : null;
+}
+
+function classFromCreation(node: SyntaxNode): string | null {
+  if (node.type !== 'object_creation_expression') return null;
+  const classNode = node.namedChildren.find(
+    (child) => child.type === 'name' || child.type === 'qualified_name',
+  );
+  return classNode?.text ?? null;
+}
+
+function resolveType(raw: string, context: PhpNameContext): string | null {
+  if (raw.startsWith('\\')) {
+    return normalizeSymfonyInjectionType(raw, { namespace: '', imports: [] });
+  }
+  return normalizeSymfonyInjectionType(raw, context);
+}
+
+function nameContextAt(node: SyntaxNode, scopedImports: ScopedPhpImports): PhpNameContext {
+  return { namespace: phpNamespaceOf(node), imports: importsForNode(node, scopedImports) };
+}
+
+function classDeclarationFqn(decl: SyntaxNode, scopedImports: ScopedPhpImports): string | null {
+  const nameNode = decl.childForFieldName('name');
+  if (!nameNode) return null;
+  return resolveType(nameNode.text, nameContextAt(decl, scopedImports));
+}
+
+const CONDITIONAL_ANCESTORS = new Set([
+  'if_statement',
+  'else_if_clause',
+  'else_clause',
+  'switch_statement',
+  'case_statement',
+  'default_statement',
+  'match_expression',
+  'match_conditional_expression',
+  'match_default_expression',
+  'for_statement',
+  'foreach_statement',
+  'while_statement',
+  'do_statement',
+  'try_statement',
+  'catch_clause',
+  'finally_clause',
+  'conditional_expression',
+]);
+
+const SHORT_CIRCUIT_OPERATORS = new Set(['&&', '||', 'and', 'or', '??']);
+
+const NESTED_SCOPE_BOUNDARIES = new Set([
+  'anonymous_function',
+  'anonymous_function_creation_expression',
+  'arrow_function',
+  'function_definition',
+  'method_declaration',
+  'anonymous_class',
+  'class_declaration',
+  'trait_declaration',
+  'interface_declaration',
+  'enum_declaration',
+]);
+
+function isInRegisterMethod(call: SyntaxNode): boolean {
+  let current: SyntaxNode | null = call.parent;
+  while (current !== null) {
+    if (current.type === 'method_declaration') {
+      return current.childForFieldName('name')?.text.toLowerCase() === 'register';
+    }
+    if (NESTED_SCOPE_BOUNDARIES.has(current.type)) return false;
+    current = current.parent;
+  }
+  return false;
+}
+
+function isUnderConditional(call: SyntaxNode): boolean {
+  let child: SyntaxNode = call;
+  let current: SyntaxNode | null = call.parent;
+  while (current !== null) {
+    if (CONDITIONAL_ANCESTORS.has(current.type)) return true;
+    if (
+      current.type === 'binary_expression' ||
+      current.type === 'augmented_assignment_expression'
+    ) {
+      const op = current.childForFieldName('operator')?.text.toLowerCase();
+      const right = current.childForFieldName('right');
+      const shortCircuits =
+        current.type === 'binary_expression'
+          ? op !== undefined && SHORT_CIRCUIT_OPERATORS.has(op)
+          : op === '??=';
+      if (shortCircuits && right && child.id === right.id) {
+        return true;
+      }
+    }
+    if (NESTED_SCOPE_BOUNDARIES.has(current.type)) return false;
+    child = current;
+    current = current.parent;
+  }
+  return false;
+}
+
+function isDirectRegisterStatement(call: SyntaxNode): boolean {
+  return isInRegisterMethod(call) && !isUnderConditional(call);
+}
+
+function isThisVariable(node: SyntaxNode | null | undefined): boolean {
+  return node?.type === 'variable_name' && node.text === '$this';
+}
+
+/** `$this->app` member access used as the container receiver. */
+function isThisApp(node: SyntaxNode | null | undefined): boolean {
+  if (node?.type !== 'member_access_expression') return false;
+  return (
+    isThisVariable(node.childForFieldName('object')) &&
+    node.childForFieldName('name')?.text === 'app'
+  );
+}
+
+function containerCall(
+  method: string,
+  receiver: SyntaxNode | null | undefined,
+): LaravelContainerMethod | null {
+  const normalized = asciiLowerCase(method) as LaravelContainerMethod;
+  if (!CONTAINER_METHODS.has(normalized)) return null;
+  if (isThisVariable(receiver) || isThisApp(receiver)) return normalized;
+  return null;
+}
+
+interface ContainerCallArgs {
+  readonly abstractNode: SyntaxNode | null;
+  readonly concreteNode: SyntaxNode | null;
+  readonly invalid: boolean;
+}
+
+function containerCallArguments(
+  args: SyntaxNode | null | undefined,
+  kind: LaravelContainerMethod,
+): ContainerCallArgs {
+  if (!args) return { abstractNode: null, concreteNode: null, invalid: false };
+  const secondParamName = kind === 'instance' ? 'instance' : 'concrete';
+  const seenNames = new Set<string>();
+  let positionalIndex = 0;
+  let seenNamed = false;
+  let abstractNode: SyntaxNode | null = null;
+  let concreteNode: SyntaxNode | null = null;
+  let invalid = false;
+
+  for (const child of args.namedChildren) {
+    if (child.type === 'comment') continue;
+    if (child.type === 'variadic_placeholder') {
+      return { abstractNode: null, concreteNode: null, invalid: true };
+    }
+    if (child.type !== 'argument') continue;
+
+    const nameNode = child.childForFieldName('name');
+    const value = child.namedChildren.find((n) => n.type !== 'comment' && n.id !== nameNode?.id);
+    if (!value || value.type === 'variadic_unpacking') {
+      invalid = true;
+      continue;
+    }
+
+    if (nameNode) {
+      seenNamed = true;
+      const paramName = nameNode.text;
+      if (seenNames.has(paramName)) {
+        if (paramName === 'abstract') abstractNode = null;
+        invalid = true;
+        continue;
+      }
+      seenNames.add(paramName);
+      if (paramName === 'abstract') {
+        abstractNode = value;
+      } else if (paramName === secondParamName) {
+        concreteNode = value;
+      } else {
+        invalid = true;
+      }
+    } else {
+      if (seenNamed) {
+        invalid = true;
+        continue;
+      }
+      if (positionalIndex === 0) {
+        abstractNode = value;
+        seenNames.add('abstract');
+      } else if (positionalIndex === 1) {
+        concreteNode = value;
+        seenNames.add(secondParamName);
+      }
+      positionalIndex++;
+    }
+  }
+
+  return { abstractNode, concreteNode: invalid ? null : concreteNode, invalid };
+}
+
+function abstractFqnFromNode(
+  abstractNode: SyntaxNode | null,
+  context: PhpNameContext,
+): string | null {
+  if (!abstractNode || abstractNode.type !== 'class_constant_access_expression') return null;
+  const abstractRaw = classConstantReferenceText(abstractNode);
+  if (abstractRaw === null) return null;
+  return resolveType(abstractRaw, context);
+}
+
+function concreteImplementationRaw(
+  concreteNode: SyntaxNode,
+  kind: LaravelContainerMethod,
+): string | null {
+  if (kind === 'instance') return classFromCreation(concreteNode);
+  if (concreteNode.type === 'class_constant_access_expression') {
+    return classConstantReferenceText(concreteNode);
+  }
+  return null;
+}
+
+function isOpaqueConcrete(concreteNode: SyntaxNode, kind: LaravelContainerMethod): boolean {
+  return concreteImplementationRaw(concreteNode, kind) === null;
+}
+
+function bindingFromCall(
+  call: SyntaxNode,
+  context: PhpNameContext,
+  filePath: string,
+): LaravelStaticBinding | null {
+  const nameNode = call.childForFieldName('name');
+  const method = nameNode?.text;
+  if (!method) return null;
+  const receiver = call.childForFieldName('object');
+  const kind = containerCall(method, receiver);
+  if (kind === null) return null;
+
+  const parsedArgs = containerCallArguments(call.childForFieldName('arguments'), kind);
+  if (parsedArgs.invalid) return null;
+  const abstractFqn = abstractFqnFromNode(parsedArgs.abstractNode, context);
+  if (abstractFqn === null) return null;
+
+  const concreteNode = parsedArgs.concreteNode;
+  if (!concreteNode) return null;
+
+  const implementationRaw = concreteImplementationRaw(concreteNode, kind);
+  if (implementationRaw === null) return null;
+  const implementationFqn = resolveType(implementationRaw, context);
+  if (implementationFqn === null) return null;
+
+  return { abstractFqn, implementationFqn, method: kind, filePath };
+}
+
+function collectRegisterBindings(
+  body: SyntaxNode,
+  filePath: string,
+  scopedImports: ScopedPhpImports,
+): LaravelProviderBindingExtraction {
+  const bindings: LaravelStaticBinding[] = [];
+  const uncertainAbstracts = new Set<string>();
+  const stack: SyntaxNode[] = [body];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (NESTED_SCOPE_BOUNDARIES.has(node.type)) continue;
+    if (node.type === 'member_call_expression' && isInRegisterMethod(node)) {
+      const context = nameContextAt(node, scopedImports);
+      const nameNode = node.childForFieldName('name');
+      const method = nameNode?.text;
+      const receiver = node.childForFieldName('object');
+      const kind = method ? containerCall(method, receiver) : null;
+      const parsedArgs =
+        kind !== null
+          ? containerCallArguments(node.childForFieldName('arguments'), kind)
+          : undefined;
+      const abstractFqn = parsedArgs ? abstractFqnFromNode(parsedArgs.abstractNode, context) : null;
+      if (abstractFqn !== null && parsedArgs !== undefined) {
+        const abstractKey = abstractBindingKeyFromFqn(abstractFqn);
+        const concreteNode = parsedArgs.concreteNode;
+        const opaque =
+          kind !== null &&
+          (parsedArgs.invalid ||
+            concreteNode === null ||
+            isOpaqueConcrete(concreteNode, kind) ||
+            isUnderConditional(node));
+        const binding =
+          !opaque && isDirectRegisterStatement(node)
+            ? bindingFromCall(node, context, filePath)
+            : null;
+        if (opaque || binding === null) uncertainAbstracts.add(abstractKey);
+        else bindings.push(binding);
+      }
+    }
+    for (const child of node.namedChildren) stack.push(child);
+  }
+  return {
+    bindings: withoutCompetingAbstracts(bindings, uncertainAbstracts),
+    uncertainAbstracts,
+  };
+}
+
+/** Extract `Foo::class` provider entries from a PHP array literal. */
+export function extractClassConstantFqns(arrayNode: SyntaxNode, context: PhpNameContext): string[] {
+  const fqns: string[] = [];
+  const stack: SyntaxNode[] = [arrayNode];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === 'class_constant_access_expression') {
+      const raw = classConstantReferenceText(node);
+      if (raw !== null) {
+        const resolved = resolveType(raw, {
+          namespace: phpNamespaceOf(node),
+          imports: context.imports,
+        });
+        if (resolved !== null) fqns.push(resolved);
+      }
+      continue;
+    }
+    for (const child of node.namedChildren) stack.push(child);
+  }
+  return fqns;
+}
+
+function arrayKeyText(keyNode: SyntaxNode): string | null {
+  if (keyNode.type !== 'string' && keyNode.type !== 'encapsed_string') return null;
+  return keyNode.text.replace(/['"]/g, '');
+}
+
+function providersArrayFromConfigApp(tree: { rootNode: SyntaxNode }): SyntaxNode | null {
+  for (const ret of tree.rootNode.descendantsOfType(['return_statement'])) {
+    const value = ret.namedChildren.find((child) => child.type !== 'comment');
+    if (value?.type !== 'array_creation_expression') continue;
+    for (const elem of value.namedChildren) {
+      if (elem.type !== 'array_element_initializer') continue;
+      const parts = elem.namedChildren.filter((child) => child.type !== 'comment');
+      if (parts.length !== 2) continue;
+      const keyText = arrayKeyText(parts[0]!);
+      if (keyText !== 'providers') continue;
+      if (parts[1]!.type === 'array_creation_expression') return parts[1]!;
+    }
+    break;
+  }
+  return null;
+}
+
+export function parseRegisteredProvidersFromTree(
+  tree: { rootNode: SyntaxNode },
+  filePath: string,
+): string[] {
+  const rel = filePath.replaceAll('\\', '/');
+  const scopedImports = scopedImportsFromTree(tree);
+
+  if (rel.endsWith('config/app.php')) {
+    const providers = providersArrayFromConfigApp(tree);
+    return providers === null
+      ? []
+      : extractClassConstantFqns(providers, nameContextAt(providers, scopedImports));
+  }
+
+  if (rel.endsWith('bootstrap/providers.php')) {
+    for (const node of tree.rootNode.descendantsOfType(['return_statement'])) {
+      const value = node.namedChildren.find((child) => child.type !== 'comment');
+      if (value?.type === 'array_creation_expression') {
+        return extractClassConstantFqns(value, nameContextAt(value, scopedImports));
+      }
+    }
+  }
+
+  return [];
+}
+
+function collectClassRegisterBindings(
+  decl: SyntaxNode,
+  filePath: string,
+  scopedImports: ScopedPhpImports,
+  bindings: LaravelStaticBinding[],
+  uncertainAbstracts: Set<string>,
+): void {
+  for (const method of directRegisterMethods(decl)) {
+    const body = method.childForFieldName('body');
+    if (!body) continue;
+    const collected = collectRegisterBindings(body, filePath, scopedImports);
+    bindings.push(...collected.bindings);
+    for (const key of collected.uncertainAbstracts) uncertainAbstracts.add(key);
+  }
+}
+
+export function extractLaravelBindingsFromRegisteredProvider(
+  source: string,
+  filePath: string,
+  providerFqn: string,
+  parse: (source: string) => { rootNode: SyntaxNode },
+  options?: { readonly verifiedServiceProvider?: boolean },
+): LaravelProviderBindingExtraction {
+  const empty: LaravelProviderBindingExtraction = { bindings: [], uncertainAbstracts: new Set() };
+  if (
+    options?.verifiedServiceProvider !== true &&
+    !providerExtendsIlluminateSupportServiceProvider(source, providerFqn, parse)
+  ) {
+    return empty;
+  }
+  const tree = parse(source);
+  const scopedImports = scopedImportsFromTree(tree);
+  const target = asciiLowerCase(normalizeQualifiedName(providerFqn.replace(/^\\+/, '')));
+  const bindings: LaravelStaticBinding[] = [];
+  const uncertainAbstracts = new Set<string>();
+  for (const decl of tree.rootNode.descendantsOfType(['class_declaration'])) {
+    const fqn = classDeclarationFqn(decl, scopedImports);
+    if (fqn === null || asciiLowerCase(fqn) !== target) continue;
+    collectClassRegisterBindings(decl, filePath, scopedImports, bindings, uncertainAbstracts);
+  }
+  return {
+    bindings: withoutCompetingAbstracts(bindings, uncertainAbstracts),
+    uncertainAbstracts,
+  };
+}
+
+export function extractLaravelBindingsFromSource(
+  source: string,
+  filePath: string,
+  parse: (source: string) => { rootNode: SyntaxNode },
+  providerFqn?: string,
+): LaravelProviderBindingExtraction {
+  if (providerFqn !== undefined) {
+    return extractLaravelBindingsFromRegisteredProvider(source, filePath, providerFqn, parse);
+  }
+  const tree = parse(source);
+  const scopedImports = scopedImportsFromTree(tree);
+  const bindings: LaravelStaticBinding[] = [];
+  const uncertainAbstracts = new Set<string>();
+  for (const decl of tree.rootNode.descendantsOfType(['class_declaration'])) {
+    collectClassRegisterBindings(decl, filePath, scopedImports, bindings, uncertainAbstracts);
+  }
+  return {
+    bindings: withoutCompetingAbstracts(bindings, uncertainAbstracts),
+    uncertainAbstracts,
+  };
+}
