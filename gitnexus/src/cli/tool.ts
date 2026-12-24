@@ -189,17 +189,6 @@ function compactFileLimit(raw?: string): number | undefined {
   }
 }
 
-async function selectQueryRoot(backend: LocalBackend, repo?: string, branch?: string) {
-  try {
-    const selected = await backend.selectToolRepository(repo, branch, { allowCwdDefault: true });
-    return selected.repoPath;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    output({ error: message.trim() || 'query failed' });
-    return undefined;
-  }
-}
-
 export async function queryCommand(
   queryText: string | undefined,
   options?: {
@@ -232,25 +221,35 @@ export async function queryCommand(
 
   const backend = await getBackend();
   try {
-    // Bind the displayed paths and the query to the same checkout, including
-    // when cwd selects one of several registered repositories.
-    const root = compact ? await selectQueryRoot(backend, options.repo, options.branch) : undefined;
-    if (compact && !root) return;
-    const result = await callToolOrError(backend, 'query', {
+    const params = {
       // #2175: canonical param is search_query; the backend still accepts legacy "query".
       search_query: resolvedQuery,
       task_context: options?.context,
       goal: options?.goal,
-      limit: compact ? undefined : parseLimit(options?.limit),
-      include_content: options?.content ?? false,
-      repo: root ?? options?.repo,
-      branch: options?.branch,
-    });
-    if (root && !result.error) {
-      output(result, (data) => formatCompactQuery(data, root, fileLimit));
+    };
+    if (compact) {
+      const selected = await backend.selectToolRepository(options.repo, options.branch, {
+        allowCwdDefault: true,
+      });
+      const result = await backend.queryCompact(selected, params, fileLimit);
+      output(
+        result,
+        result.error ? undefined : (data) => formatCompactQuery(data, selected.repoPath, fileLimit),
+      );
     } else {
-      output(result);
+      output(
+        await callToolOrError(backend, 'query', {
+          ...params,
+          limit: parseLimit(options?.limit),
+          include_content: options?.content ?? false,
+          repo: options?.repo,
+          branch: options?.branch,
+        }),
+      );
     }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    output({ error: message.trim() || 'query failed' });
   } finally {
     // A local embedding query may start the sidecar. Direct CLI commands are
     // one-shot, so leaving the backend connected keeps that child (and Node's

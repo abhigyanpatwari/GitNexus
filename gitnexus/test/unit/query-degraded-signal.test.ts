@@ -69,11 +69,12 @@ function makeBackend(ftsUsed = true, nonBenignErrors?: string[]) {
     startLine: 1,
     endLine: 2,
   };
-  (backend as any).bm25Search = vi
+  const bm25 = vi
     .fn()
     .mockResolvedValue({ results: [sym], ftsUsed, ...(nonBenignErrors && { nonBenignErrors }) });
+  (backend as any).bm25Search = bm25;
   (backend as any).semanticSearch = vi.fn().mockResolvedValue([]);
-  return { backend, repoHandle };
+  return { backend, repoHandle, bm25 };
 }
 
 const runQuery = (b: any, params: any = { query: 'x' }) =>
@@ -140,6 +141,35 @@ describe('query: degraded-enrichment signal', () => {
     expect(result.partial).toBeUndefined();
     expect(result.warning).toBeUndefined(); // ftsUsed=true and no real failure
     expect(result.definitions.map((d: any) => d.id)).toContain('func:x');
+  });
+
+  it('keeps direct compact hits when the optional graph probe fails', async () => {
+    const b = makeBackend();
+    const results = ['fast', 'slow', 'base'].map((name) => ({
+      nodeId: `Class:${name}.py:${name}`,
+      name,
+      type: 'Class',
+      filePath: `${name}.py`,
+      startLine: 0,
+    }));
+    b.bm25.mockResolvedValue({ results, ftsUsed: true });
+    executeParameterizedMock.mockImplementation(async (_repo: string, query: string) => {
+      if (query.includes("type: 'EXTENDS'")) throw new Error('Graph probe failed');
+      return [];
+    });
+
+    const direct = await runQuery(b);
+    expect(executeParameterizedMock.mock.calls.some(([, query]) => query.includes('EXTENDS'))).toBe(
+      false,
+    );
+
+    const compact = await b.backend.queryCompact(b.repoHandle, { search_query: 'x' }, 5);
+    expect(executeParameterizedMock.mock.calls.some(([, query]) => query.includes('EXTENDS'))).toBe(
+      true,
+    );
+    expect(compact.definitions).toEqual(direct.definitions);
+    expect(compact.compact_files).toBeUndefined();
+    expect(compact.partial).toBeUndefined();
   });
 
   it('composes the FTS-missing warning with the enrichment-degraded message', async () => {

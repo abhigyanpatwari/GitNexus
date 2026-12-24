@@ -1,20 +1,7 @@
 import path from 'node:path';
+import type { CompactQueryPreview } from '../mcp/local/compact-query-ranking.js';
 import { formatPathForTerminal } from './format-path.js';
 import { t } from './i18n/index.js';
-
-interface QueryHit {
-  filePath?: string;
-  name?: string;
-  startLine?: number;
-}
-
-interface QueryPreview {
-  process_symbols?: QueryHit[];
-  definitions?: QueryHit[];
-  warning?: string;
-  partial?: boolean;
-  staleness?: { status: string; hint?: string };
-}
 
 function singleLine(value: string): string {
   return formatPathForTerminal(value).replace(/[\u2028\u2029]/g, (ch) =>
@@ -22,14 +9,23 @@ function singleLine(value: string): string {
   );
 }
 
-/** Preserve backend order and display lines. The file limit never changes retrieval. */
-function filePointers(result: QueryPreview, root: string, limit: number, cwd: string): string[] {
+/** Preserve the selected pointer order and display lines. */
+function filePointers(
+  result: CompactQueryPreview,
+  root: string,
+  limit: number,
+  cwd: string,
+): string[] {
   const fromRoot = path.relative(root, cwd);
   const outside =
     fromRoot === '..' || fromRoot.startsWith('..' + path.sep) || path.isAbsolute(fromRoot);
   const seen = new Set<string>();
   const pointers: string[] = [];
-  for (const hit of [...(result.process_symbols ?? []), ...(result.definitions ?? [])]) {
+  const hits = result.compact_files ?? [
+    ...(result.process_symbols ?? []),
+    ...(result.definitions ?? []),
+  ];
+  for (const hit of hits) {
     if (pointers.length >= limit) break;
     if (!hit.filePath || seen.has(hit.filePath)) continue;
     seen.add(hit.filePath);
@@ -44,7 +40,7 @@ function filePointers(result: QueryPreview, root: string, limit: number, cwd: st
 }
 
 export function formatCompactQuery(
-  result: QueryPreview,
+  result: CompactQueryPreview,
   root: string,
   limit: number,
   cwd = process.cwd(),
