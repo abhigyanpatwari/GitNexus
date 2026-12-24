@@ -145,6 +145,13 @@ describe('content retention profiles', () => {
     expect(
       getFtsIndexes('symbol-no-file-content').find((index) => index.table === 'File')?.properties,
     ).toEqual(['name']);
-    expect(getFtsIndexes('name-only').every((index) => index.properties.length === 1)).toBe(true);
+    // `name` plus at most `nameTerms`, the split words of `name` (#549).
+    expect(
+      getFtsIndexes('name-only').every(
+        (index) =>
+          index.properties.includes('name') &&
+          index.properties.every((property) => property === 'name' || property === 'nameTerms'),
+      ),
+    ).toBe(true);
   });
 });

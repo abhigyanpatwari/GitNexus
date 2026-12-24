@@ -213,6 +213,28 @@ describe('pre-pipeline rebuild reasons (#3137)', () => {
     }
   }, 120_000);
 
+  it('--repair-fts on an index stamped by another schema rebuilds instead of repairing (#549)', async () => {
+    const summaries = recordSummaries();
+    const tmpRepo = await createTempDir('gitnexus-rebuild-reason-schema-');
+    try {
+      // Its tables can lack a column the current FTS indexes cover (nameTerms):
+      // repair would drop each index and fail to recreate it. No graph store
+      // exists here, so the repair path would throw before the pipeline.
+      await writeMeta(tmpRepo.dbPath, {
+        lastCommit: '',
+        indexedAt: new Date(0).toISOString(),
+        schemaFingerprint: 'a0b1c2d3e4f5',
+      });
+
+      await runToPipeline(tmpRepo.dbPath, { repairFts: true });
+
+      expect(summaries[0].keys).toContain('schema-fingerprint');
+      expect(captured.options).toHaveLength(1);
+    } finally {
+      await tmpRepo.cleanup();
+    }
+  }, 120_000);
+
   it('--drop-embeddings over a stored embedding checkpoint contributes the drop-embeddings reason', async () => {
     const summaries = recordSummaries();
     const tmpRepo = await createTempDir('gitnexus-rebuild-reason-drop-embeddings-');

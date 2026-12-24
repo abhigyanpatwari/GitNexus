@@ -844,6 +844,77 @@ describe('runFullAnalysis FTS repair and verification failure paths', () => {
     }
   });
 
+  it.each([
+    [
+      'rebuilds instead of repairing a non-git store that predates nameTerms (#549)',
+      'Prepare failed: Binder exception: Cannot find property nameTerms for n.',
+      'rebuild pipeline reached',
+    ],
+    [
+      'stops before dropping any index when the tables cannot be checked (#549)',
+      'Runtime exception: catalog read failed',
+      /could not be checked[\s\S]*no index was dropped/,
+    ],
+  ])('%s', async (_title, functionTableError, rejection) => {
+    // A non-git repo records no schema fingerprint, so only the tables show
+    // that the store predates `nameTerms`. Repairing it would drop each index
+    // and then fail to recreate it.
+    const createSearchFTSIndexes = vi.fn(async () => []);
+    const runPipelineFromRepo = vi.fn(async () => {
+      throw new Error('rebuild pipeline reached');
+    });
+    vi.doMock('../../src/core/ingestion/pipeline.js', () => ({ runPipelineFromRepo }));
+    vi.doMock('../../src/core/lbug/lbug-adapter.js', () => ({
+      initLbug: vi.fn(async () => undefined),
+      loadGraphToLbug: vi.fn(async () => undefined),
+      getLbugStats: vi.fn(async () => ({})),
+      executeQuery: vi.fn(async (cypher: string) => {
+        if (cypher.startsWith('MATCH (n:`Function`)')) throw new Error(functionTableError);
+        return [];
+      }),
+      executeWithReusedStatement: vi.fn(async () => []),
+      closeLbug: vi.fn(async () => undefined),
+      wipeLbugDbFiles: vi.fn(async () => undefined),
+      tryFlushWAL: vi.fn(async () => true),
+      loadCachedEmbeddings: vi.fn(async () => ({ embeddingNodeIds: new Set(), embeddings: [] })),
+      deleteNodesForFile: vi.fn(async () => undefined),
+      deleteNodesForFiles: vi.fn(async () => undefined),
+      deleteAllCommunitiesAndProcesses: vi.fn(async () => undefined),
+      queryImporters: vi.fn(async () => []),
+      queryImportersBatch: vi.fn(async () => []),
+      loadFTSExtension: vi.fn(async () => true),
+    }));
+    vi.doMock('../../src/core/search/fts-indexes.js', async (importActual) => ({
+      ...(await importActual<typeof import('../../src/core/search/fts-indexes.js')>()),
+      initialiseSearchFTSStemmer: vi.fn(() => 'porter'),
+      createSearchFTSIndexes,
+      verifySearchFTSIndexes: vi.fn(async () => []),
+    }));
+
+    const tmpRepo = await createTempDir('gitnexus-test-repair-pre-name-terms-');
+    try {
+      const { storagePath, lbugPath } = getStoragePaths(tmpRepo.dbPath);
+      await fs.mkdir(storagePath, { recursive: true });
+      await saveMeta(storagePath, {
+        repoPath: tmpRepo.dbPath,
+        lastCommit: '',
+        indexedAt: new Date().toISOString(),
+        stats: {},
+      });
+      await createPlaceholderGraphStore(lbugPath);
+
+      const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+
+      await expect(
+        runFullAnalysis(tmpRepo.dbPath, { repairFts: true }, { onProgress: () => {} }),
+      ).rejects.toThrow(rejection);
+      // Nothing was dropped on the way: the repair never started.
+      expect(createSearchFTSIndexes).not.toHaveBeenCalled();
+    } finally {
+      await tmpRepo.cleanup();
+    }
+  });
+
   it('repair error carries the runtime-dependency remedy, not "retry the network install" (#2383 F6a)', async () => {
     const createSearchFTSIndexes = vi.fn(async () => []);
     vi.doMock('../../src/core/lbug/lbug-adapter.js', () => ({

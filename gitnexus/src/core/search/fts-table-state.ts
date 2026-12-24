@@ -46,3 +46,29 @@ export async function readEmptyFtsTables(
     return new Set();
   }
 }
+
+/**
+ * Index tables that cannot bind the columns they cover, each with the binder's
+ * reason. A store built before a covered column existed (`nameTerms`, #549)
+ * cannot have its indexes recreated in place. Any other failure proves nothing
+ * either way and is thrown, so a caller can stop before it drops an index.
+ */
+export async function findMissingFtsColumns(
+  executeQuery: (cypher: string) => Promise<unknown[]>,
+  indexes: readonly FTSIndexDefinition[] = FTS_INDEXES,
+): Promise<string[]> {
+  const missing: string[] = [];
+  for (const { table, properties } of indexes) {
+    const columns = properties.map((property) => `n.\`${property}\``).join(', ');
+    try {
+      await executeQuery(`MATCH (n:\`${table}\`) RETURN ${columns} LIMIT 0`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const reason =
+        /Binder exception: ((?:Cannot find property|Table \S+ does not exist)[^\n]*)/.exec(message);
+      if (!reason) throw error;
+      missing.push(`${table} (${reason[1]})`);
+    }
+  }
+  return missing;
+}
