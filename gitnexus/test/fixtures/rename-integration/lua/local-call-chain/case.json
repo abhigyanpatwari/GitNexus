@@ -1,0 +1,47 @@
+{
+  "language": "lua",
+  "description": "Rename a local function through a same-file call chain while leaving a comment and a table key of the same spelling untouched. Lua has no nominal override family.",
+  "categories": ["call-graph", "call-chain", "local-function"],
+  "target": {
+    "name": "process",
+    "kind": "Function",
+    "file": "service.lua"
+  },
+  "newName": "calculate",
+  "expect": {
+    "status": "success",
+    "edits": 2
+  },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": {
+        "name": "middle",
+        "kind": "Function",
+        "file": "service.lua",
+        "startLine": 3
+      },
+      "to": {
+        "name": "process",
+        "kind": "Function",
+        "file": "service.lua",
+        "startLine": 0
+      }
+    },
+    {
+      "type": "CALLS",
+      "from": {
+        "name": "entry",
+        "kind": "Function",
+        "file": "service.lua",
+        "startLine": 6
+      },
+      "to": {
+        "name": "middle",
+        "kind": "Function",
+        "file": "service.lua",
+        "startLine": 3
+      }
+    }
+  ]
+}

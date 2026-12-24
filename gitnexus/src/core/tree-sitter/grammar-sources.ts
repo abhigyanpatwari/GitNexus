@@ -44,7 +44,7 @@ export interface GrammarSource {
   /**
    * When true, this grammar may be disabled at runtime via
    * `GITNEXUS_SKIP_OPTIONAL_GRAMMARS`. Set ONLY on genuinely-optional grammars
-   * (optionalDependencies / vendored — swift/dart/kotlin/zig). Required dependencies
+   * (optionalDependencies / vendored — swift/dart/kotlin/zig/lua). Required dependencies
    * routed through the optional machinery for ABI safety (e.g. C, which is
    * `optional: true` + `severity: 'error'`) must NOT set this — opting out of a
    * required parser is always an install/platform problem, never a user choice.
@@ -285,6 +285,18 @@ export const GRAMMAR_SOURCES: Record<string, GrammarSource> = {
     unavailableNote:
       'Zig parsing disabled: vendored `tree-sitter-zig` (under ' +
       '`gitnexus/vendor/tree-sitter-zig`) failed to load. ' +
+      'Likely cause: no prebuilt `.node` for this platform/architecture.',
+  },
+  [SupportedLanguages.Lua]: {
+    packageName: 'tree-sitter-lua',
+    load() {
+      return requireVendoredGrammar(this.packageName);
+    },
+    optional: true,
+    userSkippable: true,
+    unavailableNote:
+      'Lua parsing disabled: vendored `tree-sitter-lua` (under ' +
+      '`gitnexus/vendor/tree-sitter-lua`) failed to load. ' +
       'Likely cause: no prebuilt `.node` for this platform/architecture.',
   },
 };

@@ -31,6 +31,7 @@ import { dartProvider } from './dart.js';
 import { vueProvider } from './vue.js';
 import { rProvider } from './r.js';
 import { cobolProvider } from './cobol.js';
+import { luaProvider } from './lua.js';
 import { zigProvider } from './zig.js';
 
 // Register framework-specific DI without exposing provider paths to the pipeline.
@@ -56,6 +57,7 @@ export const providers = {
   [SupportedLanguages.Vue]: vueProvider,
   [SupportedLanguages.R]: rProvider,
   [SupportedLanguages.Cobol]: cobolProvider,
+  [SupportedLanguages.Lua]: luaProvider,
   [SupportedLanguages.Zig]: zigProvider,
 } satisfies Record<SupportedLanguages, LanguageProvider>;
 

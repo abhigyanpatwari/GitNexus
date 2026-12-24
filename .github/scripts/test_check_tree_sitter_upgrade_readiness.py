@@ -507,10 +507,10 @@ class ReportRendering(TestCase):
         # Counts are derived from _render_report()'s mock corpus (all npm peer
         # deps mocked permissive): of the 11 npm-installed grammars, 10 render
         # Ready and 1 — tree-sitter-cpp — is the intentional pin (#1242), so it is
-        # not counted ready. The remaining workarounds are that intentional pin
-        # and Swift's declaration-recovery hold.
+        # not counted ready. The remaining workarounds are that intentional pin,
+        # Swift's declaration-recovery hold, and Lua's nan-binding hold.
         self.assertEqual(ready.groups(), ("10", "11"))
-        self.assertEqual(blockers.group(1), "2")
+        self.assertEqual(blockers.group(1), "3")
 
     def test_lists_every_pack_time_peer_patch_with_its_drop_condition(self):
         patched = readiness.read_patched_peers()

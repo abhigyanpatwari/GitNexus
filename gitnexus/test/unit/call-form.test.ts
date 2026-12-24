@@ -24,10 +24,13 @@ import { getProvider } from '../../src/core/ingestion/languages/index.js';
 
 // Vendored grammar — loaded from vendor/ by absolute path, never node_modules (#2111).
 const Kotlin = requireVendoredGrammar('tree-sitter-kotlin');
-// Swift is optional: a host without its prebuild skips the Swift rows rather
-// than failing to collect every other language's tests.
+// Swift and Lua are optional: a host without their prebuild skips those rows
+// rather than failing to collect every other language's tests.
 const Swift = isLanguageAvailable(SupportedLanguages.Swift)
   ? requireVendoredGrammar('tree-sitter-swift')
+  : undefined;
+const Lua = isLanguageAvailable(SupportedLanguages.Lua)
+  ? requireVendoredGrammar('tree-sitter-lua')
   : undefined;
 
 /**
@@ -106,6 +109,69 @@ describe('inferCallForm', () => {
     });
   });
 
+  describe.skipIf(!Lua)('Lua', () => {
+    it('detects colon member calls', () => {
+      parser.setLanguage(Lua!);
+      const captures = extractCallCaptures(parser, 'util:answer()', SupportedLanguages.Lua);
+      const match = captures.find((c) => c.calledName === 'answer');
+      expect(match).toBeDefined();
+      expect(inferCallForm(match!.callNode, match!.nameNode)).toBe('member');
+      expect(extractReceiverName(match!.nameNode)).toBe('util');
+    });
+
+    it('detects dot member calls', () => {
+      parser.setLanguage(Lua!);
+      const captures = extractCallCaptures(parser, 'util.answer()', SupportedLanguages.Lua);
+      const match = captures.find((c) => c.calledName === 'answer');
+      expect(match).toBeDefined();
+      expect(inferCallForm(match!.callNode, match!.nameNode)).toBe('member');
+      expect(extractReceiverName(match!.nameNode)).toBe('util');
+    });
+
+    it('captures a complex receiver node for deferred chain resolution', () => {
+      parser.setLanguage(Lua!);
+      const captures = extractCallCaptures(parser, 'getService().run()', SupportedLanguages.Lua);
+      const match = captures.find((c) => c.calledName === 'run');
+      expect(match).toBeDefined();
+      expect(inferCallForm(match!.callNode, match!.nameNode)).toBe('member');
+      expect(extractReceiverName(match!.nameNode)).toBeUndefined();
+      expect(extractReceiverNode(match!.nameNode)?.text).toBe('getService()');
+    });
+
+    it('extracts the base receiver for chained Lua table method calls', () => {
+      parser.setLanguage(Lua!);
+      const captures = extractCallCaptures(
+        parser,
+        'factory:getService():run()',
+        SupportedLanguages.Lua,
+      );
+      const match = captures.find((c) => c.calledName === 'run');
+      expect(match).toBeDefined();
+      const receiverNode = extractReceiverNode(match!.nameNode);
+      expect(receiverNode?.text).toBe('factory:getService()');
+      expect(extractMixedChain(receiverNode!)).toEqual({
+        chain: [{ kind: 'call', name: 'getService' }],
+        baseReceiverName: 'factory',
+      });
+    });
+
+    it('captures a bare middleclass class binding', () => {
+      parser.setLanguage(Lua!);
+      const provider = getProvider(SupportedLanguages.Lua);
+      const tree = parser.parse('local Foo = class("Foo")');
+      const query = new Parser.Query(parser.getLanguage(), provider.treeSitterQueries);
+      const matches = query.matches(tree.rootNode);
+      expect(
+        matches.some(
+          (match) =>
+            match.captures.some((capture) => capture.name === 'definition.class') &&
+            match.captures.some(
+              (capture) => capture.name === 'name' && capture.node.text === 'Foo',
+            ),
+        ),
+      ).toBe(true);
+    });
+  });
   describe('C#', () => {
     it('detects free call', () => {
       parser.setLanguage(CSharp);
