@@ -31,6 +31,43 @@ describe('ormTargetKey framing', () => {
     expect(() => ormTargetKeyForTable('apps/a', 'bad\u0000')).toThrow();
   });
 
+  it('omits DB::table and model $table literals containing NUL bytes instead of throwing', () => {
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use Illuminate\\Support\\Facades\\DB;
+class C {
+  function x() {
+    DB::table("\\0");
+    DB::table("users\\0evil");
+    DB::table('valid_tbl');
+  }
+}
+`),
+      'app/Http/C.php',
+    );
+    const model = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class BadModel extends Model { protected $table = "users\\0"; }
+class Caller {
+  function y() { BadModel::where('a', 1); }
+}
+`),
+      'app/Models/BadModel.php',
+    );
+    expect(caller?.querySites.map((s) => s.tableLiteral)).toEqual(['valid_tbl']);
+    expect(model?.classRecords[0]?.tableEvidence).toBe('invalid');
+    expect(model?.classRecords[0]?.tableLiteral).toBeNull();
+
+    const resolved = resolvePhpOrmQueries([caller!, model!], {
+      composerJsonPaths: ['composer.json'],
+    });
+    expect(resolved).toHaveLength(1);
+    expect(resolved[0]?.model).toBe('valid_tbl');
+  });
+
   it('splits multi-app same display table for graph ids', () => {
     const ka = ormGraphIdentitySuffix(ormTargetKeyForTable('apps/one', 'shared'));
     const kb = ormGraphIdentitySuffix(ormTargetKeyForTable('apps/two', 'shared'));

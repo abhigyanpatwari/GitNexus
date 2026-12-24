@@ -155,6 +155,36 @@ view('a.global-helper');
     ).toEqual(['a.global-helper']);
   });
 
+  it('treats conditional namespace-level function definitions as shadowing global helpers', () => {
+    expect(
+      extract(`<?php
+namespace App\\Http;
+if (!function_exists('view')) {
+    function view() {}
+}
+view('a.conditionally-shadowed');
+`),
+    ).toEqual([]);
+    expect(
+      extract(`<?php
+if (!function_exists('view')) {
+    function view() {}
+}
+view('a.global-conditionally-shadowed');
+`),
+    ).toEqual([]);
+    // Class methods named view() must not shadow the namespace-level view() helper.
+    expect(
+      extract(`<?php
+namespace App\\Http;
+class Helper {
+    public function view() {}
+}
+view('a.not-shadowed-by-method');
+`).map((c) => c.viewName),
+    ).toEqual(['a.not-shadowed-by-method']);
+  });
+
   it('names the project functions that could shadow a helper call', () => {
     const shadows = (source: string) =>
       extractLaravelViewCalls(parser.parse(source)).map(({ viewName, shadowedBy }) => ({

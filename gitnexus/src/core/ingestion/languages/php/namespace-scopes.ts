@@ -34,21 +34,49 @@ export const newNamespaceScope = (start: number, end: number, name: string): Nam
   declaredFunctions: new Set(),
 });
 
+const NON_DESCEND_STATEMENT_TYPES = new Set([
+  'class_declaration',
+  'interface_declaration',
+  'trait_declaration',
+  'enum_declaration',
+  'anonymous_class',
+  'function_definition',
+  'method_declaration',
+  'anonymous_function',
+  'arrow_function',
+  'namespace_definition',
+  'namespace_use_declaration',
+]);
+
 const recordStatement = (scope: NamespaceScope, statement: SyntaxNode): void => {
-  if (statement.type === 'function_definition') {
-    const name = statement.childForFieldName('name')?.text;
-    if (name) scope.declaredFunctions.add(name.toLowerCase());
-    return;
-  }
-  if (statement.type !== 'namespace_use_declaration') return;
-  for (const match of splitNamespaceUseDeclaration(statement)) {
-    const source = match['@import.source']?.text;
-    const local = match['@import.alias']?.text ?? match['@import.name']?.text;
-    if (!source || !local) continue;
-    const symbolKind = match['@import.symbol-kind']?.text;
-    if (symbolKind === 'const') continue;
-    const target = symbolKind === 'function' ? scope.functions : scope.classes;
-    target.set(local.toLowerCase(), normalizePhpFqn(source));
+  const stack: SyntaxNode[] = [statement];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.type === 'function_definition') {
+      const name = node.childForFieldName('name')?.text;
+      if (name) scope.declaredFunctions.add(name.toLowerCase());
+      continue;
+    }
+    if (node.type === 'namespace_use_declaration') {
+      if (node === statement) {
+        for (const match of splitNamespaceUseDeclaration(node)) {
+          const source = match['@import.source']?.text;
+          const local = match['@import.alias']?.text ?? match['@import.name']?.text;
+          if (!source || !local) continue;
+          const symbolKind = match['@import.symbol-kind']?.text;
+          if (symbolKind === 'const') continue;
+          const target = symbolKind === 'function' ? scope.functions : scope.classes;
+          target.set(local.toLowerCase(), normalizePhpFqn(source));
+        }
+      }
+      continue;
+    }
+    if (NON_DESCEND_STATEMENT_TYPES.has(node.type)) continue;
+    for (let i = node.namedChildCount - 1; i >= 0; i--) {
+      const child = node.namedChild(i);
+      if (child) stack.push(child);
+    }
   }
 };
 
@@ -87,20 +115,21 @@ export function scopeAt(scopes: readonly NamespaceScope[], node: SyntaxNode): Na
   return found ?? scopes[0];
 }
 
-export function scopeIndexAt(scopes: readonly NamespaceScope[], node: SyntaxNode): number {
-  const scope = scopeAt(scopes, node);
-  const idx = scopes.indexOf(scope);
-  return idx >= 0 ? idx : 0;
-}
-
 /**
  * Resolve a class reference the way PHP does within one namespace block:
- * leading `\` is absolute; short/qualified names go through `use` then namespace.
+ * leading `\` is absolute; `namespace\...` targets the current namespace
+ * (bypassing `use` aliases); short/qualified names go through `use` then namespace.
  */
 export function resolvePhpClassRef(ref: SyntaxNode, scope: NamespaceScope): string | null {
   const raw = ref.text.trim();
   if (raw.startsWith('\\')) return normalizePhpFqn(raw.slice(1));
   const written = normalizePhpFqn(raw);
+  if (written === 'namespace' || written.startsWith('namespace.')) {
+    const rest = written === 'namespace' ? '' : written.slice('namespace.'.length);
+    if (!rest) return null;
+    const ns = scope.name !== '' ? normalizePhpFqn(scope.name) : '';
+    return ns !== '' ? `${ns}.${rest}` : rest;
+  }
   const segments = written.split('.');
   const first = segments[0];
   const imported = scope.classes.get(first);

@@ -7,6 +7,11 @@ import {
   resolvePhpOrmQueries,
 } from '../../src/core/ingestion/languages/php/eloquent-orm.js';
 import { laravelConventionTableName } from '../../src/core/ingestion/languages/php/eloquent-table-name.js';
+import {
+  namespaceScopes,
+  resolvePhpClassRef,
+  scopeAt,
+} from '../../src/core/ingestion/languages/php/namespace-scopes.js';
 
 const parser = new Parser();
 parser.setLanguage(PHP.php_only);
@@ -290,8 +295,78 @@ describe('composerApplicationKey', () => {
   });
 });
 
-describe('laravelConventionTableName (re-export)', () => {
+describe('laravelConventionTableName', () => {
   it('matches dedicated table-name helper', () => {
     expect(laravelConventionTableName('OrderItem')).toBe('order_items');
+  });
+});
+
+describe('resolvePhpClassRef — namespace\\ relative names', () => {
+  it('resolves namespace\\Foo in named and global namespaces without applying use aliases', () => {
+    const namedTree = parse(`<?php
+namespace App\\Models;
+use Other\\User;
+class Local extends namespace\\Base {
+  function f() { return namespace\\User::where('id', 1); }
+}
+`);
+    const namedScopes = namespaceScopes(namedTree.rootNode);
+    const namedRefs = namedTree.rootNode.descendantsOfType(['relative_name']);
+    expect(namedRefs).toHaveLength(2);
+    expect(resolvePhpClassRef(namedRefs[0], scopeAt(namedScopes, namedRefs[0]))).toBe(
+      'app.models.base',
+    );
+    expect(resolvePhpClassRef(namedRefs[1], scopeAt(namedScopes, namedRefs[1]))).toBe(
+      'app.models.user',
+    );
+
+    const globalTree = parse(`<?php
+use Other\\User;
+namespace\\User::where('id', 1);
+namespace\\Sub\\Post::find(1);
+`);
+    const globalScopes = namespaceScopes(globalTree.rootNode);
+    const globalRefs = globalTree.rootNode.descendantsOfType(['relative_name']);
+    expect(globalRefs).toHaveLength(2);
+    expect(resolvePhpClassRef(globalRefs[0], scopeAt(globalScopes, globalRefs[0]))).toBe('user');
+    expect(resolvePhpClassRef(globalRefs[1], scopeAt(globalScopes, globalRefs[1]))).toBe(
+      'sub.post',
+    );
+  });
+
+  it('resolves Eloquent model queries written with namespace\\Model', () => {
+    const model = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class Base extends Model {}
+class Child extends namespace\\Base {}
+`),
+      'app/Models/Child.php',
+    );
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Other\\Child;
+class C { function x() { namespace\\Child::where('a', 1); } }
+`),
+      'app/Models/C.php',
+    );
+    expect(model).not.toBeNull();
+    expect(caller).not.toBeNull();
+    const resolved = resolvePhpOrmQueries(
+      [
+        model ??
+          (() => {
+            throw new Error('missing model');
+          })(),
+        caller ??
+          (() => {
+            throw new Error('missing caller');
+          })(),
+      ],
+      ROOT_COMPOSER,
+    );
+    expect(resolved.map((r) => r.model)).toEqual(['children']);
   });
 });

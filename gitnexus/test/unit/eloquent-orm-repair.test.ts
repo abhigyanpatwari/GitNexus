@@ -97,7 +97,7 @@ class C {
     expect(facts.querySites[0].tableLiteral).toBe('users');
   });
 
-  it('rejects named as (import alias, not table param)', () => {
+  it('rejects named as argument (table alias param, not table name)', () => {
     const facts = extractPhpOrmFileFacts(
       parse(`<?php
 namespace App\\Http;

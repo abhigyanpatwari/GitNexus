@@ -1,6 +1,6 @@
 /**
  * Eloquent ORM evidence: extract + per-app resolve. Facade `DB::table` accepts
- * positional 0 or named `table` only (not import alias `as`). Convention applies
+ * positional 0 or named `table` only (not table alias `as`). Convention applies
  * on the queried leaf class only. Inheritance walks are bounded and iterative.
  */
 
@@ -30,7 +30,12 @@ export const ELOQUENT_AUTH_USER_BASE = 'illuminate.foundation.auth.user';
 export const LARAVEL_DB_FACADE = 'illuminate.support.facades.db';
 
 const ELOQUENT_ROOTS = new Set([ELOQUENT_MODEL_BASE, ELOQUENT_AUTH_USER_BASE]);
-const STATIC_CLASS_SCOPE_TYPES = new Set(['name', 'qualified_name', 'namespace_name']);
+const STATIC_CLASS_SCOPE_TYPES = new Set([
+  'name',
+  'qualified_name',
+  'namespace_name',
+  'relative_name',
+]);
 const STATIC_MODEL_QUERY_METHODS = new Set(['where', 'find', 'create']);
 const INHERITANCE_WALK_LIMIT = 64;
 
@@ -83,7 +88,9 @@ const classBaseNameNode = (classNode: SyntaxNode): SyntaxNode | null => {
     if (child.type !== 'base_clause') continue;
     return (
       child.childForFieldName('name') ??
-      child.namedChildren.find((c) => c.type === 'name' || c.type === 'qualified_name') ??
+      child.namedChildren.find(
+        (c) => c.type === 'name' || c.type === 'qualified_name' || c.type === 'relative_name',
+      ) ??
       null
     );
   }
@@ -120,7 +127,7 @@ const staticInitializerEvidence = (
     return { evidence: 'null_literal', literal: null };
   const folded = foldPhpStringLiteral(init);
   if (folded !== null) {
-    if (folded === '') return { evidence: 'invalid', literal: null };
+    if (folded === '' || folded.includes('\0')) return { evidence: 'invalid', literal: null };
     return { evidence: 'literal', literal: folded };
   }
   if (init.type === 'string' || init.type === 'encapsed_string')
@@ -178,7 +185,7 @@ export const dbFacadeTableLiteral = (call: SyntaxNode): string | null => {
   const expr = namedTable ?? positional0;
   if (expr === undefined) return null;
   const lit = foldPhpStringLiteral(expr);
-  return lit === null || lit === '' ? null : lit;
+  return lit === null || lit === '' || lit.includes('\0') ? null : lit;
 };
 
 class PerAppModelResolver {
@@ -489,7 +496,8 @@ export function resolvePhpOrmQueries(
     if (!resolver) continue;
     for (const site of file.querySites) {
       if (site.kind === 'facade-table') {
-        if (!site.tableLiteral) continue;
+        if (!site.tableLiteral || appKey.includes('\0') || site.tableLiteral.includes('\0'))
+          continue;
         out.push({
           filePath: site.filePath,
           orm: 'eloquent',
@@ -507,7 +515,7 @@ export function resolvePhpOrmQueries(
       )
         continue;
       const resolved = resolver.resolveTable(site.resolvedCalleeFqn);
-      if (!resolved.ok) continue;
+      if (!resolved.ok || appKey.includes('\0') || resolved.table.includes('\0')) continue;
       out.push({
         filePath: site.filePath,
         orm: 'eloquent',
