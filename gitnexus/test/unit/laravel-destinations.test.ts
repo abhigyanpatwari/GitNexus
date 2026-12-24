@@ -1,12 +1,16 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
+import { laravelDestinationsPhase } from '../../src/core/ingestion/languages/php/laravel-destinations-phase.js';
+import type { PhaseResult } from '../../src/core/ingestion/pipeline-phases/types.js';
 import {
   extractLaravelDestinationFacts,
   linkLaravelJobHandlers,
 } from '../../src/core/ingestion/languages/php/laravel-destinations.js';
 import {
+  connectionIsProvenAsync,
   parseQueueConfigSource,
   type LaravelQueueAppConfig,
 } from '../../src/core/ingestion/languages/php/laravel-queue-config.js';
@@ -659,7 +663,18 @@ namespace Second {
   it('reads providers only from config/app.php providers key and bootstrap/providers.php with imports', async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gnx-laravel-providers-'));
     try {
+      await fs.mkdir(path.join(tempDir, 'bootstrap'), { recursive: true });
       await fs.mkdir(path.join(tempDir, 'config'), { recursive: true });
+      await fs.writeFile(
+        path.join(tempDir, 'bootstrap/providers.php'),
+        `<?php
+use App\\Providers\\BootstrapImportedProvider;
+return [
+  BootstrapImportedProvider::class,
+  App\\Providers\\BootstrapExplicitProvider::class,
+];
+`,
+      );
       await fs.writeFile(
         path.join(tempDir, 'config/app.php'),
         `<?php
@@ -676,11 +691,238 @@ return [
 ];
 `,
       );
-      const fqns = await readRegisteredProviderFqns(tempDir, '', new Set(['config/app.php']));
+      const fqns = await readRegisteredProviderFqns(
+        tempDir,
+        '',
+        new Set(['bootstrap/providers.php', 'config/app.php']),
+      );
       expect([...fqns].sort()).toEqual([
+        'app.providers.bootstrapexplicitprovider',
+        'app.providers.bootstrapimportedprovider',
         'app.providers.expliciteventserviceprovider',
         'app.providers.importedeventserviceprovider',
       ]);
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses last driver value on duplicate driver and connections keys in config/queue.php', () => {
+    const overriddenToSync = parseQueueConfigSource(`<?php
+return [
+  'default' => 'redis',
+  'connections' => [
+    'redis' => ['driver' => 'redis', 'driver' => 'sync'],
+  ],
+];`);
+    expect(connectionIsProvenAsync('redis', overriddenToSync)).toBe(false);
+
+    const overriddenToRedis = parseQueueConfigSource(`<?php
+return [
+  'default' => 'redis',
+  'connections' => [
+    'redis' => ['driver' => 'sync', 'driver' => 'redis'],
+  ],
+];`);
+    expect(connectionIsProvenAsync('redis', overriddenToRedis)).toBe(true);
+
+    const overriddenToDynamic = parseQueueConfigSource(`<?php
+return [
+  'default' => 'redis',
+  'connections' => [
+    'redis' => ['driver' => 'redis', 'driver' => $envDriver],
+  ],
+];`);
+    expect(connectionIsProvenAsync('redis', overriddenToDynamic)).toBe(false);
+  });
+
+  it('skips timed-out provider config, queue config, and phase PHP files on ParseTimeoutError', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gnx-laravel-timeout-'));
+    const parser = getPhpParser();
+    try {
+      await fs.mkdir(path.join(tempDir, 'bootstrap'), { recursive: true });
+      await fs.mkdir(path.join(tempDir, 'config'), { recursive: true });
+      await fs.mkdir(path.join(tempDir, 'app'), { recursive: true });
+      await fs.writeFile(tempDir + '/artisan', '#!/usr/bin/env php\n');
+      await fs.writeFile(
+        path.join(tempDir, 'composer.json'),
+        JSON.stringify({ require: { 'laravel/framework': '^11.0' } }),
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'bootstrap/providers.php'),
+        `<?php return [App\\Providers\\EventServiceProvider::class];\n`,
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'config/app.php'),
+        `<?php return ['providers' => [App\\Providers\\AppServiceProvider::class]];\n`,
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'config/queue.php'),
+        `<?php return ['default' => 'redis', 'connections' => ['redis' => ['driver' => 'redis']]];\n`,
+      );
+      await fs.writeFile(path.join(tempDir, 'app/Timeout.php'), `<?php\nclass Timeout {}\n`);
+
+      const origParse = parser.parse.bind(parser);
+      const spy = vi.spyOn(parser, 'parse').mockImplementation((input, oldTree, options) => {
+        const text = typeof input === 'string' ? input : '';
+        if (text.includes('EventServiceProvider') || text.includes('Timeout')) {
+          return null as unknown as ReturnType<typeof origParse>;
+        }
+        return origParse(input, oldTree, options);
+      });
+      try {
+        const fqns = await readRegisteredProviderFqns(
+          tempDir,
+          '',
+          new Set(['bootstrap/providers.php', 'config/app.php']),
+        );
+        expect([...fqns]).toEqual(['app.providers.appserviceprovider']);
+
+        spy.mockImplementationOnce(() => null as unknown as ReturnType<typeof origParse>);
+        const qCfg = parseQueueConfigSource(`<?php return ['default' => 'redis'];`);
+        expect(qCfg.defaultConnection).toBeNull();
+        expect(qCfg.driversByConnection.size).toBe(0);
+
+        const graph = createKnowledgeGraph();
+        const allPaths = [
+          'artisan',
+          'composer.json',
+          'bootstrap/providers.php',
+          'config/app.php',
+          'config/queue.php',
+          'app/Timeout.php',
+        ];
+        for (const p of allPaths) {
+          graph.addNode({
+            id: `File:${p}`,
+            label: 'File',
+            properties: { name: path.basename(p), filePath: p },
+          });
+        }
+        const deps = new Map<string, PhaseResult<unknown>>([
+          ['parse', { phaseName: 'parse', durationMs: 0, output: { allPaths } }],
+          ['scopeResolution', { phaseName: 'scopeResolution', durationMs: 0, output: {} }],
+        ]);
+        const result = await laravelDestinationsPhase.execute(
+          {
+            repoPath: tempDir,
+            graph,
+            pipelineStart: 0,
+            onProgress: () => {},
+          },
+          deps,
+        );
+        expect(result.sites).toEqual([]);
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('propagates inherited handle() for subclass jobs without override and prefers child override', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gnx-laravel-inherit-handle-'));
+    try {
+      await fs.mkdir(path.join(tempDir, 'config'), { recursive: true });
+      await fs.mkdir(path.join(tempDir, 'app/Jobs'), { recursive: true });
+      await fs.writeFile(path.join(tempDir, 'artisan'), '');
+      await fs.writeFile(
+        path.join(tempDir, 'composer.json'),
+        JSON.stringify({ require: { 'laravel/framework': '^11.0' } }),
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'config/queue.php'),
+        `<?php return ['default' => 'redis', 'connections' => ['redis' => ['driver' => 'redis']]];\n`,
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'app/Jobs/BaseJob.php'),
+        `<?php
+namespace App\\Jobs;
+use Illuminate\\Contracts\\Queue\\ShouldQueue;
+class BaseJob implements ShouldQueue {
+  public function handle(): void {}
+}
+`,
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'app/Jobs/ChildJob.php'),
+        `<?php
+namespace App\\Jobs;
+class ChildJob extends BaseJob {}
+`,
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'app/Jobs/OverrideJob.php'),
+        `<?php
+namespace App\\Jobs;
+class OverrideJob extends BaseJob {
+  public function handle(): void {}
+}
+`,
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'app/Dispatch.php'),
+        `<?php
+namespace App;
+use App\\Jobs\\ChildJob;
+use App\\Jobs\\OverrideJob;
+class Dispatch {
+  public function run(): void {
+    ChildJob::dispatch()->onQueue('Emails');
+    OverrideJob::dispatch()->onQueue('Alerts');
+  }
+}
+`,
+      );
+
+      const graph = createKnowledgeGraph();
+      const allPaths = [
+        'artisan',
+        'composer.json',
+        'config/queue.php',
+        'app/Jobs/BaseJob.php',
+        'app/Jobs/ChildJob.php',
+        'app/Jobs/OverrideJob.php',
+        'app/Dispatch.php',
+      ];
+      for (const p of allPaths) {
+        graph.addNode({
+          id: `File:${p}`,
+          label: 'File',
+          properties: { name: path.basename(p), filePath: p },
+        });
+      }
+      const deps = new Map<string, PhaseResult<unknown>>([
+        ['parse', { phaseName: 'parse', durationMs: 0, output: { allPaths } }],
+        ['scopeResolution', { phaseName: 'scopeResolution', durationMs: 0, output: {} }],
+      ]);
+      const result = await laravelDestinationsPhase.execute(
+        {
+          repoPath: tempDir,
+          graph,
+          pipelineStart: 0,
+          onProgress: () => {},
+        },
+        deps,
+      );
+      const childConsumer = result.sites.find(
+        (s) =>
+          s.role === 'consumer' &&
+          s.edgeReason === 'laravel-queue:handle:App.Jobs.ChildJob:redis:Emails',
+      );
+      expect(childConsumer).toBeDefined();
+      expect(childConsumer?.filePath).toBe('app/Jobs/BaseJob.php');
+      expect(childConsumer?.ownerRange?.startLine).toBe(5);
+
+      const overrideConsumer = result.sites.find(
+        (s) =>
+          s.role === 'consumer' &&
+          s.edgeReason === 'laravel-queue:handle:App.Jobs.OverrideJob:redis:Alerts',
+      );
+      expect(overrideConsumer).toBeDefined();
+      expect(overrideConsumer?.filePath).toBe('app/Jobs/OverrideJob.php');
+      expect(overrideConsumer?.ownerRange?.startLine).toBe(4);
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true });
     }

@@ -33,11 +33,12 @@ describe('laravel-queue group contracts', () => {
       stored(shared, 'provider', 'producer-member'),
       stored(shared, 'consumer', 'consumer-member'),
       stored(caseMismatch, 'consumer', 'consumer-member'),
+      stored(brokerMismatch, 'consumer', 'consumer-member'),
     ];
     const { matched } = runExactMatch(contracts);
     expect(matched).toHaveLength(1);
     expect(matched[0]?.contractId).toBe(shared);
-    expect(brokerMismatch).not.toBe(shared);
+    expect(matched.some((link) => link.contractId === brokerMismatch)).toBe(false);
   });
 
   it('extracts strictly from persisted [appRoot, connection] broker payload with no root fallback', async () => {
@@ -99,5 +100,48 @@ describe('laravel-queue group contracts', () => {
     expect(contracts).toHaveLength(1);
     expect(contracts[0]?.contractId).toBe(laravelQueueContractId('east-broker', 'Emails'));
     expect(contracts[0]?.meta.laravelAppRoot).toBe('');
+  });
+
+  it('extracts __proto__ appRoot and connection entries safely when parsed from group config', async () => {
+    const protoMapping = Object.defineProperty(
+      {} as Record<string, Record<string, string>>,
+      '__proto__',
+      {
+        value: Object.defineProperty({} as Record<string, string>, '__proto__', {
+          value: 'proto-broker',
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        }),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      },
+    );
+    const extractor = new LaravelQueueExtractor({ 'apps/producer': protoMapping });
+    const repo: RepoHandle = {
+      id: 'producer-index',
+      path: 'apps/producer',
+      repoPath: '/tmp/producer',
+      storagePath: '/tmp/producer/.gitnexus',
+    };
+    const contracts = await extractor.extract(
+      async () => [
+        {
+          sourceId: 'Method:app/Dispatch.php:Dispatch.run#10',
+          sourceLabel: 'Method',
+          sourceName: 'Dispatch.run',
+          filePath: 'app/Dispatch.php',
+          edgeType: 'PUBLISHES_TO',
+          reason: 'laravel-queue:publish:App.Jobs.SendEmail',
+          broker: 'laravel-queue:["__proto__","__proto__"]',
+          address: 'Emails',
+        },
+      ],
+      repo.repoPath,
+      repo,
+    );
+    expect(contracts).toHaveLength(1);
+    expect(contracts[0]?.contractId).toBe(laravelQueueContractId('proto-broker', 'Emails'));
   });
 });

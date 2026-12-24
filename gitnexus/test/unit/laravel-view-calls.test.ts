@@ -156,7 +156,7 @@ view('a.global-helper');
     expect(
       extract(`<?php
 namespace App\\Http;
-if (!function_exists('view')) {
+if (!function_exists('App\\\\Http\\\\view')) {
     function view($name) { return $name; }
 }
 class Helper {

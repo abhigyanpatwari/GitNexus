@@ -30,7 +30,8 @@ import {
 } from './laravel-destinations.js';
 import { asciiLowerCase } from './qualified-function.js';
 import { getPhpParser } from './query.js';
-import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { logger } from '../../../logger.js';
 import { readQueueConfigForApp, type LaravelQueueAppConfig } from './laravel-queue-config.js';
 
 const MAX_PHP_BYTES = 2 * 1024 * 1024;
@@ -83,6 +84,7 @@ export const laravelDestinationsPhase: PipelinePhase<LaravelDestinationsOutput> 
     const roots = [...admitted.keys()];
     const queueByRoot = new Map<string, LaravelQueueAppConfig>();
     const declaredJobsByRoot = new Map<string, Set<string>>();
+    const classDisplayFqnByRoot = new Map<string, Map<string, string>>();
     const classBasesByRoot = new Map<string, LaravelClassBaseEdge[]>();
     const declaredFunctionsByRoot = new Map<string, Set<string>>();
     for (const root of roots) {
@@ -90,6 +92,7 @@ export const laravelDestinationsPhase: PipelinePhase<LaravelDestinationsOutput> 
       const cfg = await readQueueConfigForApp(ctx.repoPath, root);
       queueByRoot.set(root, cfg ?? emptyQueueConfig());
       declaredJobsByRoot.set(normalizedRoot, new Set());
+      classDisplayFqnByRoot.set(normalizedRoot, new Map());
       classBasesByRoot.set(normalizedRoot, []);
       declaredFunctionsByRoot.set(normalizedRoot, new Set());
     }
@@ -109,7 +112,14 @@ export const laravelDestinationsPhase: PipelinePhase<LaravelDestinationsOutput> 
       const source = await readSafeBounded(ctx.repoPath, filePath, MAX_PHP_BYTES);
       if (source === null) continue;
       const php = source.trimStart().startsWith('<?') ? source : `<?php\n${source}`;
-      const tree = parseSourceSafe(parser, php);
+      let tree;
+      try {
+        tree = parseSourceSafe(parser, php, undefined, undefined, filePath);
+      } catch (error) {
+        if (!(error instanceof ParseTimeoutError)) throw error;
+        logger.warn({ file: filePath }, 'PHP parse timed out; skipping Laravel destination scan');
+        continue;
+      }
 
       const normalizedRoot = normalizeLaravelAppRoot(appRoot);
       const extractionCtx: LaravelAppExtractionContext = {
@@ -126,6 +136,12 @@ export const laravelDestinationsPhase: PipelinePhase<LaravelDestinationsOutput> 
       if (rootJobs !== undefined) {
         for (const jobFqn of extraction.declaredJobFqns) rootJobs.add(jobFqn);
       }
+      const rootDisplayFqns = classDisplayFqnByRoot.get(normalizedRoot);
+      if (rootDisplayFqns !== undefined) {
+        for (const cls of extraction.declaredClasses) {
+          rootDisplayFqns.set(cls.lowerFqn, cls.classFqn);
+        }
+      }
       classBasesByRoot.get(normalizedRoot)?.push(...extraction.classBases);
       const rootFns = declaredFunctionsByRoot.get(normalizedRoot);
       if (rootFns !== undefined) {
@@ -137,23 +153,50 @@ export const laravelDestinationsPhase: PipelinePhase<LaravelDestinationsOutput> 
       propagateInheritedJobClasses(rootJobs, classBasesByRoot.get(normalizedRoot) ?? []);
     }
 
+    const handleByListenerFqn = new Map<string, LaravelListenerHandleCapture>();
+    for (const cap of listenerHandles) {
+      const key = `${normalizeLaravelAppRoot(cap.appRoot)}\0${normalizeLaravelFqn(cap.classFqn)}`;
+      handleByListenerFqn.set(key, cap);
+    }
+
     const jobHandlerKeys = new Set(
       jobHandlers.map(
         (h) => `${normalizeLaravelAppRoot(h.appRoot)}\0${normalizeLaravelFqn(h.jobFqn)}`,
       ),
     );
-    for (const cap of listenerHandles) {
-      const normalizedRoot = normalizeLaravelAppRoot(cap.appRoot);
-      const jobKey = normalizeLaravelFqn(cap.classFqn);
-      const fullKey = `${normalizedRoot}\0${jobKey}`;
-      if (declaredJobsByRoot.get(normalizedRoot)?.has(jobKey) && !jobHandlerKeys.has(fullKey)) {
+    for (const [normalizedRoot, rootJobs] of declaredJobsByRoot) {
+      const baseByChild = new Map<string, string>();
+      for (const edge of classBasesByRoot.get(normalizedRoot) ?? []) {
+        baseByChild.set(edge.childFqn, edge.baseFqn);
+      }
+      const displayFqns = classDisplayFqnByRoot.get(normalizedRoot);
+      for (const jobKey of rootJobs) {
+        const fullKey = `${normalizedRoot}\0${jobKey}`;
+        if (jobHandlerKeys.has(fullKey)) continue;
+
+        let resolvedHandle = handleByListenerFqn.get(fullKey);
+        if (resolvedHandle === undefined) {
+          const visited = new Set<string>([jobKey]);
+          let cursor = baseByChild.get(jobKey);
+          while (cursor !== undefined && !visited.has(cursor)) {
+            visited.add(cursor);
+            const ancestorHandle = handleByListenerFqn.get(`${normalizedRoot}\0${cursor}`);
+            if (ancestorHandle !== undefined) {
+              resolvedHandle = ancestorHandle;
+              break;
+            }
+            cursor = baseByChild.get(cursor);
+          }
+        }
+        if (resolvedHandle === undefined) continue;
         jobHandlerKeys.add(fullKey);
+        const jobFqn = displayFqns?.get(jobKey) ?? jobKey;
         jobHandlers.push({
           appRoot: normalizedRoot,
-          jobFqn: cap.classFqn,
-          filePath: cap.filePath,
-          ownerScopeId: `${cap.filePath}:${cap.classFqn}:handle`,
-          ownerRange: cap.ownerRange,
+          jobFqn,
+          filePath: resolvedHandle.filePath,
+          ownerScopeId: `${resolvedHandle.filePath}:${jobFqn}:handle`,
+          ownerRange: resolvedHandle.ownerRange,
         });
       }
     }
@@ -164,12 +207,6 @@ export const laravelDestinationsPhase: PipelinePhase<LaravelDestinationsOutput> 
       if (rootFns === undefined) return true;
       return !site.shadowedBy.some((candidate) => rootFns.has(asciiLowerCase(candidate)));
     });
-
-    const handleByListenerFqn = new Map<string, LaravelListenerHandleCapture>();
-    for (const cap of listenerHandles) {
-      const key = `${normalizeLaravelAppRoot(cap.appRoot)}\0${normalizeLaravelFqn(cap.classFqn)}`;
-      handleByListenerFqn.set(key, cap);
-    }
 
     const patchedSites = unshadowedSites.map((site) => {
       if (!site.edgeReason.startsWith('laravel-event:listen:')) return site;

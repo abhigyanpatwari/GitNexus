@@ -6,7 +6,8 @@ import type { ParsedImport } from 'gitnexus-shared';
 import { directoryOf } from '../../scope-resolution/utils/name-fallback-visibility.js';
 import { readSafeBounded } from '../../../group/extractors/fs-utils.js';
 import { getPhpParser } from './query.js';
-import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { logger } from '../../../logger.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { foldPhpStringLiteral } from '../../route-extractors/laravel.js';
 import { asciiLowerCase, phpTypeFqn, type PhpNameContext } from './qualified-function.js';
@@ -226,6 +227,17 @@ function providersArrayFromConfigApp(rootArray: SyntaxNode): SyntaxNode | null {
   return null;
 }
 
+function parsePhpSafeOrNull(source: string, label: string) {
+  const php = source.trimStart().startsWith('<?') ? source : `<?php\n${source}`;
+  try {
+    return parseSourceSafe(getPhpParser(), php, undefined, undefined, label);
+  } catch (error) {
+    if (!(error instanceof ParseTimeoutError)) throw error;
+    logger.warn({ file: label }, 'PHP parse timed out; skipping Laravel provider config');
+    return null;
+  }
+}
+
 export async function readRegisteredProviderFqns(
   repoPath: string,
   appRoot: string,
@@ -238,12 +250,13 @@ export async function readRegisteredProviderFqns(
   if (admittedPaths.has(bootstrapRel)) {
     const raw = await readSafeBounded(repoPath, bootstrapRel, MAX_CONFIG_BYTES);
     if (raw !== null) {
-      const php = raw.trimStart().startsWith('<?') ? raw : `<?php\n${raw}`;
-      const tree = parseSourceSafe(getPhpParser(), php);
-      const blocks = computePhpNamespaceImportBlocks(tree.rootNode);
-      const rootArray = findTopLevelReturnArray(tree.rootNode);
-      for (const fqn of providerClassFqnsFromArrayNode(rootArray, blocks)) {
-        providers.add(normalizeLaravelFqn(fqn));
+      const tree = parsePhpSafeOrNull(raw, bootstrapRel);
+      if (tree !== null) {
+        const blocks = computePhpNamespaceImportBlocks(tree.rootNode);
+        const rootArray = findTopLevelReturnArray(tree.rootNode);
+        for (const fqn of providerClassFqnsFromArrayNode(rootArray, blocks)) {
+          providers.add(normalizeLaravelFqn(fqn));
+        }
       }
     }
   }
@@ -255,13 +268,14 @@ export async function readRegisteredProviderFqns(
   if (admittedPaths.has(configAppRel)) {
     const raw = await readSafeBounded(repoPath, configAppRel, MAX_CONFIG_BYTES);
     if (raw !== null) {
-      const php = raw.trimStart().startsWith('<?') ? raw : `<?php\n${raw}`;
-      const tree = parseSourceSafe(getPhpParser(), php);
-      const blocks = computePhpNamespaceImportBlocks(tree.rootNode);
-      const rootArray = findTopLevelReturnArray(tree.rootNode);
-      const providersArray = rootArray === null ? null : providersArrayFromConfigApp(rootArray);
-      for (const fqn of providerClassFqnsFromArrayNode(providersArray, blocks)) {
-        providers.add(normalizeLaravelFqn(fqn));
+      const tree = parsePhpSafeOrNull(raw, configAppRel);
+      if (tree !== null) {
+        const blocks = computePhpNamespaceImportBlocks(tree.rootNode);
+        const rootArray = findTopLevelReturnArray(tree.rootNode);
+        const providersArray = rootArray === null ? null : providersArrayFromConfigApp(rootArray);
+        for (const fqn of providerClassFqnsFromArrayNode(providersArray, blocks)) {
+          providers.add(normalizeLaravelFqn(fqn));
+        }
       }
     }
   }

@@ -454,3 +454,44 @@ laravel_queues:
 `;
   expect(() => parseGroupConfig(yaml)).toThrow(/Duplicate laravel_queues app root/);
 });
+
+it('preserves __proto__ appRoot and connection keys as own enumerable properties', () => {
+  const yaml = `
+version: 1
+name: test
+repos:
+  a: repo-a
+laravel_queues:
+  a:
+    "__proto__":
+      "__proto__": east-broker
+`;
+  const config = parseGroupConfig(yaml);
+  const memberMap = config.laravel_queues?.a;
+  expect(memberMap).toBeDefined();
+  if (memberMap !== undefined) {
+    expect(Object.getPrototypeOf(memberMap)).toBe(Object.prototype);
+    expect(Object.hasOwn(memberMap, '__proto__')).toBe(true);
+    const connMap = Object.getOwnPropertyDescriptor(memberMap, '__proto__')?.value as Record<
+      string,
+      string
+    >;
+    expect(Object.getPrototypeOf(connMap)).toBe(Object.prototype);
+    expect(Object.hasOwn(connMap, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(connMap, '__proto__')?.value).toBe('east-broker');
+  }
+
+  const dupYaml = `
+version: 1
+name: test
+repos:
+  a: repo-a
+laravel_queues:
+  a:
+    "__proto__":
+      redis: east-broker
+    "__proto__/":
+      sqs: other-broker
+`;
+  expect(() => parseGroupConfig(dupYaml)).toThrow(/Duplicate laravel_queues app root/);
+});

@@ -62,6 +62,11 @@ export interface LaravelClassBaseEdge {
   readonly baseFqn: string;
 }
 
+export interface LaravelDeclaredClass {
+  readonly lowerFqn: string;
+  readonly classFqn: string;
+}
+
 export interface LaravelAppExtractionContext {
   readonly appRoot: string;
   readonly queueConfig: LaravelQueueAppConfig;
@@ -406,6 +411,7 @@ export interface LaravelDestinationExtraction {
   readonly jobHandlers: readonly LaravelJobHandlerCapture[];
   readonly listenerHandles: readonly LaravelListenerHandleCapture[];
   readonly declaredJobFqns: readonly string[];
+  readonly declaredClasses: readonly LaravelDeclaredClass[];
   readonly classBases: readonly LaravelClassBaseEdge[];
   readonly declaredFunctions: readonly string[];
 }
@@ -425,6 +431,7 @@ export function extractLaravelDestinationFacts(
   const jobHandlers: LaravelJobHandlerCapture[] = [];
   const listenerHandles: LaravelListenerHandleCapture[] = [];
   const declaredJobFqns: string[] = [];
+  const declaredClasses: LaravelDeclaredClass[] = [];
   const classBases: LaravelClassBaseEdge[] = [];
   const recordedDispatchRoots = new Set<string>();
   const ctxAt = (node: SyntaxNode) => phpNameContextAt(node, blocks);
@@ -528,6 +535,7 @@ export function extractLaravelDestinationFacts(
     if (fqn === null) continue;
     const norm = normalizeQualifiedName(fqn);
     const lowerFqn = normalizeLaravelFqn(fqn);
+    declaredClasses.push({ lowerFqn, classFqn: norm });
     const baseFqn = resolvedBaseClassFqn(decl, localCtx);
     if (baseFqn !== null) {
       classBases.push({ childFqn: lowerFqn, baseFqn: normalizeLaravelFqn(baseFqn) });
@@ -583,6 +591,7 @@ export function extractLaravelDestinationFacts(
     jobHandlers,
     listenerHandles,
     declaredJobFqns,
+    declaredClasses,
     classBases,
     declaredFunctions,
   };

@@ -449,4 +449,60 @@ class IgnoredProvider extends ServiceProvider {
       await temp.cleanup();
     }
   }, 180_000);
+
+  it('materializes inherited handle() consumer edges for job subclasses without override', async () => {
+    const temp = await createTempDir('gnx-laravel-inherited-job-');
+    try {
+      const root = await fs.realpath(temp.dbPath);
+      vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
+      vi.stubEnv('GITNEXUS_STORAGE_PATH', undefined);
+      vi.stubEnv('GITNEXUS_STORAGE_ROOT', undefined);
+      vi.stubEnv('GITNEXUS_SHARED_STORE', 'off');
+      vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');
+
+      const repo = path.join(root, 'repo');
+      await copyFixture(repo);
+      await fs.writeFile(
+        path.join(repo, 'app/Jobs/BaseJob.php'),
+        `<?php\nnamespace App\\Jobs;\nuse Illuminate\\Contracts\\Queue\\ShouldQueue;\nclass BaseJob implements ShouldQueue {\n  public function handle(): void {}\n}\n`,
+      );
+      await fs.writeFile(
+        path.join(repo, 'app/Jobs/ChildJob.php'),
+        `<?php\nnamespace App\\Jobs;\nclass ChildJob extends BaseJob {}\n`,
+      );
+      await fs.writeFile(
+        path.join(repo, 'app/Jobs/OverrideJob.php'),
+        `<?php\nnamespace App\\Jobs;\nclass OverrideJob extends BaseJob {\n  public function handle(): void {}\n}\n`,
+      );
+      await fs.writeFile(
+        path.join(repo, 'app/InheritedDispatch.php'),
+        `<?php\nnamespace App;\nuse App\\Jobs\\ChildJob;\nuse App\\Jobs\\OverrideJob;\nclass InheritedDispatch {\n  public function run(): void {\n    ChildJob::dispatch()->onQueue('Emails');\n    OverrideJob::dispatch()->onQueue('Alerts');\n  }\n}\n`,
+      );
+
+      initGitRepo(repo);
+      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+      commitAll(repo, 'inherited job fixture');
+
+      await runFullAnalysis(repo, analyzeOptions, { onProgress: () => {} });
+      const edges = await readGraphEdges(repo, QUEUE_EDGE_QUERY);
+      expect(
+        edges.some((e) =>
+          /^CONSUMES_FROM:Method:app\/Jobs\/BaseJob\.php:BaseJob\.handle#\d+:app\/Jobs\/BaseJob\.php:laravel-queue:\["","redis"\]:Emails:laravel-queue:handle:App\.Jobs\.ChildJob:redis:Emails$/.test(
+            e,
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        edges.some((e) =>
+          /^CONSUMES_FROM:Method:app\/Jobs\/OverrideJob\.php:OverrideJob\.handle#\d+:app\/Jobs\/OverrideJob\.php:laravel-queue:\["","redis"\]:Alerts:laravel-queue:handle:App\.Jobs\.OverrideJob:redis:Alerts$/.test(
+            e,
+          ),
+        ),
+      ).toBe(true);
+    } finally {
+      await closeLbug();
+      vi.unstubAllEnvs();
+      await temp.cleanup();
+    }
+  }, 120_000);
 });

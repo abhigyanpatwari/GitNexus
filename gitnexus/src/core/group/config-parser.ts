@@ -196,6 +196,15 @@ function normalizeLaravelAppRoot(rawRoot: string): string {
   return norm === '.' ? '' : norm;
 }
 
+function setOwnProperty<T>(target: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
 function parseLaravelQueues(
   raw: unknown,
   repoPaths: ReadonlySet<string>,
@@ -230,11 +239,11 @@ function parseLaravelQueues(
             `laravel_queues["${member}"]["${appRoot}"]["${connection}"] must be a non-empty broker id string`,
           );
         }
-        connMap[connection] = brokerId.trim();
+        setOwnProperty(connMap, connection, brokerId.trim());
       }
-      appMap[normalizedRoot] = connMap;
+      setOwnProperty(appMap, normalizedRoot, connMap);
     }
-    out[member] = appMap;
+    setOwnProperty(out, member, appMap);
   }
   return out;
 }
