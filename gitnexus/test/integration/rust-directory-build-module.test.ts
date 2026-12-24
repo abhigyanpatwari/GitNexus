@@ -33,6 +33,23 @@ pub fn entry() {
 `,
 });
 
+const pathForm = useFixture('rust-dir-build-path', {
+  'Cargo.toml': '[package]\nname="dir-build-path"\nversion="0.1.0"\nedition="2021"\n',
+  'src/lib.rs': `#[path = "build/mod.rs"]
+mod build;
+pub fn probe() {
+    build::entry();
+}
+`,
+  'src/build/mod.rs': `mod part;
+pub fn entry() {
+    part::read();
+}
+`,
+  'src/build/part.rs': `pub fn read() {}
+`,
+});
+
 const bothForms = useFixture('rust-both-build', {
   'Cargo.toml': '[package]\nname="both-build"\nversion="0.1.0"\nedition="2021"\n',
   'src/lib.rs': `mod build;
@@ -78,6 +95,13 @@ describe('Rust directory-form build module', () => {
     expect(findDanglingEdges(result)).toEqual([]);
     expect(callTargets(result, 'probe', 'entry')).toEqual(['src/lib.rs -> src/build.rs']);
     expect(callTargets(result, 'entry', 'read')).toEqual(['src/build.rs -> src/build/part.rs']);
+  });
+
+  it('records calls when the directory-form owner is declared with a path attribute', () => {
+    const result = pathForm();
+    expect(findDanglingEdges(result)).toEqual([]);
+    expect(callTargets(result, 'probe', 'entry')).toEqual(['src/lib.rs -> src/build/mod.rs']);
+    expect(callTargets(result, 'entry', 'read')).toEqual(['src/build/mod.rs -> src/build/part.rs']);
   });
 
   it('records neither call when both owner spellings exist', () => {

@@ -218,6 +218,44 @@ pub fn mapped_marker() -> &'static str { "src/build/mod.rs" }
     expect(ignored('src/build/mod.rs')).toBe(false);
   });
 
+  it('admits a directory-form owner declared through a conventional path attribute', async () => {
+    await fs.unlink(path.join(repo, 'src/build.rs'));
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod proof;');
+    await fs.writeFile(
+      path.join(repo, 'src/main.rs'),
+      '#[path = "build/mod.rs"]\nmod build;\nfn main() {}\n',
+    );
+    const scanned = (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+    expect(scanned).toContain('src/build/mod.rs');
+    expect(scanned).toContain(child);
+    await fs.writeFile(
+      path.join(repo, 'src/main.rs'),
+      '#[path = "./build/mod.rs"]\nmod build;\nfn main() {}\n',
+    );
+    expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).toContain(child);
+    await fs.writeFile(
+      path.join(repo, 'src/main.rs'),
+      '#[cfg_attr(unix, path = "build/mod.rs")]\nmod build;\nfn main() {}\n',
+    );
+    expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).toContain(
+      'src/build/mod.rs',
+    );
+  });
+
+  it('does not admit src/build when the path attribute names another file', async () => {
+    await fs.unlink(path.join(repo, 'src/build.rs'));
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod proof;');
+    await fs.writeFile(path.join(repo, 'src/elsewhere.rs'), 'mod proof;\n');
+    await fs.writeFile(
+      path.join(repo, 'src/main.rs'),
+      '#[path = "elsewhere.rs"]\nmod build;\nfn main() {}\n',
+    );
+    const scanned = (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+    expect(scanned).toContain('src/elsewhere.rs');
+    expect(scanned).not.toContain('src/build/mod.rs');
+    expect(scanned).not.toContain(child);
+  });
+
   it('does not scan a directory-form owner the crate never declares', async () => {
     await fs.unlink(path.join(repo, 'src/build.rs'));
     await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod proof;');
