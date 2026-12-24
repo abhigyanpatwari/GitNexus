@@ -1,0 +1,429 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  describe,
+  expect,
+  findDanglingEdges,
+  getNodesByLabel,
+  getRelationships,
+  it,
+  type PipelineResult,
+  restoreEnv,
+  runPipelineFromRepo,
+  stubEnv,
+  useFixture,
+  writeFixtureRepo,
+} from '../../../support/fixtures.js';
+
+function runTarget(result: PipelineResult, caller: string): string[] {
+  return getRelationships(result, 'CALLS')
+    .filter((edge) => edge.source === caller && edge.target === 'run')
+    .map((edge) => edge.rel.targetId)
+    .sort();
+}
+
+describe('C++ type-alias qualified calls', () => {
+  const simple = useFixture('cpp-alias-simple', {
+    'main.cpp': `
+      struct Impl { static void run(); };
+      void Impl::run() {}
+      using Alias = Impl;
+      typedef Impl First;
+      using Next = First;
+      void direct() { Impl::run(); }
+      void viaUsing() { Alias::run(); }
+      void viaTypedef() { First::run(); }
+      void chain() { Next::run(); }
+      struct Right { static void run(); };
+      void localLater() { Alias::run(); using Alias = Right; }
+
+      struct Outer { struct Inner { static void run(); }; };
+      void Outer::Inner::run() {}
+      using Nested = Outer::Inner;
+      void nested() { Nested::run(); }
+
+      struct Item { void run(); };
+      void Item::run() {}
+      using Instance = Item;
+      void instance() { Instance value; value.run(); }
+    `,
+  });
+
+  const classes = useFixture('cpp-alias-classes', {
+    'main.cpp': `
+      struct Alias { static void run(); };
+      struct Impl { static void run(); };
+      void Alias::run() {}
+      void Impl::run() {}
+      void local() { using Alias = Impl; Alias::run(); }
+      namespace api { struct Impl { static void run(); }; using Alias = Impl; }
+      void api::Impl::run() {}
+      void qualifiedDespiteClass() { api::Alias::run(); }
+
+      using Choice = Alias;
+      struct Owner { using Choice = Impl; static void detached(); };
+      void Owner::detached() { Choice::run(); }
+    `,
+  });
+
+  const namespaces = useFixture('cpp-alias-namespaces', {
+    'main.cpp': `
+      namespace api {
+        struct Impl { static void run(); };
+        using Alias = Impl;
+        void inside() { Alias::run(); }
+        namespace inner { using Selected = Impl; }
+      }
+      void api::Impl::run() {}
+      namespace api { void reopened() { Alias::run(); } }
+      namespace other {
+        struct Other { static void run(); };
+        using Alias = Other;
+      }
+      void other::Other::run() {}
+      namespace third {
+        void unqualified() { Alias::run(); }
+        void qualified() { api::Alias::run(); }
+        void wrong() { third::Alias::run(); }
+      }
+      using Global = api::Impl;
+      using Invisible = Impl;
+      void target() { Global::run(); }
+      void nestedNamespace() { api::inner::Selected::run(); }
+      void both() { api::Alias::run(); other::Alias::run(); }
+      void outside() { Alias::run(); }
+      void invisibleTarget() { Invisible::run(); }
+
+      namespace closed {}using Adjacent = api::Impl;
+      void afterBrace() { Adjacent::run(); }
+      void wrongOwner() { closed::Adjacent::run(); }
+
+      namespace versioned {
+        inline namespace v1 { struct Impl { static void run(); }; using Alias = Impl; }
+        void inlineAlias() { Alias::run(); }
+      }
+      void versioned::v1::Impl::run() {}
+    `,
+  });
+
+  const instances = useFixture('cpp-alias-instances', {
+    'main.cpp': `
+      namespace api { struct Impl { void run(); }; using Alias = Impl; }
+      void api::Impl::run() {}
+      using Global = api::Impl;
+      void throughAlias() { Global value; value.run(); }
+      void throughNamespace() { api::Alias value; value.run(); }
+      void unqualifiedInstance() { Alias value; value.run(); }
+    `,
+  });
+
+  const headers = useFixture('cpp-alias-headers', {
+    'impl.h': 'struct Impl { static void run(); }; using Global = Impl;\n',
+    'api.h': 'namespace api { struct Impl { static void run(); }; using Alias = Impl; }\n',
+    'main.cpp': `
+      void earlyInstance() { Global value; value.run(); }
+      #include "impl.h"
+      void Impl::run() {}
+      void included() { Global::run(); }
+      namespace api { void beforeInclude() { Alias::run(); } }
+      #include "api.h"
+      void api::Impl::run() {}
+      void qualifiedHeader() { api::Alias::run(); }
+      namespace api { void afterInclude() { Alias::run(); } }
+      void beforeUsing() { Alias::run(); }
+      using api::Alias;
+      void afterUsing() { Alias::run(); }
+    `,
+  });
+
+  const reversed = useFixture('cpp-alias-include-order', {
+    'Alias.hpp': 'using Alias = Item;\n',
+    'Item.hpp': 'struct Item { static void run(); };\n',
+    'main.cpp': `
+      #include "Alias.hpp"
+      #include "Item.hpp"
+      void lateHeader() { Alias::run(); }
+    `,
+  });
+
+  const conflicting = useFixture('cpp-alias-include-conflict', {
+    'Alias.hpp': 'using Alias = Item;\n',
+    'one.cpp': `
+      struct Item { static void run(); };
+      #include "Alias.hpp"
+      void firstContext() { Alias::run(); }
+    `,
+    'two.cpp': `
+      struct Item { static void run(); };
+      #include "Alias.hpp"
+      void secondContext() { Alias::run(); }
+    `,
+  });
+
+  const directive = useFixture('cpp-alias-directive', {
+    'main.cpp': `
+      namespace api { struct Impl { static void run(); }; }
+      void api::Impl::run() {}
+      using namespace api;
+      void beforeDirectiveMember() { Alias::run(); }
+      namespace api { using Alias = Impl; }
+      void afterDirectiveMember() { Alias::run(); }
+    `,
+  });
+
+  const rejected = useFixture('cpp-alias-rejected', {
+    'main.cpp': `
+      struct Left { static void run(); };
+      struct Right { static void run(); };
+      using Duplicate = Left;
+      using Duplicate = Right;
+      using Pointer = Left*;
+      using Reference = Left&;
+      namespace Alias { void run(); }
+      void ambiguous() { Duplicate::run(); }
+      void pointer() { Pointer::run(); }
+      // Only aliases naming classes participate in this lookup.
+      void pointerAlias(Pointer value) { value->run(); }
+      void referenceAlias(Reference value) { value.run(); }
+      void hiddenNamespace() { using Alias = int; Alias::run(); }
+      void lateAlias() { Later::run(); }
+      using Later = Left;
+      using Cycle = Cycle;
+      void recursiveAlias() { Cycle::run(); }
+    `,
+  });
+
+  const incomplete = useFixture('cpp-alias-incomplete', {
+    'main.cpp': `
+      struct Future;
+      using Alias = Future;
+      void early() { Alias::run(); }
+      struct Future { static void run(); };
+      void late() { Alias::run(); }
+      struct T { static void run(); };
+      template<class T> using Select = T;
+      void dependent() { Select<Future>::run(); }
+      template<class> using Fixed = T;
+      void badArity() { Fixed<int, int>::run(); }
+    `,
+    // A common declaration can be completed in a different file in each
+    // translation unit. Cache the declared name, never the first consumer.
+    'Forward.hpp': 'struct Future; using Partial = Future; typedef Partial Handle;\n',
+    'Left.hpp': 'struct Future { static void run(); };\n',
+    'Right.hpp': 'struct Future { static void run(); };\n',
+    'left.cpp': `
+      #include "Forward.hpp"
+      #include "Left.hpp"
+      void left() { Handle::run(); }
+    `,
+    'right.cpp': `
+      #include "Forward.hpp"
+      extern Handle& handle;
+      #include "Right.hpp"
+      void right() { handle.run(); }
+    `,
+  });
+
+  const impl = 'Method:main.cpp:Impl.run#0';
+  const api = 'Method:main.cpp:api.Impl.run#0';
+  const header = 'Method:api.h:api.Impl.run#0';
+  it.each([
+    ['direct', simple, [impl]],
+    ['viaUsing', simple, [impl]],
+    ['viaTypedef', simple, [impl]],
+    ['chain', simple, [impl]],
+    ['localLater', simple, [impl]],
+    ['nested', simple, ['Method:main.cpp:Outer.Inner.run#0']],
+    ['instance', simple, ['Method:main.cpp:Item.run#0']],
+    ['local', classes, [impl]],
+    ['qualifiedDespiteClass', classes, [api]],
+    ['detached', classes, [impl]],
+    ['inside', namespaces, [api]],
+    ['reopened', namespaces, [api]],
+    ['unqualified', namespaces, []],
+    ['qualified', namespaces, [api]],
+    ['wrong', namespaces, []],
+    ['target', namespaces, [api]],
+    ['nestedNamespace', namespaces, [api]],
+    ['both', namespaces, [api, 'Method:main.cpp:other.Other.run#0']],
+    ['outside', namespaces, []],
+    ['invisibleTarget', namespaces, []],
+    ['afterBrace', namespaces, [api]],
+    ['wrongOwner', namespaces, []],
+    ['inlineAlias', namespaces, ['Method:main.cpp:versioned.v1.Impl.run#0']],
+    ['throughAlias', instances, [api]],
+    ['throughNamespace', instances, [api]],
+    ['unqualifiedInstance', instances, []],
+    ['earlyInstance', headers, []],
+    ['included', headers, ['Method:impl.h:Impl.run#0']],
+    ['beforeInclude', headers, []],
+    ['qualifiedHeader', headers, [header]],
+    ['afterInclude', headers, [header]],
+    ['beforeUsing', headers, []],
+    ['afterUsing', headers, [header]],
+    ['lateHeader', reversed, []],
+    ['firstContext', conflicting, []],
+    ['secondContext', conflicting, []],
+    ['beforeDirectiveMember', directive, []],
+    ['afterDirectiveMember', directive, [api]],
+    ['ambiguous', rejected, []],
+    ['pointer', rejected, []],
+    ['pointerAlias', rejected, []],
+    ['referenceAlias', rejected, []],
+    ['hiddenNamespace', rejected, []],
+    ['lateAlias', rejected, []],
+    ['recursiveAlias', rejected, []],
+    ['early', incomplete, []],
+    ['late', incomplete, ['Method:main.cpp:Future.run#0']],
+    ['left', incomplete, ['Method:Left.hpp:Future.run#0']],
+    ['right', incomplete, ['Method:Right.hpp:Future.run#0']],
+    ['dependent', incomplete, []],
+    ['badArity', incomplete, []],
+  ] as const)('publishes only the visible run declarations for %s', (caller, run, expected) => {
+    const result = run();
+    expect(result.scopeExtractionFailures).toEqual([]);
+    if (expected.length === 0) expect(getNodesByLabel(result, 'Function')).toContain(caller);
+    expect(findDanglingEdges(result)).toEqual([]);
+    expect(runTarget(result, caller)).toEqual(expected);
+  });
+
+  const param = useFixture('cpp-alias-dependent', {
+    'main.cpp': `
+      struct Impl { void run(); static void make(); };
+      using Alias = Impl;
+      template<class Alias> void caller(Alias x) { x.run(); Alias::make(); }
+    `,
+  });
+  it('does not bind dependent instance or static calls to an outer alias', () => {
+    const result = param();
+    expect(result.scopeExtractionFailures).toEqual([]);
+    expect(getNodesByLabel(result, 'Function')).toContain('caller');
+    expect(getRelationships(result, 'CALLS').filter((edge) => edge.source === 'caller')).toEqual(
+      [],
+    );
+  });
+
+  const project = fileURLToPath(
+    new URL('../../../../../test/fixtures/compiler-conformance/cpp-alias-header/', import.meta.url),
+  );
+
+  it('reuses the declaration and include evidence on repeated typed calls', async () => {
+    const { populateCppTypeAliasScopes, cppAliasReceiverOwner } =
+      await import('../../../../../dist/core/ingestion/languages/cpp/type-aliases.js');
+    let hits = 0;
+    const result = await runPipelineFromRepo(project, () => {}, {
+      onScopeResolved({ parsedFiles, indexes }) {
+        const input = parsedFiles.find((file) => file.filePath === 'Caller.cpp');
+        const type = input?.scopes
+          .flatMap((scope) => [...scope.typeBindings.values()])
+          .find((ref) => ref.rawName === 'api::Alias');
+        if (!type) throw new Error('Missing typed receiver');
+        // Use real scopes and count reads instead of asserting elapsed time.
+        let scopeReads = 0;
+        let importReads = 0;
+        const files = parsedFiles.map((file) => ({
+          ...file,
+          get scopes() {
+            scopeReads++;
+            return file.scopes;
+          },
+        }));
+        const measured = {
+          ...indexes,
+          get imports() {
+            importReads++;
+            return indexes.imports;
+          },
+        };
+        populateCppTypeAliasScopes(files, measured);
+        const owner = cppAliasReceiverOwner(type, measured);
+        expect(owner?.filePath).toBe('Types.hpp');
+        expect(scopeReads > 0 && importReads > 0).toBe(true);
+        scopeReads = importReads = 0;
+        for (let i = 0; i < 128; i++) {
+          if (cppAliasReceiverOwner(type, measured)?.nodeId === owner?.nodeId) hits++;
+        }
+        expect([scopeReads, importReads]).toEqual([0, 0]);
+      },
+    });
+    expect(result.scopeExtractionFailures).toEqual([]);
+    expect(hits).toBe(128);
+  });
+
+  it('keeps header aliases usable after releasing parsed files', async () => {
+    const store = await mkdtemp(join(tmpdir(), 'cpp-alias-store-'));
+    try {
+      for (const mode of ['0', '1']) {
+        stubEnv('GITNEXUS_DISK_SCOPE_INDEX', mode);
+        const result = await runPipelineFromRepo(project, () => {}, {
+          parsedFileStorePath: join(store, mode),
+        });
+        expect(result.scopeExtractionFailures).toEqual([]);
+        expect(
+          getRelationships(result, 'CALLS')
+            .map((edge) => edge.source + ' -> ' + edge.rel.targetId)
+            .sort(),
+        ).toEqual([
+          'constant -> Method:Types.hpp:api.Impl.read#0',
+          'early -> Method:Types.hpp:api.Impl.id#0',
+          'later -> Method:Types.hpp:api.Impl.id#0',
+          'pointer -> Method:Types.hpp:api.Impl.read#0',
+          'reference -> Method:Types.hpp:api.Impl.read#0',
+        ]);
+      }
+    } finally {
+      restoreEnv();
+      await rm(store, { recursive: true, force: true });
+    }
+  });
+});
+
+it('restricts a common alias name to the headers of its translation unit', async () => {
+  const { populateCppTypeAliasScopes, cppAliasReceiverOwner } =
+    await import('../../../../../dist/core/ingestion/languages/cpp/type-aliases.js');
+  const root = await mkdtemp(join(tmpdir(), 'cpp-alias-units-'));
+  const units = 12;
+  try {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < units; i++) {
+      files[`H${i}.hpp`] = `namespace api { struct C${i} { int run(); }; using Handle = C${i}; }\n`;
+      files[`U${i}.cpp`] = `#include "H${i}.hpp"\nint f${i}(api::Handle h) { return h.run(); }\n`;
+    }
+    writeFixtureRepo(root, files);
+    let warmReads = -1;
+    const result = await runPipelineFromRepo(root, () => {}, {
+      onScopeResolved({ parsedFiles, indexes }) {
+        let reads = 0;
+        const measured = {
+          ...indexes,
+          get imports() {
+            reads++;
+            return indexes.imports;
+          },
+        };
+        populateCppTypeAliasScopes(parsedFiles, measured);
+        const refs = parsedFiles.flatMap((file) =>
+          file.scopes.flatMap((scope) =>
+            [...scope.typeBindings.values()].filter((ref) => ref.rawName === 'api::Handle'),
+          ),
+        );
+        expect(refs.length).toBe(units);
+        const lookup = () => refs.map((ref) => cppAliasReceiverOwner(ref, measured)?.filePath);
+        const expected = lookup();
+        expect(new Set(expected).size).toBe(units);
+        reads = 0;
+        expect(lookup()).toEqual(expected);
+        warmReads = reads;
+      },
+    });
+    expect(result.scopeExtractionFailures).toEqual([]);
+    for (let i = 0; i < units; i++) {
+      expect(runTarget(result, `f${i}`)).toEqual([`Method:H${i}.hpp:api.C${i}.run#0`]);
+    }
+    expect(warmReads).toBe(0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

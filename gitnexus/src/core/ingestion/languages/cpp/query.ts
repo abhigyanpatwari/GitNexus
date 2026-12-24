@@ -48,9 +48,10 @@ const CPP_SCOPE_QUERY = `
     (template_argument_list) @declaration.template-arguments)
   body: (field_declaration_list)) @declaration.struct
 
-;; Declarations — struct (typedef struct { ... } Name)
+;; Only an anonymous struct takes the declarator's name. A named tag
+;; already owns its members, and the declarator introduces an alias.
 (type_definition
-  type: (struct_specifier
+  type: (struct_specifier !name
     body: (field_declaration_list))
   declarator: (type_identifier) @declaration.name) @declaration.struct
 
@@ -282,8 +283,17 @@ const CPP_SCOPE_QUERY = `
       declarator: (operator_name) @declaration.name))) @declaration.function
 
 ;; ─── Declarations — typedef ─────────────────────────────────────────
+;; Capture the tag alone for an inline definition, never its whole body.
+;; Keep the elaborated spelling on a declaration without a body, since
+;; it can introduce a previously undeclared class.
 (type_definition
-  type: (_) @declaration.field-type
+  type: [
+    (struct_specifier name: (_) @declaration.field-type body: (_))
+    (class_specifier name: (_) @declaration.field-type body: (_))
+    (_ !body) @declaration.field-type
+    (class_specifier !name body: (_)) @declaration.field-type
+    (union_specifier body: (_)) @declaration.field-type
+  ]
   declarator: (type_identifier) @declaration.name) @declaration.typedef
 
 (namespace_alias_definition
@@ -429,6 +439,15 @@ const CPP_SCOPE_QUERY = `
 (declaration
   type: (qualified_identifier) @type-binding.type
   declarator: (identifier) @type-binding.name) @type-binding.annotation
+
+;; A pointer or reference can be declared before its class is complete.
+;; Capture the written type even without an initializer (extern Handle& ref).
+(declaration
+  type: [(type_identifier) (qualified_identifier)] @type-binding.type
+  declarator: [
+    (pointer_declarator declarator: (identifier) @type-binding.name)
+    (reference_declarator (identifier) @type-binding.name)
+  ]) @type-binding.annotation
 
 ;; ─── Type bindings — pointer variable declaration ───────────────────
 ;; Covers: User* ptr = new User()

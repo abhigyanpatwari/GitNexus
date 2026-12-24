@@ -344,25 +344,40 @@ describe('emitCppScopeCaptures — enum declarations', () => {
 // ── Declarations — typedef / alias ──────────────────────────────────────────
 
 describe('emitCppScopeCaptures — typedef/alias declarations', () => {
+  it('records the named tag once and keeps its body out of the alias target', () => {
+    const src = 'typedef struct Record { int field; } Handle;';
+    const declarations = allMatches(src, (tags) => tags.includes('@declaration.struct'));
+    const aliases = allMatches(src, (tags) => tags.includes('@declaration.typedef'));
+    expect(declarations.map((m) => m['@declaration.name'].text)).toEqual(['Record']);
+    expect(aliases).toMatchObject([
+      {
+        '@declaration.name': { text: 'Handle' },
+        '@declaration.field-type': { text: 'Record' },
+      },
+    ]);
+  });
+
   it('captures typedef as @declaration.typedef', () => {
     const m = findMatch('typedef int MyInt;', (t) => t.includes('@declaration.typedef'));
-    expect(m).toBeDefined();
-    expect(m!['@declaration.name'].text).toBe('MyInt');
-    expect(m!['@declaration.field-type'].text).toBe('int');
+    expect(m).toMatchObject({
+      '@declaration.name': { text: 'MyInt' },
+      '@declaration.field-type': { text: 'int' },
+    });
   });
 
   it('captures using alias as @declaration.typedef', () => {
     const m = findMatch('using MyInt = int;', (t) => t.includes('@declaration.typedef'));
-    expect(m).toBeDefined();
-    expect(m!['@declaration.name'].text).toBe('MyInt');
-    expect(m!['@declaration.field-type'].text).toBe('int');
+    expect(m).toMatchObject({
+      '@declaration.name': { text: 'MyInt' },
+      '@declaration.field-type': { text: 'int' },
+    });
   });
 
   it('captures the class target of a type alias', () => {
     const alias = findMatch('using Alias = Impl;', (t) => t.includes('@declaration.typedef'));
     const named = findMatch('typedef Impl T;', (t) => t.includes('@declaration.typedef'));
-    expect(alias!['@declaration.field-type'].text).toBe('Impl');
-    expect(named!['@declaration.field-type'].text).toBe('Impl');
+    expect(alias).toMatchObject({ '@declaration.field-type': { text: 'Impl' } });
+    expect(named).toMatchObject({ '@declaration.field-type': { text: 'Impl' } });
   });
 });
 

@@ -13,6 +13,7 @@ import type {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
+import { cppTypeNameAt } from './member-lookup.js';
 import { cppIncludeClosure, createIncludeClosure } from './include-closure.js';
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
 
@@ -180,6 +181,12 @@ function usingDeclarations(parsed: ParsedFile): readonly CppUsingDeclaration[] {
   return Array.isArray(raw) && raw.every(validUsingDeclaration) ? raw : [];
 }
 
+/** A nested namespace specifier contributes several segments in one scope. */
+export function cppNamespaceName(scope: Scope): string | undefined {
+  const name = scope.ownedDefs.find((def) => def.type === 'Namespace')?.qualifiedName;
+  return name?.slice(name.lastIndexOf('.') + 1) ?? cppTypeNameAt(scope.filePath, scope.range)?.name;
+}
+
 function createNamespaceLookup(
   parsedFiles: readonly ParsedFile[],
   getScope: (id: ScopeId) => Scope | undefined,
@@ -194,8 +201,8 @@ function createNamespaceLookup(
     let current: Scope | undefined = scope;
     while (current !== undefined) {
       if (current.kind === 'Namespace') {
-        const name = current.ownedDefs.find((def) => def.type === 'Namespace')?.qualifiedName;
-        if (name !== undefined) parts.unshift(name.split('.').pop()!);
+        const name = cppNamespaceName(current);
+        if (name !== undefined) parts.unshift(name);
       }
       current = current.parent === null ? undefined : getScope(current.parent);
     }
@@ -393,6 +400,15 @@ export function cppClassScopeId(indexes: ScopeResolutionIndexes, classId: string
   return classScopeIds.get(indexes)?.get(classId);
 }
 
+/** Canonical destinations introduced in one lexical scope. Keep lexical
+ * and qualified lookup separate so an outer alias cannot bypass hiding. */
+export function cppNamespaceAliasesAt(
+  indexes: ScopeResolutionIndexes,
+  id: ScopeId,
+): ReadonlyMap<string, NamespaceAliasTarget> | undefined {
+  return namespaceAliases.get(indexes)?.get(id);
+}
+
 function visibleNamespaceAlias(
   name: string,
   inScope: ScopeId,
@@ -403,7 +419,7 @@ function visibleNamespaceAlias(
   const seen = new Set<ScopeId>();
   while (id !== null && !seen.has(id)) {
     seen.add(id);
-    const alias = namespaceAliases.get(indexes)?.get(id)?.get(name);
+    const alias = cppNamespaceAliasesAt(indexes, id)?.get(name);
     if (
       alias !== undefined &&
       (position === undefined ||

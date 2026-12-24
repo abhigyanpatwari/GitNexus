@@ -121,6 +121,7 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     twoPhase.dependentPackBaseClasses.length === 0 &&
     memberLookup.baseEdges.length === 0 &&
     memberLookup.memberUsings.length === 0 &&
+    !memberLookup.typeNames?.length &&
     usingDeclarations.length + indexSpecializations.length + indexDeclarations.length === 0 &&
     implicitObjects === undefined &&
     !hasCtad;

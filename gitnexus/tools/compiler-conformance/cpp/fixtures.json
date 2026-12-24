@@ -141,5 +141,78 @@
     "families": ["save"],
     "sites": 7,
     "edges": 7
+  },
+  {
+    "project": "cpp-type-alias-lookup",
+    "families": ["run", "read"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "cpp-alias-declaration",
+    "families": ["id"],
+    "sites": 9,
+    "edges": 9
+  },
+  {
+    "project": "cpp-alias-dispatch",
+    "families": ["pick"],
+    "sites": 6,
+    "edges": 6
+  },
+  {
+    "project": "cpp-alias-owners",
+    "families": ["id"],
+    "sites": 9,
+    "edges": 9
+  },
+  {
+    "project": "cpp-alias-header",
+    "families": ["id", "read"],
+    "sites": 5,
+    "edges": 5
+  },
+  {
+    "project": "cpp-alias-parameter",
+    "families": ["run"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "cpp-alias-hiding",
+    "families": ["id"],
+    "sites": 12,
+    "edges": 12
+  },
+  {
+    "project": "cpp-alias-forward",
+    "families": ["id", "read"],
+    "sites": 6,
+    "edges": 6
+  },
+  {
+    "project": "cpp-alias-qualifiers",
+    "families": ["read"],
+    "sites": 8,
+    "edges": 8
+  },
+  {
+    "project": "cpp-alias-tags",
+    "families": ["read", "id"],
+    "sites": 8,
+    "edges": 8
+  },
+  {
+    "project": "cpp-alias-includes",
+    "families": ["read", "id"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "cpp-alias-ambiguous",
+    "families": ["choose"],
+    "sites": 2,
+    "edges": 1,
+    "diagnostics": ["ambiguous"]
   }
 ]

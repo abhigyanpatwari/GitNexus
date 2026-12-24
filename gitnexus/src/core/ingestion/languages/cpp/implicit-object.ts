@@ -4,6 +4,7 @@ import type {
   SourcePosition,
   SymbolDefinition,
 } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
 
 type KnownCv = Exclude<ParameterTypeClass['cv'], 'unknown'>;
@@ -84,12 +85,39 @@ export function recordCppSubscriptObject(at: SourcePosition, object: string): vo
   });
 }
 
+// A type alias may add cv to the object written at a call site. This is
+// resolved workspace evidence, so keep it out of the cached parse.
+const aliasObjects = new WeakMap<
+  ScopeResolutionIndexes,
+  WeakMap<SourcePosition, CppImplicitObject>
+>();
+
+export function combineCppCv(left: KnownCv, right: KnownCv): KnownCv {
+  if (left === right || left === 'none') return right;
+  return right === 'none' ? left : 'const volatile';
+}
+
+export function recordCppAliasObject(
+  scopes: ScopeResolutionIndexes,
+  at: SourcePosition,
+  object: CppImplicitObject,
+): void {
+  let objects = aliasObjects.get(scopes);
+  if (!objects) {
+    objects = new WeakMap();
+    aliasObjects.set(scopes, objects);
+  }
+  objects.set(at, object);
+}
+
 export function cppCallObject(
   file: string | undefined,
   site: ReferenceSite,
+  scopes?: ScopeResolutionIndexes,
 ): CppImplicitObject | undefined {
   return (
     subscriptObjects.get(site.atRange) ??
+    (scopes && aliasObjects.get(scopes)?.get(site.atRange)) ??
     (file === undefined
       ? undefined
       : factsByFile.get(file)?.receivers[sourceRangeKey(site.atRange)])

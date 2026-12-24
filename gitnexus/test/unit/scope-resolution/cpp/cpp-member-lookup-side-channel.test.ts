@@ -3,6 +3,7 @@ import {
   applyCppMemberLookupSideChannel,
   clearCppMemberLookupState,
   collectCppMemberLookupSideChannel,
+  cppTypeNameAt,
   type CppMemberLookupSideChannel,
 } from '../../../../src/core/ingestion/languages/cpp/member-lookup.js';
 import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
@@ -40,6 +41,56 @@ it.each([
 describe('C++ member-lookup capture side-channel', () => {
   beforeEach(() => {
     clearCppMemberLookupState();
+  });
+
+  it('replays sparse type names and invalidates positions when the file changes', () => {
+    const file = 'types.cpp';
+    const at = (startLine: number) => ({ startLine, startCol: 0 });
+    const source = [
+      'struct Forward;',
+      'namespace api::detail {}',
+      'template<class>',
+      'using Fixed = Forward;',
+      'template<class T>',
+      'using Dependent = T;',
+      'typedef const Forward ReadOnly;',
+      'typedef const volatile Forward Shared;',
+    ].join('\n');
+    const parsed = extractParsedFile(cppProvider, source, file);
+    if (!parsed) throw new Error('Missing C++ captures');
+    const payload = JSON.parse(JSON.stringify(collectCppCaptureSideChannel(file)));
+    clearCppMemberLookupState();
+    applyCppCaptureSideChannel({ ...parsed, captureSideChannel: payload });
+    expect(cppTypeNameAt(file, at(1))?.name).toBe('Forward');
+    expect(cppTypeNameAt(file, at(2))?.name).toBe('api.detail');
+    expect(cppTypeNameAt(file, at(4))?.templateArity).toBe(1);
+    expect(cppTypeNameAt(file, at(6))).toBeUndefined();
+    expect(cppTypeNameAt(file, at(7))?.cv).toBe('const');
+    expect(cppTypeNameAt(file, at(8))?.cv).toBe('const volatile');
+    extractParsedFile(cppProvider, 'struct Changed;', file);
+    expect(cppTypeNameAt(file, at(1))?.name).toBe('Changed');
+    expect(cppTypeNameAt(file, at(2))).toBeUndefined();
+    extractParsedFile(cppProvider, 'struct Empty {};', file);
+    expect(cppTypeNameAt(file, at(1))).toBeUndefined();
+  });
+
+  it.each([
+    [null],
+    [{ name: 'X', startLine: 0, startCol: 0 }],
+    [{ name: 'X', startLine: 1, startCol: -1 }],
+    [{ name: 'X', startLine: 1, startCol: 0, templateArity: '1' }],
+    [{ name: 'X', startLine: 1, startCol: 0, cv: 'mutable' }],
+  ])('discards invalid type name evidence (%#)', (record) => {
+    const file = 'invalid.cpp';
+    extractParsedFile(cppProvider, 'class Original;', file);
+    const at = { startLine: 1, startCol: 0 };
+    expect(cppTypeNameAt(file, at)?.name).toBe('Original');
+    applyCppMemberLookupSideChannel(file, {
+      baseEdges: [],
+      memberUsings: [],
+      typeNames: [record],
+    } as unknown as CppMemberLookupSideChannel);
+    expect(cppTypeNameAt(file, at)).toBeUndefined();
   });
 
   it.each([
