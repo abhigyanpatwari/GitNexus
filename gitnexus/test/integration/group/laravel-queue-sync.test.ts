@@ -128,9 +128,12 @@ laravel_queues:
           contractId: expectedId,
           matchType: 'exact',
           type: 'laravel_queue',
+          from: expect.objectContaining({ repo: 'apps/consumer' }),
+          to: expect.objectContaining({ repo: 'apps/producer' }),
         }),
       ]),
     );
+    expect(queueLinks.every((l) => l.from.repo !== l.to.repo)).toBe(true);
     expect(
       queueLinks.some(
         (l) =>

@@ -472,13 +472,16 @@ laravel_queues:
   if (memberMap !== undefined) {
     expect(Object.getPrototypeOf(memberMap)).toBe(Object.prototype);
     expect(Object.hasOwn(memberMap, '__proto__')).toBe(true);
-    const connMap = Object.getOwnPropertyDescriptor(memberMap, '__proto__')?.value as Record<
-      string,
-      string
-    >;
+    expect(Object.keys(memberMap)).toContain('__proto__');
+    const appRootDesc = Object.getOwnPropertyDescriptor(memberMap, '__proto__');
+    expect(appRootDesc?.enumerable).toBe(true);
+    const connMap = appRootDesc?.value as Record<string, string>;
     expect(Object.getPrototypeOf(connMap)).toBe(Object.prototype);
     expect(Object.hasOwn(connMap, '__proto__')).toBe(true);
-    expect(Object.getOwnPropertyDescriptor(connMap, '__proto__')?.value).toBe('east-broker');
+    expect(Object.keys(connMap)).toContain('__proto__');
+    const connDesc = Object.getOwnPropertyDescriptor(connMap, '__proto__');
+    expect(connDesc?.enumerable).toBe(true);
+    expect(connDesc?.value).toBe('east-broker');
   }
 
   const dupYaml = `

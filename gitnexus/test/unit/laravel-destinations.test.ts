@@ -625,6 +625,29 @@ class OrphanJob implements ShouldQueue {
     expect(linkLaravelJobHandlers([], orphanFacts.jobHandlers)).toHaveLength(0);
   });
 
+  it('treats only Laravel built-in async drivers as proven async and rejects custom or sync/null drivers', () => {
+    const cfg = parseQueueConfigSource(`<?php
+return [
+  'default' => 'redis',
+  'connections' => [
+    'redis' => ['driver' => 'redis'],
+    'sqs' => ['driver' => 'sqs'],
+    'database' => ['driver' => 'database'],
+    'beanstalkd' => ['driver' => 'beanstalkd'],
+    'sync' => ['driver' => 'sync'],
+    'null' => ['driver' => 'null'],
+    'custom' => ['driver' => 'custom_sync'],
+  ],
+];`);
+    expect(connectionIsProvenAsync('redis', cfg)).toBe(true);
+    expect(connectionIsProvenAsync('sqs', cfg)).toBe(true);
+    expect(connectionIsProvenAsync('database', cfg)).toBe(true);
+    expect(connectionIsProvenAsync('beanstalkd', cfg)).toBe(true);
+    expect(connectionIsProvenAsync('sync', cfg)).toBe(false);
+    expect(connectionIsProvenAsync('null', cfg)).toBe(false);
+    expect(connectionIsProvenAsync('custom', cfg)).toBe(false);
+  });
+
   it('scopes imports per namespace block and excludes nested anonymous class handle()', () => {
     const queue = parseQueueConfigSource(
       `<?php return ['default' => 'redis', 'connections' => []];`,

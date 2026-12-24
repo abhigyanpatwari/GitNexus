@@ -88,12 +88,13 @@ export async function readQueueConfigForApp(
   return parseQueueConfigSource(source, rel);
 }
 
+const PROVEN_ASYNC_DRIVERS = new Set(['database', 'beanstalkd', 'sqs', 'redis']);
+
 export function connectionIsProvenAsync(
   connection: string,
   config: LaravelQueueAppConfig,
 ): boolean {
   const driver = config.driversByConnection.get(connection);
   if (driver === undefined || driver === null) return false;
-  const normalized = driver.toLowerCase();
-  return normalized !== 'sync' && normalized !== 'null';
+  return PROVEN_ASYNC_DRIVERS.has(driver.toLowerCase());
 }
