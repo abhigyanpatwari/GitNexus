@@ -167,7 +167,7 @@
     "@mermaid-js/tiny": "12.4.1",
     "@streamparser/json": "0.0.26",
     "@stryker-mutator/api": "10.1.1",
-    "@stryker-mutator/core": "10.1.1",
+    "@stryker-mutator/core": "10.2.0",
     "@types/busboy": "^1.5.4",
     "@types/cli-progress": "^3.11.6",
     "@types/cors": "^2.8.17",
