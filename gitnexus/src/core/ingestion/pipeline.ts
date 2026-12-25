@@ -357,11 +357,13 @@ export interface PipelineOptions {
  *     → mro → springAopInheritance → di → communities → processes
  *   parse → symfonyConfig
  *
- * To add a new phase: create a file in pipeline-phases/, export the phase
- * object, and `.register()` it at the appropriate position below. Opt-in
- * phases pass an `enabledWhen` predicate (issue #2080 phase-registry seam) —
- * the legacy `if (!skipGraphPhases)` guard is now expressed that way on the
- * three graph phases, with no change in behaviour.
+ * To add a new phase: create a shared phase in `pipeline-phases/` (exported
+ * from `pipeline-phases/index.ts`) or a language-owned phase under
+ * `languages/<lang>/` (exported via `languages/index.ts`), and `.register()`
+ * it at the appropriate position below. Opt-in phases pass an `enabledWhen`
+ * predicate (issue #2080 phase-registry seam) — the legacy
+ * `if (!skipGraphPhases)` guard is now expressed that way on the three graph
+ * phases, with no change in behaviour.
  *
  * `pipeline-phase-registry.test.ts` verifies the default registration order
  * and how options add or skip phases.

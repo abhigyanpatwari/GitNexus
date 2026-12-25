@@ -117,10 +117,22 @@ describe.skipIf(!phpAvailable)('Laravel queue destinations — persisted analyze
 
       expect(await loadMeta(getStoragePaths(repo).storagePath)).not.toBeNull();
 
-      const warm = await runFullAnalysis(repo, analyzeOptions, { onProgress: () => {} });
+      const reopen = await runFullAnalysis(repo, analyzeOptions, { onProgress: () => {} });
+      expect(reopen.alreadyUpToDate).toBe(true);
+      expect(reopen.pipelineResult).toBeUndefined();
       expect(await readGraphEdges(repo, QUEUE_EDGE_QUERY)).toEqual(edges);
       expect(await readGraphEdges(repo, EVENT_EDGE_QUERY)).toEqual(events);
-      expect(warm.pipelineResult?.reparsedFileCount ?? 0).toBe(0);
+
+      const warm = await runFullAnalysis(
+        repo,
+        { ...analyzeOptions, force: true },
+        { onProgress: () => {} },
+      );
+      expect(warm.pipelineResult).toBeDefined();
+      expect(warm.pipelineResult?.parseCacheHitFileCount).toBeGreaterThan(0);
+      expect(warm.pipelineResult?.reparsedFileCount).toBe(0);
+      expect(await readGraphEdges(repo, QUEUE_EDGE_QUERY)).toEqual(edges);
+      expect(await readGraphEdges(repo, EVENT_EDGE_QUERY)).toEqual(events);
     } finally {
       await closeLbug();
       vi.unstubAllEnvs();
