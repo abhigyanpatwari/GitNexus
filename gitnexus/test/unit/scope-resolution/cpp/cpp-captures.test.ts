@@ -382,6 +382,29 @@ describe('emitCppScopeCaptures — typedef/alias declarations', () => {
     expect(aliases?.map((def) => def.declaredType)).toEqual(['X&', 'X&&']);
   });
 
+  it('keeps the shared base and the individual pointer qualifiers in typedef lists', () => {
+    const source = `
+      struct Value {};
+      typedef Value *const Ptr, *volatile V, *volatile const Both, Plain;
+      typedef const Value *Pointer, Locked, &Ref, *const Fixed;
+      typedef Value volatile Another, *const Also;
+    `;
+    const file = extractParsedFile(cppProvider, source, 'qualifiers.cpp');
+    const aliases = file?.localDefs.filter((def) => def.type === 'Typedef');
+    expect(aliases?.map((def) => [def.qualifiedName, def.declaredType])).toEqual([
+      ['Ptr', 'Value* const'],
+      ['V', 'Value* volatile'],
+      ['Both', 'Value* const volatile'],
+      ['Plain', 'Value'],
+      ['Pointer', 'const Value*'],
+      ['Locked', 'const Value'],
+      ['Ref', 'const Value&'],
+      ['Fixed', 'const Value* const'],
+      ['Another', 'volatile Value'],
+      ['Also', 'volatile Value* const'],
+    ]);
+  });
+
   it('keeps an anonymous union body out of the typedef target', () => {
     const src = 'typedef union { int field; } Handle;';
     const aliases = allMatches(src, (tags) => tags.includes('@declaration.typedef'));

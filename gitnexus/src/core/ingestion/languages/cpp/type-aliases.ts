@@ -172,7 +172,6 @@ function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
           required: fact.requiredTemplateArity ?? fact.templateArity,
         });
       }
-      if (fact?.cv) index.qualifiers.set(def.nodeId, fact.cv);
     }
   }
   if (hasAliases) index.includedAt.set(file.filePath, []);

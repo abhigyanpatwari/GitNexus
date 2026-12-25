@@ -20,6 +20,8 @@ using TopConst = Left* const;
 typedef Left* TypedefPtr;
 typedef const Left& TypedefRef;
 typedef Left&& TypedefRRef;
+typedef Left *const Stable, *Mutable;
+typedef const Left *Pointee, Locked, &LockedRef, *const Both;
 
 constexpr int pointerAlias(Pointer v) { return v->run(); }
 constexpr int referenceAlias(Reference v) { return v.run(); }
@@ -34,6 +36,12 @@ constexpr int byPtrReference(RefPointer v) { return v->read(); }
 constexpr int tdPointer(TypedefPtr v) { return v->read(); }
 constexpr int tdReference(TypedefRef v) { return v.read(); }
 constexpr int tdRvalue(TypedefRRef v) { return v.read(); }
+constexpr int tdStable(Stable v) { return v->read(); }
+constexpr int tdMutable(Mutable v) { return v->read(); }
+constexpr int tdPointee(Pointee v) { return v->read(); }
+constexpr int tdLocked(Locked& v) { return v.read(); }
+constexpr int tdLockedRef(LockedRef v) { return v.read(); }
+constexpr int tdBoth(Both v) { return v->read(); }
 
 constexpr bool check() {
     Left l;
@@ -43,7 +51,9 @@ constexpr bool check() {
            frozenPointer(p) == 3 && frozenReference(l) == 3 &&
            rvalueReference(Left{}) == 2 && cvPointer(p) == 2 &&
            topConst(p) == 2 && byPtrReference(p) == 2 &&
-           tdPointer(p) == 2 && tdReference(l) == 3 && tdRvalue(Left{}) == 2;
+           tdPointer(p) == 2 && tdReference(l) == 3 && tdRvalue(Left{}) == 2 &&
+           tdStable(p) == 2 && tdMutable(p) == 2 && tdPointee(p) == 3 &&
+           tdLocked(l) == 3 && tdLockedRef(l) == 3 && tdBoth(p) == 3;
 }
 
 static_assert(check());

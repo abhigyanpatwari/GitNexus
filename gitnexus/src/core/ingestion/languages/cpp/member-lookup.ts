@@ -26,7 +26,6 @@ import {
   clearCppImplicitObjects,
   cppCallObject,
   cppImplicitObjectFacts,
-  cppMethodQualifiers,
   cppMethodObject,
   cppObjectCanBind,
   cppObjectNoWorse,
@@ -67,7 +66,6 @@ interface CapturedTypeName {
   readonly templateArity?: number;
   /** Only present when trailing defaults permit a shorter argument list. */
   readonly requiredTemplateArity?: number;
-  readonly cv?: CppImplicitObject['cv'];
 }
 
 const capturedByFile = new Map<string, CppMemberLookupSideChannel>();
@@ -263,7 +261,7 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
   const record = (
     node: SyntaxNode,
     name: string,
-    facts?: Pick<CapturedTypeName, 'templateArity' | 'requiredTemplateArity' | 'cv'>,
+    facts?: Pick<CapturedTypeName, 'templateArity' | 'requiredTemplateArity'>,
   ) => {
     const { row, column } = node.startPosition;
     typeNames.push({ startLine: row + 1, startCol: column, name, ...facts });
@@ -306,11 +304,6 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
             .join('.'),
         );
       }
-    } else if (node.type === 'type_definition' && node.namedChildCount > 2) {
-      // In a typedef, top-level cv qualifiers are siblings of the captured type.
-      const cv = cppMethodQualifiers(node).cv;
-      const name = node.childForFieldName('declarator');
-      if (cv !== 'none' && name?.type === 'type_identifier') record(node, name.text, { cv });
     } else if (node.type === 'alias_declaration' && node.parent?.type === 'template_declaration') {
       const name = node.childForFieldName('name');
       const arity = fixedAliasArity(node, node.parent);
@@ -384,10 +377,6 @@ export function applyCppMemberLookupSideChannel(
         name.startLine > 0 &&
         Number.isSafeInteger(name.startCol) &&
         name.startCol >= 0 &&
-        (name.cv === undefined ||
-          name.cv === 'const' ||
-          name.cv === 'volatile' ||
-          name.cv === 'const volatile') &&
         validAliasArity(name),
     );
   if (

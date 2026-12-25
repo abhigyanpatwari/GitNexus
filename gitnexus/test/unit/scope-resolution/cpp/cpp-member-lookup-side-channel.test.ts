@@ -88,8 +88,16 @@ describe('C++ member-lookup capture side-channel', () => {
     expect(cppTypeNameAt(file, at(2))?.name).toBe('api.detail');
     expect(cppTypeNameAt(file, at(4))?.templateArity).toBe(1);
     expect(cppTypeNameAt(file, at(6))).toBeUndefined();
-    expect(cppTypeNameAt(file, at(7))?.cv).toBe('const');
-    expect(cppTypeNameAt(file, at(8))?.cv).toBe('const volatile');
+    // Typedef qualifiers travel with each definition, including worker replay.
+    expect(cppTypeNameAt(file, at(7))).toBeUndefined();
+    expect(cppTypeNameAt(file, at(8))).toBeUndefined();
+    const aliases = parsed.localDefs.filter((def) => def.type === 'Typedef');
+    expect(aliases.find((def) => def.qualifiedName === 'ReadOnly')?.declaredType).toBe(
+      'const Forward',
+    );
+    expect(aliases.find((def) => def.qualifiedName === 'Shared')?.declaredType).toBe(
+      'const volatile Forward',
+    );
     expect(cppTypeNameAt(file, at(10))).toMatchObject({
       templateArity: 2,
       requiredTemplateArity: 1,
@@ -116,7 +124,7 @@ describe('C++ member-lookup capture side-channel', () => {
     [{ name: 'X', startLine: 1, startCol: 0, requiredTemplateArity: 0 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, requiredTemplateArity: -1 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 2, requiredTemplateArity: 3 }],
-    [{ name: 'X', startLine: 1, startCol: 0, cv: 'mutable' }],
+    [{ name: null, startLine: 1, startCol: 0 }],
   ])('discards invalid type name evidence (%#)', (record) => {
     const file = 'invalid.cpp';
     extractParsedFile(cppProvider, 'class Original;', file);

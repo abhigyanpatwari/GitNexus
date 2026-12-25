@@ -392,6 +392,7 @@ export function emitCppScopeCaptures(
   // Track ranges where typedef-struct/enum was captured as its concrete type
   // so we can suppress the duplicate @declaration.typedef match.
   const concreteTypedefRanges = new Set<string>();
+  const typedefBases = new Map<number, string>();
 
   // #2432: per-file deadline for the loop below (see cppCaptureBudgetMs).
   // Checked every 64 matches — post-index a single iteration is microseconds,
@@ -502,6 +503,7 @@ export function emitCppScopeCaptures(
         grouped,
         nodeMap['@declaration.typedef'],
         nodeMap['@declaration.name'],
+        typedefBases,
       );
     }
 
@@ -1034,23 +1036,45 @@ function temporaryReceiverName(receiver: SyntaxNode): SyntaxNode | undefined {
   return undefined;
 }
 
-/** The declarator in a typedef, unlike a using declaration, is separate
- * from its type node. Preserve the spelling for each simple declarator. */
+function typedefSuffix(declarator: SyntaxNode): string {
+  if (declarator.type === 'reference_declarator') {
+    return declarator.firstChild?.type === '&&' ? '&&' : '&';
+  }
+  if (declarator.type !== 'pointer_declarator') return '';
+  const cv = cppMethodQualifiers(declarator).cv;
+  return cv === 'none' ? '*' : `* ${cv}`;
+}
+
+/** All declarators in a typedef share the base specifiers. Only the
+ * declarator itself contributes a pointer, reference or pointer-level cv. */
 function preserveIndirectTypedef(
   grouped: Record<string, Capture>,
   declaration: SyntaxNode | undefined,
   name: SyntaxNode | undefined,
+  bases: Map<number, string>,
 ): void {
   if (declaration?.type !== 'type_definition') return;
-  const suffix = name?.parent?.firstChild?.type;
-  if (suffix !== '*' && suffix !== '&' && suffix !== '&&') return;
+  const declarator = name?.parent;
+  if (!declarator) return;
   const type = grouped['@declaration.field-type'];
   if (!type) return;
-  const cv = cppMethodQualifiers(declaration).cv;
-  grouped['@declaration.field-type'] = {
-    ...type,
-    text: (cv === 'none' ? '' : cv + ' ') + type.text + suffix,
-  };
+
+  let base = type.text;
+  if (declaration.namedChildCount > 2) {
+    // Scan the shared specifiers once even in long comma-separated lists.
+    const cached = bases.get(declaration.id);
+    if (cached === undefined) {
+      const cv = cppMethodQualifiers(declaration).cv;
+      if (cv !== 'none') base = `${cv} ${base}`;
+      bases.set(declaration.id, base);
+    } else {
+      base = cached;
+    }
+  }
+  const suffix = typedefSuffix(declarator);
+  if (suffix || base !== type.text) {
+    grouped['@declaration.field-type'] = { ...type, text: base + suffix };
+  }
 }
 
 function recordCppMemberObject(
