@@ -25,6 +25,7 @@ import { rustIndexOperand } from './index-operand.js';
 import { collectOverflowLints, type OverflowRule } from './literal-lints.js';
 import {
   argumentPattern,
+  parameterCounts,
   receiverTypeArguments,
   type ReceiverArgument,
 } from './receiver-arguments.js';
@@ -339,6 +340,18 @@ function appendNestedExportedMacros(
   }
 }
 
+/** Only a repeated variable constrains a whole argument. Count nested
+ * uses too, so that Pair<T, Vec<T>> still enforces the shared T. */
+function specializationPattern(args: string[], names: Iterable<string>): RustInherentArgument[] {
+  // Reserve the argument indices for omitted defaults referring to fresh slots.
+  const parameters = new Map([...names].map((name, i) => [name, { head: args.length + i }]));
+  const pattern = args.map((text) => argumentPattern(text, parameters));
+  const counts = parameterCounts(pattern);
+  return pattern.map((arg) =>
+    typeof arg.head === 'number' && counts?.get(arg.head) === 1 ? null : arg,
+  );
+}
+
 /** An impl for Slot<T> with a fresh T applies to every Slot. An impl for
  * Slot<u8> needs evidence for that instantiation before an alias can use it. */
 function inherentSpecialization(impl: SyntaxNode): RustInherentArgument[] | undefined {
@@ -355,10 +368,8 @@ function inherentSpecialization(impl: SyntaxNode): RustInherentArgument[] | unde
     const name = param.childForFieldName('name')?.text;
     if (name) first.set(canonicalRustIdent(name), null);
   }
-  if (args.some((text) => text.includes('<') || text.startsWith('&') || text.startsWith('('))) {
-    const parameters = new Map([...first.keys()].map((name, i) => [name, { head: i }]));
-    return args.map((text) => argumentPattern(text, parameters));
-  }
+  if (args.some((text) => text.includes('<') || /^[&([]/.test(text)))
+    return specializationPattern(args, first.keys());
   const pattern: RustInherentArgument[] = [];
   for (const text of args) {
     const name = canonicalRustIdent(unbraceArgument(text));

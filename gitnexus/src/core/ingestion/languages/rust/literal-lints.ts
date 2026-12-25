@@ -2,7 +2,7 @@ import type { Range } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ImportResolutionWorkspace } from '../../scope-resolution/contract/scope-resolver.js';
 import { rustModuleLocations } from './module-tree.js';
-import { canonicalRustIdent, cfgOperands, cfgPredicate } from './visibility.js';
+import { cfgOperands, cfgPredicate } from './visibility.js';
 
 type Level = 'allow' | 'deny' | 'forbid';
 
@@ -10,8 +10,8 @@ export interface OverflowRule {
   readonly level: Level;
   /** An inner attribute on the source file applies to the entire file. */
   readonly range?: Range;
-  /** An attribute on a module also applies to its out-of-line children. */
-  readonly module?: string;
+  /** An enclosing inline module can cover several out-of-line declarations. */
+  readonly module?: { start: number; end: number };
 }
 
 function conditionalLevel([predicate, ...attributes]: SyntaxNode[][]): Level | undefined {
@@ -45,18 +45,10 @@ function attributedItem(attr: SyntaxNode): SyntaxNode | null {
   return item;
 }
 
-function attributeModule(item: SyntaxNode): string | undefined {
-  let node: SyntaxNode | null = item.type === 'declaration_list' ? item.parent : item;
+function attributeModule(item: SyntaxNode): OverflowRule['module'] {
+  const node = item.type === 'declaration_list' ? item.parent : item;
   if (node?.type !== 'mod_item') return;
-  const path: string[] = [];
-  while (node?.type === 'mod_item') {
-    const name = node.childForFieldName('name')?.text;
-    if (!name) return;
-    path.push(canonicalRustIdent(name));
-    node = node.parent?.parent ?? null;
-  }
-  path.reverse();
-  return path.join('::');
+  return { start: node.startIndex, end: node.endIndex };
 }
 
 /** Capture once while the AST is live. Doc strings, comments and inactive
@@ -90,7 +82,7 @@ export function collectOverflowLints(root: SyntaxNode): OverflowRule[] | undefin
   if (rules.length) return rules;
 }
 
-function levelAt(rules: readonly OverflowRule[] = [], at?: Range | string): Level | undefined {
+function levelAt(rules: readonly OverflowRule[] = [], at?: Range | number): Level | undefined {
   let level: Level | undefined;
   for (const rule of rules) {
     if (rule.range && !matchesModule(rule, at)) continue;
@@ -100,9 +92,9 @@ function levelAt(rules: readonly OverflowRule[] = [], at?: Range | string): Leve
   return level;
 }
 
-function matchesModule(rule: OverflowRule, at?: Range | string): boolean {
-  if (typeof at !== 'string') return !!at && !!rule.range && contains(rule.range, at);
-  return rule.module !== undefined && (at === rule.module || at.startsWith(rule.module + '::'));
+function matchesModule(rule: OverflowRule, at?: Range | number): boolean {
+  if (typeof at !== 'number') return !!at && !!rule.range && contains(rule.range, at);
+  return rule.module !== undefined && at >= rule.module.start && at < rule.module.end;
 }
 
 function contains(range: Range, { startLine: line, startCol: col }: Range): boolean {
@@ -128,10 +120,11 @@ export function permitsOverflow(
   return locations.every((location) => {
     let level: Level | undefined = local;
     for (let child = location; child.parent; child = child.parent) {
-      const { parent, segment } = child;
+      const { parent, declarationStart } = child;
       if (parent.file === child.file) continue;
-      const path = parent.module ? parent.module + '::' + segment : segment;
-      const inherited = levelAt(rules.get(parent.file), path);
+      const parentRules = rules.get(parent.file);
+      if (declarationStart === null && parentRules?.some((rule) => rule.module)) return false;
+      const inherited = levelAt(parentRules, declarationStart);
       if (inherited === 'forbid') return false;
       level ??= inherited;
     }

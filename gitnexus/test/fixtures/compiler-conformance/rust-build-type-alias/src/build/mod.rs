@@ -150,3 +150,64 @@ impl<'a> Slot<View<'a>> {
         1
     }
 }
+
+pub type Wide = Forward<u16>;
+pub struct Foo;
+pub trait Select<T> {
+    fn pick() -> u32;
+}
+
+impl Select<Narrow> for Foo {
+    fn pick() -> u32 {
+        8
+    }
+}
+
+impl Select<Wide> for Foo {
+    fn pick() -> u32 {
+        16
+    }
+}
+
+impl Slot<[u8; 3]> {
+    pub(super) fn from_array() -> u32 {
+        3
+    }
+}
+
+impl Slot<[u8; 4]> {
+    pub(super) fn from_array() -> u32 {
+        4
+    }
+}
+
+impl Slot<&mut [u8]> {
+    pub(super) fn from_slice() -> u32 {
+        1
+    }
+}
+
+impl Slot<&mut (u8,)> {
+    pub(super) fn from_tuple() -> u32 {
+        1
+    }
+}
+
+impl<T> Pair<T, Vec<u8>> {
+    pub(super) fn from_external() -> u32 {
+        8
+    }
+}
+
+impl<const N: usize> Pair<[u8; N], [u16; N]> {
+    pub(super) fn from_matrix() -> u32 {
+        16
+    }
+}
+
+pub struct Fresh<A, B, C = u8>(A, B, C);
+impl<T> Fresh<T, Vec<u8>> {
+    pub(super) fn from_default() -> u32 {
+        8
+    }
+}

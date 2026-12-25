@@ -1,4 +1,5 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { syntaxOffsets } from '../../utils/type-parameters.js';
 
 /** Raw and ordinary spellings address the same module. */
 export const canonicalRustIdent = (name: string): string => name.replace(/^r#/, '');
@@ -6,6 +7,18 @@ export const canonicalRustIdent = (name: string): string => name.replace(/^r#/, 
 /** A single const argument can be written as N or { N }. */
 export function unbraceArgument(text: string): string {
   return text.startsWith('{') && text.endsWith('}') ? text.slice(1, -1).trim() : text;
+}
+
+/** A nested array or a character constant can contain its own semicolon. */
+export function arrayLengthSeparator(content: string): number {
+  let depth = 0;
+  for (const offset of syntaxOffsets(content)) {
+    const char = content[offset];
+    if ('([{'.includes(char)) depth++;
+    else if (')]}'.includes(char)) depth--;
+    else if (char === ';' && depth === 0) return offset;
+  }
+  return -1;
 }
 
 const isComment = (node: SyntaxNode): boolean =>

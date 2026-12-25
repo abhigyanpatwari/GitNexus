@@ -1,6 +1,6 @@
 import type { SymbolDefinition } from 'gitnexus-shared';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
-import { canonicalRustIdent, unbraceArgument } from './visibility.js';
+import { arrayLengthSeparator, canonicalRustIdent, unbraceArgument } from './visibility.js';
 
 export type ArgumentSite = Pick<SymbolDefinition, 'type' | 'filePath' | 'declarationRange'>;
 
@@ -23,14 +23,28 @@ export function receiverTypeArguments(spelling: string): string[] | undefined {
   return args.filter((arg) => !/^'(?:r#)?[_\p{XID_Start}][_\p{XID_Continue}]*$/u.test(arg));
 }
 
+/** Punctuation can follow the keyword directly. Unicode identifiers such
+ * as mutα are a single token and still denote an immutable referent. */
+export const isMutableBorrow = (type: string): boolean => /^mut(?!\p{XID_Continue})/u.test(type);
+
 function borrowed(text: string, nested: (child: string) => ReceiverArgument): ReceiverArgument {
   const type = text
     .slice(1)
     .trimStart()
     .replace(/^'[_\p{XID_Start}][_\p{XID_Continue}]*\s*/u, '');
-  const mutable = /^mut\s/.test(type);
+  const mutable = isMutableBorrow(type);
   const referent = mutable ? type.slice(3).trimStart() : type;
   return { head: mutable ? '&mut' : '&', args: [nested(referent)] };
+}
+
+function sequence(text: string, nested: (child: string) => ReceiverArgument): ReceiverArgument {
+  const body = text.slice(1, -1).trim();
+  const split = arrayLengthSeparator(body);
+  if (split < 0) return { head: '[]', args: [nested(body)] };
+  return {
+    head: '[;]',
+    args: [nested(body.slice(0, split).trimEnd()), nested(body.slice(split + 1).trimStart())],
+  };
 }
 
 function tuple(text: string, nested: (child: string) => ReceiverArgument): ReceiverArgument {
@@ -57,11 +71,28 @@ export function argumentPattern(
   const nested = (arg: string) => argumentPattern(arg, parameters, at, hole, depth + 1);
   if (text.startsWith('&')) return borrowed(text, nested);
   if (text.startsWith('(') && text.endsWith(')')) return tuple(text, nested);
+  if (text.startsWith('[') && text.endsWith(']')) return sequence(text, nested);
   const open = bare.startsWith("'") ? -1 : text.indexOf('<');
   if (open < 0) return at ? { head: text, at } : { head: text };
   const args = receiverTypeArguments(text);
   if (!args) return UNKNOWN;
   return { head: text.slice(0, open).trimEnd(), args: args.map(nested), ...(at && { at }) };
+}
+
+/** Defaults can repeat entire earlier arguments. If the expansion budget
+ * runs out, no caller may assume that a parameter occurs only once. */
+export function parameterCounts(
+  pattern: readonly ReceiverArgument[],
+): Map<number, number> | undefined {
+  const counts = new Map<number, number>();
+  let remaining = 1024;
+  function countParameter({ head, args }: ReceiverArgument): void {
+    if (--remaining < 0) return;
+    if (typeof head === 'number') counts.set(head, (counts.get(head) ?? 0) + 1);
+    args?.forEach(countParameter);
+  }
+  pattern.forEach(countParameter);
+  if (remaining >= 0) return counts;
 }
 
 /** A written application can omit trailing defaults. Each default can

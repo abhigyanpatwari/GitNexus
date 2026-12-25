@@ -107,6 +107,7 @@ function childModules(
       root: at.root,
       parent: at,
       segment: decl.name,
+      declarationStart: decl.declarationStart,
       children: new Map(),
       childDir: ownsDir ? dir : file.slice(0, -3),
       attributeDir: dir,

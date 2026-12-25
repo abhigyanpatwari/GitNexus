@@ -25,7 +25,7 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
-import { syntaxOffsets } from '../../utils/type-parameters.js';
+import { arrayLengthSeparator } from './visibility.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   extractTemplateArguments,
@@ -590,17 +590,6 @@ function rustArrayElement(written: string): string {
   const content = written.slice(1, -1).trim();
   const at = arrayLengthSeparator(content);
   return at < 0 ? content : content.slice(0, at).trim();
-}
-
-function arrayLengthSeparator(content: string): number {
-  let depth = 0;
-  for (const offset of syntaxOffsets(content)) {
-    const char = content[offset];
-    if ('([{'.includes(char)) depth++;
-    else if (')]}'.includes(char)) depth--;
-    else if (char === ';' && depth === 0) return offset;
-  }
-  return -1;
 }
 
 function constantOutOfBounds(array: string, operand: string | undefined): boolean {

@@ -386,6 +386,52 @@ for (const [description, attributes, rejected, flags = []] of [
   });
 }
 
+for (const cargo of [false, true]) {
+  it(`binds inherited lint levels to the selected mod item (Cargo ${cargo})`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gn-rust-cfg-lint-'));
+    try {
+      mkdirSync(join(dir, 'src'));
+      if (cargo)
+        copyFileSync(join(fixtures, 'rust-build-type-alias/Cargo.toml'), join(dir, 'Cargo.toml'));
+      writeFileSync(
+        join(dir, 'src/lib.rs'),
+        [
+          '#[cfg(feature="x")] #[allow(overflowing_literals)] #[path="a.rs"] pub mod build;',
+          '#[cfg(not(feature="x"))] #[path="b.rs"] pub mod build;',
+        ].join('\n'),
+      );
+      writeFileSync(
+        join(dir, 'src/a.rs'),
+        byte + '\npub fn allowed() -> u32 { Byte::<256>::make() }',
+      );
+      writeFileSync(
+        join(dir, 'src/b.rs'),
+        byte + '\npub fn denied() -> u32 { Byte::<256>::make() }',
+      );
+      assertRustError(dir, 'overflowing_literals');
+      execFileSync(
+        compilerPath('rustc'),
+        [
+          '--edition=2021',
+          '--crate-type=lib',
+          '--emit=metadata',
+          '--cfg',
+          'feature="x"',
+          'src/lib.rs',
+        ],
+        { cwd: dir, timeout: 30_000 },
+      );
+      const result = await runPipelineFromRepo(dir, () => {});
+      const calls = getRelationships(result, 'CALLS').map(({ source, target }) => [source, target]);
+      assert.deepEqual(calls, [['allowed', 'make']]);
+      assert.ok(getNodesByLabel(result, 'Function').includes('denied'));
+      assert.deepEqual(findDanglingEdges(result), []);
+    } finally {
+      cleanupTempDirSync(dir);
+    }
+  });
+}
+
 for (const [code, declaration, imports, path, parameters = '', body = `${path}::make()`] of [
   ['E0391', 'pub type Alias = Other; type Other = Alias;', exported, selected],
   ['E0432', excluded, exported, selected],
@@ -445,6 +491,50 @@ for (const [code, declaration, imports, path, parameters = '', body = `${path}::
       'impl Trait for Slot<u8> { fn make() -> u32 { 8 } }',
     '',
     '<build::Alias as build::Trait>',
+  ],
+  [
+    'E0277',
+    'pub struct Slot<T>(T); pub type Narrow = Slot<u8>; pub type Wide = Slot<u16>; ' +
+      'pub struct Foo; pub trait Select<T> { fn make() -> u32; } ' +
+      'impl Select<Narrow> for Foo { fn make() -> u32 { 8 } }',
+    '',
+    '<build::Foo as build::Select<build::Wide>>',
+  ],
+  [
+    'E0599',
+    'pub struct Slot<T>(T); impl Slot<[u8; 3]> { pub fn make() -> u32 { 3 } }',
+    '',
+    'build::Slot::<[u8; 4]>',
+  ],
+  [
+    'E0599',
+    'pub struct Slot<T>(T); impl Slot<&mut [u8]> { pub fn make() -> u32 { 1 } }',
+    '',
+    'build::Slot::<&mut[u8; 3]>',
+  ],
+  [
+    'E0599',
+    'pub struct Slot<T>(T); impl Slot<&mut (u8,)> { pub fn make() -> u32 { 1 } }',
+    '',
+    'build::Slot::<&(u8,)>',
+  ],
+  [
+    'E0599',
+    'pub struct Pair<T,U>(T,U); impl<T> Pair<T,Vec<T>> { pub fn make() -> u32 { 1 } }',
+    '',
+    'build::Pair::<u16, Vec<u8>>',
+  ],
+  [
+    'E0599',
+    'pub struct Pair<T,U>(T,U); impl<const N:usize> Pair<[u8;N],[u16;N]> { pub fn make() -> u32 { 1 } }',
+    '',
+    'build::Pair::<[u8;3],[u16;4]>',
+  ],
+  [
+    'E0599',
+    'pub struct Fresh<A,B,C=A>(A,B,C); impl<T> Fresh<T,Vec<u8>> { pub fn make() -> u32 { 1 } }',
+    '',
+    'build::Fresh::<u32,Vec<u8>,u64>',
   ],
   ['overflowing_literals', byte, '', 'build::Byte::<256>'],
   ['overflowing_literals', byte, '#[deny(overflowing_literals)]', 'build::Byte::<256>'],

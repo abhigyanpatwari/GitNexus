@@ -149,6 +149,7 @@ export interface RustModuleLocation {
   readonly file: string;
   /** Namespace within this source file; external file modules start empty. */
   readonly module: string;
+  readonly declarationStart?: number | null;
   readonly conflicting?: true;
 }
 
@@ -300,6 +301,7 @@ export function rustCargoModuleDeclarations(
         owner,
         inline: child.module !== '',
         resolvedFile: child.file,
+        declarationStart: child.declarationStart,
         ...(child.conflicting && { conflicting: true }),
       });
     }
@@ -880,7 +882,13 @@ async function walkCargoModules(
   ): void => {
     let entries = index.get(key);
     if (entries === undefined) index.set(key, (entries = new Map()));
-    entries.set(moduleKey(location.file, location.module), location);
+    const address = moduleKey(location.file, location.module);
+    const previous = entries.get(address);
+    // A single file may be selected by more than one conditional mod item.
+    // No one declaration proves that its lint attributes apply in every build.
+    if (previous && previous.declarationStart !== location.declarationStart)
+      entries.set(address, { ...location, declarationStart: null });
+    else entries.set(address, location);
   };
   // A file may be reached conventionally AND through #[path]. Those have
   // different submodule bases, so cache and visit both contexts separately.
@@ -922,6 +930,7 @@ async function walkCargoModules(
       addLocation(moduleChildren, moduleKey(file, link.module), {
         file: link.file,
         module: link.inline ? link.module : '',
+        declarationStart: link.declarationStart,
         ...(link.conflicting && { conflicting: true }),
       });
       if (!link.inline) {

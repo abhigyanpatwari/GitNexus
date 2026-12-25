@@ -15,6 +15,8 @@ export interface RustModuleLink {
   readonly module: string;
   readonly file: string;
   readonly inline: boolean;
+  /** The out-of-line mod item in its declaring file. */
+  readonly declarationStart?: number;
   /** Both conventional paths existed for this one implicit declaration. */
   readonly conflicting?: true;
 }
@@ -207,6 +209,8 @@ export interface RustModuleDeclaration {
   readonly owner: string;
   readonly name: string;
   readonly inline: boolean;
+  /** A null offset means multiple declarations led to the same Cargo link. */
+  readonly declarationStart?: number | null;
   /** File-local body offsets for scanning cfg alternatives. Multiple paths
    * can select one body, and distinct bodies can have the same module name. */
   readonly parentStart?: number;
@@ -328,6 +332,7 @@ export function rustModuleDeclarations(
       owner,
       name,
       inline: body !== null,
+      declarationStart: body ? undefined : item.startIndex,
       ...(includeConditionalPaths && {
         parentStart: container === root ? undefined : container.startIndex,
         bodyStart: body?.startIndex,
@@ -600,6 +605,7 @@ export function rustModuleFiles(
             module,
             file,
             inline: false,
+            declarationStart: node.startIndex,
             ...(conflicting && { conflicting }),
           });
         }

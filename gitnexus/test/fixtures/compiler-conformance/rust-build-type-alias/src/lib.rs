@@ -166,3 +166,58 @@ pub use crate::facade::alias as forwarded;
 pub fn through_module_alias() -> u32 {
     crate::forwarded::sub::produce()
 }
+
+pub fn through_trait_byte() -> u32 {
+    <build::Foo as build::Select<build::Narrow>>::pick()
+}
+
+pub fn through_trait_wide() -> u32 {
+    <build::Foo as build::Select<build::Wide>>::pick()
+}
+
+pub fn through_trait_slot() -> u32 {
+    <build::Foo as build::Select<build::Slot<u8>>>::pick()
+}
+
+pub fn through_short_array() -> u32 {
+    build::Slot::<[u8; 0x3]>::from_array()
+}
+
+pub fn through_long_array() -> u32 {
+    build::Slot::<[u8; 4]>::from_array()
+}
+
+// The lack of whitespace after mut is intentional in both calls.
+pub fn through_slice() -> u32 {
+    build::Slot::<&mut[u8]>::from_slice()
+}
+
+pub fn through_mut_tuple() -> u32 {
+    build::Slot::<&mut(u8,)>::from_tuple()
+}
+
+pub fn through_unconstrained() -> u32 {
+    build::Pair::<std::path::PathBuf, Vec<u8>>::from_external()
+}
+
+pub fn through_matrix() -> u32 {
+    build::Pair::<[u8; 3], [u16; 0x3]>::from_matrix()
+}
+
+pub mod selection {
+    pub use crate::build::Wide as Word;
+}
+pub type Identity<T> = T;
+pub type Bytes<T> = [T; 3];
+
+pub fn through_trait_reexport() -> u32 {
+    <build::Foo as build::Select<Identity<crate::selection::Word>>>::pick()
+}
+
+pub fn through_array_alias() -> u32 {
+    build::Slot::<Bytes<u8>>::from_array()
+}
+
+pub fn through_fresh_default() -> u32 {
+    build::Fresh::<std::path::PathBuf, Vec<u8>>::from_default()
+}

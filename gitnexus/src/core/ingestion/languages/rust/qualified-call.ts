@@ -53,6 +53,8 @@ import { permitsOverflow, type OverflowRule } from './literal-lints.js';
 import {
   applyDefaults,
   argumentPattern,
+  isMutableBorrow,
+  parameterCounts,
   receiverMatcher,
   receiverTypeArguments,
   substitute,
@@ -201,21 +203,12 @@ function traitArgumentKey(
   lookup: QualifiedLookup,
 ): string | undefined {
   if (!args?.length) return;
-  const identities: string[] = [];
-  for (const arg of args) {
-    if (arg.includes('<') || arg === '_') return;
-    const owner = resolveUfcsTypeOwner(arg, lookup);
-    if (owner) identities.push(owner.nodeId);
-    else {
-      if (!/^(?:[iu](?:8|16|32|64|128|size)|f32|f64|bool|char|str)$/u.test(arg)) return;
-      const claim = lookupRustNameClaim(lookup.site.inScope, arg, lookup.scopes, {
-        purpose: 'type',
-      });
-      if (claim.status !== 'absent') return;
-      identities.push(arg);
-    }
-  }
-  return identities.join('\0');
+  // An alias used as a trait argument carries its full application, just
+  // as it does in Self. Distinct specializations can share an owner.
+  const resolve = argumentResolver(lookup, false);
+  const parameters = new Map<string, ReceiverArgument>();
+  const keys = args.map((arg) => resolve(argumentPattern(arg, parameters)));
+  if (!keys.includes(undefined)) return JSON.stringify(keys);
 }
 
 /** Resolve the nominal path in its own module, retaining all borrows.
@@ -230,7 +223,7 @@ function qualifiedReceiver(type: string, lookup: QualifiedLookup): string | unde
       .trimStart()
       .replace(/^'[_\p{XID_Start}][_\p{XID_Continue}]*/u, '')
       .trimStart();
-    const mutable = /^mut[\s&]/u.test(path);
+    const mutable = isMutableBorrow(path);
     if (mutable) path = path.slice(3).trimStart();
     prefix += mutable ? '&mut ' : '&';
   }
@@ -613,18 +606,34 @@ function aliasTarget(
     callerParsed: { filePath, moduleScope: moduleScope.id },
     site: { inScope, name: declaredType },
   };
+  return aliasPath(nominal, declaration, parts);
+}
+
+/** A qualified argument can name a re-export on the visible module
+ * surface, even when that module declares no type with this name. */
+function aliasPath(
+  nominal: string,
+  lookup: QualifiedLookup,
+  parts = nominal.split('::').map((part) => part.trim()),
+): SymbolDefinition | undefined {
   const workspace = rustImportWorkspaceOf(lookup.scopes);
   if (workspace && parts.length > 1) {
-    const inline = rustInlineScopePath(inScope, workspace.parsedFiles);
+    const inline = rustInlineScopePath(lookup.site.inScope, workspace.parsedFiles);
     const path = parts.slice(0, -1).map(canonicalRustIdent);
-    const parents = rustModuleLocations(filePath, inline, path, false, workspace);
+    const parents = rustModuleLocations(
+      lookup.callerParsed.filePath,
+      inline,
+      path,
+      false,
+      workspace,
+    );
     if (parents?.length) {
       const first = parents[0];
       if (!parents.every((at) => at.file === first.file && at.module === first.module)) return;
-      return visibleAliasBinding(first, parts[parts.length - 1], declaration);
+      return visibleAliasBinding(first, parts[parts.length - 1], lookup);
     }
   }
-  return lookupTypePath(nominal, declaration);
+  return lookupTypePath(nominal, lookup);
 }
 
 /** Compose substitutions at the declaration, including defaults on an
@@ -1238,6 +1247,8 @@ function parameterKey(
   return 'parameter:' + scope.id + ':' + parameter.name;
 }
 
+const PRIMITIVE_TYPE = /^(?:[iu](?:8|16|32|64|128|size)|f32|f64|bool|char|str)$/;
+
 function inherentArgumentKey(
   text: string,
   bound: string | undefined,
@@ -1265,12 +1276,7 @@ function inherentArgumentKey(
   const claim = lookupRustNameClaim(lookup.site.inScope, arg, lookup.scopes, {
     purpose: isConst ? 'value' : 'type',
   });
-  if (
-    !isConst &&
-    claim.status === 'absent' &&
-    /^(?:[iu](?:8|16|32|64|128|size)|f32|f64|bool|char|str)$/.test(arg)
-  )
-    return arg;
+  if (!isConst && claim.status === 'absent' && PRIMITIVE_TYPE.test(arg)) return arg;
   return parameterKey(claim, lookup, atCall);
 }
 
@@ -1340,13 +1346,16 @@ function visibleConstructor(
   );
 }
 
+const BUILTIN_ARGUMENTS = new Set(['&', '&mut', '()', '[]', '[;]']);
+
 function argumentOwner(name: string, lookup: QualifiedLookup) {
-  if (name === '&' || name === '&mut' || name === '()') return { head: name };
-  const selected = lookupTypePath(name, lookup);
+  if (BUILTIN_ARGUMENTS.has(name)) return { head: name };
+  const selected = name.includes('::') ? aliasPath(name, lookup) : lookupTypePath(name, lookup);
   if (selected && visibleConstructor(selected, lookup, name)) {
     const owner = concreteOwner(selected, lookup);
     const alias = qualifiedFacts.get(lookup.scopes.defs)?.aliasOwners.get(selected.nodeId);
     if (owner) return { head: owner.nodeId, owner, alias };
+    if (selected.type === 'TypeAlias') return { head: selected.nodeId, owner: selected };
     return;
   }
   if (!STANDARD_TYPE.test(name)) return;
@@ -1354,6 +1363,23 @@ function argumentOwner(name: string, lookup: QualifiedLookup) {
   const claim = lookupRustNameClaim(lookup.site.inScope, root, lookup.scopes, { purpose: 'type' });
   if (!selected && claim.status !== 'absent') return;
   return { head: 'prelude:' + name.split('::').at(-1) };
+}
+
+/** Arrays, tuples, primitives and a forwarded parameter have no nominal
+ * definition. Substitute them only within an argument, never as an owner. */
+function nonNominalAlias(
+  alias: SymbolDefinition,
+  supplied: readonly ReceiverArgument[],
+  lookup: QualifiedLookup,
+): ReceiverArgument | undefined {
+  if (!alias.declaredType || supplied.length !== (alias.typeParameters?.length ?? 0)) return;
+  const site = argumentKeyAt(alias, lookup);
+  if (!site || !isUniqueAlias(alias, site.site.inScope, lookup.scopes)) return;
+  const parameters = new Map(alias.typeParameters?.map((param, i) => [param.name, { head: i }]));
+  const body = argumentPattern(alias.declaredType, parameters, alias);
+  // Never retry a rejected nominal path or chase an unresolved alias cycle.
+  if (body.at && !PRIMITIVE_TYPE.test(alias.declaredType)) return;
+  return substitute([body], supplied)[0];
 }
 
 /** Resolve leaves in their own scopes. The budget limits expansion of
@@ -1379,11 +1405,16 @@ function argumentResolver(lookup: QualifiedLookup, atCall: boolean) {
     depth: number,
   ): ReceiverArgument | undefined {
     const supplied = owner ? applyDefaults(alias?.alias ?? owner, args) : args;
+    if (owner?.type === 'TypeAlias') {
+      const body = nonNominalAlias(owner, supplied, lookup);
+      return body && resolve(body, undefined, depth + 1);
+    }
     const children = alias?.args ? substitute(alias.args, supplied) : supplied;
     if (!children.length) return { head };
     const keys: ReceiverArgument[] = [];
     for (const [i, child] of children.entries()) {
-      const key = resolve(child, owner?.typeParameters?.[i]?.bound, depth + 1);
+      const bound = head === '[;]' && i === 1 ? 'usize' : owner?.typeParameters?.[i]?.bound;
+      const key = resolve(child, bound, depth + 1);
       if (key === undefined) return;
       keys.push(key);
     }
@@ -1422,8 +1453,9 @@ function matchesInherentReceiver(
   const implKey = argumentResolver(declaration, false);
   const callKey = argumentResolver(lookup, true);
   const match = receiverMatcher();
+  const uses = omitted ? parameterCounts(args) : undefined;
   return args.every((required, i) => {
-    if (!omitted && captured[i] === null) return true;
+    if (captured[i] === null && (!omitted || uses?.get(i) === 1)) return true;
     const bound = owner.typeParameters?.[i]?.bound;
     const expected = implKey(required, bound);
     if (expected === undefined || written[i] === undefined) return false;
