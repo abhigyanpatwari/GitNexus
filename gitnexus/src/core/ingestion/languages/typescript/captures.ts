@@ -136,7 +136,7 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { indexNamedTree } from '../../utils/named-tree.js';
 import { synthesizeCjsModuleExports } from './cjs-module-exports.js';
-import { constFunctionResult, synthesizeTsLocalImports } from './local-loaders.js';
+import { boundNames, constFunctionResult, synthesizeTsLocalImports } from './local-loaders.js';
 import { applyCallableAliases } from './callable-aliases.js';
 import { preservePromiseShadows, type ReceiverFacts } from './awaited.js';
 import {
@@ -158,6 +158,7 @@ import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
   isBlockedPairCallbackRegistration,
+  isComponentHelper,
   isDefaultExportHocFunctionNode,
 } from '../../ts-js-hoc-utils.js';
 
@@ -1632,7 +1633,10 @@ export function emitTsScopeCaptures(
       if (unbound === undefined && arrowNode !== null && isArrayMethodCallbackArrow(arrowNode)) {
         continue;
       }
-      if (arrowNode !== null && isBlockedDefaultExportHoc(arrowNode)) {
+      if (
+        arrowNode !== null &&
+        (isBlockedDefaultExportHoc(arrowNode) || isComponentHelper(arrowNode))
+      ) {
         continue;
       }
       // Pair-value built-in registrations (`{ timer: setTimeout(() => …) }`,
@@ -1928,7 +1932,7 @@ export function emitTsScopeCaptures(
         groupedNodes['@scope.function'],
       );
       if (fnNode !== null) {
-        captureDestructuredParamNames(fnNode, grouped);
+        captureDestructuredParamNames(fnNode, grouped, boundNames);
         const synth = synthesizeTsReceiverBinding(fnNode);
         if (synth !== null) out.push(synth);
       }

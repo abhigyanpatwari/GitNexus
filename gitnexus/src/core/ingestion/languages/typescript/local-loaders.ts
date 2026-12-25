@@ -3799,7 +3799,7 @@ export function synthesizeTsLocalImports(
   }
 
   function registerFunction(node: SyntaxNode, current: LexicalScope, parent: LexicalScope) {
-    // JSDoc parameter type facts are anchored on the enclosing function.
+    // Parameter names belong to the function even when a JSDoc type is anchored on its formal.
     add(
       current,
       node,

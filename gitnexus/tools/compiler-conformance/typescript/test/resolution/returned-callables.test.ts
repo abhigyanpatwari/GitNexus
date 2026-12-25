@@ -43,6 +43,34 @@ export function call() { return load()(); }`,
     );
   });
 
+  test('keeps returned names private to each arrow factory in ' + ext, async () => {
+    const app = 'app.' + ext;
+    const local = 'Function:' + app + ':';
+    await assertCachedCalls(
+      {
+        [app]: `function x() { return 1; }
+function y() { return 2; }
+function inner() { return 3; }
+export const a = () => function inner() { return x(); }; export const b = () => function inner() { return y(); };
+export function other() { return inner(); }
+export function first() { return a()(); }
+export function second() { return b()(); }
+export function shadow(a) { return a()(); }
+export function inspect() { return a(); }`,
+      },
+      [
+        local + 'a.inner@3:23 -> ' + local + 'x',
+        local + 'b.inner@3:80 -> ' + local + 'y',
+        local + 'other -> ' + local + 'inner',
+        local + 'first -> ' + local + 'a',
+        local + 'first -> ' + local + 'a.inner@3:23',
+        local + 'second -> ' + local + 'b',
+        local + 'second -> ' + local + 'b.inner@3:80',
+        local + 'inspect -> ' + local + 'a',
+      ],
+    );
+  });
+
   test('generators and closures keep the exact caller after replay in ' + ext, async () => {
     const app = 'app.' + ext;
     const owner = 'owner.' + ext;

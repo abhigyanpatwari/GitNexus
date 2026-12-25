@@ -16,7 +16,11 @@ import {
   namespaceCallableName,
 } from '../../class-extractors/configs/typescript-javascript.js';
 import { positionQualifiedCallableName } from '../../workers/callable-id.js';
-import { ARRAY_METHOD_HOC_BLOCKLIST_SET, isRegistrationHandle } from '../../ts-js-hoc-utils.js';
+import {
+  ARRAY_METHOD_HOC_BLOCKLIST_SET,
+  isComponentHelper,
+  isRegistrationHandle,
+} from '../../ts-js-hoc-utils.js';
 import { methodPropertyName } from './identifiers.js';
 
 export const callableKinds: ReadonlySet<string> = new Set([
@@ -65,11 +69,12 @@ function callableInitializer(declaration: SyntaxNode): SyntaxNode | undefined {
     )
       return undefined;
   }
-  return value
+  const callback = value
     .childForFieldName('arguments')
     ?.namedChildren.find(
       (arg) => arg.type === 'arrow_function' || arg.type === 'function_expression',
     );
+  return callback && !isComponentHelper(callback) ? callback : undefined;
 }
 
 function moduleBindingScope(declaration: SyntaxNode): 'module' | 'block' | undefined {

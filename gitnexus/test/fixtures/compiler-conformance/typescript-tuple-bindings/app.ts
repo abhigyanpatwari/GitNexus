@@ -1,4 +1,5 @@
 import { Red, Blue, Outside, type Pair, type Nested as Grid, type PrivateRow, type RowList } from './owners.js';
+import type { Cell, Cells, Column, Escaped, EscapedReadonly, EscapedSuffix, MixedCells, Piece, Pieces, PrivateCells } from './owners.js';
 
 export function nested([, [first, second]]: readonly [Outside, readonly [Red, Blue]]) {
   first.save();
@@ -300,4 +301,53 @@ export function hiddenSlots(items: Grid<Hidden>, pair: PrivateRow, nested: RowLi
 export function constrained<Rows extends [[Blue, Red]]>(items: Rows) {
   items[0][0].save();
   items[0][1].save();
+}
+
+export function hiddenEnum(items: Grid<Hidden>) {
+  items[Slot.First][Slot.First].save();
+  items[Slot.First][Slot.Last].save();
+  items[2][Slot.First]?.save();
+}
+
+export function escaped(items: Escaped, list: EscapedReadonly, suffix: EscapedSuffix) {
+  const [first] = items;
+  const [second] = list;
+  const [last] = suffix;
+  first.save();
+  second.save();
+  last.save();
+  items[0].save();
+  list[0].save();
+  suffix[0].save();
+}
+
+class T {
+  save() {}
+}
+
+export function applied(items: Cells<Hidden>, cells: Pieces<Hidden>, pair: Column<Hidden>) {
+  const [cell] = items;
+  const [piece] = cells;
+  cell[0].save();
+  items[0][0].save();
+  piece[0].save();
+  cells[0][0].save();
+  pair[0][0].save();
+  pair[1][0].save();
+  pair[2][0].save();
+  pair[2][1].save();
+  pair[2][2][0].save();
+  pair[2][2][1].save();
+  pair[2][3][0].save();
+}
+
+export function direct(cell: Cell<Hidden>, piece: Piece<Hidden>, fixed: PrivateCells) {
+  cell[0].save();
+  piece[0].save();
+  fixed[0][0].save();
+}
+
+export function privateSibling(items: MixedCells<Hidden>) {
+  const [row] = items;
+  row[1].save();
 }

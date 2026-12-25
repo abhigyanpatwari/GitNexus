@@ -113,6 +113,8 @@ export function together() {
 }
 export function keyed() { return Iterator.zipKeyed({ items: values() }); }
 export function insert() { return new Map().getOrInsert(key(), text()); }
+export function compute() { return new Map().getOrInsertComputed(key(), text); }
+export function collect() { return Array.fromAsync(values(), text); }
 export function clock() { Atomics.pause(); return Temporal.Now.instant(); }
 export function parse() { return JSON.parse(text()); }
 export function shadow() {
@@ -128,7 +130,11 @@ export function shadow() {
   join(separator) {}
   includes(item) {}
 }
-export class Map { getOrInsert(key, value) {} }
+export class Map {
+  getOrInsert(key, value) {}
+  getOrInsertComputed(key, callback) {}
+}
+export class Array { static fromAsync(items, mapper) {} }
 export class Atomics { static pause() {} }
 export class Now { static instant() {} }
 export class JSON { static parse(source) {} }`,
@@ -141,6 +147,8 @@ export class JSON { static parse(source) {} }`,
         calls('keyed', 'values'),
         calls('insert', 'key'),
         calls('insert', 'text'),
+        calls('compute', 'key'),
+        calls('collect', 'values'),
         calls('parse', 'text'),
         fn('shadow') + ' -> Method:' + file + ':Atomics.pause#0',
       ],
@@ -182,6 +190,54 @@ export async function identity(left) {
       'Function:app.js:normal -> Method:app.js:Promise.run#0',
       'Function:app.js:swapped -> Method:app.js:Promise.run#0',
       'Function:app.js:identity -> Method:app.js:Promise.run#0',
+    ],
+  );
+});
+
+it('preserves the declared JSDoc result across an implementation namesake', async () => {
+  // The legacy models.User qualifier has no declaration (TS2503). Only
+  // the direct construction of the named import supports that receiver.
+  await assertCachedCalls(
+    {
+      'api.js': 'export class User { run() {} }',
+      'impl.js': 'export class User { run() {} hidden() {} }',
+      'unrelated.ts': 'export namespace api { export class User { run() {} hidden() {} } }',
+      'global.d.ts': 'declare namespace contracts { interface User { run(): void; } }',
+      'client.js': `const { User } = require('./impl.js');
+/** @returns {Promise<contracts.User>} */
+async function load() { return new User(); }
+async function invalid() { const user = await load(); user.hidden(); }
+async function chained() { (await load()).hidden(); }
+/** @returns {Promise<models.User>} */
+async function legacy() { return new User(); }
+async function use() { const user = await legacy(); user.run(); }`,
+      'app.js': `import * as api from './api.js';
+import { User } from './impl.js';
+/** @returns {Promise<api.User>} */
+async function read() { return new User(); }
+/** @returns {Promise<User>} */
+async function concrete() { return new User(); }
+export async function assigned() { const user = await read(); user.run(); }
+export async function chained() { (await read()).run(); }
+export async function invalid() { (await read()).hidden(); }
+export async function valid() { (await concrete()).hidden(); }`,
+    },
+    [
+      'Function:client.js:load -> Class:impl.js:User',
+      'Function:client.js:invalid -> Function:client.js:load',
+      'Function:client.js:chained -> Function:client.js:load',
+      'Function:client.js:legacy -> Class:impl.js:User',
+      'Function:client.js:use -> Function:client.js:legacy',
+      'Function:client.js:use -> Method:impl.js:User.run#0',
+      'Function:app.js:read -> Class:impl.js:User',
+      'Function:app.js:concrete -> Class:impl.js:User',
+      'Function:app.js:assigned -> Function:app.js:read',
+      'Function:app.js:assigned -> Method:api.js:User.run#0',
+      'Function:app.js:chained -> Function:app.js:read',
+      'Function:app.js:chained -> Method:api.js:User.run#0',
+      'Function:app.js:invalid -> Function:app.js:read',
+      'Function:app.js:valid -> Function:app.js:concrete',
+      'Function:app.js:valid -> Method:impl.js:User.hidden#0',
     ],
   );
 });

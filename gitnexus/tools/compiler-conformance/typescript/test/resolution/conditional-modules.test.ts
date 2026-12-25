@@ -1244,6 +1244,12 @@ it('replays package options across inherited flags, overrides and entry edits', 
     // The NodeNext loader consults both maps despite explicit false.
     await edit('tsconfig.json', packageOptions({ ...node, resolvePackageJsonExports: false }));
     await check('reuse', 5, [5, 7]);
+    // In TS7, CommonJS without an explicit resolution mode uses both maps.
+    await edit(
+      'tsconfig.json',
+      JSON.stringify({ compilerOptions: { ...options, module: 'CommonJS' } }),
+    );
+    await check('reuse', 5, [5, 7]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -100,6 +100,10 @@ export function interpretJsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   const binding = interpretTsTypeBinding(resolvedTags);
   if (!binding) return null;
   const written = typeCap?.text.trim();
+  const constructed = captures['@jsdoc.constructed-result'];
+  if (constructed && written?.includes('.')) {
+    return { ...binding, rawTypeName: constructed.text, declaredSpelling: written };
+  }
   if (captures['@jsdoc.shadowed-array']) {
     // A custom container is neither an indexable array nor a receiver of
     // the methods shared by its element types.

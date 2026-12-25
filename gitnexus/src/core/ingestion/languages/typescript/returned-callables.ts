@@ -14,9 +14,8 @@ export interface ReturnedCallables {
 }
 
 export function captureFactoryReturn(facts: ReturnedCallables, value: SyntaxNode, at: Range) {
-  const statement = value.parent;
-  if (statement?.type !== 'return_statement') return;
-  const factory = statement.parent?.parent;
+  const parent = value.parent;
+  const factory = parent?.type === 'return_statement' ? parent.parent?.parent : parent;
   if (factory?.type !== 'arrow_function' && factory?.type !== 'function_expression') return;
   const binding = factory.parent;
   if (

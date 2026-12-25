@@ -375,6 +375,39 @@ function refused() { absent(); }
   }
 });
 
+it('keeps Node self-references inside their package with legacy compiler settings', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-self-'));
+  try {
+    writeFixtureRepo(root, {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: { module: 'CommonJS', moduleResolution: 'node10' },
+        files: ['legacy.ts'],
+      }),
+      'legacy.ts': 'export const id = 1;',
+      'package.json': JSON.stringify({ name: 'paint', type: 'commonjs', exports: './paint.js' }),
+      'paint.js': 'exports.draw = function draw() {};',
+      'entry.js': "const { draw } = require('paint'); function render() { draw(); }",
+      'nested/package.json': '{"type":"commonjs"}',
+      'nested/app.js': "const { draw } = require('paint'); function outside() { draw(); }",
+    });
+    assert.deepEqual(nodeTargets(root, ['paint']), [['paint.js', 'paint.js']]);
+    assert.deepEqual(nodeTargets(path.join(root, 'nested'), ['paint']), [
+      ['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND'],
+    ]);
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    assert.deepEqual(
+      [...graph.iterRelationshipsByType('IMPORTS')].map((edge) => [edge.sourceId, edge.targetId]),
+      [['File:entry.js', 'File:paint.js']],
+    );
+    assert.deepEqual(
+      [...graph.iterRelationshipsByType('CALLS')].map((edge) => [edge.sourceId, edge.targetId]),
+      [['Function:entry.js:render', 'Function:paint.js:draw']],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('applies compiler aliases only to native scripts selected by the project', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-aliases-'));
   try {

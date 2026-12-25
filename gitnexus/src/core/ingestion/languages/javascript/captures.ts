@@ -106,7 +106,7 @@ import { reducesToContainedType } from '../typescript/interpret.js';
 import { JS_CLASS_FIELD_DEFINITION_TYPES } from './class-elements.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import { synthesizeCjsModuleExports } from '../typescript/cjs-module-exports.js';
-import { synthesizeTsLocalImports } from '../typescript/local-loaders.js';
+import { boundNames, synthesizeTsLocalImports } from '../typescript/local-loaders.js';
 import {
   INTERSECTION_LIMIT,
   recordProjection,
@@ -140,6 +140,7 @@ import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
   isBlockedPairCallbackRegistration,
+  isComponentHelper,
   isDefaultExportHocFunctionNode,
 } from '../../ts-js-hoc-utils.js';
 
@@ -1123,24 +1124,34 @@ function documentedReturnName(node: SyntaxNode): string | undefined {
 
 type TypeCaptures = ReturnType<typeof jsDocArrayTypeCaptures>;
 
-/** A qualified JSDoc type may use a documentation-only namespace. A single
- * matching construction can justify the local spelling independently. */
-function jsDocProducedType(node: SyntaxNode, type: string): string {
-  if (!type.includes('.')) return type;
+/** Preserve the written return independently. Only resolution can tell
+ * whether the qualifier is bound and which class a construction uses. */
+function jsDocProducedType(
+  node: SyntaxNode,
+  type: string,
+  shadowed: ReturnType<typeof jsDocTypeShadows>,
+) {
+  if (node.type !== 'function_declaration' || !type.includes('.')) return;
   const yielded = tsAwaitedType(type);
-  const fn = yielded && documentedFunction(node);
-  if (!fn || !yielded.includes('.') || !fn.children.some((child) => child.type === 'async'))
-    return type;
-  const expression = singleReturnExpression(fn);
+  if (
+    !yielded ||
+    type !== `Promise<${yielded}>` ||
+    node.parent?.type !== 'program' ||
+    !node.children.some((child) => child.type === 'async')
+  )
+    return;
+  const [qualifier, member, extra] = yielded.split('.');
+  if (!qualifier || !member || extra !== undefined) return;
+  const expression = singleReturnExpression(node);
+  if (!expression) return;
   const owner = newExprConstructorName(expression);
   if (
-    !owner ||
-    owner.includes('.') ||
-    !yielded.endsWith('.' + owner) ||
-    isSymbolShadowed(expression, owner, fn.parent)
+    owner !== member ||
+    shadowed(node, [qualifier]) ||
+    isSymbolShadowed(expression, owner, node.parent)
   )
-    return type;
-  return `Promise<${owner}>`;
+    return;
+  return syntheticCapture('@jsdoc.constructed-result', expression, `Promise<${owner}>`);
 }
 
 function emitJsDocVariableTypes(
@@ -1234,6 +1245,7 @@ function emitJsDocReturnBinding(
   text: string,
   out: CaptureMatch[],
   typeCaptures: TypeCaptures,
+  shadowed: ReturnType<typeof jsDocTypeShadows>,
 ) {
   const returnType = parseJsDocReturn(text);
   if (!returnType) return;
@@ -1241,9 +1253,11 @@ function emitJsDocReturnBinding(
   if (!name) return;
   const getter = node.type === 'method_definition' && hasMethodModifier(node, 'get');
   if (getter && hasMethodModifier(node, 'static')) return;
+  const constructed = jsDocProducedType(node, returnType, shadowed);
   out.push({
     '@type-binding.name': syntheticCapture('@type-binding.name', node, name),
-    ...typeCaptures(node, jsDocProducedType(node, returnType)),
+    ...typeCaptures(node, returnType),
+    ...(constructed && { '@jsdoc.constructed-result': constructed }),
     '@type-binding.return': syntheticCapture('@type-binding.return', node, '1'),
     ...(getter && {
       '@type.member-return': syntheticCapture('@type.member-return', node, ''),
@@ -1280,7 +1294,7 @@ function synthesizeJsDocBindings(
       emit,
       typeCaptures,
     );
-    emitJsDocReturnBinding(node, text, out, typeCaptures);
+    emitJsDocReturnBinding(node, text, out, typeCaptures, shadowed);
     emitJsDocVariableTypes(node, text, out, typeCaptures);
   }
   return documented;
@@ -1773,7 +1787,10 @@ export function emitJsScopeCaptures(
       if (unbound === undefined && arrowNode !== null && isArrayMethodCallbackArrow(arrowNode)) {
         continue;
       }
-      if (arrowNode !== null && isBlockedDefaultExportHoc(arrowNode)) {
+      if (
+        arrowNode !== null &&
+        (isBlockedDefaultExportHoc(arrowNode) || isComponentHelper(arrowNode))
+      ) {
         continue;
       }
       // Pair-value built-in registrations (`{ timer: setTimeout(() => …) }`,
@@ -1946,7 +1963,7 @@ export function emitJsScopeCaptures(
         groupedNodes['@scope.function'],
       );
       if (fnNode !== null) {
-        captureDestructuredParamNames(fnNode, grouped);
+        captureDestructuredParamNames(fnNode, grouped, boundNames);
         const synth = synthesizeTsReceiverBinding(
           fnNode,
           hasReceiverDocs ? declaredThis(fnNode) : undefined,

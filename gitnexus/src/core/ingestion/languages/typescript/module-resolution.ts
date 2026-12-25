@@ -76,7 +76,10 @@ function packageConditions(
   nativeScript = false,
 ): PackageConditions {
   const node = !typescript || nodeModule.test(config?.moduleResolution ?? config?.module ?? '');
-  const node10 = config?.moduleResolution === 'node10' || config?.moduleResolution === 'node';
+  // TS7 defaults CommonJS to Bundler. Only an explicit legacy compiler lookup
+  // disables self-references. Native scripts still use their own package scope.
+  const node10 =
+    typescript && (config?.moduleResolution === 'node10' || config?.moduleResolution === 'node');
   return {
     loader: ctx.loader ?? staticLoader(ctx, config, typescript, node),
     typescript,

@@ -15,7 +15,13 @@ import { publishedTypeMember } from '../../scope-resolution/scope/published-name
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
-import { canonicalTypeScriptName, literalMethodName, isArrayElementIndex } from './identifiers.js';
+import {
+  canonicalTypeScriptName,
+  canonicalTypeSpelling,
+  literalMethodName,
+  isArrayElementIndex,
+} from './identifiers.js';
+import { enumArgument } from './enum-arguments.js';
 import { resolveTsTarget } from './import-target.js';
 import { indexedInvocationFiles, registerIndexedInvocations } from './indexed-invocations.js';
 import { declarationScope } from './module-kind.js';
@@ -51,9 +57,18 @@ export type IndexSignatures = Record<string, IndexSignature>;
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 type Context = NonNullable<IndexRoute['declarationContext']>;
 type DeclarationContext = Pick<Context, 'scope' | 'indexes' | 'position'>;
+type ProjectionContext = DeclarationContext & {
+  useSite?: Context['useSite'];
+  onPrivateType?: () => void;
+};
 interface DeclaredSignature extends IndexSignature {
   def: SymbolDefinition;
   scope: ScopeId;
+}
+interface AliasApplication {
+  signature: DeclaredSignature;
+  source: TypeRef;
+  spelling: string;
 }
 const signaturesByTree = new WeakMap<
   ScopeResolutionIndexes['scopeTree'],
@@ -66,14 +81,14 @@ export function indexKeyType(spelling: string | undefined): IndexKeyType | undef
 
 function arrayAlias(value: SyntaxNode): IndexSignature | undefined {
   if (value.type === 'generic_type') {
-    const name = value.childForFieldName('name')?.text;
+    const name = canonicalTypeScriptName(value.childForFieldName('name')?.text ?? '');
     if (name !== 'Array' && name !== 'ReadonlyArray') return;
-    const args = typeApplicationArguments(value.text);
+    const args = typeApplicationArguments(canonicalTypeSpelling(value.text));
     const element = args?.length === 1 && tupleElement(args, 0);
     if (element) return { key: 'number', array: name, value: element };
   }
   if (value.type === 'array_type' || value.type === 'readonly_type') {
-    const element = writtenArrayElement(value.text);
+    const element = writtenArrayElement(canonicalTypeSpelling(value.text));
     if (element) return { key: 'number', array: true, value: element };
   }
 }
@@ -476,6 +491,53 @@ export function atSource(
   };
 }
 
+/** Project one generic alias slot at the application. An inaccessible name
+ * stays in its own module, without unresolved formals as type arguments. */
+function projectedAliasElement(
+  signature: DeclaredSignature,
+  container: string,
+  slots: readonly string[] | string,
+  context: DeclarationContext,
+  index: number | undefined,
+) {
+  if (!signature.def.typeParameters?.length) return { local: false, value: slots };
+  const value =
+    typeof slots === 'string' ? slots : index !== undefined && tupleElement(slots, index);
+  if (!value) return;
+  const suffix = value.endsWith('?') ? '?' : '';
+  const type = suffix ? value.slice(0, -1) : value;
+  const parameter = signature.def.typeParameters.some(
+    (p) => canonicalTypeScriptName(p.name) === type,
+  );
+  if (!parameter && !tsAppliedName(type) && isNamedType(type)) return { local: false, value };
+  let local = true;
+  const slot = signatureElement(
+    signature,
+    container,
+    {
+      ...context,
+      onPrivateType() {
+        local = false;
+      },
+    },
+    type,
+  );
+  if (slot && local) return { local, value: slot + suffix };
+  // A binding carries one lexical scope. Retain any private siblings without
+  // resolving an unapplied parameter to a class of the same name.
+  const declared = signatureElement(
+    signature,
+    container.split('<', 1)[0],
+    {
+      scope: signature.scope,
+      position: signature.def.declarationRange,
+      indexes: context.indexes,
+    },
+    type,
+  );
+  if (declared) return { local: false, value: declared + suffix };
+}
+
 /** Read an alias at its declaration. Its element names may be shadowed at the use site. */
 export function projectedSlot(
   binding: TypeRef,
@@ -487,47 +549,58 @@ export function projectedSlot(
   projection?: {
     inlineTuples?: Map<string, readonly string[]>;
     indexed: boolean;
-    slots?: readonly string[];
+    slots?: readonly string[] | string;
+    applications?: AliasApplication[];
   },
 ): TypeRef | undefined {
   const inlineTuples = projection?.inlineTuples;
   const indexed = projection?.indexed;
   function projectedTuple(name: string) {
     const array = arrayElement(name, source, indexes);
-    if (array)
-      return bindsTypeParameter(source.declaredAtScope, array, indexes) ? undefined : array;
+    if (array) return array;
     if (bindsTypeParameter(source.declaredAtScope, name, indexes)) return;
-    const signature = boundIndexSignature(tsAppliedName(name) ?? name, {
+    const context = {
       scope: source.declaredAtScope,
       position: source.lookupPosition,
       indexes,
-    });
+    };
+    const signature = boundIndexSignature(tsAppliedName(name) ?? name, context);
     if (!signature) return;
-    if (
-      (signature.array || (indexed && signature.key === 'number' && !signature.namedProperties)) &&
-      signature.value
-    ) {
-      const parameter =
-        signature.def.typeParameters?.findIndex(({ name }) => name === signature.value) ?? -1;
-      if (parameter >= 0) return typeApplicationArguments(name)?.[parameter];
-    } else if (!signature.tuple || signature.def.typeParameters?.length) return;
+    const arrayLike =
+      signature.array || (indexed && signature.key === 'number' && !signature.namedProperties);
+    const slots = signature.tuple ?? (arrayLike ? signature.value : undefined);
+    if (!slots) return;
+    // A tuple spread may change the index or select several positions.
+    const selected = name === spelling && !rest ? index : undefined;
+    const applications = projection?.applications;
+    applications?.push({ signature, source, spelling: name });
+    const element = applications
+      ? { local: false, value: slots }
+      : projectedAliasElement(signature, name, slots, context, selected);
+    if (!element || element.local) return element?.value;
     source = {
       ...source,
       declaredAtScope: signature.scope,
       lookupPosition: signature.def.declarationRange,
     };
-    return signature.tuple ?? signature.value;
+    return element.value;
   }
   const prior = inlineTuples?.get(spelling);
   const elements = prior ?? tupleElements(spelling);
   if (!prior && elements) inlineTuples?.set(spelling, elements);
   const slots = projection?.slots ?? elements ?? projectedTuple(spelling);
   if (!slots) return;
-  if (typeof slots === 'string') return atSource(binding, source, rest ? spelling : slots);
-  const element = tupleElement(slots, index, rest, projectedTuple);
+  let element: string | undefined;
+  if (typeof slots === 'string') element = rest ? spelling : slots;
+  else element = tupleElement(slots, index, rest, projectedTuple);
   if (!element) return;
   const result = atSource(binding, source, element);
-  if (!bindsTypeParameter(source.declaredAtScope, result.rawName, indexes)) return result;
+  // An exact chain substitutes its formals before checking for a shadow.
+  if (
+    projection?.applications ||
+    !bindsTypeParameter(source.declaredAtScope, result.rawName, indexes)
+  )
+    return result;
 }
 
 export function tupleIndex(token: string | undefined): number | undefined {
@@ -536,39 +609,94 @@ export function tupleIndex(token: string | undefined): number | undefined {
   if (/^(0|[1-9]\d*)$/u.test(index) && isArrayElementIndex(Number(index))) return Number(index);
 }
 
+/** Enum keys are values at the subscript, even when the tuple is private. */
+export function enumIndexValue(
+  raw: string | undefined,
+  site: Context['useSite'],
+  indexes: ScopeResolutionIndexes,
+) {
+  const optional = raw?.startsWith('optional:');
+  const key = optional ? raw.slice('optional:'.length) : raw;
+  if (!key?.startsWith('<enum>.')) return;
+  const member = enumArgument(key.slice('<enum>.'.length), site.inScope, indexes, site.atRange);
+  if (member) return { optional, name: String(member.value) };
+}
+
+function tuplePosition(
+  step: MixedChainStep,
+  site: Context['useSite'],
+  indexes: ScopeResolutionIndexes,
+) {
+  if (step.kind !== 'index' || step.operand?.kind !== 'literal') return;
+  const token = step.operand.value;
+  const member = enumIndexValue(token, site, indexes);
+  const index = tupleIndex(member ? 'p:' + member.name : token.replace(/^n:(?:optional:)?/u, ''));
+  if (index !== undefined)
+    return { index, guarded: member?.optional ?? token.startsWith('n:optional:') };
+}
+
+/** An alias can forward a caller's argument through another private alias.
+ * Only substitute at the declaration that introduced this parameter. */
+function appliedSlot(
+  applications: AliasApplication[],
+  slot: TypeRef,
+  indexes: ScopeResolutionIndexes,
+) {
+  while (applications.length) {
+    const { signature, source, spelling } = applications[applications.length - 1];
+    if (
+      slot.lookupPosition !== signature.def.declarationRange ||
+      slot.declaredAtScope !== signature.scope
+    )
+      break;
+    const parameter =
+      signature.def.typeParameters?.findIndex(
+        (p) => canonicalTypeScriptName(p.name) === slot.rawName,
+      ) ?? -1;
+    if (parameter < 0) break;
+    const argument = typeApplicationArguments(spelling)?.[parameter];
+    if (!argument) return;
+    slot = atSource(slot, source, argument);
+    applications.pop();
+  }
+  if (!bindsTypeParameter(slot.declaredAtScope, slot.rawName, indexes)) return slot;
+}
+
 /** Nested indexes may select a type private to the tuple declaration. A public
- * spelling at the call site cannot identify it. Follow only exact positions
- * and leave formal slots to the regular use-site substitution path. */
+ * spelling at the call site cannot identify it. Follow only exact positions. */
 export function declaredTupleOwner(
   receiver: TypeRef,
   steps: readonly MixedChainStep[],
   indexes: ScopeResolutionIndexes,
+  site: Context['useSite'],
 ) {
-  const name = tsAppliedName(receiver.declaredSpelling ?? receiver.rawName) ?? receiver.rawName;
+  const spelling = receiver.declaredSpelling ?? receiver.rawName;
+  const name = tsAppliedName(spelling) ?? receiver.rawName;
   if (bindsTypeParameter(receiver.declaredAtScope, name, indexes)) return;
   const signature = boundIndexSignature(name, {
     scope: receiver.declaredAtScope,
     position: receiver.lookupPosition,
     indexes,
   });
-  if (!signature?.tuple) return;
+  if (!signature?.tuple && !signature?.array) return;
+  const applications = [{ signature, source: receiver, spelling }];
   let source: TypeRef = {
     ...receiver,
     declaredAtScope: signature.scope,
     lookupPosition: signature.def.declarationRange,
   };
   for (const [depth, step] of steps.entries()) {
-    if (step.kind !== 'index' || step.operand?.kind !== 'literal') return;
-    const token = step.operand.value;
-    const index = tupleIndex(token.replace(/^n:(?:optional:)?/u, ''));
-    if (index === undefined) return;
-    const next = projectedSlot(receiver, source, source.rawName, index, false, indexes, {
+    const position = tuplePosition(step, site, indexes);
+    if (!position) return;
+    const next = projectedSlot(receiver, source, source.rawName, position.index, false, indexes, {
       indexed: true,
-      slots: depth === 0 ? signature.tuple : undefined,
+      slots: depth === 0 ? (signature.tuple ?? signature.value) : undefined,
+      applications,
     });
-    if (!next || (next.declaredSpelling?.endsWith('?') && !token.startsWith('n:optional:'))) return;
-    if (signature.def.typeParameters?.some((p) => p.name === next.rawName)) return;
-    source = next;
+    if (!next || (next.declaredSpelling?.endsWith('?') && !position.guarded)) return;
+    const current = appliedSlot(applications, next, indexes);
+    if (!current) return;
+    source = current;
   }
   const def = uniqueDeclaration(tsAppliedName(source.rawName) ?? source.rawName, {
     scope: source.declaredAtScope,
@@ -591,7 +719,7 @@ export const indexedOwners = new WeakMap<
 export function signatureTuple(
   signature: DeclaredSignature,
   container: string,
-  context: Context,
+  context: ProjectionContext,
   tuple: readonly string[],
   remaining = MAX_CHAIN_DEPTH,
 ): string | undefined {
@@ -610,7 +738,7 @@ export function signatureTuple(
 export function signatureElement(
   signature: DeclaredSignature,
   container: string,
-  context: Context,
+  context: ProjectionContext,
   value: string | undefined,
   selectedMember?: string,
   remaining = MAX_CHAIN_DEPTH,
@@ -637,7 +765,8 @@ export function signatureElement(
   if (parameter >= 0) return typeApplicationArguments(container)?.[parameter];
   // The shared field walk will resolve this spelling at the container declaration. A
   // concrete result type from another declaration must denote the same symbol there.
-  const result = uniqueDeclaration(tsAppliedName(value) ?? value, {
+  const head = tsAppliedName(value);
+  const result = uniqueDeclaration(head ?? value, {
     ...context,
     scope: signature.scope,
     position: def.declarationRange,
@@ -645,12 +774,21 @@ export function signatureElement(
   if (!result) return;
   if (
     selectedMember &&
-    context.useSite.atRange &&
+    context.useSite?.atRange &&
     (result.type === 'Class' || result.type === 'Interface')
   )
     indexedOwners.set(context.useSite.atRange, { def: result, declaredSpelling: value });
-  const spellings = [value, ...(typeApplicationArguments(container) ?? [])];
-  return spellings.find(
+  const spellings = head ? [value] : [value, ...(typeApplicationArguments(container) ?? [])];
+  const local = spellings.find(
     (name) => uniqueDeclaration(tsAppliedName(name) ?? name, context)?.nodeId === result.nodeId,
   );
+  if (!local) context.onPrivateType?.();
+  if (!local || !head) return local;
+  if (!remaining) return;
+  const args = typeApplicationArguments(value)!.map(
+    (argument) =>
+      signatureElement(signature, container, context, argument, undefined, remaining - 1) ??
+      'unknown',
+  );
+  return head + '<' + args.join(', ') + '>';
 }

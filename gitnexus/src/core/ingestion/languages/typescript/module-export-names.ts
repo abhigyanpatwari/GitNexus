@@ -12,6 +12,7 @@ import {
   typeOnlyModuleElement,
 } from './import-decomposer.js';
 import { boundNames } from './local-loaders.js';
+import { overloadImplementation } from './overload-implementation.js';
 import type { Change } from './syntax-recovery.js';
 
 function escapedModuleName(word: Parser.SyntaxNode): Change {
@@ -93,16 +94,17 @@ export function moduleExportNameChanges(root: Parser.SyntaxNode, source: string)
   return changes;
 }
 
-// Only one declaration can establish ownership. Remote targets are
+// Only one binding can establish ownership. Remote targets are
 // resolved later by the normal import and re-export pipeline.
-function recordModuleName(table: Map<string, boolean>, raw?: string) {
+function recordModuleName(table: Map<string, boolean> | undefined, raw?: string) {
+  if (!table) return;
   const name = raw && canonicalModuleExportName(raw);
   if (name != null) table.set(name, !table.has(name));
 }
 
 function collectPublishedNames(
   statement: Parser.SyntaxNode,
-  locals: Map<string, boolean>,
+  locals: Map<string, boolean> | undefined,
   published: Map<string, boolean>,
 ) {
   const isDefault = statement.children.some((child) => child.type === 'default');
@@ -143,15 +145,18 @@ function declaredNames(node: Parser.SyntaxNode) {
   );
 }
 
+function unwrapAmbientDeclaration(statement: Parser.SyntaxNode) {
+  return statement.type === 'ambient_declaration'
+    ? statement.namedChildren.find((child) => child.type !== 'comment')
+    : statement;
+}
+
 function collectLocalNames(
   statement: Parser.SyntaxNode,
-  locals: Map<string, boolean>,
+  locals: Map<string, boolean> | undefined,
   published?: Map<string, boolean>,
 ) {
-  const declaration =
-    statement.type === 'ambient_declaration'
-      ? statement.namedChildren.find((child) => child.type !== 'comment')
-      : statement;
+  const declaration = unwrapAmbientDeclaration(statement);
   if (!declaration || declaration.childForFieldName('name')?.type === 'string') return;
   // Only var crosses a block, loop or conditional on its way to the module.
   const kind = declaration.type;
@@ -174,17 +179,49 @@ function collectLocalNames(
   }
 }
 
+function sharesOverloadBinding(statement: Parser.SyntaxNode, ambient: Set<string>): boolean {
+  const exported = statement.type === 'export_statement';
+  const declaration = exported ? statement.childForFieldName('declaration') : statement;
+  const signature = declaration && unwrapAmbientDeclaration(declaration);
+  if (signature?.type !== 'function_signature') return false;
+  const id = signature.childForFieldName('name');
+  if (!id) return false;
+  const name = canonicalTypeScriptName(id.text);
+  // Explicit declarations and ambient module members can overload without a body.
+  if (signature !== declaration || statement.parent?.type === 'statement_block') {
+    const key = `${exported}:${name}`;
+    if (ambient.has(key)) return true;
+    ambient.add(key);
+    return false;
+  }
+  // Only the implementation contributes a binding. Intervening declarations
+  // and mixed export modifiers break a contiguous overload list.
+  let next = statement.nextNamedSibling;
+  while (next?.type === 'comment') next = next.nextNamedSibling;
+  if (!next || exported !== (next.type === 'export_statement')) return false;
+  const member = exported ? next.childForFieldName('declaration') : next;
+  const other = member?.childForFieldName('name');
+  return (
+    !!other && canonicalTypeScriptName(other.text) === name && !!overloadImplementation(signature)
+  );
+}
+
 function indexModuleNames(root: Parser.SyntaxNode) {
   const locals = new Map<string, boolean>();
   const published = new Map<string, boolean>();
+  const ambient = new Set<string>();
   for (const statement of root.namedChildren) {
     if (statement.type === 'import_statement') {
       for (const match of splitImportStatement(statement))
         recordModuleName(locals, (match['@import.alias'] ?? match['@import.name'])?.text);
       continue;
     }
-    if (statement.type === 'export_statement') collectPublishedNames(statement, locals, published);
-    else if (statement.type !== 'expression_statement') collectLocalNames(statement, locals);
+    // Each explicit export still occupies its public name, even on a signature.
+    const bindings = sharesOverloadBinding(statement, ambient) ? undefined : locals;
+    if (statement.type === 'export_statement')
+      collectPublishedNames(statement, bindings, published);
+    else if (bindings && statement.type !== 'expression_statement')
+      collectLocalNames(statement, bindings);
   }
   return { locals, published };
 }

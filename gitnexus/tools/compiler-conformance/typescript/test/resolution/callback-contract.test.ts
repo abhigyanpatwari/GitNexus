@@ -9,7 +9,73 @@ import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
 import { relationshipSite } from '../../../compare.mjs';
 import { graphDeclaration } from '../../../gitnexus-report.mjs';
 import { publishedFreeCalls } from '../../../native/graph.mjs';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { FIXTURES, type PipelineOptions, runPipelineFromRepo } from '../../../support/fixtures.js';
+
+for (const ext of ['js', 'ts']) {
+  test('keeps component wrapper comparators out of the component in ' + ext, async () => {
+    const file = 'app.' + ext;
+    const fn = 'Function:' + file + ':';
+    await assertCachedCalls(
+      {
+        [file]: `function decoy(n) { return n; }
+function run() { return 1; }
+function memo(component, eq) { return component; }
+function Card() { return run(); }
+function forwardRef(render) { return render; }
+function decorate(fn) { return fn; }
+function withTimeout(ms, fn) { return fn; }
+export const F = memo(/* component */ Card, (a, b) => decoy(a));
+export const G = (memo(Card, (a, b) => decoy(a)));
+export const H = memo(() => run(), function cmp(a, b) { return decoy(a); });
+const handlers = {
+  select: memo(Card, () => decoy(0)),
+  other: memo(() => Card(), () => decoy(1)),
+  nested: memo(forwardRef(() => run()), () => decoy(2)),
+  compare: memo(Card, forwardRef(() => decoy(3))),
+  inner: decorate(memo(Card, () => decoy(4))),
+  valid: decorate(memo(() => run(), () => decoy(5))),
+  mixed: memo(function pick() { return Card(); }, () => decoy(6)),
+  options: withTimeout(10, () => run()),
+};
+export function app() {
+  return F() + G() + H() + handlers.select() + handlers.other() + handlers.nested()
+    + handlers.valid() + handlers.mixed() + handlers.options();
+}`,
+      },
+      [
+        fn + 'Card -> ' + fn + 'run',
+        'File:' + file + ' -> ' + fn + 'memo',
+        'File:' + file + ' -> ' + fn + 'decoy',
+        fn + 'H -> ' + fn + 'run',
+        fn + 'handlers.other -> ' + fn + 'Card',
+        fn + 'app -> ' + fn + 'H',
+        fn + 'app -> ' + fn + 'handlers.other',
+        fn + 'app -> Property:' + file + ':handlers.select',
+        fn + 'app -> ' + fn + 'handlers.nested',
+        fn + 'handlers.nested -> ' + fn + 'run',
+        'File:' + file + ' -> ' + fn + 'forwardRef',
+        'File:' + file + ' -> ' + fn + 'decorate',
+        'File:' + file + ' -> ' + fn + 'withTimeout',
+        fn + 'app -> ' + fn + 'handlers.valid',
+        fn + 'app -> ' + fn + 'handlers.mixed',
+        fn + 'app -> ' + fn + 'handlers.options',
+        fn + 'handlers.valid -> ' + fn + 'run',
+        fn + 'handlers.mixed -> ' + fn + 'Card',
+        fn + 'handlers.options -> ' + fn + 'run',
+      ],
+      ({ graph }) => {
+        for (const name of ['F', 'G', 'handlers.select', 'handlers.compare', 'handlers.inner']) {
+          assert.equal(
+            graph.nodes.some((node) => node.id === fn + name),
+            false,
+            name,
+          );
+        }
+      },
+    );
+  });
+}
 
 function captureFunctionNames(names: Map<string, string[]>): PipelineOptions['onScopeResolved'] {
   return ({ parsedFiles }) => {

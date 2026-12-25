@@ -5,6 +5,7 @@
     "scope": "https://tc39.es/ecma262/2026/#sec-environment-records",
     "expressions": "https://tc39.es/ecma262/2026/#sec-ecmascript-language-expressions",
     "finished": "https://github.com/tc39/proposals/blob/main/finished-proposals.md",
+    "resourceBindings": "https://tc39.es/ecma262/#sec-let-and-const-declarations",
     "statements": "https://tc39.es/ecma262/2026/#sec-ecmascript-language-statements-and-declarations",
     "functions": "https://tc39.es/ecma262/2026/#sec-ecmascript-language-functions-and-classes",
     "modules": "https://tc39.es/ecma262/2026/#sec-ecmascript-language-scripts-and-modules",
@@ -131,7 +132,9 @@
           "cases": [
             "conditional call sites preserve every supported branch and exclude comparison operands",
             "callback ownership follows the named function and keeps adjacent actions separate",
-            "wrapped call sites preserve lexical bindings and group sibling callbacks by initializer"
+            "wrapped call sites preserve lexical bindings and group sibling callbacks by initializer",
+            "keeps component wrapper comparators out of the component in js",
+            "keeps component wrapper comparators out of the component in ts"
           ]
         },
         "typescript/test/resolution/typescript-hoc-wrapped.test.ts",
@@ -149,8 +152,10 @@
           "cases": [
             "generic factory calls and their returned closures have distinct exact spans",
             "directly invoked factory results survive replay in js",
+            "keeps returned names private to each arrow factory in js",
             "generators and closures keep the exact caller after replay in js",
             "directly invoked factory results survive replay in ts",
+            "keeps returned names private to each arrow factory in ts",
             "generators and closures keep the exact caller after replay in ts"
           ]
         },
@@ -193,6 +198,8 @@
             "selects a Node URL before looking for any indexed implementation",
             "uses root exports across a package boundary only through an explicit link",
             "keeps Node package URLs distinct from direct require paths",
+            "keeps Node self-references inside their package with legacy compiler settings",
+            "uses Node require without a package type outside the compiler project",
             "uses implicit Bundler resolution for included JavaScript under Preserve",
             "uses implicit Bundler resolution for included JavaScript under ESNext",
             "uses implicit Bundler resolution for included JavaScript under CommonJS",
@@ -377,18 +384,29 @@
             "stops at a shadowed inner wrapper and preserves a same-named outer decoy"
           ]
         },
+        {
+          "test": "javascript/test/resolution/runtime-receivers.test.ts",
+          "cases": [
+            "keeps shadowed Promise applications separate for each JSDoc parameter",
+            "preserves the declared JSDoc result across an implementation namesake"
+          ]
+        },
         "javascript/test/resolution/javascript-null-ternary.test.ts",
         "typescript/test/resolution/null-ternary.test.ts"
       ]
     },
     {
       "feature": "Resource bindings",
-      "reference": "using",
+      "reference": "resourceBindings",
       "contract": "Preserve the lexical lifetime of a resource declaration. Do not synthesize calls to implicit disposal methods.",
       "tests": [
         {
           "test": "javascript/test/resolution/resource-bindings.test.ts",
-          "cases": ["limits using declarations to their lexical block in resources.js"]
+          "cases": [
+            "limits using declarations to their lexical block in resources.js",
+            "keeps classic for initializers local to the loop in resources.js",
+            "retains both initializers, the enclosing function and the imported class in JS"
+          ]
         }
       ]
     },
@@ -547,7 +565,7 @@
     {
       "feature": "Built-in calls and completed proposals",
       "reference": "finished",
-      "contract": "Keep calls in arguments to iterator helpers, Map, JSON and other built-ins. Resolve local shadows and reject unrelated project methods with the same name, including Temporal.Now.instant.",
+      "contract": "Keep explicit calls in arguments to iterator helpers, Array.fromAsync, Map.getOrInsertComputed and JSON.parse. Resolve local shadows. Reject unrelated project methods with the same name and avoid inventing explicit calls to callbacks.",
       "tests": [
         {
           "test": "javascript/test/resolution/runtime-receivers.test.ts",

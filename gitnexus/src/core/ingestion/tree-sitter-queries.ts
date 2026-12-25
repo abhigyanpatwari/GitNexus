@@ -142,7 +142,7 @@ ${graphCallablePairQuery}
   value: (call_expression
     function: (identifier) @hoc
     arguments: (arguments
-      (arrow_function))))
+      (arrow_function))) @hoc.arrow)
   ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -162,7 +162,7 @@ ${graphCallablePairQuery}
     function: (member_expression
       property: (property_identifier) @callee)
     arguments: (arguments
-      (arrow_function))))
+      (arrow_function))) @hoc.arrow)
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -178,6 +178,8 @@ ${graphCallablePairQuery}
 ; Existing pair-HOC rules require the arrow to be a DIRECT argument of the
 ; pair's call_expression. Object-pair only — do NOT add a variable-level
 ; nested-HOC rule (memo(forwardRef(...)) must stay a Variable).
+; Mark the shape on the outer call. Capturing each callback separately
+; would create extra definitions for siblings sharing a single property.
 ; Mirrors languages/typescript/query.ts.
 ((pair
   key: [(property_identifier) @name (string (string_fragment) @name)]
@@ -187,7 +189,7 @@ ${graphCallablePairQuery}
       (call_expression
         function: (identifier)
         arguments: (arguments
-          (arrow_function))))))
+          (arrow_function))))) @hoc.nested @hoc.arrow)
   ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -198,7 +200,7 @@ ${graphCallablePairQuery}
       (call_expression
         function: (identifier)
         arguments: (arguments
-          (function_expression))))))
+          (function_expression))))) @hoc.nested)
   ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -210,7 +212,7 @@ ${graphCallablePairQuery}
       (call_expression
         function: (identifier)
         arguments: (arguments
-          (arrow_function))))))
+          (arrow_function))))) @hoc.nested @hoc.arrow)
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -222,7 +224,7 @@ ${graphCallablePairQuery}
       (call_expression
         function: (identifier)
         arguments: (arguments
-          (function_expression))))))
+          (function_expression))))) @hoc.nested)
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ; HOC-wrapped variable declarations: \`const X = HOC((args) => { ... })\`.
@@ -711,7 +713,7 @@ ${graphCallablePairQuery}
   value: (call_expression
     function: (identifier) @hoc
     arguments: (arguments
-      (arrow_function))))
+      (arrow_function))) @hoc.arrow)
   ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -731,7 +733,7 @@ ${graphCallablePairQuery}
     function: (member_expression
       property: (property_identifier) @callee)
     arguments: (arguments
-      (arrow_function))))
+      (arrow_function))) @hoc.arrow)
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -753,7 +755,7 @@ ${graphCallablePairQuery}
   value: (call_expression
     function: (identifier) @hoc
     arguments: (arguments
-      (arrow_function))))
+      (arrow_function))) @hoc.arrow)
   ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -770,7 +772,7 @@ ${graphCallablePairQuery}
     function: (member_expression
       property: (property_identifier) @callee)
     arguments: (arguments
-      (arrow_function))))
+      (arrow_function))) @hoc.arrow)
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -786,6 +788,8 @@ ${graphCallablePairQuery}
 ; Existing pair-HOC rules require the arrow to be a DIRECT argument of the
 ; pair's call_expression. Object-pair only — do NOT add a variable-level
 ; nested-HOC rule (memo(forwardRef(...)) must stay a Variable).
+; Mark the shape on the outer call. Capturing each callback separately
+; would create extra definitions for siblings sharing a single property.
 ; Mirrors languages/javascript/query.ts.
 ((pair
   key: (property_identifier) @name
@@ -795,7 +799,7 @@ ${graphCallablePairQuery}
       (call_expression
         function: (identifier)
         arguments: (arguments
-          (arrow_function))))))
+          (arrow_function))))) @hoc.nested @hoc.arrow)
   ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -806,7 +810,7 @@ ${graphCallablePairQuery}
       (call_expression
         function: (identifier)
         arguments: (arguments
-          (function_expression))))))
+          (function_expression))))) @hoc.nested)
   ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -818,7 +822,7 @@ ${graphCallablePairQuery}
       (call_expression
         function: (identifier)
         arguments: (arguments
-          (arrow_function))))))
+          (arrow_function))))) @hoc.nested @hoc.arrow)
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -830,7 +834,7 @@ ${graphCallablePairQuery}
       (call_expression
         function: (identifier)
         arguments: (arguments
-          (function_expression))))))
+          (function_expression))))) @hoc.nested)
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -841,7 +845,7 @@ ${graphCallablePairQuery}
       (call_expression
         function: (identifier)
         arguments: (arguments
-          (arrow_function))))))
+          (arrow_function))))) @hoc.nested @hoc.arrow)
   ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -852,7 +856,7 @@ ${graphCallablePairQuery}
       (call_expression
         function: (identifier)
         arguments: (arguments
-          (function_expression))))))
+          (function_expression))))) @hoc.nested)
   ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -864,7 +868,7 @@ ${graphCallablePairQuery}
       (call_expression
         function: (identifier)
         arguments: (arguments
-          (arrow_function))))))
+          (arrow_function))))) @hoc.nested @hoc.arrow)
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ((pair
@@ -876,7 +880,7 @@ ${graphCallablePairQuery}
       (call_expression
         function: (identifier)
         arguments: (arguments
-          (function_expression))))))
+          (function_expression))))) @hoc.nested)
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
 
 ; HOC-wrapped variable declarations: \`const X = HOC((args) => { ... })\`.

@@ -168,6 +168,45 @@ function nested(items: [[Service, Decoy]], key: 0 | 1) { items[0][key].save(); }
   );
 });
 
+it('keeps optional guards, enum bindings and type arguments tied to their own scope', async () => {
+  await assertCachedCalls(
+    {
+      'owners.ts': `class Hidden { save() {} }
+class T { save() {} }
+export type Rows = [[Hidden]?];
+export type Piece<T> = [T];
+export type Parts<T> = Array<Piece<T>>;
+export type Mixed<T> = Array<[T[], Hidden]>;
+export class Cell<T> { [index: number]: T; }
+export type Cells<T> = Array<Cell<T>>;`,
+      'app.ts': `import type { Rows, Parts, Piece, Mixed, Cells, Cell } from './owners.js';
+class Hidden { save() {} }
+class T { save() {} }
+enum Slot { First = 0 }
+function guarded(xs: Rows) { xs[Slot.First]?.[0].save(); }
+function grouped(xs: Rows) { (xs[0]?.[Slot.First])?.save(); }
+function unguarded(xs: Rows) { xs[Slot.First][0].save(); }
+function brokenChain(xs: Rows) { (xs[0]?.[0]).save(); }
+function shadowed(xs: Rows, Slot: { First: number }) { xs[Slot.First]?.[0].save(); }
+function exact(xs: Parts<Hidden>) { const [piece] = xs; piece[0].save(); }
+function direct([entry]: Piece<Hidden>) { entry.save(); }
+function parameter<Hidden>([entry]: Piece<Hidden>) { entry.save(); }
+function unknown<Hidden>(xs: Parts<Hidden>) { const [piece] = xs; piece[0].save(); }
+function indirect<Hidden>(xs: Parts<Hidden>) { xs[0][0].save(); }
+function mixed<Hidden>(xs: Mixed<Hidden>) { const [row] = xs; row[0][0].save(); }
+function sibling<Hidden>(xs: Mixed<Hidden>) { const [row] = xs; row[1].save(); }
+function cell<Hidden>(xs: Cells<Hidden>) { const [entry] = xs; entry[0].save(); xs[0][0].save(); }`,
+    },
+    [
+      'Function:app.ts:guarded -> Method:owners.ts:Hidden.save#0',
+      'Function:app.ts:grouped -> Method:owners.ts:Hidden.save#0',
+      'Function:app.ts:exact -> Method:app.ts:Hidden.save#0',
+      'Function:app.ts:direct -> Method:app.ts:Hidden.save#0',
+      'Function:app.ts:sibling -> Method:owners.ts:Hidden.save#0',
+    ],
+  );
+});
+
 it('keeps a fixed prefix and refuses uncertain receivers after spreads or at dynamic indices', async () => {
   await assertCachedCalls(
     {

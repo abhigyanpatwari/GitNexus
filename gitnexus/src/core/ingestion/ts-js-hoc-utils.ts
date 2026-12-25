@@ -317,14 +317,7 @@ export function isBlockedDefaultExportHoc(node: SyntaxNode): boolean {
   if (callExpr === null || callExpr?.type !== 'call_expression') return false;
 
   const callee = callExpr.childForFieldName?.('function');
-  if (callee?.type === 'identifier' && DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET.has(callee.text))
-    return true;
-  // A component wrapper's first argument is the component; an inline function
-  // after it is a helper (a comparator), not the export: `memo(Card, cmp)`,
-  // `memo((p) => …, cmp)`, `memo(forwardRef((p, r) => …), cmp)`. Other calls
-  // (`hoc(options, () => …)`) keep the inline function as the default.
-  const [first] = callArguments(callExpr) ?? [];
-  return first !== undefined && first.id !== node.id && isComponentWrapperCallee(callee);
+  return callee?.type === 'identifier' && DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET.has(callee.text);
 }
 
 /** Expression wrappers that leave the exported value unchanged. */
@@ -364,19 +357,76 @@ function calleeName(callee: SyntaxNode | null): string | undefined {
  * Any other call may build a value from the argument (`createElement(Card)`,
  * `createApp(config)(App)`), which is not the argument itself.
  */
-function isComponentWrapperCallee(callee: SyntaxNode | null): boolean {
+function isComponentWrapperCallee(callee: SyntaxNode | null, allowConventions: boolean): boolean {
   if (callee?.type === 'call_expression') {
+    if (!allowConventions) return false;
     const factory = calleeName(callee.childForFieldName('function'));
     return factory !== undefined && (HOC_FACTORIES.has(factory) || HOC_NAME.test(factory));
   }
   const name = calleeName(callee);
-  return name !== undefined && (COMPONENT_WRAPPERS.has(name) || HOC_NAME.test(name));
+  return (
+    name !== undefined &&
+    (COMPONENT_WRAPPERS.has(name) || (allowConventions && HOC_NAME.test(name)))
+  );
 }
 
-function callArguments(call: SyntaxNode): SyntaxNode[] | undefined {
+/** Only a component wrapper's first argument can name the component.
+ * Other APIs may take options before the callback or group sibling callbacks. */
+function componentWrapperInput(call: SyntaxNode | null | undefined, exported = false) {
+  if (
+    call?.type !== 'call_expression' ||
+    !isComponentWrapperCallee(
+      call.childForFieldName('function'),
+      exported || call.parent?.type === 'export_statement',
+    )
+  )
+    return undefined;
   const args = call.childForFieldName('arguments');
-  if (args?.type !== 'arguments') return undefined;
-  return args.namedChildren.filter((arg) => arg.type !== 'comment');
+  return args?.type === 'arguments'
+    ? args.namedChildren.find((arg) => arg.type !== 'comment')
+    : undefined;
+}
+
+function isHelperArgument(node: SyntaxNode): boolean {
+  if (node.parent?.type !== 'arguments' || !node.previousNamedSibling) return false;
+  const input = componentWrapperInput(node.parent.parent);
+  return input !== undefined && input.id !== node.id;
+}
+
+export function isComponentHelper(node: SyntaxNode): boolean {
+  if (node.parent?.type !== 'arguments') return false;
+  const call = node.parent.parent;
+  // Object properties also capture nested helpers such as memo(Card, wrap(cmp)).
+  return (
+    isHelperArgument(node) ||
+    (call?.parent?.parent?.parent?.type === 'pair' && isHelperArgument(call))
+  );
+}
+
+/** The structure query groups callbacks by shape on the property. Test the
+ * same arguments as the scope emitter without registering a second owner. */
+export function isHelperOnlyWrapper(
+  call: SyntaxNode | null | undefined,
+  nested: boolean,
+  callbackType?: 'arrow_function' | 'function_expression',
+) {
+  if (call?.type !== 'call_expression') return false;
+  if (nested) {
+    const args = call.childForFieldName('arguments');
+    return !args?.namedChildren.some(
+      (inner) =>
+        inner.type === 'call_expression' &&
+        inner.childForFieldName('function')?.type === 'identifier' &&
+        inner
+          .childForFieldName('arguments')
+          ?.namedChildren.some((arg) => arg.type === callbackType && !isComponentHelper(arg)),
+    );
+  }
+  const input = componentWrapperInput(call);
+  if (!input) return false;
+  return callbackType
+    ? input.type !== callbackType
+    : input.type !== 'arrow_function' && input.type !== 'function_expression';
 }
 
 /**
@@ -387,8 +437,7 @@ function callArguments(call: SyntaxNode): SyntaxNode[] | undefined {
 export function unwrapComponentWrappers(node: SyntaxNode): SyntaxNode | undefined {
   let current = unwrapTransparentExpression(node);
   while (current.type === 'call_expression') {
-    if (!isComponentWrapperCallee(current.childForFieldName('function'))) return undefined;
-    const [first] = callArguments(current) ?? [];
+    const first = componentWrapperInput(current, true);
     if (first === undefined) return undefined;
     current = unwrapTransparentExpression(first);
   }

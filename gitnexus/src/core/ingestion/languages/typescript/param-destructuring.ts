@@ -205,26 +205,14 @@ export function createParamFieldEmitter(out: CaptureMatch[]): EmitParamField {
   };
 }
 
-function objectPattern(param: SyntaxNode): SyntaxNode | null {
-  const pattern = param.childForFieldName('pattern') ?? param.childForFieldName('left') ?? param;
-  return pattern.type === 'object_pattern' ? pattern : null;
+/** TypeScript wraps formals. JavaScript uses the pattern itself or the left side of a default. */
+function parameterPattern(param: SyntaxNode): SyntaxNode {
+  return param.childForFieldName('pattern') ?? param.childForFieldName('left') ?? param;
 }
 
-/** Names bound by `...rest` elements of an object pattern, nested object patterns included. */
-function collectRestBinders(pattern: SyntaxNode, depth = 0): string[] {
-  if (depth >= MAX_DESTRUCTURE_DEPTH) return [];
-  const names: string[] = [];
-  for (const child of pattern.namedChildren) {
-    if (child?.type === 'rest_pattern') {
-      const binder = child.firstNamedChild;
-      if (binder && BINDING_IDENTIFIERS.has(binder.type))
-        names.push(canonicalTypeScriptName(binder.text));
-      continue;
-    }
-    const target = child && patternProperty(child)?.target;
-    if (target?.type === 'object_pattern') names.push(...collectRestBinders(target, depth + 1));
-  }
-  return names;
+function objectPattern(param: SyntaxNode): SyntaxNode | null {
+  const pattern = parameterPattern(param);
+  return pattern.type === 'object_pattern' ? pattern : null;
 }
 
 /** Both ordinary and rest parameters can destructure a tuple. */
@@ -237,19 +225,14 @@ export function arrayParameterPattern(pattern: SyntaxNode | null) {
 export function captureDestructuredParamNames(
   fn: SyntaxNode,
   match: Record<string, Capture>,
+  boundNames: (pattern: SyntaxNode) => readonly SyntaxNode[],
 ): void {
   const names: string[] = [];
   for (const param of fn.childForFieldName('parameters')?.namedChildren ?? []) {
-    const array = arrayParameterPattern(param?.childForFieldName('pattern'));
-    if (array) {
-      for (const { local } of arrayBindings(array)) names.push(canonicalTypeScriptName(local.text));
-      continue;
-    }
-    const pattern = param && objectPattern(param);
-    if (pattern) {
-      for (const field of collectObjectPatternFields(pattern)) names.push(field.localName);
-      names.push(...collectRestBinders(pattern));
-    }
+    const target = param && parameterPattern(param);
+    const pattern = target?.type === 'rest_pattern' ? target.firstNamedChild : target;
+    if (pattern?.type !== 'array_pattern' && pattern?.type !== 'object_pattern') continue;
+    for (const local of boundNames(pattern)) names.push(canonicalTypeScriptName(local.text));
   }
   if (names.length)
     match['@scope.lexical-names'] = syntheticCapture(

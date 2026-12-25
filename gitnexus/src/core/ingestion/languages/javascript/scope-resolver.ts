@@ -33,9 +33,12 @@
  */
 
 import type { ParsedFile } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import { soleBindingDefinition, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
-import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
+import {
+  lookupNameClaim,
+  populateClassOwnedMembers,
+} from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import {
   resolveTsFunctionOverload,
@@ -52,6 +55,7 @@ import {
   tsAwaitedResult,
   suppressAwaitedReceiver,
   thenableResults,
+  tsAwaitedType,
 } from '../typescript/awaited.js';
 import {
   populateTsRangeBindings,
@@ -117,6 +121,42 @@ async function loadResolutionConfig(repoPath: string, options?: WorkspacePackage
     nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, options),
   };
 }
+
+/** A direct construction of a named import is independent evidence only when the
+ * documented namespace is unbound. A qualified declaration in a sibling
+ * language may be visible even when this file has no import for it. */
+const selectJsConstructedResult: NonNullable<ScopeResolver['selectReceiverTypeOwner']> = (
+  receiver,
+  _site,
+  scopes,
+  model,
+) => {
+  if (!receiver.awaited) return;
+  const producer = lookupNameClaim(receiver.declaredAtScope, receiver.rawName, scopes, {
+    position: receiver.lookupPosition,
+    purpose: 'value',
+  });
+  const result = producer.typeBinding;
+  if (result?.source !== 'return-annotation' || !result.declaredSpelling) return;
+  const written = tsAwaitedType(result.declaredSpelling);
+  const owner = tsAwaitedType(result.rawName);
+  if (!owner || !written?.endsWith('.' + owner)) return;
+  const qualifier = written.slice(0, -owner.length - 1);
+  if (
+    soleBindingDefinition(producer.bindings)?.type !== 'Function' ||
+    lookupNameClaim(result.declaredAtScope, qualifier, scopes).status !== 'absent' ||
+    model.types.lookupClassByQualifiedName(written).length
+  )
+    return null;
+  const resolved = lookupNameClaim(result.declaredAtScope, owner, scopes, { purpose: 'value' });
+  const target = soleBindingDefinition(resolved.bindings);
+  return target?.type === 'Class' &&
+    resolved.bindings.every(
+      (binding) => binding.origin === 'import' && binding.via?.kind === 'named',
+    )
+    ? target
+    : null;
+};
 
 const javascriptScopeResolver: ScopeResolver = {
   postResolutionBindingSites: returnedCallBindingSites,
@@ -194,6 +234,8 @@ const javascriptScopeResolver: ScopeResolver = {
   arityCompatibility: (callsite, def) => jsArityCompatibility(def, callsite),
 
   selectReceiverTypeOwner(...args) {
+    const constructed = selectJsConstructedResult(...args);
+    if (constructed !== undefined) return constructed;
     const selected = thenableResults.get(args[1])?.def ?? selectJsUnionReceiverOwner(...args);
     if (selected !== undefined) return selected;
     const guard = guardedReceiverBinding(args[0], args[1], args[2]);

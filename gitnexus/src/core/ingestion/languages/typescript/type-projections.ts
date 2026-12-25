@@ -1230,7 +1230,7 @@ export function projectedChainOwner(site: ReferenceSite, indexes: ScopeResolutio
       position: site.atRange,
       purpose: 'value',
     });
-    return tuple && declaredTupleOwner(tuple, chain.steps, indexes);
+    return tuple && declaredTupleOwner(tuple, chain.steps, indexes, site);
   }
   const [step] = chain.steps;
   if (step.kind === 'index')

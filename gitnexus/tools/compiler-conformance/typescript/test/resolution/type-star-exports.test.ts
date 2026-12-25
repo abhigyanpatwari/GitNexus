@@ -253,6 +253,42 @@ test('accepts a unique hoisted var and rejects duplicate direct exports', async 
   }
 });
 
+test('recovers a contextual export owned by one overload set', async () => {
+  for (const file of ['entry.ts', 'entry.tsx']) {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    for (const text of [
+      "function type(x: string): void; function type(x: unknown) {} export { type }; export type * from './m';",
+      'function t\\u0079pe(): void; /* gap */ function type(x: number): void; function type(x?: number) {} export { type as run };',
+      'export function type(): Iterable<number>; export function* type() { yield 1; } export { type as run };',
+      'declare function type(): void; declare function type(x: number): void; export { type };',
+      "declare module 'lib' { function type(): void; function type(x: number): void; export { type }; }",
+    ]) {
+      const raw = parser.parse(text);
+      const tree = typescriptProvider.recoverParseTree?.(raw, text) ?? raw;
+      assert.equal(tree.rootNode.hasError, false, text);
+      assert.equal(tree.rootNode.text, text);
+      const [spec] = tree.rootNode.descendantsOfType('export_specifier');
+      assert.equal(spec?.childForFieldName('name')?.text, 'type', text);
+      assert.equal(spec?.startIndex, text.indexOf('export { type') + 'export { '.length, text);
+    }
+    for (const text of [
+      'function type() {} function type() {} export { type };',
+      'function type(): void; function type(x: number): void; export { type };',
+      'function type(): void; const gap = 1; function type() {} export { type };',
+      'function type(): void; function other(): void; function type() {} export { type };',
+      'declare function type(): void; function type() {} export { type };',
+      'export function type(): void; function type() {} export { type as run };',
+      'function type(): void; function type() {} const type = 1; export { type };',
+      'export function type(): void; export function type() {} export { type };',
+      'export function type(): void; export default function type() {} export { type };',
+    ]) {
+      const raw = parser.parse(text);
+      assert.ok(raw.rootNode.hasError, text);
+      assert.ok((typescriptProvider.recoverParseTree?.(raw, text) ?? raw) === raw, text);
+    }
+  }
+});
+
 test('forwards values named type alongside an erased class named as on replay', async () => {
   await assertCachedCalls(
     {

@@ -426,6 +426,59 @@ describe('emitJsScopeCaptures — JSDoc @extends / @implements (#1646)', () => {
   });
 });
 
+it('captures only local names in direct, defaulted and mixed parameter patterns', () => {
+  const matches =
+    matchesFor(String.raw`function direct([first, , [inner = fallback()], ...tail], [last] = []) {}
+function mixed([{key: target}, ...[extra]], {rows: [nested]}) {}
+function rest(...[{entry: callback}]) {}
+function escaped([\u0069tem]) {}
+function plain(value) {}`);
+  const names = matches.flatMap((match) => {
+    const capture = match['@scope.lexical-names'];
+    return capture ? [[capture.range.startLine, JSON.parse(capture.text)]] : [];
+  });
+  expect(names).toEqual([
+    [1, ['first', 'inner', 'tail', 'last']],
+    [2, ['target', 'extra', 'nested']],
+    [3, ['callback']],
+    [4, ['item']],
+  ]);
+});
+
+it.each([
+  'class User {}',
+  "import * as api from './api.js'; import { User } from './impl.js';",
+  "/** @import * as api from './api.js' */\nconst { User } = require('./impl');",
+  "const api = require('./api'); const { User } = require('./impl');",
+])('preserves a qualified JSDoc return beside a constructor namesake in %s', (declarations) => {
+  const matches = matchesFor(`${declarations}
+/** @returns {Promise<api.User>} */
+async function read() { return new User(); }`);
+  const result = matches.find((match) => match['@type-binding.return']);
+  expect(result?.['@type-binding.type']?.text).toBe('Promise<api.User>');
+});
+
+it('keeps a CommonJS construction separate from the written qualification', () => {
+  const matches = matchesFor(`const { User } = require('./impl');
+/** @returns {Promise<api.User>} */
+async function direct() { return new User(); }
+/** @returns {Promise<api.User>} */
+async function shadowed(User) { return new User(); }
+/** @returns {Promise<api.User>} */
+async function mixed(flag) { if (flag) return new User(); return other(); }`);
+  const results = matches.filter((match) => match['@type-binding.return']);
+  expect(results.map((match) => match['@type-binding.type']?.text)).toEqual([
+    'Promise<api.User>',
+    'Promise<api.User>',
+    'Promise<api.User>',
+  ]);
+  expect(results.map((match) => match['@jsdoc.constructed-result']?.text)).toEqual([
+    'Promise<User>',
+    undefined,
+    undefined,
+  ]);
+});
+
 it('captures local spread and literal arguments independently of import text', () => {
   const source = [
     'function local(a, b) {}',

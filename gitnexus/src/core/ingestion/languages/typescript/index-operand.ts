@@ -9,6 +9,7 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { tsAwaitedType } from './awaited.js';
 import { outerParenthesizedExpression, type SyntaxNode } from '../../utils/ast-helpers.js';
 import {
@@ -18,7 +19,6 @@ import {
   numericLiteralValue,
   signedNumericLiteral,
 } from './identifiers.js';
-import { enumArgument } from './enum-arguments.js';
 import {
   outerTsIndexParameter,
   tsDeclaredIndexValue,
@@ -28,6 +28,7 @@ import { allowsImplicitIndex, projectAugmentsArray } from './global-declarations
 import { tupleElement, tupleElements, writtenArrayElement } from './tuple-elements.js';
 import {
   boundIndexSignature,
+  enumIndexValue,
   indexKeyType,
   signatureElement,
   signatureTuple,
@@ -301,6 +302,34 @@ export function createTsIndexOperandClassifier(
   return (subscript) => tsIndexOperand(subscript, evidence);
 }
 
+function followingAccess(receiver: SyntaxNode) {
+  const access = receiver.parent;
+  if (
+    (access?.type === 'member_expression' || access?.type === 'subscript_expression') &&
+    access.childForFieldName('object')?.id === receiver.id
+  )
+    return access;
+}
+
+/** Grouping ends optional chaining. In (xs[0]?.[1]).m(), m still
+ * dereferences an undefined result unless the new chain is guarded. */
+function guardedElement(subscript: SyntaxNode) {
+  let access = followingAccess(outerParenthesizedExpression(subscript));
+  if (!access?.children.some((child) => child.type === 'optional_chain')) return false;
+  for (let depth = 0; access && depth < MAX_CHAIN_DEPTH; depth++) {
+    const group = outerParenthesizedExpression(access);
+    const next = followingAccess(group);
+    if (
+      next &&
+      group.id !== access.id &&
+      !next.children.some((child) => child.type === 'optional_chain')
+    )
+      return false;
+    access = next;
+  }
+  return !access;
+}
+
 function tsIndexOperand(
   subscript: SyntaxNode,
   evidence: BindingEvidence,
@@ -325,16 +354,8 @@ function tsIndexOperand(
     literalIndexType(node) ?? tsDeclaredIndexValue(node, subscript, evidence, literalStringKey);
   // The guard belongs to the access after this subscript. An optional
   // subscript on the container does not guard the selected element.
-  if (value?.startsWith('n:p:') || value?.startsWith('<enum>.')) {
-    const receiver = outerParenthesizedExpression(subscript);
-    const access = receiver.parent;
-    if (
-      (access?.type === 'member_expression' || access?.type === 'subscript_expression') &&
-      access.childForFieldName('object')?.id === receiver.id &&
-      access.children.some((child) => child.type === 'optional_chain')
-    )
-      return { kind: 'literal', value: optionalOperand(value) };
-  }
+  if ((value?.startsWith('n:p:') || value?.startsWith('<enum>.')) && guardedElement(subscript))
+    return { kind: 'literal', value: optionalOperand(value) };
   if (value) return { kind: 'literal', value };
 }
 
@@ -456,16 +477,16 @@ function optionalOperand(value: string): string {
 }
 
 function resolveEnumOperand(via: IndexRoute): IndexRoute {
-  const raw = via.operand?.value;
-  const optional = raw?.startsWith('optional:');
-  const key = optional ? raw.slice('optional:'.length) : raw;
   const ctx = via.declarationContext;
-  if (!key?.startsWith('<enum>.') || !ctx) return via;
-  const member = enumArgument(key.slice(7), ctx.useSite.inScope, ctx.indexes, ctx.useSite.atRange);
+  if (!ctx) return via;
+  const member = enumIndexValue(via.operand?.value, ctx.useSite, ctx.indexes);
   if (!member) return via;
-  const value = literalStringKey(String(member.value));
+  const value = literalStringKey(member.name);
   if (!value) return via;
-  return { ...via, operand: { kind: 'literal', value: optional ? optionalOperand(value) : value } };
+  return {
+    ...via,
+    operand: { kind: 'literal', value: member.optional ? optionalOperand(value) : value },
+  };
 }
 
 function enumRecordKeys(container: string, via: IndexRoute): readonly string[] | undefined {

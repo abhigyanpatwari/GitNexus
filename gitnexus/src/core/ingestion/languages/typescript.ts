@@ -22,7 +22,11 @@ import { closureFieldInitializer } from './typescript/callable-fields.js';
 import { linkMiniProgramCalls } from './typescript/mini-program.js';
 import type { CaptureMatch, NodeLabel, ParsedFile } from 'gitnexus-shared';
 import { defineLanguage } from '../language-provider.js';
-import type { AstFrameworkPatternConfig, LanguageProvider } from '../language-provider.js';
+import type {
+  AstFrameworkPatternConfig,
+  CaptureMap,
+  LanguageProvider,
+} from '../language-provider.js';
 import {
   typescriptClassConfig,
   javascriptClassConfig,
@@ -123,6 +127,8 @@ import {
   DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET,
   deriveDefaultExportHocName,
   isBlockedCallbackRegistrationCall,
+  isComponentHelper,
+  isHelperOnlyWrapper,
   isRegistrationHandle,
 } from '../ts-js-hoc-utils.js';
 import {
@@ -356,7 +362,7 @@ const tsExtractFunctionName = (
   // Function when it's actually a Const holding an array.
   if (parent.type === 'arguments') {
     const callExpr = parent.parent;
-    if (!callExpr || callExpr.type !== 'call_expression') {
+    if (!callExpr || callExpr.type !== 'call_expression' || isComponentHelper(node)) {
       return { funcName: null, label: 'Function' };
     }
 
@@ -427,9 +433,19 @@ const tsExtractFunctionName = (
   return { funcName: null, label: 'Function' };
 };
 
-const skipRegistrationHandleFunction: NonNullable<
-  LanguageProvider['shouldSkipDefinitionCapture']
-> = (captures, label) => label === 'Function' && isRegistrationHandle(captures.name?.parent);
+function skipWrapperDefinition(captures: CaptureMap) {
+  const declaration = captures.name?.parent;
+  if (isRegistrationHandle(declaration)) return true;
+  if (captures.callable) return isComponentHelper(captures.callable);
+  const owner =
+    declaration?.type === 'variable_declarator' ? declaration : captures['definition.function'];
+  const kind = captures['hoc.arrow'] ? 'arrow_function' : 'function_expression';
+  return isHelperOnlyWrapper(
+    owner?.childForFieldName('value'),
+    !!captures['hoc.nested'],
+    owner?.type === 'pair' ? kind : undefined,
+  );
+}
 
 // The worker compares raw capture names during its pre-scan. A callable
 // with a decoded or inferred key can otherwise leave a second Property.
@@ -439,7 +455,8 @@ const skipDuplicateDefinition: NonNullable<LanguageProvider['shouldSkipDefinitio
 ) => {
   if (overloadImplementation(captures['definition.method'] ?? captures['definition.function']))
     return true;
-  if (label !== 'Property') return skipRegistrationHandleFunction(captures, label);
+  if (label === 'Function') return skipWrapperDefinition(captures);
+  if (label !== 'Property') return false;
   const property = captures['definition.property'];
   if (property?.type !== 'pair')
     return !!captures['name.literal'] && !!closureFieldInitializer(property);

@@ -169,7 +169,11 @@ export function returnAfterConst(body: SyntaxNode | null) {
 /** A synchronous factory whose only statement returns a literal function. */
 export function directFactoryReturn(factory: SyntaxNode): SyntaxNode | undefined {
   if (factory.children.some((token) => token.type === 'async')) return;
-  const returned = singleReturnExpression(factory);
+  const body = factory.childForFieldName('body');
+  const returned =
+    factory.type === 'arrow_function' && body?.type !== 'statement_block'
+      ? body
+      : singleReturnExpression(factory);
   if (returned?.type === 'arrow_function' || returned?.type === 'function_expression')
     return returned;
 }
