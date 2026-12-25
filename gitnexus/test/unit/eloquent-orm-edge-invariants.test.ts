@@ -116,6 +116,22 @@ class C { function x() { DB::table(as: 'users'); } }
     expect(dbFacadeTableLiteral(call)).toBeNull();
   });
 
+  it('stops at variadic unpacking when extracting DB::table arguments', () => {
+    const beforeUnpack = parse(`<?php
+namespace App\\Http;
+use Illuminate\\Support\\Facades\\DB;
+class C { function x() { DB::table('users', ...$extra); } }
+`).rootNode.descendantsOfType(['scoped_call_expression'])[0];
+    expect(dbFacadeTableLiteral(beforeUnpack)).toBe('users');
+
+    const afterUnpack = parse(`<?php
+namespace App\\Http;
+use Illuminate\\Support\\Facades\\DB;
+class C { function x() { DB::table(...$extra, table: 'users'); } }
+`).rootNode.descendantsOfType(['scoped_call_expression'])[0];
+    expect(dbFacadeTableLiteral(afterUnpack)).toBeNull();
+  });
+
   it('resolves import alias Database for facade calls', () => {
     const facts = extractPhpOrmFileFacts(
       parse(`<?php

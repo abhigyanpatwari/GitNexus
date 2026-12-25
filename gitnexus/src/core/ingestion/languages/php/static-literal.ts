@@ -1,6 +1,5 @@
 /**
- * Static PHP string literals (no interpolation). Shared by Blade view extraction
- * and Eloquent ORM evidence.
+ * Static PHP string literals (no interpolation), used by Laravel view-call extraction.
  */
 
 import type { SyntaxNode } from '../../utils/ast-helpers.js';

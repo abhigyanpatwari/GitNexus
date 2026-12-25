@@ -17,7 +17,7 @@ import {
   resolvePhpClassRef,
   scopeAt,
 } from './namespace-scopes.js';
-import { phpArgumentValue } from './call-argument.js';
+import { isVariadicUnpackingArg, phpArgumentValue } from './call-argument.js';
 import { laravelConventionTableName } from './eloquent-table-name.js';
 import {
   composerRootsCacheKey,
@@ -172,7 +172,7 @@ export const dbFacadeTableLiteral = (call: SyntaxNode): string | null => {
   let namedTable: SyntaxNode | undefined;
   for (const arg of args.namedChildren) {
     if (arg.type !== 'argument') continue;
-    if (arg.children.some((c) => c.type === '...')) return null;
+    if (isVariadicUnpackingArg(arg)) break;
     const label = arg.childForFieldName('name')?.text;
     const value = phpArgumentValue(arg);
     if (label === 'connection') return null;

@@ -16,9 +16,14 @@ export function phpArgumentValue(arg: SyntaxNode): SyntaxNode | undefined {
   return undefined;
 }
 
+/** True when an `argument` unpacks an iterable/array (`...$args`). */
+export const isVariadicUnpackingArg = (arg: SyntaxNode): boolean =>
+  arg.children.some((c) => c.type === 'variadic_unpacking' || c.type === '...');
+
 /**
  * Argument bound to `named` by label, else the value at `positionalIndex` (0-based).
- * Returns undefined when unpacked (`...$args`) is present.
+ * Stops scanning at an unpacked argument (`...$args`), returning any argument already
+ * matched before it (and undefined if none matched yet).
  */
 export function namedOrPositionalArgument(
   call: SyntaxNode,
@@ -32,7 +37,7 @@ export function namedOrPositionalArgument(
   let byName: SyntaxNode | undefined;
   for (const arg of args.namedChildren) {
     if (arg.type !== 'argument') continue;
-    if (arg.children.some((c) => c.type === '...')) return undefined;
+    if (isVariadicUnpackingArg(arg)) return byName ?? positional;
     const label = arg.childForFieldName('name')?.text;
     const value = phpArgumentValue(arg);
     if (label !== undefined) {
