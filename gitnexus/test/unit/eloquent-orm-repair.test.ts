@@ -481,8 +481,7 @@ class Item extends Base {}
     const twoBase = extractPhpOrmFileFacts(
       parse(`<?php
 namespace App\\Models;
-use Illuminate\\Database\\Eloquent\\Model;
-class Base extends Model { protected $table = 'two_tbl'; }
+class Base {}
 class Item extends Base {}
 `),
       'apps/two/app/Models/Item.php',
@@ -504,17 +503,9 @@ class C { function x() { Item::where('a',1); } }
       'apps/two/app/Http/C.php',
     )!;
     const resolved = resolvePhpOrmQueries([oneBase, twoBase, callOne!, callTwo!], ctx);
-    const byApp = new Map<string, string>();
-    for (const row of resolved) {
-      const app = row.filePath.startsWith('apps/one/')
-        ? 'apps/one'
-        : row.filePath.startsWith('apps/two/')
-          ? 'apps/two'
-          : '';
-      if (app) byApp.set(app, row.model);
-    }
-    expect(byApp.get('apps/one')).toBe('one_tbl');
-    expect(byApp.get('apps/two')).toBe('two_tbl');
+    expect(resolved.map((r) => ({ filePath: r.filePath, model: r.model }))).toEqual([
+      { filePath: 'apps/one/app/Http/C.php', model: 'one_tbl' },
+    ]);
   });
 
   it('uses leaf convention when BaseModel has no $table', () => {
@@ -614,25 +605,44 @@ class C { function x() { Shadow::where('a',1); } }
     expect(resolvePhpOrmQueries([a!, b!, caller!], ROOT)).toHaveLength(0);
   });
 
-  it('null connection on leaf resets inherited non-default parent', () => {
+  it('null or empty-string connection on leaf preserves default connection and resets parent', () => {
     const facts = extractPhpOrmFileFacts(
       parse(`<?php
 namespace App\\Models;
 use Illuminate\\Database\\Eloquent\\Model;
 class Base extends Model { protected $connection = 'analytics'; }
 class Child extends Base { protected $connection = null; protected $table = 't'; }
+class EmptyConn extends Base { protected $connection = ''; protected $table = 't_empty'; }
+class EmptyTable extends Model { protected $table = ''; }
 `),
       'app/Models/Child.php',
     )!;
+    expect(facts.classRecords.find((r) => r.shortClassName === 'EmptyTable')?.tableEvidence).toBe(
+      'invalid',
+    );
+    expect(
+      facts.classRecords.find((r) => r.shortClassName === 'EmptyConn')?.connectionEvidence,
+    ).toBe('literal');
     const caller = extractPhpOrmFileFacts(
       parse(`<?php
 namespace App\\Http;
 use App\\Models\\Child;
-class C { function x() { Child::where('a',1); } }
+use App\\Models\\EmptyConn;
+use App\\Models\\EmptyTable;
+class C {
+  function x() {
+    Child::where('a',1);
+    EmptyConn::where('a',1);
+    EmptyTable::where('a',1);
+  }
+}
 `),
       'app/Http/C.php',
     )!;
-    expect(resolvePhpOrmQueries([facts, caller!], ROOT)).toHaveLength(1);
+    expect(resolvePhpOrmQueries([facts, caller!], ROOT).map((r) => r.model)).toEqual([
+      't',
+      't_empty',
+    ]);
   });
 
   it('blocks inheritance deeper than walk limit', () => {

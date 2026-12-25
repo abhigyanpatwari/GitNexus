@@ -29,6 +29,7 @@ export { ormTargetKeyForTable } from './eloquent-target-key.js';
 export const ELOQUENT_MODEL_BASE = 'illuminate.database.eloquent.model';
 export const ELOQUENT_AUTH_USER_BASE = 'illuminate.foundation.auth.user';
 export const LARAVEL_DB_FACADE = 'illuminate.support.facades.db';
+const DB_FACADE_FQNS = new Set([LARAVEL_DB_FACADE, 'db']);
 
 const ELOQUENT_ROOTS = new Set([ELOQUENT_MODEL_BASE, ELOQUENT_AUTH_USER_BASE]);
 const STATIC_CLASS_SCOPE_TYPES = new Set([
@@ -123,13 +124,14 @@ const classMethodOverrides = (classNode: SyntaxNode): ReadonlySet<string> => {
 const staticInitializerEvidence = (
   init: SyntaxNode | null | undefined,
   hasType = false,
+  allowEmpty = false,
 ): { evidence: OrmPropertyEvidence; literal: string | null } => {
   if (!init) return { evidence: hasType ? 'unknown' : 'null_literal', literal: null };
   if (init.type === 'null' || init.text === 'null')
     return { evidence: 'null_literal', literal: null };
   const folded = foldPhpStringLiteral(init);
   if (folded !== null) {
-    if (folded === '' || hasInvalidGraphNodeIdChar(folded))
+    if ((!allowEmpty && folded === '') || hasInvalidGraphNodeIdChar(folded))
       return { evidence: 'invalid', literal: null };
     return { evidence: 'literal', literal: folded };
   }
@@ -142,6 +144,7 @@ const staticInitializerEvidence = (
 const staticPropertyValue = (
   classNode: SyntaxNode,
   propertyBaseName: string,
+  allowEmpty = false,
 ): { evidence: OrmPropertyEvidence; literal: string | null } => {
   for (const child of classBodyMembers(classNode)) {
     if (child.type !== 'property_declaration') continue;
@@ -153,7 +156,11 @@ const staticPropertyValue = (
       const nameNode = varNode?.namedChildren.find((c) => c.type === 'name');
       if (nameNode?.text !== propertyBaseName) continue;
       if (isStatic) return { evidence: 'invalid', literal: null };
-      return staticInitializerEvidence(element.childForFieldName('default_value'), hasType);
+      return staticInitializerEvidence(
+        element.childForFieldName('default_value'),
+        hasType,
+        allowEmpty,
+      );
     }
   }
   return { evidence: 'absent', literal: null };
@@ -424,7 +431,7 @@ const extractClassRecords = (tree: Parser.Tree, filePath: string, scopes: Namesp
     const methodOverrides = classMethodOverrides(classNode);
     let table = staticPropertyValue(classNode, 'table');
     if (methodOverrides.has('getTable')) table = { evidence: 'invalid', literal: null };
-    const connection = staticPropertyValue(classNode, 'connection');
+    const connection = staticPropertyValue(classNode, 'connection', true);
     records.push({
       filePath,
       qualifiedClassName: declaredClassFqn(short, scope),
@@ -454,7 +461,7 @@ const extractQuerySites = (tree: Parser.Tree, filePath: string, scopes: Namespac
     if (!resolvedCalleeFqn) continue;
     const method = methodNode.text.toLowerCase();
     if (method === 'table') {
-      if (resolvedCalleeFqn !== LARAVEL_DB_FACADE) continue;
+      if (!DB_FACADE_FQNS.has(resolvedCalleeFqn)) continue;
       const tableLiteral = dbFacadeTableLiteral(call);
       if (tableLiteral === null) continue;
       sites.push({

@@ -161,6 +161,28 @@ class OrderController {
     });
   });
 
+  it('recognizes Laravel global \\DB and unnamespaced DB facade alias, but not namespaced DB without use', () => {
+    const namespaced = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+\\DB::table('users');
+DB::table('local_ignored');
+`),
+      'app/Http/GlobalDb.php',
+    )!;
+    const globalNs = extractPhpOrmFileFacts(
+      parse(`<?php
+DB::table('global_users');
+`),
+      'routes/web.php',
+    )!;
+    const resolved = resolvePhpOrmQueries([namespaced, globalNs], ROOT_COMPOSER);
+    expect(resolved.map((r) => ({ file: r.filePath, model: r.model }))).toEqual([
+      { file: 'app/Http/GlobalDb.php', model: 'users' },
+      { file: 'routes/web.php', model: 'global_users' },
+    ]);
+  });
+
   it('accepts extends via imported Model alias', () => {
     const facts = extractPhpOrmFileFacts(
       parse(`<?php
