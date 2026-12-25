@@ -2775,6 +2775,8 @@ export interface ScopeResolver {
     ctx: {
       /** Read-only member lookup for a range expression whose type depends on overload selection. */
       readonly model?: SemanticModel;
+      /** Class scopes, for a range expression that reads a member. */
+      readonly workspaceIndex: WorkspaceResolutionIndex;
       readonly fileContents: ReadonlyMap<string, string>;
       readonly treeCache?: { get(filePath: string): unknown };
     },
