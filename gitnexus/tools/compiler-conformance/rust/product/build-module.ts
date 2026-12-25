@@ -415,6 +415,9 @@ it('matches aliases, raw pointers and callbacks in directory module receivers', 
       [
         'pub struct Slot<T>(T);',
         'impl Slot<Vec<u8>> { pub fn bytes() {} }',
+        "impl<'r#type> Slot<&'r#type str> { pub fn text() {} }",
+        "pub type View<'r#type> = &'r#type str;",
+        "impl Slot<View<'_>> { pub fn view() {} }",
         'impl<T> Slot<*const T> { pub fn read() {} }',
         'impl<T> Slot<Vec<*mut T>> { pub fn write() {} }',
         'impl<T> Slot<fn(T) -> T> { pub fn call() {} }',
@@ -424,10 +427,12 @@ it('matches aliases, raw pointers and callbacks in directory module receivers', 
     writeFileSync(
       join(dir, 'src/lib.rs'),
       [
-        'mod build;',
+        'pub mod build;',
         'type ByteVec = Vec<u8>;',
         'pub fn probe() {',
         '    build::Slot::<ByteVec>::bytes();',
+        '    build::Slot::<&str>::text();',
+        '    build::Slot::<&str>::view();',
         '    build::Slot::<*const u8>::read();',
         '    build::Slot::<Vec<*mut u8>>::write();',
         '    build::Slot::<fn(u8) -> u8>::call();',
@@ -440,7 +445,15 @@ it('matches aliases, raw pointers and callbacks in directory module receivers', 
     const targets = getRelationships(result, 'CALLS')
       .filter(({ source }) => source === 'probe')
       .map(({ target }) => target);
-    assert.deepEqual(targets.sort(), ['bytes', 'call', 'callback', 'read', 'write']);
+    assert.deepEqual(targets.sort(), [
+      'bytes',
+      'call',
+      'callback',
+      'read',
+      'text',
+      'view',
+      'write',
+    ]);
     assert.deepEqual(findDanglingEdges(result), []);
   } finally {
     cleanupTempDirSync(dir);
@@ -565,6 +578,12 @@ for (const [code, declaration, imports, path, parameters = '', body = `${path}::
     'build::Choice::<i32,_>',
   ],
   ['E0599', nested, '', 'build::Slot::<Option<u8>>'],
+  [
+    'E0599',
+    "pub struct Slot<T>(T); impl<'r#type> Slot<&'r#type str> { pub fn make() -> u32 { 1 } }",
+    '',
+    'build::Slot::<&[u8]>',
+  ],
   [
     'E0599',
     'pub struct Slot<T>(T); impl Slot<Vec<u8>> { pub fn make() -> u32 { 1 } }',

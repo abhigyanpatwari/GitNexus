@@ -19,13 +19,14 @@ export interface ReceiverArgument {
 
 const MAX_DEPTH = 32;
 const UNKNOWN: ReceiverArgument = { head: '' };
+const LIFETIME_PREFIX = /^'(?:r#)?[_\p{XID_Start}][_\p{XID_Continue}]*/u;
 
 /** Lifetimes can be elided and cannot distinguish overlapping impls.
  * A character constant has a closing quote and occupies a const slot. */
 export function receiverTypeArguments(spelling: string): string[] | undefined {
   const args = typeApplicationArguments(spelling);
   if (!args || !spelling.includes("'")) return args;
-  return args.filter((arg) => !/^'(?:r#)?[_\p{XID_Start}][_\p{XID_Continue}]*$/u.test(arg));
+  return args.filter((arg) => LIFETIME_PREFIX.exec(arg)?.[0] !== arg);
 }
 
 /** Punctuation can follow the keyword directly. Unicode identifiers such
@@ -33,10 +34,7 @@ export function receiverTypeArguments(spelling: string): string[] | undefined {
 export const isMutableBorrow = (type: string): boolean => /^mut(?!\p{XID_Continue})/u.test(type);
 
 function borrowed(text: string, nested: (child: string) => ReceiverArgument): ReceiverArgument {
-  const type = text
-    .slice(1)
-    .trimStart()
-    .replace(/^'[_\p{XID_Start}][_\p{XID_Continue}]*\s*/u, '');
+  const type = text.slice(1).trimStart().replace(LIFETIME_PREFIX, '').trimStart();
   const mutable = isMutableBorrow(type);
   const referent = mutable ? type.slice(3).trimStart() : type;
   return { head: mutable ? '&mut' : '&', args: [nested(referent)] };

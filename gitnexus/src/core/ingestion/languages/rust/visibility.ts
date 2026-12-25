@@ -9,9 +9,9 @@ export function unbraceArgument(text: string): string {
   return text.startsWith('{') && text.endsWith('}') ? text.slice(1, -1).trim() : text;
 }
 
-// A character occupies one scalar or one escape. Hide only unpaired
-// apostrophes so a lifetime cannot quote everything up to a later literal.
-const RUST_CHAR_OR_QUOTE = /'(?:[^'\\]|\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.))'|'/gu;
+// A character occupies one scalar or one escape. A literal line break is
+// invalid and must not pair a quote in a comment with one on the next line.
+const RUST_CHAR_OR_QUOTE = /'(?:[^'\\\r\n]|\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.))'|'/gu;
 
 export function rustSyntaxOffsets(text: string, start = 0): Generator<number> {
   const source = text.includes("'")

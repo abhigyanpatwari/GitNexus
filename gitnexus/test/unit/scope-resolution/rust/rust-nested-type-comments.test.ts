@@ -5,15 +5,28 @@ import { typescriptProvider } from '../../../../src/core/ingestion/languages/typ
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 
 describe('Rust array delimiters', () => {
-  it.each(["&'a str", "&'static [u8; 2]", "(&'a str, C<';'>)", "C<'\\''>", "C<'𐌀'>"])(
-    'finds the length after %s even when a character contains a semicolon',
-    (element) => {
-      expect(arrayLengthSeparator(element + "; { ';' as usize }")).toBe(element.length);
-    },
-  );
+  it.each([
+    "&'a str",
+    "&'static [u8; 2]",
+    "(&'a str, C<';'>)",
+    "C<'\\''>",
+    "C<'𐌀'>",
+    "C< // '\n';' >",
+    "C< // '\r\n';' >",
+  ])('finds the length after %s even when a character contains a semicolon', (element) => {
+    expect(arrayLengthSeparator(element + "; { ';' as usize }")).toBe(element.length);
+  });
 });
 
 describe('comments inside generic type lists', () => {
+  it('keeps the type after a raw lifetime with a nested comment in its bound', () => {
+    const source = "type View<'r#type: /* /* , Fake */ */ 'static, T> = &'r#type T;";
+    const parsed = extractParsedFile(rustProvider, source, 'view.rs');
+    expect(parsed?.localDefs.find((d) => d.qualifiedName === 'View')?.typeParameters).toEqual([
+      { name: 'T' },
+    ]);
+  });
+
   it('keeps Rust parameter names and bounds around nested block comments', () => {
     const source = 'struct Pair<T /* 外 /* inner */ , Ghost, */ : Iterator<Item = u8>, U>(T, U);';
     const parsed = extractParsedFile(rustProvider, source, 'pair.rs');
