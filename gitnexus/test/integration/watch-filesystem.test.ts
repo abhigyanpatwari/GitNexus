@@ -9,6 +9,7 @@ import {
   type WatchFileLoop,
 } from '../../src/cli/analyze-watch.js';
 import { cleanupTempDir } from '../helpers/test-db.js';
+import { linkTestFile } from '../helpers/file-symlink.js';
 
 const tempDirs: string[] = [];
 const loops: WatchFileLoop[] = [];
@@ -50,6 +51,7 @@ async function observeModuleEdits(repo: string) {
     else await fs.writeFile(absolute, contents);
     await waitFor(() => events.has(file));
     await loop.waitForIdle();
+    return [...events];
   };
 }
 
@@ -186,18 +188,20 @@ describe('watch filesystem integration', () => {
     await waitFor(() => events.includes(hidden));
   });
 
-  it('reports content edits after a regular file replaces a candidate symlink', async () => {
+  it('reports content edits after a regular file replaces a candidate symlink', async ({
+    skip,
+  }) => {
     const repo = await makeRepo();
     await fs.mkdir(path.join(repo, 'src/build'), { recursive: true });
     await fs.writeFile(path.join(repo, 'src/lib.rs'), 'mod build;\n');
     await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod part;\n');
     await fs.writeFile(path.join(repo, 'src/other.rs'), '');
     const child = 'src/build/part.rs';
-    await fs.symlink('../other.rs', path.join(repo, child));
+    await linkTestFile('../other.rs', path.join(repo, child), skip);
     const edit = await observeModuleEdits(repo);
-    await edit(child);
-    await edit(child, '');
-    await edit(child, 'pub fn read() {}\n');
+    expect(await edit(child)).toEqual([child]);
+    expect(await edit(child, '')).toEqual([child]);
+    expect(await edit(child, 'pub fn read() {}\n')).toEqual([child]);
   });
 
   it('rearms ignored alternatives when explicit paths become one implicit declaration', async () => {
@@ -214,9 +218,9 @@ describe('watch filesystem integration', () => {
     await fs.writeFile(path.join(repo, 'src/build/part.rs'), '');
     await fs.writeFile(path.join(repo, hidden), '');
     const edit = await observeModuleEdits(repo);
-    await edit(owner, 'mod part;\n');
-    await edit(hidden);
-    await edit(hidden, '');
+    expect(await edit(owner, 'mod part;\n')).toEqual([owner]);
+    expect(await edit(hidden)).toEqual([hidden]);
+    expect(await edit(hidden, '')).toEqual([hidden]);
   });
 
   it('starts watching nested files when a selected child declares a module', async () => {
@@ -229,8 +233,8 @@ describe('watch filesystem integration', () => {
     await fs.writeFile(path.join(repo, child), '');
     await fs.writeFile(path.join(repo, nested), '');
     const edit = await observeModuleEdits(repo);
-    await edit(child, 'mod details;\n');
-    await edit(nested, 'pub fn value() {}\n');
+    expect(await edit(child, 'mod details;\n')).toEqual([child]);
+    expect(await edit(nested, 'pub fn value() {}\n')).toEqual([nested]);
   });
 
   it('fails startup and closes the watcher when the initial analysis fails', async () => {
@@ -250,7 +254,9 @@ describe('watch filesystem integration', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
-  it('updates declared children when an owner symlink target is edited or replaced', async () => {
+  it('updates declared children when an owner symlink target is edited or replaced', async ({
+    skip,
+  }) => {
     const repo = await makeRepo();
     const owner = path.join(repo, 'src/build.rs');
     const first = 'src/build/first.rs';
@@ -259,7 +265,7 @@ describe('watch filesystem integration', () => {
     await fs.writeFile(path.join(repo, 'src/main.rs'), 'mod build; fn main() {}\n');
     await fs.writeFile(path.join(repo, 'decls.rs'), '// Empty module.\n');
     await fs.writeFile(path.join(repo, 'other.rs'), 'mod second;\n');
-    await fs.symlink('../decls.rs', owner);
+    await linkTestFile('../decls.rs', owner, skip);
     for (const child of [first, second])
       await fs.writeFile(path.join(repo, child), 'pub fn value() {}\n');
     const batches: string[][] = [];
@@ -280,7 +286,7 @@ describe('watch filesystem integration', () => {
     await fs.writeFile(path.join(repo, first), 'pub fn selected_first() {}\n');
     await waitFor(() => batches.flat().includes(first));
     const marker = batches.length;
-    await fs.symlink('../other.rs', owner + '.new');
+    await linkTestFile('../other.rs', owner + '.new', skip);
     await fs.rename(owner + '.new', owner);
     await waitFor(() => batches.slice(marker).flat().includes('src/build.rs'));
     await fs.writeFile(path.join(repo, first), 'pub fn retired() {}\n');

@@ -320,6 +320,18 @@ export function rustModuleDeclarations(
   return declarations;
 }
 
+/** A Cargo target may have satisfied discovery before the second spelling
+ * was visited. Only an implicit declaration is subject to E0761. */
+function moduleConflict(
+  existing: readonly string[],
+  override: string | undefined,
+  conflictingFiles?: ReadonlySet<string>,
+): boolean {
+  return (
+    override === undefined && (existing.length > 1 || conflictingFiles?.has(existing[0]) === true)
+  );
+}
+
 /** External modules reachable from one source file; undefined is incomplete. */
 export function rustModuleFiles(
   root: Parser.SyntaxNode,
@@ -330,11 +342,13 @@ export function rustModuleFiles(
     missingFiles,
     isCrateRoot = false,
     moduleLinks,
+    conflictingFiles,
     globChecks,
   }: {
     readonly missingFiles?: Set<string>;
     readonly isCrateRoot?: boolean;
     readonly moduleLinks?: RustModuleLink[];
+    readonly conflictingFiles?: ReadonlySet<string>;
     readonly globChecks?: RustGlobCheck[];
   } = {},
 ): readonly { file: string; ownsDirectory: boolean }[] | undefined {
@@ -556,12 +570,13 @@ export function rustModuleFiles(
       // a crate root; its children do NOT acquire the file stem as a prefix.
       result.push(...existing.map((file) => ({ file, ownsDirectory: override !== undefined })));
       if (!context.lexical) {
+        const conflicting = moduleConflict(existing, override, conflictingFiles);
         for (const file of existing) {
           moduleLinks?.push({
             module,
             file,
             inline: false,
-            ...(existing.length > 1 && { conflicting: true }),
+            ...(conflicting && { conflicting }),
           });
         }
       }

@@ -107,6 +107,54 @@ it('rejects imports below a parent with E0761 even when only one owner defines t
   });
 });
 
+it('preserves E0761 when a Cargo binary already selected the file-form module', () => {
+  return assertAmbiguousModule((dir) => {
+    mkdirSync(join(dir, 'src/build'), { recursive: true });
+    writeFileSync(
+      join(dir, 'Cargo.toml'),
+      '[package]\nname="owners"\nversion="0.1.0"\nedition="2021"\n' +
+        '[[bin]]\nname="builder"\npath="src/build.rs"\n',
+    );
+    writeFileSync(join(dir, 'src/build.rs'), 'pub fn entry() {}\nfn main() {}\n');
+    writeFileSync(join(dir, 'src/build/mod.rs'), 'pub fn other() {}\n');
+    writeFileSync(
+      join(dir, 'src/lib.rs'),
+      'mod build;\nuse crate::build::entry;\npub fn probe() { entry(); build::entry(); }\n',
+    );
+  });
+});
+
+it('scans both compiler selections of a conditional inline module path', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gn-rust-inline-path-'));
+  try {
+    mkdirSync(join(dir, 'src/build/inner'), { recursive: true });
+    mkdirSync(join(dir, 'src/build/alt'));
+    writeFileSync(join(dir, 'src/lib.rs'), 'pub mod build;\n');
+    writeFileSync(
+      join(dir, 'src/build/mod.rs'),
+      '#[cfg_attr(feature="x", path="alt")]\npub mod inner { pub mod child; }\n',
+    );
+    writeFileSync(join(dir, 'src/build/inner/child.rs'), 'pub fn ordinary() {}\n');
+    writeFileSync(join(dir, 'src/build/alt/child.rs'), 'pub fn alternate() {}\n');
+    writeFileSync(join(dir, 'src/build/alt/output.rs'), 'pub fn unwanted() {}\n');
+    for (const [name, ...flags] of [['inner'], ['alt', '--cfg', 'feature="x"']]) {
+      const deps = execFileSync(
+        compilerPath('rustc'),
+        ['--edition=2021', '--crate-type=lib', '--emit=dep-info=-', ...flags, 'src/lib.rs'],
+        { cwd: dir, timeout: 30_000, encoding: 'utf8' },
+      );
+      assert.ok(deps.replaceAll('\\', '/').includes('src/build/' + name + '/child.rs'), deps);
+    }
+    const result = await runPipelineFromRepo(dir, () => {});
+    assert.deepEqual(
+      new Set(getNodesByLabel(result, 'Function')),
+      new Set(['alternate', 'ordinary']),
+    );
+  } finally {
+    cleanupTempDirSync(dir);
+  }
+});
+
 it('keeps explicitly selected owners in separate Cargo targets distinct', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'gn-rust-shared-owners-'));
   try {
@@ -197,6 +245,33 @@ it('keeps an ignored explicit owner out of import and call targets', async () =>
   }
 });
 
+it('imports a function from an inline module even when a file module shares its name', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gn-rust-inline-homonym-'));
+  try {
+    mkdirSync(join(dir, 'src/outer'), { recursive: true });
+    writeFileSync(
+      join(dir, 'src/lib.rs'),
+      'pub mod outer { pub mod foo; pub fn foo() {} }\npub mod caller;\n',
+    );
+    writeFileSync(join(dir, 'src/outer/foo.rs'), 'pub fn other() {}\n');
+    writeFileSync(join(dir, 'src/caller.rs'), 'use crate::outer::foo;\npub fn run() { foo() }\n');
+    execFileSync(
+      compilerPath('rustc'),
+      ['--edition=2021', '--crate-type=lib', '--emit=metadata', 'src/lib.rs'],
+      { cwd: dir, timeout: 30_000 },
+    );
+    for (const ignored of [false, true]) {
+      if (ignored) writeFileSync(join(dir, '.gitignore'), 'src/outer/foo.rs\n');
+      const result = await runPipelineFromRepo(dir, () => {});
+      const calls = getRelationships(result, 'CALLS').map(({ source, target }) => [source, target]);
+      assert.deepEqual(calls, [['run', 'foo']]);
+      assert.deepEqual(findDanglingEdges(result), []);
+    }
+  } finally {
+    cleanupTempDirSync(dir);
+  }
+});
+
 const exported = 'pub mod parent { pub use crate::build::Alias as Selected; }';
 const selected = 'crate::parent::Selected';
 const duplicate = 'pub type Alias = crate::Item; pub type Alias = u32;';
@@ -207,6 +282,18 @@ for (const [code, declaration, imports, path] of [
   ['E0433', excluded, '', 'crate::build::Alias'],
   ['E0428', duplicate, exported, selected],
   ['E0428', duplicate, 'use build::Alias;', 'Alias'],
+  [
+    'E0599',
+    'pub struct Slot<T>(T); impl Slot<u8> { pub fn make() -> u32 { 1 } } pub type Alias = Slot<u32>;',
+    exported,
+    selected,
+  ],
+  [
+    'E0034',
+    'pub struct Slot<T>(T); impl Slot<u8> { pub fn make() -> u32 { 8 } } impl Slot<u32> { pub fn make() -> u32 { 32 } }',
+    '',
+    'build::Slot',
+  ],
   ['E0603', 'type Alias = crate::Item;', 'use build::Alias;', 'Alias'],
   ['E0603', 'type Alias = crate::Item;', '', 'build::Alias'],
   [

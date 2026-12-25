@@ -87,11 +87,21 @@ type QualifiedSite = {
   readonly argumentTypes?: readonly string[];
 };
 
+/** A parameter index is still open until the caller supplies type arguments.
+ * Concrete arguments keep their declaring scope across alias chains. */
+type AliasArgument = number | { readonly text: string; readonly at: SymbolDefinition };
+
+interface AliasResolution {
+  readonly owner: SymbolDefinition;
+  readonly args?: readonly (AliasArgument | undefined)[];
+}
+
 interface QualifiedFacts {
   readonly workspace: ImportResolutionWorkspace;
   readonly declaredModules: Map<string, DeclaredTarget>;
-  readonly aliasOwners: Map<string, SymbolDefinition | undefined>;
+  readonly aliasOwners: Map<string, AliasResolution | undefined>;
   readonly inherentVisibility: Map<string, Readonly<Record<string, string>>>;
+  readonly specializations: Map<string, Readonly<Record<string, readonly string[]>>>;
   readonly typeClaims: Set<string>;
   readonly unresolvedTraitCalls: WeakSet<QualifiedSite>;
   implementations?: TraitImplMaps;
@@ -337,15 +347,19 @@ export function prepareRustQualifiedCalls(
 ): ImportResolutionWorkspace {
   const allFilePaths = new Set<string>();
   const inherentVisibility = new Map<string, Readonly<Record<string, string>>>();
+  const specializations = new Map<string, Readonly<Record<string, readonly string[]>>>();
   for (const file of parsedFiles) {
     allFilePaths.add(file.filePath);
-    const visibility = rustMacroFactsOf(file).inherentVisibility;
-    if (visibility) inherentVisibility.set(file.filePath, visibility);
+    const facts = rustMacroFactsOf(file);
+    if (facts.inherentVisibility) inherentVisibility.set(file.filePath, facts.inherentVisibility);
+    if (facts.inherentSpecializations)
+      specializations.set(file.filePath, facts.inherentSpecializations);
   }
   const workspace = { parsedFiles, allFilePaths, resolutionConfig };
   qualifiedFacts.set(scopes.defs, {
     workspace,
     inherentVisibility,
+    specializations,
     declaredModules: new Map(),
     aliasOwners: new Map(),
     typeClaims: new Set(),
@@ -556,7 +570,12 @@ function aliasTarget(
 ): SymbolDefinition | undefined {
   const { declaredType, declarationRange: range, filePath } = alias;
   if (!declaredType || !range) return undefined;
-  const parts = declaredType.split('::').map((s) => s.trim());
+  // Only a balanced application at the end can be removed. In particular
+  // the separators inside Item<other::Type> are not part of the owner path.
+  const open = declaredType.indexOf('<');
+  if (open >= 0 && !typeApplicationArguments(declaredType)) return;
+  const nominal = open < 0 ? declaredType : declaredType.slice(0, open).trimEnd();
+  const parts = nominal.split('::').map((s) => s.trim());
   if (!parts.every((part) => /^(?:r#)?[_\p{XID_Start}]\p{XID_Continue}*$/u.test(part)))
     return undefined;
   const moduleScope = lookup.workspaceIndex.moduleScopeByFile.get(filePath);
@@ -579,7 +598,21 @@ function aliasTarget(
       return visibleAliasBinding(first, parts[parts.length - 1], declaration);
     }
   }
-  return lookupTypePath(declaredType, declaration);
+  return lookupTypePath(nominal, declaration);
+}
+
+/** Compose only explicit substitutions. Never infer a type from a call. */
+function applyAlias(alias: SymbolDefinition, target: AliasResolution): AliasResolution {
+  const args = typeApplicationArguments(alias.declaredType ?? '');
+  if (!args) return target;
+  const supplied = args.map((text) => {
+    const index = alias.typeParameters?.findIndex((p) => p.name === text) ?? -1;
+    return index < 0 ? { text, at: alias } : index;
+  });
+  return {
+    owner: target.owner,
+    args: target.args?.map((arg) => (typeof arg === 'number' ? supplied[arg] : arg)) ?? supplied,
+  };
 }
 
 /** Memoize each chain once per resolution pass. A provisional miss
@@ -589,20 +622,21 @@ function concreteOwner(
   lookup: QualifiedLookup,
 ): SymbolDefinition | undefined {
   if (owner?.type !== 'TypeAlias') return owner;
-  const cache = qualifiedFacts.get(lookup.scopes.defs)?.aliasOwners;
-  if (!cache) return undefined;
-  const chain: string[] = [];
-  while (owner?.type === 'TypeAlias') {
-    if (cache.has(owner.nodeId)) {
-      owner = cache.get(owner.nodeId);
-      break;
-    }
+  const facts = qualifiedFacts.get(lookup.scopes.defs);
+  if (!facts) return undefined;
+  const cache = facts.aliasOwners;
+  const chain: SymbolDefinition[] = [];
+  while (owner?.type === 'TypeAlias' && !cache.has(owner.nodeId)) {
     cache.set(owner.nodeId, undefined);
-    chain.push(owner.nodeId);
+    chain.push(owner);
     owner = aliasTarget(owner, lookup);
   }
-  for (const id of chain) cache.set(id, owner);
-  return owner;
+  let resolution = owner?.type === 'TypeAlias' ? cache.get(owner.nodeId) : owner && { owner };
+  for (const alias of chain.reverse()) {
+    if (resolution && facts.specializations.size) resolution = applyAlias(alias, resolution);
+    cache.set(alias.nodeId, resolution);
+  }
+  return resolution?.owner;
 }
 
 function lookupTypePath(expr: string, lookup: QualifiedLookup): SymbolDefinition | undefined {
@@ -682,7 +716,7 @@ function resolveUfcsOrTraitImpl(
   const owner = concreteOwner(selected, lookup);
   if (!owner) return rejectQualifiedCall(lookup);
   if (owner.type !== 'Trait' && owner.type !== 'Interface')
-    return associatedMember(owner, lookup) ?? null;
+    return associatedMember(owner, lookup, prepared.aliasOwners.get(selected.nodeId)) ?? null;
   indexInheritedMethods(facts, owner, name);
   if (!facts.traitImpls.has(owner.nodeId + '\0' + name))
     return associatedMember(owner, lookup) ?? null;
@@ -1008,9 +1042,12 @@ function moduleValueMember(
 function associatedMember(
   owner: SymbolDefinition,
   lookup: QualifiedLookup,
+  alias?: AliasResolution,
 ): SymbolDefinition | null | undefined {
   const { site, scopes, callerParsed } = lookup;
-  const method = findAssociatedFn(owner, canonicalRustIdent(site.name), scopes);
+  const method = findAssociatedFn(owner, canonicalRustIdent(site.name), lookup, alias);
+  // A same-name local method may belong to a different instantiation.
+  if (method === null) return rejectQualifiedCall(lookup);
   if (!method) {
     claimType(scopes, site);
     return undefined;
@@ -1050,15 +1087,76 @@ function* rustDefinitionsNamed(
   }
 }
 
+function argumentKeyAt(
+  def: SymbolDefinition,
+  args: readonly string[] | undefined,
+  lookup: QualifiedLookup,
+): string | undefined {
+  const { filePath, declarationRange: range } = def;
+  const moduleScope = lookup.workspaceIndex.moduleScopeByFile.get(filePath);
+  if (!args || !range || !moduleScope) return;
+  const kind = def.type === 'TypeAlias' ? 'Block' : 'Function';
+  const inScope = makeScopeId({ filePath, range, kind });
+  return traitArgumentKey(args, {
+    ...lookup,
+    callerParsed: { filePath, moduleScope: moduleScope.id },
+    site: { inScope, name: lookup.site.name },
+  });
+}
+
+function aliasArgumentKey(alias: AliasResolution, lookup: QualifiedLookup): string | undefined {
+  if (!alias.args?.length) return;
+  const written = typeApplicationArguments(lookup.writtenOwner);
+  const keys: string[] = [];
+  for (const arg of alias.args) {
+    if (arg === undefined) return;
+    let key: string | undefined;
+    if (typeof arg === 'number') {
+      const text = written?.[arg];
+      if (text) key = traitArgumentKey([text], lookup);
+    } else key = argumentKeyAt(arg.at, [arg.text], lookup);
+    if (!key) return;
+    keys.push(key);
+  }
+  return keys.join('\0');
+}
+
+/** Only filter specialized methods when the call specifies a receiver.
+ * Without explicit arguments a unique inherent impl can determine them. */
+function matchesInherentReceiver(
+  method: SymbolDefinition,
+  lookup: QualifiedLookup,
+  alias?: AliasResolution,
+): boolean {
+  if (!alias && !lookup.writtenOwner.endsWith('>')) return true;
+  const range = method.declarationRange;
+  if (!range) return true;
+  const args = qualifiedFacts.get(lookup.scopes.defs)?.specializations.get(method.filePath)?.[
+    range.startLine + ':' + range.startCol
+  ];
+  if (!args) return true;
+  const required = argumentKeyAt(method, args, lookup);
+  if (required === undefined) return false;
+  const supplied = alias
+    ? aliasArgumentKey(alias, lookup)
+    : traitArgumentKey(typeApplicationArguments(lookup.writtenOwner), lookup);
+  return required === supplied;
+}
+
 function findAssociatedFn(
   owner: SymbolDefinition,
   name: string,
-  scopes: ScopeResolutionIndexes,
-): SymbolDefinition | undefined {
-  let unique: SymbolDefinition | undefined;
-  for (const def of rustDefinitionsNamed(name, scopes)) {
+  lookup: QualifiedLookup,
+  alias?: AliasResolution,
+): SymbolDefinition | null | undefined {
+  let unique: SymbolDefinition | null | undefined;
+  for (const def of rustDefinitionsNamed(name, lookup.scopes)) {
     if (def.ownerId !== owner.nodeId || !isOverloadableCallable(def.type)) continue;
-    if (unique !== undefined) return undefined;
+    if (!matchesInherentReceiver(def, lookup, alias)) {
+      unique ??= null;
+      continue;
+    }
+    if (unique) return null;
     unique = def;
   }
   return unique;

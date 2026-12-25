@@ -885,6 +885,7 @@ async function walkCargoModules(
   // A file may be reached conventionally AND through #[path]. Those have
   // different submodule bases, so cache and visit both contexts separately.
   const childrenByFile = new Map<string, NonNullable<ReturnType<typeof rustModuleFiles>>>();
+  const conflictingFiles = new Set(sources.moduleConflicts);
   const namesByModule = new Map<string, RustModuleNames>();
   const globChecks: { readonly file: string; readonly check: RustGlobCheck }[] = [];
 
@@ -900,7 +901,7 @@ async function walkCargoModules(
     const missing = new Set<string>();
     const moduleLinks: RustModuleLink[] = [];
     const checks: RustGlobCheck[] = [];
-    const options = { isCrateRoot, moduleLinks, globChecks: checks };
+    const options = { isCrateRoot, moduleLinks, globChecks: checks, conflictingFiles };
     let result = rustModuleFiles(tree.rootNode, file, ownsDirectory, sources.files, {
       ...options,
       missingFiles: missing,

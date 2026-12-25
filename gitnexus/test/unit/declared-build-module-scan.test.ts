@@ -6,6 +6,7 @@ import Parser from 'tree-sitter';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWatchIgnorePredicate } from '../../src/config/ignore-service.js';
 import { walkRepositoryPaths } from '../../src/core/ingestion/filesystem-walker.js';
+import { linkTestFile } from '../helpers/file-symlink.js';
 
 describe('declared files in a build module directory', () => {
   let repo: string;
@@ -94,6 +95,32 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     } finally {
       parse.mockRestore();
     }
+  });
+
+  it('keeps ordinary siblings after deeply nested conditional paths', async () => {
+    const depth = 16;
+    const nested = '#[cfg_attr(feature="x", path="alt")] mod branch {'.repeat(depth);
+    await fs.writeFile(
+      path.join(repo, 'src/build.rs'),
+      '#[path="build"] mod regular { mod proof; }\n' + nested + 'mod leaf;' + '}'.repeat(depth),
+    );
+    expect((await createWatchIgnorePredicate(repo))(child)).toBe(false);
+  });
+
+  it('tracks a source outside the build directory that declares a child back inside it', async () => {
+    const bridge = 'src/elsewhere.rs';
+    const leaf = 'src/build/leaf.rs';
+    await fs.writeFile(path.join(repo, leaf), 'pub fn leaf() {}\n');
+    const ignored = await createWatchIgnorePredicate(repo);
+    expect(ignored(leaf)).toBe(true);
+    await fs.writeFile(path.join(repo, bridge), '#[path = "build/leaf.rs"] mod leaf;\n');
+    expect(ignored.declarationCoverageChanged(bridge)).toBe(true);
+    expect(ignored(leaf)).toBe(false);
+    const scan = async () => (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+    expect(await scan()).toContain(leaf);
+    await fs.writeFile(path.join(repo, '.gitignore'), bridge + '\n');
+    expect(await scan()).not.toContain(leaf);
+    expect((await createWatchIgnorePredicate(repo))(leaf)).toBe(true);
   });
 
   it('follows selected children and stops at conflicting, undeclared and ignored paths', async () => {
@@ -318,35 +345,38 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     expect(files).not.toContain('src/build/copied.rs');
   });
 
-  it('admits a child declared through an in-repository owner symlink', async () => {
+  it('admits a child declared through an in-repository owner symlink', async ({ skip }) => {
     await fs.rename(path.join(repo, 'src/build.rs'), path.join(repo, 'decls.rs'));
     // Canonical target: on macOS os.tmpdir() is under /var, a link to /private/var,
     // and an owner reached through a directory link is refused by design.
-    await fs.symlink(
+    await linkTestFile(
       path.join(await fs.realpath(repo), 'decls.rs'),
       path.join(repo, 'src/build.rs'),
+      skip,
     );
     expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).toContain(child);
     expect((await createWatchIgnorePredicate(repo))(child)).toBe(false);
   });
 
-  it.each(['.gitignore', '.gitnexusignore', '.git/info/exclude'])(
+  it.for(['.gitignore', '.gitnexusignore', '.git/info/exclude'])(
     'honors %s for the symlink referent',
-    async (control) => {
+    async (control, { skip }) => {
       await fs.rename(path.join(repo, 'src/build.rs'), path.join(repo, 'decls.rs'));
-      await fs.symlink('../decls.rs', path.join(repo, 'src/build.rs'));
+      await linkTestFile('../decls.rs', path.join(repo, 'src/build.rs'), skip);
       await fs.writeFile(path.join(repo, control), '/decls.rs\n');
       expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).not.toContain(child);
       expect((await createWatchIgnorePredicate(repo))(child)).toBe(true);
     },
   );
 
-  it('refuses declaration owners reached through an outside or linked directory', async () => {
+  it('refuses declaration owners reached through an outside or linked directory', async ({
+    skip,
+  }) => {
     const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-module-outside-'));
     const owner = path.join(repo, 'src/build.rs');
     try {
       await fs.rename(owner, path.join(outside, 'decls.rs'));
-      await fs.symlink(path.join(outside, 'decls.rs'), owner);
+      await linkTestFile(path.join(outside, 'decls.rs'), owner, skip);
       expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).not.toContain(child);
       expect((await createWatchIgnorePredicate(repo))(child)).toBe(true);
       await fs.unlink(owner);
@@ -357,7 +387,7 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
         path.join(repo, 'aliases'),
         process.platform === 'win32' ? 'junction' : 'dir',
       );
-      await fs.symlink('../aliases/decls.rs', owner);
+      await linkTestFile('../aliases/decls.rs', owner, skip);
       expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).not.toContain(child);
       expect((await createWatchIgnorePredicate(repo))(child)).toBe(true);
     } finally {
@@ -465,12 +495,13 @@ pub fn mapped_marker() -> &'static str { "src/build/mod.rs" }
     expect((await createWatchIgnorePredicate(repo))(child)).toBe(true);
   });
 
-  it('admits a directory-form owner reached through an in-repository symlink', async () => {
+  it('admits a directory-form owner reached through an in-repository symlink', async ({ skip }) => {
     await fs.unlink(path.join(repo, 'src/build.rs'));
     await fs.writeFile(path.join(repo, 'decls.rs'), 'mod proof;');
-    await fs.symlink(
+    await linkTestFile(
       path.join(await fs.realpath(repo), 'decls.rs'),
       path.join(repo, 'src/build/mod.rs'),
+      skip,
     );
     expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).toContain(child);
     expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).toContain(
@@ -479,12 +510,12 @@ pub fn mapped_marker() -> &'static str { "src/build/mod.rs" }
     expect((await createWatchIgnorePredicate(repo))('src/build/mod.rs')).toBe(false);
   });
 
-  it('refuses a directory-form owner reached through an outside symlink', async () => {
+  it('refuses a directory-form owner reached through an outside symlink', async ({ skip }) => {
     const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-module-outside-'));
     try {
       await fs.unlink(path.join(repo, 'src/build.rs'));
       await fs.writeFile(path.join(outside, 'mod.rs'), 'mod proof;');
-      await fs.symlink(path.join(outside, 'mod.rs'), path.join(repo, 'src/build/mod.rs'));
+      await linkTestFile(path.join(outside, 'mod.rs'), path.join(repo, 'src/build/mod.rs'), skip);
       const scanned = (await walkRepositoryPaths(repo)).map((entry) => entry.path);
       expect(scanned).not.toContain(child);
       expect(scanned).not.toContain('src/build/mod.rs');

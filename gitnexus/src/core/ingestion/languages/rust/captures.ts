@@ -250,6 +250,8 @@ export interface RustMacroFacts {
   readonly moduleDeclarations?: readonly RustModuleDeclaration[];
   /** Inherent methods are reached through their owner, outside the module export surface. */
   readonly inherentVisibility?: Readonly<Record<string, string>>;
+  /** Receiver arguments fixed by an inherent impl, keyed by method position. */
+  readonly inherentSpecializations?: Readonly<Record<string, readonly string[]>>;
   readonly traitReceivers?: Readonly<Record<string, RustTraitReceiver>>;
   /** Trait methods with bodies, keyed by their function scope. A null mode
    * can be invoked via an explicit Self but supplies no receiver evidence. */
@@ -324,6 +326,21 @@ function appendNestedExportedMacros(
   }
 }
 
+/** An impl for Slot<T> with a fresh T applies to every Slot. An impl for
+ * Slot<u8> needs evidence for that instantiation before an alias can use it. */
+function inherentSpecialization(impl: SyntaxNode): string[] | undefined {
+  const type = impl.childForFieldName('type');
+  if (type?.type !== 'generic_type') return;
+  const args = findChild(type, 'type_arguments')?.namedChildren.map((arg) => arg.text);
+  if (!args?.length) return;
+  const parameters = new Set(
+    impl
+      .childForFieldName('type_parameters')
+      ?.namedChildren.map((p) => p.childForFieldName('name')?.text),
+  );
+  return args.every((arg) => parameters.delete(arg)) ? undefined : args;
+}
+
 function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
   const macros: RustMacroFacts['macros'][number][] = [];
   const mods: RustMacroFacts['mods'][number][] = [];
@@ -350,7 +367,18 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
   // Collect these while the index implementation pass is already visiting
   // methods. Trait impls inherit the trait's visibility.
   let inherentVisibility: Record<string, string> | undefined;
+  let inherentSpecializations: Record<string, readonly string[]> | undefined;
+  let previousImpl: number | undefined;
+  let specialization: string[] | undefined;
   const indexDeclarations = rustIndexDeclarations(root, (impl, method) => {
+    if (previousImpl !== impl.id) {
+      previousImpl = impl.id;
+      specialization = inherentSpecialization(impl);
+    }
+    if (specialization) {
+      inherentSpecializations ??= {};
+      inherentSpecializations[macroPosition(method)] = specialization;
+    }
     const inline = rustInlineModulePath(impl);
     if (!inline) return;
     const restriction = rustVisibilityRestriction(method, inline);
@@ -365,6 +393,7 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
     moduleDeclarations: rustModuleDeclarations(root),
     indexDeclarations,
     ...(inherentVisibility && { inherentVisibility }),
+    ...(inherentSpecializations && { inherentSpecializations }),
   };
 }
 

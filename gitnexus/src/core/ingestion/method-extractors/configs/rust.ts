@@ -39,12 +39,16 @@ function collidingImplMethods(root: SyntaxNode): ReadonlySet<number> {
     const owner = impl.childForFieldName('type');
     const body = impl.childForFieldName('body');
     if (!owner || !body) continue;
+    // The graph qualifies both Slot<u8> and Slot<u32> as Slot. Detect
+    // collisions on that same name before assigning method IDs.
+    const receiver =
+      owner.type === 'generic_type' ? (owner.childForFieldName('type') ?? owner).text : owner.text;
     for (const method of body.namedChildren) {
       if (method.type !== 'function_item') continue;
       const name = extractRustMethodName(method);
       if (!name) continue;
       const arity = extractRustParameters(method).length;
-      const key = owner.text + '\0' + name + '\0' + arity;
+      const key = receiver + '\0' + name + '\0' + arity;
       const previous = first.get(key);
       if (previous === undefined) first.set(key, method.id);
       else {

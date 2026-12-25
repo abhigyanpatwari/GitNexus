@@ -34,3 +34,23 @@ pub fn through_local() -> u32 {
     let item = build::make();
     item.read()
 }
+
+pub fn through_concrete() -> u32 {
+    build::Concrete::value()
+}
+
+pub fn through_generic() -> u32 {
+    build::Forward::<u32>::value()
+}
+
+pub fn through_chain() -> u32 {
+    build::Narrow::width()
+}
+
+pub fn through_specialization() -> u32 {
+    build::Forward::<u32>::width()
+}
+
+pub fn through_owner() -> u32 {
+    build::Slot::<u32>::width()
+}

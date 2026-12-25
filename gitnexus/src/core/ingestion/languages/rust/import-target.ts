@@ -1039,8 +1039,11 @@ function uniqueTargets(targets: readonly string[]): RustImportTarget {
 }
 
 function hasValueHomonym(workspace: ImportWorkspace, at: RustImportModule, name: string): boolean {
-  return definitionsNamed(canonicalRustIdent(name), at.file, workspace).some(
-    (def) => def.type !== 'Namespace' && workspace.fileModuleItems.has(def.nodeId),
+  const scope = projections(workspace).modules.get(moduleKey(at.file, at.module));
+  return [name, 'r#' + name].some((spelling) =>
+    scope?.bindings
+      .get(spelling)
+      ?.some(({ origin, def }) => origin === 'local' && def.type !== 'Namespace'),
   );
 }
 
@@ -1130,6 +1133,17 @@ export function rustImportHasConflictingOwners(
   );
 }
 
+/** Different Cargo roots may point to different files. An inline import
+ * projection needs one specific scope within its file. */
+function ambiguousNamedParent(parent: readonly RustImportModule[]): boolean {
+  if (hasModuleConflict(parent)) return true;
+  const inline = parent.find((at) => at.module !== '');
+  return (
+    inline !== undefined &&
+    parent.some((at) => at.file !== inline.file || at.module !== inline.module)
+  );
+}
+
 function exactNamed(
   segments: readonly string[],
   from: string,
@@ -1145,12 +1159,7 @@ function exactNamed(
       rustUsesRelativeImportPaths(context.resolutionConfig, from) === undefined)
   )
     return undefined;
-  if (
-    hasModuleConflict(parent) ||
-    (parent.some((at) => at.module !== '') &&
-      new Set(parent.map((at) => moduleKey(at.file, at.module))).size > 1)
-  )
-    return { target: null };
+  if (ambiguousNamedParent(parent)) return { target: null };
   const config = context.resolutionConfig;
   if (
     config instanceof RustLayoutCrateName &&

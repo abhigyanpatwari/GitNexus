@@ -57,25 +57,50 @@ function buildOwners(
   return owners;
 }
 
-/** Declarations arrive parent first. An inline module changes both bases
- * without opening another file. */
+// Unknown cfg_attr paths can multiply with every nested inline module.
+// Bound the extra lookups even when no descendant file exists. Ordinary
+// declarations always have one base and do not consume this budget.
+const MAX_ALTERNATIVE_BASES = 4096;
+
+/** Declarations arrive parent first. Retain every possible directory for
+ * an inline module. Within each one, both forms of lookup use that base. */
 function* childGroups(
   file: string,
   childDir: string,
   declarations: readonly RustModuleDeclaration[],
 ): Generator<string[]> {
-  const bases = new Map([['', { childDir, attributeDir: path.posix.dirname(file) }]]);
+  const bases = new Map([['', new Set([childDir])]]);
+  const parent = path.posix.dirname(file);
+  let remaining = MAX_ALTERNATIVE_BASES;
   for (const item of declarations) {
-    const at = bases.get(item.owner);
-    if (!at || (item.path !== undefined && !relativeSpec(item.path))) continue;
-    if (item.inline) {
-      const dir = inlineDirectory(item, at);
-      const key = item.owner ? item.owner + '::' + item.name : item.name;
-      bases.set(key, { childDir: dir, attributeDir: dir });
-    } else {
-      yield childFiles(item, at.childDir, at.attributeDir);
+    if (item.path !== undefined && !relativeSpec(item.path)) continue;
+    const dirs = bases.get(item.owner);
+    if (!dirs) continue;
+    const extra = dirs.size - 1;
+    if (extra > remaining) continue;
+    remaining -= extra;
+    const attributes = (dir: string) => (item.owner ? dir : parent);
+    if (!item.inline) {
+      for (const dir of dirs) yield childFiles(item, dir, attributes(dir));
+      continue;
     }
+    const key = [item.owner, item.name].filter(Boolean).join('::');
+    const next = bases.get(key) ?? new Set<string>();
+    for (const dir of dirs) {
+      next.add(inlineDirectory(item, { childDir: dir, attributeDir: attributes(dir) }));
+    }
+    bases.set(key, next);
   }
+}
+
+function selectedChild(
+  group: readonly string[],
+  exists: (file: string) => boolean,
+): [string, string] | undefined {
+  const last = group.at(-1);
+  if (!last) return;
+  const selected = group.length === 1 ? group : group.filter(exists);
+  if (selected.length === 1) return [selected[0], path.posix.dirname(last)];
 }
 
 /** Keep both spellings observable, but only descend through a unique
@@ -96,11 +121,13 @@ function collectCandidates(
     if (visited.has(key)) continue;
     visited.add(key);
     for (const group of childGroups(file, base, declarations(file))) {
-      if (!group.every((child) => child.startsWith(prefix) && child.endsWith('.rs'))) continue;
-      candidates.push(group.map((child) => child.slice(prefix.length)));
-      const selected = group.length === 1 ? group : group.filter(exists);
-      if (selected.length === 1)
-        pending.push([selected[0], path.posix.dirname(group[group.length - 1])]);
+      if (!group.every((child) => child.endsWith('.rs') && !child.startsWith('../'))) continue;
+      // A #[path] may leave this directory and another may lead back.
+      // Follow the intermediate through readSource's ordinary ignore rules.
+      if (group.every((child) => child.startsWith(prefix)))
+        candidates.push(group.map((child) => child.slice(prefix.length)));
+      const child = selectedChild(group, exists);
+      if (child) pending.push(child);
     }
   }
   return candidates;
