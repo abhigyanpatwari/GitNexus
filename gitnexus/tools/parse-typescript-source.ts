@@ -1,5 +1,5 @@
 /**
- * Parse-only TypeScript AST walks for tests.
+ * Parse-only TypeScript AST walks for tests and the import boundary lint rules.
  *
  * TypeScript 7.0 does not ship the classic Compiler API (`createSourceFile`).
  * These guards only need syntax, so they parse with `@babel/parser` (already a
@@ -28,7 +28,7 @@ export interface ParsedSource {
   fileName: string;
 }
 
-const PARSE_PLUGINS: NonNullable<Parameters<typeof parse>[1]>['plugins'] = [
+const PARSE_PLUGINS: NonNullable<NonNullable<Parameters<typeof parse>[1]>['plugins']> = [
   'typescript',
   'decoratorAutoAccessors',
   'decorators',
