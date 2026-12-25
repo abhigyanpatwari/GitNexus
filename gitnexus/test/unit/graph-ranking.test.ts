@@ -61,6 +61,25 @@ describe('shared base experiment', () => {
 });
 
 describe('entry imports experiment', () => {
+  it.each([
+    ['XMLFeedSpider parse_node', 'spiders/feed.py'],
+    ['run test suite', 'src/foo.test.ts'],
+  ])('matches imports by complete filename terms for %s', async (query, target) => {
+    const search = { ...fixture, query, lexical: [...fixture.lexical, target] };
+    const result = await evaluate(db, search, imports, async () => [{ source: 'root', target }]);
+    expect(result[3]).toBe(target);
+  });
+
+  it.each([
+    ['XMLFeedSpider parse_node', 'spiders/feed.py', true],
+    ['foo test suite', 'src/foo.test.ts', true],
+    ['foo source code', 'src/foo.test.ts', false],
+  ] as const)('protects only a fully matched stem for %s', async (query, target, protectedHit) => {
+    const search = { ...fixture, query, direct: [...direct.slice(0, 4), target] };
+    const result = await evaluate(db, search, base, async () => children);
+    expect(result.includes(target)).toBe(protectedHit);
+  });
+
   it('uses resolved paths including aliased imports and ignores helpers and re-export hops', async () => {
     const lookup = vi.fn().mockResolvedValue(links);
     expect(await evaluate(db, fixture, imports, lookup)).toEqual([

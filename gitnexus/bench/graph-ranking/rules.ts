@@ -1,3 +1,5 @@
+import { posix } from 'node:path';
+
 interface Link {
   source: string;
   target: string;
@@ -28,6 +30,7 @@ const imports =
 function words(value: string): string[] {
   return (
     value
+      .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
       .replace(/([a-z])([A-Z])/g, '$1 $2')
       .toLowerCase()
       .match(/[\p{L}\p{N}]+/gu) ?? []
@@ -35,7 +38,7 @@ function words(value: string): string[] {
 }
 
 function stem(path: string) {
-  return words(path.split('/').at(-1)?.split('.')[0] ?? '');
+  return words(posix.parse(path).name);
 }
 
 function sharedBase(edges: Link[], paths: string[]) {
