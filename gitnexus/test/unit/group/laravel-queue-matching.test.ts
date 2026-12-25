@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { parseGroupConfig } from '../../../src/core/group/config-parser.js';
 import { normalizeContractId, runExactMatch } from '../../../src/core/group/matching.js';
 import { laravelQueueContractId } from '../../../src/core/group/laravel-queue-contract.js';
 import { LaravelQueueExtractor } from '../../../src/core/group/extractors/laravel-queue-extractor.js';
@@ -103,22 +104,17 @@ describe('laravel-queue group contracts', () => {
   });
 
   it('extracts __proto__ appRoot and connection entries safely when parsed from group config', async () => {
-    const protoMapping = Object.defineProperty(
-      {} as Record<string, Record<string, string>>,
-      '__proto__',
-      {
-        value: Object.defineProperty({} as Record<string, string>, '__proto__', {
-          value: 'proto-broker',
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        }),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      },
-    );
-    const extractor = new LaravelQueueExtractor({ 'apps/producer': protoMapping });
+    const parsed = parseGroupConfig(`
+version: 1
+name: proto-group
+repos:
+  apps/producer: producer-index
+laravel_queues:
+  apps/producer:
+    "__proto__":
+      "__proto__": proto-broker
+`);
+    const extractor = new LaravelQueueExtractor(parsed.laravel_queues ?? {});
     const repo: RepoHandle = {
       id: 'producer-index',
       path: 'apps/producer',

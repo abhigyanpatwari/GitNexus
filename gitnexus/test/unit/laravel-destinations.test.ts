@@ -204,6 +204,48 @@ class Dispatch {
     ).toHaveLength(1);
   });
 
+  it('ignores event() shadowed by a nested named function declaration inside a function', () => {
+    const queue = parseQueueConfigSource(
+      `<?php return ['default' => 'redis', 'connections' => []];`,
+    );
+    const namedNs = parsePhp(`
+namespace App;
+use App\\Events\\OrderShipped;
+function setup() {
+  function event($arg) {}
+}
+class Dispatch {
+  public function run(): void {
+    event(new OrderShipped());
+  }
+}`);
+    expect(
+      extractLaravelDestinationFacts(
+        namedNs.rootNode,
+        'app/NestedNamed.php',
+        ctx(queue),
+      ).sites.filter((s) => s.role === 'producer'),
+    ).toHaveLength(0);
+
+    const globalNs = parsePhp(`
+function setup() {
+  function event($arg) {}
+}
+class GlobalDispatch {
+  public function run(): void {
+    event(new \\App\\Events\\OrderShipped());
+    \\event(new \\App\\Events\\OrderShipped());
+  }
+}`);
+    expect(
+      extractLaravelDestinationFacts(
+        globalNs.rootNode,
+        'app/NestedGlobal.php',
+        ctx(queue),
+      ).sites.filter((s) => s.role === 'producer'),
+    ).toHaveLength(0);
+  });
+
   it('respects shadowedBy across namespace blocks and cross-file function declarations', () => {
     const queue = parseQueueConfigSource(
       `<?php return ['default' => 'redis', 'connections' => []];`,

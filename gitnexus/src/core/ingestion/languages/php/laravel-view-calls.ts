@@ -71,7 +71,6 @@ const SKIP_FUNCTION_SCAN_SUBTREE = new Set([
   'trait_declaration',
   'enum_declaration',
   'anonymous_class',
-  'function_definition',
   'method_declaration',
   'anonymous_function',
   'arrow_function',
@@ -79,7 +78,7 @@ const SKIP_FUNCTION_SCAN_SUBTREE = new Set([
   'namespace_use_declaration',
 ]);
 
-/** Record a block-level statement's imports and namespace-level (including conditional) function declarations. */
+/** Record a block-level statement's imports and namespace-level (including conditional/nested) function declarations. */
 const recordStatement = (scope: NamespaceScope, statement: SyntaxNode): void => {
   if (statement.type === 'namespace_use_declaration') {
     for (const match of splitNamespaceUseDeclaration(statement)) {
@@ -103,7 +102,6 @@ const recordStatement = (scope: NamespaceScope, statement: SyntaxNode): void => 
     if (node.type === 'function_definition') {
       const name = node.childForFieldName('name')?.text;
       if (name) scope.declaredFunctions.add(name.toLowerCase());
-      continue;
     }
     if (SKIP_FUNCTION_SCAN_SUBTREE.has(node.type)) continue;
     for (let i = node.namedChildCount - 1; i >= 0; i--) {

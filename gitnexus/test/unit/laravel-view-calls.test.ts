@@ -168,6 +168,20 @@ response()->view('a.method-does-not-shadow');
     ).toEqual(['a.method-does-not-shadow']);
   });
 
+  it('skips view() and response() shadowed by nested named functions inside a function', () => {
+    expect(
+      extract(`<?php
+namespace App\\Http;
+function setup() {
+    function view($name) { return $name; }
+    function response() { return new Responder(); }
+}
+view('a.nested-view-shadow');
+response()->view('a.nested-response-shadow');
+`).map((c) => c.viewName),
+    ).toEqual([]);
+  });
+
   it('names the project functions that could shadow a helper call', () => {
     const shadows = (source: string) =>
       extractLaravelViewCalls(parser.parse(source)).map(({ viewName, shadowedBy }) => ({
