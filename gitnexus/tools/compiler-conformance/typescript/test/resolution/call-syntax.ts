@@ -4,21 +4,21 @@ import { getProviderForFile } from '../../../../../dist/core/ingestion/languages
 import { extractParsedFile } from '../../../../../dist/core/ingestion/scope-extractor-bridge.js';
 
 export function checkCallSyntax(file: string) {
-  describe('Tagged calls in ' + file, () => {
-    const source = [
-      'tag``;',
-      'tag`a\\n\\${literal}b`;',
-      '((tag))`a${/* comment */ callback}${42}b${"ok"}`;',
-      'c.format`${nested`${inner()}`}`;',
-      'tag(`ordinary`, callback);',
-    ].join('\n');
-    const provider = getProviderForFile(file);
-    assert.ok(provider);
-    const parsed = extractParsedFile(provider, source, file);
-    assert.ok(parsed);
-    provider.collectCaptureSideChannel?.(file);
+  const source = [
+    'tag``;',
+    'tag`a\\n\\${literal}b`;',
+    '((tag))`a${/* comment */ callback}${42}b${"ok"}`;',
+    'c.format`${nested`${inner()}`}`;',
+    'tag(`ordinary`, callback);',
+  ].join('\n');
+  const provider = getProviderForFile(file);
+  assert.ok(provider);
+  const parsed = extractParsedFile(provider, source, file);
+  assert.ok(parsed);
+  provider.collectCaptureSideChannel?.(file);
 
-    it('counts the template object and direct substitutions, including nested calls', () => {
+  return {
+    'counts the template object and direct substitutions, including nested calls'() {
       const calls = parsed.referenceSites.filter((site) => site.kind === 'call');
       assert.deepEqual(
         calls.map(({ name, arity, argumentTypes }) => [name, arity, argumentTypes]),
@@ -32,9 +32,9 @@ export function checkCallSyntax(file: string) {
           ['tag', 2, ['string', '']],
         ],
       );
-    });
+    },
 
-    it('binds a callback substitution to its actual parameter slot and source range', () => {
+    'binds a callback substitution to its actual parameter slot and source range'() {
       const args = parsed.callableFlowSites?.filter((flow) => flow.kind === 'argument');
       assert.deepEqual(
         args?.map(({ callSite, parameterIndex, source }) => [
@@ -48,9 +48,11 @@ export function checkCallSyntax(file: string) {
           [5, 1, 'callback', source.split('\n')[4].indexOf('callback')],
         ],
       );
-    });
-  });
+    },
+  };
+}
 
+export function checkMethodIdentity(file: string) {
   describe('Method identity in ' + file, () => {
     const result = useFixture(
       'method-identity',

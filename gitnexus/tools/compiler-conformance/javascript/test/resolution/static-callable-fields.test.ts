@@ -1,8 +1,11 @@
 import { test } from 'node:test';
+import { describe, it } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { checkStaticFields } from '../../../typescript/test/resolution/static-callable-fields.js';
 
-checkStaticFields('fields.js');
+describe('class field methods in fields.js', () => {
+  for (const [title, body] of Object.entries(checkStaticFields('fields.js'))) it(title, body);
+});
 
 test('a computed key keeps the outer receiver and the initializer sees the inner class', async () => {
   await assertCachedCalls(

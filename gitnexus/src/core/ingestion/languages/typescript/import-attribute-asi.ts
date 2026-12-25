@@ -32,24 +32,29 @@ function validImportAttributes(node: Parser.SyntaxNode): boolean {
   return true;
 }
 
+// A comment in the gap can be a child of the import or a sibling of it.
+function beforeComments(node: Parser.SyntaxNode | null) {
+  while (node?.type === 'comment') node = node.previousSibling;
+  return node;
+}
+
 /** A line break before 'with' is allowed. The scanner sometimes ends the
  * import at its source and emits an isolated error for the next keyword. */
 export function importAttributeChanges(root: Parser.SyntaxNode, source: string): Change[] {
   if (!root.hasError || !source.includes('with')) return [];
   const changes: Change[] = [];
-  const statements = root.namedChildren;
-  for (let i = 1; i < statements.length; i++) {
-    const keyword = statements[i];
-    const statement = statements[i - 1];
-    if (!keyword.isError || keyword.text !== 'with' || statement.type !== 'import_statement')
-      continue;
-    const at = statement.endIndex;
+  for (const keyword of root.namedChildren) {
+    if (!keyword.isError || keyword.text !== 'with') continue;
+    const statement = beforeComments(keyword.previousSibling);
+    if (statement?.type !== 'import_statement') continue;
     // An independent marker (e.g. import defer) may need to be repaired
     // in the same pass. The whole import must validate on the reparse.
-    if (statement.childForFieldName('source')?.endIndex !== at) continue;
+    const path = statement.childForFieldName('source');
+    if (!path || beforeComments(statement.lastChild)?.id !== path.id) continue;
+    const at = path.endIndex;
     const end = keyword.startIndex;
     const gap = source.slice(at, end);
-    if (/^\s+$/u.test(gap) && /[\r\n\u2028\u2029]/u.test(gap)) {
+    if (/[\r\n\u2028\u2029]/u.test(gap)) {
       changes.push({ at, end, token: ' ' });
     }
   }
@@ -150,6 +155,21 @@ function isExportAttributeKeyword(node: Parser.SyntaxNode, source: string) {
   return !next || source[next.startIndex] === '{';
 }
 
+// A brace inside a comment or a complete string cannot end the clause.
+// Recovery can swallow a real brace into an incomplete string fragment.
+function exportAttributeClose(root: Parser.SyntaxNode, source: string, from: number) {
+  let at = source.indexOf('}', from);
+  while (at >= 0) {
+    const token = root.descendantForIndex(at);
+    const parent = token.parent;
+    if (token.type === 'comment') at = source.indexOf('}', token.endIndex);
+    else if (parent?.type === 'string' && !parent.hasError)
+      at = source.indexOf('}', parent.endIndex);
+    else return at + 1;
+  }
+  return 0;
+}
+
 /** Neither grammar has WithClause on re-exports. Validate the entire clause
  * and its trailing ASI boundary with the import production (§16.2.2). The
  * temporary import never reaches captures. Reparse the verified export with
@@ -167,9 +187,7 @@ export function exportAttributeChanges(
   for (const node of root.descendantsOfType(['with', 'identifier'])) {
     const at = node.startIndex;
     if (at < close || existing.has(at) || !isExportAttributeKeyword(node, source)) continue;
-    // Error recovery can swallow the brace into a string fragment. Use
-    // this only as a hint, verified against the real attribute end above.
-    close = source.indexOf('}', node.endIndex) + 1;
+    close = exportAttributeClose(root, source, node.endIndex);
     if (!close) return;
     const insertion: Change & { breakAt?: number } = { at, end: at, token: ';import "" ' };
     if (hasExportAttributeTerminator(source, close)) {

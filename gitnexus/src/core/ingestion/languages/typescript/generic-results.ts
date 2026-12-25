@@ -27,7 +27,7 @@ import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
 import { validateTsIndexElement } from './index-operand.js';
-import { PROMISE_APPLICATION, awaitedBinding, classScope } from './awaited.js';
+import { PROMISE_APPLICATION, awaitedBinding, classMemberSide, classScope } from './awaited.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 import { literalValue } from './argument-evidence.js';
 import { singleReturnExpression } from './default-factory.js';
@@ -36,7 +36,6 @@ import { newExprConstructorName } from './param-destructuring.js';
 import { declarationScope, memberShape } from './module-kind.js';
 import { genericArgumentName } from './local-loaders.js';
 import {
-  classMemberSide,
   rejectsFunctionCall,
   primitiveTypes,
   receiverCallProducer,
@@ -1105,7 +1104,7 @@ export function narrowedReceiverOwner(
 export function narrowedCallResult(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
   const producer = receiverCallProducer(site);
   const name = producer?.explicitReceiver?.name;
-  if (!name || !producer || producer.arity !== 0 || producer.receiverChain) return;
+  if (!name || producer?.arity !== 0 || producer.receiverChain) return;
   const receiver = guardedCallBinding(producer, name, indexes);
   const tested = receiver && guardedReceiverBinding(receiver, producer, indexes);
   if (!receiver || !tested) return;
@@ -1209,7 +1208,7 @@ function differentMethodResult(
   const want = assignedMethodReturn(left, key, indexes);
   if (!want || want.type === 'unknown' || (!want.wrapper && want.type === 'void')) return false;
   const got = assignedMethodReturn(right, key, indexes);
-  if (!got || got.wrapper !== want.wrapper || got.type === 'never') return false;
+  if (got?.type === undefined || got.type === 'never' || got.wrapper !== want.wrapper) return false;
   return want.type !== got.type || (want.value !== undefined && got.value !== want.value);
 }
 
@@ -1459,8 +1458,8 @@ function signatureAt(
       callee: true,
     },
   );
-  const fn = targets.length === 1 && targets[0];
-  if (!fn || fn.type !== 'Function' || !fn.declarationRange) return;
+  const fn = targets.length === 1 ? targets[0] : undefined;
+  if (fn?.type !== 'Function' || !fn.declarationRange) return;
   const defs = signatures.get(fn.filePath);
   if (!defs) return;
   const signature = defs[sourceRangeKey(fn.declarationRange)];

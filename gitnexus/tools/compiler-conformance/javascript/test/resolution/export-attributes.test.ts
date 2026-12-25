@@ -33,6 +33,9 @@ for (const [ext, provider] of [
       "export * from './lib.js' with { using: 'reserved' };",
       "export * from './lib.js' with { k: 'v' }/*\n*/; export * from './extra.js';",
       "export * from './lib.js' with { k: 'v' }\rexport * from './extra.js';",
+      "export * from './lib.js' with { /* }\r\n */ k: 'v' };",
+      "export * from './lib.js' with { /* }\n */ k: 'v' }\rexport * from './extra.js';",
+      "export * from './lib.js' with { k: '}' }\u2028export * from './extra.js';",
       "export * from './lib.js' with { k: 'v' }\u2028export * from './extra.js';",
       "export * from './lib.js' // before\nwith { lang: 'en' }",
       "export { run as 'foo bar' } from './lib.js' with\n{ π: 'ok' };",
@@ -112,6 +115,7 @@ for (const [ext, provider] of [
       start + ' with {...options};',
       start + " with {k:'a'} with {k:'b'};",
       start + " with {k:'a'} next();",
+      start + " with { /* }\r\n */ k:'a' } next();",
       start + " with {k:'a'} /* first */ /* second */ next();",
       start + '\nwith {} next();',
       start + ';\nwith {};',
@@ -221,4 +225,28 @@ test('retains the loader spelling and location only for attributed type re-expor
     const input = parser.parse(invalid);
     assert.ok((typescriptProvider.recoverParseTree?.(input, invalid) ?? input) === input, suffix);
   }
+});
+
+test('retains the source spelling of a keyword import with an escaped local alias', async () => {
+  const parser = await createParserForLanguage(javascriptProvider.id, 'app.js');
+  const statement = String.raw`import { if as \u0061 } from './owner.js';`;
+  parse(statement, { sourceType: 'module' });
+  const raw = parser.parse(statement);
+  const tree = javascriptProvider.recoverParseTree?.(raw, statement) ?? raw;
+  assert.equal(tree.rootNode.hasError, false);
+  const alias = tree.rootNode.descendantsOfType('import_specifier')[0]?.childForFieldName('alias');
+  assert.equal(alias?.text, String.raw`\u0061`);
+  assert.equal(alias?.startIndex, statement.indexOf(String.raw`\u0061`));
+  const duplicate = statement + ' const a = 1;';
+  assert.throws(() => parse(duplicate, { sourceType: 'module' }), SyntaxError);
+  const invalid = parser.parse(duplicate);
+  assert.equal(javascriptProvider.recoverParseTree?.(invalid, duplicate), invalid);
+  await assertCachedCalls(
+    {
+      'app.js': statement + ' export function invoke() { a(); }',
+      'owner.js': 'function real() {} export { real as if };',
+      'decoy.js': 'export function a() {}',
+    },
+    ['Function:app.js:invoke -> Function:owner.js:real'],
+  );
 });

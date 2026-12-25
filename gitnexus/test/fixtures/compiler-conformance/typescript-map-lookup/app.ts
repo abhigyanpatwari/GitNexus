@@ -27,3 +27,13 @@ export function optional(m?: Map<string, Imported>) { return m?.get("x")?.check(
 export function swapped(m: Reversed<Service, string>) { return m.get("x")?.check(); }
 export function through(m: Reader<Imported>) { return (m.get("x"))?.check(); }
 export function keyed(m: Table) { return m["get"]("x")?.check(); }
+
+class Fluent {
+  get(): this { return this; }
+  check() {}
+}
+
+export function sameSpelling(m: Map<string, Imported>, fluent: Fluent) {
+  m.get('key')?.check();
+  fluent.get().check();
+}

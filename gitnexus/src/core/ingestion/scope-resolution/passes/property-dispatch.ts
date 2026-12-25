@@ -712,6 +712,7 @@ function allocationAt(group: OwnerAssignments, range: Range): number {
 }
 
 function indexAssignmentHistory(group: OwnerAssignments): void {
+  for (const def of group.defs.values()) group.ranks.set(def, group.ranks.size);
   // Providers normally emit in source order. Only sort out-of-order captures.
   if (group.writes.some((w, i, all) => i > 0 && compareSite(all[i - 1].site, w.site) > 0)) {
     group.writes.sort((a, b) => compareSite(a.site, b.site));
@@ -805,7 +806,9 @@ function reachingAssignments(
   scopes: ScopeResolutionIndexes,
   executionScope: (id: ScopeId) => ScopeId,
 ): Iterable<SymbolDefinition> {
-  if (!group.ordered) return group.defs.values();
+  if (!group.ordered || !group.defs.size) return group.defs.values();
+  // Only build history after an eligible call has passed both limits.
+  if (!group.ranks.size) indexAssignmentHistory(group);
   const local = group.scope === executionScope(call.inScope);
   const shared = sharedReadTargets(group, call, local);
   if (shared) return shared;
@@ -894,9 +897,6 @@ function indexBoundedOwner(
   let unionSize = generic?.size ?? 0;
   for (const id of group.defs.keys()) if (!generic?.has(id)) unionSize++;
   group.candidateCount = unionSize;
-  if (unionSize > MAX_PROPERTY_DISPATCH_FANOUT) return;
-  for (const def of group.defs.values()) group.ranks.set(def, group.ranks.size);
-  if (group.ordered) indexAssignmentHistory(group);
 }
 
 export interface PropertyDispatchOptions extends NamespaceTargetOptions {
@@ -1132,8 +1132,10 @@ export function emitPropertyDispatchCalls(
     if (site.kind !== 'call' || site.callForm !== 'member') return undefined;
     let generic = registrations.get(site.name);
     const byOwner = ownedRegistrations.get(site.name);
-    if (!generic && !byOwner) return undefined;
-    if (namespaceOptions?.resolvedCallSites?.has(selectedCallKey(parsed.filePath, site.atRange)))
+    if (
+      (!generic && !byOwner) ||
+      namespaceOptions?.resolvedCallSites?.has(selectedCallKey(parsed.filePath, site.atRange))
+    )
       return undefined;
     const receiverName = site.propertyOwner?.name ?? site.explicitReceiver?.name;
     const ownerName = receiverName || site.explicitReceiver?.name;
@@ -1168,7 +1170,8 @@ export function emitPropertyDispatchCalls(
     ) {
       return undefined;
     }
-    const pairs = owned?.candidateCount ?? generic?.size ?? 0;
+    // A namespace member can suppress generic registrations at this call site.
+    const pairs = generic ? (owned?.candidateCount ?? generic.size) : (owned?.defs.size ?? 0);
     return { filePath: parsed.filePath, site, receiver, generic, owned, pairs, calleeCapture };
   }
 

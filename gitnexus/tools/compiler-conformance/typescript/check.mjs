@@ -510,7 +510,7 @@ export async function compareProject(
   root,
   { onCompilerReport, ...options } = {},
   expectedDiagnostics = [],
-  onReports,
+  onReports = null,
 ) {
   const key = path.relative(fixturesDirectory, root).split(path.sep).join('/');
   const inventory = manifest.declarationInventory.includes(key);
@@ -566,15 +566,13 @@ export async function compareProject(
   // Collect every independent observation before the first comparison can throw.
   onReports?.({ reference, observed, publishedCalls: observed.CALLS.edges, freeCallSites });
   const failures = [];
-  observed.CALLS = compareCallObservations(reference, observed.CALLS, freeCallSites, failures);
+  // The audit retains observed, including the original source ranges on published calls.
+  const calls = compareCallObservations(reference, observed.CALLS, freeCallSites, failures);
   for (const relation of relations) {
+    const actual = relation === 'CALLS' ? calls : observed[relation];
     try {
       if (!reference[relation].edges.length && !reference[relation].sites.length) {
-        assert.deepEqual(
-          observed[relation],
-          { sites: [], edges: [] },
-          root + ': unexpected ' + relation,
-        );
+        assert.deepEqual(actual, { sites: [], edges: [] }, root + ': unexpected ' + relation);
         continue;
       }
       const exactOwners = new Set(
@@ -582,7 +580,7 @@ export async function compareProject(
       );
       compareReports(
         comparisonReport('TypeScript', relation, reference[relation], exactOwners),
-        comparisonReport('GitNexus', relation, observed[relation], exactOwners),
+        comparisonReport('GitNexus', relation, actual, exactOwners),
       );
     } catch (cause) {
       failures.push(new Error(path.basename(root) + ' ' + relation, { cause }));

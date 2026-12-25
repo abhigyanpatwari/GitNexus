@@ -93,7 +93,11 @@ export function tsIterationSource(loop: SyntaxNode): string | undefined {
   if (right?.type !== 'call_expression') return tsIteratorMember(right);
   const callee = right.childForFieldName('function');
   if (callee?.type === 'identifier') return 'call:' + callee.text;
-  return tsIteratorMethod(right);
+  const operation = tsIteratorMethod(right);
+  if (operation) return operation;
+  // The exact selected method supplies the type for user-defined iterators.
+  const method = tsIteratorMember(callee);
+  if (method) return 'call:' + method;
 }
 
 /** A local class may implement its own keys, entries or values method.
@@ -122,7 +126,7 @@ export function captureIterationCall(
 export function captureIteration(grouped: Record<string, Capture>, loop: SyntaxNode | undefined) {
   if (loop?.type === 'variable_declarator') {
     const text = grouped['@type-binding.type']?.text;
-    if (!text || !/\.(?:values|keys|entries|filter)$/u.test(text)) return;
+    if (!text?.includes('.') && !text?.includes('[')) return;
     const call = loop.childForFieldName('value');
     if (
       call?.type !== 'call_expression' ||

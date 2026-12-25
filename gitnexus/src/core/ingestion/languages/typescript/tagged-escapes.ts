@@ -13,7 +13,7 @@ function taggedTemplate(node: Parser.SyntaxNode | null): boolean {
 // Project the escape introducer, never the tag, delimiters or substitutions.
 export function taggedEscapeChanges(root: Parser.SyntaxNode, source: string): Change[] {
   const changes: Change[] = [];
-  if (!root.hasError || (!source.includes('\\x') && !source.includes('\\u'))) return changes;
+  if (!root.hasError || !/\\[xu]/u.test(source)) return changes;
   for (const error of root.descendantsOfType('ERROR')) {
     if (!taggedTemplate(error.parent)) continue;
     for (const escape of error.text.matchAll(/\\[xu]/gu)) {

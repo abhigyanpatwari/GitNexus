@@ -6,6 +6,13 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 /** Decode ECMAScript identifier escapes without changing written graph identities. */
 export const canonicalTypeScriptName = (name: string): string => decodeIdentifierEscapes(name);
 
+/** Both grammars give the spelling undefined its own node even in binding positions. */
+export function isValueIdentifier(
+  node: SyntaxNode | null | undefined,
+): node is SyntaxNode & { type: 'identifier' | 'undefined' } {
+  return node?.type === 'identifier' || node?.type === 'undefined';
+}
+
 /** A property read uses its getter's result. Calling the property invokes the returned value. */
 export function staticGetterKey(scope: string) {
   return 'get ' + scope;
@@ -30,8 +37,8 @@ export function primitiveInitializerType(value: SyntaxNode | null) {
   if (value.type === 'true' || value.type === 'false') return 'boolean';
 }
 
-/** Read a written path through named properties. Preserve identifier escapes
- * and ignore trivia around dots in both heritage clauses and value aliases. */
+/** Read a qualified name for heritage clauses and value aliases. Decode
+ * identifier escapes in each component and ignore trivia around dots. */
 export function qualifiedHeritageName(node: SyntaxNode): string | undefined {
   if (
     node.type !== 'member_expression' &&

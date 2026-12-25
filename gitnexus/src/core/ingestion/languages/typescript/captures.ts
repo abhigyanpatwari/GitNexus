@@ -489,6 +489,19 @@ export function captureTsJsArguments(
           const value = argumentOperand(arg, jsDocCast);
           if (typeof value === 'string') return assertedArgument(value);
           if (!value) return null;
+          // The grammar names this identifier like a literal. It can still be
+          // bound by a parameter, import or local declaration.
+          if (value.type === 'undefined') {
+            types[index] = '';
+            return { binding: 'undefined' };
+          }
+          if (
+            value.type === 'unary_expression' &&
+            value.childForFieldName('operator')?.type === 'void'
+          ) {
+            types[index] = 'undefined';
+            return null;
+          }
           if (!types[index] && value.type === 'identifier')
             return { binding: canonicalTypeScriptName(value.text) };
           const fact = argumentEvidence(value, inferArgType);
@@ -575,6 +588,10 @@ export function classifyMemberAccess(
     nodes['@reference.name'] = name;
   }
   const member = nodes['@reference.read.member'];
+  // Tree-sitter aliases inner qualifiers of a type like api.lib.Models.User to
+  // member expressions. A read of api.lib would claim the type's start offset.
+  if (member?.grammarType === 'nested_identifier' && member.closest('nested_type_identifier'))
+    return false;
   return !member || classifyMemberOperation(member, grouped, nodes);
 }
 
@@ -1077,7 +1094,8 @@ function captureIndexedCall(
     return;
   const call = syntheticCapture('@call-result-assignment.call', node, '');
   facts.indexedResults ??= {};
-  facts.indexedResults[sourceRangeKey(call.range)] = operands.reverse();
+  operands.reverse();
+  facts.indexedResults[sourceRangeKey(call.range)] = operands;
   return call;
 }
 
@@ -1953,27 +1971,25 @@ export function emitTsScopeCaptures(
   // emitter: a `.ts` file in a CommonJS package uses the same forms, and
   // without this the default-export NODE was emitted with nothing declaring it
   // — the "found, zero callers" state this work exists to remove (#2729 F7).
-  const localImports = synthesizeTsLocalImports(
-    namedTree,
-    filePath,
-    out,
-    returnedDefault && defaultDeclaration
-      ? (written, write) => {
-          if (
-            defaultDeclaration &&
-            written === returnedDefault.name &&
-            returnedDefault.isPriorWrite(write)
-          ) {
-            defaultDeclaration = undefined;
+  const localImports = synthesizeTsLocalImports(namedTree, filePath, out, {
+    wrappedConstructors: true,
+    onModuleBindingWrite:
+      returnedDefault && defaultDeclaration
+        ? (written, write) => {
+            if (
+              defaultDeclaration &&
+              written === returnedDefault.name &&
+              returnedDefault.isPriorWrite(write)
+            ) {
+              defaultDeclaration = undefined;
+            }
           }
-        }
-      : undefined,
+        : undefined,
     cachedTree,
     receiverGuards,
-    genericResults,
-    undefined,
+    results: genericResults,
     receiverFacts,
-  );
+  });
   applyCallableAliases(out, localImports.callableAliases, localImports.indexedCalls);
   if (returnedDefault && defaultDeclaration) {
     const { value } = returnedDefault;
@@ -1994,17 +2010,12 @@ export function emitTsScopeCaptures(
       '[]',
     );
   }
-  recordCommonJsModuleKind(
-    tree.rootNode,
-    filePath,
-    sourceText,
-    out,
-    receiverFacts.callArguments,
+  recordCommonJsModuleKind(tree.rootNode, filePath, sourceText, out, receiverFacts.callArguments, {
     enumValues,
     indexSignatures,
     receiverGuards,
     projections,
-  );
+  });
   recordIndexedInvocationFacts(filePath, indexedInvocations);
   recordReturnedCallables(filePath, returnedCallables);
   recordGenericResults(filePath, genericResults);

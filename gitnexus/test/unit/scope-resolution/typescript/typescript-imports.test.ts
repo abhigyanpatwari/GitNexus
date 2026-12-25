@@ -68,6 +68,32 @@ describe('interpretTsImport — static imports', () => {
     },
   );
 
+  it.each([
+    ['sample.js', emitJsScopeCaptures],
+    ['sample.ts', emitTsScopeCaptures],
+    ['sample.tsx', emitTsScopeCaptures],
+  ] as const)('keeps comments before import attributes in %s', (file, emit) => {
+    const source = "import data from './data.json'";
+    const suffix = "with { type: 'json' };";
+    for (const gap of ['\n/* note */ ', ' // note\n', '/*\n*/ ', ' /* a */\r\n/* b */ ']) {
+      const text = source + gap + suffix;
+      const match = emit(text, file).find((m) => m['@import.statement']);
+      expect(match?.['@import.statement']?.text).toBe(text);
+      expect(match?.['@import.data']).toBeDefined();
+    }
+    const ended = emit(source + ';\n/* note */ ' + suffix, file).find(
+      (m) => m['@import.statement'],
+    );
+    expect(ended?.['@import.statement']?.text).toBe(source + ';');
+    expect(ended?.['@import.data']).toBeUndefined();
+  });
+
+  it('retains the loader when the grammar attaches a comment to the import source', () => {
+    const bindings = importsFor(`import type { A as B } from './types' // note
+      with { 'resolution-mode': 'require' };`);
+    expect(bindings).toMatchObject([{ localName: 'B', importedName: 'A', loader: 'require' }]);
+  });
+
   it('keeps a resolution-mode override across a line break before with', () => {
     const bindings = importsFor(`import type { A as B } from './types'
       with { 'resolution-mode': 'require' };`);

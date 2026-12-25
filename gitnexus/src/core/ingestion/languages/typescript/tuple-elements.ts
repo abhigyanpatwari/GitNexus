@@ -62,8 +62,7 @@ export function tupleElement(
 function tupleLeaf(slot: string | undefined) {
   if (!slot) return;
   const element = slot.endsWith('?') ? slot.slice(0, -1) : slot;
-  if (isNamedType(element)) return slot;
-  if (tupleElements(slot) || writtenArrayElement(slot)) return slot;
+  if (isNamedType(element) || tupleElements(element) || writtenArrayElement(element)) return slot;
 }
 
 /** Keep the path until the source binding and imports are available. */

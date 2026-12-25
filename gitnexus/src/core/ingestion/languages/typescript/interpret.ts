@@ -31,7 +31,10 @@ import {
   canonicalTypeScriptName,
   SIMPLE_IDENT_RE,
 } from './identifiers.js';
-import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import {
+  splitTopLevelArguments,
+  typeApplicationArguments,
+} from '../../utils/template-arguments.js';
 import { ITERABLE_FIELD_PREFIX, iterableContainer } from './iteration.js';
 
 /** Shared empty result for the non-type-only path — see `typeOnly` below. */
@@ -517,10 +520,9 @@ export function stripNullableUnion(text: string): string {
 }
 
 export function nonNullableArms(text: string) {
-  return text
-    .split('|')
-    .map((part) => part.trim())
-    .filter((part) => part !== 'null' && part !== 'undefined');
+  return splitTopLevelArguments(text, '|').filter(
+    (part) => part !== 'null' && part !== 'undefined',
+  );
 }
 
 /** Single-arg generic wrappers transparent to receiver-type chain

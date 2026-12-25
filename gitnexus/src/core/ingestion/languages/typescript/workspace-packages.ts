@@ -54,6 +54,12 @@ export interface PackageConditions {
   readonly selfReferenceFrom?: string;
 }
 
+const DEFAULT_PACKAGE_CONDITIONS: PackageConditions = {
+  loader: 'import',
+  typescript: true,
+  node: true,
+};
+
 /** A private import can point to a package. Such a name is never a local file path. */
 type PackageStem = string | { readonly package: string } | null;
 type PackageFileTarget = { readonly literal: string; readonly urlPath: string | null };
@@ -337,7 +343,7 @@ export function resolveNodeWorkspaceImport(
   specifier: string,
   packages: NodeWorkspacePackages | null | undefined,
   allFiles: ReadonlySet<string>,
-  conditions: PackageConditions = { loader: 'import', typescript: true, node: true },
+  conditions: PackageConditions = DEFAULT_PACKAGE_CONDITIONS,
 ): string | null {
   if (!packages) return null;
   const packageName = nodePackageNameOf(specifier);

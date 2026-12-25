@@ -11,6 +11,7 @@ import { getProvider } from '../../../dist/core/ingestion/languages/index.js';
 import { decodeIdentifierEscapes } from '../../../dist/core/ingestion/utils/ecmascript-literals.js';
 import { createTreeReleaser } from '../../../dist/core/tree-sitter/native-tree-release.js';
 import { createParserForLanguage } from '../../../dist/core/tree-sitter/parser-loader.js';
+import { compareCodeUnits } from '../compare.mjs';
 import { observeProgram, recordSyntax, syntaxInventory } from '../native/syntax.mjs';
 
 // A malformed negative must not become a positive grammar example.
@@ -128,7 +129,7 @@ function babelSites(program, prefix) {
       } else if (child?.type) pending.push(child);
     }
   }
-  return sites.concat([...names]).sort();
+  return sites.concat([...names]).sort(compareCodeUnits);
 }
 
 const providerDeclarations = new Map([
@@ -241,7 +242,7 @@ function providerSites(root, prefix) {
     'export_specifier',
   ]))
     recordProviderSite(node);
-  return sites.sort();
+  return sites.sort(compareCodeUnits);
 }
 
 // A clean parse can still turn an await operator into a call. Compare all

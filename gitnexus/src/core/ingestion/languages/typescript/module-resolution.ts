@@ -194,7 +194,7 @@ function resolveInProject(
 
   const internal = specifier.startsWith('#');
 
-  if (config && (!internal || typescript) && (!nativeScript || compilerScript)) {
+  if (config && (compilerScript || typescript || (!nativeScript && !internal))) {
     const alias = resolveCompilerAlias(specifier, ctx, config, files, nativeScript);
     if (alias !== null) return alias;
   }

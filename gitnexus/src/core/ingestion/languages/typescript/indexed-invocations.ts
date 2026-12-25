@@ -15,11 +15,12 @@ import { receiverTypeIsOutOfScope } from './global-declarations.js';
 import { primitiveInitializerType } from './identifiers.js';
 import { declarationScope, memberShape } from './module-kind.js';
 
-// Strings denote non-callable primitives. A field can also contribute
+// Strings denote non-callable values. A field can also contribute
 // its primitive kind to a guarded argument's structural comparison.
 type Shape =
   | number
   | 'primitive'
+  | 'object'
   | 'number'
   | 'string'
   | 'boolean'
@@ -70,6 +71,7 @@ function getterShape(member: SyntaxNode): Shape | undefined {
   const value = only?.type === 'return_statement' ? only.firstNamedChild : undefined;
   const result = annotation ?? value;
   if (!result) return;
+  if (!annotation && (result.type === 'object' || result.type === 'array')) return 'object';
   if (annotation ? primitiveTypes.has(result.text) : primitiveInitializers.has(result.type))
     return 'primitive';
   if (!functionNodes.has(result.type)) return;

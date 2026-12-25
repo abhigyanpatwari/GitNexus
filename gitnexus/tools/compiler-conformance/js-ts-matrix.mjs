@@ -5,6 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createParserForLanguage } from '../../dist/core/tree-sitter/parser-loader.js';
 import { createTreeReleaser } from '../../dist/core/tree-sitter/native-tree-release.js';
+import { compareCodeUnits } from './compare.mjs';
 import { observeProgram, recordSyntax, syntaxInventory } from './native/syntax.mjs';
 import { fixturesRoot } from './fixture-projects.mjs';
 import { runNode } from './test-runner.mjs';
@@ -41,7 +42,7 @@ function registeredProjects() {
   for (const key of contracts.keys()) {
     assert.ok(registered.has(key), 'Unregistered matrix fixture ' + key);
   }
-  return keys.sort();
+  return keys.sort(compareCodeUnits);
 }
 
 async function syntax(root, project, grammars) {

@@ -166,12 +166,15 @@ function recordParameterProperty(shape: ProjectionShape, parameter: SyntaxNode) 
     kind && primitives.has(kind) ? kind : true;
 }
 
+function shapeMemberName(key: SyntaxNode | null) {
+  return key?.type === 'property_identifier'
+    ? canonicalTypeScriptName(key.text)
+    : literalMethodName(key);
+}
+
 function recordReadonlyParameters(shape: ProjectionShape, member: SyntaxNode) {
   const key = member.childForFieldName('name');
-  const name =
-    key?.type === 'property_identifier'
-      ? canonicalTypeScriptName(key.text)
-      : literalMethodName(key);
+  const name = shapeMemberName(key);
   // A computed ['constructor'] is an ordinary method, unlike a quoted constructor.
   if (name === undefined || (name === 'constructor' && key?.type === 'computed_property_name'))
     return;
@@ -201,10 +204,10 @@ function recordShape(
   if (member.childCount === member.namedChildCount) return;
   const tokens = member.children;
   if (modifiers && tokens.some((token) => token.type === '?' || token.type === 'static')) {
-    const key = member.childForFieldName('name');
-    if (key?.type === 'property_identifier') {
+    const name = shapeMemberName(member.childForFieldName('name'));
+    if (name !== undefined) {
       shape.nonRequired ??= [];
-      shape.nonRequired.push(canonicalTypeScriptName(key.text));
+      shape.nonRequired.push(name);
     }
     // An optional instance field can still be readonly.
     if (tokens.some((token) => token.type === 'static')) return;
@@ -222,8 +225,7 @@ function recordShape(
 function returnedConstruction(body: SyntaxNode) {
   const pair = returnAfterConst(body);
   if (
-    !pair ||
-    pair.returned.type !== 'identifier' ||
+    pair?.returned.type !== 'identifier' ||
     canonicalTypeScriptName(pair.returned.text) !== pair.local
   )
     return;
@@ -480,7 +482,7 @@ function mapApplication(type: SyntaxNode): Projection | undefined {
   if (type.type !== 'generic_type' || type.hasError) return;
   const container = MAP_APPLICATION.exec(type.text)?.[1];
   const args = container && typeApplicationArguments(type.text);
-  if (container && args && args.length === 2)
+  if (container && args?.length === 2)
     return { kind: 'map', type: container, key: args[0], value: args[1] };
 }
 
@@ -569,8 +571,8 @@ function bindImportedResult(
   const producer = fn?.ownedDefs.find((d) => d.type === 'Method' || d.type === 'Function');
   if (!fn || !parent || !producer || producer.isOverloadSignature) return;
   const member = simpleQualifiedName(producer);
-  const peers = member && parent.bindings.get(member);
-  if (!peers || peers.length !== 1 || peers[0].def.nodeId !== producer.nodeId) return;
+  const peers = member ? parent.bindings.get(member) : undefined;
+  if (peers?.length !== 1 || peers[0].def.nodeId !== producer.nodeId) return;
   if (!getter) {
     workspace.importedResults ??= new Map();
     workspace.importedResults.set(producer.nodeId, producer);
@@ -668,8 +670,9 @@ export function accessibleFrom(
   if (!access) return true;
   let scope = indexes.scopeTree.getScope(site.inScope);
   while (scope) {
-    const caller = scope.kind === 'Class' && scope.ownedDefs.find((def) => def.type === 'Class');
-    if (caller && caller.nodeId === owner) return true;
+    const caller =
+      scope.kind === 'Class' ? scope.ownedDefs.find((def) => def.type === 'Class') : undefined;
+    if (caller?.nodeId === owner) return true;
     if (
       caller &&
       access === 'protected' &&
@@ -845,13 +848,19 @@ function argumentMethod(
     return Object.hasOwn(Object.prototype, name) ? undefined : false;
   if (peers.length !== 1) return;
   const target = peers[0].def;
-  if (
-    typeof memberShape(target, right.fields) === 'string' ||
-    target.requiredParameterCount ||
-    right.shape.restrictions?.[':' + name]
-  )
-    return false;
+  const shape = memberShape(target, right.fields);
+  // A getter takes no arguments. Its result can require several.
+  const required = typeof shape === 'object' ? shape.min : target.requiredParameterCount;
+  if (typeof shape === 'string' || required || right.shape.restrictions?.[':' + name]) return false;
   const want = left.shape.methodResults?.[':' + name];
+  // A void method ignores the return value but still requires a callable member.
+  if (
+    want === 'void' &&
+    target.type === 'Method' &&
+    shape !== undefined &&
+    (required ?? target.parameterCount) === 0
+  )
+    return true;
   const got = right.shape.methodResults?.[':' + name];
   if (want?.startsWith(':') && got?.startsWith(':')) return want === got;
 }
@@ -876,12 +885,13 @@ export function classArgumentMatch(
   // The compiler compares constructor visibility only if both signatures
   // have declarations. Implicit constructors have no visibility declaration.
   if (
-    right.shape.abstract ||
+    (right.shape.abstract && !left.shape.abstract) ||
     right.ctor?.requiredParameterCount ||
     (left.ctor && right.shape.restrictions?.[':constructor'])
   )
     return false;
-  let complete = !right.ctor || right.ctor.parameterCount === 0;
+  let complete =
+    !right.ctor || (right.ctor.requiredParameterCount ?? right.ctor.parameterCount) === 0;
   for (const [name, entries] of left.members) {
     if (name === 'constructor' && left.ctor) continue;
     if (entries.length !== 1) return;
@@ -889,7 +899,7 @@ export function classArgumentMatch(
     if (match === false) return false;
     if (!match) complete = false;
   }
-  if (complete) return 'assignable' as const;
+  if (complete) return true;
 }
 
 function intersectionMember(

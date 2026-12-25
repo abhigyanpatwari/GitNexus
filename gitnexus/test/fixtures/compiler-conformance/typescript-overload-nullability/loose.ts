@@ -59,3 +59,17 @@ export function looseGuardedFlags(flag: boolean | undefined, state: boolean | 'o
   if (state !== false) enabled(state);
   enabled(state);
 }
+
+export function looseShadowedUndefined(undefined: unknown) {
+  optionalToken(undefined);
+  optionalToken(void 0);
+}
+
+export function looseNullableUndefined(undefined: null) {
+  optionalToken(undefined);
+}
+
+export function looseLocalUndefined() {
+  const undefined = false;
+  optionalToken(undefined);
+}

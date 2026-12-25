@@ -177,7 +177,8 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
   const names = moduleExportNameChanges(root, source);
   const stars = typeStarChanges(root, source);
   const deferred = deferredImportChanges(root, source);
-  let lines = lineTerminatorChanges(root, source);
+  // A multiline comment before 'with' belongs to the gap being projected.
+  let lines = mergeAttributeChanges(lineTerminatorChanges(root, source), attributes);
   let resources = resourceChanges(root, source);
   let keywords = keywordChanges(root, source);
   const escapes = taggedEscapeChanges(root, source);

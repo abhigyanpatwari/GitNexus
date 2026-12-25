@@ -392,6 +392,44 @@ it('applies compiler aliases only to native scripts selected by the project', as
   }
 });
 
+it.each(['Node16', 'NodeNext'])(
+  'uses compiler paths before package imports for JavaScript under %s',
+  async (module) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-js-private-'));
+    try {
+      const draw = 'export function draw() { return 1; }';
+      writeFixtureRepo(root, {
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: {
+            module,
+            moduleResolution: module,
+            allowJs: true,
+            checkJs: true,
+            noEmit: true,
+            types: [],
+            paths: { '#util': ['./mapped.js'], '#fallback': ['./missing.js'] },
+          },
+        }),
+        'package.json': JSON.stringify({
+          type: 'module',
+          imports: { '#util': './actual.js', '#fallback': './actual.js' },
+        }),
+        'actual.js': draw,
+        'mapped.js': draw,
+        'entry.js': `import { draw } from '#util';
+import { draw as fallback } from '#fallback';
+export function render() { return draw() + fallback(); }`,
+      });
+      assert.deepEqual(nodeTargets(root, ['#util']), [['actual.js', 'actual.js']]);
+      const { counts } = await compareProject(root);
+      assert.equal(counts.IMPORTS, 2);
+      assert.equal(counts.CALLS, 2);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
 it('uses native entry points and extensions in workspaces without exports', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-subpaths-'));
   try {

@@ -273,10 +273,10 @@ const extractJsTsTextRoutes = (path: string, content: string) =>
  *     const — the sole way to give them a named caller anchor.
  *
  * Bare expression-statement callbacks and returned function expressions get
- * their own name or a position name. Other contexts without a static name
- * (computed keys, return-from-arrow positions) return null. The parent walk in
- * findEnclosingFunctionId then continues up to the next named ancestor
- * (or to the file).
+ * their own name or a position name. This includes functions returned directly
+ * as an arrow body. For contexts without a static name, such as computed keys,
+ * returning null lets findEnclosingFunctionId continue to the next named
+ * ancestor or the file.
  */
 const tsExtractFunctionName = (
   node: SyntaxNode,

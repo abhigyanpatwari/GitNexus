@@ -11,6 +11,7 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import { bindsTypeParameter, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { publishedTypeMember } from '../../scope-resolution/scope/published-namespace-member.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { canonicalTypeScriptName, literalMethodName } from './identifiers.js';
 import { resolveTsTarget } from './import-target.js';
@@ -435,15 +436,52 @@ export const indexedOwners = new WeakMap<
   { def: SymbolDefinition; declaredSpelling: string }
 >();
 
+/** The next subscript reads the slot at the use site. Rebind each slot independently
+ * so an inaccessible sibling cannot hide a known type or capture a local namesake. */
+export function signatureTuple(
+  signature: DeclaredSignature,
+  container: string,
+  context: Context,
+  tuple: readonly string[],
+  remaining = MAX_CHAIN_DEPTH,
+): string | undefined {
+  if (!remaining) return;
+  const slots = tuple.map((part) => {
+    const rest = part.startsWith('...');
+    const optional = part.endsWith('?');
+    const type = part.slice(rest ? 3 : 0, optional ? -1 : undefined);
+    const slot = signatureElement(signature, container, context, type, undefined, remaining - 1);
+    if (rest) return '...' + (slot ?? '');
+    return (slot ?? 'unknown') + (optional ? '?' : '');
+  });
+  return '[' + slots.join(', ') + ']';
+}
+
 export function signatureElement(
   signature: DeclaredSignature,
   container: string,
   context: Context,
   value: string | undefined,
   selectedMember?: string,
+  remaining = MAX_CHAIN_DEPTH,
 ): string | undefined {
   const { def } = signature;
   if (!value) return;
+  const array = writtenArrayElement(value);
+  if (array) {
+    if (!remaining) return;
+    const element = signatureElement(
+      signature,
+      container,
+      context,
+      array,
+      undefined,
+      remaining - 1,
+    );
+    return element && element + '[]';
+  }
+  const tuple = tupleElements(value);
+  if (tuple) return signatureTuple(signature, container, context, tuple, remaining);
   const parameter =
     def.typeParameters?.findIndex(({ name }) => canonicalTypeScriptName(name) === value) ?? -1;
   if (parameter >= 0) return typeApplicationArguments(container)?.[parameter];

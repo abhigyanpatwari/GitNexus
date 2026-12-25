@@ -889,21 +889,21 @@ function emitMethodImplementsEdges(
           specialize,
           separate,
         );
-        if (winner === undefined) {
-          winner = findInheritedMethod(
-            classId,
-            ancestorName,
-            ancestorParamTypes,
-            graph,
-            parentMap,
-            methodMap,
-            parentEdgeType,
-            ancestorMethodNode,
-            ancestorId,
-            specialize,
-            separate,
-          );
-        }
+        // A declaration without a unique match blocks inherited implementations.
+        if (winner === null) continue;
+        winner ??= findInheritedMethod(
+          classId,
+          ancestorName,
+          ancestorParamTypes,
+          graph,
+          parentMap,
+          methodMap,
+          parentEdgeType,
+          ancestorMethodNode,
+          ancestorId,
+          specialize,
+          separate,
+        );
         if (!winner || winner.methodId === ancestorMethodId) continue;
         const edgeKey = `${winner.methodId}->${ancestorMethodId}`;
         if (emitted.has(edgeKey)) continue;

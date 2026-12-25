@@ -227,7 +227,7 @@ export function predicateTarget(
   if (!fn?.declarationRange) return;
   const guards = workspace.get(fn.filePath)?.receiverGuards;
   const target = guards?.predicates?.[positionKey(fn.declarationRange)];
-  if (!target || target.argument !== test.argument || target.assertion !== test.assertion) return;
+  if (target?.argument !== test.argument || target.assertion !== test.assertion) return;
   const scope = makeScopeId({
     filePath: fn.filePath,
     range: fn.declarationRange,
@@ -307,7 +307,8 @@ function guardedTupleOwner(
     let candidates = arms;
     for (const { test, negate } of guards) {
       if (test.kind !== 'tag' || test.key !== key) continue;
-      if (test.samePrimitive && candidates.some((arm) => arm.tag[0] !== test.value[0])) return;
+      if (test.samePrimitive && candidates.some((arm) => !arm.tag.startsWith(test.value[0])))
+        return;
       candidates = candidates.filter((arm) => (arm.tag === test.value) !== negate);
     }
     const type = candidates[0]?.type;
@@ -509,7 +510,9 @@ function narrowGuardedMembers(
       const tags = candidates.map((owner) => declaredTag(owner, workspace, test.key));
       // Abstract equality agrees with strict equality within one primitive type.
       if (
-        tags.some((tag) => tag === undefined || (test.samePrimitive && tag[0] !== test.value[0]))
+        tags.some(
+          (tag) => tag === undefined || (test.samePrimitive && !tag.startsWith(test.value[0])),
+        )
       ) {
         unknownTag = true;
         return;

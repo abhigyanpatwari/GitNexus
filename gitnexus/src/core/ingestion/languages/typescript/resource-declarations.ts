@@ -3,7 +3,7 @@ import { FUNCTION_NODE_TYPES } from '../../utils/ast-helpers.js';
 import type { Change } from './syntax-recovery.js';
 
 const lineBreak = /[\n\r\u2028\u2029]/u;
-const escapedUsing = '\\u0075sing';
+const escapedUsing = String.raw`\u0075sing`;
 const escapedLine = escapedUsing + '\n';
 const awaitOwners = [...FUNCTION_NODE_TYPES, 'generator_function', 'class_static_block'];
 

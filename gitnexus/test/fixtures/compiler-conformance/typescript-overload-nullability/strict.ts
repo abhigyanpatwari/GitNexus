@@ -202,3 +202,42 @@ export function guardedFlags(flag: boolean | undefined, state: boolean | 'ok') {
   if (state !== false) enabled(state);
   enabled(state);
 }
+
+export function shadowedUndefined(undefined: string) {
+  optionalToken(undefined);
+  optionalToken(void 0);
+}
+
+export function localUndefined() {
+  {
+    const undefined = 'bad';
+    optionalToken(undefined);
+  }
+  optionalToken(undefined);
+}
+
+export function matchingUndefined(undefined: 'ok') {
+  optionalToken(undefined);
+}
+
+export function nullableUndefined(undefined: null) {
+  optionalToken(undefined);
+}
+
+export function narrowUndefined(undefined: 'ok' | 'bad') {
+  if (undefined === 'ok') optionalToken(undefined);
+  if ('bad' === undefined) optionalToken(undefined);
+}
+
+export function typeOfUndefined(undefined: string | undefined) {
+  if (typeof undefined === 'undefined') optionalToken(undefined);
+  if (typeof undefined === 'string') optionalToken(undefined);
+  optionalToken(void 0);
+}
+
+export function writeUndefined() {
+  let undefined: 'ok' | 'bad' = 'ok';
+  optionalToken(undefined);
+  undefined = 'bad';
+  optionalToken(undefined);
+}

@@ -33,7 +33,7 @@ import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload
 import { resolveDefGraphId, simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { methodContractSignatures, type MethodContract } from '../../heritage-substitutions.js';
 import { recordPrototypeWrite } from './receiver-binding.js';
-import { classScope } from './awaited.js';
+import { classMemberSide, classScope } from './awaited.js';
 import { declaredNamespaceValue } from '../../scope-resolution/scope/published-namespace-member.js';
 import { decodeReceiverChain, hasRejectedIndexOperand } from '../../utils/receiver-chain-codec.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
@@ -170,13 +170,12 @@ function collectMethodOwner(
   contracts.add(previous);
   contracts.add(def);
   const name = simpleQualifiedName(def) ?? '';
-  const owners = methodOwners.get(name);
-  if (owners) {
-    owners.add(previous.ownerId);
-    owners.add(def.ownerId);
-  } else {
-    methodOwners.set(name, new Set([previous.ownerId, def.ownerId]));
-  }
+  addResultOwner(methodOwners, name, previous.ownerId);
+  addResultOwner(methodOwners, name, def.ownerId);
+  // Overload signatures can return different owners. Keep the actual call
+  // and its arguments through the existing result-consumer pass.
+  addResultOwner(constructed, name, previous.ownerId);
+  addResultOwner(constructed, name, def.ownerId);
 }
 
 function collectOverloadedFunctionIds(scope: Scope, functionIds: Set<string>): void {
@@ -276,11 +275,10 @@ export const resolveTsConstructorCall: ScopeResolver['resolveConstructorCall'] =
   methods,
   site,
   indexes,
-  model,
 ) => {
   if (rejectedConstructions.get(site) === owner.nodeId)
     return { kind: 'inapplicable', candidateIds: [] };
-  return checkConstructorScope?.(owner, methods, site, indexes, model);
+  return checkConstructorScope(owner, methods, site, indexes);
 };
 
 function invalidConstructor(
@@ -896,27 +894,6 @@ function splitMethodResult(
   if (peer && instanceResult(peer, method.ownerId, indexes)) return { name, owner: method.ownerId };
 }
 
-export function classMemberSide(
-  peer: SymbolDefinition,
-  owner: string,
-  indexes: ScopeResolutionIndexes,
-) {
-  if (
-    peer.type !== 'Method' ||
-    peer.ownerId !== owner ||
-    peer.isOverloadSignature ||
-    !peer.declarationRange
-  )
-    return;
-  const id = makeScopeId({
-    filePath: peer.filePath,
-    range: peer.declarationRange,
-    kind: 'Function',
-  });
-  const fn = indexes.scopeTree.getScope(id);
-  if (fn) return fn.lookupPolicy?.ownsClassStaticReceiver ? 'static' : 'instance';
-}
-
 function instanceResult(peer: SymbolDefinition, owner: string, indexes: ScopeResolutionIndexes) {
   return !!peer.returnType && classMemberSide(peer, owner, indexes) === 'instance';
 }
@@ -1525,7 +1502,7 @@ function constructionMatch(
     return;
   }
   const method = constructors[0]?.def;
-  if (!method || method.type !== 'Method' || method.isOverloadSignature) return;
+  if (method?.type !== 'Method' || method.isOverloadSignature) return;
   const selected = selectProjectOverload([method], call, indexes);
   if (selected === null) return false;
   if (selected === method && typescriptArityCompatibility(method, call) === 'compatible')
@@ -1659,12 +1636,7 @@ function addMethodContract(
 
 /** One class body can satisfy several signatures. An interface overload
  * set is one property, represented by its first declaration. */
-export const registerTsMethodContracts: NonNullable<ScopeResolver['emitPostResolutionEdges']> = (
-  graph,
-  _files,
-  lookup,
-  indexes,
-) => {
+export const registerTsMethodContracts = ((graph, _files, lookup, indexes) => {
   const methods = methodOverloads.get(indexes.scopeTree)?.contracts;
   if (!methods?.size) return;
   const groups = new Map<string, MethodGroup>();
@@ -1672,8 +1644,8 @@ export const registerTsMethodContracts: NonNullable<ScopeResolver['emitPostResol
     const owner = method.ownerId && indexes.defs.get(method.ownerId);
     if (owner?.type !== 'Interface' && owner?.type !== 'Class') continue;
     const methodId = resolveDefGraphId(method.filePath, method, lookup);
-    const node = methodId && graph.getNode(methodId);
-    if (!node || node.label !== 'Method') continue;
+    const node = methodId ? graph.getNode(methodId) : undefined;
+    if (node?.label !== 'Method') continue;
     const isInterface = owner.type === 'Interface';
     const key = isInterface
       ? resolveDefGraphId(owner.filePath, owner, lookup)
@@ -1681,7 +1653,7 @@ export const registerTsMethodContracts: NonNullable<ScopeResolver['emitPostResol
     if (key) addMethodContract(groups, key, node, method, isInterface);
   }
   publishMethodContracts(groups);
-};
+}) satisfies NonNullable<ScopeResolver['emitPostResolutionEdges']>;
 
 function publishMethodContracts(groups: ReadonlyMap<string, MethodGroup>) {
   for (const { representative, declarations, signatures } of groups.values()) {
@@ -2023,9 +1995,9 @@ function acceptsParameter(
     const claim = lookupNameClaim(scope, annotation, indexes, { purpose: 'type' });
     return claim.status === 'absent' || undefined;
   }
-  // A provably unreachable operand is assignable to every parameter.
-  // Signature ordering and the other arguments still participate.
-  if (type === 'never') return true;
+  // Every value is a subtype of unknown. An unreachable operand is
+  // applicable to every signature, subject to the remaining parameters.
+  if (type === 'never' || annotation === 'unknown' || annotation === 'any') return true;
   const optional = optionalParameter(signature, index);
   if (type === 'undefined' && optional) return true;
   const looseNull = mode === 'loose' && isNullish(type);
@@ -2357,7 +2329,10 @@ function bindingSpelling(
 ) {
   if (arg.widened) return arg.widened;
   const binding = spreadBinding(arg.binding, site, indexes);
-  if (!binding) return arg.union;
+  if (!binding)
+    return (
+      arg.union ?? (arg.binding === 'undefined' ? undefinedArgumentType(site, indexes) : undefined)
+    );
   const spelling = binding.declaredSpelling ?? binding.rawName;
   const scope = binding.declaredAtScope;
   const position = binding.bindingRange ?? site.atRange;
@@ -2656,19 +2631,22 @@ function expandSpreadArguments(
 }
 
 // The identifier in `{ value: undefined }` can be a typed local binding.
+function undefinedArgumentType(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  const claim = lookupNameClaim(site.inScope, 'undefined', indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
+  return claim.status === 'absent' && !claim.typeBinding
+    ? 'undefined'
+    : (claim.typeBinding?.declaredSpelling ?? claim.typeBinding?.rawName);
+}
+
 function fieldUndefinedLookup(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
   let shadowType: string | undefined;
   let checked = false;
   return () => {
     if (!checked) {
-      const claim = lookupNameClaim(site.inScope, 'undefined', indexes, {
-        purpose: 'value',
-        position: site.atRange,
-      });
-      shadowType =
-        claim.status === 'absent' && !claim.typeBinding
-          ? 'undefined'
-          : (claim.typeBinding?.declaredSpelling ?? claim.typeBinding?.rawName);
+      shadowType = undefinedArgumentType(site, indexes);
       checked = true;
     }
     return shadowType;

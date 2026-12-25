@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict';
-import { describe, it, afterEach, runPipelineFromRepo } from '../../../support/fixtures.js';
+import {
+  describe,
+  it,
+  afterEach,
+  runPipelineFromRepo,
+  type RelEdge,
+} from '../../../support/fixtures.js';
+import { compareCodeUnits } from '../../../compare.mjs';
 import {
   createOverrideRunner,
   expectCallsClassMethod,
@@ -7,6 +14,14 @@ import {
 } from '../../../../../test/helpers/untyped-override-return.js';
 
 const runCase = createOverrideRunner(runPipelineFromRepo, afterEach);
+
+function callersOfRun(calls: readonly RelEdge[]) {
+  return calls
+    .filter((edge) => edge.target === 'run')
+    .map((edge) => edge.source)
+    .sort(compareCodeUnits);
+}
+
 describe('untyped override return-type boundary (#4488)', () => {
   it('TypeScript: stops at untyped/async overrides, preserves this, alias, else-branch, and super.step()', async () => {
     const { result, calls } = await runCase({
@@ -81,6 +96,12 @@ function useSubSuper() {
 `,
     });
 
+    assert.deepEqual(callersOfRun(calls), [
+      'useSubAlias',
+      'useSubBranch',
+      'useSubSelf',
+      'useSubSuper',
+    ]);
     expectDeclined(result, calls, 'useSubOther');
     expectCallsClassMethod(result, calls, 'useSubSelf', 'SubSelf', 'run');
     expectCallsClassMethod(result, calls, 'useSubAlias', 'SubAlias', 'run');
@@ -102,6 +123,7 @@ function useAsync(value: AsyncChain) { return value.step().run(); }
 function useSync(value: Chain) { return value.step().run(); }
 `,
     });
+    assert.deepEqual(callersOfRun(calls), ['useSync']);
     expectCallsClassMethod(result, calls, 'useAsync', 'AsyncChain', 'step');
     expectDeclined(result, calls, 'useAsync');
     expectCallsClassMethod(result, calls, 'useSync', 'Chain', 'run');
@@ -121,6 +143,7 @@ function goodBound(value: number) { const x = new Fluent(); return x.step(value)
 function wrongBound(value: string) { const x = new Fluent(); return x.step(value).run(); }
 function wrongType() { const x = new Fluent(); return x.step("bad").run(); }`,
     });
+    assert.deepEqual(callersOfRun(calls), ['good', 'goodBound']);
     expectCallsClassMethod(result, calls, 'good', 'Fluent', 'run');
     expectCallsClassMethod(result, calls, 'goodBound', 'Fluent', 'run');
     for (const caller of ['missing', 'excess', 'wrongType', 'wrongBound']) {
@@ -155,6 +178,7 @@ function wrongFlag(x: Branch) { return x.step('yes').run(); }
 function wrongLabel(x: Sibling) { return x.step(false).run(); }
 function extraFlag(x: Branch) { return x.step(true, true).run(); }`,
     });
+    assert.deepEqual(callersOfRun(calls), ['defaultFlag', 'inherited', 'sibling', 'typedFlag']);
     expectCallsClassMethod(result, calls, 'defaultFlag', 'Branch', 'run');
     expectCallsClassMethod(result, calls, 'typedFlag', 'Branch', 'run');
     expectCallsClassMethod(result, calls, 'inherited', 'Branch', 'step');
@@ -347,6 +371,7 @@ function useInvalid() {
   return x.step().run();
 }`,
     });
+    assert.deepEqual(callersOfRun(calls), []);
     expectDeclined(result, calls, 'useInvalid');
   });
 });

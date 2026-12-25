@@ -6,9 +6,9 @@ import { isField } from './class-field-asi.js';
 import { boundNames } from './local-loaders.js';
 import type { Change } from './syntax-recovery.js';
 
-const escapedYield = '\\u0079ield';
-const escapedAwait = '\\u0061wait';
-const escapedOf = '\\u006ff';
+const escapedYield = String.raw`\u0079ield`;
+const escapedAwait = String.raw`\u0061wait`;
+const escapedOf = String.raw`\u006ff`;
 
 export function strictBody(body: Parser.SyntaxNode | null): boolean {
   if (!body) return false;

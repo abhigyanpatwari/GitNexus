@@ -278,3 +278,36 @@ test('assignments narrow destructured union parameters at the selected leaf', as
     ],
   );
 });
+
+test('distinguishes grouped bigint guards and normalizes predicate parameter names', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': String.raw`
+class Numeric { readonly kind = -1; run() {} }
+class Large { readonly kind = -1n; run() {} }
+export function grouped(x: Numeric | Large) {
+  if (x.kind === -(1n)) x.run();
+}
+export function numeric(x: Numeric | Large) {
+  if (x.kind === -(1)) x.run();
+}
+function isLarge(x: Numeric | Large): \u0078 is Large { return x.kind === -1n; }
+function checkLarge(\u0078: Numeric | Large): x is Large { return x.kind === -1n; }
+export function checked(x: Numeric | Large) {
+  if (isLarge(x)) x.run();
+}
+export function reversed(x: Numeric | Large) {
+  if (checkLarge(x)) x.run();
+}
+`,
+    },
+    [
+      'Function:app.ts:grouped -> Method:app.ts:Large.run#0',
+      'Function:app.ts:numeric -> Method:app.ts:Numeric.run#0',
+      'Function:app.ts:checked -> Function:app.ts:isLarge',
+      'Function:app.ts:checked -> Method:app.ts:Large.run#0',
+      'Function:app.ts:reversed -> Function:app.ts:checkLarge',
+      'Function:app.ts:reversed -> Method:app.ts:Large.run#0',
+    ],
+  );
+});

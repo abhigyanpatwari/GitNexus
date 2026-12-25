@@ -1538,11 +1538,11 @@ export interface FoldedReceiverPosition {
  * `foldReceiverChain` answers "which class", so a chain ending at a member
  * declared as `Dictionary<string, User>` reads as a miss there. That miss is
  * itself informative: every step was typed by a declaration in the program, and
- * the last one names a type the program does not contain. Exposed for the
- * receiver-origin classifier, which needs exactly that to tell a library-typed
- * receiver from an untypable one. Same fold, same declines — nothing is typed
- * here that `foldReceiverChain` would not type — and it reports nothing to
- * `recordReceiverType`.
+ * the last one names a type the program does not contain. The receiver-origin
+ * classifier uses this distinction to identify library-typed receivers.
+ * Without firstField the fold declines the same chains as foldReceiverChain.
+ * A proven firstField skips base resolution and the first step. Remaining
+ * steps use the same checks. This fold never calls recordReceiverType.
  */
 export function foldReceiverChainPosition(
   chain: DecodedReceiverChain,

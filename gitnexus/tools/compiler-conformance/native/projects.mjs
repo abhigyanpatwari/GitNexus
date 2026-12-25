@@ -132,7 +132,12 @@ export function checkReports(project, reference, actual) {
   assert.deepEqual(locations(actual), locations(reference), label + ' call names and ranges');
 }
 
-export async function checkProjects(projects, produce, observe = graphReport, verifyPublications) {
+export async function checkProjects(
+  projects,
+  produce,
+  observe = graphReport,
+  verifyPublications = null,
+) {
   let hits = 0;
   let edges = 0;
   const failures = [];

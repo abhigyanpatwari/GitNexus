@@ -3,9 +3,13 @@ import { test } from 'node:test';
 import { describe, it, useFixture } from '../../../support/fixtures.js';
 import { getProviderForFile } from '../../../../../dist/core/ingestion/languages/index.js';
 import { extractParsedFile } from '../../../../../dist/core/ingestion/scope-extractor-bridge.js';
-import { checkCallSyntax } from './call-syntax.js';
+import { checkCallSyntax, checkMethodIdentity } from './call-syntax.js';
 
-checkCallSyntax('app.ts');
+describe('Tagged calls in app.ts', () => {
+  for (const [title, body] of Object.entries(checkCallSyntax('app.ts'))) it(title, body);
+});
+
+checkMethodIdentity('app.ts');
 
 test('literal evidence starts at slot one for tags and slot zero for ordinary calls', () => {
   const file = 'evidence.ts';

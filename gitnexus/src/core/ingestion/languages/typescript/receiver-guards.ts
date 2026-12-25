@@ -100,6 +100,9 @@ function tagValue(node: SyntaxNode | null): string | undefined {
   if (literal === undefined) return;
   // Property-key conversion alone would equate the string "1" and number 1.
   if (node.type === 'string' || node.type === 'template_string') return 's' + literal;
+  // In -(1n), the bigint suffix belongs to the grouped numeric operand.
+  if (node.type === 'unary_expression') node = unwrapLiteral(node.childForFieldName('argument'));
+  if (node?.type !== 'number') return;
   return (node.text.endsWith('n') ? 'i' : 'n') + literal;
 }
 
@@ -254,9 +257,13 @@ export function recordGuardDeclaration(facts: ReceiverGuards, nodes: Record<stri
   if (!targetName) return;
   const parameters = fn.childForFieldName('parameters')?.namedChildren;
   if (!parameters) return;
+  const parameter = canonicalTypeScriptName(name.text);
   const argument = parameters
     .filter((p) => !p.isExtra && p.childForFieldName('pattern')?.type !== 'this')
-    .findIndex((p) => p.childForFieldName('pattern')?.text === name.text);
+    .findIndex((p) => {
+      const pattern = p.childForFieldName('pattern');
+      return pattern?.type === 'identifier' && canonicalTypeScriptName(pattern.text) === parameter;
+    });
   if (argument < 0) return;
   facts.predicates ??= {};
   facts.predicates[positionOf(fn)] = {

@@ -339,8 +339,8 @@ function captureNestedLiterals<Scope>(
     if (unsafe.has(inner.id)) return;
     if (!fields.has(inner.id)) fields.set(inner.id, literalBindings(inner));
     const member = propertyName(method.childForFieldName('property'));
-    const target = member && literalCallable(fields.get(inner.id)?.get(member));
-    if (target && target.type === 'method_definition') pending.push({ root, call, inner });
+    if (member && literalCallable(fields.get(inner.id)?.get(member))?.type === 'method_definition')
+      pending.push({ root, call, inner });
   }
 
   for (const use of uses) {
@@ -494,11 +494,11 @@ export function localCallableAliases<Scope>(
     if (target && !qualified) target = capturedValue(target, origin, lookup, changed, bound);
     return target && aliasCopy(node, name, target, receiver, qualified);
   }
-  // A bound method keeps the receiver selected when the alias was made.
+  // A bound callable keeps the function or receiver selected when the alias was made.
   // Use the original name only while its own binding is stable.
   function savedReceiver(entry: Alias, origin: Scope, change: Change) {
     const { node, scope, alias } = entry;
-    if (scope !== origin || !alias.key || !alias.bound) return;
+    if (scope !== origin || !alias.bound) return;
     const value =
       change.at > node.startIndex
         ? change.initial
@@ -507,6 +507,7 @@ export function localCallableAliases<Scope>(
     const name = canonicalTypeScriptName(value.text);
     const owner = lookup(scope, name);
     if (!owner || changed.get(owner)?.has(name) || unsafeBind.get(owner)?.has(name)) return;
+    if (!alias.key) return aliasCopy(node, entry.name, value);
     return aliasCopy(node, entry.name, alias.source, name, alias.key);
   }
 
@@ -538,7 +539,11 @@ export function localCallableAliases<Scope>(
   return copies.size || registrations.size ? { copies, registrations } : undefined;
 }
 
-export function escapesLiteral(node: SyntaxNode, parent: SyntaxNode | undefined) {
+export function escapesLiteral(
+  node: SyntaxNode,
+  parent: SyntaxNode | undefined,
+  localNames: ReadonlySet<string>,
+) {
   if (!parent) return false;
   switch (parent.type) {
     case 'member_expression':
@@ -553,10 +558,22 @@ export function escapesLiteral(node: SyntaxNode, parent: SyntaxNode | undefined)
     case 'formal_parameters':
       return false;
     case 'arguments': {
-      const callee = parent.parent?.childForFieldName('function');
+      // Only a saved method bound to its own outer receiver is an extraction.
+      // Local receivers can be mutated before later copies in this scope.
+      const call = parent.parent;
+      const binding = call?.parent;
+      if (
+        call?.type !== 'call_expression' ||
+        binding?.type !== 'variable_declarator' ||
+        binding.parent?.firstChild?.type !== 'const' ||
+        binding.childForFieldName('name')?.type !== 'identifier'
+      )
+        return true;
+      const alias = callableSource(call, true);
       return (
-        callee?.type !== 'member_expression' ||
-        callee.childForFieldName('property')?.text !== 'bind'
+        !alias?.key ||
+        localNames.has(alias.receiver) ||
+        alias.receiver !== canonicalTypeScriptName(node.text)
       );
     }
     default:

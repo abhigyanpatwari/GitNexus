@@ -23,6 +23,7 @@ import {
 import path from 'path';
 import fs from 'node:fs';
 import os from 'node:os';
+import { compareProject } from '../../check.mjs';
 
 // ---------------------------------------------------------------------------
 // Heritage: class extends + implements interface
@@ -380,6 +381,12 @@ export function reassignPlain() { let r = new User(); r = new Repo(); r.save(); 
 export function reassignWrapped() { let r = (new User()); r = new Repo(); r.save(); }
 export function redeclarePlain() { var r = new User(); var r = new Repo(); r.save(); }
 export function redeclareWrapped() { var r = (new User()); var r = (new Repo()); r.save(); }
+export function redeclareMixed() { var r = new User(); /* next */ var r = (new Repo()); r.save(); }
+export function redeclareList() { var r = new User(), r = new Repo(); r.save(); }
+export function typedVar() { var r: User = new User(); var r = new Repo(); r.save(); }
+export function observedVar() { var r = (new User()); r.save(); var r = new Repo(); }
+class Input extends Repo { constructor(ok: boolean) { super(); } }
+export function inputVar() { var r = new User(); var r = new Input(r.save()); }
 class Holder { item: User; }
 export function destructureFirst(holder: Holder) { var { item: r } = holder; var r = (new Repo()); r.save(); }
 export function destructureLast(holder: Holder) { var r = (new Repo()); var { item: r } = holder; r.save(); }
@@ -403,6 +410,17 @@ export function opaqueCastLast(holder: Holder) { var { item: value } = holder; v
   it('lets a later wrapped var redeclaration win, as a plain one does', () => {
     expect(saveTargets('redeclarePlain')).toEqual(['repo.ts']);
     expect(saveTargets('redeclareWrapped')).toEqual(saveTargets('redeclarePlain'));
+  });
+
+  it('keeps source order across adjacent mixed and list initializers', () => {
+    expect(saveTargets('redeclareMixed')).toEqual(['repo.ts']);
+    expect(saveTargets('redeclareList')).toEqual(['repo.ts']);
+  });
+
+  it('preserves explicit types and receivers read before the next initializer completes', () => {
+    expect(saveTargets('typedVar')).toEqual(['user.ts']);
+    expect(saveTargets('observedVar')).toEqual(['user.ts']);
+    expect(saveTargets('inputVar')).toEqual(['user.ts']);
   });
 
   it.each([
@@ -1445,10 +1463,8 @@ describe('TypeScript chain-typed receiver folding to an interface (Case 3b, #283
   });
 });
 
-// #3498: `ns.make()` takes `make`'s return annotation from the namespace's
-// module. A class method of the same name hoists its return type to the module
-// under that name, so the lookup must stay anchored on the module function and
-// fail closed instead of typing the receiver as the method's return.
+// #3498: A method's hoisted return type must neither replace a namespace
+// function's declared result nor supply a result for a dynamic factory.
 describe('TypeScript namespace factory result types (#3498)', () => {
   let result: PipelineResult;
   let repoDir: string;
@@ -1456,6 +1472,16 @@ describe('TypeScript namespace factory result types (#3498)', () => {
   beforeAll(async () => {
     repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ts-namespace-factory-'));
     writeFixtureRepo(repoDir, {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          strict: true,
+          noEmit: true,
+          types: [],
+        },
+      }),
       'src/mod.ts': `export class C {
   m(): number {
     return 1;
@@ -1478,8 +1504,15 @@ export function build(): C {
   return new C();
 }
 
+export function choose(value: any) {
+  return value ?? new C();
+}
+
 export class Builder {
   build(): Other {
+    return new Other();
+  }
+  choose(value: any): Other {
     return new Other();
   }
 }
@@ -1504,9 +1537,27 @@ export function hoistedCall() {
 export function hoistedInline() {
   return hz.build().m();
 }
+
+export function methodCall(builder: hz.Builder) {
+  return builder.build().m();
+}
+
+export function dynamicCall(value: any) {
+  const y = hz.choose(value);
+  return y.m();
+}
+
+export function dynamicInline(value: any) {
+  return hz.choose(value).m();
+}
+
+export function methodChoice(builder: hz.Builder, value: any) {
+  return builder.choose(value).m();
+}
 `,
     });
-    result = await runPipelineFromRepo(repoDir, () => {}, {});
+    const { pipeline } = await compareProject(repoDir);
+    result = pipeline;
   }, 60000);
 
   afterAll(() => {
@@ -1516,8 +1567,12 @@ export function hoistedInline() {
   it.each([
     { source: 'aliasCall', targets: ['Method:src/mod.ts:C.m#0'] },
     { source: 'inlineCall', targets: ['Method:src/mod.ts:C.m#0'] },
-    { source: 'hoistedCall', targets: [] },
-    { source: 'hoistedInline', targets: [] },
+    { source: 'hoistedCall', targets: ['Method:src/mod.ts:C.m#0'] },
+    { source: 'hoistedInline', targets: ['Method:src/mod.ts:C.m#0'] },
+    { source: 'methodCall', targets: ['Method:src/mod.ts:Other.m#0'] },
+    { source: 'methodChoice', targets: ['Method:src/mod.ts:Other.m#0'] },
+    { source: 'dynamicCall', targets: [] },
+    { source: 'dynamicInline', targets: [] },
   ])('resolves m called from $source to $targets', ({ source, targets }) => {
     expect(
       getRelationships(result, 'CALLS')
@@ -1526,16 +1581,26 @@ export function hoistedInline() {
     ).toEqual(targets);
   });
 
-  it('records the hoisted sites as dropped instead of an exact miss', () => {
+  it('records both dynamic sites as dropped instead of an exact miss', () => {
     const dropped = getResolutionOutcomes(result)
       .filter((outcome) => outcome.kind === 'suppressed')
       .filter(
         (outcome) =>
           outcome.reason === 'receiver-unresolved' && outcome.filePath === 'src/callers.ts',
       )
-      .map((outcome) => `${outcome.range.startLine}:${outcome.name}`)
-      .sort();
-    expect(dropped).toEqual(['15:m', '19:m']);
+      .sort((a, b) => a.range.startLine - b.range.startLine)
+      .map(({ name, siteKind, range }) => [
+        siteKind,
+        name,
+        range.startLine,
+        range.startCol,
+        range.endLine,
+        range.endCol,
+      ]);
+    expect(dropped).toEqual([
+      ['call', 'm', 28, 9, 28, 14],
+      ['call', 'm', 32, 9, 32, 29],
+    ]);
   });
 });
 

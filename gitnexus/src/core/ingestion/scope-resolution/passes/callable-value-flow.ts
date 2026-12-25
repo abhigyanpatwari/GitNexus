@@ -1328,8 +1328,7 @@ function qualifiedSeedTargets(
     scopes,
     graphTargets,
     targetIndexes,
-    receiver === 'instance' ? undefined : receiver,
-    position,
+    { lexicalClass: receiver === 'instance' ? undefined : receiver, position },
   );
 }
 
@@ -1454,8 +1453,7 @@ function resolveBoundMemberCandidates(
   scopes: ScopeResolutionIndexes,
   graphTargets: ReadonlyMap<string, Target>,
   targetIndexes: CallableTargetIndexes,
-  lexicalClass?: SymbolDefinition,
-  position?: Range,
+  { lexicalClass, position }: { lexicalClass?: SymbolDefinition; position?: Range },
 ): readonly Target[] {
   const normalized = normalizeSymbolName(qualifiedName);
   const lastDot = normalized.lastIndexOf('.');

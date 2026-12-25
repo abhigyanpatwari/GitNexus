@@ -232,3 +232,29 @@ type Optional<T> = [T?];
 export function optionalGeneric(pair: Optional<Blue>) {
   pair[0]?.save();
 }
+
+type Rows = [Red[], [Blue, Red], last?: Blue[]];
+
+export function rows(items: Rows) {
+  items[0][0].save();
+  items[1][0].save();
+  items[1][1].save();
+  items[2]?.[0].save();
+}
+
+export function grouped(pair: [Red?], arrays: [Blue[]?], nested: [[Red]?]) {
+  (pair[0])?.save();
+  arrays[0]?.[0].save();
+  ((nested[0]))?.[0].save();
+}
+
+type Mixed<T> = [[string, Red], [Blue?], readonly [Blue, T], [x?: T[]], [Red[], ...Blue[]], [() => void, Red]];
+
+export function mixed(items: Mixed<Red>) {
+  items[0][1].save();
+  items[1][0]?.save();
+  items[2][1].save();
+  items[3][0]?.[0].save();
+  items[4][1].save();
+  items[5][1].save();
+}

@@ -136,6 +136,45 @@ export function masked(Service) { const f = Service.act.bind(Service); f(); }`,
     },
   );
 
+  it('forgets a later method copy after passing its object to bind in ' + file, async () => {
+    await assertCachedCalls(
+      {
+        [file]: `function original() {}
+export function receiver(mutate) {
+  const api = { run: original };
+  mutate.bind(api)();
+  const f = api.run;
+  f();
+}
+export function partial(mutate) {
+  const api = { run: original };
+  mutate.bind(undefined, api)();
+  const f = api.run;
+  f();
+}
+export function saved(mutate) {
+  const api = { run: original, change: mutate };
+  const apply = api.change.bind(api);
+  apply();
+  const f = api.run;
+  f();
+}
+export function method() {
+  const api = { run: original };
+  const f = api.run.bind(api);
+  f();
+}
+export function before(mutate) {
+  const api = { run: original };
+  const f = api.run;
+  mutate.bind(api)();
+  f();
+}`,
+      },
+      [calls('method', 'original'), calls('before', 'original')],
+    );
+  });
+
   it('ends the initial callback at its direct reassignment in ' + file, async () => {
     const annotation = file.endsWith('.ts') ? ': number' : '';
     await assertCachedCalls(

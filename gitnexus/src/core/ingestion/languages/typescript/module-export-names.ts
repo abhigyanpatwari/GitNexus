@@ -1,14 +1,22 @@
 import type Parser from 'tree-sitter';
-import { canonicalModuleExportName, isModuleBinding, SIMPLE_IDENT_RE } from './identifiers.js';
+import {
+  canonicalModuleExportName,
+  canonicalTypeScriptName,
+  isModuleBinding,
+  SIMPLE_IDENT_RE,
+} from './identifiers.js';
 import { splitImportStatement, typeOnlyModuleElement } from './import-decomposer.js';
 import { boundNames } from './local-loaders.js';
 import type { Change } from './syntax-recovery.js';
 
 function escapedModuleName(word: Parser.SyntaxNode): Change {
+  const text = word.text;
+  const [first] = text;
+  const hex = first.codePointAt(0).toString(16);
   return {
     at: word.startIndex,
     end: word.endIndex,
-    token: '\\u{' + word.text.charCodeAt(0).toString(16) + '}' + word.text.slice(1),
+    token: '\\' + `u{${hex}}${text.slice(first.length)}`,
   };
 }
 
@@ -150,7 +158,7 @@ export function validModuleExportNameChanges(
         original?.id === name.id &&
         local?.type === 'identifier' &&
         isModuleBinding(local.text) &&
-        locals.get(local.text) === true
+        locals.get(canonicalTypeScriptName(local.text)) === true
       );
     }
     if (spec?.type !== 'export_specifier') return false;

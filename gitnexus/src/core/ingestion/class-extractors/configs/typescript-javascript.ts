@@ -6,7 +6,10 @@ import { outerParenthesizedExpression, type SyntaxNode } from '../../utils/ast-h
 import type { LanguageProvider } from '../../language-provider.js';
 import { createClassExtractor } from '../generic.js';
 import { positionQualifiedCallableName } from '../../workers/callable-id.js';
-import { namespacePublications } from '../../languages/typescript/namespace-exports.js';
+import {
+  beginNamespaceExports,
+  namespacePublications,
+} from '../../languages/typescript/namespace-exports.js';
 
 const classDeclarations = ['class_declaration', 'abstract_class_declaration'];
 const repeatedClasses = new WeakMap<SyntaxNode['tree'], ReadonlySet<number>>();
@@ -225,6 +228,9 @@ export const vueClassConfig: ClassExtractionConfig = {
 export const createTsJsClassExtractor = (config: ClassExtractionConfig) => {
   const extractor = createClassExtractor(config);
   const extract: typeof extractor.extract = (node, fallback) => {
+    // Direct extraction can precede scope capture. Register the file before caching owners.
+    if (config.language === SupportedLanguages.TypeScript && fallback?.filePath && node.tree)
+      beginNamespaceExports(node.tree, fallback.filePath);
     const owner = extractor.extract(node, fallback);
     const qualifiedName = owner && localTypeName(node, owner.qualifiedName);
     return owner && qualifiedName ? { ...owner, qualifiedName } : owner;

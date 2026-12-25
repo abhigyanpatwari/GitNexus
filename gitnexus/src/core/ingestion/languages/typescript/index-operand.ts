@@ -6,7 +6,7 @@ import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { tsAwaitedType } from './awaited.js';
-import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { outerParenthesizedExpression, type SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   canonicalTypeScriptName,
   isArrayElementIndex,
@@ -26,6 +26,7 @@ import {
   boundIndexSignature,
   indexKeyType,
   signatureElement,
+  signatureTuple,
   type IndexKeyType,
   type IndexProperty,
 } from './index-signatures.js';
@@ -319,12 +320,16 @@ function tsIndexOperand(
     literalIndexType(node) ?? tsDeclaredIndexValue(node, subscript, evidence, literalStringKey);
   // The guard belongs to the access after this subscript. An optional
   // subscript on the container does not guard the selected element.
-  if (
-    value?.startsWith('n:p:') &&
-    subscript.parent?.type === 'member_expression' &&
-    subscript.parent.children.some((child) => child.type === 'optional_chain')
-  )
-    return { kind: 'literal', value: 'n:optional:' + value.slice(2) };
+  if (value?.startsWith('n:p:')) {
+    const receiver = outerParenthesizedExpression(subscript);
+    const access = receiver.parent;
+    if (
+      (access?.type === 'member_expression' || access?.type === 'subscript_expression') &&
+      access.childForFieldName('object')?.id === receiver.id &&
+      access.children.some((child) => child.type === 'optional_chain')
+    )
+      return { kind: 'literal', value: 'n:optional:' + value.slice(2) };
+  }
   if (value) return { kind: 'literal', value };
 }
 
@@ -506,12 +511,8 @@ function indexedTupleElement(
   if (!context) return value;
   const slot = signature ? signatureElement(signature, container, context, value) : value;
   if (!slot || bindsTypeParameter(context.scope, slot, context.indexes)) return;
-  // Keep a nested alias indexable only if its element names still denote
-  // the very same declarations in the enclosing tuple's scope.
   const alias = boundIndexSignature(slot, context);
-  if (alias?.tuple?.every((item) => signatureElement(alias, slot, context, item) === item))
-    return '[' + alias.tuple.join(', ') + ']';
-  return slot;
+  return alias?.tuple ? signatureTuple(alias, slot, context, alias.tuple) : slot;
 }
 
 function checkedTsElement(

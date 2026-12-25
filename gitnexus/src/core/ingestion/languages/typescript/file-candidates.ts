@@ -90,6 +90,8 @@ export interface FileResolutionOptions {
   readonly moduleSuffixes?: readonly string[];
 }
 
+const DEFAULT_FILE_OPTIONS: FileResolutionOptions = { typescript: true };
+
 /** A suffix precedes the whole extension, including the `.d` of a declaration. */
 function findCandidate(
   file: string,
@@ -182,7 +184,7 @@ function resolveExtensionProbes(
 export function resolveFile(
   stem: string,
   allFiles: ReadonlySet<string>,
-  options: FileResolutionOptions = { typescript: true },
+  options: FileResolutionOptions = DEFAULT_FILE_OPTIONS,
 ): string | null {
   if (stem === '') return null;
   const ext = scriptExtension(stem);

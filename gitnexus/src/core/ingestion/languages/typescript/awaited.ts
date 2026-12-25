@@ -91,6 +91,27 @@ export const thenableResults = new WeakMap<
 
 type ReceiverContext = Parameters<NonNullable<ScopeResolver['suppressReceiverLookup']>>[1];
 
+export function classMemberSide(
+  peer: SymbolDefinition,
+  owner: string,
+  indexes: ReceiverContext['scopes'],
+) {
+  if (
+    peer.type !== 'Method' ||
+    peer.ownerId !== owner ||
+    peer.isOverloadSignature ||
+    !peer.declarationRange
+  )
+    return;
+  const id = makeScopeId({
+    filePath: peer.filePath,
+    range: peer.declarationRange,
+    kind: 'Function',
+  });
+  const fn = indexes.scopeTree.getScope(id);
+  if (fn) return fn.lookupPolicy?.ownsClassStaticReceiver ? 'static' : 'instance';
+}
+
 export function classScope(scopes: ReceiverContext['scopes'], id: SymbolDefinition['nodeId']) {
   const owner = scopes.defs.get(id);
   if (!owner?.declarationRange) return;
@@ -126,7 +147,9 @@ function fulfillment(
   // justify a method on that intermediate value.
   if (
     [def.nodeId, ...scopes.methodDispatch.mroFor(def.nodeId)].some((key) =>
-      classScope(scopes, key)?.bindings.has('then'),
+      classScope(scopes, key)
+        ?.bindings.get('then')
+        ?.some(({ def: member }) => classMemberSide(member, key, scopes) !== 'static'),
     )
   )
     return;
@@ -155,16 +178,12 @@ function thenable(binding: TypeRef, spelling: string, scopes: ReceiverContext['s
   if (!owner) return;
   for (const id of [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)]) {
     const scope = classScope(scopes, id);
-    const members = scope?.bindings.get('then');
+    const members = scope?.bindings
+      .get('then')
+      ?.filter(({ def }) => classMemberSide(def, id, scopes) !== 'static');
     if (!scope || !members?.length) continue;
     const method = members[0].def;
     if (members.length !== 1 || !method.declarationRange || method.type !== 'Method') return null;
-    const fn = makeScopeId({
-      filePath: method.filePath,
-      range: method.declarationRange,
-      kind: 'Function',
-    });
-    if (scopes.scopeTree.getScope(fn)?.lookupPolicy?.ownsClassStaticReceiver) continue;
     if (id !== owner.nodeId) return null;
     return fulfillment(binding, spelling, owner, method, scope.id, scopes) ?? null;
   }

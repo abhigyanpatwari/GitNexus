@@ -192,7 +192,9 @@ function importedMember(
   // Population runs before the workspace index mirrors the finalized module tables.
   const published = scopes.moduleExports?.get(target, first);
   if (purpose === 'value' && published?.typeOnly) return;
-  return published?.def ?? scopes.namespaceExportsByFile?.get(target)?.get(first);
+  if (published) return published;
+  const def = scopes.namespaceExportsByFile?.get(target)?.get(first);
+  if (def) return { def, namespaceTargetFile: undefined };
 }
 
 /** Resolve a type as published, including aliases with no class body. */
@@ -205,12 +207,12 @@ export function publishedTypeMember(
   if (claim.status === 'blocked') return;
   if (members.length === 1 && imports.length === 1 && imports[0].kind === 'namespace') {
     if (bindings.some((binding) => binding.origin === 'local')) return;
-    return importedMember(imports[0], members[0], scopes, 'type');
+    return importedMember(imports[0], members[0], scopes, 'type')?.def;
   }
   return publishedNamespaceMember(bindings, members, scopes, 'type', imports)?.def;
 }
 
-/** The first member of a module handle must be a published namespace. */
+/** A module can publish another module handle before a declared namespace. */
 function importedNamespaceValue(
   edge: ImportEdge,
   [first, ...members]: readonly string[],
@@ -218,9 +220,27 @@ function importedNamespaceValue(
   purpose: LookupPurpose,
 ) {
   if (!members.length) return;
-  const def = importedMember(edge, first, scopes, purpose);
-  if (!def) return;
-  return namespaceCandidates([{ def, origin: 'import', via: edge }], members, scopes, purpose);
+  let published = importedMember(edge, first, scopes, purpose);
+  if (!published) return;
+  // Every hop consumes a written segment, including in a cycle of re-exports.
+  let index = 0;
+  while (published.namespaceTargetFile) {
+    const next = scopes.moduleExports?.get(published.namespaceTargetFile, members[index++]);
+    if (!next || (purpose === 'value' && next.typeOnly)) return null;
+    if (index === members.length) {
+      const { def } = next;
+      const scope = scopes.moduleScopes.get(def.filePath);
+      if (!scope || !def.qualifiedName) return;
+      return new Map([[def.nodeId, { def, local: def.qualifiedName, scope }]]);
+    }
+    published = next;
+  }
+  return namespaceCandidates(
+    [{ def: published.def, origin: 'import', via: edge }],
+    index ? members.slice(index) : members,
+    scopes,
+    purpose,
+  );
 }
 
 /** A declared namespace may be local, imported under an alias, or project-global. */

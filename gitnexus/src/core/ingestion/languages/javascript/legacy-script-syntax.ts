@@ -26,16 +26,28 @@ function startsLine(root: Parser.SyntaxNode, source: string, at: number): boolea
   return true;
 }
 
+// Script grammar has two exact tokens. In particular --!> does not start a comment.
+function scriptComment(source: string, from: number) {
+  let dash = source.indexOf('--', from);
+  while (dash >= 0) {
+    if (dash >= from + 2 && source.startsWith('<!', dash - 2))
+      return { at: dash - 2, end: dash + 2 };
+    if (source[dash + 2] === '>') return { at: dash, end: dash + 3 };
+    dash = source.indexOf('--', dash + 1);
+  }
+}
+
 export function htmlCommentChanges(tree: Parser.Tree, source: string): Change[] {
   const root = tree.rootNode;
   const comments =
     source.includes('-->') || (source.includes('<!--') && (root.hasError || source.includes('\r')));
   if (!comments || !jsCachedTreeMatchesGrammar(tree)) return [];
   const changes: Change[] = [];
-  const markers = /<!--|-->/gu;
   const endOfLine = /[\r\n\u2028\u2029]/gu;
-  for (let match = markers.exec(source); match; match = markers.exec(source)) {
-    const at = match.index;
+  let cursor = 0;
+  for (let match = scriptComment(source, cursor); match; match = scriptComment(source, cursor)) {
+    const { at } = match;
+    cursor = match.end;
     const token = root.descendantForIndex(at);
     // Following a declaration, the grammar can split <!-- into <, ! and --.
     // A temporary line comment keeps the source width and the same terminator.
@@ -50,7 +62,7 @@ export function htmlCommentChanges(tree: Parser.Tree, source: string): Change[] 
     if (end === undefined) break;
     if (source[end] === '\r' && (token.type === '--' || token.endIndex > end))
       changes.push({ at: end, end: end + 1, token: '\n' });
-    markers.lastIndex = end;
+    cursor = end;
   }
   return changes;
 }

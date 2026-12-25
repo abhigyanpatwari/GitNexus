@@ -3,7 +3,11 @@
  * An unproved path yields no evidence for overload or receiver selection. */
 import { outerParenthesizedExpression, type SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ArgumentGuard } from './argument-evidence.js';
-import { canonicalTypeScriptName, primitiveInitializerType } from './identifiers.js';
+import {
+  canonicalTypeScriptName,
+  isValueIdentifier,
+  primitiveInitializerType,
+} from './identifiers.js';
 
 type WriteRegion = { readonly consequence: SyntaxNode };
 
@@ -141,7 +145,7 @@ export function receiverAssignmentKind(
       : write.type !== 'assignment_expression' || !reachesUse(write, use)
   )
     return;
-  if (unwrapWriteTarget(write.childForFieldName('left'), false)?.type !== 'identifier') return;
+  if (!isValueIdentifier(unwrapWriteTarget(write.childForFieldName('left'), false))) return;
   return iteration ? 'iteration' : 'assignment';
 }
 
@@ -153,10 +157,7 @@ export function latestWrite(writes: readonly SyntaxNode[], use: SyntaxNode) {
 
 /** Match direct writes in a branch. Nested decisions require their own proof. */
 export function argumentBranch(write: SyntaxNode) {
-  if (
-    write.type !== 'assignment_expression' ||
-    write.childForFieldName('left')?.type !== 'identifier'
-  )
+  if (write.type !== 'assignment_expression' || !isValueIdentifier(write.childForFieldName('left')))
     return;
   let branch = write.parent;
   if (branch?.type !== 'expression_statement') return;
@@ -191,7 +192,7 @@ export function logicalChain(expression: SyntaxNode, operator: string) {
 }
 
 export function logicalWrite(write: SyntaxNode) {
-  if (write.childForFieldName('left')?.type !== 'identifier') return;
+  if (!isValueIdentifier(write.childForFieldName('left'))) return;
   const compound = write.type === 'augmented_assignment_expression';
   const expression = compound ? write : outerParenthesizedExpression(write).parent;
   if (!expression || (!compound && expression.type !== 'binary_expression')) return;
@@ -209,10 +210,7 @@ export function loopPaths(
   use: SyntaxNode,
   writes: readonly SyntaxNode[],
 ): ArgumentPaths | undefined {
-  if (
-    write.type !== 'assignment_expression' ||
-    write.childForFieldName('left')?.type !== 'identifier'
-  )
+  if (write.type !== 'assignment_expression' || !isValueIdentifier(write.childForFieldName('left')))
     return;
   const statement = write.parent;
   if (statement?.type !== 'expression_statement') return;
@@ -334,7 +332,7 @@ function booleanWrite(node: SyntaxNode, writes: readonly SyntaxNode[]) {
   const assignment = node.firstNamedChild;
   if (
     assignment?.type !== 'assignment_expression' ||
-    assignment.childForFieldName('left')?.type !== 'identifier'
+    !isValueIdentifier(assignment.childForFieldName('left'))
   )
     return;
   if (writes[firstWriteIndex(writes, assignment.startIndex)]?.id !== assignment.id) return;
@@ -348,7 +346,7 @@ function booleanInput(condition: SyntaxNode, name: string, input: string, taken:
   const test = negate
     ? unwrapWriteTarget(condition.childForFieldName('argument'), false)
     : condition;
-  if (test?.type !== 'identifier') return;
+  if (!isValueIdentifier(test)) return;
   if (canonicalTypeScriptName(test.text) !== name) return input;
   return String(taken !== negate) === input ? input : 'never';
 }

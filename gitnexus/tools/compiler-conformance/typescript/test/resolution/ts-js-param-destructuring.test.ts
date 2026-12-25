@@ -283,6 +283,61 @@ export function guarded({item}: WithNull) { if (item) return item.ping(); }
   });
 });
 
+describe('guarded optional union defaults', () => {
+  const result = useFixture('destructured-params', {
+    'guard.ts': `export class Left { left() { return 'left'; } }
+export class Right { right() { return 'right'; } }
+export class Decoy { left() {} right() {} }
+export class Wrong { wrong() {} }
+export class Custom {
+  static [Symbol.hasInstance](value: unknown): value is Right { return value instanceof Right; }
+  left() {}
+}
+export function either({item = new Left()}: {item?: Left | Right}) {
+  return item instanceof Left ? item.left() : item.right();
+}
+export function renamed({item: local = new Right()}: {item?: Left | Right}) {
+  if (local instanceof Right) return local.right();
+  else return local.left();
+}
+export function nested({box: {item = new Left()}}: {box: {item?: Left | Right}}) {
+  if (!(item instanceof Left)) return item.right();
+}
+export function invalid({item = new Wrong()}: {item?: Left | Right}) {
+  if (!(item instanceof Left)) return item.right();
+}
+export function shadow(Left: typeof Right, {item = new Right()}: {item?: Left | Right}) {
+  if (!(item instanceof Left)) return item.right();
+}
+export function custom({item = new Right()}: {item?: Custom | Right}) {
+  if (!(item instanceof Custom)) return item.right();
+}
+export function rewritten({item = new Right()}: {item?: Left | Right}) {
+  if (item instanceof Left) return;
+  item = new Left();
+  return item.right();
+}`,
+  });
+
+  it.each(['either', 'renamed'])('selects both owners in %s', (caller) => {
+    expect(methodTargets(result(), caller).sort()).toEqual([
+      'Method:guard.ts:Left.left#0',
+      'Method:guard.ts:Right.right#0',
+    ]);
+  });
+
+  it('tracks the nested member under a negated guard', () => {
+    expect(methodTargets(result(), 'nested')).toEqual(['Method:guard.ts:Right.right#0']);
+  });
+
+  it.each(['invalid', 'shadow', 'custom', 'rewritten'])(
+    'rejects an unsafe alternative in %s',
+    (caller) => {
+      expect(methodTargets(result(), caller)).toEqual([]);
+    },
+  );
+});
+
 describe('literal destructured keys', () => {
   const result = useFixture('destructured-params', {
     'quoted.ts': `

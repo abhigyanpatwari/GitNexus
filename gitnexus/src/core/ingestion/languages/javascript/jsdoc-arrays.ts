@@ -91,8 +91,9 @@ const IMPORTED_TYPE_NAME = new RegExp(
 
 function* jsDocArrayNames(text: string): Iterable<string> {
   for (const [, name] of text.matchAll(JSDOC_ALIAS)) yield name;
+  if (!text.includes('@import')) return;
   // @import introduces the local name after "as", or the original name if unaliased.
-  for (const bindings of jsDocImportBindings(text)) {
+  for (const bindings of jsDocImportBindings(joinJsDocLines(text))) {
     for (const [, name] of bindings.matchAll(IMPORTED_TYPE_NAME)) {
       yield name;
     }

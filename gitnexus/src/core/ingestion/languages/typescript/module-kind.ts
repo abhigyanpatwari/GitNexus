@@ -310,19 +310,19 @@ export function recordCommonJsModuleKind(
   sourceText?: string,
   captures?: CaptureMatch[],
   callArguments?: CallEvidence,
-  enumValues?: EnumValues,
-  indexSignatures?: IndexSignatures,
-  receiverGuards?: ReceiverGuards,
-  projections?: TypeProjections,
+  facts?: Pick<
+    DeclarationScope,
+    'enumValues' | 'indexSignatures' | 'receiverGuards' | 'projections'
+  >,
 ): void {
   pending = { filePath, value: isCommonJsModule(root, filePath) };
-  if (callArguments || enumValues || indexSignatures) {
+  if (callArguments || facts?.enumValues || facts?.indexSignatures) {
     const scope = ensureDeclarationScope(pending);
     if (callArguments) scope.callArguments = callArguments;
-    if (enumValues) scope.enumValues = enumValues;
-    if (indexSignatures) scope.indexSignatures = indexSignatures;
+    if (facts?.enumValues) scope.enumValues = facts.enumValues;
+    if (facts?.indexSignatures) scope.indexSignatures = facts.indexSignatures;
   }
-  recordReceiverGuards(filePath, receiverGuards, projections);
+  recordReceiverGuards(filePath, facts?.receiverGuards, facts?.projections);
   const externalModule = hasEsmSyntax(root, sourceText);
   const metadata = collectModuleDeclarations(root, filePath, externalModule, sourceText, captures);
   if (metadata) Object.assign(ensureDeclarationScope(pending), metadata);

@@ -1,6 +1,7 @@
 import { getTreeSitterBufferSize } from '../../../dist/core/ingestion/constants.js';
 import { getProviderForFile } from '../../../dist/core/ingestion/languages/index.js';
 import { parseSourceSafe } from '../../../dist/core/tree-sitter/safe-parse.js';
+import { compareCodeUnits } from '../compare.mjs';
 
 /** The parser's concrete named labels measure syntax discovery only. */
 export function syntaxInventory(parser) {
@@ -9,7 +10,7 @@ export function syntaxInventory(parser) {
     .nodeTypeInfo.filter((node) => node.named && !node.subtypes)
     .map((node) => node.type);
   if (!labels.length) throw new Error('Missing named grammar labels');
-  const unseen = [...new Set(labels)].sort();
+  const unseen = [...new Set(labels)].sort(compareCodeUnits);
   return { total: unseen.length, observed: 0, examples: {}, unseen };
 }
 
@@ -38,7 +39,7 @@ export function observeProgram(
   text,
   file,
   prefixLines = 0,
-  onProgram,
+  onProgram = null,
   provider = getProviderForFile(file),
 ) {
   const options = { bufferSize: getTreeSitterBufferSize(text) };

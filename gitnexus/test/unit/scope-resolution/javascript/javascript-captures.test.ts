@@ -421,3 +421,49 @@ describe('emitJsScopeCaptures — JSDoc @extends / @implements (#1646)', () => {
     ).toBe(true);
   });
 });
+
+it('anchors named JSDoc field types in the comment without adding function owners', () => {
+  const matches = matchesFor(
+    [
+      'class Store {',
+      '  /** @type {User} */',
+      '  user;',
+      '  /** @type {number} */',
+      '  count;',
+      '  /** @returns {Wrong} */',
+      '  data;',
+      '}',
+    ].join('\n'),
+  );
+  const refs = matches.filter((m) => m['@reference.type_reference']);
+  expect(refs.map((m) => m['@reference.name'])).toEqual([
+    {
+      name: '@reference.name',
+      text: 'User',
+      range: { startLine: 2, startCol: 13, endLine: 2, endCol: 17 },
+    },
+  ]);
+  expect(refs[0]['@reference.lookup-purpose']?.text).toBe('type');
+  expect(refs[0]['@reference.caller-scope']).toBeUndefined();
+});
+
+it('shadows only the local names from a multiline JSDoc import', () => {
+  const matches = matchesFor(
+    [
+      '/**',
+      ' * @import {',
+      ' *   User as Local,',
+      ' *   Item',
+      " * } from './models.js'",
+      ' */',
+      '/** @type {Item} */',
+      'let item;',
+      '/** @type {Local} */',
+      'let local;',
+      '/** @type {User} */',
+      'let user;',
+    ].join('\n'),
+  );
+  const refs = matches.filter((m) => m['@reference.type_reference']);
+  expect(refs.map((m) => m['@reference.name']?.text)).toEqual(['User']);
+});

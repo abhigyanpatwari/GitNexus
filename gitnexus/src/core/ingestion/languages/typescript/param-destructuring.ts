@@ -3,6 +3,7 @@ import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   canonicalTypeScriptName,
+  isValueIdentifier,
   JS_IDENT_PART,
   isArrayElementIndex,
   literalMethodName,
@@ -280,10 +281,10 @@ function declaredFieldAnnotation(
     const member = inlineProperty(node, field.path[consumed]);
     if (!member) return undefined;
     leafDefaulted = providesObjectDefault(field.defaults[consumed]);
-    optional = member.children.some((child) => child?.type === '?') && !leafDefaulted;
+    optional = member.children.some((child) => child?.type === '?');
     node = member.childForFieldName('type')?.lastNamedChild ?? null;
     consumed++;
-    if (optional && consumed < field.path.length) return undefined;
+    if (optional && !leafDefaulted && consumed < field.path.length) return undefined;
   }
   return node ? { node, consumed, optional, leafDefaulted } : undefined;
 }
@@ -291,12 +292,13 @@ function declaredFieldAnnotation(
 /** A named union is evidence for a bound value. A carrier still needs
  * one object type before we can select another property from it. */
 function leafParameterType(node: SyntaxNode, optional: boolean, defaulted: boolean, leaf: boolean) {
+  // A default removes undefined, but cannot select a receiver from an optional union.
   if (leaf && !optional) {
     const arms = namedUnion(node);
     if (arms?.length) return arms.join(' | ');
   }
   return normalizeDestructureParamType(
-    optional ? node.text + ' | undefined' : node.text,
+    optional && !defaulted ? node.text + ' | undefined' : node.text,
     defaulted,
     leaf,
   );
@@ -318,8 +320,7 @@ function declaredFieldType(
 function* arrayPositions(pattern: SyntaxNode) {
   const stack = [{ children: pattern.children.values(), index: 0 }];
   const path: number[] = [];
-  while (stack.length) {
-    const frame = stack[stack.length - 1];
+  for (let frame = stack.at(-1); frame; frame = stack.at(-1)) {
     const child = frame.children.next().value;
     // A value spread hides the positions of the remaining literal elements.
     if (!child || child.type === 'spread_element') {
@@ -438,13 +439,13 @@ export function* typedParameterElements(parameter: SyntaxNode) {
   const pattern = parameter.childForFieldName('pattern');
   const type = parameter.childForFieldName('type')?.lastNamedChild;
   if (!pattern || !type) return;
-  if (pattern.type === 'identifier') yield { local: pattern, type };
+  if (isValueIdentifier(pattern)) yield { local: pattern, type };
   const array = arrayParameterPattern(pattern);
   if (array) yield* tupleParameterElements(array, type);
   if (pattern.type !== 'object_pattern') return;
   for (const field of collectObjectPatternFields(pattern)) {
     const fact = declaredFieldAnnotation(field, type, false);
-    if (fact && !fact.optional && fact.consumed === field.path.length)
+    if (fact && (!fact.optional || fact.leafDefaulted) && fact.consumed === field.path.length)
       yield { local: field.localNode, type: fact.node };
   }
 }
@@ -533,7 +534,8 @@ export function captureIndexedBinding(
     if (!source) return;
   }
   if (source.type !== 'identifier') return;
-  const slot = tupleBinding(source.text, path.reverse(), 'index', undefined);
+  path.reverse();
+  const slot = tupleBinding(source.text, path, 'index', undefined);
   emitArrayBinding(local, slot, '@type-binding.destructured', out);
 }
 

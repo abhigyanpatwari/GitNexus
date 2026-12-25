@@ -1197,6 +1197,8 @@ function emitDocTypeReferences(
   let { row, column } = comment.startPosition;
   let cursor = 0;
   for (const match of text.matchAll(DOC_TYPE_NAME)) {
+    // A field has no function scope of its own for @param or @returns.
+    if (match[1] && node.type === 'field_definition') continue;
     const name = match[2] ?? match[3];
     if (DOC_INTRINSICS.has(name) || shadowed(node, [name])) continue;
     const start = match.index + match[0].lastIndexOf(name);
@@ -1263,12 +1265,12 @@ function synthesizeJsDocBindings(
     const comment = documentationNode(node);
     if (!comment) continue;
     const text = comment.text;
+    emitDocTypeReferences(node, comment, filePath, shadowed, out);
     if (node.type === 'field_definition') {
       const field = jsDocBindableFieldName(node);
       if (field) emitJsDocFieldBinding(text, field, out);
       continue;
     }
-    emitDocTypeReferences(node, comment, filePath, shadowed, out);
     emitJsDocParamsForFunction(
       parseJsDocParams(text),
       documentedFunction(node),
@@ -1957,15 +1959,10 @@ export function emitJsScopeCaptures(
 
   // Post-query synthesis passes.
   const namedTree = indexNamedTree(tree.rootNode);
-  const localImports = synthesizeTsLocalImports(
-    namedTree,
-    filePath,
-    out,
-    undefined,
+  const localImports = synthesizeTsLocalImports(namedTree, filePath, out, {
     cachedTree,
-    guards,
-    undefined,
-    (declaration) => {
+    receiverGuards: guards,
+    hasDeclaredType: (declaration) => {
       if (
         declaration.type !== 'function_declaration' &&
         declaration.type !== 'function_expression' &&
@@ -1976,7 +1973,7 @@ export function emitJsScopeCaptures(
       return !!doc && /(?:^|[\s*])@(?:type|returns?|overload|template)\b/u.test(doc);
     },
     receiverFacts,
-  );
+  });
   synthesizeCjsModuleExports(namedTree, filePath, out, localImports);
   const emitField = createParamFieldEmitter(out);
   const documented = synthesizeJsDocBindings(tree.rootNode, out, emitField, filePath);

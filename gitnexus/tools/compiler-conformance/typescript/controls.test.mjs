@@ -1461,3 +1461,22 @@ test('a publication mismatch preserves independent binding and type failures', a
     },
   );
 });
+
+test('comparison preserves the raw call sites and declaration identities retained by the audit', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-audit-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    'class Service { run() {} }\nexport function invoke(s: Service) { s.run(); }\n',
+  );
+  let retained;
+  await compareProject(project, {}, [], ({ observed }) => {
+    retained = observed;
+  });
+  const site = { file: 'app.ts', start: '2:37', end: '2:44' };
+  const declaration = 'app.ts#1:16';
+  assert.deepEqual(retained.CALLS.sites, [{ ...site, status: 'resolved', target: declaration }]);
+  assert.equal(retained.CALLS.edges.length, 1);
+  assert.deepEqual(retained.CALLS.edges[0].site, site);
+  assert.equal(retained.CALLS.edges[0].declaration, declaration);
+});

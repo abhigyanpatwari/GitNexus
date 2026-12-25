@@ -81,9 +81,10 @@ function projectedSlot(
   index: number,
   rest: boolean,
   indexes: ScopeResolutionIndexes,
-  inlineTuples?: Map<string, readonly string[]>,
-  indexed = false,
+  projection?: { inlineTuples: Map<string, readonly string[]>; indexed: boolean },
 ): TypeRef | undefined {
+  const inlineTuples = projection?.inlineTuples;
+  const indexed = projection?.indexed;
   function projectedTuple(name: string) {
     const array = arrayElement(name, source, indexes);
     if (array)
@@ -167,6 +168,7 @@ function projectedBinding(
   }
   if (!source) return;
   let spelling = byValue ? (source.declaredSpelling ?? source.rawName) : name;
+  const projection = { inlineTuples, indexed };
   for (const [depth, index] of path.entries()) {
     source = projectedSlot(
       binding,
@@ -175,8 +177,7 @@ function projectedBinding(
       index,
       rest && depth === path.length - 1,
       indexes,
-      inlineTuples,
-      indexed,
+      projection,
     );
     if (!source) return;
     spelling = source.declaredSpelling ?? source.rawName;
@@ -521,6 +522,6 @@ function populateFileRangeBindings(file: ParsedFile, indexes: ScopeResolutionInd
 }
 
 /** Resolve positional binding facts once the iterable and type aliases have been bound. */
-export const populateTsRangeBindings: ScopeResolver['populateRangeBindings'] = (files, indexes) => {
+export const populateTsRangeBindings = ((files, indexes) => {
   for (const file of files) populateFileRangeBindings(file, indexes);
-};
+}) satisfies NonNullable<ScopeResolver['populateRangeBindings']>;

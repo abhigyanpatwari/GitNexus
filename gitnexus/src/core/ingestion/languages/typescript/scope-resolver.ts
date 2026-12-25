@@ -203,8 +203,8 @@ const typescriptScopeResolver: ScopeResolver = {
     tsIterationAssignment(site, indexes) ||
     (!hasGenericAssignment(site, indexes) && tsCallResultAssignmentApplies(site, indexes)),
   callResultElementType: (...args) => tsAwaitedResult(...args) ?? resolveIterationResult(...args),
-  populateRangeBindings(files, indexes, context) {
-    populateTsRangeBindings(files, indexes, context);
+  populateRangeBindings(files, indexes) {
+    populateTsRangeBindings(files, indexes);
     // Both MROs and saved element types must be available to distinguish a factory from its namesake.
     indexClassReceivers(files, indexes, selfResult);
   },
@@ -348,7 +348,7 @@ const typescriptScopeResolver: ScopeResolver = {
    * signal that these edges are heuristic rather than type-checked.
    */
   emitPostResolutionEdges(graph, parsedFiles, nodeLookup, indexes, ctx) {
-    registerTsMethodContracts(graph, parsedFiles, nodeLookup, indexes, ctx);
+    registerTsMethodContracts(graph, parsedFiles, nodeLookup, indexes);
     emitReturnedCalls(graph, parsedFiles, nodeLookup, indexes, ctx);
     const cfg = ctx.resolutionConfig as TypescriptResolutionConfig | undefined;
     const autoImports = cfg?.nuxtAutoImports;

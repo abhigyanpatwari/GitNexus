@@ -267,7 +267,7 @@ export function literalConstructorOwner(
   const facts = declarationScope(file.captureSideChannel);
   if (!facts?.literalValues) return;
   const dot = path.indexOf('.');
-  if (dot <= 0 || path.indexOf('.', dot + 1) >= 0) return;
+  if (dot <= 0 || path.includes('.', dot + 1)) return;
   const claim =
     rootClaim ??
     lookupNameClaim(scope, path.slice(0, dot), indexes, { purpose: 'value', position });
@@ -392,12 +392,7 @@ export const isQualifiedClassReceiverCandidate: ScopeResolver['isBareClassReceiv
   return owner?.nodeId === candidate.nodeId;
 };
 
-export const checkConstructorScope: ScopeResolver['resolveConstructorCall'] = (
-  owner,
-  _constructors,
-  site,
-  indexes,
-) => {
+export const checkConstructorScope = ((owner, _constructors, site, indexes) => {
   if (
     constructorEvidence(owner, site, indexes) === 'inaccessible' ||
     (!site.rawQualifiedName &&
@@ -406,7 +401,7 @@ export const checkConstructorScope: ScopeResolver['resolveConstructorCall'] = (
   ) {
     return { kind: 'inapplicable', candidateIds: [] };
   }
-};
+}) satisfies NonNullable<ScopeResolver['resolveConstructorCall']>;
 
 /** A unique spelling cannot make an out-of-scope receiver declaration visible. */
 export function receiverTypeIsOutOfScope(
