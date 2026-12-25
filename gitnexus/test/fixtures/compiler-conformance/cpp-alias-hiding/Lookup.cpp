@@ -35,6 +35,12 @@ struct Right : virtual Base {};
 struct Diamond : Left, Right {};
 struct Other { using Pick = Second; };
 struct Selected : Base, Other { using Other::Pick; };
+struct Bridge : Base {};
+struct Inherited : Bridge, Other { using Bridge::Pick; };
+struct Indirect : Bridge, Other { using Base::Pick; };
+struct Reintroduced : Inherited { using Inherited::Pick; };
+struct Override : Right { using Pick = Second; };
+struct Shared : Override, virtual Base {};
 
 constexpr int nested() { return lib::nested::more::Local::id(); }
 constexpr int relative() { return client::Selected::id(); }
@@ -48,6 +54,10 @@ constexpr int nearest() { return Leaf::Pick::id(); }
 constexpr int introduced() { return Selected::Pick::id(); }
 constexpr int dominant() { return Diamond::Pick::id(); }
 constexpr int adjacent() { return Adjacent::id(); }
+constexpr int inherited() { return Inherited::Pick::id(); }
+constexpr int indirect() { return Indirect::Pick::id(); }
+constexpr int reintroduced() { return Reintroduced::Pick::id(); }
+constexpr int shared() { return Shared::Pick::id(); }
 
 static_assert(nested() == 2);
 static_assert(relative() == 2);
@@ -61,3 +71,7 @@ static_assert(nearest() == 2);
 static_assert(introduced() == 2);
 static_assert(dominant() == 2);
 static_assert(adjacent() == 2);
+static_assert(inherited() == 1);
+static_assert(indirect() == 1);
+static_assert(reintroduced() == 1);
+static_assert(shared() == 2);

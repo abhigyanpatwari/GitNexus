@@ -181,20 +181,20 @@
   {
     "project": "cpp-alias-hiding",
     "families": ["id"],
-    "sites": 12,
-    "edges": 12
+    "sites": 16,
+    "edges": 16
   },
   {
     "project": "cpp-alias-template-values",
     "families": ["run", "read"],
-    "sites": 12,
-    "edges": 12
+    "sites": 15,
+    "edges": 15
   },
   {
     "project": "cpp-alias-forward",
     "families": ["id", "read"],
-    "sites": 6,
-    "edges": 6
+    "sites": 8,
+    "edges": 8
   },
   {
     "project": "cpp-alias-qualifiers",
@@ -205,8 +205,8 @@
   {
     "project": "cpp-alias-subscript",
     "families": ["read"],
-    "sites": 12,
-    "edges": 12
+    "sites": 17,
+    "edges": 17
   },
   {
     "project": "cpp-alias-tags",

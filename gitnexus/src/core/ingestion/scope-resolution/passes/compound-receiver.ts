@@ -1152,8 +1152,13 @@ function elementFromSpelling(
   declaredAtScope: ScopeId,
   options: Pick<IndexStepOptions, 'elementTypeOf' | 'indexRoute'>,
 ): IndexedElement | undefined {
-  const element = options.elementTypeOf?.(declared, options.indexRoute ?? { kind: 'index' });
-  return element === undefined ? undefined : { spelling: element, scope: declaredAtScope };
+  const route = options.indexRoute;
+  const spelling = options.elementTypeOf?.(declared, route ?? { kind: 'index' });
+  if (spelling === undefined) return;
+  const binding = route?.elementResult?.binding;
+  return binding
+    ? { spelling, scope: binding.scope, definition: binding.definition, fromSubscript: true }
+    : { spelling, scope: declaredAtScope };
 }
 
 /** The types declared under exactly this name (a nested `Outer.Array` is not an

@@ -20,7 +20,10 @@ template<int, class = void> using Partial = ::Target;
 constexpr int direct() { return Fixed<1>::run(); }
 constexpr int qualified() { return ::lib :: Scoped < 7 >::run(); }
 constexpr int shift() { return Fixed<(1 << 2)>::run(); }
+constexpr int ungrouped() { return Fixed<1 << 2>::run(); }
+constexpr int compact(Deduced<1<<2> v) { return v.read(); }
 constexpr int comparison() { return Fixed<(3 > 1)>::run(); }
+constexpr int less() { return Fixed<1 < 2>::run(); }
 constexpr int byReference(const Fixed<-1>& v) { return v.read(); }
 constexpr int mixed() { return Mixed<int, true>::run(); }
 constexpr int byValue(Mixed <char, false> v) { return v.read(); }
@@ -33,7 +36,10 @@ constexpr int partial() { return Partial<5>::run(); }
 static_assert(direct() == 1);
 static_assert(qualified() == 3);
 static_assert(shift() == 1);
+static_assert(ungrouped() == 1);
+static_assert(compact({}) == 2);
 static_assert(comparison() == 1);
+static_assert(less() == 1);
 static_assert(byReference({}) == 2);
 static_assert(mixed() == 3);
 static_assert(byValue({}) == 4);

@@ -250,7 +250,8 @@ export function populateCppTypeAliasScopes(
       } else if (scope.kind === 'Class' && scope.parent !== null && !scope.ownedDefs.length) {
         const forward = cppTypeNameAt(file.filePath, scope.range);
         if (!forward) continue;
-        const name = key(index.paths.get(scope.parent) ?? '', forward.name);
+        // A block or class declaration hides outer tags only in that lexical scope.
+        const name = key(index.paths.get(scope.parent) ?? scope.parent, forward.name);
         addScope(index.forwards, name, { file: file.filePath, at: forward });
       }
     }
@@ -383,9 +384,24 @@ function matchBindings(
   return match;
 }
 
-function lookupAt(scope: Scope, name: string, use: Use, completeClass = false): Lookup {
+function lookupAt(
+  scope: Scope,
+  name: string,
+  use: Use,
+  completeClass = false,
+): Lookup | ForwardTag {
   const bindings = use.index.corrected.get(scope.id) ?? scope.bindings;
   const own = matchBindings(bindings.get(name), scope.filePath, use, completeClass);
+  if (own === undefined && use.index.forwards.size) {
+    const forwards = use.index.forwards.get(key(scope.id, name));
+    if (forwards?.all.some(({ at }) => before(at, use.point))) {
+      // A forward declaration hides outer types immediately. Defer completion
+      // until the call, just as for a namespace tag.
+      return use.declaring && !completeClass
+        ? { tag: name, declarations: { all: [scope.id] } }
+        : null;
+    }
+  }
   const imported = use.index.scopes.bindingAugmentations.get(scope.id)?.get(name);
   return imported ? merge(own, matchBindings(imported, scope.filePath, use), use) : own;
 }
@@ -449,7 +465,7 @@ function inNamespace(
   return match === undefined ? namespaceOpening(qualifiedName, use) : match;
 }
 
-function classMember(scope: Scope, name: string, use: Use, complete: boolean): Lookup {
+function classMember(scope: Scope, name: string, use: Use, complete: boolean): Lookup | ForwardTag {
   const own = lookupAt(scope, name, use, complete);
   if (own !== undefined) return own;
   const owner = scope.ownedDefs.find((def) => isClassLike(def.type));
@@ -458,7 +474,9 @@ function classMember(scope: Scope, name: string, use: Use, complete: boolean): L
   const inherited = cppInheritedTypeDeclarations(owner.nodeId, name, (base) => {
     const id = cppClassScopeId(scopes, base);
     const parent = id === undefined ? undefined : scopes.scopeTree.getScope(id);
-    return parent && lookupAt(parent, name, use, true);
+    const found = parent && lookupAt(parent, name, use, true);
+    if (found === undefined) return;
+    return found === null || 'tag' in found ? null : found;
   });
   if (!inherited) return null;
   let match: Lookup;
@@ -642,6 +660,13 @@ function aliasLeafName(spelling: string, angle = spelling.indexOf('<')): string 
   return base.slice(Math.max(base.lastIndexOf(':'), base.lastIndexOf('.')) + 1);
 }
 
+function aliasArgumentTokens(spelling: string, start: number): string {
+  if (!spelling.includes('<', start)) return spelling;
+  // A shift is a single token. A less-than sign after a numeric literal
+  // cannot start a template-id either. Preserve the original offsets.
+  return spelling.replaceAll('<<', '  ').replaceAll(/(\b\d[\w']*\s*)<(?!=)/g, '$1 ');
+}
+
 function matchesAliasArguments(
   spelling: string,
   angle: number,
@@ -653,7 +678,8 @@ function matchesAliasArguments(
   // inside parentheses cannot open or close a template argument list.
   let count = 0;
   let start = angle + 1;
-  for (const end of parameterDelimiters(spelling, start)) {
+  const tokens = aliasArgumentTokens(spelling, start);
+  for (const end of parameterDelimiters(tokens, start)) {
     const last = spelling[end] === '>';
     if (withoutTypeComments(spelling.slice(start, end)).trim()) count++;
     else if (count || !last) return false;
@@ -762,10 +788,11 @@ function cppQualifiedAliasOwner(
     ? raw.slice(0, raw.lastIndexOf('::'))
     : receiverName;
   const resolved = resolveAlias(spelling, site.inScope, site.atRange, index);
-  return resolved && resolved.target;
+  // Only undefined permits fallback to the ordinary receiver lookup.
+  return resolved === null ? null : resolved?.target;
 }
 
-/** Look up a fixed result at the class declaration, or a substituted
+/** Look up a fixed result at the operator declaration, or a substituted
  * argument at its binding. A forward declaration need only be complete
  * at the eventual call. */
 export function cppSubscriptAlias(
@@ -773,10 +800,11 @@ export function cppSubscriptAlias(
   container: string,
   fixedScope: ScopeId | undefined,
   ctx: NonNullable<Extract<ElementAccessRoute, { kind: 'index' }>['declarationContext']>,
+  resultAt?: Position,
 ) {
   const index = byPass.get(ctx.indexes);
   if (!index?.names.has(aliasLeafName(result))) return;
-  if (fixedScope) return resolveAlias(result, fixedScope, undefined, index, ctx.useSite);
+  if (fixedScope) return resolveAlias(result, fixedScope, resultAt, index, ctx.useSite);
   if (container.includes('<'))
     return resolveAlias(result, ctx.scope, ctx.position, index, ctx.useSite);
 
@@ -786,7 +814,7 @@ export function cppSubscriptAlias(
   const owner = lookupType(container, scope, use);
   if (!owner || 'tag' in owner || !isClassLike(owner.type)) return null;
   const id = cppClassScopeId(ctx.indexes, owner.nodeId);
-  return id ? resolveAlias(result, id, owner.nameRange, index, ctx.useSite) : null;
+  return id ? resolveAlias(result, id, resultAt ?? owner.nameRange, index, ctx.useSite) : null;
 }
 
 /** The normalized name strips cv/ref and pointer declarators. Keep the
@@ -817,5 +845,5 @@ export function cppAliasReceiverOwner(
       cv: combineCppCv(resolved.cv, object?.cv ?? 'none'),
     });
   }
-  return resolved && resolved.target;
+  return resolved === null ? null : resolved?.target;
 }

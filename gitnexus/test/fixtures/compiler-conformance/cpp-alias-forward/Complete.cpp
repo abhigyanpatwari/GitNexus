@@ -26,3 +26,18 @@ extern Handle& reference;
 struct Pending { int read(); };
 int byPointer() { return pointer->read(); }
 int byReference() { return reference.read(); }
+
+constexpr int local() {
+    struct Future;
+    using Selected = Future;
+    struct Future { static constexpr int id() { return 4; } };
+    return Selected::id();
+}
+struct Outer {
+    struct Future;
+    using Selected = Future;
+    struct Future { static constexpr int id() { return 5; } };
+};
+constexpr int nested() { return Outer::Selected::id(); }
+static_assert(local() == 4);
+static_assert(nested() == 5);

@@ -214,6 +214,17 @@ describe('C++ type-alias qualified calls', () => {
       using Later = Left;
       using Cycle = Cycle;
       void recursiveAlias() { Cycle::run(); }
+
+      // GCC and Clang reject this lookup. The virtual Root subobject
+      // is distinct from the non-virtual Root inside Override.
+      struct Root { using Pick = Left; };
+      struct Override : Root { using Pick = Right; };
+      struct Shared : virtual Root {};
+      struct Mixed : Override, Shared {};
+      void distinctBases() { Mixed::Pick::run(); }
+
+      struct Item { static void run(); };
+      void incompleteLocal() { struct Item; using Local = Item; Local::run(); }
     `,
   });
 
@@ -308,6 +319,8 @@ describe('C++ type-alias qualified calls', () => {
     ['hiddenNamespace', rejected, []],
     ['lateAlias', rejected, []],
     ['recursiveAlias', rejected, []],
+    ['distinctBases', rejected, []],
+    ['incompleteLocal', rejected, []],
     ['early', incomplete, []],
     ['late', incomplete, ['Method:main.cpp:Future.run#0']],
     ['left', incomplete, ['Method:Left.hpp:Future.run#0']],

@@ -54,3 +54,28 @@ constexpr int fixed(Table<Frozen> box) { return box[0L].read(); }
 static_assert(client::local({}) == 2);
 static_assert(client::arg({}) == 1);
 static_assert(client::fixed({}) == 2);
+
+namespace store {
+struct Value { constexpr int read() const && { return 4; } };
+using Alias = const Value;
+struct Box { constexpr Alias operator[](int) const { return {}; } };
+constexpr int outer(::Box box) { return box[0].read(); }
+}
+constexpr int inner(store::Box box) { return box[0].read(); }
+constexpr int argument(Table<store::Alias> box) { return box[0].read(); }
+static_assert(store::outer({}) == 2);
+static_assert(inner({}) == 4);
+static_assert(argument({}) == 4);
+
+struct Local {
+    using Plain = const Value;
+    constexpr Plain operator[](int) const { return {}; }
+};
+template<class T> struct Member {
+    typedef Value Frozen;
+    constexpr Frozen operator[](int) const { return {}; }
+};
+constexpr int localAlias(Local box) { return box[0].read(); }
+constexpr int memberAlias(Member<int> box) { return box[0].read(); }
+static_assert(localAlias({}) == 2);
+static_assert(memberAlias({}) == 1);

@@ -3,6 +3,7 @@
 import { SupportedLanguages } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ClassExtractionConfig } from '../../class-types.js';
+import { localIdentity } from '../../workers/callable-id.js';
 import {
   extractTemplateArguments,
   stripTemplateArguments,
@@ -96,6 +97,7 @@ export const cppClassConfig: ClassExtractionConfig = {
   // separate cClassConfig (no qualifiedNodeId), so it is intentionally untouched.
   ancestorScopeNodeTypes: [
     'namespace_definition',
+    'compound_statement',
     'class_specifier',
     'struct_specifier',
     'union_specifier',
@@ -110,12 +112,12 @@ export const cppClassConfig: ClassExtractionConfig = {
   // a deterministic per-parent ordinal (`@anon1`, `@anon2`, ... — stable across the
   // sequential and worker full-file parses and across edits above the block) so the
   // nested types stay distinct.
-  // Returning `undefined` for every other scope — named namespaces (incl. `inline
-  // namespace`), classes, structs, named unions — falls through to the default
-  // name-based extraction, leaving them unchanged. Anonymous UNIONS are not matched
-  // here (members inject into the enclosing scope), so they keep yielding [].
-  extractScopeSegments: (node) =>
-    isCppAnonymousNamespace(node) ? [cppAnonymousNamespaceSegment(node)] : undefined,
+  // A block anchors both the forward declaration and definition of a local
+  // class. Its methods must not merge into a same-named outer class.
+  extractScopeSegments: (node) => {
+    if (node.type === 'compound_statement') return [localIdentity(node, 'block')];
+    return isCppAnonymousNamespace(node) ? [cppAnonymousNamespaceSegment(node)] : undefined;
+  },
   extractName: (node) => {
     const nameNode = node.childForFieldName?.('name');
     if (!nameNode) return undefined;

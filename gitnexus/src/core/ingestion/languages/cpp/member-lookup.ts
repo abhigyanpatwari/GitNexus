@@ -236,6 +236,22 @@ function fixedAliasArity(alias: SyntaxNode, template: SyntaxNode) {
   };
 }
 
+function isForwardDeclaration(node: SyntaxNode): boolean {
+  const parent = node.parent;
+  switch (parent?.type) {
+    case 'translation_unit':
+    case 'declaration_list':
+    case 'compound_statement':
+      return true;
+    case 'field_declaration':
+      // `struct Item;` declares a nested class. `struct Item* p;` can
+      // refer to an existing outer type instead.
+      return !parent.childForFieldName('declarator');
+    default:
+      return false;
+  }
+}
+
 export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string): void {
   const baseEdges: CapturedBaseEdge[] = [];
   const memberUsings: CapturedMemberUsing[] = [];
@@ -265,12 +281,7 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
           captureBaseEdges(baseClause, childName, childQualifiedName, baseEdges);
         }
         const body = directChildOfType(node, 'field_declaration_list');
-        if (
-          body === null &&
-          (node.parent?.type === 'translation_unit' || node.parent?.type === 'declaration_list')
-        ) {
-          record(node, childName);
-        }
+        if (body === null && isForwardDeclaration(node)) record(node, childName);
         if (body !== null) {
           for (let i = 0; i < body.namedChildCount; i++) {
             const child = body.namedChild(i);
@@ -510,21 +521,21 @@ function collectInheritedOccurrences(
 }
 
 function undominatedOccurrences(occurrences: MemberOccurrence[]): MemberOccurrence[] {
-  // A declaration can dominate another lookup set only when the latter is
-  // reached through a shared virtual subobject. Ordinary ancestry alone is
-  // insufficient: declarations in one non-virtual branch do not hide members
-  // reached through a sibling base subobject.
-  return occurrences.filter(
-    (candidate) =>
-      !(
-        candidate.virtualAnchor !== undefined &&
-        occurrences.some(
-          (other) =>
-            other.ownerDefId !== candidate.ownerDefId &&
-            isAncestor(candidate.ownerDefId, other.ownerDefId),
-        )
-      ),
-  );
+  if (occurrences.length < 2 || !occurrences.some((entry) => entry.virtualAnchor))
+    return occurrences;
+  // Only a virtual edge below a declaration reaches the shared subobject.
+  // A non-virtual base of the same type is a separate subobject.
+  const hidden = new Set<string>();
+  const addVirtualBases = (id: string) => {
+    for (const edge of conversionParents.get(id) ?? []) {
+      if (edge.isVirtual && edge.id) hidden.add(edge.id);
+    }
+  };
+  for (const { ownerDefId } of occurrences) {
+    addVirtualBases(ownerDefId);
+    for (const base of ancestorsByDefId.get(ownerDefId) ?? []) addVirtualBases(base);
+  }
+  return occurrences.filter((entry) => !entry.virtualAnchor || !hidden.has(entry.virtualAnchor));
 }
 
 /** Types share the method lookup walk, including hiding, using declarations
@@ -537,30 +548,31 @@ export function cppInheritedTypeDeclarations(
 ): readonly SymbolDefinition[] | null {
   if (!directParentsByDefId.has(owner)) return [];
   const budget = { remaining: MAX_INHERITANCE_VISITS, truncated: false };
+  const active = new Set<string>();
   let ambiguous = false;
-  const declarations = (id: string) => {
-    const defs: SymbolDefinition[] = [];
-    const add = (base: string) => {
-      const def = own(base);
-      if (def === null) ambiguous = true;
-      if (def) defs.push(def);
-    };
-    if (id !== owner) add(id);
+  function declarations(id: string): SymbolDefinition[] {
+    const def = id === owner ? undefined : own(id);
+    if (def === null) ambiguous = true;
+    const defs = def ? [def] : [];
     for (const entry of memberUsingsByDefId.get(id) ?? []) {
-      if (entry.memberName === name) add(entry.baseDefId);
+      // A using-declaration introduces the result of qualified lookup in
+      // the nominated base, which can itself inherit or introduce the name.
+      if (entry.memberName === name) defs.push(...lookup(entry.baseDefId));
     }
     return defs;
-  };
-  const occurrences = collectInheritedOccurrences(
-    owner,
-    declarations,
-    [],
-    undefined,
-    new Set(),
-    budget,
-  );
-  if (ambiguous || budget.truncated) return null;
-  return undominatedOccurrences(occurrences).flatMap((entry) => entry.definitions);
+  }
+  function lookup(root: string): SymbolDefinition[] {
+    if (active.has(root)) {
+      ambiguous = true;
+      return [];
+    }
+    active.add(root);
+    const found = collectInheritedOccurrences(root, declarations, [], undefined, new Set(), budget);
+    active.delete(root);
+    return undominatedOccurrences(found).flatMap((entry) => entry.definitions);
+  }
+  const result = lookup(owner);
+  return ambiguous || budget.truncated ? null : result;
 }
 
 function inheritedLookupSet(
@@ -908,17 +920,9 @@ function populateResolvedHierarchy(
         defsByFileAndName,
       );
       for (const child of children) {
-        const baseDef = findCapturedParent(
-          parents.get(child.nodeId) ?? [],
-          using.baseName,
-          using.baseQualifiedName,
-          defById,
-        );
-        if (baseDef === undefined) continue;
+        const entry = resolveMemberUsing(child, using, defById);
+        if (!entry) continue;
         const bucket = nextUsings.get(child.nodeId);
-        if (using.memberName === using.baseName)
-          for (const name of conversionSpellings(child)) inheritedConstructorOwners.add(name);
-        const entry = { baseDefId: baseDef.nodeId, memberName: using.memberName };
         if (bucket === undefined) nextUsings.set(child.nodeId, [entry]);
         else bucket.push(entry);
       }
@@ -926,6 +930,28 @@ function populateResolvedHierarchy(
   }
   virtualEdges = nextVirtualEdges;
   memberUsingsByDefId = nextUsings;
+}
+
+/** Inheriting constructors requires a direct base. Other members may be
+ * named through any unambiguous base of this class. */
+function resolveMemberUsing(
+  child: SymbolDefinition,
+  using: CapturedMemberUsing,
+  defById: ReadonlyMap<string, SymbolDefinition>,
+) {
+  const constructor = using.memberName === using.baseName;
+  const candidates = constructor ? directParentsByDefId : ancestorsByDefId;
+  const base = findCapturedParent(
+    candidates.get(child.nodeId) ?? [],
+    using.baseName,
+    using.baseQualifiedName,
+    defById,
+  );
+  if (!base) return;
+  if (constructor) {
+    for (const name of conversionSpellings(child)) inheritedConstructorOwners.add(name);
+  }
+  return { baseDefId: base.nodeId, memberName: using.memberName };
 }
 
 /** Qualified names of methods whose trailing ref/volatile qualifiers a graph ID can omit. */
@@ -1147,24 +1173,23 @@ function matchingChildren(
 }
 
 function findCapturedParent(
-  parentIds: readonly string[],
+  parentIds: Iterable<string>,
   baseName: string,
   baseQualifiedName: string | undefined,
   defById: ReadonlyMap<string, SymbolDefinition>,
 ): SymbolDefinition | undefined {
-  const candidates = parentIds
-    .map((id) => defById.get(id))
-    .filter((definition): definition is SymbolDefinition => definition !== undefined);
-  if (baseQualifiedName !== undefined) {
-    const qualified = candidates.filter((definition) => {
+  let match: SymbolDefinition | undefined;
+  for (const id of parentIds) {
+    const definition = defById.get(id);
+    if (!definition) continue;
+    if (baseQualifiedName !== undefined) {
       const name = definitionQualifiedName(definition);
-      return name === baseQualifiedName || name.endsWith(`.${baseQualifiedName}`);
-    });
-    if (qualified.length === 1) return qualified[0];
-    return undefined;
+      if (name !== baseQualifiedName && !name.endsWith(`.${baseQualifiedName}`)) continue;
+    } else if (simpleName(definition) !== baseName) continue;
+    if (match) return;
+    match = definition;
   }
-  const simple = candidates.filter((definition) => simpleName(definition) === baseName);
-  return simple.length === 1 ? simple[0] : undefined;
+  return match;
 }
 
 function buildAncestorClosure(

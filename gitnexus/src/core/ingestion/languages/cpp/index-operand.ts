@@ -674,8 +674,9 @@ export function cppDeclaredIndexResult(container: string, via: CppIndexRoute): s
   const useConst = /\bconst\b/u.test(object) || methods.every((entry) => entry.isConst);
   const matches = methods.filter((entry) => entry.isConst === useConst && entry.key === key);
   if (matches.length !== 1) return;
-  const { result: written, fixedScope } = matches[0];
-  const result = cppIndexValueType(name, indexContainer(written), fixedScope, via);
+  const selected = matches[0];
+  const written = selected.result;
+  const result = cppIndexValueType(name, indexContainer(written), selected, via);
   if (!result) return;
   // valueSubscript accepts only by-value results. Class lookup needs the
   // unqualified name, but the implicit argument keeps its own cv qualifiers.
