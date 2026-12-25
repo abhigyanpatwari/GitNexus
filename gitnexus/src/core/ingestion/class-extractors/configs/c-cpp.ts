@@ -81,6 +81,22 @@ export const cClassConfig: ClassExtractionConfig = {
   typeDeclarationNodes: ['struct_specifier', 'enum_specifier'],
 };
 
+const typedefOwners = new WeakMap<SyntaxNode, SyntaxNode | null>();
+
+// [dcl.typedef] Only the first typedef-name denoting the unnamed type
+// itself names it for linkage. Skip pointers and references. Cache the
+// common specifier so long declarator lists need only one scan.
+export function cppTypedefOwner(node: SyntaxNode | null | undefined): SyntaxNode | undefined {
+  if (node?.type !== 'union_specifier' && node?.type !== 'struct_specifier') return;
+  const parent = node.parent;
+  if (parent?.type !== 'type_definition' || node.childForFieldName('name')) return;
+  const cached = typedefOwners.get(node);
+  if (cached !== undefined) return cached ?? undefined;
+  const owner = parent.namedChildren.find((child) => child.type === 'type_identifier');
+  typedefOwners.set(node, owner ?? null);
+  return owner;
+}
+
 export const cppClassConfig: ClassExtractionConfig = {
   language: SupportedLanguages.CPlusPlus,
   typeDeclarationNodes: [
@@ -91,9 +107,9 @@ export const cppClassConfig: ClassExtractionConfig = {
   ],
   extractType: (node) => (node.type === 'union_specifier' ? 'Union' : undefined),
   // #1995: `union_specifier` is included so a type nested in a NAMED union
-  // (`union U1 { struct Inner {...} }`) qualifies as `U1.Inner`. Anonymous unions
-  // have no `name` child → extractScopeSegmentsFromNode returns [] → they correctly
-  // contribute nothing (members inject into the enclosing scope). C uses the
+  // (`union U1 { struct Inner {...} }`) qualifies as `U1.Inner`. A typedef can
+  // also name a union. Anonymous unions without a typedef still inject
+  // their members into the enclosing scope. C uses the
   // separate cClassConfig (no qualifiedNodeId), so it is intentionally untouched.
   ancestorScopeNodeTypes: [
     'namespace_definition',
@@ -116,11 +132,13 @@ export const cppClassConfig: ClassExtractionConfig = {
   // class. Its methods must not merge into a same-named outer class.
   extractScopeSegments: (node) => {
     if (node.type === 'compound_statement') return [localIdentity(node, 'block')];
+    const owner = cppTypedefOwner(node);
+    if (owner) return [owner.text];
     return isCppAnonymousNamespace(node) ? [cppAnonymousNamespaceSegment(node)] : undefined;
   },
   extractName: (node) => {
     const nameNode = node.childForFieldName?.('name');
-    if (!nameNode) return undefined;
+    if (!nameNode) return cppTypedefOwner(node)?.text;
     if (nameNode.type !== 'template_type') return undefined;
     return stripTemplateArguments(nameNode.text);
   },

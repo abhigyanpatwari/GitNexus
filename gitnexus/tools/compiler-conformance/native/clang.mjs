@@ -91,6 +91,7 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
   const position = state.positions.get(file);
   // Declaration IDs are unique only within a single invocation of Clang.
   const symbols = new Map();
+  const memberDeclarations = new Map();
   const pending = [];
   let source = file;
 
@@ -100,9 +101,15 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
     if (isTemplate && !node.range && symbols.has(node.id)) return from;
     if (project.names.has(node.name))
       symbols.set(node.id, declaration(node, source, state, isTemplate));
+    // A same-file out-of-line method shares its caller with the in-class
+    // declaration. Follow Clang's exact redeclaration ID across overloads.
+    // Delay position conversion until the body. Unrelated macro declarations
+    // can have expansion locations without a direct byte offset.
+    const offset = memberDeclarations.get(node.previousDecl) ?? node.range?.begin.offset;
+    if (node.kind === 'CXXMethodDecl' && source === file) memberDeclarations.set(node.id, offset);
     if (!isProjectDefinition(node, source, state)) return from;
     assert.equal(source, file, 'Put fixture definitions in source files');
-    return file + '#' + position(node.range.begin.offset);
+    return file + '#' + position(offset);
   }
 
   function visit(node, from, isTemplate = false) {

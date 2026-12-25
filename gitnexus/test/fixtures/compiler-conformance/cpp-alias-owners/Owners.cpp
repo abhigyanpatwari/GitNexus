@@ -89,3 +89,40 @@ struct Shared : SharedFirst, SharedSecond {};
 int sharedInstance(const Shared& value) { return value.Base::id(); }
 constexpr int staticAcrossCopies(const Repeated& value) { return value.Base::tag(); }
 static_assert(staticAcrossCopies(Repeated{}) == 7);
+
+struct PrivateOwner : private Root {
+    int fromPrivate(const PrivateOwner& d) { return d.Root::id(); }
+};
+using Origin = Root;
+struct ProtectedOwner : protected Root {
+    int fromProtected(const ProtectedOwner& d) { return d.Origin::id(); }
+};
+namespace protected_access {
+struct Child : ProtectedOwner {
+    int throughProtected(const Child& d) { return d.Origin::id(); }
+};
+}
+
+struct Restricted {
+protected:
+    static constexpr int tag() { return 8; }
+};
+struct LeftPath : Restricted {};
+struct RightPath : Restricted {};
+struct Join : LeftPath, RightPath {
+    constexpr int fromStatic(const Join& d) const { return d.Restricted::tag(); }
+};
+static_assert(Join{}.fromStatic(Join{}) == 8);
+
+struct ImportStatic : First, Second { using Root::tag; };
+struct ImportShared : SharedFirst, SharedSecond { using Root::id; };
+struct Expose : private Root { using Root::id; };
+using PublicHandle = Expose;
+int importedStatic(const ImportStatic& d) { return d.tag(); }
+int importedShared(const ImportShared& d) { return d.id(); }
+int reexposed(const PublicHandle& d) { return d.id(); }
+
+struct OutOfLine : private Root {
+    int select(const OutOfLine& d);
+};
+int OutOfLine::select(const OutOfLine& d) { return d.Origin::id(); }

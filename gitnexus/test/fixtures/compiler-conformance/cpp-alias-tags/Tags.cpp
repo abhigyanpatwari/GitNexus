@@ -69,6 +69,23 @@ static_assert(unionIntroduced() == 10);
 static_assert(unionForward() == 11);
 static_assert(unionNested() == 12);
 
+// A typedef can give an unnamed union its concrete name.
+typedef union { Packet item; int code; } *Address, Storage, Store;
+constexpr int throughUnion(const Storage& value) { return value.item.read(); }
+constexpr int throughStore(const Store& value) { return value.item.read(); }
+constexpr int throughAddress(Address value) { return value->item.read(); }
+constexpr int pointerField() { Storage s{{42}}; return throughAddress(&s); }
+static_assert(throughUnion({{42}}) == 42);
+static_assert(throughStore({{42}}) == 42);
+static_assert(pointerField() == 42);
+
+struct Box { Value item; mutable Value other; };
+using View = const Box;
+constexpr int throughConstField(View& value) { return value.item.read(); }
+constexpr int throughMutableField(View& value) { return value.other.read(); }
+static_assert(throughConstField({}) == 3);
+static_assert(throughMutableField({}) == 2);
+
 namespace templates {
 template<class T> union Payload { T value; };
 template<class T> union Payload<T*> { T* pointer; };

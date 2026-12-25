@@ -24,11 +24,14 @@ it.each([
   { methods: 'const', receivers: {} },
   { methods: {}, receivers: {}, arrows: ['key'] },
   { methods: {}, receivers: {}, arrows: { key: 'true' } },
+  { methods: {}, receivers: {}, fields: { key: true } },
   { methods: { key: { cv: 42 } }, receivers: {} },
   { methods: {}, receivers: { key: { cv: 'none', category: 'invalid' } } },
   { methods: { key: { cv: 'const', isConversionFunction: 'true' } }, receivers: {} },
   { methods: { key: { cv: 'none', conditionalExplicit: 'true' } }, receivers: {} },
   { methods: { key: { cv: 'none', restrictedAccess: 'true' } }, receivers: {} },
+  { methods: { key: { cv: 'none', isStatic: 'true' } }, receivers: {} },
+  { methods: { key: { cv: 'none', isProtected: 1 } }, receivers: {} },
 ])('discards malformed implicit object facts from the parse worker (%#)', (payload) => {
   const file = 'broken-receiver.cpp';
   setCppImplicitObjects(file, { methods: { key: { cv: 'const' } }, receivers: {} });
@@ -163,6 +166,12 @@ describe('C++ member-lookup capture side-channel', () => {
       memberUsings: [],
     },
     { baseEdges: [{ childName: 'D', baseName: 'B', isVirtual: 1 }], memberUsings: [] },
+    {
+      baseEdges: [
+        { childName: 'D', baseName: 'B', isVirtual: false, isPublic: true, isProtected: true },
+      ],
+      memberUsings: [],
+    },
     { baseEdges: [], memberUsings: [{ childName: 'D', baseName: 'B', memberName: 1 }] },
   ])('discards malformed worker inheritance evidence (%#)', (payload) => {
     const file = 'broken-hierarchy.cpp';

@@ -8,6 +8,8 @@ const CPP_SCOPE_QUERY = `
 (class_specifier) @scope.class
 (struct_specifier) @scope.class
 (union_specifier name: [(type_identifier) (template_type)]) @scope.class
+(type_definition
+  type: (union_specifier !name body: (field_declaration_list)) @scope.class)
 (function_definition) @scope.function
 (lambda_expression) @scope.function
 (compound_statement) @scope.block
@@ -52,13 +54,6 @@ const CPP_SCOPE_QUERY = `
     (type_identifier) @declaration.name
     (template_argument_list) @declaration.template-arguments)
   body: (field_declaration_list)) @declaration.struct
-
-;; Only an anonymous struct takes the declarator's name. A named tag
-;; already owns its members, and the declarator introduces an alias.
-(type_definition
-  type: (struct_specifier !name
-    body: (field_declaration_list))
-  declarator: (type_identifier) @declaration.name) @declaration.struct
 
 (union_specifier
   name: (template_type
@@ -304,6 +299,8 @@ const CPP_SCOPE_QUERY = `
     (union_specifier name: (_) @declaration.field-type body: (_))
     (_ !body) @declaration.field-type
     (class_specifier !name body: (_)) @declaration.field-type
+    ;; The first direct declarator names the type, even after a pointer.
+    (struct_specifier !name body: (_))
     (union_specifier !name body: (_))
   ]
   declarator: [

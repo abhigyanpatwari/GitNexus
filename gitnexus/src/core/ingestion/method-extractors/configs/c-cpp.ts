@@ -218,33 +218,32 @@ function extractParamName(declNode: SyntaxNode | null): string | undefined {
   return undefined;
 }
 
-/**
- * Detect C++ access specifier by walking backwards through siblings.
- * Mirrors the field extractor pattern in c-cpp.ts.
- */
-function extractCppVisibility(node: SyntaxNode): MethodVisibility {
-  // If this node was unwrapped from a template_declaration, the access_specifier
-  // is a sibling of the template_declaration in field_declaration_list, not of
-  // this node — climb up one level before walking backward.
-  const startNode = node.parent?.type === 'template_declaration' ? node.parent : node;
-  const list = startNode.parent;
-  // File and namespace declarations cannot have sibling access labels.
-  // Preserve the default without walking every earlier function in the file.
-  if (list?.type === 'translation_unit' || list?.type === 'declaration_list') return 'private';
+// The access label in effect can change several times in one class. Share
+// one forward pass between methods and fields, including template wrappers.
+// Weak keys let the parse tree and its access table die together.
+const memberAccess = new WeakMap<SyntaxNode, Map<number, MethodVisibility>>();
 
-  let sibling = startNode.previousNamedSibling;
-  while (sibling) {
-    if (sibling.type === 'access_specifier') {
-      const text = sibling.text.replace(':', '').trim();
-      if (text === 'public' || text === 'private' || text === 'protected') return text;
+function extractCppVisibility(node: SyntaxNode): MethodVisibility {
+  const anchor = node.parent?.type === 'template_declaration' ? node.parent : node;
+  const list = anchor.parent;
+  if (list?.type !== 'field_declaration_list') return 'private';
+  let access = memberAccess.get(list);
+  if (!access) {
+    access = new Map();
+    const container = list.parent?.type;
+    let current: MethodVisibility =
+      container === 'struct_specifier' || container === 'union_specifier' ? 'public' : 'private';
+    for (const member of list.namedChildren) {
+      if (member.type === 'access_specifier') {
+        const label = member.text;
+        if (label === 'public' || label === 'protected' || label === 'private') current = label;
+      } else {
+        access.set(member.id, current);
+      }
     }
-    sibling = sibling.previousNamedSibling;
+    memberAccess.set(list, access);
   }
-  // Default: struct/union = public, class = private
-  const parent = list?.parent;
-  return parent?.type === 'struct_specifier' || parent?.type === 'union_specifier'
-    ? 'public'
-    : 'private';
+  return access.get(anchor.id) ?? 'private';
 }
 
 /**

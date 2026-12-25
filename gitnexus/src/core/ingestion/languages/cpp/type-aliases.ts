@@ -11,12 +11,19 @@ import type {
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
-import { bindsTypeParameter, isClassLike } from '../../scope-resolution/scope/walkers.js';
+import {
+  bindsTypeParameter,
+  findReceiverTypeBinding,
+  isClassLike,
+} from '../../scope-resolution/scope/walkers.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { parameterDelimiters, withoutTypeComments } from '../../utils/type-parameters.js';
 import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
 import {
   combineCppCv,
   cppCallObject,
+  cppFieldAccess,
+  type CppFieldAccess,
   cppReceiverUsesArrow,
   cppMethodObject,
   recordCppAliasObject,
@@ -616,11 +623,15 @@ function detachedMember(
   name: string,
   use: Use,
 ): Qualifier {
+  const owner = detachedClass(scope, parent, use);
+  if (owner) return qualified(owner, name, use);
+}
+
+function detachedClass(scope: Scope, parent: Scope | undefined, use: Use) {
   if (!parent || parent.kind === 'Class') return;
   const method = scope.ownedDefs.find((def) => def.type === 'Method')?.qualifiedName;
   if (!method?.includes('.')) return;
-  const owner = lookupType(method.slice(0, method.lastIndexOf('.')), parent, use);
-  if (owner) return qualified(owner, name, use);
+  return lookupType(method.slice(0, method.lastIndexOf('.')), parent, use);
 }
 
 function lexicalQualifier(scope: Scope, name: string, use: Use, inBody: boolean): Qualifier {
@@ -894,6 +905,29 @@ function resolveAlias(
   return { target, cv: index.qualifiers.get(def.nodeId), indirection, file: call.file };
 }
 
+function enclosingFunction(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+  let scope = scopes.scopeTree.getScope(site.inScope);
+  while (scope && scope.kind !== 'Function') {
+    if (scope.parent === null || scope.kind === 'Namespace' || scope.kind === 'Module') return;
+    scope = scopes.scopeTree.getScope(scope.parent);
+  }
+  return scope;
+}
+
+/** An out-of-line definition has a qualified method name rather than a
+ * lexical class scope. Resolve the owner in its declaration context. */
+export function cppDetachedCallerId(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+  const index = byPass.get(scopes);
+  const scope = enclosingFunction(site, scopes);
+  if (!index || !scope?.parent) return;
+  const owner = detachedClass(scope, scopes.scopeTree.getScope(scope.parent), {
+    file: scope.filePath,
+    point: scope.range,
+    index,
+  });
+  if (owner && !('tag' in owner) && isClassLike(owner.type)) return owner.nodeId;
+}
+
 /** BaseAlias::f() inside a non-static member uses *this, an lvalue
  * with the enclosing method's qualifiers, even in an && member. */
 function implicitObject(
@@ -901,17 +935,13 @@ function implicitObject(
   owner: DefId,
   scopes: ScopeResolutionIndexes,
 ): CppImplicitObject | undefined {
-  let scope = scopes.scopeTree.getScope(site.inScope);
-  while (scope && scope.kind !== 'Function') {
-    if (scope.parent === null || scope.kind === 'Namespace' || scope.kind === 'Module') return;
-    scope = scopes.scopeTree.getScope(scope.parent);
-  }
+  const scope = enclosingFunction(site, scopes);
   const method = scope?.ownedDefs.find((def) => def.type === 'Method');
   if (!method?.ownerId) return;
   if (method.ownerId !== owner && !scopes.methodDispatch.mroFor(method.ownerId).includes(owner))
     return;
   const object = cppMethodObject(method);
-  return object && { cv: object.cv, category: 'lvalue' };
+  if (object && !object.isStatic) return { cv: object.cv, category: 'lvalue' };
 }
 
 function resolveFileReceivers(file: ParsedFile, index: AliasIndex): ReferenceSite[] | undefined {
@@ -1029,8 +1059,7 @@ function pointeeCv(spelling: string): CppImplicitObject['cv'] {
 function matchesAliasAccess(
   spelling: string | undefined,
   indirect: Indirection | undefined,
-  file: string,
-  site?: ReferenceSite,
+  arrow: boolean | undefined,
 ): boolean {
   const pointer = spelling?.endsWith('*');
   if (
@@ -1039,8 +1068,8 @@ function matchesAliasAccess(
   )
     return false;
   // Owner-only queries have no access operator to check.
-  if (site?.callForm !== 'member') return !indirect;
-  return cppReceiverUsesArrow(file, site) === (pointer || indirect === 'pointer');
+  if (arrow === undefined) return !indirect;
+  return arrow === (pointer || indirect === 'pointer');
 }
 
 /** The normalized name strips cv/ref and pointer declarators. Keep the
@@ -1059,6 +1088,77 @@ function receiverAlias(receiver: TypeRef, index: AliasIndex, site?: ReferenceSit
     site,
   );
 }
+
+function aliasFieldBase(site: ReferenceSite, index: AliasIndex) {
+  const chain = decodeReceiverChain(site.receiverChain);
+  if (!chain || chain.truncated || chain.steps.length !== 1) return;
+  const [step] = chain.steps;
+  if (step.kind !== 'field') return;
+  const base = findReceiverTypeBinding(site.inScope, chain.baseReceiverName, index.scopes, {
+    position: site.atRange,
+  });
+  const alias = base && receiverAlias(base, index, site);
+  if (!base || !alias) return;
+  // The structural chain records the field name but erases the operator.
+  // Check the one built-in access against the captured receiver spelling.
+  const spelling = site.explicitReceiver?.name.replaceAll(/\s/g, '');
+  const arrow = spelling === chain.baseReceiverName + '->' + step.name;
+  if (!arrow && spelling !== chain.baseReceiverName + '.' + step.name) return;
+  if (!matchesAliasAccess(base.declaredSpelling, alias.indirection, arrow)) return;
+  const id = cppClassScopeId(index.scopes, alias.target.nodeId);
+  const scope = id && index.scopes.scopeTree.getScope(id);
+  if (!scope) return;
+  const bindings = scope.bindings.get(step.name);
+  const field = scope.typeBindings.get(step.name);
+  if (bindings?.length !== 1 || !field) return;
+  const property = bindings[0].def;
+  if (property.type !== 'Property' || property.ownerId !== alias.target.nodeId) return;
+  const cv = alias.indirection ? 'none' : pointeeCv(base.declaredSpelling ?? '');
+  return { scope, field, property, cv: combineCppCv(cv, alias.cv ?? 'none'), file: alias.file };
+}
+
+/** [expr.ref] A non-static data member inherits the containing object's
+ * qualifiers, except that mutable removes const. References, static members
+ * and a dereferenced pointer use the referred object's own qualifiers. */
+function fieldObjectCv(cv: CppImplicitObject['cv'], access?: CppFieldAccess) {
+  if (access === 'independent') return 'none';
+  if (access !== 'mutable') return cv;
+  return cv.includes('volatile') ? 'volatile' : 'none';
+}
+
+/** Resolve only one directly declared data member on an alias. Ordinary
+ * receivers and longer chains stay with the shared structural fold. */
+export function cppAliasFieldOwner(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+  if (site.callForm !== 'member') return;
+  const index = byPass.get(scopes);
+  if (!index?.names.size) return;
+  const base = aliasFieldBase(site, index);
+  if (!base) return;
+  const { property, field, scope } = base;
+  const access = cppFieldAccess(property);
+  if (access === 'restricted' || !TYPE_NAME.test(field.rawName)) return;
+  const alias = receiverAlias(field, index, site);
+  const arrow = cppReceiverUsesArrow(base.file, site);
+  if (alias === null || !matchesAliasAccess(field.declaredSpelling, alias?.indirection, arrow))
+    return;
+  const def =
+    alias?.target ??
+    lookupType(field.rawName, scope, {
+      index,
+      file: scope.filePath,
+      point: field.lookupPosition ?? field.bindingRange ?? scope.range,
+    });
+  if (!def || 'tag' in def || !isClassLike(def.type)) return;
+  const declaredSpelling = field.declaredSpelling ?? field.rawName;
+  const inherited = arrow || alias?.indirection ? 'none' : fieldObjectCv(base.cv, access);
+  const direct = alias?.indirection ? 'none' : pointeeCv(declaredSpelling);
+  recordCppAliasObject(scopes, site.atRange, {
+    category: 'lvalue',
+    cv: combineCppCv(inherited, combineCppCv(direct, alias?.cv ?? 'none')),
+  });
+  return { def, declaredSpelling };
+}
+
 export function cppAliasReceiverOwner(
   receiver: TypeRef,
   scopes: ScopeResolutionIndexes,
@@ -1071,8 +1171,9 @@ export function cppAliasReceiverOwner(
   // A plain class can still have an alias qualifying its member.
   if (!resolved && (!site?.rawQualifiedName || site.callForm !== 'member')) return;
   const file = resolved?.file ?? (site && scopes.scopeTree.getScope(site.inScope)?.filePath);
-  if (!file || !matchesAliasAccess(receiver.declaredSpelling, resolved?.indirection, file, site))
-    return null;
+  if (!file) return null;
+  const arrow = site?.callForm === 'member' ? cppReceiverUsesArrow(file, site) : undefined;
+  if (!matchesAliasAccess(receiver.declaredSpelling, resolved?.indirection, arrow)) return null;
   if (!resolved || !site) return resolved?.target;
   const spelling = receiver.declaredSpelling;
   if (resolved.indirection || spelling?.endsWith('*')) {

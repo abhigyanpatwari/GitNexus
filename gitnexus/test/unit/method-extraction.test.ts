@@ -1940,6 +1940,34 @@ describe('C++ MethodExtractor', () => {
       }
     });
 
+    it('reads the access labels of a wide class once, including template members', () => {
+      const fields = Array.from({ length: 256 }, (_, i) => `int v${i};`).join(' ');
+      const tree = parseCPP(
+        `class T { public: ${fields} protected: template<class U> void f() {} };`,
+      );
+      const body = tree.rootNode.descendantsOfType('field_declaration_list')[0];
+      const members = body.namedChildren;
+      const declarations = tree.rootNode.descendantsOfType('field_declaration');
+      let scans = 0;
+      Object.defineProperty(body, 'namedChildren', {
+        get() {
+          scans++;
+          return members;
+        },
+      });
+      for (const field of declarations) {
+        Object.defineProperty(field, 'previousNamedSibling', {
+          get() {
+            throw new Error('Repeated sibling walks are quadratic');
+          },
+        });
+        expect(cppMethodConfig.extractVisibility(field)).toBe('public');
+      }
+      const method = tree.rootNode.descendantsOfType('function_definition')[0];
+      expect(cppMethodConfig.extractVisibility(method)).toBe('protected');
+      expect(scans).toBe(1);
+    });
+
     it('extracts access specifier visibility correctly', () => {
       const tree = parseCPP(`
         class Account {

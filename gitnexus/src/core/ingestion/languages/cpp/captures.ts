@@ -16,6 +16,7 @@ import {
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
+import { cppTypedefOwner } from '../../class-extractors/configs/c-cpp.js';
 import { getCppParser, getCppScopeQuery } from './query.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
@@ -47,6 +48,7 @@ import {
   setCppImplicitObjects,
   type CppImplicitObject,
   type CppImplicitObjectFacts,
+  type CppFieldAccess,
   type CppMethodObject,
 } from './implicit-object.js';
 import {
@@ -628,6 +630,8 @@ export function emitCppScopeCaptures(
       }
     }
 
+    recordCppFieldAccess(nodeMap, grouped, objectFacts);
+
     // ── Detect static variables (file-local linkage) ────────────────
     // `@declaration.variable` is captured directly on the `declaration` node.
     if (grouped['@declaration.variable'] !== undefined) {
@@ -998,9 +1002,11 @@ function recordCppMethodObject(
   objects: CppImplicitObjectFacts,
 ): void {
   const container = fnNode.parent?.type === 'template_declaration' ? fnNode.parent : fnNode;
-  const restricted =
-    container.parent?.type === 'field_declaration_list' &&
-    cppMethodConfig.extractVisibility(fnNode) !== 'public';
+  const visibility =
+    container.parent?.type === 'field_declaration_list'
+      ? cppMethodConfig.extractVisibility(fnNode)
+      : 'public';
+  const restricted = visibility !== 'public';
   const method =
     captures['@declaration.method'] ??
     (explicit === undefined || restricted ? captures['@declaration.function'] : undefined);
@@ -1012,6 +1018,8 @@ function recordCppMethodObject(
         ...object,
         ...(explicit === undefined && { conditionalExplicit: true }),
         ...(restricted && { restrictedAccess: true }),
+        ...(visibility === 'protected' && { isProtected: true }),
+        ...(!object && hasStaticStorageClass(fnNode) && { isStatic: true }),
       };
     } else if (object) {
       objects.methods[sourceRangeKey(method.range)] = object;
@@ -1056,6 +1064,24 @@ function typedefSuffix(declarator: SyntaxNode): string {
   return cv === 'none' ? '*' : `* ${cv}`;
 }
 
+function unnamedTypedefTarget(
+  grouped: Record<string, Capture>,
+  declaration: SyntaxNode,
+  name: SyntaxNode,
+): Capture | undefined {
+  const specifier = declaration.childForFieldName('type');
+  const owner = cppTypedefOwner(specifier);
+  if (!specifier || !owner) return;
+  if (name.id !== owner.id) {
+    const type = nodeToCapture('@declaration.field-type', owner);
+    grouped['@declaration.field-type'] = type;
+    return type;
+  }
+  const tag = specifier.type === 'union_specifier' ? '@declaration.union' : '@declaration.struct';
+  grouped[tag] = nodeToCapture(tag, specifier);
+  delete grouped['@declaration.typedef'];
+}
+
 /** All declarators in a typedef share the base specifiers. Only the
  * declarator itself contributes a pointer, reference or pointer-level cv. */
 function preserveIndirectTypedef(
@@ -1065,9 +1091,10 @@ function preserveIndirectTypedef(
   bases: Map<number, string>,
 ): void {
   if (declaration?.type !== 'type_definition') return;
-  const declarator = name?.parent;
-  if (!declarator) return;
-  const type = grouped['@declaration.field-type'];
+  if (!name?.parent) return;
+  const declarator = name.parent;
+  const type =
+    grouped['@declaration.field-type'] ?? unnamedTypedefTarget(grouped, declaration, name);
   if (!type) return;
 
   let base = type.text;
@@ -1086,6 +1113,33 @@ function preserveIndirectTypedef(
   if (suffix || base !== type.text) {
     grouped['@declaration.field-type'] = { ...type, text: base + suffix };
   }
+}
+
+function fieldAccess(field: SyntaxNode, name: SyntaxNode): CppFieldAccess | undefined {
+  if (cppMethodConfig.extractVisibility(field) !== 'public') return 'restricted';
+  if (name.parent?.type === 'reference_declarator') return 'independent';
+  // Only inspect shared specifiers. Walking every declarator for each
+  // field would make long comma-separated declarations quadratic.
+  const first = field.childForFieldName('declarator');
+  for (let i = 0; i < field.namedChildCount; i++) {
+    const child = field.namedChild(i);
+    if (!child || child.id === first?.id) break;
+    if (child.type === 'storage_class_specifier' && child.text === 'static') return 'independent';
+    if (child.type === 'type_qualifier' && child.text === 'mutable') return 'mutable';
+  }
+}
+
+function recordCppFieldAccess(
+  nodes: Record<string, SyntaxNode>,
+  grouped: Record<string, Capture>,
+  facts: CppImplicitObjectFacts,
+): void {
+  const field = nodes['@declaration.field'];
+  if (!field || !nodes['@declaration.name']) return;
+  const kind = fieldAccess(field, nodes['@declaration.name']);
+  if (!kind) return;
+  facts.fields ??= {};
+  facts.fields[sourceRangeKey(grouped['@declaration.name'].range)] = kind;
 }
 
 function recordCppMemberObject(

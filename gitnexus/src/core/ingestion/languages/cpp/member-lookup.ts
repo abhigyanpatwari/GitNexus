@@ -41,6 +41,7 @@ interface CapturedBaseEdge {
   readonly baseQualifiedName?: string;
   readonly isVirtual: boolean;
   readonly isPublic?: boolean;
+  readonly isProtected?: true;
 }
 
 interface CapturedMemberUsing {
@@ -97,11 +98,15 @@ let memberUsingsByDefId = new Map<
 let inheritedLookupCache = new Map<string, CachedInheritedLookup>();
 const possibleBaseNames = new Map<string, Set<string>>();
 const conversionClassIds = new Map<string, string>();
-const conversionParents = new Map<
-  string,
-  { id?: string; isVirtual: boolean; isPublic: boolean }[]
->();
-const accessibleBaseCache = new Map<string, boolean>();
+interface ConversionParent {
+  readonly id?: string;
+  readonly isVirtual: boolean;
+  readonly isPublic: boolean;
+  readonly isProtected?: true;
+}
+const conversionParents = new Map<string, ConversionParent[]>();
+type BaseAccess = 'accessible' | 'inaccessible' | 'ambiguous';
+const accessibleBaseCache = new Map<string, BaseAccess>();
 
 const inheritedConstructorOwners = new Set<string>();
 
@@ -133,42 +138,76 @@ export function cppMayDeriveFrom(derived: string, base: string): boolean {
   );
 }
 
-/** Every path must name the same base subobject, and at least one path must be public. */
-function hasPublicBase(derived: string, target: string): boolean {
+function canTraverseBase(child: string, base: ConversionParent, caller?: string): boolean {
+  if (base.isPublic || caller === child) return true;
+  return base.isProtected === true && caller !== undefined && isAncestor(child, caller);
+}
+
+// Every path to a virtual base shares the same subobject. A non-virtual
+// edge identifies a separate subobject within its immediate derived object.
+function baseSubobject(path: string, base: string, isVirtual: boolean): string {
+  return isVirtual ? base : `${path}\0${base}`;
+}
+
+/** A private path can introduce a second non-virtual copy of the base,
+ * even if only one of the paths is accessible to the caller. */
+function inspectBasePaths(derived: string, target: string, caller?: string): BaseAccess {
   const pending = [{ id: derived, subobject: derived, accessible: true }];
   const subobjects = new Set<string>();
   let accessible = false;
   let visits = 0;
-  while (pending.length && visits++ < MAX_INHERITANCE_VISITS) {
-    const current = pending.pop()!;
+  for (let current = pending.pop(); current; current = pending.pop()) {
+    if (++visits > MAX_INHERITANCE_VISITS) return 'ambiguous';
     if (current.id === target) {
       subobjects.add(current.subobject);
       accessible ||= current.accessible;
       continue;
     }
-    // An unresolved base on a sibling path can introduce another target subobject.
     for (const parent of conversionParents.get(current.id) ?? []) {
-      if (!parent.id) return false;
+      // An unresolved sibling could introduce another target subobject.
+      if (!parent.id) return 'ambiguous';
       pending.push({
         id: parent.id,
-        subobject: parent.isVirtual ? parent.id : `${current.subobject}\0${parent.id}`,
-        accessible: current.accessible && parent.isPublic,
+        subobject: baseSubobject(current.subobject, parent.id, parent.isVirtual),
+        accessible: current.accessible && canTraverseBase(current.id, parent, caller),
       });
     }
   }
-  return !pending.length && subobjects.size === 1 && accessible;
+  if (subobjects.size !== 1) return 'ambiguous';
+  return accessible ? 'accessible' : 'inaccessible';
 }
 
-/** Reuse the same subobject walk for conversions and qualified member calls. */
-export function cppHasPublicBase(source: string, target: string): boolean {
-  if (source === target) return true;
-  const key = `${source}\0${target}`;
-  let accessible = accessibleBaseCache.get(key);
-  if (accessible === undefined) {
-    accessible = hasPublicBase(source, target);
-    accessibleBaseCache.set(key, accessible);
+function baseAccess(source: string, target: string, caller?: string): BaseAccess {
+  if (source === target) return 'accessible';
+  const key = `${source}\0${target}\0${caller ?? ''}`;
+  let access = accessibleBaseCache.get(key);
+  if (access === undefined) {
+    access = inspectBasePaths(source, target, caller);
+    accessibleBaseCache.set(key, access);
   }
-  return accessible;
+  return access;
+}
+
+export function cppHasPublicBase(source: string, target: string): boolean {
+  return baseAccess(source, target) === 'accessible';
+}
+
+/** A static method can have access metadata without an implicit object.
+ * Only instance calls require a unique, accessible base subobject. */
+export function cppCanAccessQualifiedMember(
+  receiver: string,
+  qualifier: string,
+  selected: SymbolDefinition,
+  caller: string | undefined,
+): boolean {
+  const method = cppMethodObject(selected);
+  if (!method) return true;
+  const declaring = selected.ownerId ?? qualifier;
+  if (method.restrictedAccess && caller !== declaring) {
+    if (!method.isProtected || !caller || !isAncestor(declaring, caller)) return false;
+    if (!method.isStatic && caller !== receiver && !isAncestor(caller, receiver)) return false;
+  }
+  return method.isStatic || baseAccess(receiver, qualifier, caller) === 'accessible';
 }
 
 export function cppBaseConversionRank(derived: string, base: string): number {
@@ -184,7 +223,11 @@ const MAX_INHERITANCE_VISITS = 4096;
 
 type CachedInheritedLookup =
   | { readonly kind: 'none' }
-  | { readonly kind: 'candidates'; readonly definitions: readonly SymbolDefinition[] }
+  | {
+      readonly kind: 'candidates';
+      readonly foundIn: string;
+      readonly definitions: readonly SymbolDefinition[];
+    }
   | { readonly kind: 'ambiguous'; readonly candidateIds: readonly string[] };
 
 export function clearCppMemberLookupState(): void {
@@ -371,7 +414,8 @@ export function applyCppMemberLookupSideChannel(
       (edge) =>
         hasBaseNames(edge) &&
         typeof edge.isVirtual === 'boolean' &&
-        (edge.isPublic === undefined || typeof edge.isPublic === 'boolean'),
+        (edge.isPublic === undefined || typeof edge.isPublic === 'boolean') &&
+        (edge.isProtected === undefined || (edge.isProtected === true && !edge.isPublic)),
     );
   const validUsings =
     Array.isArray(usings) &&
@@ -471,7 +515,17 @@ export function resolveCppReceiverMember(
   const lookup = inheritedLookupSet(ownerDef.nodeId, memberName, model);
   if (lookup.kind === 'none') return undefined;
   if (lookup.kind === 'ambiguous') return lookup;
-  return chooseOverload(lookup.definitions, callsite, receiver);
+  const result = chooseOverload(lookup.definitions, callsite, receiver);
+  if (result?.kind !== 'resolved') return result;
+  // A using-declaration can make a member public, but cannot choose
+  // between two subobjects. Check the selected overload, not the entire set.
+  const method = result.definition;
+  if (method.ownerId && method.ownerId !== lookup.foundIn) {
+    const object = cppMethodObject(method);
+    if (object && !object.isStatic && baseAccess(ownerDef.nodeId, method.ownerId) === 'ambiguous')
+      return { kind: 'ambiguous', candidateIds: [method.nodeId] };
+  }
+  return result;
 }
 
 interface MemberOccurrence {
@@ -639,10 +693,8 @@ function classifyOccurrences(occurrences: MemberOccurrence[]): CachedInheritedLo
   }
 
   if (groups.size !== 1) return ambiguousLookup(undominated);
-  return {
-    kind: 'candidates',
-    definitions: groups.values().next().value?.[0]?.definitions ?? [],
-  };
+  const first = undominated[0]!;
+  return { kind: 'candidates', foundIn: first.ownerDefId, definitions: first.definitions };
 }
 
 // A declaration in the derived class hides just the matching base overload.
@@ -937,6 +989,7 @@ function populateResolvedHierarchy(
           id: parent?.nodeId,
           isVirtual: edge.isVirtual === true,
           isPublic: edge.isPublic === true,
+          isProtected: edge.isProtected,
         });
         conversionParents.set(child.nodeId, links);
         if (parent && edge.isVirtual === true)
@@ -1047,45 +1100,57 @@ function recordMemberTargetCollisions(
   }
 }
 
+function baseNames(
+  childName: string,
+  childQualifiedName: string,
+  baseName: string,
+  baseQualifiedName: string,
+) {
+  return {
+    childName,
+    ...(childQualifiedName !== childName ? { childQualifiedName } : {}),
+    baseName,
+    ...(baseQualifiedName !== baseName ? { baseQualifiedName } : {}),
+  };
+}
+
 function captureBaseEdges(
   baseClause: SyntaxNode,
   childName: string,
   childQualifiedName: string,
   output: CapturedBaseEdge[],
 ): void {
-  let segmentStart = 0;
+  const defaultAccess = baseClause.parent?.type === 'struct_specifier' ? 'public' : 'private';
+  let access = defaultAccess;
+  let isVirtual = false;
   for (let i = 0; i < baseClause.childCount; i++) {
     const child = baseClause.child(i);
-    if (child === null) continue;
-    if (child.type === ',' || child.text === ',') {
-      segmentStart = i + 1;
-      continue;
-    }
-    if (
-      child.type !== 'type_identifier' &&
-      child.type !== 'template_type' &&
-      child.type !== 'qualified_identifier'
-    ) {
-      continue;
-    }
-    let isVirtual = false;
-    let isPublic = baseClause.parent?.type === 'struct_specifier';
-    for (let j = segmentStart; j < i; j++) {
-      const modifier = baseClause.child(j);
-      if (modifier?.text === 'virtual') isVirtual = true;
-      if (modifier?.type === 'access_specifier') isPublic = modifier.text === 'public';
-    }
-    const baseQualifiedName = qualifiedTypeName(child.text);
-    const baseName = baseQualifiedName.split('.').at(-1) ?? '';
-    if (baseName !== '') {
-      output.push({
-        childName,
-        ...(childQualifiedName !== childName ? { childQualifiedName } : {}),
-        baseName,
-        ...(baseQualifiedName !== baseName ? { baseQualifiedName } : {}),
-        isVirtual,
-        isPublic,
-      });
+    if (!child) continue;
+    switch (child.type) {
+      case ',':
+        access = defaultAccess;
+        isVirtual = false;
+        break;
+      case 'virtual':
+        isVirtual = true;
+        break;
+      case 'access_specifier':
+        access = child.text;
+        break;
+      case 'type_identifier':
+      case 'template_type':
+      case 'qualified_identifier': {
+        const baseQualifiedName = qualifiedTypeName(child.text);
+        const baseName = baseQualifiedName.split('.').at(-1) ?? '';
+        if (!baseName) break;
+        output.push({
+          ...baseNames(childName, childQualifiedName, baseName, baseQualifiedName),
+          isVirtual,
+          isPublic: access === 'public',
+          ...(access === 'protected' && { isProtected: true }),
+        });
+        break;
+      }
     }
   }
 }
@@ -1104,13 +1169,7 @@ function parseMemberUsing(
   const baseName = baseParts.at(-1) ?? '';
   const baseQualifiedName = baseParts.join('.');
   if (baseName === '' || memberName === '') return undefined;
-  return {
-    childName,
-    ...(childQualifiedName !== childName ? { childQualifiedName } : {}),
-    baseName,
-    ...(baseQualifiedName !== baseName ? { baseQualifiedName } : {}),
-    memberName,
-  };
+  return { ...baseNames(childName, childQualifiedName, baseName, baseQualifiedName), memberName };
 }
 
 function classNameOf(node: SyntaxNode): string {

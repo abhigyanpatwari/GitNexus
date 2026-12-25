@@ -48,6 +48,23 @@ describe('C++ type-alias qualified calls', () => {
       void Item::run() {}
       using Instance = Item;
       void instance() { Instance value; value.run(); }
+
+      // Clang accepts methods on a typedef-named union as an extension.
+      typedef union { void run() {} } Handle;
+      void anonymousUnion(Handle& value) { value.run(); }
+      struct Box { Item field; private: Item secret; };
+      using Holder = Box;
+      using BoxPtr = Box*;
+      void viaField(Holder& value) { value.field.run(); }
+      void privateField(Holder& value) { value.secret.run(); }
+      void wrongFieldAccess(BoxPtr value) { value.field.run(); }
+
+      // [class.member.lookup] replaces type declarations with the types
+      // they designate. Clang accepts equal aliases and GCC 14 rejects them.
+      struct A { using T = Impl; };
+      struct B { using T = Impl; };
+      struct Same : A, B {};
+      void sameInherited() { Same::T::run(); }
     `,
   });
 
@@ -277,6 +294,21 @@ describe('C++ type-alias qualified calls', () => {
         struct Second : Root {};
         struct Repeated : First, Second { void run(); };
         void ambiguousInstance(Repeated& v) { v.Base::run(); }
+        struct Import : First, Second { using Root::run; };
+        using Alias = Import;
+        void repeatedBaseImport(Alias& v) { v.run(); }
+        struct Hidden : private Root {};
+        struct Protected : protected Root {};
+        using Key = Root;
+        void privateBase(Hidden& v) { v.Key::run(); }
+        void protectedBase(Protected& v) { v.Key::run(); }
+        struct Secret { protected: static void run(); };
+        struct Via : Secret {};
+        void protectedStatic(Via& v) { v.Secret::run(); }
+        struct LeftName { using T = Left; };
+        struct RightName { using T = Right; };
+        struct Different : LeftName, RightName {};
+        void differentInherited() { Different::T::run(); }
       }
       void hiddenNamespace() { using Alias = int; Alias::run(); }
       void lateAlias() { Later::run(); }
@@ -379,6 +411,11 @@ describe('C++ type-alias qualified calls', () => {
     ['localLater', simple, [impl]],
     ['nested', simple, ['Method:main.cpp:Outer.Inner.run#0']],
     ['instance', simple, ['Method:main.cpp:Item.run#0']],
+    ['anonymousUnion', simple, ['Method:main.cpp:Handle.run#0']],
+    ['viaField', simple, ['Method:main.cpp:Item.run#0']],
+    ['privateField', simple, []],
+    ['wrongFieldAccess', simple, []],
+    ['sameInherited', simple, [impl]],
     ['local', classes, [impl]],
     ['qualifiedDespiteClass', classes, [api]],
     ['detached', classes, [impl]],
@@ -442,6 +479,11 @@ describe('C++ type-alias qualified calls', () => {
     ['invalidClassDot', rejected, []],
     ['invalidClassArrow', rejected, []],
     ['ambiguousInstance', rejected, []],
+    ['repeatedBaseImport', rejected, []],
+    ['privateBase', rejected, []],
+    ['protectedBase', rejected, []],
+    ['protectedStatic', rejected, []],
+    ['differentInherited', rejected, []],
     ['hiddenNamespace', rejected, []],
     ['lateAlias', rejected, []],
     ['recursiveAlias', rejected, []],

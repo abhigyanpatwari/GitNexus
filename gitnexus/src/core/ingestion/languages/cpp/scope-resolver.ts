@@ -56,8 +56,10 @@ import {
 import { populateCppRangeBindings } from './range-bindings.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
 import {
+  cppAliasFieldOwner,
   cppAliasReceiverOwner,
   cppQualifiedMemberOwner,
+  cppDetachedCallerId,
   populateCppTypeAliasScopes,
   resolveCppAliasReceivers,
 } from './type-aliases.js';
@@ -69,10 +71,10 @@ import {
 import {
   buildCppMemberLookupMro,
   clearCppMemberLookupState,
-  cppHasPublicBase,
+  cppCanAccessQualifiedMember,
   resolveCppReceiverMember,
 } from './member-lookup.js';
-import { cppMethodObject } from './implicit-object.js';
+
 import {
   cppDeclaredIndexResult,
   cppIndexValidationElementType,
@@ -398,6 +400,7 @@ export const cppScopeResolver: ScopeResolver = {
   // binds the nearer same-named class the qualifier was written to exclude.
   resolveQualifiedTypeSpellings: true,
   qualifiedTypeLookupSpelling: cppQualifiedTypeLookupSpelling,
+  resolveReceiverChainOwner: cppAliasFieldOwner,
   selectReceiverTypeOwner: (receiver, site, scopes) =>
     cppAliasReceiverOwner(receiver, scopes, site),
   resolveReceiverMember: (owner, name, site, scopes, model) => {
@@ -406,11 +409,14 @@ export const cppScopeResolver: ScopeResolver = {
     const base = cppQualifiedMemberOwner(owner, site, scopes);
     if (!base) return { kind: 'unknown', candidateIds: [] };
     const member = resolveCppReceiverMember(base, name, site, scopes, model);
-    // A static member needs no base subobject. An instance member needs one.
     if (
       member?.kind === 'resolved' &&
-      cppMethodObject(member.definition) &&
-      !cppHasPublicBase(owner.nodeId, base.nodeId)
+      !cppCanAccessQualifiedMember(
+        owner.nodeId,
+        base.nodeId,
+        member.definition,
+        findEnclosingClassDef(site.inScope, scopes)?.nodeId ?? cppDetachedCallerId(site, scopes),
+      )
     )
       return { kind: 'ambiguous', candidateIds: [member.definition.nodeId] };
     return member ?? { kind: 'unknown', candidateIds: [] };

@@ -405,11 +405,29 @@ describe('emitCppScopeCaptures — typedef/alias declarations', () => {
     ]);
   });
 
-  it('keeps an anonymous union body out of the typedef target', () => {
+  it('gives an unnamed typedef union one concrete owner without using its body as a target', () => {
     const src = 'typedef union { int field; } Handle;';
+    const file = extractParsedFile(cppProvider, src, 'unnamed.cpp');
+    const unions = file?.localDefs.filter((def) => def.type === 'Union');
+    expect(unions?.map((def) => def.qualifiedName)).toEqual(['Handle']);
+    expect(file?.localDefs.filter((def) => def.type === 'Typedef')).toEqual([]);
+    expect(file?.scopes.find((scope) => scope.kind === 'Class')?.ownedDefs).toContainEqual(
+      expect.objectContaining({ type: 'Union', qualifiedName: 'Handle' }),
+    );
+  });
+
+  it.each(['struct', 'union'])('uses the first direct %s name for a list of typedefs', (kind) => {
+    const src = `typedef ${kind} { int field; } *Ptr, Handle, Alias, &Ref;`;
+    const defs = allMatches(src, (tags) => tags.includes(`@declaration.${kind}`));
+    expect(defs.map((def) => def['@declaration.name'].text)).toEqual(['Handle']);
     const aliases = allMatches(src, (tags) => tags.includes('@declaration.typedef'));
-    expect(aliases.map((m) => m['@declaration.name'].text)).toEqual(['Handle']);
-    expect(aliases[0]['@declaration.field-type']).toBeUndefined();
+    expect(
+      aliases.map((m) => [m['@declaration.name'].text, m['@declaration.field-type']?.text]),
+    ).toEqual([
+      ['Ptr', 'Handle*'],
+      ['Alias', 'Handle'],
+      ['Ref', 'Handle&'],
+    ]);
   });
 
   it('captures typedef as @declaration.typedef', () => {

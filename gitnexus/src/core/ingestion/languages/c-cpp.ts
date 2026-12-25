@@ -21,7 +21,11 @@ import { isCFamilyResolutionConfigFile } from './c/resolution-config.js';
 
 import { SupportedLanguages } from 'gitnexus-shared';
 import { createClassExtractor } from '../class-extractors/generic.js';
-import { cClassConfig, cppClassConfig } from '../class-extractors/configs/c-cpp.js';
+import {
+  cClassConfig,
+  cppClassConfig,
+  cppTypedefOwner,
+} from '../class-extractors/configs/c-cpp.js';
 import { defineLanguage } from '../language-provider.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { typeConfig as cCppConfig } from '../type-extractors/c-cpp.js';
@@ -458,7 +462,11 @@ export const cppProvider = defineLanguage({
       ],
     },
   ] satisfies AstFrameworkPatternConfig[],
-  treeSitterQueries: CPP_QUERIES,
+  treeSitterQueries: `${CPP_QUERIES}
+    (type_definition
+      type: (union_specifier !name body: (field_declaration_list)) @definition.union
+      declarator: (type_identifier) @name)
+  `,
   declaratorName(declarator) {
     if (declarator.parent?.type !== 'function_declarator')
       return conversionDeclaratorName(declarator);
@@ -478,6 +486,21 @@ export const cppProvider = defineLanguage({
     extractFunctionName: cCppExtractFunctionName,
   }),
   resolveDetachedOwnerName: resolveCppDetachedOwnerName,
+  shouldSkipDefinitionCapture(captures, label) {
+    if (label !== 'Union' && label !== 'Struct' && label !== 'Typedef') return false;
+    const definition = captures['definition.typedef'] ?? captures['definition.struct'];
+    const specifier = captures['definition.union'] ?? definition?.childForFieldName('type');
+    const owner = cppTypedefOwner(specifier);
+    if (!owner) return false;
+    // The owner is a concrete type. Further declarators only name aliases.
+    const primary = owner.id === captures.name?.id;
+    return label === 'Typedef' ? primary : !primary;
+  },
+  resolveContainerTypeOwner(node, filePath) {
+    if (!cppTypedefOwner(node)) return null;
+    const owner = cppClassExtractor.extract(node, { filePath });
+    return owner ? { name: owner.qualifiedName ?? owner.name, label: owner.type } : null;
+  },
   variableExtractor: createVariableExtractor(cppVariableConfig),
   classExtractor: cppClassExtractor,
   // ── Doxygen doc comment → description (issue #2270) ──
