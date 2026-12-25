@@ -361,6 +361,35 @@ describe('emitCppScopeCaptures — typedef/alias declarations', () => {
     },
   );
 
+  it('uses an inline enum tag as the type of each typedef declarator', () => {
+    const file = extractParsedFile(
+      cppProvider,
+      'typedef enum Color { Red } *ColorPtr, Shade, &ColorRef;',
+      'color.cpp',
+    );
+    const enums = file?.localDefs.filter((def) => def.type === 'Enum');
+    expect(enums?.map((def) => def.qualifiedName)).toEqual(['Color']);
+    const aliases = file?.localDefs.filter((def) => def.type === 'Typedef');
+    expect(aliases?.map((def) => [def.qualifiedName, def.declaredType])).toEqual([
+      ['ColorPtr', 'Color*'],
+      ['Shade', 'Color'],
+      ['ColorRef', 'Color&'],
+    ]);
+  });
+
+  it('uses the first direct typedef name for an anonymous enum', () => {
+    const src = 'typedef enum { Blue } *Ptr, Hue, Alias, &Ref;';
+    const file = extractParsedFile(cppProvider, src, 'hue.cpp');
+    const enums = file?.localDefs.filter((def) => def.type === 'Enum');
+    expect(enums?.map((def) => def.qualifiedName)).toEqual(['Hue']);
+    const aliases = file?.localDefs.filter((def) => def.type === 'Typedef');
+    expect(aliases?.map((def) => [def.qualifiedName, def.declaredType])).toEqual([
+      ['Ptr', 'Hue*'],
+      ['Alias', 'Hue'],
+      ['Ref', 'Hue&'],
+    ]);
+  });
+
   it('keeps union template parameters and partial specialization arguments', () => {
     const source = `
       template<class T> union Payload { T value; };
@@ -908,6 +937,23 @@ describe('C++ pointer parameter — declared spelling', () => {
       d: { raw: 'ns::Index', spelling: undefined },
       field: { raw: 'ns::Index', spelling: 'const ns::Index' },
       item: { raw: 'ns::Index', spelling: 'const ns::Index' },
+    });
+  });
+
+  it('binds pointers and references to written template specializations', () => {
+    expect(
+      bindingsFor(`
+        template<class> struct Box {};
+        extern Box<int>& ref;
+        extern const Box<float>&& named;
+        Box<int>* ptr;
+        const Box<long>* initialized = nullptr;
+      `),
+    ).toMatchObject({
+      ref: { raw: 'Box<int>', spelling: undefined },
+      named: { raw: 'Box<float>', spelling: 'const Box<float>' },
+      ptr: { raw: 'Box<int>', spelling: 'Box<int>*' },
+      initialized: { raw: 'Box<long>', spelling: 'const Box<long>*' },
     });
   });
 

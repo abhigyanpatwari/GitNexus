@@ -87,7 +87,12 @@ const typedefOwners = new WeakMap<SyntaxNode['tree'], Map<number, SyntaxNode | n
 // itself names it for linkage. Skip pointers and references. Cache the
 // common specifier so long declarator lists need only one scan.
 export function cppTypedefOwner(node: SyntaxNode | null | undefined): SyntaxNode | undefined {
-  if (node?.type !== 'union_specifier' && node?.type !== 'struct_specifier') return;
+  if (
+    node?.type !== 'union_specifier' &&
+    node?.type !== 'struct_specifier' &&
+    node?.type !== 'enum_specifier'
+  )
+    return;
   const parent = node.parent;
   if (parent?.type !== 'type_definition' || node.childForFieldName('name')) return;
   let owners = typedefOwners.get(node.tree);

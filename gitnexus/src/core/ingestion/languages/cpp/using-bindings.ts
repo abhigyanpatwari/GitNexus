@@ -265,16 +265,26 @@ function usingTarget(
   owner: Scope,
   { namespacePath, namespaces }: ReturnType<typeof createNamespaceLookup>,
   visible: (scope: Scope) => boolean,
+  alias?: (path: string) => string | undefined,
 ) {
-  const raw = declaration.namespace.replaceAll('::', '.').replace(/^\./, '');
-  let prefix = declaration.namespace.startsWith('::') ? '' : namespacePath(owner);
-  const opened = (path: string) => namespaces.get(path)?.some(({ scope }) => visible(scope));
+  const spelling = declaration.namespace.trim();
+  const parts = spelling
+    .replace(/^::/, '')
+    .split('::')
+    .map((part) => part.trim());
+  let prefix = spelling.startsWith('::') ? '' : namespacePath(owner);
+  const opened = (parent: string) => {
+    let path = parent;
+    for (const part of parts) {
+      const name = path ? path + '.' + part : part;
+      path = alias?.(name) ?? name;
+    }
+    if (namespaces.get(path)?.some(({ scope }) => visible(scope))) return path;
+  };
   while (true) {
-    const parent = prefix ? prefix + '.' : '';
-    const candidate = parent + raw;
-    if (opened(candidate)) return candidate;
-    const implicit = parent + CPP_UNNAMED_NAMESPACE + '.' + raw;
-    if (opened(implicit)) return implicit;
+    const unnamed = prefix ? prefix + '.' + CPP_UNNAMED_NAMESPACE : CPP_UNNAMED_NAMESPACE;
+    const target = opened(prefix) ?? opened(unnamed);
+    if (target !== undefined) return target;
     if (prefix === '') return;
     prefix = prefix.slice(0, Math.max(0, prefix.lastIndexOf('.')));
   }
@@ -310,6 +320,7 @@ function resolveUsingMembers(
   filePath: string,
   visible: ReadonlySet<string>,
   lookup: ReturnType<typeof createNamespaceLookup>,
+  aliases?: ReadonlyMap<string, NamespaceAliasTarget>,
 ) {
   const target = usingTarget(
     declaration,
@@ -318,6 +329,11 @@ function resolveUsingMembers(
     (scope) =>
       visible.has(scope.filePath) &&
       (scope.filePath !== filePath || compare(scope.range, declaration.range) <= 0),
+    (path) => {
+      const alias = aliases?.get(path);
+      if (alias?.availableFrom && compare(alias.availableFrom, declaration.range) > 0) return;
+      return alias?.target;
+    },
   );
   if (target === undefined) return undefined;
   const members = new Map<string, BindingRef[]>();
@@ -536,11 +552,10 @@ function aliasContext(
   declaration: CppUsingDeclaration,
   owner: ScopeId,
   indexes: ScopeResolutionIndexes,
-  position: Pick<Range, 'startLine' | 'startCol'> = declaration.range,
 ) {
   const [head, ...rest] = declaration.namespace.split('::').map((part) => part.trim());
   if (!head) return declaration;
-  const alias = visibleNamespaceAlias(head, owner, indexes, position);
+  const alias = visibleNamespaceAlias(head, owner, indexes, declaration.range);
   return !alias ? declaration : { ...declaration, namespace: `::${[alias, ...rest].join('::')}` };
 }
 
@@ -683,20 +698,32 @@ interface AliasSite {
   readonly declaration: CppUsingDeclaration;
   readonly owner: Scope;
   readonly name: string;
+  /** Name visible from the translation unit. Block aliases stay lexical. */
+  readonly qualifiedName?: string;
   readonly range: Range;
 }
 
 type AliasEvent = AliasSite | { readonly header: string; readonly range: Range };
 
-function aliasEvents(byFile: ReadonlyMap<string, ParsedFile>) {
+function aliasEvents(
+  byFile: ReadonlyMap<string, ParsedFile>,
+  namespacePath: (scope: Scope) => string,
+) {
   const events = new Map<string, AliasEvent[]>();
+  const qualified = (owner: Scope, name: string) => {
+    if (owner.kind === 'Module') return name;
+    if (owner.kind !== 'Namespace') return;
+    const path = namespacePath(owner);
+    if (path) return path + '.' + name;
+  };
   for (const parsed of byFile.values()) {
     const sites: AliasSite[] = [];
     for (const declaration of usingDeclarations(parsed)) {
-      if (!declaration.alias) continue;
-      const owner = owningScope(parsed, declaration.range);
+      const { alias: name, range } = declaration;
+      if (!name) continue;
+      const owner = owningScope(parsed, range);
       if (owner)
-        sites.push({ declaration, name: declaration.alias, owner, range: declaration.range });
+        sites.push({ declaration, name, owner, range, qualifiedName: qualified(owner, name) });
     }
     if (sites.length) events.set(parsed.filePath, sites);
   }
@@ -708,8 +735,9 @@ function aliasEvents(byFile: ReadonlyMap<string, ParsedFile>) {
 function orderedAliasDeclarations(
   byFile: ReadonlyMap<string, ParsedFile>,
   indexes: ScopeResolutionIndexes,
+  namespacePath: (scope: Scope) => string,
 ) {
-  const events = aliasEvents(byFile);
+  const events = aliasEvents(byFile, namespacePath);
   const consumers = new Set(events.keys());
   if (!consumers.size) return { events, consumers };
   const parents = new Map<string, string[]>();
@@ -722,11 +750,10 @@ function orderedAliasDeclarations(
       files.push(filePath);
       parents.set(edge.targetFile, files);
     }
-    if (items.length)
-      events.set(
-        filePath,
-        items.sort((a, b) => compare(a.range, b.range)),
-      );
+    if (items.length) {
+      items.sort((a, b) => compare(a.range, b.range));
+      events.set(filePath, items);
+    }
   }
   // Expanding this set visits each affected consumer once, including cycles.
   for (const file of consumers) {
@@ -745,8 +772,7 @@ function* includedAliasSites(root: string, events: ReadonlyMap<string, readonly 
     return bound ? compare(scope.range, bound) <= 0 : bounds.has(scope.filePath);
   };
   const stack: { file: string; at?: Range; next: number }[] = [{ file: root, next: 0 }];
-  while (stack.length) {
-    const frame = stack[stack.length - 1];
+  for (let frame = stack.at(-1); frame; frame = stack.at(-1)) {
     const event = events.get(frame.file)?.[frame.next++];
     bounds.set(frame.file, event?.range);
     if (!event) {
@@ -755,7 +781,7 @@ function* includedAliasSites(root: string, events: ReadonlyMap<string, readonly 
       if (!bounds.has(event.header)) {
         stack.push({ file: event.header, at: frame.at ?? event.range, next: 0 });
       }
-    } else if (!frame.at || event.owner.kind === 'Module') {
+    } else if (!frame.at || event.qualifiedName) {
       yield { site: event, at: frame.at, visible };
     }
   }
@@ -766,7 +792,11 @@ function indexNamespaceAliases(
   indexes: ScopeResolutionIndexes,
   namespaceLookup: ReturnType<typeof createNamespaceLookup>,
 ) {
-  const { events, consumers } = orderedAliasDeclarations(byFile, indexes);
+  const { events, consumers } = orderedAliasDeclarations(
+    byFile,
+    indexes,
+    namespaceLookup.namespacePath,
+  );
   if (!consumers.size) return;
   const aliases = new Map<ScopeId, Map<string, NamespaceAliasTarget>>();
   namespaceAliases.set(indexes, aliases);
@@ -776,16 +806,26 @@ function indexNamespaceAliases(
     if (!bucket.has(name)) bucket.set(name, value);
     aliases.set(scope, bucket);
   };
+  const includeAlias = (site: AliasSite, module: Scope, at: Range, target?: string) => {
+    // The include changes the visibility point, not the namespace owning the alias.
+    if (target && site.qualifiedName) {
+      installAlias(module.id, site.qualifiedName, { target, availableFrom: end(at) });
+    }
+    shared.set(site, !shared.has(site) || shared.get(site) === target ? target : undefined);
+  };
   const resolveIncludedAliases = (file: string, module: Scope) => {
+    // Resolve chains against just the preceding declarations in this translation unit.
+    const prior = new Map<string, string>();
+    const lookup = (path: string) => prior.get(path);
     for (const { site, at, visible } of includedAliasSites(file, events)) {
-      const owner = at ? module : site.owner;
-      const availableFrom = at ? end(at) : site.range;
-      const expanded = aliasContext(site.declaration, owner.id, indexes, availableFrom);
-      const target = usingTarget(expanded, owner, namespaceLookup, visible);
-      if (target) installAlias(owner.id, site.name, { target, availableFrom });
-      if (!at) continue;
-      const prior = shared.get(site);
-      shared.set(site, !shared.has(site) || prior === target ? target : undefined);
+      const declaration = site.qualifiedName
+        ? site.declaration
+        : aliasContext(site.declaration, site.owner.id, indexes);
+      const target = usingTarget(declaration, site.owner, namespaceLookup, visible, lookup);
+      if (target && site.qualifiedName) prior.set(site.qualifiedName, target);
+      if (at) includeAlias(site, module, at, target);
+      else if (target)
+        installAlias(site.owner.id, site.name, { target, availableFrom: site.range });
     }
   };
   for (const file of consumers) {
@@ -861,6 +901,7 @@ export function populateCppUsingBindings(
       parsed.filePath,
       visibleFiles(parsed.filePath),
       namespaceLookup,
+      cppNamespaceAliasesAt(indexes, parsed.moduleScope),
     );
     return resolved === undefined ? undefined : { owner, ...resolved };
   };

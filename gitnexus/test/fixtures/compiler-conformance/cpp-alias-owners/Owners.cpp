@@ -217,3 +217,17 @@ struct Trusted : Bridge {
 };
 static_assert(Trusted{}.inheritedTag(Trusted{}) == 15);
 static_assert(Trusted{}.qualifiedTag(Bridge{}) == 15 && Trusted::staticId(Bridge{}) == 16);
+
+namespace Outer {
+struct Peer;
+namespace Inner {
+class Host {
+    // [namespace.memdef] Unqualified elaborated friend lookup stops here.
+    friend struct Peer;
+    static constexpr int id() { return 17; }
+};
+using Private = Host;
+struct Peer { static constexpr int readPrivate() { return Private::id(); } };
+static_assert(Peer::readPrivate() == 17);
+}
+}

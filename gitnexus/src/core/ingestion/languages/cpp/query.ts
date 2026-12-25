@@ -106,12 +106,6 @@ const CPP_SCOPE_QUERY = `
 (enum_specifier
   name: (type_identifier) @declaration.name) @declaration.enum
 
-;; ─── Declarations — enum (typedef enum { ... } Name) ─────────────────
-(type_definition
-  type: (enum_specifier
-    body: (enumerator_list))
-  declarator: (type_identifier) @declaration.name) @declaration.enum
-
 ;; ─── Declarations — enum constants ───────────────────────────────────
 (enumerator
   name: (identifier) @declaration.name) @declaration.const
@@ -297,11 +291,13 @@ const CPP_SCOPE_QUERY = `
     (struct_specifier name: (_) @declaration.field-type body: (_))
     (class_specifier name: (_) @declaration.field-type body: (_))
     (union_specifier name: (_) @declaration.field-type body: (_))
+    (enum_specifier name: (_) @declaration.field-type body: (_))
     (_ !body) @declaration.field-type
     (class_specifier !name body: (_)) @declaration.field-type
     ;; The first direct declarator names the type, even after a pointer.
     (struct_specifier !name body: (_))
     (union_specifier !name body: (_))
+    (enum_specifier !name body: (_))
   ]
   declarator: [
     (type_identifier) @declaration.name
@@ -456,34 +452,20 @@ const CPP_SCOPE_QUERY = `
 ;; A pointer or reference can be declared before its class is complete.
 ;; Capture the written type even without an initializer (extern Handle& ref).
 (declaration
-  type: [(type_identifier) (qualified_identifier)] @type-binding.type
+  type: [(type_identifier) (qualified_identifier) (template_type)] @type-binding.type
   declarator: [
     (pointer_declarator declarator: (identifier) @type-binding.name)
     (reference_declarator (identifier) @type-binding.name)
   ]) @type-binding.annotation
 
-;; Initialized references wrap the reference declarator in init_declarator.
-;; Keep the written type for both lvalue and named rvalue references.
+;; An initializer wraps the same declarator in init_declarator.
 (declaration
   type: [(type_identifier) (qualified_identifier) (template_type)] @type-binding.type
   declarator: (init_declarator
-    declarator: (reference_declarator
-      (identifier) @type-binding.name))) @type-binding.annotation
-
-;; ─── Type bindings — pointer variable declaration ───────────────────
-;; Covers: User* ptr = new User()
-(declaration
-  type: (type_identifier) @type-binding.type
-  declarator: (init_declarator
-    declarator: (pointer_declarator
-      declarator: (identifier) @type-binding.name))) @type-binding.annotation
-
-;; Covers: rp::C* ptr = nullptr; (the qualified twin of the rule above)
-(declaration
-  type: (qualified_identifier) @type-binding.type
-  declarator: (init_declarator
-    declarator: (pointer_declarator
-      declarator: (identifier) @type-binding.name))) @type-binding.annotation
+    declarator: [
+      (pointer_declarator declarator: (identifier) @type-binding.name)
+      (reference_declarator (identifier) @type-binding.name)
+    ])) @type-binding.annotation
 
 ;; ─── Type bindings — auto + constructor call ────────────────────────
 ;; Covers: auto user = User("alice")

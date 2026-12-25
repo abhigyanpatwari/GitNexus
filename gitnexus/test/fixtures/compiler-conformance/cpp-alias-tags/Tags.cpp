@@ -110,3 +110,12 @@ using Address = Payload<int*>;
 static_assert(Stored{42}.value == 42);
 static_assert(Address{nullptr}.pointer == nullptr);
 }
+
+namespace enums {
+template<class, class> constexpr bool sameType = false;
+template<class T> constexpr bool sameType<T, T> = true;
+typedef enum Color { Red } *ColorPtr, Shade, &ColorRef;
+typedef enum { Blue } *Ptr, Hue, Alias, &Ref;
+static_assert(sameType<ColorPtr, Color*> && sameType<Shade, Color> && sameType<ColorRef, Color&>);
+static_assert(sameType<Ptr, Hue*> && sameType<Alias, Hue> && sameType<Ref, Hue&>);
+}

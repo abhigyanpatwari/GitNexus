@@ -402,9 +402,6 @@ export function emitCppScopeCaptures(
   const ctad = collectCppCtadDeclarations(tree.rootNode);
   resetCppFileLookupIndex(ctad.templates);
 
-  // Track ranges where typedef-struct/enum was captured as its concrete type
-  // so we can suppress the duplicate @declaration.typedef match.
-  const concreteTypedefRanges = new Set<string>();
   const typedefBases = new Map<number, string>();
 
   // #2432: per-file deadline for the loop below (see cppCaptureBudgetMs).
@@ -496,17 +493,12 @@ export function emitCppScopeCaptures(
       }
     }
 
-    // ── Track concrete typedef ranges ───────────────────────────────
-    const concreteTypeAnchor =
-      grouped['@declaration.struct'] ??
-      grouped['@declaration.class'] ??
-      grouped['@declaration.enum'];
-    if (concreteTypeAnchor) concreteTypedefRanges.add(sourceRangeKey(concreteTypeAnchor.range));
     if (
       grouped['@declaration.typedef'] &&
-      !preserveIndirectTypedef(grouped, nodeMap, typedefBases, concreteTypedefRanges)
-    )
+      !preserveIndirectTypedef(grouped, nodeMap, typedefBases)
+    ) {
       continue;
+    }
 
     // ── Enrich function/method declarations with arity metadata ─────
     // `@declaration.function` / `@declaration.method` capture directly on the
@@ -1080,7 +1072,9 @@ function unnamedTypedefTarget(
     grouped['@declaration.field-type'] = type;
     return type;
   }
-  const tag = specifier.type === 'union_specifier' ? '@declaration.union' : '@declaration.struct';
+  let tag = '@declaration.struct';
+  if (specifier.type === 'union_specifier') tag = '@declaration.union';
+  if (specifier.type === 'enum_specifier') tag = '@declaration.enum';
   grouped[tag] = nodeToCapture(tag, specifier);
   delete grouped['@declaration.typedef'];
 }
@@ -1100,11 +1094,9 @@ function preserveIndirectTypedef(
   grouped: Record<string, Capture>,
   nodes: Record<string, SyntaxNode>,
   bases: Map<number, string>,
-  concreteRanges: ReadonlySet<string>,
 ): boolean {
   const declaration = nodes['@declaration.typedef'];
   if (declaration.type !== 'type_definition') return true;
-  if (concreteRanges.has(sourceRangeKey(grouped['@declaration.typedef'].range))) return false;
   const declarator = nodes['@declaration.name'];
   const layers: string[] = [];
   const name = cppTypedefName(declarator, layers);

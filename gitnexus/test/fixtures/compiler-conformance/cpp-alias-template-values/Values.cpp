@@ -71,3 +71,12 @@ static_assert(scoped() == 3);
 static_assert(shifted() == 1);
 static_assert(shortened() == 3);
 static_assert(forwarded() == 1);
+
+extern Fixed<1>& ref;
+Fixed<1>* ptr;
+int readRef() { return ref.read(); }
+int readPtr() { return ptr->read(); }
+int readLocal() {
+    const Fixed<1>* local = ptr;
+    return local->read();
+}

@@ -23,3 +23,7 @@ static_assert(throughNamespaceHeader() == 14);
 using FromChain = redirected::Source;
 constexpr int throughForwarded() { return FromChain::id(); }
 static_assert(throughForwarded() == 14);
+
+using FromWrapped = wrapper::forwarded::Source;
+constexpr int throughWrapper() { return FromWrapped::id(); }
+static_assert(throughWrapper() == 14);

@@ -202,6 +202,7 @@ describe('C++ member-lookup capture side-channel', () => {
       typeNames: [record],
     } as unknown as CppMemberLookupSideChannel);
     expect(cppTypeNameAt(file, at)).toBeUndefined();
+    expect(collectCppMemberLookupSideChannel(file).typeNames).toBeUndefined();
   });
 
   it.each([

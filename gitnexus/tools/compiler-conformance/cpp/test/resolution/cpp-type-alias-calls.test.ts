@@ -326,7 +326,15 @@ describe('C++ type-alias qualified calls', () => {
   });
 
   const headerAliases = useFixture('cpp-alias-include-context', {
-    'Alias.hpp': '#pragma once\nnamespace Alias = Source;\nnamespace Redirect = Alias;\n',
+    'Alias.hpp': `
+      #pragma once
+      namespace Alias = Source;
+      namespace Redirect = Alias;
+      namespace Wrapper {
+        namespace Forward = ::Source;
+        namespace Chain = Forward;
+      }
+    `,
     'Middle.hpp': '#include "Alias.hpp"\n',
     'early.cpp': `
       namespace Source { struct Item { static void run(); }; }
@@ -334,16 +342,24 @@ describe('C++ type-alias qualified calls', () => {
       #include "Middle.hpp"
       using Early = Alias::Item;
       using Chained = Redirect::Item;
+      using Wrapped = Wrapper::Forward::Item;
+      using Unqualified = Forward::Item;
+      namespace Relay = Wrapper::Chain;
       void validHeaderAlias() { Early::run(); }
       void validHeaderChain() { Chained::run(); }
       void validHeaderDirect() { Alias::Item::run(); }
+      void throughWrapper() { Wrapped::run(); }
+      void throughRelay() { Relay::Item::run(); }
+      void leakedAlias() { Unqualified::run(); }
     `,
     'late.cpp': `
       #include "Alias.hpp"
       namespace Source { struct Item { static void run(); }; }
       using Late = Alias::Item;
+      using LateWrapped = Wrapper::Forward::Item;
       void lateHeaderAlias() { Late::run(); }
       void lateHeaderDirect() { Alias::Item::run(); }
+      void lateWrapper() { LateWrapped::run(); }
     `,
   });
 
@@ -409,6 +425,15 @@ describe('C++ type-alias qualified calls', () => {
           static void denied() { Host::run(); }
           static void deniedAlias() { Host::Key::run(); }
         };
+      }
+      namespace Outer {
+        struct Peer;
+        namespace Inner {
+          class Host { friend struct Peer; static void run(); };
+          using Private = Host;
+          struct Peer { static void innerFriend() { Private::run(); } };
+        }
+        struct Peer { static void outerPeer() { Inner::Private::run(); } };
       }
     `,
   });
@@ -710,8 +735,12 @@ describe('C++ type-alias qualified calls', () => {
     ['validHeaderAlias', headerAliases, ['Method:early.cpp:Source.Item.run#0']],
     ['validHeaderChain', headerAliases, ['Method:early.cpp:Source.Item.run#0']],
     ['validHeaderDirect', headerAliases, ['Method:early.cpp:Source.Item.run#0']],
+    ['throughWrapper', headerAliases, ['Method:early.cpp:Source.Item.run#0']],
+    ['throughRelay', headerAliases, ['Method:early.cpp:Source.Item.run#0']],
+    ['leakedAlias', headerAliases, []],
     ['lateHeaderAlias', headerAliases, []],
     ['lateHeaderDirect', headerAliases, []],
+    ['lateWrapper', headerAliases, []],
     ['viaForwarder', forwarding, ['Method:early.cpp:Source.Item.run#0']],
     ['viaSecond', forwarding, ['Method:early.cpp:Source.Item.run#0']],
     ['reversedHeaders', forwarding, []],
@@ -727,6 +756,8 @@ describe('C++ type-alias qualified calls', () => {
     ['grantedAlias', globalFriends, ['Method:main.cpp:Impl.run#0']],
     ['denied', globalFriends, []],
     ['deniedAlias', globalFriends, []],
+    ['innerFriend', globalFriends, ['Method:main.cpp:Outer.Inner.Host.run#0']],
+    ['outerPeer', globalFriends, []],
     ['member', detachedAccess, ['Method:main.cpp:Base.run#0']],
     ['invalid', detachedAccess, []],
     ['external', detachedAccess, []],

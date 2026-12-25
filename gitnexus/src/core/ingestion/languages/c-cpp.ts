@@ -490,14 +490,18 @@ export const cppProvider = defineLanguage({
   }),
   resolveDetachedOwnerName: resolveCppDetachedOwnerName,
   shouldSkipDefinitionCapture(captures, label) {
-    if (label !== 'Union' && label !== 'Struct' && label !== 'Typedef') return false;
-    const definition = captures['definition.typedef'] ?? captures['definition.struct'];
+    if (label !== 'Union' && label !== 'Struct' && label !== 'Enum' && label !== 'Typedef')
+      return false;
+    const definition =
+      captures['definition.typedef'] ??
+      captures['definition.struct'] ??
+      captures['definition.enum'];
     const specifier = captures['definition.union'] ?? definition?.childForFieldName('type');
     // A named body already emits its own tag. Only a different typedef
     // name needs a second symbol, and that symbol is an alias.
     const tag = specifier?.childForFieldName('name');
     if (tag && definition?.type === 'type_definition' && specifier?.childForFieldName('body')) {
-      return label === 'Struct' || tag.text === captures.name?.text;
+      return label !== 'Typedef' || tag.text === captures.name?.text;
     }
     const owner = cppTypedefOwner(specifier);
     if (!owner) return false;
