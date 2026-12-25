@@ -2,7 +2,38 @@
  * Unit tests for character chunking and AST-aware chunking logic.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { characterChunk } from '../../src/core/embeddings/character-chunk.js';
+import {
+  characterChunk,
+  iterateCharacterChunks,
+} from '../../src/core/embeddings/character-chunk.js';
+
+const toWellFormed = (text: string): string =>
+  (String.prototype as unknown as { toWellFormed(this: string): string }).toWellFormed.call(text);
+
+const assertUtf16SafeChunks = (
+  content: string,
+  chunks: ReturnType<typeof characterChunk>,
+  startLine: number,
+): void => {
+  expect(chunks.length).toBeGreaterThan(0);
+  expect(chunks[0].startOffset).toBe(0);
+  expect(chunks.at(-1)?.endOffset).toBe(content.length);
+  let covered = 0;
+  for (const [i, chunk] of chunks.entries()) {
+    expect(chunk.chunkIndex).toBe(i);
+    expect(chunk.endOffset).toBeGreaterThan(chunk.startOffset);
+    expect(chunk.text).toBe(content.slice(chunk.startOffset, chunk.endOffset));
+    expect(chunk.text).toBe(toWellFormed(chunk.text));
+    expect(chunk.startLine).toBe(
+      startLine + content.slice(0, chunk.startOffset).split('\n').length - 1,
+    );
+    expect(chunk.endLine).toBe(
+      startLine + content.slice(0, Math.max(chunk.endOffset, 1) - 1).split('\n').length - 1,
+    );
+    expect(chunk.startOffset).toBeLessThanOrEqual(covered);
+    covered = chunk.endOffset;
+  }
+};
 
 const { createParserForLanguage, resolveLanguageKey } = vi.hoisted(() => ({
   createParserForLanguage: vi.fn(),
@@ -196,6 +227,65 @@ describe('characterChunk', () => {
     expect(result[0].text).toBe('aaa\n');
     expect(result[0].startLine).toBe(10);
     expect(result[0].endLine).toBe(10);
+  });
+
+  it('does not split a surrogate pair when end lands between high and low units', () => {
+    const content = `${'a'.repeat(9)}\u{1F600}${'b'.repeat(20)}`;
+    const chunks = characterChunk(content, 1, 1, 10, 0);
+    expect(chunks[0].text.endsWith('\uD83D')).toBe(false);
+    expect(chunks.some((chunk) => chunk.text.includes('\u{1F600}'))).toBe(true);
+    assertUtf16SafeChunks(content, chunks, 1);
+  });
+
+  it('does not start the next chunk on a lone low surrogate at end-overlap (#4806)', () => {
+    const source = `${'x'.repeat(1079)}\u{1F600}-\u{1F60E}" }${'y'.repeat(800)}`;
+    const chunks = [...iterateCharacterChunks(source, 1, 1, 1200, 120)];
+    expect(chunks.length).toBeGreaterThan(1);
+    const firstCode = chunks[1].text.charCodeAt(0);
+    expect(firstCode >= 0xdc00 && firstCode <= 0xdfff).toBe(false);
+    expect(chunks[1].startOffset).toBeLessThanOrEqual(1079);
+    assertUtf16SafeChunks(source, chunks, 1);
+  });
+
+  it.each([0, 1])(
+    'makes forward progress for chunkSize=1 over surrogate pairs (overlap %i)',
+    (overlap) => {
+      const content = `${'\u{1F600}'.repeat(10)}z`;
+      const chunks: ReturnType<typeof characterChunk> = [];
+      for (const chunk of iterateCharacterChunks(content, 1, 1, 1, overlap)) {
+        chunks.push(chunk);
+        if (chunks.length > content.length + 2) break;
+      }
+      expect(chunks.length).toBeGreaterThan(0);
+      expect(chunks.length).toBeLessThanOrEqual(content.length);
+      expect(chunks.every((chunk) => chunk.endOffset > chunk.startOffset)).toBe(true);
+      expect(chunks.some((chunk) => chunk.text.includes('\u{1F600}'))).toBe(true);
+      assertUtf16SafeChunks(content, chunks, 1);
+    },
+  );
+
+  it('keeps ASCII offsets, overlap, and BMP line tracking unchanged', () => {
+    const ascii = 'x'.repeat(3000);
+    const asciiChunks = characterChunk(ascii, 1, 1, 1200, 120);
+    expect(asciiChunks.map((chunk) => [chunk.startOffset, chunk.endOffset])).toEqual([
+      [0, 1200],
+      [1080, 2280],
+      [2160, 3000],
+    ]);
+    assertUtf16SafeChunks(ascii, asciiChunks, 1);
+
+    const bmp = 'aa\n漢\nbb\ncc';
+    const bmpChunks = characterChunk(bmp, 7, 10, 4, 0);
+    expect(bmpChunks[0]).toMatchObject({ text: 'aa\n漢', startLine: 7, endLine: 8 });
+    assertUtf16SafeChunks(bmp, bmpChunks, 7);
+  });
+
+  it('emits well-formed UTF-16 for every chunk of valid Unicode input', () => {
+    const content = '\n😀漢\r\n a\n'.repeat(70);
+    for (const overlap of [0, 1, 7, 8, 20]) {
+      const chunks = [...iterateCharacterChunks(content, 13, 999, 8, overlap)];
+      assertUtf16SafeChunks(content, chunks, 13);
+    }
   });
 });
 
