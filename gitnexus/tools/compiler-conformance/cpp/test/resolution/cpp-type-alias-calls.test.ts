@@ -52,6 +52,15 @@ describe('C++ type-alias qualified calls', () => {
       // Clang accepts methods on a typedef-named union as an extension.
       typedef union { void run() {} } Handle;
       void anonymousUnion(Handle& value) { value.run(); }
+      typedef const struct { void run() {} } Frozen;
+      using FrozenAlias = Frozen;
+      void noMutation(Frozen& value) { value.run(); }
+      void noAliasMutation(FrozenAlias& value) { value.run(); }
+      typedef const class { void run() const {} } Restricted;
+      void noPrivateCall(Restricted& value) { value.run(); }
+      struct Wrapper { FrozenAlias item; private: Instance hidden; };
+      void noFieldMutation(Wrapper& box) { box.item.run(); }
+      void noPrivateField(Wrapper& box) { box.hidden.run(); }
       struct Box { Item field; private: Item secret; };
       using Holder = Box;
       using BoxPtr = Box*;
@@ -323,6 +332,30 @@ describe('C++ type-alias qualified calls', () => {
       #include "Middle.hpp"
       void secondContext() { Alias::run(); }
     `,
+  });
+
+  const unnamedUsing = useFixture('cpp-alias-unnamed-using', {
+    'Names.hpp': `
+      namespace api {
+        namespace {
+          int run() { return 1; }
+          struct Impl { static void run() {} };
+          using View = Impl;
+        }
+      }
+    `,
+    'main.cpp': `
+      #include "Names.hpp"
+      int namedImport() { using api::run; return run(); }
+      int importAll() { using namespace api; return run(); }
+      using api::View;
+      void importedAlias() { View::run(); }
+      namespace local { namespace { int run(int) { return 2; } } }
+      namespace local { int run() { return 3; } }
+      int hiddenOverload() { using local::run; return run(1); }
+      int nominatedOverload() { using namespace local; return run(1); }
+    `,
+    'other.cpp': 'namespace api {} int missingInclude() { using api::run; return run(); }',
   });
 
   const headerAliases = useFixture('cpp-alias-include-context', {
@@ -655,6 +688,17 @@ describe('C++ type-alias qualified calls', () => {
     ['nested', simple, ['Method:main.cpp:Outer.Inner.run#0']],
     ['instance', simple, ['Method:main.cpp:Item.run#0']],
     ['anonymousUnion', simple, ['Method:main.cpp:Handle.run#0']],
+    ['noMutation', simple, []],
+    ['noAliasMutation', simple, []],
+    ['noPrivateCall', simple, []],
+    ['noFieldMutation', simple, []],
+    ['noPrivateField', simple, []],
+    ['namedImport', unnamedUsing, ['Function:Names.hpp:run#0']],
+    ['importAll', unnamedUsing, ['Function:Names.hpp:run#0']],
+    ['importedAlias', unnamedUsing, ['Method:Names.hpp:api.@anon1.Impl.run#0']],
+    ['hiddenOverload', unnamedUsing, []],
+    ['nominatedOverload', unnamedUsing, ['Function:main.cpp:run#1~int']],
+    ['missingInclude', unnamedUsing, []],
     ['viaField', simple, ['Method:main.cpp:Item.run#0']],
     ['privateField', simple, []],
     ['wrongFieldAccess', simple, []],

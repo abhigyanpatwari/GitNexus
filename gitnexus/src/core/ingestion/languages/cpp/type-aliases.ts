@@ -91,6 +91,7 @@ type Indirection = 'pointer' | 'reference';
 interface AliasIndex {
   readonly scopes: ScopeResolutionIndexes;
   readonly names: Set<string>;
+  readonly aliasFields: Set<string>;
   readonly declaredIn: Map<DefId, ScopeId>;
   readonly corrected: Map<ScopeId, Map<string, readonly BindingRef[]>>;
   readonly paths: Map<ScopeId, string>;
@@ -110,7 +111,12 @@ interface AliasIndex {
 const byPass = new WeakMap<ScopeResolutionIndexes, AliasIndex>();
 
 function isAlias(def: SymbolDefinition): boolean {
-  return def.type === 'Typedef' || def.type === 'TypeAlias';
+  return (
+    def.type === 'Typedef' ||
+    def.type === 'TypeAlias' ||
+    (def.declaredType !== undefined &&
+      (def.type === 'Struct' || def.type === 'Union' || def.type === 'Class'))
+  );
 }
 
 function key(path: string, name: string): string {
@@ -165,6 +171,7 @@ function createAliasIndex(scopes: ScopeResolutionIndexes): AliasIndex {
   return {
     scopes,
     names: new Set(),
+    aliasFields: new Set(),
     declaredIn: new Map(),
     corrected: new Map(),
     paths: new Map(),
@@ -190,6 +197,13 @@ function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
       const owner = aliasScope(scope, name, def, index.scopes, index.corrected);
       index.declaredIn.set(def.nodeId, owner);
       index.names.add(name);
+      // A cv-qualified typedef of an unnamed class owns the members and
+      // denotes the qualified type. Its target is already known.
+      if (def.declaredType && isClassLike(def.type)) {
+        stripAliasCv(def.declaredType, def.nodeId, index);
+        index.targets.set(def.nodeId, def.nodeId);
+        continue;
+      }
       const fact = def.declarationRange && cppTypeNameAt(file.filePath, def.declarationRange);
       if (fact?.templateArity) {
         index.templateArities.set(def.nodeId, {
@@ -321,6 +335,22 @@ function classFriendDefinition(host: SymbolDefinition, spelling: string, index: 
   );
 }
 
+function indexClassAliases(scope: Scope, index: AliasIndex): void {
+  if (scope.parent !== null && !scope.ownedDefs.length) {
+    const forward = cppTypeNameAt(scope.filePath, scope.range);
+    if (!forward) return;
+    // A block or class declaration hides outer tags only in that lexical scope.
+    const name = key(index.paths.get(scope.parent) ?? scope.parent, forward.name);
+    addScope(index.forwards, name, { file: scope.filePath, at: forward });
+    return;
+  }
+  // Limit the additional owner lookup to fields that could have an alias type.
+  if (!index.names.size || !scope.typeBindings.size) return;
+  for (const [name, type] of scope.typeBindings) {
+    if (index.names.has(aliasLeafName(type.rawName))) index.aliasFields.add(name);
+  }
+}
+
 /** Store identities rather than parsed files, which may be released before dispatch. */
 export function populateCppTypeAliasScopes(
   parsedFiles: readonly ParsedFile[],
@@ -334,12 +364,8 @@ export function populateCppTypeAliasScopes(
     for (const scope of file.scopes) {
       if (scope.kind === 'Namespace' || scope.kind === 'Module') {
         indexNamespace(scope, index);
-      } else if (scope.kind === 'Class' && scope.parent !== null && !scope.ownedDefs.length) {
-        const forward = cppTypeNameAt(file.filePath, scope.range);
-        if (!forward) continue;
-        // A block or class declaration hides outer tags only in that lexical scope.
-        const name = key(index.paths.get(scope.parent) ?? scope.parent, forward.name);
-        addScope(index.forwards, name, { file: file.filePath, at: forward });
+      } else if (scope.kind === 'Class') {
+        indexClassAliases(scope, index);
       }
     }
   }
@@ -1046,6 +1072,7 @@ function resolveAlias(
   index: AliasIndex,
   site?: { readonly inScope: ScopeId; readonly atRange?: Position },
   receiver?: SymbolDefinition,
+  includeClass = receiver !== undefined,
 ) {
   const angle = spelling.indexOf('<');
   const base = aliasBaseName(spelling, angle);
@@ -1057,7 +1084,7 @@ function resolveAlias(
   if (def === undefined) return;
   if (!def || 'tag' in def) return null;
   const alias = isAlias(def);
-  if (!alias && (!receiver || !isClassLike(def.type))) return;
+  if (!alias && (!includeClass || !isClassLike(def.type))) return;
   if (!matchesAliasArguments(spelling, angle, index.templateArities.get(def.nodeId))) return null;
   const call = site?.atRange
     ? {
@@ -1359,11 +1386,20 @@ function matchesAliasAccess(
 
 /** The normalized name strips cv/ref and pointer declarators. Keep the
  * leading global qualifier and reject erased container specializations. */
-function receiverAlias(receiver: TypeRef, index: AliasIndex, site?: ReferenceSite) {
+function receiverAlias(
+  receiver: TypeRef,
+  index: AliasIndex,
+  site?: ReferenceSite,
+  includeClass = false,
+) {
   const raw = receiver.rawName;
   const open = raw.indexOf('<');
   const name = aliasLeafName(raw, open);
-  if (!index.names.has(name) || (open < 0 && receiver.declaredSpelling?.includes('<'))) return;
+  if (
+    (!includeClass && !index.names.has(name)) ||
+    (open < 0 && receiver.declaredSpelling?.includes('<'))
+  )
+    return;
   const absolute = /^(?:(?:const|volatile)\s+)*::/.test(receiver.declaredSpelling ?? '');
   return resolveAlias(
     absolute && !raw.startsWith('::') ? '::' + raw : raw,
@@ -1371,6 +1407,8 @@ function receiverAlias(receiver: TypeRef, index: AliasIndex, site?: ReferenceSit
     receiver.lookupPosition ?? receiver.bindingRange,
     index,
     site,
+    undefined,
+    includeClass,
   );
 }
 
@@ -1382,7 +1420,7 @@ function aliasFieldBase(site: ReferenceSite, index: AliasIndex) {
   const base = findReceiverTypeBinding(site.inScope, chain.baseReceiverName, index.scopes, {
     position: site.atRange,
   });
-  const alias = base && receiverAlias(base, index, site);
+  const alias = base && receiverAlias(base, index, site, index.aliasFields.has(step.name));
   if (!base || !alias) return;
   // The structural chain records the field name but erases the operator.
   // Check the one built-in access against the captured receiver spelling.
@@ -1390,8 +1428,7 @@ function aliasFieldBase(site: ReferenceSite, index: AliasIndex) {
   const arrow = spelling === chain.baseReceiverName + '->' + step.name;
   if (!arrow && spelling !== chain.baseReceiverName + '.' + step.name) return;
   if (!matchesAliasAccess(base.declaredSpelling, alias.indirection, arrow)) return;
-  const id = cppClassScopeId(index.scopes, alias.target.nodeId);
-  const scope = id && index.scopes.scopeTree.getScope(id);
+  const scope = classScope(alias.target.nodeId, index.scopes);
   if (!scope) return;
   const bindings = scope.bindings.get(step.name);
   const field = scope.typeBindings.get(step.name);
@@ -1399,7 +1436,14 @@ function aliasFieldBase(site: ReferenceSite, index: AliasIndex) {
   const property = bindings[0].def;
   if (property.type !== 'Property' || property.ownerId !== alias.target.nodeId) return;
   const cv = alias.indirection ? 'none' : pointeeCv(base.declaredSpelling ?? '');
-  return { scope, field, property, cv: combineCppCv(cv, alias.cv ?? 'none'), file: alias.file };
+  return {
+    scope,
+    field,
+    property,
+    cv: combineCppCv(cv, alias.cv ?? 'none'),
+    file: alias.file,
+    throughAlias: isAlias(alias.definition),
+  };
 }
 
 /** [expr.ref] A non-static data member inherits the containing object's
@@ -1411,8 +1455,8 @@ function fieldObjectCv(cv: CppImplicitObject['cv'], access?: CppFieldAccess) {
   return cv.includes('volatile') ? 'volatile' : 'none';
 }
 
-/** Resolve only one directly declared data member on an alias. Ordinary
- * receivers and longer chains stay with the shared structural fold. */
+/** Resolve one directly declared data member if the object or the member
+ * is alias-typed. Leave other receivers to the shared structural fold. */
 export function cppAliasFieldOwner(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
   if (site.callForm !== 'member') return;
   const index = byPass.get(scopes);
@@ -1423,6 +1467,7 @@ export function cppAliasFieldOwner(site: ReferenceSite, scopes: ScopeResolutionI
   const access = cppFieldAccess(property);
   if (access === 'restricted' || !TYPE_NAME.test(field.rawName)) return;
   const alias = receiverAlias(field, index, site);
+  if (!base.throughAlias && !alias) return;
   const arrow = cppReceiverUsesArrow(base.file, site);
   if (alias === null || !matchesAliasAccess(field.declaredSpelling, alias?.indirection, arrow))
     return;

@@ -464,7 +464,10 @@ export const cppProvider = defineLanguage({
   ] satisfies AstFrameworkPatternConfig[],
   treeSitterQueries: `${CPP_QUERIES}
     (type_definition
-      type: (union_specifier !name body: (field_declaration_list)) @definition.union
+      type: [
+        (union_specifier !name body: (field_declaration_list)) @definition.union
+        (class_specifier !name body: (field_declaration_list)) @definition.class
+      ]
       declarator: (type_identifier) @name)
     (type_definition
       declarator: [(pointer_declarator) (reference_declarator)] @name.declarator) @definition.typedef
@@ -486,17 +489,28 @@ export const cppProvider = defineLanguage({
   fieldExtractor: createFieldExtractor(cppFieldConfig),
   methodExtractor: createMethodExtractor({
     ...cppMethodConfig,
+    // Use the class extractor's owner for the overload group too.
+    extractOwnerName: (node) => cppTypedefOwner(node)?.text,
     extractFunctionName: cCppExtractFunctionName,
   }),
   resolveDetachedOwnerName: resolveCppDetachedOwnerName,
   shouldSkipDefinitionCapture(captures, label) {
-    if (label !== 'Union' && label !== 'Struct' && label !== 'Enum' && label !== 'Typedef')
+    if (
+      label !== 'Union' &&
+      label !== 'Class' &&
+      label !== 'Struct' &&
+      label !== 'Enum' &&
+      label !== 'Typedef'
+    )
       return false;
     const definition =
       captures['definition.typedef'] ??
       captures['definition.struct'] ??
       captures['definition.enum'];
-    const specifier = captures['definition.union'] ?? definition?.childForFieldName('type');
+    const specifier =
+      captures['definition.union'] ??
+      captures['definition.class'] ??
+      definition?.childForFieldName('type');
     // A named body already emits its own tag. Only a different typedef
     // name needs a second symbol, and that symbol is an alias.
     const tag = specifier?.childForFieldName('name');

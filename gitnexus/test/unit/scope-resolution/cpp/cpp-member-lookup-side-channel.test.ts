@@ -144,12 +144,17 @@ describe('C++ member-lookup capture side-channel', () => {
       'using Pack = Forward;',
       'template<class T = Forward>',
       'using DependentDefault = T;',
+      'typedef const struct { int id; } Frozen, Twin;',
+      'typedef volatile union { int bits; } Status;',
     ].join('\n');
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('Missing C++ captures');
-    const payload = JSON.parse(JSON.stringify(collectCppCaptureSideChannel(file)));
+    const transferred = structuredClone({
+      ...parsed,
+      captureSideChannel: collectCppCaptureSideChannel(file),
+    });
     clearCppMemberLookupState();
-    applyCppCaptureSideChannel({ ...parsed, captureSideChannel: payload });
+    applyCppCaptureSideChannel(transferred);
     expect(cppTypeNameAt(file, at(1))?.name).toBe('Forward');
     expect(cppTypeNameAt(file, at(2))?.name).toBe('api.detail');
     expect(cppTypeNameAt(file, at(4))?.templateArity).toBe(1);
@@ -157,13 +162,14 @@ describe('C++ member-lookup capture side-channel', () => {
     // Typedef qualifiers travel with each definition, including worker replay.
     expect(cppTypeNameAt(file, at(7))).toBeUndefined();
     expect(cppTypeNameAt(file, at(8))).toBeUndefined();
-    const aliases = parsed.localDefs.filter((def) => def.type === 'Typedef');
-    expect(aliases.find((def) => def.qualifiedName === 'ReadOnly')?.declaredType).toBe(
-      'const Forward',
+    const declared = new Map(
+      transferred.localDefs.map((def) => [def.qualifiedName, def.declaredType]),
     );
-    expect(aliases.find((def) => def.qualifiedName === 'Shared')?.declaredType).toBe(
-      'const volatile Forward',
-    );
+    expect(declared.get('ReadOnly')).toBe('const Forward');
+    expect(declared.get('Shared')).toBe('const volatile Forward');
+    expect(declared.get('Frozen')).toBe('const Frozen');
+    expect(declared.get('Twin')).toBe('const Frozen');
+    expect(declared.get('Status')).toBe('volatile Status');
     expect(cppTypeNameAt(file, at(10))).toMatchObject({
       templateArity: 2,
       requiredTemplateArity: 1,

@@ -293,8 +293,8 @@ const CPP_SCOPE_QUERY = `
     (union_specifier name: (_) @declaration.field-type body: (_))
     (enum_specifier name: (_) @declaration.field-type body: (_))
     (_ !body) @declaration.field-type
-    (class_specifier !name body: (_)) @declaration.field-type
-    ;; The first direct declarator names the type, even after a pointer.
+    ;; Use the first direct declarator as the owner, even after a pointer.
+    (class_specifier !name body: (_))
     (struct_specifier !name body: (_))
     (union_specifier !name body: (_))
     (enum_specifier !name body: (_))

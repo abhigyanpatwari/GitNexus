@@ -119,3 +119,52 @@ typedef enum { Blue } *Ptr, Hue, Alias, &Ref;
 static_assert(sameType<ColorPtr, Color*> && sameType<Shade, Color> && sameType<ColorRef, Color&>);
 static_assert(sameType<Ptr, Hue*> && sameType<Alias, Hue> && sameType<Ref, Hue&>);
 }
+
+typedef const struct { Value item; } FrozenBox, FrozenCopy;
+using ReadOnly = FrozenBox;
+constexpr int throughBox(FrozenBox& box) { return box.item.read(); }
+constexpr int throughCopy(FrozenCopy& box) { return box.item.read(); }
+constexpr int throughReadOnly(ReadOnly& box) { return box.item.read(); }
+static_assert(throughBox({}) == 3 && throughCopy({}) == 3 && throughReadOnly({}) == 3);
+
+typedef volatile union {
+    int code;
+    int read() { return 1; }
+    int read() volatile { return 2; }
+} Signal;
+int throughSignal() { Signal signal{}; return signal.read(); }
+
+typedef const struct {
+    constexpr int read() { return 30; }
+    constexpr int read() const { return 31; }
+} FrozenValue, FrozenAgain, *FrozenPtr;
+using ByValue = FrozenValue;
+constexpr int fromFrozen(FrozenValue& value) { return value.read(); }
+constexpr int fromSecond(FrozenAgain& value) { return value.read(); }
+constexpr int fromPtr(FrozenPtr value) { return value->read(); }
+constexpr int fromChain(ByValue& value) { return value.read(); }
+static_assert([] {
+    FrozenValue value{};
+    return fromFrozen(value) == 31 && fromSecond(value) == 31 &&
+           fromPtr(&value) == 31 && fromChain(value) == 31;
+}());
+
+typedef const class {
+public:
+    constexpr int read() { return 40; }
+    constexpr int read() const { return 41; }
+} FrozenClass, FrozenClassCopy;
+constexpr int fromClass(FrozenClassCopy& value) { return value.read(); }
+static_assert(fromClass({}) == 41);
+
+struct Container {
+    FrozenValue member;
+    FrozenPtr pointer;
+};
+constexpr int fromConstMember(Container& box) { return box.member.read(); }
+constexpr int fromPointerMember(Container& box) { return box.pointer->read(); }
+static_assert([] {
+    FrozenValue value{};
+    Container box{{}, &value};
+    return fromConstMember(box) == 31 && fromPointerMember(box) == 31;
+}());

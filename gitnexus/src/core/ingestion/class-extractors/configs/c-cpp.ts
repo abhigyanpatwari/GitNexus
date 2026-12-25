@@ -83,12 +83,14 @@ export const cClassConfig: ClassExtractionConfig = {
 
 const typedefOwners = new WeakMap<SyntaxNode['tree'], Map<number, SyntaxNode | null>>();
 
-// [dcl.typedef] Only the first typedef-name denoting the unnamed type
-// itself names it for linkage. Skip pointers and references. Cache the
-// common specifier so long declarator lists need only one scan.
+// Use the first direct declarator to group members of an unnamed type.
+// For a cv-qualified typedef this is a graph identity only. The qualified
+// name does not give the unnamed type a linkage name ([dcl.typedef]).
+// Cache the common specifier so long declarator lists need only one scan.
 export function cppTypedefOwner(node: SyntaxNode | null | undefined): SyntaxNode | undefined {
   if (
     node?.type !== 'union_specifier' &&
+    node?.type !== 'class_specifier' &&
     node?.type !== 'struct_specifier' &&
     node?.type !== 'enum_specifier'
   )

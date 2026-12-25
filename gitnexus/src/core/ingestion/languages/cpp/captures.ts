@@ -1067,16 +1067,20 @@ function unnamedTypedefTarget(
   const specifier = declaration.childForFieldName('type');
   const owner = cppTypedefOwner(specifier);
   if (!specifier || !owner) return;
+  const type = nodeToCapture('@declaration.field-type', owner);
   if (name.id !== owner.id) {
-    const type = nodeToCapture('@declaration.field-type', owner);
     grouped['@declaration.field-type'] = type;
     return type;
   }
   let tag = '@declaration.struct';
+  if (specifier.type === 'class_specifier') tag = '@declaration.class';
   if (specifier.type === 'union_specifier') tag = '@declaration.union';
   if (specifier.type === 'enum_specifier') tag = '@declaration.enum';
   grouped[tag] = nodeToCapture(tag, specifier);
   delete grouped['@declaration.typedef'];
+  // The owner supplies the graph identity. Keep its own spelling too
+  // when the shared specifiers qualify the type named by this typedef.
+  return type;
 }
 
 /** Compute the shared specifiers once, even for a long list of aliases. */

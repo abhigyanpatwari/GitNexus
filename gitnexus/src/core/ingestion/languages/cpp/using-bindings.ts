@@ -160,6 +160,7 @@ function owningScope(parsed: ParsedFile, range: Range): Scope | undefined {
 interface NamespaceNode {
   readonly scope: Scope;
   readonly inlineChildren: NamespaceNode[];
+  unnamedChildren?: NamespaceNode[];
   /** A::B introduces A, but B's members are not members of A. */
   readonly prefixOnly?: true;
 }
@@ -221,6 +222,19 @@ function registerNamespace(
   }
 }
 
+function linkNamespaceChildren(nodes: ReadonlyMap<ScopeId, NamespaceNode>): void {
+  for (const node of nodes.values()) {
+    const { scope } = node;
+    const parent = scope.parent && nodes.get(scope.parent);
+    if (!parent) continue;
+    if (isCppInlineNamespaceScope(scope.id)) parent.inlineChildren.push(node);
+    else if (isCppAnonymousNamespaceScope(scope.id)) {
+      parent.unnamedChildren ??= [];
+      parent.unnamedChildren.push(node);
+    }
+  }
+}
+
 function createNamespaceLookup(
   parsedFiles: readonly ParsedFile[],
   getScope: (id: ScopeId) => Scope | undefined,
@@ -252,11 +266,7 @@ function createNamespaceLookup(
       registerNamespace(namespaces, path, node);
     }
   }
-  for (const node of nodes.values()) {
-    if (node.scope.parent !== null && isCppInlineNamespaceScope(node.scope.id)) {
-      nodes.get(node.scope.parent)?.inlineChildren.push(node);
-    }
-  }
+  linkNamespaceChildren(nodes);
   return { namespacePath, namespaces };
 }
 
@@ -303,15 +313,43 @@ function appendUsingMembers(
     ref.declarationRange !== undefined &&
     compare(ref.declarationRange, declaration.range) > 0;
 
-  for (const [name, refs] of scope.bindings) {
-    if (declaration.name !== undefined && declaration.name !== name) continue;
+  const append = (name: string, refs: readonly BindingRef[]) => {
     const bucket = members.get(name) ?? [];
     for (const ref of refs) {
       if (ref.def.type === 'Namespace' || after(ref)) continue;
       if (!bucket.some((entry) => entry.def.nodeId === ref.def.nodeId)) bucket.push(ref);
     }
     if (bucket.length) members.set(name, bucket);
+  };
+  if (declaration.name !== undefined) {
+    const refs = scope.bindings.get(declaration.name);
+    if (refs) append(declaration.name, refs);
+  } else {
+    for (const [name, refs] of scope.bindings) append(name, refs);
   }
+}
+
+/** An unnamed namespace introduces an implicit using-directive. Search the
+ * direct members of every reopening and its inline namespaces as one group. */
+function appendUsingGroup(
+  group: readonly NamespaceNode[],
+  declaration: CppUsingDeclaration,
+  filePath: string,
+  visible: ReadonlySet<string>,
+  members: Map<string, BindingRef[]>,
+) {
+  const pending = [...group];
+  let unnamed: NamespaceNode[] | undefined;
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    if (node.prefixOnly || !visible.has(node.scope.filePath)) continue;
+    pending.push(...node.inlineChildren);
+    if (node.unnamedChildren) {
+      unnamed ??= [];
+      unnamed.push(...node.unnamedChildren);
+    }
+    appendUsingMembers(declaration, node.scope, filePath, members);
+  }
+  return unnamed;
 }
 
 function resolveUsingMembers(
@@ -337,12 +375,12 @@ function resolveUsingMembers(
   );
   if (target === undefined) return undefined;
   const members = new Map<string, BindingRef[]>();
-  const pending = [...(lookup.namespaces.get(target) ?? [])];
-  while (pending.length > 0) {
-    const node = pending.pop()!;
-    if (node.prefixOnly || !visible.has(node.scope.filePath)) continue;
-    pending.push(...node.inlineChildren);
-    appendUsingMembers(declaration, node.scope, filePath, members);
+  let group = lookup.namespaces.get(target);
+  while (group) {
+    group = appendUsingGroup(group, declaration, filePath, visible, members);
+    // Qualified lookup stops at a direct declaration. A using-directive
+    // also nominates the namespaces reached by its implicit directives.
+    if (declaration.name !== undefined && members.size > 0) break;
   }
   return { target, members };
 }
