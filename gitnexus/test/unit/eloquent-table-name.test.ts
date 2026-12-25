@@ -18,4 +18,11 @@ describe('laravelConventionTableName', () => {
     expect(laravelConventionTableName('HTTP2Client')).toBe('h_t_t_p2_clients');
     expect(laravelConventionTableName('OAuthToken')).toBe('o_auth_tokens');
   });
+
+  it('normalizes underscores before splitting StudlyCase words', () => {
+    expect(laravelConventionTableName('Blog_Post')).toBe('blog_posts');
+    expect(laravelConventionTableName('blog_post')).toBe('blog_posts');
+    expect(laravelConventionTableName('API_Key')).toBe('a_p_i_keys');
+    expect(laravelConventionTableName('___')).toBe('');
+  });
 });
