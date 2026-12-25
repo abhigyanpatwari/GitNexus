@@ -1,3 +1,4 @@
+import { parseEmbeddingDimensions } from '../../lib/embedding-dimensions.js';
 import { defaultEmbeddingThreads } from '../platform/capabilities.js';
 import { logger } from '../logger.js';
 import { DEFAULT_EMBEDDING_CONFIG, type EmbeddingConfig } from './types.js';
@@ -107,10 +108,11 @@ export const resolveLocalEmbeddingDimensions = (): number => {
   }
   const raw = process.env.GITNEXUS_EMBEDDING_DIMS;
   if (raw === undefined) return DEFAULT_EMBEDDING_CONFIG.dimensions;
-  if (!/^\d+$/.test(raw) || parseInt(raw, 10) <= 0) {
+  const dimensions = parseEmbeddingDimensions(raw);
+  if (dimensions === null) {
     throw new Error(`GITNEXUS_EMBEDDING_DIMS must be a positive integer, got "${raw}"`);
   }
-  return parseInt(raw, 10);
+  return dimensions;
 };
 
 export const resolveEmbeddingConfig = (

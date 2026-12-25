@@ -11,6 +11,7 @@
  * via `AbortSignal.timeout` on the underlying fetch.
  */
 
+import { parseEmbeddingDimensions } from '../../lib/embedding-dimensions.js';
 import { chunk } from '../../lib/utils.js';
 import { parseTruthyEnv } from '../ingestion/utils/env.js';
 import {
@@ -249,11 +250,8 @@ const readConfig = (): HttpConfig | null => {
   const rawDims = process.env.GITNEXUS_EMBEDDING_DIMS;
   let dimensions: number | undefined;
   if (rawDims !== undefined) {
-    if (!/^\d+$/.test(rawDims)) {
-      throw new Error(`${EMBEDDING_DIMS_ENV_ERROR_LEAD}, got "${rawDims}"`);
-    }
-    const parsed = parseInt(rawDims, 10);
-    if (parsed <= 0) {
+    const parsed = parseEmbeddingDimensions(rawDims);
+    if (parsed === null) {
       throw new Error(`${EMBEDDING_DIMS_ENV_ERROR_LEAD}, got "${rawDims}"`);
     }
     dimensions = parsed;
@@ -265,11 +263,8 @@ const readConfig = (): HttpConfig | null => {
     if (/^(omit|none|off|false|0)$/i.test(rawRequestDims)) {
       requestDimensions = undefined;
     } else {
-      if (!/^\d+$/.test(rawRequestDims)) {
-        throw new Error(`${EMBEDDING_REQUEST_DIMS_ENV_ERROR_LEAD}, got "${rawRequestDims}"`);
-      }
-      const parsed = parseInt(rawRequestDims, 10);
-      if (parsed <= 0) {
+      const parsed = parseEmbeddingDimensions(rawRequestDims);
+      if (parsed === null) {
         throw new Error(`${EMBEDDING_REQUEST_DIMS_ENV_ERROR_LEAD}, got "${rawRequestDims}"`);
       }
       requestDimensions = parsed;
