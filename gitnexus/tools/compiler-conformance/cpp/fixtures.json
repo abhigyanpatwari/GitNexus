@@ -185,6 +185,12 @@
     "edges": 12
   },
   {
+    "project": "cpp-alias-template-values",
+    "families": ["run", "read"],
+    "sites": 12,
+    "edges": 12
+  },
+  {
     "project": "cpp-alias-forward",
     "families": ["id", "read"],
     "sites": 6,

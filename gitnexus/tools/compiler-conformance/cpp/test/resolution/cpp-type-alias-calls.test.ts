@@ -207,6 +207,13 @@ describe('C++ type-alias qualified calls', () => {
       void dependent() { Select<Future>::run(); }
       template<class> using Fixed = T;
       void badArity() { Fixed<int, int>::run(); }
+      template<int N, class = void> using Value = T;
+      void missingValue() { Value<>::run(); }
+      void extraValue() { Value<1, int, char>::run(); }
+      template<class T, int N> using Mixed = T;
+      void mixedDependent() { Mixed<Future, 1>::run(); }
+      template<int N> requires (N > 0) using Positive = T;
+      void constrained() { Positive<0>::run(); }
     `,
     // A common declaration can be completed in a different file in each
     // translation unit. Cache the declared name, never the first consumer.
@@ -281,6 +288,10 @@ describe('C++ type-alias qualified calls', () => {
     ['right', incomplete, ['Method:Right.hpp:Future.run#0']],
     ['dependent', incomplete, []],
     ['badArity', incomplete, []],
+    ['missingValue', incomplete, []],
+    ['extraValue', incomplete, []],
+    ['mixedDependent', incomplete, []],
+    ['constrained', incomplete, []],
   ] as const)('publishes only the visible run declarations for %s', (caller, run, expected) => {
     const result = run();
     expect(result.scopeExtractionFailures).toEqual([]);

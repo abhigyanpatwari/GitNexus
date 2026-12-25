@@ -65,6 +65,8 @@ interface CapturedTypeName {
   readonly startCol: number;
   readonly name: string;
   readonly templateArity?: number;
+  /** Only present when trailing defaults permit a shorter argument list. */
+  readonly requiredTemplateArity?: number;
   readonly cv?: CppImplicitObject['cv'];
 }
 
@@ -197,6 +199,43 @@ export function clearCppMemberLookupState(): void {
   unaddressableMemberDefs.clear();
 }
 
+function permitsFixedTarget(param: SyntaxNode, head: string): boolean {
+  switch (param.type) {
+    case 'type_parameter_declaration':
+      return directChildOfType(param, 'type_identifier')?.text !== head;
+    case 'optional_type_parameter_declaration':
+      return param.childForFieldName('name')?.text !== head;
+    case 'parameter_declaration':
+    case 'optional_parameter_declaration':
+      return param.childForFieldName('declarator')?.text !== head;
+    default:
+      // Packs and template-template parameters need different matching rules.
+      return false;
+  }
+}
+
+/** A fixed target needs no substitution. Count both type and value parameters,
+ * but never treat a template parameter as a namespace or class of the same name. */
+function fixedAliasArity(alias: SyntaxNode, template: SyntaxNode) {
+  const target = alias.childForFieldName('type')?.childForFieldName('type');
+  if (target?.type !== 'type_identifier' && target?.type !== 'qualified_identifier') return;
+  if (directChildOfType(template, 'requires_clause')) return;
+  const head = target.text.split('::', 1)[0].trimEnd();
+  let total = 0;
+  let required = 0;
+  for (const param of template.childForFieldName('parameters')?.namedChildren ?? []) {
+    if (param.type === 'comment') continue;
+    if (!permitsFixedTarget(param, head)) return;
+    total++;
+    if (!param.type.startsWith('optional_')) required++;
+  }
+  if (!total) return;
+  return {
+    templateArity: total,
+    requiredTemplateArity: required < total ? required : undefined,
+  };
+}
+
 export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string): void {
   const baseEdges: CapturedBaseEdge[] = [];
   const memberUsings: CapturedMemberUsing[] = [];
@@ -204,11 +243,10 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
   const record = (
     node: SyntaxNode,
     name: string,
-    templateArity?: number,
-    cv?: CppImplicitObject['cv'],
+    facts?: Pick<CapturedTypeName, 'templateArity' | 'requiredTemplateArity' | 'cv'>,
   ) => {
     const { row, column } = node.startPosition;
-    typeNames.push({ startLine: row + 1, startCol: column, name, templateArity, cv });
+    typeNames.push({ startLine: row + 1, startCol: column, name, ...facts });
   };
   const stack: SyntaxNode[] = [root];
 
@@ -253,25 +291,11 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
       // In a typedef, top-level cv qualifiers are siblings of the captured type.
       const cv = cppMethodQualifiers(node).cv;
       const name = node.childForFieldName('declarator');
-      if (cv !== 'none' && name?.type === 'type_identifier') record(node, name.text, undefined, cv);
+      if (cv !== 'none' && name?.type === 'type_identifier') record(node, name.text, { cv });
     } else if (node.type === 'alias_declaration' && node.parent?.type === 'template_declaration') {
-      // Only a fixed, non-dependent target can be resolved without substituting arguments.
-      const params = node.parent.childForFieldName('parameters')?.namedChildren;
-      const target = node.childForFieldName('type')?.childForFieldName('type');
       const name = node.childForFieldName('name');
-      const head = target?.text.split('::', 1)[0];
-      if (
-        name &&
-        (target?.type === 'type_identifier' || target?.type === 'qualified_identifier') &&
-        params?.length &&
-        !directChildOfType(node.parent, 'requires_clause') &&
-        params.every(
-          (param) =>
-            param.type === 'type_parameter_declaration' && param.lastNamedChild?.text !== head,
-        )
-      ) {
-        record(node, name.text, params.length);
-      }
+      const arity = fixedAliasArity(node, node.parent);
+      if (name && arity) record(node, name.text, arity);
     }
     for (let i = 0; i < node.childCount; i++) {
       const child = node.child(i);
@@ -300,6 +324,17 @@ function hasBaseNames(entry: Partial<CapturedBaseEdge> | undefined): boolean {
     typeof entry.baseName === 'string' &&
     (entry.childQualifiedName === undefined || typeof entry.childQualifiedName === 'string') &&
     (entry.baseQualifiedName === undefined || typeof entry.baseQualifiedName === 'string')
+  );
+}
+
+function validAliasArity({
+  templateArity: total,
+  requiredTemplateArity: required,
+}: CapturedTypeName): boolean {
+  if (total === undefined) return required === undefined;
+  if (!Number.isSafeInteger(total) || total <= 0) return false;
+  return (
+    required === undefined || (Number.isSafeInteger(required) && required >= 0 && required < total)
   );
 }
 
@@ -334,8 +369,7 @@ export function applyCppMemberLookupSideChannel(
           name.cv === 'const' ||
           name.cv === 'volatile' ||
           name.cv === 'const volatile') &&
-        (name.templateArity === undefined ||
-          (Number.isSafeInteger(name.templateArity) && name.templateArity > 0)),
+        validAliasArity(name),
     );
   if (
     !validEdges ||

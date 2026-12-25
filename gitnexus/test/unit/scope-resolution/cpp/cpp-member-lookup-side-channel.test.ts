@@ -55,6 +55,16 @@ describe('C++ member-lookup capture side-channel', () => {
       'using Dependent = T;',
       'typedef const Forward ReadOnly;',
       'typedef const volatile Forward Shared;',
+      'template<int /* value */, class = void>',
+      'using Mixed = Forward;',
+      'template<int N = 1>',
+      'using Defaulted = Forward;',
+      'template<class T, int>',
+      'using DependentMixed = T;',
+      'template<int... Ns>',
+      'using Pack = Forward;',
+      'template<class T = Forward>',
+      'using DependentDefault = T;',
     ].join('\n');
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('Missing C++ captures');
@@ -67,6 +77,17 @@ describe('C++ member-lookup capture side-channel', () => {
     expect(cppTypeNameAt(file, at(6))).toBeUndefined();
     expect(cppTypeNameAt(file, at(7))?.cv).toBe('const');
     expect(cppTypeNameAt(file, at(8))?.cv).toBe('const volatile');
+    expect(cppTypeNameAt(file, at(10))).toMatchObject({
+      templateArity: 2,
+      requiredTemplateArity: 1,
+    });
+    expect(cppTypeNameAt(file, at(12))).toMatchObject({
+      templateArity: 1,
+      requiredTemplateArity: 0,
+    });
+    expect(cppTypeNameAt(file, at(14))).toBeUndefined();
+    expect(cppTypeNameAt(file, at(16))).toBeUndefined();
+    expect(cppTypeNameAt(file, at(18))).toBeUndefined();
     extractParsedFile(cppProvider, 'struct Changed;', file);
     expect(cppTypeNameAt(file, at(1))?.name).toBe('Changed');
     expect(cppTypeNameAt(file, at(2))).toBeUndefined();
@@ -79,6 +100,9 @@ describe('C++ member-lookup capture side-channel', () => {
     [{ name: 'X', startLine: 0, startCol: 0 }],
     [{ name: 'X', startLine: 1, startCol: -1 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: '1' }],
+    [{ name: 'X', startLine: 1, startCol: 0, requiredTemplateArity: 0 }],
+    [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, requiredTemplateArity: -1 }],
+    [{ name: 'X', startLine: 1, startCol: 0, templateArity: 2, requiredTemplateArity: 3 }],
     [{ name: 'X', startLine: 1, startCol: 0, cv: 'mutable' }],
   ])('discards invalid type name evidence (%#)', (record) => {
     const file = 'invalid.cpp';
