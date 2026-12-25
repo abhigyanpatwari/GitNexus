@@ -3,6 +3,11 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 /** Raw and ordinary spellings address the same module. */
 export const canonicalRustIdent = (name: string): string => name.replace(/^r#/, '');
 
+/** A single const argument can be written as N or { N }. */
+export function unbraceArgument(text: string): string {
+  return text.startsWith('{') && text.endsWith('}') ? text.slice(1, -1).trim() : text;
+}
+
 const isComment = (node: SyntaxNode): boolean =>
   node.type === 'block_comment' || node.type === 'line_comment';
 

@@ -25,6 +25,12 @@ namespace ns {
   int other() { return 1; }
   auto fp = target;
   int indirect() { return ns::fp(); }
+  int wrapped() { return (ns::fp)(); }
+  int dereferenced() {
+    auto fp = other;
+    (void)fp;
+    return (*ns::fp)();
+  }
   int shadowed() {
     auto fp = other;
     (void)fp;
@@ -48,6 +54,7 @@ namespace ns {
 namespace sibling {
   auto fp = ns::other;
   int outside() { return ns::fp(); }
+  int nested() { return ((*(::ns::fp)))(); }
 }
 auto fp = ns::target;
 int global() {
@@ -59,7 +66,17 @@ int exercise() { return ns::parameter(ns::other) + ns::bare(ns::other); }
 `,
     );
     const calls = getRelationships(result, 'CALLS');
-    for (const source of ['indirect', 'direct', 'shadowed', 'parameter', 'outside', 'global']) {
+    for (const source of [
+      'indirect',
+      'direct',
+      'shadowed',
+      'parameter',
+      'outside',
+      'global',
+      'wrapped',
+      'dereferenced',
+      'nested',
+    ]) {
       expect(calls.filter((edge) => edge.source === source).map((edge) => edge.target)).toEqual([
         'target',
       ]);

@@ -150,6 +150,7 @@ export function populateRustRangeBindings(
   const allReturnTypes = new Map<string, string>();
   const producerReturns = new Map<string, ProducerReturn>();
   const fieldsByDefinition = new Map<string, ReadonlyMap<string, TypeRef>>();
+  const memberScopes = new Map<string, Scope[]>();
   const scopeRangesByFile = new Map(
     parsedFiles.map((parsed) => [parsed.filePath, indexScopeRanges(parsed)]),
   );
@@ -295,7 +296,7 @@ export function populateRustRangeBindings(
     // assignments. Otherwise an importer processed before its defining file can
     // miss a field or identity-method type solely because of file order.
     processFieldTypeBindings(tree.rootNode, parsed, scopeMap, indexes, pointerSafety);
-    processIdentityMethodBindings(parsed);
+    processIdentityMethodBindings(parsed, memberScopes);
   }
 
   for (const parsed of parsedFiles) {
@@ -333,7 +334,7 @@ export function populateRustRangeBindings(
     processPendingAssignments(
       tree.rootNode,
       parsed,
-      parsedFiles,
+      memberScopes,
       scopeMap,
       moduleScope,
       allReturnTypes,
@@ -874,9 +875,25 @@ function processStructDestructuring(
 
 const IDENTITY_METHODS = ['unwrap', 'expect', 'clone', 'as_ref', 'as_mut'];
 
-function processIdentityMethodBindings(parsed: ParsedFile): void {
+/** Keep class scopes in workspace order. A qualified receiver still needs
+ * the full suffix check, but only within its terminal name's bucket. */
+function indexClassScope(scope: Scope, byName: Map<string, Scope[]>): void {
+  for (const { qualifiedName } of scope.ownedDefs) {
+    if (!qualifiedName) continue;
+    const name = qualifiedName.slice(qualifiedName.lastIndexOf('.') + 1);
+    const matches = byName.get(name);
+    if (!matches) byName.set(name, [scope]);
+    else if (matches.at(-1) !== scope) matches.push(scope);
+  }
+}
+
+function processIdentityMethodBindings(
+  parsed: ParsedFile,
+  memberScopes: Map<string, Scope[]>,
+): void {
   for (const scope of parsed.scopes) {
     if (scope.kind !== 'Class') continue;
+    indexClassScope(scope, memberScopes);
     const classDef = scope.ownedDefs.find((d) => {
       const t = d.type;
       return t === 'Struct' || t === 'Enum' || t === 'Class';
@@ -900,7 +917,7 @@ function processIdentityMethodBindings(parsed: ParsedFile): void {
 function processPendingAssignments(
   root: SyntaxNode,
   parsed: ParsedFile,
-  allParsedFiles: readonly ParsedFile[],
+  memberScopes: ReadonlyMap<string, readonly Scope[]>,
   scopeMap: ReadonlyMap<string, Scope>,
   moduleScope: Scope,
   allReturnTypes: ReadonlyMap<string, string>,
@@ -977,8 +994,8 @@ function processPendingAssignments(
             scopeRanges,
           );
           if (receiverType !== null) {
-            const fieldType = findFieldTypeAcrossFiles(receiverType, field.text, allParsedFiles);
-            if (fieldType !== null) {
+            const fieldType = memberTypeBinding(memberScopes, receiverType, field.text);
+            if (fieldType !== undefined) {
               injectTypeBinding(targetScope, varName, fieldType, true);
             }
           }
@@ -1000,13 +1017,14 @@ function processPendingAssignments(
               scopeRanges,
             );
             if (receiverType !== null) {
-              const retType = findMethodReturnTypeAcrossFiles(
+              const retType = memberTypeBinding(
+                memberScopes,
                 receiverType,
                 method.text,
-                allParsedFiles,
+                'return-annotation',
               );
-              if (retType !== null) {
-                injectTypeBinding(targetScope, varName, retType, true);
+              if (retType !== undefined) {
+                injectTypeBinding(targetScope, varName, retType.rawName, true);
               }
             }
           }
@@ -1099,42 +1117,24 @@ function resolveIterableElementType(
   return null;
 }
 
-function findFieldTypeAcrossFiles(
+function memberTypeBinding(
+  memberScopes: ReadonlyMap<string, readonly Scope[]>,
   structName: string,
-  fieldName: string,
-  allParsedFiles: readonly ParsedFile[],
-): TypeRef | null {
-  for (const pf of allParsedFiles) {
-    for (const scope of pf.scopes) {
-      if (scope.kind !== 'Class') continue;
-      const hasDef = scope.ownedDefs.some(
+  member: string,
+  source?: TypeRef['source'],
+): TypeRef | undefined {
+  const name = structName.slice(structName.lastIndexOf('.') + 1);
+  for (const scope of memberScopes.get(name) ?? []) {
+    if (
+      name !== structName &&
+      !scope.ownedDefs.some(
         (d) => d.qualifiedName === structName || d.qualifiedName?.endsWith('.' + structName),
-      );
-      if (!hasDef) continue;
-      const tb = scope.typeBindings.get(fieldName);
-      if (tb !== undefined) return tb;
-    }
+      )
+    )
+      continue;
+    const binding = scope.typeBindings.get(member);
+    if (binding && (source === undefined || binding.source === source)) return binding;
   }
-  return null;
-}
-
-function findMethodReturnTypeAcrossFiles(
-  structName: string,
-  methodName: string,
-  allParsedFiles: readonly ParsedFile[],
-): string | null {
-  for (const pf of allParsedFiles) {
-    for (const scope of pf.scopes) {
-      if (scope.kind !== 'Class') continue;
-      const hasDef = scope.ownedDefs.some(
-        (d) => d.qualifiedName === structName || d.qualifiedName?.endsWith('.' + structName),
-      );
-      if (!hasDef) continue;
-      const tb = scope.typeBindings.get(methodName);
-      if (tb !== undefined && tb.source === 'return-annotation') return tb.rawName;
-    }
-  }
-  return null;
 }
 
 function lookupRawFunctionReturnType(funcName: string, contextNode: SyntaxNode): string | null {

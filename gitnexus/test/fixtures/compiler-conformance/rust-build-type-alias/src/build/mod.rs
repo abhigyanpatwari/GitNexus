@@ -55,3 +55,33 @@ impl<T> Pair<T, T> {
 
 pub type Mixed = Pair<u32, u8>;
 pub type Equal = Pair<u32, u32>;
+
+pub struct Buffer<const N: usize>;
+impl Buffer<3> {
+    pub(super) fn size() -> u32 {
+        3
+    }
+}
+
+impl Buffer<4> {
+    pub(super) fn size() -> u32 {
+        4
+    }
+}
+
+pub type Three = Buffer<3>;
+pub type SizedBuffer<const N: usize> = Buffer<N>;
+
+pub struct Grid<const R: usize, const C: usize>;
+impl<const N: usize> Grid<N, N> {
+    pub(super) fn square() -> u32 {
+        1
+    }
+}
+
+pub struct Code<const CH: char>;
+impl Code<'a'> {
+    pub(super) fn ascii() -> u32 {
+        97
+    }
+}

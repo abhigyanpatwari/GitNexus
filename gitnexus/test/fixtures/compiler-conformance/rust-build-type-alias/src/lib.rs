@@ -70,3 +70,41 @@ pub fn through_partial() -> u32 {
 pub fn through_repeated() -> u32 {
     build::Equal::same()
 }
+
+pub fn repeated_parameter<T>(_: T) -> u32 {
+    build::Pair::<T, T>::same()
+}
+
+// Instantiate the generic caller so the compiler oracle can see its call.
+pub fn through_parameter() -> u32 {
+    repeated_parameter(0u8)
+}
+
+pub fn through_const() -> u32 {
+    build::Buffer::<4>::size()
+}
+
+pub fn through_const_alias() -> u32 {
+    build::Three::size()
+}
+
+pub fn through_forwarded_const() -> u32 {
+    build::SizedBuffer::<0x03_usize>::size()
+}
+
+pub fn square_parameter<const N: usize>(_: [u8; N]) -> u32 {
+    build::Grid::<N, N>::square()
+}
+
+pub fn through_square_parameter() -> u32 {
+    square_parameter([0u8; 3])
+}
+
+const WIDTH: usize = 3;
+pub fn through_named_const() -> u32 {
+    build::Grid::<WIDTH, WIDTH>::square()
+}
+
+pub fn through_char() -> u32 {
+    build::Code::<'\x61'>::ascii()
+}

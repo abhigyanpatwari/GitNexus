@@ -62,6 +62,41 @@ fn run() {
 `;
 
 describe('populateRustRangeBindings publish order (#2481)', () => {
+  it('visits unrelated files a fixed number of times as receiver assignments grow', () => {
+    function visits(count: number) {
+      const other = 'struct Other { name: String }';
+      const decoy = parse(other, 'src/other.rs');
+      let reads = 0;
+      const unrelated = {
+        ...decoy,
+        get scopes() {
+          reads++;
+          return decoy.scopes;
+        },
+      };
+      const assignments = Array.from(
+        { length: count },
+        (_, i) => `let copy${i} = city.clone(); let label${i} = city.name;`,
+      ).join('\n');
+      const source = `fn run(city: City) { ${assignments} }`;
+      const importer = parse(source, 'src/app.rs');
+      const definer = parse(DEFINER, 'src/city.rs');
+      const fileContents = new Map([
+        [unrelated.filePath, other],
+        [importer.filePath, source],
+        [definer.filePath, DEFINER],
+      ]);
+      populateRustRangeBindings([unrelated, importer, definer], makeEmptyIndexes(), {
+        fileContents,
+      });
+      expect(boundTypeOf(importer, `copy${count - 1}`)).toBe('City');
+      expect(boundTypeOf(importer, `label${count - 1}`)).toBe('String');
+      return reads;
+    }
+
+    expect(visits(32)).toBe(visits(1));
+  });
+
   it('binds cross-file member types when the importer is processed before the definer', () => {
     const importer = parse(IMPORTER, 'src/app.rs');
     const definer = parse(DEFINER, 'src/city.rs');

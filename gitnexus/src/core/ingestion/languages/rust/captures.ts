@@ -23,12 +23,14 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { rustIndexOperand } from './index-operand.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
   isExcludedRustItem,
   rustExportsMacro,
   rustAttributeMatches,
   rustVisibilityTokens,
   canonicalRustIdent,
+  unbraceArgument,
 } from './visibility.js';
 import { rustModuleDeclarations, type RustModuleDeclaration } from './cargo-module-files.js';
 import { collectRustNameClaims } from './lexical-bindings.js';
@@ -335,22 +337,25 @@ function appendNestedExportedMacros(
 function inherentSpecialization(impl: SyntaxNode): RustInherentArgument[] | undefined {
   const type = impl.childForFieldName('type');
   if (type?.type !== 'generic_type') return;
-  const args = findChild(type, 'type_arguments')?.namedChildren;
+  // Read the same argument boundaries as the call site. A negative const
+  // literal can span two named children in the grammar.
+  const args = typeApplicationArguments(
+    rustTypeListCapture('@declaration.type-parameters', type).text,
+  );
   if (!args?.length) return;
   const first = new Map<string, number | null>();
   for (const param of impl.childForFieldName('type_parameters')?.namedChildren ?? []) {
     const name = param.childForFieldName('name')?.text;
-    if (name) first.set(name, null);
+    if (name) first.set(canonicalRustIdent(name), null);
   }
   const pattern: RustInherentArgument[] = [];
-  for (const arg of args) {
-    if (arg.type === 'line_comment' || arg.type === 'block_comment') continue;
-    const text = arg.text;
-    const previous = first.get(text);
+  for (const text of args) {
+    const name = canonicalRustIdent(unbraceArgument(text));
+    const previous = first.get(name);
     if (previous === undefined) {
       pattern.push(text);
     } else if (previous === null) {
-      first.set(text, pattern.length);
+      first.set(name, pattern.length);
       pattern.push(null);
     } else {
       pattern[previous] = previous;

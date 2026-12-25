@@ -46,7 +46,9 @@ import {
 } from './import-target.js';
 import type { RustImportModule } from './inline-imports.js';
 import type { RustInherentArgument } from './captures.js';
-import { canonicalRustIdent } from './visibility.js';
+import { rustConstInteger } from './integer-literal.js';
+import { rustCharValue } from './string-literal.js';
+import { canonicalRustIdent, unbraceArgument } from './visibility.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { perFileSet } from '../../utils/per-file-set.js';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
@@ -424,7 +426,7 @@ function lookupRustNameClaim(
   inScope: ScopeId,
   name: string,
   scopes: ScopeResolutionIndexes,
-  options: { readonly purpose: 'type' },
+  options: { readonly purpose: 'type' | 'value' },
 ) {
   const canonical = canonicalRustIdent(name);
   const primary = lookupNameClaim(inScope, canonical, scopes, options);
@@ -610,7 +612,8 @@ function applyAlias(alias: SymbolDefinition, target: AliasResolution): AliasReso
   const args = typeApplicationArguments(alias.declaredType ?? '');
   if (!args) return target;
   const supplied = args.map((text) => {
-    const index = alias.typeParameters?.findIndex((p) => p.name === text) ?? -1;
+    const name = canonicalRustIdent(unbraceArgument(text));
+    const index = alias.typeParameters?.findIndex((p) => p.name === name) ?? -1;
     return index < 0 ? { text, at: alias } : index;
   });
   return {
@@ -1091,17 +1094,84 @@ function* rustDefinitionsNamed(
   }
 }
 
+/** A closure inherits its enclosing generics, a nested function item does
+ * not (E0401). Only function items carry declaration arity. */
+function parameterVisibleFrom(owner: ScopeId, lookup: QualifiedLookup): boolean {
+  let id = lookup.site.inScope;
+  while (id !== owner) {
+    const scope = lookup.scopes.scopeTree.getScope(id);
+    if (!scope?.parent || scope.kind === 'Class' || scope.kind === 'Namespace') return false;
+    if (
+      scope.kind === 'Function' &&
+      scope.ownedDefs.some((def) => def.type === 'Function' && def.parameterCount !== undefined)
+    )
+      return false;
+    id = scope.parent;
+  }
+  return true;
+}
+
+/** A type or const parameter owns its name even when it has no concrete
+ * definition. Compare such names by their declaration, never by spelling. */
+function parameterKey(
+  claim: ReturnType<typeof lookupRustNameClaim>,
+  lookup: QualifiedLookup,
+  atCall: boolean,
+): string | undefined {
+  if (claim.status === 'resolved') {
+    const constant = claim.bindings[0]?.def;
+    if (
+      constant?.type === 'Const' &&
+      claim.bindings.every(({ def }) => def.nodeId === constant.nodeId)
+    )
+      return constant.nodeId;
+    return;
+  }
+  // An alias or impl cannot capture its enclosing function's generics.
+  if (!atCall) return;
+  const scope = claim.scope;
+  if (scope?.kind !== 'Function' && scope?.kind !== 'Class') return;
+  if (claim.status !== 'blocked' || claim.claims.length !== 1) return;
+  const parameter = claim.claims[0];
+  if (parameter.kind !== 'binding' || !parameter.hoisted || !parameterVisibleFrom(scope.id, lookup))
+    return;
+  return 'parameter:' + scope.id + ':' + parameter.name;
+}
+
+function inherentArgumentKey(
+  text: string,
+  bound: string | undefined,
+  lookup: QualifiedLookup,
+  atCall = false,
+): string | undefined {
+  const arg = unbraceArgument(text);
+  if (/^[-\d]/.test(arg)) return rustConstInteger(arg, bound);
+  if (arg === 'true' || arg === 'false') return bound === 'bool' ? arg : undefined;
+  if (arg.startsWith("'")) return bound === 'char' ? rustCharValue(arg) : undefined;
+  const isConst = bound && /^(?:bool|char|[iu](?:8|16|32|64|128|size))$/.test(bound);
+  if (!isConst) {
+    const key = traitArgumentKey([text], lookup);
+    if (key || !atCall) return key;
+  }
+  if (!/^(?:r#)?[_\p{XID_Start}]\p{XID_Continue}*$/u.test(arg)) return;
+  const claim = lookupRustNameClaim(lookup.site.inScope, arg, lookup.scopes, {
+    purpose: isConst ? 'value' : 'type',
+  });
+  return parameterKey(claim, lookup, atCall);
+}
+
 function argumentKeyAt(
   def: SymbolDefinition,
-  args: readonly string[] | undefined,
+  text: string,
+  bound: string | undefined,
   lookup: QualifiedLookup,
 ): string | undefined {
   const { filePath, declarationRange: range } = def;
   const moduleScope = lookup.workspaceIndex.moduleScopeByFile.get(filePath);
-  if (!args || !range || !moduleScope) return;
+  if (!range || !moduleScope) return;
   const kind = def.type === 'TypeAlias' ? 'Block' : 'Function';
   const inScope = makeScopeId({ filePath, range, kind });
-  return traitArgumentKey(args, {
+  return inherentArgumentKey(text, bound, {
     ...lookup,
     callerParsed: { filePath, moduleScope: moduleScope.id },
     site: { inScope, name: lookup.site.name },
@@ -1112,12 +1182,13 @@ function argumentKeyAt(
 function aliasArgumentKey(
   arg: AliasArgument | undefined,
   written: readonly string[] | undefined,
+  bound: string | undefined,
   lookup: QualifiedLookup,
 ): string | undefined {
   if (arg === undefined) return;
-  if (typeof arg !== 'number') return argumentKeyAt(arg.at, [arg.text], lookup);
+  if (typeof arg !== 'number') return argumentKeyAt(arg.at, arg.text, bound, lookup);
   const text = written?.[arg];
-  if (text) return traitArgumentKey([text], lookup);
+  if (text) return inherentArgumentKey(text, bound, lookup, true);
 }
 
 /** A repeated impl parameter can link two alias arguments and vice versa.
@@ -1143,6 +1214,7 @@ function bindArgument(
 /** Only filter specialized methods when the call specifies a receiver.
  * Without explicit arguments a unique inherent impl can determine them. */
 function matchesInherentReceiver(
+  owner: SymbolDefinition,
   method: SymbolDefinition,
   lookup: QualifiedLookup,
   alias?: AliasResolution,
@@ -1159,12 +1231,13 @@ function matchesInherentReceiver(
   return args.every((required, i) => {
     if (required === null) return true;
     const arg = alias ? alias.args?.[i] : i;
+    const bound = owner.typeParameters?.[i]?.bound;
     // Slots below args.length belong to the impl. Omitted arguments and
     // placeholders use a disjoint set of slots on the caller's side.
     const open = typeof arg === 'number' && (!written || written[arg] === '_');
-    const supplied = open ? args.length + arg : aliasArgumentKey(arg, written, lookup);
+    const supplied = open ? args.length + arg : aliasArgumentKey(arg, written, bound, lookup);
     const expected =
-      typeof required === 'number' ? required : argumentKeyAt(method, [required], lookup);
+      typeof required === 'number' ? required : argumentKeyAt(method, required, bound, lookup);
     if (expected === undefined || supplied === undefined) return false;
     if (typeof expected === 'string' && typeof supplied === 'string') return expected === supplied;
     bindings ??= [];
@@ -1181,7 +1254,7 @@ function findAssociatedFn(
   let unique: SymbolDefinition | null | undefined;
   for (const def of rustDefinitionsNamed(name, lookup.scopes)) {
     if (def.ownerId !== owner.nodeId || !isOverloadableCallable(def.type)) continue;
-    if (!matchesInherentReceiver(def, lookup, alias)) {
+    if (!matchesInherentReceiver(owner, def, lookup, alias)) {
       unique ??= null;
       continue;
     }

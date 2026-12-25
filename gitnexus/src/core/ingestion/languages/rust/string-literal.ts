@@ -38,6 +38,15 @@ function cookedStringValue(body: string): string | undefined {
   return parts.join('');
 }
 
+/** A char holds one Unicode scalar. Its escapes follow the cooked string
+ * rules, but a double quote may also appear unescaped. */
+export function rustCharValue(text: string): string | undefined {
+  if (!text.startsWith("'") || !text.endsWith("'")) return;
+  const body = text.slice(1, -1);
+  const value = body.startsWith('\\') ? cookedStringValue(body) : body;
+  if (value && value.length <= 2 && [...value].length === 1) return value;
+}
+
 export function rustStringValue(literal: SyntaxNode): string | undefined {
   if (literal.type !== 'string_literal' && literal.type !== 'raw_string_literal') return;
   const text = literal.text.replaceAll('\r\n', '\n');

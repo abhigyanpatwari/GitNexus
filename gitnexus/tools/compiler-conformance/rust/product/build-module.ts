@@ -319,9 +319,11 @@ const exported = 'pub mod parent { pub use crate::build::Alias as Selected; }';
 const selected = 'crate::parent::Selected';
 const duplicate = 'pub type Alias = crate::Item; pub type Alias = u32;';
 const excluded = '#[cfg(any())] pub type Alias = crate::Item;';
+const repeated = 'pub struct Pair<T,U>(T,U); impl<T> Pair<T,T> { pub fn make() -> u32 { 1 } }';
+const buffer = 'pub struct Buffer<const N:usize>; impl Buffer<3> { pub fn make() -> u32 { 3 } }';
 const overloaded =
   'pub struct Slot<T>(T); impl Slot<u8> { pub fn make() -> u32 { 8 } } impl Slot<u32> { pub fn make() -> u32 { 32 } }';
-for (const [code, declaration, imports, path] of [
+for (const [code, declaration, imports, path, parameters = '', body = `${path}::make()`] of [
   ['E0391', 'pub type Alias = Other; type Other = Alias;', exported, selected],
   ['E0432', excluded, exported, selected],
   ['E0433', excluded, '', 'crate::build::Alias'],
@@ -339,12 +341,21 @@ for (const [code, declaration, imports, path] of [
     exported,
     selected,
   ],
+  ['E0599', repeated + ' pub type Alias = Pair<u8,u16>;', exported, selected],
+  ['E0599', repeated, '', 'build::Pair::<T,U>', '<T,U>'],
+  ['E0599', repeated, 'struct T;', 'build::Pair::<T,crate::T>', '<T>'],
   [
-    'E0599',
-    'pub struct Pair<T,U>(T,U); impl<T> Pair<T,T> { pub fn make() -> u32 { 1 } } pub type Alias = Pair<u8,u16>;',
-    exported,
-    selected,
+    'E0401',
+    repeated,
+    '',
+    'build::Pair::<T,T>',
+    '<T>',
+    'fn inner() -> u32 { build::Pair::<T,T>::make() } 0',
   ],
+  ['E0401', repeated, '', 'Alias', '<T>', 'type Alias = build::Pair<T,T>; Alias::make()'],
+  ['E0599', buffer, '', 'build::Buffer::<4>'],
+  ['E0599', buffer + ' pub type Alias = Buffer<5>;', exported, selected],
+  ['E0308', buffer, '', 'build::Buffer::<3u8>'],
   [
     'E0599',
     'pub struct Triple<T,U,V>(T,U,V); impl<T> Triple<T,T,u8> { pub fn make() -> u32 { 1 } } pub type Alias<X> = Triple<X,u32,X>;',
@@ -394,7 +405,7 @@ for (const [code, declaration, imports, path] of [
           'impl Item { pub fn make() -> u32 { 0 } }',
           'pub mod build;',
           imports,
-          `pub fn probe() -> u32 { ${path}::make() }`,
+          `pub fn probe${parameters}() -> u32 { ${body} }`,
         ].join('\n'),
       );
       assertRustError(dir, code);

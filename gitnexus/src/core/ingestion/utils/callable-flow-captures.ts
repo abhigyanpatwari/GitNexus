@@ -181,6 +181,7 @@ interface OperandSyntax {
   readonly indirection: number;
   readonly addressOf: boolean;
   readonly qualifiedName?: string;
+  readonly wrapped?: boolean;
   readonly directDesignator: boolean;
   readonly callableReference: boolean;
   readonly anonymousCallable: boolean;
@@ -1321,11 +1322,12 @@ function emitInvoke(
   } else if (
     options.emitCanonicalInvokeReference === true &&
     (callee.expressionKind !== 'binding' ||
+      callee.wrapped ||
       !callee.qualifiedName ||
       callee.qualifiedName === '.' + callee.name)
   ) {
-    // Multi-segment calls already carry a qualified reference. A second
-    // bare reference would resolve against an unrelated local value.
+    // Only direct multi-segment callees already carry a qualified reference.
+    // A wrapper hides the designator from the ordinary call query.
     out.push({
       '@reference.call.free': nodeToCapture('@reference.call.free', call),
       '@reference.name': operandCapture('@reference.name', callee),
@@ -1524,7 +1526,7 @@ function operandSyntax(
     node: id,
     indirection,
     addressOf,
-    ...(isQualified ? { qualifiedName: node.text } : {}),
+    ...(isQualified ? { qualifiedName: node.text, wrapped: node.id !== input.id } : {}),
     directDesignator:
       options.identifierNodeTypes.has(node.type) ||
       (!isQualified && singleNameText === id.text) ||

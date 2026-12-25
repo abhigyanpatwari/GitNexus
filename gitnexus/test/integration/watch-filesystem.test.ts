@@ -31,27 +31,39 @@ async function makeRepo(): Promise<string> {
   return repo;
 }
 
-async function observeModuleEdits(repo: string) {
-  const events = new Set<string>();
+async function observeModuleEvents(repo: string) {
+  const events: string[] = [];
   const loop = await startWatchFileLoop(
     repo,
     30,
     async (paths) => {
-      for (const file of paths) events.add(file);
+      events.push(...paths);
     },
     (error) => {
       throw error;
     },
   );
   loops.push(loop);
+  return { events, loop };
+}
+
+// Notifications for different paths can settle in either order. Allow
+// awaitWriteFinish (100 ms plus polling) to deliver before draining the queue.
+async function settleWatch(loop: WatchFileLoop) {
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await loop.waitForIdle();
+}
+
+async function observeModuleEdits(repo: string) {
+  const { events, loop } = await observeModuleEvents(repo);
   return async (file: string, contents?: string) => {
-    events.clear();
+    events.length = 0;
     const absolute = path.join(repo, file);
     if (contents === undefined) await fs.unlink(absolute);
     else await fs.writeFile(absolute, contents);
-    await waitFor(() => events.has(file));
-    await loop.waitForIdle();
-    return [...events];
+    await waitFor(() => events.includes(file));
+    await settleWatch(loop);
+    return [...new Set(events)];
   };
 }
 
@@ -71,25 +83,14 @@ describe('watch filesystem integration', () => {
     await fs.writeFile(owner, '// No modules yet.\n');
     await fs.writeFile(path.join(repo, child), 'pub fn value() {}\n');
     await fs.writeFile(path.join(repo, 'src/build/output.rs'), 'mod unrelated {}\n');
-    const batches: string[][] = [];
-    loops.push(
-      await startWatchFileLoop(
-        repo,
-        30,
-        async (paths) => {
-          batches.push([...paths]);
-        },
-        (error) => {
-          throw error;
-        },
-      ),
-    );
+    const { events, loop } = await observeModuleEvents(repo);
     await fs.writeFile(owner, 'mod proof;\n');
-    await waitFor(() => batches.flat().includes('src/build.rs'));
+    await waitFor(() => events.includes('src/build.rs'));
     await fs.writeFile(path.join(repo, child), 'pub fn edited() {}\n');
     await fs.writeFile(path.join(repo, 'src/build/output.rs'), 'mod generated {}\n');
-    await waitFor(() => batches.flat().includes(child));
-    expect(batches.flat()).not.toContain('src/build/output.rs');
+    await waitFor(() => events.includes(child));
+    await settleWatch(loop);
+    expect(events).not.toContain('src/build/output.rs');
   });
 
   it.each([
@@ -110,32 +111,23 @@ describe('watch filesystem integration', () => {
     await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod part;\n');
     await fs.writeFile(path.join(repo, child), 'pub fn read() {}\n');
     await fs.writeFile(marker, 'export {};\n');
-    const events: string[] = [];
-    loops.push(
-      await startWatchFileLoop(
-        repo,
-        30,
-        async (paths) => {
-          events.push(...paths);
-        },
-        (error) => {
-          throw error;
-        },
-      ),
-    );
+    const { events, loop } = await observeModuleEvents(repo);
 
     // Changes to ignored content cannot remove the conflict.
     await fs.writeFile(owner, 'mod other;\n');
     await fs.writeFile(marker, 'export const first = 1;\n');
     await waitFor(() => events.includes('marker.ts'));
+    await settleWatch(loop);
     expect(events).not.toContain(excluded);
 
     await fs.unlink(owner);
     await waitFor(() => events.includes(excluded));
+    events.length = 0;
     await fs.writeFile(path.join(repo, child), 'pub fn selected() {}\n');
     if (rule.endsWith('/')) {
       await fs.writeFile(marker, 'export const ignored = 0;\n');
-      await waitFor(() => events.filter((file) => file === 'marker.ts').length === 2);
+      await waitFor(() => events.includes('marker.ts'));
+      await settleWatch(loop);
       expect(events).not.toContain(child);
     } else {
       await waitFor(() => events.includes(child));
@@ -147,6 +139,7 @@ describe('watch filesystem integration', () => {
     await fs.writeFile(path.join(repo, child), 'pub fn ambiguous() {}\n');
     await fs.writeFile(marker, 'export const second = 2;\n');
     await waitFor(() => events.includes('marker.ts'));
+    await settleWatch(loop);
     expect(events).not.toContain(child);
   });
 
@@ -161,24 +154,13 @@ describe('watch filesystem integration', () => {
     await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod part;\n');
     await fs.writeFile(path.join(repo, 'src/build/part.rs'), '');
     await fs.writeFile(path.join(repo, 'src/build/part/mod.rs'), '');
-    const events: string[] = [];
-    loops.push(
-      await startWatchFileLoop(
-        repo,
-        30,
-        async (paths) => {
-          events.push(...paths);
-        },
-        (error) => {
-          throw error;
-        },
-      ),
-    );
+    const { events, loop } = await observeModuleEvents(repo);
     const file = path.join(repo, hidden);
     await fs.writeFile(file, 'pub fn read() {}\n');
     await fs.writeFile(path.join(repo, 'src/build/part/copied.rs'), '');
     await fs.writeFile(path.join(repo, 'marker.ts'), 'export {};\n');
     await waitFor(() => events.includes('marker.ts'));
+    await settleWatch(loop);
     expect(events).not.toContain(hidden);
     expect(events).not.toContain('src/build/part/copied.rs');
     await fs.unlink(file);
@@ -268,31 +250,20 @@ describe('watch filesystem integration', () => {
     await linkTestFile('../decls.rs', owner, skip);
     for (const child of [first, second])
       await fs.writeFile(path.join(repo, child), 'pub fn value() {}\n');
-    const batches: string[][] = [];
-    loops.push(
-      await startWatchFileLoop(
-        repo,
-        30,
-        async (paths) => {
-          batches.push([...paths]);
-        },
-        (error) => {
-          throw error;
-        },
-      ),
-    );
+    const { events, loop } = await observeModuleEvents(repo);
     await fs.writeFile(path.join(repo, 'decls.rs'), 'mod first;\n');
-    await waitFor(() => batches.flat().includes('decls.rs'));
+    await waitFor(() => events.includes('decls.rs'));
     await fs.writeFile(path.join(repo, first), 'pub fn selected_first() {}\n');
-    await waitFor(() => batches.flat().includes(first));
-    const marker = batches.length;
+    await waitFor(() => events.includes(first));
+    events.length = 0;
     await linkTestFile('../other.rs', owner + '.new', skip);
     await fs.rename(owner + '.new', owner);
-    await waitFor(() => batches.slice(marker).flat().includes('src/build.rs'));
+    await waitFor(() => events.includes('src/build.rs'));
     await fs.writeFile(path.join(repo, first), 'pub fn retired() {}\n');
     await fs.writeFile(path.join(repo, second), 'pub fn selected_second() {}\n');
-    await waitFor(() => batches.slice(marker).flat().includes(second));
-    expect(batches.slice(marker).flat()).not.toContain(first);
+    await waitFor(() => events.includes(second));
+    await settleWatch(loop);
+    expect(events).not.toContain(first);
   });
 
   it('never enqueues analyzer-owned .gitnexus writes created by the initial refresh', async () => {
@@ -315,8 +286,7 @@ describe('watch filesystem integration', () => {
     );
     loops.push(loop);
 
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    await loop.waitForIdle();
+    await settleWatch(loop);
 
     expect(batches).toEqual([[]]);
   });
