@@ -19,10 +19,10 @@ describe('laravelConventionTableName', () => {
     expect(laravelConventionTableName('OAuthToken')).toBe('o_auth_tokens');
   });
 
-  it('normalizes underscores before splitting StudlyCase words', () => {
-    expect(laravelConventionTableName('Blog_Post')).toBe('blog_posts');
+  it('matches Laravel Str::snake(Str::pluralStudly) including underscores', () => {
+    expect(laravelConventionTableName('Blog_Post')).toBe('blog__posts');
     expect(laravelConventionTableName('blog_post')).toBe('blog_posts');
-    expect(laravelConventionTableName('API_Key')).toBe('a_p_i_keys');
-    expect(laravelConventionTableName('___')).toBe('');
+    expect(laravelConventionTableName('API_Key')).toBe('a_p_i__keys');
+    expect(laravelConventionTableName('')).toBe('');
   });
 });

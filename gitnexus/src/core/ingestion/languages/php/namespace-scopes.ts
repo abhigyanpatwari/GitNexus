@@ -9,9 +9,14 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
 import { splitNamespaceUseDeclaration } from './import-decomposer.js';
+import { asciiLowerCase } from './qualified-function.js';
 
-/** A name in dot-joined lowercase form (`\App\Models\User` → `app.models.user`). */
-export const normalizePhpFqn = (text: string): string => normalizeQualifiedName(text).toLowerCase();
+/** Fold ASCII letters only — PHP identifiers are case-sensitive outside ASCII. */
+export const normalizePhpIdent = asciiLowerCase;
+
+/** A name in dot-joined ASCII-folded form (`\App\Models\User` → `app.models.user`). */
+export const normalizePhpFqn = (text: string): string =>
+  normalizePhpIdent(normalizeQualifiedName(text));
 
 export interface ScopedImport {
   fqn: string;
@@ -61,7 +66,7 @@ const recordStatement = (scope: NamespaceScope, statement: SyntaxNode): void => 
     if (!node) continue;
     if (node.type === 'function_definition') {
       const name = node.childForFieldName('name')?.text;
-      if (name) scope.declaredFunctions.add(name.toLowerCase());
+      if (name) scope.declaredFunctions.add(normalizePhpIdent(name));
       continue;
     }
     if (node.type === 'namespace_use_declaration') {
@@ -73,7 +78,7 @@ const recordStatement = (scope: NamespaceScope, statement: SyntaxNode): void => 
           const symbolKind = match['@import.symbol-kind']?.text;
           if (symbolKind === 'const') continue;
           const target = symbolKind === 'function' ? scope.functions : scope.classes;
-          target.set(local.toLowerCase(), {
+          target.set(normalizePhpIdent(local), {
             fqn: normalizePhpFqn(source),
             declaredEnd: node.endIndex,
           });

@@ -424,4 +424,30 @@ class C { function x() { namespace\\Child::where('a', 1); } }
     );
     expect(resolved.map((r) => r.model)).toEqual(['children']);
   });
+
+  it('folds ASCII case only in PHP FQNs (keeps non-ASCII distinct like Café vs CafÉ)', () => {
+    const tree = parse(`<?php
+namespace App\\Models;
+User::where('a', 1);
+USER::find(1);
+Café::where('a', 1);
+CafÉ::where('a', 1);
+`);
+    const scopes = namespaceScopes(tree.rootNode);
+    const refs = tree.rootNode.descendantsOfType(['name']);
+    const resolved = refs
+      .filter(
+        (n) =>
+          n.parent?.type === 'scoped_call_expression' &&
+          n.parent.childForFieldName('scope')?.id === n.id,
+      )
+      .map((n) => resolvePhpClassRef(n, scopeAt(scopes, n)));
+    expect(resolved).toEqual([
+      'app.models.user',
+      'app.models.user',
+      'app.models.café',
+      'app.models.cafÉ',
+    ]);
+    expect(resolved[2]).not.toBe(resolved[3]);
+  });
 });

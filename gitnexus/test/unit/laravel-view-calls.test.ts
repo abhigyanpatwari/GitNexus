@@ -169,7 +169,7 @@ view('a.global-helper');
     expect(
       extract(`<?php
 namespace App\\Http;
-if (!function_exists('view')) {
+if (!function_exists('App\\Http\\view')) {
     function view() {}
 }
 view('a.conditionally-shadowed');
@@ -177,7 +177,7 @@ view('a.conditionally-shadowed');
     ).toEqual([]);
     expect(
       extract(`<?php
-if (!function_exists('view')) {
+if (getenv('USE_CUSTOM_VIEW')) {
     function view() {}
 }
 view('a.global-conditionally-shadowed');

@@ -5,15 +5,9 @@
 
 import pluralize from 'pluralize';
 
-/** Split StudlyCase / PascalCase matching Laravel's `Str::snake(Str::pluralStudly(Str::studly(...)))`. */
+/** Split StudlyCase / PascalCase matching Laravel's `Str::snake(Str::pluralStudly(...))`. */
 export function studlyCaseWords(studly: string): string[] {
-  const normalized = studly.replace(/_+/g, ' ').trim();
-  if (normalized.length === 0) return [];
-  const camelized = normalized
-    .split(/\s+/)
-    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-    .join('');
-  const spaced = camelized.replace(/(.)(?=[A-Z])/gu, '$1 ').trim();
+  const spaced = studly.replace(/(.)(?=[A-Z])/gu, '$1 ').trim();
   return spaced.length === 0 ? [] : spaced.split(/\s+/);
 }
 
