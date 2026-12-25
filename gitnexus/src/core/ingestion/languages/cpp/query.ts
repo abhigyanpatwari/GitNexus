@@ -300,7 +300,11 @@ const CPP_SCOPE_QUERY = `
     (class_specifier !name body: (_)) @declaration.field-type
     (union_specifier !name body: (_))
   ]
-  declarator: (type_identifier) @declaration.name) @declaration.typedef
+  declarator: [
+    (type_identifier) @declaration.name
+    (pointer_declarator declarator: (type_identifier) @declaration.name)
+    (reference_declarator (type_identifier) @declaration.name)
+  ]) @declaration.typedef
 
 (namespace_alias_definition
   name: (namespace_identifier) @import.name

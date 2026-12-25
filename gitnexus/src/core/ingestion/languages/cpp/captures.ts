@@ -496,6 +496,11 @@ export function emitCppScopeCaptures(
       const r = typedefAnchor.range;
       const key = `${r.startLine}:${r.startCol}:${r.endLine}:${r.endCol}`;
       if (concreteTypedefRanges.has(key)) continue;
+      preserveIndirectTypedef(
+        grouped,
+        nodeMap['@declaration.typedef'],
+        nodeMap['@declaration.name'],
+      );
     }
 
     // ── Enrich function/method declarations with arity metadata ─────
@@ -639,10 +644,9 @@ export function emitCppScopeCaptures(
     const memberCall = grouped['@reference.call.member'];
     const receiver = nodeMap['@reference.receiver'];
     if (memberCall && receiver) {
-      const object = inferCppMemberObject(receiver);
+      recordCppMemberObject(receiver, memberCall, objectFacts);
       const owner = temporaryReceiverName(receiver);
       if (owner) grouped['@reference.receiver'] = nodeToCapture('@reference.receiver', owner);
-      if (object) objectFacts.receivers[sourceRangeKey(memberCall.range)] = object;
     }
     const operatorAnchor = grouped['@reference.operator'];
     if (operatorAnchor !== undefined) {
@@ -1028,10 +1032,46 @@ function temporaryReceiverName(receiver: SyntaxNode): SyntaxNode | undefined {
   return undefined;
 }
 
-function inferCppMemberObject(receiver: SyntaxNode): CppImplicitObject | undefined {
+/** The declarator in a typedef, unlike a using declaration, is separate
+ * from its type node. Preserve the spelling for each simple declarator. */
+function preserveIndirectTypedef(
+  grouped: Record<string, Capture>,
+  declaration: SyntaxNode | undefined,
+  name: SyntaxNode | undefined,
+): void {
+  if (declaration?.type !== 'type_definition') return;
+  const parent = name?.parent?.type;
+  if (parent !== 'pointer_declarator' && parent !== 'reference_declarator') return;
+  const type = grouped['@declaration.field-type'];
+  if (!type) return;
+  const cv = cppMethodQualifiers(declaration).cv;
+  const suffix = parent === 'pointer_declarator' ? '*' : '&';
+  grouped['@declaration.field-type'] = {
+    ...type,
+    text: (cv === 'none' ? '' : cv + ' ') + type.text + suffix,
+  };
+}
+
+function recordCppMemberObject(
+  receiver: SyntaxNode,
+  call: Capture,
+  facts: CppImplicitObjectFacts,
+): void {
+  const arrow = receiver.parent?.childForFieldName('operator')?.text === '->';
+  const object = inferCppMemberObject(receiver, arrow);
+  if (!object && !arrow) return;
+  const key = sourceRangeKey(call.range);
+  if (arrow) {
+    facts.arrows ??= {};
+    facts.arrows[key] = true;
+  }
+  if (object) facts.receivers[key] = object;
+}
+
+function inferCppMemberObject(receiver: SyntaxNode, arrow: boolean): CppImplicitObject | undefined {
   const type = inferCppExpressionTypeClass(receiver);
   if (type.cv === 'unknown') return undefined;
-  if (receiver.parent?.childForFieldName('operator')?.text === '->') {
+  if (arrow) {
     // Built-in arrow dereferences an object pointer. Its pointee is an lvalue,
     // irrespective of the pointer expression's own category or top-level cv.
     return type.pointerDepth === 1 && type.pointeeKind === undefined

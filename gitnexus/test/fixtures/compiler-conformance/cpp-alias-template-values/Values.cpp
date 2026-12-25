@@ -48,3 +48,26 @@ static_assert(omitted() == 3);
 static_assert(commented() == 3);
 static_assert(supplied() == 3);
 static_assert(partial() == 1);
+
+using Chosen = Fixed<1>;
+using Selected = lib::Scoped<2>;
+using Nested = Selected;
+typedef Fixed<1 << 2> Shifted;
+using Short = Defaulted<>;
+template<int N> using Forward = Fixed<N>;
+using ViaForward = Forward<1>;
+
+constexpr int chained() { return Chosen::run(); }
+constexpr int instance(Chosen v) { return v.read(); }
+constexpr int scoped() { return Selected::run(); }
+constexpr int nested(Nested& v) { return v.read(); }
+constexpr int shifted() { return Shifted::run(); }
+constexpr int shortened() { return Short::run(); }
+constexpr int forwarded() { return ViaForward::run(); }
+
+static_assert(chained() == 1);
+static_assert(instance({}) == 2);
+static_assert(scoped() == 3);
+static_assert(shifted() == 1);
+static_assert(shortened() == 3);
+static_assert(forwarded() == 1);

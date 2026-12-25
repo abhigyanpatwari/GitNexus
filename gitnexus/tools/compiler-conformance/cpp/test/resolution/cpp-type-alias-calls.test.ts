@@ -206,9 +206,11 @@ describe('C++ type-alias qualified calls', () => {
       namespace Alias { void run(); }
       void ambiguous() { Duplicate::run(); }
       void pointer() { Pointer::run(); }
-      // Only aliases naming classes participate in this lookup.
-      void pointerAlias(Pointer value) { value->run(); }
-      void referenceAlias(Reference value) { value.run(); }
+      void reference() { Reference::run(); }
+      void pointerDot(Pointer value) { value.run(); }
+      void referenceArrow(Reference value) { value->run(); }
+      using DoublePointer = Pointer*;
+      void extraPointer(DoublePointer value) { value->run(); }
       void hiddenNamespace() { using Alias = int; Alias::run(); }
       void lateAlias() { Later::run(); }
       using Later = Left;
@@ -243,6 +245,16 @@ describe('C++ type-alias qualified calls', () => {
       template<int N, class = void> using Value = T;
       void missingValue() { Value<>::run(); }
       void extraValue() { Value<1, int, char>::run(); }
+      using Good = Value<1>;
+      using Bad = Value<1, int, char>;
+      using Missing = Value<>;
+      using Unspecialized = Value;
+      using Dependent = Select<Future>;
+      void goodChain() { Good::run(); }
+      void badChain() { Bad::run(); }
+      void missingChain() { Missing::run(); }
+      void noArguments() { Unspecialized::run(); }
+      void dependentChain() { Dependent::run(); }
       template<class T, int N> using Mixed = T;
       void mixedDependent() { Mixed<Future, 1>::run(); }
       template<int N> requires (N > 0) using Positive = T;
@@ -314,8 +326,10 @@ describe('C++ type-alias qualified calls', () => {
     ['afterDirectiveMember', directive, [api]],
     ['ambiguous', rejected, []],
     ['pointer', rejected, []],
-    ['pointerAlias', rejected, []],
-    ['referenceAlias', rejected, []],
+    ['reference', rejected, []],
+    ['pointerDot', rejected, []],
+    ['referenceArrow', rejected, []],
+    ['extraPointer', rejected, []],
     ['hiddenNamespace', rejected, []],
     ['lateAlias', rejected, []],
     ['recursiveAlias', rejected, []],
@@ -329,6 +343,11 @@ describe('C++ type-alias qualified calls', () => {
     ['badArity', incomplete, []],
     ['missingValue', incomplete, []],
     ['extraValue', incomplete, []],
+    ['goodChain', incomplete, ['Method:main.cpp:T.run#0']],
+    ['badChain', incomplete, []],
+    ['missingChain', incomplete, []],
+    ['noArguments', incomplete, []],
+    ['dependentChain', incomplete, []],
     ['mixedDependent', incomplete, []],
     ['constrained', incomplete, []],
   ] as const)('publishes only the visible run declarations for %s', (caller, run, expected) => {
@@ -416,7 +435,10 @@ describe('C++ type-alias qualified calls', () => {
             .map((edge) => edge.source + ' -> ' + edge.rel.targetId)
             .sort(),
         ).toEqual([
+          'arrow -> Method:Types.hpp:api.Impl.read#0',
+          'chained -> Method:Types.hpp:api.Impl.id#0',
           'constant -> Method:Types.hpp:api.Impl.read#0',
+          'dot -> Method:Types.hpp:api.Impl.read#0',
           'early -> Method:Types.hpp:api.Impl.id#0',
           'later -> Method:Types.hpp:api.Impl.id#0',
           'pointer -> Method:Types.hpp:api.Impl.read#0',

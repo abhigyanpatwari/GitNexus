@@ -169,8 +169,8 @@
   {
     "project": "cpp-alias-header",
     "families": ["id", "read"],
-    "sites": 5,
-    "edges": 5
+    "sites": 8,
+    "edges": 8
   },
   {
     "project": "cpp-alias-parameter",
@@ -187,8 +187,14 @@
   {
     "project": "cpp-alias-template-values",
     "families": ["run", "read"],
-    "sites": 15,
-    "edges": 15
+    "sites": 22,
+    "edges": 22
+  },
+  {
+    "project": "cpp-alias-indirect",
+    "families": ["run", "read"],
+    "sites": 12,
+    "edges": 12
   },
   {
     "project": "cpp-alias-forward",

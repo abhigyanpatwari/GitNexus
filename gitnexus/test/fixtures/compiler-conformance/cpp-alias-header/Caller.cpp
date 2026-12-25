@@ -10,3 +10,6 @@ static_assert(&Global::read == &api::Impl::read);
 static_assert(&api::Alias::id != &Impl::id);
 
 int later() { return api::Alias::id(); }
+int chained() { return api::Chosen::id(); }
+int arrow(api::Pointer value) { return value->read(); }
+int dot(api::Reference value) { return value.read(); }

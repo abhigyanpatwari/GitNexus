@@ -540,7 +540,7 @@ export function cppIndexValueType(
   if (!ctx) return;
   const { fixedScope, resultAt } = selected;
   const alias = cppSubscriptAlias(name, container, fixedScope, ctx, resultAt);
-  if (alias === null) return;
+  if (alias === null || alias?.indirection) return;
   const type = alias?.target.qualifiedName ?? name;
   if (alias && via.elementResult) {
     const id = cppClassScopeId(ctx.indexes, alias.target.nodeId);

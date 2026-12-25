@@ -26,6 +26,8 @@ export interface CppMethodObject extends CppImplicitObject {
 export interface CppImplicitObjectFacts {
   readonly methods: Record<string, CppMethodObject>;
   readonly receivers: Record<string, CppImplicitObject>;
+  /** The pointer may be hidden behind a typedef in a different file. */
+  arrows?: Record<string, true>;
 }
 
 const factsByFile = new Map<string, CppImplicitObjectFacts>();
@@ -49,12 +51,23 @@ function isObjectTable(value: unknown): boolean {
   );
 }
 
+function validArrowSites(sites: unknown): boolean {
+  return (
+    sites === undefined ||
+    (sites !== null &&
+      typeof sites === 'object' &&
+      !Array.isArray(sites) &&
+      Object.values(sites).every((value) => value === true))
+  );
+}
+
 export function setCppImplicitObjects(file: string, facts?: CppImplicitObjectFacts): void {
   if (
     facts &&
     isObjectTable(facts.methods) &&
     isObjectTable(facts.receivers) &&
-    (Object.keys(facts.methods).length || Object.keys(facts.receivers).length)
+    validArrowSites(facts.arrows) &&
+    (Object.keys(facts.methods).length || Object.keys(facts.receivers).length || facts.arrows)
   ) {
     factsByFile.set(file, facts);
   } else {
@@ -64,6 +77,10 @@ export function setCppImplicitObjects(file: string, facts?: CppImplicitObjectFac
 
 export function cppImplicitObjectFacts(file: string): CppImplicitObjectFacts | undefined {
   return factsByFile.get(file);
+}
+
+export function cppReceiverUsesArrow(file: string, site: ReferenceSite): boolean {
+  return factsByFile.get(file)?.arrows?.[sourceRangeKey(site.atRange)] === true;
 }
 
 export function cppMethodObject(def: SymbolDefinition): CppMethodObject | undefined {

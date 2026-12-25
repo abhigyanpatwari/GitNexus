@@ -218,9 +218,13 @@ function permitsFixedTarget(param: SyntaxNode, head: string): boolean {
  * but never treat a template parameter as a namespace or class of the same name. */
 function fixedAliasArity(alias: SyntaxNode, template: SyntaxNode) {
   const target = alias.childForFieldName('type')?.childForFieldName('type');
-  if (target?.type !== 'type_identifier' && target?.type !== 'qualified_identifier') return;
+  if (
+    !target ||
+    !['type_identifier', 'qualified_identifier', 'template_type'].includes(target.type)
+  )
+    return;
   if (directChildOfType(template, 'requires_clause')) return;
-  const head = target.text.split('::', 1)[0].trimEnd();
+  const head = target.text.split(/::|</, 1)[0].trimEnd();
   let total = 0;
   let required = 0;
   for (const param of template.childForFieldName('parameters')?.namedChildren ?? []) {

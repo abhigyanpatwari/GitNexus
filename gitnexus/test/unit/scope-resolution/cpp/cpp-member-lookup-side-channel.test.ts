@@ -22,6 +22,8 @@ import {
 
 it.each([
   { methods: 'const', receivers: {} },
+  { methods: {}, receivers: {}, arrows: ['key'] },
+  { methods: {}, receivers: {}, arrows: { key: 'true' } },
   { methods: { key: { cv: 42 } }, receivers: {} },
   { methods: {}, receivers: { key: { cv: 'none', category: 'invalid' } } },
   { methods: { key: { cv: 'const', isConversionFunction: 'true' } }, receivers: {} },
@@ -41,6 +43,17 @@ it.each([
 describe('C++ member-lookup capture side-channel', () => {
   beforeEach(() => {
     clearCppMemberLookupState();
+  });
+
+  it('preserves arrow syntax before an alias from a header is bound', () => {
+    const file = 'pointer.cpp';
+    const source = 'void f(Ptr p, Ref r) { p->read(); r.read(); }';
+    const parsed = extractParsedFile(cppProvider, source, file);
+    if (!parsed) throw new Error('Missing C++ captures');
+    const payload = JSON.parse(JSON.stringify(collectCppCaptureSideChannel(file)));
+    clearCppMemberLookupState();
+    applyCppCaptureSideChannel({ ...parsed, captureSideChannel: payload });
+    expect(Object.keys(cppImplicitObjectFacts(file)?.arrows ?? {})).toHaveLength(1);
   });
 
   it('replays sparse type names and invalidates positions when the file changes', () => {

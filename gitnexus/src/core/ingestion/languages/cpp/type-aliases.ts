@@ -17,6 +17,7 @@ import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
 import {
   combineCppCv,
   cppCallObject,
+  cppReceiverUsesArrow,
   cppMethodObject,
   recordCppAliasObject,
   type CppImplicitObject,
@@ -56,7 +57,11 @@ interface ForwardTag {
 interface AliasArity {
   readonly required: number;
   readonly total: number;
+  /** One spelling per declaration per pass. Visibility still depends on the call site. */
+  lastValid?: string;
 }
+
+type Indirection = 'pointer' | 'reference';
 
 interface AliasIndex {
   readonly scopes: ScopeResolutionIndexes;
@@ -66,6 +71,7 @@ interface AliasIndex {
   readonly paths: Map<ScopeId, string>;
   readonly forwards: Map<string, Candidates<DeclarationPoint>>;
   readonly qualifiers: Map<DefId, CppImplicitObject['cv']>;
+  readonly indirections: Map<DefId, Indirection>;
   readonly templateArities: Map<DefId, AliasArity>;
   readonly namespaces: Map<string, Candidates<NamespaceOpening>>;
   readonly members: Map<string, Candidates<ScopeId>>;
@@ -139,6 +145,7 @@ function createAliasIndex(scopes: ScopeResolutionIndexes): AliasIndex {
     forwards: new Map(),
     templateArities: new Map(),
     qualifiers: new Map(),
+    indirections: new Map(),
     members: new Map(),
     targets: new Map(),
     includedAt: new Map(),
@@ -355,6 +362,7 @@ function merge(left: Lookup, right: Lookup, use: Use): Lookup {
     if (
       target &&
       target.nodeId === other?.nodeId &&
+      use.index.indirections.get(left.nodeId) === use.index.indirections.get(right.nodeId) &&
       use.index.qualifiers.get(left.nodeId) === use.index.qualifiers.get(right.nodeId)
     )
       return isAlias(left) ? left : right;
@@ -551,7 +559,7 @@ function qualified(
   if (typeof owner === 'string') return inNamespace(owner, name, use);
   if ('tag' in owner) return null;
   const type = isAlias(owner) ? chaseAlias(owner, use) : owner;
-  if (!type) return null;
+  if (!type || use.index.indirections.has(owner.nodeId)) return null;
   const { scopes } = use.index;
   const id = cppClassScopeId(scopes, type.nodeId);
   const scope = id === undefined ? undefined : scopes.scopeTree.getScope(id);
@@ -593,14 +601,32 @@ function stripAliasCv(raw: string, id: DefId, index: AliasIndex): string {
   return type;
 }
 
+/** Only the pointee's cv affects a call through a pointer. A reference
+ * to a pointer uses the same built-in arrow as the pointer itself. */
+function aliasObjectType(raw: string, id: DefId, index: AliasIndex): string {
+  let type = raw.trim();
+  if (type.endsWith('&')) {
+    index.indirections.set(id, 'reference');
+    type = type.slice(0, type.endsWith('&&') ? -2 : -1).trimEnd();
+  }
+  const pointer = /\*(?:\s*(?:const|volatile)){0,2}$/.exec(type);
+  if (pointer) {
+    index.indirections.set(id, 'pointer');
+    type = type.slice(0, pointer.index);
+  }
+  return stripAliasCv(type, id, index);
+}
+
 /** Resolve one link at its declaration, even if the use is in another file. */
 function declaredAliasTarget(def: SymbolDefinition, index: AliasIndex): Lookup | ForwardTag {
   const id = index.declaredIn.get(def.nodeId);
   const scope = id === undefined ? undefined : index.scopes.scopeTree.getScope(id);
   if (!scope || !def.declaredType) return null;
-  const type = stripAliasCv(def.declaredType, def.nodeId, index);
+  const type = aliasObjectType(def.declaredType, def.nodeId, index);
   const spelling = normalizeSeparators(type.replace(/^(?:struct|class|union)(?:\s+|(?=::))/, ''));
-  if (!TYPE_NAME.test(spelling)) return null;
+  const angle = spelling.indexOf('<');
+  const base = aliasBaseName(spelling, angle);
+  if (!TYPE_NAME.test(base)) return null;
   const use: Use = {
     file: def.filePath,
     // A named class defined inside a typedef precedes its declarator.
@@ -608,7 +634,13 @@ function declaredAliasTarget(def: SymbolDefinition, index: AliasIndex): Lookup |
     index,
     declaring: def.nodeId,
   };
-  const target = lookupType(spelling, scope, use);
+  const target = lookupType(base, scope, use);
+  if (target && !('tag' in target) && isAlias(target)) {
+    const arity = index.templateArities.get(target.nodeId);
+    return matchesAliasArguments(spelling, angle, arity) ? target : null;
+  }
+  // An ordinary class template can have specializations with different members.
+  if (angle >= 0) return null;
   if (target !== undefined || spelling.includes('::') || !/^(?:struct|class|union)\s/.test(type))
     return target;
   // An unqualified elaborated type can itself declare a class. Look for
@@ -626,11 +658,11 @@ function chaseAlias(alias: SymbolDefinition, at: Use): SymbolDefinition | null {
   const { index } = at;
   let def: Lookup | ForwardTag = alias;
   const chain: DefId[] = [];
-  let cv: CppImplicitObject['cv'] = 'none';
+  let inner: DefId | undefined;
   while (def && !('tag' in def) && isAlias(def)) {
     const cached = index.targets.get(def.nodeId);
     if (cached !== undefined) {
-      cv = index.qualifiers.get(def.nodeId) ?? 'none';
+      inner = def.nodeId;
       def = typeof cached === 'string' ? index.scopes.defs.get(cached) : cached;
       break;
     }
@@ -640,14 +672,33 @@ function chaseAlias(alias: SymbolDefinition, at: Use): SymbolDefinition | null {
   }
   if (!def || (!('tag' in def) && !isClassLike(def.type))) return null;
   const identity = 'tag' in def ? def : def.nodeId;
-  // Qualifiers flow back to the outer alias, never into a shared target.
+  if (chain.length && !cacheAliasChain(index, chain, identity, inner)) return null;
+  return 'tag' in def ? completeTag(def, at) : def;
+}
+
+/** Propagate qualifiers outwards from the resolved suffix, leaving the
+ * shared target untouched. A forward tag is completed separately at each use. */
+function cacheAliasChain(
+  index: AliasIndex,
+  chain: readonly DefId[],
+  identity: DefId | ForwardTag,
+  inner: DefId | undefined,
+): boolean {
+  let cv = inner === undefined ? 'none' : (index.qualifiers.get(inner) ?? 'none');
+  let indirect = inner === undefined ? undefined : index.indirections.get(inner);
   for (let i = chain.length - 1; i >= 0; i--) {
     const id = chain[i];
+    const outer = index.indirections.get(id);
+    // A second pointer needs another dereference. A reference to a
+    // pointer preserves its pointee, as does top-level cv on that pointer.
+    if (indirect && outer === 'pointer') return false;
+    if (!indirect) cv = combineCppCv(cv, index.qualifiers.get(id) ?? 'none');
+    indirect ??= outer;
+    if (indirect) index.indirections.set(id, indirect);
+    if (cv !== 'none' || indirect) index.qualifiers.set(id, cv);
     index.targets.set(id, identity);
-    cv = combineCppCv(cv, index.qualifiers.get(id) ?? 'none');
-    if (cv !== 'none') index.qualifiers.set(id, cv);
   }
-  return 'tag' in def ? completeTag(def, at) : def;
+  return true;
 }
 
 function aliasBaseName(spelling: string, angle: number): string {
@@ -667,6 +718,21 @@ function aliasArgumentTokens(spelling: string, start: number): string {
   return spelling.replaceAll('<<', '  ').replaceAll(/(\b\d[\w']*\s*)<(?!=)/g, '$1 ');
 }
 
+function aliasArgumentCount(spelling: string, angle: number): number | undefined {
+  // Only count top-level arguments. A comparison inside parentheses
+  // cannot open or close a template argument list.
+  let count = 0;
+  let start = angle + 1;
+  const tokens = aliasArgumentTokens(spelling, start);
+  for (const end of parameterDelimiters(tokens, start)) {
+    const last = spelling[end] === '>';
+    if (withoutTypeComments(spelling.slice(start, end)).trim()) count++;
+    else if (count || !last) return;
+    if (last) return end === spelling.length - 1 ? count : undefined;
+    start = end + 1;
+  }
+}
+
 function matchesAliasArguments(
   spelling: string,
   angle: number,
@@ -674,19 +740,11 @@ function matchesAliasArguments(
 ): boolean {
   if (angle < 0) return arity === undefined;
   if (!arity) return false;
-  // Only count top-level arguments. In particular, a shift or comparison
-  // inside parentheses cannot open or close a template argument list.
-  let count = 0;
-  let start = angle + 1;
-  const tokens = aliasArgumentTokens(spelling, start);
-  for (const end of parameterDelimiters(tokens, start)) {
-    const last = spelling[end] === '>';
-    if (withoutTypeComments(spelling.slice(start, end)).trim()) count++;
-    else if (count || !last) return false;
-    if (last) return end === spelling.length - 1 && count >= arity.required && count <= arity.total;
-    start = end + 1;
-  }
-  return false;
+  if (arity.lastValid === spelling) return true;
+  const count = aliasArgumentCount(spelling, angle);
+  if (count === undefined || count < arity.required || count > arity.total) return false;
+  arity.lastValid = spelling;
+  return true;
 }
 
 function resolveAlias(
@@ -718,7 +776,8 @@ function resolveAlias(
   if (!target) return null;
   const sameClass = def.ownerId && def.ownerId === target.ownerId;
   if (!sameClass && !visible(target.filePath, target.declarationRange, call)) return null;
-  return { target, cv: index.qualifiers.get(def.nodeId), file: call.file };
+  const indirection = index.indirections.get(def.nodeId);
+  return { target, cv: index.qualifiers.get(def.nodeId), indirection, file: call.file };
 }
 
 /** BaseAlias::f() inside a non-static member uses *this, an lvalue
@@ -788,8 +847,10 @@ function cppQualifiedAliasOwner(
     ? raw.slice(0, raw.lastIndexOf('::'))
     : receiverName;
   const resolved = resolveAlias(spelling, site.inScope, site.atRange, index);
-  // Only undefined permits fallback to the ordinary receiver lookup.
-  return resolved === null ? null : resolved?.target;
+  // Only class names can qualify a call. A pointer or reference alias
+  // can still name the type of a member-access expression.
+  if (resolved === null || resolved?.indirection) return null;
+  return resolved?.target;
 }
 
 /** Look up a fixed result at the operator declaration, or a substituted
@@ -838,7 +899,13 @@ export function cppAliasReceiverOwner(
     index,
     site,
   );
-  if (resolved?.cv && site) {
+  if (resolved?.indirection) {
+    if (!site || site.callForm !== 'member') return null;
+    const arrow = cppReceiverUsesArrow(resolved.file, site);
+    if (arrow !== (resolved.indirection === 'pointer')) return null;
+    // A dereferenced pointer and a named reference (even T&&) are lvalues.
+    recordCppAliasObject(scopes, site.atRange, { category: 'lvalue', cv: resolved.cv ?? 'none' });
+  } else if (resolved?.cv && site) {
     const object = cppCallObject(resolved.file, site);
     recordCppAliasObject(scopes, site.atRange, {
       ...object,
