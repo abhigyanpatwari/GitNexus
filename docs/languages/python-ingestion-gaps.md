@@ -59,11 +59,38 @@ variable still resolve.
 [Value-reference regressions](../../gitnexus/tools/compiler-conformance/python/product/value-references.ts)
 cover these limits, scope ownership, shadowing and callable arguments.
 
+## Containers and loop variables
+
+A standard container annotation types the container, not its items. With
+`jobs: list[Job]` or `jobs: dict[str, Job]`, `jobs.remove(...)` and `jobs.clear()`
+add no `CALLS` edge to `Job`'s methods (#4803). A generic class from the project
+still names the receiver: `repo.save()` on `Repo[Job]` resolves to `Repo.save`.
+
+A loop variable takes the item type of the container it reads. A loop over a
+mapping gives its keys. `.values()` and the second target of `.items()` give its
+values, and `enumerate()` passes the item type through. The iterable can be a
+variable or parameter, a call to a function, or a variable assigned from a
+function or method result, including an awaited one.
+
+These loops leave the variable untyped, so calls on it add no edge:
+
+- Loops written directly over a member or a method call: `for job in self.jobs`,
+  `for job in queue.pending()`. Assigning the method result to a variable first resolves.
+- Loops over a project class. The return annotation of `__iter__` is not read, so
+  a tree node that yields its own type has no edge from `for child in node`.
+- Loops over a tuple with several item types (`tuple[Job, Queue]`), a container
+  without an annotation (`jobs = [Job()]`), or a wrapper such as `sorted(jobs)`.
+- Comprehension variables.
+
+The [container receiver tests](../../gitnexus/tools/compiler-conformance/python/product/container-receivers.ts)
+cover the container calls and the loops that resolve, and are compared with CPython.
+
 ## Planning candidates
 
 | ID        | Evidence       | Gap or boundary                                                                                    | Next planning step and acceptance                                                                                                                                                                       |
 | --------- | -------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | PYTHON-01 | Coverage audit | No failing cell is recorded; constructor-field receivers and module semantics have separate tests. | Map those suites to the language inventory, then add any missing exact-owner and import-shadowing cases. Require a current reproduction before labeling dynamic or cross-module behavior a product gap. |
+| PYTHON-02 | Source probe   | Loops over a project class ignore `__iter__`, so self-iterating tree nodes have no item type.      | Read the item type from the return annotation of `__iter__`. Require the exact owner when a class yields itself or another class, and no edge without an annotation.                                    |
 
 ## Code and regression entry points
 
