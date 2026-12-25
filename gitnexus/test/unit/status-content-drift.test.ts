@@ -8,7 +8,9 @@
  * comparison decides when it can run, and the repo-wide dirty flag survives
  * only as the fallback for metadata written before `fileHashes` existed.
  */
+import path from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { BRANCHES_DIR, branchSlug } from '../../src/storage/branch-index.js';
 
 const { runnerIdentity } = vi.hoisted(() => ({
   runnerIdentity: {
@@ -67,7 +69,9 @@ vi.mock('../../src/core/analyzer-identity.js', () => ({
   analyzerRunnerIdentitiesEqual: vi.fn((indexed: unknown, current: unknown) => indexed === current),
 }));
 
-vi.mock('../../src/storage/git.js', () => ({
+vi.mock('../../src/storage/git.js', async (importOriginal) => ({
+  sanitizeRepoName: (await importOriginal<typeof import('../../src/storage/git.js')>())
+    .sanitizeRepoName,
   isGitRepo: vi.fn().mockReturnValue(true),
   getCurrentCommit: vi.fn().mockReturnValue('headsha0'),
   getCurrentBranch: vi.fn().mockReturnValue('main'),
@@ -89,7 +93,7 @@ vi.mock('../../src/storage/storage-resolver.js', () => ({
 
 import { statusCommand } from '../../src/cli/status.js';
 import { setCliLanguage } from '../../src/cli/i18n/index.js';
-import { loadMeta } from '../../src/storage/repo-manager.js';
+import { getStoragePaths, loadMeta } from '../../src/storage/repo-manager.js';
 import { getCurrentCommit, isWorkingTreeDirty } from '../../src/storage/git.js';
 import { detectIndexContentDrift } from '../../src/core/index-content-drift.js';
 
@@ -156,13 +160,19 @@ describe('compact status', () => {
 
   it('prefers a pinned branch over a stale workspace index', async () => {
     const { statusCliCommand } = await import('../../src/cli/compact-status.js');
-    vi.mocked(loadMeta).mockResolvedValueOnce({
-      ...repoWithCoverage.meta,
-      branch: 'other',
-      lastCommit: 'older',
-    });
+    const storage = await vi.importActual<typeof import('../../src/storage/repo-manager.js')>(
+      '../../src/storage/repo-manager.js',
+    );
+    vi.mocked(getStoragePaths).mockImplementationOnce(storage.getStoragePaths);
+    const workspace = repoWithCoverage.storagePath;
+    const pinned = path.join(workspace, BRANCHES_DIR, branchSlug('main'));
+    vi.mocked(loadMeta).mockImplementation(async (directory) =>
+      directory === pinned
+        ? repoWithCoverage.meta
+        : { ...repoWithCoverage.meta, branch: 'other', lastCommit: 'older' },
+    );
     await statusCliCommand({ compact: true });
-    expect(loadMeta).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(loadMeta).mock.calls).toEqual([[workspace], [pinned]]);
     expect(JSON.parse(output())).toMatchObject({
       indexedCommit: 'headsha0',
       commitStatus: 'matches-HEAD',
