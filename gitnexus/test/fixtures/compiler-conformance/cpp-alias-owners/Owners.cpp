@@ -126,3 +126,60 @@ struct OutOfLine : private Root {
     int select(const OutOfLine& d);
 };
 int OutOfLine::select(const OutOfLine& d) { return d.Origin::id(); }
+
+constexpr int viaInjectedBase(const Repeated& d) { return d.Root::tag(); }
+constexpr int viaRepeatedType(const Repeated& d) { return d.Repeated::tag(); }
+constexpr int chosenPath(const Repeated& d) { return d.First::id(); }
+constexpr int viaExternalAlias(const PrivateOwner& d) { return d.Origin::tag(); }
+constexpr int viaPublicUsing(const PublicHandle& d) { return d.PublicHandle::id(); }
+static_assert(viaInjectedBase({}) == 7 && viaRepeatedType({}) == 7 && chosenPath({}) == 6);
+static_assert(viaExternalAlias({}) == 7 && viaPublicUsing({}) == 6);
+
+struct Access : private Restricted { public: using Restricted::tag; };
+constexpr int viaExposedStatic(const Access& d) { return d.Access::tag(); }
+static_assert(viaExposedStatic({}) == 8);
+
+class Vault : public Root {
+    using Key = Root;
+    typedef Root Legacy;
+    static constexpr int tag() { return 10; }
+protected:
+    using Token = Root;
+public:
+    using Exposed = Key;
+    constexpr int inside() const { return Key::tag() + Legacy::id(); }
+    static constexpr int own() { using Self = Vault; return Self::tag(); }
+    friend struct Inspector;
+};
+struct VaultAccess : Vault {
+    constexpr int inherited() const { return Token::id(); }
+};
+using Published = Vault::Exposed;
+constexpr int exported() { return Published::tag(); }
+static_assert(Vault{}.inside() == 13 && Vault::own() == 10);
+static_assert(VaultAccess{}.inherited() == 6 && exported() == 7);
+
+struct Unlock : private Vault { using Vault::Token; };
+struct PublicView : Unlock {};
+using Released = PublicView::Token;
+constexpr int released() { return Released::tag(); }
+struct Inspector {
+    static constexpr int inspectKey() { using Key = Vault::Key; return Key::tag(); }
+    static constexpr int inspectTag() { using Name = Vault; return Name::tag(); }
+};
+static_assert(released() == 7 && Inspector::inspectKey() == 7 && Inspector::inspectTag() == 10);
+
+// Match each out-of-line body to its own overload, in both declaration orders.
+struct ReaderPair : Root {
+    constexpr int read() const;
+    constexpr int read();
+    constexpr int read(int);
+    constexpr int read(int) const;
+};
+constexpr int ReaderPair::read() const { return Origin::id(); }
+constexpr int ReaderPair::read() { return Origin::id(); }
+constexpr int ReaderPair::read(int) { return Origin::id(); }
+constexpr int ReaderPair::read(int) const { return Origin::id(); }
+constexpr ReaderPair fixedReader{};
+static_assert(fixedReader.read() == 6 && ReaderPair{}.read() == 6);
+static_assert(fixedReader.read(1) == 6 && ReaderPair{}.read(1) == 6);

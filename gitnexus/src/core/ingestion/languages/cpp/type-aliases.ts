@@ -14,6 +14,7 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import {
   bindsTypeParameter,
   findReceiverTypeBinding,
+  findEnclosingClassDef,
   isClassLike,
 } from '../../scope-resolution/scope/walkers.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
@@ -21,6 +22,7 @@ import { parameterDelimiters, withoutTypeComments } from '../../utils/type-param
 import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
 import {
   combineCppCv,
+  cppAliasAccess,
   cppCallObject,
   cppFieldAccess,
   type CppFieldAccess,
@@ -31,11 +33,19 @@ import {
 } from './implicit-object.js';
 import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
-import { cppInheritedTypeDeclarations, cppTypeNameAt } from './member-lookup.js';
 import {
+  cppCanNameInheritedAlias,
+  cppClassGrantsFriendship,
+  cppInheritedTypeDeclarations,
+  cppTypeNameAt,
+} from './member-lookup.js';
+import {
+  CPP_UNNAMED_NAMESPACE as ANONYMOUS,
   cppClassScopeId,
   cppDirectiveScope,
   cppNamespaceAliasesAt,
+  cppNamespaceDirectives,
+  type CppNamespaceDirective,
   cppNamespaceName,
 } from './using-bindings.js';
 
@@ -86,6 +96,7 @@ interface AliasIndex {
   readonly indirections: Map<DefId, Indirection>;
   readonly templateArities: Map<DefId, AliasArity>;
   readonly namespaces: Map<string, Candidates<NamespaceOpening>>;
+  readonly directives: Map<string, Candidates<CppNamespaceDirective>>;
   readonly anonymousParents: Set<string>;
   readonly members: Map<string, Candidates<ScopeId>>;
   readonly targets: Map<DefId, DefId | ForwardTag | null>;
@@ -155,6 +166,7 @@ function createAliasIndex(scopes: ScopeResolutionIndexes): AliasIndex {
     corrected: new Map(),
     paths: new Map(),
     namespaces: new Map(),
+    directives: new Map(),
     anonymousParents: new Set(),
     forwards: new Map(),
     templateArities: new Map(),
@@ -185,10 +197,6 @@ function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
     }
   }
 }
-
-// Unnamed namespace reopenings share a path. The normal include and
-// source-order checks restrict declarations to the translation unit.
-const ANONYMOUS = '<unnamed>';
 
 /** A nested-namespace specifier opens each component, including through
  * enclosing inline namespaces. All spellings point to the same path. */
@@ -263,6 +271,18 @@ function indexNamespace(scope: Scope, index: AliasIndex): void {
   }
 }
 
+function indexNamespaceDirectives(index: AliasIndex) {
+  for (const directive of cppNamespaceDirectives(index.scopes)) {
+    // Namespace reopenings share a path. A block directive stays lexical.
+    let owner: ScopeId | null = directive.owner;
+    while (owner) {
+      addScope(index.directives, index.paths.get(owner) ?? owner, directive);
+      if (!isCppInlineNamespaceScope(owner)) break;
+      owner = index.scopes.scopeTree.getScope(owner)?.parent ?? null;
+    }
+  }
+}
+
 /** Store identities rather than parsed files, which may be released before dispatch. */
 export function populateCppTypeAliasScopes(
   parsedFiles: readonly ParsedFile[],
@@ -291,6 +311,7 @@ export function populateCppTypeAliasScopes(
       }
     }
   }
+  indexNamespaceDirectives(index);
   byPass.set(scopes, index);
 }
 
@@ -430,7 +451,12 @@ function merge(left: Lookup, right: Lookup, use: Use): Lookup {
 
 interface NamespaceSearch {
   // Allocate only for directives that contribute at an outer namespace.
-  outer?: Map<string, Lookup>;
+  outer?: Map<string, Qualifier>;
+}
+
+function deferQualifier(search: NamespaceSearch, path: string, value: Qualifier, use: Use) {
+  search.outer ??= new Map();
+  search.outer.set(path, mergeQualifiers(search.outer.get(path), value, use));
 }
 
 function deferDirective(ref: BindingRef, use: Use, search?: NamespaceSearch): boolean {
@@ -440,8 +466,7 @@ function deferDirective(ref: BindingRef, use: Use, search?: NamespaceSearch): bo
   const anchor = use.index.paths.get(scope.id);
   if (anchor === undefined) return false;
   const path = scope.suffix ? key(anchor, scope.suffix) : anchor;
-  search.outer ??= new Map();
-  search.outer.set(path, merge(search.outer.get(path), ref.def, use));
+  deferQualifier(search, path, ref.def, use);
   return true;
 }
 
@@ -527,6 +552,20 @@ function mergeQualifiers(left: Qualifier, right: Qualifier, use: Use): Qualifier
   return merge(left, right, use);
 }
 
+function nominatedNamespace(path: string, name: string, use: Use, search?: NamespaceSearch) {
+  const bucket = use.index.directives.get(path);
+  if (!bucket) return;
+  let match: Qualifier;
+  for (const directive of candidates(bucket, use)) {
+    if (!visible(directive.file, directive.at, use)) continue;
+    const child = namespaceOpening(key(directive.target, name), use);
+    if (child === undefined) continue;
+    if (search && directive.common !== path) deferQualifier(search, directive.common, child, use);
+    else match = mergeQualifiers(match, child, use);
+  }
+  return match;
+}
+
 function namespaceBindings(
   declarations: Candidates<ScopeId> | undefined,
   name: string,
@@ -577,15 +616,23 @@ function inNamespace(
   // Each enclosing namespace implicitly imports its unnamed namespace.
   // In unqualified lookup both declarations can contribute to ambiguity.
   if (direct !== undefined && !search) return direct;
-  const introduced = merge(imported, search?.outer?.get(path), use);
-  const found = mergeQualifiers(direct, introduced, use);
+  const nested = nominatedNamespace(path, name, use, search);
+  const introduced = mergeQualifiers(imported, search?.outer?.get(path), use);
+  const local = mergeQualifiers(direct, nested, use);
+  const found = mergeQualifiers(local, introduced, use);
   if (!index.anonymousParents.has(path)) return found;
   return mergeQualifiers(found, inNamespace(key(path, ANONYMOUS), name, use), use);
 }
 
-function classMember(scope: Scope, name: string, use: Use, complete: boolean): Lookup | ForwardTag {
+function classMember(
+  scope: Scope,
+  name: string,
+  use: Use,
+  complete: boolean,
+  from: Scope,
+): Lookup | ForwardTag {
   const own = lookupAt(scope, name, use, complete);
-  if (own !== undefined) return own;
+  if (own !== undefined) return accessibleQualifier(own, from, use);
   const owner = scope.ownedDefs.find((def) => isClassLike(def.type));
   if (!owner) return;
   const { scopes } = use.index;
@@ -598,17 +645,30 @@ function classMember(scope: Scope, name: string, use: Use, complete: boolean): L
   });
   if (!inherited) return null;
   let match: Lookup;
-  for (const def of inherited) {
-    match = merge(match, def, use);
-    if (match === null) return null;
+  let accessible = false;
+  for (const { ownerDefId, definitions } of inherited) {
+    for (const def of definitions) {
+      match = merge(match, def, use);
+      if (match === null) return null;
+      if (accessible || !isAlias(def)) {
+        accessible = true;
+        continue;
+      }
+      const caller = cppAccessCaller(from.id, scopes, ownerDefId as DefId);
+      accessible = cppCanNameInheritedAlias(owner.nodeId, ownerDefId, name, def, caller);
+    }
   }
-  return match;
+  return accessible || !match ? match : null;
 }
 
 /** One C++17 namespace A::B scope also encloses A. Search every
  * semantic parent, including those without a distinct AST node. */
-function enclosingNamespace(path: string, name: string, use: Use): Qualifier {
-  const search: NamespaceSearch = {};
+function enclosingNamespace(
+  path: string,
+  name: string,
+  use: Use,
+  search: NamespaceSearch,
+): Qualifier {
   for (;;) {
     const match = inNamespace(path, name, use, search);
     if (match !== undefined || !path) return match;
@@ -624,7 +684,7 @@ function detachedMember(
   use: Use,
 ): Qualifier {
   const owner = detachedClass(scope, parent, use);
-  if (owner) return qualified(owner, name, use);
+  if (owner) return qualified(owner, name, use, scope);
 }
 
 function detachedClass(scope: Scope, parent: Scope | undefined, use: Use) {
@@ -634,11 +694,17 @@ function detachedClass(scope: Scope, parent: Scope | undefined, use: Use) {
   return lookupType(method.slice(0, method.lastIndexOf('.')), parent, use);
 }
 
-function lexicalQualifier(scope: Scope, name: string, use: Use, inBody: boolean): Qualifier {
+function lexicalQualifier(
+  scope: Scope,
+  name: string,
+  use: Use,
+  inBody: boolean,
+  from: Scope,
+): Qualifier {
   const alias = cppNamespaceAliasesAt(use.index.scopes, scope.id)?.get(name);
   if (alias && before(alias.availableFrom, use.point)) return alias.target;
   return scope.kind === 'Class'
-    ? classMember(scope, name, use, inBody)
+    ? classMember(scope, name, use, inBody, from)
     : lookupAt(scope, name, use);
 }
 
@@ -646,13 +712,16 @@ function unqualified(name: string, from: Scope, use: Use): Qualifier {
   const { index } = use;
   const { scopes } = index;
   if (bindsTypeParameter(from.id, name, scopes)) return null;
+  const search: NamespaceSearch = {};
   let scope: Scope | undefined = from;
   let inBody = false;
   while (scope) {
     const path = index.paths.get(scope.id);
-    if (path !== undefined) return enclosingNamespace(path, name, use);
-    const match = lexicalQualifier(scope, name, use, inBody);
+    if (path !== undefined) return enclosingNamespace(path, name, use, search);
+    const match = lexicalQualifier(scope, name, use, inBody, from);
     if (match !== undefined) return match;
+    // Block directives contribute only at the common enclosing namespace.
+    if (index.directives.size) nominatedNamespace(scope.id, name, use, search);
     const next: ScopeId | null = scope.lookupPolicy?.parentScope ?? scope.parent;
     const parent: Scope | undefined = next === null ? undefined : scopes.scopeTree.getScope(next);
     if (scope.kind === 'Function') {
@@ -670,15 +739,34 @@ function qualified(
   owner: SymbolDefinition | ForwardTag | string,
   name: string,
   use: Use,
+  from: Scope,
 ): Qualifier {
   if (typeof owner === 'string') return inNamespace(owner, name, use);
   if ('tag' in owner) return null;
   const type = isAlias(owner) ? chaseAlias(owner, use) : owner;
   if (!type || use.index.indirections.has(owner.nodeId)) return null;
   const { scopes } = use.index;
-  const id = cppClassScopeId(scopes, type.nodeId);
-  const scope = id === undefined ? undefined : scopes.scopeTree.getScope(id);
-  return scope && classMember(scope, name, use, false);
+  const scope = classScope(type.nodeId, scopes);
+  return scope && classMember(scope, name, use, false, from);
+}
+
+/** Check each written name in its lexical context. A public alias can
+ * expose a type whose private spelling was used inside its class. */
+function accessibleQualifier(
+  value: Lookup | ForwardTag,
+  from: Scope,
+  use: Use,
+): Lookup | ForwardTag {
+  if (!value || 'tag' in value || !value.ownerId || !isAlias(value)) return value;
+  const access = cppAliasAccess(value);
+  const owner = value.ownerId;
+  if (!access) return value;
+  const { scopes } = use.index;
+  const caller = cppAccessCaller(from.id, scopes, owner);
+  if (caller === owner) return value;
+  return access === 'protected' && caller && scopes.methodDispatch.mroFor(caller).includes(owner)
+    ? value
+    : null;
 }
 
 /** Bind the first component before looking inside it. A nearer qualifier
@@ -693,10 +781,10 @@ function lookupType(
   const parts = (absolute ? spelling.slice(2) : spelling).split(/::|\./);
   let def = absolute
     ? inNamespace('', parts[0], use)
-    : receiver && qualified(receiver, parts[0], use);
+    : receiver && qualified(receiver, parts[0], use, from);
   if (!absolute && def === undefined) def = unqualified(parts[0], from, use);
   for (let i = 1; def && i < parts.length; i++) {
-    def = qualified(def, parts[i], use);
+    def = qualified(def, parts[i], use, from);
   }
   return typeof def === 'string' ? undefined : def;
 }
@@ -902,10 +990,16 @@ function resolveAlias(
   const sameClass = def.ownerId && def.ownerId === target.ownerId;
   if (!sameClass && !visible(target.filePath, target.declarationRange, call)) return null;
   const indirection = index.indirections.get(def.nodeId);
-  return { target, cv: index.qualifiers.get(def.nodeId), indirection, file: call.file };
+  return {
+    target,
+    cv: index.qualifiers.get(def.nodeId),
+    indirection,
+    file: call.file,
+    definition: def,
+  };
 }
 
-function enclosingFunction(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+function enclosingFunction(site: Pick<ReferenceSite, 'inScope'>, scopes: ScopeResolutionIndexes) {
   let scope = scopes.scopeTree.getScope(site.inScope);
   while (scope && scope.kind !== 'Function') {
     if (scope.parent === null || scope.kind === 'Namespace' || scope.kind === 'Module') return;
@@ -916,7 +1010,7 @@ function enclosingFunction(site: ReferenceSite, scopes: ScopeResolutionIndexes) 
 
 /** An out-of-line definition has a qualified method name rather than a
  * lexical class scope. Resolve the owner in its declaration context. */
-export function cppDetachedCallerId(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+function cppDetachedCallerId(site: Pick<ReferenceSite, 'inScope'>, scopes: ScopeResolutionIndexes) {
   const index = byPass.get(scopes);
   const scope = enclosingFunction(site, scopes);
   if (!index || !scope?.parent) return;
@@ -928,6 +1022,72 @@ export function cppDetachedCallerId(site: ReferenceSite, scopes: ScopeResolution
   if (owner && !('tag' in owner) && isClassLike(owner.type)) return owner.nodeId;
 }
 
+function classScope(id: DefId, scopes: ScopeResolutionIndexes) {
+  const key = cppClassScopeId(scopes, id);
+  return key === undefined ? undefined : scopes.scopeTree.getScope(key);
+}
+
+function sameParameters(left: SymbolDefinition, right: SymbolDefinition): boolean {
+  const a = left.parameterTypes;
+  const b = right.parameterTypes;
+  return !!a && a.length === b?.length && a.every((item, i) => item === b[i]);
+}
+
+/** A friend function belongs to the enclosing namespace. Its prototype
+ * is captured as a Function in the granting class, unlike a Method. */
+function grantsFriendAccess(declaring: DefId, inScope: ScopeId, scopes: ScopeResolutionIndexes) {
+  const host = classScope(declaring, scopes);
+  const fn = enclosingFunction({ inScope }, scopes)?.ownedDefs.find((d) => d.type === 'Function');
+  if (!host || !fn?.qualifiedName) return false;
+  const name = fn.qualifiedName.split('.').at(-1);
+  if (!name) return false;
+  return host.bindings.get(name)?.some(({ def }) => {
+    if (def.type !== 'Function' || def.ownerId !== declaring || !sameParameters(def, fn))
+      return false;
+    const ns = def.qualifiedName?.split('.').slice(0, -2).join('.') ?? '';
+    return fn.qualifiedName === key(ns, name) && fn.namespacePrefix === def.namespacePrefix;
+  });
+}
+
+export function cppAccessCaller(
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  declaring: DefId,
+) {
+  const lexical = findEnclosingClassDef(inScope, scopes);
+  const caller = lexical?.nodeId ?? cppDetachedCallerId({ inScope }, scopes);
+  if (!caller) return grantsFriendAccess(declaring, inScope, scopes) ? declaring : undefined;
+  if (caller === declaring || cppClassGrantsFriendship(declaring, caller)) return declaring;
+  // A nested class shares the enclosing class's access rights.
+  if (!lexical?.ownerId) return caller;
+  let parent: DefId | undefined = lexical.ownerId;
+  const seen = new Set<DefId>();
+  while (parent && !seen.has(parent)) {
+    if (parent === declaring || cppClassGrantsFriendship(declaring, parent)) return declaring;
+    seen.add(parent);
+    const owner = classScope(parent, scopes)?.ownedDefs.find((d) => d.nodeId === parent);
+    parent = owner?.ownerId;
+  }
+  return caller;
+}
+
+/** Out-of-line definitions omit static. Use the matching class declaration
+ * to decide whether an unqualified body has an implicit object. */
+function detachedObject(method: SymbolDefinition, owner: DefId, scopes: ScopeResolutionIndexes) {
+  const name = method.qualifiedName?.split('.').at(-1);
+  if (!name) return;
+  const declarations = classScope(owner, scopes)
+    ?.bindings.get(name)
+    ?.filter(({ def }) => {
+      if (def.type !== 'Method' || !sameParameters(def, method)) return false;
+      // A cv- or ref-qualified body already carries its own object. For a
+      // plain definition, exclude qualified siblings before checking uniqueness.
+      const object = cppMethodObject(def);
+      return !object || (object.cv === 'none' && !object.category);
+    });
+  if (declarations?.length === 1) return cppMethodObject(declarations[0].def);
+}
+
 /** BaseAlias::f() inside a non-static member uses *this, an lvalue
  * with the enclosing method's qualifiers, even in an && member. */
 function implicitObject(
@@ -937,10 +1097,12 @@ function implicitObject(
 ): CppImplicitObject | undefined {
   const scope = enclosingFunction(site, scopes);
   const method = scope?.ownedDefs.find((def) => def.type === 'Method');
-  if (!method?.ownerId) return;
-  if (method.ownerId !== owner && !scopes.methodDispatch.mroFor(method.ownerId).includes(owner))
+  if (!method) return;
+  const caller = method.ownerId ?? cppDetachedCallerId(site, scopes);
+  if (!caller || (caller !== owner && !scopes.methodDispatch.mroFor(caller).includes(owner)))
     return;
-  const object = cppMethodObject(method);
+  const object =
+    cppMethodObject(method) ?? (!method.ownerId && detachedObject(method, caller, scopes));
   if (object && !object.isStatic) return { cv: object.cv, category: 'lvalue' };
 }
 
@@ -984,7 +1146,7 @@ export function cppQualifiedMemberOwner(
   owner: SymbolDefinition,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
-): SymbolDefinition | undefined {
+) {
   const index = byPass.get(scopes);
   if (!site.rawQualifiedName || !index) return;
   const name = normalizeSeparators(site.rawQualifiedName);
@@ -992,12 +1154,29 @@ export function cppQualifiedMemberOwner(
   const path = name.slice(0, name.lastIndexOf('::'));
   const alias = resolveAlias(path, site.inScope, site.atRange, index, site, owner);
   if (!alias || alias.indirection) return;
-  const target = alias.target;
+  const { target } = alias;
   if (
-    owner.nodeId === target.nodeId ||
-    scopes.methodDispatch.mroFor(owner.nodeId).includes(target.nodeId)
+    owner.nodeId !== target.nodeId &&
+    !scopes.methodDispatch.mroFor(owner.nodeId).includes(target.nodeId)
   )
-    return target;
+    return;
+  // In d.Base::Key::f access to the first name is checked even if
+  // Key is public. ::Base and unrelated external names bypass injection.
+  const separator = path.indexOf('::');
+  if (separator === 0) return { target };
+  const first =
+    separator < 0
+      ? alias
+      : resolveAlias(path.slice(0, separator), site.inScope, site.atRange, index, site, owner);
+  if (!first || isAlias(first.definition)) return { target };
+  const nameOwner = first.target.nodeId;
+  if (
+    nameOwner &&
+    nameOwner !== owner.nodeId &&
+    !scopes.methodDispatch.mroFor(owner.nodeId).includes(nameOwner)
+  )
+    return { target };
+  return { target, nameOwner };
 }
 
 /** Only scope-qualified calls can use the receiver spelling as a type.

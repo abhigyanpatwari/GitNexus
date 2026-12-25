@@ -20,10 +20,12 @@ import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
 import { cppInlineNamespaceNames } from './adl.js';
+import { extractCppVisibility } from './member-visibility.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
 import { preferCppConstraint } from './constraint-order.js';
 import {
   clearCppImplicitObjects,
+  cppAliasAccess,
   cppCallObject,
   cppImplicitObjectFacts,
   cppMethodObject,
@@ -50,9 +52,23 @@ interface CapturedMemberUsing {
   readonly baseName: string;
   readonly baseQualifiedName?: string;
   readonly memberName: string;
+  readonly visibility?: 'private' | 'protected';
+}
+
+interface ResolvedMemberUsing {
+  readonly baseDefId: string;
+  readonly memberName: string;
+  readonly visibility?: 'private' | 'protected';
+}
+
+interface CapturedClassFriend {
+  readonly childName: string;
+  readonly childQualifiedName: string;
+  readonly target: string;
 }
 
 export interface CppMemberLookupSideChannel {
+  readonly classFriends?: readonly CapturedClassFriend[];
   readonly baseEdges: readonly CapturedBaseEdge[];
   readonly memberUsings: readonly CapturedMemberUsing[];
   /** Names absent from the ordinary scope declarations. The start of the
@@ -70,6 +86,11 @@ interface CapturedTypeName {
 }
 
 const capturedByFile = new Map<string, CppMemberLookupSideChannel>();
+const classFriendPairs = new Set<string>();
+
+export function cppClassGrantsFriendship(declaring: string, caller: string) {
+  return classFriendPairs.size > 0 && classFriendPairs.has(`${declaring}\0${caller}`);
+}
 const typeNamesByPosition = new WeakMap<
   CppMemberLookupSideChannel,
   Map<string, CapturedTypeName>
@@ -91,10 +112,7 @@ export function cppTypeNameAt(file: string, at: Pick<CapturedTypeName, 'startLin
 let directParentsByDefId = new Map<string, readonly string[]>();
 let virtualEdges = new Set<string>();
 let ancestorsByDefId = new Map<string, ReadonlySet<string>>();
-let memberUsingsByDefId = new Map<
-  string,
-  readonly { readonly baseDefId: string; readonly memberName: string }[]
->();
+let memberUsingsByDefId = new Map<string, readonly ResolvedMemberUsing[]>();
 let inheritedLookupCache = new Map<string, CachedInheritedLookup>();
 const possibleBaseNames = new Map<string, Set<string>>();
 const conversionClassIds = new Map<string, string>();
@@ -105,7 +123,12 @@ interface ConversionParent {
   readonly isProtected?: true;
 }
 const conversionParents = new Map<string, ConversionParent[]>();
-type BaseAccess = 'accessible' | 'inaccessible' | 'ambiguous';
+interface BaseAccess {
+  readonly accessible: boolean;
+  readonly unique: boolean;
+}
+const SAME_CLASS: BaseAccess = { accessible: true, unique: true };
+const UNKNOWN_BASE: BaseAccess = { accessible: false, unique: false };
 const accessibleBaseCache = new Map<string, BaseAccess>();
 
 const inheritedConstructorOwners = new Set<string>();
@@ -139,7 +162,8 @@ export function cppMayDeriveFrom(derived: string, base: string): boolean {
 }
 
 function canTraverseBase(child: string, base: ConversionParent, caller?: string): boolean {
-  if (base.isPublic || caller === child) return true;
+  if (base.isPublic || caller === child || (caller && cppClassGrantsFriendship(child, caller)))
+    return true;
   return base.isProtected === true && caller !== undefined && isAncestor(child, caller);
 }
 
@@ -157,7 +181,7 @@ function inspectBasePaths(derived: string, target: string, caller?: string): Bas
   let accessible = false;
   let visits = 0;
   for (let current = pending.pop(); current; current = pending.pop()) {
-    if (++visits > MAX_INHERITANCE_VISITS) return 'ambiguous';
+    if (++visits > MAX_INHERITANCE_VISITS) return UNKNOWN_BASE;
     if (current.id === target) {
       subobjects.add(current.subobject);
       accessible ||= current.accessible;
@@ -165,7 +189,7 @@ function inspectBasePaths(derived: string, target: string, caller?: string): Bas
     }
     for (const parent of conversionParents.get(current.id) ?? []) {
       // An unresolved sibling could introduce another target subobject.
-      if (!parent.id) return 'ambiguous';
+      if (!parent.id) return UNKNOWN_BASE;
       pending.push({
         id: parent.id,
         subobject: baseSubobject(current.subobject, parent.id, parent.isVirtual),
@@ -173,12 +197,11 @@ function inspectBasePaths(derived: string, target: string, caller?: string): Bas
       });
     }
   }
-  if (subobjects.size !== 1) return 'ambiguous';
-  return accessible ? 'accessible' : 'inaccessible';
+  return { accessible, unique: subobjects.size === 1 };
 }
 
 function baseAccess(source: string, target: string, caller?: string): BaseAccess {
-  if (source === target) return 'accessible';
+  if (source === target) return SAME_CLASS;
   const key = `${source}\0${target}\0${caller ?? ''}`;
   let access = accessibleBaseCache.get(key);
   if (access === undefined) {
@@ -189,25 +212,60 @@ function baseAccess(source: string, target: string, caller?: string): BaseAccess
 }
 
 export function cppHasPublicBase(source: string, target: string): boolean {
-  return baseAccess(source, target) === 'accessible';
+  const path = baseAccess(source, target);
+  return path.accessible && path.unique;
 }
 
-/** A static method can have access metadata without an implicit object.
- * Only instance calls require a unique, accessible base subobject. */
+type CppMemberSelection = ReceiverMemberResolution & {
+  /** The class at which lookup stopped, including a using-declaration. */
+  readonly foundIn?: string;
+  readonly usingAccess?: 'private' | 'protected' | 'public';
+};
+
+/** Static calls need access to the name, but no object conversion. An
+ * external alias can name a base even when its injected name is private. */
 export function cppCanAccessQualifiedMember(
   receiver: string,
   qualifier: string,
-  selected: SymbolDefinition,
+  nameOwner: string | undefined,
+  member: Extract<CppMemberSelection, { kind: 'resolved' }>,
   caller: string | undefined,
 ): boolean {
-  const method = cppMethodObject(selected);
-  if (!method) return true;
-  const declaring = selected.ownerId ?? qualifier;
-  if (method.restrictedAccess && caller !== declaring) {
-    if (!method.isProtected || !caller || !isAncestor(declaring, caller)) return false;
-    if (!method.isStatic && caller !== receiver && !isAncestor(caller, receiver)) return false;
+  const method = cppMethodObject(member.definition);
+  const instance = method !== undefined && !method.isStatic;
+  const declaring = member.foundIn ?? qualifier;
+  if (nameOwner && !baseAccess(receiver, nameOwner, caller).accessible) return false;
+  if (instance) {
+    const object = baseAccess(receiver, qualifier, caller);
+    if (!object.accessible || !object.unique) return false;
   }
-  return method.isStatic || baseAccess(receiver, qualifier, caller) === 'accessible';
+  const path = baseAccess(qualifier, declaring, caller);
+  if (!path.accessible || (instance && !path.unique)) return false;
+
+  const restricted = method?.isProtected ? 'protected' : 'private';
+  const visibility = member.usingAccess ?? (method?.restrictedAccess ? restricted : 'public');
+  if (visibility === 'public' || caller === declaring) return true;
+  if (visibility !== 'protected' || !caller || !isAncestor(declaring, caller)) return false;
+  return !instance || caller === receiver || isAncestor(caller, receiver);
+}
+
+/** A nested type has no object conversion. Its declaration can be
+ * introduced by a using-declaration with a different access level. */
+export function cppCanNameInheritedAlias(
+  through: string,
+  foundIn: string,
+  name: string,
+  alias: SymbolDefinition,
+  caller?: string,
+): boolean {
+  if (!baseAccess(through, foundIn, caller).accessible) return false;
+  if (caller === foundIn) return true;
+  // A using-declaration controls access even when it was inherited in turn.
+  const access =
+    foundIn === alias.ownerId
+      ? cppAliasAccess(alias)
+      : memberUsingsByDefId.get(foundIn)?.find((entry) => entry.memberName === name)?.visibility;
+  return !access || (access === 'protected' && !!caller && isAncestor(foundIn, caller));
 }
 
 export function cppBaseConversionRank(derived: string, base: string): number {
@@ -233,6 +291,7 @@ type CachedInheritedLookup =
 export function clearCppMemberLookupState(): void {
   clearCppImplicitObjects();
   capturedByFile.clear();
+  classFriendPairs.clear();
   directParentsByDefId = new Map();
   virtualEdges = new Set();
   ancestorsByDefId = new Map();
@@ -306,7 +365,45 @@ function isForwardDeclaration(node: SyntaxNode): boolean {
   }
 }
 
+/** A class friend names a type in a namespace, not a new nested class.
+ * Keep a written global qualifier and ignore function and template friends. */
+function classFriendTarget(node: SyntaxNode): string | undefined {
+  const target = node.namedChild(0);
+  if (target?.type !== 'type_identifier' && target?.type !== 'qualified_identifier') return;
+  const spelling = target.text.replaceAll(/\s/g, '');
+  if (!/^(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$/.test(spelling)) return;
+  if (spelling.startsWith('::')) return spelling.slice(2);
+  const parts = [spelling];
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (parent.type !== 'namespace_definition') continue;
+    const name = parent.childForFieldName('name');
+    if (!name) return;
+    parts.unshift(name.text.replaceAll(/\s/g, ''));
+  }
+  return parts.join('::');
+}
+
+function captureMemberDeclarations(
+  body: SyntaxNode,
+  childName: string,
+  childQualifiedName: string,
+  usings: CapturedMemberUsing[],
+  friends: CapturedClassFriend[],
+): void {
+  for (let i = 0; i < body.namedChildCount; i++) {
+    const child = body.namedChild(i);
+    if (child?.type === 'using_declaration') {
+      const parsed = parseMemberUsing(child, childName, childQualifiedName);
+      if (parsed) usings.push(parsed);
+    } else if (child?.type === 'friend_declaration') {
+      const target = classFriendTarget(child);
+      if (target) friends.push({ childName, childQualifiedName, target });
+    }
+  }
+}
+
 export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string): void {
+  const classFriends: CapturedClassFriend[] = [];
   const baseEdges: CapturedBaseEdge[] = [];
   const memberUsings: CapturedMemberUsing[] = [];
   const typeNames: CapturedTypeName[] = [];
@@ -318,48 +415,43 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
     const { row, column } = node.startPosition;
     typeNames.push({ startLine: row + 1, startCol: column, name, ...facts });
   };
-  const stack: SyntaxNode[] = [root];
 
+  function captureClass(node: SyntaxNode) {
+    const childName = classNameOf(node);
+    if (!childName) return;
+    const qualified = classQualifiedNameOf(node);
+    const bases = directChildOfType(node, 'base_class_clause');
+    if (bases) captureBaseEdges(bases, childName, qualified, baseEdges);
+    const body = directChildOfType(node, 'field_declaration_list');
+    if (body) captureMemberDeclarations(body, childName, qualified, memberUsings, classFriends);
+    else if (isForwardDeclaration(node)) record(node, childName);
+  }
+
+  function captureTypeName(node: SyntaxNode) {
+    const name = node.childForFieldName('name');
+    if (!name) return;
+    if (name.type === 'nested_namespace_specifier') {
+      const parts = name.descendantsOfType('namespace_identifier');
+      record(node, parts.map((part) => part.text).join('.'));
+    } else if (node.type === 'alias_declaration' && node.parent?.type === 'template_declaration') {
+      const arity = fixedAliasArity(node, node.parent);
+      if (arity) record(node, name.text, arity);
+    }
+  }
+
+  const stack: SyntaxNode[] = [root];
   while (stack.length > 0) {
     const node = stack.pop()!;
-    if (
-      node.type === 'class_specifier' ||
-      node.type === 'struct_specifier' ||
-      node.type === 'union_specifier'
-    ) {
-      const childName = classNameOf(node);
-      const childQualifiedName = classQualifiedNameOf(node);
-      if (childName !== '') {
-        const baseClause = directChildOfType(node, 'base_class_clause');
-        if (baseClause !== null) {
-          captureBaseEdges(baseClause, childName, childQualifiedName, baseEdges);
-        }
-        const body = directChildOfType(node, 'field_declaration_list');
-        if (body === null && isForwardDeclaration(node)) record(node, childName);
-        if (body !== null) {
-          for (let i = 0; i < body.namedChildCount; i++) {
-            const child = body.namedChild(i);
-            if (child?.type !== 'using_declaration') continue;
-            const parsed = parseMemberUsing(child, childName, childQualifiedName);
-            if (parsed !== undefined) memberUsings.push(parsed);
-          }
-        }
-      }
-    } else if (node.type === 'namespace_definition') {
-      const name = node.childForFieldName('name');
-      if (name?.type === 'nested_namespace_specifier') {
-        record(
-          node,
-          name
-            .descendantsOfType('namespace_identifier')
-            .map((part) => part.text)
-            .join('.'),
-        );
-      }
-    } else if (node.type === 'alias_declaration' && node.parent?.type === 'template_declaration') {
-      const name = node.childForFieldName('name');
-      const arity = fixedAliasArity(node, node.parent);
-      if (name && arity) record(node, name.text, arity);
+    switch (node.type) {
+      case 'class_specifier':
+      case 'struct_specifier':
+      case 'union_specifier':
+        captureClass(node);
+        break;
+      case 'namespace_definition':
+      case 'alias_declaration':
+        captureTypeName(node);
+        break;
     }
     for (let i = 0; i < node.childCount; i++) {
       const child = node.child(i);
@@ -367,12 +459,13 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
     }
   }
 
-  if (baseEdges.length === 0 && memberUsings.length === 0 && typeNames.length === 0) {
+  if (baseEdges.length + memberUsings.length + classFriends.length + typeNames.length === 0) {
     capturedByFile.delete(filePath);
   } else {
     capturedByFile.set(filePath, {
       baseEdges,
       memberUsings,
+      ...(classFriends.length && { classFriends }),
       ...(typeNames.length && { typeNames }),
     });
   }
@@ -419,7 +512,23 @@ export function applyCppMemberLookupSideChannel(
     );
   const validUsings =
     Array.isArray(usings) &&
-    usings.every((item) => hasBaseNames(item) && typeof item.memberName === 'string');
+    usings.every(
+      (item) =>
+        hasBaseNames(item) &&
+        typeof item.memberName === 'string' &&
+        (item.visibility === undefined ||
+          item.visibility === 'private' ||
+          item.visibility === 'protected'),
+    );
+  const friends = data?.classFriends ?? [];
+  const validFriends =
+    Array.isArray(friends) &&
+    friends.every(
+      (item) =>
+        typeof item?.childName === 'string' &&
+        typeof item.childQualifiedName === 'string' &&
+        typeof item.target === 'string',
+    );
   const names = data?.typeNames ?? [];
   const validNames =
     Array.isArray(names) &&
@@ -436,7 +545,8 @@ export function applyCppMemberLookupSideChannel(
     !validEdges ||
     !validUsings ||
     !validNames ||
-    (edges.length === 0 && usings.length === 0 && names.length === 0)
+    !validFriends ||
+    edges.length + usings.length + friends.length + names.length === 0
   ) {
     capturedByFile.delete(filePath);
     return;
@@ -444,6 +554,7 @@ export function applyCppMemberLookupSideChannel(
   capturedByFile.set(filePath, {
     baseEdges: edges.slice(),
     memberUsings: usings.slice(),
+    ...(friends.length && { classFriends: friends.slice() }),
     ...(names.length && { typeNames: names.slice() }),
   });
 }
@@ -481,13 +592,61 @@ function anchorQualifiedMember(
   }
 }
 
+// A detached body may have its own graph node or share an arity key with
+// another overload. Use the in-class declaration only for an exact local match.
+function detachedMethodKey(def: SymbolDefinition): string {
+  const receiver = cppMethodObject(def);
+  return JSON.stringify([
+    definitionQualifiedName(def),
+    def.parameterTypes,
+    parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses, true),
+    def.templateConstraints,
+    receiver?.cv ?? 'none',
+    receiver?.category,
+  ]);
+}
+
+function methodDeclarationIndex(parsed: ParsedFile) {
+  const declarations = new Map<string, SymbolDefinition | null>();
+  for (const def of parsed.localDefs) {
+    if (!def.ownerId || def.type !== 'Method' || !def.parameterTypes) continue;
+    const key = detachedMethodKey(def);
+    const prior = declarations.get(key);
+    if (prior === undefined) declarations.set(key, def);
+    else if (prior?.nodeId !== def.nodeId) declarations.set(key, null);
+  }
+  return declarations;
+}
+
+function anchorCppMethodDefinitions(
+  parsed: ParsedFile,
+  graph: KnowledgeGraph,
+  lookup: GraphNodeLookup,
+) {
+  let declarations: ReturnType<typeof methodDeclarationIndex> | undefined;
+  for (const def of parsed.localDefs) {
+    anchorQualifiedMember(def, graph, lookup);
+    if (
+      def.type !== 'Method' ||
+      def.ownerId ||
+      def.graphPosition ||
+      !def.parameterTypes ||
+      !def.qualifiedName?.includes('.')
+    )
+      continue;
+    declarations ??= methodDeclarationIndex(parsed);
+    const at = declarations.get(detachedMethodKey(def))?.declarationRange;
+    if (at) def.graphPosition = { startLine: at.startLine, startCol: at.startCol };
+  }
+}
+
 export function buildCppMemberLookupMro(
   graph: KnowledgeGraph,
   parsedFiles: readonly ParsedFile[],
   nodeLookup: GraphNodeLookup,
 ): Map<string, string[]> {
   for (const parsed of parsedFiles) {
-    for (const def of parsed.localDefs) anchorQualifiedMember(def, graph, nodeLookup);
+    anchorCppMethodDefinitions(parsed, graph, nodeLookup);
   }
   populateResolvedHierarchy(graph, parsedFiles, nodeLookup);
   return buildMro(graph, parsedFiles, nodeLookup, defaultLinearize);
@@ -499,7 +658,7 @@ export function resolveCppReceiverMember(
   callsite: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   model: SemanticModel,
-): ReceiverMemberResolution | undefined {
+): CppMemberSelection | undefined {
   if (callsite.kind !== 'call') return undefined;
   const receiver = cppCallObject(
     scopes.scopeTree.getScope(callsite.inScope)?.filePath,
@@ -517,28 +676,42 @@ export function resolveCppReceiverMember(
   if (lookup.kind === 'ambiguous') return lookup;
   const result = chooseOverload(lookup.definitions, callsite, receiver);
   if (result?.kind !== 'resolved') return result;
-  // A using-declaration can make a member public, but cannot choose
-  // between two subobjects. Check the selected overload, not the entire set.
   const method = result.definition;
-  if (method.ownerId && method.ownerId !== lookup.foundIn) {
-    const object = cppMethodObject(method);
-    if (object && !object.isStatic && baseAccess(ownerDef.nodeId, method.ownerId) === 'ambiguous')
-      return { kind: 'ambiguous', candidateIds: [method.nodeId] };
+  const foundIn = lookup.foundIn;
+  if (!method.ownerId || method.ownerId === foundIn) return { ...result, foundIn };
+
+  // A using-declaration changes access but cannot choose an object from
+  // repeated bases. Only the selected overload requires this check.
+  const object = cppMethodObject(method);
+  if (object && !object.isStatic && !baseAccess(ownerDef.nodeId, method.ownerId).unique)
+    return { kind: 'ambiguous', candidateIds: [method.nodeId] };
+  return { ...result, foundIn, usingAccess: introducedAccess(foundIn, memberName, method, model) };
+}
+
+function introducedAccess(
+  foundIn: string,
+  memberName: string,
+  method: SymbolDefinition,
+  model: SemanticModel,
+) {
+  for (const entry of memberUsingsByDefId.get(foundIn) ?? []) {
+    if (!entry.visibility || entry.memberName !== memberName) continue;
+    const base = inheritedLookupSet(entry.baseDefId, memberName, model);
+    if (base.kind === 'candidates' && base.definitions.some((def) => def.nodeId === method.nodeId))
+      return entry.visibility;
   }
-  return result;
+  return 'public';
 }
 
 interface MemberOccurrence {
   readonly ownerDefId: string;
   readonly definitions: readonly SymbolDefinition[];
-  readonly path: readonly string[];
   readonly virtualAnchor?: string;
 }
 
 function collectInheritedOccurrences(
   ownerDefId: string,
   declarations: (id: string) => readonly SymbolDefinition[],
-  path: readonly string[],
   virtualAnchor: string | undefined,
   active: Set<string>,
   budget: { remaining: number; truncated: boolean },
@@ -554,7 +727,7 @@ function collectInheritedOccurrences(
 
   const definitions = declarations(ownerDefId);
   if (definitions.length > 0) {
-    return [{ ownerDefId, definitions, path, virtualAnchor }];
+    return [{ ownerDefId, definitions, virtualAnchor }];
   }
 
   const results: MemberOccurrence[] = [];
@@ -564,7 +737,6 @@ function collectInheritedOccurrences(
       ...collectInheritedOccurrences(
         parentDefId,
         declarations,
-        [...path, parentDefId],
         virtualEdges.has(edgeKey) ? parentDefId : virtualAnchor,
         nextActive,
         budget,
@@ -599,7 +771,7 @@ export function cppInheritedTypeDeclarations(
   owner: string,
   name: string,
   own: (id: string) => SymbolDefinition | null | undefined,
-): readonly SymbolDefinition[] | null {
+): readonly MemberOccurrence[] | null {
   if (!directParentsByDefId.has(owner)) return [];
   const budget = { remaining: MAX_INHERITANCE_VISITS, truncated: false };
   const active = new Set<string>();
@@ -611,19 +783,21 @@ export function cppInheritedTypeDeclarations(
     for (const entry of memberUsingsByDefId.get(id) ?? []) {
       // A using-declaration introduces the result of qualified lookup in
       // the nominated base, which can itself inherit or introduce the name.
-      if (entry.memberName === name) defs.push(...lookup(entry.baseDefId));
+      if (entry.memberName !== name) continue;
+      for (const source of lookup(entry.baseDefId)) defs.push(...source.definitions);
     }
     return defs;
   }
-  function lookup(root: string): SymbolDefinition[] {
+  function lookup(root: string): MemberOccurrence[] {
     if (active.has(root)) {
       ambiguous = true;
       return [];
     }
     active.add(root);
-    const found = collectInheritedOccurrences(root, declarations, [], undefined, new Set(), budget);
+    const found = collectInheritedOccurrences(root, declarations, undefined, new Set(), budget);
     active.delete(root);
-    return undominatedOccurrences(found).flatMap((entry) => entry.definitions);
+    // Retain the introducing class for access checks after merging types.
+    return undominatedOccurrences(found);
   }
   const result = lookup(owner);
   return ambiguous || budget.truncated ? null : result;
@@ -656,7 +830,6 @@ function inheritedLookupSet(
   const occurrences = collectInheritedOccurrences(
     ownerDefId,
     (id) => introducedDefinitions(id, memberName, model, state),
-    [],
     undefined,
     new Set(),
     state,
@@ -681,19 +854,11 @@ function ambiguousLookup(occurrences: MemberOccurrence[]): CachedInheritedLookup
 function classifyOccurrences(occurrences: MemberOccurrence[]): CachedInheritedLookup {
   if (occurrences.length === 0) return { kind: 'none' };
   const undominated = undominatedOccurrences(occurrences);
-  const groups = new Map<string, MemberOccurrence[]>();
-  for (const occurrence of undominated) {
-    const key =
-      occurrence.virtualAnchor !== undefined
-        ? `virtual:${occurrence.virtualAnchor}:${occurrence.ownerDefId}`
-        : `path:${occurrence.path.join('>')}:${occurrence.ownerDefId}`;
-    const bucket = groups.get(key);
-    if (bucket === undefined) groups.set(key, [occurrence]);
-    else bucket.push(occurrence);
-  }
-
-  if (groups.size !== 1) return ambiguousLookup(undominated);
-  const first = undominated[0]!;
+  const first = undominated[0];
+  // Equal lookup sets can name a static member through repeated bases.
+  // Object uniqueness is checked after overload resolution.
+  if (!first || undominated.some((entry) => entry.ownerDefId !== first.ownerDefId))
+    return ambiguousLookup(undominated);
   return { kind: 'candidates', foundIn: first.ownerDefId, definitions: first.definitions };
 }
 
@@ -801,7 +966,8 @@ function confirmSelectedMember(
   eligible: readonly SymbolDefinition[],
   receiver: CppImplicitObject | undefined,
   acceptsArguments: (candidate: SymbolDefinition) => boolean,
-): ReceiverMemberResolution {
+  callsite: ReferenceSite,
+): CppMemberSelection {
   if (unaddressableMemberDefs.has(selected.nodeId)) {
     return { kind: 'unknown', candidateIds: [selected.nodeId] };
   }
@@ -821,6 +987,18 @@ function confirmSelectedMember(
       candidateIds: [selected, ...competing].map((candidate) => candidate.nodeId),
     };
   }
+  // Access is checked on the selected overload, including own declarations.
+  // A type-qualified instance call also needs a usable implicit object.
+  if (
+    !receiver &&
+    method &&
+    !method.isStatic &&
+    callsite.callForm === 'free' &&
+    callsite.explicitReceiver?.typeId
+  )
+    return { kind: 'inapplicable', candidateIds: [selected.nodeId] };
+  if (method?.restrictedAccess)
+    return { kind: 'resolved', definition: selected, foundIn: selected.ownerId };
   return { kind: 'resolved', definition: selected };
 }
 
@@ -867,7 +1045,7 @@ function chooseOverload(
   const narrowed = rankTiedMemberObjects(explicit, receiver, callsite);
   const selected = narrowed.length === 1 ? narrowed[0] : preferCppConstraint(narrowed, callsite);
   if (selected) {
-    return confirmSelectedMember(selected, eligible, receiver, acceptsArguments);
+    return confirmSelectedMember(selected, eligible, receiver, acceptsArguments, callsite);
   }
   if (narrowed.length === 0)
     return { kind: 'inapplicable', candidateIds: eligible.map((candidate) => candidate.nodeId) };
@@ -909,40 +1087,58 @@ function indexConversionClasses(
   }
 }
 
+function indexHierarchyClasses(
+  graph: KnowledgeGraph,
+  parsedFiles: readonly ParsedFile[],
+  nodeLookup: GraphNodeLookup,
+) {
+  const defByGraphId = new Map<string, SymbolDefinition | null>();
+  const defById = new Map<string, SymbolDefinition>();
+  const defsByFileAndName = new Map<string, SymbolDefinition[]>();
+  unaddressableMemberDefs.clear();
+
+  function record(file: string, def: SymbolDefinition) {
+    const graphId = resolveDefGraphId(file, def, nodeLookup);
+    if (graphId === undefined) return;
+    // A template and its injected class name share a definition ID.
+    // Different declarations claiming the same graph node are ambiguous.
+    const existing = defByGraphId.get(graphId);
+    if (existing === undefined) defByGraphId.set(graphId, def);
+    else if (existing?.nodeId !== def.nodeId) defByGraphId.set(graphId, null);
+    if (defById.has(def.nodeId)) return;
+    defById.set(def.nodeId, def);
+    const names = new Set([simpleName(def), definitionQualifiedName(def)]);
+    for (const name of names) {
+      if (name === '') continue;
+      const key = `${file}\0${name}`;
+      const bucket = defsByFileAndName.get(key);
+      if (bucket === undefined) defsByFileAndName.set(key, [def]);
+      else bucket.push(def);
+    }
+  }
+
+  for (const parsed of parsedFiles) {
+    recordMemberTargetCollisions(parsed, graph, nodeLookup);
+    for (const def of parsed.localDefs) {
+      if (isClassLike(def.type)) record(parsed.filePath, def);
+    }
+  }
+  return { defByGraphId, defById, defsByFileAndName };
+}
+
 function populateResolvedHierarchy(
   graph: KnowledgeGraph,
   parsedFiles: readonly ParsedFile[],
   nodeLookup: GraphNodeLookup,
 ): void {
-  const defByGraphId = new Map<string, SymbolDefinition>();
-  const defById = new Map<string, SymbolDefinition>();
-  const defsByFileAndName = new Map<string, SymbolDefinition[]>();
-  unaddressableMemberDefs.clear();
-
-  for (const parsed of parsedFiles) {
-    recordMemberTargetCollisions(parsed, graph, nodeLookup);
-    for (const def of parsed.localDefs) {
-      if (!isClassLike(def.type)) continue;
-      const graphId = resolveDefGraphId(parsed.filePath, def, nodeLookup);
-      if (graphId === undefined) continue;
-      defByGraphId.set(graphId, def);
-      defById.set(def.nodeId, def);
-      const names = new Set([simpleName(def), definitionQualifiedName(def)]);
-      for (const name of names) {
-        if (name === '') continue;
-        const key = `${parsed.filePath}\0${name}`;
-        const bucket = defsByFileAndName.get(key);
-        if (bucket === undefined) defsByFileAndName.set(key, [def]);
-        else bucket.push(def);
-      }
-    }
-  }
+  const classes = indexHierarchyClasses(graph, parsedFiles, nodeLookup);
+  const { defByGraphId, defById } = classes;
 
   const parents = new Map<string, string[]>();
   for (const rel of graph.iterRelationshipsByType('EXTENDS')) {
     const child = defByGraphId.get(rel.sourceId);
     const parent = defByGraphId.get(rel.targetId);
-    if (child === undefined || parent === undefined) continue;
+    if (!child || !parent) continue;
     const bucket = parents.get(child.nodeId);
     if (bucket === undefined) parents.set(child.nodeId, [parent.nodeId]);
     else bucket.push(parent.nodeId);
@@ -963,54 +1159,73 @@ function populateResolvedHierarchy(
   }
   inheritedLookupCache = new Map();
 
+  attachHierarchyAccess(parsedFiles, classes);
+}
+
+function attachHierarchyAccess(
+  parsedFiles: readonly ParsedFile[],
+  { defById, defsByFileAndName }: ReturnType<typeof indexHierarchyClasses>,
+): void {
+  classFriendPairs.clear();
   const nextVirtualEdges = new Set<string>();
-  const nextUsings = new Map<
-    string,
-    { readonly baseDefId: string; readonly memberName: string }[]
-  >();
-  for (const parsed of parsedFiles) {
-    const captured = capturedByFile.get(parsed.filePath);
-    if (captured === undefined) continue;
-    for (const edge of captured.baseEdges) {
-      for (const child of matchingChildren(
-        parsed.filePath,
-        edge.childName,
-        edge.childQualifiedName,
-        defsByFileAndName,
-      )) {
-        const parent = findCapturedParent(
-          parents.get(child.nodeId) ?? [],
-          edge.baseName,
-          edge.baseQualifiedName,
-          defById,
-        );
-        const links = conversionParents.get(child.nodeId) ?? [];
-        links.push({
-          id: parent?.nodeId,
-          isVirtual: edge.isVirtual === true,
-          isPublic: edge.isPublic === true,
-          isProtected: edge.isProtected,
-        });
-        conversionParents.set(child.nodeId, links);
-        if (parent && edge.isVirtual === true)
-          nextVirtualEdges.add(`${child.nodeId}\0${parent.nodeId}`);
-      }
-    }
-    for (const using of captured.memberUsings) {
-      const children = matchingChildren(
-        parsed.filePath,
-        using.childName,
-        using.childQualifiedName,
+  const nextUsings = new Map<string, ResolvedMemberUsing[]>();
+
+  function addBase(child: SymbolDefinition, edge: CapturedBaseEdge) {
+    const parent = findCapturedParent(
+      directParentsByDefId.get(child.nodeId) ?? [],
+      edge.baseName,
+      edge.baseQualifiedName,
+      defById,
+    );
+    const links = conversionParents.get(child.nodeId) ?? [];
+    links.push({
+      id: parent?.nodeId,
+      isVirtual: edge.isVirtual === true,
+      isPublic: edge.isPublic === true,
+      isProtected: edge.isProtected,
+    });
+    conversionParents.set(child.nodeId, links);
+    if (parent && edge.isVirtual === true)
+      nextVirtualEdges.add(`${child.nodeId}\0${parent.nodeId}`);
+  }
+
+  function addUsing(child: SymbolDefinition, using: CapturedMemberUsing) {
+    const entry = resolveMemberUsing(child, using, defById);
+    if (!entry) return;
+    const bucket = nextUsings.get(child.nodeId);
+    if (bucket === undefined) nextUsings.set(child.nodeId, [entry]);
+    else bucket.push(entry);
+  }
+
+  function attachClassFriends(file: string, friends: readonly CapturedClassFriend[]) {
+    for (const friend of friends) {
+      const id = conversionClassIds.get(friend.target);
+      const target = id && defById.get(id);
+      // Conversion lookup accepts short names. Friendship requires an exact class.
+      if (!target || definitionQualifiedName(target).replaceAll('.', '::') !== friend.target)
+        continue;
+      const hosts = matchingChildren(
+        file,
+        friend.childName,
+        friend.childQualifiedName,
         defsByFileAndName,
       );
-      for (const child of children) {
-        const entry = resolveMemberUsing(child, using, defById);
-        if (!entry) continue;
-        const bucket = nextUsings.get(child.nodeId);
-        if (bucket === undefined) nextUsings.set(child.nodeId, [entry]);
-        else bucket.push(entry);
-      }
+      for (const host of hosts) classFriendPairs.add(`${host.nodeId}\0${id}`);
     }
+  }
+
+  for (const { filePath } of parsedFiles) {
+    const captured = capturedByFile.get(filePath);
+    if (!captured) continue;
+    const children = (item: CapturedBaseEdge | CapturedMemberUsing) =>
+      matchingChildren(filePath, item.childName, item.childQualifiedName, defsByFileAndName);
+    for (const edge of captured.baseEdges) {
+      for (const child of children(edge)) addBase(child, edge);
+    }
+    for (const using of captured.memberUsings) {
+      for (const child of children(using)) addUsing(child, using);
+    }
+    if (captured.classFriends) attachClassFriends(filePath, captured.classFriends);
   }
   virtualEdges = nextVirtualEdges;
   memberUsingsByDefId = nextUsings;
@@ -1035,7 +1250,7 @@ function resolveMemberUsing(
   if (constructor) {
     for (const name of conversionSpellings(child)) inheritedConstructorOwners.add(name);
   }
-  return { baseDefId: base.nodeId, memberName: using.memberName };
+  return { baseDefId: base.nodeId, memberName: using.memberName, visibility: using.visibility };
 }
 
 /** Qualified names of methods whose trailing ref/volatile qualifiers a graph ID can omit. */
@@ -1169,7 +1384,12 @@ function parseMemberUsing(
   const baseName = baseParts.at(-1) ?? '';
   const baseQualifiedName = baseParts.join('.');
   if (baseName === '' || memberName === '') return undefined;
-  return { ...baseNames(childName, childQualifiedName, baseName, baseQualifiedName), memberName };
+  const visibility = extractCppVisibility(node);
+  return {
+    ...baseNames(childName, childQualifiedName, baseName, baseQualifiedName),
+    memberName,
+    ...(visibility === 'private' || visibility === 'protected' ? { visibility } : {}),
+  };
 }
 
 function classNameOf(node: SyntaxNode): string {
@@ -1259,7 +1479,11 @@ function matchingChildren(
     if (qualified.length > 0) return qualified;
   }
   const simple = defsByFileAndName.get(`${filePath}\0${childName}`) ?? [];
-  return simple.length === 1 ? simple : [];
+  if (simple.length <= 1) return simple;
+  // A namespace can contain a different class with the same simple name.
+  if (childQualifiedName !== undefined) return [];
+  const global = simple.filter((def) => definitionQualifiedName(def) === childName);
+  return global.length === 1 ? global : [];
 }
 
 function findCapturedParent(

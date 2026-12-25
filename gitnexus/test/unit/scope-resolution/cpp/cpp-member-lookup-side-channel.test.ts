@@ -25,6 +25,7 @@ it.each([
   { methods: {}, receivers: {}, arrows: ['key'] },
   { methods: {}, receivers: {}, arrows: { key: 'true' } },
   { methods: {}, receivers: {}, fields: { key: true } },
+  { methods: { key: { cv: 'none' } }, receivers: {}, aliases: { key: 'public' } },
   { methods: { key: { cv: 42 } }, receivers: {} },
   { methods: {}, receivers: { key: { cv: 'none', category: 'invalid' } } },
   { methods: { key: { cv: 'const', isConversionFunction: 'true' } }, receivers: {} },
@@ -46,6 +47,39 @@ it.each([
 describe('C++ member-lookup capture side-channel', () => {
   beforeEach(() => {
     clearCppMemberLookupState();
+  });
+
+  it('replays class friendships even when no other facts are present', () => {
+    const file = 'friends.cpp';
+    const source = 'namespace N { class Host { friend struct Peer; }; }';
+    const parsed = extractParsedFile(cppProvider, source, file)!;
+    const snapshot = JSON.parse(JSON.stringify(collectCppCaptureSideChannel(file)));
+    clearCppMemberLookupState();
+    applyCppCaptureSideChannel({ ...parsed, captureSideChannel: snapshot });
+    expect(collectCppMemberLookupSideChannel(file).classFriends).toEqual([
+      { childName: 'Host', childQualifiedName: 'N.Host', target: 'N::Peer' },
+    ]);
+    snapshot.memberLookup.classFriends[0].target = 0;
+    applyCppCaptureSideChannel({ ...parsed, captureSideChannel: snapshot });
+    expect(collectCppMemberLookupSideChannel(file).classFriends).toBeUndefined();
+  });
+
+  it('preserves access on member using-declarations through a worker round trip', () => {
+    const file = 'access.cpp';
+    const source = 'class D : public B { using B::a; protected: using B::b; public: using B::c; };';
+    extractParsedFile(cppProvider, source, file);
+    const snapshot = JSON.parse(JSON.stringify(collectCppMemberLookupSideChannel(file)));
+    clearCppMemberLookupState();
+    applyCppMemberLookupSideChannel(file, snapshot);
+    const { memberUsings } = collectCppMemberLookupSideChannel(file);
+    expect(memberUsings.map((entry) => [entry.memberName, entry.visibility])).toEqual([
+      ['a', 'private'],
+      ['b', 'protected'],
+      ['c', undefined],
+    ]);
+    snapshot.memberUsings[0].visibility = 'bogus';
+    applyCppMemberLookupSideChannel(file, snapshot);
+    expect(collectCppMemberLookupSideChannel(file).memberUsings).toHaveLength(0);
   });
 
   it('preserves arrow syntax before an alias from a header is bound', () => {

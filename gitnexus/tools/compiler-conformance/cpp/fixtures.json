@@ -163,8 +163,8 @@
   {
     "project": "cpp-alias-owners",
     "families": ["id", "tag"],
-    "sites": 25,
-    "edges": 25
+    "sites": 43,
+    "edges": 43
   },
   {
     "project": "cpp-alias-header",
@@ -205,8 +205,8 @@
   {
     "project": "cpp-alias-anonymous",
     "families": ["run"],
-    "sites": 5,
-    "edges": 5
+    "sites": 10,
+    "edges": 10
   },
   {
     "project": "cpp-alias-forward",

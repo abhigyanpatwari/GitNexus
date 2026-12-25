@@ -59,7 +59,7 @@ import {
   cppAliasFieldOwner,
   cppAliasReceiverOwner,
   cppQualifiedMemberOwner,
-  cppDetachedCallerId,
+  cppAccessCaller,
   populateCppTypeAliasScopes,
   resolveCppAliasReceivers,
 } from './type-aliases.js';
@@ -404,22 +404,23 @@ export const cppScopeResolver: ScopeResolver = {
   selectReceiverTypeOwner: (receiver, site, scopes) =>
     cppAliasReceiverOwner(receiver, scopes, site),
   resolveReceiverMember: (owner, name, site, scopes, model) => {
-    if (!site.rawQualifiedName || site.callForm !== 'member' || site.name !== name)
-      return resolveCppReceiverMember(owner, name, site, scopes, model);
-    const base = cppQualifiedMemberOwner(owner, site, scopes);
-    if (!base) return { kind: 'unknown', candidateIds: [] };
+    const explicit = site.rawQualifiedName && site.callForm === 'member' && site.name === name;
+    const qualified = explicit ? cppQualifiedMemberOwner(owner, site, scopes) : undefined;
+    if (explicit && !qualified) return { kind: 'unknown', candidateIds: [] };
+    const base = qualified?.target ?? owner;
     const member = resolveCppReceiverMember(base, name, site, scopes, model);
-    if (
-      member?.kind === 'resolved' &&
-      !cppCanAccessQualifiedMember(
-        owner.nodeId,
-        base.nodeId,
-        member.definition,
-        findEnclosingClassDef(site.inScope, scopes)?.nodeId ?? cppDetachedCallerId(site, scopes),
-      )
+    if (!member && qualified) return { kind: 'unknown', candidateIds: [] };
+    if (member?.kind !== 'resolved' || (!qualified && !member.foundIn)) return member;
+    const caller = cppAccessCaller(site.inScope, scopes, member.foundIn ?? base.nodeId);
+    return cppCanAccessQualifiedMember(
+      owner.nodeId,
+      base.nodeId,
+      qualified?.nameOwner,
+      member,
+      caller,
     )
-      return { kind: 'ambiguous', candidateIds: [member.definition.nodeId] };
-    return member ?? { kind: 'unknown', candidateIds: [] };
+      ? member
+      : { kind: 'ambiguous', candidateIds: [member.definition.nodeId] };
   },
   receiverMemberLookupCoversAllCalls: true,
   // The `isFileLocalDef` hook on the global free-call fallback names

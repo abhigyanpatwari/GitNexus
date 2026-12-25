@@ -69,6 +69,100 @@ describe('C++ type-alias qualified calls', () => {
       struct B { using T = Impl; };
       struct Same : A, B {};
       void sameInherited() { Same::T::run(); }
+
+      struct Secret : private Impl, private Item {
+        void inside(Secret& s) { s.Impl::run(); }
+      };
+      struct Locked : private Item {};
+      using LockedAlias = Locked;
+      using StaticBase = Impl;
+      void privateStatic(Secret& d) { d.Impl::run(); }
+      void namedStatic(Secret& d) { d.StaticBase::run(); }
+      void privateInstance(Locked& d) { d.Locked::run(); }
+      void privateAlias(LockedAlias& d) { d.LockedAlias::run(); }
+      struct Closed : private Impl {};
+      void privateStaticViaDerived(Closed& d) { d.Closed::run(); }
+      struct Back : private Impl { public: using Impl::run; };
+      void exposedStatic(Back& d) { d.Back::run(); }
+      class HiddenUsing : public Item { using Item::run; };
+      void privateUsing(HiddenUsing& d) { d.HiddenUsing::run(); }
+      struct Restricted : protected Item {};
+      void protectedViaDerived(Restricted& d) { d.Restricted::run(); }
+
+      namespace Vendor::Inner { struct Tool { static void run() {} }; }
+      namespace V = Vendor;
+      using Visible = V::Inner::Tool;
+      using Hidden = V::Tool;
+      void nestedAlias() { Visible::run(); }
+      void noLeak() { Hidden::run(); }
+      using namespace Vendor;
+      using Imported = Inner::Tool;
+      using Missing = Tool;
+      void byDirective() { Imported::run(); }
+      void noImplicitImport() { Missing::run(); }
+
+      class LockedMethod {
+        static void run() {}
+        using Self = LockedMethod;
+      public:
+        void permitted() { Self::run(); }
+      };
+      using CallTarget = LockedMethod;
+      void directPrivate() { CallTarget::run(); }
+      void receiverPrivate(CallTarget& d) { d.run(); }
+      class PrivateName : public Impl {
+        using Key = Impl;
+        typedef Impl Legacy;
+      public:
+        using Published = Key;
+        void insideLegacy() { Legacy::run(); }
+      };
+      using Denied = PrivateName::Key;
+      using BadLegacy = PrivateName::Legacy;
+      using PublicName = PrivateName::Published;
+      void privateName() { Denied::run(); }
+      void privateLegacy() { BadLegacy::run(); }
+      void privateObjectName(PrivateName& d) { d.Key::run(); }
+      void exportedName() { PublicName::run(); }
+      void noObject() { Instance::run(); }
+      struct AccessBase : Impl { using Key = Impl; };
+      struct AccessChild : private AccessBase {};
+      void privateFirstName(AccessChild& d) { d.AccessBase::Key::run(); }
+      void qualifiedFirstName(AccessChild& d) { d.::AccessBase::Key::run(); }
+      struct Calls : Item { void fromBody(); static void noThis(); };
+      void Calls::fromBody() { Instance::run(); }
+      void Calls::noThis() { Instance::run(); }
+      struct Reopen : private AccessBase { using AccessBase::Key; };
+      using DeniedInherited = AccessChild::Key;
+      using PublicInherited = Reopen::Key;
+      void hiddenInherited() { DeniedInherited::run(); }
+      void reopenedInherited() { PublicInherited::run(); }
+      struct PublicView : Reopen {};
+      using PublicAgain = PublicView::Key;
+      void throughUsing() { PublicAgain::run(); }
+      class Hide : public AccessBase { using AccessBase::Key; };
+      struct Further : Hide {};
+      using HiddenAgain = Further::Key;
+      void hiddenAgain() { HiddenAgain::run(); }
+
+      namespace Storage {
+        class Host { friend struct Peer; static void run() {} };
+        using Handle = Host;
+        struct Peer { void inspect() { Handle::run(); } };
+      }
+      namespace Unrelated {
+        struct Peer { void denied() { Storage::Handle::run(); } };
+      }
+
+      class Grant {
+        static void run() {}
+        friend void allowed();
+      public:
+        struct Inner { void nestedAccess() { using Self = Grant; Self::run(); } };
+      };
+      using GrantAlias = Grant;
+      void allowed() { GrantAlias::run(); }
+      void unrelated() { GrantAlias::run(); }
     `,
   });
 
@@ -423,6 +517,41 @@ describe('C++ type-alias qualified calls', () => {
     ['tooDeep', simple, []],
     ['tooDeepRef', simple, []],
     ['sameInherited', simple, [impl]],
+    ['inside', simple, [impl]],
+    ['privateStatic', simple, []],
+    ['namedStatic', simple, [impl]],
+    ['privateInstance', simple, []],
+    ['privateAlias', simple, []],
+    ['privateStaticViaDerived', simple, []],
+    ['exposedStatic', simple, [impl]],
+    ['privateUsing', simple, []],
+    ['protectedViaDerived', simple, []],
+    ['nestedAlias', simple, ['Method:main.cpp:Vendor.Inner.Tool.run#0']],
+    ['noLeak', simple, []],
+    ['byDirective', simple, ['Method:main.cpp:Vendor.Inner.Tool.run#0']],
+    ['noImplicitImport', simple, []],
+    ['permitted', simple, ['Method:main.cpp:LockedMethod.run#0']],
+    ['directPrivate', simple, []],
+    ['receiverPrivate', simple, []],
+    ['insideLegacy', simple, [impl]],
+    ['privateName', simple, []],
+    ['privateLegacy', simple, []],
+    ['privateObjectName', simple, []],
+    ['exportedName', simple, [impl]],
+    ['noObject', simple, []],
+    ['privateFirstName', simple, []],
+    ['qualifiedFirstName', simple, [impl]],
+    ['fromBody', simple, ['Method:main.cpp:Item.run#0']],
+    ['noThis', simple, []],
+    ['hiddenInherited', simple, []],
+    ['reopenedInherited', simple, [impl]],
+    ['throughUsing', simple, [impl]],
+    ['hiddenAgain', simple, []],
+    ['inspect', simple, ['Method:main.cpp:Storage.Host.run#0']],
+    ['denied', simple, []],
+    ['nestedAccess', simple, ['Method:main.cpp:Grant.run#0']],
+    ['allowed', simple, ['Method:main.cpp:Grant.run#0']],
+    ['unrelated', simple, []],
     ['local', classes, [impl]],
     ['qualifiedDespiteClass', classes, [api]],
     ['detached', classes, [impl]],

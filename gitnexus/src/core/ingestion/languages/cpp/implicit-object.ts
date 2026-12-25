@@ -35,6 +35,8 @@ export interface CppImplicitObjectFacts {
   arrows?: Record<string, true>;
   /** Only fields whose access or cv rules differ from a public data member. */
   fields?: Record<string, CppFieldAccess>;
+  /** Only non-public type aliases need an access check at the use. */
+  aliases?: Record<string, 'private' | 'protected'>;
 }
 
 const factsByFile = new Map<string, CppImplicitObjectFacts>();
@@ -81,10 +83,12 @@ export function setCppImplicitObjects(file: string, facts?: CppImplicitObjectFac
     isObjectTable(facts.receivers) &&
     validArrowSites(facts.arrows) &&
     validSiteValues(facts.fields, ['restricted', 'mutable', 'independent']) &&
+    validSiteValues(facts.aliases, ['private', 'protected']) &&
     (Object.keys(facts.methods).length ||
       Object.keys(facts.receivers).length ||
       facts.arrows ||
-      facts.fields)
+      facts.fields ||
+      facts.aliases)
   ) {
     factsByFile.set(file, facts);
   } else {
@@ -102,6 +106,11 @@ export function cppReceiverUsesArrow(file: string, site: ReferenceSite): boolean
 
 export function cppFieldAccess(def: SymbolDefinition): CppFieldAccess | undefined {
   if (def.nameRange) return factsByFile.get(def.filePath)?.fields?.[sourceRangeKey(def.nameRange)];
+}
+
+export function cppAliasAccess(def: SymbolDefinition) {
+  if (!def.ownerId || !def.nameRange) return;
+  return factsByFile.get(def.filePath)?.aliases?.[sourceRangeKey(def.nameRange)];
 }
 
 export function cppMethodObject(def: SymbolDefinition): CppMethodObject | undefined {

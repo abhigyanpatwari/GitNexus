@@ -1142,6 +1142,17 @@ function recordCppFieldAccess(
   grouped: Record<string, Capture>,
   facts: CppImplicitObjectFacts,
 ): void {
+  const alias = nodes['@declaration.typedef'];
+  if (alias && grouped['@declaration.name']) {
+    const declaration = alias.parent?.type === 'template_declaration' ? alias.parent : alias;
+    if (declaration.parent?.type !== 'field_declaration_list') return;
+    const visibility = cppMethodConfig.extractVisibility(alias);
+    if (visibility === 'private' || visibility === 'protected') {
+      facts.aliases ??= {};
+      facts.aliases[sourceRangeKey(grouped['@declaration.name'].range)] = visibility;
+    }
+    return;
+  }
   const field = nodes['@declaration.field'];
   if (!field || !nodes['@declaration.name']) return;
   const kind = fieldAccess(field, nodes['@declaration.name']);

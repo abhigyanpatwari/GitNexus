@@ -12,6 +12,7 @@ import type {
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
+import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import { cppTypeNameAt } from './member-lookup.js';
 import { cppIncludeClosure, createIncludeClosure } from './include-closure.js';
@@ -159,6 +160,8 @@ function owningScope(parsed: ParsedFile, range: Range): Scope | undefined {
 interface NamespaceNode {
   readonly scope: Scope;
   readonly inlineChildren: NamespaceNode[];
+  /** A::B introduces A, but B's members are not members of A. */
+  readonly prefixOnly?: true;
 }
 
 function validUsingDeclaration(declaration: CppUsingDeclaration): boolean {
@@ -181,10 +184,41 @@ function usingDeclarations(parsed: ParsedFile): readonly CppUsingDeclaration[] {
   return Array.isArray(raw) && raw.every(validUsingDeclaration) ? raw : [];
 }
 
+// Unnamed namespaces contribute a real step to the enclosing scope walk.
+export const CPP_UNNAMED_NAMESPACE = '<unnamed>';
+
 /** A nested namespace specifier contributes several segments in one scope. */
 export function cppNamespaceName(scope: Scope): string | undefined {
   const name = scope.ownedDefs.find((def) => def.type === 'Namespace')?.qualifiedName;
   return name?.slice(name.lastIndexOf('.') + 1) ?? cppTypeNameAt(scope.filePath, scope.range)?.name;
+}
+
+function namespaceSegment(scope: Scope): string | undefined {
+  if (scope.kind !== 'Namespace') return;
+  const name = cppNamespaceName(scope);
+  if (name !== undefined) return name;
+  if (isCppAnonymousNamespaceScope(scope.id)) return CPP_UNNAMED_NAMESPACE;
+}
+
+function registerNamespace(
+  namespaces: Map<string, NamespaceNode[]>,
+  path: string,
+  node: NamespaceNode,
+) {
+  const register = (name: string, entry: NamespaceNode) => {
+    const group = namespaces.get(name);
+    if (group) group.push(entry);
+    else namespaces.set(name, [entry]);
+  };
+  register(path, node);
+  const { scope } = node;
+  if (scope.kind !== 'Namespace') return;
+  const nested = cppTypeNameAt(scope.filePath, scope.range)?.name;
+  if (!nested) return;
+  for (let dot = nested.indexOf('.'); dot >= 0; dot = nested.indexOf('.', dot + 1)) {
+    const prefix = path.slice(0, path.length - nested.length + dot);
+    register(prefix, { scope, inlineChildren: [], prefixOnly: true });
+  }
 }
 
 function createNamespaceLookup(
@@ -200,10 +234,8 @@ function createNamespaceLookup(
     const parts: string[] = [];
     let current: Scope | undefined = scope;
     while (current !== undefined) {
-      if (current.kind === 'Namespace') {
-        const name = cppNamespaceName(current);
-        if (name !== undefined) parts.unshift(name);
-      }
+      const name = namespaceSegment(current);
+      if (name !== undefined) parts.unshift(name);
       current = current.parent === null ? undefined : getScope(current.parent);
     }
     const result = parts.join('.');
@@ -217,9 +249,7 @@ function createNamespaceLookup(
       if (path === '' && scope.kind !== 'Module') continue;
       const node: NamespaceNode = { scope, inlineChildren: [] };
       nodes.set(scope.id, node);
-      const group = namespaces.get(path) ?? [];
-      group.push(node);
-      namespaces.set(path, group);
+      registerNamespace(namespaces, path, node);
     }
   }
   for (const node of nodes.values()) {
@@ -230,7 +260,7 @@ function createNamespaceLookup(
   return { namespacePath, namespaces };
 }
 
-function resolveUsingMembers(
+function usingTarget(
   declaration: CppUsingDeclaration,
   owner: Scope,
   filePath: string,
@@ -239,40 +269,66 @@ function resolveUsingMembers(
 ) {
   const raw = declaration.namespace.replaceAll('::', '.').replace(/^\./, '');
   let prefix = declaration.namespace.startsWith('::') ? '' : namespacePath(owner);
-  let target: string | undefined;
+  const opened = (path: string) =>
+    namespaces
+      .get(path)
+      ?.some(
+        ({ scope }) =>
+          visible.has(scope.filePath) &&
+          (scope.filePath !== filePath || compare(scope.range, declaration.range) <= 0),
+      );
   while (true) {
-    const candidate = prefix === '' ? raw : `${prefix}.${raw}`;
-    if (namespaces.has(candidate)) {
-      target = candidate;
-      break;
-    }
-    if (prefix === '') break;
-    prefix = prefix.includes('.') ? prefix.slice(0, prefix.lastIndexOf('.')) : '';
+    const parent = prefix ? prefix + '.' : '';
+    const candidate = parent + raw;
+    if (opened(candidate)) return candidate;
+    const implicit = parent + CPP_UNNAMED_NAMESPACE + '.' + raw;
+    if (opened(implicit)) return implicit;
+    if (prefix === '') return;
+    prefix = prefix.slice(0, Math.max(0, prefix.lastIndexOf('.')));
   }
+}
+
+function appendUsingMembers(
+  declaration: CppUsingDeclaration,
+  scope: Scope,
+  filePath: string,
+  members: Map<string, BindingRef[]>,
+) {
+  // A named using snapshots the declarations visible at that point.
+  const after = (ref: BindingRef) =>
+    declaration.name !== undefined &&
+    ref.def.filePath === filePath &&
+    ref.declarationRange !== undefined &&
+    compare(ref.declarationRange, declaration.range) > 0;
+
+  for (const [name, refs] of scope.bindings) {
+    if (declaration.name !== undefined && declaration.name !== name) continue;
+    const bucket = members.get(name) ?? [];
+    for (const ref of refs) {
+      if (ref.def.type === 'Namespace' || after(ref)) continue;
+      if (!bucket.some((entry) => entry.def.nodeId === ref.def.nodeId)) bucket.push(ref);
+    }
+    if (bucket.length) members.set(name, bucket);
+  }
+}
+
+function resolveUsingMembers(
+  declaration: CppUsingDeclaration,
+  owner: Scope,
+  filePath: string,
+  visible: ReadonlySet<string>,
+  lookup: ReturnType<typeof createNamespaceLookup>,
+) {
+  const target = usingTarget(declaration, owner, filePath, visible, lookup);
   if (target === undefined) return undefined;
   const members = new Map<string, BindingRef[]>();
-  const pending = [...(namespaces.get(target) ?? [])];
+  if (declaration.alias !== undefined) return { target, members };
+  const pending = [...(lookup.namespaces.get(target) ?? [])];
   while (pending.length > 0) {
     const node = pending.pop()!;
-    if (!visible.has(node.scope.filePath)) continue;
+    if (node.prefixOnly || !visible.has(node.scope.filePath)) continue;
     pending.push(...node.inlineChildren);
-    for (const [name, refs] of node.scope.bindings) {
-      if (declaration.name !== undefined && declaration.name !== name) continue;
-      const bucket = members.get(name) ?? [];
-      for (const ref of refs) {
-        if (ref.def.type === 'Namespace') continue;
-        // A named using snapshots the declarations visible at that point.
-        if (
-          declaration.name !== undefined &&
-          ref.def.filePath === filePath &&
-          ref.declarationRange !== undefined &&
-          compare(ref.declarationRange, declaration.range) > 0
-        )
-          continue;
-        if (!bucket.some((entry) => entry.def.nodeId === ref.def.nodeId)) bucket.push(ref);
-      }
-      members.set(name, bucket);
-    }
+    appendUsingMembers(declaration, node.scope, filePath, members);
   }
   return { target, members };
 }
@@ -404,6 +460,25 @@ interface DirectiveScope {
   readonly suffix: string;
 }
 const directiveScopes = new WeakMap<BindingRef, DirectiveScope | null>();
+
+/** A namespace name need not have a binding of its own. In particular A::B
+ * opens A without creating a separate scope for it. Keep directives as
+ * paths so lookup can also see child namespaces opened later. */
+export interface CppNamespaceDirective {
+  readonly owner: ScopeId;
+  readonly file: string;
+  readonly at: Range;
+  readonly target: string;
+  readonly common: string;
+}
+
+const namespaceDirectives = new WeakMap<ScopeResolutionIndexes, CppNamespaceDirective[]>();
+
+export function cppNamespaceDirectives(
+  indexes: ScopeResolutionIndexes,
+): readonly CppNamespaceDirective[] {
+  return namespaceDirectives.get(indexes) ?? [];
+}
 
 export function cppDirectiveScope(ref: BindingRef) {
   return directiveScopes.get(ref);
@@ -591,7 +666,7 @@ function directiveLookup(
     const ordinary = level?.bindings.get(name)?.filter(before);
     return ordinary?.length ? [...refs, ...ordinary] : refs;
   }
-  return { outer, bindings };
+  return { outer, bindings, common };
 }
 
 /** Materialize namespace identities once, then augment only the using's owner. */
@@ -615,6 +690,8 @@ export function populateCppUsingBindings(
   const { namespacePath } = namespaceLookup;
   const aliases = new Map<ScopeId, Map<string, NamespaceAliasTarget>>();
   namespaceAliases.set(indexes, aliases);
+  const directives: CppNamespaceDirective[] = [];
+  namespaceDirectives.set(indexes, directives);
   const installAlias = (scope: ScopeId, name: string, value: NamespaceAliasTarget): void => {
     let bucket = aliases.get(scope);
     if (bucket === undefined) {
@@ -756,6 +833,13 @@ export function populateCppUsingBindings(
         continue;
       }
       const directive = directiveLookup(owner, target, declaration.range, namespacePath, indexes);
+      directives.push({
+        owner: owner.id,
+        file: parsed.filePath,
+        at: declaration.range,
+        target,
+        common: directive.common,
+      });
       for (const [name, refs] of members) {
         const candidates = directive.bindings(name, refs);
         if (candidates) append(owner, name, candidates, declaration, directive.outer, refs.length);

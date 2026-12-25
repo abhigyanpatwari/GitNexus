@@ -122,6 +122,7 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     memberLookup.baseEdges.length === 0 &&
     memberLookup.memberUsings.length === 0 &&
     !memberLookup.typeNames?.length &&
+    !memberLookup.classFriends?.length &&
     usingDeclarations.length + indexSpecializations.length + indexDeclarations.length === 0 &&
     implicitObjects === undefined &&
     !hasCtad;
