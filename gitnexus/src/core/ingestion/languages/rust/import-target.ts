@@ -582,6 +582,20 @@ function inlineProjection(context: ImportResolutionWorkspace): RustInlineImports
   return lookup;
 }
 
+/** Check the visibility of each re-export, both for an alias and for
+ * the name on its right-hand side. These can have different viewers. */
+export function* rustVisibleAliasItems(
+  at: RustImportModule,
+  name: string,
+  viewer: string,
+  scope: string,
+  context: ImportResolutionWorkspace,
+): Generator<SymbolDefinition> {
+  for (const item of inlineProjection(context).named(at, canonicalRustIdent(name))) {
+    if (itemAdmitted(item, viewer, scope, undefined, context)) yield item.def;
+  }
+}
+
 export function rustNamedItems(
   source: ParsedImport,
   targetFile: string,
@@ -1561,6 +1575,36 @@ function inlineModuleScope(
   );
 }
 
+/** A namespace's own binding is not a declaration of a child module. */
+function localModuleCount(scope: Scope, name: string): number {
+  const ownNamespace =
+    scope.kind === 'Namespace'
+      ? scope.ownedDefs.find((def) => def.type === 'Namespace')?.nodeId
+      : undefined;
+  const declarations = new Set<string>();
+  for (const { origin, def } of scope.bindings.get(name) ?? []) {
+    if (origin === 'local' && def.type === 'Namespace' && def.nodeId !== ownNamespace)
+      declarations.add(def.nodeId);
+  }
+  return declarations.size;
+}
+
+/** Resolve a bare use of a module in the nearest scope that declares it. */
+function relativeDeclarationOwner(
+  scope: Scope | undefined,
+  name: string,
+  workspace: ImportWorkspace,
+): string | null | undefined {
+  const visited = new Set<string>();
+  while (scope !== undefined && !visited.has(scope.id)) {
+    visited.add(scope.id);
+    const count = localModuleCount(scope, name);
+    if (count > 0) return count === 1 ? moduleOf(workspace, scope.id) : null;
+    scope = scope.parent === null ? undefined : workspace.scopes.get(scope.parent);
+  }
+  return undefined;
+}
+
 /** A declared module is evidence; a similarly named file elsewhere is not. */
 function declaredRelativeTarget(
   segments: readonly string[],
@@ -1572,53 +1616,27 @@ function declaredRelativeTarget(
   const workspace = workspaceFor(context);
   const parsed = workspace.files.get(fromFile);
   if (parsed === undefined) return undefined;
-  let scope = workspace.scopes.get(context.parsedImport?.declaredAtScope ?? parsed.moduleScope);
-  const visited = new Set<string>();
-  while (scope !== undefined && !visited.has(scope.id)) {
-    visited.add(scope.id);
-    const ownNamespace =
-      scope.kind === 'Namespace'
-        ? scope.ownedDefs.find((def) => def.type === 'Namespace')?.nodeId
-        : undefined;
-    const declarations = new Set(
-      (scope.bindings.get(segments[0]) ?? [])
-        .filter(
-          (binding) =>
-            binding.origin === 'local' &&
-            binding.def.type === 'Namespace' &&
-            binding.def.nodeId !== ownNamespace,
-        )
-        .map((binding) => binding.def.nodeId),
-    );
-    if (declarations.size > 0) {
-      if (declarations.size !== 1) return { target: null };
-      const owner = moduleOf(workspace, scope.id);
-      // A single-segment use has no parent for exactNamed to visit. Resolve
-      // the local declaration before considering either file layout.
-      if (segments.length === 1) {
-        const locations = rustModuleLocations(fromFile, owner, ['self', ...segments], false, {
-          parsedFiles: context.parsedFiles,
-          allFilePaths,
-          resolutionConfig,
-        });
-        if (locations?.length && locations.every((at) => at.module === '')) {
-          if (hasModuleConflict(locations)) return { target: null };
-          return { target: uniqueTargets(locations.map((at) => at.file)) };
-        }
-      }
-      const inline = owner.split('::').filter(Boolean);
-      return {
-        target: relativeModuleFiles(
-          fromFile,
-          [...inline, ...segments],
-          allFilePaths,
-          resolutionConfig,
-        ),
-      };
+  const scope = workspace.scopes.get(context.parsedImport?.declaredAtScope ?? parsed.moduleScope);
+  const owner = relativeDeclarationOwner(scope, segments[0], workspace);
+  if (owner === undefined) return undefined;
+  if (owner === null) return { target: null };
+  // A single-segment use has no parent for exactNamed to visit. Resolve
+  // the local declaration before considering either file layout.
+  if (segments.length === 1) {
+    const locations = rustModuleLocations(fromFile, owner, ['self', ...segments], false, {
+      parsedFiles: context.parsedFiles,
+      allFilePaths,
+      resolutionConfig,
+    });
+    if (locations?.length && locations.every((at) => at.module === '')) {
+      if (hasModuleConflict(locations)) return { target: null };
+      return { target: uniqueTargets(locations.map((at) => at.file)) };
     }
-    scope = scope.parent === null ? undefined : workspace.scopes.get(scope.parent);
   }
-  return undefined;
+  const inline = owner.split('::').filter(Boolean);
+  return {
+    target: relativeModuleFiles(fromFile, [...inline, ...segments], allFilePaths, resolutionConfig),
+  };
 }
 
 function relativeModuleFiles(

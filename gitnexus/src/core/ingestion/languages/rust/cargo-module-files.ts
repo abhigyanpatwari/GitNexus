@@ -8,6 +8,7 @@ import {
   cfgPredicate,
   isExcludedRustItem,
   outerAttributes,
+  rustAttributesExcludeItem,
 } from './visibility.js';
 
 export interface RustModuleLink {
@@ -221,8 +222,10 @@ function addModulePath(
   if (!value || value.hasError) return false;
   const spec = rustStringValue(value);
   if (spec === undefined) return false;
-  if (conditional) (paths.conditional ??= []).push(spec);
-  else if (paths.explicit === undefined) paths.explicit = spec;
+  if (conditional) {
+    paths.conditional ??= [];
+    paths.conditional.push(spec);
+  } else if (paths.explicit === undefined) paths.explicit = spec;
   else return false;
   return true;
 }
@@ -238,6 +241,9 @@ function collectCfgPaths(
   if (!predicate?.length || attributes.length === 0) return false;
   const enabled = cfgPredicate(predicate);
   if (enabled === false) return true;
+  // When selecting this branch removes the item, only the unselected
+  // branch can supply a source. Discard sibling paths in either order.
+  if (enabled === undefined && rustAttributesExcludeItem(attributes)) return true;
   const uncertain = conditional || enabled === undefined;
   return attributes.every((tokens) => {
     const [name, value, literal] = tokens;
@@ -246,7 +252,7 @@ function collectCfgPaths(
     if (key === 'cfg_attr')
       return value?.type === 'token_tree' && collectCfgPaths(value, paths, uncertain);
     if (key === 'cfg')
-      return value?.type === 'token_tree' && cfgPredicate(cfgOperands(value)[0] ?? []) === true;
+      return value?.type === 'token_tree' && cfgPredicate(cfgOperands(value)[0] ?? []) !== false;
     if (key === 'path')
       return tokens.length === 3 && value.text === '=' && addModulePath(paths, literal, uncertain);
     return (

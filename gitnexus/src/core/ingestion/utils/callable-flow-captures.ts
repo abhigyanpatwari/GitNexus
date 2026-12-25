@@ -1074,6 +1074,9 @@ function emitCallFacts(
   // Subscripts (`tbl[i]()`) and identifier cells (`fn(2)`) stay eligible.
   const calleeIsValueBinding =
     callee !== undefined &&
+    // An explicit callable reference can share its final name with a local
+    // binding. Only the bare call may invoke that binding.
+    !callee.callableReference &&
     isVisibleValueBinding(call, callee.name, valueBindings, options) &&
     !producesOtherValue(coreOperandNode(calleeNode, options), options);
   // A direct callee NAME exists only when the call spells its callee as a

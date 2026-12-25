@@ -4,7 +4,7 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { getLanguageGrammar } from '../../../tree-sitter/parser-loader.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import type { DeclaredSourceDirectory } from '../../language-provider.js';
-import { rustModuleDeclarations } from './cargo-module-files.js';
+import { rustModuleDeclarations, type RustModuleDeclaration } from './cargo-module-files.js';
 
 const BUILD_DIRECTORY = /^((?:.*\/)?src\/build)(?:\.rs|\/mod\.rs)?$/s;
 
@@ -12,6 +12,39 @@ function resolvedFrom(file: string, spec: string): string | undefined {
   if (!spec || path.win32.isAbsolute(spec) || spec.includes('\\') || spec.includes('\0'))
     return undefined;
   return path.posix.join(path.posix.dirname(file), spec);
+}
+
+/** Parse each selected owner once, retaining the base for its plain mod
+ * declarations. An explicit path uses the declaring file's directory. */
+function buildOwners(
+  directory: string,
+  declarations: (file: string) => readonly RustModuleDeclaration[],
+  exists: (file: string) => boolean,
+): Map<string, string> {
+  const parent = path.posix.dirname(directory);
+  const fileOwner = directory + '.rs';
+  const dirOwner = directory + '/mod.rs';
+  const owners = new Map<string, string>();
+  let implicit = false;
+  for (const root of ['lib.rs', 'main.rs']) {
+    const file = path.posix.join(parent, root);
+    for (const item of declarations(file)) {
+      if (item.path === undefined) {
+        implicit ||= item.name === 'build';
+        continue;
+      }
+      const selected = resolvedFrom(file, item.path);
+      if (selected === dirOwner || selected === fileOwner)
+        owners.set(selected, path.posix.dirname(selected));
+    }
+  }
+  // E0761 applies only to implicit lookup. An explicit path can still
+  // select either file when both conventional spellings exist.
+  if (!implicit) return owners;
+  const hasFile = exists(fileOwner);
+  const hasDirectory = exists(dirOwner);
+  if (hasFile !== hasDirectory) owners.set(hasFile ? fileOwner : dirOwner, directory);
+  return owners;
 }
 
 /** A package-root build.rs is a separate build-script crate. Only the
@@ -38,36 +71,8 @@ export const rustBuildModuleDirectory: DeclaredSourceDirectory = {
           );
     };
 
-    const parent = path.posix.dirname(directory);
-    const fileOwner = directory + '.rs';
-    const dirOwner = directory + '/mod.rs';
-    // A file can be reached from both crate roots. Parse it once, retaining
-    // the child base that can actually contribute files under this directory.
-    const owners = new Map<string, string>();
-    let implicit = false;
-    for (const root of ['lib.rs', 'main.rs']) {
-      const file = path.posix.join(parent, root);
-      for (const item of declarations(file)) {
-        if (item.path === undefined) {
-          if (item.name === 'build') implicit = true;
-          continue;
-        }
-        const selected = resolvedFrom(file, item.path);
-        if (selected === dirOwner || selected === fileOwner)
-          owners.set(selected, path.posix.dirname(selected));
-      }
-    }
-
-    // E0761 applies to implicit lookup only. An explicit #[path] selects
-    // exactly one file, even if the conventional alternative also exists.
-    if (implicit) {
-      const hasFile = exists(fileOwner);
-      const hasDirectory = exists(dirOwner);
-      if (hasFile !== hasDirectory) owners.set(hasFile ? fileOwner : dirOwner, directory);
-    }
-
     const candidates: string[][] = [];
-    for (const [owner, childBase] of owners) {
+    for (const [owner, childBase] of buildOwners(directory, declarations, exists)) {
       for (const item of declarations(owner)) {
         if (item.path !== undefined) {
           const child = resolvedFrom(owner, item.path);

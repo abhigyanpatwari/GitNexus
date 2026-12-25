@@ -248,6 +248,8 @@ export interface RustMacroFacts {
    * rustc scopes to the whole block (1-based lines, as capture ranges are). */
   readonly blockMacros?: Readonly<Record<string, RustBlockMacro>>;
   readonly moduleDeclarations?: readonly RustModuleDeclaration[];
+  /** Inherent methods are reached through their owner, outside the module export surface. */
+  readonly inherentVisibility?: Readonly<Record<string, string>>;
   readonly traitReceivers?: Readonly<Record<string, RustTraitReceiver>>;
   /** Trait methods with bodies, keyed by their function scope. A null mode
    * can be invoked via an explicit Self but supplies no receiver evidence. */
@@ -345,12 +347,24 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
     }
   }
   appendNestedExportedMacros(root, macros);
+  // Collect these while the index implementation pass is already visiting
+  // methods. Trait impls inherit the trait's visibility.
+  let inherentVisibility: Record<string, string> | undefined;
+  const indexDeclarations = rustIndexDeclarations(root, (impl, method) => {
+    const inline = rustInlineModulePath(impl);
+    if (!inline) return;
+    const restriction = rustVisibilityRestriction(method, inline);
+    if (restriction === null) return;
+    inherentVisibility ??= {};
+    inherentVisibility[macroPosition(method)] = restriction;
+  });
   return {
     macros,
     mods,
     ...(proceduralMacros.length && { proceduralMacros }),
     moduleDeclarations: rustModuleDeclarations(root),
-    indexDeclarations: rustIndexDeclarations(root),
+    indexDeclarations,
+    ...(inherentVisibility && { inherentVisibility }),
   };
 }
 
@@ -794,19 +808,22 @@ function captureStructNamespaces(
 function rustScopeCapture(tag: string, node: SyntaxNode): Capture {
   if (tag === '@declaration.type-parameters') return rustTypeListCapture(tag, node);
   if (
-    tag === '@reference.name' &&
-    node.type === 'scoped_identifier' &&
-    node.parent?.type === 'macro_invocation'
-  ) {
+    tag === '@declaration.field-type' &&
+    node.type === 'scoped_type_identifier' &&
+    node.parent?.type === 'type_item'
+  )
+    return syntheticCapture(tag, node, rustVisibilityTokens(node));
+  if (node.type !== 'scoped_identifier') return nodeToCapture(tag, node);
+  if (tag === '@reference.name' && node.parent?.type === 'macro_invocation') {
     const path = rustVisibilityTokens(node);
     if (path.startsWith('crate::')) return syntheticCapture(tag, node, path);
     return nodeToCapture(tag, node.childForFieldName('name') ?? node);
   }
-  if (node.type === 'scoped_identifier' && tag === '@reference.qualified-name') {
+  if (tag === '@reference.qualified-name') {
     // Trait::<T>::read can select a different impl from Trait::<U>::read.
     return rustTypeListCapture(tag, node);
   }
-  if (node.type === 'scoped_identifier' && tag === '@type-binding.type') {
+  if (tag === '@type-binding.type') {
     // A type binding still names the owner declaration without its arguments.
     const path = node.childForFieldName('path');
     const owner = path?.type === 'generic_type' ? path.childForFieldName('type') : undefined;
@@ -846,6 +863,8 @@ function groupRustCaptures(match: Parser.QueryMatch): {
   for (const c of match.captures) {
     const tag = '@' + c.name;
     if (tag.startsWith('@_')) continue;
+    if (tag === '@declaration.type_alias' && isExcludedRustItem(c.node))
+      return { grouped: {}, nodeMap: {} };
     grouped[tag] = rustScopeCapture(tag, c.node);
     nodeMap[tag] = c.node;
   }

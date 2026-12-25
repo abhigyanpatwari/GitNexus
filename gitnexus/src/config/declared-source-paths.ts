@@ -116,7 +116,8 @@ function readOwner(source: DeclarationSource, maxBytes: number): string | undefi
 
 interface DeclaredPaths {
   readonly files: Map<string, readonly string[]>;
-  readonly directories: Set<string>;
+  /** True when the subtree contains a competing spelling of a declared file. */
+  readonly directories: Map<string, boolean>;
 }
 
 /** True when `relative` is one of the files allowed to declare a normally ignored directory. */
@@ -136,7 +137,7 @@ function declaredPaths(
   defaultIgnores: (relativePath: string) => boolean,
 ): DeclaredPaths {
   const files = new Map<string, readonly string[]>();
-  const directories = new Set<string>();
+  const directories = new Map<string, boolean>();
   for (const group of alternatives) {
     const candidates = group
       .filter((member) => !defaultIgnores(path.posix.join(path.posix.dirname(directory), member)))
@@ -149,7 +150,7 @@ function declaredPaths(
         dir.length >= directory.length;
         dir = path.posix.dirname(dir)
       ) {
-        directories.add(dir);
+        directories.set(dir, candidates.length > 1 || directories.get(dir) === true);
       }
     }
   }
@@ -274,7 +275,7 @@ function gatherDeclarations(
   // reaches it. User ignore rules already blocked the read above.
   if (admittedOwner !== undefined) {
     paths.files.set(admittedOwner, [admittedOwner]);
-    paths.directories.add(directory);
+    if (!paths.directories.has(directory)) paths.directories.set(directory, false);
   }
   return { paths, watched, admittedOwner };
 }
@@ -287,6 +288,26 @@ function watchesSource(
 ): boolean {
   if (evidence.watched.size === 0) return false;
   return isDirectory ? relative === directory : evidence.watched.has(relative);
+}
+
+/** An ignored child matters only if its presence can exclude another
+ * candidate. A single explicitly selected file has no such competitor. */
+function watchesCompetitor(
+  { watched, paths }: SourceEvidence,
+  relative: string,
+  directory: string,
+  isDirectory?: boolean,
+): boolean {
+  if (
+    isDirectory !== true &&
+    (watched.has(relative) || (paths.files.get(relative)?.length ?? 0) > 1)
+  )
+    return true;
+  if (isDirectory === false) return false;
+  if (paths.directories.get(relative)) return true;
+  return (
+    relative === directory && [...watched].some((file) => path.posix.dirname(file) === relative)
+  );
 }
 
 export function createDeclaredSourcePaths(
@@ -316,41 +337,51 @@ export function createDeclaredSourcePaths(
         owners.add(source.directory);
       },
     );
-    cache.set(source.directory, { source, evidence });
-    return evidence;
+    const entry = { source, evidence };
+    cache.set(source.directory, entry);
+    return entry;
+  };
+  const enclosing = (relative: string) => {
+    // This runs for every ignored output. Slice the original prefix only
+    // at a matching component, without splitting and joining the full path.
+    for (let start = 0; start < relative.length; ) {
+      const slash = relative.indexOf('/', start);
+      const end = slash === -1 ? relative.length : slash;
+      const rule = byName.get(relative.slice(start, end));
+      start = end + 1;
+      if (!rule) continue;
+      const directory = relative.slice(0, end);
+      const cached = cache.get(directory);
+      if (cached) return cached;
+      if (rule.directoryFor(directory) === directory && isRepoRelative(directory))
+        return gather({ rule, directory });
+    }
+    return undefined;
   };
   return {
     /** Undefined leaves the ordinary default ignore decision in charge. */
     allows(relative: string, isDirectory: boolean, watching: boolean): boolean | undefined {
-      const components = relative.split('/');
-      for (const [index, name] of components.entries()) {
-        const rule = byName.get(name);
-        if (!rule) continue;
-        const directory = components.slice(0, index + 1).join('/');
-        const cached = cache.get(directory);
-        if (!cached && rule.directoryFor(directory) !== directory) continue;
-        const evidence = cached?.evidence ?? gather({ rule, directory });
-        if (watching && watchesSource(evidence, relative, directory, isDirectory)) return true;
-        if (!isDirectory && evidence.admittedOwner === relative) {
-          return admitsOwnerFile(repoRoot, relative, ownerIgnored, watching);
-        }
-        return admitsCandidate(repoRoot, evidence.paths, relative, isDirectory, watching);
-      }
-      return undefined;
+      const entry = enclosing(relative);
+      if (!entry) return undefined;
+      const { source, evidence } = entry;
+      if (watching && watchesSource(evidence, relative, source.directory, isDirectory)) return true;
+      if (!isDirectory && evidence.admittedOwner === relative)
+        return admitsOwnerFile(repoRoot, relative, ownerIgnored, watching);
+      return admitsCandidate(repoRoot, evidence.paths, relative, isDirectory, watching);
     },
     /** Chokidar can encounter an ignored competing file or its parent first.
      * Keep only the path to that file observable, pruning adjacent output. */
     watchesPresence(relative: string, isDirectory?: boolean): boolean {
+      const entry = enclosing(relative);
+      if (entry)
+        return watchesCompetitor(entry.evidence, relative, entry.source.directory, isDirectory);
+      // The competing owner may be a sibling of the ignored directory.
+      if (isDirectory === true) return false;
       for (const rule of rules) {
         const directory = rule.directoryFor(relative);
         if (directory === undefined || !isRepoRelative(directory)) continue;
-        const evidence = cache.get(directory)?.evidence ?? gather({ rule, directory });
-        if (isDirectory !== true && evidence.watched.has(relative)) return true;
-        if (isDirectory !== false && directory === relative) {
-          for (const file of evidence.watched) {
-            if (path.posix.dirname(file) === relative) return true;
-          }
-        }
+        const { evidence } = cache.get(directory) ?? gather({ rule, directory });
+        if (evidence.watched.has(relative)) return true;
       }
       return false;
     },
@@ -358,7 +389,7 @@ export function createDeclaredSourcePaths(
       let changed = false;
       for (const owner of dependents.get(relative) ?? []) {
         const { source, evidence } = cache.get(owner)!;
-        const next = gather(source);
+        const next = gather(source).evidence;
         if (
           evidence.admittedOwner !== next.admittedOwner ||
           !sameMembers(evidence.paths.files, next.paths.files) ||

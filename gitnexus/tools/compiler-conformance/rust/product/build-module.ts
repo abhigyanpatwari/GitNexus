@@ -22,30 +22,28 @@ for (const name of ['rust-dir-build', 'rust-file-build', 'rust-dir-build-path'])
   });
 }
 
+function assertRustError(dir: string, code: string) {
+  const check = spawnSync(
+    compilerPath('rustc'),
+    ['--edition=2021', '--crate-type=lib', '--emit=metadata', '--error-format=json', 'src/lib.rs'],
+    { cwd: dir, encoding: 'utf8', timeout: 30_000 },
+  );
+  if (check.error) throw check.error;
+  assert.equal(check.status, 1, check.stderr);
+  assert.ok(
+    check.stderr
+      .trim()
+      .split('\n')
+      .some((line) => JSON.parse(line).code?.code === code),
+    check.stderr,
+  );
+}
+
 async function assertAmbiguousModule(create: (dir: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'gn-rust-ambiguous-build-'));
   try {
     create(dir);
-    const check = spawnSync(
-      compilerPath('rustc'),
-      [
-        '--edition=2021',
-        '--crate-type=lib',
-        '--emit=metadata',
-        '--error-format=json',
-        'src/lib.rs',
-      ],
-      { cwd: dir, encoding: 'utf8', timeout: 30_000 },
-    );
-    if (check.error) throw check.error;
-    assert.equal(check.status, 1, check.stderr);
-    assert.ok(
-      check.stderr
-        .trim()
-        .split('\n')
-        .some((line) => JSON.parse(line).code?.code === 'E0761'),
-      check.stderr,
-    );
+    assertRustError(dir, 'E0761');
     // The topology can come from Cargo or from layout and module declarations.
     for (const manifest of [true, false]) {
       if (!manifest) unlinkSync(join(dir, 'Cargo.toml'));
@@ -95,3 +93,63 @@ it('does not choose the first target of a module alias when rustc reports E0761'
     );
   });
 });
+
+const exported = 'pub mod parent { pub use crate::build::Alias as Selected; }';
+const selected = 'crate::parent::Selected';
+const duplicate = 'pub type Alias = crate::Item; pub type Alias = u32;';
+const excluded = '#[cfg(any())] pub type Alias = crate::Item;';
+for (const [code, declaration, imports, path] of [
+  ['E0391', 'pub type Alias = Other; type Other = Alias;', exported, selected],
+  ['E0432', excluded, exported, selected],
+  ['E0433', excluded, '', 'crate::build::Alias'],
+  ['E0428', duplicate, exported, selected],
+  ['E0428', duplicate, 'use build::Alias;', 'Alias'],
+  ['E0603', 'type Alias = crate::Item;', 'use build::Alias;', 'Alias'],
+  ['E0603', 'type Alias = crate::Item;', '', 'build::Alias'],
+  [
+    'E0603',
+    'pub type Alias = crate::Item;',
+    'pub mod parent { use crate::build::Alias as Selected; }',
+    selected,
+  ],
+  [
+    'E0603',
+    'mod hidden { struct Hidden; impl Hidden { pub fn make() -> u32 { 5 } } } pub type Alias = self::hidden::Hidden;',
+    exported,
+    selected,
+  ],
+  [
+    'E0624',
+    'pub struct Owner; impl Owner { fn make() -> u32 { 5 } } pub type Alias = Owner;',
+    exported,
+    selected,
+  ],
+  ['E0761', 'pub type Alias = crate::Item;', exported, selected],
+] as const) {
+  it(`rejects ${path}::make() when rustc reports ${code} for ${declaration}`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gn-rust-rejected-alias-'));
+    try {
+      cpSync(join(fixtures, 'rust-build-type-alias'), dir, { recursive: true });
+      writeFileSync(join(dir, 'src/build/mod.rs'), declaration);
+      if (code === 'E0761') writeFileSync(join(dir, 'src/build.rs'), declaration);
+      writeFileSync(
+        join(dir, 'src/lib.rs'),
+        [
+          'pub struct Item;',
+          'impl Item { pub fn make() -> u32 { 0 } }',
+          'pub mod build;',
+          imports,
+          `pub fn probe() -> u32 { ${path}::make() }`,
+        ].join('\n'),
+      );
+      assertRustError(dir, code);
+      const result = await runPipelineFromRepo(dir, () => {});
+      const functions = getNodesByLabel(result, 'Function');
+      assert.ok(functions.includes('probe') && functions.includes('make'));
+      assert.deepEqual(getRelationships(result, 'CALLS'), []);
+      assert.deepEqual(findDanglingEdges(result), []);
+    } finally {
+      cleanupTempDirSync(dir);
+    }
+  });
+}

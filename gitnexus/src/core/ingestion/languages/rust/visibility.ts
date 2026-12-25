@@ -91,6 +91,12 @@ export function* outerAttributes(node: SyntaxNode): Generator<SyntaxNode> {
   }
 }
 
+/** All attributes of a selected cfg_attr apply together. A false gate
+ * removes the whole item, including any sibling path or macro attribute. */
+export function rustAttributesExcludeItem(attributes: readonly (readonly SyntaxNode[])[]): boolean {
+  return attributes.some(([attr, tree]) => [...cfgGates(attr?.text, tree)].includes(false));
+}
+
 /** Whether the attribute is selected by cfg_attr. Unknown build predicates
  * can hide a prelude, but cannot prove that a macro is exported. */
 export function rustAttributeMatches(
@@ -104,10 +110,7 @@ export function rustAttributeMatches(
   const [predicate, ...attributes] = cfgOperands(args);
   const enabled = cfgPredicate(predicate ?? []);
   if (!(enabled ?? allowUnknown)) return false;
-  // All selected attributes apply together, including a nested gate
-  // that removes the entire item.
-  if (attributes.some(([attr, tree]) => [...cfgGates(attr?.text, tree)].includes(false)))
-    return false;
+  if (rustAttributesExcludeItem(attributes)) return false;
   return attributes.some(([attr, tree]) =>
     rustAttributeMatches(attr?.text, tree, wanted, allowUnknown),
   );

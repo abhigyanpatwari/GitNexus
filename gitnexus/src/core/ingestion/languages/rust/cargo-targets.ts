@@ -650,7 +650,8 @@ class CargoSources {
   async collectManifests(): Promise<string[] | undefined> {
     const { root, files } = this;
     const manifests: string[] = [];
-    for await (const entry of glob.iterate('**/Cargo.toml', {
+    const conflicts: string[] = [];
+    const inventory = glob.iterate('**/Cargo.toml', {
       // Cargo metadata must include targets the graph scanner omits (notably
       // src/bin). An omitted target can share a source file with another crate.
       cwd: root,
@@ -658,7 +659,7 @@ class CargoSources {
       follow: false,
       posix: true,
       dot: true,
-      fs: observeBuildOwners(root, this.moduleConflicts),
+      fs: observeBuildOwners(root, conflicts),
       // Match excluded directories before descending so ordinary files
       // never need a full-path glob check. Only paths below this root count.
       ignore: {
@@ -671,12 +672,18 @@ class CargoSources {
           return CARGO_ARTIFACT_DIRS.some((name) => entry.isNamed(name));
         },
       },
-    })) {
-      if (files.size >= MAX_FILES) return undefined;
-      files.add(entry);
-      manifests.push(entry);
+    });
+    try {
+      for await (const entry of inventory) {
+        if (files.size >= MAX_FILES) return undefined;
+        files.add(entry);
+        manifests.push(entry);
+      }
+    } finally {
+      // A cap or I/O failure still publishes a layout snapshot. Outstanding
+      // readdir callbacks must never mutate that snapshot after this point.
+      for (const file of conflicts.sort(compareCodeUnits)) this.moduleConflicts.push(file);
     }
-    this.moduleConflicts.sort(compareCodeUnits);
     if (manifests.length === 0) return undefined;
     // Artifact-layout pruning (`target/debug`, `target/release`, …) must not
     // erase a source path whose segment is named `target` (`src/target/mod.rs`,

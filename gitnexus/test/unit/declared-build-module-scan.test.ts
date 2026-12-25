@@ -219,6 +219,65 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     expect(ambiguous).not.toContain(directoryModule);
   });
 
+  it.each([
+    [child, 'src/build/proof/mod.rs'],
+    ['src/build/proof/mod.rs', child],
+  ])('tracks the presence of ignored %s before visiting its parent', async (hidden, visible) => {
+    await fs.mkdir(path.join(repo, 'src/build/proof'));
+    await fs.writeFile(path.join(repo, 'src/build/proof/mod.rs'), '');
+    await fs.writeFile(path.join(repo, '.gitignore'), hidden + '\n');
+    const ignored = await createWatchIgnorePredicate(repo);
+    expect(ignored.watchesDeclarationPresence(hidden)).toBe(true);
+    expect(ignored.watchesDeclarationPresence(hidden, false)).toBe(true);
+    expect(ignored.watchesDeclarationPresence(hidden, true)).toBe(false);
+    expect(ignored.watchesDeclarationPresence('src/build/proof', true)).toBe(true);
+    expect(ignored.watchesDeclarationPresence('src/build/copied.rs')).toBe(false);
+    expect(ignored.watchesDeclarationPresence('src/build/cache', true)).toBe(false);
+    expect(ignored(hidden)).toBe(true);
+    const scan = async () => (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+    expect(await scan()).not.toContain(visible);
+    await fs.unlink(path.join(repo, hidden));
+    expect(await scan()).toContain(visible);
+  });
+
+  it('does not watch ignored files selected by a literal path for conflicts', async () => {
+    await fs.writeFile(path.join(repo, 'src/build.rs'), '#[path = "build/proof.rs"] mod part;');
+    await fs.writeFile(path.join(repo, '.gitignore'), child + '\n');
+    const ignored = await createWatchIgnorePredicate(repo);
+    expect(ignored.watchesDeclarationPresence(child, false)).toBe(false);
+    expect(ignored.watchesDeclarationPresence('src/build/proof/mod.rs')).toBe(false);
+  });
+
+  it.each([
+    ['feature = "disabled", cfg(any())', true],
+    ['feature = "disabled", cfg(false)', true],
+    ['feature = "disabled", cfg_attr(all(), cfg(any()))', true],
+    ['feature = "disabled", cfg(feature = "other")', true],
+    ['all(), cfg(any())', false],
+    ['any(), cfg(any())', true],
+  ])('considers the surviving choices of cfg_attr(%s)', async (attributes, included) => {
+    await fs.writeFile(
+      path.join(repo, 'src/main.rs'),
+      '#[cfg_attr(' + attributes + ')] mod build;',
+    );
+    const files = (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+    expect(files.includes(child)).toBe(included);
+  });
+
+  it.each([
+    'path = "build/copied.rs", cfg(any())',
+    'cfg_attr(all(), cfg(any())), path = "build/copied.rs"',
+    'path = "build/copied.rs", cfg_attr(all(), cfg(any()))',
+  ])('discards all paths from an impossible cfg_attr branch (%s)', async (attributes) => {
+    await fs.writeFile(
+      path.join(repo, 'src/build.rs'),
+      '#[cfg_attr(feature = "off", ' + attributes + ')] mod proof;',
+    );
+    const files = (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+    expect(files).toContain(child);
+    expect(files).not.toContain('src/build/copied.rs');
+  });
+
   it('admits a child declared through an in-repository owner symlink', async () => {
     await fs.rename(path.join(repo, 'src/build.rs'), path.join(repo, 'decls.rs'));
     // Canonical target: on macOS os.tmpdir() is under /var, a link to /private/var,

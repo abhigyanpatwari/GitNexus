@@ -125,6 +125,44 @@ describe('watch filesystem integration', () => {
     expect(events).not.toContain(child);
   });
 
+  it.each([
+    ['src/build/part.rs', 'src/build/part.rs'],
+    ['src/build/part/', 'src/build/part/mod.rs'],
+  ])('refreshes only on removal or creation of a child hidden by %s', async (rule, hidden) => {
+    const repo = await makeRepo();
+    await fs.mkdir(path.join(repo, 'src/build/part'), { recursive: true });
+    await fs.writeFile(path.join(repo, '.gitignore'), rule + '\n');
+    await fs.writeFile(path.join(repo, 'src/lib.rs'), 'mod build;\n');
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod part;\n');
+    await fs.writeFile(path.join(repo, 'src/build/part.rs'), '');
+    await fs.writeFile(path.join(repo, 'src/build/part/mod.rs'), '');
+    const events: string[] = [];
+    loops.push(
+      await startWatchFileLoop(
+        repo,
+        30,
+        async (paths) => {
+          events.push(...paths);
+        },
+        (error) => {
+          throw error;
+        },
+      ),
+    );
+    const file = path.join(repo, hidden);
+    await fs.writeFile(file, 'pub fn read() {}\n');
+    await fs.writeFile(path.join(repo, 'src/build/part/copied.rs'), '');
+    await fs.writeFile(path.join(repo, 'marker.ts'), 'export {};\n');
+    await waitFor(() => events.includes('marker.ts'));
+    expect(events).not.toContain(hidden);
+    expect(events).not.toContain('src/build/part/copied.rs');
+    await fs.unlink(file);
+    await waitFor(() => events.includes(hidden));
+    events.length = 0;
+    await fs.writeFile(file, '');
+    await waitFor(() => events.includes(hidden));
+  });
+
   it('fails startup and closes the watcher when the initial analysis fails', async () => {
     const repo = await makeRepo();
     const onError = vi.fn();

@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import { glob } from 'glob';
 import {
   cargoTargetRoots,
   loadRustCargoTargets,
@@ -48,18 +50,21 @@ describe('Cargo manifest target metadata', () => {
       ];
       const visible = [
         'debug',
-        'nested/target/CACHEDIR.TAG', // The marker file never excluded a subtree.
+        'nested/target/CACHEDIR.TAG', // A directory with the marker's name is still traversable.
         'nested/target/custom',
         'nested/target/debugger',
         'src/release',
+        'with-marker/target/custom',
       ];
       // A checkout named target does not turn its own debug/ into Cargo output.
       const owners = (parent: string) => [parent + '/src/build.rs', parent + '/src/build/mod.rs'];
-      const dir = fixture(
-        Object.fromEntries(
+      const dir = fixture({
+        [checkout + '/with-marker/target/CACHEDIR.TAG']:
+          'Signature: 8a477f597d28d172789f06886806bc55\n',
+        ...Object.fromEntries(
           [...skipped, ...visible].flatMap(owners).map((file) => [checkout + '/' + file, '']),
         ),
-      );
+      });
       for (const load of [loadRustManifestConfig, loadRustResolutionConfig]) {
         const records = [...rustResolutionSettings(await load(path.join(dir, checkout)))];
         expect(
@@ -68,6 +73,42 @@ describe('Cargo manifest target metadata', () => {
       }
     },
   );
+
+  it('publishes a sorted snapshot even when manifest collection reaches its cap', async () => {
+    const dir = fixture({
+      'z/src/build.rs': '',
+      'z/src/build/mod.rs': '',
+      'a/src/build.rs': '',
+      'a/src/build/mod.rs': '',
+      'late/src/build.rs': '',
+      'late/src/build/mod.rs': '',
+    });
+    let visitLate: (() => Promise<void>) | undefined;
+    vi.spyOn(glob, 'iterate').mockImplementationOnce(async function* (_, options) {
+      assert.isDefined(options.fs?.readdir);
+      const read = promisify(options.fs.readdir);
+      const visit = async (name: string) => {
+        const src = path.join(fs.realpathSync(dir), name, 'src');
+        await read(src, { withFileTypes: true });
+        await read(path.join(src, 'build'), { withFileTypes: true });
+      };
+      await visit('z');
+      await visit('a');
+      visitLate = () => visit('late');
+      for (let i = 0; i <= 100_000; i++) yield i + '/Cargo.toml';
+    });
+    const config = await loadRustManifestConfig(dir);
+    assert.isDefined(visitLate);
+    await visitLate();
+    expect(
+      [...rustResolutionSettings(config)].filter(([key]) => key === 'module-conflict'),
+    ).toEqual([
+      ['module-conflict', 'a/src/build.rs'],
+      ['module-conflict', 'a/src/build/mod.rs'],
+      ['module-conflict', 'z/src/build.rs'],
+      ['module-conflict', 'z/src/build/mod.rs'],
+    ]);
+  });
 
   it('keeps build owner pairs local to each src directory and stable across visits', async () => {
     const dir = fixture({

@@ -230,6 +230,9 @@ export const rustScopeResolver: ScopeResolver = {
 
   arityCompatibility: (callsite, def) => rustArityCompatibility(def, callsite),
 
+  // A local `make` cannot shadow `build::Alias::make()`. The path's head
+  // still goes through the Rust resolver's lexical and visibility checks.
+  qualifiedFreeCallOutranksNameClaim: true,
   resolveQualifiedFreeCall: (site, callerParsed, scopes, workspaceIndex, allFilePaths) =>
     resolveRustQualifiedFreeCall(site, callerParsed, scopes, workspaceIndex, allFilePaths),
 
