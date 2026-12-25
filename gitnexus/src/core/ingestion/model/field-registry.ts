@@ -2,13 +2,11 @@
  * Field Registry
  *
  * Owner-scoped field/property index extracted from SymbolTable.
- * Stores Property / Variable / Const / Static symbols in a nested
- * `Map<ownerNodeId, Map<fieldName, defs[]>>` for O(1) lookup. Supports
- * multiple defs under the same (owner, name) — e.g. legacy Property plus a
- * scope-resolution Variable reconciliation entry.
+ * Keeps all field definitions for each owner and name in registration order.
  */
 
 import type { SymbolDefinition } from 'gitnexus-shared';
+import { OwnerMemberIndex } from './owner-member-index.js';
 
 const EMPTY: readonly SymbolDefinition[] = Object.freeze([]);
 
@@ -49,13 +47,13 @@ export interface MutableFieldRegistry extends FieldRegistry {
 // ---------------------------------------------------------------------------
 
 export const createFieldRegistry = (): MutableFieldRegistry => {
-  const fieldByOwner = new Map<string, Map<string, SymbolDefinition[]>>();
+  const fieldByOwner = new OwnerMemberIndex();
 
   const lookupAllByOwner = (
     ownerNodeId: string,
     fieldName: string,
   ): readonly SymbolDefinition[] => {
-    return fieldByOwner.get(ownerNodeId)?.get(fieldName) ?? EMPTY;
+    return fieldByOwner.get(ownerNodeId, fieldName) ?? EMPTY;
   };
 
   const lookupFieldByOwner = (
@@ -67,17 +65,7 @@ export const createFieldRegistry = (): MutableFieldRegistry => {
   };
 
   const register = (ownerNodeId: string, fieldName: string, def: SymbolDefinition): void => {
-    let byName = fieldByOwner.get(ownerNodeId);
-    if (!byName) {
-      byName = new Map();
-      fieldByOwner.set(ownerNodeId, byName);
-    }
-    const existing = byName.get(fieldName);
-    if (existing) {
-      existing.push(def);
-    } else {
-      byName.set(fieldName, [def]);
-    }
+    fieldByOwner.add(ownerNodeId, fieldName, def);
   };
 
   const clear = (): void => {

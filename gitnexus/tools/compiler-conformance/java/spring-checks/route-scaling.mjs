@@ -72,7 +72,7 @@ ${methods}
 import com.example.api.Api${i};
 import org.springframework.web.bind.annotation.*;
 @RestController
-@RequestMapping("/v1")
+@RequestMapping("/v1/api/r${i}")
 public class Controller${i} implements Api${i} {
 ${impls}
 }
@@ -126,7 +126,7 @@ ${methods}
 import com.example.api.Api${i};
 import org.springframework.web.bind.annotation.*;
 @RestController
-@RequestMapping("/v1")
+@RequestMapping("/v1/api/r${i}")
 public class Controller${i} implements Api${i} {
 ${impls}
 }
@@ -161,6 +161,8 @@ ${impls}
 
   // Non-vacuous: every pair contributes METHODS_PER_INTERFACE inherited routes.
   assert.equal(routes.length, PAIRS * METHODS_PER_INTERFACE);
+  // The graph keys routes by method and path, so duplicate controller URLs would collapse.
+  assert.equal(new Set(routes.map((route) => `${route.method} ${route.path}`)).size, routes.length);
   assert.ok(elapsedMs < BUDGET_MS);
   console.log(
     `  spring-inheritance tripwire: ${PAIRS} pairs → ${routes.length} inherited routes, ${elapsedMs}ms`,

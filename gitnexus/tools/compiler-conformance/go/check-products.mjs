@@ -1,11 +1,7 @@
-import { execFileSync } from 'node:child_process';
 import { globSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { compareCodeUnits } from '../compare.mjs';
+import { productFiles, runTestFiles } from '../test-runner.mjs';
 
-const directory = fileURLToPath(new URL('.', import.meta.url));
-const root = path.resolve(directory, '../../..');
+const directory = import.meta.dirname;
 const platformChecks = [
   'product/build-variant-owners.ts',
   'product/cross-file-struct-owner.ts',
@@ -16,27 +12,9 @@ const platformChecks = [
 const selected = process.argv.includes('--platform')
   ? platformChecks
   : globSync(['product/*.mjs', 'product/*.ts'], { cwd: directory });
-if (selected.length === 0) throw new Error('No Go product checks found');
+
 function runProducts(names, env) {
-  const orderedNames = [...names];
-  orderedNames.sort(compareCodeUnits);
-  const files = orderedNames.map((file) => path.join(directory, file));
-  execFileSync(
-    process.execPath,
-    [
-      '--import',
-      'tsx',
-      '--test',
-      '--test-concurrency=1',
-      '--test-reporter=' + new URL('../java/native-reporter.mjs', import.meta.url).href,
-      ...files,
-    ],
-    {
-      cwd: root,
-      stdio: 'inherit',
-      env: { ...env, GITNEXUS_CONFORMANCE_TEST_FILES: JSON.stringify(files) },
-    },
-  );
+  runTestFiles(productFiles(directory, names), { env });
 }
 
 const timingFile = 'product/pipeline-benchmark.ts';

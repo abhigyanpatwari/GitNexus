@@ -76,6 +76,7 @@ import {
   narrowOverloadCandidatesOrUnknown,
   suppressionReasonForOverload,
   type ConversionRankFn,
+  type OverloadNarrowingHookCtx,
 } from './overload-narrowing.js';
 
 export interface PublishedFreeCallSite {
@@ -83,6 +84,58 @@ export interface PublishedFreeCallSite {
   readonly range: ReferenceSite['atRange'];
   readonly callerId: string;
   readonly targetId: string;
+}
+
+/** Undefined keeps the selected function. Null means the provider ruled it out
+ * and no unique enclosing function applies. A replacement keeps its source claim. */
+export function applicableFunctionFallback(
+  selected: SymbolDefinition | undefined,
+  site: ReferenceSite,
+  parsed: ParsedFile,
+  claim: NameClaimResult,
+  scopes: ScopeResolutionIndexes,
+  hooks: OverloadNarrowingHookCtx,
+) {
+  if (!selected || hooks.providerArity?.(selected) !== 'incompatible') return;
+  if (selected.filePath !== parsed.filePath) return null;
+  // An enclosing declaration is a new candidate. A proven mismatch cannot
+  // fall back to its arity alone, even when there is no other overload.
+  const fallbackHooks = { ...hooks, incompatibleConversionsAreFinal: true };
+  const narrow = (bindings: NameClaimResult['bindings']) => {
+    const byId = new Map(bindings.map(({ def }) => [def.nodeId, def]));
+    const { candidates, unresolved } = narrowOverloads(
+      [...byId.values()],
+      site.arity,
+      site.argumentTypes,
+      fallbackHooks,
+    );
+    if (unresolved) return null;
+    if (candidates.length === 0) return;
+    return candidates.length === 1 ? { candidates, claim } : null;
+  };
+  const lookup = { position: site.atRange, purpose: 'value' as const, callee: true };
+  const visited = new Set<ScopeId>();
+  while (claim.scope?.parent && claim.scope.id !== parsed.moduleScope) {
+    if (visited.has(claim.scope.id)) return null;
+    visited.add(claim.scope.id);
+    claim = lookupNameClaim(claim.scope.parent, site.name, scopes, lookup);
+    if (claim.status !== 'resolved' || !claim.scope) return null;
+    // The finalized module bucket also contains nested declarations.
+    const lexical = new Set(claim.scope.bindings.get(site.name)?.map(({ def }) => def.nodeId));
+    const bindings = claim.bindings.filter(
+      (ref) => ref.origin !== 'local' || lexical.has(ref.def.nodeId),
+    );
+    if (bindings.some(({ def }) => def.type !== 'Function')) return null;
+    const match = narrow(bindings);
+    if (match !== undefined) return match;
+  }
+  if (claim.scope?.id !== parsed.moduleScope) return null;
+  const siblings = scopes.bindingAugmentations.get(parsed.moduleScope)?.get(site.name) ?? [];
+  return (
+    narrow(
+      siblings.filter(({ origin, def }) => origin === 'namespace' && def.type === 'Function'),
+    ) ?? null
+  );
 }
 
 export function emitFreeCallFallback(
@@ -98,6 +151,7 @@ export function emitFreeCallFallback(
   workspaceIndex: WorkspaceResolutionIndex,
   options: {
     readonly allowGlobalFallback?: boolean;
+    readonly crossFileFunctionArity?: ScopeResolver['arityCompatibility'];
     /** Language whose pass this is, carried onto the fallback outcome records
      *  so the analyze summary can report guesses/refusals PER LANGUAGE. A
      *  repo-wide total hides which language's rules are the loose ones. */
@@ -127,6 +181,8 @@ export function emitFreeCallFallback(
     readonly isNamespaceMemberVisible?: ScopeResolver['isNamespaceMemberVisible'];
     readonly invocationRejection?: ScopeResolver['invocationRejection'];
     readonly resolveOrdinaryCallables?: ScopeResolver['resolveOrdinaryCallables'];
+    readonly selectMostConstrained?: ScopeResolver['selectMostConstrained'];
+    readonly collapseCallableRedeclarations?: ScopeResolver['collapseCallableRedeclarations'];
     readonly resolveAdlCandidates?: (
       site: {
         readonly name: string;
@@ -333,7 +389,7 @@ export function emitFreeCallFallback(
         purpose: 'value' as const,
         callee: true,
       };
-      const nameClaim = lookupNameClaim(site.inScope, site.name, scopes, lookupOptions);
+      let nameClaim = lookupNameClaim(site.inScope, site.name, scopes, lookupOptions);
       const strictClaim = hasExplicitNameClaim(nameClaim, site.name);
       const qualifier =
         site.callForm === 'constructor' ? site.rawQualifiedName?.split(/[.:]/, 1)[0] : undefined;
@@ -695,7 +751,6 @@ export function emitFreeCallFallback(
               scopes,
               lookupOptions,
             );
-            fnDef = sourceCandidates[0];
           } else {
             eligibleBindingCandidates = bindingCandidates.filter((candidate) => {
               const def = candidate.def;
@@ -712,9 +767,8 @@ export function emitFreeCallFallback(
               );
               return ownerReachable || staticallyImported;
             });
-            fnDef = eligibleBindingCandidates[0]?.def;
             sourceCandidates = eligibleBindingCandidates.map((candidate) => candidate.def);
-            if (fnDef === undefined && bindingCandidates.length > 0) {
+            if (sourceCandidates.length === 0 && bindingCandidates.length > 0) {
               recordSuppressed({
                 recordSourceBinding: options.recordSourceBinding,
                 site,
@@ -727,6 +781,14 @@ export function emitFreeCallFallback(
               });
             }
           }
+          const arityCompatibility = options.crossFileFunctionArity;
+          // A local function takes precedence over imports only when the
+          // provider can bind the call or has insufficient arity evidence.
+          const functionArity =
+            arityCompatibility &&
+            ((definition: SymbolDefinition) =>
+              definition.type === 'Function' ? arityCompatibility(site, definition) : undefined);
+          fnDef = sourceCandidates[0];
           if (
             fnDef !== undefined &&
             options.isBuiltInName?.(site.name) === true &&
@@ -761,34 +823,37 @@ export function emitFreeCallFallback(
             // stopped resolving (verified via a scratch probe fixture).
             fnDef = undefined;
           }
+          // Enclosing and imported functions must satisfy the same conversions
+          // and constraints as the original lexical overloads.
+          const functionHooks: OverloadNarrowingHookCtx = {
+            providerArity: functionArity,
+            argumentTypeClasses: site.argumentTypeClasses,
+            conversionRankFn: options.conversionRankFn,
+            conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
+            constraintCompatibility: options.constraintCompatibility,
+          };
           if (
             fnDef !== undefined &&
             (options.conversionRankFn !== undefined || bindingCandidates !== undefined)
           ) {
-            const allCallables =
-              eligibleBindingCandidates === undefined
-                ? findAllCallableBindingsInScope(site.inScope, site.name, scopes, lookupOptions)
-                : eligibleBindingCandidates.map((candidate) => candidate.def);
+            const allCallables = sourceCandidates;
             if (allCallables.length > 1) {
               const { candidates: narrowed, unresolved } = narrowOverloads(
                 allCallables,
                 site.arity,
                 site.argumentTypes,
-                {
-                  argumentTypeClasses: site.argumentTypeClasses,
-                  conversionRankFn: options.conversionRankFn,
-                  conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
-                  constraintCompatibility: options.constraintCompatibility,
-                },
+                functionHooks,
               );
               if (!unresolved && narrowed.length === 1) {
                 fnDef = narrowed[0];
                 sourceCandidates = narrowed;
               } else if (
                 unresolved ||
-                (narrowed.length > 1 && narrowed.every((d) => d.filePath === narrowed[0]!.filePath))
+                (narrowed.length > 1 &&
+                  (narrowed.every((d) => d.filePath === narrowed[0]!.filePath) ||
+                    functionArity?.(fnDef) === 'incompatible'))
               ) {
-                // Cross-file shadowing keeps the first match only for known ranks.
+                // A rejected lexical candidate cannot break a tie across files.
                 recordSuppressed({
                   recordSourceBinding: options.recordSourceBinding,
                   site,
@@ -811,6 +876,21 @@ export function emitFreeCallFallback(
               if (narrowed.length === 0) sourceCandidates = [];
             }
           }
+          const alternative =
+            functionArity &&
+            applicableFunctionFallback(fnDef, site, parsed, nameClaim, scopes, functionHooks);
+          if (fnDef && alternative === null) {
+            options.recordSourceBinding?.(site, {
+              status: 'unresolved',
+              targetDefIds: [fnDef.nodeId],
+              basis: 'free-call-incompatible',
+            });
+            handledSites.add(siteKey(parsed.filePath, site));
+            continue;
+          }
+          nameClaim = alternative?.claim ?? nameClaim;
+          fnDef = alternative?.candidates[0] ?? fnDef;
+          sourceCandidates = alternative?.candidates ?? sourceCandidates;
         } else {
           // The provider owns declaration normalization and lexical barriers
           // for its argument-dependent candidate tier.
@@ -861,6 +941,7 @@ export function emitFreeCallFallback(
               seenIds.add(def.nodeId);
               return true;
             });
+            lookup = options.collapseCallableRedeclarations?.(lookup, scopes) ?? lookup;
           }
           const canNarrow =
             hasAdl ||
@@ -870,7 +951,7 @@ export function emitFreeCallFallback(
             fnDef = ordinary[0];
             sourceCandidates = ordinary;
           } else {
-            const { candidates: narrowed, unresolved } = narrowOverloads(
+            const { candidates, unresolved } = narrowOverloads(
               lookup,
               site.arity,
               site.argumentTypes,
@@ -882,6 +963,11 @@ export function emitFreeCallFallback(
                 constraintCompatibility: options.constraintCompatibility,
               },
             );
+            const preferred =
+              !unresolved && candidates.length > 1
+                ? options.selectMostConstrained?.(candidates, site)
+                : undefined;
+            const narrowed = preferred && candidates.includes(preferred) ? [preferred] : candidates;
             if (unresolved || narrowed.length !== 1) {
               recordSuppressed({
                 recordSourceBinding: options.recordSourceBinding,

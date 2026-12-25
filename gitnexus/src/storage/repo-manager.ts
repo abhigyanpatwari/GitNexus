@@ -21,9 +21,11 @@ import path from 'path';
 import {
   getGitRoot,
   getInferredRepoName,
+  hasGitDir,
   resolveRepoIdentityRoot,
   stripUrlCredentials,
 } from './git.js';
+import { contentRetentionFromMeta } from '../core/content-retention.js';
 import { compareCodeUnits, stripWindowsLongPathPrefix } from '../lib/utils.js';
 import { writeFileAtomic } from './fs-atomic.js';
 import { getGlobalDir } from './global-dir.js';
@@ -394,7 +396,7 @@ const readReconcileMetadata = async (
  * primary is provably absent. Never deletes anything.
  * Returns true when a write occurred.
  */
-const reconcileMetaDir = async (dir: string): Promise<boolean> => {
+export const reconcileMetaDir = async (dir: string): Promise<boolean> => {
   const primary = await readReconcileMetadata(dir, INDEX_METADATA_FILE);
   if (primary.state === 'invalid') {
     logger.warn(
@@ -1558,7 +1560,8 @@ export const adoptFlatBranchLabel = async (
   let dirGone = false;
   if (branchDirIsContained) {
     let rmError: NodeJS.ErrnoException | undefined;
-    await fs.rm(branchDir, { recursive: true, force: true }).catch((err: unknown) => {
+    const { removeIdleBranchDirectory } = await import('./deferred-embedding-snapshot.js');
+    await removeIdleBranchDirectory(branchDir).catch((err: unknown) => {
       rmError = err as NodeJS.ErrnoException;
     });
     // The registry summary may be dropped only for a verifiably-gone
@@ -1665,6 +1668,18 @@ export class RegistryAmbiguousTargetError extends Error {
   }
 }
 
+function registrationCommand(repoPath: string): string {
+  // Match analyze's check for a checkout, including linked worktrees.
+  const command = hasGitDir(repoPath) ? 'gitnexus index' : 'gitnexus index --allow-non-git';
+  // Avoid shell expansion. A backslash is a literal filename character on
+  // POSIX, where it can escape the closing quote, and a separator on Windows.
+  if (/["$`!%\r\n]/.test(repoPath)) {
+    return `"${command}" with the repository path quoted for your shell`;
+  }
+  const target = path.sep === '/' ? repoPath.replaceAll('\\', '\\\\') : repoPath;
+  return `${command} "${target}"`;
+}
+
 /**
  * Thrown by {@link assertAnalysisFinalized} when a successful `analyze`
  * run did not actually persist the index metadata file or did not register
@@ -1692,12 +1707,19 @@ export class AnalysisNotFinalizedError extends Error {
       missing === 'meta'
         ? `${INDEX_METADATA_FILE} was not written to ${path.join(storagePath, INDEX_METADATA_FILE)}`
         : `registry entry for ${repoPath} was not added to ${registryPath}`;
-    super(
-      `Analysis did not finalize for ${repoPath}: ${detail}. ` +
-        `The on-disk index is incomplete and was not registered. ` +
-        `Re-run "gitnexus analyze" — if the problem persists, inspect ` +
-        `${storagePath} for a stale lbug.wal that signals an aborted write.`,
-    );
+    // With the metadata on disk, running the same command again on this
+    // checkout takes the up-to-date fast path, which does not register
+    // (run-analyze, #2264), and fails here again. `gitnexus index` registers the
+    // index as it is (read-only storage included); --force rebuilds it.
+    const remedy =
+      missing === 'meta'
+        ? `The on-disk index is incomplete and was not registered. ` +
+          `Re-run "gitnexus analyze" — if the problem persists, inspect ` +
+          `${storagePath} for a stale lbug.wal that signals an aborted write.`
+        : `The index metadata was written, but a normal retry will not register it. ` +
+          `Run ${registrationCommand(repoPath)} to register the existing index. ` +
+          `To rebuild it, repeat the original analyze command with --force.`;
+    super(`Analysis did not finalize for ${repoPath}: ${detail}. ${remedy}`);
     this.name = 'AnalysisNotFinalizedError';
   }
 }
@@ -1952,6 +1974,48 @@ export const findRegistryEntryByName = (
   return undefined;
 };
 
+// On a cold mirror a detached branch may finish while the primary is still
+// building. Admit its registry entry only with its own generation evidence.
+async function findPublishedBranch(entry: RegistryEntry): Promise<DiscoveryStorage | undefined> {
+  if (!Array.isArray(entry.branches)) return undefined;
+  for (const summary of entry.branches) {
+    if (typeof summary?.branch !== 'string' || !summary.branch) continue;
+    const dir = path.join(entry.storagePath, BRANCHES_DIR, branchSlug(summary.branch));
+    try {
+      if (
+        (await fs.realpath(dir)) !==
+        path.join(await fs.realpath(entry.storagePath), BRANCHES_DIR, branchSlug(summary.branch))
+      )
+        continue;
+      const meta = await loadMeta(dir);
+      if (
+        !meta?.graphGeneration ||
+        meta.branch !== summary.branch ||
+        canonicalizePath(meta.repoPath) !== canonicalizePath(entry.path) ||
+        !meta.storagePath ||
+        canonicalizePath(meta.storagePath) !== canonicalizePath(entry.storagePath) ||
+        meta.incrementalInProgress ||
+        meta.graphWriteCollapsed ||
+        !/^[a-f0-9]{32}$/.test(meta.graphGeneration.id) ||
+        typeof meta.graphPath !== 'string' ||
+        !/^lbug\.generation\.[a-f0-9]{32}$/.test(meta.graphPath) ||
+        meta.graphPath !== `lbug.generation.${meta.graphGeneration.id}`
+      )
+        continue;
+      const file = await fs.lstat(resolveGraphPath(dir, meta));
+      if (file.isFile() && file.size > 0) {
+        return {
+          graphPath: resolveGraphPath(dir, meta),
+          contentRetention: contentRetentionFromMeta(meta),
+        };
+      }
+    } catch {
+      /* A stale branch summary cannot certify this entry. */
+    }
+  }
+  return undefined;
+}
+
 /**
  * List all registered repos from the global registry.
  *
@@ -1967,6 +2031,7 @@ export function listRegisteredRepos(opts: {
   validate: true;
   discovery: DiscoveryMetadataCache;
 }): Promise<DiscoveredRegistryEntry[]>;
+export function listRegisteredRepos(opts: { validate: true }): Promise<DiscoveredRegistryEntry[]>;
 export function listRegisteredRepos(opts?: { validate?: boolean }): Promise<RegistryEntry[]>;
 export async function listRegisteredRepos(opts?: {
   validate?: boolean;
@@ -2001,19 +2066,30 @@ export async function listRegisteredRepos(opts?: {
   for (const [entry, inspection] of entries.map(
     (entry, i) => [entry, inspections[i]] as [RegistryEntry, (typeof inspections)[number]],
   )) {
+    const publishedBranch =
+      LIST_STORAGE_REQUIREMENTS.requireCodeIndexDB &&
+      inspection.state === 'owned' &&
+      !inspection.hasCodeIndexDB
+        ? await findPublishedBranch(entry)
+        : undefined;
     const meetsRequirements =
       LIST_STORAGE_REQUIREMENTS.allowedStates.includes(inspection.state) &&
-      (!LIST_STORAGE_REQUIREMENTS.requireCodeIndexDB || inspection.hasCodeIndexDB);
+      (!LIST_STORAGE_REQUIREMENTS.requireCodeIndexDB ||
+        inspection.hasCodeIndexDB ||
+        Boolean(publishedBranch));
     if (meetsRequirements || isTransientStorageInspection(inspection)) {
       // A transient filesystem failure keeps the row visible, without evidence
       // of usable storage. Only this inspection can supply that evidence.
       if (discovery) {
         const row: DiscoveredRegistryEntry = { ...entry };
-        if (meetsRequirements && inspection.discovery) row.discovery = inspection.discovery;
+        if (meetsRequirements && (inspection.discovery || publishedBranch))
+          row.discovery = inspection.discovery ?? publishedBranch;
         else delete row.discovery;
         valid.push(row);
       } else {
-        valid.push(entry);
+        valid.push(
+          meetsRequirements && publishedBranch ? { ...entry, discovery: publishedBranch } : entry,
+        );
       }
     } else if (isSafelyPrunable(inspection)) {
       // A missing/empty directory or a registry slot with no ownership

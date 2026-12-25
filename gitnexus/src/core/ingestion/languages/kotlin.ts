@@ -13,6 +13,7 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { kotlinRenameProvider } from './kotlin/rename.js';
 import { kotlinClassIdentity } from '../class-extractors/configs/jvm.js';
 import { defineLanguage } from '../language-provider.js';
+import { shebangClassifier } from '../utils/shebang.js';
 import { createLeadingDocDescriptionExtractor } from '../utils/ast-helpers.js';
 import { assertCloneable } from '../workers/clone-safety.js';
 import { kotlinTypeConfig } from '../type-extractors/jvm.js';
@@ -32,6 +33,7 @@ import { createFieldExtractor } from '../field-extractors/generic.js';
 import { kotlinConfig } from '../field-extractors/configs/jvm.js';
 import { createMethodExtractor } from '../method-extractors/generic.js';
 import { kotlinMethodConfig } from '../method-extractors/configs/jvm.js';
+import { kotlinMethodIdSuffix, kotlinParameters } from './kotlin/arity-metadata.js';
 import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { kotlinVariableConfig } from '../variable-extractors/configs/jvm.js';
 import {
@@ -158,6 +160,7 @@ export const kotlinProvider = defineLanguage({
   // package, so the group is the whole language; members are rewritten only
   // when their graph rows change (incremental/file-row-digests.ts).
   incrementalResolutionGroup: () => 'workspace',
+  ...shebangClassifier(/^kotlinc?$/),
   readWorkspaceImports: (source) =>
     Array.from(source.matchAll(/^[\t ]*import\s+([a-zA-Z]\w*(?:\.(?:\w+|\*))+)/gm), (match) => ({
       name: match[1],
@@ -211,7 +214,11 @@ export const kotlinProvider = defineLanguage({
   mroStrategy: 'implements-split',
   callExtractor: createCallExtractor(kotlinCallConfig),
   fieldExtractor: createFieldExtractor(kotlinConfig),
-  methodExtractor: createMethodExtractor(kotlinMethodConfig),
+  methodExtractor: createMethodExtractor({
+    ...kotlinMethodConfig,
+    extractParameters: kotlinParameters,
+    extractGraphIdSuffix: kotlinMethodIdSuffix,
+  }),
   variableExtractor: createVariableExtractor(kotlinVariableConfig),
   classExtractor: kotlinClassIdentity.classExtractor,
   resolveContainerTypeOwner: kotlinClassIdentity.resolveContainerTypeOwner,

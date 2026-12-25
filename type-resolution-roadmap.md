@@ -17,21 +17,17 @@ architecture.
   both declaration orders. The typed function must reach its exact method; the
   untyped sibling must remain unresolved. Preserve return and instance-field
   bindings.
-- **Dart awaited calls (DART-04):** carry the declared awaited result into receiver
-  resolution. `(await svc.getUserAsync()).save()` must reach `User.save` and reject
-  the same-named `Address.save` decoy.
 
 ### 2. Type indexed receivers
 
-Start with JavaScript `repos[0].save()`, then address Java, C#, Ruby, PHP, Swift,
-Dart and Vue in separate provider changes. Preserve container element evidence
+Start with JavaScript `repos[0].save()`, then address Java, C#, Ruby, PHP, Swift
+and Vue in separate provider changes. Preserve container element evidence
 and implement the appropriate `ScopeResolver.elementTypeOf` routes. Keep capture
 of a subscript, recognition of its container type and inference of its element
 type separately testable.
 
 Require exact targets, same-name decoys, untyped containers and unsupported-route
-negatives. For Dart, require a recorded diagnostic when resolution fails. For
-Vue, compare a real SFC with its equivalent TypeScript control.
+negatives. For Vue, compare a real SFC with its equivalent TypeScript control.
 
 ### 3. Extend C++ template and coroutine result typing
 
@@ -43,14 +39,14 @@ Vue, compare a real SFC with its equivalent TypeScript control.
   such as `User await_resume()`. Require the exact `User.save` target and an
   unknown-awaiter negative in compiler-valid C++20 fixtures.
 
-### 4. Extend Dart call spellings and callable returns
+### 4. Extend Dart callable returns
 
-- **Non-null assertion (DART-02):** carry field ownership through
-  `svc.getUser().address!.save()`. Preserve optional-access and nullable-field
-  controls; keep awaited-call ownership covered separately.
-- **Explicit type arguments (DART-05):** resolve `svc.getTyped<User>().save()`
-  when the method declares a concrete `User` return. Treat generic return-type
-  substitution as a separate contract.
+The [Dart compiler suite](gitnexus/tools/compiler-conformance/dart/fixtures.json)
+covers typed list indexing, null assertions, awaited calls and explicit type
+arguments on methods with concrete returns (DART-01, DART-02, DART-04 and
+DART-05). Preserve the diagnostic for untyped index receivers.
+
+- Test substitution for generic return types separately from the concrete-return case.
 - **Tear-offs (DART-03):** reproduce the primary callable-return expression and
   add an ambiguous-callable negative before choosing an implementation.
 

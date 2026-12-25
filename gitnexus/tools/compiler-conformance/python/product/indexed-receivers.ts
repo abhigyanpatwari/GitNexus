@@ -7,6 +7,70 @@ import {
   hasRejectedIndexOperand,
 } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import { getRelationships, useFixture } from '../support/fixtures.js';
+import { ordered } from '../support/ordered.mjs';
+
+describe('Python generic subscript results', () => {
+  const fixture = useFixture(
+    'inline/generic-subscript-result',
+    {
+      'views.py': `class User:
+    def save(self): pass
+class Box[T]: pass
+
+def standard(xs: list[User]): xs[0].save()
+def missing(xs: "Missing[User]"): xs[0].save()
+def unindexable(xs: Box[User]): xs[0].save()
+`,
+      'imports.py': `from __future__ import annotations
+import ast
+import typing as types
+from typing import List as Rows
+from ast import List
+class Widget:
+    def save(self): pass
+def custom(xs: ast.List[Widget]): xs[0].save()
+def unrelated(xs: List[Widget]): xs[0].save()
+def standard_alias(xs: types.List[Widget]): xs[0].save()
+def standard_named(xs: Rows[Widget]): xs[0].save()
+`,
+    },
+    { workerPoolSize: 1, skipGraphPhases: true },
+  );
+
+  it('requires a known container or an indexer before dispatching on the type argument', () => {
+    const calls = getRelationships(fixture(), 'CALLS');
+    assert.deepEqual(
+      ordered(calls.filter((edge) => edge.target === 'save').map((edge) => edge.source)),
+      ['standard', 'standard_alias', 'standard_named'],
+    );
+  });
+});
+
+describe('Python iteration and subscripting', () => {
+  const fixture = useFixture(
+    'inline/iterable-subscript',
+    {
+      'views.py': `from collections.abc import Iterable, Iterator, Sequence, Generator
+class User:
+    def save(self): pass
+def sequence(xs: Sequence[User]): xs[0].save()
+def iterable(xs: Iterable[User]): xs[0].save()
+def iterator(xs: Iterator[User]): xs[0].save()
+def unique(xs: set[User]): xs[0].save()
+def generated(xs: Generator[User]): xs[0].save()
+`,
+    },
+    { workerPoolSize: 1, skipGraphPhases: true },
+  );
+
+  it('only follows the indexed element of a sequence', () => {
+    const calls = getRelationships(fixture(), 'CALLS');
+    assert.deepEqual(
+      calls.filter((edge) => edge.target === 'save').map((edge) => edge.source),
+      ['sequence'],
+    );
+  });
+});
 
 describe('Python slices of concrete collections', () => {
   const source = `class User:

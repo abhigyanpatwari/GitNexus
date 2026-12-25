@@ -38,10 +38,52 @@ JSDoc supplies the types in the passing plain, deep, optional, awaited and index
 
 ## Code and regression entry points
 
+The [class field tests](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/closure-binding-labels.test.ts)
+check calls into and out of a field initialized with an arrow, function
+expression or generator (#4709). A literal computed key supplies a stable
+name. A parenthesized function keeps the field as its caller. An arbitrary
+factory call around a callback provides no such guarantee.
+
+The [checkJs fixture](../../gitnexus/test/fixtures/compiler-conformance/javascript-callable-fields/)
+compares the function positions selected by the TypeScript compiler with
+the published method positions. It covers both the caller and the callee
+for computed, generator and private fields. Element calls such as
+`this[1]()`, `this[-1]()` and `this["confirm"]()` use the same literal keys
+as the fields. A hexadecimal field key `[0x10]` matches `this[16]()`.
+Ordinary methods follow the same rule. The checker pairs `["run"]()`
+with `this["run"]()`, `[0x20]()` with `this[32]()` and `[48]()` with
+`this[0x30]()`. A computed
+symbol such as `[Symbol.iterator]` keeps its expression spelling.
+The [parser tests](../../gitnexus/test/unit/tree-sitter-queries.test.ts)
+check that scope extraction keeps one method for the callable field and
+one property for the computed data field.
+
+Run `npm run test:conformance:javascript` from a built `gitnexus/` checkout.
+
+JavaScript shares the project configuration loader with TypeScript and Vue.
+The [incremental checks](../../gitnexus/test/unit/incremental-resolution-groups.test.ts)
+cover alias changes inherited from an installed preset (#4544). Each active
+language rechecks its consumers even if the preset is outside the source scan.
+The [package format test](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/incremental-resolution-config.test.ts)
+switches an ignored manifest to ES modules at the same commit and checks
+that the published graph drops the stale CommonJS call. Package settings
+also include the Express major version used for route resolution.
+
+The [reassignment tests](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/callable-value-flow.test.ts) retain the original declaration and any known
+replacement. An oversized target set must never produce a partial result.
+
+The optional `GITNEXUS_MAX_PROPERTY_DISPATCH_EDGES_PER_KEY` limit (#4167)
+counts distinct targets per eligible call. [Dispatch tests](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/property-dispatch-edge-budget.test.ts)
+check that an over-budget key loses all synthesized calls while direct calls and
+registration `USES` remain. [Incremental tests](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/property-dispatch-budget-incremental.test.ts)
+recheck unchanged callers when a key crosses the limit.
+The warning distinguishes a registration limit reached on an unused key from
+calls omitted on a key with eligible receivers.
+
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/javascript/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/javascript/scope-resolver.ts).
-- [javascript.test.ts](../../gitnexus/test/integration/resolvers/javascript.test.ts).
-- [javascript-object-properties.test.ts](../../gitnexus/test/integration/resolvers/javascript-object-properties.test.ts).
+- [javascript.test.ts](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/javascript.test.ts).
+- [javascript-object-properties.test.ts](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/javascript-object-properties.test.ts).
 - [javascript-captures.test.ts](../../gitnexus/test/unit/scope-resolution/javascript/javascript-captures.test.ts).
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) and

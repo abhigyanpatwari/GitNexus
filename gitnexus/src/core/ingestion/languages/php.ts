@@ -20,8 +20,16 @@ import {
 } from './php/index.js';
 
 import { SupportedLanguages } from 'gitnexus-shared';
+import { shebangClassifier } from '../utils/shebang.js';
 import { phpRenameProvider } from './php/rename.js';
+import { extractLaravelViewCalls } from './php/laravel-view-calls.js';
+import { bladeTemplateLinker } from './php/blade-views.js';
 import { createClassExtractor } from '../class-extractors/generic.js';
+import { phpNamespaceOf } from './php/captures.js';
+import { asciiLowerCase } from './php/qualified-function.js';
+import { normalizeSymfonyInjectionType } from './php/symfony.js';
+import { normalizeQualifiedName } from '../utils/qualified-name.js';
+import type { ClassExtractor } from '../class-types.js';
 import { phpClassConfig } from '../class-extractors/configs/php.js';
 import { createPhpCfgVisitor } from '../cfg/visitors/php.js';
 import {
@@ -48,6 +56,14 @@ import { phpVariableConfig } from '../variable-extractors/configs/php.js';
 import { createCallExtractor } from '../call-extractors/generic.js';
 import { phpCallConfig } from '../call-extractors/configs/php.js';
 import { isPhpResolutionConfigFile } from './php/resolution-config-files.js';
+import { isPhpRouteFile } from './php/route-group.js';
+import {
+  extractPhpRouterRequireBindings,
+  shouldExtractPhpRouterRequireBindings,
+} from './php/router-require-bindings.js';
+import { applyPhpRouterRequireContexts } from './php/router-require-context.js';
+
+export { isPhpRouteFile };
 
 const BUILT_INS: ReadonlySet<string> = new Set([
   'echo',
@@ -260,18 +276,28 @@ function phpDescriptionExtractor(
   return phpLeadingDocFallback(nodeLabel, nodeName, captureMap);
 }
 
-/** Detect Laravel route files by path convention. */
-function isPhpRouteFile(filePath: string): boolean {
-  return (
-    filePath.endsWith('.php') && (filePath.includes('/routes/') || filePath.startsWith('routes/'))
-  );
-}
+// A semicolon-style namespace precedes the declaration instead of enclosing it.
+const phpClasses = createClassExtractor(phpClassConfig);
+const phpClassExtractor: ClassExtractor = {
+  ...phpClasses,
+  extract(node, fallback) {
+    const symbol = phpClasses.extract(node, fallback);
+    if (!symbol || symbol.qualifiedName !== symbol.name) return symbol;
+    const namespace = phpNamespaceOf(node);
+    if (namespace) symbol.qualifiedName = normalizeQualifiedName(namespace) + '.' + symbol.name;
+    return symbol;
+  },
+  extractQualifiedName(node, name) {
+    return phpClassExtractor.extract(node, { name })?.qualifiedName ?? null;
+  },
+};
 
 export const phpProvider = defineLanguage({
   rename: phpRenameProvider,
   id: SupportedLanguages.PHP,
   extensions: ['.php', '.phtml', '.php3', '.php4', '.php5', '.php8'],
   isResolutionConfigFile: isPhpResolutionConfigFile,
+  ...shebangClassifier(/^php[\d.]*$/),
   entryPointPatterns: [
     /Controller$/,
     /^handle$/,
@@ -314,9 +340,35 @@ export const phpProvider = defineLanguage({
   fieldExtractor: createFieldExtractor(phpFieldConfig),
   methodExtractor: createMethodExtractor(phpMethodConfig),
   variableExtractor: createVariableExtractor(phpVariableConfig),
-  classExtractor: createClassExtractor(phpClassConfig),
+  classExtractor: phpClassExtractor,
+  definitionPropertiesExtractor({ nodeLabel, nodeName, definitionNode, parsedImports }) {
+    if (
+      nodeLabel === 'Class' &&
+      definitionNode.namedChildren.some((child) => child.type === 'abstract_modifier')
+    ) {
+      return { isAbstract: true };
+    }
+    if (nodeLabel !== 'Method' || nodeName.toLowerCase() !== '__construct') return;
+    const context = { namespace: phpNamespaceOf(definitionNode), imports: parsedImports };
+    const parameters = phpMethodConfig.extractParameters(definitionNode);
+    return {
+      // Keep signature matching on simple names, resolving raw hints only for DI.
+      symfonyParameterTypes: parameters
+        .map(({ rawType, type }) => normalizeSymfonyInjectionType(rawType ?? type ?? '', context))
+        .filter((hint) => hint !== null),
+    };
+  },
   descriptionExtractor: phpDescriptionExtractor,
   isRouteFile: isPhpRouteFile,
+  normalizeRouteMethodName: asciiLowerCase,
+  extractRouteRequireBindings: (tree, filePath, content) =>
+    shouldExtractPhpRouterRequireBindings(content)
+      ? extractPhpRouterRequireBindings(tree, filePath)
+      : [],
+  applyRouteRequireContexts: applyPhpRouterRequireContexts,
+
+  extractViewRenderCalls: extractLaravelViewCalls,
+  templateLinker: bladeTemplateLinker,
   builtInNames: BUILT_INS,
   // ── RFC #909 Ring 3: scope-based resolution hooks ──────────────────────
   emitScopeCaptures: emitPhpScopeCaptures,

@@ -30,6 +30,9 @@
 
 import { compareCodeUnits } from '../../../compare.mjs';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
@@ -47,6 +50,8 @@ import {
 } from '../../../../../dist/core/ingestion/route-extractors/java-const-resolver.js';
 import { resolveInheritedSpringRoutes } from '../../../../../dist/core/ingestion/route-extractors/spring-shared.js';
 import { normalizeExtractedRoutePath } from '../../../../../dist/core/ingestion/route-extractors/route-path.js';
+import { runPipelineFromRepo } from '../../../../../dist/core/ingestion/pipeline.js';
+import { writeFixtureRepo } from '../../../../../test/helpers/resolution-graph.js';
 
 const parser = new Parser();
 const parseSource = (p: Parser, src: string): Parser.Tree => {
@@ -304,9 +309,11 @@ public class OrderController {
   });
 
   it('does not fold a type-qualified ref from a static wildcard alone', async () => {
+    // Outside com.example, the static wildcard imports members of ApiPaths.
+    // The type name itself is out of scope, so this fixture cannot compile.
     const files = {
       [CONSTS]: CONSTS_SRC,
-      [CTL]: `package com.example;
+      [CTL]: `package com.example.web;
 import static com.example.ApiPaths.*;
 public class OrderController {
   @GetMapping(ApiPaths.ORDERS)
@@ -1455,5 +1462,294 @@ class Repeated96 { @GetMapping("/ok") public void repeated() {} }`;
       ['/p/ok'],
     );
     assert.ok(reads <= 4, `read the same prefix array ${reads} times`);
+  });
+});
+
+describe('a constant of a same-package class in another file (#4541)', () => {
+  // The reproduction from #4541. Spring MVC 6.1.14 registers GET /x, DELETE /x
+  // and DELETE /x/y; `Consts` is not imported because it shares B3's package.
+  const web = 'org.springframework.web.bind.annotation';
+  const CONSTS7 = 'src/main/java/probe7/Consts.java';
+  const B3 = 'src/main/java/probe7/B3.java';
+  const PROBE = {
+    [CONSTS7]: `package probe7;
+public class Consts {
+    static final String X = "/x";
+}`,
+    [B3]: `package probe7;
+import ${web}.*;
+@RestController
+public class B3 {
+    @GetMapping(Consts.X)
+    public String single() { return "b"; }
+
+    @DeleteMapping(value = {Consts.X, Consts.X + "/y"})
+    public String array() { return "b"; }
+}`,
+  };
+  const SPRING = ['DELETE /x', 'DELETE /x/y', 'GET /x'];
+
+  it('records the routes Spring registers, on both sides', async () => {
+    assert.deepEqual(await groupProviders(PROBE), SPRING);
+    assert.deepEqual(ingestionRoutes(PROBE), SPRING);
+  });
+
+  it('resolves each mapping in its own enclosing type', async () => {
+    const files = {
+      [CONSTS7]: PROBE[CONSTS7],
+      [B3]: `package probe7;
+import ${web}.*;
+class Holder { static class Consts { static final String X = "/other"; } }
+@RestController class B3 {
+  static final String BASE = "/here";
+  static class Helper { static final String BASE = "/elsewhere"; }
+  @GetMapping(Consts.X + BASE) public void sibling() {}
+}
+@RestController class Local {
+  static class Consts { static final String X = "/local"; }
+  @GetMapping(Consts.X) public void local() {}
+}
+@RestController class Shadow {
+  static class Consts {}
+  @PostMapping(Consts.X) public void missing() {}
+}`,
+    };
+    const expected = ['GET /local', 'GET /x/here'];
+    assert.deepEqual(await groupProviders(files), expected);
+    assert.deepEqual(ingestionRoutes(files), expected);
+  });
+
+  it('uses one package index for every mapping on a controller', async (t) => {
+    const files: Record<string, string> = {
+      [CONSTS7]: PROBE[CONSTS7],
+      [B3]: `package probe7; import ${web}.*;
+        @RestController class B3 {
+          ${Array.from({ length: 12 }, (_, i) => `@GetMapping(probe7.Consts.X + "/${i}") public void m${i}() {}`).join('\n')}
+        }`,
+    };
+    assert.ok(JAVA_HTTP_PLUGIN.prepareRepo);
+    const ctx = (await JAVA_HTTP_PLUGIN.prepareRepo({
+      repoPath: '/repo',
+      files: Object.keys(files),
+      parser: new Parser(),
+      readFile: (rel) => files[rel],
+      parseSource,
+    })) as { constants: Map<string, ReturnType<typeof extractJavaModuleConstants>> };
+    const types = ctx.constants.get(CONSTS7)?.javaTopLevelTypes;
+    assert.ok(types);
+    const visits = t.mock.method(types, Symbol.iterator);
+    const routes = JAVA_HTTP_PLUGIN.scan(parse(files[B3]), ctx, B3);
+    assert.equal(new Set(routes.map((r) => r.path)).size, 12);
+    assert.ok(visits.mock.callCount() <= 1, `${visits.mock.callCount()} package scans`);
+  });
+
+  it('keeps named package declarations and qualified arguments through the worker and group prepass', async () => {
+    const files = {
+      [CONSTS7]: `package probe7;
+class Consts {
+  static @SuppressWarnings("unused") final String BASE /* note */ = "/api";
+  static final String USERS = BASE + "/users";
+  static class Api { static final String X = "/public"; }
+  static class Internal {
+    static final String BASE = "/admin";
+    static class Api { static final String X = "/private"; }
+  }
+}`,
+      [B3]: `package probe7; import ${web}.*;
+@RestController class B3 {
+  @GetMapping(name = ("web"), /* ) */ value = {Consts . USERS, Consts /* gap */ . Api.X})
+  public void users() {}
+}`,
+      'app/Paths.java':
+        'package spaced /* gap */ . api; class Paths { static final String X = "/ok"; }',
+      'app/Fully.java': `package spaced.api;
+@${web}.RestController class Fully {
+  @${web}.GetMapping(Paths.X) public void ok() {}
+}
+@${web}.RestController class Hidden {
+  static class Paths { static final int X = 1; }
+  @${web}.PostMapping("/v" + Paths.X) public void ambiguous() {}
+}`,
+    };
+    await assertWorkerAndGroup(files, ['GET /api/users', 'GET /ok', 'GET /public']);
+  });
+
+  it('counts competing top-level declarations even in files with no string constants', async () => {
+    const files: Record<string, string> = {};
+    for (const [i, other] of [
+      'class Consts { static final int VERSION = 2; }',
+      'class Holder {} class Consts {}',
+      'import java.util.*; interface Consts {}',
+      'import java.util.List; record Consts() {}',
+      'class Consts { static @SuppressWarnings("unused") final String VERSION = "2"; }',
+    ].entries()) {
+      const pkg = `service${i}.web`;
+      files[`a/${i}/Consts.java`] =
+        `package ${pkg}; class Consts { static final String VERSION = "1"; }`;
+      files[`b/${i}/Other.java`] = `package service${i} . web; ${other}`;
+      files[`a/${i}/B3.java`] = `package ${pkg}; import ${web}.*;
+        @RestController class B3 {
+          @GetMapping("/v" + Consts.VERSION + "/orders${i}") public void orders() {}
+        }`;
+    }
+    await assertWorkerAndGroup(files, []);
+  });
+
+  async function assertWorkerAndGroup(files: Record<string, string>, expected: string[]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'java-route-ownership-'));
+    try {
+      writeFixtureRepo(root, files);
+      const { graph } = await runPipelineFromRepo(root, () => {}, { workerPoolSize: 1 });
+      const routes = [...graph.iterNodes()]
+        .filter((n) => n.label === 'Route')
+        .map((n) => `${n.properties.method} ${n.properties.name}`)
+        .sort(compareCodeUnits);
+      assert.deepEqual(routes, expected);
+      assert.deepEqual(await groupProviders(files), expected);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it('keeps controller-local and imported constants beside the same-package one', async () => {
+    const files = {
+      [CONSTS]: CONSTS_SRC,
+      'src/main/java/probe7/Consts.java': PROBE[CONSTS7],
+      'src/main/java/probe7/Mixed.java': `package probe7;
+import ${web}.*;
+import com.example.ApiPaths;
+@RestController
+public class Mixed {
+    static final String P = "/local";
+    @GetMapping(P) public String local() { return ""; }
+    @GetMapping(Mixed.P + "/own") public String own() { return ""; }
+    @GetMapping(ApiPaths.ORDERS) public String imported() { return ""; }
+    @GetMapping(Consts.X + "/same-package") public String samePackage() { return ""; }
+}`,
+    };
+    const expected = ['GET /api/v1/orders', 'GET /local', 'GET /local/own', 'GET /x/same-package'];
+    assert.deepEqual(await groupProviders(files), expected);
+    assert.deepEqual(ingestionRoutes(files), expected);
+  });
+
+  it('never borrows a same-named class from an unrelated package', async () => {
+    const files = {
+      'src/main/java/probe8/Consts.java': `package probe8;
+public class Consts { static final String X = "/wrong"; }`,
+      'lib/src/other/probe7/Consts.java': `package other.probe7;
+public class Consts { static final String X = "/wrong-too"; }`,
+      [B3]: PROBE[B3],
+    };
+    assert.deepEqual(await groupProviders(files), []);
+    assert.deepEqual(ingestionRoutes(files), []);
+  });
+
+  it('records no route for a reference it cannot prove constant', async () => {
+    const files = {
+      [CONSTS7]: `package probe7;
+public class Consts {
+    static final String DYNAMIC = System.getProperty("x");
+    static String MUTABLE = "/m";
+}`,
+      [B3]: `package probe7;
+import ${web}.*;
+@RestController
+public class B3 {
+    @GetMapping(Consts.DYNAMIC) public String dynamic() { return ""; }
+    @GetMapping(Consts.MUTABLE) public String mutable() { return ""; }
+    @GetMapping(Consts.MISSING) public String missing() { return ""; }
+}`,
+    };
+    assert.deepEqual(await groupProviders(files), []);
+    assert.deepEqual(ingestionRoutes(files), []);
+  });
+
+  it('records no route when another module declares the type with only a non-constant member', async () => {
+    // svc-b's `probe7.Consts` defines no foldable constant, but it is still a
+    // second declaration of the type; the reference cannot be pinned to svc-a's.
+    for (const imports of ['', 'import java.util.Objects;\n']) {
+      const files = {
+        'svc-a/src/main/java/probe7/Consts.java': PROBE[CONSTS7],
+        'svc-b/src/main/java/probe7/Consts.java': `package probe7;
+${imports}public class Consts {
+    static final String X = System.getProperty("x");
+}`,
+        'svc-a/src/main/java/probe7/B3.java': PROBE[B3],
+      };
+      assert.deepEqual(await groupProviders(files), [], imports);
+      assert.deepEqual(ingestionRoutes(files), [], imports);
+    }
+  });
+
+  it('still records nothing under a class prefix written through a same-package constant', async () => {
+    // Spring registers GET /api/x. Neither side folds a class-level prefix
+    // constant yet (a separate part of #4541), so both decline rather than
+    // publish the unprefixed GET /x.
+    const files = {
+      'src/main/java/probe7/Paths.java': `package probe7;
+public class Paths { public static final String API = "/api"; }`,
+      [CONSTS7]: PROBE[CONSTS7],
+      'src/main/java/probe7/Prefixed.java': `package probe7;
+import ${web}.*;
+@RestController
+@RequestMapping(Paths.API)
+public class Prefixed {
+    @GetMapping("/x") public String literal() { return ""; }
+    @GetMapping(Consts.X) public String constant() { return ""; }
+}`,
+    };
+    assert.deepEqual(await groupProviders(files), []);
+    assert.deepEqual(ingestionRoutes(files), []);
+  });
+
+  it('publishes the Route nodes through the analysis pipeline', async () => {
+    // `ingestionRoutes` folds over every file. The pipeline also applies the
+    // worker's harvest gate, which a controller with only on-demand imports
+    // has to pass for its package to be known.
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'java-same-package-routes-'));
+    try {
+      writeFixtureRepo(root, {
+        ...PROBE,
+        'src/main/java/probe8/Consts.java': `package probe8;
+public class Consts { static final String X = "/wrong"; }`,
+      });
+      const result = await runPipelineFromRepo(root, () => {}, { workerPoolSize: 1 });
+      const routes = [...result.graph.iterNodes()]
+        .filter((n) => n.label === 'Route')
+        .map((n) => `${n.properties.method} ${n.properties.name}`)
+        .sort(compareCodeUnits);
+      assert.deepEqual(routes, SPRING);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('admits a controller whose string argument holds a closing parenthesis', async () => {
+    // The harvest gate must not stop reading the annotation at the `)` inside
+    // `produces = ")"`, or the controller's package is never recorded.
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'java-same-package-paren-'));
+    try {
+      writeFixtureRepo(root, {
+        [CONSTS7]: PROBE[CONSTS7],
+        [B3]: `package probe7;
+import ${web}.*;
+@RestController
+public class B3 {
+    @GetMapping(produces = ")", value = Consts.X)
+    public String single() { return "b"; }
+
+    @GetMapping(produces = "\\")", value = Consts.X + "/escaped")
+    public String escaped() { return "b"; }
+}`,
+      });
+      const result = await runPipelineFromRepo(root, () => {}, { workerPoolSize: 1 });
+      const routes = [...result.graph.iterNodes()]
+        .filter((n) => n.label === 'Route')
+        .map((n) => `${n.properties.method} ${n.properties.name}`)
+        .sort(compareCodeUnits);
+      assert.deepEqual(routes, ['GET /x', 'GET /x/escaped']);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

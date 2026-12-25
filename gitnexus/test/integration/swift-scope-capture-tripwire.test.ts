@@ -6,6 +6,7 @@
  * quadratic on big files. Swift threads the captured node through directly
  * (issue #937, RFC #909 Ring 3). This guards against a re-introduction by
  * asserting the per-entity cost stays roughly flat across a 4× size increase.
+ * The overload type facts walk gets the same check across a 4× nesting depth.
  *
  * Complements bench/scope-capture/measure.mjs (which pins a fingerprint + a
  * 1.5× scaling budget for the `--check` CI job): this always-on test fails the
@@ -20,6 +21,9 @@
  */
 import { describe, it, expect } from 'vitest';
 import { emitSwiftScopeCaptures } from '../../src/core/ingestion/languages/swift/index.js';
+import { swiftOverloadTypeFacts } from '../../src/core/ingestion/languages/swift/overload-type-facts.js';
+import { getSwiftParser } from '../../src/core/ingestion/languages/swift/query.js';
+import type { SyntaxNode } from '../../src/core/ingestion/utils/ast-helpers.js';
 import { isLanguageAvailable } from '../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../src/config/supported-languages.js';
 
@@ -67,7 +71,9 @@ describe.skipIf(!swiftAvailable)('swift scope-capture scaling (O(n) tripwire)', 
     expect(matches.length).toBeGreaterThan(250);
   });
 
-  it('per-entity cost stays roughly flat from 250 to 1000 entities', () => {
+  // Twelve captures take 15-20 s on most CI runners and over 30 s on slow
+  // ones, so the default limit fails runs whose scaling is fine.
+  it('per-entity cost stays roughly flat from 250 to 1000 entities', { timeout: 60_000 }, () => {
     const reps = 5;
     const tSmall = timeEmit(250, reps);
     const tLarge = timeEmit(1000, reps);
@@ -76,5 +82,30 @@ describe.skipIf(!swiftAvailable)('swift scope-capture scaling (O(n) tripwire)', 
     // and parser variance; quadratic would be ~16×, so 8× cleanly separates them.
     const ratio = tLarge / Math.max(tSmall, 0.001);
     expect(ratio).toBeLessThan(8);
+  });
+
+  it('overload facts cost per level stays roughly flat from 2,000 to 8,000 nested types', () => {
+    // tree-sitter counts a cursor's depth by walking its whole stack, so a
+    // walk that asks for the depth at each node is quadratic in the depth.
+    const nested = (depth: number) =>
+      getSwiftParser().parse(
+        'struct S {'.repeat(depth) + ' static let deep = 1 ' + '}'.repeat(depth),
+      );
+    const small = nested(2000);
+    const large = nested(8000);
+    const elapsed = (root: SyntaxNode): number => {
+      const start = process.hrtime.bigint();
+      swiftOverloadTypeFacts(root);
+      return Number(process.hrtime.bigint() - start) / 1e6;
+    };
+    // Interleaved, keeping the fastest run of each, so load slows both alike.
+    let tSmall = Infinity;
+    let tLarge = Infinity;
+    for (let i = 0; i < 7; i++) {
+      tSmall = Math.min(tSmall, elapsed(small.rootNode));
+      tLarge = Math.min(tLarge, elapsed(large.rootNode));
+    }
+    // Linear would be ~4× (4× the depth); quadratic would be ~16×.
+    expect(tLarge / Math.max(tSmall, 0.001)).toBeLessThan(8);
   });
 });

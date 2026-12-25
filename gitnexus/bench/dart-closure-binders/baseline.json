@@ -1,6 +1,7 @@
 {
   "_what": "Synthetic Dart closure-binder gate for #3903 (DART-11), following bench/ruby-gem-resolution and bench/dart-deferred-imports: exact accuracy cells and fingerprints, with ratios as the only timing gates. Real capture emitter, real parse worker (dist/), real Dart ScopeResolver and pubspec loader; analyze, persistence and full-pipeline memory are outside this benchmark.",
   "_triage": "Shape and fingerprint failures are deterministic: inspect the corpus and the resolved edges, never rebaseline just to make CI green. The runner also fails, before any baseline comparison, when a function misses an expected CALLS edge or gains one the source never makes. A timing-only failure is measured a second time in the same process and fails the gate only if it repeats. For a timing failure, rerun on an idle machine and verify the report shows its profile (ci: 5 interleaved samples after 1 warmup; full: 15 after 2) before investigating a regression. Millisecond observations are context, not gates.",
+  "_compiler_conformance": "List<int> parameters now keep their declared type. The forEach calls on items no longer count as untyped binder declines. Every closure parameter decline and every relationship still matches the original workload.",
   "shapes": {
     "sibling_small": {
       "functions": 32,
@@ -10,11 +11,11 @@
       "relationships": 103,
       "calls": 64,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 128
+        "receiver-type-unresolved/untyped-binder": 32
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "7164f858fbaa461460ec19c9362af4428721da0cd2c76dab46e6915d7e848946",
+      "fingerprint": "897d74d32bd6bbc080f41b82e43de86746c59cceec3ac4224c00bfffee89b338",
       "function_scopes": 132
     },
     "sibling_function_64": {
@@ -25,11 +26,11 @@
       "relationships": 199,
       "calls": 128,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 256
+        "receiver-type-unresolved/untyped-binder": 64
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "c740b54bcd58e7361df1b80c60c4a5cc2dfffb0e43cfd85f4336d1e3bd6471dd",
+      "fingerprint": "a80a886563ecaa738643ac03969e66b21fca8a4fd00be777799df249b4a24e04",
       "function_scopes": 260
     },
     "sibling_medium": {
@@ -40,11 +41,11 @@
       "relationships": 391,
       "calls": 256,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 512
+        "receiver-type-unresolved/untyped-binder": 128
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "fd74596d2c01226d4740f5c4f5764a264feb17bb1f55daf8b9fbda00696e08dd",
+      "fingerprint": "087c2d5d1b42d69d73fb046d8ed3acd22cf78ae990e4b0b388e5299009d3b02e",
       "function_scopes": 516
     },
     "sibling_function_256": {
@@ -55,11 +56,11 @@
       "relationships": 775,
       "calls": 512,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 1024
+        "receiver-type-unresolved/untyped-binder": 256
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "4f3a210640042b0e5f3c068c349e946b77cbdceb8fc231155ab6705a2f8553f2",
+      "fingerprint": "3c48a5fd900c9e55348619298c7cd5d7568394e339849e8b03b8e10321fb1e96",
       "function_scopes": 1028
     },
     "sibling_large": {
@@ -70,11 +71,11 @@
       "relationships": 1543,
       "calls": 1024,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 2048
+        "receiver-type-unresolved/untyped-binder": 512
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "9332ec13b546d9725421f7b7212f93bb93563e5962bce8c3d550a77578b5505d",
+      "fingerprint": "83c1bfcace2ca1f0469e9a425cb80d79f31aefa0a0015225fb21ef250b886d92",
       "function_scopes": 2052
     },
     "sibling_closure_6": {
@@ -85,11 +86,11 @@
       "relationships": 167,
       "calls": 128,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 256
+        "receiver-type-unresolved/untyped-binder": 64
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "21d49b6eccbe8f709ff32ac45babff2f96dbd44d98cb8b7ba743a9e7a56cf70b",
+      "fingerprint": "92598012ef96ed23858d6b686b287e9ddca06dd6e9c80ed220c7efe3c9fca74d",
       "function_scopes": 228
     },
     "sibling_closure_12": {
@@ -100,11 +101,11 @@
       "relationships": 295,
       "calls": 256,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 512
+        "receiver-type-unresolved/untyped-binder": 128
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "678f81e67e6ab00e76ab004979404862fdea9ef3ba3269495dc8817e823c880a",
+      "fingerprint": "3baf60d9626e036fc719e3b80c971cc4f6199142c4f3cb7d22917e6f9c84d594",
       "function_scopes": 420
     },
     "sibling_closure_24": {
@@ -115,11 +116,11 @@
       "relationships": 551,
       "calls": 512,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 1024
+        "receiver-type-unresolved/untyped-binder": 256
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "3eab3ed3214be4ce1a809e10765753a576e4fb1617ced56a2d2e985d1c1cb5fb",
+      "fingerprint": "f134eeef10a7ff6d57df76a53eaf295d168795f8177996fe64d1110d82cd7997",
       "function_scopes": 804
     },
     "sibling_dense": {
@@ -130,11 +131,11 @@
       "relationships": 1063,
       "calls": 1024,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 2048
+        "receiver-type-unresolved/untyped-binder": 512
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "b6402eb2a8b632112dadc358ac9bbe1d7989ca6435491a62f7e5245953c21be3",
+      "fingerprint": "a52390533199e283cc5e28890f4472337cd18ae138a071e253313a58cac0565c",
       "function_scopes": 1572
     },
     "nested_small": {
@@ -145,11 +146,11 @@
       "relationships": 103,
       "calls": 64,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 128
+        "receiver-type-unresolved/untyped-binder": 32
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "095276e43420348b8a31afc66e8bab386729adfebfe0dcbd54d51af912080430",
+      "fingerprint": "e835bda7e2aef1e6cc5a581826eccc8f705c3280d2f22efb246505650eb215a6",
       "function_scopes": 132
     },
     "nested_function_64": {
@@ -160,11 +161,11 @@
       "relationships": 199,
       "calls": 128,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 256
+        "receiver-type-unresolved/untyped-binder": 64
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "de995087054a2c93bd8dfd13a6638f26b178fce83dfe394b5f5d0ab39bdc223c",
+      "fingerprint": "6cf3061b76c0a462ff7f4c3f10f43172598143c7e36d5fb1d7e398b4bc4d8576",
       "function_scopes": 260
     },
     "nested_medium": {
@@ -175,11 +176,11 @@
       "relationships": 391,
       "calls": 256,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 512
+        "receiver-type-unresolved/untyped-binder": 128
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "540fb75d7db19a3e667352d1f6683996942ad7a168c0f94cfc8d7a60b069b144",
+      "fingerprint": "93fd0acd73cf3b22bfb3239b8c207e7795f8b4711947723561ec541d40a86675",
       "function_scopes": 516
     },
     "nested_function_256": {
@@ -190,11 +191,11 @@
       "relationships": 775,
       "calls": 512,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 1024
+        "receiver-type-unresolved/untyped-binder": 256
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "c277a179ea09dc7b8f03e72ff64f7e808d4c969ab6592fa9006cb38f94314307",
+      "fingerprint": "886c1f5cbd2d12f4aad998174b9e0b89a88be36e96051932e81808fabcd81060",
       "function_scopes": 1028
     },
     "nested_large": {
@@ -205,11 +206,11 @@
       "relationships": 1543,
       "calls": 1024,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 2048
+        "receiver-type-unresolved/untyped-binder": 512
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "962f77c03461df95853e7267b83a96c43433294cb88b170db12c5148e65943ff",
+      "fingerprint": "dab002ea2811bcb374330adaf2d34e80546a71ca947d67c8d36ad0a133f006fd",
       "function_scopes": 2052
     },
     "nested_closure_6": {
@@ -220,11 +221,11 @@
       "relationships": 167,
       "calls": 128,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 256
+        "receiver-type-unresolved/untyped-binder": 64
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "d5e7af3e568e928052fc1c987aea8681a1ae911006d099056e661a18696c870b",
+      "fingerprint": "4ea96c5055c2ad21759520378151c8c1b982a2f7b941a858e0a5fba773b12c9c",
       "function_scopes": 228
     },
     "nested_closure_12": {
@@ -235,11 +236,11 @@
       "relationships": 295,
       "calls": 256,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 512
+        "receiver-type-unresolved/untyped-binder": 128
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "a46c995de1ee1c9a313f23c10b9c9c746b9afa14b12c8891300122c8632671df",
+      "fingerprint": "80c18ceb18abbf693b1c4c601c1d14f9fa952197915c31b38207ede07ac7809f",
       "function_scopes": 420
     },
     "nested_closure_24": {
@@ -250,11 +251,11 @@
       "relationships": 551,
       "calls": 512,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 1024
+        "receiver-type-unresolved/untyped-binder": 256
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "301265f1763864c4478936e9545ef2bfd6a5b9f17332f09fc64b5dca4ce2c404",
+      "fingerprint": "4a09788306da7135c704bc683c1ee20515545325c6a440c2c0bc903706580ae2",
       "function_scopes": 804
     },
     "nested_dense": {
@@ -265,11 +266,11 @@
       "relationships": 1063,
       "calls": 1024,
       "declines": {
-        "receiver-type-unresolved/untyped-binder": 2048
+        "receiver-type-unresolved/untyped-binder": 512
       },
       "expected_missing": 0,
       "unexpected_edges": 0,
-      "fingerprint": "803c8b88f19d812336427450343fbd9d1976e10f96989279d7d2eeca0407bb8e",
+      "fingerprint": "1c19ba5e17029322ae4699a2e70d2dfbf18a9c32617e90708aa5aaca72d6bd7e",
       "function_scopes": 1572
     },
     "bound_small": {

@@ -1,14 +1,16 @@
 /** Cargo target evidence for the name-guess veto, never a directory heuristic. */
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { glob, escape } from 'glob';
-import { parse } from 'smol-toml';
 import { canonicalRustIdent } from './visibility.js';
 import Parser from 'tree-sitter';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { getLanguageGrammar } from '../../../tree-sitter/parser-loader.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { readRepoControlFile } from '../../../../config/repo-control-file.js';
+import { compareCodeUnits } from '../../../../lib/utils.js';
+import { keyedSettings, sortedEntries } from '../resolution-settings.js';
 import {
   rustModuleFiles,
   rustModuleNames,
@@ -21,6 +23,11 @@ import {
 
 const MAX_FILES = 100_000;
 type Table = Record<string, unknown>;
+const _require = createRequire(import.meta.url);
+/** Loaded on first use, because every run and every parse worker imports this module. */
+const toml = () => _require('smol-toml') as typeof import('smol-toml');
+// eslint-disable-next-line gitnexus/require-safe-parse -- This parser reads TOML.
+const parse = (text: string): Table => toml().parse(text);
 const table = (value: unknown): value is Table =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -151,6 +158,12 @@ class CargoImports {
   private readonly roots = new Map<string, Set<string>>();
   hasUnknownLibraryName = false;
 
+  *settings() {
+    for (const [name, roots] of sortedEntries(this.roots)) {
+      yield [name, [...roots].sort(compareCodeUnits)];
+    }
+  }
+
   add(name: string, root?: string): void {
     let roots = this.roots.get(name);
     if (!roots) {
@@ -173,6 +186,7 @@ class RustCargoTargets {
   constructor(
     readonly targetsByFile: ReadonlyMap<string, ReadonlySet<string>>,
     readonly rootImports: ReadonlyMap<string, CargoImports>,
+    readonly relativeUseByTarget: ReadonlyMap<string, boolean | null>,
     readonly publicUsesByFile: ReadonlyMap<string, ReadonlySet<string>>,
     readonly relativeUseByFile: ReadonlyMap<string, boolean | null>,
     readonly moduleChildren: ReadonlyMap<string, readonly RustModuleLocation[]>,
@@ -293,15 +307,41 @@ export function isRustCargoTargetConfig(config: unknown): boolean {
 // read. The union of extern names can still rule out a crate, but cannot
 // establish a module target or prove that two files belong to one crate.
 class RustExternPrelude {
-  constructor(readonly imports: RustCargoTargets['rootImports']) {}
+  constructor(
+    readonly imports: RustCargoTargets['rootImports'],
+    readonly relativeUseByTarget: RustCargoTargets['relativeUseByTarget'],
+  ) {}
+}
+
+/** The no-op check needs Cargo's target, edition and extern-name evidence.
+ * Avoid parsing the module tree just to recover those facts. */
+export async function loadRustManifestConfig(repoPath: string) {
+  const workspace = await readCargoWorkspace(repoPath);
+  return workspace?.prelude ?? loadRustLayout(repoPath);
+}
+
+export function* rustResolutionSettings(config: unknown) {
+  if (config instanceof RustLayoutCrateName) {
+    yield ['layout', config.name];
+    return;
+  }
+  if (!(config instanceof RustCargoTargets || config instanceof RustExternPrelude)) return;
+  yield* keyedSettings('target', config.relativeUseByTarget);
+  const imports = config instanceof RustCargoTargets ? config.rootImports : config.imports;
+  for (const [target, names] of sortedEntries(imports)) {
+    yield ['extern', target, names.hasUnknownLibraryName];
+    yield* names.settings();
+  }
 }
 
 export async function loadRustResolutionConfig(repoPath: string): Promise<unknown> {
-  let prelude: RustExternPrelude | undefined;
-  const targets = await loadRustCargoTargets(repoPath, (imports) => {
-    prelude = new RustExternPrelude(imports);
-  });
-  if (targets !== undefined || prelude) return targets ?? prelude;
+  const workspace = await readCargoWorkspace(repoPath);
+  if (!workspace) return loadRustLayout(repoPath);
+  // Even an incomplete module walk can retain the manifest's extern prelude.
+  return (await resolveCargoWorkspace(workspace)) ?? workspace.prelude;
+}
+
+async function loadRustLayout(repoPath: string) {
   // An unsupported manifest can name its targets independently of the directory.
   const manifestMissing = await fs.lstat(path.join(repoPath, 'Cargo.toml')).then(
     () => false,
@@ -849,6 +889,7 @@ async function walkCargoModules(
   const config = new RustCargoTargets(
     targetsByFile,
     rootImports,
+    relativeUseByTarget,
     publicUsesByFile,
     relativeUseByFile,
     new Map([...moduleChildren].map(([key, entries]) => [key, [...entries.values()]])),
@@ -872,13 +913,35 @@ export async function loadRustCargoTargets(
   repoPath: string,
   onImports?: (imports: RustCargoTargets['rootImports']) => void,
 ): Promise<unknown> {
+  const workspace = await readCargoWorkspace(repoPath);
+  if (!workspace) return undefined;
+  onImports?.(workspace.prelude.imports);
+  return resolveCargoWorkspace(workspace);
+}
+
+interface CargoWorkspace {
+  sources: CargoSources;
+  prelude: RustExternPrelude;
+}
+
+async function resolveCargoWorkspace({ sources, prelude }: CargoWorkspace) {
+  try {
+    return await walkCargoModules(sources, prelude.relativeUseByTarget, prelude.imports);
+  } catch {
+    return undefined;
+  }
+}
+
+async function readCargoWorkspace(repoPath: string): Promise<CargoWorkspace | undefined> {
+  toml(); // Fail here on a broken install. The handler below treats an error as an unusable manifest.
   try {
     const sources = new CargoSources(await fs.realpath(repoPath));
     const roots = await collectCargoRoots(sources);
     if (roots === undefined) return undefined;
-    // Even an incomplete module walk can retain the manifest's extern prelude.
-    onImports?.(roots.rootImports);
-    return await walkCargoModules(sources, roots.relativeUseByTarget, roots.rootImports);
+    return {
+      sources,
+      prelude: new RustExternPrelude(roots.rootImports, roots.relativeUseByTarget),
+    };
   } catch {
     // I/O, parse or containment failure cannot establish target separation.
     return undefined;

@@ -15,15 +15,10 @@ export function captureExplicitInvocation(node: SyntaxNode, facts: ExplicitInvoc
   const parent = node.parent;
   let callee = node;
   if (
-    parent?.type === 'member_access_expression' &&
+    (parent?.type === 'member_access_expression' || parent?.type === 'member_binding_expression') &&
     parent.childForFieldName('name')?.id === node.id
   )
     callee = parent;
-  else if (
-    parent?.type === 'member_binding_expression' &&
-    parent.parent?.type === 'conditional_access_expression'
-  )
-    callee = parent.parent;
   const invocation = callee.parent;
   const name = node.firstNamedChild;
   if (

@@ -18,6 +18,93 @@ import { splitQualifiedName } from '../../utils/qualified-name.js';
 import { encodeMarker } from '../../utils/heritage-marker.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
+
+const RUBY_NESTED_SCOPE_TYPES = new Set([
+  'method',
+  'singleton_method',
+  'lambda',
+  'class',
+  'module',
+  'singleton_class',
+]);
+
+function rubyEnclosingClassName(fnNode: SyntaxNode): string | undefined {
+  const lexicalOwner = findEnclosingClassOrModule(fnNode);
+  return lexicalOwner?.type === 'class' ? lexicalOwner.childForFieldName('name')?.text : undefined;
+}
+
+function attachRubyQualifiedType(
+  captures: Record<string, Capture>,
+  nodes: Readonly<Record<string, SyntaxNode>>,
+): void {
+  const anchor = captures['@declaration.class'] ?? captures['@declaration.trait'];
+  if (!anchor) return;
+  const name = nodes[anchor.name]?.childForFieldName('name');
+  if (name?.type !== 'scope_resolution') return;
+  let qualifier = name.childForFieldName('scope');
+  while (qualifier?.type === 'scope_resolution') qualifier = qualifier.childForFieldName('scope');
+  if (qualifier && qualifier.type !== 'constant') return;
+  captures[anchor.name] = {
+    ...anchor,
+    declaration: { qualifiedName: buildEnclosingQualifiedName(name) },
+  };
+}
+
+function rubyReturnValue(expr: SyntaxNode): SyntaxNode {
+  let value = expr;
+  while (value.type === 'parenthesized_statements' && value.namedChildCount === 1) {
+    const inner = value.namedChild(0);
+    if (!inner) break;
+    value = inner;
+  }
+  return value;
+}
+
+function rubyConstructsOwner(expr: SyntaxNode, fnNode: SyntaxNode): boolean {
+  if (expr.type !== 'call' || expr.childForFieldName('method')?.text !== 'new') return false;
+  const receiver = expr.childForFieldName('receiver');
+  if (!receiver || (receiver.type !== 'constant' && receiver.type !== 'scope_resolution'))
+    return false;
+  const name = rubyEnclosingClassName(fnNode);
+  if (!name) return false;
+  if (receiver.text === name) return true;
+  // Compare the entire namespace. A different module may define the same leaf.
+  return splitQualifiedName(receiver.text).join('.') === buildEnclosingQualifiedName(fnNode);
+}
+
+function classifyRubyUntypedMethodReturn(fnNode: SyntaxNode) {
+  if (!isRubyLexicalMethod(fnNode)) return 'unknown';
+  const body = fnNode.childForFieldName('body');
+  return (
+    classifyUntypedMethodReturn(body, {
+      nestedScopeTypes: RUBY_NESTED_SCOPE_TYPES,
+      returnNodeType: 'return',
+      allowImplicitLastExpr: true,
+      unwrapReturnExpr: (ret) => {
+        const argList = ret.namedChild(0);
+        if (argList?.type !== 'argument_list') return argList;
+        return argList.namedChildCount === 1 ? argList.namedChild(0) : null;
+      },
+      isSelfExpr: (expr) => rubyReturnValue(expr).type === 'self',
+      isSelfConstructionExpr: (expr) => rubyConstructsOwner(rubyReturnValue(expr), fnNode),
+      isSuperCallExpr: (expr) => {
+        const value = rubyReturnValue(expr);
+        return (
+          value.type === 'super' ||
+          (value.type === 'call' && value.childForFieldName('method')?.type === 'super')
+        );
+      },
+      aliasName: (expr) => (expr.type === 'identifier' ? expr.text : undefined),
+      parseSimpleAssignment: (stmt) => {
+        if (stmt.type !== 'assignment') return null;
+        const left = stmt.childForFieldName('left');
+        if (left?.type !== 'identifier') return null;
+        return { targetName: left.text, valueNode: stmt.childForFieldName('right') };
+      },
+    }) ?? 'unknown'
+  );
+}
 
 const FUNCTION_NODE_TYPES = ['method', 'singleton_method'] as const;
 const HERITAGE_CALL_NAMES: ReadonlySet<string> = new Set(['include', 'extend', 'prepend']);
@@ -1192,6 +1279,9 @@ export function emitRubyScopeCaptures(
       continue;
     }
 
+    // Keep the compact class declaration's full identity for owner and MRO lookup.
+    attachRubyQualifiedType(grouped, nodeMap);
+
     // Reclassify declaration.function as declaration.method + attach arity
     if (grouped['@declaration.function'] !== undefined) {
       const fnNode = nodeIfType(nodeMap['@declaration.function'], ...FUNCTION_NODE_TYPES);
@@ -1207,6 +1297,14 @@ export function emitRubyScopeCaptures(
           );
           if (nameCap !== undefined) {
             grouped['@declaration.name'] = nameCap;
+          }
+          const untypedKind = classifyRubyUntypedMethodReturn(fnNode);
+          const method = grouped['@declaration.method'];
+          if (method && untypedKind) {
+            grouped['@declaration.method'] = {
+              ...method,
+              declaration: { untypedReturnKind: untypedKind },
+            };
           }
         }
 

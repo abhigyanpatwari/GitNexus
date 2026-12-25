@@ -720,7 +720,7 @@ typealias PatchMapping = ${WEB}.DeleteMapping
 typealias Remote = Inner`,
         expected: ['DELETE /local', 'POST /cross'],
       },
-    ])('binds the companion file for $label', async (row) => {
+    ])('binds the companion file for $label (%#)', async (row) => {
       const primary = 'src/main/kotlin/row/C.kt';
       const sources = new Map([
         [primary, row.source],

@@ -44,6 +44,7 @@ import {
 } from './search/cjk-segmentation.js';
 import {
   processDetectionBudgetMismatch,
+  processDetectionCoverageStatus,
   resolveProcessDetectionBudget,
 } from './ingestion/process-detection-budget.js';
 import { getIncludeDotDirs } from './ingestion/utils/include-dot-dirs.js';
@@ -142,7 +143,10 @@ export const pdgForExistingIndex = (
  * Only inspected during a local-to-shared transition; established shared slots
  * keep their existing fast path. Branch jobs belong to the same local root.
  */
-export async function hasRetainedAnalysisWork(root: string): Promise<boolean> {
+export async function hasRetainedAnalysisWork(
+  root: string,
+  options: { sourceWorktree?: string; shareWith?: string } = {},
+): Promise<boolean> {
   const pending = async (slot: string): Promise<boolean> => {
     try {
       await fs.lstat(path.join(slot, 'analysis-publication.json'));
@@ -151,7 +155,17 @@ export async function hasRetainedAnalysisWork(root: string): Promise<boolean> {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
     const meta = await loadMeta(slot);
-    return Boolean(meta?.incrementalInProgress || meta?.embeddingJob || meta?.embeddingCheckpoint);
+    if (!meta) return false;
+    // Automatic sharing seeds only the primary graph. Keep a new source-worktree
+    // pin beside that graph, and keep existing pins reachable on later refreshes.
+    if (!options.shareWith && (options.sourceWorktree || slot !== root)) return true;
+    return Boolean(
+      meta.incrementalInProgress ||
+      meta.embeddingJob ||
+      meta.embeddingCheckpoint ||
+      meta.embeddingDeferred ||
+      (meta.embeddingSkipped && meta.deferredVectorIdentity),
+    );
   };
   if (await pending(root)) return true;
   let branches;
@@ -191,6 +205,7 @@ export async function resolveAnalyzeStorageSlot(
     useParseCache?: boolean;
     noShare?: boolean;
     shareWith?: string;
+    sourceWorktree?: string;
   },
 ): Promise<AnalyzeStorageSlotResolution> {
   const storageRequirements =
@@ -213,7 +228,7 @@ export async function resolveAnalyzeStorageSlot(
     sharedStore &&
     path.resolve(previousStorage) !== path.resolve(sharedStore.checkoutSlot) &&
     !storeRootOfCheckoutSlot(previousStorage) &&
-    (await hasRetainedAnalysisWork(previousStorage))
+    (await hasRetainedAnalysisWork(previousStorage, options))
   ) {
     retainedStorage = previousStorage;
     sharedStore = undefined;
@@ -245,6 +260,7 @@ export async function resolveAnalyzePreflightDirs(
     noShare?: boolean;
     shareWith?: string;
     branch?: string;
+    sourceWorktree?: string;
   },
 ): Promise<{ storagePath: string; metaDir: string; sharedStore: SharedStoreLayout | undefined }> {
   const resolved = await resolveAnalyzeStorageSlot(repoPath, options);
@@ -274,12 +290,14 @@ export const isStorageWriteRefusal = (err: unknown): err is Error =>
  */
 export async function preflightAnalyzeStorage(
   repoPath: string,
-  slot: Parameters<typeof resolveAnalyzePreflightDirs>[1] & { repoHasGit: boolean },
+  slot: Parameters<typeof resolveAnalyzePreflightDirs>[1] & {
+    repoHasGit: boolean;
+  },
   writeNeed: Pick<EvaluateAnalyzeWriteNeedInput, 'options' | 'processDetectionBudget'>,
 ): Promise<void> {
   const { storagePath, metaDir } = await resolveAnalyzePreflightDirs(repoPath, slot);
   const existingMeta = await loadMeta(metaDir).catch(() => null);
-  const currentCommit = slot.repoHasGit ? getCurrentCommit(repoPath) : '';
+  const currentCommit = slot.repoHasGit ? getCurrentCommit(slot.sourceWorktree || repoPath) : '';
   const verdict = evaluateAnalyzeWriteNeed({
     ...writeNeed,
     currentCommit,
@@ -480,7 +498,16 @@ function environmentReasons(
   }
   const processDetectionBudget =
     input.processDetectionBudget ?? resolveProcessDetectionBudget({}, process.env);
-  if (processDetectionBudgetMismatch(existingMeta.processDetection, processDetectionBudget)) {
+  const processCoverage = processDetectionCoverageStatus({
+    processDetection: existingMeta.processDetection,
+    processGraphGeneration: existingMeta.processGraphGeneration,
+    graphGeneration: existingMeta.graphGeneration,
+    analysisInProgress: Boolean(existingMeta.incrementalInProgress),
+  });
+  if (
+    processCoverage.status === 'unknown' ||
+    processDetectionBudgetMismatch(existingMeta.processDetection, processDetectionBudget)
+  ) {
     reasons.push('process-detection');
   }
   const includeDotDirs = input.includeDotDirs ?? getIncludeDotDirs();

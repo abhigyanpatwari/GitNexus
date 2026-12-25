@@ -363,7 +363,10 @@ function resolveFileSymbolByNameUnique(
  *   - collapse `:id`, `{id}`, `[id]` path params into a single `{param}`
  */
 export function normalizeHttpPath(p: string): string {
-  let s = p.trim().split('?')[0].toLowerCase().replace(/\/+$/, '');
+  let s = p.trim().split('?')[0].toLowerCase();
+  let end = s.length;
+  while (end > 0 && s[end - 1] === '/') end--;
+  s = s.slice(0, end);
   s = s.replace(/:\w+/g, '{param}');
   s = s.replace(/\{[^}]+\}/g, '{param}');
   s = s.replace(/\[[^\]]+\]/g, '{param}');
@@ -421,7 +424,7 @@ export function normalizeConsumerPath(url: string): string | null {
     .split('/')
     .filter(Boolean)
     .map((segment) => (/^\d+$/.test(segment) ? '{param}' : segment));
-  return `/${segments.join('/')}`.replace(/\/+$/, '') || '/';
+  return `/${segments.join('/')}`;
 }
 
 /**
@@ -491,7 +494,7 @@ function requestsForFetchContract(
   }
   const bySite = new Map(consumers.map((d) => [d.requestSite, d]));
   const requests: FetchRequest[] = [];
-  // One request is listed once per reading, and only a reading under a base proves the method.
+  // Older edges may prove a send's method only on the reading under its base.
   const provedAt = new Map(sites.filter((s) => s[2]).map((s) => [s[1], s[2]]));
   for (const [, site, , owner] of sites) {
     const detection = bySite.get(site);
@@ -565,6 +568,11 @@ function methodFromRouteReason(reason: string): string | null {
 
 export class HttpRouteExtractor implements ContractExtractor {
   type = 'http' as const;
+  private readonly httpClientAliases: ReadonlySet<string>;
+
+  constructor(aliases: readonly string[] = []) {
+    this.httpClientAliases = new Set(aliases.map((alias) => alias.trim()).filter(Boolean));
+  }
 
   async canExtract(_repo: RepoHandle): Promise<boolean> {
     return true;
@@ -608,6 +616,7 @@ export class HttpRouteExtractor implements ContractExtractor {
           parser,
           readFile: (rel) => readSafe(repoPath, rel),
           parseSource: (p, src) => parseSourceSafe(p, src),
+          httpClientAliases: this.httpClientAliases,
           releaseTrees,
         });
         repoContextByPlugin.set(plugin.name, ctx);

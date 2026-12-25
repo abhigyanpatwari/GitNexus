@@ -43,6 +43,8 @@ import {
   rangeKey,
 } from '../../../core/ingestion/languages/rename-tree-sitter.js';
 import { lookupNameClaim } from '../../../core/ingestion/scope-resolution/scope/walkers.js';
+import { READ_CONCURRENCY } from '../../../core/ingestion/filesystem-walker.js';
+import { mapConcurrent } from '../../../lib/utils.js';
 import { definitionIdPosition } from '../../../core/ingestion/scope-resolution/utils/definition-id.js';
 import {
   RenameFailure,
@@ -52,6 +54,7 @@ import {
   type RenameSymbol,
   type OccurrenceEdit,
 } from './rename-plan.js';
+import { extensionlessHead } from './preview-plans.js';
 import { renameResolutionVersion, type RenameResolutionVersion } from './resolution-version.js';
 
 interface GraphRenamePlan extends RenamePlan {
@@ -161,17 +164,61 @@ export async function planGraphRename(
     throw new RenameFailure('invalid_name', 'Choose a different, nonempty identifier.');
   }
   reject(provider.validateName?.(options.new_name));
+  // Only content can claim a file with no filename language (an extensionless
+  // script), so its first bytes decide; binaries and data files are never read in
+  // full. A file that cannot be checked or opened is classified by its indexed
+  // text, and fails the plan unless that shows it is not a source.
+  const headFiles = graphNodes.filter(
+    ({ label, properties: { filePath } }) =>
+      label === 'File' &&
+      !getProviderForFile(filePath) &&
+      needsContentLanguageClassification(filePath),
+  );
+  let readError: unknown;
+  const heads = await mapConcurrent(
+    headFiles.map(({ properties: { filePath, indexedHead, indexedAtMs } }) => ({
+      filePath,
+      indexedHead,
+      indexedAtMs,
+      absolute: repositoryPath(repoPath, filePath),
+    })),
+    ({ filePath, indexedHead, indexedAtMs, absolute }) =>
+      extensionlessHead(absolute, filePath, indexedHead, indexedAtMs),
+    {
+      concurrency: READ_CONCURRENCY,
+      onError: (error) => {
+        readError ??= error;
+      },
+    },
+  );
+  if (readError !== undefined) throw readError;
+  const claimedByContent = new Map(
+    headFiles.map(({ properties: { filePath, indexedHead } }, i) => {
+      const head = heads[i] ?? '';
+      // A missing file reads as ''. It may have moved, taking its references along.
+      if (!head && typeof indexedHead === 'string' && indexedHead.startsWith('#!'))
+        throw new RenameFailure(
+          'stale_graph',
+          `An indexed script is missing or empty: ${filePath}. Re-analyze first.`,
+        );
+      return [filePath, getProviderForFileContent(filePath, head)];
+    }),
+  );
   const sourceResolvers = new Map<string, ScopeResolver>();
   const boundarySnapshots = new Map<string, string>();
   for (const node of graphNodes) {
     if (node.label !== 'File') continue;
     const filenameProvider = getProviderForFile(node.properties.filePath);
+    const likelyProvider = filenameProvider ?? claimedByContent.get(node.properties.filePath);
+    if (!likelyProvider) continue;
+    // The text of a file with a known extension can still name another language.
+    const contentDecides =
+      filenameProvider && needsContentLanguageClassification(node.properties.filePath);
     if (
-      !needsContentLanguageClassification(node.properties.filePath) &&
-      (!filenameProvider ||
-        (filenameProvider.id !== language &&
-          !provider.acceptsSourceProvider?.(filenameProvider, node.properties.filePath) &&
-          !provider.interoperatesWithSourceProvider?.(filenameProvider, node.properties.filePath)))
+      !contentDecides &&
+      likelyProvider.id !== language &&
+      !provider.acceptsSourceProvider?.(likelyProvider, node.properties.filePath) &&
+      !provider.interoperatesWithSourceProvider?.(likelyProvider, node.properties.filePath)
     )
       continue;
     const sourceProvider = getProviderForFileContent(

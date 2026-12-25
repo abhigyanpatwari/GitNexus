@@ -28,6 +28,12 @@ export default class PerfSequencer extends BaseSequencer {
     if (!groups) {
       const estimates = Object.fromEntries(
         [...keyed].map(([key, spec]) => {
+          // On Windows this suite alone took 879 s. File size misses its database IO.
+          if (
+            process.env.GITNEXUS_SHARD_PROFILE === 'windows-latest' &&
+            key === 'lbug-db:test/unit/incremental-write-integrity.test.ts'
+          )
+            return [key, 44_000];
           let sizeKb = 0;
           try {
             sizeKb = statSync(spec.moduleId).size / 1024;

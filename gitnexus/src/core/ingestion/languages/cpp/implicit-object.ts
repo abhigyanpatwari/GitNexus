@@ -1,4 +1,9 @@
-import type { ParameterTypeClass, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import type {
+  ParameterTypeClass,
+  ReferenceSite,
+  SourcePosition,
+  SymbolDefinition,
+} from 'gitnexus-shared';
 import { sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
 
 type KnownCv = Exclude<ParameterTypeClass['cv'], 'unknown'>;
@@ -67,13 +72,28 @@ export function cppMethodObject(def: SymbolDefinition): CppMethodObject | undefi
   );
 }
 
+// The final subscript and the member lookup share the call's source position.
+// Unlike capture facts this depends on template substitution in the current
+// workspace, so recompute it on a warm parse instead of serializing it.
+const subscriptObjects = new WeakMap<SourcePosition, CppImplicitObject>();
+
+export function recordCppSubscriptObject(at: SourcePosition, object: string): void {
+  subscriptObjects.set(at, {
+    cv: cvOf(/\bconst\b/u.test(object), /\bvolatile\b/u.test(object)),
+    category: 'rvalue',
+  });
+}
+
 export function cppCallObject(
   file: string | undefined,
   site: ReferenceSite,
 ): CppImplicitObject | undefined {
-  return file === undefined
-    ? undefined
-    : factsByFile.get(file)?.receivers[sourceRangeKey(site.atRange)];
+  return (
+    subscriptObjects.get(site.atRange) ??
+    (file === undefined
+      ? undefined
+      : factsByFile.get(file)?.receivers[sourceRangeKey(site.atRange)])
+  );
 }
 
 function cvOf(isConst: boolean, isVolatile: boolean): KnownCv {

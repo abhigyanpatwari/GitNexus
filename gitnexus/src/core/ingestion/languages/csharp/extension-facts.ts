@@ -18,6 +18,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   captureInvocationFacts,
   csharpMethodConstraints,
+  isTopLevelType,
   type InvocationFacts,
 } from './binding-facts.js';
 import { createCsharpInvocationTypeNames } from './qualified-type-names.js';
@@ -29,7 +30,11 @@ import {
 } from './identifiers.js';
 import type { CsharpResolutionConfig } from './resolution-config.js';
 
-import { expressionEvidence, type ExpressionEvidence } from './expression-evidence.js';
+import {
+  expressionEvidence,
+  integerArgumentConstant,
+  type ExpressionEvidence,
+} from './expression-evidence.js';
 
 export interface ExtensionArgument {
   evidence?: ExpressionEvidence;
@@ -157,11 +162,7 @@ function extensionSignature(
     owner.namedChildren.some((c) => c.type === 'type_parameter_list')
   )
     return undefined;
-  // The grammar puts a file-scoped namespace header and its types side by side
-  // under the compilation unit. Block namespaces have a declaration list.
-  const container = owner.parent;
-  if (container?.type !== 'compilation_unit' && container?.parent?.type !== 'namespace_declaration')
-    return undefined;
+  if (!isTopLevelType(owner)) return undefined;
   if (!parameters?.[0]?.type) return undefined;
   return {
     privateMember: !hasModifier(method, 'public') && !hasModifier(method, 'internal'),
@@ -417,7 +418,11 @@ export function recordExtensionCall(
     if (variable) applyLocalArgument(value, variable, localReference);
     if (expr?.type === 'declaration_expression' && mode?.type === 'out')
       applyOutDeclaration(value, expr);
-    if (expr?.type === 'integer_literal') value.integer = expr.text;
+    const constant = integerArgumentConstant(expr);
+    if (constant) {
+      value.integer = constant.integer;
+      if (!value.type) value.type = constant.type;
+    }
     if (expr?.type === 'default_expression' && expr.text === 'default') value.type = 'default';
     return value;
   });

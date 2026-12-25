@@ -1,10 +1,40 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { test } from 'node:test';
+import { runNativeChecks } from './runner.mjs';
 import { checkProjects, checkReports, validateProject } from './projects.mjs';
 import { compilerDiagnostics, diagnosticForCall, sourcePositions } from './positions.mjs';
 import { compilerReport } from './report.mjs';
 
 const project = { project: 'controls', names: new Set(['pick']), sites: 2, edges: 2 };
+
+test('a compiled reporter is built once and cleaned up on build and comparison failures', async () => {
+  const provider = new URL('../c/check.mjs', import.meta.url);
+  for (const failBuild of [true, false]) {
+    const directories = [];
+    let attempts = 0;
+    await assert.rejects(
+      runNativeChecks(provider, {
+        extensions: ['.c', '.h'],
+        build(directory) {
+          directories.push(directory);
+          assert.ok(existsSync(directory));
+          if (failBuild) throw new Error('build failed');
+          return () => {
+            attempts++;
+            throw new Error('report failed');
+          };
+        },
+      }),
+      failBuild ? /build failed/ : /conformance failures/,
+    );
+    assert.equal(directories.length, 1);
+    assert.equal(existsSync(directories[0]), false);
+    if (failBuild) assert.equal(attempts, 0);
+    else assert.ok(attempts > 1);
+  }
+});
+
 const from = 'Input#4:0';
 const [first, second] = ['Input#1:0', 'Input#2:0'];
 const report = {

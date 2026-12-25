@@ -1,12 +1,23 @@
 import type { ParsedFile, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import {
+  findClassBindingInScope,
+  findReceiverTypeBinding,
+} from '../../scope-resolution/scope/walkers.js';
+import { invocationFacts } from './invocation.js';
+import { lookupOwnedMembersByOwner } from '../../model/owned-members-lookup.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { registerInferredMethodResult } from '../../scope-resolution/passes/inferred-method-results.js';
+import {
+  registerInferredMethodResult,
+  type MethodResultOrigin,
+} from '../../scope-resolution/passes/inferred-method-results.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { computePythonArityMetadata } from './arity-metadata.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
 import {
   classifyPythonBoundReceiver,
   hasPythonProvenCallShape,
-  pythonImplicitSelfReturnClassName,
+  pythonImplicitMethodResult,
   isPythonStaticLikeMethod,
 } from './receiver-binding.js';
 import {
@@ -21,7 +32,18 @@ import {
 } from './call-binding.js';
 
 type PositionTuple = readonly [line: number, column: number];
+// A position alone is the original receiver-return encoding. Other results
+// travel with the same declaration provenance and call-shape evidence.
+type MethodResultTuple =
+  | PositionTuple
+  | readonly [number, number, Exclude<MethodResultOrigin, 'receiver'>];
 type CallShapeTuple = readonly [line: number, column: number, positionalCount: number];
+type ChainedArguments = readonly [
+  line: number,
+  column: number,
+  count: number,
+  ...keywords: string[],
+];
 type CapacityTuple = readonly [line: number, column: number, capacity: number];
 type KeywordCallTuple = readonly [
   line: number,
@@ -42,7 +64,8 @@ export interface PythonSubtypeDispatchSideChannel {
   readonly ordinaryClasses?: readonly PositionTuple[];
   readonly simplePositionalCalls: readonly CallShapeTuple[];
   readonly memberPositionalCalls?: readonly CallShapeTuple[];
-  readonly receiverReturnMethods?: readonly PositionTuple[];
+  readonly chainedArguments?: readonly ChainedArguments[];
+  readonly receiverReturnMethods?: readonly MethodResultTuple[];
   readonly positionalCapacities: readonly CapacityTuple[];
   /** Calls that pass keywords. A call that passes none is in `simplePositionalCalls`. */
   readonly keywordCalls?: readonly KeywordCallTuple[];
@@ -52,7 +75,9 @@ export interface PythonSubtypeDispatchSideChannel {
 const ordinaryClassesByFile = new Map<string, Set<string>>();
 const simplePositionalCallsByFile = new Map<string, Map<string, number>>();
 const memberPositionalCallsByFile = new Map<string, Map<string, number>>();
-const receiverReturnMethodsByFile = new Map<string, Set<string>>();
+const receiverReturnMethodsByFile = new Map<string, Map<string, MethodResultOrigin>>();
+const chainedArgumentsByFile = new Map<string, Map<string, ChainedArguments>>();
+const chainedArgumentsBySite = new WeakMap<ReferenceSite, ChainedArguments>();
 const positionalCapacitiesByFile = new Map<string, Map<string, number>>();
 const keywordCallsByFile = new Map<string, Map<string, PythonCallShape>>();
 const signaturesByFile = new Map<string, Map<string, PythonSignature>>();
@@ -71,6 +96,7 @@ export function beginPythonSubtypeDispatchCapture(filePath: string): void {
   ordinaryClassesByFile.delete(filePath);
   simplePositionalCallsByFile.delete(filePath);
   memberPositionalCallsByFile.delete(filePath);
+  chainedArgumentsByFile.delete(filePath);
   receiverReturnMethodsByFile.delete(filePath);
   positionalCapacitiesByFile.delete(filePath);
   keywordCallsByFile.delete(filePath);
@@ -107,6 +133,24 @@ export function pythonOrdinaryUnionClass(def: SymbolDefinition): boolean {
     ordinaryClassesByFile.get(def.filePath)?.has(positionKey(position.line, position.column)) ===
     true
   );
+}
+
+function storeChainedArguments(filePath: string, fact: ChainedArguments): void {
+  recordFor(chainedArgumentsByFile, filePath, positionKey(fact[0], fact[1]), fact);
+}
+
+/** Fixed argument lists on a chained producer can prove its invocation inapplicable. */
+export function recordPythonChainedArguments(
+  filePath: string,
+  selector: SyntaxNode,
+  mapLine?: LineMapper,
+): void {
+  const [line, column] = nodePosition(selector, mapLine);
+  const call = invocationFacts(filePath)?.calls[positionKey(line, column)];
+  // super() in a classmethod leaves an ordinary instance method unbound.
+  if (!call || (call.constructedOwner === 'super' && call.superOwner !== 'instance')) return;
+  const count = call.positional + call.keywords.length;
+  storeChainedArguments(filePath, [line, column, count, ...call.keywords]);
 }
 
 /** Record calls whose arguments are all ordinary positional expressions. */
@@ -232,14 +276,13 @@ export function recordPythonSubtypeMethodShape(
   // its parameter list cannot prove a concrete subtype dispatch target.
   if (!hasPythonProvenCallShape(fnNode)) return;
   const [line, column] = nodePosition(fnNode, mapLine);
-  if (pythonImplicitSelfReturnClassName(fnNode) !== null) {
-    let methods = receiverReturnMethodsByFile.get(filePath);
-    if (!methods) {
-      methods = new Set();
-      receiverReturnMethodsByFile.set(filePath, methods);
-    }
-    methods.add(positionKey(line, column));
-  }
+  const origin = pythonImplicitMethodResult(
+    fnNode,
+    (init) =>
+      positionalCapacity(init) !== undefined &&
+      computePythonArityMetadata(init).requiredParameterCount === 0,
+  );
+  if (origin) recordFor(receiverReturnMethodsByFile, filePath, positionKey(line, column), origin);
   const signature = pythonSignatureOf(fnNode);
   if (signature !== undefined) {
     recordFor(signaturesByFile, filePath, positionKey(line, column), signature);
@@ -295,7 +338,12 @@ export function collectPythonSubtypeDispatchSideChannel(
   const callSites = counts(simplePositionalCallsByFile);
   const memberCalls = counts(memberPositionalCallsByFile);
   const capacities = counts(positionalCapacitiesByFile);
-  const receiverReturnMethods = positions(receiverReturnMethodsByFile.get(filePath));
+  const chainedArguments = [...(chainedArgumentsByFile.get(filePath)?.values() ?? [])];
+  const receiverReturnMethods = positioned(
+    receiverReturnMethodsByFile.get(filePath),
+    (position, origin): MethodResultTuple =>
+      origin === 'receiver' ? position : [...position, origin],
+  );
   const ordinaryClasses = positions(ordinaryClassesByFile.get(filePath));
   const keywordCalls = positioned(
     keywordCallsByFile.get(filePath),
@@ -309,6 +357,7 @@ export function collectPythonSubtypeDispatchSideChannel(
   const recorded = [
     callSites,
     capacities,
+    chainedArguments,
     receiverReturnMethods,
     ordinaryClasses,
     keywordCalls,
@@ -321,6 +370,7 @@ export function collectPythonSubtypeDispatchSideChannel(
     simplePositionalCalls: callSites,
     ...(receiverReturnMethods.length ? { receiverReturnMethods } : {}),
     ...(memberCalls.length > 0 ? { memberPositionalCalls: memberCalls } : {}),
+    ...(chainedArguments.length ? { chainedArguments } : {}),
     positionalCapacities: capacities,
     ...(keywordCalls.length > 0 ? { keywordCalls } : {}),
     ...(signatures.length > 0 ? { signatures } : {}),
@@ -368,13 +418,12 @@ export function applyPythonSubtypeDispatchSideChannel(parsed: ParsedFile): void 
   restoreCounts(data.simplePositionalCalls, simplePositionalCallsByFile);
   if (Array.isArray(data.memberPositionalCalls))
     restoreCounts(data.memberPositionalCalls, memberPositionalCallsByFile);
-  if (Array.isArray(data.receiverReturnMethods)) {
-    const methods = new Set<string>();
-    for (const at of data.receiverReturnMethods) {
-      if (Array.isArray(at) && validPosition(at)) methods.add(positionKey(at[0], at[1]));
+  if (Array.isArray(data.chainedArguments)) {
+    for (const fact of data.chainedArguments) {
+      if (validChainedArguments(fact)) storeChainedArguments(parsed.filePath, fact);
     }
-    if (methods.size) receiverReturnMethodsByFile.set(parsed.filePath, methods);
   }
+  restoreMethodResults(parsed.filePath, data.receiverReturnMethods);
   restoreCounts(data.positionalCapacities, positionalCapacitiesByFile);
   restoreBindingFacts(parsed.filePath, data);
 }
@@ -438,6 +487,20 @@ function restoreBindingFacts(filePath: string, data: PythonSubtypeDispatchSideCh
   }
 }
 
+function restoreMethodResults(filePath: string, entries?: readonly MethodResultTuple[]): void {
+  if (!Array.isArray(entries)) return;
+  const methods = new Map<string, MethodResultOrigin>();
+  for (const entry of entries) {
+    if (!Array.isArray(entry) || !validPosition(entry.slice(0, 2))) continue;
+    const [line, column, origin] = entry;
+    if (entry.length === 2) methods.set(positionKey(line, column), 'receiver');
+    else if (entry.length === 3 && (origin === 'declaring-type' || origin === 'super')) {
+      methods.set(positionKey(line, column), origin);
+    }
+  }
+  if (methods.size) receiverReturnMethodsByFile.set(filePath, methods);
+}
+
 function validPosition(value: readonly number[]): value is PositionTuple {
   return (
     value.length === 2 &&
@@ -445,6 +508,15 @@ function validPosition(value: readonly number[]): value is PositionTuple {
     value[0]! > 0 &&
     Number.isInteger(value[1]) &&
     value[1]! >= 0
+  );
+}
+
+function validChainedArguments(value: unknown): value is ChainedArguments {
+  return (
+    Array.isArray(value) &&
+    validCallShape(value.slice(0, 3)) &&
+    value.length <= value[2] + 3 &&
+    value.slice(3).every((name) => typeof name === 'string' && name.length > 0)
   );
 }
 
@@ -492,12 +564,23 @@ export function pythonCallBindsToMember(
 }
 
 /** Capture-time declaration provenance is independent of attribute or free-name bindings. */
-function pythonMethodReturnsReceiver(method: SymbolDefinition): boolean {
+function pythonMethodResultOrigin(method: SymbolDefinition): MethodResultOrigin | undefined {
+  if (method.type !== 'Method') return undefined;
   const at = definitionIdPosition(method.nodeId, method.filePath);
-  return (
-    at !== undefined &&
-    receiverReturnMethodsByFile.get(method.filePath)?.has(positionKey(at.line, at.column)) === true
-  );
+  if (at === undefined) return undefined;
+  return receiverReturnMethodsByFile.get(method.filePath)?.get(positionKey(at.line, at.column));
+}
+
+function indexChainedArguments(file: ParsedFile): void {
+  for (const site of file.referenceSites ?? []) {
+    if (site.kind !== 'call' || !site.nameRange) continue;
+    const at = site.nameRange;
+    const fact = chainedArgumentsByFile
+      .get(file.filePath)
+      ?.get(positionKey(at.startLine, at.startCol));
+    if (fact) chainedArgumentsBySite.set(site, fact);
+    else chainedArgumentsBySite.delete(site);
+  }
 }
 
 /** Snapshot call evidence for this resolution run, then register only proven method declarations. */
@@ -507,20 +590,22 @@ export function registerPythonImplicitMethodResults(
 ): void {
   const calls = new Map<string, Map<string, number>>();
   for (const file of files) {
+    indexChainedArguments(file);
     const sites = memberPositionalCallsByFile.get(file.filePath);
     if (sites) calls.set(file.filePath, sites);
     for (const method of file.localDefs) {
-      if (method.type !== 'Method' || !pythonMethodReturnsReceiver(method)) continue;
+      const origin = pythonMethodResultOrigin(method);
+      if (!origin) continue;
       const min = method.requiredParameterCount;
       const max = pythonSubtypePositionalCapacity(method);
       if (min === undefined || max === undefined) continue;
       registerInferredMethodResult(
         scopes,
         method.nodeId,
-        'receiver',
-        (site, _method, callerFilePath) => {
+        origin,
+        (site, _method, callerFilePath, instanceBound) => {
           const at = site.nameRange;
-          if (!at) return false;
+          if (!instanceBound || !at) return false;
           const count = calls.get(callerFilePath)?.get(positionKey(at.startLine, at.startCol));
           return count !== undefined && count >= min && count <= max;
         },
@@ -536,3 +621,84 @@ export function pythonSubtypePositionalCapacity(candidate: SymbolDefinition): nu
     .get(candidate.filePath)
     ?.get(positionKey(position.line, position.column));
 }
+
+/** Restrict rejection to access through an instance: Class.method(instance) has a different signature. */
+function boundProducerReceiver(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  const receiver = site.explicitReceiver?.name;
+  if (!receiver) return false;
+  const open = receiver.indexOf('(');
+  if (open !== -1 && receiver.endsWith(')')) {
+    const callee = receiver.slice(0, open).trim();
+    if (callee === 'super') return true;
+    return (
+      findClassBindingInScope(site.inScope, callee, scopes, undefined, {
+        purpose: 'value',
+        position: site.atRange,
+        uniqueQualifiedNameFallback: false,
+      })?.nodeId === owner.nodeId
+    );
+  }
+  const binding = findReceiverTypeBinding(site.inScope, receiver, scopes, {
+    position: site.atRange,
+  });
+  if (!binding || binding.declaredSpelling !== undefined) return false;
+  return INSTANCE_BINDINGS.has(binding.source);
+}
+
+const INSTANCE_BINDINGS = new Set(['constructor-inferred', 'annotation', 'parameter-annotation']);
+
+function chainedArgumentRejection(
+  method: SymbolDefinition,
+  args: ChainedArguments,
+): string | undefined {
+  const at = definitionIdPosition(method.nodeId, method.filePath);
+  if (!at) return undefined;
+  const signature = signaturesByFile.get(method.filePath)?.get(positionKey(at.line, at.column));
+  if (!signature) return undefined;
+  const [, , count, ...keywords] = args;
+  // Invocation capture normalizes identifiers the way the interpreter does.
+  const bound = keywords.length
+    ? {
+        ...signature,
+        receiver: signature.receiver?.normalize('NFKC'),
+        params: signature.params.map(
+          ([name, kind, required]): PythonParameterTuple => [
+            name.normalize('NFKC'),
+            kind,
+            required,
+          ],
+        ),
+      }
+    : signature;
+  if (!pythonCallBinds(bound, { positional: count - keywords.length, keywords })) {
+    return 'The arguments do not bind to the selected method signature.';
+  }
+}
+
+/** An impossible producer cannot contribute a CALLS edge or type the next call. */
+export const resolvePythonChainedMember: ScopeResolver['resolveReceiverMember'] = (
+  owner,
+  name,
+  site,
+  scopes,
+  model,
+  excludeMember,
+) => {
+  const args = chainedArgumentsBySite.get(site);
+  if (!args || !boundProducerReceiver(owner, site, scopes)) return undefined;
+  for (const id of new Set([owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)])) {
+    const members = lookupOwnedMembersByOwner(model, id, name);
+    const [method] = members;
+    if (!method) continue;
+    if (members.length !== 1 || method.type !== 'Method' || excludeMember?.(method))
+      return undefined;
+    if (!method.untypedReturnKind && !/^super\s*\(/u.test(site.explicitReceiver?.name ?? ''))
+      return undefined;
+    const detail = chainedArgumentRejection(method, args);
+    return detail ? { kind: 'inapplicable', candidateIds: [method.nodeId], detail } : undefined;
+  }
+};

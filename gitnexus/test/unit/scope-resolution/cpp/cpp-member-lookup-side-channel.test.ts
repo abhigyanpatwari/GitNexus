@@ -26,7 +26,7 @@ it.each([
   { methods: { key: { cv: 'const', isConversionFunction: 'true' } }, receivers: {} },
   { methods: { key: { cv: 'none', conditionalExplicit: 'true' } }, receivers: {} },
   { methods: { key: { cv: 'none', restrictedAccess: 'true' } }, receivers: {} },
-])('discards malformed implicit object facts from the parse worker', (payload) => {
+])('discards malformed implicit object facts from the parse worker (%#)', (payload) => {
   const file = 'broken-receiver.cpp';
   setCppImplicitObjects(file, { methods: { key: { cv: 'const' } }, receivers: {} });
   const parsed = extractParsedFile(cppProvider, 'struct X { int get() const; };', file)!;
@@ -47,7 +47,7 @@ describe('C++ member-lookup capture side-channel', () => {
     { usingDeclarations: [null] },
     { usingDeclarations: [{ namespace: 'helpers', name: 'work', range: null }] },
   ])(
-    'ignores malformed namespace using records during include resolution',
+    'ignores malformed namespace using records during include resolution (%#)',
     ({ usingDeclarations }) => {
       const parsed = extractParsedFile(
         cppProvider,
@@ -68,7 +68,7 @@ describe('C++ member-lookup capture side-channel', () => {
     },
     { baseEdges: [{ childName: 'D', baseName: 'B', isVirtual: 1 }], memberUsings: [] },
     { baseEdges: [], memberUsings: [{ childName: 'D', baseName: 'B', memberName: 1 }] },
-  ])('discards malformed inheritance evidence when restoring a worker record', (payload) => {
+  ])('discards malformed worker inheritance evidence (%#)', (payload) => {
     const file = 'broken-hierarchy.cpp';
     const parsed = extractParsedFile(cppProvider, 'struct B {}; struct D : B {};', file)!;
     expect(collectCppMemberLookupSideChannel(file).baseEdges).toHaveLength(1);

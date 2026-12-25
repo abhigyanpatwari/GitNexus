@@ -18,6 +18,7 @@ import {
   stripCppSpecifiers,
 } from './interpret.js';
 import type { CppCaptureSideChannel } from './capture-side-channel.js';
+import { recordCppSubscriptObject } from './implicit-object.js';
 import {
   cppDeclaredIndexKey,
   cppExpressionOperand,
@@ -26,6 +27,7 @@ import {
   cppLexicalOperand,
   registerCppIndexDeclarations,
   resetCppIndexDeclarations,
+  shadowsCppIndexContainer,
 } from './index-declarations.js';
 
 const NON_ARITHMETIC_EXPRESSIONS = new Set([
@@ -166,6 +168,35 @@ function signedCppNumberIndex(
     return cppNumberIndex(subscript, operator + value.text, classify);
 }
 
+/** Only built-in int addition and subtraction preserve the exact key here.
+ * A class can overload either operator and a wider operand can change the result. */
+function intOffsetOperand(
+  subscript: SyntaxNode,
+  expression: SyntaxNode,
+  classify: NumberClass,
+): IndexOperand | undefined {
+  const operator = expression.childForFieldName('operator')?.text;
+  if (operator !== '+' && operator !== '-') return;
+  const parameters = directFunctionParameters(subscript);
+  const isInt = (node: SyntaxNode | null) => {
+    if (node?.type === 'number_literal') {
+      const shape = classify(node.text);
+      return (shape?.typeIdentity ?? shape?.base) === 'int';
+    }
+    if (node?.type !== 'identifier') return false;
+    return parameters?.namedChildren.some((parameter) => {
+      const id = parameter.childForFieldName('declarator');
+      return (
+        id?.type === 'identifier' &&
+        id.text === node.text &&
+        parameter.childForFieldName('type')?.text === 'int'
+      );
+    });
+  };
+  if (isInt(expression.childForFieldName('left')) && isInt(expression.childForFieldName('right')))
+    return { kind: 'literal', value: 'int' };
+}
+
 export function cppIndexOperand(
   subscript: SyntaxNode,
   classify: NumberClass,
@@ -183,6 +214,8 @@ export function cppIndexOperand(
   switch (operand.type) {
     case 'identifier':
       return { kind: 'binding', value: operand.text };
+    case 'binary_expression':
+      return intOffsetOperand(subscript, operand, classify);
     case 'unary_expression':
       return signedCppNumberIndex(subscript, operand, classify);
     case 'number_literal':
@@ -360,9 +393,24 @@ export function stripCppReferences(type: string): string {
 /** Qualifiers of a template argument participate in key and pointee identity. */
 function indexContainer(spelling: string): string {
   const open = spelling.indexOf('<');
-  return open < 0
-    ? stripCppSpecifiers(spelling)
-    : stripCppSpecifiers(spelling.slice(0, open)) + spelling.slice(open);
+  if (open < 0) return stripCppSpecifiers(spelling);
+  const end = spelling.lastIndexOf('>') + 1;
+  if (end <= open) return spelling;
+  return (
+    stripCppSpecifiers(spelling.slice(0, open)) +
+    spelling.slice(open, end) +
+    stripCppSpecifiers(spelling.slice(end))
+  );
+}
+
+/** Only cv on the object participates in choosing a subscript member.
+ * Keep both prefix and suffix qualifiers outside the template arguments. */
+function indexObjectSpelling(container: string): string {
+  const open = container.indexOf('<');
+  const end = container.lastIndexOf('>');
+  return open < 0 || end <= open
+    ? container
+    : container.slice(0, open) + ' ' + container.slice(end + 1);
 }
 
 function fundamentalIdentity(type: string): string | undefined {
@@ -609,23 +657,30 @@ function cppRejectsTypedOperand(
  * for overloads whose object qualifiers or return type cannot be proved. */
 export function cppDeclaredIndexResult(container: string, via: CppIndexRoute): string | undefined {
   const name = stripCppReferences(indexContainer(container));
-  if (!via.operand || /\bvolatile\b/u.test(container) || /[*[\]]/u.test(name)) return;
+  const object = indexObjectSpelling(container);
+  if (!via.operand || /\bvolatile\b/u.test(object) || /[*[\]]/u.test(name)) return;
   const methods = cppIndexSubscripts(name, via);
   if (!methods) return;
   const spelling = via.operand.value;
   const type = spelling.startsWith('<zero>')
     ? (spelling.slice(7) || 'int').replaceAll('.', ' ')
     : cppOperandType(spelling, via);
-  const key = type && fundamentalIdentity(type);
+  const key = type?.endsWith('*') ? type : type && fundamentalIdentity(type);
   if (!key) return;
   // For a mutable object a non-const member wins an otherwise equal
   // match. If it would need an argument conversion while a const member
   // has an exact key, neither candidate wins on both arguments.
-  const useConst = /\bconst\b/u.test(container) || methods.every((entry) => entry.isConst);
+  const useConst = /\bconst\b/u.test(object) || methods.every((entry) => entry.isConst);
   const matches = methods.filter((entry) => entry.isConst === useConst && entry.key === key);
   if (matches.length !== 1) return;
-  const method = matches[0];
-  if (cppIndexDeclaration(method.result, via)?.kind === 'class') return method.result;
+  const written = matches[0].result;
+  const result = indexContainer(written);
+  if (cppIndexDeclaration(result, via)?.kind !== 'class') return;
+  // valueSubscript accepts only by-value results. Class lookup needs the
+  // unqualified name, but the implicit argument keeps its own cv qualifiers.
+  const at = via.declarationContext?.useSite.atRange;
+  if (at && via.selectedMember) recordCppSubscriptObject(at, indexObjectSpelling(written));
+  return result;
 }
 
 export function incompatibleCppKey(
@@ -665,6 +720,12 @@ export function cppIndexValidationElementType(
   if (written.endsWith('*')) return written.slice(0, -1).trim();
   const declared = cppDeclaredIndexResult(type, via);
   if (declared) return declared;
+  if (shadowsCppIndexContainer(written, via)) {
+    // An unselected workspace subscript cannot justify a spelling-based
+    // member read, even when there is only one matching method name.
+    via.markMemberlessElement?.();
+    return undefined;
+  }
   const collection = CPP_STANDARD_INDEX_CONTAINER.exec(written)?.[1];
   if (!collection || mayUseCustomOperator(collection, written, via)) return undefined;
   const elements = typeApplicationArguments(written);

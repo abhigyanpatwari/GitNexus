@@ -83,6 +83,7 @@ import type {
   TypeReferenceBinding,
 } from './scope-resolution/contract/scope-resolver.js';
 import {
+  canCacheLookupsWith,
   sourceBindingForDefinition,
   type SourceBindingRecorder,
 } from './scope-resolution/source-binding-resolution.js';
@@ -410,7 +411,7 @@ function qualifierOwnsDefinition(
  */
 export function resolveReferenceSites(input: ResolveReferencesInput): ResolveReferencesOutput {
   // Do not carry shortcuts across callbacks that could change the indexes.
-  return input.recordSourceBinding === undefined
+  return canCacheLookupsWith(input.recordSourceBinding)
     ? withCachedNameLookups(input.scopes, () => resolveReferenceSitesInPass(input))
     : resolveReferenceSitesInPass(input);
 }
@@ -522,9 +523,21 @@ function lookupForSite(
   };
   switch (site.kind) {
     case 'call': {
+      const { arity, namedArguments, namedArgumentPositions, hasTrailingLambda, spreadArguments } =
+        site;
       const opts: Parameters<MethodRegistry['lookup']>[2] = {
         ...lookupOptions,
-        ...(site.arity !== undefined ? { callsite: { arity: site.arity } } : {}),
+        ...(arity !== undefined
+          ? {
+              callsite: {
+                arity,
+                namedArguments,
+                namedArgumentPositions,
+                hasTrailingLambda,
+                spreadArguments,
+              },
+            }
+          : {}),
         ...(site.explicitReceiver !== undefined ? { explicitReceiver: site.explicitReceiver } : {}),
       };
       return methodRegistry.lookup(site.name, lookupScope, opts);

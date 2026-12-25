@@ -18,7 +18,7 @@ import { populateGoRangeBindings } from './range-binding.js';
 import { goRangeAssignmentMember } from './range-assignment.js';
 import { goCallResultElementType, goVarResultNeedsSelection } from './var-spec.js';
 import { goReceiverCallSite } from './receiver-call.js';
-import { expandGoWildcardNames } from './expand-wildcards.js';
+import { expandGoWildcardNames, goModuleExports } from './expand-wildcards.js';
 import { bindGoIndexedCalls } from './index-call-result.js';
 import { suppressMissingGoStructMember } from './index-structure.js';
 import { goContainerElement } from './index-container.js';
@@ -52,6 +52,7 @@ export const goScopeResolver: ScopeResolver = {
   refineImportedReferences: refineGoImportedReferences,
   bindTypeReferences: (_files, scopes) => goConversionTypeBindings(scopes),
 
+  moduleExports: goModuleExports,
   expandsWildcardTo: (targetModuleScope, parsedFiles) =>
     expandGoWildcardNames(targetModuleScope, parsedFiles),
 
@@ -116,7 +117,14 @@ export const goScopeResolver: ScopeResolver = {
   hoistedTypeBindingsRequireOwner: true,
   propagatesReturnTypesAcrossImports: true,
   allowGlobalFreeCallFallback: true,
-  isGlobalNameFallbackPlausible: goIsGlobalNameFallbackPlausible,
+  isGlobalNameFallbackPlausible: (ctx) => {
+    const declaringPath = ctx.candidate.filePath;
+    const declaring =
+      declaringPath === ctx.callerParsed.filePath
+        ? ctx.callerParsed
+        : ctx.parsedFileOf(declaringPath);
+    return goIsGlobalNameFallbackPlausible(ctx, declaring);
+  },
   isNamespaceMemberVisible: goIsNamespaceMemberVisible,
 
   populateNamespaceSiblings: (files, indexes, ctx) => {

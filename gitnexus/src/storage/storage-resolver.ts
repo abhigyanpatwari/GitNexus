@@ -7,6 +7,7 @@ import { stripWindowsLongPathPrefix } from '../lib/utils.js';
 import { getGlobalDir } from './global-dir.js';
 import type { ContentRetention, RepoMeta } from './repo-meta.js';
 import {
+  BRANCH_ADMISSION_DIR,
   GITNEXUS_DIR,
   INDEX_METADATA_FILE,
   LEGACY_METADATA_FILE,
@@ -26,6 +27,7 @@ export { STORAGE_PATH_ENV, STORAGE_ROOT_ENV };
 const INDEX_LOCK_ARTIFACTS = new Set([
   'analyze.lock',
   'analyze.lock.guard',
+  BRANCH_ADMISSION_DIR,
   // A shared-store checkout's pointer (#3352) and the ignore file beside it
   // are not index data either.
   SHARED_STORE_POINTER,

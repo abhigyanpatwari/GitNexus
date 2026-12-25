@@ -65,7 +65,7 @@ export class OrgsController extends CrudController {
 }
 `;
 
-/** One line per route: its id, its file, and the nodes with a `HANDLES_ROUTE` edge to it. */
+/** Route ownership and handler stamps followed by the clients that reach each route. */
 async function readRoutes(repo: string): Promise<string[]> {
   await initLbug(getStoragePaths(repo).lbugPath, { skipFts: true });
   try {
@@ -75,7 +75,10 @@ async function readRoutes(repo: string): Promise<string[]> {
     const edges = await executeQuery(
       "MATCH (h)-[e:CodeRelation]->(r:Route) WHERE e.type = 'HANDLES_ROUTE' RETURN r.id AS route, h.id AS source ORDER BY route, source",
     );
-    return routes.map((row) => {
+    const clients = await executeQuery(
+      "MATCH (c:File)-[e:CodeRelation]->(r:Route) WHERE e.type = 'FETCHES' RETURN r.id AS route, c.filePath AS source ORDER BY route, source",
+    );
+    const handlers = routes.map((row) => {
       const sources = edges
         .filter((edge) => edge.route === row.id)
         .map((edge) => String(edge.source));
@@ -86,6 +89,7 @@ async function readRoutes(repo: string): Promise<string[]> {
         : ` (stamp ${String(row.handler)})`;
       return `${String(row.id)} in ${String(row.filePath)} <- ${sources.join(' + ')}${stamped}`;
     });
+    return handlers.concat(clients.map((row) => `${row.source} -> ${row.route}`));
   } finally {
     await closeLbug();
   }
@@ -278,6 +282,65 @@ it('removes and restores inherited routes through seven re-export files', async 
     await expectColdParity(allRoutes);
   });
 }, 240_000);
+
+it('reassigns unchanged route URLs when only the bootstrap version settings change', async () => {
+  await withTwoCopies(async ({ write, commit, analyze, expectIncremental, expectColdParity }) => {
+    const controller = 'src/cats.controller.ts';
+    const main = (options: string) => `
+      import { VersioningType } from '@nestjs/common';
+      import { NestFactory } from '@nestjs/core';
+      import { AppModule } from './app.module';
+      async function bootstrap() {
+        const app = await NestFactory.create(AppModule);
+        app.enableVersioning({ type: VersioningType.URI, ${options} });
+        await app.listen(3000);
+      }
+      bootstrap();
+    `;
+    const handler = (name: string) => `Method:${controller}:CatsController.${name}#0`;
+    await write('.gitignore', '.gitnexus/\n');
+    await write(
+      controller,
+      `
+      import { Controller, Get, Version } from '@nestjs/common';
+      @Controller('cats')
+      export class CatsController {
+        @Get() current() {}
+        @Version('v1') @Get() legacy() {}
+      }
+    `,
+    );
+    await write(
+      'src/app.module.ts',
+      `
+      import { Module } from '@nestjs/common';
+      import { CatsController } from './cats.controller';
+      @Module({ controllers: [CatsController] })
+      export class AppModule {}
+    `,
+    );
+    await write('src/main.ts', main("defaultVersion: '1'"));
+    await write('src/first.ts', "fetch('/v1/cats');");
+    await write('src/second.ts', "fetch('/vv1/cats');");
+    const clients = ['src/first.ts -> Route:GET /v1/cats', 'src/second.ts -> Route:GET /vv1/cats'];
+    commit('two versions of the same controller');
+    await analyze();
+    await expectColdParity([
+      route('GET /v1/cats', controller, handler('current')),
+      route('GET /vv1/cats', controller, handler('legacy')),
+      ...clients,
+    ]);
+
+    await write('src/main.ts', main("prefix: false, defaultVersion: 'vv1'"));
+    commit('swap the handlers without changing the route ids or controller file');
+    await expectIncremental();
+    await expectColdParity([
+      route('GET /v1/cats', controller, handler('legacy')),
+      route('GET /vv1/cats', controller, handler('current')),
+      ...clients,
+    ]);
+  });
+}, 120_000);
 
 it('moves a route when only the file that sets the global prefix changes', async () => {
   await withTwoCopies(async ({ write, commit, analyze, expectIncremental, expectColdParity }) => {

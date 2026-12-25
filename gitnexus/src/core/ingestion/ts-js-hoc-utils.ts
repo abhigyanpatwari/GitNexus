@@ -204,13 +204,17 @@ export const DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE =
  */
 export const TS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
   ['parenthesized_expression'],
-  ...['as_expression', 'satisfies_expression', 'non_null_expression'].flatMap((assertion) => [
+  ...['as_expression', 'satisfies_expression', 'non_null_expression'].flatMap(assertionChains),
+];
+
+export function assertionChains(assertion: string) {
+  return [
     [assertion],
     [assertion, 'parenthesized_expression'],
     ['parenthesized_expression', assertion],
     ['parenthesized_expression', assertion, 'parenthesized_expression'],
-  ]),
-];
+  ];
+}
 export const JS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
   ['parenthesized_expression'],
 ];
@@ -258,17 +262,24 @@ export function wrappedCallableDeclarationQueries(
       predicate: ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
     },
   ];
+  if (chains.length === 0) return '';
   const patterns: string[] = [];
-  for (const chain of chains)
-    for (const { value, predicate } of values)
-      for (const declaration of ['lexical_declaration', 'variable_declaration']) {
-        const wrapped = chain.reduceRight((inner, wrapper) => `(${wrapper} ${inner})`, value);
-        const declarator = `(variable_declarator\n    name: (identifier) ${captures.name}\n    value: ${wrapped})`;
-        const pattern = `(${declaration}\n  ${declarator}\n  ${predicate})`;
-        patterns.push(`${pattern}${captures.definition}`);
-        if (captures.exportVariants)
-          patterns.push(`(export_statement\n  declaration: ${pattern})${captures.definition}`);
-      }
+  for (const { value, predicate } of values) {
+    // One initializer has one wrapper chain. Share the declaration pattern
+    // across those alternatives while keeping each callee predicate separate.
+    const alternatives = chains.map((chain) =>
+      chain.reduceRight((inner, wrapper) => `(${wrapper} ${inner})`, value),
+    );
+    const wrapped =
+      alternatives.length === 1 ? alternatives[0] : `[${alternatives.join('\n      ')}]`;
+    const declarator = `(variable_declarator\n    name: (identifier) ${captures.name}\n    value: ${wrapped})`;
+    for (const declaration of ['lexical_declaration', 'variable_declaration']) {
+      const pattern = `(${declaration}\n  ${declarator}\n  ${predicate})`;
+      patterns.push(`${pattern}${captures.definition}`);
+      if (captures.exportVariants)
+        patterns.push(`(export_statement\n  declaration: ${pattern})${captures.definition}`);
+    }
+  }
   return patterns.join('\n\n');
 }
 

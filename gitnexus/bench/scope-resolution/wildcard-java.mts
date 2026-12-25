@@ -7,19 +7,18 @@
  * files and use one of its types. The relation has importers x packageFiles
  * pairs; the pass must not hold anything per pair.
  *
- * `--closure` adds one static import that makes finalize build re-export
- * closures. Retained heap cannot show what that build holds while it runs, so
+ * `--closure` adds a synthetic re-export through the grouped imports.
+ * Retained heap cannot show what the closure build holds while it runs, so
  * its check is the heap the process is given:
  *
  *   node --expose-gc --max-old-space-size=180 --import tsx bench/scope-resolution/wildcard-java.mts 700 700 --closure --check
  *
- * The pass completes in 160 MB and not in 150 MB. With one draft written out
- * per pair for the build it did not complete in 200 MB.
+ * With one draft written out per pair the build did not complete in 200 MB.
  */
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { parseArgs } from 'node:util';
-import { SupportedLanguages, type ImportVisibility } from 'gitnexus-shared';
+import { SupportedLanguages, type ImportVisibility, type ParsedFile } from 'gitnexus-shared';
 import { parseFilesWithWorkers } from '../../test/helpers/worker-parse.js';
 import { SCOPE_RESOLVERS } from '../../src/core/ingestion/scope-resolution/pipeline/registry.js';
 import { runScopeResolution } from '../../src/core/ingestion/scope-resolution/pipeline/run.js';
@@ -57,8 +56,6 @@ const files = [
   })),
 ];
 if (values.closure) {
-  // One static import of a name its target file does not declare itself, where
-  // that file has an on-demand import: finalize then builds re-export closures.
   files.push(
     {
       path: 'src/lim/Color.java',
@@ -71,6 +68,25 @@ if (values.closure) {
     },
   );
 }
+
+// Java imports are file-local. For the closure stress test only, make each
+// wildcard republish its targets and ask Trig for T0 through Color. The real
+// static import of RED resolves directly and cannot exercise this path.
+function withReexports(file: ParsedFile): ParsedFile {
+  const parsedImports = file.parsedImports.map((entry) =>
+    entry.kind === 'wildcard' ? { ...entry, reexportsName: true } : entry,
+  );
+  if (file.filePath === 'src/lim/Trig.java') {
+    parsedImports.push({
+      kind: 'named',
+      localName: 'T0',
+      importedName: 'T0',
+      targetRaw: 'lim.Color',
+    });
+  }
+  return { ...file, parsedImports };
+}
+
 const parsed = await parseFilesWithWorkers(files, { poolSize: 1 });
 assert.equal(parsed.data.parsedFiles.length, files.length, 'Scope extraction omitted files');
 
@@ -83,7 +99,12 @@ runScopeResolution(
     graph: parsed.graph,
     model: parsed.model,
     files,
-    preExtractedParsedFiles: new Map(parsed.data.parsedFiles.map((file) => [file.filePath, file])),
+    preExtractedParsedFiles: new Map(
+      parsed.data.parsedFiles.map((file) => [
+        file.filePath,
+        values.closure ? withReexports(file) : file,
+      ]),
+    ),
     onResolved: (result) => {
       imports = result.indexes.imports;
     },
@@ -96,9 +117,12 @@ assert.ok(imports !== undefined, 'The pass reported no resolution indexes');
 
 let wildcardEdges = 0;
 let wildcardTargets = 0;
+let reexportVia: readonly string[] | undefined;
 for (const scope of imports.scopes()) {
-  for (const edge of imports.edgesAt(scope) ?? [])
+  for (const edge of imports.edgesAt(scope) ?? []) {
     if (edge.kind === 'wildcard-expanded') wildcardEdges++;
+    if (edge.kind === 'named' && edge.localName === 'T0') reexportVia = edge.transitiveVia;
+  }
   imports.forEachTarget(scope, (_targetFile, via) => {
     if (via.kind === 'wildcard-expanded') wildcardTargets++;
   });
@@ -138,20 +162,30 @@ assert.equal(
   'Each importer uses one package type',
 );
 assert.equal(result.calls, importers, 'Each importer calls one method');
+if (values.closure) {
+  assert.deepEqual(
+    reexportVia,
+    ['src/lim/Color.java', 'src/big/T0.java'],
+    'Missing re-export path',
+  );
+}
 if (values.check) {
   assert.equal(wildcardEdges, 0, 'A wildcard import was stored as one edge per package file');
-  // The importers' go methods, Trig.m and Color.t have package access.
-  // Color.t starts at the T in its field declaration on the third source line.
+  // Both enum constants and the package-private field start on the third source line.
   if (values.closure) {
-    assert.equal(
-      parsed.graph.getNode('Property:src/lim/Color.java:Color.t')?.properties.startColumn,
-      32,
-    );
+    for (const [name, column] of [
+      ['RED', 20],
+      ['GREEN', 25],
+      ['t', 32],
+    ] as const) {
+      const property = parsed.graph.getNode(`Property:src/lim/Color.java:Color.${name}`);
+      assert.equal(property?.properties.startColumn, column, name);
+    }
   }
   assert.equal(
     result.fingerprint,
     values.closure
-      ? '8f2eaf97a355ed0fd56b7b394d326e8ce2364f1f62420171b6b171eb64f41b0f'
+      ? 'b1ba33e2026162654f0a765c50227acfc296d01f072db6f4cdcc97da76026327'
       : 'e8a3b2291a43a1202883455d46969972bbbdcf48011d79cdfbca1dc9fa3bbe1d',
     'Wildcard Java graph differs from the reviewed baseline',
   );
