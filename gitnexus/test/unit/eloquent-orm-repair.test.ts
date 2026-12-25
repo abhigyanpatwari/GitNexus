@@ -13,7 +13,7 @@ const parser = new Parser();
 parser.setLanguage(PHP.php_only);
 const parse = (source: string) => parser.parse(source);
 
-const ROOT = { composerJsonPaths: ['composer.json'] as const };
+const ROOT = { allPaths: ['composer.json'] as const };
 
 describe('eloquent repair — property initializer fold', () => {
   it('folds static concatenation on $table and does not take a substring of concat', () => {
@@ -108,13 +108,15 @@ describe('eloquent repair — DB::table named args', () => {
 namespace App\\Http;
 use Illuminate\\Support\\Facades\\DB;
 class C {
-  function x() { DB::table(table: 'users'); }
+  function x() {
+    DB::table(table: 'users');
+    DB::table(as: 'u', table: 'orders');
+  }
 }
 `),
       'app/Http/C.php',
     )!;
-    expect(facts.querySites).toHaveLength(1);
-    expect(facts.querySites[0].tableLiteral).toBe('users');
+    expect(facts.querySites.map((s) => s.tableLiteral)).toEqual(['users', 'orders']);
   });
 
   it('rejects named as argument (table alias param, not table name)', () => {
@@ -220,7 +222,7 @@ class C { function x() { ShopItem::where('a',1); } }
       'apps/shop/app/Http/C.php',
     )!;
     const resolved = resolvePhpOrmQueries([rootModel, nestedModel, rootCaller!, nestedCaller!], {
-      composerJsonPaths: paths,
+      allPaths: paths,
     });
     expect(resolved).toHaveLength(2);
     expect(
@@ -354,7 +356,7 @@ class C { function x() { Item::find(1); } }
 `),
       'apps/b/app/Http/C.php',
     )!;
-    const ctx = { composerJsonPaths: ['apps/a/composer.json', 'apps/b/composer.json'] };
+    const ctx = { allPaths: ['apps/a/composer.json', 'apps/b/composer.json'] };
     const resolved = resolvePhpOrmQueries([appA, appB, callerA, callerB], ctx);
     expect(
       resolved.map((r) => ({
@@ -438,7 +440,7 @@ class C { function x() { User::where('a',1); } }
       'apps/x/app/Http/C.php',
     )!;
     expect(
-      resolvePhpOrmQueries([one, two, caller], { composerJsonPaths: ['apps/x/composer.json'] }),
+      resolvePhpOrmQueries([one, two, caller], { allPaths: ['apps/x/composer.json'] }),
     ).toHaveLength(0);
   });
 
@@ -466,7 +468,7 @@ class Plain extends Base {
   });
 
   it('isolates same FQCN in two apps when ancestry differs', () => {
-    const ctx = { composerJsonPaths: ['apps/one/composer.json', 'apps/two/composer.json'] };
+    const ctx = { allPaths: ['apps/one/composer.json', 'apps/two/composer.json'] };
     const oneBase = extractPhpOrmFileFacts(
       parse(`<?php
 namespace App\\Models;

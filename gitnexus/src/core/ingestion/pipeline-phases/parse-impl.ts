@@ -2190,7 +2190,6 @@ export async function runChunkedParseAndResolve(
     mountedRouteCollisions,
   );
   if (allOrmFileFacts.length > 0) {
-    const composerJsonPaths = allPaths.filter((p) => p.endsWith('composer.json'));
     const byResolver = new Map<
       NonNullable<LanguageProvider['resolveOrmQueries']>,
       ExtractedOrmFileFacts[]
@@ -2206,7 +2205,7 @@ export async function runChunkedParseAndResolve(
       batch.push(facts);
     }
     for (const [resolve, batches] of byResolver) {
-      for (const row of resolve(batches, { composerJsonPaths })) allORMQueries.push(row);
+      for (const row of resolve(batches, { allPaths })) allORMQueries.push(row);
     }
   }
 

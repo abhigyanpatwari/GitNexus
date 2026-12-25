@@ -77,7 +77,7 @@ class Caller {
     expect(model?.classRecords[2]?.tableEvidence).toBe('invalid');
 
     const resolved = resolvePhpOrmQueries([caller!, model!], {
-      composerJsonPaths: ['composer.json'],
+      allPaths: ['composer.json'],
     });
     expect(resolved).toHaveLength(1);
     expect(resolved[0]?.model).toBe('valid_tbl');
@@ -188,7 +188,7 @@ class C { function x() { Database::table('t'); } }
 });
 
 describe('ancestor method overrides', () => {
-  const ROOT = { composerJsonPaths: ['composer.json'] as const };
+  const ROOT = { allPaths: ['composer.json'] as const };
 
   it('blocks child with literal $table when parent declares getTable', () => {
     const models = extractPhpOrmFileFacts(

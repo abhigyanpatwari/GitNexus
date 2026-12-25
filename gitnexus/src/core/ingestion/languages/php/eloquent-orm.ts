@@ -42,7 +42,7 @@ const INHERITANCE_WALK_LIMIT = 64;
 
 export type OrmPropertyEvidence = ExtractedOrmFileFacts['classRecords'][number]['tableEvidence'];
 
-export type OrmResolveContext = { composerJsonPaths: readonly string[] };
+export type OrmResolveContext = { allPaths?: readonly string[] };
 
 type ClassRecord = ExtractedOrmFileFacts['classRecords'][number];
 
@@ -494,7 +494,9 @@ export function resolvePhpOrmQueries(
   fileFacts: readonly ExtractedOrmFileFacts[],
   context?: OrmResolveContext,
 ): ExtractedORMQuery[] {
-  const composerPaths = context?.composerJsonPaths ?? [];
+  const composerPaths = (context?.allPaths ?? []).filter(
+    (p) => p === 'composer.json' || p.endsWith('/composer.json'),
+  );
   const recordsByApp = new Map<string, ClassRecord[]>();
   for (const file of fileFacts) {
     const appKey = composerApplicationKey(file.filePath, composerPaths);

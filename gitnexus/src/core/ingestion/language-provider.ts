@@ -874,7 +874,7 @@ interface LanguageProviderConfig {
   /** Resolve aggregated {@link extractOrmFileFacts} output into ORM query rows. */
   readonly resolveOrmQueries?: (
     fileFacts: readonly ExtractedOrmFileFacts[],
-    context?: { composerJsonPaths?: readonly string[] },
+    context?: { allPaths?: readonly string[] },
   ) => ExtractedORMQuery[];
 
   /**

@@ -18,7 +18,7 @@ parser.setLanguage(PHP.php_only);
 
 const parse = (source: string) => parser.parse(source);
 
-const ROOT_COMPOSER = { composerJsonPaths: ['composer.json'] as const };
+const ROOT_COMPOSER = { allPaths: ['composer.json'] as const };
 
 describe('extractPhpOrmFileFacts — scoped imports (not file-wide)', () => {
   it('does not treat a class import in namespace A as visible in namespace B', () => {
@@ -278,7 +278,7 @@ class C {
       'apps/a/Http/C.php',
     );
     const resolved = resolvePhpOrmQueries([dynamicTable!, customConn!, caller!], {
-      composerJsonPaths: ['apps/a/composer.json'],
+      allPaths: ['apps/a/composer.json'],
     });
     expect(resolved).toHaveLength(0);
   });
@@ -309,7 +309,7 @@ class C { function x() { User::where('x', 1); } }
       'apps/a/Http/C.php',
     );
     const resolved = resolvePhpOrmQueries([a!, b!, caller!], {
-      composerJsonPaths: ['apps/a/composer.json'],
+      allPaths: ['apps/a/composer.json'],
     });
     expect(resolved).toHaveLength(0);
   });
