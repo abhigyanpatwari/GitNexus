@@ -7,6 +7,7 @@
 import type Parser from 'tree-sitter';
 import type { ExtractedORMQuery, ExtractedOrmFileFacts } from '../../workers/parse-worker.js';
 import { type SyntaxNode } from '../../utils/ast-helpers.js';
+import { hasInvalidGraphNodeIdChar } from '../../../graph/node-identity.js';
 import { foldPhpStringLiteral } from '../../route-extractors/laravel.js';
 import { applicationRootResolver } from './application-root.js';
 import {
@@ -127,7 +128,8 @@ const staticInitializerEvidence = (
     return { evidence: 'null_literal', literal: null };
   const folded = foldPhpStringLiteral(init);
   if (folded !== null) {
-    if (folded === '' || folded.includes('\0')) return { evidence: 'invalid', literal: null };
+    if (folded === '' || hasInvalidGraphNodeIdChar(folded))
+      return { evidence: 'invalid', literal: null };
     return { evidence: 'literal', literal: folded };
   }
   if (init.type === 'string' || init.type === 'encapsed_string')
@@ -185,7 +187,7 @@ export const dbFacadeTableLiteral = (call: SyntaxNode): string | null => {
   const expr = namedTable ?? positional0;
   if (expr === undefined) return null;
   const lit = foldPhpStringLiteral(expr);
-  return lit === null || lit === '' || lit.includes('\0') ? null : lit;
+  return lit === null || lit === '' || hasInvalidGraphNodeIdChar(lit) ? null : lit;
 };
 
 class PerAppModelResolver {
@@ -496,7 +498,11 @@ export function resolvePhpOrmQueries(
     if (!resolver) continue;
     for (const site of file.querySites) {
       if (site.kind === 'facade-table') {
-        if (!site.tableLiteral || appKey.includes('\0') || site.tableLiteral.includes('\0'))
+        if (
+          !site.tableLiteral ||
+          hasInvalidGraphNodeIdChar(appKey) ||
+          hasInvalidGraphNodeIdChar(site.tableLiteral)
+        )
           continue;
         out.push({
           filePath: site.filePath,
@@ -515,7 +521,12 @@ export function resolvePhpOrmQueries(
       )
         continue;
       const resolved = resolver.resolveTable(site.resolvedCalleeFqn);
-      if (!resolved.ok || appKey.includes('\0') || resolved.table.includes('\0')) continue;
+      if (
+        !resolved.ok ||
+        hasInvalidGraphNodeIdChar(appKey) ||
+        hasInvalidGraphNodeIdChar(resolved.table)
+      )
+        continue;
       out.push({
         filePath: site.filePath,
         orm: 'eloquent',

@@ -1,10 +1,12 @@
-/** Injective app+table identity (JSON v1, no NUL; graph-id safe — no C0 controls). */
+/** Injective app+table identity (JSON v1; rejects graph-invalid characters). */
+
+import { hasInvalidGraphNodeIdChar } from '../../../graph/node-identity.js';
 
 const KEY_VERSION = 1;
 
 export function assertOrmKeyComponent(label: string, value: string): void {
-  if (value.includes('\0')) {
-    throw new Error(`${label} must not contain NUL bytes`);
+  if (hasInvalidGraphNodeIdChar(value)) {
+    throw new Error(`${label} must not contain graph-invalid characters`);
   }
 }
 
@@ -38,7 +40,7 @@ export function parseOrmTargetKey(key: string): { app: string; table: string } |
   const rec = parsed as Partial<FramedOrmTarget>;
   if (rec.v !== KEY_VERSION) return null;
   if (typeof rec.a !== 'string' || typeof rec.t !== 'string') return null;
-  if (rec.a.includes('\0') || rec.t.includes('\0')) return null;
+  if (hasInvalidGraphNodeIdChar(rec.a) || hasInvalidGraphNodeIdChar(rec.t)) return null;
   return { app: rec.a, table: rec.t };
 }
 

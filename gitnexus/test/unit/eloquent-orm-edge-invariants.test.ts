@@ -27,11 +27,16 @@ describe('ormTargetKey framing', () => {
     expect(parseOrmTargetKey(b)).toEqual({ app: 'apps/a', table: 'suffix|tbl' });
   });
 
-  it('rejects NUL in components', () => {
-    expect(() => ormTargetKeyForTable('apps/a', 'bad\u0000')).toThrow();
+  it('rejects NUL and other graph-invalid characters in components', () => {
+    for (const bad of ['bad\u0000', 'bad\x7F', 'bad\uD800', 'bad\uFFFE', 'bad\uFFFF', 'bad\x01']) {
+      expect(() => ormTargetKeyForTable('apps/a', bad)).toThrow();
+      expect(() => ormTargetKeyForTable(bad, 'users')).toThrow();
+    }
+    expect(parseOrmTargetKey(JSON.stringify({ v: 1, a: 'apps/a', t: 'bad\x7F' }))).toBeNull();
+    expect(parseOrmTargetKey(JSON.stringify({ v: 1, a: 'apps/a', t: 'bad\uFFFF' }))).toBeNull();
   });
 
-  it('omits DB::table and model $table literals containing NUL bytes instead of throwing', () => {
+  it('omits DB::table and model $table literals containing NUL or graph-invalid chars instead of throwing', () => {
     const caller = extractPhpOrmFileFacts(
       parse(`<?php
 namespace App\\Http;
@@ -40,6 +45,8 @@ class C {
   function x() {
     DB::table("\\0");
     DB::table("users\\0evil");
+    DB::table("users\\x7fevil");
+    DB::table("users\\u{ffff}evil");
     DB::table('valid_tbl');
   }
 }
@@ -51,8 +58,14 @@ class C {
 namespace App\\Models;
 use Illuminate\\Database\\Eloquent\\Model;
 class BadModel extends Model { protected $table = "users\\0"; }
+class BadDelModel extends Model { protected $table = "users\\x7f"; }
+class BadFffeModel extends Model { protected $table = "users\\u{fffe}"; }
 class Caller {
-  function y() { BadModel::where('a', 1); }
+  function y() {
+    BadModel::where('a', 1);
+    BadDelModel::where('a', 1);
+    BadFffeModel::where('a', 1);
+  }
 }
 `),
       'app/Models/BadModel.php',
@@ -60,6 +73,8 @@ class Caller {
     expect(caller?.querySites.map((s) => s.tableLiteral)).toEqual(['valid_tbl']);
     expect(model?.classRecords[0]?.tableEvidence).toBe('invalid');
     expect(model?.classRecords[0]?.tableLiteral).toBeNull();
+    expect(model?.classRecords[1]?.tableEvidence).toBe('invalid');
+    expect(model?.classRecords[2]?.tableEvidence).toBe('invalid');
 
     const resolved = resolvePhpOrmQueries([caller!, model!], {
       composerJsonPaths: ['composer.json'],

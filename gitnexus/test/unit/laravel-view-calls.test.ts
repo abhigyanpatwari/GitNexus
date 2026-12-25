@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import Parser from 'tree-sitter';
 import PHP from 'tree-sitter-php';
 import { extractLaravelViewCalls } from '../../src/core/ingestion/languages/php/laravel-view-calls.js';
+import { staticPhpStringLiteral } from '../../src/core/ingestion/languages/php/static-literal.js';
+import type { SyntaxNode } from '../../src/core/ingestion/utils/ast-helpers.js';
 
 const parser = new Parser();
 parser.setLanguage(PHP.php_only);
@@ -320,6 +322,28 @@ Route::get('/posts', 'posts.index');
 preview('posts.show');
 `),
     ).toEqual([]);
+  });
+
+  it("decodes single-quoted escapes only for \\\\ and \\', even if an escape_sequence node appears", () => {
+    const fakeSingleQuoted = {
+      type: 'string',
+      namedChildren: [
+        { type: 'string_content', text: 'admin' },
+        { type: 'escape_sequence', text: String.raw`\x2e` },
+        { type: 'string_content', text: 'users' },
+      ],
+    } as unknown as SyntaxNode;
+    expect(staticPhpStringLiteral(fakeSingleQuoted)).toBe(String.raw`admin\x2eusers`);
+
+    const fakeDoubleQuotedApostrophe = {
+      type: 'encapsed_string',
+      namedChildren: [
+        { type: 'string_content', text: 'admin' },
+        { type: 'escape_sequence', text: String.raw`\'` },
+        { type: 'string_content', text: 'users' },
+      ],
+    } as unknown as SyntaxNode;
+    expect(staticPhpStringLiteral(fakeDoubleQuotedApostrophe)).toBe(String.raw`admin\'users`);
   });
 
   it('finds calls nested in closures and arguments', () => {

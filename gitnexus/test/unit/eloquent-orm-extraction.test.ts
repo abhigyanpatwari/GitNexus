@@ -22,27 +22,50 @@ const ROOT_COMPOSER = { composerJsonPaths: ['composer.json'] as const };
 
 describe('extractPhpOrmFileFacts — scoped imports (not file-wide)', () => {
   it('does not treat a class import in namespace A as visible in namespace B', () => {
-    const factsA = extractPhpOrmFileFacts(
+    const userModel = extractPhpOrmFileFacts(
       parse(`<?php
-namespace App\\A;
+namespace App\\Models;
 use Illuminate\\Database\\Eloquent\\Model;
-class LocalModel extends Model { protected $table = 'a_table'; }
+class User extends Model {}
 `),
-      'app/A/Local.php',
+      'app/Models/User.php',
     );
-    const factsB = extractPhpOrmFileFacts(
+    const multiNsFile = extractPhpOrmFileFacts(
       parse(`<?php
-namespace App\\B;
-class Caller {
-    public function go() { Ghost::where('x', 1); }
+namespace App\\A {
+    use App\\Models\\User;
+    use Illuminate\\Database\\Eloquent\\Model;
+    class CallerA {
+        public function ok() { User::where('x', 1); }
+    }
+    class Box extends Model { protected $table = 'a_table'; }
+}
+namespace App\\B {
+    class CallerB {
+        public function miss() { User::where('x', 1); }
+    }
+    class NotModel extends Model { protected $table = 'b_table'; }
+    class CallerNotModel {
+        public function miss() { NotModel::where('x', 1); }
+    }
 }
 `),
-      'app/B/Caller.php',
+      'app/MultiNs.php',
     );
-    expect(factsA).not.toBeNull();
-    expect(factsB).not.toBeNull();
-    const resolved = resolvePhpOrmQueries([factsA!, factsB!], ROOT_COMPOSER);
-    expect(resolved.some((r) => r.method === 'where' && r.model === 'a_table')).toBe(false);
+    expect(userModel).not.toBeNull();
+    expect(multiNsFile).not.toBeNull();
+    // Namespace A's import resolves User::where; Namespace B's unimported User and Model do not.
+    expect(multiNsFile!.querySites.map((s) => s.resolvedCalleeFqn)).toEqual([
+      'app.models.user',
+      'app.b.user',
+      'app.b.notmodel',
+    ]);
+    const notModel = multiNsFile!.classRecords.find((r) => r.shortClassName === 'NotModel');
+    expect(notModel?.extendsFqn).toBe('app.b.model');
+    const resolved = resolvePhpOrmQueries([userModel!, multiNsFile!], ROOT_COMPOSER);
+    expect(resolved).toHaveLength(1);
+    expect(resolved[0]?.model).toBe('users');
+    expect(resolved[0]?.lineNumber).toBe(5);
   });
 });
 

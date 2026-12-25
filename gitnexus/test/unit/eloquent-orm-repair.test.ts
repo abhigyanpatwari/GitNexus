@@ -400,8 +400,12 @@ class C { function x() { Plain::where('a',1); } }
     const base = extractPhpOrmFileFacts(
       parse(`<?php
 namespace App\\Support;
+use Illuminate\\Auth\\Authenticatable;
 class Base {}
-class Plain extends Base { public static function where() {} }
+class Plain extends Base {
+  use Authenticatable;
+  public static function where() {}
+}
 `),
       'app/Support/Plain.php',
     )!;
