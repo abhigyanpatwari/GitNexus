@@ -2726,10 +2726,12 @@ const processFileGroupFiles = (
           ? enclosingCallablePrefix(definitionNode, file.path, provider)
           : undefined;
 
+      // Specialized trait impls capture the full receiver. Mirror the Rust
+      // provider's owner qualification so sibling modules keep distinct impls.
       const rustImplQualifiedName =
         nodeLabel === 'Impl' &&
         definitionNode?.type === 'impl_item' &&
-        nameNode?.type === 'type_identifier'
+        (nameNode?.type === 'type_identifier' || definitionNode.childForFieldName('trait'))
           ? qualifyRustImplTargetByModScope(definitionNode, nodeName)
           : undefined;
 

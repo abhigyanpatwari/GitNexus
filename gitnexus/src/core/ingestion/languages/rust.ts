@@ -15,7 +15,11 @@ import { createClassExtractor } from '../class-extractors/generic.js';
 import { rustClassConfig } from '../class-extractors/configs/rust.js';
 import { defineLanguage } from '../language-provider.js';
 import { assertCloneable } from '../workers/clone-safety.js';
-import { createLeadingDocDescriptionExtractor, type SyntaxNode } from '../utils/ast-helpers.js';
+import {
+  createLeadingDocDescriptionExtractor,
+  qualifyRustImplTargetByModScope,
+  type SyntaxNode,
+} from '../utils/ast-helpers.js';
 import { typeConfig as rustConfig } from '../type-extractors/rust.js';
 import { specializedTraitReceiver } from './rust/receiver-binding.js';
 import { rustExportChecker } from '../export-detection.js';
@@ -182,7 +186,9 @@ export const rustProvider = defineLanguage({
   // the trait signature when its target is not a plain identifier.
   resolveContainerTypeOwner: (node) => {
     const receiver = specializedTraitReceiver(node);
-    return receiver ? { label: 'Impl', name: receiver.text } : null;
+    return receiver
+      ? { label: 'Impl', name: qualifyRustImplTargetByModScope(node, receiver.text) }
+      : null;
   },
   methodExtractor: createMethodExtractor({
     ...rustMethodConfig,

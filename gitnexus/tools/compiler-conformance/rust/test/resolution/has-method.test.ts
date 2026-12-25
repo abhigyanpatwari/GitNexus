@@ -104,6 +104,14 @@ impl Speak for &Plain { fn speak(&self) {} }
 impl Speak for u64 { fn speak(&self) {} }
 impl Speak for Vec<u8> { fn speak(&self) {} }
 impl Choice { fn own(&self) {} }
+mod a {
+    struct S<T>(T);
+    impl<T> super::Speak for S<T> { fn speak(&self) {} }
+}
+mod b {
+    struct S<T>(T);
+    impl<T> super::Speak for S<T> { fn speak(&self) {} }
+}
 `,
   });
 
@@ -112,21 +120,23 @@ impl Choice { fn own(&self) {} }
     const edges = Array.from(graph.iterRelationshipsByType('HAS_METHOD'));
     const owners = edges.map(({ sourceId, targetId }) => {
       expect(graph.getNode(sourceId)).toBeDefined();
-      return [sourceId, graph.getNode(targetId)?.properties.name];
+      const target = graph.getNode(targetId);
+      return [sourceId, target?.properties.name, target?.properties.startLine];
     });
-    expect(owners).toHaveLength(9);
-    expect(new Set(edges.map((edge) => edge.targetId)).size).toBe(9);
-    expect(owners).toEqual(
+    expect(owners).toHaveLength(11);
+    expect(owners, 'Each receiver must own the method at its source line').toEqual(
       expect.arrayContaining([
-        ['Trait:src/lib.rs:Speak', 'speak'],
-        ['Struct:src/lib.rs:Plain', 'speak'],
-        ['Enum:src/lib.rs:Choice', 'speak'],
-        ['Struct:src/other.rs:Remote', 'speak'],
-        ['Impl:src/lib.rs:Wrap<T>', 'speak'],
-        ['Impl:src/lib.rs:&Plain', 'speak'],
-        ['Impl:src/lib.rs:u64', 'speak'],
-        ['Impl:src/lib.rs:Vec<u8>', 'speak'],
-        ['Impl:src/lib.rs:Choice', 'own'],
+        ['Trait:src/lib.rs:Speak', 'speak', 3],
+        ['Struct:src/lib.rs:Plain', 'speak', 7],
+        ['Enum:src/lib.rs:Choice', 'speak', 8],
+        ['Struct:src/other.rs:Remote', 'speak', 9],
+        ['Impl:src/lib.rs:Wrap<T>', 'speak', 10],
+        ['Impl:src/lib.rs:&Plain', 'speak', 11],
+        ['Impl:src/lib.rs:u64', 'speak', 12],
+        ['Impl:src/lib.rs:Vec<u8>', 'speak', 13],
+        ['Impl:src/lib.rs:Choice', 'own', 14],
+        ['Impl:src/lib.rs:a.S<T>', 'speak', 17],
+        ['Impl:src/lib.rs:b.S<T>', 'speak', 21],
       ]),
     );
   });
