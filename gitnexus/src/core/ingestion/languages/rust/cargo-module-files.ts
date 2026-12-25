@@ -110,14 +110,14 @@ function moduleName(node: Parser.SyntaxNode): string | undefined {
 /** Visit every item of a file's modules: its own and its inline `mod` blocks'. */
 function forEachModuleItem(
   root: Parser.SyntaxNode,
-  visit: (item: Parser.SyntaxNode, module: string) => void,
+  visit: (item: Parser.SyntaxNode, module: string, container: Parser.SyntaxNode) => void,
 ): void {
   const pending = [{ node: root, module: '' }];
   while (pending.length > 0) {
     const { node, module } = pending.pop()!;
     for (const child of node.namedChildren) {
       if (isExcludedRustItem(child)) continue;
-      visit(child, module);
+      visit(child, module, node);
       if (child.type !== 'mod_item') continue;
       const body = child.childForFieldName('body');
       const name = moduleName(child);
@@ -207,6 +207,10 @@ export interface RustModuleDeclaration {
   readonly owner: string;
   readonly name: string;
   readonly inline: boolean;
+  /** File-local body offsets for scanning cfg alternatives. Multiple paths
+   * can select one body, and distinct bodies can have the same module name. */
+  readonly parentStart?: number;
+  readonly bodyStart?: number;
   readonly path?: string;
   readonly resolvedFile?: string;
   readonly conflicting?: true;
@@ -296,6 +300,16 @@ function collectCfgPaths(
   });
 }
 
+function modulePaths(item: Parser.SyntaxNode): ModulePaths | undefined {
+  const paths: ModulePaths = {};
+  for (const attr of outerAttributes(item)) {
+    const key = canonicalRustIdent(attr.firstNamedChild?.text ?? '');
+    if (key === 'path' && !addModulePath(paths, attr.childForFieldName('value'))) return;
+    if (key === 'cfg_attr' && !collectCfgPaths(attr.childForFieldName('arguments'), paths)) return;
+  }
+  return paths;
+}
+
 /** The scanner may cover several possible files for an unknown build configuration.
  * Resolution requires a single path, so it skips those ambiguous declarations. */
 export function rustModuleDeclarations(
@@ -303,28 +317,29 @@ export function rustModuleDeclarations(
   { includeConditionalPaths = false } = {},
 ): readonly RustModuleDeclaration[] {
   const declarations: RustModuleDeclaration[] = [];
-  forEachModuleItem(root, (item, owner) => {
+  forEachModuleItem(root, (item, owner, container) => {
     if (item.type !== 'mod_item') return;
     const name = moduleName(item);
     if (name === undefined) return;
-    const paths: ModulePaths = {};
-    for (const attr of outerAttributes(item)) {
-      const key = canonicalRustIdent(attr.firstNamedChild?.text ?? '');
-      if (key === 'path' && !addModulePath(paths, attr.childForFieldName('value'))) return;
-      if (key === 'cfg_attr' && !collectCfgPaths(attr.childForFieldName('arguments'), paths))
-        return;
-    }
-    const inline = item.childForFieldName('body') !== null;
-    if (paths.conditional) {
-      if (!includeConditionalPaths) return;
-      for (const path of paths.conditional) declarations.push({ owner, name, inline, path });
-    }
-    declarations.push({
+    const paths = modulePaths(item);
+    if (!paths) return;
+    const body = item.childForFieldName('body');
+    const declaration = {
       owner,
       name,
-      inline,
-      ...(paths.explicit === undefined ? {} : { path: paths.explicit }),
-    });
+      inline: body !== null,
+      ...(includeConditionalPaths && {
+        parentStart: container === root ? undefined : container.startIndex,
+        bodyStart: body?.startIndex,
+      }),
+    };
+    if (paths.conditional) {
+      if (!includeConditionalPaths) return;
+      for (const path of paths.conditional) declarations.push({ ...declaration, path });
+    }
+    declarations.push(
+      paths.explicit === undefined ? declaration : { ...declaration, path: paths.explicit },
+    );
   });
   return declarations;
 }

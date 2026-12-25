@@ -108,3 +108,28 @@ pub fn through_named_const() -> u32 {
 pub fn through_char() -> u32 {
     build::Code::<'\x61'>::ascii()
 }
+
+pub fn through_default() -> u32 {
+    build::Choice::<i32>::measure()
+}
+
+pub fn through_default_alias() -> u32 {
+    build::Alternate::<i32>::measure()
+}
+
+pub fn through_nested() -> u32 {
+    build::Values::<u8>::width()
+}
+
+pub fn through_nested_pair() -> u32 {
+    build::Pair::<Vec<u8>, u8>::nested()
+}
+
+pub fn through_trait_alias() -> u32 {
+    <build::Narrow as build::Inspect>::inspect()
+}
+
+#[allow(overflowing_literals)]
+pub fn through_overflow() -> u32 {
+    build::Byte::<256>::zero()
+}

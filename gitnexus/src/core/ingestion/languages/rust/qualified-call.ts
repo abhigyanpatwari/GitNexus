@@ -31,6 +31,7 @@
 import {
   makeScopeId,
   type ParsedFile,
+  type Range,
   type Scope,
   type ScopeId,
   type SymbolDefinition,
@@ -47,6 +48,15 @@ import {
 import type { RustImportModule } from './inline-imports.js';
 import type { RustInherentArgument } from './captures.js';
 import { rustConstInteger } from './integer-literal.js';
+import { permitsOverflow, type OverflowRule } from './literal-lints.js';
+import {
+  applyDefaults,
+  argumentPattern,
+  receiverMatcher,
+  substitute,
+  type ArgumentSite,
+  type ReceiverArgument,
+} from './receiver-arguments.js';
 import { rustCharValue } from './string-literal.js';
 import { canonicalRustIdent, unbraceArgument } from './visibility.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
@@ -84,23 +94,22 @@ const moduleIndexFor = perFileSet(
 
 type QualifiedSite = {
   readonly name: string;
+  readonly atRange?: Range;
   readonly rawQualifiedName?: string;
   readonly inScope: ScopeId;
   readonly arity?: number;
   readonly argumentTypes?: readonly string[];
 };
 
-/** A parameter index is still open until the caller supplies type arguments.
- * Concrete arguments keep their declaring scope across alias chains. */
-type AliasArgument = number | { readonly text: string; readonly at: SymbolDefinition };
-
 interface AliasResolution {
   readonly owner: SymbolDefinition;
-  readonly args?: readonly (AliasArgument | undefined)[];
+  readonly alias?: SymbolDefinition;
+  readonly args?: readonly ReceiverArgument[];
 }
 
 interface QualifiedFacts {
   readonly workspace: ImportResolutionWorkspace;
+  readonly overflowRules: Map<string, readonly OverflowRule[]>;
   readonly declaredModules: Map<string, DeclaredTarget>;
   readonly aliasOwners: Map<string, AliasResolution | undefined>;
   readonly inherentVisibility: Map<string, Readonly<Record<string, string>>>;
@@ -223,14 +232,20 @@ function qualifiedReceiver(type: string, lookup: QualifiedLookup): string | unde
     if (mutable) path = path.slice(3).trimStart();
     prefix += mutable ? '&mut ' : '&';
   }
-  const owner = resolveUfcsTypeOwner(path, lookup);
-  if (!owner) return;
+  const selected = lookupTypePath(path, lookup);
+  const owner = concreteOwner(selected, lookup);
+  if (!owner || !selected) return;
   const key = prefix + owner.nodeId;
-  if (!path.includes('<')) return key;
-  // A nominal lookup intentionally erases type arguments. Dispatch must
-  // distinguish impls for Slot<u8> and Slot<u16> in their own scopes.
-  const argumentsKey = traitArgumentKey(typeApplicationArguments(path), lookup);
-  return argumentsKey && key + '<' + argumentsKey + '>';
+  const alias = qualifiedFacts.get(lookup.scopes.defs)?.aliasOwners.get(selected.nodeId);
+  if (!path.includes('<') && !alias?.args?.length && !owner.typeParameters?.length) return key;
+  // Use the same substitutions on both sides of trait dispatch, including
+  // a fixed application hidden behind a bare alias such as ByteSlot.
+  const args = receiverArguments(path, owner, alias, false);
+  if (!args.length) return;
+  const resolve = argumentResolver(lookup, false);
+  const keys = args.map((arg, i) => resolve(arg, owner.typeParameters?.[i]?.bound));
+  if (keys.includes(undefined)) return;
+  return key + '<' + JSON.stringify(keys) + '>';
 }
 
 function traitImplementations(
@@ -349,6 +364,7 @@ export function prepareRustQualifiedCalls(
   resolutionConfig: unknown,
 ): ImportResolutionWorkspace {
   const allFilePaths = new Set<string>();
+  const overflowRules = new Map<string, readonly OverflowRule[]>();
   const inherentVisibility = new Map<string, Readonly<Record<string, string>>>();
   const specializations = new Map<
     string,
@@ -357,6 +373,7 @@ export function prepareRustQualifiedCalls(
   for (const file of parsedFiles) {
     allFilePaths.add(file.filePath);
     const facts = rustMacroFactsOf(file);
+    if (facts.overflowRules) overflowRules.set(file.filePath, facts.overflowRules);
     if (facts.inherentVisibility) inherentVisibility.set(file.filePath, facts.inherentVisibility);
     if (facts.inherentSpecializations)
       specializations.set(file.filePath, facts.inherentSpecializations);
@@ -364,6 +381,7 @@ export function prepareRustQualifiedCalls(
   const workspace = { parsedFiles, allFilePaths, resolutionConfig };
   qualifiedFacts.set(scopes.defs, {
     workspace,
+    overflowRules,
     inherentVisibility,
     specializations,
     declaredModules: new Map(),
@@ -607,18 +625,19 @@ function aliasTarget(
   return lookupTypePath(nominal, declaration);
 }
 
-/** Compose only explicit substitutions. Never infer a type from a call. */
+/** Compose substitutions at the declaration, including defaults on an
+ * intermediate alias. The call supplies only the outer alias's arguments. */
 function applyAlias(alias: SymbolDefinition, target: AliasResolution): AliasResolution {
-  const args = typeApplicationArguments(alias.declaredType ?? '');
-  if (!args) return target;
-  const supplied = args.map((text) => {
-    const name = canonicalRustIdent(unbraceArgument(text));
-    const index = alias.typeParameters?.findIndex((p) => p.name === name) ?? -1;
-    return index < 0 ? { text, at: alias } : index;
-  });
+  const written = typeApplicationArguments(alias.declaredType ?? '') ?? [];
+  const parameters = new Map(alias.typeParameters?.map((param, i) => [param.name, { head: i }]));
+  const supplied = applyDefaults(
+    target.alias ?? target.owner,
+    written.map((text) => argumentPattern(text, parameters, alias)),
+  );
   return {
     owner: target.owner,
-    args: target.args?.map((arg) => (typeof arg === 'number' ? supplied[arg] : arg)) ?? supplied,
+    alias,
+    args: target.args ? substitute(target.args, supplied) : supplied,
   };
 }
 
@@ -640,7 +659,7 @@ function concreteOwner(
   }
   let resolution = owner?.type === 'TypeAlias' ? cache.get(owner.nodeId) : owner && { owner };
   for (const alias of chain.reverse()) {
-    if (resolution && facts.specializations.size) resolution = applyAlias(alias, resolution);
+    if (resolution) resolution = applyAlias(alias, resolution);
     cache.set(alias.nodeId, resolution);
   }
   return resolution?.owner;
@@ -1145,74 +1164,155 @@ function inherentArgumentKey(
   atCall = false,
 ): string | undefined {
   const arg = unbraceArgument(text);
-  if (/^[-\d]/.test(arg)) return rustConstInteger(arg, bound);
+  if (/^[-\d]/.test(arg))
+    return rustConstInteger(arg, bound, () => {
+      const facts = qualifiedFacts.get(lookup.scopes.defs);
+      if (!facts) return false;
+      const at =
+        lookup.site.atRange ?? lookup.scopes.scopeTree.getScope(lookup.site.inScope)?.range;
+      return permitsOverflow(
+        facts.overflowRules,
+        lookup.callerParsed.filePath,
+        at,
+        facts.workspace,
+      );
+    });
   if (arg === 'true' || arg === 'false') return bound === 'bool' ? arg : undefined;
   if (arg.startsWith("'")) return bound === 'char' ? rustCharValue(arg) : undefined;
-  const isConst = bound && /^(?:bool|char|[iu](?:8|16|32|64|128|size))$/.test(bound);
-  if (!isConst) {
-    const key = traitArgumentKey([text], lookup);
-    if (key || !atCall) return key;
-  }
+  const isConst = bound && CONST_BOUND.test(bound);
   if (!/^(?:r#)?[_\p{XID_Start}]\p{XID_Continue}*$/u.test(arg)) return;
   const claim = lookupRustNameClaim(lookup.site.inScope, arg, lookup.scopes, {
     purpose: isConst ? 'value' : 'type',
   });
+  if (
+    !isConst &&
+    claim.status === 'absent' &&
+    /^(?:[iu](?:8|16|32|64|128|size)|f32|f64|bool|char|str)$/.test(arg)
+  )
+    return arg;
   return parameterKey(claim, lookup, atCall);
 }
 
-function argumentKeyAt(
-  def: SymbolDefinition,
-  text: string,
-  bound: string | undefined,
-  lookup: QualifiedLookup,
-): string | undefined {
+/** Bind each fixed argument in the scope that wrote it, including
+ * defaults on a nominal declaration and the receiver of an impl. */
+function argumentKeyAt(def: ArgumentSite, lookup: QualifiedLookup): QualifiedLookup | undefined {
   const { filePath, declarationRange: range } = def;
   const moduleScope = lookup.workspaceIndex.moduleScopeByFile.get(filePath);
   if (!range || !moduleScope) return;
-  const kind = def.type === 'TypeAlias' ? 'Block' : 'Function';
+  const item = def.type === 'Method' ? 'Function' : 'Class';
+  const kind = def.type === 'TypeAlias' ? 'Block' : item;
   const inScope = makeScopeId({ filePath, range, kind });
-  return inherentArgumentKey(text, bound, {
+  const atRange = kind === 'Function' ? lookup.scopes.scopeTree.getParent(inScope)?.range : range;
+  return {
     ...lookup,
     callerParsed: { filePath, moduleScope: moduleScope.id },
-    site: { inScope, name: lookup.site.name },
-  });
-}
-
-/** A written argument is resolved where it appears, on the alias or the call. */
-function aliasArgumentKey(
-  arg: AliasArgument | undefined,
-  written: readonly string[] | undefined,
-  bound: string | undefined,
-  lookup: QualifiedLookup,
-): string | undefined {
-  if (arg === undefined) return;
-  if (typeof arg !== 'number') return argumentKeyAt(arg.at, arg.text, bound, lookup);
-  const text = written?.[arg];
-  if (text) return inherentArgumentKey(text, bound, lookup, true);
-}
-
-/** A repeated impl parameter can link two alias arguments and vice versa.
- * Follow those equalities before assigning either slot a concrete type. */
-function bindArgument(
-  bindings: (number | string)[],
-  expected: number | string,
-  supplied: number | string,
-): boolean {
-  const resolve = (value: number | string) => {
-    while (typeof value === 'number' && bindings[value] !== undefined) value = bindings[value];
-    return value;
+    site: { inScope, atRange, name: lookup.site.name },
   };
-  const left = resolve(expected);
-  const right = resolve(supplied);
-  if (left === right) return true;
-  if (typeof left === 'number') bindings[left] = right;
-  else if (typeof right === 'number') bindings[right] = left;
-  else return false;
-  return true;
 }
 
-/** Only filter specialized methods when the call specifies a receiver.
- * Without explicit arguments a unique inherent impl can determine them. */
+function receiverArguments(
+  path: string,
+  owner: SymbolDefinition,
+  alias: AliasResolution | undefined,
+  infer: boolean,
+): readonly ReceiverArgument[] {
+  const written = typeApplicationArguments(path);
+  const declaration = alias?.alias ?? owner;
+  const parameters = new Map<string, ReceiverArgument>();
+  let nextHole = 0;
+  const hole = infer ? () => --nextHole : undefined;
+  const args =
+    !written && infer
+      ? (declaration.typeParameters?.map((_, i) => ({ head: -1 - i })) ?? [])
+      : applyDefaults(
+          declaration,
+          (written ?? []).map((text) => argumentPattern(text, parameters, undefined, hole)),
+        );
+  return alias?.args ? substitute(alias.args, args) : args;
+}
+
+const CONST_BOUND = /^(?:bool|char|[iu](?:8|16|32|64|128|size))$/;
+
+function literalOrParameter(name: string, bound?: string): boolean {
+  return /^[-'{\d]/.test(name) || (bound !== undefined && CONST_BOUND.test(bound));
+}
+
+const STANDARD_TYPE =
+  /^(?:(?:(?:std|alloc)::(?:vec::Vec|boxed::Box|string::String)|(?:std|core)::(?:option::Option|result::Result))|Vec|Box|String|Option|Result)$/;
+
+/** The file-wide binding table can include a sibling inline module's
+ * declaration. A bare path reaches it only through an import. */
+function visibleConstructor(
+  selected: SymbolDefinition,
+  site: QualifiedLookup,
+  name: string,
+): boolean {
+  const { scopes, callerParsed } = site;
+  if (name.includes('::') || selected.filePath !== callerParsed.filePath) return true;
+  const declaration = argumentKeyAt(selected, site);
+  const workspace = rustImportWorkspaceOf(scopes);
+  if (!declaration || !workspace) return true;
+  const module = (scope: ScopeId) => rustInlineScopePath(scope, workspace.parsedFiles);
+  if (module(declaration.site.inScope) === module(site.site.inScope)) return true;
+  return (
+    lookupRustNameClaim(site.site.inScope, name, scopes, { purpose: 'type' }).imports.length > 0
+  );
+}
+
+function argumentOwner(name: string, lookup: QualifiedLookup) {
+  if (name === '&' || name === '&mut' || name === '()') return { head: name };
+  const selected = lookupTypePath(name, lookup);
+  if (selected && visibleConstructor(selected, lookup, name)) {
+    const owner = concreteOwner(selected, lookup);
+    const alias = qualifiedFacts.get(lookup.scopes.defs)?.aliasOwners.get(selected.nodeId);
+    if (owner) return { head: owner.nodeId, owner, alias };
+    return;
+  }
+  if (!STANDARD_TYPE.test(name)) return;
+  const root = name.split('::', 1)[0];
+  const claim = lookupRustNameClaim(lookup.site.inScope, root, lookup.scopes, { purpose: 'type' });
+  if (!selected && claim.status !== 'absent') return;
+  return { head: 'prelude:' + name.split('::').at(-1) };
+}
+
+/** Resolve leaves in their own scopes. The budget limits expansion of
+ * cyclic aliases and repeated default arguments. */
+function argumentResolver(lookup: QualifiedLookup, atCall: boolean) {
+  let remaining = 1024;
+  function resolve(arg: ReceiverArgument, bound?: string, depth = 0): ReceiverArgument | undefined {
+    if (--remaining < 0 || depth > 32 || arg.head === '') return;
+    if (typeof arg.head === 'number') return arg;
+    const site = arg.at ? argumentKeyAt(arg.at, lookup) : lookup;
+    if (!site) return;
+    const target = literalOrParameter(arg.head, bound) ? undefined : argumentOwner(arg.head, site);
+    if (!target) {
+      if (arg.args) return;
+      const head = inherentArgumentKey(arg.head, bound, site, atCall && !arg.at);
+      return head === undefined ? undefined : { head };
+    }
+    return application(target, arg.args ?? [], depth);
+  }
+  function application(
+    { head, owner, alias }: NonNullable<ReturnType<typeof argumentOwner>>,
+    args: readonly ReceiverArgument[],
+    depth: number,
+  ): ReceiverArgument | undefined {
+    const supplied = owner ? applyDefaults(alias?.alias ?? owner, args) : args;
+    const children = alias?.args ? substitute(alias.args, supplied) : supplied;
+    if (!children.length) return { head };
+    const keys: ReceiverArgument[] = [];
+    for (const [i, child] of children.entries()) {
+      const key = resolve(child, owner?.typeParameters?.[i]?.bound, depth + 1);
+      if (key === undefined) return;
+      keys.push(key);
+    }
+    return { head, args: keys };
+  }
+  return resolve;
+}
+
+/** Infer a bare receiver from a unique impl, but retain defaults and
+ * explicit holes when matching a written application or alias. */
 function matchesInherentReceiver(
   owner: SymbolDefinition,
   method: SymbolDefinition,
@@ -1222,26 +1322,32 @@ function matchesInherentReceiver(
   if (!alias && !lookup.writtenOwner.endsWith('>')) return true;
   const range = method.declarationRange;
   if (!range) return true;
-  const args = qualifiedFacts.get(lookup.scopes.defs)?.specializations.get(method.filePath)?.[
+  const captured = qualifiedFacts.get(lookup.scopes.defs)?.specializations.get(method.filePath)?.[
     range.startLine + ':' + range.startCol
   ];
-  if (!args) return true;
-  const written = typeApplicationArguments(lookup.writtenOwner);
-  let bindings: (number | string)[] | undefined;
+  if (!captured) return true;
+  const omitted = captured.length < (owner.typeParameters?.length ?? 0);
+  if (!omitted && captured.every((arg) => arg === null)) return true;
+  const args = applyDefaults(
+    owner,
+    captured.map((arg, i) => {
+      const value = arg ?? i;
+      return typeof value === 'object' ? value : { head: value };
+    }),
+  );
+  const declaration = argumentKeyAt(method, lookup);
+  if (!declaration) return false;
+  const written = receiverArguments(lookup.writtenOwner, owner, alias, true);
+  const implKey = argumentResolver(declaration, false);
+  const callKey = argumentResolver(lookup, true);
+  const match = receiverMatcher();
   return args.every((required, i) => {
-    if (required === null) return true;
-    const arg = alias ? alias.args?.[i] : i;
+    if (!omitted && captured[i] === null) return true;
     const bound = owner.typeParameters?.[i]?.bound;
-    // Slots below args.length belong to the impl. Omitted arguments and
-    // placeholders use a disjoint set of slots on the caller's side.
-    const open = typeof arg === 'number' && (!written || written[arg] === '_');
-    const supplied = open ? args.length + arg : aliasArgumentKey(arg, written, bound, lookup);
-    const expected =
-      typeof required === 'number' ? required : argumentKeyAt(method, required, bound, lookup);
-    if (expected === undefined || supplied === undefined) return false;
-    if (typeof expected === 'string' && typeof supplied === 'string') return expected === supplied;
-    bindings ??= [];
-    return bindArgument(bindings, expected, supplied);
+    const expected = implKey(required, bound);
+    if (expected === undefined || written[i] === undefined) return false;
+    const supplied = callKey(written[i], bound);
+    return supplied !== undefined && match(expected, supplied);
   });
 }
 

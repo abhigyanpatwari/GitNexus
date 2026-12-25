@@ -113,6 +113,27 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     },
   );
 
+  it('keeps children in the declaring inline body across same-named cfg alternatives', async () => {
+    await fs.writeFile(
+      path.join(repo, 'src/build.rs'),
+      [
+        '#[cfg(unix)] #[path="build/a"] mod platform { mod inner { mod x; } }',
+        '#[cfg(not(unix))] #[path="build/b"] mod platform { mod inner { mod y; } }',
+      ].join('\n'),
+    );
+    const files = ['a/inner/x.rs', 'b/inner/y.rs', 'a/inner/y.rs', 'b/inner/x.rs'].map(
+      (name) => 'src/build/' + name,
+    );
+    for (const file of files) {
+      await fs.mkdir(path.dirname(path.join(repo, file)), { recursive: true });
+      await fs.writeFile(path.join(repo, file), 'pub fn value() {}');
+    }
+    const scan = new Set((await walkRepositoryPaths(repo)).map(({ path }) => path));
+    const ignored = await createWatchIgnorePredicate(repo);
+    expect(files.filter((file) => scan.has(file))).toEqual(files.slice(0, 2));
+    expect(files.filter((file) => !ignored(file))).toEqual(files.slice(0, 2));
+  });
+
   it('keeps both child directories when two targets select the same file differently', async () => {
     // main.rs uses plain mod build and lib.rs specifies the file.
     await fs.writeFile(path.join(repo, 'src/lib.rs'), '#[path="build.rs"] mod build;');

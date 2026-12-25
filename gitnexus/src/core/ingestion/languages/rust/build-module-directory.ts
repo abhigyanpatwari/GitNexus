@@ -60,34 +60,33 @@ function* buildOwners(
 // declarations always have one base and do not consume this budget.
 const MAX_ALTERNATIVE_BASES = 4096;
 
-/** Declarations arrive parent first. Retain every possible directory for
- * an inline module. Within each one, both forms of lookup use that base. */
+/** Declarations arrive parent first. Only alternatives of the same body
+ * share directories. The file itself has no enclosing body. */
 function* childGroups(
   file: string,
   childDir: string,
   declarations: readonly RustModuleDeclaration[],
 ): Generator<string[]> {
-  const bases = new Map([['', new Set([childDir])]]);
+  const bases = new Map<number | undefined, Set<string>>([[undefined, new Set([childDir])]]);
   const parent = path.posix.dirname(file);
   let remaining = MAX_ALTERNATIVE_BASES;
   for (const item of declarations) {
     if (item.path !== undefined && !relativeSpec(item.path)) continue;
-    const dirs = bases.get(item.owner);
+    const dirs = bases.get(item.parentStart);
     if (!dirs) continue;
     const extra = dirs.size - 1;
     if (extra > remaining) continue;
     remaining -= extra;
     const attributes = (dir: string) => (item.owner ? dir : parent);
-    if (!item.inline) {
+    if (item.bodyStart === undefined) {
       for (const dir of dirs) yield childFiles(item, dir, attributes(dir));
       continue;
     }
-    const key = [item.owner, item.name].filter(Boolean).join('::');
-    const next = bases.get(key) ?? new Set<string>();
+    const next = bases.get(item.bodyStart) ?? new Set<string>();
     for (const dir of dirs) {
       next.add(inlineDirectory(item, { childDir: dir, attributeDir: attributes(dir) }));
     }
-    bases.set(key, next);
+    bases.set(item.bodyStart, next);
   }
 }
 

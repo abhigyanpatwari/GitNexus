@@ -13,6 +13,12 @@ import { linkTestFile } from '../helpers/file-symlink.js';
 
 const tempDirs: string[] = [];
 const loops: WatchFileLoop[] = [];
+const refreshErrors: unknown[] = [];
+
+function recordRefreshError(error: unknown): void {
+  // The queue catches errors thrown by its reporter and can retry successfully.
+  refreshErrors.push(error);
+}
 
 async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -39,9 +45,7 @@ async function observeModuleEvents(repo: string) {
     async (paths) => {
       events.push(...paths);
     },
-    (error) => {
-      throw error;
-    },
+    recordRefreshError,
   );
   loops.push(loop);
   return { events, loop };
@@ -52,6 +56,7 @@ async function observeModuleEvents(repo: string) {
 async function settleWatch(loop: WatchFileLoop) {
   await new Promise((resolve) => setTimeout(resolve, 200));
   await loop.waitForIdle();
+  expect(refreshErrors).toEqual([]);
 }
 
 async function observeModuleEdits(repo: string) {
@@ -71,6 +76,7 @@ afterEach(async () => {
   await Promise.all(loops.splice(0).map((loop) => loop.close()));
   await Promise.all(tempDirs.splice(0).map((dir) => cleanupTempDir(dir)));
   vi.unstubAllEnvs();
+  expect(refreshErrors.splice(0)).toEqual([]);
 });
 
 describe('watch filesystem integration', () => {
@@ -280,9 +286,7 @@ describe('watch filesystem integration', () => {
           await fs.writeFile(path.join(repo, '.gitnexus', 'lbug'), 'index bytes', 'utf8');
         }
       },
-      (error) => {
-        throw error;
-      },
+      recordRefreshError,
     );
     loops.push(loop);
 
@@ -300,9 +304,7 @@ describe('watch filesystem integration', () => {
       async (paths) => {
         batches.push([...paths]);
       },
-      (error) => {
-        throw error;
-      },
+      recordRefreshError,
     );
     loops.push(loop);
     expect(batches).toEqual([[]]);
@@ -387,9 +389,7 @@ describe('watch filesystem integration', () => {
       async (paths) => {
         batches.push([...paths]);
       },
-      (error) => {
-        throw error;
-      },
+      recordRefreshError,
     );
     loops.push(loop);
 
@@ -422,9 +422,7 @@ describe('watch filesystem integration', () => {
         async (paths) => {
           batches.push([...paths]);
         },
-        (error) => {
-          throw error;
-        },
+        recordRefreshError,
         undefined,
         undefined,
         noGitignore,
@@ -477,9 +475,7 @@ describe('watch filesystem integration', () => {
       async (paths) => {
         batches.push([...paths]);
       },
-      (error) => {
-        throw error;
-      },
+      recordRefreshError,
     );
     loops.push(loop);
 
@@ -519,9 +515,7 @@ describe('watch filesystem integration', () => {
           await fs.writeFile(path.join(repo, 'tracked.ts'), 'export const tracked = 2;', 'utf8');
         }
       },
-      (error) => {
-        throw error;
-      },
+      recordRefreshError,
     );
     loops.push(loop);
 
@@ -572,9 +566,7 @@ describe('watch filesystem integration', () => {
       async (paths) => {
         batches.push([...paths]);
       },
-      (error) => {
-        throw error;
-      },
+      recordRefreshError,
     );
     loops.push(loop);
 
@@ -596,9 +588,7 @@ describe('watch filesystem integration', () => {
       async (paths) => {
         batches.push([...paths]);
       },
-      (error) => {
-        throw error;
-      },
+      recordRefreshError,
       undefined,
       rc,
     );

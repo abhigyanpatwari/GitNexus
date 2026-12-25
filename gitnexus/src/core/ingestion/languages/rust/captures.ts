@@ -22,6 +22,8 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { rustIndexOperand } from './index-operand.js';
+import { collectOverflowLints, type OverflowRule } from './literal-lints.js';
+import { argumentPattern, type ReceiverArgument } from './receiver-arguments.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
@@ -221,7 +223,7 @@ export interface RustBlockMacro {
 
 /** A fixed type is written in the impl's scope. A repeated parameter uses
  * its first position as an identity. A fresh, unconstrained slot is null. */
-export type RustInherentArgument = string | number | null;
+export type RustInherentArgument = string | number | ReceiverArgument | null;
 
 /**
  * A file's module-level macro facts the resolver needs across files, which no
@@ -232,6 +234,7 @@ export type RustInherentArgument = string | number | null;
  */
 export interface RustMacroFacts {
   readonly indexDeclarations?: RustIndexDeclarations;
+  readonly overflowRules?: readonly OverflowRule[];
   readonly invocations?: Readonly<Record<string, RustMacroInput>>;
   readonly definitions?: Readonly<Record<string, MacroEvaluation>>;
   /** A #[proc_macro] export looks like a function in the source but names an opaque macro to callers. */
@@ -299,6 +302,7 @@ function storeRustFacts(
     macroFactsByFile.set(filePath, { ...facts, traitReceivers });
   } else if (
     facts.traitDefaults ||
+    facts.overflowRules ||
     facts.indexDeclarations ||
     facts.invocations ||
     facts.definitions ||
@@ -348,6 +352,10 @@ function inherentSpecialization(impl: SyntaxNode): RustInherentArgument[] | unde
     const name = param.childForFieldName('name')?.text;
     if (name) first.set(canonicalRustIdent(name), null);
   }
+  if (args.some((text) => text.includes('<') || text.startsWith('&') || text.startsWith('('))) {
+    const parameters = new Map([...first.keys()].map((name, i) => [name, { head: i }]));
+    return args.map((text) => argumentPattern(text, parameters));
+  }
   const pattern: RustInherentArgument[] = [];
   for (const text of args) {
     const name = canonicalRustIdent(unbraceArgument(text));
@@ -362,7 +370,8 @@ function inherentSpecialization(impl: SyntaxNode): RustInherentArgument[] | unde
       pattern.push(previous);
     }
   }
-  return pattern.some((arg) => arg !== null) ? pattern : undefined;
+  // Even all-fresh arguments constrain a trailing default omitted by the impl.
+  return pattern;
 }
 
 function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
@@ -410,9 +419,11 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
     inherentVisibility ??= {};
     inherentVisibility[macroPosition(method)] = restriction;
   });
+  const overflowRules = collectOverflowLints(root);
   return {
     macros,
     mods,
+    ...(overflowRules && { overflowRules }),
     ...(proceduralMacros.length && { proceduralMacros }),
     moduleDeclarations: rustModuleDeclarations(root),
     indexDeclarations,

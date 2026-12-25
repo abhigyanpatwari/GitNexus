@@ -1062,16 +1062,37 @@ function hasCalleeBinding(
   const assignments = bindings.assignmentRegionIdsByName.get(name);
   const signatures = bindings.signatureByNameAndRegion.get(name);
   if (!assignments && !signatures) return false;
-  for (
-    let node = nearestAnchor(call, bindings);
-    node !== null;
-    node = nearestAnchor(parentOf(node, bindings), bindings)
-  ) {
-    if (!assignments?.has(node.id) && !signatures?.has(node.id)) continue;
-    if (!nearestFunctionOwner(node, bindings.parentById, bindings.functionOwnerById, options))
-      return true;
+  let node = nearestAnchor(call, bindings);
+  while (node !== null) {
+    if (countOperandNodeVisits) qualifiedAnchorVisits++;
+    const owner = nearestFunctionOwner(
+      node,
+      bindings.parentById,
+      bindings.functionOwnerById,
+      options,
+    );
+    if (!owner && (assignments?.has(node.id) || signatures?.has(node.id))) return true;
+    // No binding inside this function can supply a qualified name. Jump
+    // past the whole function, even when every block shadows the callee.
+    node = nearestAnchor(parentOf(owner ?? node, bindings), bindings);
   }
   return false;
+}
+
+/** Strip extras using the grammar's token boundaries. A comment can
+ * contain separators, and a separator can precede the first identifier. */
+function qualifiedTokens(node: SyntaxNode): string {
+  const parts: string[] = [];
+  const pending = [node];
+  for (let part = pending.pop(); part; part = pending.pop()) {
+    if (part.isExtra) continue;
+    if (part.childCount === 0) parts.push(part.text);
+    else {
+      const children = part.children;
+      for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
+    }
+  }
+  return parts.join('');
 }
 
 function invokeBinding(
@@ -1085,7 +1106,8 @@ function invokeBinding(
     return knownCallableNames.has(callee.name) ? asCallableDesignator(callee) : callee;
   if (!callee.callableReference) return callee;
   // A root-qualified reference may have just one identifier leaf.
-  const raw = callee.qualifiedName ?? coreOperandNode(node, options).text;
+  const written = callee.qualifiedName ?? coreOperandNode(node, options).text;
+  const raw = written.includes('/') ? qualifiedTokens(coreOperandNode(node, options)) : written;
   return {
     ...callee,
     expressionKind: 'binding',
@@ -1675,20 +1697,23 @@ function bindingIdentifier(
 /** Operation count for the depth-linearity test (test hook). */
 let operandNodeVisits = 0;
 let operatorScanLength = 0;
+let qualifiedAnchorVisits = 0;
 let countOperandNodeVisits = false;
 
 /** Nodes visited and total length of the spans searched for unary operators. */
 export function getCallableFlowCaptureStats(): {
   operandNodeVisits: number;
   operatorScanLength: number;
+  qualifiedAnchorVisits: number;
 } {
-  return { operandNodeVisits, operatorScanLength };
+  return { operandNodeVisits, operatorScanLength, qualifiedAnchorVisits };
 }
 
 /** Clear counters; tests opt in with `true` and disable again in `finally`. */
 export function resetCallableFlowCaptureStats(enabled = false): void {
   operandNodeVisits = 0;
   operatorScanLength = 0;
+  qualifiedAnchorVisits = 0;
   countOperandNodeVisits = enabled;
 }
 

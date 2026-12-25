@@ -35,13 +35,20 @@ function nodeRangeKey(node: SyntaxNode): string {
   return `${node.startPosition.row + 1}:${node.startPosition.column}-${node.endPosition.row + 1}:${node.endPosition.column}`;
 }
 
-function indexScopeRanges(parsed: ParsedFile): ReadonlyMap<string, Scope> {
-  return new Map(
-    parsed.scopes.map((scope) => [
+function indexScopeRanges(
+  parsed: ParsedFile,
+  memberScopes: Map<string, Scope[]>,
+): ReadonlyMap<string, Scope> {
+  const ranges = new Map<string, Scope>();
+  for (const scope of parsed.scopes) {
+    // The extracted method annotations survive a cache miss or parse timeout.
+    if (scope.kind === 'Class') indexClassScope(scope, memberScopes);
+    ranges.set(
       `${scope.range.startLine}:${scope.range.startCol}-${scope.range.endLine}:${scope.range.endCol}`,
       scope,
-    ]),
-  );
+    );
+  }
+  return ranges;
 }
 
 function lexicalScopeForNode(
@@ -152,7 +159,7 @@ export function populateRustRangeBindings(
   const fieldsByDefinition = new Map<string, ReadonlyMap<string, TypeRef>>();
   const memberScopes = new Map<string, Scope[]>();
   const scopeRangesByFile = new Map(
-    parsedFiles.map((parsed) => [parsed.filePath, indexScopeRanges(parsed)]),
+    parsedFiles.map((parsed) => [parsed.filePath, indexScopeRanges(parsed, memberScopes)]),
   );
   const ambiguousReturnTypes = new Set<string>();
   const allFieldTypes = new Map<string, Map<string, string>>();
@@ -296,7 +303,7 @@ export function populateRustRangeBindings(
     // assignments. Otherwise an importer processed before its defining file can
     // miss a field or identity-method type solely because of file order.
     processFieldTypeBindings(tree.rootNode, parsed, scopeMap, indexes, pointerSafety);
-    processIdentityMethodBindings(parsed, memberScopes);
+    processIdentityMethodBindings(parsed);
   }
 
   for (const parsed of parsedFiles) {
@@ -887,13 +894,9 @@ function indexClassScope(scope: Scope, byName: Map<string, Scope[]>): void {
   }
 }
 
-function processIdentityMethodBindings(
-  parsed: ParsedFile,
-  memberScopes: Map<string, Scope[]>,
-): void {
+function processIdentityMethodBindings(parsed: ParsedFile): void {
   for (const scope of parsed.scopes) {
     if (scope.kind !== 'Class') continue;
-    indexClassScope(scope, memberScopes);
     const classDef = scope.ownedDefs.find((d) => {
       const t = d.type;
       return t === 'Struct' || t === 'Enum' || t === 'Class';

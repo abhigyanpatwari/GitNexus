@@ -54,6 +54,10 @@ namespace ns {
 namespace sibling {
   auto fp = ns::other;
   int outside() { return ns::fp(); }
+  int trivia() { return ns /* :: */ :: fp(); }
+  int line_comment() { return ns // separated
+    :: fp(); }
+  int commented_wrapper() { return (*::ns::/* suffix */fp)(); }
   int nested() { return ((*(::ns::fp)))(); }
 }
 auto fp = ns::target;
@@ -72,6 +76,9 @@ int exercise() { return ns::parameter(ns::other) + ns::bare(ns::other); }
       'shadowed',
       'parameter',
       'outside',
+      'trivia',
+      'line_comment',
+      'commented_wrapper',
       'global',
       'wrapped',
       'dereferenced',

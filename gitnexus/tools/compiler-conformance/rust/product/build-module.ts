@@ -134,23 +134,38 @@ it('scans both compiler selections of a conditional inline module path', async (
     writeFileSync(join(dir, 'src/lib.rs'), 'pub mod build;\n');
     writeFileSync(
       join(dir, 'src/build/mod.rs'),
-      '#[cfg_attr(feature="x", path="alt")]\npub mod inner { pub mod child; }\n',
+      [
+        '#[cfg_attr(feature="x", path="alt")] pub mod inner { pub mod child; }',
+        '#[cfg(not(feature="x"))] #[path="inner"] mod platform { mod first; }',
+        '#[cfg(feature="x")] #[path="alt"] mod platform { mod second; }',
+      ].join('\n'),
     );
     writeFileSync(join(dir, 'src/build/inner/child.rs'), 'pub fn ordinary() {}\n');
     writeFileSync(join(dir, 'src/build/alt/child.rs'), 'pub fn alternate() {}\n');
     writeFileSync(join(dir, 'src/build/alt/output.rs'), 'pub fn unwanted() {}\n');
-    for (const [name, ...flags] of [['inner'], ['alt', '--cfg', 'feature="x"']]) {
+    writeFileSync(join(dir, 'src/build/inner/first.rs'), 'pub fn first() {}');
+    writeFileSync(join(dir, 'src/build/alt/second.rs'), 'pub fn second() {}');
+    writeFileSync(join(dir, 'src/build/inner/second.rs'), 'pub fn decoy_inner() {}');
+    writeFileSync(join(dir, 'src/build/alt/first.rs'), 'pub fn decoy_alt() {}');
+    for (const [name, member, ...flags] of [
+      ['inner', 'first'],
+      ['alt', 'second', '--cfg', 'feature="x"'],
+    ]) {
       const deps = execFileSync(
         compilerPath('rustc'),
         ['--edition=2021', '--crate-type=lib', '--emit=dep-info=-', ...flags, 'src/lib.rs'],
         { cwd: dir, timeout: 30_000, encoding: 'utf8' },
       );
       assert.ok(deps.replaceAll('\\', '/').includes('src/build/' + name + '/child.rs'), deps);
+      assert.ok(
+        deps.replaceAll('\\', '/').includes('src/build/' + name + '/' + member + '.rs'),
+        deps,
+      );
     }
     const result = await runPipelineFromRepo(dir, () => {});
     assert.deepEqual(
       new Set(getNodesByLabel(result, 'Function')),
-      new Set(['alternate', 'ordinary']),
+      new Set(['alternate', 'ordinary', 'first', 'second']),
     );
   } finally {
     cleanupTempDirSync(dir);
@@ -323,6 +338,10 @@ const repeated = 'pub struct Pair<T,U>(T,U); impl<T> Pair<T,T> { pub fn make() -
 const buffer = 'pub struct Buffer<const N:usize>; impl Buffer<3> { pub fn make() -> u32 { 3 } }';
 const overloaded =
   'pub struct Slot<T>(T); impl Slot<u8> { pub fn make() -> u32 { 8 } } impl Slot<u32> { pub fn make() -> u32 { 32 } }';
+const defaulted =
+  'pub struct Choice<T,U=u8>(T,U); impl<T> Choice<T> { pub fn make() -> u32 { 8 } }';
+const nested = 'pub struct Slot<T>(T); impl<T> Slot<Vec<T>> { pub fn make() -> u32 { 1 } }';
+const byte = 'pub struct Byte<const N:u8>; impl Byte<0> { pub fn make() -> u32 { 0 } }';
 for (const [code, declaration, imports, path, parameters = '', body = `${path}::make()`] of [
   ['E0391', 'pub type Alias = Other; type Other = Alias;', exported, selected],
   ['E0432', excluded, exported, selected],
@@ -356,6 +375,37 @@ for (const [code, declaration, imports, path, parameters = '', body = `${path}::
   ['E0599', buffer, '', 'build::Buffer::<4>'],
   ['E0599', buffer + ' pub type Alias = Buffer<5>;', exported, selected],
   ['E0308', buffer, '', 'build::Buffer::<3u8>'],
+  ['E0599', defaulted, '', 'build::Choice::<i32,u16>'],
+  [
+    'E0034',
+    defaulted + ' impl<T> Choice<T,u16> { pub fn make() -> u32 { 16 } }',
+    '',
+    'build::Choice::<i32,_>',
+  ],
+  ['E0599', nested, '', 'build::Slot::<Option<u8>>'],
+  [
+    'E0599',
+    nested + ' pub mod inner { pub struct Vec<T>(T); }',
+    '',
+    'build::Slot::<build::inner::Vec<u8>>',
+  ],
+  [
+    'E0599',
+    'pub struct Pair<T,U>(T,U); impl<T> Pair<Vec<T>,T> { pub fn make() -> u32 { 2 } }',
+    '',
+    'build::Pair::<Vec<u8>,u16>',
+  ],
+  [
+    'E0277',
+    'pub struct Slot<T>(T); pub type Alias = Slot<u16>; pub trait Trait { fn make() -> u32; } ' +
+      'impl Trait for Slot<u8> { fn make() -> u32 { 8 } }',
+    '',
+    '<build::Alias as build::Trait>',
+  ],
+  ['overflowing_literals', byte, '', 'build::Byte::<256>'],
+  ['overflowing_literals', byte, '#[deny(overflowing_literals)]', 'build::Byte::<256>'],
+  ['E0599', byte, '#[allow(overflowing_literals)]', 'build::Byte::<257>'],
+  ['E0308', byte, '#[allow(overflowing_literals)]', 'build::Byte::<256u16>'],
   [
     'E0599',
     'pub struct Triple<T,U,V>(T,U,V); impl<T> Triple<T,T,u8> { pub fn make() -> u32 { 1 } } pub type Alias<X> = Triple<X,u32,X>;',

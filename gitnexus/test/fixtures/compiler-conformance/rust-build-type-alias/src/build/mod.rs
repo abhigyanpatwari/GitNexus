@@ -85,3 +85,55 @@ impl Code<'a'> {
         97
     }
 }
+
+pub struct Choice<T, U = u8>(T, U);
+impl<T> Choice<T, u8> {
+    pub(super) fn measure() -> u32 {
+        8
+    }
+}
+
+impl<T> Choice<T, u16> {
+    pub(super) fn measure() -> u32 {
+        16
+    }
+}
+
+pub type Alternate<T, U = u16> = Choice<T, U>;
+
+impl<T> Slot<Vec<T>> {
+    pub(super) fn width() -> u32 {
+        1
+    }
+}
+
+pub type Values<T> = Slot<Vec<T>>;
+
+impl<T> Pair<Vec<T>, T> {
+    pub(super) fn nested() -> u32 {
+        2
+    }
+}
+
+pub trait Inspect {
+    fn inspect() -> u32;
+}
+
+impl Inspect for Slot<u8> {
+    fn inspect() -> u32 {
+        8
+    }
+}
+
+impl Inspect for Slot<u32> {
+    fn inspect() -> u32 {
+        32
+    }
+}
+
+pub struct Byte<const N: u8>;
+impl Byte<0> {
+    pub(super) fn zero() -> u32 {
+        0
+    }
+}

@@ -97,6 +97,17 @@ describe('populateRustRangeBindings publish order (#2481)', () => {
     expect(visits(32)).toBe(visits(1));
   });
 
+  it('keeps extracted method annotations if the defining tree is unavailable', () => {
+    const source = 'fn run(worker: Worker) { let result = worker.method(); }';
+    const importer = parse(source, 'src/app.rs');
+    const definer = parse('trait Worker { fn method(&self) -> u32 { 1 } }', 'src/worker.rs');
+    // A cache miss without source has the same null tree as a timed-out reparse.
+    populateRustRangeBindings([importer, definer], makeEmptyIndexes(), {
+      fileContents: new Map([[importer.filePath, source]]),
+    });
+    expect(boundTypeOf(importer, 'result')).toBe('u32');
+  });
+
   it('binds cross-file member types when the importer is processed before the definer', () => {
     const importer = parse(IMPORTER, 'src/app.rs');
     const definer = parse(DEFINER, 'src/city.rs');

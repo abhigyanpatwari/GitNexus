@@ -20,7 +20,11 @@ export function unsignedMagnitude(spelling: string): bigint | undefined {
 
 /** Compare literals in the declared const parameter's integer type. An
  * unsuffixed literal takes that type, an explicit suffix must agree. */
-export function rustConstInteger(text: string, type: string | undefined): string | undefined {
+export function rustConstInteger(
+  text: string,
+  type: string | undefined,
+  permitsOverflow: () => boolean,
+): string | undefined {
   if (!type || !/^[iu](?:8|16|32|64|128|size)$/.test(type)) return;
   const negative = text.startsWith('-');
   if (negative && type.startsWith('u')) return;
@@ -28,9 +32,11 @@ export function rustConstInteger(text: string, type: string | undefined): string
   const suffix = INTEGER_SUFFIX.exec(digits)?.[0];
   if (suffix && suffix !== type) return;
   const magnitude = unsignedMagnitude(digits);
-  if (magnitude === undefined) return;
-  const bits = type.endsWith('size') ? 64n : BigInt(type.slice(1));
-  const limit = 1n << (type.startsWith('i') ? bits - 1n : bits);
-  if (negative ? magnitude > limit : magnitude >= limit) return;
-  return 'integer:' + (negative ? -magnitude : magnitude);
+  // rustc rejects magnitudes beyond u128 even with overflowing_literals allowed.
+  if (magnitude === undefined || magnitude >= 1n << 128n) return;
+  const bits = type.endsWith('size') ? 64 : Number(type.slice(1));
+  const value = negative ? -magnitude : magnitude;
+  const truncated = type.startsWith('i') ? BigInt.asIntN(bits, value) : BigInt.asUintN(bits, value);
+  if (truncated !== value && !permitsOverflow()) return;
+  return 'integer:' + truncated;
 }
