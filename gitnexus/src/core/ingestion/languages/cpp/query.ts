@@ -804,7 +804,10 @@ const CPP_SCOPE_QUERY = `
 (call_expression
   function: (field_expression
     argument: (_) @reference.receiver
-    field: (field_identifier) @reference.name)) @reference.call.member
+    field: [
+      (field_identifier) @reference.name
+      (qualified_identifier) @reference.qualified-name
+    ])) @reference.call.member
 
 ;; Conservative operator-call support (#1636): model a + b as a
 ;; member-style operator+ lookup, and lhs << rhs as a free

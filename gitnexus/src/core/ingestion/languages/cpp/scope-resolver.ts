@@ -57,6 +57,7 @@ import { populateCppRangeBindings } from './range-bindings.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
 import {
   cppAliasReceiverOwner,
+  cppQualifiedMemberOwner,
   populateCppTypeAliasScopes,
   resolveCppAliasReceivers,
 } from './type-aliases.js';
@@ -68,8 +69,10 @@ import {
 import {
   buildCppMemberLookupMro,
   clearCppMemberLookupState,
+  cppHasPublicBase,
   resolveCppReceiverMember,
 } from './member-lookup.js';
+import { cppMethodObject } from './implicit-object.js';
 import {
   cppDeclaredIndexResult,
   cppIndexValidationElementType,
@@ -397,7 +400,21 @@ export const cppScopeResolver: ScopeResolver = {
   qualifiedTypeLookupSpelling: cppQualifiedTypeLookupSpelling,
   selectReceiverTypeOwner: (receiver, site, scopes) =>
     cppAliasReceiverOwner(receiver, scopes, site),
-  resolveReceiverMember: resolveCppReceiverMember,
+  resolveReceiverMember: (owner, name, site, scopes, model) => {
+    if (!site.rawQualifiedName || site.callForm !== 'member' || site.name !== name)
+      return resolveCppReceiverMember(owner, name, site, scopes, model);
+    const base = cppQualifiedMemberOwner(owner, site, scopes);
+    if (!base) return { kind: 'unknown', candidateIds: [] };
+    const member = resolveCppReceiverMember(base, name, site, scopes, model);
+    // A static member needs no base subobject. An instance member needs one.
+    if (
+      member?.kind === 'resolved' &&
+      cppMethodObject(member.definition) &&
+      !cppHasPublicBase(owner.nodeId, base.nodeId)
+    )
+      return { kind: 'ambiguous', candidateIds: [member.definition.nodeId] };
+    return member ?? { kind: 'unknown', candidateIds: [] };
+  },
   receiverMemberLookupCoversAllCalls: true,
   // The `isFileLocalDef` hook on the global free-call fallback names
   // file-local linkage historically, but semantically gates "logically

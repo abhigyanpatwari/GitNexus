@@ -263,7 +263,13 @@ export function populateCppTypeAliasScopes(
 ): void {
   const index = createAliasIndex(scopes);
   for (const file of parsedFiles) indexFileAliases(file, index);
-  if (!index.names.size) return;
+  if (
+    !index.names.size &&
+    !parsedFiles.some((file) =>
+      file.referenceSites.some((site) => site.rawQualifiedName && site.callForm === 'member'),
+    )
+  )
+    return;
   // Index only the scopes contributing each name, including reopenings.
   for (const file of parsedFiles) {
     for (const scope of file.scopes) {
@@ -666,10 +672,18 @@ function qualified(
 
 /** Bind the first component before looking inside it. A nearer qualifier
  * hides the global one even when it has no matching member. */
-function lookupType(spelling: string, from: Scope, use: Use): Lookup | ForwardTag {
+function lookupType(
+  spelling: string,
+  from: Scope,
+  use: Use,
+  receiver?: SymbolDefinition,
+): Lookup | ForwardTag {
   const absolute = spelling.startsWith('::');
   const parts = (absolute ? spelling.slice(2) : spelling).split(/::|\./);
-  let def = absolute ? inNamespace('', parts[0], use) : unqualified(parts[0], from, use);
+  let def = absolute
+    ? inNamespace('', parts[0], use)
+    : receiver && qualified(receiver, parts[0], use);
+  if (!absolute && def === undefined) def = unqualified(parts[0], from, use);
   for (let i = 1; def && i < parts.length; i++) {
     def = qualified(def, parts[i], use);
   }
@@ -851,6 +865,7 @@ function resolveAlias(
   position: Position | undefined,
   index: AliasIndex,
   site?: { readonly inScope: ScopeId; readonly atRange?: Position },
+  receiver?: SymbolDefinition,
 ) {
   const angle = spelling.indexOf('<');
   const base = aliasBaseName(spelling, angle);
@@ -858,10 +873,11 @@ function resolveAlias(
   const scope = index.scopes.scopeTree.getScope(scopeId);
   if (!scope) return;
   const use = { file: scope.filePath, point: position ?? scope.range, index };
-  const def = lookupType(base, scope, use);
+  const def = lookupType(base, scope, use, receiver);
   if (def === undefined) return;
   if (!def || 'tag' in def) return null;
-  if (!isAlias(def)) return;
+  const alias = isAlias(def);
+  if (!alias && (!receiver || !isClassLike(def.type))) return;
   if (!matchesAliasArguments(spelling, angle, index.templateArities.get(def.nodeId))) return null;
   const call = site?.atRange
     ? {
@@ -870,7 +886,7 @@ function resolveAlias(
         index,
       }
     : use;
-  const target = chaseAlias(def, call);
+  const target = alias ? chaseAlias(def, call) : def;
   if (!target) return null;
   const sameClass = def.ownerId && def.ownerId === target.ownerId;
   if (!sameClass && !visible(target.filePath, target.declarationRange, call)) return null;
@@ -923,12 +939,35 @@ export function resolveCppAliasReceivers(
 ): ReadonlyMap<string, readonly ReferenceSite[]> {
   const replacements = new Map<string, readonly ReferenceSite[]>();
   const index = byPass.get(scopes);
-  if (!index) return replacements;
+  if (!index?.names.size) return replacements;
   for (const file of files) {
     const sites = resolveFileReceivers(file, index);
     if (sites) replacements.set(file.filePath, sites);
   }
   return replacements;
+}
+
+/** In object.Alias::f(), look up Alias in the object's class before the
+ * surrounding scope. Explicit qualification selects that class's member,
+ * even if a derived declaration hides or overrides it. */
+export function cppQualifiedMemberOwner(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const index = byPass.get(scopes);
+  if (!site.rawQualifiedName || !index) return;
+  const name = normalizeSeparators(site.rawQualifiedName);
+  if (!name.endsWith('::' + site.name)) return;
+  const path = name.slice(0, name.lastIndexOf('::'));
+  const alias = resolveAlias(path, site.inScope, site.atRange, index, site, owner);
+  if (!alias || alias.indirection) return;
+  const target = alias.target;
+  if (
+    owner.nodeId === target.nodeId ||
+    scopes.methodDispatch.mroFor(owner.nodeId).includes(target.nodeId)
+  )
+    return target;
 }
 
 /** Only scope-qualified calls can use the receiver spelling as a type.
@@ -1006,6 +1045,20 @@ function matchesAliasAccess(
 
 /** The normalized name strips cv/ref and pointer declarators. Keep the
  * leading global qualifier and reject erased container specializations. */
+function receiverAlias(receiver: TypeRef, index: AliasIndex, site?: ReferenceSite) {
+  const raw = receiver.rawName;
+  const open = raw.indexOf('<');
+  const name = aliasLeafName(raw, open);
+  if (!index.names.has(name) || (open < 0 && receiver.declaredSpelling?.includes('<'))) return;
+  const absolute = /^(?:(?:const|volatile)\s+)*::/.test(receiver.declaredSpelling ?? '');
+  return resolveAlias(
+    absolute && !raw.startsWith('::') ? '::' + raw : raw,
+    receiver.declaredAtScope,
+    receiver.lookupPosition ?? receiver.bindingRange,
+    index,
+    site,
+  );
+}
 export function cppAliasReceiverOwner(
   receiver: TypeRef,
   scopes: ScopeResolutionIndexes,
@@ -1013,39 +1066,29 @@ export function cppAliasReceiverOwner(
 ): Lookup {
   const index = byPass.get(scopes);
   if (!index) return;
-  const raw = receiver.rawName;
-  const open = raw.indexOf('<');
-  const name = aliasLeafName(raw, open);
-  if (!index.names.has(name) || (open < 0 && receiver.declaredSpelling?.includes('<'))) return;
-  const absolute = /^(?:(?:const|volatile)\s+)*::/.test(receiver.declaredSpelling ?? '');
-  const resolved = resolveAlias(
-    absolute && !raw.startsWith('::') ? '::' + raw : raw,
-    receiver.declaredAtScope,
-    receiver.lookupPosition ?? receiver.bindingRange,
-    index,
-    site,
-  );
+  const resolved = receiverAlias(receiver, index, site);
   if (resolved === null) return null;
-  if (!resolved) return;
-  if (!matchesAliasAccess(receiver.declaredSpelling, resolved.indirection, resolved.file, site))
+  // A plain class can still have an alias qualifying its member.
+  if (!resolved && (!site?.rawQualifiedName || site.callForm !== 'member')) return;
+  const file = resolved?.file ?? (site && scopes.scopeTree.getScope(site.inScope)?.filePath);
+  if (!file || !matchesAliasAccess(receiver.declaredSpelling, resolved?.indirection, file, site))
     return null;
-  if (site) {
-    const spelling = receiver.declaredSpelling;
-    if (resolved.indirection || spelling?.endsWith('*')) {
-      // A dereferenced pointer and a named reference (even T&&) are lvalues.
-      // Qualifiers on an alias for a pointer qualify the pointer itself.
-      const cv = resolved.indirection ? 'none' : pointeeCv(spelling);
-      recordCppAliasObject(scopes, site.atRange, {
-        category: 'lvalue',
-        cv: combineCppCv(resolved.cv ?? 'none', cv),
-      });
-    } else if (resolved.cv) {
-      const object = cppCallObject(resolved.file, site);
-      recordCppAliasObject(scopes, site.atRange, {
-        ...object,
-        cv: combineCppCv(resolved.cv, object?.cv ?? 'none'),
-      });
-    }
+  if (!resolved || !site) return resolved?.target;
+  const spelling = receiver.declaredSpelling;
+  if (resolved.indirection || spelling?.endsWith('*')) {
+    // A dereferenced pointer and a named reference (even T&&) are lvalues.
+    // Qualifiers on an alias for a pointer qualify the pointer itself.
+    const cv = resolved.indirection ? 'none' : pointeeCv(spelling);
+    recordCppAliasObject(scopes, site.atRange, {
+      category: 'lvalue',
+      cv: combineCppCv(resolved.cv ?? 'none', cv),
+    });
+  } else if (resolved.cv) {
+    const object = cppCallObject(resolved.file, site);
+    recordCppAliasObject(scopes, site.atRange, {
+      ...object,
+      cv: combineCppCv(resolved.cv, object?.cv ?? 'none'),
+    });
   }
   return resolved.target;
 }

@@ -107,6 +107,9 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
 
   function visit(node, from, isTemplate = false) {
     if (node.loc?.file) source = normalize(node.loc.file);
+    // Clang 24 expands a using shadow with the nominated declaration and
+    // its body. The original declaration owns those calls and that ID.
+    if (node.kind === 'UsingShadowDecl') return;
     if (functions.has(node.kind) && !node.isImplicit) from = recordFunction(node, from, isTemplate);
     if (node.kind === 'RecoveryExpr') {
       const site = rejectedCall(node, file, project.names, position, diagnostics);

@@ -159,17 +159,23 @@ function hasPublicBase(derived: string, target: string): boolean {
   return !pending.length && subobjects.size === 1 && accessible;
 }
 
-export function cppBaseConversionRank(derived: string, base: string): number {
-  const source = conversionClassIds.get(derived);
-  const target = conversionClassIds.get(base);
-  if (!source || !target) return Number.NaN;
+/** Reuse the same subobject walk for conversions and qualified member calls. */
+export function cppHasPublicBase(source: string, target: string): boolean {
+  if (source === target) return true;
   const key = `${source}\0${target}`;
   let accessible = accessibleBaseCache.get(key);
   if (accessible === undefined) {
     accessible = hasPublicBase(source, target);
     accessibleBaseCache.set(key, accessible);
   }
-  return accessible ? 2 : Number.NaN;
+  return accessible;
+}
+
+export function cppBaseConversionRank(derived: string, base: string): number {
+  const source = conversionClassIds.get(derived);
+  const target = conversionClassIds.get(base);
+  if (!source || !target) return Number.NaN;
+  return cppHasPublicBase(source, target) ? 2 : Number.NaN;
 }
 
 const unaddressableMemberDefs = new Set<string>();

@@ -162,9 +162,9 @@
   },
   {
     "project": "cpp-alias-owners",
-    "families": ["id"],
-    "sites": 9,
-    "edges": 9
+    "families": ["id", "tag"],
+    "sites": 17,
+    "edges": 17
   },
   {
     "project": "cpp-alias-header",

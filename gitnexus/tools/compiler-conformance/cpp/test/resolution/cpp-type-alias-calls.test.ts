@@ -254,6 +254,30 @@ describe('C++ type-alias qualified calls', () => {
       void pointerToReference(Reference* p) { p->run(); }
       void dotOnPointer(Object* p) { p.run(); }
       void arrowOnValue(Object v) { v->run(); }
+      struct Holder : Left {
+        using Parent = Left;
+        using Unrelated = Right;
+        using Ptr = Left*;
+        using Scalar = int;
+        static void run();
+      };
+      using Scalar = Left;
+      using Item = Holder;
+      void qualifiedBase(Holder& v) { v.Parent::run(); }
+      void invalidBase(Holder& v) { v.Unrelated::run(); }
+      void pointerQualifier(Holder& v) { v.Ptr::run(); }
+      void hiddenBase(Holder& v) { v.Scalar::run(); }
+      void misspelledBase(Holder& v) { v.Missing::run(); }
+      void invalidAccess(Item v) { v->Parent::run(); }
+      void invalidClassDot(Holder* v) { v.Parent::run(); }
+      void invalidClassArrow(Holder v) { v->Parent::run(); }
+      namespace repeated_path {
+        struct Root { using Base = Root; void run(); };
+        struct First : Root {};
+        struct Second : Root {};
+        struct Repeated : First, Second { void run(); };
+        void ambiguousInstance(Repeated& v) { v.Base::run(); }
+      }
       void hiddenNamespace() { using Alias = int; Alias::run(); }
       void lateAlias() { Later::run(); }
       using Later = Left;
@@ -409,6 +433,15 @@ describe('C++ type-alias qualified calls', () => {
     ['pointerToReference', rejected, []],
     ['dotOnPointer', rejected, []],
     ['arrowOnValue', rejected, []],
+    ['qualifiedBase', rejected, ['Method:main.cpp:Left.run#0']],
+    ['invalidBase', rejected, []],
+    ['pointerQualifier', rejected, []],
+    ['hiddenBase', rejected, []],
+    ['misspelledBase', rejected, []],
+    ['invalidAccess', rejected, []],
+    ['invalidClassDot', rejected, []],
+    ['invalidClassArrow', rejected, []],
+    ['ambiguousInstance', rejected, []],
     ['hiddenNamespace', rejected, []],
     ['lateAlias', rejected, []],
     ['recursiveAlias', rejected, []],

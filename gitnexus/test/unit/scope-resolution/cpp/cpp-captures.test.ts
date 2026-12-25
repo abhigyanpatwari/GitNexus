@@ -510,6 +510,23 @@ describe('emitCppScopeCaptures — references', () => {
     expect(m!['@reference.name'].text).toBe('method');
   });
 
+  it('keeps the object separate from an explicit member qualifier', () => {
+    const src = 'void f() { ptr->Key::run(); obj.Box::Key::run(); }';
+    const calls = allMatches(src, (tags) => tags.includes('@reference.call.member'));
+    expect(calls).toMatchObject([
+      {
+        '@reference.receiver': { text: 'ptr' },
+        '@reference.qualified-name': { text: 'Key::run' },
+        '@reference.name': { text: 'run' },
+      },
+      {
+        '@reference.receiver': { text: 'obj' },
+        '@reference.qualified-name': { text: 'Box::Key::run' },
+        '@reference.name': { text: 'run' },
+      },
+    ]);
+  });
+
   it('captures qualified call (Namespace::func())', () => {
     const src = 'void f() { Foo::bar(); }';
     const m = findMatch(src, (t) => t.includes('@reference.call.qualified'));

@@ -227,6 +227,10 @@ function extractCppVisibility(node: SyntaxNode): MethodVisibility {
   // is a sibling of the template_declaration in field_declaration_list, not of
   // this node — climb up one level before walking backward.
   const startNode = node.parent?.type === 'template_declaration' ? node.parent : node;
+  const list = startNode.parent;
+  // File and namespace declarations cannot have sibling access labels.
+  // Preserve the default without walking every earlier function in the file.
+  if (list?.type === 'translation_unit' || list?.type === 'declaration_list') return 'private';
 
   let sibling = startNode.previousNamedSibling;
   while (sibling) {
@@ -237,7 +241,7 @@ function extractCppVisibility(node: SyntaxNode): MethodVisibility {
     sibling = sibling.previousNamedSibling;
   }
   // Default: struct/union = public, class = private
-  const parent = startNode.parent?.parent;
+  const parent = list?.parent;
   return parent?.type === 'struct_specifier' || parent?.type === 'union_specifier'
     ? 'public'
     : 'private';

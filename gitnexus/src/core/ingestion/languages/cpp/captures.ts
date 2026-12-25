@@ -338,13 +338,17 @@ function captureCppQualifiedName(
   const callee = nodeMap['@reference.qualified-name'];
   if (callee) {
     const name = unwrapCppQualifiedNameNode(callee);
-    if (name?.type !== 'identifier') return false;
-    const receiver = name.parent?.childForFieldName('scope');
-    if (!receiver) return false;
+    const member = nodeMap['@reference.call.member'];
+    if (name?.type !== (member ? 'field_identifier' : 'identifier')) return false;
     nodeMap['@reference.name'] = name;
-    nodeMap['@reference.receiver'] = receiver;
     grouped['@reference.name'] = nodeToCapture('@reference.name', name);
-    grouped['@reference.receiver'] = nodeToCapture('@reference.receiver', receiver);
+    // In p->Key::run() the receiver is p. Key qualifies the member.
+    if (!member) {
+      const receiver = name.parent?.childForFieldName('scope');
+      if (!receiver) return false;
+      nodeMap['@reference.receiver'] = receiver;
+      grouped['@reference.receiver'] = nodeToCapture('@reference.receiver', receiver);
+    }
   }
   const candidate = nodeMap['@declaration.qualified-candidate'];
   if (!candidate) return true;

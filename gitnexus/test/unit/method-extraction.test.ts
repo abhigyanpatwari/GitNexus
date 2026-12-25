@@ -1921,6 +1921,25 @@ describe('C++ MethodExtractor', () => {
       expect(params[1].isOptional).toBe(true);
     });
 
+    it('skips sibling scans outside class bodies, including namespace templates', () => {
+      const tree = parseCPP(`
+        struct T {};
+        void top() {}
+        namespace api { int n; void scoped() {} template<class U> void put() {} }
+      `);
+      const definitions = tree.rootNode.descendantsOfType('function_definition');
+      expect(definitions).toHaveLength(3);
+      for (const node of definitions) {
+        const anchor = node.parent?.type === 'template_declaration' ? node.parent : node;
+        Object.defineProperty(anchor, 'previousNamedSibling', {
+          get() {
+            throw new Error('Only a class body can have access labels');
+          },
+        });
+        expect(cppMethodConfig.extractVisibility(node)).toBe('private');
+      }
+    });
+
     it('extracts access specifier visibility correctly', () => {
       const tree = parseCPP(`
         class Account {

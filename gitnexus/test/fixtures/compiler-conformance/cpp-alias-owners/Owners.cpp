@@ -42,3 +42,50 @@ static_assert(inheritedQualified() == 2);
 static_assert(projected() == 2);
 static_assert(fixed() == 2);
 static_assert(complete() == 3);
+
+// A qualifier after . or -> is looked up in the object's class first.
+// Mirrors Clang CXX/basic/basic.lookup/basic.lookup.classref/p4-cxx11.cpp.
+struct Source { constexpr int id() const { return 4; } };
+struct Record : Source {
+    typedef Source Key;
+    constexpr int id() const { return 5; }
+};
+struct Reader {
+    using Key = Default;
+    constexpr int load(const Record* value) const { return value->Key::id(); }
+};
+using Key = int;
+using Entry = Record;
+constexpr int byValue(const Entry& value) { return value.Key::id(); }
+constexpr int byPath(const Record* value) { return value->Record::Key::id(); }
+constexpr int unqualified(const Entry& value) { return value.id(); }
+
+constexpr Record example{};
+static_assert(Reader{}.load(&example) == 4);
+static_assert(byValue(example) == 4);
+static_assert(byPath(&example) == 4);
+static_assert(unqualified(example) == 5);
+
+// Repeated aliases keep the original type, including a fixed-target
+// template (Clang SemaCXX/alias-template.cpp, RedeclAliasTypedef).
+template<class T> using View = Record;
+template<class U> using View = View<U>;
+constexpr int fromView(const View<int>& value) { return value.Key::id(); }
+constexpr int byClass(const Entry& value) { return value.Source::id(); }
+static_assert(fromView(example) == 4);
+static_assert(byClass(example) == 4);
+
+struct Root {
+    using Base = Root;
+    constexpr int id() const { return 6; }
+    static constexpr int tag() { return 7; }
+};
+struct First : Root {};
+struct Second : Root {};
+struct Repeated : First, Second {};
+struct SharedFirst : virtual Root {};
+struct SharedSecond : virtual Root {};
+struct Shared : SharedFirst, SharedSecond {};
+int sharedInstance(const Shared& value) { return value.Base::id(); }
+constexpr int staticAcrossCopies(const Repeated& value) { return value.Base::tag(); }
+static_assert(staticAcrossCopies(Repeated{}) == 7);
