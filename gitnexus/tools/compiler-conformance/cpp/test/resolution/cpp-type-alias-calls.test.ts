@@ -241,6 +241,19 @@ describe('C++ type-alias qualified calls', () => {
       void referenceArrow(Reference value) { value->run(); }
       using DoublePointer = Pointer*;
       void extraPointer(DoublePointer value) { value->run(); }
+      using Object = Left;
+      template<class> using FixedPtr = Left*;
+      void pointerParameter(Pointer* p) { p->run(); }
+      void pointerLocal(Pointer value) { Pointer* p = &value; p->run(); }
+      void pointerNew() { auto p = new Pointer(); p->run(); delete p; }
+      Pointer* address(Pointer& p) { return &p; }
+      void pointerResult(Pointer value) { auto p = address(value); p->run(); }
+      struct Owner { Pointer* p; void pointerField() { p->run(); } };
+      void pointerTemplate(FixedPtr<Right*>* p) { p->run(); }
+      void qualifiedPointers(Object* const* p) { p->run(); }
+      void pointerToReference(Reference* p) { p->run(); }
+      void dotOnPointer(Object* p) { p.run(); }
+      void arrowOnValue(Object v) { v->run(); }
       void hiddenNamespace() { using Alias = int; Alias::run(); }
       void lateAlias() { Later::run(); }
       using Later = Left;
@@ -386,6 +399,16 @@ describe('C++ type-alias qualified calls', () => {
     ['pointerDot', rejected, []],
     ['referenceArrow', rejected, []],
     ['extraPointer', rejected, []],
+    ['pointerParameter', rejected, []],
+    ['pointerLocal', rejected, []],
+    ['pointerNew', rejected, []],
+    ['pointerResult', rejected, []],
+    ['pointerField', rejected, []],
+    ['pointerTemplate', rejected, []],
+    ['qualifiedPointers', rejected, []],
+    ['pointerToReference', rejected, []],
+    ['dotOnPointer', rejected, []],
+    ['arrowOnValue', rejected, []],
     ['hiddenNamespace', rejected, []],
     ['lateAlias', rejected, []],
     ['recursiveAlias', rejected, []],
@@ -412,7 +435,12 @@ describe('C++ type-alias qualified calls', () => {
   ] as const)('publishes only the visible run declarations for %s', (caller, run, expected) => {
     const result = run();
     expect(result.scopeExtractionFailures).toEqual([]);
-    if (expected.length === 0) expect(getNodesByLabel(result, 'Function')).toContain(caller);
+    if (expected.length === 0) {
+      expect([
+        ...getNodesByLabel(result, 'Function'),
+        ...getNodesByLabel(result, 'Method'),
+      ]).toContain(caller);
+    }
     expect(findDanglingEdges(result)).toEqual([]);
     expect(runTarget(result, caller)).toEqual(expected);
   });

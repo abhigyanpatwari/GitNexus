@@ -976,6 +976,34 @@ export function cppSubscriptAlias(
   return id ? resolveAlias(result, id, resultAt ?? owner.nameRange, index, ctx.useSite) : null;
 }
 
+/** The capture pass writes the pointee's qualifiers before the type. */
+function pointeeCv(spelling: string): CppImplicitObject['cv'] {
+  if (spelling.startsWith('const volatile ') || spelling.startsWith('volatile const '))
+    return 'const volatile';
+  if (spelling.startsWith('const ')) return 'const';
+  if (spelling.startsWith('volatile ')) return 'volatile';
+  return 'none';
+}
+
+/** A single built-in arrow consumes one pointer. A star inside a
+ * template argument belongs to the type, not the receiver declarator. */
+function matchesAliasAccess(
+  spelling: string | undefined,
+  indirect: Indirection | undefined,
+  file: string,
+  site?: ReferenceSite,
+): boolean {
+  const pointer = spelling?.endsWith('*');
+  if (
+    pointer &&
+    (indirect || spelling.indexOf('*', spelling.lastIndexOf('>') + 1) !== spelling.length - 1)
+  )
+    return false;
+  // Owner-only queries have no access operator to check.
+  if (site?.callForm !== 'member') return !indirect;
+  return cppReceiverUsesArrow(file, site) === (pointer || indirect === 'pointer');
+}
+
 /** The normalized name strips cv/ref and pointer declarators. Keep the
  * leading global qualifier and reject erased container specializations. */
 export function cppAliasReceiverOwner(
@@ -997,18 +1025,27 @@ export function cppAliasReceiverOwner(
     index,
     site,
   );
-  if (resolved?.indirection) {
-    if (site?.callForm !== 'member') return null;
-    const arrow = cppReceiverUsesArrow(resolved.file, site);
-    if (arrow !== (resolved.indirection === 'pointer')) return null;
-    // A dereferenced pointer and a named reference (even T&&) are lvalues.
-    recordCppAliasObject(scopes, site.atRange, { category: 'lvalue', cv: resolved.cv ?? 'none' });
-  } else if (resolved?.cv && site) {
-    const object = cppCallObject(resolved.file, site);
-    recordCppAliasObject(scopes, site.atRange, {
-      ...object,
-      cv: combineCppCv(resolved.cv, object?.cv ?? 'none'),
-    });
+  if (resolved === null) return null;
+  if (!resolved) return;
+  if (!matchesAliasAccess(receiver.declaredSpelling, resolved.indirection, resolved.file, site))
+    return null;
+  if (site) {
+    const spelling = receiver.declaredSpelling;
+    if (resolved.indirection || spelling?.endsWith('*')) {
+      // A dereferenced pointer and a named reference (even T&&) are lvalues.
+      // Qualifiers on an alias for a pointer qualify the pointer itself.
+      const cv = resolved.indirection ? 'none' : pointeeCv(spelling);
+      recordCppAliasObject(scopes, site.atRange, {
+        category: 'lvalue',
+        cv: combineCppCv(resolved.cv ?? 'none', cv),
+      });
+    } else if (resolved.cv) {
+      const object = cppCallObject(resolved.file, site);
+      recordCppAliasObject(scopes, site.atRange, {
+        ...object,
+        cv: combineCppCv(resolved.cv, object?.cv ?? 'none'),
+      });
+    }
   }
-  return resolved === null ? null : resolved?.target;
+  return resolved.target;
 }

@@ -142,8 +142,8 @@ export function interpretCppTypeBinding(captures: CaptureMatch): ParsedTypeBindi
   // "container, as written" for a plain member and hand `elementTypeOf` a
   // spelling it never sees for the bare form.
   const declaredSpelling =
-    cppPointerSpelling(captures, effectiveType, name) ??
     captures['@type-binding.declared-spelling']?.text ??
+    cppPointerSpelling(captures, effectiveType, name) ??
     cppFieldSpelling(type, effectiveType);
   return declaredSpelling === undefined
     ? { boundName: name, rawTypeName: normalizeCppTypeName(effectiveType), source }
@@ -240,7 +240,7 @@ function cppPointerSpelling(
     const declaration = text.replace(/\b(?:const|volatile)\b/g, '');
     if (squeezeWhitespace(declaration) === target) {
       // Only qualifiers before the star qualify the pointee.
-      return `${text.slice(0, text.indexOf('*')).trim()}*`;
+      return `${text.slice(0, text.lastIndexOf('*')).trim()}*`;
     }
   }
   return undefined;

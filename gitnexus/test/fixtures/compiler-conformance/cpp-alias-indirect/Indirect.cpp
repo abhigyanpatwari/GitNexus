@@ -9,7 +9,10 @@ struct Other {
     int read();
 };
 
+using Plain = Left;
 using Pointer = Left*;
+template<class> using FixedPtr = Left*;
+template<class> using FixedValue = Left;
 using Reference = Left&;
 using Frozen = const Left;
 using FrozenPtr = Frozen*;
@@ -24,6 +27,11 @@ typedef Left *const Stable, *Mutable;
 typedef const Left *Pointee, Locked, &LockedRef, *const Both;
 
 constexpr int pointerAlias(Pointer v) { return v->run(); }
+constexpr int outerPointer(Plain* v) { return v->read(); }
+constexpr int constPointee(const Plain* v) { return v->read(); }
+constexpr int pointerReference(Pointer& v) { return v->read(); }
+constexpr int argumentPointer(FixedPtr<Other*> v) { return v->read(); }
+constexpr int outsideArgument(FixedValue<Other*>* v) { return v->read(); }
 constexpr int referenceAlias(Reference v) { return v.run(); }
 constexpr int mutablePointer(Pointer v) { return v->read(); }
 constexpr int mutableReference(Reference v) { return v.read(); }
@@ -43,10 +51,26 @@ constexpr int tdLocked(Locked& v) { return v.read(); }
 constexpr int tdLockedRef(LockedRef v) { return v.read(); }
 constexpr int tdBoth(Both v) { return v->read(); }
 
+int allocated() {
+    auto p = new Plain();
+    int result = p->read();
+    delete p;
+    return result;
+}
+
+constexpr Plain* address(Plain& value) { return &value; }
+constexpr int viaReturn(Plain& value) {
+    auto p = address(value);
+    return p->read();
+}
+
 constexpr bool check() {
     Left l;
     Pointer p = &l;
     return pointerAlias(p) == 1 && referenceAlias(l) == 1 &&
+           outerPointer(p) == 2 && constPointee(p) == 3 &&
+           pointerReference(p) == 2 && argumentPointer(p) == 2 &&
+           outsideArgument(p) == 2 && viaReturn(l) == 2 &&
            mutablePointer(p) == 2 && mutableReference(l) == 2 &&
            frozenPointer(p) == 3 && frozenReference(l) == 3 &&
            rvalueReference(Left{}) == 2 && cvPointer(p) == 2 &&

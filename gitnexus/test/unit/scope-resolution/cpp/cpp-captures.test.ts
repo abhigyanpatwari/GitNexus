@@ -809,6 +809,24 @@ describe('C++ pointer parameter — declared spelling', () => {
     });
   });
 
+  it('keeps pointer layers on initialized locals, fields and template spellings', () => {
+    expect(
+      bindingsFor(`
+        struct Item {};
+        template<class> using Fixed = Item;
+        struct Holder { Item* field; };
+        void f(Fixed<Item*>* pointer, Fixed<Item*> value) {
+          const Item* local = nullptr;
+        }
+      `),
+    ).toMatchObject({
+      field: { raw: 'Item', spelling: 'Item*' },
+      local: { raw: 'Item', spelling: 'const Item*' },
+      pointer: { raw: 'Fixed<Item*>', spelling: 'Fixed<Item*>*' },
+      value: { raw: 'Fixed<Item*>', spelling: undefined },
+    });
+  });
+
   it('preserves pointee constness and keeps references and indirect declarators distinct', () => {
     // The pointer map uses the same qualification that g++ reports for decltype(ro).
     const bindings = bindingsFor(

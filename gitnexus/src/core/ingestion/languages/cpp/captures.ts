@@ -281,27 +281,34 @@ function preserveCppObjectQualifiers(
   if (!type?.parent || (!pointerChain && !objectTypes.has(type.type))) return;
   const declaration = type.parent;
   if (declaration.childForFieldName('type')?.id !== type.id) return;
+  // In `auto p = new T` and `auto p = factory()`, the star belongs to
+  // the expression or the function result, outside p's declarator.
+  const pointerResult =
+    declaration.type === 'new_expression' ||
+    (grouped['@type-binding.return'] !== undefined &&
+      declaration.childForFieldName('declarator')?.type === 'pointer_declarator');
+  const object = !pointerChain && !pointerResult;
   const cv = declaration.namedChildren
     .filter((node) => node.type === 'type_qualifier')
-    .map((node) => (!pointerChain && node.text === 'constexpr' ? 'const' : node.text))
+    .map((node) => (object && node.text === 'constexpr' ? 'const' : node.text))
     .filter((word) => word === 'const' || word === 'volatile');
-  if (cv.length)
+  if (cv.length || pointerResult)
     grouped['@type-binding.declared-spelling'] = syntheticCapture(
       '@type-binding.declared-spelling',
       type,
-      [...cv, type.text].join(' '),
+      [...cv, type.text].join(' ') + (pointerResult ? '*' : ''),
     );
 }
 
-/** A multi-level pointer carries qualifiers on both the base and the
- * intermediate pointers. Ignore top-level cv for the by-value key. */
+/** Preserve the pointee and intermediate pointer qualifiers. Ignore
+ * top-level cv for the by-value key. */
 function bindCppPointerChain(
   grouped: Record<string, Capture>,
   inner: SyntaxNode,
   type: SyntaxNode,
 ): boolean {
   let spelling = grouped['@type-binding.declared-spelling']?.text ?? type.text;
-  let node = inner.parent;
+  let node: SyntaxNode | null = inner;
   while (node?.type === 'pointer_declarator') {
     spelling += '*';
     const next = node.childForFieldName('declarator');
@@ -312,7 +319,7 @@ function bindCppPointerChain(
     }
     node = next;
   }
-  if (node?.type !== 'identifier') return false;
+  if (node?.type !== 'identifier' && node?.type !== 'field_identifier') return false;
   grouped['@type-binding.name'] = nodeToCapture('@type-binding.name', node);
   grouped['@type-binding.declared-spelling'] = syntheticCapture(
     '@type-binding.declared-spelling',
@@ -933,7 +940,7 @@ export function emitCppScopeCaptures(
       if (!isCppLexicalParameter(parameterNode)) continue;
       grouped['@type-binding.lexical-parameter'] = parameterCapture;
     }
-    const pointer = nodeMap['@type-binding.name'];
+    const pointer = nodeMap['@type-binding.name']?.parent;
     const type = nodeMap['@type-binding.type'];
     const pointerChain = pointer?.type === 'pointer_declarator';
     preserveCppObjectQualifiers(grouped, type, pointerChain);

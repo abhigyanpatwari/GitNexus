@@ -193,8 +193,8 @@
   {
     "project": "cpp-alias-indirect",
     "families": ["run", "read"],
-    "sites": 19,
-    "edges": 19
+    "sites": 26,
+    "edges": 26
   },
   {
     "project": "cpp-alias-using-methods",
