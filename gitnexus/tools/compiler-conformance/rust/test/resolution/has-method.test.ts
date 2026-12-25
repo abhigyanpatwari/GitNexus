@@ -112,6 +112,15 @@ mod b {
     struct S<T>(T);
     impl<T> super::Speak for S<T> { fn speak(&self) {} }
 }
+struct Local;
+use self::Local as Alias;
+impl Speak for Alias { fn speak(&self) {} }
+mod refs {
+    struct T;
+    struct mutT;
+    impl super::Speak for &mut T { fn speak(&self) {} }
+    impl super::Speak for &mutT { fn speak(&self) {} }
+}
 `,
   });
 
@@ -123,7 +132,7 @@ mod b {
       const target = graph.getNode(targetId);
       return [sourceId, target?.properties.name, target?.properties.startLine];
     });
-    expect(owners).toHaveLength(11);
+    expect(owners).toHaveLength(14);
     expect(owners, 'Each receiver must own the method at its source line').toEqual(
       expect.arrayContaining([
         ['Trait:src/lib.rs:Speak', 'speak', 3],
@@ -137,6 +146,9 @@ mod b {
         ['Impl:src/lib.rs:Choice', 'own', 14],
         ['Impl:src/lib.rs:a.S<T>', 'speak', 17],
         ['Impl:src/lib.rs:b.S<T>', 'speak', 21],
+        ['Struct:src/lib.rs:Local', 'speak', 25],
+        ['Impl:src/lib.rs:refs.&mut T', 'speak', 29],
+        ['Impl:src/lib.rs:refs.&mutT', 'speak', 30],
       ]),
     );
   });

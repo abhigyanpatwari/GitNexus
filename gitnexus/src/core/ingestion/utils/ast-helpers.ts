@@ -40,12 +40,12 @@ export function outerParenthesizedExpression(node: SyntaxNode): SyntaxNode {
  *
  * TWO callers, with different contracts — read both before widening either:
  *
- *  1. The inherent-impl target (`impl Inner { … }`) — the #1982 follow-up to
+ *  1. The Rust impl target (`impl Inner { … }`) — the #1982 follow-up to
  *     #1975, reachable through the {@link qualifyRustImplTargetByModScope} alias
  *     and mirrored by the inherent-impl branch in `findEnclosingClassInfo` so the
- *     owner edge and the node id agree byte-for-byte. That caller gates on an
- *     UNSCOPED `type_identifier`, which is what keeps a SCOPED `impl a::Inner` on
- *     its full raw text.
+ *     owner edge and the node id agree byte-for-byte. Inherent impls only
+ *     qualify an unscoped `type_identifier`, keeping `impl a::Inner` on its
+ *     raw text. Specialized trait impls qualify the whole receiver.
  *
  *  2. Free items, for module node identity (#2742). That caller gates on the node
  *     being on neither side of an owner edge (`MEMBER_OWNER_NODE_TYPES`,
@@ -77,12 +77,17 @@ export const qualifyByEnclosingModScope = (node: SyntaxNode, rawText: string): s
   // beyond unscoped targets. Callers that pass an unscoped name are unaffected,
   // since splitting one has always been the identity.
   if (modSegments.length === 0) return rawText;
+  // A trait receiver is type syntax. Normalizing it as a path would
+  // collapse distinct receivers such as `&mut T` and `&mutT`.
+  if (node.type === 'impl_item' && node.childForFieldName?.('trait')) {
+    return [...modSegments, rawText].join('.');
+  }
   return [...modSegments, ...splitQualifiedName(rawText)].filter(Boolean).join('.');
 };
 
 /**
- * Impl-target alias of {@link qualifyByEnclosingModScope}, kept as its own name
- * because the caller gates it on UNSCOPED targets (see the contract above).
+ * Impl targets use the module path for unscoped inherent impls and
+ * preserve the full receiver syntax for specialized trait impls.
  */
 export const qualifyRustImplTargetByModScope = qualifyByEnclosingModScope;
 

@@ -261,7 +261,7 @@ export const rustScopeResolver: ScopeResolver = {
 
   populateOwners: (parsed: ParsedFile) => populateRustOwners(parsed),
   // The file parser can only predict a local Struct for a nominal trait
-  // receiver. Use the resolved definition for enums and imported types.
+  // receiver. Use the resolved definition for enums, aliases and imports.
   emitPostResolutionEdges(graph, files, lookup, indexes) {
     for (const file of files) {
       const receivers = rustMacroFactsOf(file).traitReceivers;
@@ -276,8 +276,9 @@ export const rustScopeResolver: ScopeResolver = {
         for (const method of scope.ownedDefs) {
           if (method.type !== 'Method' || !method.ownerId) continue;
           const owner = indexes.defs.get(method.ownerId);
-          if (!owner || (owner.type === 'Struct' && owner.filePath === file.filePath)) continue;
+          if (!owner) continue;
           const sourceId = resolveDefGraphId(owner.filePath, owner, lookup);
+          if (sourceId === generateId('Struct', `${file.filePath}:${impl.type}`)) continue;
           const targetId = resolveDefGraphId(file.filePath, method, lookup);
           if (!sourceId || !targetId || !graph.getNode(sourceId) || !graph.getNode(targetId))
             continue;
