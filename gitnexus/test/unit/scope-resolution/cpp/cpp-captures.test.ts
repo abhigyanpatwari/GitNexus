@@ -642,6 +642,18 @@ describe('emitCppScopeCaptures — type bindings', () => {
     expect(m!['@type-binding.name'].text).toBe('x');
   });
 
+  it.each([
+    ['Bare& local = source', 'Bare'],
+    ['api::Handle& local{source}', 'api::Handle'],
+    ['Fixed<1>&& local = make()', 'Fixed<1>'],
+  ])('keeps the declared reference type in %s', (declaration, type) => {
+    const src = `void use() { ${declaration}; }`;
+    expect(findMatch(src, (tags) => tags.includes('@type-binding.annotation'))).toMatchObject({
+      '@type-binding.name': { text: 'local' },
+      '@type-binding.type': { text: type },
+    });
+  });
+
   it('captures variable type binding', () => {
     const src = 'int x = 42;';
     const m = findMatch(src, (t) => t.includes('@type-binding.assignment'));

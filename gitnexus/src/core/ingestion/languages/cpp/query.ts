@@ -462,6 +462,14 @@ const CPP_SCOPE_QUERY = `
     (reference_declarator (identifier) @type-binding.name)
   ]) @type-binding.annotation
 
+;; Initialized references wrap the reference declarator in init_declarator.
+;; Keep the written type for both lvalue and named rvalue references.
+(declaration
+  type: [(type_identifier) (qualified_identifier) (template_type)] @type-binding.type
+  declarator: (init_declarator
+    declarator: (reference_declarator
+      (identifier) @type-binding.name))) @type-binding.annotation
+
 ;; ─── Type bindings — pointer variable declaration ───────────────────
 ;; Covers: User* ptr = new User()
 (declaration

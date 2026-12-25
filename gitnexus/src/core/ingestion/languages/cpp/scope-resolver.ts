@@ -411,13 +411,12 @@ export const cppScopeResolver: ScopeResolver = {
     const member = resolveCppReceiverMember(base, name, site, scopes, model);
     if (!member && qualified) return { kind: 'unknown', candidateIds: [] };
     if (member?.kind !== 'resolved' || (!qualified && !member.foundIn)) return member;
-    const caller = cppAccessCaller(site.inScope, scopes, member.foundIn ?? base.nodeId);
     return cppCanAccessQualifiedMember(
       owner.nodeId,
       base.nodeId,
       qualified?.nameOwner,
       member,
-      caller,
+      cppAccessCaller(site.inScope, scopes),
     )
       ? member
       : { kind: 'ambiguous', candidateIds: [member.definition.nodeId] };

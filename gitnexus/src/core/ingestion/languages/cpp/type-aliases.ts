@@ -35,6 +35,7 @@ import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js'
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import {
   bindCppClassFriends,
+  type CppAccessContext,
   cppCanNameInheritedAlias,
   cppHasQualifiedFriends,
   cppClassGrantsFriendship,
@@ -697,8 +698,8 @@ function classMember(
         accessible = true;
         continue;
       }
-      const caller = cppAccessCaller(from.id, scopes, ownerDefId as DefId);
-      accessible = cppCanNameInheritedAlias(owner.nodeId, ownerDefId, name, def, caller);
+      const context = cppAccessCaller(from.id, scopes);
+      accessible = cppCanNameInheritedAlias(owner.nodeId, ownerDefId, name, def, context);
     }
   }
   return accessible || !match ? match : null;
@@ -831,8 +832,9 @@ function accessibleQualifier(
   const owner = value.ownerId;
   if (!access) return value;
   const { scopes } = use.index;
-  const caller = cppAccessCaller(from.id, scopes, owner);
-  if (caller === owner) return value;
+  const context = cppAccessCaller(from.id, scopes);
+  if (context.canAccessPrivate(owner)) return value;
+  const { caller } = context;
   return access === 'protected' && caller && scopes.methodDispatch.mroFor(caller).includes(owner)
     ? value
     : null;
@@ -1131,23 +1133,29 @@ function grantsFriendAccess(declaring: DefId, inScope: ScopeId, scopes: ScopeRes
 export function cppAccessCaller(
   inScope: ScopeId,
   scopes: ScopeResolutionIndexes,
-  declaring: DefId,
-) {
+): CppAccessContext {
   const lexical = findEnclosingClassDef(inScope, scopes);
   const caller = lexical?.nodeId ?? cppDetachedCallerId({ inScope }, scopes);
-  if (!caller) return grantsFriendAccess(declaring, inScope, scopes) ? declaring : undefined;
-  if (caller === declaring || cppClassGrantsFriendship(declaring, caller)) return declaring;
-  // A nested class shares the enclosing class's access rights.
-  if (!lexical?.ownerId) return caller;
-  let parent: DefId | undefined = lexical.ownerId;
-  const seen = new Set<DefId>();
-  while (parent && !seen.has(parent)) {
-    if (parent === declaring || cppClassGrantsFriendship(declaring, parent)) return declaring;
-    seen.add(parent);
-    const owner = classScope(parent, scopes)?.ownedDefs.find((d) => d.nodeId === parent);
-    parent = owner?.ownerId;
-  }
-  return caller;
+  return {
+    caller,
+    // Free functions can have different grants even when neither has a class.
+    cacheKey: caller ?? inScope,
+    canAccessPrivate(declaring) {
+      if (!caller) return !!grantsFriendAccess(declaring, inScope, scopes);
+      if (caller === declaring || cppClassGrantsFriendship(declaring, caller)) return true;
+      // A nested class shares its enclosing class's access rights.
+      if (!lexical?.ownerId) return false;
+      let parent: DefId | undefined = lexical.ownerId;
+      const seen = new Set<DefId>();
+      while (parent && !seen.has(parent)) {
+        if (parent === declaring || cppClassGrantsFriendship(declaring, parent)) return true;
+        seen.add(parent);
+        const owner = classScope(parent, scopes)?.ownedDefs.find((d) => d.nodeId === parent);
+        parent = owner?.ownerId;
+      }
+      return false;
+    },
+  };
 }
 
 /** Out-of-line definitions omit static. Use the matching class declaration

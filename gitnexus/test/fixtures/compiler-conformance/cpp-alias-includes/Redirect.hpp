@@ -1,0 +1,1 @@
+namespace redirected = forwarded;

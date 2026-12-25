@@ -30,3 +30,25 @@ static_assert(throughChain(Value{}) == 2);
 static_assert(trailing() == 2);
 static_assert(fromTypedef() == 2);
 static_assert(Derived{}.inherited() == 2);
+
+constexpr int localMutable() {
+    Value source{};
+    Bare& local = source;
+    return local.read();
+}
+constexpr int localConst() {
+    Value source{};
+    const Bare& local{source};
+    return local.read();
+}
+constexpr int localTypedef() {
+    Value source{};
+    Locked& local = source;
+    return local.read();
+}
+constexpr int localRvalue() {
+    Bare&& local = Value{};
+    return local.read();
+}
+static_assert(localMutable() == 1 && localConst() == 2);
+static_assert(localTypedef() == 2 && localRvalue() == 1);

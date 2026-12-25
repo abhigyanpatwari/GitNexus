@@ -18,3 +18,8 @@ static_assert(&Frozen::read == &api::Impl::read);
 using FromIncluder = forwarded::Source;
 constexpr int throughNamespaceHeader() { return FromIncluder::id(); }
 static_assert(throughNamespaceHeader() == 14);
+
+// The two aliases have different origins but the same include site here.
+using FromChain = redirected::Source;
+constexpr int throughForwarded() { return FromChain::id(); }
+static_assert(throughForwarded() == 14);

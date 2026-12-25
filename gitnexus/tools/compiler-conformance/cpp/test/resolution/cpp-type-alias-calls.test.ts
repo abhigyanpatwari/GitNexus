@@ -347,6 +347,72 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const forwarding = useFixture('cpp-alias-include-order', {
+    'A.hpp': 'namespace First = Source;\n',
+    'B.hpp': 'namespace Second = First;\n',
+    'Forward.hpp': '#include "A.hpp"\n#include "B.hpp"\n',
+    'Reverse.hpp': '#include "B.hpp"\n#include "A.hpp"\n',
+    'early.cpp': `
+      namespace Source { struct Item { static void run(); }; }
+      #include "Forward.hpp"
+      using namespace Second;
+      using Inside = Item;
+      void viaForwarder() { Inside::run(); }
+      void viaSecond() { Second::Item::run(); }
+    `,
+    'late.cpp': `
+      namespace Source { struct Item { static void run(); }; }
+      #include "Reverse.hpp"
+      using Late = Second::Item;
+      void reversedHeaders() { Late::run(); }
+    `,
+  });
+
+  const protectedPath = useFixture('cpp-alias-protected-path', {
+    'main.cpp': `
+      struct Root { friend struct Derived; void run(); };
+      struct Middle : protected Root {};
+      struct Sibling : Middle {};
+      using Base = Middle;
+      struct Derived : Middle {
+        void viaFriend(Derived& d) { d.run(); }
+        void throughMiddle(Base& b) { b.run(); }
+        void throughSibling(Sibling& s) { s.run(); }
+        void explicitRoot(Base& b) { b.Root::run(); }
+      };
+      struct Further : Middle {
+        void viaOwnObject(Further& d) { d.run(); }
+        void throughBase(Base& b) { b.run(); }
+        void explicitMiddle(Base& b) { b.Middle::run(); }
+      };
+      struct Hidden { private: friend struct Outside; void run(); };
+      struct Closed : private Hidden {};
+      struct Outside : Closed { void noGrant(Outside& d) { d.run(); } };
+    `,
+  });
+
+  const globalFriends = useFixture('cpp-alias-friend-collision', {
+    'main.cpp': `
+      struct Impl { static void run(); };
+      struct Auditor;
+      class Host {
+        friend struct Auditor;
+        using Key = Impl;
+        static void run();
+      };
+      struct Auditor {
+        static void granted() { Host::run(); }
+        static void grantedAlias() { Host::Key::run(); }
+      };
+      namespace Other {
+        struct Auditor {
+          static void denied() { Host::run(); }
+          static void deniedAlias() { Host::Key::run(); }
+        };
+      }
+    `,
+  });
+
   const detachedAccess = useFixture('cpp-detached-member-access', {
     'main.cpp': `
       struct Base { protected: void run(); };
@@ -646,6 +712,21 @@ describe('C++ type-alias qualified calls', () => {
     ['validHeaderDirect', headerAliases, ['Method:early.cpp:Source.Item.run#0']],
     ['lateHeaderAlias', headerAliases, []],
     ['lateHeaderDirect', headerAliases, []],
+    ['viaForwarder', forwarding, ['Method:early.cpp:Source.Item.run#0']],
+    ['viaSecond', forwarding, ['Method:early.cpp:Source.Item.run#0']],
+    ['reversedHeaders', forwarding, []],
+    ['viaFriend', protectedPath, ['Method:main.cpp:Root.run#0']],
+    ['throughMiddle', protectedPath, []],
+    ['throughSibling', protectedPath, []],
+    ['explicitRoot', protectedPath, ['Method:main.cpp:Root.run#0']],
+    ['viaOwnObject', protectedPath, ['Method:main.cpp:Root.run#0']],
+    ['throughBase', protectedPath, []],
+    ['explicitMiddle', protectedPath, []],
+    ['noGrant', protectedPath, []],
+    ['granted', globalFriends, ['Method:main.cpp:Host.run#0']],
+    ['grantedAlias', globalFriends, ['Method:main.cpp:Impl.run#0']],
+    ['denied', globalFriends, []],
+    ['deniedAlias', globalFriends, []],
     ['member', detachedAccess, ['Method:main.cpp:Base.run#0']],
     ['invalid', detachedAccess, []],
     ['external', detachedAccess, []],
@@ -805,6 +886,7 @@ describe('C++ type-alias qualified calls', () => {
           'dot -> Method:Types.hpp:api.Impl.read#0',
           'early -> Method:Types.hpp:api.Impl.id#0',
           'later -> Method:Types.hpp:api.Impl.id#0',
+          'localQualified -> Method:Types.hpp:api.Impl.read#0',
           'pointer -> Method:Types.hpp:api.Impl.read#0',
           'reference -> Method:Types.hpp:api.Impl.read#0',
         ]);

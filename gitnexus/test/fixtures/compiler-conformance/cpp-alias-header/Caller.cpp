@@ -13,3 +13,7 @@ int later() { return api::Alias::id(); }
 int chained() { return api::Chosen::id(); }
 int arrow(api::Pointer value) { return value->read(); }
 int dot(api::Reference value) { return value.read(); }
+int localQualified(api::Impl& value) {
+    api::Alias& local = value;
+    return local.read();
+}

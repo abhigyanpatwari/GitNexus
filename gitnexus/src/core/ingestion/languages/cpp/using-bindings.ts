@@ -15,11 +15,7 @@ import { findClassBindingInScope, isClassLike } from '../../scope-resolution/sco
 import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import { cppTypeNameAt } from './member-lookup.js';
-import {
-  cppHeaderVisibleBefore,
-  cppIncludeClosure,
-  createIncludeClosure,
-} from './include-closure.js';
+import { cppIncludeClosure, createIncludeClosure } from './include-closure.js';
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
 
 /** Namespace lookup facts, deliberately distinct from preprocessor file imports. */
@@ -446,9 +442,6 @@ export function populateCppIncludedUsingClaims(
 interface NamespaceAliasTarget {
   readonly target: string;
   readonly availableFrom?: Pick<Range, 'startLine' | 'startCol'>;
-  /** Aliases from one include become visible together in the consumer,
-   * but can only refer to earlier declarations inside their own header. */
-  readonly origin?: { readonly file: string; readonly range: Range };
 }
 const namespaceAliases = new WeakMap<
   ScopeResolutionIndexes,
@@ -543,34 +536,12 @@ function aliasContext(
   declaration: CppUsingDeclaration,
   owner: ScopeId,
   indexes: ScopeResolutionIndexes,
-  include?: { file: string; at: Range },
+  position: Pick<Range, 'startLine' | 'startCol'> = declaration.range,
 ) {
   const [head, ...rest] = declaration.namespace.split('::').map((part) => part.trim());
   if (!head) return declaration;
-  const prior = include && cppNamespaceAliasesAt(indexes, owner)?.get(head);
-  const alias =
-    prior?.origin &&
-    prior.origin.file === include?.file &&
-    compare(prior.origin.range, declaration.range) < 0
-      ? prior.target
-      : visibleNamespaceAlias(head, owner, indexes, include?.at ?? declaration.range);
+  const alias = visibleNamespaceAlias(head, owner, indexes, position);
   return !alias ? declaration : { ...declaration, namespace: `::${[alias, ...rest].join('::')}` };
-}
-
-/** Look up a namespace at its declaration, or at the include point
- * when a header needs names supplied by its enclosing translation unit. */
-function resolveAliasTarget(
-  declaration: CppUsingDeclaration,
-  owner: Scope,
-  at: Range,
-  indexes: ScopeResolutionIndexes,
-  lookup: ReturnType<typeof createNamespaceLookup>,
-) {
-  return usingTarget(declaration, owner, lookup, (scope) =>
-    scope.filePath === owner.filePath
-      ? compare(scope.range, at) <= 0
-      : cppHeaderVisibleBefore(indexes, owner.filePath, at.startLine, scope.filePath),
-  );
 }
 
 /** Expand only aliases visible from the binding's declaration scope. */
@@ -708,55 +679,86 @@ function directiveLookup(
   return { outer, bindings, common };
 }
 
+interface AliasSite {
+  readonly declaration: CppUsingDeclaration;
+  readonly owner: Scope;
+  readonly name: string;
+  readonly range: Range;
+}
+
+type AliasEvent = AliasSite | { readonly header: string; readonly range: Range };
+
+function aliasEvents(byFile: ReadonlyMap<string, ParsedFile>) {
+  const events = new Map<string, AliasEvent[]>();
+  for (const parsed of byFile.values()) {
+    const sites: AliasSite[] = [];
+    for (const declaration of usingDeclarations(parsed)) {
+      if (!declaration.alias) continue;
+      const owner = owningScope(parsed, declaration.range);
+      if (owner)
+        sites.push({ declaration, name: declaration.alias, owner, range: declaration.range });
+    }
+    if (sites.length) events.set(parsed.filePath, sites);
+  }
+  return events;
+}
+
+/** Sort each file's aliases and literal includes once. A header's aliases
+ * must be evaluated in the including translation unit, in textual order. */
 function orderedAliasDeclarations(
   byFile: ReadonlyMap<string, ParsedFile>,
   indexes: ScopeResolutionIndexes,
 ) {
-  // Includes are leaves-first. Retry only unresolved aliases inside cycles;
-  // successful aliases have canonical targets and never need expanding again.
-  const ordered = new Map<string, ParsedFile>();
-  for (const scc of indexes.sccs)
-    for (const file of scc.files) {
-      const parsed = byFile.get(file);
-      if (parsed !== undefined) ordered.set(file, parsed);
+  const events = aliasEvents(byFile);
+  const consumers = new Set(events.keys());
+  if (!consumers.size) return { events, consumers };
+  const parents = new Map<string, string[]>();
+  for (const { filePath, moduleScope } of byFile.values()) {
+    const items = events.get(filePath) ?? [];
+    for (const edge of indexes.imports.edgesAt(moduleScope) ?? []) {
+      if (!edge.targetFile || edge.linkStatus === 'unresolved' || !edge.atRange) continue;
+      items.push({ header: edge.targetFile, range: edge.atRange });
+      const files = parents.get(edge.targetFile) ?? [];
+      files.push(filePath);
+      parents.set(edge.targetFile, files);
     }
-  for (const parsed of byFile.values())
-    if (!ordered.has(parsed.filePath)) ordered.set(parsed.filePath, parsed);
-  return [...ordered.values()].flatMap((parsed) =>
-    usingDeclarations(parsed).flatMap((declaration) => {
-      if (!declaration.alias) return [];
-      const owner = owningScope(parsed, declaration.range);
-      return owner ? [{ parsed, declaration, name: declaration.alias, owner }] : [];
-    }),
-  );
+    if (items.length)
+      events.set(
+        filePath,
+        items.sort((a, b) => compare(a.range, b.range)),
+      );
+  }
+  // Expanding this set visits each affected consumer once, including cycles.
+  for (const file of consumers) {
+    for (const parent of parents.get(file) ?? []) consumers.add(parent);
+  }
+  return { events, consumers };
 }
 
-/** Each include contributes at its own source position. Only retain
- * consumers of headers that can actually introduce a namespace alias. */
-function includedAliasSites(
-  byFile: ReadonlyMap<string, ParsedFile>,
-  indexes: ScopeResolutionIndexes,
-  aliasFiles: ReadonlySet<string>,
-) {
-  const consumers = new Map<string, Map<ScopeId, Range | undefined>>();
-  const visibleFiles = cppIncludeClosure(indexes);
-  const addAliasConsumer = (header: string, consumer: ParsedFile, at?: Range) => {
-    if (header === consumer.filePath || !aliasFiles.has(header)) return;
-    const sites = consumers.get(header) ?? new Map<ScopeId, Range | undefined>();
-    const previous = sites.get(consumer.moduleScope);
-    if (!sites.has(consumer.moduleScope) || !at || (previous && compare(at, previous) < 0)) {
-      sites.set(consumer.moduleScope, at);
-    }
-    consumers.set(header, sites);
+/** An include has a single position in its consumer. Within it, advance
+ * through nested files before considering the next declaration. A missing
+ * bound means the file has already been read in full. */
+function* includedAliasSites(root: string, events: ReadonlyMap<string, readonly AliasEvent[]>) {
+  const bounds = new Map<string, Range | undefined>();
+  const visible = (scope: Scope) => {
+    const bound = bounds.get(scope.filePath);
+    return bound ? compare(scope.range, bound) <= 0 : bounds.has(scope.filePath);
   };
-  for (const consumer of byFile.values()) {
-    for (const edge of indexes.imports.edgesAt(consumer.moduleScope) ?? []) {
-      if (edge.targetFile === null || edge.linkStatus === 'unresolved') continue;
-      for (const header of visibleFiles(edge.targetFile))
-        addAliasConsumer(header, consumer, edge.atRange);
+  const stack: { file: string; at?: Range; next: number }[] = [{ file: root, next: 0 }];
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    const event = events.get(frame.file)?.[frame.next++];
+    bounds.set(frame.file, event?.range);
+    if (!event) {
+      stack.pop();
+    } else if ('header' in event) {
+      if (!bounds.has(event.header)) {
+        stack.push({ file: event.header, at: frame.at ?? event.range, next: 0 });
+      }
+    } else if (!frame.at || event.owner.kind === 'Module') {
+      yield { site: event, at: frame.at, visible };
     }
   }
-  return consumers;
 }
 
 function indexNamespaceAliases(
@@ -764,72 +766,37 @@ function indexNamespaceAliases(
   indexes: ScopeResolutionIndexes,
   namespaceLookup: ReturnType<typeof createNamespaceLookup>,
 ) {
-  let pending = orderedAliasDeclarations(byFile, indexes);
-  if (!pending.length) return;
+  const { events, consumers } = orderedAliasDeclarations(byFile, indexes);
+  if (!consumers.size) return;
   const aliases = new Map<ScopeId, Map<string, NamespaceAliasTarget>>();
   namespaceAliases.set(indexes, aliases);
-  const consumersByHeader = includedAliasSites(
-    byFile,
-    indexes,
-    new Set(pending.map(({ parsed }) => parsed.filePath)),
-  );
-  let installed = 0;
+  const shared = new Map<AliasSite, string | undefined>();
   const installAlias = (scope: ScopeId, name: string, value: NamespaceAliasTarget): void => {
-    let bucket = aliases.get(scope);
-    if (bucket === undefined) {
-      bucket = new Map();
-      aliases.set(scope, bucket);
-    }
-    if (!bucket.has(name)) installed++;
-    bucket.set(name, value);
+    const bucket = aliases.get(scope) ?? new Map<string, NamespaceAliasTarget>();
+    if (!bucket.has(name)) bucket.set(name, value);
+    aliases.set(scope, bucket);
   };
-  const installIncludedAliases = (
-    file: string,
-    declaration: CppUsingDeclaration,
-    name: string,
-    local: string | undefined,
-  ) => {
-    const origin = { file, range: declaration.range };
-    let common: string | undefined;
-    let agrees = true;
-    for (const [consumer, at] of consumersByHeader.get(file) ?? []) {
-      const owner = indexes.scopeTree.getScope(consumer);
-      const target =
-        local ??
-        (owner &&
-          at &&
-          resolveAliasTarget(
-            aliasContext(declaration, consumer, indexes, { file, at }),
-            owner,
-            at,
-            indexes,
-            namespaceLookup,
-          ));
-      if (!target || (common && common !== target)) agrees = false;
-      if (!target) continue;
-      common = target;
-      installAlias(consumer, name, { target, origin, availableFrom: at && end(at) });
+  const resolveIncludedAliases = (file: string, module: Scope) => {
+    for (const { site, at, visible } of includedAliasSites(file, events)) {
+      const owner = at ? module : site.owner;
+      const availableFrom = at ? end(at) : site.range;
+      const expanded = aliasContext(site.declaration, owner.id, indexes, availableFrom);
+      const target = usingTarget(expanded, owner, namespaceLookup, visible);
+      if (target) installAlias(owner.id, site.name, { target, availableFrom });
+      if (!at) continue;
+      const prior = shared.get(site);
+      shared.set(site, !shared.has(site) || prior === target ? target : undefined);
     }
-    // A type-id in the header itself may use the alias only if every
-    // including context gives it the same namespace.
-    return agrees ? common : undefined;
   };
-  while (pending.length > 0) {
-    const before = installed;
-    const retry: typeof pending = [];
-    for (const item of pending) {
-      const { parsed, declaration, name, owner } = item;
-      const expanded = aliasContext(declaration, owner.id, indexes);
-      let target = resolveAliasTarget(expanded, owner, declaration.range, indexes, namespaceLookup);
-      if (owner.id === parsed.moduleScope) {
-        const shared = installIncludedAliases(parsed.filePath, expanded, name, target);
-        target ??= shared;
-      }
-      if (target) installAlias(owner.id, name, { target, availableFrom: declaration.range });
-      else retry.push(item);
-    }
-    if (before === installed) break;
-    pending = retry;
+  for (const file of consumers) {
+    const id = byFile.get(file)?.moduleScope;
+    const module = id && indexes.scopeTree.getScope(id);
+    if (module) resolveIncludedAliases(file, module);
+  }
+  // A header may rely on a name supplied by its includer. Only expose a
+  // single agreed destination inside that header, after all consumers ran.
+  for (const [site, target] of shared) {
+    if (target) installAlias(site.owner.id, site.name, { target, availableFrom: site.range });
   }
 }
 

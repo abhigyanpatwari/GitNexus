@@ -199,3 +199,21 @@ struct Auditor {
 };
 static_assert(Auditor::inspectSecret() == 7 && Auditor::inspectRecord() == 12);
 }
+
+// A same-named class must not hide the global friend of Vault.
+namespace Unrelated { struct Inspector {}; }
+
+struct Channel {
+    friend struct Trusted;
+    constexpr int tag() const { return 15; }
+    static constexpr int id() { return 16; }
+};
+struct Bridge : protected Channel {};
+using Endpoint = Bridge;
+struct Trusted : Bridge {
+    constexpr int inheritedTag(const Trusted& peer) const { return peer.tag(); }
+    constexpr int qualifiedTag(const Endpoint& bridge) const { return bridge.Channel::tag(); }
+    static constexpr int staticId(const Endpoint& bridge) { return bridge.id(); }
+};
+static_assert(Trusted{}.inheritedTag(Trusted{}) == 15);
+static_assert(Trusted{}.qualifiedTag(Bridge{}) == 15 && Trusted::staticId(Bridge{}) == 16);

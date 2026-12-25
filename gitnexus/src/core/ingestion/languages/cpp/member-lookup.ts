@@ -180,10 +180,22 @@ export function cppMayDeriveFrom(derived: string, base: string): boolean {
   );
 }
 
-function canTraverseBase(child: string, base: ConversionParent, caller?: string): boolean {
-  if (base.isPublic || caller === child || (caller && cppClassGrantsFriendship(child, caller)))
-    return true;
-  return base.isProtected === true && caller !== undefined && isAncestor(child, caller);
+/** Friendship grants access to a particular class. It does not change
+ * which class is making the call or which objects it may use. */
+export interface CppAccessContext {
+  readonly caller?: string;
+  readonly cacheKey: string;
+  canAccessPrivate(declaring: string): boolean;
+}
+
+function canTraverseBase(
+  child: string,
+  base: ConversionParent,
+  access: CppAccessContext | undefined,
+  allowDerived: boolean,
+): boolean {
+  if (base.isPublic || access?.canAccessPrivate(child)) return true;
+  return allowDerived && !!base.isProtected && !!access?.caller && isAncestor(child, access.caller);
 }
 
 // Every path to a virtual base shares the same subobject. A non-virtual
@@ -194,7 +206,12 @@ function baseSubobject(path: string, base: string, isVirtual: boolean): string {
 
 /** A private path can introduce a second non-virtual copy of the base,
  * even if only one of the paths is accessible to the caller. */
-function inspectBasePaths(derived: string, target: string, caller?: string): BaseAccess {
+function inspectBasePaths(
+  derived: string,
+  target: string,
+  access: CppAccessContext | undefined,
+  allowDerived: boolean,
+): BaseAccess {
   const pending = [{ id: derived, subobject: derived, accessible: true }];
   const subobjects = new Set<string>();
   let accessible = false;
@@ -212,19 +229,24 @@ function inspectBasePaths(derived: string, target: string, caller?: string): Bas
       pending.push({
         id: parent.id,
         subobject: baseSubobject(current.subobject, parent.id, parent.isVirtual),
-        accessible: current.accessible && canTraverseBase(current.id, parent, caller),
+        accessible: current.accessible && canTraverseBase(current.id, parent, access, allowDerived),
       });
     }
   }
   return { accessible, unique: subobjects.size === 1 };
 }
 
-function baseAccess(source: string, target: string, caller?: string): BaseAccess {
+function baseAccess(
+  source: string,
+  target: string,
+  context?: CppAccessContext,
+  allowDerived = true,
+): BaseAccess {
   if (source === target) return SAME_CLASS;
-  const key = `${source}\0${target}\0${caller ?? ''}`;
+  const key = `${source}\0${target}\0${context?.cacheKey ?? ''}\0${allowDerived}`;
   let access = accessibleBaseCache.get(key);
   if (access === undefined) {
-    access = inspectBasePaths(source, target, caller);
+    access = inspectBasePaths(source, target, context, allowDerived);
     accessibleBaseCache.set(key, access);
   }
   return access;
@@ -248,24 +270,28 @@ export function cppCanAccessQualifiedMember(
   qualifier: string,
   nameOwner: string | undefined,
   member: Extract<CppMemberSelection, { kind: 'resolved' }>,
-  caller: string | undefined,
+  context: CppAccessContext,
 ): boolean {
+  const { caller } = context;
   const method = cppMethodObject(member.definition);
   const instance = method !== undefined && !method.isStatic;
   const declaring = member.foundIn ?? qualifier;
-  if (nameOwner && !baseAccess(receiver, nameOwner, caller).accessible) return false;
+  if (nameOwner && !baseAccess(receiver, nameOwner, context).accessible) return false;
   if (instance) {
-    const object = baseAccess(receiver, qualifier, caller);
+    const object = baseAccess(receiver, qualifier, context);
     if (!object.accessible || !object.unique) return false;
   }
-  const path = baseAccess(qualifier, declaring, caller);
+  // [class.protected] restricts a non-static member of the designating
+  // class. It does not restrict the object conversion in b.Base::f().
+  const allowedObject =
+    !instance || (!!caller && (caller === receiver || isAncestor(caller, receiver)));
+  const path = baseAccess(qualifier, declaring, context, allowedObject);
   if (!path.accessible || (instance && !path.unique)) return false;
 
   const restricted = method?.isProtected ? 'protected' : 'private';
   const visibility = member.usingAccess ?? (method?.restrictedAccess ? restricted : 'public');
-  if (visibility === 'public' || caller === declaring) return true;
-  if (visibility !== 'protected' || !caller || !isAncestor(declaring, caller)) return false;
-  return !instance || caller === receiver || isAncestor(caller, receiver);
+  if (visibility === 'public' || context.canAccessPrivate(declaring)) return true;
+  return visibility === 'protected' && allowedObject && !!caller && isAncestor(declaring, caller);
 }
 
 /** A nested type has no object conversion. Its declaration can be
@@ -275,10 +301,11 @@ export function cppCanNameInheritedAlias(
   foundIn: string,
   name: string,
   alias: SymbolDefinition,
-  caller?: string,
+  context: CppAccessContext,
 ): boolean {
-  if (!baseAccess(through, foundIn, caller).accessible) return false;
-  if (caller === foundIn) return true;
+  if (!baseAccess(through, foundIn, context).accessible) return false;
+  if (context.canAccessPrivate(foundIn)) return true;
+  const { caller } = context;
   // A using-declaration controls access even when it was inherited in turn.
   const access =
     foundIn === alias.ownerId
@@ -1186,12 +1213,31 @@ function populateResolvedHierarchy(
   attachHierarchyAccess(parsedFiles, classes);
 }
 
+/** A friend declaration names one exact class. The conversion index also
+ * stores short names and can conflate ::Auditor with Other::Auditor. */
+function indexClassFriends(
+  hosts: ReadonlyMap<string, readonly SymbolDefinition[]>,
+  classes: Iterable<SymbolDefinition>,
+): void {
+  if (!hosts.size) return;
+  const targets = new Map<string, string | null>();
+  for (const def of classes) {
+    const name = definitionQualifiedName(def);
+    if (hosts.has(name)) targets.set(name, targets.has(name) ? null : def.nodeId);
+  }
+  for (const [name, owners] of hosts) {
+    const id = targets.get(name);
+    if (id) for (const host of owners) classFriendPairs.add(`${host.nodeId}\0${id}`);
+  }
+}
+
 function attachHierarchyAccess(
   parsedFiles: readonly ParsedFile[],
   { defById, defsByFileAndName }: ReturnType<typeof indexHierarchyClasses>,
 ): void {
   classFriendPairs.clear();
   pendingClassFriends.length = 0;
+  const exactHosts = new Map<string, SymbolDefinition[]>();
   const nextVirtualEdges = new Set<string>();
   const nextUsings = new Map<string, ResolvedMemberUsing[]>();
 
@@ -1234,12 +1280,10 @@ function attachHierarchyAccess(
         for (const host of hosts) pendingClassFriends.push({ host, spelling: friend.target });
         continue;
       }
-      const id = conversionClassIds.get(friend.target);
-      const target = id && defById.get(id);
-      // Conversion lookup accepts short names. Friendship requires an exact class.
-      if (!target || definitionQualifiedName(target).replaceAll('.', '::') !== friend.target)
-        continue;
-      for (const host of hosts) classFriendPairs.add(`${host.nodeId}\0${id}`);
+      const name = friend.target.replaceAll('::', '.');
+      const bucket = exactHosts.get(name);
+      if (bucket) bucket.push(...hosts);
+      else exactHosts.set(name, [...hosts]);
     }
   }
 
@@ -1256,6 +1300,7 @@ function attachHierarchyAccess(
     }
     if (captured.classFriends) attachClassFriends(filePath, captured.classFriends);
   }
+  indexClassFriends(exactHosts, defById.values());
   virtualEdges = nextVirtualEdges;
   memberUsingsByDefId = nextUsings;
 }
