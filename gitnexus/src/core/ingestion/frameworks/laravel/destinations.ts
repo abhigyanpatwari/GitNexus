@@ -43,10 +43,18 @@ export function laravelQueueBroker(appRoot: string, connection: string): string 
   return `${LARAVEL_QUEUE_BROKER_PREFIX}${JSON.stringify([normalizeLaravelAppRoot(appRoot), connection])}`;
 }
 
+function canonicalEventFqn(eventFqn: string): string {
+  return eventFqn
+    .trim()
+    .replace(/^\\+/, '')
+    .replace(/\\/g, '.')
+    .replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+}
+
 export function laravelEventAddress(appRoot: string, eventFqn: string): string {
   const normalized = normalizeLaravelAppRoot(appRoot);
   const root = normalized === '' ? '.' : normalized;
-  return `${root}::${eventFqn}`;
+  return `${root}::${canonicalEventFqn(eventFqn)}`;
 }
 
 function callableOwnersByRange(graph: KnowledgeGraph): ReadonlyMap<string, GraphNode | null> {

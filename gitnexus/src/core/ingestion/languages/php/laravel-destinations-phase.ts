@@ -60,6 +60,25 @@ function propagateInheritedJobClasses(
   }
 }
 
+function resolveInheritedHandle(
+  normalizedRoot: string,
+  classKey: string,
+  handleByClassFqn: ReadonlyMap<string, LaravelListenerHandleCapture>,
+  baseByChild: ReadonlyMap<string, string>,
+): LaravelListenerHandleCapture | undefined {
+  const direct = handleByClassFqn.get(`${normalizedRoot}\0${classKey}`);
+  if (direct !== undefined) return direct;
+  const visited = new Set<string>([classKey]);
+  let cursor = baseByChild.get(classKey);
+  while (cursor !== undefined && !visited.has(cursor)) {
+    visited.add(cursor);
+    const ancestorHandle = handleByClassFqn.get(`${normalizedRoot}\0${cursor}`);
+    if (ancestorHandle !== undefined) return ancestorHandle;
+    cursor = baseByChild.get(cursor);
+  }
+  return undefined;
+}
+
 export const laravelDestinationsPhase: PipelinePhase<LaravelDestinationsOutput> = {
   name: 'laravelDestinations',
   deps: ['parse', 'scopeResolution'],
@@ -160,35 +179,31 @@ export const laravelDestinationsPhase: PipelinePhase<LaravelDestinationsOutput> 
       handleByListenerFqn.set(key, cap);
     }
 
+    const baseByChildByRoot = new Map<string, Map<string, string>>();
+    for (const [normalizedRoot, edges] of classBasesByRoot) {
+      const baseByChild = new Map<string, string>();
+      for (const edge of edges) baseByChild.set(edge.childFqn, edge.baseFqn);
+      baseByChildByRoot.set(normalizedRoot, baseByChild);
+    }
+
     const jobHandlerKeys = new Set(
       jobHandlers.map(
         (h) => `${normalizeLaravelAppRoot(h.appRoot)}\0${normalizeLaravelFqn(h.jobFqn)}`,
       ),
     );
     for (const [normalizedRoot, rootJobs] of declaredJobsByRoot) {
-      const baseByChild = new Map<string, string>();
-      for (const edge of classBasesByRoot.get(normalizedRoot) ?? []) {
-        baseByChild.set(edge.childFqn, edge.baseFqn);
-      }
+      const baseByChild = baseByChildByRoot.get(normalizedRoot) ?? new Map<string, string>();
       const displayFqns = classDisplayFqnByRoot.get(normalizedRoot);
       for (const jobKey of rootJobs) {
         const fullKey = `${normalizedRoot}\0${jobKey}`;
         if (jobHandlerKeys.has(fullKey)) continue;
 
-        let resolvedHandle = handleByListenerFqn.get(fullKey);
-        if (resolvedHandle === undefined) {
-          const visited = new Set<string>([jobKey]);
-          let cursor = baseByChild.get(jobKey);
-          while (cursor !== undefined && !visited.has(cursor)) {
-            visited.add(cursor);
-            const ancestorHandle = handleByListenerFqn.get(`${normalizedRoot}\0${cursor}`);
-            if (ancestorHandle !== undefined) {
-              resolvedHandle = ancestorHandle;
-              break;
-            }
-            cursor = baseByChild.get(cursor);
-          }
-        }
+        const resolvedHandle = resolveInheritedHandle(
+          normalizedRoot,
+          jobKey,
+          handleByListenerFqn,
+          baseByChild,
+        );
         if (resolvedHandle === undefined) continue;
         jobHandlerKeys.add(fullKey);
         const jobFqn = displayFqns?.get(jobKey) ?? jobKey;
@@ -212,8 +227,14 @@ export const laravelDestinationsPhase: PipelinePhase<LaravelDestinationsOutput> 
     const patchedSites = unshadowedSites.map((site) => {
       if (!site.edgeReason.startsWith('laravel-event:listen:')) return site;
       const listener = site.edgeReason.slice('laravel-event:listen:'.length);
-      const key = `${normalizeLaravelAppRoot(site.appRoot ?? '')}\0${normalizeLaravelFqn(listener)}`;
-      const handle = handleByListenerFqn.get(key);
+      const normalizedRoot = normalizeLaravelAppRoot(site.appRoot ?? '');
+      const baseByChild = baseByChildByRoot.get(normalizedRoot) ?? new Map<string, string>();
+      const handle = resolveInheritedHandle(
+        normalizedRoot,
+        normalizeLaravelFqn(listener),
+        handleByListenerFqn,
+        baseByChild,
+      );
       return handle === undefined
         ? site
         : { ...site, filePath: handle.filePath, ownerRange: handle.ownerRange };

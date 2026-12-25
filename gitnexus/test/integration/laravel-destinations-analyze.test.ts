@@ -107,10 +107,10 @@ describe.skipIf(!phpAvailable)('Laravel queue destinations — persisted analyze
       expect(events).toEqual(
         expect.arrayContaining([
           expect.stringMatching(
-            /^PUBLISHES_TO:Method:app\/EventDispatch\.php:EventDispatch\.run#\d+:app\/EventDispatch\.php:laravel-event:\.::App\.Events\.OrderShipped:laravel-event:dispatch$/,
+            /^PUBLISHES_TO:Method:app\/EventDispatch\.php:EventDispatch\.run#\d+:app\/EventDispatch\.php:laravel-event:\.::app\.events\.ordershipped:laravel-event:dispatch$/,
           ),
           expect.stringMatching(
-            /^CONSUMES_FROM:Method:app\/Listeners\/ShipNotification\.php:ShipNotification\.handle#\d+:app\/Listeners\/ShipNotification\.php:laravel-event:\.::App\.Events\.OrderShipped:laravel-event:listen:App\.Listeners\.ShipNotification$/,
+            /^CONSUMES_FROM:Method:app\/Listeners\/ShipNotification\.php:ShipNotification\.handle#\d+:app\/Listeners\/ShipNotification\.php:laravel-event:\.::app\.events\.ordershipped:laravel-event:listen:App\.Listeners\.ShipNotification$/,
           ),
         ]),
       );
@@ -205,7 +205,7 @@ describe.skipIf(!phpAvailable)('Laravel queue destinations — persisted analyze
 
       await runFullAnalysis(incremental, analyzeOptions, { onProgress: () => {} });
 
-      const smsJob = `<?php\nnamespace App\\Jobs;\nuse Illuminate\\Contracts\\Queue\\ShouldQueue;\nclass SendSms implements ShouldQueue {\n  public function handle(): void {}\n}\n`;
+      const smsJob = `<?php\nnamespace App\\Jobs;\nuse Illuminate\\Bus\\Queueable;\nuse Illuminate\\Contracts\\Queue\\ShouldQueue;\nuse Illuminate\\Foundation\\Bus\\Dispatchable;\nclass SendSms implements ShouldQueue {\n  use Dispatchable;\n  use Queueable;\n  public function handle(): void {}\n}\n`;
       const smsDispatch = `<?php\nnamespace App;\nuse App\\Jobs\\SendSms;\nclass SmsDispatch {\n  public function send(): void {\n    SendSms::dispatch()->onQueue('Sms');\n  }\n}\n`;
       for (const target of [incremental, cold]) {
         await fs.writeFile(path.join(target, 'app/Jobs/SendSms.php'), smsJob);
@@ -253,7 +253,7 @@ describe.skipIf(!phpAvailable)('Laravel queue destinations — persisted analyze
 
       await runFullAnalysis(incremental, analyzeOptions, { onProgress: () => {} });
 
-      const renamedJob = `<?php\nnamespace App\\Jobs;\nuse Illuminate\\Bus\\Queueable;\nuse Illuminate\\Foundation\\Bus\\Dispatchable;\nclass SendMail {\n  use Dispatchable;\n  use Queueable;\n  public function handle(): void {}\n}\n`;
+      const renamedJob = `<?php\nnamespace App\\Jobs;\nuse Illuminate\\Bus\\Queueable;\nuse Illuminate\\Contracts\\Queue\\ShouldQueue;\nuse Illuminate\\Foundation\\Bus\\Dispatchable;\nclass SendMail implements ShouldQueue {\n  use Dispatchable;\n  use Queueable;\n  public function handle(): void {}\n}\n`;
       const updatedDispatch = `<?php\nnamespace App;\nuse App\\EventDispatch;\nuse App\\Jobs\\SendMail;\nclass Dispatch {\n  public function run(): void {\n    SendMail::dispatch()->onQueue('Emails');\n    (new EventDispatch())->run();\n  }\n}\n`;
       for (const target of [incremental, cold]) {
         await fs.unlink(path.join(target, 'app/Jobs/SendEmail.php'));
@@ -444,7 +444,7 @@ class IgnoredProvider extends ServiceProvider {
         eventEdges.some(
           (e) =>
             e.includes('Method:app/Listeners/ShipNotification.php:ShipNotification.handle#') &&
-            e.includes('laravel-event:.::App.Events.OrderShipped'),
+            e.includes('laravel-event:.::app.events.ordershipped'),
         ),
       ).toBe(true);
       expect(
@@ -452,7 +452,7 @@ class IgnoredProvider extends ServiceProvider {
           (e) =>
             e.includes(
               'Method:apps/billing/app/Listeners/ShipNotification.php:ShipNotification.handle#',
-            ) && e.includes('laravel-event:apps/billing::App.Events.OrderShipped'),
+            ) && e.includes('laravel-event:apps/billing::app.events.ordershipped'),
         ),
       ).toBe(true);
     } finally {
@@ -476,7 +476,7 @@ class IgnoredProvider extends ServiceProvider {
       await copyFixture(repo);
       await fs.writeFile(
         path.join(repo, 'app/Jobs/BaseJob.php'),
-        `<?php\nnamespace App\\Jobs;\nuse Illuminate\\Contracts\\Queue\\ShouldQueue;\nclass BaseJob implements ShouldQueue {\n  public function handle(): void {}\n}\n`,
+        `<?php\nnamespace App\\Jobs;\nuse Illuminate\\Bus\\Queueable;\nuse Illuminate\\Contracts\\Queue\\ShouldQueue;\nuse Illuminate\\Foundation\\Bus\\Dispatchable;\nclass BaseJob implements ShouldQueue {\n  use Dispatchable;\n  use Queueable;\n  public function handle(): void {}\n}\n`,
       );
       await fs.writeFile(
         path.join(repo, 'app/Jobs/ChildJob.php'),

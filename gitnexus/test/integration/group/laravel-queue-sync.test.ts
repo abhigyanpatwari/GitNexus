@@ -209,6 +209,11 @@ laravel_queues:
       fs.readFileSync(path.join(home, 'groups', 'laravel-queue', 'group.yaml'), 'utf-8'),
     );
     const result = await syncGroup(config, syncOptionsFor(home));
+    expect(result.missingRepos).toEqual([]);
+    expect(result.unreadableRepos).toEqual([]);
+    expect(result.failedRepos).toEqual([]);
+    expect(result.warnings).toEqual([]);
+    expect(Object.keys(result.repoSnapshots).sort()).toEqual(['apps/consumer', 'apps/producer']);
     expect(result.contracts.filter((c) => c.type === 'laravel_queue')).toEqual([]);
     expect(result.crossLinks.filter((l) => l.type === 'laravel_queue')).toEqual([]);
   }, 180_000);

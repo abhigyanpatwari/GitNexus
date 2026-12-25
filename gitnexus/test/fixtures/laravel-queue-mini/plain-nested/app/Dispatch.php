@@ -2,6 +2,8 @@
 
 namespace App;
 
+use App\Jobs\SomeJob;
+
 class Dispatch
 {
     public function run(): void

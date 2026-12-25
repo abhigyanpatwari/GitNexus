@@ -6,7 +6,11 @@ import { getPhpParser } from './query.js';
 import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { logger } from '../../../logger.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { decodeSafePhpString, findTopLevelReturnArray } from './laravel-app-roots.js';
+import {
+  decodeSafePhpString,
+  findTopLevelReturnArray,
+  phpArrayElementParts,
+} from './laravel-app-roots.js';
 
 const MAX_CONFIG_BYTES = 512 * 1024;
 export const QUEUE_CONFIG_REL = 'config/queue.php';
@@ -22,11 +26,20 @@ function connectionBlockDriver(connectionValue: SyntaxNode | null): string | nul
   let driver: string | null = null;
   for (const el of connectionValue.namedChildren) {
     if (el === null || el.type !== 'array_element_initializer') continue;
-    const keyNode = el.childForFieldName('key') ?? el.firstNamedChild;
-    if (decodeSafePhpString(keyNode) !== 'driver') continue;
-    const valueNode =
-      el.childForFieldName('value') ?? el.namedChildren.find((c) => c !== null && c !== keyNode);
-    driver = decodeSafePhpString(valueNode ?? null);
+    const { isUnpack, keyNode, valueNode } = phpArrayElementParts(el);
+    if (isUnpack) {
+      driver = null;
+      continue;
+    }
+    if (keyNode === null) continue;
+    const keyLit = decodeSafePhpString(keyNode);
+    if (keyLit === null) {
+      driver = null;
+      continue;
+    }
+    if (keyLit === 'driver') {
+      driver = decodeSafePhpString(valueNode);
+    }
   }
   return driver;
 }
@@ -52,25 +65,38 @@ export function parseQueueConfigSource(
   let defaultConnection: string | null = null;
   for (const el of rootArray.namedChildren) {
     if (el === null || el.type !== 'array_element_initializer') continue;
-    const keyNode = el.childForFieldName('key') ?? el.firstNamedChild;
+    const { isUnpack, keyNode, valueNode } = phpArrayElementParts(el);
+    if (isUnpack) {
+      defaultConnection = null;
+      driversByConnection.clear();
+      continue;
+    }
+    if (keyNode === null) continue;
     const keyLit = decodeSafePhpString(keyNode);
-    if (keyLit === null) continue;
-    const valueNode =
-      el.childForFieldName('value') ?? el.namedChildren.find((c) => c !== null && c !== keyNode);
+    if (keyLit === null) {
+      defaultConnection = null;
+      driversByConnection.clear();
+      continue;
+    }
     if (keyLit === 'default') {
-      defaultConnection = decodeSafePhpString(valueNode ?? null);
+      defaultConnection = decodeSafePhpString(valueNode);
     } else if (keyLit === 'connections') {
       driversByConnection.clear();
       if (valueNode?.type === 'array_creation_expression') {
         for (const connEl of valueNode.namedChildren) {
           if (connEl === null || connEl.type !== 'array_element_initializer') continue;
-          const connKeyNode = connEl.childForFieldName('key') ?? connEl.firstNamedChild;
-          const connName = decodeSafePhpString(connKeyNode);
-          if (connName === null) continue;
-          const connValue =
-            connEl.childForFieldName('value') ??
-            connEl.namedChildren.find((c) => c !== null && c !== connKeyNode);
-          driversByConnection.set(connName, connectionBlockDriver(connValue ?? null));
+          const connParts = phpArrayElementParts(connEl);
+          if (connParts.isUnpack) {
+            driversByConnection.clear();
+            continue;
+          }
+          if (connParts.keyNode === null) continue;
+          const connName = decodeSafePhpString(connParts.keyNode);
+          if (connName === null) {
+            driversByConnection.clear();
+            continue;
+          }
+          driversByConnection.set(connName, connectionBlockDriver(connParts.valueNode));
         }
       }
     }

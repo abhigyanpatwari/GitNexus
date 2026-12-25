@@ -46,25 +46,75 @@ export function decodeSafePhpString(node: SyntaxNode | null | undefined): string
   return value;
 }
 
-/** Top-level `return [...];` array (skips returns inside `if` branches or closures). */
+const NON_FILE_RETURN_SCOPES = new Set([
+  'function_definition',
+  'anonymous_function',
+  'arrow_function',
+  'class_declaration',
+  'anonymous_class',
+  'trait_declaration',
+  'interface_declaration',
+  'enum_declaration',
+]);
+
+function hasReachableFileReturn(node: SyntaxNode): boolean {
+  if (node.type === 'return_statement') return true;
+  if (NON_FILE_RETURN_SCOPES.has(node.type)) return false;
+  for (const child of node.namedChildren) {
+    if (child !== null && hasReachableFileReturn(child)) return true;
+  }
+  return false;
+}
+
+/**
+ * Top-level `return [...];` array. Skips returns inside closures/functions/classes,
+ * and fails closed (`null`) if an earlier reachable conditional return precedes it.
+ */
 export function findTopLevelReturnArray(root: SyntaxNode): SyntaxNode | null {
-  const findInStatements = (statements: readonly (SyntaxNode | null)[]): SyntaxNode | null => {
+  const findInStatements = (
+    statements: readonly (SyntaxNode | null)[],
+  ): { found: SyntaxNode | null; aborted: boolean } => {
     for (const stmt of statements) {
       if (stmt === null) continue;
       if (stmt.type === 'return_statement') {
-        return stmt.namedChildren.find((c) => c?.type === 'array_creation_expression') ?? null;
+        return {
+          found: stmt.namedChildren.find((c) => c?.type === 'array_creation_expression') ?? null,
+          aborted: true,
+        };
       }
       if (stmt.type === 'namespace_definition') {
         const body = stmt.childForFieldName('body');
         if (body !== null) {
-          const found = findInStatements(body.namedChildren);
-          if (found !== null) return found;
+          const inner = findInStatements(body.namedChildren);
+          if (inner.found !== null || inner.aborted) return inner;
         }
+        continue;
+      }
+      if (hasReachableFileReturn(stmt)) {
+        return { found: null, aborted: true };
       }
     }
-    return null;
+    return { found: null, aborted: false };
   };
-  return findInStatements(root.namedChildren);
+  return findInStatements(root.namedChildren).found;
+}
+
+export interface PhpArrayElementParts {
+  readonly isUnpack: boolean;
+  readonly keyNode: SyntaxNode | null;
+  readonly valueNode: SyntaxNode | null;
+}
+
+export function phpArrayElementParts(el: SyntaxNode): PhpArrayElementParts {
+  const isUnpack =
+    el.children.some((c) => c.type === '...') ||
+    el.namedChildren.some((c) => c?.type === 'variadic_unpacking');
+  if (isUnpack) return { isUnpack: true, keyNode: null, valueNode: null };
+  const items = el.namedChildren.filter((c): c is SyntaxNode => c !== null && c.type !== 'comment');
+  if (items.length >= 2) {
+    return { isUnpack: false, keyNode: items[0] ?? null, valueNode: items[1] ?? null };
+  }
+  return { isUnpack: false, keyNode: null, valueNode: items[0] ?? null };
 }
 
 function appendImportsFromNode(stmt: SyntaxNode, imports: ParsedImport[]): void {
@@ -192,11 +242,8 @@ function providerClassFqnsFromArrayNode(
   const out: string[] = [];
   for (const el of array.namedChildren) {
     if (el === null || el.type !== 'array_element_initializer') continue;
-    const keyNode = el.childForFieldName('key');
-    const value =
-      el.childForFieldName('value') ??
-      el.namedChildren.find((c) => c !== null && c !== keyNode && c.type !== 'name');
-    if (value === null || value === undefined) continue;
+    const { isUnpack, valueNode: value } = phpArrayElementParts(el);
+    if (isUnpack || value === null) continue;
     const ctx = phpNameContextAt(value, blocks);
     const classRef = resolvePhpClassConstantFqn(value, ctx);
     if (classRef !== null) {
@@ -215,17 +262,101 @@ function providerClassFqnsFromArrayNode(
   return out;
 }
 
-function providersArrayFromConfigApp(rootArray: SyntaxNode): SyntaxNode | null {
-  let providersArray: SyntaxNode | null = null;
+const DEFAULT_PROVIDERS_BASE_FQN = 'illuminate.support.serviceprovider';
+
+function isDefaultProvidersRootCall(
+  node: SyntaxNode,
+  blocks: readonly PhpNamespaceImportBlock[],
+): boolean {
+  if (node.type !== 'scoped_call_expression') return false;
+  const scope = node.childForFieldName('scope') ?? node.namedChildren[0];
+  const name = node.childForFieldName('name');
+  if (scope === null || name === null) return false;
+  if (asciiLowerCase(name.text.trim()) !== 'defaultproviders') return false;
+  if (scope.type !== 'qualified_name' && scope.type !== 'name') return false;
+  const resolved = resolvePhpTypeName(scope.text, phpNameContextAt(scope, blocks));
+  if (resolved === null) return false;
+  const norm = normalizeLaravelFqn(resolved);
+  return norm === DEFAULT_PROVIDERS_BASE_FQN || norm === 'serviceprovider';
+}
+
+function collectDefaultProviderMergeArrays(
+  expr: SyntaxNode,
+  blocks: readonly PhpNamespaceImportBlock[],
+): SyntaxNode[] | null {
+  if (isDefaultProvidersRootCall(expr, blocks)) return [];
+  if (expr.type !== 'member_call_expression') return null;
+  const receiver = expr.childForFieldName('object') ?? expr.namedChildren[0];
+  const methodName = expr.childForFieldName('name');
+  if (receiver === null || methodName === null) return null;
+  const upstream = collectDefaultProviderMergeArrays(receiver, blocks);
+  if (upstream === null) return null;
+  const methodLower = asciiLowerCase(methodName.text.trim());
+  if (methodLower === 'toarray') return upstream;
+  if (methodLower === 'merge') {
+    const args = expr.childForFieldName('arguments');
+    if (args === null || args === undefined) return upstream;
+    const merged = [...upstream];
+    for (const arg of args.namedChildren) {
+      if (arg === null || arg.type !== 'argument') continue;
+      const argVal = arg.childForFieldName('value') ?? arg.namedChildren.find((c) => c !== null);
+      if (argVal !== null && argVal !== undefined) {
+        merged.push(...providerArrayNodesFromExpr(argVal, blocks));
+      }
+    }
+    return merged;
+  }
+  return upstream;
+}
+
+function providerArrayNodesFromExpr(
+  expr: SyntaxNode | null,
+  blocks: readonly PhpNamespaceImportBlock[],
+): SyntaxNode[] {
+  if (expr === null) return [];
+  if (expr.type === 'array_creation_expression') return [expr];
+  if (expr.type === 'function_call_expression') {
+    const fnNode = expr.childForFieldName('function') ?? expr.childForFieldName('name');
+    const fnName = asciiLowerCase((fnNode?.text ?? '').trim().replace(/^\\+/, ''));
+    if (fnName !== 'array_merge') return [];
+    const args = expr.childForFieldName('arguments');
+    if (args === null || args === undefined) return [];
+    const arrays: SyntaxNode[] = [];
+    for (const arg of args.namedChildren) {
+      if (arg === null || arg.type !== 'argument') continue;
+      const argVal = arg.childForFieldName('value') ?? arg.namedChildren.find((c) => c !== null);
+      if (argVal !== null && argVal !== undefined) {
+        arrays.push(...providerArrayNodesFromExpr(argVal, blocks));
+      }
+    }
+    return arrays;
+  }
+  if (expr.type === 'member_call_expression') {
+    return collectDefaultProviderMergeArrays(expr, blocks) ?? [];
+  }
+  return [];
+}
+
+function providersValueFromConfigApp(rootArray: SyntaxNode): SyntaxNode | null {
+  let providersValue: SyntaxNode | null = null;
   for (const el of rootArray.namedChildren) {
     if (el === null || el.type !== 'array_element_initializer') continue;
-    const keyNode = el.childForFieldName('key') ?? el.firstNamedChild;
-    if (decodeSafePhpString(keyNode) !== 'providers') continue;
-    const valueNode =
-      el.childForFieldName('value') ?? el.namedChildren.find((c) => c !== null && c !== keyNode);
-    providersArray = valueNode?.type === 'array_creation_expression' ? valueNode : null;
+    const { isUnpack, keyNode, valueNode } = phpArrayElementParts(el);
+    if (isUnpack) {
+      providersValue = null;
+      continue;
+    }
+    if (keyNode === null) continue;
+    const keyLit = decodeSafePhpString(keyNode);
+    if (keyLit === null) {
+      providersValue = null;
+      continue;
+    }
+    if (keyLit === 'providers') {
+      providersValue = valueNode;
+    }
   }
-  return providersArray;
+  return providersValue;
 }
 
 function parsePhpSafeOrNull(source: string, label: string) {
@@ -273,9 +404,11 @@ export async function readRegisteredProviderFqns(
       if (tree !== null) {
         const blocks = computePhpNamespaceImportBlocks(tree.rootNode);
         const rootArray = findTopLevelReturnArray(tree.rootNode);
-        const providersArray = rootArray === null ? null : providersArrayFromConfigApp(rootArray);
-        for (const fqn of providerClassFqnsFromArrayNode(providersArray, blocks)) {
-          providers.add(normalizeLaravelFqn(fqn));
+        const providersValue = rootArray === null ? null : providersValueFromConfigApp(rootArray);
+        for (const arrayNode of providerArrayNodesFromExpr(providersValue, blocks)) {
+          for (const fqn of providerClassFqnsFromArrayNode(arrayNode, blocks)) {
+            providers.add(normalizeLaravelFqn(fqn));
+          }
         }
       }
     }

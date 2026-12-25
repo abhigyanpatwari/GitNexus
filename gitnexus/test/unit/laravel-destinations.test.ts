@@ -98,7 +98,7 @@ class Notify {
     expect(producers).toHaveLength(1);
     expect(producers[0]?.broker).toBe(LARAVEL_EVENT_BROKER);
     expect(producers[0]?.ownerRange?.startLine).toBe(6);
-    expect(producers[0]?.address).toBe('.::App.Events.OrderShipped');
+    expect(producers[0]?.address).toBe('.::app.events.ordershipped');
     const listenerFacts = extractLaravelDestinationFacts(
       listener.rootNode,
       'app/Listeners/Notify.php',
@@ -107,7 +107,7 @@ class Notify {
     expect(listenerFacts.listenerHandles[0]?.classFqn).toBe('App.Listeners.Notify');
     const consumers = providerFacts.sites.filter((s) => s.role === 'consumer');
     expect(consumers).toHaveLength(1);
-    expect(consumers[0]?.address).toBe('.::App.Events.OrderShipped');
+    expect(consumers[0]?.address).toBe('.::app.events.ordershipped');
   });
 
   it('accepts explicit \\event() in a named namespace', () => {
@@ -358,7 +358,7 @@ class Dispatch {
     const facts = extractLaravelDestinationFacts(dispatch.rootNode, 'app/Dispatch.php', ctx(queue));
     expect(facts.sites).toHaveLength(1);
     expect(facts.sites[0]?.edgeReason).toBe('laravel-event:facade-dispatch');
-    expect(facts.sites[0]?.address).toBe('.::App.Events.OrderShipped');
+    expect(facts.sites[0]?.address).toBe('.::app.events.ordershipped');
   });
 
   it('emits one publish per outer dispatch chain with last-effective onConnection and encoded broker', () => {
@@ -381,8 +381,9 @@ class Dispatch {
     const job = parsePhp(`
 namespace App\\Jobs;
 use Illuminate\\Bus\\Queueable;
+use Illuminate\\Contracts\\Queue\\ShouldQueue;
 use Illuminate\\Foundation\\Bus\\Dispatchable;
-class SendEmail {
+class SendEmail implements ShouldQueue {
   use Queueable, Dispatchable;
   public function handle(): void {}
 }`);
@@ -510,8 +511,9 @@ class Dispatch {
     const job = parsePhp(`
 namespace App\\Jobs;
 use Illuminate\\Bus\\Queueable;
+use Illuminate\\Contracts\\Queue\\ShouldQueue;
 use Illuminate\\Foundation\\Bus\\Dispatchable;
-class SendEmail {
+class SendEmail implements ShouldQueue {
   use Queueable, Dispatchable;
   public function handle(): void {}
 }`);
@@ -600,15 +602,15 @@ class DispatchEscapes {
     const b1 = laravelQueueBroker('a', 'b"] x');
     const b2 = laravelQueueBroker('a', 'b');
     expect(destinationNodeKey(b1, 'y')).not.toBe(destinationNodeKey(b2, 'x y'));
-    expect(laravelEventAddress('', 'App.Events.X')).toBe('.::App.Events.X');
-    expect(laravelEventAddress('apps/billing/', 'App.Events.X')).toBe('apps/billing::App.Events.X');
+    expect(laravelEventAddress('', 'App.Events.X')).toBe('.::app.events.x');
+    expect(laravelEventAddress('apps/billing/', 'App.Events.X')).toBe('apps/billing::app.events.x');
   });
 
   it('requires proven async connection and treats null and sync drivers as non-async', () => {
     const queue = parseQueueConfigSource(`<?php
-if (false) {
-  return ['default' => 'redis', 'connections' => ['redis' => ['driver' => 'redis']]];
-}
+$helper = function () {
+  return ['default' => 'sync', 'connections' => ['redis' => ['driver' => 'sync']]];
+};
 return [
   'default' => 'redis',
   'connections' => [
@@ -617,6 +619,7 @@ return [
     'null_conn' => ['driver' => 'null'],
   ],
 ];`);
+    expect(connectionIsProvenAsync('redis', queue)).toBe(true);
     const syncDispatch = parsePhp(`
 namespace App;
 use App\\Jobs\\SendEmail;
@@ -719,8 +722,8 @@ namespace Second {
 }`);
     const facts = extractLaravelDestinationFacts(multiNs.rootNode, 'app/Multi.php', ctx(queue));
     expect(facts.sites.map((s) => s.address)).toEqual([
-      '.::Custom.Events.OrderShipped',
-      '.::Second.OrderShipped',
+      '.::custom.events.ordershipped',
+      '.::second.ordershipped',
     ]);
     expect(facts.listenerHandles).toHaveLength(0);
     expect(facts.jobHandlers).toHaveLength(0);
@@ -1133,5 +1136,358 @@ class Dispatch {
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('excludes dispatchAfterResponse and afterResponse() chains from async queue publishing', () => {
+    const queue = parseQueueConfigSource(`<?php
+return ['default' => 'redis', 'connections' => ['redis' => ['driver' => 'redis']]];`);
+    const dispatch = parsePhp(`
+namespace App;
+use App\\Jobs\\SendEmail;
+class DispatchAfter {
+  public function run(): void {
+    SendEmail::dispatchAfterResponse()->onQueue('Emails');
+    SendEmail::dispatch()->onQueue('Emails')->afterResponse();
+    SendEmail::dispatch()->afterResponse()->onQueue('Emails');
+  }
+}`);
+    const facts = extractLaravelDestinationFacts(
+      dispatch.rootNode,
+      'app/DispatchAfter.php',
+      ctx(queue),
+    );
+    expect(facts.sites).toHaveLength(0);
+  });
+
+  it('does not classify trait-only Queueable + Dispatchable classes without ShouldQueue as queue jobs', () => {
+    const queue = parseQueueConfigSource(`<?php
+return ['default' => 'redis', 'connections' => ['redis' => ['driver' => 'redis']]];`);
+    const job = parsePhp(`
+namespace App\\Jobs;
+use Illuminate\\Bus\\Queueable;
+use Illuminate\\Foundation\\Bus\\Dispatchable;
+class SyncAction {
+  use Queueable, Dispatchable;
+  public function handle(): void {}
+}`);
+    const jobFacts = extractLaravelDestinationFacts(
+      job.rootNode,
+      'app/Jobs/SyncAction.php',
+      ctx(queue),
+    );
+    expect(jobFacts.declaredJobFqns).toEqual([]);
+
+    const dispatch = parsePhp(`
+namespace App;
+use App\\Jobs\\SyncAction;
+class DispatchSyncAction {
+  public function run(): void {
+    SyncAction::dispatch()->onQueue('Emails');
+  }
+}`);
+    const dispatchFacts = extractLaravelDestinationFacts(
+      dispatch.rootNode,
+      'app/DispatchSyncAction.php',
+      ctx(queue, [], '', jobFacts.declaredJobFqns),
+    );
+    expect(dispatchFacts.sites).toHaveLength(0);
+  });
+
+  it('canonicalizes event destination addresses ASCII case-insensitively', () => {
+    const queue = parseQueueConfigSource(
+      `<?php return ['default' => 'redis', 'connections' => []];`,
+    );
+    const providerFqn = 'App\\Providers\\EventServiceProvider';
+    const dispatch = parsePhp(`
+namespace App;
+use App\\Events\\ordershipped;
+class DispatchLower {
+  public function run(): void {
+    event(new ordershipped());
+  }
+}`);
+    const provider = parsePhp(`
+namespace App\\Providers;
+use App\\Events\\OrderShipped;
+use App\\Listeners\\Notify;
+class EventServiceProvider extends \\Illuminate\\Foundation\\Support\\Providers\\EventServiceProvider {
+  protected $listen = [
+    OrderShipped::class => [Notify::class],
+  ];
+}`);
+    const dispatchFacts = extractLaravelDestinationFacts(
+      dispatch.rootNode,
+      'app/DispatchLower.php',
+      ctx(queue, [providerFqn]),
+    );
+    const providerFacts = extractLaravelDestinationFacts(
+      provider.rootNode,
+      'app/Providers/EventServiceProvider.php',
+      ctx(queue, [providerFqn]),
+    );
+    expect(dispatchFacts.sites[0]?.address).toBe('.::app.events.ordershipped');
+    expect(providerFacts.sites[0]?.address).toBe('.::app.events.ordershipped');
+  });
+
+  it('resolves inherited listener handle() along intra-app extends chain', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gnx-laravel-inherit-listener-'));
+    try {
+      await fs.mkdir(path.join(tempDir, 'bootstrap'), { recursive: true });
+      await fs.mkdir(path.join(tempDir, 'app/Providers'), { recursive: true });
+      await fs.mkdir(path.join(tempDir, 'app/Listeners'), { recursive: true });
+      await fs.writeFile(path.join(tempDir, 'artisan'), '');
+      await fs.writeFile(
+        path.join(tempDir, 'composer.json'),
+        JSON.stringify({ require: { 'laravel/framework': '^11.0' } }),
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'bootstrap/providers.php'),
+        `<?php return [App\\Providers\\EventServiceProvider::class];\n`,
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'app/Providers/EventServiceProvider.php'),
+        `<?php
+namespace App\\Providers;
+use App\\Events\\OrderShipped;
+use App\\Listeners\\ChildListener;
+use Illuminate\\Foundation\\Support\\Providers\\EventServiceProvider as ServiceProvider;
+class EventServiceProvider extends ServiceProvider {
+  protected $listen = [OrderShipped::class => [ChildListener::class]];
+}
+`,
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'app/Listeners/BaseListener.php'),
+        `<?php
+namespace App\\Listeners;
+class BaseListener {
+  public function handle(): void {}
+}
+`,
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'app/Listeners/ChildListener.php'),
+        `<?php
+namespace App\\Listeners;
+class ChildListener extends BaseListener {}
+`,
+      );
+
+      const graph = createKnowledgeGraph();
+      const allPaths = [
+        'artisan',
+        'composer.json',
+        'bootstrap/providers.php',
+        'app/Providers/EventServiceProvider.php',
+        'app/Listeners/BaseListener.php',
+        'app/Listeners/ChildListener.php',
+      ];
+      for (const p of allPaths) {
+        graph.addNode({
+          id: `File:${p}`,
+          label: 'File',
+          properties: { name: path.basename(p), filePath: p },
+        });
+      }
+      const deps = new Map<string, PhaseResult<unknown>>([
+        ['parse', { phaseName: 'parse', durationMs: 0, output: { allPaths } }],
+        ['scopeResolution', { phaseName: 'scopeResolution', durationMs: 0, output: {} }],
+      ]);
+      const result = await laravelDestinationsPhase.execute(
+        {
+          repoPath: tempDir,
+          graph,
+          pipelineStart: 0,
+          onProgress: () => {},
+        },
+        deps,
+      );
+      const consumer = result.sites.find(
+        (s) =>
+          s.role === 'consumer' &&
+          s.edgeReason === 'laravel-event:listen:App.Listeners.ChildListener',
+      );
+      expect(consumer).toBeDefined();
+      expect(consumer?.filePath).toBe('app/Listeners/BaseListener.php');
+      expect(consumer?.ownerRange?.startLine).toBe(4);
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('invalidates async driver evidence on trailing array unpacking or dynamic keys in config/queue.php', () => {
+    const spreadInDriver = parseQueueConfigSource(`<?php
+return [
+  'default' => 'redis',
+  'connections' => [
+    'redis' => ['driver' => 'redis', ...$overrides],
+  ],
+];`);
+    expect(connectionIsProvenAsync('redis', spreadInDriver)).toBe(false);
+
+    const dynKeyInDriver = parseQueueConfigSource(`<?php
+return [
+  'default' => 'redis',
+  'connections' => [
+    'redis' => ['driver' => 'redis', $k => 'sync'],
+  ],
+];`);
+    expect(connectionIsProvenAsync('redis', dynKeyInDriver)).toBe(false);
+
+    const spreadInConnections = parseQueueConfigSource(`<?php
+return [
+  'default' => 'redis',
+  'connections' => [
+    'redis' => ['driver' => 'redis'],
+    ...$extraConnections,
+  ],
+];`);
+    expect(connectionIsProvenAsync('redis', spreadInConnections)).toBe(false);
+
+    const dynKeyInConnections = parseQueueConfigSource(`<?php
+return [
+  'default' => 'redis',
+  'connections' => [
+    'redis' => ['driver' => 'redis'],
+    $connName => ['driver' => 'sync'],
+  ],
+];`);
+    expect(connectionIsProvenAsync('redis', dynKeyInConnections)).toBe(false);
+
+    const spreadAtRoot = parseQueueConfigSource(`<?php
+return [
+  'default' => 'redis',
+  'connections' => ['redis' => ['driver' => 'redis']],
+  ...$overrides,
+];`);
+    expect(connectionIsProvenAsync('redis', spreadAtRoot)).toBe(false);
+
+    const overriddenAfterSpread = parseQueueConfigSource(`<?php
+return [
+  'default' => 'redis',
+  'connections' => [
+    'redis' => [...$defaults, 'driver' => 'redis'],
+  ],
+];`);
+    expect(connectionIsProvenAsync('redis', overriddenAfterSpread)).toBe(true);
+  });
+
+  it('extracts providers from Laravel 10 ServiceProvider::defaultProviders()->merge() and array_merge()', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gnx-laravel-default-providers-'));
+    try {
+      await fs.mkdir(path.join(tempDir, 'config'), { recursive: true });
+      await fs.writeFile(
+        path.join(tempDir, 'config/app.php'),
+        `<?php
+use App\\Providers\\ImportedEventServiceProvider;
+use Illuminate\\Support\\ServiceProvider;
+return [
+  'providers' => ServiceProvider::defaultProviders()->merge([
+    ImportedEventServiceProvider::class,
+    App\\Providers\\ExplicitEventServiceProvider::class,
+  ])->toArray(),
+];
+`,
+      );
+      const merged = await readRegisteredProviderFqns(tempDir, '', new Set(['config/app.php']));
+      expect([...merged].sort()).toEqual([
+        'app.providers.expliciteventserviceprovider',
+        'app.providers.importedeventserviceprovider',
+      ]);
+
+      await fs.writeFile(
+        path.join(tempDir, 'config/app.php'),
+        `<?php
+use App\\Providers\\ImportedEventServiceProvider;
+return [
+  'providers' => array_merge($base, [ImportedEventServiceProvider::class]),
+];
+`,
+      );
+      const arrayMerged = await readRegisteredProviderFqns(
+        tempDir,
+        '',
+        new Set(['config/app.php']),
+      );
+      expect([...arrayMerged]).toEqual(['app.providers.importedeventserviceprovider']);
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed when an earlier reachable conditional return precedes the top-level return', () => {
+    const conditionalReturn = parseQueueConfigSource(`<?php
+if ($testing) {
+  return ['default' => 'sync'];
+}
+return ['default' => 'redis', 'connections' => ['redis' => ['driver' => 'redis']]];`);
+    expect(connectionIsProvenAsync('redis', conditionalReturn)).toBe(false);
+
+    const helperClosureBeforeReturn = parseQueueConfigSource(`<?php
+$helper = function () { return ['default' => 'sync']; };
+return ['default' => 'redis', 'connections' => ['redis' => ['driver' => 'redis']]];`);
+    expect(connectionIsProvenAsync('redis', helperClosureBeforeReturn)).toBe(true);
+  });
+
+  it('uses last entry for duplicate $listen keys in EventServiceProvider', () => {
+    const queue = parseQueueConfigSource(
+      `<?php return ['default' => 'redis', 'connections' => []];`,
+    );
+    const providerFqn = 'App\\Providers\\EventServiceProvider';
+    const replaced = parsePhp(`
+namespace App\\Providers;
+use App\\Events\\OrderShipped;
+use App\\Listeners\\OldListener;
+use App\\Listeners\\NewListener;
+class EventServiceProvider extends \\Illuminate\\Foundation\\Support\\Providers\\EventServiceProvider {
+  protected $listen = [
+    OrderShipped::class => [OldListener::class],
+    OrderShipped::class => [NewListener::class],
+  ];
+}`);
+    const replacedFacts = extractLaravelDestinationFacts(
+      replaced.rootNode,
+      'app/Providers/EventServiceProvider.php',
+      ctx(queue, [providerFqn]),
+    );
+    expect(replacedFacts.sites.map((s) => s.edgeReason)).toEqual([
+      'laravel-event:listen:App.Listeners.NewListener',
+    ]);
+
+    const cleared = parsePhp(`
+namespace App\\Providers;
+use App\\Events\\OrderShipped;
+use App\\Listeners\\OldListener;
+class EventServiceProvider extends \\Illuminate\\Foundation\\Support\\Providers\\EventServiceProvider {
+  protected $listen = [
+    OrderShipped::class => [OldListener::class],
+    OrderShipped::class => [],
+  ];
+}`);
+    expect(
+      extractLaravelDestinationFacts(
+        cleared.rootNode,
+        'app/Providers/EventServiceProvider.php',
+        ctx(queue, [providerFqn]),
+      ).sites,
+    ).toHaveLength(0);
+
+    const dynamicOverwrite = parsePhp(`
+namespace App\\Providers;
+use App\\Events\\OrderShipped;
+use App\\Listeners\\OldListener;
+class EventServiceProvider extends \\Illuminate\\Foundation\\Support\\Providers\\EventServiceProvider {
+  protected $listen = [
+    OrderShipped::class => [OldListener::class],
+    OrderShipped::class => $dynamicListeners,
+  ];
+}`);
+    expect(
+      extractLaravelDestinationFacts(
+        dynamicOverwrite.rootNode,
+        'app/Providers/EventServiceProvider.php',
+        ctx(queue, [providerFqn]),
+      ).sites,
+    ).toHaveLength(0);
   });
 });

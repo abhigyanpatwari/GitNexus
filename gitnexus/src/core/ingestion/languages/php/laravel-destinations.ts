@@ -18,6 +18,7 @@ import {
   computePhpNamespaceImportBlocks,
   decodeSafePhpString,
   normalizeLaravelFqn,
+  phpArrayElementParts,
   phpNameContextAt,
   resolvePhpClassConstantFqn,
   resolvePhpTypeName,
@@ -33,8 +34,6 @@ export const EVENT_FACADE_FQN = 'Illuminate.Support.Facades.Event';
 export const EVENT_SERVICE_PROVIDER_BASE =
   'Illuminate.Foundation.Support.Providers.EventServiceProvider';
 export const SHOULD_QUEUE_FQN = 'Illuminate.Contracts.Queue.ShouldQueue';
-export const QUEUEABLE_TRAIT_FQN = 'Illuminate.Bus.Queueable';
-export const DISPATCHABLE_TRAIT_FQN = 'Illuminate.Foundation.Bus.Dispatchable';
 
 export type LaravelDestinationCapture = LaravelDestinationSite & {
   readonly appRoot?: string;
@@ -194,6 +193,9 @@ function fluentBindingsFromChain(dispatchCall: SyntaxNode): FluentDispatchBindin
     if (receiver === null || receiver.id !== prev.id) break;
     const nameNode = current.childForFieldName('name');
     const methodLower = asciiLowerCase(nameNode?.text ?? '');
+    if (methodLower === 'afterresponse') {
+      return { ok: false, onQueue: null, onConnection: null };
+    }
     if (methodLower === 'onqueue') {
       const lit = decodeSafePhpString(singleCallArgumentExpr(current, 'queue'));
       if (lit === null) return { ok: false, onQueue: null, onConnection: null };
@@ -249,7 +251,9 @@ function isSyncDispatchMethod(name: string): boolean {
     lower === 'dispatchsync' ||
     lower === 'dispatch_sync' ||
     lower === 'dispatchnow' ||
-    lower === 'dispatch_now'
+    lower === 'dispatch_now' ||
+    lower === 'dispatchafterresponse' ||
+    lower === 'dispatch_after_response'
   );
 }
 
@@ -258,8 +262,7 @@ function jobClassFromDispatch(call: SyntaxNode, ctx: PhpNameContext): string | n
   const scope = call.childForFieldName('scope') ?? call.namedChildren[0];
   const name = call.childForFieldName('name');
   if (name === null || isSyncDispatchMethod(name.text)) return null;
-  const methodLower = asciiLowerCase(name.text);
-  if (methodLower !== 'dispatch' && methodLower !== 'dispatchafterresponse') return null;
+  if (asciiLowerCase(name.text) !== 'dispatch') return null;
   if (scope === null) return null;
   if (scope.type === 'qualified_name' || scope.type === 'name') {
     return resolvePhpTypeName(scope.text, ctx);
@@ -284,36 +287,6 @@ function resolvedBaseClassFqn(decl: SyntaxNode, ctx: PhpNameContext): string | n
   return null;
 }
 
-function traitFqnsFromBodyMember(member: SyntaxNode, ctx: PhpNameContext): string[] {
-  if (member.type === 'use_declaration') {
-    const out: string[] = [];
-    for (const child of member.namedChildren) {
-      if (child === null || (child.type !== 'qualified_name' && child.type !== 'name')) continue;
-      const resolved = resolvePhpTypeName(child.text, ctx);
-      if (resolved !== null) out.push(resolved);
-    }
-    return out;
-  }
-  if (member.type !== 'trait_use_declaration') return [];
-  const out: string[] = [];
-  for (const clause of member.namedChildren) {
-    if (clause === null || clause.type !== 'trait_use_clause') continue;
-    const resolved = resolvePhpTypeName(clause.text, ctx);
-    if (resolved !== null) out.push(resolved);
-  }
-  return out;
-}
-
-function classUsesTraitFqn(decl: SyntaxNode, wantFqn: string, ctx: PhpNameContext): boolean {
-  for (const child of classBodyMembers(decl)) {
-    if (child === null) continue;
-    for (const resolved of traitFqnsFromBodyMember(child, ctx)) {
-      if (fqnMatchesExact(resolved, wantFqn)) return true;
-    }
-  }
-  return false;
-}
-
 function classImplementsFqn(decl: SyntaxNode, wantFqn: string, ctx: PhpNameContext): boolean {
   const implementsClause =
     decl.childForFieldName('interfaces') ??
@@ -328,11 +301,7 @@ function classImplementsFqn(decl: SyntaxNode, wantFqn: string, ctx: PhpNameConte
 }
 
 function isQueueJobClass(decl: SyntaxNode, ctx: PhpNameContext): boolean {
-  if (classImplementsFqn(decl, SHOULD_QUEUE_FQN, ctx)) return true;
-  return (
-    classUsesTraitFqn(decl, QUEUEABLE_TRAIT_FQN, ctx) &&
-    classUsesTraitFqn(decl, DISPATCHABLE_TRAIT_FQN, ctx)
-  );
+  return classImplementsFqn(decl, SHOULD_QUEUE_FQN, ctx);
 }
 
 function isRegisteredEventServiceProvider(
@@ -368,28 +337,40 @@ function parseListenMap(
   ctx: PhpNameContext,
 ): { eventFqn: string; listeners: string[] }[] {
   if (arrayNode === null) return [];
-  const out: { eventFqn: string; listeners: string[] }[] = [];
+  const effective = new Map<string, { eventFqn: string; listeners: string[] }>();
   for (const el of arrayNode.namedChildren) {
     if (el === null || el.type !== 'array_element_initializer') continue;
-    const keyNode = el.childForFieldName('key') ?? el.firstNamedChild;
+    const { isUnpack, keyNode, valueNode } = phpArrayElementParts(el);
+    if (isUnpack) {
+      effective.clear();
+      continue;
+    }
+    if (keyNode === null) continue;
     const eventFqn = eventClassFromExpr(keyNode, ctx);
-    if (eventFqn === null) continue;
-    const valueNode =
-      el.childForFieldName('value') ?? el.namedChildren.find((c) => c !== null && c !== keyNode);
-    if (valueNode?.type !== 'array_creation_expression') continue;
+    if (eventFqn === null) {
+      effective.clear();
+      continue;
+    }
+    const mapKey = normalizeLaravelFqn(eventFqn);
+    if (valueNode?.type !== 'array_creation_expression') {
+      effective.delete(mapKey);
+      continue;
+    }
     const listeners: string[] = [];
     for (const sub of valueNode.namedChildren) {
       if (sub === null || sub.type !== 'array_element_initializer') continue;
-      const listenerExpr = sub.childForFieldName('value') ?? sub.firstNamedChild;
-      const listener =
-        listenerExpr === null || listenerExpr === undefined
-          ? null
-          : eventClassFromExpr(listenerExpr, ctx);
+      const { isUnpack: subUnpack, valueNode: listenerExpr } = phpArrayElementParts(sub);
+      if (subUnpack || listenerExpr === null) continue;
+      const listener = eventClassFromExpr(listenerExpr, ctx);
       if (listener !== null) listeners.push(listener);
     }
-    if (listeners.length > 0) out.push({ eventFqn, listeners });
+    if (listeners.length === 0) {
+      effective.delete(mapKey);
+    } else {
+      effective.set(mapKey, { eventFqn, listeners });
+    }
   }
-  return out;
+  return [...effective.values()];
 }
 
 function ownerRangeForCallable(decl: SyntaxNode): Range {
