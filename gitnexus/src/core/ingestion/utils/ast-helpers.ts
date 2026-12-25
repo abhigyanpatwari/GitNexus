@@ -33,10 +33,11 @@ export function outerParenthesizedExpression(node: SyntaxNode): SyntaxNode {
 /**
  * Qualify a name by its enclosing `mod_item` scope, so two same-tail items nested
  * under different modules get DISTINCT paths (`outer.Inner` vs `other.Inner`).
- * Walks `mod_item` ancestors (outermost → innermost) and joins them with the
- * normalized raw text via the shared `splitQualifiedName`. Keyed purely on
- * tree-sitter node types (no language name), so it is a no-op for every grammar
- * without such a node.
+ * Walks `mod_item` ancestors from outermost to innermost. With no enclosing
+ * module, returns the name unchanged. Otherwise, prefixes the module path
+ * and normalizes the name with `splitQualifiedName`, except for Rust trait
+ * receivers. Those retain their original syntax, including path separators
+ * in `foo::Bar<T>` and significant whitespace in `&mut T`.
  *
  * TWO callers, with different contracts — read both before widening either:
  *
