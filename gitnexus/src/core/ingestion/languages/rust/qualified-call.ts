@@ -1616,7 +1616,7 @@ function* candidateModules(
     if (claimed !== null) yield claimed;
     return;
   }
-  if (declaresSubmodule(callerParsed, callerModule, head, workspaceIndex, index, scopes)) {
+  if (declaresSubmodule(callerParsed, callerModule, head, workspaceIndex, index, scopes, claim)) {
     yield {
       crateRoot: callerModule.crateRoot,
       segments: [...callerModule.segments, ...qualifier],
@@ -1828,7 +1828,16 @@ function declaresSubmodule(
   workspaceIndex: WorkspaceResolutionIndex,
   index: RustModuleIndex,
   scopes: ScopeResolutionIndexes,
+  claim: ReturnType<typeof lookupNameClaim>,
 ): boolean {
+  // A file-backed child of an inline module is bound in that namespace,
+  // outside the file root. Use the lexical claim we already looked up.
+  if (
+    claim.scope?.kind === 'Namespace' &&
+    claim.bindings.some((ref) => ref.origin === 'local' && ref.def.type === 'Namespace')
+  )
+    return true;
+
   // Inline modules at any depth, keyed by full path.
   const inline = passIndexFor(workspaceIndex, index, scopes).inlineModuleKeys;
   if (

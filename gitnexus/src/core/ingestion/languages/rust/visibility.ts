@@ -11,13 +11,62 @@ export function unbraceArgument(text: string): string {
 
 // A character occupies one scalar or one escape. A literal line break is
 // invalid and must not pair a quote in a comment with one on the next line.
-const RUST_CHAR_OR_QUOTE = /'(?:[^'\\\r\n]|\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.))'|'/gu;
+const RUST_CHAR_OR_QUOTE = /'(?:[^'\\\r\n]|\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.))'|'/uy;
+
+function rustBlockCommentEnd(text: string, start: number): number {
+  const marker = /\/\*|\*\//g;
+  marker.lastIndex = start + 2;
+  let depth = 1;
+  for (let match = marker.exec(text); match; match = marker.exec(text)) {
+    depth += match[0] === '/*' ? 1 : -1;
+    if (depth === 0) return marker.lastIndex;
+  }
+  return text.length;
+}
+
+function rustOpaqueEnd(text: string, token: RegExpExecArray): number {
+  const start = token.index;
+  switch (token[0]) {
+    case '/*':
+      return rustBlockCommentEnd(text, start);
+    case '//': {
+      const end = text.indexOf('\n', start + 2);
+      return end < 0 ? text.length : end;
+    }
+    case "'":
+      RUST_CHAR_OR_QUOTE.lastIndex = start;
+      return start + (RUST_CHAR_OR_QUOTE.exec(text)?.[0].length ?? 1);
+    case '"':
+      for (let i = start + 1; i < text.length; i++) {
+        if (text[i] === '"') return i + 1;
+        if (text[i] === '\\') i++;
+      }
+      return text.length;
+    default: {
+      // Raw strings close with the opening number of hashes, even after a backslash.
+      const close = '"' + token[1];
+      const end = text.indexOf(close, start + token[0].length);
+      return end < 0 ? text.length : end + close.length;
+    }
+  }
+}
+
+/** A quote inside a comment or a comment marker in a raw string belongs
+ * to that token. Skip complete tokens without changing source offsets. */
+function* rustTypeOffsets(text: string, start: number): Generator<number> {
+  const marker = /\/[*/]|r(#{0,255})"|["']/g;
+  marker.lastIndex = start;
+  let cursor = start;
+  for (let token = marker.exec(text); token; token = marker.exec(text)) {
+    while (cursor < token.index) yield cursor++;
+    cursor = rustOpaqueEnd(text, token);
+    marker.lastIndex = cursor;
+  }
+  while (cursor < text.length) yield cursor++;
+}
 
 export function rustSyntaxOffsets(text: string, start = 0): Generator<number> {
-  const source = text.includes("'")
-    ? text.replace(RUST_CHAR_OR_QUOTE, (token) => (token === "'" ? ' ' : token))
-    : text;
-  return syntaxOffsets(source, start);
+  return /['"/]/.test(text) ? rustTypeOffsets(text, start) : syntaxOffsets(text, start);
 }
 
 /** A nested array or a character constant can contain its own semicolon. */

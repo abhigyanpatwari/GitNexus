@@ -22,6 +22,7 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { rustIndexOperand } from './index-operand.js';
+import { rustStringValue } from './string-literal.js';
 import { collectOverflowLints, type OverflowRule } from './literal-lints.js';
 import {
   argumentPattern,
@@ -923,21 +924,51 @@ function rustScopeCapture(tag: string, node: SyntaxNode): Capture {
   return nodeToCapture(tag, node);
 }
 
-/** Hide nested comments and lifetime declarations from the shared list reader.
- * The tail of a raw lifetime like 'r#type would otherwise look like a type name. */
+/** Only a direct str literal has a known byte length here. Preserve the
+ * usize suffix so a different const parameter type cannot claim this value. */
+function constStringLength(call: SyntaxNode): string | undefined {
+  const method = call.childForFieldName('function');
+  if (method?.type !== 'field_expression' || method.childForFieldName('field')?.text !== 'len')
+    return;
+  if (call.hasError || call.childForFieldName('arguments')?.namedChildCount !== 0) return;
+  const literal = method.childForFieldName('value');
+  if (!literal) return;
+  const value = rustStringValue(literal);
+  if (value !== undefined) return Buffer.byteLength(value) + 'usize';
+}
+
+function rustTypeListReplacement(part: SyntaxNode, owner: SyntaxNode): string | undefined {
+  switch (part.type) {
+    case 'call_expression':
+      return constStringLength(part);
+    case 'raw_string_literal': {
+      // Protect embedded quotes from the shared reader even when the
+      // surrounding const expression cannot be reduced to a literal.
+      const value = rustStringValue(part);
+      return value === undefined ? undefined : JSON.stringify(value);
+    }
+    case 'block_comment':
+      return part.text.includes('/*', 2) ? ' ' : undefined;
+    case 'lifetime_parameter':
+      return part.parent?.id === owner.id ? ' ' : undefined;
+  }
+}
+
+/** Keep Rust-specific tokens out of the shared list reader. The tail of a
+ * raw lifetime like 'r#type would otherwise look like a type name. */
 function rustTypeListCapture(tag: string, node: SyntaxNode): Capture {
   const capture = nodeToCapture(tag, node);
   const parameters = node.type === 'type_parameters' && capture.text.includes("'");
-  if (!parameters && !capture.text.includes('/*')) return capture;
+  if (!parameters && !capture.text.includes('/*') && !capture.text.includes('"')) return capture;
   let start = 0;
   let text = '';
-  for (const part of node.descendantsOfType(['block_comment', 'lifetime_parameter'])) {
+  const tokens = ['block_comment', 'lifetime_parameter', 'call_expression', 'raw_string_literal'];
+  for (const part of node.descendantsOfType(tokens)) {
     const offset = part.startIndex - node.startIndex;
     if (offset < start) continue;
-    if (part.type === 'block_comment') {
-      if (!part.text.includes('/*', 2)) continue;
-    } else if (part.parent?.id !== node.id) continue;
-    text += capture.text.slice(start, offset) + ' ';
+    const replacement = rustTypeListReplacement(part, node);
+    if (replacement === undefined) continue;
+    text += capture.text.slice(start, offset) + replacement;
     start = part.endIndex - node.startIndex;
   }
   return start === 0 ? capture : { ...capture, text: text + capture.text.slice(start) };

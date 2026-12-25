@@ -1401,6 +1401,30 @@ function namespaceCallableTargets(
     .filter((target): target is Target => target !== undefined);
 }
 
+/** A namespace can have several declaration blocks in the same file.
+ * Keep all of them until a later component identifies the owning block. */
+function matchingNamespaces(
+  scopes: ScopeResolutionIndexes,
+  filePath: string,
+  owners: readonly ScopeId[],
+  name: string,
+  lexical: boolean,
+  position: CallableFlowOperand['atRange'] | undefined,
+): ScopeId[] {
+  const next = new Set<ScopeId>();
+  for (const owner of owners) {
+    const claim = lookupNameClaim(owner, name, scopes, { purpose: 'type', position });
+    if (!lexical && claim.scope?.id !== owner) continue;
+    if (claim.status !== 'resolved') return [];
+    for (const { def } of claim.bindings) {
+      if (def.type !== 'Namespace' || def.filePath !== filePath || !def.declarationRange) return [];
+      next.add(makeScopeId({ filePath, range: def.declarationRange, kind: 'Namespace' }));
+      if (next.size > MAX_CALLABLE_VALUE_TARGETS) return [];
+    }
+  }
+  return [...next];
+}
+
 /** Match a qualified value to the exact declaring scope. Only the first
  * component can be looked up lexically. A leading separator starts at the
  * file root. A missing or ambiguous scope never selects a local binding. */
@@ -1412,25 +1436,23 @@ function qualifiedBindingScope(
 ): ScopeId | undefined {
   const parts = qualified.split('.').map((part) => part.trim());
   if (parts.pop() !== operand.name || !parts.length) return;
-  let owner = operand.inScope;
+  let owners = [operand.inScope];
   for (const [index, name] of parts.entries()) {
     if (index === 0 && !name) {
       const root = scopes.moduleScopes.get(filePath);
       if (!root) return;
-      owner = root;
+      owners = [root];
       continue;
     }
-    const claim = lookupNameClaim(owner, name, scopes, {
-      purpose: 'type',
-      position: operand.atRange,
-    });
-    if (index > 0 && claim.scope?.id !== owner) return;
-    if (claim.status !== 'resolved' || claim.bindings.length !== 1) return;
-    const { def } = claim.bindings[0];
-    if (def.type !== 'Namespace' || def.filePath !== filePath || !def.declarationRange) return;
-    owner = makeScopeId({ filePath, range: def.declarationRange, kind: 'Namespace' });
+    owners = matchingNamespaces(scopes, filePath, owners, name, index === 0, operand.atRange);
+    if (!owners.length) return;
   }
-  return owner;
+  if (owners.length === 1) return owners[0];
+  const matches = owners.filter(
+    (owner) =>
+      lookupNameClaim(owner, operand.name, scopes, { purpose: 'value' }).scope?.id === owner,
+  );
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function bindingLookupPosition(

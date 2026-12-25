@@ -11,7 +11,7 @@ import {
   type RustModuleDeclaration,
 } from './cargo-module-files.js';
 
-const BUILD_DIRECTORY = /^((?:.*\/)?src\/build)(?:\.rs|\/mod\.rs)?$/s;
+const BUILD_DIRECTORY = /^(.*\/build)(?:\.rs|\/mod\.rs)?$/s;
 
 function relativeSpec(spec: string): boolean {
   return (
@@ -19,40 +19,54 @@ function relativeSpec(spec: string): boolean {
   );
 }
 
-function resolvedFrom(file: string, spec: string): string | undefined {
-  if (!relativeSpec(spec)) return undefined;
-  return path.posix.join(path.posix.dirname(file), spec);
+function sourceRoot(directory: string): string | undefined {
+  const at = directory.lastIndexOf('/src/');
+  if (at >= 0) return directory.slice(0, at + 4);
+  if (directory.startsWith('src/')) return 'src';
 }
 
-/** The same file can have two child directories across crate roots. An
- * explicit path uses the declaring file's directory, a plain mod its stem. */
+function nextOwner(
+  group: readonly string[],
+  base: string,
+  directory: string,
+  exists: (file: string) => boolean,
+): { owner: boolean; child: [string, string] } | undefined {
+  const last = group.at(-1);
+  if (!last) return;
+  const owner = last === directory + '.rs' || last === directory + '/mod.rs';
+  const parent = path.posix.dirname(last);
+  if (!owner && !(parent.startsWith(base + '/') && directory.startsWith(parent + '/'))) return;
+  const child = selectedChild(group, exists);
+  if (child) return { owner, child };
+}
+
+/** Follow declarations from a crate root only along the requested directory's
+ * ancestors. An inline module can skip levels. An ambiguous parent stops the
+ * walk, while an explicit #[path] can still select either spelling. */
 function* buildOwners(
   directory: string,
   declarations: (file: string) => readonly RustModuleDeclaration[],
   exists: (file: string) => boolean,
 ): Generator<[string, string]> {
-  const parent = path.posix.dirname(directory);
-  const fileOwner = directory + '.rs';
-  const dirOwner = directory + '/mod.rs';
-  let implicit = false;
-  for (const root of ['lib.rs', 'main.rs']) {
-    const file = path.posix.join(parent, root);
-    for (const item of declarations(file).filter((decl) => !decl.owner && !decl.inline)) {
-      if (item.path === undefined) {
-        implicit ||= item.name === 'build';
-        continue;
-      }
-      const selected = resolvedFrom(file, item.path);
-      if (selected === dirOwner || selected === fileOwner)
-        yield [selected, path.posix.dirname(selected)];
+  const root = sourceRoot(directory);
+  if (!root) return;
+  const pending: [string, string][] = [
+    [root + '/lib.rs', root],
+    [root + '/main.rs', root],
+  ];
+  const visited = new Set<string>();
+  for (let next = pending.pop(); next; next = pending.pop()) {
+    const [file, base] = next;
+    const key = file + '\0' + base;
+    if (visited.has(key)) continue;
+    visited.add(key);
+    for (const group of childGroups(file, base, declarations(file))) {
+      const selected = nextOwner(group, base, directory, exists);
+      if (!selected) continue;
+      if (selected.owner) yield selected.child;
+      else pending.push(selected.child);
     }
   }
-  // E0761 applies only to implicit lookup. An explicit path can still
-  // select either file when both conventional spellings exist.
-  if (!implicit) return;
-  const hasFile = exists(fileOwner);
-  const hasDirectory = exists(dirOwner);
-  if (hasFile !== hasDirectory) yield [hasFile ? fileOwner : dirOwner, directory];
 }
 
 // Unknown cfg_attr paths can multiply with every nested inline module.
@@ -130,12 +144,13 @@ function collectCandidates(
   return candidates;
 }
 
-/** A package-root build.rs is a separate build-script crate. Only the
- * conventional src/build module can lift the build directory ignore here. */
+/** A package-root build.rs is a separate build-script crate. Only a
+ * declared module below a source root can lift the directory ignore. */
 export const rustBuildModuleDirectory: DeclaredSourceDirectory = {
   directoryName: 'build',
   directoryFor(relative) {
-    return BUILD_DIRECTORY.exec(relative)?.[1];
+    const directory = BUILD_DIRECTORY.exec(relative)?.[1];
+    return directory && sourceRoot(directory) ? directory : undefined;
   },
   fileCandidates({ directory, readSource, exists }) {
     let parser: Parser | undefined;

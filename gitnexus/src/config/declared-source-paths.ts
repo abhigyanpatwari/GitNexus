@@ -133,6 +133,7 @@ function declaredPaths(
   directory: string,
   alternatives: readonly (readonly string[])[],
   defaultIgnores: (relativePath: string) => boolean,
+  ignoredAncestor: (relativePath: string) => boolean,
 ): DeclaredPaths {
   const files = new Map<string, readonly string[]>();
   const competitors = new Set<string>();
@@ -142,9 +143,12 @@ function declaredPaths(
       .filter((member) => !defaultIgnores(defaultCandidatePath(directory, member)))
       .map((member) => path.posix.join(directory, member))
       .filter((file) => file.startsWith(directory + '/'));
+    // A hidden alternative can still make a visible declaration ambiguous.
+    // Keep its presence observable without admitting its source.
+    if (candidates.every(ignoredAncestor)) continue;
     for (const file of candidates) {
       if (candidates.length > 1) competitors.add(file);
-      if (files.get(file)?.length !== 1) files.set(file, candidates);
+      if (!ignoredAncestor(file) && files.get(file)?.length !== 1) files.set(file, candidates);
       for (
         let dir = path.posix.dirname(file);
         dir.length >= directory.length;
@@ -229,6 +233,21 @@ function gatherDeclarations(
 ): SourceEvidence {
   const watched = new Set<string>();
   let admittedOwner: string | undefined;
+  // A path-based ignore can depend on a marker in the original directory.
+  // Check each ancestor once per snapshot, exempting only the provider's directory.
+  const ignoredDirectories = new Map<string, boolean>();
+  const ignoredAncestor = (relative: string) => {
+    for (let dir = path.posix.dirname(relative); dir !== '.'; dir = path.posix.dirname(dir)) {
+      if (dir === directory) continue;
+      let ignored = ignoredDirectories.get(dir);
+      if (ignored === undefined) {
+        ignored = ownerIgnored(dir, true);
+        ignoredDirectories.set(dir, ignored);
+      }
+      if (ignored) return true;
+    }
+    return false;
+  };
   const readSource = (relative: string) => {
     if (!isRepoRelative(relative)) return undefined;
     observe(relative);
@@ -237,7 +256,7 @@ function gatherDeclarations(
     const defaultPath = inDirectory
       ? defaultCandidatePath(directory, relative.slice(directory.length + 1))
       : relative;
-    if (ownerIgnored(relative, false, defaultPath)) return undefined;
+    if (ownerIgnored(relative, false, defaultPath) || ignoredAncestor(relative)) return undefined;
     if (owner && inDirectory) watched.add(relative);
     try {
       const source = declarationSource(repoRoot, relative, owner, ownerIgnored, observe);
@@ -273,7 +292,7 @@ function gatherDeclarations(
     // An unavailable parser or incomplete source does not establish membership.
     admittedOwner = undefined;
   }
-  const paths = declaredPaths(directory, alternatives, defaultIgnores);
+  const paths = declaredPaths(directory, alternatives, defaultIgnores, ignoredAncestor);
   // The owner lives under the ignored directory, so ordinary scanning never
   // reaches it. User ignore rules already blocked the read above.
   if (admittedOwner !== undefined) {

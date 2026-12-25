@@ -624,24 +624,28 @@ export function rustFilesShareCargoTarget(
   return [...callers].some((root) => candidates.has(root));
 }
 
-/** The scanner may omit src/build/mod.rs when its sibling src/build.rs
- * exists. Observe the manifest walk's directory entries so we can detect
- * E0761 without an extra probe or reading the hidden source. */
+/** The scanner may omit build/mod.rs when its sibling build.rs exists.
+ * Observe the manifest walk's directory entries throughout the source tree
+ * so we can detect E0761 without an extra probe or reading the hidden source. */
 function observeBuildOwners(root: string, conflicts: string[]): FSOption {
   const pending = new Set<string>();
+  const src = path.sep + 'src';
+  const offset = root.endsWith(path.sep) ? root.length - 1 : root.length;
   return {
     readdir(directory, options, done) {
-      const src = directory !== root && directory.endsWith(path.sep + 'src');
-      if (!src && !pending.has(directory)) return readdir(directory, options, done);
+      const relative = directory.slice(offset);
+      if (!relative.endsWith(src) && !relative.includes(src + path.sep))
+        return readdir(directory, options, done);
       readdir(directory, options, (error, entries) => {
-        const name = src ? 'build.rs' : 'mod.rs';
-        if (!error && entries.some((e) => e.name === name && (e.isFile() || e.isSymbolicLink()))) {
-          if (src) {
-            if (pending.size < MAX_FILES) pending.add(path.join(directory, 'build'));
-          } else {
+        if (!error) {
+          const present = (name: string) =>
+            entries.some((e) => e.name === name && (e.isFile() || e.isSymbolicLink()));
+          if (pending.has(directory) && present('mod.rs')) {
             const stem = path.relative(root, directory).split(path.sep).join('/');
             conflicts.push(stem + '.rs', stem + '/mod.rs');
           }
+          if (pending.size < MAX_FILES && present('build.rs'))
+            pending.add(path.join(directory, 'build'));
         }
         done(error, entries);
       });

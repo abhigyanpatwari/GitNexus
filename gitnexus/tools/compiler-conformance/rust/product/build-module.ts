@@ -75,6 +75,70 @@ async function assertAmbiguousModule(create: (dir: string) => void) {
   }
 }
 
+it('rejects conflicting build owners under a nested module when rustc reports E0761', () => {
+  return assertAmbiguousModule((dir) => {
+    mkdirSync(join(dir, 'src/foo/build'), { recursive: true });
+    copyFileSync(join(fixtures, 'rust-dir-build/Cargo.toml'), join(dir, 'Cargo.toml'));
+    writeFileSync(join(dir, 'src/lib.rs'), 'pub mod foo;');
+    writeFileSync(join(dir, 'src/foo.rs'), 'mod build;\npub fn probe() { build::entry(); }');
+    for (const file of ['build.rs', 'build/mod.rs']) {
+      writeFileSync(join(dir, 'src/foo', file), 'pub fn entry() {}');
+    }
+  });
+});
+
+it('selects a path under an inline module even when implicit lookup is ambiguous', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gn-rust-inline-build-'));
+  try {
+    mkdirSync(join(dir, 'src/foo/build'), { recursive: true });
+    const lib = join(dir, 'src/lib.rs');
+    const module = 'mod build;\npub fn probe() { build::entry(); }';
+    writeFileSync(join(dir, 'src/foo/build.rs'), 'pub fn entry() {}');
+    writeFileSync(join(dir, 'src/foo/build/mod.rs'), 'pub fn entry() {}');
+    writeFileSync(lib, 'pub mod foo {\n' + module + '\n}');
+    assertRustError(dir, 'E0761');
+    const ambiguous = await runPipelineFromRepo(dir, () => {});
+    assert.deepEqual(getRelationships(ambiguous, 'CALLS'), []);
+    writeFileSync(lib, 'pub mod foo {\n#[path = "build/mod.rs"]\n' + module + '\n}');
+    assertRustCompiles(dir);
+    const result = await runPipelineFromRepo(dir, () => {});
+    const calls = getRelationships(result, 'CALLS').filter(({ source }) => source === 'probe');
+    assert.deepEqual(
+      calls.map(({ targetFilePath }) => targetFilePath),
+      ['src/foo/build/mod.rs'],
+    );
+    assert.deepEqual(findDanglingEdges(result), []);
+  } finally {
+    cleanupTempDirSync(dir);
+  }
+});
+
+it('keeps a value and a path-selected module under one bare import alias', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gn-rust-module-value-'));
+  try {
+    mkdirSync(join(dir, 'src'));
+    writeFileSync(join(dir, 'src/other.rs'), 'pub fn child() -> u32 { 2 }');
+    writeFileSync(
+      join(dir, 'src/lib.rs'),
+      [
+        '#[path="other.rs"] pub mod foo;',
+        'fn foo() -> u32 { 1 }',
+        'pub fn probe() -> u32 { use foo as alias; alias() + alias::child() }',
+      ].join('\n'),
+    );
+    assertRustCompiles(dir);
+    const result = await runPipelineFromRepo(dir, () => {});
+    const edges = getRelationships(result, 'CALLS').filter((edge) => edge.source === 'probe');
+    assert.deepEqual(
+      edges.map(({ target, targetFilePath }) => targetFilePath + ':' + target).sort(),
+      ['src/lib.rs:foo', 'src/other.rs:child'],
+    );
+    assert.deepEqual(findDanglingEdges(result), []);
+  } finally {
+    cleanupTempDirSync(dir);
+  }
+});
+
 it('rejects both implicit build owners when rustc reports E0761', () => {
   return assertAmbiguousModule((dir) => {
     cpSync(join(fixtures, 'rust-dir-build'), dir, { recursive: true });
@@ -405,6 +469,48 @@ const defaulted =
   'pub struct Choice<T,U=u8>(T,U); impl<T> Choice<T> { pub fn make() -> u32 { 8 } }';
 const nested = 'pub struct Slot<T>(T); impl<T> Slot<Vec<T>> { pub fn make() -> u32 { 1 } }';
 const byte = 'pub struct Byte<const N:u8>; impl Byte<0> { pub fn make() -> u32 { 0 } }';
+
+it('matches array specializations by the UTF-8 byte length of Rust string literals', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gn-rust-array-literals-'));
+  try {
+    mkdirSync(join(dir, 'src/build'), { recursive: true });
+    writeFileSync(
+      join(dir, 'src/build/mod.rs'),
+      [
+        'pub struct C<const N: usize>;',
+        'pub struct Slot<T>(T);',
+        'impl Slot<[C<{r#"x" }; ignored"#.len()}>; 2]> { pub fn raw() {} }',
+        'impl Slot<[C<11>; 2]> { pub fn utf8() {} }',
+        'impl Slot<[u8 /* outer /* inner */ ; ignored */; 2]> { pub fn nested() {} }',
+      ].join('\n'),
+    );
+    const lib = join(dir, 'src/lib.rs');
+    const header = 'mod build;\nuse build::{C, Slot};\n';
+    writeFileSync(
+      lib,
+      header +
+        [
+          'pub fn probe() {',
+          '    Slot::<[C<13>; 2]>::raw();',
+          '    Slot::<[C<{r##"é)"; // }}"##.len()}>; 2]>::utf8();',
+          '    Slot::<[u8; 2]>::nested();',
+          '}',
+        ].join('\n'),
+    );
+    assertRustCompiles(dir);
+    const result = await runPipelineFromRepo(dir, () => {});
+    const calls = getRelationships(result, 'CALLS').filter(({ source }) => source === 'probe');
+    assert.deepEqual(calls.map(({ target }) => target).sort(), ['nested', 'raw', 'utf8']);
+    assert.deepEqual(findDanglingEdges(result), []);
+
+    writeFileSync(lib, header + 'pub fn probe() { Slot::<[C<12>; 2]>::raw(); }');
+    assertRustError(dir, 'E0599');
+    const rejected = await runPipelineFromRepo(dir, () => {});
+    assert.deepEqual(getRelationships(rejected, 'CALLS'), []);
+  } finally {
+    cleanupTempDirSync(dir);
+  }
+});
 
 it('matches aliases, raw pointers and callbacks in directory module receivers', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'gn-rust-pointer-receivers-'));

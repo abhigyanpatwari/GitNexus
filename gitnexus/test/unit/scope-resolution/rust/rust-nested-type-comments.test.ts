@@ -13,7 +13,11 @@ describe('Rust array delimiters', () => {
     "C<'𐌀'>",
     "C< // '\n';' >",
     "C< // '\r\n';' >",
-  ])('finds the length after %s even when a character contains a semicolon', (element) => {
+    'u8 /* outer /* inner */ ; ignored */',
+    'C<{r#"x" }; ignored"#.len()}>',
+    'C<{br##"/* "# }; ignored */"##.len()}>',
+    'C<{r"end\\\\".len()}>',
+  ])('finds the length after %s despite delimiters in comments and literals', (element) => {
     expect(arrayLengthSeparator(element + "; { ';' as usize }")).toBe(element.length);
   });
 });

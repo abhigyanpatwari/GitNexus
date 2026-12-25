@@ -169,6 +169,51 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     },
   );
 
+  it('tracks a nested build module only through a declared parent', async () => {
+    const owner = 'src/foo/build/mod.rs';
+    const sibling = 'src/foo/build.rs';
+    const read = 'src/foo/build/read.rs';
+    await fs.mkdir(path.join(repo, 'src/foo/build'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'src/foo.rs'), 'pub mod build;');
+    await fs.writeFile(path.join(repo, owner), 'pub mod read;');
+    await fs.writeFile(path.join(repo, read), 'pub fn entry() {}');
+    const scan = async () => (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+    expect(await scan()).not.toContain(owner);
+    await fs.writeFile(path.join(repo, 'src/main.rs'), 'mod foo; fn main() {}');
+    const ignored = await createWatchIgnorePredicate(repo);
+    expect(ignored(read)).toBe(false);
+    expect(await scan()).toContain(read);
+    await fs.writeFile(path.join(repo, sibling), 'pub fn entry() {}');
+    expect(ignored.declarationCoverageChanged(sibling)).toBe(true);
+    expect(ignored(read)).toBe(true);
+    expect(ignored.watchesDeclarationPresence(owner, false)).toBe(true);
+    expect(await scan()).not.toContain(owner);
+    await fs.unlink(path.join(repo, sibling));
+    expect(ignored.declarationCoverageChanged(sibling)).toBe(true);
+    expect(ignored(read)).toBe(false);
+    expect(await scan()).toContain(read);
+  });
+
+  it('ignores declarations under a virtual environment within an admitted directory', async () => {
+    const bridge = 'src/build/env/bridge.rs';
+    const marker = path.join(repo, 'src/build/env/pyvenv.cfg');
+    await fs.mkdir(path.dirname(marker));
+    await fs.writeFile(
+      path.join(repo, 'src/build.rs'),
+      '#[path="build/env/bridge.rs"] mod bridge;',
+    );
+    await fs.writeFile(path.join(repo, bridge), '#[path="../proof.rs"] mod proof;');
+    for (const hidden of [false, true]) {
+      if (hidden) await fs.writeFile(marker, 'home = python\n');
+      const files = new Set((await walkRepositoryPaths(repo)).map((file) => file.path));
+      const ignored = await createWatchIgnorePredicate(repo);
+      for (const file of [bridge, child]) {
+        expect(files.has(file), file).toBe(!hidden);
+        expect(ignored(file), file).toBe(hidden);
+      }
+    }
+  });
+
   it('tracks a source outside the build directory that declares a child back inside it', async () => {
     const bridge = 'src/elsewhere.rs';
     const leaf = 'src/build/leaf.rs';

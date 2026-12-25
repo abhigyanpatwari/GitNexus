@@ -1695,11 +1695,17 @@ function declaredRelativeTarget(
     });
     if (locations?.every((at) => at.module === '')) {
       if (hasModuleConflict(locations)) return { target: null };
-      return {
-        target: uniqueTargets(
-          locations.map((at) => at.file).filter((file) => allFilePaths.has(file)),
-        ),
-      };
+      const files = locations.map((at) => at.file).filter((file) => allFilePaths.has(file));
+      // The same use can import both the module and a local function in the value namespace.
+      if (
+        hasValueHomonym(
+          workspace,
+          { file: fromFile, module: owner },
+          canonicalRustIdent(segments[0]),
+        )
+      )
+        files.push(fromFile);
+      return { target: uniqueTargets(files) };
     }
   }
   const inline = owner.split('::').filter(Boolean);

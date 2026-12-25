@@ -16,6 +16,27 @@ import {
 const { runSource, runSources } = createCallableFixtures(runPipelineFromRepo);
 
 describe('callable value flow', () => {
+  it('uses a qualified pointer from another block of a reopened namespace', async () => {
+    const result = await runSource(
+      'cpp',
+      `
+namespace ns { int target() { return 0; } }
+namespace ns { auto fp = ns::target; }
+namespace ns { int other() { return 1; } }
+int run() {
+  auto fp = ns::other;
+  (void)fp;
+  return ns::fp();
+}
+`,
+    );
+    expect(
+      getRelationships(result, 'CALLS')
+        .filter((edge) => edge.source === 'run')
+        .map((edge) => edge.target),
+    ).toEqual(['target']);
+  });
+
   it('distinguishes a namespace function pointer from a same-named local', async () => {
     const result = await runSource(
       'cpp',
