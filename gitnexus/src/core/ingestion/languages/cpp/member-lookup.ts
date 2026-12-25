@@ -252,7 +252,11 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
 
   while (stack.length > 0) {
     const node = stack.pop()!;
-    if (node.type === 'class_specifier' || node.type === 'struct_specifier') {
+    if (
+      node.type === 'class_specifier' ||
+      node.type === 'struct_specifier' ||
+      node.type === 'union_specifier'
+    ) {
       const childName = classNameOf(node);
       const childQualifiedName = classQualifiedNameOf(node);
       if (childName !== '') {

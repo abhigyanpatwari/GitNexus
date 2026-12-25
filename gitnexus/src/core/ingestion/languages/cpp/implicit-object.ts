@@ -115,9 +115,12 @@ export function cppCallObject(
   site: ReferenceSite,
   scopes?: ScopeResolutionIndexes,
 ): CppImplicitObject | undefined {
+  const subscript = subscriptObjects.get(site.atRange);
+  const alias = scopes && aliasObjects.get(scopes)?.get(site.atRange);
+  if (subscript && alias) return { ...subscript, cv: combineCppCv(subscript.cv, alias.cv) };
   return (
-    subscriptObjects.get(site.atRange) ??
-    (scopes && aliasObjects.get(scopes)?.get(site.atRange)) ??
+    subscript ??
+    alias ??
     (file === undefined
       ? undefined
       : factsByFile.get(file)?.receivers[sourceRangeKey(site.atRange)])

@@ -10,6 +10,7 @@ import type {
   TypeRef,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { bindsTypeParameter, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { parameterDelimiters, withoutTypeComments } from '../../utils/type-parameters.js';
 import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
@@ -590,7 +591,7 @@ function declaredAliasTarget(def: SymbolDefinition, index: AliasIndex): Lookup |
     declaring: def.nodeId,
   };
   const target = lookupType(spelling, scope, use);
-  if (target !== undefined || spelling.includes('::') || !/^(?:struct|class)\s/.test(type))
+  if (target !== undefined || spelling.includes('::') || !/^(?:struct|class|union)\s/.test(type))
     return target;
   // An unqualified elaborated type can itself declare a class. Look for
   // the later definition only after exhausting visible enclosing types.
@@ -636,6 +637,11 @@ function aliasBaseName(spelling: string, angle: number): string {
   return normalizeSeparators(withoutTypeComments(spelling.slice(0, angle)).trimEnd());
 }
 
+function aliasLeafName(spelling: string, angle = spelling.indexOf('<')): string {
+  const base = aliasBaseName(spelling, angle);
+  return base.slice(Math.max(base.lastIndexOf(':'), base.lastIndexOf('.')) + 1);
+}
+
 function matchesAliasArguments(
   spelling: string,
   angle: number,
@@ -662,8 +668,8 @@ function resolveAlias(
   scopeId: ScopeId,
   position: Position | undefined,
   index: AliasIndex,
-  site?: ReferenceSite,
-): Lookup {
+  site?: { readonly inScope: ScopeId; readonly atRange?: Position },
+) {
   const angle = spelling.indexOf('<');
   const base = aliasBaseName(spelling, angle);
   if (!TYPE_NAME.test(base)) return;
@@ -675,7 +681,7 @@ function resolveAlias(
   if (!def || 'tag' in def) return null;
   if (!isAlias(def)) return;
   if (!matchesAliasArguments(spelling, angle, index.templateArities.get(def.nodeId))) return null;
-  const call = site
+  const call = site?.atRange
     ? {
         file: index.scopes.scopeTree.getScope(site.inScope)?.filePath ?? use.file,
         point: site.atRange,
@@ -686,15 +692,7 @@ function resolveAlias(
   if (!target) return null;
   const sameClass = def.ownerId && def.ownerId === target.ownerId;
   if (!sameClass && !visible(target.filePath, target.declarationRange, call)) return null;
-  const cv = index.qualifiers.get(def.nodeId);
-  if (cv && site) {
-    const object = cppCallObject(call.file, site);
-    recordCppAliasObject(index.scopes, site.atRange, {
-      ...object,
-      cv: combineCppCv(cv, object?.cv ?? 'none'),
-    });
-  }
-  return target;
+  return { target, cv: index.qualifiers.get(def.nodeId), file: call.file };
 }
 
 /** BaseAlias::f() inside a non-static member uses *this, an lvalue
@@ -758,13 +756,37 @@ function cppQualifiedAliasOwner(
   index: AliasIndex,
 ): Lookup {
   if (site.kind !== 'call' || site.callForm !== 'free') return;
-  const open = receiverName.indexOf('<');
-  if (!index.names.has(aliasBaseName(receiverName, open))) return;
+  if (!index.names.has(aliasLeafName(receiverName))) return;
   const raw = site.rawQualifiedName && normalizeSeparators(site.rawQualifiedName);
   const spelling = raw?.endsWith('::' + site.name)
     ? raw.slice(0, raw.lastIndexOf('::'))
     : receiverName;
-  return resolveAlias(spelling, site.inScope, site.atRange, index);
+  const resolved = resolveAlias(spelling, site.inScope, site.atRange, index);
+  return resolved && resolved.target;
+}
+
+/** Look up a fixed result at the class declaration, or a substituted
+ * argument at its binding. A forward declaration need only be complete
+ * at the eventual call. */
+export function cppSubscriptAlias(
+  result: string,
+  container: string,
+  fixedScope: ScopeId | undefined,
+  ctx: NonNullable<Extract<ElementAccessRoute, { kind: 'index' }>['declarationContext']>,
+) {
+  const index = byPass.get(ctx.indexes);
+  if (!index?.names.has(aliasLeafName(result))) return;
+  if (fixedScope) return resolveAlias(result, fixedScope, undefined, index, ctx.useSite);
+  if (container.includes('<'))
+    return resolveAlias(result, ctx.scope, ctx.position, index, ctx.useSite);
+
+  const scope = ctx.indexes.scopeTree.getScope(ctx.scope);
+  if (!scope) return null;
+  const use = { file: scope.filePath, point: ctx.position ?? scope.range, index };
+  const owner = lookupType(container, scope, use);
+  if (!owner || 'tag' in owner || !isClassLike(owner.type)) return null;
+  const id = cppClassScopeId(ctx.indexes, owner.nodeId);
+  return id ? resolveAlias(result, id, owner.nameRange, index, ctx.useSite) : null;
 }
 
 /** The normalized name strips cv/ref and pointer declarators. Keep the
@@ -778,15 +800,22 @@ export function cppAliasReceiverOwner(
   if (!index) return;
   const raw = receiver.rawName;
   const open = raw.indexOf('<');
-  const base = aliasBaseName(raw, open);
-  const name = base.slice(Math.max(base.lastIndexOf(':'), base.lastIndexOf('.')) + 1);
+  const name = aliasLeafName(raw, open);
   if (!index.names.has(name) || (open < 0 && receiver.declaredSpelling?.includes('<'))) return;
   const absolute = /^(?:(?:const|volatile)\s+)*::/.test(receiver.declaredSpelling ?? '');
-  return resolveAlias(
+  const resolved = resolveAlias(
     absolute && !raw.startsWith('::') ? '::' + raw : raw,
     receiver.declaredAtScope,
     receiver.lookupPosition ?? receiver.bindingRange,
     index,
     site,
   );
+  if (resolved?.cv && site) {
+    const object = cppCallObject(resolved.file, site);
+    recordCppAliasObject(scopes, site.atRange, {
+      ...object,
+      cv: combineCppCv(resolved.cv, object?.cv ?? 'none'),
+    });
+  }
+  return resolved && resolved.target;
 }

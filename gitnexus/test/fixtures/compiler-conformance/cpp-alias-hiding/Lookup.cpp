@@ -18,6 +18,7 @@ namespace versioned {
 inline namespace v1 { namespace detail { using Pick = Second; } }
 }
 namespace same {
+// The alias is introduced after its defining type-id, so the right side names ::Pick.
 using Pick = Pick;
 typedef Pick Also;
 }

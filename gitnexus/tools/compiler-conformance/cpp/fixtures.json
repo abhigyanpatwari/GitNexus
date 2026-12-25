@@ -203,10 +203,16 @@
     "edges": 8
   },
   {
+    "project": "cpp-alias-subscript",
+    "families": ["read"],
+    "sites": 12,
+    "edges": 12
+  },
+  {
     "project": "cpp-alias-tags",
     "families": ["read", "id"],
-    "sites": 8,
-    "edges": 8
+    "sites": 16,
+    "edges": 16
   },
   {
     "project": "cpp-alias-includes",

@@ -13,6 +13,23 @@ struct Pending { static constexpr int id() { return 6; } };
 using Future = struct Late;
 struct Late { static constexpr int id() { return 7; } };
 
+typedef union Packet {
+    int data;
+    static constexpr int id() { return 9; }
+    constexpr int read() const { return data; }
+} Payload;
+using Message = Payload;
+typedef union Packet Repeated;
+typedef union PendingUnion Token;
+union PendingUnion { static constexpr int id() { return 10; } };
+union Request;
+using Command = Request;
+union Request { static constexpr int id() { return 11; } };
+
+namespace wire {
+typedef union Packet { static constexpr int id() { return 12; } } Payload;
+}
+
 namespace inner {
 typedef struct Value Visible;
 struct Value { static constexpr int id() { return 8; } };
@@ -26,6 +43,14 @@ constexpr int record() { return Record::id(); }
 constexpr int throughForward() { return Handle::id(); }
 constexpr int elaborated() { return Future::id(); }
 constexpr int lexical() { return inner::Visible::id(); }
+constexpr int unionAlias() { return Payload::id(); }
+constexpr int unionObject(Payload p) { return p.read(); }
+constexpr int unionChain() { return Message::id(); }
+constexpr int unionTag() { return Packet::id(); }
+constexpr int unionRepeated() { return Repeated::id(); }
+constexpr int unionIntroduced() { return Token::id(); }
+constexpr int unionForward() { return Command::id(); }
+constexpr int unionNested() { return wire::Payload::id(); }
 
 static_assert(same() == 1);
 static_assert(direct() == 1);
@@ -35,3 +60,11 @@ static_assert(record() == 5);
 static_assert(throughForward() == 6);
 static_assert(elaborated() == 7);
 static_assert(lexical() == 1);
+static_assert(unionAlias() == 9);
+static_assert(unionObject({42}) == 42);
+static_assert(unionChain() == 9);
+static_assert(unionTag() == 9);
+static_assert(unionRepeated() == 9);
+static_assert(unionIntroduced() == 10);
+static_assert(unionForward() == 11);
+static_assert(unionNested() == 12);

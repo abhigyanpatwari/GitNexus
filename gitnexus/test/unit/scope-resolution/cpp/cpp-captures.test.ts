@@ -344,17 +344,27 @@ describe('emitCppScopeCaptures — enum declarations', () => {
 // ── Declarations — typedef / alias ──────────────────────────────────────────
 
 describe('emitCppScopeCaptures — typedef/alias declarations', () => {
-  it('records the named tag once and keeps its body out of the alias target', () => {
-    const src = 'typedef struct Record { int field; } Handle;';
-    const declarations = allMatches(src, (tags) => tags.includes('@declaration.struct'));
+  it.each(['struct', 'class', 'union'])(
+    'captures the %s tag once and uses its name as the alias target',
+    (kind) => {
+      const src = `typedef ${kind} Record { int field; } Handle;`;
+      const declarations = allMatches(src, (tags) => tags.includes('@declaration.' + kind));
+      const aliases = allMatches(src, (tags) => tags.includes('@declaration.typedef'));
+      expect(declarations.map((m) => m['@declaration.name'].text)).toEqual(['Record']);
+      expect(aliases).toMatchObject([
+        {
+          '@declaration.name': { text: 'Handle' },
+          '@declaration.field-type': { text: 'Record' },
+        },
+      ]);
+    },
+  );
+
+  it('keeps an anonymous union body out of the typedef target', () => {
+    const src = 'typedef union { int field; } Handle;';
     const aliases = allMatches(src, (tags) => tags.includes('@declaration.typedef'));
-    expect(declarations.map((m) => m['@declaration.name'].text)).toEqual(['Record']);
-    expect(aliases).toMatchObject([
-      {
-        '@declaration.name': { text: 'Handle' },
-        '@declaration.field-type': { text: 'Record' },
-      },
-    ]);
+    expect(aliases.map((m) => m['@declaration.name'].text)).toEqual(['Handle']);
+    expect(aliases[0]['@declaration.field-type']).toBeUndefined();
   });
 
   it('captures typedef as @declaration.typedef', () => {
@@ -460,6 +470,16 @@ describe('emitCppScopeCaptures — references', () => {
     const m = findMatch(src, (t) => t.includes('@reference.call.qualified'));
     expect(m).toBeDefined();
     expect(m!['@reference.name'].text).toBe('bar');
+  });
+
+  it('keeps the receiver leaf and full path of a nested qualified call', () => {
+    const src = 'void f() { api::Alias::run(); }';
+    const call = findMatch(src, (tags) => tags.includes('@reference.call.qualified'));
+    expect(call).toMatchObject({
+      '@reference.qualified-name': { text: 'api::Alias::run' },
+      '@reference.receiver': { text: 'Alias' },
+      '@reference.name': { text: 'run' },
+    });
   });
 
   it('captures field read', () => {

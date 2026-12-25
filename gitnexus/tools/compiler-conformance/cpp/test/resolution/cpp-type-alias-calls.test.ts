@@ -138,6 +138,28 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const subscript = useFixture('cpp-alias-index-results', {
+    'main.cpp': `
+      struct Value { void run() &&; };
+      using Plain = Value;
+      using Frozen = const Value;
+      template<class T> struct Box { T operator[](int); };
+      void mutableResult(Box<Plain> box) { box[0].run(); }
+      void constResult(Box<Frozen> box) { box[0].run(); }
+
+      struct Readable { void run() const &&; };
+      using Device = volatile Readable;
+      void combined(Box<const Device> box) { box[0].run(); }
+
+      struct Scalar { void run() &&; };
+      namespace lib {
+        using Scalar = int;
+        struct Store { Scalar operator[](int); };
+      }
+      void unrelated(lib::Store store) { store[0].run(); }
+    `,
+  });
+
   const reversed = useFixture('cpp-alias-include-order', {
     'Alias.hpp': 'using Alias = Item;\n',
     'Item.hpp': 'struct Item { static void run(); };\n',
@@ -263,6 +285,10 @@ describe('C++ type-alias qualified calls', () => {
     ['throughAlias', instances, [api]],
     ['throughNamespace', instances, [api]],
     ['unqualifiedInstance', instances, []],
+    ['mutableResult', subscript, ['Method:main.cpp:Value.run#0~receiver:none-rvalue']],
+    ['constResult', subscript, []],
+    ['combined', subscript, []],
+    ['unrelated', subscript, []],
     ['earlyInstance', headers, []],
     ['included', headers, ['Method:impl.h:Impl.run#0']],
     ['beforeInclude', headers, []],

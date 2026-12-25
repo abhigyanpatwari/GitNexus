@@ -7,6 +7,7 @@ const CPP_SCOPE_QUERY = `
 (namespace_definition) @scope.namespace
 (class_specifier) @scope.class
 (struct_specifier) @scope.class
+(union_specifier name: (type_identifier)) @scope.class
 (function_definition) @scope.function
 (lambda_expression) @scope.function
 (compound_statement) @scope.block
@@ -27,7 +28,7 @@ const CPP_SCOPE_QUERY = `
 ;; Anonymous namespace (no name child) — captured as scope only, names
 ;; inside are marked file-local by captures.ts.
 
-;; ─── Declarations — class / struct (named) ───────────────────────────
+;; ─── Declarations — class / struct / union (named) ───────────────────
 (class_specifier
   name: (type_identifier) @declaration.name
   body: (field_declaration_list)) @declaration.class
@@ -41,6 +42,10 @@ const CPP_SCOPE_QUERY = `
 (struct_specifier
   name: (type_identifier) @declaration.name
   body: (field_declaration_list)) @declaration.struct
+
+(union_specifier
+  name: (type_identifier) @declaration.name
+  body: (field_declaration_list)) @declaration.union
 
 (struct_specifier
   name: (template_type
@@ -290,9 +295,10 @@ const CPP_SCOPE_QUERY = `
   type: [
     (struct_specifier name: (_) @declaration.field-type body: (_))
     (class_specifier name: (_) @declaration.field-type body: (_))
+    (union_specifier name: (_) @declaration.field-type body: (_))
     (_ !body) @declaration.field-type
     (class_specifier !name body: (_)) @declaration.field-type
-    (union_specifier body: (_)) @declaration.field-type
+    (union_specifier !name body: (_))
   ]
   declarator: (type_identifier) @declaration.name) @declaration.typedef
 
