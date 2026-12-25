@@ -101,6 +101,7 @@ const classBaseNameNode = (classNode: SyntaxNode): SyntaxNode | null => {
 
 const OVERRIDE_CANON: Record<string, string> = {
   gettable: 'getTable',
+  getconnectionname: 'getConnectionName',
   where: 'where',
   find: 'find',
   create: 'create',
@@ -340,6 +341,10 @@ class PerAppModelResolver {
     if (!rec) {
       this.nonDefaultConn.set(fqn, false);
       return false;
+    }
+    if (this.chainDeclaresOverride(fqn, 'getConnectionName')) {
+      this.nonDefaultConn.set(fqn, true);
+      return true;
     }
     let blocked = false;
     let depth = 0;

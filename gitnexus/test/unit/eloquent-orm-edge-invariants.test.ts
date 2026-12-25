@@ -236,4 +236,40 @@ class C { function x() { User::where('a',1); } }
     )!;
     expect(resolvePhpOrmQueries([models, caller!], ROOT)).toHaveLength(0);
   });
+
+  it('blocks model overriding getConnectionName and child inheriting ancestor getConnectionName', () => {
+    const models = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class DirectConn extends Model {
+  protected $table = 'direct_tbl';
+  public function getConnectionName() { return 'analytics'; }
+}
+class BaseConn extends Model {
+  public function getConnectionName() { return 'analytics'; }
+}
+class ChildConn extends BaseConn {
+  protected $connection = null;
+  protected $table = 'child_tbl';
+}
+`),
+      'app/Models/ConnModels.php',
+    )!;
+    const caller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\DirectConn;
+use App\\Models\\ChildConn;
+class C {
+  function x() {
+    DirectConn::where('a', 1);
+    ChildConn::where('a', 1);
+  }
+}
+`),
+      'app/Http/C.php',
+    )!;
+    expect(resolvePhpOrmQueries([models, caller!], ROOT)).toHaveLength(0);
+  });
 });
