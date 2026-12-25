@@ -110,7 +110,7 @@ Commits within a PR may use any style — only the **merged PR title** shows up 
 - [ ] Run `npx tsc --noEmit` in `gitnexus/` and `npx tsc -b --noEmit` in `gitnexus-web/`. Those commands use TypeScript 7. The web app tsconfig lists `lib` `DOM`/`DOM.Iterable` and `jsx: react-jsx` so React/JSX typecheck on 7. Vite/`vitest` keep `@vitejs/plugin-react` with the automatic JSX runtime. Build `gitnexus-shared/dist` first with a parent `lib/tsc.js` (a `gitnexus` install/`npm run build` does this).
 - [ ] At the repo root, run `npm ci` and `npm run lint`. ESLint uses `jiti` to load `eslint.config.mts` and the local TypeScript rules. The ESLint parser still needs the TypeScript 5.9 compiler API.
 - [ ] Run `npm run typecheck:eslint` to check the config, rules and tests with TypeScript 7. The script selects the `@typescript/native` alias explicitly because both compilers provide `tsc`.
-- [ ] Run `node --test eslint-rules/*.test.ts` on Node 22.18+ or `node --experimental-strip-types --test eslint-rules/*.test.ts` on Node 22.12–22.17. The root install supplies all lint dependencies.
+- [ ] Run `node --test eslint-rules/*.test.ts` on Node 22.18+ or `node --experimental-strip-types --test eslint-rules/*.test.ts` on Node 22.12–22.17. The import boundary rules (`eslint-rules/import-graph.ts`) load gitnexus's scanner, so run `npm ci` in `gitnexus/` too.
 - [ ] No secrets, tokens, or machine-specific paths committed.
 - [ ] Documentation updated if behavior or public CLI/MCP contract changes.
 - [ ] Every new `GITNEXUS_*` environment variable has a row in the **Environment variables** table in [README.md](README.md) — variable, default, effect, and when to tune it.

@@ -71,6 +71,12 @@ jobs:
       # which is the whole point of the split.
       - run: npm ci --ignore-scripts
 
+      # The import boundary rules load gitnexus's own scanner (tsx, Babel 8);
+      # without it ESLint aborts before fixing anything.
+      - uses: ./.github/actions/setup-gitnexus
+        with:
+          lifecycle-scripts: 'false'
+
       - name: ESLint --fix (removes unused imports)
         run: npm run lint:fix
         # Lint errors that --fix can't auto-resolve must not block the

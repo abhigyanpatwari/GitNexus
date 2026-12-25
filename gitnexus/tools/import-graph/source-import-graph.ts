@@ -7,6 +7,10 @@
  * calls through its aliases file-wide, and follows neither promise values nor
  * call chains. An import() in a top-level await operand counts as static.
  * Package aliases, workers and child-process entry points are outside the graph.
+ *
+ * eslint-rules/import-graph.ts loads this file and the baseline, so lint and
+ * Vitest share one scanner. eslint-rules/import-rule-report.ts places reports
+ * and must classify load timing the same way.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
