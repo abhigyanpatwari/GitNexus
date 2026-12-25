@@ -58,6 +58,10 @@ describe('C++ type-alias qualified calls', () => {
       void viaField(Holder& value) { value.field.run(); }
       void privateField(Holder& value) { value.secret.run(); }
       void wrongFieldAccess(BoxPtr value) { value.field.run(); }
+      typedef Item **DoublePtr, *&PtrRef, **&DoubleRef;
+      void throughRef(PtrRef value) { value->run(); }
+      void tooDeep(DoublePtr value) { value->run(); }
+      void tooDeepRef(DoubleRef value) { value->run(); }
 
       // [class.member.lookup] replaces type declarations with the types
       // they designate. Clang accepts equal aliases and GCC 14 rejects them.
@@ -415,6 +419,9 @@ describe('C++ type-alias qualified calls', () => {
     ['viaField', simple, ['Method:main.cpp:Item.run#0']],
     ['privateField', simple, []],
     ['wrongFieldAccess', simple, []],
+    ['throughRef', simple, ['Method:main.cpp:Item.run#0']],
+    ['tooDeep', simple, []],
+    ['tooDeepRef', simple, []],
     ['sameInherited', simple, [impl]],
     ['local', classes, [impl]],
     ['qualifiedDespiteClass', classes, [api]],

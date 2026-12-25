@@ -176,7 +176,7 @@ export const isSuppressedConcreteTypedefDuplicate = (
   return (
     definitionNode?.type === 'type_definition' &&
     captureMap['definition.typedef'] !== undefined &&
-    concreteTypedefRanges.has(nodeRangeKey(definitionNode))
+    concreteTypedefRanges.has(nodeRangeKey(captureMap.name ?? definitionNode))
   );
 };
 
@@ -220,7 +220,7 @@ export interface DefinitionPreScan {
    * `let f = { … }`) without being collapsible by its own claim.
    */
   readonly callable: ReadonlySet<string>;
-  /** Ranges of `type_definition` nodes that already emit a concrete struct/enum. */
+  /** Ranges of individual names already emitted as concrete types. */
   readonly concreteTypedefRanges: ReadonlySet<string>;
 }
 
@@ -292,10 +292,6 @@ export const buildDefinitionPreScan = (
     const definitionNode = getDefinitionNodeFromCaptures(captureMap);
     if (definitionNode === null) continue;
 
-    if (isConcreteTypedefCapture(captureMap)) {
-      concreteTypedefRanges.add(nodeRangeKey(definitionNode));
-    }
-
     const nameNode = captureMap['name'];
     if (!nameNode && !provider.shouldSkipDefinitionCapture) continue;
     const label = getLabelFromCaptures(captureMap, provider);
@@ -304,6 +300,11 @@ export const buildDefinitionPreScan = (
       skippedMatches ??= new Set();
       skippedMatches.add(match);
       continue;
+    }
+    // A declaration can introduce several names. Only the concrete name
+    // retained by the provider suppresses its duplicate alias capture.
+    if (isConcreteTypedefCapture(captureMap)) {
+      concreteTypedefRanges.add(nodeRangeKey(nameNode ?? definitionNode));
     }
     recordNameClaim(definitionNode, nameNode, label);
   }

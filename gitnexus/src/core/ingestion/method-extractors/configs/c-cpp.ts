@@ -2,11 +2,8 @@
 // Verified against tree-sitter-cpp ^0.23.4
 
 import { SupportedLanguages } from 'gitnexus-shared';
-import type {
-  MethodExtractionConfig,
-  ParameterInfo,
-  MethodVisibility,
-} from '../../method-types.js';
+import type { MethodExtractionConfig, ParameterInfo } from '../../method-types.js';
+import { extractCppVisibility } from '../../languages/cpp/member-visibility.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import {
   classifyCppParameterDeclaration,
@@ -216,34 +213,6 @@ function extractParamName(declNode: SyntaxNode | null): string | undefined {
     }
   }
   return undefined;
-}
-
-// The access label in effect can change several times in one class. Share
-// one forward pass between methods and fields, including template wrappers.
-// Weak keys let the parse tree and its access table die together.
-const memberAccess = new WeakMap<SyntaxNode, Map<number, MethodVisibility>>();
-
-function extractCppVisibility(node: SyntaxNode): MethodVisibility {
-  const anchor = node.parent?.type === 'template_declaration' ? node.parent : node;
-  const list = anchor.parent;
-  if (list?.type !== 'field_declaration_list') return 'private';
-  let access = memberAccess.get(list);
-  if (!access) {
-    access = new Map();
-    const container = list.parent?.type;
-    let current: MethodVisibility =
-      container === 'struct_specifier' || container === 'union_specifier' ? 'public' : 'private';
-    for (const member of list.namedChildren) {
-      if (member.type === 'access_specifier') {
-        const label = member.text;
-        if (label === 'public' || label === 'protected' || label === 'private') current = label;
-      } else {
-        access.set(member.id, current);
-      }
-    }
-    memberAccess.set(list, access);
-  }
-  return access.get(anchor.id) ?? 'private';
 }
 
 /**

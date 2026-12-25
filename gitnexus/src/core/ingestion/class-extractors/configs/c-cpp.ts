@@ -81,7 +81,7 @@ export const cClassConfig: ClassExtractionConfig = {
   typeDeclarationNodes: ['struct_specifier', 'enum_specifier'],
 };
 
-const typedefOwners = new WeakMap<SyntaxNode, SyntaxNode | null>();
+const typedefOwners = new WeakMap<SyntaxNode['tree'], Map<number, SyntaxNode | null>>();
 
 // [dcl.typedef] Only the first typedef-name denoting the unnamed type
 // itself names it for linkage. Skip pointers and references. Cache the
@@ -90,10 +90,15 @@ export function cppTypedefOwner(node: SyntaxNode | null | undefined): SyntaxNode
   if (node?.type !== 'union_specifier' && node?.type !== 'struct_specifier') return;
   const parent = node.parent;
   if (parent?.type !== 'type_definition' || node.childForFieldName('name')) return;
-  const cached = typedefOwners.get(node);
+  let owners = typedefOwners.get(node.tree);
+  if (!owners) {
+    owners = new Map();
+    typedefOwners.set(node.tree, owners);
+  }
+  const cached = owners.get(node.id);
   if (cached !== undefined) return cached ?? undefined;
   const owner = parent.namedChildren.find((child) => child.type === 'type_identifier');
-  typedefOwners.set(node, owner ?? null);
+  owners.set(node.id, owner ?? null);
   return owner;
 }
 

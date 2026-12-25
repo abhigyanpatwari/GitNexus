@@ -501,24 +501,12 @@ export function emitCppScopeCaptures(
       grouped['@declaration.struct'] ??
       grouped['@declaration.class'] ??
       grouped['@declaration.enum'];
-    if (concreteTypeAnchor !== undefined) {
-      const r = concreteTypeAnchor.range;
-      concreteTypedefRanges.add(`${r.startLine}:${r.startCol}:${r.endLine}:${r.endCol}`);
-    }
-
-    // Suppress @declaration.typedef if the same range was already captured
-    const typedefAnchor = grouped['@declaration.typedef'];
-    if (typedefAnchor !== undefined) {
-      const r = typedefAnchor.range;
-      const key = `${r.startLine}:${r.startCol}:${r.endLine}:${r.endCol}`;
-      if (concreteTypedefRanges.has(key)) continue;
-      preserveIndirectTypedef(
-        grouped,
-        nodeMap['@declaration.typedef'],
-        nodeMap['@declaration.name'],
-        typedefBases,
-      );
-    }
+    if (concreteTypeAnchor) concreteTypedefRanges.add(sourceRangeKey(concreteTypeAnchor.range));
+    if (
+      grouped['@declaration.typedef'] &&
+      !preserveIndirectTypedef(grouped, nodeMap, typedefBases, concreteTypedefRanges)
+    )
+      continue;
 
     // ── Enrich function/method declarations with arity metadata ─────
     // `@declaration.function` / `@declaration.method` capture directly on the
@@ -1055,11 +1043,26 @@ function temporaryReceiverName(receiver: SyntaxNode): SyntaxNode | undefined {
   return undefined;
 }
 
+/** Follow only built-in pointer and reference layers. Function and array
+ * declarators need their own type model. The grammar nests the operators
+ * in spelling order, from the base type towards the declared name. */
+export function cppTypedefName(declarator: SyntaxNode, layers?: string[]): SyntaxNode | null {
+  let node: SyntaxNode | null = declarator;
+  while (node && node.type !== 'type_identifier') {
+    if (node.type !== 'pointer_declarator' && node.type !== 'reference_declarator') return null;
+    layers?.push(typedefSuffix(node));
+    node =
+      node.type === 'reference_declarator'
+        ? node.lastNamedChild
+        : node.childForFieldName('declarator');
+  }
+  return node;
+}
+
 function typedefSuffix(declarator: SyntaxNode): string {
   if (declarator.type === 'reference_declarator') {
     return declarator.firstChild?.type === '&&' ? '&&' : '&';
   }
-  if (declarator.type !== 'pointer_declarator') return '';
   const cv = cppMethodQualifiers(declarator).cv;
   return cv === 'none' ? '*' : `* ${cv}`;
 }
@@ -1082,37 +1085,42 @@ function unnamedTypedefTarget(
   delete grouped['@declaration.typedef'];
 }
 
-/** All declarators in a typedef share the base specifiers. Only the
- * declarator itself contributes a pointer, reference or pointer-level cv. */
+/** Compute the shared specifiers once, even for a long list of aliases. */
+function typedefBase(declaration: SyntaxNode, type: string, bases: Map<number, string>): string {
+  if (declaration.namedChildCount <= 2) return type;
+  const cached = bases.get(declaration.id);
+  if (cached !== undefined) return cached;
+  const cv = cppMethodQualifiers(declaration).cv;
+  const base = cv === 'none' ? type : `${cv} ${type}`;
+  bases.set(declaration.id, base);
+  return base;
+}
+
 function preserveIndirectTypedef(
   grouped: Record<string, Capture>,
-  declaration: SyntaxNode | undefined,
-  name: SyntaxNode | undefined,
+  nodes: Record<string, SyntaxNode>,
   bases: Map<number, string>,
-): void {
-  if (declaration?.type !== 'type_definition') return;
-  if (!name?.parent) return;
-  const declarator = name.parent;
+  concreteRanges: ReadonlySet<string>,
+): boolean {
+  const declaration = nodes['@declaration.typedef'];
+  if (declaration.type !== 'type_definition') return true;
+  if (concreteRanges.has(sourceRangeKey(grouped['@declaration.typedef'].range))) return false;
+  const declarator = nodes['@declaration.name'];
+  const layers: string[] = [];
+  const name = cppTypedefName(declarator, layers);
+  if (!name) return false;
+  if (layers.length) {
+    nodes['@declaration.name'] = name;
+    grouped['@declaration.name'] = nodeToCapture('@declaration.name', name);
+  }
   const type =
     grouped['@declaration.field-type'] ?? unnamedTypedefTarget(grouped, declaration, name);
-  if (!type) return;
-
-  let base = type.text;
-  if (declaration.namedChildCount > 2) {
-    // Scan the shared specifiers once even in long comma-separated lists.
-    const cached = bases.get(declaration.id);
-    if (cached === undefined) {
-      const cv = cppMethodQualifiers(declaration).cv;
-      if (cv !== 'none') base = `${cv} ${base}`;
-      bases.set(declaration.id, base);
-    } else {
-      base = cached;
-    }
+  if (!type) return true;
+  const base = typedefBase(declaration, type.text, bases);
+  if (layers.length || base !== type.text) {
+    grouped['@declaration.field-type'] = { ...type, text: base + layers.join('') };
   }
-  const suffix = typedefSuffix(declarator);
-  if (suffix || base !== type.text) {
-    grouped['@declaration.field-type'] = { ...type, text: base + suffix };
-  }
+  return true;
 }
 
 function fieldAccess(field: SyntaxNode, name: SyntaxNode): CppFieldAccess | undefined {

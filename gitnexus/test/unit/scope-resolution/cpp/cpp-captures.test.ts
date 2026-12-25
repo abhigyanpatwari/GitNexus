@@ -17,6 +17,7 @@ import { emitCppScopeCaptures } from '../../../../src/core/ingestion/languages/c
 import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import { cppIndexDeclarations } from '../../../../src/core/ingestion/languages/cpp/index-declarations.js';
 import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
+import { cppTypedefOwner } from '../../../../src/core/ingestion/class-extractors/configs/c-cpp.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import {
   clearFileLocalNames,
@@ -380,6 +381,60 @@ describe('emitCppScopeCaptures — typedef/alias declarations', () => {
     const file = extractParsedFile(cppProvider, source, 'refs.cpp');
     const aliases = file?.localDefs.filter((def) => def.type === 'Typedef');
     expect(aliases?.map((def) => def.declaredType)).toEqual(['X&', 'X&&']);
+  });
+
+  it('shares one owner scan across wrappers and isolates node IDs by tree', () => {
+    const parser = new Parser();
+    const grammar = getLanguageGrammar(SupportedLanguages.CPlusPlus);
+    if (!grammar) throw new Error('C++ grammar unavailable');
+    parser.setLanguage(grammar);
+    for (const owner of ['Alpha', 'Beta']) {
+      const tree = parser.parse(`typedef struct { int x; } *P, ${owner}, Other;`);
+      const [declaration] = tree.rootNode.descendantsOfType('type_definition');
+      const specifier = declaration.childForFieldName('type');
+      if (!specifier) throw new Error('Missing typedef specifier');
+      const children = declaration.namedChildren;
+      let scans = 0;
+      Object.defineProperty(declaration, 'namedChildren', {
+        get() {
+          scans++;
+          return children;
+        },
+      });
+      for (let i = 0; i < 3; i++) {
+        // Separate JS wrappers can refer to a single native node.
+        const wrapper = Object.create(specifier, {
+          id: { value: 1 },
+          tree: { value: tree },
+          parent: { value: declaration },
+          type: { value: specifier.type },
+          childForFieldName: { value: specifier.childForFieldName.bind(specifier) },
+        });
+        expect(cppTypedefOwner(wrapper)?.text).toBe(owner);
+      }
+      expect(scans).toBe(1);
+    }
+  });
+
+  it('keeps each declarator layer in order and leaves complex declarators alone', () => {
+    const source = `
+      struct Item {};
+      typedef const Item **P, *&R, *const& Stable, *volatile *const Q, ***Triple, *&&Move;
+      typedef Item * const * volatile * const & Deep;
+      typedef Item (*Factory)();
+      typedef Item (*Array)[3];
+    `;
+    const file = extractParsedFile(cppProvider, source, 'layers.cpp');
+    const aliases = file?.localDefs.filter((def) => def.type === 'Typedef');
+    expect(aliases?.map((def) => [def.qualifiedName, def.declaredType])).toEqual([
+      ['P', 'const Item**'],
+      ['R', 'const Item*&'],
+      ['Stable', 'const Item* const&'],
+      ['Q', 'const Item* volatile* const'],
+      ['Triple', 'const Item***'],
+      ['Move', 'const Item*&&'],
+      ['Deep', 'Item* const* volatile* const&'],
+    ]);
   });
 
   it('keeps the shared base and the individual pointer qualifiers in typedef lists', () => {

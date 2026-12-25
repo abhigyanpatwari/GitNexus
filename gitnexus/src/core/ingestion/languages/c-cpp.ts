@@ -1,4 +1,4 @@
-import { declaredCppMethodObject } from './cpp/captures.js';
+import { cppTypedefName, declaredCppMethodObject } from './cpp/captures.js';
 import { cppReceiverQualifier } from './cpp/implicit-object.js';
 import {
   findCppFunctionDeclarator,
@@ -466,8 +466,11 @@ export const cppProvider = defineLanguage({
     (type_definition
       type: (union_specifier !name body: (field_declaration_list)) @definition.union
       declarator: (type_identifier) @name)
+    (type_definition
+      declarator: [(pointer_declarator) (reference_declarator)] @name.declarator) @definition.typedef
   `,
   declaratorName(declarator) {
+    if (declarator.parent?.type === 'type_definition') return cppTypedefName(declarator);
     if (declarator.parent?.type !== 'function_declarator')
       return conversionDeclaratorName(declarator);
     const name = unwrapCppQualifiedNameNode(declarator);
@@ -490,6 +493,12 @@ export const cppProvider = defineLanguage({
     if (label !== 'Union' && label !== 'Struct' && label !== 'Typedef') return false;
     const definition = captures['definition.typedef'] ?? captures['definition.struct'];
     const specifier = captures['definition.union'] ?? definition?.childForFieldName('type');
+    // A named body already emits its own tag. Only a different typedef
+    // name needs a second symbol, and that symbol is an alias.
+    const tag = specifier?.childForFieldName('name');
+    if (tag && definition?.type === 'type_definition' && specifier?.childForFieldName('body')) {
+      return label === 'Struct' || tag.text === captures.name?.text;
+    }
     const owner = cppTypedefOwner(specifier);
     if (!owner) return false;
     // The owner is a concrete type. Further declarators only name aliases.

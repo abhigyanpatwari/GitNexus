@@ -229,8 +229,8 @@
   {
     "project": "cpp-alias-tags",
     "families": ["read", "id"],
-    "sites": 21,
-    "edges": 21
+    "sites": 25,
+    "edges": 25
   },
   {
     "project": "cpp-alias-includes",

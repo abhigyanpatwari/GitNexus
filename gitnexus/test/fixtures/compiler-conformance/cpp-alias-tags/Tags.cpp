@@ -86,6 +86,22 @@ constexpr int throughMutableField(View& value) { return value.other.read(); }
 static_assert(throughConstField({}) == 3);
 static_assert(throughMutableField({}) == 2);
 
+typedef struct { Value item; } NamedFirst, Secondary;
+constexpr int throughSecondary(const Secondary& s) { return s.item.read(); }
+static_assert(throughSecondary({}) == 3);
+
+typedef Value *&PointerRef, *const& FixedPointerRef;
+typedef const Value *&FrozenPointerRef;
+constexpr int throughPointerRef(PointerRef p) { return p->read(); }
+constexpr int throughFixedPointer(FixedPointerRef p) { return p->read(); }
+constexpr int throughFrozenPointer(FrozenPointerRef p) { return p->read(); }
+static_assert([] {
+    Value item{};
+    Value* p = &item;
+    const Value* q = p;
+    return throughPointerRef(p) == 2 && throughFixedPointer(p) == 2 && throughFrozenPointer(q) == 3;
+}());
+
 namespace templates {
 template<class T> union Payload { T value; };
 template<class T> union Payload<T*> { T* pointer; };

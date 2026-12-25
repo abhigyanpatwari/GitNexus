@@ -305,8 +305,8 @@ const CPP_SCOPE_QUERY = `
   ]
   declarator: [
     (type_identifier) @declaration.name
-    (pointer_declarator declarator: (type_identifier) @declaration.name)
-    (reference_declarator (type_identifier) @declaration.name)
+    (pointer_declarator) @declaration.name
+    (reference_declarator) @declaration.name
   ]) @declaration.typedef
 
 (namespace_alias_definition
