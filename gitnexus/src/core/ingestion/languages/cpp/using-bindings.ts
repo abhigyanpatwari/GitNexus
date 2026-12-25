@@ -399,7 +399,11 @@ const classScopeIds = new WeakMap<ScopeResolutionIndexes, ReadonlyMap<string, Sc
 // lookup considers its members only at their nearest common namespace.
 // The general overload set also contains copies of ordinary declarations
 // there. Namespace lookup reads those directly, so mark the copies with null.
-const directiveScopes = new WeakMap<BindingRef, ScopeId | null>();
+interface DirectiveScope {
+  readonly id: ScopeId;
+  readonly suffix: string;
+}
+const directiveScopes = new WeakMap<BindingRef, DirectiveScope | null>();
 
 export function cppDirectiveScope(ref: BindingRef) {
   return directiveScopes.get(ref);
@@ -540,6 +544,56 @@ export function cppQualifiedTypeLookupSpelling(
   return matches.size === 1 ? matches.values().next().value : expanded;
 }
 
+function commonNamespace(owner: string, target: string): string {
+  while (owner && owner !== target && !target.startsWith(owner + '.')) {
+    owner = owner.slice(0, Math.max(0, owner.lastIndexOf('.')));
+  }
+  return owner;
+}
+
+/** Find the common namespace once per directive, not once per imported
+ * name. Keep the physical anchor so unnamed namespaces retain their identity.
+ * A nested namespace specifier can skip the common namespace entirely. */
+function directiveLookup(
+  owner: Scope,
+  target: string,
+  range: Range,
+  namespacePath: (scope: Scope) => string,
+  indexes: ScopeResolutionIndexes,
+) {
+  const common = commonNamespace(namespacePath(owner), target);
+  const nearer: Scope[] = [];
+  let anchor: Scope | undefined = owner;
+  while (anchor) {
+    if (anchor.kind === 'Module') break;
+    if (anchor.kind === 'Namespace' && namespacePath(anchor).length <= common.length) break;
+    nearer.push(anchor);
+    anchor = anchor.parent === null ? undefined : indexes.scopeTree.getScope(anchor.parent);
+  }
+  const suffix = anchor ? common.slice(namespacePath(anchor).length).replace(/^\./, '') : '';
+  const outer = anchor && anchor !== owner ? { id: anchor.id, suffix } : undefined;
+  // When the common namespace has no scope of its own, the anchor's
+  // declarations are further out and must not participate in this set.
+  const level = suffix ? undefined : anchor;
+  const before = (ref: BindingRef) =>
+    ref.declarationRange === undefined || compare(ref.declarationRange, range) <= 0;
+  function bindings(name: string, refs: BindingRef[]) {
+    for (const scope of nearer) {
+      if (scope.bindings.get(name)?.some(before)) return;
+      if (
+        scope.typeBindings.has(name) &&
+        scope.nameClaims?.some(
+          (claim) => claim.name === name && compare(claim.availableFrom ?? claim.range, range) <= 0,
+        )
+      )
+        return;
+    }
+    const ordinary = level?.bindings.get(name)?.filter(before);
+    return ordinary?.length ? [...refs, ...ordinary] : refs;
+  }
+  return { outer, bindings };
+}
+
 /** Materialize namespace identities once, then augment only the using's owner. */
 export function populateCppUsingBindings(
   parsedFiles: readonly ParsedFile[],
@@ -609,7 +663,7 @@ export function populateCppUsingBindings(
     name: string,
     refs: readonly BindingRef[],
     declaration: CppUsingDeclaration,
-    common?: Scope,
+    common?: DirectiveScope,
     nominated = refs.length,
   ): void => {
     let bindings = augmentations.get(scope.id);
@@ -618,7 +672,7 @@ export function populateCppUsingBindings(
       augmentations.set(scope.id, bindings);
     }
     const bucket = bindings.get(name) ?? [];
-    const outer = scope.kind === 'Namespace' && common && common.id !== scope.id;
+    const outer = scope.kind === 'Namespace' && common !== undefined;
     for (let i = 0; i < refs.length; i++) {
       const binding: BindingRef = {
         def: refs[i].def,
@@ -626,7 +680,7 @@ export function populateCppUsingBindings(
         declarationRange: declaration.range,
         availableFrom: end(declaration.range),
       };
-      if (outer) directiveScopes.set(binding, i < nominated ? common.id : null);
+      if (outer) directiveScopes.set(binding, i < nominated ? common : null);
       bucket.push(binding);
     }
     bindings.set(name, bucket);
@@ -697,47 +751,14 @@ export function populateCppUsingBindings(
       const resolved = resolveDeclaration(parsed, declaration);
       if (resolved === undefined) continue;
       const { owner, target, members } = resolved;
+      if (declaration.name !== undefined) {
+        for (const [name, refs] of members) append(owner, name, refs, declaration);
+        continue;
+      }
+      const directive = directiveLookup(owner, target, declaration.range, namespacePath, indexes);
       for (const [name, refs] of members) {
-        if (declaration.name !== undefined) {
-          append(owner, name, refs, declaration);
-          continue;
-        }
-        // A directive contributes at the nearest common namespace. A nearer
-        // ordinary declaration hides it; declarations in that namespace join
-        // its overload/ambiguity set instead of being silently replaced.
-        let current: Scope | undefined = owner;
-        let hidden = false;
-        const candidates = [...refs];
-        while (current !== undefined) {
-          const currentPath = namespacePath(current);
-          const common =
-            current.kind === 'Module' ||
-            (current.kind === 'Namespace' &&
-              (target === currentPath || target.startsWith(`${currentPath}.`)));
-          const ordinary = (current.bindings.get(name) ?? []).filter(
-            (ref) =>
-              ref.declarationRange === undefined ||
-              compare(ref.declarationRange, declaration.range) <= 0,
-          );
-          if (common) {
-            candidates.push(...ordinary);
-            break;
-          }
-          const typedLocal =
-            current.typeBindings.has(name) &&
-            current.nameClaims?.some(
-              (claim) =>
-                claim.name === name &&
-                compare(claim.availableFrom ?? claim.range, declaration.range) <= 0,
-            );
-          if (ordinary.length > 0 || typedLocal) {
-            hidden = true;
-            break;
-          }
-          current =
-            current.parent === null ? undefined : indexes.scopeTree.getScope(current.parent);
-        }
-        if (!hidden) append(owner, name, candidates, declaration, current, refs.length);
+        const candidates = directive.bindings(name, refs);
+        if (candidates) append(owner, name, candidates, declaration, directive.outer, refs.length);
       }
     }
   }

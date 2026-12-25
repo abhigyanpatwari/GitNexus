@@ -16,6 +16,18 @@ using Pick = Second;
 using Local = Pick;
 }
 namespace through { using namespace lib; }
+namespace config::defaults { using Pick = Second; }
+namespace config::client::detail { using namespace config::defaults; }
+namespace config::client::detail { using Chosen = Pick; }
+namespace config::near { using Pick = First; }
+namespace config::near::detail { using namespace config::defaults; using Chosen = Pick; }
+namespace internal {
+using Pick = First;
+namespace {
+namespace nested::defaults { using Pick = Second; }
+namespace nested::client { using namespace nested::defaults; using Chosen = Pick; }
+}
+}
 namespace policy {
 using Pick = Second;
 namespace source { using Pick = First; }
@@ -62,6 +74,9 @@ constexpr int absolute() { return ::global::Pick::id(); }
 constexpr int local() { return own::Pick::id(); }
 constexpr int unqualified() { return own::Local::id(); }
 constexpr int nominated() { return through::Pick::id(); }
+constexpr int common() { return config::client::detail::Chosen::id(); }
+constexpr int intervening() { return config::near::detail::Chosen::id(); }
+constexpr int anchored() { return internal::nested::client::Chosen::id(); }
 constexpr int direct() { return policy::Pick::id(); }
 constexpr int repeated() { return equivalent::Local::id(); }
 constexpr int exposed() { return versioned::detail::Pick::id(); }
@@ -83,6 +98,9 @@ static_assert(absolute() == 2);
 static_assert(local() == 2);
 static_assert(unqualified() == 2);
 static_assert(nominated() == 2);
+static_assert(common() == 2);
+static_assert(intervening() == 1);
+static_assert(anchored() == 2);
 static_assert(direct() == 2);
 static_assert(repeated() == 2);
 static_assert(exposed() == 2);

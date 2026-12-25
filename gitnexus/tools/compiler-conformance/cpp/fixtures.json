@@ -181,8 +181,8 @@
   {
     "project": "cpp-alias-hiding",
     "families": ["id"],
-    "sites": 20,
-    "edges": 20
+    "sites": 23,
+    "edges": 23
   },
   {
     "project": "cpp-alias-template-values",
@@ -235,8 +235,8 @@
   {
     "project": "cpp-alias-includes",
     "families": ["read", "id"],
-    "sites": 3,
-    "edges": 3
+    "sites": 4,
+    "edges": 4
   },
   {
     "project": "cpp-alias-ambiguous",

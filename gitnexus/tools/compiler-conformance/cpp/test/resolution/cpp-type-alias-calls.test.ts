@@ -170,6 +170,31 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const nestedIncludes = useFixture('cpp-alias-nested-includes', {
+    'Alias.hpp': '#pragma once\nusing Alias = Item;\n',
+    'Middle.hpp': '#pragma once\n#include "Alias.hpp"\n',
+    'Other.hpp': '#include "Alias.hpp"\n',
+    'main.cpp': `
+      struct Item { static void run(); };
+      #include "Middle.hpp"
+      #include "Other.hpp"
+      void viaMiddle() { Alias::run(); }
+    `,
+    // The name bucket is larger than the immediate includer's closure.
+    'unrelated.cpp': 'struct Item { static void run(); };\n',
+    'another.cpp': 'struct Item { static void run(); };\n',
+  });
+
+  const includeCycle = useFixture('cpp-alias-include-cycle', {
+    'Alias.hpp': '#pragma once\n#include "Middle.hpp"\nusing Alias = Item;\n',
+    'Middle.hpp': '#pragma once\n#include "Alias.hpp"\n',
+    'main.cpp': `
+      #include "Middle.hpp"
+      struct Item { static void run(); };
+      void tooLate() { Alias::run(); }
+    `,
+  });
+
   const conflicting = useFixture('cpp-alias-include-conflict', {
     'Alias.hpp': 'using Alias = Item;\n',
     'one.cpp': `
@@ -177,9 +202,10 @@ describe('C++ type-alias qualified calls', () => {
       #include "Alias.hpp"
       void firstContext() { Alias::run(); }
     `,
+    'Middle.hpp': '#include "Alias.hpp"\n',
     'two.cpp': `
       struct Item { static void run(); };
-      #include "Alias.hpp"
+      #include "Middle.hpp"
       void secondContext() { Alias::run(); }
     `,
   });
@@ -192,6 +218,10 @@ describe('C++ type-alias qualified calls', () => {
       void beforeDirectiveMember() { Alias::run(); }
       namespace api { using Alias = Impl; }
       void afterDirectiveMember() { Alias::run(); }
+      namespace a { struct X { static int run(); }; }
+      namespace a::c { struct X { static int run(); }; }
+      namespace a::b::d { using namespace a::c; using Ambiguous = X; }
+      int ambiguousCommon() { return a::b::d::Ambiguous::run(); }
     `,
   });
 
@@ -343,10 +373,13 @@ describe('C++ type-alias qualified calls', () => {
     ['beforeUsing', headers, []],
     ['afterUsing', headers, [header]],
     ['lateHeader', reversed, []],
+    ['viaMiddle', nestedIncludes, ['Method:main.cpp:Item.run#0']],
+    ['tooLate', includeCycle, []],
     ['firstContext', conflicting, []],
     ['secondContext', conflicting, []],
     ['beforeDirectiveMember', directive, []],
     ['afterDirectiveMember', directive, [api]],
+    ['ambiguousCommon', directive, []],
     ['ambiguous', rejected, []],
     ['pointer', rejected, []],
     ['reference', rejected, []],

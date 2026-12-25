@@ -161,11 +161,9 @@ function createAliasIndex(scopes: ScopeResolutionIndexes): AliasIndex {
 }
 
 function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
-  let hasAliases = false;
   for (const scope of file.scopes) {
     for (const def of scope.ownedDefs) {
       if (!isAlias(def) || !def.qualifiedName) continue;
-      hasAliases = true;
       const name = def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1);
       const owner = aliasScope(scope, name, def, index.scopes, index.corrected);
       index.declaredIn.set(def.nodeId, owner);
@@ -179,7 +177,6 @@ function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
       }
     }
   }
-  if (hasAliases) index.includedAt.set(file.filePath, []);
 }
 
 // Unnamed namespace reopenings share a path. The normal include and
@@ -241,8 +238,12 @@ function indexNamespace(scope: Scope, index: AliasIndex): void {
     path = opened;
   } else {
     index.scopes.imports.forEachTarget(scope.id, (target, edge) => {
-      if (edge.linkStatus !== 'unresolved')
-        index.includedAt.get(target)?.push({ file: scope.filePath, at: edge.atRange });
+      if (edge.linkStatus === 'unresolved') return;
+      // A forwarding header need not declare any aliases of its own.
+      const sites = index.includedAt.get(target);
+      const site = { file: scope.filePath, at: edge.atRange };
+      if (sites) sites.push(site);
+      else index.includedAt.set(target, [site]);
     });
   }
   index.paths.set(scope.id, path);
@@ -311,6 +312,22 @@ function groupByFile<T extends ScopeId | DeclarationPoint>(
   return byFile;
 }
 
+/** A cached alias must agree in every translation unit. Any one unit is
+ * therefore a safe upper bound for its candidates. Keep the full bucket
+ * if the first chain cycles instead of reaching a translation unit. */
+function candidateUnit(use: Use): string | undefined {
+  const { includedAt } = use.index;
+  let file = use.file;
+  if (!use.declaring || !includedAt.has(file)) return file;
+  const seen = new Set<string>();
+  while (!seen.has(file)) {
+    const parent = includedAt.get(file)?.[0];
+    if (!parent) return file;
+    seen.add(file);
+    file = parent.file;
+  }
+}
+
 /** Intersect common names with the existing include closure. This only
  * narrows the search. visible() still checks declaration and include order.
  * Build the file index lazily when it saves a walk of the whole bucket. */
@@ -320,11 +337,10 @@ function candidates<T extends ScopeId | DeclarationPoint>(
 ): readonly T[] {
   if (!bucket) return [];
   if (bucket.all.length === 1) return bucket.all;
-  const { scopes, includedAt } = use.index;
-  // An alias in a header can use declarations supplied by every includer.
-  // One includer's closure contains all such candidates and the header itself.
-  const parent = use.declaring && includedAt.get(use.file)?.[0];
-  const files = cppIncludeClosure(scopes)(parent ? parent.file : use.file);
+  const { scopes } = use.index;
+  const unit = candidateUnit(use);
+  if (!unit) return bucket.all;
+  const files = cppIncludeClosure(scopes)(unit);
   if (files.size >= bucket.all.length || !files.has(use.file)) return bucket.all;
   bucket.byFile ??= groupByFile(bucket.all, scopes);
   const matches: T[] = [];
@@ -333,6 +349,30 @@ function candidates<T extends ScopeId | DeclarationPoint>(
     if (group) for (const item of group) matches.push(item);
   }
   return matches;
+}
+
+/** Check each path up to its first source of the declaration. A root
+ * without evidence vetoes the shared alias, and a cycle alone proves nothing.
+ * Visit each forwarding header once, even in a diamond of includes. */
+function suppliedByIncluders(file: string, at: Position | undefined, use: Use): boolean {
+  const { includedAt, scopes } = use.index;
+  if (!use.declaring || !includedAt.has(use.file)) return false;
+  const pending = new Set([use.file]);
+  let supplied = false;
+  const follow = ({ file: parent, at: include }: DeclarationPoint): boolean => {
+    if (!include) return false;
+    if (parent === file) {
+      supplied = true;
+      return at !== undefined && at.startLine < include.startLine;
+    }
+    if (cppHeaderVisibleBefore(scopes, parent, include.startLine, file)) supplied = true;
+    else pending.add(parent);
+    return true;
+  };
+  for (const header of pending) {
+    if (!includedAt.get(header)?.every(follow)) return false;
+  }
+  return supplied;
 }
 
 function visible(file: string, at: Position | undefined, use: Use): boolean {
@@ -345,17 +385,8 @@ function visible(file: string, at: Position | undefined, use: Use): boolean {
   const known = headers?.get(file);
   if (known !== undefined && known <= line) return true;
   if (!cppHeaderVisibleBefore(use.index.scopes, use.file, line, file)) {
-    // A header can rely on a declaration supplied by its includer. An
-    // alias has one cached identity, so every known inclusion must agree.
-    // This evidence is specific to the declaration, never the whole file.
-    const sites = use.declaring && use.index.includedAt.get(use.file);
-    if (!sites?.length) return false;
-    return sites.every(({ file: parent, at: include }) => {
-      if (!include) return false;
-      return parent === file
-        ? !!at && at.startLine < include.startLine
-        : cppHeaderVisibleBefore(use.index.scopes, parent, include.startLine, file);
-    });
+    // Includer evidence applies only to this declaration, not the whole file.
+    return suppliedByIncluders(file, at, use);
   }
   if (!headers) {
     headers = new Map();
@@ -393,8 +424,9 @@ function deferDirective(ref: BindingRef, use: Use, search?: NamespaceSearch): bo
   const scope = cppDirectiveScope(ref);
   if (scope === null) return true; // Ordinary declaration, read at its own scope.
   if (!search || scope === undefined) return false;
-  const path = use.index.paths.get(scope);
-  if (path === undefined) return false;
+  const anchor = use.index.paths.get(scope.id);
+  if (anchor === undefined) return false;
+  const path = scope.suffix ? key(anchor, scope.suffix) : anchor;
   search.outer ??= new Map();
   search.outer.set(path, merge(search.outer.get(path), ref.def, use));
   return true;

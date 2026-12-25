@@ -1,11 +1,15 @@
+struct Local { static int id(); };
 #include "Types.hpp"
-#include "Aliases.hpp"
+#include "Middle.hpp"
 
 int throughHeader() { return Parent::id(); }
+int throughIncluder() { return Provided::id(); }
 int throughSibling() { return Selected::id(); }
 int throughReceiver(Frozen& v) { return v.read(); }
 
 constexpr auto expectedId = &api::Impl::id;
 static_assert(&Parent::id == expectedId);
+constexpr auto expectedLocal = &Local::id;
+static_assert(&Provided::id == expectedLocal);
 static_assert(&Selected::id == expectedId);
 static_assert(&Frozen::read == &api::Impl::read);
