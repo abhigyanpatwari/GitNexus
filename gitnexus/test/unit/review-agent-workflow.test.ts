@@ -2142,10 +2142,14 @@ describe('gitnexus review-agent workflow security contract', () => {
     const runHelper = (failures: number) => {
       const dir = mkdtempSync(path.join(tmpdir(), 'npm-ci-retry-'));
       const counter = path.join(dir, 'attempts');
+      // Bash reads backslashes as escapes, so a raw Windows path would send the
+      // stub's writes to a mangled file in the cwd. Forward slashes work in Git
+      // Bash too; quoting keeps paths with spaces intact.
+      const counterForBash = JSON.stringify(counter.replace(/\\/g, '/'));
       writeFileSync(counter, '');
       writeFileSync(
         path.join(dir, 'npm'),
-        `#!/usr/bin/env bash\nprintf 'x' >> ${counter}\nattempts=$(wc -c < ${counter})\n` +
+        `#!/usr/bin/env bash\nprintf 'x' >> ${counterForBash}\nattempts=$(wc -c < ${counterForBash})\n` +
           `if [ "$attempts" -le ${failures} ]; then exit 1; fi\nexit 0\n`,
         { mode: 0o755 },
       );
