@@ -328,7 +328,8 @@ ${unboundCallableQuery('declaration.function')}
 
 ;; \`this.X = fn\` at MODULE level of a CommonJS file — there \`this\` IS
 ;; \`module.exports\`, so this declares an export. The emitter drops unbound
-;; top-level assignments and keeps instance assignments as Method declarations.
+;; top-level assignments. It labels instance assignments as Method in
+;; standalone scripts and preserves the Function label used by Vue's graph.
 (assignment_expression
   left: (member_expression
     object: (this)
