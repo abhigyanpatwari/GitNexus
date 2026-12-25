@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, cpSync, mkdirSync, mkdtempSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -94,6 +94,109 @@ it('does not choose the first target of a module alias when rustc reports E0761'
   });
 });
 
+it('rejects imports below a parent with E0761 even when only one owner defines the child', () => {
+  return assertAmbiguousModule((dir) => {
+    mkdirSync(join(dir, 'src/tools'), { recursive: true });
+    copyFileSync(join(fixtures, 'rust-dir-build/Cargo.toml'), join(dir, 'Cargo.toml'));
+    writeFileSync(join(dir, 'src/tools.rs'), 'pub mod inner { pub fn entry() {} }\n');
+    writeFileSync(join(dir, 'src/tools/mod.rs'), 'pub fn other() {}\n');
+    writeFileSync(
+      join(dir, 'src/lib.rs'),
+      'mod tools;\nuse crate::tools::inner::*;\npub fn probe() { entry() }\n',
+    );
+  });
+});
+
+it('keeps explicitly selected owners in separate Cargo targets distinct', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gn-rust-shared-owners-'));
+  try {
+    mkdirSync(join(dir, 'src/build'), { recursive: true });
+    copyFileSync(join(fixtures, 'rust-dir-build/Cargo.toml'), join(dir, 'Cargo.toml'));
+    const owner = 'pub struct Thing;\nimpl Thing { pub fn make() {} }\npub fn run() {}\n';
+    writeFileSync(join(dir, 'src/build.rs'), owner);
+    writeFileSync(join(dir, 'src/build/mod.rs'), owner);
+    writeFileSync(
+      join(dir, 'src/shared.rs'),
+      [
+        'use crate::foo::{self, Thing, run};',
+        'pub fn f() { Thing::make(); run(); foo::run(); }',
+      ].join('\n'),
+    );
+    for (const [file, selected, entry] of [
+      ['lib.rs', 'build.rs', 'pub fn probe() { shared::f() }'],
+      ['main.rs', 'build/mod.rs', 'fn main() { shared::f() }'],
+    ]) {
+      writeFileSync(
+        join(dir, 'src', file),
+        `#[path = "${selected}"] mod foo;\nmod shared;\n${entry}\n`,
+      );
+      execFileSync(
+        compilerPath('rustc'),
+        [
+          '--edition=2021',
+          '--crate-type=' + (file === 'lib.rs' ? 'lib' : 'bin'),
+          '--emit=metadata',
+          'src/' + file,
+        ],
+        { cwd: dir, timeout: 30_000 },
+      );
+    }
+    const result = await runPipelineFromRepo(dir, () => {});
+    const imports = getRelationships(result, 'IMPORTS')
+      .filter(({ rel }) => rel.sourceId === 'File:src/shared.rs')
+      .map(({ rel }) => rel.targetId)
+      .sort();
+    assert.deepEqual(imports, ['File:src/build.rs', 'File:src/build/mod.rs']);
+    // The two roots disagree about the callee at each shared call site.
+    const sharedCalls = getRelationships(result, 'CALLS').filter(({ rel }) =>
+      rel.sourceId.includes('src/shared.rs:'),
+    );
+    assert.deepEqual(sharedCalls, []);
+    assert.deepEqual(findDanglingEdges(result), []);
+  } finally {
+    cleanupTempDirSync(dir);
+  }
+});
+
+it('keeps an ignored explicit owner out of import and call targets', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gn-rust-ignored-owner-'));
+  try {
+    cpSync(join(fixtures, 'rust-dir-build'), dir, { recursive: true });
+    writeFileSync(join(dir, '.gitignore'), 'src/build/mod.rs\n');
+    const body = 'pub fn entry() {}\npub mod inner { pub fn nested() {} }\n';
+    writeFileSync(join(dir, 'src/build/mod.rs'), body);
+    writeFileSync(join(dir, 'src/build.rs'), body);
+    writeFileSync(
+      join(dir, 'src/lib.rs'),
+      '#[path = "build/mod.rs"] mod build;\nmod caller;\n' +
+        'use build::*;\nuse build::entry as imported;\npub fn local() { entry(); imported(); }\n',
+    );
+    writeFileSync(
+      join(dir, 'src/caller.rs'),
+      'use crate::build::{self, entry as named, *};\nuse crate::build::inner::nested;\n' +
+        'pub fn f() { build::entry(); named(); entry(); nested(); }\n',
+    );
+    execFileSync(
+      compilerPath('rustc'),
+      ['--edition=2021', '--crate-type=lib', '--emit=metadata', 'src/lib.rs'],
+      {
+        cwd: dir,
+        timeout: 30_000,
+      },
+    );
+    for (const manifest of [true, false]) {
+      if (!manifest) unlinkSync(join(dir, 'Cargo.toml'));
+      const result = await runPipelineFromRepo(dir, () => {});
+      assert.ok(getNodesByLabel(result, 'Function').includes('entry'));
+      assert.deepEqual(getRelationships(result, 'CALLS'), []);
+      assert.deepEqual(getRelationships(result, 'IMPORTS'), []);
+      assert.deepEqual(findDanglingEdges(result), []);
+    }
+  } finally {
+    cleanupTempDirSync(dir);
+  }
+});
+
 const exported = 'pub mod parent { pub use crate::build::Alias as Selected; }';
 const selected = 'crate::parent::Selected';
 const duplicate = 'pub type Alias = crate::Item; pub type Alias = u32;';
@@ -106,6 +209,12 @@ for (const [code, declaration, imports, path] of [
   ['E0428', duplicate, 'use build::Alias;', 'Alias'],
   ['E0603', 'type Alias = crate::Item;', 'use build::Alias;', 'Alias'],
   ['E0603', 'type Alias = crate::Item;', '', 'build::Alias'],
+  [
+    'E0603',
+    'pub struct Alias; impl Alias { pub fn make() -> u32 { 1 } }',
+    'pub mod parent { use crate::build::Alias as Selected; }',
+    selected,
+  ],
   [
     'E0603',
     'pub type Alias = crate::Item;',

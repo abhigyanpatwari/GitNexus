@@ -232,6 +232,8 @@ interface ValueBindingIndex {
    * spine to the root, so the chain cost grew quadratically in its length.
    */
   readonly nearestAnchorById: Map<number, SyntaxNode | null>;
+  /** Reuse ownership walks when qualifying a call past a local binding. */
+  readonly functionOwnerById: Map<number, SyntaxNode | null>;
   /**
    * Terminal identifier of every node a call argument's operand search
    * entered, memoized for the whole file (null: none). An argument that wraps
@@ -519,6 +521,7 @@ function buildValueBindingIndex(
     signatureByNameAndRegion,
     anchorIds,
     parentById,
+    functionOwnerById,
     nearestAnchorById: new Map(),
     terminalIdentifierById,
     identifierLeavesById: new Map(),
@@ -1045,6 +1048,35 @@ function emitFormalFacts(
   }
 }
 
+/** A qualified callee can name a nonlocal callable variable. The flow
+ * solver reads the nearest lexical cell, so a shadowing local or parameter
+ * prevents using that cell as evidence for the qualified call. */
+function hasCalleeBinding(
+  call: SyntaxNode,
+  callee: OperandSyntax,
+  bindings: ValueBindingIndex,
+  options: CallableFlowCaptureOptions,
+): boolean {
+  const { name } = callee;
+  if (!callee.callableReference) return isVisibleValueBinding(call, name, bindings, options);
+  const assignments = bindings.assignmentRegionIdsByName.get(name);
+  const signatures = bindings.signatureByNameAndRegion.get(name);
+  if (!assignments && !signatures) return false;
+  for (
+    let node = nearestAnchor(call, bindings);
+    node !== null;
+    node = nearestAnchor(parentOf(node, bindings), bindings)
+  ) {
+    if (bindings.formalByOwner.get(node.id)?.has(name)) return false;
+    if (assignments?.has(node.id) || signatures?.has(node.id))
+      return (
+        nearestFunctionOwner(node, bindings.parentById, bindings.functionOwnerById, options) ===
+        undefined
+      );
+  }
+  return false;
+}
+
 function emitCallFacts(
   call: SyntaxNode,
   knownCallableNames: ReadonlySet<string>,
@@ -1074,10 +1106,7 @@ function emitCallFacts(
   // Subscripts (`tbl[i]()`) and identifier cells (`fn(2)`) stay eligible.
   const calleeIsValueBinding =
     callee !== undefined &&
-    // An explicit callable reference can share its final name with a local
-    // binding. Only the bare call may invoke that binding.
-    !callee.callableReference &&
-    isVisibleValueBinding(call, callee.name, valueBindings, options) &&
+    hasCalleeBinding(call, callee, valueBindings, options) &&
     !producesOtherValue(coreOperandNode(calleeNode, options), options);
   // A direct callee NAME exists only when the call spells its callee as a
   // designator (`f(x)`, `ns.f(x)`). A receiver-less member (Zig's decl

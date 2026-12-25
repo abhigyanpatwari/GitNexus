@@ -15,6 +15,8 @@ export interface RustModuleLink {
   readonly module: string;
   readonly file: string;
   readonly inline: boolean;
+  /** Both conventional paths existed for this one implicit declaration. */
+  readonly conflicting?: true;
 }
 
 // Built-in attributes cannot expand to new module declarations. cfg is a union:
@@ -207,6 +209,29 @@ export interface RustModuleDeclaration {
   readonly inline: boolean;
   readonly path?: string;
   readonly resolvedFile?: string;
+  readonly conflicting?: true;
+}
+
+/** A plain declaration searches the module directory. A path attribute
+ * starts at the containing file or the enclosing inline module. */
+export function childFiles(
+  declaration: RustModuleDeclaration,
+  childDir: string,
+  attributeDir: string,
+): string[] {
+  if (declaration.resolvedFile !== undefined) return [declaration.resolvedFile];
+  if (declaration.path !== undefined) return [path.posix.join(attributeDir, declaration.path)];
+  const dir = path.posix.join(childDir, declaration.name);
+  return [`${dir}.rs`, path.posix.join(dir, 'mod.rs')];
+}
+
+export function inlineDirectory(
+  decl: RustModuleDeclaration,
+  at: { readonly childDir: string; readonly attributeDir: string },
+): string {
+  return decl.path === undefined
+    ? path.posix.join(at.childDir, decl.name)
+    : path.posix.join(at.attributeDir, decl.path);
 }
 
 interface ModulePaths {
@@ -531,7 +556,14 @@ export function rustModuleFiles(
       // a crate root; its children do NOT acquire the file stem as a prefix.
       result.push(...existing.map((file) => ({ file, ownsDirectory: override !== undefined })));
       if (!context.lexical) {
-        moduleLinks?.push(...existing.map((file) => ({ module, file, inline: false })));
+        for (const file of existing) {
+          moduleLinks?.push({
+            module,
+            file,
+            inline: false,
+            ...(existing.length > 1 && { conflicting: true }),
+          });
+        }
       }
     }
   }

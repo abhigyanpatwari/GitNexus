@@ -11,6 +11,7 @@ import type {
 } from '../../scope-resolution/contract/scope-resolver.js';
 import {
   RustLayoutCrateName,
+  type RustModuleLocation,
   rustCargoImportedModules,
   rustCargoMayImportCrate,
   rustIsExclusiveCargoRoot,
@@ -22,6 +23,7 @@ import { isStandardCrate, standardMacroAt } from './macro-evaluation.js';
 import {
   rustAmbiguousLayoutCrate,
   rustImportRestrictionKey,
+  rustMissingModule,
   rustModuleLocations,
 } from './module-tree.js';
 import {
@@ -685,6 +687,7 @@ function namedModuleTarget(
   from: string,
   context: ImportResolutionWorkspace,
 ): RustImportTarget {
+  if (!context.allFilePaths.has(at.file)) return null;
   const workspace = workspaceFor(context);
   if (at.module !== '') {
     rememberModule(workspace, imported, at);
@@ -1041,6 +1044,23 @@ function hasValueHomonym(workspace: ImportWorkspace, at: RustImportModule, name:
   );
 }
 
+/** The declaration of an out-of-line module is a Namespace in its parent.
+ * If the selected source is ignored, the parent cannot stand in for it. */
+function declaresFileModule(
+  workspace: ImportWorkspace,
+  at: RustImportModule,
+  name: string,
+): boolean {
+  const file = workspace.files.get(at.file);
+  if (!file || !definitionsNamed(name, at.file, workspace).some((def) => def.type === 'Namespace'))
+    return false;
+  return (
+    rustMacroFactsOf(file).moduleDeclarations?.some(
+      (item) => item.owner === at.module && item.name === name && !item.inline,
+    ) === true
+  );
+}
+
 function targetFiles(target: RustImportTarget): readonly string[] {
   if (typeof target === 'string') return [target];
   return target ?? [];
@@ -1072,26 +1092,42 @@ function itemAdmitted(
   );
 }
 
-/** Only the two conventional files of the same module conflict. Multiple
- * targets and value homonyms are legitimate in other import paths. */
-function hasModuleConflict(locations: readonly RustImportModule[]): boolean {
-  if (locations.length < 2) return false;
-  const files = new Set(locations.filter((at) => at.module === '').map((at) => at.file));
-  for (const file of files) {
-    if (file.endsWith('/mod.rs') && files.has(file.slice(0, -7) + '.rs')) return true;
-  }
-  return false;
+/** An E0761 conflict belongs to one declaration. Two Cargo targets may
+ * deliberately select different spellings of the same module name. */
+function hasModuleConflict(locations: readonly RustModuleLocation[]): boolean {
+  return locations.some((at) => at.conflicting);
 }
 
-/** A glob rejected for E0761 cannot authorize a later bare-name guess.
- * Use the declared path, since #[path] can legitimately select one owner. */
+/** An explicit path to an omitted file is still a declaration. Its absence
+ * cannot authorize a layout guess or a glob from the other spelling. */
+function missingModule(
+  segments: readonly string[],
+  source: ParsedImport,
+  from: string,
+  context: ImportResolutionWorkspace,
+): boolean {
+  return rustMissingModule(
+    from,
+    rustInlineScopePath(source.declaredAtScope, context.parsedFiles),
+    segments,
+    source.targetRaw.startsWith('::'),
+    context,
+  );
+}
+
+/** A glob rejected for E0761 or an unscanned source cannot authorize a later
+ * bare-name guess. A path attribute can legitimately select one owner. */
 export function rustImportHasConflictingOwners(
   source: ParsedImport,
   from: string,
   context: ImportResolutionWorkspace,
 ): boolean {
   const segments = source.targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
-  return hasModuleConflict(importModules(segments, source, from, context) ?? []);
+  const locations = importModules(segments, source, from, context);
+  if (!locations?.length) return missingModule(segments, source, from, context);
+  return (
+    hasModuleConflict(locations) || locations.every((at) => !context.allFilePaths.has(at.file))
+  );
 }
 
 function exactNamed(
@@ -1100,7 +1136,9 @@ function exactNamed(
   source: ParsedImport & { importedName: string },
   context: ImportResolutionWorkspace,
 ): { target: RustImportTarget } | undefined {
-  const parent = importModules(segments.slice(0, -1), source, from, context);
+  const path = segments.slice(0, -1);
+  const parent = importModules(path, source, from, context);
+  if (!parent?.length && missingModule(path, source, from, context)) return { target: null };
   if (
     parent === undefined ||
     (parent.length === 0 &&
@@ -1127,10 +1165,13 @@ function exactNamed(
   // A file module is itself an importable entity. Its parent can declare a
   // value of that same name, in which case both files are real targets.
   const children = modules.filter((at) => at.module === '').map((at) => at.file);
-  const targets = new Set(children);
+  const targets = new Set(children.filter((file) => context.allFilePaths.has(file)));
   const workspace = workspaceFor(context);
+  const name = canonicalRustIdent(source.importedName);
   for (const at of parent) {
-    if (children.length > 0 && !hasValueHomonym(workspace, at, source.importedName)) continue;
+    const external =
+      children.length > 0 || (modules.length === 0 && declaresFileModule(workspace, at, name));
+    if (external && !hasValueHomonym(workspace, at, name)) continue;
     for (const file of targetFiles(namedModuleTarget(at, source, from, context))) targets.add(file);
   }
   return { target: uniqueTargets([...targets]) };
@@ -1240,6 +1281,7 @@ function exactWildcard(
   if (!at?.length) {
     const enumTarget = enumGlobTarget(segments, from, source, context);
     if (enumTarget !== undefined) return { target: enumTarget };
+    if (missingModule(segments, source, from, context)) return { target: null };
   }
   if (at === undefined && !source.targetRaw.startsWith('::')) {
     at = importModules(['self', ...segments], source, from, context);
@@ -1628,9 +1670,13 @@ function declaredRelativeTarget(
       allFilePaths,
       resolutionConfig,
     });
-    if (locations?.length && locations.every((at) => at.module === '')) {
+    if (locations?.every((at) => at.module === '')) {
       if (hasModuleConflict(locations)) return { target: null };
-      return { target: uniqueTargets(locations.map((at) => at.file)) };
+      return {
+        target: uniqueTargets(
+          locations.map((at) => at.file).filter((file) => allFilePaths.has(file)),
+        ),
+      };
     }
   }
   const inline = owner.split('::').filter(Boolean);

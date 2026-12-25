@@ -4,13 +4,23 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { getLanguageGrammar } from '../../../tree-sitter/parser-loader.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import type { DeclaredSourceDirectory } from '../../language-provider.js';
-import { rustModuleDeclarations, type RustModuleDeclaration } from './cargo-module-files.js';
+import {
+  childFiles,
+  inlineDirectory,
+  rustModuleDeclarations,
+  type RustModuleDeclaration,
+} from './cargo-module-files.js';
 
 const BUILD_DIRECTORY = /^((?:.*\/)?src\/build)(?:\.rs|\/mod\.rs)?$/s;
 
+function relativeSpec(spec: string): boolean {
+  return (
+    spec !== '' && !path.win32.isAbsolute(spec) && !spec.includes('\\') && !spec.includes('\0')
+  );
+}
+
 function resolvedFrom(file: string, spec: string): string | undefined {
-  if (!spec || path.win32.isAbsolute(spec) || spec.includes('\\') || spec.includes('\0'))
-    return undefined;
+  if (!relativeSpec(spec)) return undefined;
   return path.posix.join(path.posix.dirname(file), spec);
 }
 
@@ -28,7 +38,7 @@ function buildOwners(
   let implicit = false;
   for (const root of ['lib.rs', 'main.rs']) {
     const file = path.posix.join(parent, root);
-    for (const item of declarations(file)) {
+    for (const item of declarations(file).filter((decl) => !decl.owner && !decl.inline)) {
       if (item.path === undefined) {
         implicit ||= item.name === 'build';
         continue;
@@ -47,6 +57,55 @@ function buildOwners(
   return owners;
 }
 
+/** Declarations arrive parent first. An inline module changes both bases
+ * without opening another file. */
+function* childGroups(
+  file: string,
+  childDir: string,
+  declarations: readonly RustModuleDeclaration[],
+): Generator<string[]> {
+  const bases = new Map([['', { childDir, attributeDir: path.posix.dirname(file) }]]);
+  for (const item of declarations) {
+    const at = bases.get(item.owner);
+    if (!at || (item.path !== undefined && !relativeSpec(item.path))) continue;
+    if (item.inline) {
+      const dir = inlineDirectory(item, at);
+      const key = item.owner ? item.owner + '::' + item.name : item.name;
+      bases.set(key, { childDir: dir, attributeDir: dir });
+    } else {
+      yield childFiles(item, at.childDir, at.attributeDir);
+    }
+  }
+}
+
+/** Keep both spellings observable, but only descend through a unique
+ * selection. The last spelling is either an explicit path or the directory
+ * form, so its parent is the next plain module's search directory. */
+function collectCandidates(
+  directory: string,
+  declarations: (file: string) => readonly RustModuleDeclaration[],
+  exists: (file: string) => boolean,
+): string[][] {
+  const pending = [...buildOwners(directory, declarations, exists)];
+  const visited = new Set<string>();
+  const candidates: string[][] = [];
+  const prefix = directory + '/';
+  for (let next = pending.pop(); next; next = pending.pop()) {
+    const [file, base] = next;
+    const key = file + '\0' + base;
+    if (visited.has(key)) continue;
+    visited.add(key);
+    for (const group of childGroups(file, base, declarations(file))) {
+      if (!group.every((child) => child.startsWith(prefix) && child.endsWith('.rs'))) continue;
+      candidates.push(group.map((child) => child.slice(prefix.length)));
+      const selected = group.length === 1 ? group : group.filter(exists);
+      if (selected.length === 1)
+        pending.push([selected[0], path.posix.dirname(group[group.length - 1])]);
+    }
+  }
+  return candidates;
+}
+
 /** A package-root build.rs is a separate build-script crate. Only the
  * conventional src/build module can lift the build directory ignore here. */
 export const rustBuildModuleDirectory: DeclaredSourceDirectory = {
@@ -56,33 +115,27 @@ export const rustBuildModuleDirectory: DeclaredSourceDirectory = {
   },
   fileCandidates({ directory, readSource, exists }) {
     let parser: Parser | undefined;
+    const parsed = new Map<string, readonly RustModuleDeclaration[]>();
     const declarations = (file: string) => {
+      const cached = parsed.get(file);
+      if (cached) return cached;
       const source = readSource(file);
-      if (source === undefined) return [];
+      // Most leaves contain no declarations. Only the parser can admit a child.
+      if (!source?.includes('mod')) {
+        parsed.set(file, []);
+        return [];
+      }
       if (!parser) {
         parser = new Parser();
         parser.setLanguage(getLanguageGrammar(SupportedLanguages.Rust));
       }
       const { rootNode } = parseSourceSafe(parser, source);
-      return rootNode.hasError
+      const items = rootNode.hasError
         ? []
-        : rustModuleDeclarations(rootNode, { includeConditionalPaths: true }).filter(
-            (item) => item.owner === '' && !item.inline,
-          );
+        : rustModuleDeclarations(rootNode, { includeConditionalPaths: true });
+      parsed.set(file, items);
+      return items;
     };
-
-    const candidates: string[][] = [];
-    for (const [owner, childBase] of buildOwners(directory, declarations, exists)) {
-      for (const item of declarations(owner)) {
-        if (item.path !== undefined) {
-          const child = resolvedFrom(owner, item.path);
-          if (child?.startsWith(directory + '/') && child.endsWith('.rs'))
-            candidates.push([child.slice(directory.length + 1)]);
-        } else if (childBase === directory) {
-          candidates.push([item.name + '.rs', item.name + '/mod.rs']);
-        }
-      }
-    }
-    return candidates;
+    return collectCandidates(directory, declarations, exists);
   },
 };

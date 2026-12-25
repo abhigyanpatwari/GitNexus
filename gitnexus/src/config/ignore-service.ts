@@ -541,7 +541,7 @@ async function createPathPolicy(repoPath: string, options?: IgnoreOptions) {
   const declarations = createDeclaredSourcePaths(
     repoPath,
     declaredSourceDirectories,
-    (rel, dir) => {
+    (rel, dir, defaultPath = rel) => {
       const decided = userRule(rel, dir);
       if (decided !== undefined) return decided;
       // The directory-form owner sits inside the ignored directory. Default
@@ -549,7 +549,7 @@ async function createPathPolicy(repoPath: string, options?: IgnoreOptions) {
       if (!dir && isDeclaredOwnerPath(rel, declaredSourceDirectories)) return false;
       return dir
         ? isHardcodedIgnoredDirectoryAtPath(repoPath, nodePath.join(repoPath, rel))
-        : shouldIgnorePath(rel);
+        : shouldIgnorePath(defaultPath);
     },
     shouldIgnorePath,
     options?.maxFileSizeBytes,

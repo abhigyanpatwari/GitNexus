@@ -26,8 +26,8 @@
   },
   "rust-dir-build": {
     "path": "compiler-conformance/rust-dir-build",
-    "edges": 2,
-    "declarations": 3
+    "edges": 3,
+    "declarations": 4
   },
   "rust-dir-build-path": {
     "path": "compiler-conformance/rust-dir-build-path",

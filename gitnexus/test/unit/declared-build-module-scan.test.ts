@@ -88,8 +88,48 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
       expect(ignored(child)).toBe(true);
       expect(ignored('src/build/copied.rs')).toBe(false);
       expect(parse).toHaveBeenCalledTimes(4);
+      // The previous child no longer participates in this declaration tree.
+      expect(ignored.declarationCoverageChanged(child)).toBe(false);
+      expect(parse).toHaveBeenCalledTimes(4);
     } finally {
       parse.mockRestore();
+    }
+  });
+
+  it('follows selected children and stops at conflicting, undeclared and ignored paths', async () => {
+    const proof = 'src/build/proof';
+    const nested = proof + '/details.rs';
+    const alternative = proof + '/mod.rs';
+    const literal = 'src/build/literal.rs';
+    await fs.mkdir(path.join(repo, proof));
+    await fs.writeFile(path.join(repo, child), 'mod details;\n#[path = "literal.rs"] mod alt;\n');
+    await fs.writeFile(path.join(repo, nested), '');
+    await fs.writeFile(path.join(repo, literal), '#[path = "proof.rs"] mod cycle;\n');
+    const scan = async () =>
+      (await walkRepositoryPaths(repo))
+        .map((entry) => entry.path)
+        .filter((file) => file.startsWith('src/build/'))
+        .sort();
+    expect(await scan()).toEqual([literal, child, nested]);
+    await fs.writeFile(path.join(repo, alternative), 'mod details;\n');
+    expect(await scan()).toEqual([]);
+    await fs.unlink(path.join(repo, alternative));
+    await fs.writeFile(path.join(repo, '.gitignore'), child + '\n');
+    expect(await scan()).toEqual([]);
+  });
+
+  it('retains an explicit child even when a second declaration has conflicting paths', async () => {
+    const alternative = 'src/build/proof/mod.rs';
+    await fs.mkdir(path.join(repo, 'src/build/proof'));
+    await fs.writeFile(path.join(repo, alternative), '');
+    const explicit = '#[path="build/proof.rs"] mod selected;';
+    for (const body of [explicit + '\nmod proof;', 'mod proof;\n' + explicit]) {
+      await fs.writeFile(path.join(repo, 'src/build.rs'), body);
+      const scanned = (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+      expect(scanned).toContain(child);
+      expect(scanned).not.toContain(alternative);
+      const ignored = await createWatchIgnorePredicate(repo);
+      expect(ignored.watchesDeclarationPresence(child, false)).toBe(true);
     }
   });
 
@@ -458,7 +498,7 @@ pub fn mapped_marker() -> &'static str { "src/build/mod.rs" }
     ['.gitignore', 'src/build/'],
     ['.gitnexusignore', 'src/build/mod.rs'],
     ['src/.gitignore', 'build/proof.rs'],
-  ])('honors %s when a directory-form owner is excluded by %s', async (control, pattern) => {
+  ])('honors %s when the owner or child is excluded by %s', async (control, pattern) => {
     await fs.unlink(path.join(repo, 'src/build.rs'));
     await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod proof;');
     await fs.writeFile(path.join(repo, control), pattern + '\n');

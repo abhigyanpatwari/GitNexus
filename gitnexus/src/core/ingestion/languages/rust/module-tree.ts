@@ -8,14 +8,13 @@ import {
   rustCargoModuleDeclarations,
   rustModuleConflicts,
   rustUsesRelativeImportPaths,
+  type RustModuleLocation,
 } from './cargo-targets.js';
-import type { RustModuleDeclaration } from './cargo-module-files.js';
+import { childFiles, inlineDirectory, type RustModuleDeclaration } from './cargo-module-files.js';
 import { canonicalRustIdent } from './visibility.js';
 
 /** An occurrence of a module. Two targets may compile the same source file. */
-interface Module {
-  readonly file: string;
-  readonly module: string;
+interface Module extends RustModuleLocation {
   readonly root: string;
   readonly parent?: Module;
   readonly segment?: string;
@@ -29,6 +28,7 @@ interface Tree {
   complete: boolean;
   readonly roots: Map<string, Module>;
   readonly locations: Map<string, Module[]>;
+  readonly conflicts: ReadonlySet<string>;
 }
 
 const cache = new WeakMap<
@@ -69,30 +69,11 @@ function declarationsByFile(
   return declarations;
 }
 
-function childFiles(
-  declaration: RustModuleDeclaration,
-  childDir: string,
-  attributeDir: string,
-): string[] {
-  if (declaration.resolvedFile !== undefined) return [declaration.resolvedFile];
-  if (declaration.path !== undefined) return [path.posix.join(attributeDir, declaration.path)];
-  const dir = path.posix.join(childDir, declaration.name);
-  return [`${dir}.rs`, path.posix.join(dir, 'mod.rs')];
-}
-
-function inlineDirectory(
-  decl: RustModuleDeclaration,
-  at: Pick<Module, 'childDir' | 'attributeDir'>,
-): string {
-  return decl.path === undefined
-    ? path.posix.join(at.childDir, decl.name)
-    : path.posix.join(at.attributeDir, decl.path);
-}
-
 function childModules(
   at: Module,
   decl: RustModuleDeclaration,
   files: ReadonlySet<string>,
+  conflicts: ReadonlySet<string>,
 ): Module[] {
   if (decl.inline) {
     const dir = inlineDirectory(decl, at);
@@ -108,22 +89,30 @@ function childModules(
       },
     ];
   }
-  return childFiles(decl, at.childDir, at.attributeDir)
-    .filter((file) => files.has(file))
-    .map((file) => {
-      const dir = path.posix.dirname(file);
-      const ownsDir = decl.path !== undefined || path.posix.basename(file) === 'mod.rs';
-      return {
-        file,
-        module: '',
-        root: at.root,
-        parent: at,
-        segment: decl.name,
-        children: new Map(),
-        childDir: ownsDir ? dir : file.slice(0, -3),
-        attributeDir: dir,
-      };
-    });
+  const candidates = childFiles(decl, at.childDir, at.attributeDir);
+  const selected = candidates.filter((file) => files.has(file));
+  // The inventory can veto an implicit lookup. It cannot supply a module
+  // omitted from the scan, including a file selected by a path attribute.
+  const conflicting =
+    at.conflicting ||
+    decl.conflicting ||
+    selected.length > 1 ||
+    (candidates.length > 1 && conflicts.has(candidates[0]));
+  return selected.map((file) => {
+    const dir = path.posix.dirname(file);
+    const ownsDir = decl.path !== undefined || path.posix.basename(file) === 'mod.rs';
+    return {
+      file,
+      module: '',
+      root: at.root,
+      parent: at,
+      segment: decl.name,
+      children: new Map(),
+      childDir: ownsDir ? dir : file.slice(0, -3),
+      attributeDir: dir,
+      ...(conflicting && { conflicting: true as const }),
+    };
+  });
 }
 
 /** A parent may own its directory or its file stem. Follow its inline
@@ -215,7 +204,7 @@ function addRoot(
     nodes.push(node);
     pending.push({ node, leaving: true });
     for (const decl of declarations.get(node.file)?.get(node.module) ?? []) {
-      const children = childModules(node, decl, files);
+      const children = childModules(node, decl, files, tree.conflicts);
       node.children.set(decl.name, [...(node.children.get(decl.name) ?? []), ...children]);
       pending.push(...children.map((child) => ({ node: child })));
     }
@@ -243,9 +232,9 @@ function treeFor(workspace: ImportResolutionWorkspace): Tree {
     locations: new Map(),
     remaining: maxModules,
     complete: roots !== undefined,
+    conflicts: new Set(rustModuleConflicts(workspace.resolutionConfig)),
   };
   const files = new Set([...workspace.allFilePaths, ...declarations.keys()]);
-  for (const file of rustModuleConflicts(workspace.resolutionConfig)) files.add(file);
   for (const root of roots ?? []) addRoot(tree, root, declarations, files);
   cache.set(workspace.parsedFiles, {
     tree,
@@ -353,6 +342,33 @@ export function rustModuleLocations(
   if (viewers === undefined || head === undefined) return undefined;
   const starts = viewers.flatMap((viewer) => importStarts(viewer, head, absolute, workspace, tree));
   return starts.length === 0 ? undefined : step(starts, tail);
+}
+
+/** On a failed import, distinguish a declared but unavailable module from
+ * an unknown name that may still be resolved by the layout fallback. */
+export function rustMissingModule(
+  file: string,
+  module: string,
+  segments: readonly string[],
+  absolute: boolean,
+  workspace: ImportResolutionWorkspace,
+): boolean {
+  const [head, ...tail] = segments;
+  if (head === undefined) return false;
+  const tree = treeFor(workspace);
+  const viewers = tree.locations.get(keyOf(file, module));
+  if (!viewers) return false;
+  let at: readonly Module[] = viewers.flatMap((viewer) =>
+    importStarts(viewer, head, absolute, workspace, tree),
+  );
+  if (!at.length)
+    return !absolute && viewers.some((viewer) => viewer.children.get(head)?.length === 0);
+  for (const segment of tail) {
+    if (at.some((parent) => parent.children.get(segment)?.length === 0)) return true;
+    at = step(at, [segment]);
+    if (!at.length) break;
+  }
+  return false;
 }
 
 function descendant(node: Module, ancestor: Module): boolean {

@@ -16,6 +16,45 @@ import {
 const { runSource, runSources } = createCallableFixtures(runPipelineFromRepo);
 
 describe('callable value flow', () => {
+  it('distinguishes a namespace function pointer from a same-named local', async () => {
+    const result = await runSource(
+      'cpp',
+      `
+namespace ns {
+  int target() { return 0; }
+  int other() { return 1; }
+  auto fp = target;
+  int indirect() { return ns::fp(); }
+  int shadowed() {
+    auto fp = other;
+    (void)fp;
+    return ns::fp();
+  }
+  int local() {
+    auto fp = other;
+    return fp();
+  }
+  int direct() {
+    auto target = other;
+    (void)target;
+    return ns::target();
+  }
+}
+`,
+    );
+    const calls = getRelationships(result, 'CALLS');
+    expect(calls.filter((edge) => edge.source === 'indirect').map((edge) => edge.target)).toEqual([
+      'target',
+    ]);
+    expect(calls.filter((edge) => edge.source === 'direct').map((edge) => edge.target)).toEqual([
+      'target',
+    ]);
+    expect(calls.filter((edge) => edge.source === 'local').map((edge) => edge.target)).toEqual([
+      'other',
+    ]);
+    expect(calls.some((edge) => edge.source === 'shadowed' && edge.target === 'other')).toBe(false);
+  });
+
   it('uses a C++ function-pointer signature to select one overload and suppresses untyped overload sets', async () => {
     const result = await runSource(
       'cpp',

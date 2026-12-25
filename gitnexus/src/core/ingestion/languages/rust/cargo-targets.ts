@@ -149,6 +149,7 @@ export interface RustModuleLocation {
   readonly file: string;
   /** Namespace within this source file; external file modules start empty. */
   readonly module: string;
+  readonly conflicting?: true;
 }
 
 const moduleKey = (file: string, module: string): string => JSON.stringify([file, module]);
@@ -255,12 +256,16 @@ export function rustCargoImportedModules(
     }
   }
   for (const part of parts) {
-    locations = locations.flatMap(
-      (location) =>
+    locations = locations.flatMap((location) => {
+      const children =
         config.moduleChildren.get(
           moduleKey(location.file, [location.module, part].filter(Boolean).join('::')),
-        ) ?? [],
-    );
+        ) ?? [];
+      // A unique descendant cannot repair an ambiguous parent.
+      return location.conflicting
+        ? children.map((child) => ({ ...child, conflicting: true as const }))
+        : children;
+    });
   }
   return [
     ...new Map(
@@ -290,7 +295,13 @@ export function rustCargoModuleDeclarations(
     const name = parts.pop()!;
     const owner = parts.join('::');
     for (const child of children) {
-      files.get(file)?.push({ name, owner, inline: child.module !== '', resolvedFile: child.file });
+      files.get(file)?.push({
+        name,
+        owner,
+        inline: child.module !== '',
+        resolvedFile: child.file,
+        ...(child.conflicting && { conflicting: true }),
+      });
     }
   }
   return files;
@@ -910,6 +921,7 @@ async function walkCargoModules(
       addLocation(moduleChildren, moduleKey(file, link.module), {
         file: link.file,
         module: link.inline ? link.module : '',
+        ...(link.conflicting && { conflicting: true }),
       });
       if (!link.inline) {
         addLocation(moduleParents, link.file, {

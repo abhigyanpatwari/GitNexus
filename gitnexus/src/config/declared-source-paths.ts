@@ -16,7 +16,7 @@ import {
   MAX_FILE_SIZE_UPPER_BOUND_BYTES,
 } from '../core/ingestion/utils/max-file-size.js';
 
-type IgnoreRule = (relativePath: string, isDirectory: boolean) => boolean;
+type IgnoreRule = (relativePath: string, isDirectory: boolean, defaultPath?: string) => boolean;
 
 function isRepoRelative(relative: string): boolean {
   return (
@@ -47,10 +47,10 @@ function declarationSource(
   ignored: IgnoreRule,
   observe: (relativePath: string) => void,
 ): DeclarationSource | undefined {
-  const root = realpathSync(repoRoot);
+  const root = realpathSync.native(repoRoot);
   const file = path.join(root, relative);
   const parent = path.dirname(file);
-  if (realpathSync(parent) !== parent) return undefined;
+  if (realpathSync.native(parent) !== parent) return undefined;
   const entry = lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (!entry) return undefined;
   if (entry.isFile()) return { path: file, entry, target: file };
@@ -59,7 +59,8 @@ function declarationSource(
   const rel = path.relative(root, target).split(path.sep).join('/');
   if (!isRepoRelative(rel) || rel.split('/').some((part) => part.startsWith('.'))) return undefined;
   const targetDir = path.dirname(target);
-  if (realpathSync(targetDir) !== targetDir || !watchableTarget(rel, ignored)) return undefined;
+  if (realpathSync.native(targetDir) !== targetDir || !watchableTarget(rel, ignored))
+    return undefined;
   observe(rel);
   return { path: file, entry, target };
 }
@@ -82,8 +83,8 @@ function sourceStillMatches(source: DeclarationSource, opened: BigIntStats): boo
     target.isFile() &&
     sameFileState(opened, target) &&
     sameFileState(source.entry, current) &&
-    realpathSync(path.dirname(source.path)) === path.dirname(source.path) &&
-    realpathSync(source.path) === source.target
+    realpathSync.native(path.dirname(source.path)) === path.dirname(source.path) &&
+    realpathSync.native(source.path) === source.target
   );
 }
 
@@ -116,8 +117,16 @@ function readOwner(source: DeclarationSource, maxBytes: number): string | undefi
 
 interface DeclaredPaths {
   readonly files: Map<string, readonly string[]>;
+  /** A file can be selected directly and still compete in another declaration. */
+  readonly competitors: Set<string>;
   /** True when the subtree contains a competing spelling of a declared file. */
   readonly directories: Map<string, boolean>;
+}
+
+/** Apply default ignores outside the one directory admitted by this rule.
+ * User rules always see the original repository path. */
+function defaultCandidatePath(directory: string, member: string): string {
+  return path.posix.join(path.posix.dirname(directory), member);
 }
 
 /** True when `relative` is one of the files allowed to declare a normally ignored directory. */
@@ -137,14 +146,16 @@ function declaredPaths(
   defaultIgnores: (relativePath: string) => boolean,
 ): DeclaredPaths {
   const files = new Map<string, readonly string[]>();
+  const competitors = new Set<string>();
   const directories = new Map<string, boolean>();
   for (const group of alternatives) {
     const candidates = group
-      .filter((member) => !defaultIgnores(path.posix.join(path.posix.dirname(directory), member)))
+      .filter((member) => !defaultIgnores(defaultCandidatePath(directory, member)))
       .map((member) => path.posix.join(directory, member))
       .filter((file) => file.startsWith(directory + '/'));
     for (const file of candidates) {
-      files.set(file, candidates);
+      if (candidates.length > 1) competitors.add(file);
+      if (files.get(file)?.length !== 1) files.set(file, candidates);
       for (
         let dir = path.posix.dirname(file);
         dir.length >= directory.length;
@@ -154,7 +165,7 @@ function declaredPaths(
       }
     }
   }
-  return { files, directories };
+  return { files, directories, competitors };
 }
 
 function admitsOwnerFile(
@@ -168,7 +179,7 @@ function admitsOwnerFile(
     const entry = lstatSync(file, { throwIfNoEntry: false });
     if (!entry) return watching;
     if (entry.isFile()) {
-      return realpathSync(file) === path.join(realpathSync(repoRoot), relative);
+      return realpathSync.native(file) === path.join(realpathSync.native(repoRoot), relative);
     }
     if (!entry.isSymbolicLink()) return false;
     return declarationSource(repoRoot, relative, true, ownerIgnored, () => undefined) !== undefined;
@@ -192,7 +203,7 @@ function admitsCandidate(
     if (
       entry &&
       ((directory ? !entry.isDirectory() : !entry.isFile()) ||
-        realpathSync(file) !== path.join(realpathSync(repoRoot), relative))
+        realpathSync.native(file) !== path.join(realpathSync.native(repoRoot), relative))
     )
       return false;
     // Watch both written alternatives. Moving between them changes which file
@@ -232,15 +243,18 @@ function gatherDeclarations(
   const readSource = (relative: string) => {
     if (!isRepoRelative(relative)) return undefined;
     observe(relative);
-    if (ownerIgnored(relative, false)) return undefined;
     const owner = rule.directoryFor(relative) === directory;
-    const inDirectory = owner && relative.startsWith(directory + '/');
-    if (inDirectory) watched.add(relative);
+    const inDirectory = relative.startsWith(directory + '/');
+    const defaultPath = inDirectory
+      ? defaultCandidatePath(directory, relative.slice(directory.length + 1))
+      : relative;
+    if (ownerIgnored(relative, false, defaultPath)) return undefined;
+    if (owner && inDirectory) watched.add(relative);
     try {
       const source = declarationSource(repoRoot, relative, owner, ownerIgnored, observe);
       if (!source) return undefined;
       const text = readOwner(source, maxBytes);
-      if (inDirectory && text !== undefined) admittedOwner = relative;
+      if (owner && inDirectory && text !== undefined) admittedOwner = relative;
       return text;
     } catch {
       return undefined;
@@ -250,14 +264,14 @@ function gatherDeclarations(
     if (!isRepoRelative(relative))
       throw new Error('Expected a repository-relative declaration path');
     observe(relative);
-    watched.add(relative);
+    if (rule.directoryFor(relative) === directory) watched.add(relative);
     const parent = path.posix.dirname(relative);
-    const directory = path.join(repoRoot, parent);
-    const entry = lstatSync(directory, { throwIfNoEntry: false });
+    const parentPath = path.join(repoRoot, parent);
+    const entry = lstatSync(parentPath, { throwIfNoEntry: false });
     if (
       entry &&
       (!entry.isDirectory() ||
-        realpathSync(directory) !== path.join(realpathSync(repoRoot), parent))
+        realpathSync.native(parentPath) !== path.join(realpathSync.native(repoRoot), parent))
     ) {
       return true;
     }
@@ -298,10 +312,7 @@ function watchesCompetitor(
   directory: string,
   isDirectory?: boolean,
 ): boolean {
-  if (
-    isDirectory !== true &&
-    (watched.has(relative) || (paths.files.get(relative)?.length ?? 0) > 1)
-  )
+  if (isDirectory !== true && (watched.has(relative) || paths.competitors.has(relative)))
     return true;
   if (isDirectory === false) return false;
   if (paths.directories.get(relative)) return true;
@@ -319,9 +330,13 @@ export function createDeclaredSourcePaths(
 ) {
   const maxBytes = Math.min(maxFileSizeBytes, MAX_FILE_SIZE_UPPER_BOUND_BYTES);
   const byName = new Map(rules.map((rule) => [rule.directoryName, rule]));
-  const cache = new Map<string, { source: SourceRule; evidence: SourceEvidence }>();
+  const cache = new Map<
+    string,
+    { source: SourceRule; evidence: SourceEvidence; inputs: Set<string> }
+  >();
   const dependents = new Map<string, Set<string>>();
   const gather = (source: SourceRule) => {
+    const inputs = new Set<string>();
     const evidence = gatherDeclarations(
       repoRoot,
       source,
@@ -329,6 +344,7 @@ export function createDeclaredSourcePaths(
       defaultIgnores,
       maxBytes,
       (path) => {
+        inputs.add(path);
         let owners = dependents.get(path);
         if (!owners) {
           owners = new Set();
@@ -337,7 +353,14 @@ export function createDeclaredSourcePaths(
         owners.add(source.directory);
       },
     );
-    const entry = { source, evidence };
+    // Discard obsolete edges when a declaration or its link target changes.
+    for (const input of cache.get(source.directory)?.inputs ?? []) {
+      if (inputs.has(input)) continue;
+      const owners = dependents.get(input);
+      owners?.delete(source.directory);
+      if (owners?.size === 0) dependents.delete(input);
+    }
+    const entry = { source, evidence, inputs };
     cache.set(source.directory, entry);
     return entry;
   };
@@ -392,7 +415,8 @@ export function createDeclaredSourcePaths(
         const next = gather(source).evidence;
         if (
           evidence.admittedOwner !== next.admittedOwner ||
-          !sameMembers(evidence.paths.files, next.paths.files) ||
+          !sameCandidates(evidence.paths.files, next.paths.files) ||
+          !sameMembers(evidence.paths.competitors, next.paths.competitors) ||
           !sameMembers(evidence.watched, next.watched)
         )
           changed = true;
@@ -402,9 +426,17 @@ export function createDeclaredSourcePaths(
   };
 }
 
-function sameMembers(
-  a: ReadonlyMap<string, unknown> | ReadonlySet<string>,
-  b: ReadonlyMap<string, unknown> | ReadonlySet<string>,
-): boolean {
-  return a.size === b.size && [...a.keys()].every((key) => b.has(key));
+/** Two explicit paths can become alternatives without changing either filename. */
+function sameCandidates(a: DeclaredPaths['files'], b: DeclaredPaths['files']): boolean {
+  if (a.size !== b.size) return false;
+  for (const [file, group] of a) {
+    const other = b.get(file);
+    if (other?.length !== group.length || group.some((entry, i) => entry !== other[i]))
+      return false;
+  }
+  return true;
+}
+
+function sameMembers(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  return a.size === b.size && [...a].every((key) => b.has(key));
 }

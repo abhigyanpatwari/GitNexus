@@ -30,6 +30,29 @@ async function makeRepo(): Promise<string> {
   return repo;
 }
 
+async function observeModuleEdits(repo: string) {
+  const events = new Set<string>();
+  const loop = await startWatchFileLoop(
+    repo,
+    30,
+    async (paths) => {
+      for (const file of paths) events.add(file);
+    },
+    (error) => {
+      throw error;
+    },
+  );
+  loops.push(loop);
+  return async (file: string, contents?: string) => {
+    events.clear();
+    const absolute = path.join(repo, file);
+    if (contents === undefined) await fs.unlink(absolute);
+    else await fs.writeFile(absolute, contents);
+    await waitFor(() => events.has(file));
+    await loop.waitForIdle();
+  };
+}
+
 afterEach(async () => {
   await Promise.all(loops.splice(0).map((loop) => loop.close()));
   await Promise.all(tempDirs.splice(0).map((dir) => cleanupTempDir(dir)));
@@ -161,6 +184,53 @@ describe('watch filesystem integration', () => {
     events.length = 0;
     await fs.writeFile(file, '');
     await waitFor(() => events.includes(hidden));
+  });
+
+  it('reports content edits after a regular file replaces a candidate symlink', async () => {
+    const repo = await makeRepo();
+    await fs.mkdir(path.join(repo, 'src/build'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'src/lib.rs'), 'mod build;\n');
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod part;\n');
+    await fs.writeFile(path.join(repo, 'src/other.rs'), '');
+    const child = 'src/build/part.rs';
+    await fs.symlink('../other.rs', path.join(repo, child));
+    const edit = await observeModuleEdits(repo);
+    await edit(child);
+    await edit(child, '');
+    await edit(child, 'pub fn read() {}\n');
+  });
+
+  it('rearms ignored alternatives when explicit paths become one implicit declaration', async () => {
+    const repo = await makeRepo();
+    const owner = 'src/build/mod.rs';
+    const hidden = 'src/build/part/mod.rs';
+    await fs.mkdir(path.join(repo, 'src/build/part'), { recursive: true });
+    await fs.writeFile(path.join(repo, '.gitignore'), hidden + '\n');
+    await fs.writeFile(path.join(repo, 'src/lib.rs'), 'mod build;\n');
+    await fs.writeFile(
+      path.join(repo, owner),
+      '#[path = "part.rs"] mod a;\n#[path = "part/mod.rs"] mod b;\n',
+    );
+    await fs.writeFile(path.join(repo, 'src/build/part.rs'), '');
+    await fs.writeFile(path.join(repo, hidden), '');
+    const edit = await observeModuleEdits(repo);
+    await edit(owner, 'mod part;\n');
+    await edit(hidden);
+    await edit(hidden, '');
+  });
+
+  it('starts watching nested files when a selected child declares a module', async () => {
+    const repo = await makeRepo();
+    const child = 'src/build/part.rs';
+    const nested = 'src/build/part/details.rs';
+    await fs.mkdir(path.join(repo, 'src/build/part'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'src/lib.rs'), 'mod build;\n');
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod part;\n');
+    await fs.writeFile(path.join(repo, child), '');
+    await fs.writeFile(path.join(repo, nested), '');
+    const edit = await observeModuleEdits(repo);
+    await edit(child, 'mod details;\n');
+    await edit(nested, 'pub fn value() {}\n');
   });
 
   it('fails startup and closes the watcher when the initial analysis fails', async () => {

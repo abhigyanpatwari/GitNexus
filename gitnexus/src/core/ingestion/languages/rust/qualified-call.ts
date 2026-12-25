@@ -826,13 +826,14 @@ function declaredChildren(
   const children = parents[0].children.get(name);
   if (!children) return undefined;
   const first = children[0];
-  if (children.length !== 1 || !files.has(first.file)) return null;
+  if (children.length !== 1 || first.conflicting || !files.has(first.file)) return null;
   if (parents.length === 1) return children;
   const next = [];
   for (const at of parents) {
     const entries = at.children.get(name);
     if (
       entries?.length !== 1 ||
+      entries[0].conflicting ||
       entries[0].file !== first.file ||
       entries[0].module !== first.module
     )
@@ -926,10 +927,8 @@ function importedTypeMember(
   { importedType, parent, name }: ImportedType,
   lookup: QualifiedLookup,
 ): SymbolDefinition | null {
-  if (importedType.type === 'TypeAlias') {
-    const alias = visibleAliasBinding(parent, name, lookup);
-    if (alias?.nodeId !== importedType.nodeId) return rejectQualifiedCall(lookup);
-  }
+  const visible = visibleAliasBinding(parent, name, lookup);
+  if (visible?.nodeId !== importedType.nodeId) return rejectQualifiedCall(lookup);
   return resolveUfcsOrTraitImpl(importedType, lookup) ?? null;
 }
 

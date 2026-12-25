@@ -424,7 +424,11 @@ export async function startWatchFileLoop(
       const relative = repoRelativeWatchPath(repoPath, changedPath);
       if (relative && isRelevantWatchPath(relative) && !isAnalyzerOwnedWatchPath(relative)) {
         // Only creation and removal of an ignored competitor can change coverage.
-        if (event === 'change' && presenceOnly.has(relative)) return;
+        if (event === 'change' && presenceOnly.has(relative)) {
+          // An atomic save can replace an ignored link with a regular source.
+          if (ignorePath(changedPath, false)) return;
+          presenceOnly.delete(relative);
+        }
         queue.enqueue(relative);
       }
     });
