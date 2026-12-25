@@ -217,6 +217,10 @@ export interface RustBlockMacro {
   readonly block: readonly [startLine: number, startCol: number, endLine: number, endCol: number];
 }
 
+/** A fixed type is written in the impl's scope. A repeated parameter uses
+ * its first position as an identity. A fresh, unconstrained slot is null. */
+export type RustInherentArgument = string | number | null;
+
 /**
  * A file's module-level macro facts the resolver needs across files, which no
  * declaration capture carries: each `macro_rules!` (and whether
@@ -250,8 +254,8 @@ export interface RustMacroFacts {
   readonly moduleDeclarations?: readonly RustModuleDeclaration[];
   /** Inherent methods are reached through their owner, outside the module export surface. */
   readonly inherentVisibility?: Readonly<Record<string, string>>;
-  /** Receiver arguments fixed by an inherent impl, keyed by method position. */
-  readonly inherentSpecializations?: Readonly<Record<string, readonly string[]>>;
+  /** Receiver constraints from an inherent impl, keyed by method position. */
+  readonly inherentSpecializations?: Readonly<Record<string, readonly RustInherentArgument[]>>;
   readonly traitReceivers?: Readonly<Record<string, RustTraitReceiver>>;
   /** Trait methods with bodies, keyed by their function scope. A null mode
    * can be invoked via an explicit Self but supplies no receiver evidence. */
@@ -328,17 +332,32 @@ function appendNestedExportedMacros(
 
 /** An impl for Slot<T> with a fresh T applies to every Slot. An impl for
  * Slot<u8> needs evidence for that instantiation before an alias can use it. */
-function inherentSpecialization(impl: SyntaxNode): string[] | undefined {
+function inherentSpecialization(impl: SyntaxNode): RustInherentArgument[] | undefined {
   const type = impl.childForFieldName('type');
   if (type?.type !== 'generic_type') return;
-  const args = findChild(type, 'type_arguments')?.namedChildren.map((arg) => arg.text);
+  const args = findChild(type, 'type_arguments')?.namedChildren;
   if (!args?.length) return;
-  const parameters = new Set(
-    impl
-      .childForFieldName('type_parameters')
-      ?.namedChildren.map((p) => p.childForFieldName('name')?.text),
-  );
-  return args.every((arg) => parameters.delete(arg)) ? undefined : args;
+  const first = new Map<string, number | null>();
+  for (const param of impl.childForFieldName('type_parameters')?.namedChildren ?? []) {
+    const name = param.childForFieldName('name')?.text;
+    if (name) first.set(name, null);
+  }
+  const pattern: RustInherentArgument[] = [];
+  for (const arg of args) {
+    if (arg.type === 'line_comment' || arg.type === 'block_comment') continue;
+    const text = arg.text;
+    const previous = first.get(text);
+    if (previous === undefined) {
+      pattern.push(text);
+    } else if (previous === null) {
+      first.set(text, pattern.length);
+      pattern.push(null);
+    } else {
+      pattern[previous] = previous;
+      pattern.push(previous);
+    }
+  }
+  return pattern.some((arg) => arg !== null) ? pattern : undefined;
 }
 
 function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
@@ -367,9 +386,9 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
   // Collect these while the index implementation pass is already visiting
   // methods. Trait impls inherit the trait's visibility.
   let inherentVisibility: Record<string, string> | undefined;
-  let inherentSpecializations: Record<string, readonly string[]> | undefined;
+  let inherentSpecializations: Record<string, readonly RustInherentArgument[]> | undefined;
   let previousImpl: number | undefined;
-  let specialization: string[] | undefined;
+  let specialization: RustInherentArgument[] | undefined;
   const indexDeclarations = rustIndexDeclarations(root, (impl, method) => {
     if (previousImpl !== impl.id) {
       previousImpl = impl.id;
@@ -834,14 +853,26 @@ function captureStructNamespaces(
     );
 }
 
+/** Strip trivia only from the nominal path. Preserve token boundaries in
+ * the argument list for the type-list reader. */
+function rustAliasCapture(tag: string, node: SyntaxNode): Capture {
+  if (node.type === 'scoped_type_identifier')
+    return syntheticCapture(tag, node, rustVisibilityTokens(node));
+  if (node.type !== 'generic_type') return nodeToCapture(tag, node);
+  const owner = node.childForFieldName('type');
+  const args = findChild(node, 'type_arguments');
+  if (!owner || !args) return nodeToCapture(tag, node);
+  return syntheticCapture(
+    tag,
+    node,
+    rustVisibilityTokens(owner) + rustTypeListCapture(tag, args).text,
+  );
+}
+
 function rustScopeCapture(tag: string, node: SyntaxNode): Capture {
   if (tag === '@declaration.type-parameters') return rustTypeListCapture(tag, node);
-  if (
-    tag === '@declaration.field-type' &&
-    node.type === 'scoped_type_identifier' &&
-    node.parent?.type === 'type_item'
-  )
-    return syntheticCapture(tag, node, rustVisibilityTokens(node));
+  if (tag === '@declaration.field-type' && node.parent?.type === 'type_item')
+    return rustAliasCapture(tag, node);
   if (node.type !== 'scoped_identifier') return nodeToCapture(tag, node);
   if (tag === '@reference.name' && node.parent?.type === 'macro_invocation') {
     const path = rustVisibilityTokens(node);

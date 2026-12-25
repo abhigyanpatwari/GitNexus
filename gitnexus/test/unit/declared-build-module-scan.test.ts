@@ -97,15 +97,56 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     }
   });
 
-  it('keeps ordinary siblings after deeply nested conditional paths', async () => {
-    const depth = 16;
-    const nested = '#[cfg_attr(feature="x", path="alt")] mod branch {'.repeat(depth);
-    await fs.writeFile(
-      path.join(repo, 'src/build.rs'),
-      '#[path="build"] mod regular { mod proof; }\n' + nested + 'mod leaf;' + '}'.repeat(depth),
-    );
-    expect((await createWatchIgnorePredicate(repo))(child)).toBe(false);
+  it.each(['before', 'after'])(
+    'keeps an ordinary sibling %s deeply nested conditional paths',
+    async (order) => {
+      const depth = 16;
+      const nested = '#[cfg_attr(feature="x", path="alt")] mod branch {'.repeat(depth);
+      // Inline bodies are visited from a stack. Exercise both traversal orders.
+      const siblings = [
+        '#[path="build"] mod regular { mod proof; }',
+        nested + 'mod leaf;' + '}'.repeat(depth),
+      ];
+      if (order === 'after') siblings.reverse();
+      await fs.writeFile(path.join(repo, 'src/build.rs'), siblings.join('\n'));
+      expect((await createWatchIgnorePredicate(repo))(child)).toBe(false);
+    },
+  );
+
+  it('keeps both child directories when two targets select the same file differently', async () => {
+    // main.rs uses plain mod build and lib.rs specifies the file.
+    await fs.writeFile(path.join(repo, 'src/lib.rs'), '#[path="build.rs"] mod build;');
+    await fs.writeFile(path.join(repo, 'src/build.rs'), 'mod bridge;');
+    await fs.writeFile(path.join(repo, 'src/bridge.rs'), '#[path="build/proof.rs"] mod proof;');
+    const implicit = 'src/build/bridge.rs';
+    await fs.writeFile(path.join(repo, implicit), 'pub fn other() {}');
+    const files = (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+    const ignored = await createWatchIgnorePredicate(repo);
+    for (const file of [implicit, child]) {
+      expect(files).toContain(file);
+      expect(ignored(file)).toBe(false);
+    }
   });
+
+  it.each(['target', 'out', 'node_modules'])(
+    'does not read an owner under an ignored %s ancestor to admit a child',
+    async (ancestor) => {
+      const bridge = ancestor + '/src/build.rs';
+      await fs.mkdir(path.dirname(path.join(repo, bridge)), { recursive: true });
+      await fs.writeFile(
+        path.join(repo, 'src/build.rs'),
+        '#[path="../' + bridge + '"] mod foreign;',
+      );
+      await fs.writeFile(path.join(repo, bridge), '#[path="../../src/build/proof.rs"] mod proof;');
+      const files = (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+      const ignored = await createWatchIgnorePredicate(repo);
+      expect(files).toContain('src/build.rs');
+      for (const file of [bridge, child]) {
+        expect(files).not.toContain(file);
+        expect(ignored(file)).toBe(true);
+      }
+    },
+  );
 
   it('tracks a source outside the build directory that declares a child back inside it', async () => {
     const bridge = 'src/elsewhere.rs';

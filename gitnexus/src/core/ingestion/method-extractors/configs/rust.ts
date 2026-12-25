@@ -30,6 +30,13 @@ function extractRustMethodName(node: SyntaxNode): string | undefined {
 
 const implCollisions = new WeakMap<SyntaxNode['tree'], ReadonlySet<number>>();
 
+/** The graph qualifies both Slot<u8> and Slot<u32> as Slot. Detect
+ * collisions on that same name before assigning method IDs. */
+function implReceiverName(owner: SyntaxNode): string {
+  if (owner.type !== 'generic_type') return owner.text;
+  return (owner.childForFieldName('type') ?? owner).text;
+}
+
 /** Separate impl blocks can define the same method for a single receiver.
  * A per-block overload list cannot see the other declaration in that file. */
 function collidingImplMethods(root: SyntaxNode): ReadonlySet<number> {
@@ -39,10 +46,7 @@ function collidingImplMethods(root: SyntaxNode): ReadonlySet<number> {
     const owner = impl.childForFieldName('type');
     const body = impl.childForFieldName('body');
     if (!owner || !body) continue;
-    // The graph qualifies both Slot<u8> and Slot<u32> as Slot. Detect
-    // collisions on that same name before assigning method IDs.
-    const receiver =
-      owner.type === 'generic_type' ? (owner.childForFieldName('type') ?? owner).text : owner.text;
+    const receiver = implReceiverName(owner);
     for (const method of body.namedChildren) {
       if (method.type !== 'function_item') continue;
       const name = extractRustMethodName(method);

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, cpSync, mkdirSync, mkdtempSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { it } from 'node:test';
 import { compilerPath } from '../../toolchain.mjs';
 import {
@@ -22,7 +22,7 @@ for (const name of ['rust-dir-build', 'rust-file-build', 'rust-dir-build-path'])
   });
 }
 
-function assertRustError(dir: string, code: string) {
+function assertRustError(dir: string, code: string | RegExp) {
   const check = spawnSync(
     compilerPath('rustc'),
     ['--edition=2021', '--crate-type=lib', '--emit=metadata', '--error-format=json', 'src/lib.rs'],
@@ -30,6 +30,8 @@ function assertRustError(dir: string, code: string) {
   );
   if (check.error) throw check.error;
   assert.equal(check.status, 1, check.stderr);
+  // A missing explicit file has a diagnostic without a rustc error code.
+  if (code instanceof RegExp) return assert.match(check.stderr, code);
   assert.ok(
     check.stderr
       .trim()
@@ -155,6 +157,47 @@ it('scans both compiler selections of a conditional inline module path', async (
   }
 });
 
+for (const inline of [false, true]) {
+  it(
+    'never rebases an absolute cfg_attr path for ' + (inline ? 'an inline module' : 'a file'),
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'gn-missing-module-'));
+      try {
+        const name = basename(dir);
+        const spec = '/' + name + (inline ? '' : '/external.rs');
+        const declaration = inline ? 'mod inner { pub mod child; }' : 'mod child;';
+        const imported = inline ? 'inner::child' : 'child';
+        copyFileSync(join(fixtures, 'rust-dir-build/Cargo.toml'), join(dir, 'Cargo.toml'));
+        mkdirSync(join(dir, 'src', name), { recursive: true });
+        writeFileSync(
+          join(dir, 'src', name, inline ? 'child.rs' : 'external.rs'),
+          'pub fn decoy() {}',
+        );
+        writeFileSync(
+          join(dir, 'src/lib.rs'),
+          '#[cfg_attr(all(), path="' +
+            spec +
+            '")] ' +
+            declaration +
+            '\nuse crate::' +
+            imported +
+            '::decoy;\npub fn probe() { decoy() }\n',
+        );
+        assertRustError(dir, inline ? 'E0583' : /couldn.t (?:read|find file).*external\.rs/);
+        for (const manifest of [true, false]) {
+          if (!manifest) unlinkSync(join(dir, 'Cargo.toml'));
+          const result = await runPipelineFromRepo(dir, () => {});
+          assert.ok(getNodesByLabel(result, 'Function').includes('decoy'));
+          assert.deepEqual(getRelationships(result, 'IMPORTS'), []);
+          assert.deepEqual(getRelationships(result, 'CALLS'), []);
+        }
+      } finally {
+        cleanupTempDirSync(dir);
+      }
+    },
+  );
+}
+
 it('keeps explicitly selected owners in separate Cargo targets distinct', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'gn-rust-shared-owners-'));
   try {
@@ -276,6 +319,8 @@ const exported = 'pub mod parent { pub use crate::build::Alias as Selected; }';
 const selected = 'crate::parent::Selected';
 const duplicate = 'pub type Alias = crate::Item; pub type Alias = u32;';
 const excluded = '#[cfg(any())] pub type Alias = crate::Item;';
+const overloaded =
+  'pub struct Slot<T>(T); impl Slot<u8> { pub fn make() -> u32 { 8 } } impl Slot<u32> { pub fn make() -> u32 { 32 } }';
 for (const [code, declaration, imports, path] of [
   ['E0391', 'pub type Alias = Other; type Other = Alias;', exported, selected],
   ['E0432', excluded, exported, selected],
@@ -289,11 +334,25 @@ for (const [code, declaration, imports, path] of [
     selected,
   ],
   [
-    'E0034',
-    'pub struct Slot<T>(T); impl Slot<u8> { pub fn make() -> u32 { 8 } } impl Slot<u32> { pub fn make() -> u32 { 32 } }',
-    '',
-    'build::Slot',
+    'E0599',
+    'pub struct Pair<T,U>(T,U); impl<T> Pair<T,u8> { pub fn make() -> u32 { 1 } } pub type Alias = Pair<u32,u16>;',
+    exported,
+    selected,
   ],
+  [
+    'E0599',
+    'pub struct Pair<T,U>(T,U); impl<T> Pair<T,T> { pub fn make() -> u32 { 1 } } pub type Alias = Pair<u8,u16>;',
+    exported,
+    selected,
+  ],
+  [
+    'E0599',
+    'pub struct Triple<T,U,V>(T,U,V); impl<T> Triple<T,T,u8> { pub fn make() -> u32 { 1 } } pub type Alias<X> = Triple<X,u32,X>;',
+    exported,
+    selected,
+  ],
+  ['E0034', overloaded, '', 'build::Slot'],
+  ['E0034', overloaded + ' pub type Alias<T> = Slot<T>;', exported, selected],
   ['E0603', 'type Alias = crate::Item;', 'use build::Alias;', 'Alias'],
   ['E0603', 'type Alias = crate::Item;', '', 'build::Alias'],
   [

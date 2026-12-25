@@ -30,6 +30,11 @@ namespace ns {
     (void)fp;
     return ns::fp();
   }
+  int parameter(int (*fp)()) {
+    (void)fp;
+    return ns::fp();
+  }
+  int bare(int (*fp)()) { return fp(); }
   int local() {
     auto fp = other;
     return fp();
@@ -40,19 +45,30 @@ namespace ns {
     return ns::target();
   }
 }
+namespace sibling {
+  auto fp = ns::other;
+  int outside() { return ns::fp(); }
+}
+auto fp = ns::target;
+int global() {
+  auto fp = ns::other;
+  (void)fp;
+  return ::fp();
+}
+int exercise() { return ns::parameter(ns::other) + ns::bare(ns::other); }
 `,
     );
     const calls = getRelationships(result, 'CALLS');
-    expect(calls.filter((edge) => edge.source === 'indirect').map((edge) => edge.target)).toEqual([
-      'target',
-    ]);
-    expect(calls.filter((edge) => edge.source === 'direct').map((edge) => edge.target)).toEqual([
-      'target',
-    ]);
-    expect(calls.filter((edge) => edge.source === 'local').map((edge) => edge.target)).toEqual([
-      'other',
-    ]);
-    expect(calls.some((edge) => edge.source === 'shadowed' && edge.target === 'other')).toBe(false);
+    for (const source of ['indirect', 'direct', 'shadowed', 'parameter', 'outside', 'global']) {
+      expect(calls.filter((edge) => edge.source === source).map((edge) => edge.target)).toEqual([
+        'target',
+      ]);
+    }
+    for (const source of ['local', 'bare']) {
+      expect(calls.filter((edge) => edge.source === source).map((edge) => edge.target)).toEqual([
+        'other',
+      ]);
+    }
   });
 
   it('uses a C++ function-pointer signature to select one overload and suppresses untyped overload sets', async () => {

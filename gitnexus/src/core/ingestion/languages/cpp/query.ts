@@ -378,6 +378,21 @@ const CPP_SCOPE_QUERY = `
   type: (_) @type-binding.type
   declarator: (identifier) @type-binding.name) @type-binding.parameter
 
+;; A function pointer or reference parameter owns its name. Capture only
+;; that claim. The function's return type is not the parameter's type.
+(parameter_declaration
+  declarator: (function_declarator
+    declarator: (parenthesized_declarator [
+      (pointer_declarator declarator: (identifier) @type-binding.name)
+      (reference_declarator (identifier) @type-binding.name)
+    ]))) @type-binding.parameter
+(optional_parameter_declaration
+  declarator: (function_declarator
+    declarator: (parenthesized_declarator [
+      (pointer_declarator declarator: (identifier) @type-binding.name)
+      (reference_declarator (identifier) @type-binding.name)
+    ]))) @type-binding.parameter
+
 ;; Type bindings — reference parameter (const std::string& name)
 (parameter_declaration
   type: (_) @type-binding.type

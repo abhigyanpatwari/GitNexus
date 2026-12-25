@@ -54,3 +54,19 @@ pub fn through_specialization() -> u32 {
 pub fn through_owner() -> u32 {
     build::Slot::<u32>::width()
 }
+
+pub fn through_inference() -> u32 {
+    build::Forward::unique()
+}
+
+pub fn through_placeholder() -> u32 {
+    build::Forward::<_>::unique()
+}
+
+pub fn through_partial() -> u32 {
+    build::Mixed::partial()
+}
+
+pub fn through_repeated() -> u32 {
+    build::Equal::same()
+}

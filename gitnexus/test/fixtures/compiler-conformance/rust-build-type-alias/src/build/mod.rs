@@ -19,10 +19,14 @@ impl<T> Slot<T> {
     }
 }
 
-pub type Concrete = Slot<u32>;
+pub type Concrete = self /* declaring module */ :: Slot<u32>;
 pub type Forward<T> = Slot<T>;
 
 impl Slot<u8> {
+    pub(super) fn unique() -> u32 {
+        8
+    }
+
     pub(super) fn width() -> u32 {
         8
     }
@@ -35,3 +39,19 @@ impl Slot<u32> {
 }
 
 pub type Narrow = Forward<u8>;
+
+pub struct Pair<T, U>(T, U);
+impl<T> Pair<T, u8> {
+    pub(super) fn partial() -> u32 {
+        1
+    }
+}
+
+impl<T> Pair<T, T> {
+    pub(super) fn same() -> u32 {
+        2
+    }
+}
+
+pub type Mixed = Pair<u32, u8>;
+pub type Equal = Pair<u32, u32>;

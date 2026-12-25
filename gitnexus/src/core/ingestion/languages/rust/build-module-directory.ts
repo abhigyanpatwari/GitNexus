@@ -24,17 +24,16 @@ function resolvedFrom(file: string, spec: string): string | undefined {
   return path.posix.join(path.posix.dirname(file), spec);
 }
 
-/** Parse each selected owner once, retaining the base for its plain mod
- * declarations. An explicit path uses the declaring file's directory. */
-function buildOwners(
+/** The same file can have two child directories across crate roots. An
+ * explicit path uses the declaring file's directory, a plain mod its stem. */
+function* buildOwners(
   directory: string,
   declarations: (file: string) => readonly RustModuleDeclaration[],
   exists: (file: string) => boolean,
-): Map<string, string> {
+): Generator<[string, string]> {
   const parent = path.posix.dirname(directory);
   const fileOwner = directory + '.rs';
   const dirOwner = directory + '/mod.rs';
-  const owners = new Map<string, string>();
   let implicit = false;
   for (const root of ['lib.rs', 'main.rs']) {
     const file = path.posix.join(parent, root);
@@ -45,16 +44,15 @@ function buildOwners(
       }
       const selected = resolvedFrom(file, item.path);
       if (selected === dirOwner || selected === fileOwner)
-        owners.set(selected, path.posix.dirname(selected));
+        yield [selected, path.posix.dirname(selected)];
     }
   }
   // E0761 applies only to implicit lookup. An explicit path can still
   // select either file when both conventional spellings exist.
-  if (!implicit) return owners;
+  if (!implicit) return;
   const hasFile = exists(fileOwner);
   const hasDirectory = exists(dirOwner);
-  if (hasFile !== hasDirectory) owners.set(hasFile ? fileOwner : dirOwner, directory);
-  return owners;
+  if (hasFile !== hasDirectory) yield [hasFile ? fileOwner : dirOwner, directory];
 }
 
 // Unknown cfg_attr paths can multiply with every nested inline module.

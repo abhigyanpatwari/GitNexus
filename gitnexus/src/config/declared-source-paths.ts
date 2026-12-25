@@ -129,17 +129,6 @@ function defaultCandidatePath(directory: string, member: string): string {
   return path.posix.join(path.posix.dirname(directory), member);
 }
 
-/** True when `relative` is one of the files allowed to declare a normally ignored directory. */
-export function isDeclaredOwnerPath(
-  relative: string,
-  rules: readonly DeclaredSourceDirectory[],
-): boolean {
-  return rules.some((rule) => {
-    const directory = rule.directoryFor(relative);
-    return directory !== undefined && directory !== relative;
-  });
-}
-
 function declaredPaths(
   directory: string,
   alternatives: readonly (readonly string[])[],

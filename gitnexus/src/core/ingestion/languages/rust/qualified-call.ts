@@ -45,6 +45,7 @@ import {
   rustVisibleAliasItems,
 } from './import-target.js';
 import type { RustImportModule } from './inline-imports.js';
+import type { RustInherentArgument } from './captures.js';
 import { canonicalRustIdent } from './visibility.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { perFileSet } from '../../utils/per-file-set.js';
@@ -101,7 +102,7 @@ interface QualifiedFacts {
   readonly declaredModules: Map<string, DeclaredTarget>;
   readonly aliasOwners: Map<string, AliasResolution | undefined>;
   readonly inherentVisibility: Map<string, Readonly<Record<string, string>>>;
-  readonly specializations: Map<string, Readonly<Record<string, readonly string[]>>>;
+  readonly specializations: Map<string, Readonly<Record<string, readonly RustInherentArgument[]>>>;
   readonly typeClaims: Set<string>;
   readonly unresolvedTraitCalls: WeakSet<QualifiedSite>;
   implementations?: TraitImplMaps;
@@ -347,7 +348,10 @@ export function prepareRustQualifiedCalls(
 ): ImportResolutionWorkspace {
   const allFilePaths = new Set<string>();
   const inherentVisibility = new Map<string, Readonly<Record<string, string>>>();
-  const specializations = new Map<string, Readonly<Record<string, readonly string[]>>>();
+  const specializations = new Map<
+    string,
+    Readonly<Record<string, readonly RustInherentArgument[]>>
+  >();
   for (const file of parsedFiles) {
     allFilePaths.add(file.filePath);
     const facts = rustMacroFactsOf(file);
@@ -1104,21 +1108,36 @@ function argumentKeyAt(
   });
 }
 
-function aliasArgumentKey(alias: AliasResolution, lookup: QualifiedLookup): string | undefined {
-  if (!alias.args?.length) return;
-  const written = typeApplicationArguments(lookup.writtenOwner);
-  const keys: string[] = [];
-  for (const arg of alias.args) {
-    if (arg === undefined) return;
-    let key: string | undefined;
-    if (typeof arg === 'number') {
-      const text = written?.[arg];
-      if (text) key = traitArgumentKey([text], lookup);
-    } else key = argumentKeyAt(arg.at, [arg.text], lookup);
-    if (!key) return;
-    keys.push(key);
-  }
-  return keys.join('\0');
+/** A written argument is resolved where it appears, on the alias or the call. */
+function aliasArgumentKey(
+  arg: AliasArgument | undefined,
+  written: readonly string[] | undefined,
+  lookup: QualifiedLookup,
+): string | undefined {
+  if (arg === undefined) return;
+  if (typeof arg !== 'number') return argumentKeyAt(arg.at, [arg.text], lookup);
+  const text = written?.[arg];
+  if (text) return traitArgumentKey([text], lookup);
+}
+
+/** A repeated impl parameter can link two alias arguments and vice versa.
+ * Follow those equalities before assigning either slot a concrete type. */
+function bindArgument(
+  bindings: (number | string)[],
+  expected: number | string,
+  supplied: number | string,
+): boolean {
+  const resolve = (value: number | string) => {
+    while (typeof value === 'number' && bindings[value] !== undefined) value = bindings[value];
+    return value;
+  };
+  const left = resolve(expected);
+  const right = resolve(supplied);
+  if (left === right) return true;
+  if (typeof left === 'number') bindings[left] = right;
+  else if (typeof right === 'number') bindings[right] = left;
+  else return false;
+  return true;
 }
 
 /** Only filter specialized methods when the call specifies a receiver.
@@ -1135,12 +1154,22 @@ function matchesInherentReceiver(
     range.startLine + ':' + range.startCol
   ];
   if (!args) return true;
-  const required = argumentKeyAt(method, args, lookup);
-  if (required === undefined) return false;
-  const supplied = alias
-    ? aliasArgumentKey(alias, lookup)
-    : traitArgumentKey(typeApplicationArguments(lookup.writtenOwner), lookup);
-  return required === supplied;
+  const written = typeApplicationArguments(lookup.writtenOwner);
+  let bindings: (number | string)[] | undefined;
+  return args.every((required, i) => {
+    if (required === null) return true;
+    const arg = alias ? alias.args?.[i] : i;
+    // Slots below args.length belong to the impl. Omitted arguments and
+    // placeholders use a disjoint set of slots on the caller's side.
+    const open = typeof arg === 'number' && (!written || written[arg] === '_');
+    const supplied = open ? args.length + arg : aliasArgumentKey(arg, written, lookup);
+    const expected =
+      typeof required === 'number' ? required : argumentKeyAt(method, [required], lookup);
+    if (expected === undefined || supplied === undefined) return false;
+    if (typeof expected === 'string' && typeof supplied === 'string') return expected === supplied;
+    bindings ??= [];
+    return bindArgument(bindings, expected, supplied);
+  });
 }
 
 function findAssociatedFn(

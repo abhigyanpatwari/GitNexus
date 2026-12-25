@@ -1048,9 +1048,8 @@ function emitFormalFacts(
   }
 }
 
-/** A qualified callee can name a nonlocal callable variable. The flow
- * solver reads the nearest lexical cell, so a shadowing local or parameter
- * prevents using that cell as evidence for the qualified call. */
+/** Only nonlocal bindings can supply a qualified callee. Skip over
+ * unrelated locals and leave the exact owner lookup to the scope pass. */
 function hasCalleeBinding(
   call: SyntaxNode,
   callee: OperandSyntax,
@@ -1067,14 +1066,30 @@ function hasCalleeBinding(
     node !== null;
     node = nearestAnchor(parentOf(node, bindings), bindings)
   ) {
-    if (bindings.formalByOwner.get(node.id)?.has(name)) return false;
-    if (assignments?.has(node.id) || signatures?.has(node.id))
-      return (
-        nearestFunctionOwner(node, bindings.parentById, bindings.functionOwnerById, options) ===
-        undefined
-      );
+    if (!assignments?.has(node.id) && !signatures?.has(node.id)) continue;
+    if (!nearestFunctionOwner(node, bindings.parentById, bindings.functionOwnerById, options))
+      return true;
   }
   return false;
+}
+
+function invokeBinding(
+  callee: OperandSyntax,
+  node: SyntaxNode,
+  options: CallableFlowCaptureOptions,
+  isBinding: boolean,
+  knownCallableNames: ReadonlySet<string>,
+): OperandSyntax {
+  if (!isBinding)
+    return knownCallableNames.has(callee.name) ? asCallableDesignator(callee) : callee;
+  if (!callee.callableReference) return callee;
+  // A root-qualified reference may have just one identifier leaf.
+  const raw = callee.qualifiedName ?? coreOperandNode(node, options).text;
+  return {
+    ...callee,
+    expressionKind: 'binding',
+    qualifiedName: (options.normalizeQualifiedName?.(raw) ?? raw).replace(/\s+/g, ''),
+  };
 }
 
 function emitCallFacts(
@@ -1246,10 +1261,13 @@ function emitCallFacts(
 
   if (callee === undefined) return;
   if (callee.indirection > 0 || calleeIsValueBinding) {
-    const invokeCallee =
-      !calleeIsValueBinding && knownCallableNames.has(callee.name)
-        ? asCallableDesignator(callee)
-        : callee;
+    const invokeCallee = invokeBinding(
+      callee,
+      calleeNode,
+      options,
+      calleeIsValueBinding,
+      knownCallableNames,
+    );
     emitInvoke(callSite, invokeCallee, 'indirect', args.length, out, options);
   }
 }
@@ -1300,7 +1318,14 @@ function emitInvoke(
       '@reference.name': operandCapture('@reference.name', callee),
       '@reference.arity': syntheticCapture('@reference.arity', call, String(arity)),
     });
-  } else if (options.emitCanonicalInvokeReference === true) {
+  } else if (
+    options.emitCanonicalInvokeReference === true &&
+    (callee.expressionKind !== 'binding' ||
+      !callee.qualifiedName ||
+      callee.qualifiedName === '.' + callee.name)
+  ) {
+    // Multi-segment calls already carry a qualified reference. A second
+    // bare reference would resolve against an unrelated local value.
     out.push({
       '@reference.call.free': nodeToCapture('@reference.call.free', call),
       '@reference.name': operandCapture('@reference.name', callee),

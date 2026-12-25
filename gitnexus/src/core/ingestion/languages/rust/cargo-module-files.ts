@@ -220,7 +220,13 @@ export function childFiles(
   attributeDir: string,
 ): string[] {
   if (declaration.resolvedFile !== undefined) return [declaration.resolvedFile];
-  if (declaration.path !== undefined) return [path.posix.join(attributeDir, declaration.path)];
+  // An absolute attribute on this item or an enclosing inline module
+  // cannot select a repository-relative file. Keep the declaration itself.
+  if (path.win32.isAbsolute(attributeDir)) return [];
+  if (declaration.path !== undefined) {
+    if (path.win32.isAbsolute(declaration.path)) return [];
+    return [path.posix.join(attributeDir, declaration.path)];
+  }
   const dir = path.posix.join(childDir, declaration.name);
   return [`${dir}.rs`, path.posix.join(dir, 'mod.rs')];
 }
@@ -229,9 +235,12 @@ export function inlineDirectory(
   decl: RustModuleDeclaration,
   at: { readonly childDir: string; readonly attributeDir: string },
 ): string {
-  return decl.path === undefined
-    ? path.posix.join(at.childDir, decl.name)
-    : path.posix.join(at.attributeDir, decl.path);
+  // Inline items are still in this file. Preserve an unavailable base so
+  // their external children cannot fall back to the declaring directory.
+  if (path.win32.isAbsolute(at.attributeDir)) return at.attributeDir;
+  if (decl.path === undefined) return path.posix.join(at.childDir, decl.name);
+  if (path.win32.isAbsolute(decl.path)) return decl.path;
+  return path.posix.join(at.attributeDir, decl.path);
 }
 
 interface ModulePaths {
@@ -531,7 +540,7 @@ export function rustModuleFiles(
         const value = attribute.childForFieldName('value');
         if (!value || override !== undefined) return undefined;
         override = rustStringValue(value);
-        if (override === undefined || path.posix.isAbsolute(override) || override.includes('\\'))
+        if (override === undefined || path.win32.isAbsolute(override) || override.includes('\\'))
           return undefined;
       }
       const body = node.childForFieldName('body');
