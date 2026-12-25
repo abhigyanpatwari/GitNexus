@@ -7,7 +7,12 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 export function specializedTraitReceiver(impl: SyntaxNode): SyntaxNode | undefined {
   if (impl.type !== 'impl_item' || !impl.childForFieldName('trait')) return;
   const receiver = impl.childForFieldName('type');
-  if (receiver?.type === 'reference_type' || receiver?.type === 'generic_type') return receiver;
+  if (
+    receiver?.type === 'reference_type' ||
+    receiver?.type === 'generic_type' ||
+    receiver?.type === 'primitive_type'
+  )
+    return receiver;
 }
 
 /** Tree-sitter represents an explicit `self: Type` as a regular parameter. */

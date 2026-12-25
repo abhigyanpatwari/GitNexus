@@ -1,5 +1,5 @@
 import { parseAndExtractMethods } from '../../../../../test/helpers/has-method.js';
-import { describe, it, expect, beforeAll } from '../../../support/fixtures.js';
+import { describe, it, expect, beforeAll, useFixture } from '../../../support/fixtures.js';
 import Parser from 'tree-sitter';
 import { loadParser, loadLanguage } from '../../../../../dist/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../../../dist/config/supported-languages.js';
@@ -83,5 +83,51 @@ impl Foo {
     if (bar) {
       expect(bar.enclosingClassId).toBe('Impl:src/lib.rs:Foo');
     }
+  });
+});
+
+describe('Rust trait implementation ownership (#4810)', () => {
+  const result = useFixture('rust-trait-owners', {
+    'src/other.rs': 'pub struct Remote;',
+    'src/lib.rs': `
+mod other;
+use other::Remote;
+trait Speak { fn speak(&self); }
+struct Plain;
+enum Choice { A }
+struct Wrap<T>(T);
+impl Speak for Plain { fn speak(&self) {} }
+impl Speak for Choice { fn speak(&self) {} }
+impl Speak for Remote { fn speak(&self) {} }
+impl<T> Speak for Wrap<T> { fn speak(&self) {} }
+impl Speak for &Plain { fn speak(&self) {} }
+impl Speak for u64 { fn speak(&self) {} }
+impl Speak for Vec<u8> { fn speak(&self) {} }
+impl Choice { fn own(&self) {} }
+`,
+  });
+
+  it('connects every implementation to a real owner', () => {
+    const { graph } = result();
+    const edges = Array.from(graph.iterRelationshipsByType('HAS_METHOD'));
+    const owners = edges.map(({ sourceId, targetId }) => {
+      expect(graph.getNode(sourceId)).toBeDefined();
+      return [sourceId, graph.getNode(targetId)?.properties.name];
+    });
+    expect(owners).toHaveLength(9);
+    expect(new Set(edges.map((edge) => edge.targetId)).size).toBe(9);
+    expect(owners).toEqual(
+      expect.arrayContaining([
+        ['Trait:src/lib.rs:Speak', 'speak'],
+        ['Struct:src/lib.rs:Plain', 'speak'],
+        ['Enum:src/lib.rs:Choice', 'speak'],
+        ['Struct:src/other.rs:Remote', 'speak'],
+        ['Impl:src/lib.rs:Wrap<T>', 'speak'],
+        ['Impl:src/lib.rs:&Plain', 'speak'],
+        ['Impl:src/lib.rs:u64', 'speak'],
+        ['Impl:src/lib.rs:Vec<u8>', 'speak'],
+        ['Impl:src/lib.rs:Choice', 'own'],
+      ]),
+    );
   });
 });

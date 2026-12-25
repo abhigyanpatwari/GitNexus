@@ -180,7 +180,10 @@ export const rustProvider = defineLanguage({
   fieldExtractor: createFieldExtractor(rustFieldConfig),
   // Otherwise the container fallback can fold the implementation into
   // the trait signature when its target is not a plain identifier.
-  resolveContainerTypeOwner: (node) => (specializedTraitReceiver(node) ? false : null),
+  resolveContainerTypeOwner: (node) => {
+    const receiver = specializedTraitReceiver(node);
+    return receiver ? { label: 'Impl', name: receiver.text } : null;
+  },
   methodExtractor: createMethodExtractor({
     ...rustMethodConfig,
     extractFunctionName: rustExtractFunctionName,
