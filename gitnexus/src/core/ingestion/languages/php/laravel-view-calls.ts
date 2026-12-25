@@ -94,7 +94,7 @@ const isFacade = (ref: SyntaxNode, name: string, scope: NamespaceScope): boolean
 const viewArgument = (call: SyntaxNode, index: number): SyntaxNode | undefined =>
   namedOrPositionalArgument(call, 'view', index);
 
-/** Single-character PHP escapes. Single-quoted strings only ever hold `\'` and `\\`. */
+/** Static single/double-quoted PHP string literal (decodes octal, hex, Unicode, and single-char escapes). */
 const staticString = staticPhpStringLiteral;
 
 /** Which argument names the view for this call, and what kind of call it is. */
