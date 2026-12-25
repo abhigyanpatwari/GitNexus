@@ -1,4 +1,4 @@
-import type { CaptureMatch } from 'gitnexus-shared';
+import type { CaptureMatch, SymbolDefinition } from 'gitnexus-shared';
 import type { LanguageProvider } from '../../language-provider.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { assertCloneable } from '../../workers/clone-safety.js';
@@ -9,14 +9,19 @@ import { hasEsmSyntax, type ConditionalEsmExports } from '../../ts-js-export-mar
 import type { CallEvidence } from './argument-evidence.js';
 import type { EnumValues } from './enum-arguments.js';
 import type { IndexedInvocations } from './indexed-invocations.js';
+import type { ReturnedCallables } from './returned-callables.js';
 import type { IndexSignatures } from './index-signatures.js';
+import type { ReceiverGuards } from './receiver-guards.js';
+import type { TypeProjections } from './type-projections.js';
+import type { ReceiverFacts } from './awaited.js';
+import type { GenericResults } from './generic-results.js';
 
 type CaptureEmitter = NonNullable<LanguageProvider['emitScopeCaptures']>;
 
 /** A truthy or optional access excludes both nullish values. A strict null check excludes only null. */
 export type ParamAccessGuard = true | 'null';
 
-type DeclarationScope = {
+type DeclarationScope = ReceiverFacts & {
   kind: 'typescript-declarations';
   commonJs: boolean;
   script: boolean;
@@ -28,10 +33,13 @@ type DeclarationScope = {
   referencePaths?: string[];
   safeParamAccesses?: Record<string, ParamAccessGuard>;
   paramDefaultSteps?: Record<string, number[]>;
-  callArguments?: CallEvidence;
   enumValues?: EnumValues;
   indexSignatures?: IndexSignatures;
   indexedInvocations?: IndexedInvocations;
+  returnedCallables?: ReturnedCallables;
+  genericResults?: GenericResults;
+  receiverGuards?: ReceiverGuards;
+  projections?: TypeProjections;
   possibleCommonJsDefaults?: string[];
   conditionalEsmExports?: ConditionalEsmExports;
 };
@@ -64,6 +72,27 @@ function ensureDeclarationScope(entry: PendingDeclarations): DeclarationScope {
 
 function pendingDeclarations(filePath: string): DeclarationScope | undefined {
   if (pending?.filePath === filePath) return ensureDeclarationScope(pending);
+}
+
+export function recordAwaitedValue(filePath: string, facts: ReceiverFacts): void {
+  if (
+    !facts.exportedConstructors &&
+    !facts.importedResults &&
+    !facts.awaitedValues &&
+    !facts.shadowedPromises &&
+    !facts.valueAliases &&
+    !facts.literalValues &&
+    !facts.staticMemberBlockers &&
+    !facts.nestedLiterals &&
+    !facts.wrappedReceiverCalls &&
+    !facts.awaitedReceiverCalls &&
+    !facts.indexedResults &&
+    !facts.explicitCallTypes &&
+    !facts.namespaceAliases
+  )
+    return;
+  const scope = pendingDeclarations(filePath);
+  if (scope) Object.assign(scope, facts);
 }
 
 export function recordParamGuards(
@@ -261,6 +290,20 @@ function collectModuleDeclarations(
   };
 }
 
+export function recordReceiverGuards(
+  filePath: string,
+  guards?: ReceiverGuards,
+  projections?: TypeProjections,
+): void {
+  const guarded =
+    guards?.tags || guards?.predicates || guards?.uses || guards?.aliases || guards?.assignments;
+  if (!guarded && !projections) return;
+  const scope = pendingDeclarations(filePath);
+  if (!scope) return;
+  if (guarded) scope.receiverGuards = guards;
+  if (projections) scope.projections = projections;
+}
+
 export function recordCommonJsModuleKind(
   root: SyntaxNode,
   filePath: string,
@@ -269,6 +312,8 @@ export function recordCommonJsModuleKind(
   callArguments?: CallEvidence,
   enumValues?: EnumValues,
   indexSignatures?: IndexSignatures,
+  receiverGuards?: ReceiverGuards,
+  projections?: TypeProjections,
 ): void {
   pending = { filePath, value: isCommonJsModule(root, filePath) };
   if (callArguments || enumValues || indexSignatures) {
@@ -277,6 +322,7 @@ export function recordCommonJsModuleKind(
     if (enumValues) scope.enumValues = enumValues;
     if (indexSignatures) scope.indexSignatures = indexSignatures;
   }
+  recordReceiverGuards(filePath, receiverGuards, projections);
   const externalModule = hasEsmSyntax(root, sourceText);
   const metadata = collectModuleDeclarations(root, filePath, externalModule, sourceText, captures);
   if (metadata) Object.assign(ensureDeclarationScope(pending), metadata);
@@ -295,11 +341,31 @@ function recordScriptCandidate(root: SyntaxNode, filePath: string, entry: Pendin
     scope.containsJsx = true;
 }
 
+export function memberShape(
+  def: SymbolDefinition,
+  facts: IndexedInvocations | undefined,
+): IndexedInvocations['members'][string] | undefined {
+  const at = def.declarationRange;
+  if (at) return facts?.members[`${at.startLine}:${at.startCol}`];
+}
+
 export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInvocations): void {
   if (/\.[cm]?jsx?$/iu.test(filePath)) return;
   if (!Object.keys(facts.calls).length && !Object.keys(facts.members).length) return;
   const scope = pendingDeclarations(filePath);
   if (scope) scope.indexedInvocations = facts;
+}
+
+export function recordReturnedCallables(filePath: string, facts: ReturnedCallables): void {
+  if (!facts.factories && !facts.calls) return;
+  const scope = pendingDeclarations(filePath);
+  if (scope) scope.returnedCallables = facts;
+}
+
+export function recordGenericResults(filePath: string, facts: GenericResults): void {
+  if (!facts.signatures && !facts.calls) return;
+  const scope = pendingDeclarations(filePath);
+  if (scope) scope.genericResults = facts;
 }
 
 export function collectCommonJsModuleKind(

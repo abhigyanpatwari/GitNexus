@@ -276,11 +276,15 @@ describe('read-only name lookup navigation', () => {
         { nodeId: 'def:test.dart#5:0:Function:child', filePath: 'test.dart', type: 'Function' },
       ],
     });
-    for (const [startLine, caller] of [
-      [4, 'File:test.dart'],
-      [5, undefined],
+    const end = { startLine: 11, startCol: 1 };
+    for (const [at, caller] of [
+      [{ startLine: 4, startCol: 0 }, 'File:test.dart'],
+      [{ startLine: 5, startCol: 0 }, undefined],
+      [end, undefined],
+      [{ ...end, endLine: 11, endCol: 1 }, undefined],
+      [{ ...end, endLine: 11, endCol: 2 }, 'File:test.dart'],
+      [{ ...end, endLine: 12, endCol: 0 }, 'File:test.dart'],
     ] as const) {
-      const at = { startLine, startCol: 0 };
       const uncached = resolveCallerGraphId('scope4', f.indexes, new Map(), at);
       expect(
         withCachedNameLookups(f.indexes, () =>

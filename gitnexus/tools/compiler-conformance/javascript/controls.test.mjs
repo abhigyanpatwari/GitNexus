@@ -1,15 +1,42 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
-import { graphReport } from '../native/graph.mjs';
-import { checkReports } from '../native/projects.mjs';
-import { javascriptReport, projects } from './compiler-report.mjs';
+import { parse } from '@babel/parser';
+import { createParserForLanguage } from '../../../dist/core/tree-sitter/parser-loader.js';
+import { checkProjects, checkReports } from '../native/projects.mjs';
+import { observeProgram } from '../native/syntax.mjs';
+import {
+  checkJavaScriptPublications,
+  javascriptGraphReport,
+  javascriptReport,
+  projects,
+} from './compiler-report.mjs';
 
 const project = projects.find((row) => row.project === 'javascript-dispatch');
 const reference = javascriptReport(project);
-const actual = await graphReport(project.root, project.names);
+const actual = await javascriptGraphReport(project.root, project.names, project.files);
+
+test('leaves invalid keyword bindings and conflicting exports unrepaired', async () => {
+  const file = 'invalid.js';
+  const parser = await createParserForLanguage('javascript', file);
+  for (const source of [
+    "import { x as class } from './owner.js';",
+    "import { if as eval } from './owner.js';",
+    "import { if as local } from './owner.js'; const local = 1;",
+    'export { missing as if };',
+    "const local = 1; export { 'local' as if };",
+    "export * as class from './a.js'; export * as 'class' from './b.js';",
+  ]) {
+    assert.throws(() => parse(source, { sourceType: 'module' }), SyntaxError);
+    assert.equal(observeProgram(parser, source, file).reparsed, false, source);
+  }
+});
 
 test('keeps inherited, overridden and repeated calls distinct on one line', () => {
   checkReports(project, reference, actual);
+  checkJavaScriptPublications(reference, actual);
   const prints = reference.sites.filter((site) => site.name === 'print');
   assert.deepEqual(
     prints.map(({ start, end, target }) => [start, end, target]),
@@ -33,4 +60,72 @@ test('detects a missing or unexpected JavaScript call even when the edge set is 
   const extra = structuredClone(actual);
   extra.sites.push({ ...extra.sites[0], start: '9:2', end: '9:11' });
   assert.throws(() => checkReports(project, reference, extra), /GitNexus sites/);
+});
+
+test('a JavaScript named import and namespace call need separate publication evidence', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-js-member-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'target.js'), 'export function open() {}');
+  writeFileSync(
+    path.join(root, 'app.js'),
+    `import { open } from './target.js';
+import * as Tools from './target.js';
+export function use() { open(); Tools.open(); Tools['open'](); (Tools.open)(); Tools.open?.(); }
+export function annotated() {
+  (/** @satisfies {typeof open} */ (Tools.open))();
+  (/** @type {typeof Tools.open} */ (Tools.open))();
+}
+`,
+  );
+  const files = ['app.js', 'target.js'];
+  const names = new Set(['open']);
+  const fixture = { project: 'named-and-namespace', root, files, names, sites: 7, edges: 2 };
+  const expected = javascriptReport(fixture);
+  const { publishedCalls } = expected;
+  const observed = await javascriptGraphReport(root, names, files);
+  const { freeCallSites } = observed;
+  checkReports(fixture, expected, observed);
+  checkJavaScriptPublications(expected, observed);
+  assert.deepEqual(freeCallSites, [publishedCalls[0]]);
+  assert.deepEqual(
+    publishedCalls.map(({ start, end, member }) => [start, end, Boolean(member)]),
+    [
+      ['3:24', '3:30', false],
+      ['3:32', '3:44', true],
+      ['3:46', '3:61', true],
+      ['3:63', '3:77', true],
+      ['3:79', '3:93', true],
+      ['5:2', '5:50', true],
+      ['6:2', '6:51', true],
+    ],
+  );
+  assert.throws(
+    () =>
+      checkJavaScriptPublications(expected, { ...observed, freeCallSites: [publishedCalls[1]] }),
+    /Unexpected aggregated CALLS/,
+  );
+  assert.throws(
+    () => checkJavaScriptPublications(expected, { edges: observed.edges }),
+    /Missing JavaScript free-call sites/,
+  );
+
+  // Both callers still reach open and each lexical binding is unchanged.
+  // The published call at each swapped range belongs to the wrong function.
+  const swapped = structuredClone(observed);
+  const first = swapped.edges.find(({ site }) => site?.start === '3:32');
+  const second = swapped.edges.find(({ site }) => site?.start === '5:2');
+  assert.ok(first && second && first.from !== second.from);
+  [first.from, second.from] = [second.from, first.from];
+  checkReports(fixture, expected, swapped);
+  await assert.rejects(
+    checkProjects(
+      [fixture],
+      () => expected,
+      () => swapped,
+      checkJavaScriptPublications,
+    ),
+    (error) =>
+      error instanceof AggregateError &&
+      /Unexpected published CALLS/.test(error.errors[0].cause.message),
+  );
 });

@@ -227,6 +227,31 @@ Each `methodAccess` entry identifies a source method by file, line, and column. 
 
 From a built `gitnexus/` checkout, run `npm run test:conformance:python` with CPython 3.13. The runner compares observed calls with the published graph and then checks product-specific results such as imports, value references, parser captures, and MCP tools. Drivers, trace counts, and interpreter requirements are documented in the [Python conformance guide](python/README.md).
 
+## JavaScript and TypeScript audit
+
+Build the CLI first. Run these commands from `gitnexus/`. Both write a complete report before returning a nonzero status on a disagreement.
+
+```sh
+node tools/compiler-conformance/js-ts-matrix.mjs /tmp/js-ts-projects.json /tmp/js-ts-products.json /tmp/project-forms.json
+node tools/compiler-conformance/javascript/test262.mjs /path/to/test262 /tmp/test262-syntax.json /tmp/test262-forms.json
+```
+
+The last path on each line is optional. It records the first example of each named grammar node, its half-open UTF-16 range in the source, whether the provider reparsed it and the node kinds still unseen. The Test262 examples come from positive syntax cases and carry the verdict of their source variant. These counts describe syntax diversity. Use the project reports for declaration identity and graph accuracy. To collect grammar examples without rerunning the product suites, pass `''` as the second argument to `js-ts-matrix.mjs`.
+
+For a reproducible Test262 comparison, append `--spans` to include both parsers' complete occurrence lists even for matching spans. The report records tool versions and a SHA-256 fingerprint of the parsed input. The digest covers the UTF-8 encoding of consecutive JSON pairs `[relativePath, source]`, starting with `features.txt` and then the selected files in sorted order with slash-separated paths. A change to a source or the feature catalogue changes the fingerprint.
+
+**Audit scope.** [The inventory](js-ts-matrix.json) links each registered project to a contract, reference and required observations. Register new projects there and in the provider runner. The report records sources, diagnostic and recovery locations, expected relationships and graph observations. A row passes when raw parsing, provider parsing and all checked relationships agree. Strict comparison also runs on the three diagnostics-only projects below. Differences between a signature, a concrete implementation and the graph's enclosing caller stay visible. On a project failure, inspect `graphErrors` for independent differences in published calls, lexical bindings and other relationships.
+
+**Implementation scope.** Use a failing observation to isolate an incorrect or missing relationship. Check the fix with the production worker, same-name or ambiguous controls and cache replay. A corrected graph can coexist with a raw grammar failure. Keep the raw observation in the report. Dynamic targets without a unique declaration need a negative control.
+
+The optional second path runs the existing JavaScript and TypeScript conformance commands. The reporter records the test names and counts for each file. Each product contract lists the suites it needs and names representative cases. A missing file or named case leaves its contract `BLOCKED`. Failed, skipped, empty, cancelled and pending tests fail the check. The product report cannot override a failed compiler comparison.
+
+For repeated free calls, the graph stores one edge per caller and target. Compare the pre-aggregation site observations with the compiler ranges and check that the corresponding pair exists exactly once on the graph. A stored call with a range must match the compiler at that range. The JS oracle covers the declaration families in [fixtures.json](javascript/fixtures.json). Unchecked receivers and untested relations provide no positive evidence.
+
+For syntax, use [Test262 at `3bdf15a`](https://github.com/tc39/test262/tree/3bdf15a6e251c469fea90cc613486b84272785a7) with its `features.txt`, `test/language` and `test/annexB`. The audit includes sources with Test262 metadata even when the filename lacks a `.js` extension. It excludes `_FIXTURE` support files. The runner applies [Test262 modes](https://github.com/tc39/test262/blob/3bdf15a6e251c469fea90cc613486b84272785a7/INTERPRETING.md) and never executes a test. Only parse-phase negatives expect rejection. Tree-sitter recovery includes missing tokens. For every valid variant the audit compares the original source spans of calls, constructor calls, tagged templates and `await`, `yield` and `of` identifiers against Babel. It also compares bindings for variables, functions, classes, parameters and catch clauses, whole patterns where supported, and local and public import or export names. It records counts for matches, full spans for reparsed trees and differences, and `BLOCKED` where either parser lacks an intact tree. Babel enables deferred import evaluation, source-phase imports and decorators only for matching proposal tags in the metadata. Error lines are one-based in the original file and columns are zero-based. Proposal flags come from that checkout's catalogue and do not determine the edition in which a feature was standardized.
+
+Use [ECMA-262, 17th edition](https://tc39.es/ecma262/2026/) for JavaScript, [finished proposals](https://github.com/tc39/proposals/blob/main/finished-proposals.md) for subsequent changes, the installed TypeScript compiler for type semantics and [Node](https://nodejs.org/api/packages.html) for native package resolution. See the [JavaScript](../../../docs/languages/javascript-ingestion-gaps.md) and [TypeScript](../../../docs/languages/typescript-ingestion-gaps.md) inventories for measured limits. Runtime behavior, test pass rates and covered source lines have separate denominators.
+
 ## TypeScript fixtures
 
 After `npm run build`, run `node tools/compiler-conformance/typescript/check.mjs` from `gitnexus/`. It runs the native controls, then compares every registered project. Pass a project directory to run the controls and compare just that project. CI invokes the same command through `npm run test:conformance:typescript`. Add new source projects under `test/fixtures/compiler-conformance/typescript-<case>/`. The runner also compares existing projects listed in `typescript/projects.json`.
@@ -241,6 +266,8 @@ Fixtures that exercise compiler recovery declare their expected diagnostics in `
 
 Three projects listed under `diagnosticsOnly` also pin compiler diagnostics. Their runtime graphs have separate [resolution suites](typescript/test/resolution). `typescript-callable-alternatives` follows possible runtime callees, `typescript-hof-callbacks` attributes callbacks passed to higher-order functions, and `typescript-hoc-wrapped` publishes wrapper-bound functions. The default command labels these projects separately. Passing one of their directories explicitly runs the full graph comparison and reports the differences.
 
+The matrix always checks publication for these three projects. It reports additional runtime targets and differences in callback ownership as graph failures even when their diagnostics agree.
+
 For a call through an identifier with an inline function-type annotation, the compiler report records the parameter declaration and its annotated signature. Calls on an unchecked receiver can have no compiler-selected declaration. The comparison records those locations separately.
 
 To use the TypeScript producer with another analyzer, run the following from `gitnexus/` using a project that passes type checking. Both reports use the format described above.
@@ -253,6 +280,8 @@ node tools/compiler-conformance/compare.mjs compiler.json analyzer.json
 ## JavaScript fixtures
 
 Run `npm run test:conformance:javascript` from a built `gitnexus/` checkout. The [reporter](javascript/compiler-report.mjs) reads each project as JavaScript and queries the locked TypeScript compiler for the declaration selected at each call. The source files stay on disk for GitNexus to index with the JavaScript grammar. The compiler uses a virtual `jsconfig.json` and emits no code.
+
+The default runner and the matrix both check which caller published each call to the selected declaration. Member calls carry their own source ranges. For free calls that share a graph edge, each contributing range must have a matching publication record.
 
 Add a `javascript-*` folder under [compiler-conformance](../../test/fixtures/compiler-conformance/) and register it in [fixtures.json](javascript/fixtures.json). List the function or method names to compare, the call and edge counts and any expected diagnostics. Use one entry per declaration family, including brackets for a computed name like `[Symbol.iterator]`. A missing signature counts as a rejected member only when TS2339 points at that exact member. [Controls](javascript/controls.test.mjs) check repeated calls whose source ranges differ even when their graph edge is the same.
 

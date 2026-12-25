@@ -78,6 +78,7 @@ import {
   EdgeConfidence,
   importEdgeFiles,
   importEdgeNamesFiles,
+  soleBindingDefinition,
   typeBindingTakeoverAt,
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
@@ -294,16 +295,20 @@ function classOfProducedElement(
     qualifiedTypeSpellings: options.qualifiedTypeSpellings,
     matchTemplateSpecializations: options.matchTemplateSpecializations,
   };
-  if (spelling !== (returned.declaredSpelling ?? returned.rawName) && spelling.includes('.')) {
+  const annotated = returned.bindingRange !== undefined && spelling === returned.declaredSpelling;
+  const projected = spelling !== (returned.declaredSpelling ?? returned.rawName);
+  if ((annotated || projected) && spelling.includes('.')) {
     const qualified = classOfQualifiedTypeSpelling(
-      {
-        rawName: spelling,
-        declaredSpelling: spelling,
-        declaredAtScope: returned.declaredAtScope,
-        lookupPosition: returned.lookupPosition,
-        lookupPurpose: 'type',
-        source: 'annotation',
-      },
+      annotated
+        ? returned
+        : {
+            rawName: spelling,
+            declaredSpelling: spelling,
+            declaredAtScope: returned.declaredAtScope,
+            lookupPosition: returned.lookupPosition,
+            lookupPurpose: 'type',
+            source: 'annotation',
+          },
       scopes,
       options.qualifiedTypeLookupSpelling,
       { ...lookup, onNameFallback: options.onNameFallback },
@@ -329,6 +334,7 @@ interface SiteReceiverInput {
   readonly scopes: ScopeResolutionIndexes;
   readonly index: WorkspaceResolutionIndex;
   readonly options: FoldOptions;
+  readonly firstField?: FoldedReceiverPosition | null;
   readonly validate: ScopeResolver['indexValidationElementType'];
   readonly resolveReceiverChainOwner: ScopeResolver['resolveReceiverChainOwner'];
   readonly producer: ReturnType<NonNullable<ScopeResolver['receiverCallSite']>>;
@@ -345,34 +351,56 @@ function permitsIndexLookup(input: SiteReceiverInput): boolean {
   if (returned) {
     elementAfterTrailingIndexSteps(returned, input, true);
   } else {
-    foldReceiverChainPosition(chain, site.inScope, scopes, index, {
-      ...options,
-      elementTypeOf: validate,
-      onNameFallback: undefined,
-      validatingIndexOperands: true,
-    });
+    foldReceiverChainPosition(
+      chain,
+      site.inScope,
+      scopes,
+      index,
+      {
+        ...options,
+        elementTypeOf: validate,
+        onNameFallback: undefined,
+        validatingIndexOperands: true,
+      },
+      input.firstField ?? undefined,
+    );
   }
   if (check.blocksMemberLookup) return false;
   check.finishValidation();
   return true;
 }
 
-function resolveSiteReceiver(
-  input: SiteReceiverInput,
-): (TypedCompoundReceiver & { readonly addressable?: boolean }) | undefined {
-  if (!permitsIndexLookup(input)) return undefined;
-  const { site, scopes, index, options, producer, returned } = input;
-  if (!producer) {
-    const owner = input.chain && input.resolveReceiverChainOwner?.(site, scopes);
-    if (owner) return owner;
-    return resolveCompoundReceiverTyped(
-      site.explicitReceiver.name,
+function resolveDirectReceiver(input: SiteReceiverInput): TypedCompoundReceiver | undefined {
+  const { site, chain, scopes, index, options, firstField } = input;
+  const owner = input.resolveReceiverChainOwner?.(site, scopes);
+  if (owner) return owner;
+  if (chain && firstField !== undefined) {
+    if (firstField === null) return;
+    const position = foldReceiverChainPosition(
+      chain,
       site.inScope,
       scopes,
       index,
       options,
+      firstField,
     );
+    return position?.def && { def: position.def, declaredSpelling: position.declaredType };
   }
+  return resolveCompoundReceiverTyped(
+    site.explicitReceiver.name,
+    site.inScope,
+    scopes,
+    index,
+    options,
+  );
+}
+
+function resolveSiteReceiver(
+  input: SiteReceiverInput,
+): (TypedCompoundReceiver & { readonly addressable?: boolean }) | undefined {
+  if (!permitsIndexLookup(input)) return undefined;
+  const { scopes, options, producer, returned } = input;
+  if (!producer) return resolveDirectReceiver(input);
   if (!returned) return undefined;
   // A provider can project both the type and addressability of a selected
   // result. Validate every index first, then honor a declined projection.
@@ -391,6 +419,13 @@ function resolveSiteReceiver(
     : returned;
   const def = produced.definition ?? classOfProducedElement(spelling, origin, scopes, options);
   if (def) return { def, declaredSpelling: spelling };
+}
+
+function fieldReceiverType(declaredType: unknown, initializerType: unknown) {
+  const declared = typeof declaredType === 'string' && declaredType.trim();
+  if (declared) return { name: declared, purpose: 'type' as const };
+  const inferred = typeof initializerType === 'string' && initializerType.trim();
+  if (inferred) return { name: inferred, purpose: 'value' as const };
 }
 
 function unresolvedReceiverOutcome(
@@ -469,6 +504,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'isBareClassReceiverCandidate'
   | 'importsBindAtLexicalScope'
   | 'resolveNamespaceChains'
+  | 'resolveNamespaceCall'
   | 'resolveQualifiedCallee'
   | 'resolveQualifiedTypeSpellings'
   | 'splitQualifiedCallee'
@@ -2116,16 +2152,66 @@ function emitReceiverBoundCallsInPass(
       const properties = graph.getNode(graphId)?.properties;
       if (properties?.isStatic !== true) continue;
       declaresStatic = true;
-      for (const [fieldType, purpose] of [
-        [properties.declaredType, 'type'],
-        [properties.initializerType, 'value'],
-      ] as const) {
-        if (typeof fieldType !== 'string') continue;
-        const trimmed = fieldType.trim();
-        if (trimmed.length > 0) return { name: trimmed, purpose };
-      }
+      const field = fieldReceiverType(properties.declaredType, properties.initializerType);
+      if (field) return field;
+    }
+    const methods = separateReceiverKinds ? model.methods.lookupAllByOwner(ownerId, fieldName) : [];
+    for (const method of methods) {
+      if (excludeFromClass(method)) continue;
+      if (method.declaredType) return { name: method.declaredType, purpose: 'type' };
+      declaresStatic = true;
     }
     return declaresStatic ? null : undefined;
+  };
+
+  const classFieldPosition = (
+    head: SymbolDefinition,
+    name: string,
+  ): FoldedReceiverPosition | undefined => {
+    for (const ownerId of [head.nodeId, ...scopes.methodDispatch.mroFor(head.nodeId)]) {
+      const declared = declaredTypeOfClassLevelField(ownerId, name);
+      if (declared === undefined) continue;
+      const scope = index.classScopeByDefId.get(ownerId)?.id;
+      if (!declared || !scope) return;
+      const def = resolveClassBindingForName(
+        scope,
+        declared.name,
+        scopes,
+        provider.stripTypePreservingDecoration,
+        {
+          onNameFallback,
+          purpose: declared.purpose,
+          qualifiedTypeSpellings: provider.resolveQualifiedTypeSpellings === true,
+          matchTemplateSpecializations: provider.matchTemplateSpecializations,
+        },
+      );
+      return {
+        def,
+        declaredType: declared.name,
+        declaredAtScope: scope,
+        lookupPosition: undefined,
+      };
+    }
+  };
+
+  const firstClassField = (
+    site: ReferenceSite,
+    chain: DecodedReceiverChain,
+    owned: ReturnType<typeof inspectOwnedReceiver>,
+  ) => {
+    const first = chain.steps[0];
+    if (first?.kind !== 'field' || chain.truncated) return;
+    if (owned.kind === 'class-static') {
+      const owner = findEnclosingClassDef(owned.scope.id, scopes, { stopAtUnnamedClass: true });
+      return owner && classFieldPosition(owner, first.name);
+    }
+    const { bindings } = lookupNameClaim(site.inScope, chain.baseReceiverName, scopes, {
+      position: site.atRange,
+      purpose: 'value',
+    });
+    const owner = soleBindingDefinition(bindings);
+    if (owner?.type !== 'Class') return;
+    return classFieldPosition(owner, first.name) ?? null;
   };
 
   const resolveReceiverNamespace = provider.createReceiverNamespaceResolver?.(scopes, index);
@@ -2588,7 +2674,9 @@ function emitReceiverBoundCallsInPass(
           ? provider.isSuperReceiverInContext(receiverName, site.inScope, scopes)
           : provider.isSuperReceiver(receiverName);
       if (isSuper) {
-        const enclosingClass = findEnclosingClassDef(site.inScope, scopes);
+        const enclosingClass = findEnclosingClassDef(site.inScope, scopes, {
+          stopAtUnnamedClass: separateReceiverKinds,
+        });
         if (enclosingClass !== undefined) {
           // For super-receiver dispatch (`parent::`, `base.`, `super()`),
           // walk the inheritance-only ancestor chain when the language
@@ -2601,22 +2689,43 @@ function emitReceiverBoundCallsInPass(
               ? extendsOnly(enclosingClass.nodeId)
               : scopes.methodDispatch.mroFor(enclosingClass.nodeId);
           const baseDef = ancestors.length > 0 ? scopes.defs.get(ancestors[0]!) : undefined;
+          // A base lookup starts one owner higher, but keeps the receiver
+          // side of the enclosing method. An opposite-side member cannot
+          // shadow an inherited overload on this side.
+          let excludeMember: typeof excludeFromInstance;
+          if (separateReceiverKinds) {
+            excludeMember = hasClassStaticReceiver(site.inScope, scopes)
+              ? excludeFromClass
+              : excludeFromInstance;
+          }
           const languageResolution =
             provider.receiverMemberLookupCoversAllCalls === true &&
             site.kind === 'call' &&
             baseDef !== undefined
-              ? provider.resolveReceiverMember?.(baseDef, memberName, site, scopes, model)
+              ? provider.resolveReceiverMember?.(
+                  baseDef,
+                  memberName,
+                  site,
+                  scopes,
+                  model,
+                  excludeMember,
+                )
               : undefined;
           if (suppressProviderResult(languageResolution, site, parsed.filePath)) continue;
-          providerSelectedMember = languageResolution?.kind === 'resolved';
           let memberDef =
-            languageResolution?.kind === 'resolved' ? languageResolution.definition : undefined;
+            languageResolution?.kind === 'resolved' &&
+            !excludeMember?.(languageResolution.definition)
+              ? languageResolution.definition
+              : undefined;
+          providerSelectedMember = memberDef !== undefined;
           let ambiguousOwnerId: string | undefined;
           for (const ownerId of memberDef === undefined ? ancestors : []) {
-            const picked =
-              site.kind === 'call'
+            const picked = excludeMember
+              ? pickFirstNonStaticOnly(ownerId, memberName, site, model, provider, excludeMember)
+              : site.kind === 'call'
                 ? pickOverload(ownerId, memberName, site, model, provider)
                 : findOwnedMember(ownerId, memberName, model);
+            if (picked === STATIC_ONLY_FILTERED) continue;
             if (picked === OVERLOAD_AMBIGUOUS) {
               ambiguousOwnerId = ownerId;
               break;
@@ -2684,6 +2793,11 @@ function emitReceiverBoundCallsInPass(
             continue;
           }
         }
+        if (separateReceiverKinds) {
+          // Do not retry an absent base member against the derived class.
+          handledSites.add(siteKey);
+          continue;
+        }
       }
 
       // ── Case 0: compound receiver ────────────────────────────────
@@ -2745,6 +2859,10 @@ function emitReceiverBoundCallsInPass(
             invokedMethodResult: boundResult,
             inferBoundMethodResults: boundResult,
           },
+          firstField:
+            separateReceiverKinds && decodedChain && producer === undefined
+              ? firstClassField(site, decodedChain, ownedReceiver)
+              : undefined,
           validate: provider.indexValidationElementType,
           resolveReceiverChainOwner: provider.resolveReceiverChainOwner,
           producer: foldBody ? undefined : producer,
@@ -3034,11 +3152,21 @@ function emitReceiverBoundCallsInPass(
               ];
         let found = false;
         for (const targetFile of targetFiles) {
-          const memberDef =
+          const published =
             namespaceMembers === undefined
               ? lookupNamespaceMember(targetFile, memberName)
               : namespaceMembers.get(targetFile);
-          if (memberDef !== undefined) {
+          if (published !== undefined) {
+            const selected =
+              site.kind === 'call' && targetFiles.length === 1
+                ? provider.resolveNamespaceCall?.(published, site, scopes)
+                : undefined;
+            if (suppressProviderResult(selected, site, parsed.filePath)) {
+              found = true;
+              break;
+            }
+            const memberDef = selected?.kind === 'resolved' ? selected.definition : published;
+            providerSelectedMember = selected?.kind === 'resolved';
             if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
               handledSites.add(siteKey);
               found = true;
@@ -3090,8 +3218,11 @@ function emitReceiverBoundCallsInPass(
         targetFiles === undefined
           ? declaredNamespaceValue(receiverName, memberName, site.inScope, scopes, site.atRange)
           : undefined;
-      const declared =
-        publications?.size === 1 ? publications.values().next().value?.def : undefined;
+      let declared: SymbolDefinition | undefined;
+      if (publications?.size === 1) declared = publications.values().next().value?.def;
+      else if (publications && site.kind === 'call') {
+        declared = overloadedNamespaceMember(publications, site, provider);
+      }
       const callable = site.callForm === 'constructor' ? 'Class' : 'Function';
       if (
         publications !== undefined &&
@@ -3435,12 +3566,11 @@ function emitReceiverBoundCallsInPass(
                 break;
               }
               providerSelectedMember = languageResolution?.kind === 'resolved';
-              const picked =
-                languageResolution?.kind === 'resolved'
-                  ? languageResolution.definition
-                  : site.kind === 'call'
-                    ? pickOverload(classDef3.nodeId, memberName, site, model, provider)
-                    : findOwnedMember(classDef3.nodeId, memberName, model);
+              let picked: ReturnType<typeof pickOverload>;
+              if (languageResolution?.kind === 'resolved') picked = languageResolution.definition;
+              else if (site.kind === 'call') {
+                picked = pickOverload(classDef3.nodeId, memberName, site, model, provider);
+              } else picked = findOwnedMember(classDef3.nodeId, memberName, model);
               if (picked === OVERLOAD_AMBIGUOUS) {
                 recordReceiverOverloadSuppression(
                   options.recordResolutionOutcome,
@@ -4080,7 +4210,14 @@ function emitReceiverBoundCallsInPass(
       // directly — same dedup-key shape, collapse-flag honoring, and
       // caller resolution as `tryEmitEdge`.
       sourceBindingGrounded = true;
-      const valueDef = findValueBindingInScope(site.inScope, receiverName, scopes);
+      // An explicitly unbound bare receiver cannot acquire a declaration
+      // through the graph's simple-name fallback. Typed cases ran above.
+      const valueDef =
+        site.propertyOwner?.name === '' &&
+        !site.receiverChain &&
+        site.explicitReceiver?.name === receiverName
+          ? undefined
+          : findValueBindingInScope(site.inScope, receiverName, scopes);
       if (valueDef !== undefined) {
         const ownerGraphId =
           resolveDefGraphId(valueDef.filePath, valueDef, nodeLookup) ?? valueDef.nodeId;
@@ -4219,49 +4356,8 @@ function emitReceiverBoundCallsInPass(
             position: site.atRange,
           }) === undefined
         ) {
-          // MRO walk, so a class-level member declared on an ancestor is
-          // reachable through a subclass name where the language allows it.
-          // First owner that declares one wins, matching every other walk in
-          // this pass.
-          let fieldOwnerId: string | undefined;
-          let fieldDeclaredType: ReturnType<typeof declaredTypeOfClassLevelField>;
-          for (const ownerId of [
-            headClass.nodeId,
-            ...scopes.methodDispatch.mroFor(headClass.nodeId),
-          ]) {
-            const declared = declaredTypeOfClassLevelField(
-              ownerId,
-              staticMemberReceiver.memberName,
-            );
-            if (declared === undefined) continue;
-            if (declared !== null) {
-              fieldOwnerId = ownerId;
-              fieldDeclaredType = declared;
-            }
-            break;
-          }
-          // Resolve the declared type from where it was WRITTEN — the
-          // declaring class's own scope — not from the call site. A caller
-          // in another file need not have the field's type in scope at all,
-          // and resolving `Repo` against the caller's bindings would either
-          // miss or, worse, find an unrelated same-named class.
-          const declaringScope =
-            fieldOwnerId === undefined ? undefined : index.classScopeByDefId.get(fieldOwnerId)?.id;
-          const receiverClass =
-            declaringScope === undefined || fieldDeclaredType == null
-              ? undefined
-              : resolveClassBindingForName(
-                  declaringScope,
-                  fieldDeclaredType.name,
-                  scopes,
-                  provider.stripTypePreservingDecoration,
-                  {
-                    onNameFallback,
-                    purpose: fieldDeclaredType.purpose,
-                    qualifiedTypeSpellings: provider.resolveQualifiedTypeSpellings === true,
-                    matchTemplateSpecializations: provider.matchTemplateSpecializations,
-                  },
-                );
+          const field = classFieldPosition(headClass, staticMemberReceiver.memberName);
+          const receiverClass = field?.def;
           if (receiverClass !== undefined) {
             const languageResolution =
               provider.receiverMemberLookupCoversAllCalls === true && site.kind === 'call'
@@ -4325,7 +4421,7 @@ function emitReceiverBoundCallsInPass(
                 site,
                 confidence,
                 calleeCapture,
-                fieldDeclaredType?.name,
+                field?.declaredType,
                 parsed.filePath,
               );
               handledSites.add(siteKey);
@@ -4548,6 +4644,25 @@ function pickOverload(
   return pickReceiverOverload(overloads, site, provider);
 }
 
+/** Only signatures of one lexical declaration form an overload family.
+ * An export collision across bodies or local aliases stays ambiguous. */
+function overloadedNamespaceMember(
+  members: NonNullable<ReturnType<typeof declaredNamespaceValue>>,
+  site: ReferenceSite,
+  provider: ReceiverBoundProviderSubset,
+) {
+  const first = members.values().next().value;
+  if (!first) return;
+  const signatures: SymbolDefinition[] = [];
+  for (const { scope, local, def } of members.values()) {
+    if (scope !== first.scope || local !== first.local || def.type !== 'Function') return;
+    if (def.isOverloadSignature) signatures.push(def);
+  }
+  if (signatures.length + 1 < members.size) return;
+  const selected = pickReceiverOverload(signatures, site, provider);
+  if (selected !== OVERLOAD_AMBIGUOUS) return selected;
+}
+
 /** Only a single proven survivor can authorize the receiver edge. */
 function pickReceiverOverload(
   overloads: readonly SymbolDefinition[],
@@ -4704,6 +4819,16 @@ function memberDeclarationOnArm(
     if (incompleteBases?.has(ownerId)) return undefined;
   }
   return undefined;
+}
+
+/** Lexical closures inherit the receiver up to its owner or the next class boundary. */
+function hasClassStaticReceiver(start: ScopeId, { scopeTree }: ScopeResolutionIndexes): boolean {
+  let scope = scopeTree.getScope(start);
+  while (scope && scope.kind !== 'Class') {
+    if (scope.ownsReceivers?.size) return scope.lookupPolicy?.ownsClassStaticReceiver === true;
+    scope = scopeTree.getParent(scope.id);
+  }
+  return false;
 }
 
 type ClassStaticResolution =

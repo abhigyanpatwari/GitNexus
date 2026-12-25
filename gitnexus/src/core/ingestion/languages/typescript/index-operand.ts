@@ -1,10 +1,11 @@
-import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { bindsTypeParameter, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { createHash } from 'node:crypto';
 import type { IndexOperand } from 'gitnexus-shared';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { tsAwaitedType } from './awaited.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   canonicalTypeScriptName,
@@ -20,6 +21,7 @@ import {
   type TsIndexValueFacts,
 } from './index-values.js';
 import { allowsImplicitIndex, projectAugmentsArray } from './global-declarations.js';
+import { tupleElement, tupleElements, writtenArrayElement } from './tuple-elements.js';
 import {
   boundIndexSignature,
   indexKeyType,
@@ -315,6 +317,14 @@ function tsIndexOperand(
   }
   const value =
     literalIndexType(node) ?? tsDeclaredIndexValue(node, subscript, evidence, literalStringKey);
+  // The guard belongs to the access after this subscript. An optional
+  // subscript on the container does not guard the selected element.
+  if (
+    value?.startsWith('n:p:') &&
+    subscript.parent?.type === 'member_expression' &&
+    subscript.parent.children.some((child) => child.type === 'optional_chain')
+  )
+    return { kind: 'literal', value: 'n:optional:' + value.slice(2) };
   if (value) return { kind: 'literal', value };
 }
 
@@ -400,8 +410,7 @@ function mayNameProperty(
 }
 
 function exactProperty(operand: NonNullable<IndexRoute['operand']>): string | undefined {
-  if (operand.kind === 'literal')
-    return operand.value.startsWith('n:') ? operand.value.slice(2) : operand.value;
+  if (operand.kind === 'literal') return operand.value.replace(/^n:(?:optional:)?/u, '');
   const name = decodeStringLiteral(operand.value);
   if (name !== null) return propertyToken(name);
 }
@@ -467,12 +476,63 @@ function tsOperandType(value: string, via: IndexRoute): OperandType | undefined 
   return operandType(value) ?? parameterIndexType(via);
 }
 
+function indexedTupleElement(
+  slots: readonly string[],
+  via: IndexRoute,
+  container: string,
+  signature?: ReturnType<typeof boundIndexSignature>,
+): string | undefined {
+  const token = via.operand && exactProperty(via.operand);
+  if (!token?.startsWith('p:')) return;
+  const index = token.slice(2);
+  if (!/^(0|[1-9]\d*)$/u.test(index) || !isArrayElementIndex(Number(index))) return;
+  const context = via.declarationContext;
+  function indexedTupleAlias(name: string) {
+    if (!context || signature?.def.typeParameters?.some((param) => param.name === name)) return;
+    const scope = signature?.scope ?? context.scope;
+    if (bindsTypeParameter(scope, name, context.indexes)) return;
+    signature = boundIndexSignature(name, {
+      scope,
+      indexes: context.indexes,
+      position: signature?.def.declarationRange ?? context.position,
+    });
+    if (!signature?.def.typeParameters?.length) return signature?.tuple;
+  }
+  const element = tupleElement(slots, Number(index), false, indexedTupleAlias);
+  if (!element) return;
+  const optional = element.endsWith('?');
+  if (optional && !via.operand.value.startsWith('n:optional:')) return;
+  const value = optional ? element.slice(0, -1) : element;
+  if (!context) return value;
+  const slot = signature ? signatureElement(signature, container, context, value) : value;
+  if (!slot || bindsTypeParameter(context.scope, slot, context.indexes)) return;
+  // Keep a nested alias indexable only if its element names still denote
+  // the very same declarations in the enclosing tuple's scope.
+  const alias = boundIndexSignature(slot, context);
+  if (alias?.tuple?.every((item) => signatureElement(alias, slot, context, item) === item))
+    return '[' + alias.tuple.join(', ') + ']';
+  return slot;
+}
+
 function checkedTsElement(
   container: string,
   via: ElementAccessRoute,
   previous: string | undefined,
 ): string | undefined {
-  if (via.kind !== 'index' || !via.operand) return previous;
+  if (via.kind !== 'index') return previous;
+  const tuple = tupleElements(container);
+  if (tuple) {
+    // The chain walker probes whether an intermediate spelling is itself indexable.
+    if (!via.operand && !via.declarationContext) return container;
+    return indexedTupleElement(tuple, via, container) ?? via.rejectOperand?.();
+  }
+  if (
+    (container.startsWith('readonly') || container.startsWith('[')) &&
+    container.endsWith('[]') &&
+    builtinArray(container, '', via)
+  )
+    previous = writtenArrayElement(container) ?? previous;
+  if (!via.operand) return previous;
   if (via.operand.value === '<global>.undefined')
     return via.hasDeclaration?.('undefined') ? previous : via.rejectOperand?.();
   const resolved = resolveEnumOperand(via);
@@ -539,6 +599,10 @@ function selectedTsElement(
   if (!via.operand) return previous;
   const name = container.split('<', 1)[0].trim();
   const signature = boundIndexSignature(name, context);
+  if (signature?.tuple) {
+    if (bindsTypeParameter(context.scope, name, context.indexes)) return via.rejectOperand?.();
+    return indexedTupleElement(signature.tuple, via, container, signature) ?? via.rejectOperand?.();
+  }
   const mapped =
     signature?.mappedKey && signatureElement(signature, container, context, signature.mappedKey);
   const key = signature?.key ?? indexKeyType(mapped) ?? builtinKey(container, name, via);
@@ -547,18 +611,29 @@ function selectedTsElement(
     return namedElement(container, name, via, token, previous);
   const member = mayNameProperty(signature?.namedProperties, via.operand, token);
   if (member === 'unknown') return previous;
-  if (member && signature) return signatureElement(signature, container, context, member.value);
+  if (member && signature)
+    return signatureElement(signature, container, context, member.value, via.selectedMember);
   if (!key) return unresolvedIndexDomain(container, via, previous, signature, mapped, token);
   if (matchesIndex(key, operand)) {
     return signature?.value
-      ? signatureElement(signature, container, context, signature.value)
+      ? signatureElement(signature, container, context, signature.value, via.selectedMember)
       : previous;
   }
   return namedElement(container, name, via, token, previous);
 }
 
 export function tsElementType(container: string, via: ElementAccessRoute): string | undefined {
-  return checkedTsElement(container, via, indexOnlyElementType(container, via));
+  if (via.kind === 'await') return tsAwaitedType(container);
+  // A namespace qualifier may denote an arbitrary published type, including
+  // a shadowed built-in. The qualifier alone cannot prove which argument it yields.
+  const qualified = container.includes('.') && container.split('<', 1)[0].includes('.');
+  const previous = qualified ? undefined : indexOnlyElementType(container, via);
+  if (
+    !previous &&
+    (container.includes('<') || container.includes('.') || container.endsWith('[][]'))
+  )
+    return validateTsIndexElement(container, via);
+  return checkedTsElement(container, via, previous);
 }
 
 /** A validator can follow written arrays, built-ins and declared signatures through nested indices. */

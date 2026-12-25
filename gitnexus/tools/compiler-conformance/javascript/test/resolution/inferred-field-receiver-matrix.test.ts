@@ -44,19 +44,23 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'control-local',
         callerId: `Method:${JS_FILE}:ControlLocal.run#1`,
-        targets: [`Class:${JS_FILE}:Outer`, `Method:${JS_FILE}:Outer.inner#0`],
+        targets: [
+          `Class:${JS_FILE}:Outer`,
+          `Method:${JS_FILE}:Outer.inner#0`,
+          `Method:${JS_FILE}:Inner.compute#1`,
+        ],
         status: 'resolves',
       },
       {
         name: 'inferred-field',
         callerId: `Method:${JS_FILE}:InferredField.run#1`,
-        targets: [`Method:${JS_FILE}:Outer.inner#0`],
+        targets: [`Method:${JS_FILE}:Outer.inner#0`, `Method:${JS_FILE}:Inner.compute#1`],
         status: 'resolves',
       },
       {
         name: 'assigned-field',
         callerId: `Method:${JS_FILE}:AssignedField.run#1`,
-        targets: [`Method:${JS_FILE}:Outer.inner#0`],
+        targets: [`Method:${JS_FILE}:Outer.inner#0`, `Method:${JS_FILE}:Inner.compute#1`],
         status: 'resolves',
       },
       // JavaScript's half of the wrong-`this` guard above. Its binding comes
@@ -70,7 +74,7 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'object-literal-constructor-this-does-not-retype-the-field',
         callerId: `Method:${JS_FILE}:ObjectLiteralCtorThis.run#1`,
-        targets: [`Method:${JS_FILE}:Outer.inner#0`],
+        targets: [`Method:${JS_FILE}:Outer.inner#0`, `Method:${JS_FILE}:Inner.compute#1`],
         status: 'resolves',
       },
       // JavaScript's half of the static-FIELD guard. Class fields are the one
@@ -81,7 +85,7 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'static-field-does-not-retype-the-instance-field',
         callerId: `Method:${JS_FILE}:StaticFieldSameName.run#1`,
-        targets: [`Method:${JS_FILE}:Outer.inner#0`],
+        targets: [`Method:${JS_FILE}:Outer.inner#0`, `Method:${JS_FILE}:Inner.compute#1`],
         status: 'resolves',
       },
       // `static constructor() {}` is legal JavaScript — the reserved-name rule
@@ -92,7 +96,7 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'static-constructor-this-does-not-retype-the-field',
         callerId: `Method:${JS_FILE}:StaticCtorThis.run#1`,
-        targets: [`Method:${JS_FILE}:Outer.inner#0`],
+        targets: [`Method:${JS_FILE}:Outer.inner#0`, `Method:${JS_FILE}:Inner.compute#1`],
         status: 'resolves',
       },
       // JavaScript's half of the TypeScript static-only row: a field typed by
@@ -102,7 +106,7 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'static-read-without-a-twin-types-from-its-initializer',
         callerId: `Method:${JS_FILE}:StaticReader.readOnly#1`,
-        targets: [`Method:${JS_FILE}:Alien.inner#0`],
+        targets: [`Method:${JS_FILE}:Alien.inner#0`, `Method:${JS_FILE}:Inner.compute#1`],
         status: 'resolves',
       },
     ],

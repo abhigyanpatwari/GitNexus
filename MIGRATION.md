@@ -1,5 +1,21 @@
 # Migration Guide
 
+## JavaScript and TypeScript declaration IDs
+
+Run `gitnexus analyze --force` after upgrading. Refresh saved IDs for static
+and instance members with the same spelling, declarations shadowed in nested
+scopes, and private members of reopened TypeScript namespaces. Some previously
+shared IDs now identify distinct declarations. A change to an owner's ID also
+changes the IDs of its members.
+
+For example, with `  static saved = 1; saved = 2;` on the second line of class
+`Holder` in `app.ts`, the old `Property:app.ts:Holder.saved` becomes
+`Property:app.ts:Holder.saved@1:2` and `Property:app.ts:Holder.saved@1:20`.
+Use `gitnexus context saved --file app.ts` and check the owner, static or
+instance receiver, and source location before saving a replacement UID.
+A single old ID can have multiple successors. Recheck position-qualified IDs
+when declarations move.
+
 ## Kotlin and Swift function IDs (#4563)
 
 After upgrading, run `gitnexus analyze` to refresh the index. Kotlin and Swift

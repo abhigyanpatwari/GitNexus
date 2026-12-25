@@ -101,3 +101,9 @@ export function privateNamespace() {
   // The target module does not export privateMember.
   namespace.privateMember();
 }
+export function namespaceConstructors() {
+  new namespace.Entity();
+  new api.Entity();
+  // The same class is available only as a type through this namespace.
+  new types.Entity();
+}

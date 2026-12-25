@@ -1,4 +1,4 @@
-import { field, literal, optionalField, pick, primitive, Service } from './signature';
+import { field, literal, optionalField, pick, primitive, Service, literalToken, literalCount, optionalCode, optionalToken, disabled, enabled } from './signature';
 export function loose(service: Service) {
   pick(null);
   pick(undefined);
@@ -21,4 +21,41 @@ export function fieldControls() {
 export function shadowed(undefined: number) {
   field({ text: undefined });
   optionalField({ text: undefined });
+}
+
+export function equal(value: number | undefined) {
+  if (value === undefined) return pick(value);
+  return pick(value);
+}
+
+export function checkedType(value: number | undefined) {
+  if (typeof value === 'undefined') return pick(value);
+  return pick(value);
+}
+
+export function absent(value: string | null | undefined) {
+  if (value == null) return pick(value);
+  return pick(value);
+}
+
+export function looseLiteralUnions(input: 'ok' | 'no') {
+  literalToken('x|y');
+  literalToken('y');
+  literalToken(null);
+  literalCount(-1);
+  literalCount(0x1);
+  literalCount(3);
+  optionalCode(2n);
+  optionalCode(null);
+  optionalToken(null);
+  optionalToken(input);
+}
+
+export function looseGuardedFlags(flag: boolean | undefined, state: boolean | 'ok') {
+  if (!flag) disabled(flag);
+  if (flag !== true) disabled(flag);
+  disabled(flag);
+  if (state) enabled(state);
+  if (state !== false) enabled(state);
+  enabled(state);
 }

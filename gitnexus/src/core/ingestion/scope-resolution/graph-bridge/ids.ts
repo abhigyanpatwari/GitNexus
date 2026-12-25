@@ -20,6 +20,7 @@
 import type {
   NodeLabel,
   ParameterTypeClass,
+  Range,
   ScopeId,
   ScopeLookupPolicy,
   SourcePosition,
@@ -141,14 +142,17 @@ function isCallerAnchorLabel(label: NodeLabel): boolean {
   return CALLER_ANCHOR_LABELS.has(label);
 }
 
-function rangeContainsPoint(
-  range: { startLine: number; startCol: number; endLine: number; endCol: number },
-  at: { startLine: number; startCol: number },
-): boolean {
+function rangeContainsPoint(range: Range, at: SourcePosition & Partial<Range>): boolean {
   if (at.startLine < range.startLine || at.startLine > range.endLine) return false;
   if (at.startLine === range.startLine && at.startCol < range.startCol) return false;
-  if (at.startLine === range.endLine && at.startCol > range.endCol) return false;
-  return true;
+  if (at.startLine !== range.endLine) return true;
+  if (at.startCol !== range.endCol) return at.startCol < range.endCol;
+  // Match PositionIndex: only points and empty captures include a scope's end.
+  return (
+    at.endLine === undefined ||
+    at.endCol === undefined ||
+    (at.startLine === at.endLine && at.startCol === at.endCol)
+  );
 }
 
 /**

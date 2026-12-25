@@ -132,7 +132,9 @@ function parameterMetadata(params: readonly ParameterInfo[], isOverloadSignature
     else requiredPrefix = index + 1;
     const t = stripGenericsAndArraySuffix(p.type ?? '');
     if (isOverloadSignature && overloadParameterType(p) !== t) needsWrittenTypes = true;
-    if (t !== sharedTypes[index]) {
+    // A missing annotation is a wildcard for overload selection. Keep this
+    // projection separate even when the graph preserves the same empty slot.
+    if (t === '' || t !== sharedTypes[index]) {
       normalized ??= sharedTypes.slice();
       normalized[index] = t;
     }

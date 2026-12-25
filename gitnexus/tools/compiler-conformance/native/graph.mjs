@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { runPipelineFromRepo } from '../../../dist/core/ingestion/pipeline.js';
-import { compareCodeUnits } from '../compare.mjs';
+import { compareCodeUnits, relationshipSite } from '../compare.mjs';
 import { graphDeclaration } from '../gitnexus-report.mjs';
 
 function span(file, range) {
@@ -87,22 +87,41 @@ function sourceBindings(observation, names, publications, graph) {
   return sites;
 }
 
-function publishedCalls(graph, names) {
+export function publishedFreeCalls(graph, calls, identity, names) {
+  const sites = [];
+  for (const { filePath, range, callerId, targetId } of calls) {
+    const id = 'rel:CALLS:' + callerId + '->' + targetId;
+    const edge = graph.getRelationship(id);
+    assert.ok(edge?.sourceId === callerId && edge.targetId === targetId, 'Unpublished CALLS ' + id);
+    const target = graph.getNode(targetId);
+    if (names && !names.has(target.properties.name)) continue;
+    sites.push({
+      ...span(filePath, range),
+      caller: identity(graph.getNode(callerId), true),
+      target: identity(target),
+    });
+  }
+  return sites;
+}
+
+function publishedCalls(graph, names, includeSites) {
   const edges = [];
   for (const edge of graph.iterRelationshipsByType('CALLS')) {
     const target = graph.getNode(edge.targetId);
     const caller = graph.getNode(edge.sourceId);
     assert.ok(caller && target, 'Missing endpoint for ' + edge.id);
     if (!names.has(target.properties.name)) continue;
-    edges.push({ from: graphDeclaration(caller), to: graphDeclaration(target) });
+    const pair = { from: graphDeclaration(caller), to: graphDeclaration(target) };
+    const site = includeSites && relationshipSite('CALLS', edge, caller.properties.filePath);
+    edges.push(site ? { ...pair, site } : pair);
   }
   return edges;
 }
 
 const callableLabels = new Set(['Method', 'Function', 'Constructor']);
 
-export async function graphReport(root, names) {
-  return collectGraphReport(root, names);
+export async function graphReport(root, names, _files, { includeSites } = {}) {
+  return collectGraphReport(root, names, undefined, includeSites);
 }
 
 export async function workerGraphReport(root, names, files) {
@@ -114,7 +133,8 @@ export async function workerGraphReport(root, names, files) {
   });
 }
 
-async function collectGraphReport(root, names, worker) {
+async function collectGraphReport(root, names, worker, includeSites) {
+  const freeCalls = includeSites ? [] : undefined;
   const observations = [];
   const publications = new Map();
   const result = await runPipelineFromRepo(root, () => {}, {
@@ -122,7 +142,9 @@ async function collectGraphReport(root, names, worker) {
     onScopeResolved(observation) {
       observations.push(observation);
     },
-    onFreeCallSite({ filePath, range, targetId }) {
+    onFreeCallSite(site) {
+      freeCalls?.push(site);
+      const { filePath, range, targetId } = site;
       const key = JSON.stringify(span(filePath, range));
       if (!publications.has(key)) publications.set(key, new Set());
       publications.get(key).add(targetId);
@@ -147,6 +169,9 @@ async function collectGraphReport(root, names, worker) {
     sites: observations.flatMap((observation) =>
       sourceBindings(observation, names, publications, graph),
     ),
-    edges: publishedCalls(graph, names),
+    edges: publishedCalls(graph, names, includeSites),
+    ...(freeCalls && {
+      freeCallSites: publishedFreeCalls(graph, freeCalls, graphDeclaration, names),
+    }),
   };
 }

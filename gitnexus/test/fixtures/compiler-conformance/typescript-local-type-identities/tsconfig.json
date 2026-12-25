@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "Preserve",
+    "types": [],
+    "strict": true,
+    "noEmit": true
+  }
+}

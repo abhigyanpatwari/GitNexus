@@ -211,6 +211,7 @@ export type { ScopeIdInput } from './scope-resolution/scope-id.js';
 export {
   buildScopeTree,
   canParentScope,
+  rangesEqual,
   ScopeTreeInvariantError,
 } from './scope-resolution/scope-tree.js';
 export type { ScopeTree } from './scope-resolution/scope-tree.js';
@@ -258,6 +259,7 @@ export {
   lookupLexicalName,
   nameClaimsFor,
   selectClaimsAtScope,
+  soleBindingDefinition,
   rangesOverlap,
 } from './scope-resolution/name-claims.js';
 export {

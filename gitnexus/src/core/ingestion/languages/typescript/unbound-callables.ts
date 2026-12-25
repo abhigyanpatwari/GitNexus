@@ -1,8 +1,42 @@
-import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  nameClaimsFor,
+  type BindingRef,
+  type ParsedFile,
+  type Scope,
+  type ScopeId,
+} from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import {
+  outerParenthesizedExpression,
+  sourceRangeKey,
+  type SyntaxNode,
+} from '../../utils/ast-helpers.js';
+import {
+  anonymousDefaultKeyword,
+  namespaceCallableName,
+} from '../../class-extractors/configs/typescript-javascript.js';
 import { positionQualifiedCallableName } from '../../workers/callable-id.js';
 import { ARRAY_METHOD_HOC_BLOCKLIST_SET, isRegistrationHandle } from '../../ts-js-hoc-utils.js';
+import { methodPropertyName } from './identifiers.js';
 
-const callableKinds = new Set(['arrow_function', 'function_expression', 'generator_function']);
+export const callableKinds: ReadonlySet<string> = new Set([
+  'arrow_function',
+  'function_expression',
+  'generator_function',
+]);
+
+// The declaration owns the graph identity, including export wrappers (#2687).
+// Keep the expression for its own signature on const, let and var (#2693).
+const declarator = `(variable_declarator
+  name: (identifier) @name
+  value: [(arrow_function) (function_expression) (generator_function)] @callable)`;
+export const boundCallableQuery = `
+(lexical_declaration ${declarator}) @definition.function
+(variable_declaration ${declarator}) @definition.function
+(export_statement declaration: (lexical_declaration ${declarator})) @definition.function
+(export_statement declaration: (variable_declaration ${declarator})) @definition.function
+`;
+
 const moduleBoundaries = new Set([
   ...callableKinds,
   'function_declaration',
@@ -72,6 +106,8 @@ function repeatedModuleBindings(tree: SyntaxNode['tree']): ReadonlySet<string> {
 
 /** A file-level block may declare a second callable with the same module-relative graph name. */
 export function blockCallableIdentity(declaration: SyntaxNode, name: string): string | undefined {
+  const qualified = namespaceCallableName(declaration, name);
+  if (qualified) return qualified;
   if (
     declaration.type !== 'variable_declarator' ||
     declaration.parent?.type !== 'lexical_declaration' ||
@@ -86,15 +122,26 @@ export function blockCallableIdentity(declaration: SyntaxNode, name: string): st
   return initializer && positionQualifiedCallableName(name, initializer.startPosition);
 }
 
-/** Bare callback/return expressions have a function identity, but no outer binding. */
+/** Exported expressions, callbacks and returns may lack a local binding. */
 export function unboundCallableName(node: SyntaxNode): string | undefined {
-  if (node.type !== 'arrow_function' && node.type !== 'function_expression') return undefined;
   const parent = node.parent;
+  if (parent?.type === 'export_statement' || parent?.type === 'parenthesized_expression')
+    return callableKinds.has(node.type) ? anonymousDefaultKeyword(node)?.text : undefined;
+  if (!callableKinds.has(node.type)) return undefined;
   const isCallback =
     parent?.type === 'arguments' &&
     parent.parent?.type === 'call_expression' &&
     parent.parent.parent?.type === 'expression_statement';
-  if (parent?.type !== 'return_statement' && !isCallback) return undefined;
+  // A returned array can contain several callers, each with its own source span.
+  const result = parent?.type === 'array' ? parent : node;
+  const owner = result.parent;
+  const isReturned =
+    owner?.type === 'return_statement' ||
+    (owner?.type === 'arrow_function' && owner.childForFieldName('body')?.id === result.id);
+  const isAssignment =
+    parent?.type === 'assignment_expression' &&
+    parent.childForFieldName('left')?.type === 'identifier';
+  if (!isReturned && !isCallback && !isAssignment) return undefined;
   return (
     node.childForFieldName('name')?.text ??
     // Display names also ride the identifier-only taint-path codec. Internal
@@ -103,17 +150,89 @@ export function unboundCallableName(node: SyntaxNode): string | undefined {
   );
 }
 
+export const pairKeyName = (keyNode: SyntaxNode | null | undefined): string | null => {
+  if (!keyNode) return null;
+  if (keyNode.type === 'property_identifier' || keyNode.type === 'identifier') {
+    return methodPropertyName(keyNode) ?? keyNode.text;
+  }
+  if (keyNode.type === 'string') return methodPropertyName(keyNode) ?? null;
+  return null;
+};
+
+/** Only direct bindings establish a signature. A caller anchor for a
+ * wrapped callback does not prove that the wrapper returns that callback. */
+export function callableFlowName(node: SyntaxNode): string | undefined {
+  if (!callableKinds.has(node.type)) return;
+  const parent = node.parent;
+  if (parent?.type === 'variable_declarator') {
+    const binding = parent.childForFieldName('name');
+    return binding?.type === 'identifier' ? binding.text : undefined;
+  }
+  const owner = outerParenthesizedExpression(node).parent;
+  if (owner?.type === 'pair') return pairKeyName(owner.childForFieldName('key')) ?? undefined;
+  return unboundCallableName(node);
+}
+
 // Shared by the TS and JS grammars, with the same INNER anchor as the CFG.
 export function unboundCallableQuery(
   anchor: 'definition.function' | 'declaration.function',
 ): string {
   const marker = anchor === 'declaration.function' ? ' @callable.unbound' : '';
+  // Use the public ESM name while keeping the body at the callable's own position.
+  const name = anchor === 'declaration.function' ? 'declaration.name' : 'name';
+  const anonymous = '[(arrow_function) (function_expression !name) (generator_function !name)]';
+  const callable = `[(arrow_function) (function_expression) (generator_function)] @${anchor}${marker}`;
   return `
+(export_statement "default" @${name} value: ${anonymous} @${anchor})
+; A pair can name a grouped function even when it has a private recursion name.
+(parenthesized_expression [(arrow_function) (function_expression) (generator_function !name)] @${anchor})
+; Expose the raw name only for a single fragment spanning the whole key.
+; Escape sequences leave it unset so the provider decodes the complete string.
+(pair key: (string . (string_fragment)? @${name} .)
+  value: [(arrow_function) (function_expression)] @${anchor})
 (expression_statement
   (call_expression
-    arguments: (arguments
-      [(arrow_function) (function_expression)] @${anchor}${marker})))
-(return_statement
-  [(arrow_function) (function_expression)] @${anchor}${marker})
+    arguments: (arguments ${callable})))
+(assignment_expression left: (identifier) right: ${callable})
+(return_statement ${callable})
+(return_statement (array ${callable}))
+(arrow_function body: ${callable})
+(arrow_function body: (array ${callable}))
 `;
+}
+
+/** A function expression's private name occupies its own function scope.
+ * Its public binding (variable or object key) still names the sole definition. */
+export function bindFunctionExpressionNames(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+) {
+  const additions = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
+  function bind(scope: Scope) {
+    if (scope.kind !== 'Function' || !scope.ownedDefs.length) return;
+    // Local loaders record parameters at the same range. A parameter or
+    // declaration with this spelling shadows the expression's name.
+    const self = scope.nameClaims?.find(
+      (claim) =>
+        claim.kind === 'binding' &&
+        claim.purpose === 'value' &&
+        claim.hoisted &&
+        !claim.isParameter &&
+        sourceRangeKey(claim.range) === sourceRangeKey(scope.range),
+    );
+    if (!self || scope.bindings.has(self.name) || nameClaimsFor(scope, self.name).length !== 1)
+      return;
+    const defs = scope.ownedDefs.filter(
+      (def) =>
+        def.type === 'Function' &&
+        def.declarationRange &&
+        sourceRangeKey(def.declarationRange) === sourceRangeKey(scope.range),
+    );
+    if (defs.length !== 1) return;
+    const bucket = additions.get(scope.id) ?? new Map<string, BindingRef[]>();
+    if (bucket.has(self.name)) return;
+    bucket.set(self.name, [{ def: defs[0], origin: 'local', declarationRange: self.range }]);
+    additions.set(scope.id, bucket);
+  }
+  for (const file of files) for (const scope of file.scopes) bind(scope);
 }

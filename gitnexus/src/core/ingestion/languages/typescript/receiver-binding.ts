@@ -19,19 +19,20 @@
  *     synthesize `this` → enclosing type's name (so interface method
  *     bodies' `this.x` chains resolve via the interface's field
  *     annotations).
- *   - `arrow_function` / `function_expression` that is a direct value
- *     of a `public_field_definition` (class field) — `m = () => {}` —
+ *   - `arrow_function` that initializes an instance field — `m = () => {}` —
  *     synthesize `this` → enclosing class name. These capture `this`
  *     lexically; without synthesis, their body's `this.foo` wouldn't
  *     resolve.
+ *   - A written `this` parameter or JavaScript @this annotation takes
+ *     precedence over the class, field or object-literal receiver.
  *
  * Not synthesized (intentionally):
  *
- *   - `static` methods / static fields. `this` in a static context
+ *   - Unannotated `static` methods and static field arrows. `this` in a static context
  *     refers to the class constructor, not an instance; we leave the
  *     binding empty and let chain resolution fall through to the
  *     class's static members lookup.
- *   - Regular `function_declaration` / `function_expression` at
+ *   - Unannotated `function_declaration` / `function_expression` at
  *     module level or in a non-class context. No enclosing type, no
  *     `this` semantics.
  *   - Arrow functions nested inside a method body. The scope-chain
@@ -46,10 +47,30 @@
  *   `@type-binding.type`  (the enclosing type's name)
  */
 
-import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import {
+  soleBindingDefinition,
+  type Capture,
+  type CaptureMatch,
+  type ReferenceSite,
+} from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { findClassBindingInScope, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import {
+  decodeReceiverChain,
+  type DecodedReceiverChain,
+} from '../../utils/receiver-chain-codec.js';
 import { CALL_TARGET_TYPES } from '../../model/symbol-table.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  callableFieldSignature,
+  enclosingCallableField,
+  initializerParent,
+  hasMethodModifier,
+  isCallableFieldDefinition,
+  isClassField,
+  isStaticField,
+} from './callable-fields.js';
 
 /** Node types that define a TypeScript "type with instance members". */
 const TYPE_DECL_NODE_TYPES = new Set([
@@ -66,9 +87,6 @@ const CLASS_MEMBER_FUNCTION_TYPES = new Set([
   'abstract_method_signature',
 ]);
 
-/** Function-like values that can back a class field (`m = () => {}`). */
-const CLASS_FIELD_FUNCTION_TYPES = new Set(['arrow_function', 'function_expression']);
-
 /**
  * Produce zero or one `CaptureMatch` synthesizing `this` for `fnNode`.
  *
@@ -80,7 +98,17 @@ const CLASS_FIELD_FUNCTION_TYPES = new Set(['arrow_function', 'function_expressi
  * The caller is responsible for passing a `fnNode` whose type is one
  * of the scope function nodes the scope query emits.
  */
-export function synthesizeTsReceiverBinding(fnNode: SyntaxNode): CaptureMatch | null {
+export function synthesizeTsReceiverBinding(
+  fnNode: SyntaxNode,
+  jsDocThis?: string | null,
+): CaptureMatch | null {
+  if (fnNode.type !== 'arrow_function') {
+    const declared = jsDocThis === undefined ? thisParameter(fnNode) : jsDocThis;
+    if (declared !== undefined) {
+      if (!hasDeclaredReceiverOwner(fnNode)) return null;
+      return buildDeclaredThisBinding(fnNode, declared);
+    }
+  }
   // Object-literal method: `this` is the literal, which a variable declarator
   // names — type it under that name so `this.m()` resolves to `m` on the same
   // literal instead of falling through to field-based dispatch.
@@ -93,12 +121,21 @@ export function synthesizeTsReceiverBinding(fnNode: SyntaxNode): CaptureMatch | 
     };
   }
 
-  // Classify the function's role.
-  const role = classifyFunctionRole(fnNode);
-  if (role === null) return null;
+  return classReceiverBinding(fnNode);
+}
 
-  // Static methods / static fields don't have an instance `this`.
-  if (isStaticMember(role.memberNode)) return null;
+function classReceiverBinding(fnNode: SyntaxNode): CaptureMatch | null {
+  const member = CLASS_MEMBER_FUNCTION_TYPES.has(fnNode.type)
+    ? fnNode
+    : enclosingCallableField(fnNode);
+  if (!member) return null;
+  const field = isClassField(member);
+  if (field && fnNode.type !== 'arrow_function') {
+    const receiver = fieldThisType(member, fnNode);
+    if (receiver === null) return null;
+    if (receiver) return buildDeclaredThisBinding(fnNode, receiver);
+  }
+  if (field ? isStaticField(member) : hasMethodModifier(member, 'static')) return null;
 
   // Find enclosing type declaration. Walking past function-like
   // boundaries is fine — nested local functions inside a method can
@@ -106,7 +143,7 @@ export function synthesizeTsReceiverBinding(fnNode: SyntaxNode): CaptureMatch | 
   // only synthesize on the immediate function body. The resolver's
   // scope-chain walk reaches ancestor synthesized bindings for nested
   // arrow functions.
-  const enclosingType = findEnclosingType(role.memberNode);
+  const enclosingType = findEnclosingType(member);
   if (enclosingType === null) return null;
 
   const typeName = getTypeDeclName(enclosingType);
@@ -144,9 +181,6 @@ function objectLiteralOwnerName(fnNode: SyntaxNode): string | null {
   if (obj?.type !== 'object') return null;
   const declarator = obj.parent;
   if (declarator?.type !== 'variable_declarator') return null;
-  // Limit synthesis to module-level declarations, including named exports.
-  const container = declarator.parent?.parent;
-  if (container?.type !== 'program' && container?.type !== 'export_statement') return null;
   const init = declarator.childForFieldName('value');
   if (init === null || init.startIndex !== obj.startIndex) return null;
   const name = declarator.childForFieldName('name');
@@ -165,8 +199,11 @@ export const resolveLiteralReceiverMember: ScopeResolver['resolveDeclaredReceive
   site,
   scopes,
 ) => {
-  if (site.kind !== 'call' || receiver.source !== 'self' || receiver.lookupPurpose !== 'value')
+  if (site.kind !== 'call' || receiver.source !== 'self') return;
+  if (receiver.lookupPurpose !== 'value') {
+    if (receiver.rawName === 'unknown') return { kind: 'unknown', candidateIds: [] };
     return;
+  }
   const ownerId = scopes.scopeTree.getScope(receiver.declaredAtScope)?.parent;
   if (!ownerId) return;
   const owner = scopes.scopeTree.getScope(ownerId);
@@ -181,52 +218,122 @@ export const resolveLiteralReceiverMember: ScopeResolver['resolveDeclaredReceive
   return { kind: 'resolved', definition: members[0].def };
 };
 
-interface FunctionRole {
-  /** Node carrying the (possibly `static`) modifier. For method
-   *  definitions this is `fnNode` itself; for arrow-bodied fields
-   *  this is the `public_field_definition` parent. */
-  readonly memberNode: SyntaxNode;
+/** A bare callback or a function used as a call receiver has no declared owner.
+ * Its body may otherwise publish a call from the enclosing method (#2701). */
+function hasDeclaredReceiverOwner(fn: SyntaxNode): boolean {
+  if (fn.type !== 'function_expression' && fn.type !== 'generator_function') return true;
+  if (fn.childForFieldName('name')) return true;
+  const parent = initializerParent(fn);
+  return (
+    parent !== null &&
+    (isClassField(parent) ||
+      parent.type === 'variable_declarator' ||
+      parent.type === 'pair' ||
+      parent.type === 'export_statement' ||
+      parent.type === 'assignment_expression')
+  );
 }
 
-/**
- * Decide whether `fnNode` participates as a class member. Returns
- * `null` when the function is not structurally "a class instance
- * member" — e.g. a free function, a non-method arrow expression, an
- * arrow inside a method body (those inherit `this` via scope chain
- * lookup, no synthesis needed).
- */
-function classifyFunctionRole(fnNode: SyntaxNode): FunctionRole | null {
-  if (CLASS_MEMBER_FUNCTION_TYPES.has(fnNode.type)) {
-    return { memberNode: fnNode };
+/** A static method keeps its home object for super, even if the explicit
+ * receiver is ambiguous. Only a reference to the enclosing constructor
+ * itself can use the implicit static receiver. */
+function buildDeclaredThisBinding(fn: SyntaxNode, declared: string | null): CaptureMatch | null {
+  const isStatic = fn.type === 'method_definition' && hasMethodModifier(fn, 'static');
+  if (declared?.startsWith('typeof ')) {
+    if (isStatic && declared.slice(7) === fn.parent?.parent?.childForFieldName('name')?.text)
+      return null;
+    declared = null;
   }
-  if (CLASS_FIELD_FUNCTION_TYPES.has(fnNode.type)) {
-    // `public_field_definition` represents a class field. Only when
-    // the arrow/function-expression is a DIRECT value of a field do
-    // we treat it as a class method with synthesized `this`.
-    const parent = fnNode.parent;
-    if (parent !== null && parent.type === 'public_field_definition') {
-      const valueField = parent.childForFieldName('value');
-      if (valueField !== null && valueField.startIndex === fnNode.startIndex) {
-        return { memberNode: parent };
-      }
-    }
+  // A constrained overload cannot become an unconstrained signature just
+  // because its explicit receiver is too complex to represent.
+  if (declared === null && !isStatic && fn.type !== 'method_signature') return null;
+  const name = declared ?? 'unknown';
+  return {
+    ...buildThisBinding(fn.childForFieldName('parameters') ?? fn, name),
+    '@type.declared-this': syntheticCapture('@type.declared-this', fn, name),
+  };
+}
+
+/** A written receiver that is not a simple type name blocks implicit binding. */
+function thisParameter(fn: SyntaxNode): string | null | undefined {
+  let first = fn.childForFieldName('parameters')?.firstNamedChild;
+  while (first?.isExtra) first = first.nextNamedSibling;
+  if (first?.childForFieldName('pattern')?.type !== 'this') return;
+  const type = first.childForFieldName('type')?.lastNamedChild;
+  if (type?.type === 'type_query' && type.lastNamedChild?.type === 'identifier')
+    return 'typeof ' + type.lastNamedChild.text;
+  return type?.type === 'type_identifier' ? type.text : null;
+}
+
+const prototypeWrites = new WeakMap<
+  ScopeResolutionIndexes['scopeTree'],
+  Map<string, Set<string>>
+>();
+
+/** Class.prototype selects the instance side. An object with a field named
+ * prototype, a type-only import or an out-of-scope class supplies no such evidence. */
+function prototypeClass(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  chain: DecodedReceiverChain | undefined,
+) {
+  if (!chain || chain.truncated) return;
+  const last = chain.steps.at(-1);
+  if (last?.kind !== 'field' || last.name !== 'prototype') return;
+  const { baseReceiverName: base, steps } = chain;
+  const lookup = { purpose: 'value' as const, position: site.atRange };
+  if (steps.length === 1) {
+    const { bindings } = lookupNameClaim(site.inScope, base, indexes, lookup);
+    const owner = soleBindingDefinition(bindings);
+    return owner?.type === 'Class' ? owner : undefined;
   }
+  let name = base;
+  for (const step of steps.slice(0, -1)) {
+    if (step.kind !== 'field') return;
+    name += '.' + step.name;
+  }
+  const owner = findClassBindingInScope(site.inScope, name, indexes, undefined, {
+    ...lookup,
+    uniqueQualifiedNameFallback: false,
+  });
+  if (owner?.type === 'Class') return owner;
+}
+
+export function recordPrototypeWrite(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  const owner = prototypeClass(site, indexes, decodeReceiverChain(site.receiverChain));
+  if (!owner) return;
+  const writes = prototypeWrites.get(indexes.scopeTree) ?? new Map<string, Set<string>>();
+  const members = writes.get(owner.nodeId) ?? new Set<string>();
+  members.add(site.name);
+  writes.set(owner.nodeId, members);
+  prototypeWrites.set(indexes.scopeTree, writes);
+}
+
+export function prototypeOwner(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  chain = decodeReceiverChain(site.receiverChain),
+) {
+  if (site.kind !== 'call' || site.name.startsWith('#') || site.name === 'constructor') return;
+  const def = prototypeClass(site, indexes, chain);
+  if (!def) return;
+  const writes = prototypeWrites.get(indexes.scopeTree);
+  if (
+    writes &&
+    (writes.get(def.nodeId)?.has(site.name) ||
+      indexes.methodDispatch.mroFor(def.nodeId).some((id) => writes.get(id)?.has(site.name)))
+  )
+    return;
+  return { def, declaredSpelling: def.qualifiedName };
+}
+
+/** Only the existing direct TypeScript instance-field case may fall back to
+ * the enclosing class (undefined). A null result leaves the receiver unknown. */
+function fieldThisType(field: SyntaxNode, fn: SyntaxNode): string | null | undefined {
+  const signature = callableFieldSignature(field, fn);
+  if (signature && signature.id !== fn.id) return thisParameter(signature) ?? null;
+  if (signature && fn.type === 'function_expression' && fn.parent?.id === field.id) return;
   return null;
-}
-
-/** Class-body definitions carry an optional `accessibility_modifier` and
- *  optional `static` keyword as named children. The `static` token is
- *  usually a plain child of the member node — not a named field — so
- *  we scan children for a token whose text is exactly `static`. */
-function isStaticMember(memberNode: SyntaxNode): boolean {
-  for (let i = 0; i < memberNode.childCount; i++) {
-    const c = memberNode.child(i);
-    if (c === null) continue;
-    // `static` can appear as an unnamed token or as a `readonly` /
-    // `static` keyword node depending on grammar version; check text.
-    if (c.text === 'static') return true;
-  }
-  return false;
 }
 
 /**
@@ -285,3 +392,23 @@ function buildThisBinding(anchorNode: SyntaxNode, typeText: string): CaptureMatc
   };
   return m;
 }
+
+/** Instance fields live on each instance, outside the prototype chain read
+ * by super. A static super lookup starts at the base constructor instead. */
+export const rejectInstanceFieldInvocation: ScopeResolver['invocationRejection'] = (
+  definition,
+  site,
+  _filePath,
+  scopes,
+) => {
+  if (!isCallableFieldDefinition(definition)) return;
+  if (site.explicitReceiver?.name === 'super') {
+    const owner = lookupNameClaim(site.inScope, 'this', scopes).scope;
+    if (!owner?.lookupPolicy?.ownsClassStaticReceiver) return 'inapplicable';
+  } else if (
+    site.receiverChain &&
+    prototypeClass(site, scopes, decodeReceiverChain(site.receiverChain))
+  ) {
+    return 'inapplicable';
+  }
+};

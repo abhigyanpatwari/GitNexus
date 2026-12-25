@@ -1,6 +1,7 @@
 import { bundledParseWorker } from '../bundled-worker.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { SyntaxNode } from 'tree-sitter';
 import { compareCodeUnits } from '../compare.mjs';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -45,6 +46,70 @@ test('the ordered captures retain the namespace on the four qualified heritage r
     synthesizedCaptureFingerprint(),
     'b1b7ae1bb8a13590d69de3fee44b02d28feacba1332e1f1378f5951b79a2bd7b',
   );
+});
+
+// Reverse the declaration order so that positional matching gets the wrong owners.
+const owners = Array.from({ length: 32 }, (_, i) => `Owner${i}`);
+function checkRunOwners(body, resolver = typescriptScopeResolver) {
+  const classes = owners.map((name, i) => `class ${name} { readonly tag = 'key${i}'; run() {} }`);
+  const actual = [];
+  runScopeResolution(
+    {
+      graph: createKnowledgeGraph(),
+      model: createSemanticModel(),
+      files: [{ path: 'owners.ts', content: [...classes.reverse(), body].join('\n') }],
+      onResolved({ parsedFiles: [file], indexes, referenceBindings }) {
+        const calls = file.referenceSites
+          .filter((site) => site.kind === 'call' && site.name === 'run')
+          .sort((a, b) => a.atRange.startLine - b.atRange.startLine);
+        for (const site of calls) {
+          const binding = referenceBindings.get(site);
+          assert.equal(binding.status, 'resolved');
+          assert.equal(binding.targetDefIds.length, 1);
+          const method = indexes.defs.get(binding.targetDefIds[0]);
+          assert.equal(method.type, 'Method');
+          actual.push(indexes.defs.get(method.ownerId).qualifiedName);
+        }
+      },
+    },
+    resolver,
+  );
+  assert.deepEqual(actual, owners);
+}
+
+test('generic calls read inline property names a bounded number of times per field', (t) => {
+  const lookup = t.mock.method(SyntaxNode.prototype, 'childForFieldName');
+  const fields = owners.map((name, i) => `p${i}: ${name};`).reverse();
+  const calls = owners.map((_, i) => `const v${i} = save(row.p${i}); v${i}.run();`);
+  checkRunOwners(`function save<T>(x: T) { return x; }
+    export function consume(row: { ${fields.join(' ')} }) { ${calls.join('\n')} }`);
+  const reads = lookup.mock.calls.filter(
+    ({ this: node, arguments: [key] }) => key === 'name' && node.type === 'property_signature',
+  ).length;
+  assert.ok(reads > 0 && reads <= 2 * owners.length, `${reads} field name reads`);
+});
+
+test('positive switch cases share the union alias discriminant index', () => {
+  let reads = 0;
+  const branches = owners.map((_, i) => `case 'key${i}': row.run(); break;`);
+  checkRunOwners(
+    `type All = ${owners.toReversed().join(' | ')};
+     export function consume(row: All) { switch (row.tag) { ${branches.join('\n')} } }`,
+    {
+      ...typescriptScopeResolver,
+      populateImportNamespaces(files, indexes) {
+        const guards = files[0].captureSideChannel.receiverGuards;
+        guards.tags = new Proxy(guards.tags, {
+          get(tags, key) {
+            reads++;
+            return tags[key];
+          },
+        });
+        typescriptScopeResolver.populateImportNamespaces(files, indexes);
+      },
+    },
+  );
+  assert.ok(reads > 0 && reads <= 2 * owners.length, `${reads} discriminant reads`);
 });
 
 const cases = [

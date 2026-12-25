@@ -126,7 +126,19 @@ describe('workspace boundary', () => {
     },
   );
 
-  it('does not capture a manifest for a file that is neither JavaScript nor TypeScript', async () => {
+  it('freezes the package format of a Vue script beyond the discovery depth', async () => {
+    const dir = 'a/'.repeat(25) + 'app';
+    const manifest = dir + '/package.json';
+    const root = repo({ [manifest]: '{"type":"module"}' });
+    const file = dir + '/src/App.vue';
+    const packages = await loadNodeWorkspacePackages(root, { scanFiles: [file] });
+    fs.writeFileSync(path.join(root, manifest), '{"type":"commonjs"}');
+    expect(nodePackageIsEsm(file, packages)).toBe(true);
+    const fresh = await loadNodeWorkspacePackages(root, { fresh: true, filePaths: [file] });
+    expect(nodePackageIsEsm(file, fresh)).toBe(false);
+  });
+
+  it('does not capture the manifest of an unrelated asset', async () => {
     const deep = Array.from({ length: 25 }, () => 'level').join('/');
     const root = repo({ [`${deep}/app/package.json`]: '{"dependencies":{"express":"^4.21.2"}}' });
     const file = `${deep}/app/src/routes.svg`;
@@ -357,7 +369,7 @@ describe('workspace boundary', () => {
     const inner = packages?.byName.get('@repo/inner');
 
     expect(inner?.entries).toEqual([]);
-    expect(inner?.subpathExports.get('nest')).toEqual(['packages/inner/src/nest']);
+    expect(inner?.subpathExports.get('nest')).toEqual(['packages/inner/src/nest.ts']);
   });
 
   it('keeps legacy and conventional root entries when there is no `exports`', async () => {

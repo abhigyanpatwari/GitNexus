@@ -1,0 +1,404 @@
+import { it } from 'node:test';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+
+for (const file of ['dynamic.js', 'dynamic.ts']) {
+  const fn = (name: string) => 'Function:' + file + ':' + name;
+  const calls = (from: string, to: string) => fn(from) + ' -> ' + fn(to);
+
+  it(
+    'keeps arguments and key evaluation without guessing a dynamic callee in ' + file,
+    async () => {
+      await assertCachedCalls(
+        {
+          [file]: `function real() {}
+function decoy() {}
+function trace() {}
+function pick() { return "run"; }
+export const registry = { run: decoy };
+export function byKey(obj) { obj[pick()](trace()); }
+export function byReflection(obj,key) { Reflect.get(obj,key)(trace()); }
+export function computedAlias(obj,key) { const fn = obj[key]; fn(trace()); }
+export function directAlias() { const fn = real; fn(); }
+export function registryCall() { registry.run(); }
+export function callback() { return function () { this.run(); }; }
+export function evaluated(code) { eval(code).run(trace()); }
+export function reflected(obj,key) { Reflect.get(obj,key).run(trace()); }
+export function proxied(obj,handler) { const p = new Proxy(obj,handler); p.run(trace()); p.run(); }
+export function inline(obj,handler) { new Proxy(obj,handler).run(trace()); new Proxy(obj,handler).run(); }
+const known = { hook: real, invoke() { this.hook(); } };
+function factory() { return known; }
+export function fromFactory() { factory().hook(); }
+class Keys {
+  run() {}
+  [Symbol.iterator]() {}
+  '[Symbol.iterator]'() {}
+}
+export function symbols(key) {
+  const value = new Keys();
+  value[Symbol.iterator]();
+  value['[Symbol.iterator]']();
+  value[Symbol('run')]();
+  value[key]();
+}
+export function shadowed() {
+  class Proxy { run() {} }
+  const local = new Proxy();
+  local.run();
+}
+export function indirect(obj,key,code) {
+  const evaluated = eval(code);
+  const reflected = Reflect.get(obj,key);
+  evaluated.run(trace());
+  reflected.run(trace());
+}
+export function inBlock() {
+  {
+    class Date { getTime() {} }
+    const p = new Date();
+    p.getTime();
+  }
+  return () => new Date().getTime();
+}
+export function wrapped() {
+  const api = Object.freeze({ ready: real });
+  api.ready();
+}
+export function inlineWrapper() {
+  Object.freeze({ done: real }).done();
+}`,
+        },
+        [
+          calls('byKey', 'pick'),
+          calls('byKey', 'trace'),
+          calls('byReflection', 'trace'),
+          calls('computedAlias', 'trace'),
+          calls('directAlias', 'real'),
+          calls('registryCall', 'decoy'),
+          // The graph also publishes the callable property declaration.
+          fn('registryCall') + ' -> Property:' + file + ':registry.run',
+          calls('evaluated', 'trace'),
+          calls('reflected', 'trace'),
+          calls('proxied', 'trace'),
+          calls('inline', 'trace'),
+          'Method:' + file + ':known.invoke#0 -> ' + fn('real'),
+          calls('fromFactory', 'factory'),
+          calls('fromFactory', 'real'),
+          fn('symbols') + ' -> Class:' + file + ':Keys',
+          fn('symbols') + ' -> Method:' + file + ':Keys.[Symbol.iterator]#0',
+          fn('symbols') + ' -> Method:' + file + ':Keys.["[Symbol.iterator]"]#0',
+          fn('shadowed') + ' -> Class:' + file + ':Proxy',
+          fn('shadowed') + ' -> Method:' + file + ':Proxy.run#0',
+          calls('indirect', 'trace'),
+          fn('inBlock') + ' -> Class:' + file + ':Date',
+          fn('inBlock') + ' -> Method:' + file + ':Date.getTime#0',
+          calls('wrapped', 'real'),
+          calls('inlineWrapper', 'real'),
+        ],
+      );
+    },
+  );
+
+  it('keeps calls in arguments to built-ins and honors a local shadow in ' + file, async () => {
+    await assertCachedCalls(
+      {
+        [file]: `function values() { return [1, 2]; }
+function separator() { return ', '; }
+function key() { return 1; }
+function text() { return '1'; }
+export function sequence() {
+  return Iterator.concat(values()).windows(1).includes(key());
+}
+export function together() {
+  return Iterator.zip([values()]).chunks(2).join(separator());
+}
+export function keyed() { return Iterator.zipKeyed({ items: values() }); }
+export function insert() { return new Map().getOrInsert(key(), text()); }
+export function clock() { Atomics.pause(); return Temporal.Now.instant(); }
+export function parse() { return JSON.parse(text()); }
+export function shadow() {
+  class Atomics { static pause() {} }
+  Atomics.pause();
+}`,
+        ['outside' + file.slice(-3)]: `export class Iterator {
+  static concat(items) {}
+  static zip(items) {}
+  static zipKeyed(items) {}
+  windows(size) {}
+  chunks(size) {}
+  join(separator) {}
+  includes(item) {}
+}
+export class Map { getOrInsert(key, value) {} }
+export class Atomics { static pause() {} }
+export class Now { static instant() {} }
+export class JSON { static parse(source) {} }`,
+      },
+      [
+        calls('sequence', 'values'),
+        calls('sequence', 'key'),
+        calls('together', 'values'),
+        calls('together', 'separator'),
+        calls('keyed', 'values'),
+        calls('insert', 'key'),
+        calls('insert', 'text'),
+        calls('parse', 'text'),
+        fn('shadow') + ' -> Method:' + file + ':Atomics.pause#0',
+      ],
+    );
+  });
+}
+
+it('preserves a more specific JSDoc receiver on guarded calls and their results', async () => {
+  await assertCachedCalls(
+    {
+      'app.js': `export class Root { run() {} }
+export class Branch extends Root { run() {} extra=0; }
+export class Base {
+  /** @returns {Root} */
+  check() { return new Root(); }
+}
+export class Child extends Base {
+  /** @returns {Branch} */
+  check() { return new Branch(); }
+}
+export class AsyncBase {
+  /** @returns {Promise<Root>} */
+  async check() { return new Root(); }
+}
+export class AsyncChild extends AsyncBase {
+  /** @returns {Promise<Branch>} */
+  async check() { return new Branch(); }
+}
+/** @param {Base} x */
+export function down(x) {if(x instanceof Child) x.check().run();}
+/** @param {Child} x */
+export function parent(x) {if(x instanceof Base) x.check().run();}
+/** @param {Child} x */
+export function save(x) {if(x instanceof Base) {const y=x.check();y.run();}}
+/** @param {Base} x */
+export function saved(x) {if(x instanceof Child) {const y=x.check();y.run();}}
+/** @param {AsyncChild} x */
+export async function typed(x) {if(x instanceof AsyncBase) {const y=await x.check();y.run();}}
+/** @param {AsyncBase} x */
+export async function narrow(x) {if(x instanceof AsyncChild) {const y=await x.check();y.run();}}
+/** @param {Child|undefined} x */
+export function nullable(x) { if(x instanceof Base) { const y=x.check(); y.run(); } }
+/** @param {AsyncChild|undefined} x */
+export async function possible(x) { if(x instanceof AsyncBase) { const y=await x.check(); y.run(); } }
+/** @param {Child} x */
+export function alias(x) { const y=x; if(y instanceof Base) {const a=y.check();a.run();} }
+/** @param {Child} x */
+export function shadow(x) { if(x instanceof Base) { const x=new Base(); const y=x.check(); y.run(); } }
+/** @param {Base} x */
+export function reset(x) { if(x instanceof Child) { x=new Base(); const y=x.check(); y.run(); } }`,
+    },
+    [
+      'Method:app.js:Base.check#0 -> Class:app.js:Root',
+      'Method:app.js:Child.check#0 -> Class:app.js:Branch',
+      'Method:app.js:AsyncBase.check#0 -> Class:app.js:Root',
+      'Method:app.js:AsyncChild.check#0 -> Class:app.js:Branch',
+      ...['down', 'parent', 'save', 'saved', 'nullable', 'alias'].map(
+        (name) => `Function:app.js:${name} -> Method:app.js:Child.check#0`,
+      ),
+      ...[
+        'down',
+        'parent',
+        'save',
+        'saved',
+        'typed',
+        'narrow',
+        'nullable',
+        'possible',
+        'alias',
+      ].map((name) => `Function:app.js:${name} -> Method:app.js:Branch.run#0`),
+      ...['typed', 'narrow', 'possible'].map(
+        (name) => `Function:app.js:${name} -> Method:app.js:AsyncChild.check#0`,
+      ),
+      'Function:app.js:shadow -> Method:app.js:Base.check#0',
+      'Function:app.js:reset -> Method:app.js:Base.check#0',
+      'Function:app.js:shadow -> Method:app.js:Root.run#0',
+      'Function:app.js:reset -> Method:app.js:Root.run#0',
+      'Function:app.js:shadow -> Class:app.js:Base',
+      'Function:app.js:reset -> Class:app.js:Base',
+    ],
+  );
+});
+
+it('uses ordered instanceof checks for JSDoc receivers across modules', async () => {
+  await assertCachedCalls(
+    {
+      'values.js': `export class Root { run() {} }
+export class Branch extends Root { run() {} extra=0; }
+export class OtherRun { run() {} own='' }`,
+      'actual.js': `import { Root, Branch, OtherRun } from './values.js';
+export class Base {
+  /** @returns {Root} */
+  check() { return new Root(); }
+}
+export class Child extends Base {
+  /** @returns {Branch} */
+  check() { return new Branch(); }
+}
+export class AsyncBase {
+  /** @returns {Promise<Root>} */
+  async check() { return new Root(); }
+}
+export class AsyncChild extends AsyncBase {
+  /** @returns {Promise<Branch>} */
+  async check() { return new Branch(); }
+}
+export class Other {
+  /** @returns {OtherRun} */
+  check() { return new OtherRun(); }
+  label='';
+}
+export class Job {
+  /** @returns {Promise<OtherRun>} */
+  async check() { return new OtherRun(); }
+}
+export class Built { check() { return new Branch(); } }
+export class Another { check() { return new OtherRun(); } }
+export class Wide {
+  ${Array.from({ length: 36 }, (_, i) => 'field' + i + '=0;').join(' ')}
+  /** @returns {Branch} */
+  check() { return new Branch(); }
+}`,
+      'app.js': `import { Child, Base, Other, AsyncBase, AsyncChild, Job, Built, Another, Wide } from './actual.js';
+class Decoy { check() {} run() {} }
+/** @param {Base} x */
+export function forward(x) { if(x instanceof Child && x instanceof Base) x.check().run(); }
+/** @param {Base} x */
+export function reverse(x) { if(x instanceof Base && x instanceof Child) {const y=x.check();y.run();} }
+/** @param {Base} x */
+export function nested(x) { if(x instanceof Child) { if(x instanceof Base) x.check().run(); } }
+/** @param {AsyncBase} x */
+export async function both(x) { if(x instanceof AsyncChild && x instanceof AsyncBase) { const y=await x.check();y.run(); } }
+/** @param {Base} x */
+export function mutable(x) { if(x instanceof Child && x instanceof Base) { x=new Base();x.check().run(); } }
+/** @param {Base} x */
+export function inner(x) { if(x instanceof Child && x instanceof Base) { const x=new Base();x.check().run(); } }
+/** @param {Base} x */
+export function outside(x) { if(x instanceof Child && x instanceof Base) {} x.check().run(); }
+/** @param {Child} x */
+export function unrelated(x) { if(x instanceof Other && x) x.check().run(); }
+/** @param {AsyncChild} x */
+export async function asyncOther(x) { if(x instanceof Job && x) { const y=await x.check(); y.run(); } }
+/** @param {Built} x */
+export function inferred(x) { if(x instanceof Another && x) x.check().run(); }
+/** @param {Another} x */
+export function reversed(x) { if(x && x instanceof Built) x.check().run(); }
+/** @param {Base} x */
+export function wide(x) { if (x instanceof Wide) x.check().run(); }
+/** @param {Other} x */
+export function wideConflict(x) { if (x instanceof Wide && x) x.check().run(); }
+/** @param {Wide} x */
+export function widePrior(x) { if (x instanceof Other) x.check().run(); }
+/** @param {Base} x */
+export function copied(x) { if (x instanceof Child && x instanceof Base) { const a=x; const copy=a; x=new Base(); copy.check().run(); } }
+/** @param {Base} x */
+export function restored(x) { if (x instanceof Child && x instanceof Base) { x=new Base(); const copy=x; copy.check().run(); } }
+/** @param {Base} x */
+export function annotated(x) { if (x instanceof Child && x instanceof Base) {
+  /** @type {Base} */
+  const copy=x; copy.check().run(); } }
+/** @param {Base} x */
+export function captured(x) { if (x instanceof Child) { const copy=x; return () => copy.check().run(); } }`,
+    },
+    [
+      'Method:actual.js:Base.check#0 -> Class:values.js:Root',
+      'Method:actual.js:Child.check#0 -> Class:values.js:Branch',
+      'Method:actual.js:AsyncBase.check#0 -> Class:values.js:Root',
+      'Method:actual.js:AsyncChild.check#0 -> Class:values.js:Branch',
+      'Method:actual.js:Other.check#0 -> Class:values.js:OtherRun',
+      'Method:actual.js:Job.check#0 -> Class:values.js:OtherRun',
+      'Method:actual.js:Built.check#0 -> Class:values.js:Branch',
+      'Method:actual.js:Another.check#0 -> Class:values.js:OtherRun',
+      'Method:actual.js:Wide.check#0 -> Class:values.js:Branch',
+      'Function:app.js:captured.fn@39:77 -> Method:actual.js:Child.check#0',
+      'Function:app.js:captured.fn@39:77 -> Method:values.js:Branch.run#0',
+      ...['forward', 'reverse', 'nested', 'unrelated', 'copied'].map(
+        (name) => `Function:app.js:${name} -> Method:actual.js:Child.check#0`,
+      ),
+      ...['mutable', 'inner', 'outside', 'restored', 'annotated'].map(
+        (name) => `Function:app.js:${name} -> Method:actual.js:Base.check#0`,
+      ),
+      'Function:app.js:both -> Method:actual.js:AsyncChild.check#0',
+      'Function:app.js:asyncOther -> Method:actual.js:AsyncChild.check#0',
+      ...[
+        'forward',
+        'reverse',
+        'nested',
+        'unrelated',
+        'both',
+        'asyncOther',
+        'inferred',
+        'wide',
+        'widePrior',
+        'copied',
+      ].map((name) => `Function:app.js:${name} -> Method:values.js:Branch.run#0`),
+      ...['mutable', 'inner', 'outside', 'restored', 'annotated'].map(
+        (name) => `Function:app.js:${name} -> Method:values.js:Root.run#0`,
+      ),
+      ...['mutable', 'inner', 'copied', 'restored'].map(
+        (name) => `Function:app.js:${name} -> Class:actual.js:Base`,
+      ),
+      'Function:app.js:inferred -> Method:actual.js:Built.check#0',
+      'Function:app.js:reversed -> Method:actual.js:Another.check#0',
+      'Function:app.js:reversed -> Method:values.js:OtherRun.run#0',
+      'Function:app.js:wideConflict -> Method:values.js:OtherRun.run#0',
+      'Function:app.js:wide -> Method:actual.js:Wide.check#0',
+      'Function:app.js:widePrior -> Method:actual.js:Wide.check#0',
+      'Function:app.js:wideConflict -> Method:actual.js:Other.check#0',
+    ],
+  );
+});
+
+it('never substitutes a competing JSDoc method on incomplete result evidence', async () => {
+  // Factory calls and Promise.resolve do not supply return signatures here.
+  // Keep opaque and wrapped unresolved until the provider can compare them.
+  await assertCachedCalls(
+    {
+      'values.js': `export class A { run() {} left = 1; }
+export class B { run() {} right = ''; }`,
+      'app.js': `import { A, B } from './values.js';
+class LocalA { check() { const value = new A(); return value; } }
+class LocalB { check() { const value = new B(); return value; } }
+class TaskA { async check() { return new A(); } }
+class TaskB { async check() { return new B(); } }
+function makeA() { return new A(); }
+function makeB() { return new B(); }
+class IndirectA { check() { return makeA(); } }
+class IndirectB { check() { return makeB(); } }
+class WrappedA { check() { return Promise.resolve(new A()); } }
+class WrappedB { check() { return Promise.resolve(new B()); } }
+/** @param {LocalA} x */
+export function local(x) { if (x instanceof LocalB && x) x.check().run(); }
+/** @param {TaskB} x */
+export function task(x) { if (x instanceof TaskA && x) x.check(); }
+/** @param {IndirectA} x */
+export function opaque(x) { if (x instanceof IndirectB && x) x.check(); }
+/** @param {WrappedA} x */
+export function wrapped(x) { if (x instanceof WrappedB && x) x.check(); }
+class Defaulted { check(flag=true) { return 1; } }
+class Textual { check() { return 'x'; } }
+/** @param {Defaulted} x */
+export function defaulted(x) { if (x instanceof Textual && x) x.check(); }`,
+    },
+    [
+      'Method:app.js:LocalA.check#0 -> Class:values.js:A',
+      'Method:app.js:LocalB.check#0 -> Class:values.js:B',
+      'Method:app.js:TaskA.check#0 -> Class:values.js:A',
+      'Method:app.js:TaskB.check#0 -> Class:values.js:B',
+      'Method:app.js:IndirectA.check#0 -> Function:app.js:makeA',
+      'Method:app.js:WrappedA.check#0 -> Class:values.js:A',
+      'Method:app.js:IndirectB.check#0 -> Function:app.js:makeB',
+      'Method:app.js:WrappedB.check#0 -> Class:values.js:B',
+      'Function:app.js:makeA -> Class:values.js:A',
+      'Function:app.js:makeB -> Class:values.js:B',
+      'Function:app.js:local -> Method:app.js:LocalA.check#0',
+      'Function:app.js:local -> Method:values.js:A.run#0',
+      'Function:app.js:task -> Method:app.js:TaskB.check#0',
+      'Function:app.js:defaulted -> Method:app.js:Defaulted.check#1',
+    ],
+  );
+});

@@ -186,6 +186,9 @@ export class Mismatch {
 
 export class AnnotationBeatsInitializerCaller {
   private mistyped: Mismatch = new Outer();
+  validMember(): number {
+    return this.mistyped.notInner();
+  }
   runAnnotationBeatsInitializer(x: number): number {
     const r = this.mistyped.inner().compute(x);
     return r;
@@ -334,34 +337,24 @@ describe('TypeScript chained receiver calls by field-type form (#2807)', () => {
     });
   }
 
-  // The source-strength tie-break, as an executable row rather than a comment.
-  // `private mistyped: Mismatch = new Outer()` matches BOTH the annotation
-  // pattern and the field constructor-inferred pattern added for #2807;
-  // `annotation` outranks `constructor-inferred` in `typeBindingStrength`, so
-  // the field must stay typed as `Mismatch` — which has no `inner` — and the
-  // caller must emit NO call edge. If the inferred binding ever wins instead,
-  // this is the only row in the file that notices: every other row would keep
-  // resolving, because for them the two sources agree.
-  //
-  // The load-bearing half of the assertion is the ABSENCE of `Outer.inner`:
-  // that is the edge a resolver would emit if the initializer had won.
-  //
-  // `Inner.compute` IS present, and deliberately pinned rather than filtered
-  // out. It does not come from the field at all — `Mismatch` has no `inner`, so
-  // the fold falls through to the hoisted branch in `typeOfMemberOnClass`,
-  // finds the module-level return-type binding `inner -> Inner` that
-  // `hoistTypeBindingsToModule` puts there, and types the NEXT position from
-  // it. Verified byte-identical on the pre-#2807 tree (same fixture, same
-  // single id), so it is a pre-existing property of the hoisted lookup and not
-  // something the field-initializer patterns introduced. Pinning the exact list
-  // rather than asserting "no Outer.inner" means a future change to either
-  // mechanism has to come through this row.
+  // The initializer supplies a constructor edge, but Mismatch owns the receiver.
+  // The checker resolves notInner and reports TS2339 at inner. An unrelated
+  // hoisted return type must not restart the chain and reach Inner.compute.
   it('an annotated field beats its own initializer — the tie-break is by source strength', () => {
-    const callerId = `Method:${FIXTURE_PATH}:AnnotationBeatsInitializerCaller.runAnnotationBeatsInitializer#1`;
-    expect({ callerExists: nodeExists(callerId), calls: callTargetsFrom(callerId) }).toEqual({
+    const owner = `Method:${FIXTURE_PATH}:AnnotationBeatsInitializerCaller.`;
+    const invalid = owner + 'runAnnotationBeatsInitializer#1';
+    const valid = owner + 'validMember#0';
+    expect({ callerExists: nodeExists(invalid), calls: callTargetsFrom(invalid) }).toEqual({
       callerExists: true,
-      calls: [INNER_COMPUTE],
+      calls: [],
     });
+    expect({ callerExists: nodeExists(valid), calls: callTargetsFrom(valid) }).toEqual({
+      callerExists: true,
+      calls: [`Method:${FIXTURE_PATH}:Mismatch.notInner#0`],
+    });
+    expect(
+      callTargetsFrom(`Method:${FIXTURE_PATH}:AnnotatedFieldCaller.runAnnotatedField#1`),
+    ).toEqual([OUTER_INNER, INNER_COMPUTE].sort());
   });
 
   // Boundary evidence: the initializer is not invisible to the resolver. Both

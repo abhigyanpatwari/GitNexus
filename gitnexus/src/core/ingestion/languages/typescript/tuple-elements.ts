@@ -1,0 +1,81 @@
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { isNamedType } from './interpret.js';
+import { canonicalTypeSpelling, JS_IDENT_PART } from './identifiers.js';
+
+const tupleLabel = new RegExp(String.raw`^${JS_IDENT_PART}\s*(\?\s*)?:\s*`, 'u');
+
+/** The shared argument splitter handles nested types, comments and quoted commas. */
+export function tupleElements(spelling: string): readonly string[] | undefined {
+  if (!spelling.startsWith('[') && !spelling.startsWith('readonly')) return;
+  const tuple = spelling.replace(/^readonly\s+/u, '');
+  if (!tuple.startsWith('[') || tuple.endsWith('[]')) return;
+  const slots = typeApplicationArguments(tuple);
+  if (!slots) return;
+  const spread = slots.findIndex((slot) => slot.startsWith('...'));
+  // Keep a marker when only the prefix is stable. Losing the spread
+  // would make consumers mistake the prefix length for a fixed arity.
+  if (spread !== -1 && spread !== slots.length - 1) slots.splice(spread, slots.length, '...');
+  return slots.map((slot) => {
+    const value = canonicalTypeSpelling(slot);
+    if (value.startsWith('...')) return '...' + value.slice(3).trimStart().replace(tupleLabel, '');
+    const label = tupleLabel.exec(value);
+    if (!label) return value;
+    return value.slice(label[0].length) + (label[1] ? '?' : '');
+  });
+}
+
+export function writtenArrayElement(spelling: string): string | undefined {
+  if (!spelling.endsWith('[]')) return;
+  const item = spelling
+    .slice(0, -2)
+    .replace(/^readonly\s+/u, '')
+    .trim();
+  if (isNamedType(item) || tupleElements(item)) return item;
+}
+
+/** A leaf needs a single named owner. A nested tuple can feed another position. */
+export function tupleElement(
+  slots: readonly string[],
+  index: number,
+  rest = false,
+  resolveAlias?: (name: string) => readonly string[] | string | undefined,
+): string | undefined {
+  // A tuple spread contributes positions, unlike an array spread which repeats one type.
+  let seen: Set<readonly string[]> | undefined;
+  while (index >= slots.length - 1) {
+    const tail = slots.at(-1);
+    if (!tail?.startsWith('...')) break;
+    index -= slots.length - 1;
+    const spread = tail.slice(3);
+    if (!spread) return;
+    const nested = writtenArrayElement(spread) ?? tupleElements(spread) ?? resolveAlias?.(spread);
+    if (typeof nested === 'string') return rest ? spread : nested;
+    if (!nested || seen?.has(nested)) return;
+    seen ??= new Set();
+    seen.add(nested);
+    slots = nested;
+  }
+  if (rest) return '[' + slots.slice(index).join(', ') + ']';
+  return tupleLeaf(slots[index]);
+}
+
+function tupleLeaf(slot: string | undefined) {
+  if (!slot) return;
+  const element = slot.endsWith('?') ? slot.slice(0, -1) : slot;
+  if (isNamedType(element)) return slot;
+  if (tupleElements(slot) || writtenArrayElement(slot)) return slot;
+}
+
+/** Keep the path until the source binding and imports are available. */
+export const TUPLE_BINDING_PREFIX = '__ts_tuple_:';
+
+export function tupleBinding(
+  source: string,
+  path: readonly number[],
+  rest: boolean | 'index',
+  defaulted: string | undefined,
+): string {
+  const fallback = defaulted === undefined ? '' : '=' + defaulted;
+  if (rest === 'index') return TUPLE_BINDING_PREFIX + '@' + path.join(',') + ':' + source;
+  return TUPLE_BINDING_PREFIX + (rest ? '*' : '') + path.join(',') + fallback + ':' + source;
+}

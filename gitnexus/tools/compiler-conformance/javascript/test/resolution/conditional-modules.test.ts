@@ -1,0 +1,986 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { readJsResolutionInputs } from '../../../../../dist/core/ingestion/languages/typescript/resolution-config-files.js';
+import { it, runPipelineFromRepo, writeFixtureRepo } from '../../../support/fixtures.js';
+import { compareProject } from '../../../typescript/check.mjs';
+import { withWorkspacePackages } from '../../../typescript/workspace.mjs';
+
+// Ask the installed Node host about both loader forms without executing the fixture.
+function nodeTargets(root: string, specifiers: string[]) {
+  const script = `
+    import { existsSync, statSync } from 'node:fs';
+    import { createRequire } from 'node:module';
+    import { relative } from 'node:path';
+    import { fileURLToPath } from 'node:url';
+    const require = createRequire(import.meta.url);
+    const resolve = (name, load) => {
+      try {
+        const resolved = load(name);
+        if (resolved.startsWith('node:')) return resolved;
+        const target = resolved.startsWith('file:') ? fileURLToPath(resolved) : resolved;
+        return existsSync(target) && statSync(target).isFile() ? relative(process.cwd(), target).replaceAll('\\\\', '/') : null;
+      } catch (error) {
+        return error.code;
+      }
+    };
+    console.log(JSON.stringify(process.argv.slice(1).map(name => [
+      resolve(name, import.meta.resolve),
+      resolve(name, require.resolve),
+    ])));
+  `;
+  return JSON.parse(
+    execFileSync(process.execPath, ['--input-type=module', '-e', script, ...specifiers], {
+      cwd: root,
+      encoding: 'utf8',
+    }),
+  );
+}
+
+it.each(['imports', 'exports'])('uses Node %s conditions at each import site', async (field) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-conditions-'));
+  try {
+    const prefix = field === 'imports' ? '#local' : 'palette';
+    const key = field === 'imports' ? prefix : '.';
+    const api = prefix + '/api';
+    const blocked = prefix + '/private';
+    const open = prefix + '/public';
+    const ordered = prefix + '/ordered';
+    const rejected =
+      field === 'imports' ? 'ERR_PACKAGE_IMPORT_NOT_DEFINED' : 'ERR_PACKAGE_PATH_NOT_EXPORTED';
+    const draw = 'export function draw() { return 1; }\n';
+    writeFixtureRepo(root, {
+      'package.json': JSON.stringify({
+        name: 'palette',
+        type: 'module',
+        [field]: {
+          [key + '/api']: {
+            types: './decoy.js',
+            node: { require: './paint.cjs', import: './paint.mjs' },
+            default: './decoy.js',
+          },
+          [key + '/ordered']: { default: './chosen.js', node: './decoy.js' },
+          [key + '/private']: null,
+          [key + '/*']: './src/*.mjs',
+        },
+      }),
+      'paint.mjs': draw,
+      'paint.mts': draw,
+      'paint.cjs': 'exports.draw = function draw() { return 2; };\n',
+      'paint.cts': draw,
+      'decoy.js': draw,
+      'chosen.js': draw,
+      'src/private.mjs': draw,
+      'src/public.mjs': draw,
+      'forward.cjs': `const paint = require('${api}');
+const { draw } = require('${api}');
+exports.byMember = paint.draw;
+exports.byName = draw;
+`,
+      'consumer.cjs': `const { byMember, byName } = require('./forward.cjs');
+function first() { return byMember(); }
+function second() { return byName(); }
+`,
+      'entry.mjs': `import { draw } from '${api}';
+import { draw as denied } from '${blocked}';
+export function render() { return draw(); }
+export function forbidden() { return denied(); }
+`,
+      'entry.cjs': `const { draw } = require('${api}');
+const { draw: allowed } = require('${open}');
+const { draw: orderedDraw } = require('${ordered}');
+const { draw: denied } = require('${blocked}');
+function render() { return draw(); }
+function sibling() { return allowed(); }
+function first() { return orderedDraw(); }
+function forbidden() { return denied(); }
+async function lazy() {
+  const { draw: later } = await import('${api}');
+  return later();
+}
+`,
+    });
+    assert.deepEqual(nodeTargets(root, [api, blocked, open, ordered]), [
+      ['paint.mjs', 'paint.cjs'],
+      [rejected, rejected],
+      ['src/public.mjs', 'src/public.mjs'],
+      ['chosen.js', 'chosen.js'],
+    ]);
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    const edges = (kind: 'CALLS' | 'IMPORTS') =>
+      Array.from(graph.iterRelationshipsByType(kind), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort();
+    assert.deepEqual(edges('IMPORTS'), [
+      ['File:consumer.cjs', 'File:forward.cjs'],
+      ['File:entry.cjs', 'File:chosen.js'],
+      ['File:entry.cjs', 'File:paint.cjs'],
+      ['File:entry.cjs', 'File:paint.mjs'],
+      ['File:entry.cjs', 'File:src/public.mjs'],
+      ['File:entry.mjs', 'File:paint.mjs'],
+      ['File:forward.cjs', 'File:paint.cjs'],
+    ]);
+    assert.deepEqual(edges('CALLS'), [
+      ['Function:consumer.cjs:first', 'Function:paint.cjs:draw'],
+      ['Function:consumer.cjs:second', 'Function:paint.cjs:draw'],
+      ['Function:entry.cjs:first', 'Function:chosen.js:draw'],
+      ['Function:entry.cjs:lazy', 'Function:paint.mjs:draw'],
+      ['Function:entry.cjs:render', 'Function:paint.cjs:draw'],
+      ['Function:entry.cjs:sibling', 'Function:src/public.mjs:draw'],
+      ['Function:entry.mjs:render', 'Function:paint.mjs:draw'],
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('selects a Node URL before looking for any indexed implementation', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-targets-'));
+  try {
+    const draw = 'export function draw() { return 1; }\n';
+    const files: Record<string, string> = {
+      'package.json': JSON.stringify({
+        name: 'palette',
+        type: 'module',
+        exports: './nested.js',
+        imports: {
+          '#missing': { node: './missing.mjs', default: './decoy.mjs' },
+          '#inactive': { browser: './decoy.mjs' },
+          '#blocked': { node: null, default: './decoy.mjs' },
+          '#addons': { browser: './decoy.mjs', 'node-addons': './chosen.mjs' },
+          '#sync': { types: './decoy.mjs', 'module-sync': './chosen.mjs' },
+          '#array': [{ require: null, import: null }, './chosen.mjs'],
+          '#first': ['./missing.mjs', './decoy.mjs'],
+          '#literal': './indexed',
+          '#doubled': './doubled.js',
+          '#external': 'decoy.mjs',
+          '#item/*': './lib/*.mjs',
+          '#item/*.js': null,
+          '#item/pair/*': './lib/*/*.mjs',
+          '#': './decoy.mjs',
+          '#/decoy': './decoy.mjs',
+          '#redirect': ['#sync', './decoy.mjs'],
+        },
+      }),
+      'chosen.mjs': draw,
+      'decoy.mjs': draw,
+      'indexed.js': draw,
+      'indexed.ts': draw,
+      'nested.js/index.js': draw,
+      'nested.js/index.ts': draw,
+      'doubled.js.js': draw,
+      'missing.mts': draw,
+      'missing.d.cts': 'export declare function draw(): number;\n',
+      'theme.d.css.ts': 'export declare function draw(): number;\n',
+      'lib/red.js.mjs': draw,
+      'lib/red/red.mjs': draw,
+    };
+    const specifiers = [
+      '#missing',
+      '#inactive',
+      '#blocked',
+      '#addons',
+      '#sync',
+      '#array',
+      '#first',
+      '#literal',
+      '#external',
+      '#item/red.js',
+      '#item/pair/red',
+      'palette/decoy.mjs',
+      './missing.mjs',
+      './missing.cjs',
+      './theme.css',
+      './indexed',
+      // Only relative require() may probe a JS-looking name as a file stem or directory.
+      './nested.js',
+      './doubled.js',
+      'palette',
+      '#doubled',
+      '#',
+      '#/decoy',
+      '#redirect',
+    ];
+    for (const [i, name] of specifiers.entries()) {
+      files['use-' + i + '.mjs'] =
+        `import { draw } from '${name}';\nexport function render() { return draw(); }\n`;
+      files['use-' + i + '.cjs'] =
+        `const { draw } = require('${name}');\nfunction render() { return draw(); }\n`;
+    }
+    writeFixtureRepo(root, files);
+    const expected = nodeTargets(root, specifiers);
+    assert.deepEqual(expected.slice(-3), [
+      ['ERR_INVALID_MODULE_SPECIFIER', 'ERR_INVALID_MODULE_SPECIFIER'],
+      ['ERR_INVALID_MODULE_SPECIFIER', 'ERR_INVALID_MODULE_SPECIFIER'],
+      ['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND'],
+    ]);
+    const imports: string[][] = [];
+    const calls: string[][] = [];
+    for (const [i, targets] of expected.entries()) {
+      for (const [mode, target] of targets.entries()) {
+        if (!Object.hasOwn(files, target)) continue;
+        const file = 'use-' + i + (mode === 0 ? '.mjs' : '.cjs');
+        imports.push(['File:' + file, 'File:' + target]);
+        calls.push(['Function:' + file + ':render', 'Function:' + target + ':draw']);
+      }
+    }
+    assert.equal(imports.length, 11);
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    for (const [kind, edges] of [
+      ['IMPORTS', imports],
+      ['CALLS', calls],
+    ] as const) {
+      assert.deepEqual(
+        Array.from(graph.iterRelationshipsByType(kind), (edge) => [
+          edge.sourceId,
+          edge.targetId,
+        ]).sort(),
+        edges.sort(),
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('resolves .js sites under their declared Node package type', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-js-'));
+  try {
+    const draw = 'export function draw() { return 1; }\n';
+    const common = 'exports.draw = function draw() { return 2; };\n';
+    writeFixtureRepo(root, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'paint.js': draw,
+      'paint.ts': draw,
+      'set/index.js': draw,
+      'entry.js': `import { draw as absent } from './paint';
+import { draw as directory } from './set';
+import { draw } from './paint.js';
+export function render() { return draw(); }
+export function refused() { return absent() + directory(); }
+`,
+      'common/package.json': JSON.stringify({ type: 'commonjs' }),
+      'common/paint.js': common,
+      'common/paint.ts': draw,
+      'common/set/index.js': common,
+      'common/set/index.ts': draw,
+      'common/only.ts': draw,
+      'common/entry.js': `const { draw } = require('./paint');
+const { draw: group } = require('./set');
+const { draw: absent } = require('./only');
+function render() { return draw() + group(); }
+function refused() { return absent(); }
+async function lazy() {
+  const { draw: inferred } = await import('./paint');
+  return inferred();
+}
+async function exact() {
+  const { draw: loaded } = await import('./paint.js');
+  return loaded();
+}
+`,
+    });
+    assert.deepEqual(nodeTargets(root, ['./paint', './paint.js', './set']), [
+      [null, 'paint.js'],
+      ['paint.js', 'paint.js'],
+      [null, 'set/index.js'],
+    ]);
+    assert.deepEqual(
+      nodeTargets(path.join(root, 'common'), ['./paint', './only', './paint.js', './set']),
+      [
+        [null, 'paint.js'],
+        [null, 'MODULE_NOT_FOUND'],
+        ['paint.js', 'paint.js'],
+        [null, 'set/index.js'],
+      ],
+    );
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      [
+        ['File:common/entry.js', 'File:common/paint.js'],
+        ['File:common/entry.js', 'File:common/set/index.js'],
+        ['File:entry.js', 'File:paint.js'],
+      ],
+    );
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      [
+        ['Function:common/entry.js:exact', 'Function:common/paint.js:draw'],
+        ['Function:common/entry.js:render', 'Function:common/paint.js:draw'],
+        ['Function:common/entry.js:render', 'Function:common/set/index.js:draw'],
+        ['Function:entry.js:render', 'Function:paint.js:draw'],
+      ],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('applies compiler aliases only to native scripts selected by the project', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-aliases-'));
+  try {
+    const draw = 'export function draw() { return 1; }';
+    const use = "import { draw } from 'palette'; export function render() { return draw(); }";
+    const paths = { palette: ['./alias.js'], 'node:fs': ['./alias.js'] };
+    writeFixtureRepo(root, {
+      'package.json': JSON.stringify({ name: 'palette', type: 'module', exports: './actual.js' }),
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          allowJs: true,
+          moduleResolution: 'bundler',
+          module: 'ESNext',
+          moduleSuffixes: ['.native', ''],
+          paths,
+        },
+        include: ['typed/**/*'],
+      }),
+      'actual.js': draw,
+      'alias.js': draw,
+      'alias.native.js': draw,
+      'app.mjs': "import 'node:fs'; " + use,
+      'app.js': use,
+      'app.cjs': "const { draw } = require('palette'); function render() { return draw(); }",
+      'typed/app.mjs': use,
+      'plain/tsconfig.json': JSON.stringify({ compilerOptions: { paths } }),
+      'plain/alias.js': draw,
+      'plain/app.js': use,
+      'owned/jsconfig.json': JSON.stringify({ compilerOptions: { paths } }),
+      'owned/alias.js': draw,
+      'owned/app.js': use,
+    });
+    assert.deepEqual(nodeTargets(root, ['palette', 'node:fs']), [
+      ['actual.js', 'actual.js'],
+      ['node:fs', 'node:fs'],
+    ]);
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    const expected = [
+      ['app.mjs', 'actual.js'],
+      ['app.js', 'actual.js'],
+      ['app.cjs', 'actual.js'],
+      ['typed/app.mjs', 'alias.native.js'],
+      ['plain/app.js', 'actual.js'],
+      ['owned/app.js', 'owned/alias.js'],
+    ];
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      expected.map(([file, target]) => ['File:' + file, 'File:' + target]).sort(),
+    );
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      expected
+        .map(([file, target]) => ['Function:' + file + ':render', 'Function:' + target + ':draw'])
+        .sort(),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('uses native entry points and extensions in workspaces without exports', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-subpaths-'));
+  try {
+    const common = 'exports.draw = function draw() { return 1; };';
+    const decoy = 'export function draw() { return 2; }';
+    const manifest = (main: string) =>
+      JSON.stringify({ name: 'palette', type: 'commonjs', main, module: './paint.js' });
+    writeFixtureRepo(root, {
+      'package.json': JSON.stringify({ workspaces: ['packages/*'] }),
+      'packages/lib/package.json': manifest('./paint.cjs'),
+      'packages/lib/paint.cjs': common,
+      'packages/lib/paint.mjs': decoy,
+      'packages/lib/paint.js': common,
+      'packages/lib/paint.ts': decoy,
+      'packages/lib/kit/index.js': common,
+      'packages/lib/kit/index.ts': decoy,
+      'packages/lib/only.ts': decoy,
+      'packages/other/package.json': JSON.stringify({ name: 'plain', type: 'commonjs' }),
+      'packages/other/index.js': common,
+      'packages/other/index.ts': decoy,
+      'root.cjs': "const { draw } = require('palette'); function render() { return draw(); }",
+      'root.mjs': "import { draw } from 'plain'; export function render() { return draw(); }",
+      'app.cjs': `const { draw } = require('palette/paint');
+const { draw: group } = require('palette/kit');
+const { draw: missing } = require('palette/only');
+function render() { return draw() + group() + missing(); }`,
+      'app.mjs': `import { draw as missing } from 'palette/paint';
+import { draw } from 'palette/paint.js';
+export function render() { return draw(); }
+export function refused() { return missing(); }`,
+    });
+    assert.deepEqual(
+      withWorkspacePackages(root, (linked: string) =>
+        nodeTargets(linked, [
+          'palette',
+          'plain',
+          'palette/paint',
+          'palette/paint.js',
+          'palette/kit',
+          'palette/only',
+        ]),
+      ),
+      [
+        ['packages/lib/paint.cjs', 'packages/lib/paint.cjs'],
+        ['packages/other/index.js', 'packages/other/index.js'],
+        [null, 'packages/lib/paint.js'],
+        ['packages/lib/paint.js', 'packages/lib/paint.js'],
+        [null, 'packages/lib/kit/index.js'],
+        [null, 'MODULE_NOT_FOUND'],
+      ],
+    );
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      [
+        ['Function:app.cjs:render', 'Function:packages/lib/kit/index.js:draw'],
+        ['Function:app.cjs:render', 'Function:packages/lib/paint.js:draw'],
+        ['Function:app.mjs:render', 'Function:packages/lib/paint.js:draw'],
+        ['Function:root.cjs:render', 'Function:packages/lib/paint.cjs:draw'],
+        ['Function:root.mjs:render', 'Function:packages/other/index.js:draw'],
+      ],
+    );
+    const before = Array.from((await readJsResolutionInputs(root)).settings);
+    await writeFile(path.join(root, 'packages/lib/package.json'), manifest('./paint.mjs'));
+    assert.notDeepEqual(Array.from((await readJsResolutionInputs(root)).settings), before);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('does not replace an external package imports target with the next array item', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-external-'));
+  try {
+    writeFixtureRepo(root, {
+      'package.json': JSON.stringify({
+        name: 'palette',
+        type: 'module',
+        imports: { '#io': ['fs', './decoy.js'] },
+      }),
+      'decoy.js': 'export function readFile() {}\n',
+      'entry.mjs': "import { readFile } from '#io';\nexport function read() { readFile(); }\n",
+      'entry.cjs': "const { readFile } = require('#io');\nfunction read() { readFile(); }\n",
+    });
+    assert.deepEqual(nodeTargets(root, ['#io']), [['node:fs', 'ERR_INVALID_URL_SCHEME']]);
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    assert.deepEqual([...graph.iterRelationshipsByType('IMPORTS')], []);
+    assert.deepEqual([...graph.iterRelationshipsByType('CALLS')], []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('inherits explicit CommonJS for a checkout inside a package', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-cjs-'));
+  const repo = path.join(root, 'repo');
+  try {
+    writeFixtureRepo(root, {
+      'package.json': JSON.stringify({ type: 'commonjs' }),
+      'repo/entry.js': `const { draw } = require('./paint');
+function render() { return draw(); }
+async function refused() {
+  const { draw: omitted } = await import('./paint');
+  return omitted();
+}
+`,
+      'repo/paint.js': 'exports.draw = function draw() {};\n',
+      'repo/paint.ts': 'export function draw() {}\n',
+    });
+    assert.deepEqual(nodeTargets(repo, ['./paint']), [[null, 'paint.js']]);
+    const { graph } = await runPipelineFromRepo(repo, () => {});
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]),
+      [['File:entry.js', 'File:paint.js']],
+    );
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => [edge.sourceId, edge.targetId]),
+      [['Function:entry.js:render', 'Function:paint.js:draw']],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('requires explicit extensions in a checkout inside an ES module package', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-esm-'));
+  const repo = path.join(root, 'repo');
+  try {
+    writeFixtureRepo(root, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'repo/entry.js': `import { getUser } from './models.js';
+import { getUser as omitted } from './models';
+import { getUser as missing } from './other.js';
+class User { save() {} }
+export function run() { const u = getUser(); u.save(); }
+export function refused() { const a = omitted(); const b = missing(); a.save(); b.save(); }
+export function shadow(getUser) { const u = getUser(); u.save(); }
+`,
+      'repo/models.js': `export class User { save() {} }
+/** @returns {User} */
+export function getUser() { return new User(); }
+`,
+      'repo/other.ts': 'export function getUser() {}\n',
+    });
+    assert.deepEqual(nodeTargets(repo, ['./models.js', './models', './other.js']), [
+      ['models.js', 'models.js'],
+      [null, 'models.js'],
+      [null, 'MODULE_NOT_FOUND'],
+    ]);
+    const { graph } = await runPipelineFromRepo(repo, () => {});
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]),
+      [['File:entry.js', 'File:models.js']],
+    );
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      [
+        ['Function:entry.js:run', 'Function:models.js:getUser'],
+        ['Function:entry.js:run', 'Method:models.js:User.save#0'],
+        ['Function:models.js:getUser', 'Class:models.js:User'],
+      ],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('links a missing emitted file to its mixed-project source without calling declarations', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-js-source-'));
+  try {
+    writeFixtureRepo(root, {
+      'package.json': '{}',
+      'entry.js': `import { draw } from './paint.js';
+import { draw as literal } from './literal.js';
+import { draw as declaration } from './only.js';
+import { draw as inferred } from './only';
+export function render() { draw(); literal(); }
+export function refused() { declaration(); inferred(); }
+`,
+      'paint.ts': 'export function draw() {}\n',
+      'literal.js': 'export function draw() {}\n',
+      'literal.ts': 'export function draw() {}\n',
+      'only.d.ts': 'export declare function draw(): void;\n',
+    });
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => edge.targetId).sort(),
+      ['File:literal.js', 'File:paint.ts'],
+    );
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      [
+        ['Function:entry.js:render', 'Function:literal.js:draw'],
+        ['Function:entry.js:render', 'Function:paint.ts:draw'],
+      ],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function bundledJsFiles(option: string, overrides: Record<string, unknown> = {}) {
+  const draw = 'export function draw() { return 1; }\n';
+  return {
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: {
+        [option]: true,
+        noEmit: true,
+        types: [],
+        module: 'ESNext',
+        moduleResolution: 'bundler',
+        customConditions: ['mobile'],
+        moduleSuffixes: ['.native', ''],
+        ...overrides,
+      },
+    }),
+    'package.json': JSON.stringify({
+      type: 'module',
+      name: 'palette',
+      imports: { '#private': { mobile: './private.js', node: './node.js' } },
+      exports: { mobile: './public.js', node: './node.js' },
+    }),
+    'relative.native.js': draw,
+    'relative.js': draw,
+    'private.native.js': draw,
+    'private.js': draw,
+    'public.native.js': draw,
+    'public.js': draw,
+    'node.js': draw,
+  };
+}
+
+it.each(['allowJs', 'checkJs'])(
+  'uses bundler conditions and suffixes in JavaScript with %s',
+  async (option) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-js-bundler-'));
+    try {
+      writeFixtureRepo(root, {
+        ...bundledJsFiles(option),
+        'entry.js': `import { draw as local } from '#private';
+import { draw as published } from 'palette';
+import { draw as sibling } from './relative.js';
+export function render() { return local() + published() + sibling(); }
+`,
+      });
+      const { counts } = await compareProject(root);
+      assert.equal(counts.IMPORTS, 3);
+      assert.equal(counts.CALLS, 3);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(['Preserve', 'ESNext', 'CommonJS'])(
+  'uses implicit Bundler resolution for included JavaScript under %s',
+  async (module) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-js-default-mode-'));
+    try {
+      writeFixtureRepo(root, {
+        ...bundledJsFiles('checkJs', {
+          module,
+          moduleResolution: undefined,
+          resolvePackageJsonImports: false,
+        }),
+        'entry.js': `import { draw } from '#private';
+import { draw as published } from 'palette';
+export function render() { return draw() + published(); }
+`,
+      });
+      const { counts } = await compareProject(root, {}, ['entry.js:1:21 TS2307']);
+      assert.equal(counts.IMPORTS, 1);
+      assert.equal(counts.CALLS, 1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it('ignores JavaScript glob matches in a TS-only solution project', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-js-solution-'));
+  try {
+    const files = bundledJsFiles('allowJs');
+    const server = (allowJs: boolean) =>
+      JSON.stringify({
+        compilerOptions: { module: 'NodeNext', types: [], noEmit: true, allowJs },
+        include: ['**/*'],
+      });
+    writeFixtureRepo(root, {
+      ...files,
+      'tsconfig.web.json': files['tsconfig.json'],
+      'tsconfig.server.json': server(false),
+      'tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './tsconfig.web.json' }, { path: './tsconfig.server.json' }],
+      }),
+      'server.ts': 'export const port = 1;',
+      'entry.js': "import { draw } from '#private'; export function render() { return draw(); }",
+    });
+    const { counts } = await compareProject(root);
+    assert.equal(counts.IMPORTS, 1);
+    assert.equal(counts.CALLS, 1);
+
+    // When both projects include the same file their targets genuinely disagree.
+    await writeFile(path.join(root, 'tsconfig.server.json'), server(true));
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    assert.deepEqual(Array.from(graph.iterRelationshipsByType('CALLS')), []);
+    assert.deepEqual(Array.from(graph.iterRelationshipsByType('IMPORTS')), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('keeps explicit Node launchers and disabled JS outside bundler resolution', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-js-node-'));
+  try {
+    writeFixtureRepo(root, {
+      ...bundledJsFiles('allowJs'),
+      'entry.mjs': "import { draw } from 'palette'; export function render() { draw(); }",
+      'entry.cjs': "const { draw } = require('#private'); function render() { draw(); }",
+      'app/tsconfig.json': JSON.stringify({
+        extends: '../tsconfig.json',
+        compilerOptions: { allowJs: false },
+      }),
+      'app/entry.js': "import { draw } from '../relative.js'; export function render() { draw(); }",
+    });
+    assert.deepEqual(nodeTargets(root, ['palette', '#private', './relative.js']), [
+      ['node.js', 'node.js'],
+      ['node.js', 'node.js'],
+      ['relative.js', 'relative.js'],
+    ]);
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      [
+        ['Function:app/entry.js:render', 'Function:relative.js:draw'],
+        ['Function:entry.cjs:render', 'Function:node.js:draw'],
+        ['Function:entry.mjs:render', 'Function:node.js:draw'],
+      ],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each(['allowJs', 'checkJs'])(
+  'uses compiler-selected declaration signatures with %s',
+  async (option) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-js-signatures-'));
+    try {
+      const signature = 'export declare function draw(): void;\n';
+      writeFixtureRepo(root, {
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: {
+            [option]: true,
+            noEmit: true,
+            types: [],
+            module: 'ESNext',
+            moduleResolution: 'bundler',
+          },
+        }),
+        'entry.js': `import { draw } from './paint.js';
+import { draw as modern } from './modern.mjs';
+import { draw as legacy } from './legacy.cjs';
+export function render() { draw(); modern(); legacy(); }
+`,
+        'paint.d.ts': signature,
+        'modern.d.mts': signature,
+        'legacy.d.cts': signature,
+      });
+      const { counts } = await compareProject(root);
+      assert.equal(counts.IMPORTS, 3);
+      assert.equal(counts.CALLS, 3);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it('keeps explicit declaration imports as type evidence only (TS2846)', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-js-ambient-'));
+  try {
+    const files: Record<string, string> = { 'package.json': JSON.stringify({ type: 'module' }) };
+    const variants = ['cts', 'mts', 'ts'];
+    for (const ext of variants) {
+      files[ext + '.d.' + ext] = `export declare function draw(): void;
+export interface Paint { paint(): void; }
+`;
+      files[ext + '.js'] = `import { draw, Paint } from './${ext}.d.${ext}';
+/** @implements {Paint} */
+export class Vessel { paint() {} }
+export function refused() { draw(); }
+`;
+    }
+    writeFixtureRepo(root, files);
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('IMPLEMENTS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      variants.map((ext) => [`Class:${ext}.js:Vessel`, `Interface:${ext}.d.${ext}:Paint`]),
+    );
+    assert.deepEqual(Array.from(graph.iterRelationshipsByType('CALLS')), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('uses root exports across a package boundary only through an explicit link', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-root-link-'));
+  const nested = path.join(root, 'nested');
+  try {
+    const source = "import { draw } from '@demo/host'; export function render() { return draw(); }";
+    writeFixtureRepo(root, {
+      'package.json': JSON.stringify({
+        name: '@demo/host',
+        type: 'module',
+        exports: './actual.js',
+      }),
+      'actual.js': 'export function draw() { return 1; }',
+      'app.mjs': source,
+      'nested/package.json': '{}',
+      'nested/app.mjs': source,
+      'nested/app.cjs':
+        "const { draw } = require('@demo/host'); function render() { return draw(); }",
+    });
+    const settings = async () => Array.from((await readJsResolutionInputs(root)).settings);
+    const check = async (callers: string[]) => {
+      const { graph } = await runPipelineFromRepo(root, () => {});
+      assert.deepEqual(
+        Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+          edge.sourceId,
+          edge.targetId,
+        ]).sort(),
+        callers.map((from) => ['File:' + from, 'File:actual.js']),
+      );
+      assert.deepEqual(
+        Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => [
+          edge.sourceId,
+          edge.targetId,
+        ]).sort(),
+        callers.map((from) => ['Function:' + from + ':render', 'Function:actual.js:draw']),
+      );
+    };
+    assert.deepEqual(nodeTargets(root, ['@demo/host']), [['actual.js', 'actual.js']]);
+    assert.deepEqual(nodeTargets(nested, ['@demo/host']), [
+      ['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND'],
+    ]);
+    const before = await settings();
+    await check(['app.mjs']);
+    const scope = path.join(root, 'node_modules', '@demo');
+    await mkdir(scope, { recursive: true });
+    await symlink(root, path.join(scope, 'host'), 'junction');
+    assert.deepEqual(nodeTargets(nested, ['@demo/host']), [['../actual.js', '../actual.js']]);
+    assert.notDeepEqual(await settings(), before);
+    await check(['app.mjs', 'nested/app.cjs', 'nested/app.mjs']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('keeps Node package URLs distinct from direct require paths', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-package-urls-'));
+  try {
+    const draw = 'export function draw() { return 1; }\n';
+    const files: Record<string, string> = {
+      'package.json': JSON.stringify({
+        type: 'module',
+        name: 'palette',
+        imports: {
+          '#fragment': './paint.js#test',
+          '#invalid': ['../escape.js', './fallback.js'],
+          '#missing': ['./missing.js', './decoy.js'],
+          '#space': './two%20words.js',
+          '#files/*': './*.js',
+          '#malformed': ['./100%.js', './decoy.js'],
+          '#dot': ['./%2e/escape.js', './fallback.js'],
+        },
+        exports: {
+          '.': './public.js',
+          './query': './public.js?v=1',
+          './invalid': ['./nested/../escape.js', './fallback.js'],
+          './missing': ['./missing.js', './decoy.js'],
+          './percent': './100%25.js',
+          './slash': ['./dir%2Fitem.js', './decoy.js'],
+          './modules': ['./node%5Fmodules/item.js', './fallback.js'],
+        },
+      }),
+      'paint.js': draw,
+      'public.js': draw,
+      'fallback.js': draw,
+      'decoy.js': draw,
+      'escape.js': draw,
+      'two words.js': draw,
+      'two%20words.js': draw,
+      '100%.js': draw,
+      '100%25.js': draw,
+      'dir%2Fitem.js': draw,
+      'node%5Fmodules/item.js': draw,
+    };
+    const specifiers = [
+      '#fragment',
+      '#invalid',
+      '#missing',
+      'palette/query',
+      'palette/invalid',
+      'palette/missing',
+      './paint.js#test',
+      './public.js?v=1',
+      '#space',
+      '#files/two%20words',
+      '#dot',
+      'palette/percent',
+      'palette/modules',
+      './two%20words.js',
+      './100%.js',
+    ];
+    const rejected = ['#malformed', 'palette/slash', 'palette/'];
+    for (const [i, name] of [...specifiers, ...rejected].entries()) {
+      files['entry-' + i + '.mjs'] =
+        `import { draw } from '${name}';\nexport function render() { return draw(); }\n`;
+      files['entry-' + i + '.cjs'] =
+        `const { draw } = require('${name}');\nfunction render() { return draw(); }\n`;
+    }
+    writeFixtureRepo(root, files);
+    const expected = nodeTargets(root, specifiers);
+    assert.deepEqual(expected, [
+      ['paint.js', 'paint.js'],
+      ['fallback.js', 'fallback.js'],
+      [null, 'MODULE_NOT_FOUND'],
+      ['public.js', 'public.js'],
+      ['fallback.js', 'fallback.js'],
+      [null, 'MODULE_NOT_FOUND'],
+      ['paint.js', 'MODULE_NOT_FOUND'],
+      ['public.js', 'MODULE_NOT_FOUND'],
+      ['two words.js', 'two words.js'],
+      ['two words.js', 'two words.js'],
+      ['fallback.js', 'fallback.js'],
+      ['100%.js', '100%.js'],
+      ['fallback.js', 'fallback.js'],
+      ['two words.js', 'two%20words.js'],
+      [null, '100%.js'],
+    ]);
+    assert.deepEqual(nodeTargets(root, rejected), [
+      [null, null],
+      ['ERR_INVALID_MODULE_SPECIFIER', 'ERR_INVALID_MODULE_SPECIFIER'],
+      ['ERR_PACKAGE_PATH_NOT_EXPORTED', 'ERR_PACKAGE_PATH_NOT_EXPORTED'],
+    ]);
+    const selected: [string, string][] = [];
+    for (const [i, [esm, common]] of expected.entries()) {
+      if (esm) selected.push(['entry-' + i + '.mjs', esm]);
+      if (common !== 'MODULE_NOT_FOUND') selected.push(['entry-' + i + '.cjs', common]);
+    }
+    assert.equal(selected.length, 23);
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    const edges = (kind: 'IMPORTS' | 'CALLS') =>
+      Array.from(graph.iterRelationshipsByType(kind), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort();
+    assert.deepEqual(
+      edges('IMPORTS'),
+      selected.map(([from, to]) => ['File:' + from, 'File:' + to]).sort(),
+    );
+    assert.deepEqual(
+      edges('CALLS'),
+      selected
+        .map(([from, to]) => ['Function:' + from + ':render', 'Function:' + to + ':draw'])
+        .sort(),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

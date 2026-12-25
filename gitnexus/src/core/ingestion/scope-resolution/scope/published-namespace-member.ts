@@ -1,7 +1,10 @@
 import {
+  importNameFiltersAllow,
   makeScopeId,
   type BindingRef,
+  type ImportEdge,
   type LookupPurpose,
+  type NameClaimResult,
   type ParsedFile,
   type SourcePosition,
   type ScopeId,
@@ -12,7 +15,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 
 const namespaceBodies = new WeakMap<
   ScopeResolutionIndexes['scopeTree'],
-  Map<ScopeId, readonly ScopeId[]>
+  Map<SymbolDefinition['nodeId'], readonly ScopeId[]>
 >();
 
 function bodyScopes(def: SymbolDefinition, scopes: ScopeResolutionIndexes): readonly ScopeId[] {
@@ -24,9 +27,10 @@ function bodyScopes(def: SymbolDefinition, scopes: ScopeResolutionIndexes): read
     cache = new Map();
     namespaceBodies.set(tree, cache);
   }
-  const id = makeScopeId({ filePath: def.filePath, kind: 'Namespace', range });
-  const cached = cache.get(id);
+  const cached = cache.get(def.nodeId);
   if (cached) return cached;
+  if (def.type !== 'Namespace') return [];
+  const id = makeScopeId({ filePath: def.filePath, kind: 'Namespace', range });
   const bodies = [
     id,
     ...tree.getChildren(id).filter((child) => {
@@ -38,7 +42,7 @@ function bodyScopes(def: SymbolDefinition, scopes: ScopeResolutionIndexes): read
       );
     }),
   ];
-  cache.set(id, bodies);
+  cache.set(def.nodeId, bodies);
   return bodies;
 }
 
@@ -99,14 +103,48 @@ function publicBindings(body: ScopeId, scopes: ScopeResolutionIndexes) {
   return byName;
 }
 
-const namespaceRoots = new WeakMap<ScopeResolutionIndexes['scopeTree'], Set<string>>();
+type SelectType = (members: Iterable<NamespaceMember>) => NamespaceMember | null;
+const namespaceRoots = new WeakMap<
+  ScopeResolutionIndexes['scopeTree'],
+  { names: Set<string>; selectType?: SelectType }
+>();
 
-function declaredNamespaceRoots(files: readonly ParsedFile[]): Set<string> {
+/** Register a provider-selected group under a common set of published bodies. */
+export function registerNamespaceFamily(
+  id: ScopeId,
+  family: readonly BindingRef[],
+  scopes: ScopeResolutionIndexes,
+) {
+  const siblings = family.filter(({ def }) => def.type === 'Namespace');
+  if (scopes.namespaceFqnBindings.has(id)) return;
+
+  const exports = siblings.length > 1 ? namespaceExportsForBindings(siblings, scopes) : undefined;
+  const bodies = siblings.flatMap(({ def }) => bodyScopes(def, scopes));
+  const cache = namespaceBodies.get(scopes.scopeTree);
+  for (const { def } of family) cache?.set(def.nodeId, bodies);
+  if (!exports) return;
+  const tables = scopes.namespaceFqnBindings as Map<string, typeof exports>;
+  const accessible = scopes.accessibleNamespacesByScope as Map<ScopeId, readonly string[]>;
+  tables.set(id, exports);
+  for (const body of bodies) {
+    if (scopes.scopeTree.getScope(body)?.kind !== 'Namespace') continue;
+    // A project-global namespace already has a table spanning all its files.
+    if (!accessible.has(body)) accessible.set(body, [id]);
+  }
+}
+
+function declaredNamespaceRoots(
+  files: readonly ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+  indexFamily: (def: SymbolDefinition, scopes: ScopeResolutionIndexes) => void,
+): Set<string> {
   const roots = new Set<string>();
   for (const file of files) {
     for (const def of file.localDefs) {
-      if (def.type === 'Namespace' && def.qualifiedName)
+      if (def.type === 'Namespace' && def.qualifiedName) {
         roots.add(def.qualifiedName.split('.')[0]!);
+        indexFamily(def, scopes);
+      }
     }
   }
   return roots;
@@ -116,17 +154,73 @@ function declaredNamespaceRoots(files: readonly ParsedFile[]): Set<string> {
 export function indexPublishedNamespaceRoots(
   files: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
+  indexFamily: (def: SymbolDefinition, scopes: ScopeResolutionIndexes) => void,
+  selectType?: SelectType,
 ) {
-  const roots = declaredNamespaceRoots(files);
+  const roots = declaredNamespaceRoots(files, scopes, indexFamily);
   if (!roots.size) return;
+  const bodies = namespaceBodies.get(scopes.scopeTree);
   for (const file of files) {
     for (const entry of file.parsedImports) {
       if (!('localName' in entry) || roots.has(entry.localName)) continue;
+      if (entry.kind === 'namespace' && !entry.typeOnly) {
+        roots.add(entry.localName);
+        continue;
+      }
       const bindings = scopes.bindings.get(file.moduleScope)?.get(entry.localName);
-      if (bindings?.some(({ def }) => def.type === 'Namespace')) roots.add(entry.localName);
+      if (bindings?.some(({ def }) => def.type === 'Namespace' || bodies?.has(def.nodeId)))
+        roots.add(entry.localName);
     }
   }
-  namespaceRoots.set(scopes.scopeTree, roots);
+  namespaceRoots.set(scopes.scopeTree, { names: roots, selectType });
+}
+
+/** Make a verified local alias eligible for lexical namespace lookup. */
+export function registerNamespaceAlias(scopes: ScopeResolutionIndexes, name: string): void {
+  namespaceRoots.get(scopes.scopeTree)?.names.add(name);
+}
+
+function importedMember(
+  edge: ImportEdge,
+  first: string,
+  scopes: ScopeResolutionIndexes,
+  purpose: LookupPurpose,
+) {
+  const target = edge.namespaceTargetFile ?? edge.targetFile;
+  if (!target || !first || (purpose === 'value' && edge.typeOnly)) return;
+  if (!importNameFiltersAllow(edge.nameFilters, first)) return;
+  // Population runs before the workspace index mirrors the finalized module tables.
+  const published = scopes.moduleExports?.get(target, first);
+  if (purpose === 'value' && published?.typeOnly) return;
+  return published?.def ?? scopes.namespaceExportsByFile?.get(target)?.get(first);
+}
+
+/** Resolve a type as published, including aliases with no class body. */
+export function publishedTypeMember(
+  claim: NameClaimResult,
+  members: readonly string[],
+  scopes: ScopeResolutionIndexes,
+) {
+  const { bindings, imports } = claim;
+  if (claim.status === 'blocked') return;
+  if (members.length === 1 && imports.length === 1 && imports[0].kind === 'namespace') {
+    if (bindings.some((binding) => binding.origin === 'local')) return;
+    return importedMember(imports[0], members[0], scopes, 'type');
+  }
+  return publishedNamespaceMember(bindings, members, scopes, 'type', imports)?.def;
+}
+
+/** The first member of a module handle must be a published namespace. */
+function importedNamespaceValue(
+  edge: ImportEdge,
+  [first, ...members]: readonly string[],
+  scopes: ScopeResolutionIndexes,
+  purpose: LookupPurpose,
+) {
+  if (!members.length) return;
+  const def = importedMember(edge, first, scopes, purpose);
+  if (!def) return;
+  return namespaceCandidates([{ def, origin: 'import', via: edge }], members, scopes, purpose);
 }
 
 /** A declared namespace may be local, imported under an alias, or project-global. */
@@ -137,14 +231,19 @@ export function declaredNamespaceValue(
   scopes: ScopeResolutionIndexes,
   position?: SourcePosition,
 ) {
-  const roots = namespaceRoots.get(scopes.scopeTree);
+  const roots = namespaceRoots.get(scopes.scopeTree)?.names;
   if (!roots) return;
   const dot = qualifier.indexOf('.');
   const root = dot < 0 ? qualifier : qualifier.slice(0, dot);
   if (!roots.has(root)) return;
   const claim = lookupNameClaim(scope, root, scopes, { purpose: 'value', position });
-  if (claim.imports.some((edge) => edge.kind === 'namespace')) return;
   const path = dot < 0 ? [name] : [...qualifier.slice(dot + 1).split('.'), name];
+  const imported = claim.imports.find((edge) => edge.kind === 'namespace');
+  if (imported) {
+    if (claim.imports.length !== 1 || claim.bindings.some((binding) => binding.origin === 'local'))
+      return;
+    return importedNamespaceValue(imported, path, scopes, 'value');
+  }
   const candidates = namespaceCandidates(claim.bindings, path, scopes, 'value');
   // A merged class or function also owns its own static members.
   if (candidates === null) {
@@ -160,13 +259,21 @@ export function publishedNamespaceMember(
   members: readonly string[],
   scopes: ScopeResolutionIndexes,
   purpose: LookupPurpose,
+  imports?: readonly ImportEdge[],
 ) {
-  const candidates = namespaceCandidates(bindings, members, scopes, purpose);
+  const candidates =
+    imports?.length === 1 &&
+    imports[0]?.kind === 'namespace' &&
+    !bindings.some((binding) => binding.origin === 'local')
+      ? importedNamespaceValue(imports[0], members, scopes, purpose)
+      : namespaceCandidates(bindings, members, scopes, purpose);
   if (!candidates) return candidates;
-  return candidates.size === 1 ? candidates.values().next().value : null;
+  if (candidates.size === 1) return candidates.values().next().value;
+  if (purpose !== 'type') return null;
+  return namespaceRoots.get(scopes.scopeTree)?.selectType?.(candidates.values()) ?? null;
 }
 
-interface NamespaceMember {
+export interface NamespaceMember {
   scope: ScopeId;
   local: string;
   def: SymbolDefinition;
@@ -174,15 +281,14 @@ interface NamespaceMember {
 
 /** A declaration can claim a name even when it exports no member for this lookup purpose. */
 function collectNamespaceMembers(
-  owner: SymbolDefinition,
+  bodies: readonly ScopeId[],
   name: string,
   scopes: ScopeResolutionIndexes,
   purpose: LookupPurpose,
   candidates: Map<string, NamespaceMember>,
 ): boolean {
-  if (owner.type !== 'Namespace') return false;
   let known = false;
-  for (const body of bodyScopes(owner, scopes)) {
+  for (const body of bodies) {
     const published = publicBindings(body, scopes).get(name);
     if (
       published ||
@@ -200,6 +306,25 @@ function collectNamespaceMembers(
   return known;
 }
 
+function namespaceMemberCandidates(
+  owners: readonly BindingRef[],
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  purpose: LookupPurpose,
+) {
+  let known = false;
+  const candidates = new Map<string, NamespaceMember>();
+  const seen = owners.length > 1 ? new Set<readonly ScopeId[]>() : undefined;
+  for (const { def } of owners) {
+    const bodies = bodyScopes(def, scopes);
+    if (seen?.has(bodies)) continue;
+    seen?.add(bodies);
+    if (collectNamespaceMembers(bodies, name, scopes, purpose, candidates)) known = true;
+  }
+  if (candidates.size) return candidates;
+  return known ? null : undefined;
+}
+
 function namespaceCandidates(
   bindings: readonly BindingRef[],
   members: readonly string[],
@@ -208,13 +333,8 @@ function namespaceCandidates(
 ) {
   let owners = bindings;
   for (const [index, name] of members.entries()) {
-    let known = false;
-    const candidates = new Map<string, NamespaceMember>();
-    for (const { def } of owners) {
-      if (collectNamespaceMembers(def, name, scopes, purpose, candidates)) known = true;
-    }
-    if (!candidates.size) return known ? null : undefined;
-    if (index === members.length - 1) return candidates;
+    const candidates = namespaceMemberCandidates(owners, name, scopes, purpose);
+    if (!candidates || index === members.length - 1) return candidates;
     owners = [...candidates.values()].map(({ def }) => ({ def, origin: 'local' }));
   }
   return undefined;

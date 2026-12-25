@@ -47,15 +47,21 @@ interface JsResolutionInputs {
 function* jsSettings({ tsconfigs, nodeWorkspacePackages }: JsResolutionInputs) {
   if (tsconfigs) yield tsconfigResolutionSettings(tsconfigs);
   for (const [name, pkg] of nodeWorkspacePackages?.byName ?? []) {
-    yield [name, pkg.dir, pkg.entries, [...pkg.subpathExports], [...pkg.subpathImports]];
+    yield [name, pkg.dir, pkg.declaresExports, pkg.entries, [...pkg.subpathExports]];
+    if (pkg.nodeMain) yield ['main', name, pkg.nodeMain];
+    if (pkg.typings) yield ['typings', name, pkg.typings];
+    if (pkg.linkedRoot) yield ['linked-root', name];
+  }
+  for (const [dir, imports] of nodeWorkspacePackages?.packageImports ?? []) {
+    yield ['imports', dir, [...imports]];
   }
 }
 
-/** Only the script providers bind module formats. The TypeScript resolver
- * additionally binds client and server calls from separate Nuxt namespaces. */
+/** Vue scripts also select conditional exports by package format. Only standalone
+ * scripts use Express settings, and only TypeScript reads Nuxt namespaces. */
 function* scriptSettings(config: JsResolutionInputs, provider: SupportedLanguages) {
-  if (provider === SupportedLanguages.Vue) return;
   yield* keyedSettings('module', config.nodeWorkspacePackages?.packageModules);
+  if (provider === SupportedLanguages.Vue) return;
   yield* keyedSettings('express', config.nodeWorkspacePackages?.expressDirs);
   if (provider !== SupportedLanguages.TypeScript) return;
   yield* keyedSettings('client', config.nuxtAutoImports?.clientByLocalName);

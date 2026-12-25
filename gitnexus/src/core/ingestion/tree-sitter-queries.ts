@@ -21,10 +21,14 @@ import {
 } from './ts-js-hoc-utils.js';
 import { browserRequestQuery } from './languages/typescript/browser-request.js';
 import { callableFieldQuery } from './languages/typescript/callable-fields.js';
-import { unboundCallableQuery } from './languages/typescript/unbound-callables.js';
 import {
+  boundCallableQuery,
+  unboundCallableQuery,
+} from './languages/typescript/unbound-callables.js';
+import {
+  graphCallablePairQuery,
+  graphMethodKeyQuery,
   literalPropertyKeyQuery,
-  methodPropertyKeyQuery,
 } from './languages/typescript/identifiers.js';
 
 // An anonymous default class takes its ESM export name in both grammars.
@@ -101,114 +105,23 @@ ${anonymousDefaultClassQuery}
     (property_signature
       name: (property_identifier) @name) @definition.property))
 
+; Keep the callable anchor so the provider can qualify namespace members.
 (function_declaration
-  name: (identifier) @name) @definition.function
+  name: (identifier) @name) @definition.function @callable
 
 (generator_function_declaration
-  name: (identifier) @name) @definition.function
+  name: (identifier) @name) @definition.function @callable
 
 ; TypeScript overload signatures (function_signature is a separate node type from function_declaration)
 (function_signature
-  name: (identifier) @name) @definition.function
+  name: (identifier) @name) @definition.function @callable
 
-(method_definition
-  name: (property_identifier) @name) @definition.method
+; The provider decodes both escaped identifiers and literal keys.
+(method_definition name: ${graphMethodKeyQuery}) @definition.method
+(method_signature name: ${graphMethodKeyQuery}) @definition.method
+(abstract_method_signature name: ${graphMethodKeyQuery}) @definition.method
 
-; ES2022 #private methods (private_property_identifier not matched by property_identifier)
-(method_definition
-  name: (private_property_identifier) @name) @definition.method
-
-; Literal class and interface keys take their name from the provider so that
-; escaped strings and different numeric spellings resolve to the same key.
-[(method_definition name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal)
- (method_signature name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal)
- (abstract_method_signature name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal)] @definition.method
-
-; Abstract method signatures in abstract classes
-(abstract_method_signature
-  name: (property_identifier) @name) @definition.method
-
-; Interface method signatures
-(method_signature
-  name: (property_identifier) @name) @definition.method
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (arrow_function) @callable)) @definition.function
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (function_expression) @callable)) @definition.function
-
-; Generator EXPRESSIONS bound to a name (\`const g = function* () {}\`). Without
-; these, the binding emitted a \`Const\` node rather than a \`Function\` one, so
-; \`g()\` resolved to nothing: \`buildGraphTargetIndex\` only admits a callable
-; node. Same construct and same binding semantics as the \`function_expression\`
-; rules directly above, so same label. Covers the four variable-binding shapes
-; (const/let and var, each plain and exported); a generator in an object-literal
-; pair or a HOC wrapper is NOT covered and still falls through anonymous.
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (generator_function) @callable)) @definition.function
-
-(export_statement
-  declaration: (lexical_declaration
-    (variable_declarator
-      name: (identifier) @name
-      value: (arrow_function) @callable))) @definition.function
-
-(export_statement
-  declaration: (lexical_declaration
-    (variable_declarator
-      name: (identifier) @name
-      value: (function_expression) @callable))) @definition.function
-
-(export_statement
-  declaration: (lexical_declaration
-    (variable_declarator
-      name: (identifier) @name
-      value: (generator_function) @callable))) @definition.function
-
-; \`var\` closure bindings (#2693). The lexical rules above cover const/let;
-; \`var\` is a different grammar node, so \`var f = (x) => x\` kept a Variable
-; label while const/let got Function — and the CALLS edge that resolved through
-; the declaration route therefore pointed at a NON-callable node. Same construct,
-; same binding semantics for this purpose, so same label.
-(variable_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (arrow_function))) @definition.function
-
-(variable_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (function_expression))) @definition.function
-
-(variable_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (generator_function))) @definition.function
-
-(export_statement
-  declaration: (variable_declaration
-    (variable_declarator
-      name: (identifier) @name
-      value: (arrow_function)))) @definition.function
-
-(export_statement
-  declaration: (variable_declaration
-    (variable_declarator
-      name: (identifier) @name
-      value: (function_expression)))) @definition.function
-
-(export_statement
-  declaration: (variable_declaration
-    (variable_declarator
-      name: (identifier) @name
-      value: (generator_function)))) @definition.function
+${boundCallableQuery}
 
 ; Object-property arrows / function expressions: \`{ addItem: () => ... }\`.
 ; The pair's key field carries the meaningful name. Without these patterns,
@@ -217,21 +130,7 @@ ${anonymousDefaultClassQuery}
 ; behaviour (Zustand actions, TanStack queryFn, React Context providers).
 ; String-key variant covers \`"add-item": () => ...\`; computed keys
 ; (\`[K]: () => ...\`) intentionally fall through anonymous.
-(pair
-  key: (property_identifier) @name
-  value: (arrow_function)) @definition.function
-
-(pair
-  key: (property_identifier) @name
-  value: (function_expression)) @definition.function
-
-(pair
-  key: (string (string_fragment) @name)
-  value: (arrow_function)) @definition.function
-
-(pair
-  key: (string (string_fragment) @name)
-  value: (function_expression)) @definition.function
+${graphCallablePairQuery}
 
 ; HOC-wrapped pair values: procedure.mutation(async ({ input }) => { ... }).
 ; tRPC, Express route definitions, and similar frameworks use this pattern where
@@ -735,93 +634,9 @@ ${anonymousDefaultClassQuery}
 (generator_function_declaration
   name: (identifier) @name) @definition.function
 
-(method_definition
-  name: (property_identifier) @name) @definition.method
+(method_definition name: ${graphMethodKeyQuery}) @definition.method
 
-(method_definition
-  name: [(string) (number) (computed_property_name ${methodPropertyKeyQuery})] @name @name.literal) @definition.method
-
-; ES2022 #private methods
-(method_definition
-  name: (private_property_identifier) @name) @definition.method
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (arrow_function) @callable)) @definition.function
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (function_expression) @callable)) @definition.function
-
-; Generator EXPRESSIONS bound to a name (\`const g = function* () {}\`). Without
-; these, the binding emitted a \`Const\` node rather than a \`Function\` one, so
-; \`g()\` resolved to nothing: \`buildGraphTargetIndex\` only admits a callable
-; node. Same construct and same binding semantics as the \`function_expression\`
-; rules directly above, so same label. Covers the four variable-binding shapes
-; (const/let and var, each plain and exported); a generator in an object-literal
-; pair or a HOC wrapper is NOT covered and still falls through anonymous.
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (generator_function))) @definition.function
-
-(export_statement
-  declaration: (lexical_declaration
-    (variable_declarator
-      name: (identifier) @name
-      value: (arrow_function)))) @definition.function
-
-(export_statement
-  declaration: (lexical_declaration
-    (variable_declarator
-      name: (identifier) @name
-      value: (function_expression)))) @definition.function
-
-(export_statement
-  declaration: (lexical_declaration
-    (variable_declarator
-      name: (identifier) @name
-      value: (generator_function)))) @definition.function
-
-; \`var\` closure bindings (#2693). The lexical rules above cover const/let;
-; \`var\` is a different grammar node, so \`var f = (x) => x\` kept a Variable
-; label while const/let got Function — and the CALLS edge that resolved through
-; the declaration route therefore pointed at a NON-callable node. Same construct,
-; same binding semantics for this purpose, so same label.
-(variable_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (arrow_function))) @definition.function
-
-(variable_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (function_expression))) @definition.function
-
-(variable_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (generator_function))) @definition.function
-
-(export_statement
-  declaration: (variable_declaration
-    (variable_declarator
-      name: (identifier) @name
-      value: (arrow_function)))) @definition.function
-
-(export_statement
-  declaration: (variable_declaration
-    (variable_declarator
-      name: (identifier) @name
-      value: (function_expression)))) @definition.function
-
-(export_statement
-  declaration: (variable_declaration
-    (variable_declarator
-      name: (identifier) @name
-      value: (generator_function)))) @definition.function
+${boundCallableQuery}
 
 ; CJS property-assignment exports (#2723): \`exports.foo = function () {}\`,
 ; \`module.exports.foo = (a) => a\`. This is the dominant export style in
@@ -885,21 +700,7 @@ ${anonymousDefaultClassQuery}
 
 ; Object-property arrows / function expressions: \`{ addItem: () => ... }\`.
 ; See TYPESCRIPT_QUERIES for rationale (issue #1166).
-(pair
-  key: (property_identifier) @name
-  value: (arrow_function)) @definition.function
-
-(pair
-  key: (property_identifier) @name
-  value: (function_expression)) @definition.function
-
-(pair
-  key: (string (string_fragment) @name)
-  value: (arrow_function)) @definition.function
-
-(pair
-  key: (string (string_fragment) @name)
-  value: (function_expression)) @definition.function
+${graphCallablePairQuery}
 
 ; HOC-wrapped pair values: procedure.mutation(async ({ input }) => { ... }).
 ; tRPC, Express route definitions, and similar frameworks use this pattern where

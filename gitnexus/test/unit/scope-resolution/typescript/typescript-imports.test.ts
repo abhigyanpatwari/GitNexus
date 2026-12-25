@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { emitJsScopeCaptures } from '../../../../src/core/ingestion/languages/javascript/captures.js';
 import { emitTsScopeCaptures } from '../../../../src/core/ingestion/languages/typescript/captures.js';
 import { splitImportStatement } from '../../../../src/core/ingestion/languages/typescript/import-decomposer.js';
 import { interpretTsImport } from '../../../../src/core/ingestion/languages/typescript/interpret.js';
@@ -50,6 +51,76 @@ function mockNode(
 }
 
 describe('interpretTsImport — static imports', () => {
+  it.each([
+    ['sample.js', emitJsScopeCaptures],
+    ['sample.ts', emitTsScopeCaptures],
+    ['sample.tsx', emitTsScopeCaptures],
+  ] as const)(
+    'keeps multiline import attributes on their source statements in %s',
+    (file, emit) => {
+      const first = "import * as ns from './left'\r\n  with { type: 'json' };";
+      const second = "import './right'\nwith {};";
+      const matches = emit([first, second].join('\n'), file);
+      expect(matches.flatMap((match) => match['@import.statement'] ?? [])).toMatchObject([
+        { text: first, range: { startLine: 1, endLine: 2 } },
+        { text: second, range: { startLine: 3, endLine: 4 } },
+      ]);
+    },
+  );
+
+  it('keeps a resolution-mode override across a line break before with', () => {
+    const bindings = importsFor(`import type { A as B } from './types'
+      with { 'resolution-mode': 'require' };`);
+    expect(bindings).toMatchObject([
+      {
+        localName: 'B',
+        importedName: 'A',
+        targetRaw: './types',
+        typeOnly: true,
+        loader: 'require',
+      },
+    ]);
+  });
+
+  it.each(["a: 'one', '\\u0061': 'two'", 'type: value', '...options'])(
+    'does not attach invalid multiline import attributes (%s)',
+    (attributes) => {
+      const statement = "import './source'";
+      const matches = emitTsScopeCaptures(`${statement}\nwith { ${attributes} };`, 'sample.ts');
+      expect(matches.find((m) => m['@import.statement'])?.['@import.statement']?.text).toBe(
+        statement,
+      );
+    },
+  );
+
+  it('applies a resolution-mode attribute to each binding of an import type clause', () => {
+    const bindings = importsFor(`
+      import type { X, Y as Z } from "m" with { /* mode */ "resolution-mode": "require", };
+      import type * as T from "m" with { 'resolution-mode': 'import' };
+      import type D from "m" with { "resolution-mode": "re\\u0071uire" };
+      export type { T as NS };
+    `);
+    expect(bindings).toMatchObject([
+      { localName: 'X', typeOnly: true, loader: 'require' },
+      { localName: 'Z', typeOnly: true, loader: 'require' },
+      { localName: 'T', typeOnly: true, loader: 'import' },
+      { localName: 'NS', exportsOnly: true, typeOnly: true, loader: 'import' },
+      { localName: 'D', typeOnly: true, loader: 'require' },
+    ]);
+  });
+
+  it('rejects loader overrides on value imports and malformed type attributes', () => {
+    const bindings = importsFor(`
+      import { type X } from "m" with { "resolution-mode": "require" };
+      import { Y } from "m" with { "resolution-mode": "require" };
+      import type { A } from "m" with { "resolution-mode": "unknown" };
+      import type { B } from "m" with { "resolution-mode": "import", type: "json" };
+      import type { C } from "m" with { "resolution-mode": "require", "resolution-mode": "import" };
+    `);
+    expect(bindings).toHaveLength(5);
+    for (const binding of bindings) expect(binding).not.toHaveProperty('loader');
+  });
+
   it('rejects malformed and out-of-range escapes in quoted module names', () => {
     expect([
       canonicalModuleExportName('"\\u{}"'),

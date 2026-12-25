@@ -1,5 +1,5 @@
-import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
-import { indexTopLevelExportsByName } from 'gitnexus-shared';
+import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import { indexTopLevelExportsByName, makeScopeId, soleBindingDefinition } from 'gitnexus-shared';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { canonicalModuleExportName, canonicalTypeScriptName } from './identifiers.js';
 import { declarationScope } from './module-kind.js';
@@ -152,9 +152,45 @@ export const ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES: ReadonlySet<string> = 
   DEFAULT_EXPORT_NAME,
 ]);
 
+/** Import assignments can directly publish a member before module linking.
+ * Only follow explicit exports from local namespace bodies. Other files and
+ * ambiguous declarations cannot provide lexical evidence in this phase. */
+function publishNamespaceAliases(parsed: ParsedFile, definitions: readonly SymbolDefinition[]) {
+  const aliases = declarationScope(parsed.captureSideChannel)?.namespaceAliases;
+  if (!aliases?.some((alias) => alias.exported)) return definitions;
+  const scopes = new Map(parsed.scopes.map((scope) => [scope.id, scope]));
+  function publishedTarget(scope: ScopeId, target: string) {
+    const [root, ...members] = target.split('.');
+    let def = soleBindingDefinition(scopes.get(scope)?.bindings.get(root) ?? []);
+    if (def?.type !== 'Namespace') return;
+    for (const member of members) {
+      if (def.type !== 'Namespace' || !def.declarationRange) return;
+      const id = makeScopeId({
+        filePath: parsed.filePath,
+        kind: 'Namespace',
+        range: def.declarationRange,
+      });
+      def = soleBindingDefinition(scopes.get(id)?.bindings.get(member) ?? []);
+      if (!def?.namedExports?.includes(member)) return;
+    }
+    return def;
+  }
+
+  const published = [...definitions];
+  for (const { scope, name, target, exported } of aliases) {
+    if (!exported) continue;
+    const def = publishedTarget(scope, target);
+    if (def) published.push({ ...def, namedExports: [name], isExported: true });
+  }
+  return published;
+}
+
 /** Keep written graph identities while exposing canonical ECMAScript export names. */
 export function typescriptModuleExports(parsed: ParsedFile): ReadonlyMap<string, SymbolDefinition> {
-  const definitions = formatExports.get(parsed)?.definitions ?? parsed.localDefs;
+  const definitions = publishNamespaceAliases(
+    parsed,
+    formatExports.get(parsed)?.definitions ?? parsed.localDefs,
+  );
   const scope = declarationScope(parsed.captureSideChannel);
   if (scope?.script) {
     if (!scope.commonJs) return new Map();

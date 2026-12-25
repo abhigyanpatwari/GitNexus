@@ -47,6 +47,7 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
+import { rangesEqual } from 'gitnexus-shared';
 import type { WorkspaceResolutionIndex } from './workspace-index-types.js';
 import { isClassLike } from './scope/walkers.js';
 
@@ -102,6 +103,42 @@ class ScopeByKeyView<K> implements ReadonlyMap<K, Scope> {
   [Symbol.iterator](): MapIterator<[K, Scope]> {
     return this.entries();
   }
+}
+
+/** A constructed value is looked up at its proven origin. Require the
+ * declaration's own range as well as its scope key. */
+function constructedReturn(def: SymbolDefinition, scope: Scope, tree?: ScopeTree) {
+  if (def.untypedReturnKind !== 'unknown' || !def.declarationRange) return;
+  const ref = tree?.getParent(scope.id)?.typeBindings.get(scope.id);
+  if (
+    ref?.source === 'constructor-inferred' &&
+    (def.returnType === undefined || ref.rawName === def.returnType) &&
+    ref.bindingRange &&
+    rangesEqual(ref.bindingRange, def.declarationRange)
+  )
+    return ref;
+}
+
+/** Keep a provider's split between a qualified spelling and its simple type.
+ * Only the declaration's own annotation may be reused across a call. */
+function qualifiedReturnAnnotation(
+  def: SymbolDefinition,
+  scope: Scope,
+  tree?: ScopeTree,
+): TypeRef | undefined {
+  const range = def.declarationRange;
+  if (!tree || !range || !def.qualifiedName || !def.returnType?.includes('.')) return;
+  const ref = tree.getParent(scope.id)?.typeBindings.get(def.qualifiedName);
+  const at = ref?.bindingRange;
+  if (
+    ref?.source === 'return-annotation' &&
+    ref.declaredSpelling === def.returnType &&
+    ref.rawName !== def.returnType &&
+    ref.declaredAtScope === scope.parent &&
+    at &&
+    rangesEqual(at, range)
+  )
+    return ref;
 }
 
 /**
@@ -161,15 +198,22 @@ export function buildWorkspaceResolutionIndex(
           if (def.type !== 'Function' && def.type !== 'Method' && def.type !== 'Constructor') {
             continue;
           }
-          if (def.returnType !== undefined) {
+          // An imported construction may be established only after extraction.
+          const constructed = constructedReturn(def, scope, scopeTree);
+          if (constructed) {
+            declaredReturnTypeByCallableId.set(def.nodeId, constructed);
+          } else if (def.returnType !== undefined) {
             const stripped = options?.stripTypePreservingDecoration?.(def.returnType);
             const rawName = stripped ?? def.returnType;
-            declaredReturnTypeByCallableId.set(def.nodeId, {
-              rawName,
-              ...(rawName !== def.returnType ? { declaredSpelling: def.returnType } : {}),
-              declaredAtScope: scope.id,
-              source: 'return-annotation',
-            });
+            declaredReturnTypeByCallableId.set(
+              def.nodeId,
+              qualifiedReturnAnnotation(def, scope, scopeTree) ?? {
+                rawName,
+                ...(rawName !== def.returnType ? { declaredSpelling: def.returnType } : {}),
+                declaredAtScope: scope.id,
+                source: 'return-annotation',
+              },
+            );
             continue;
           }
         }

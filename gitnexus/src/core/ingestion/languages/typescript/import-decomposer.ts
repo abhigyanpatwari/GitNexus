@@ -62,6 +62,9 @@
  */
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import type Parser from 'tree-sitter';
+import { isModuleBinding, literalMethodName, unwrapLiteral } from './identifiers.js';
+import type { Change } from './syntax-recovery.js';
 import {
   findChild,
   nodeToCapture,
@@ -73,6 +76,7 @@ import type { EsmExportEvidence } from '../../ts-js-export-marker.js';
 import {
   canonicalModuleExportName,
   decodeIdentifierEscapes,
+  decodeStringLiteral,
 } from '../../utils/ecmascript-literals.js';
 
 type ImportKind =
@@ -181,6 +185,233 @@ function isRecoveredTypeOnlyStar(node: SyntaxNode): boolean {
   );
 }
 
+// A recovered type-only export may also specify a loader. Keep both facts
+// by statement offset, without retaining syntax nodes or the probe tree.
+const recoveredExportLoaders = new WeakMap<Parser.Tree, Map<number, Capture | undefined>>();
+const recoveredDataExports = new WeakMap<Parser.Tree, Set<number>>();
+
+function isTypedGrammar(root: SyntaxNode): boolean {
+  const grammar = (root.tree as Parser.Tree & { language?: Parser.Language }).language;
+  return grammar?.nodeTypeInfo?.some((node) => node.type === 'type_alias_declaration') === true;
+}
+
+// TS 5.9 permits a deferred namespace. Deferral affects evaluation, not
+// the imported binding. Never remove an ordinary default named defer.
+export function deferredImportChanges(root: SyntaxNode, source: string): Change[] {
+  if (
+    !root.hasError ||
+    !source.includes('defer') ||
+    !source.includes('import') ||
+    !isTypedGrammar(root)
+  )
+    return [];
+  const changes: Change[] = [];
+  for (const statement of root.namedChildren) {
+    if (statement.type !== 'import_statement' || !statement.hasError) continue;
+    let token = statement.firstNamedChild;
+    while (token?.type === 'comment') token = token.nextNamedSibling;
+    if (token?.isError && token.text === 'defer')
+      changes.push({ at: token.startIndex, end: token.endIndex, token: ' ' });
+  }
+  return changes;
+}
+
+export function validDeferredImports(root: SyntaxNode, changes: readonly Change[]): boolean {
+  for (const { at, end } of changes) {
+    const owner = root.descendantForIndex(at);
+    if (owner.type !== 'import_statement' || owner.parent?.type !== 'program') return false;
+    const [keyword, clause] = owner.children.filter((node) => node.type !== 'comment');
+    if (
+      keyword.type !== 'import' ||
+      keyword.endIndex > at ||
+      clause.type !== 'import_clause' ||
+      clause.startIndex < end
+    )
+      return false;
+    const namespace = clause.firstNamedChild;
+    if (clause.namedChildCount !== 1 || namespace?.type !== 'namespace_import') return false;
+    const name = findChild(namespace, 'identifier');
+    const path = owner.childForFieldName('source');
+    if (!name || !isModuleBinding(name.text) || !path || decodeStringLiteral(path.text) === null)
+      return false;
+  }
+  return true;
+}
+
+/** The TS grammar supports "export type { ... }" but not "export type *".
+ * Validate its star production separately from the erasure marker. */
+export function typeStarChanges(root: SyntaxNode, source: string): Change[] {
+  if (
+    !root.hasError ||
+    !source.includes('export') ||
+    !source.includes('*') ||
+    !source.includes('type') ||
+    !isTypedGrammar(root)
+  )
+    return [];
+  const changes: Change[] = [];
+  for (const token of root.descendantsOfType(['type', 'identifier'])) {
+    // After a line break the scanner can read "type * from" as a broken product.
+    const parent = token.parent;
+    if (!parent) continue;
+    const misplaced =
+      token.type === 'identifier'
+        ? parent.type === 'binary_expression' && parent.hasError
+        : parent.isError;
+    if (!misplaced || token.text !== 'type') continue;
+    let star = token.nextSibling ?? parent.nextSibling;
+    while (star?.type === 'comment') star = star.nextSibling;
+    if (!star || source[star.startIndex] !== '*') continue;
+    // A second, non-ASCII line break can make the scanner terminate
+    // "export" before its star. Never collapse an intervening comment.
+    const gap = source.slice(token.endIndex, star.startIndex);
+    const end = /^\s*$/u.test(gap) ? star.startIndex : token.endIndex;
+    changes.push({ at: token.startIndex, end, token: ' ' });
+  }
+  return changes;
+}
+
+/** External re-exports can occur at the top level of a file or a
+ * string-named ambient module. Tree-sitter also accepts them in functions. */
+export function isModuleExportSite(statement: SyntaxNode): boolean {
+  const body = statement.parent;
+  if (body?.type === 'program') return true;
+  const owner = body?.type === 'statement_block' ? body.parent : null;
+  return (
+    owner?.type === 'module' &&
+    owner.childForFieldName('name')?.type === 'string' &&
+    owner.parent?.type === 'ambient_declaration' &&
+    owner.parent.parent?.type === 'program'
+  );
+}
+
+/** The marker must be the only token between "export" and its star. Never
+ * publish a projected star without its type-only classification. */
+export function rememberTypeStars(tree: Parser.Tree, markers: readonly Change[]): boolean {
+  if (!markers.length) return true;
+  const stars = new Map<number, Capture | undefined>();
+  for (const { at, end } of markers) {
+    const owner = tree.rootNode.descendantForIndex(at);
+    if (
+      owner.type !== 'export_statement' ||
+      !owner.childForFieldName('source') ||
+      !isModuleExportSite(owner)
+    )
+      return false;
+    const [keyword, star] = owner.children.filter((node) => node.type !== 'comment');
+    if (
+      keyword.type !== 'export' ||
+      keyword.endIndex > at ||
+      star.startIndex < end ||
+      (star.type !== '*' && star.type !== 'namespace_export') ||
+      stars.has(owner.startIndex)
+    )
+      return false;
+    stars.set(owner.startIndex, undefined);
+  }
+  recoveredExportLoaders.set(tree, stars);
+  return true;
+}
+
+/** Runtime consumers must also respect whole-clause and per-specifier erasure. */
+export function typeOnlyModuleElement(
+  node: SyntaxNode,
+  mayHaveType = mayHaveTypeKeyword(node),
+): boolean {
+  if (!mayHaveType) return false;
+  if (hasTypeKeyword(node)) return true;
+  return (
+    node.type === 'export_statement' &&
+    (recoveredExportLoaders.get(node.tree)?.has(node.startIndex) === true ||
+      (node.hasError && isRecoveredTypeOnlyStar(node)))
+  );
+}
+
+export function rememberExportLoaders(
+  tree: SyntaxNode['tree'],
+  clauses: readonly { owner: number; loader?: Capture; data?: boolean }[],
+): void {
+  let loaders = recoveredExportLoaders.get(tree);
+  let dataExports: Set<number> | undefined;
+  for (const { owner, loader, data } of clauses) {
+    if (loader) {
+      loaders ??= new Map();
+      loaders.set(owner, loader);
+    }
+    if (data) {
+      dataExports ??= new Set();
+      dataExports.add(owner);
+    }
+  }
+  if (loaders) recoveredExportLoaders.set(tree, loaders);
+  if (dataExports) recoveredDataExports.set(tree, dataExports);
+}
+
+// An absent option is undefined. A computed or spread option we cannot
+// establish is null, so an unknown dynamic request never supplies JS names.
+function moduleOption(object: SyntaxNode | null, key: string): SyntaxNode | null | undefined {
+  const literal = unwrapLiteral(object);
+  if (literal?.type !== 'object') return null;
+  let result: SyntaxNode | null | undefined;
+  for (const entry of literal.namedChildren) {
+    if (entry.type === 'comment') continue;
+    if (entry.type !== 'pair') return null;
+    const property = entry.childForFieldName('key');
+    const name =
+      property?.type === 'property_identifier'
+        ? decodeIdentifierEscapes(property.text)
+        : literalMethodName(property);
+    if (name === undefined || (name === '__proto__' && key === 'with')) return null;
+    if (name === key) result = entry.childForFieldName('value');
+  }
+  return result;
+}
+
+// HostLoadImportedModule requires a synthetic module or an error for these
+// requests, even if the same URL is also imported as JavaScript.
+function hasDataAttributes(object: SyntaxNode | null): boolean {
+  const value = moduleOption(object, 'type');
+  if (value === undefined) return false;
+  const type = literalMethodName(value);
+  return type === undefined || type === 'json' || type === 'text';
+}
+
+export function dynamicImportAllowsCode(options: SyntaxNode): boolean {
+  const attributes = moduleOption(options, 'with');
+  return attributes === undefined || !hasDataAttributes(attributes);
+}
+
+export function isDataModuleRequest(statement: SyntaxNode, attribute?: SyntaxNode): boolean {
+  if (!attribute && statement.type === 'export_statement')
+    return recoveredDataExports.get(statement.tree)?.has(statement.startIndex) === true;
+  if (!attribute && !statement.text.includes('with')) return false;
+  const clause = attribute ?? findChild(statement, 'import_attribute');
+  return clause?.firstChild?.type === 'with' && hasDataAttributes(clause.lastNamedChild);
+}
+
+/** TypeScript accepts one resolution-mode attribute on an import/export type clause.
+ * A per-specifier type marker does not change the loader of a value import.
+ * Return null for invalid attributes so a recovery pass leaves them alone. */
+export function typeImportLoader(
+  statement: SyntaxNode,
+  attribute = findChild(statement, 'import_attribute'),
+): Capture | null | undefined {
+  if (statement.hasError || !typeOnlyModuleElement(statement)) return;
+  if (!attribute) return recoveredExportLoaders.get(statement.tree)?.get(statement.startIndex);
+  if (attribute.firstChild?.type !== 'with') return null;
+  const entries = findChild(attribute, 'object')?.namedChildren.filter((n) => n.type !== 'comment');
+  if (entries?.length !== 1 || entries[0].type !== 'pair') return null;
+  const key = entries[0].childForFieldName('key');
+  const value = entries[0].childForFieldName('value');
+  if (key?.type !== 'string' || value?.type !== 'string') return null;
+  if (decodeStringLiteral(key.text) !== 'resolution-mode') return null;
+  const loader = decodeStringLiteral(value.text);
+  if (loader === 'import' || loader === 'require') {
+    return syntheticCapture('@import.loader', value, loader);
+  }
+  return null;
+}
+
 /**
  * Decompose an import anchor. Handles three node types:
  *
@@ -192,16 +423,39 @@ export function splitImportStatement(
   stmtNode: SyntaxNode,
   exportEvidence?: EsmExportEvidence,
 ): CaptureMatch[] {
-  if (stmtNode.type === 'import_statement') {
-    const matches = splitImport(stmtNode);
-    if (exportEvidence?.localSpecifiers && stmtNode.parent?.type === 'program') {
-      return matches.concat(forwardedImportMatches(matches, exportEvidence.localSpecifiers));
-    }
-    return matches;
-  }
-  if (stmtNode.type === 'export_statement') return splitReexport(stmtNode);
   if (stmtNode.type === 'call_expression') return splitDynamicImport(stmtNode);
-  return [];
+  const importing = stmtNode.type === 'import_statement';
+  if (!importing && stmtNode.type !== 'export_statement') return [];
+  let matches = importing ? splitImport(stmtNode) : splitReexport(stmtNode);
+  if (importing && exportEvidence?.localSpecifiers && stmtNode.parent?.type === 'program') {
+    matches = matches.concat(forwardedImportMatches(matches, exportEvidence.localSpecifiers));
+  }
+  if (isDataModuleRequest(stmtNode)) return dataModuleMatches(stmtNode, matches);
+  const loader = matches[0]?.['@import.type-only'] && typeImportLoader(stmtNode);
+  if (!loader) return matches;
+  return matches.map((match) =>
+    match['@import.type-only'] ? { ...match, '@import.loader': loader } : match,
+  );
+}
+
+// Resolve the URL for file reachability only. Keep explicit names so an
+// imported value shadows a loader and a re-export takes precedence over stars.
+function dataModuleMatches(statement: SyntaxNode, matches: CaptureMatch[]): CaptureMatch[] {
+  const first = matches[0];
+  const source = first?.['@import.source']?.text;
+  if (source === undefined || first['@import.kind'].text === 'side-effect') return matches;
+  const result: CaptureMatch[] = [];
+  if (statement.type === 'export_statement' && !first['@import.type-only']) {
+    result.push(
+      buildImportMatch(statement, { kind: 'side-effect', source, name: '', atNode: statement }),
+    );
+  }
+  const data = syntheticCapture('@import.data', statement, '');
+  for (const match of matches) {
+    const kind = match['@import.kind']?.text;
+    if (kind && kind !== 'reexport-wildcard') result.push({ ...match, '@import.data': data });
+  }
+  return result;
 }
 
 /** A local export of an imported binding forwards the original module entry. */
@@ -402,11 +656,10 @@ function splitReexport(stmtNode: SyntaxNode): CaptureMatch[] {
   // predicate so we always have a source here — but we defend
   // structurally anyway.
   const source = extractSource(stmtNode);
-  if (source === null) return [];
+  if (source === null || !isModuleExportSite(stmtNode)) return [];
 
   const mayHaveType = mayHaveTypeKeyword(stmtNode);
-  const statementTypeOnly =
-    mayHaveType && (hasTypeKeyword(stmtNode) || isRecoveredTypeOnlyStar(stmtNode));
+  const statementTypeOnly = typeOnlyModuleElement(stmtNode, mayHaveType);
 
   const exportClause = findChild(stmtNode, 'export_clause');
   if (exportClause !== null) {
@@ -547,7 +800,8 @@ function splitDynamicImport(callNode: SyntaxNode): CaptureMatch[] {
     ];
   }
 
-  const firstArg = args.namedChild(0);
+  let firstArg = args.namedChild(0);
+  while (firstArg?.type === 'comment') firstArg = firstArg.nextNamedSibling;
   if (firstArg === null) {
     return [
       buildImportMatch(callNode, {

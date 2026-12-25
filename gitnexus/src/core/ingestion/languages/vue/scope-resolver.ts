@@ -51,7 +51,7 @@
  * as resolved without requiring an import edge.
  */
 
-import type { ParsedFile } from 'gitnexus-shared';
+import type { ParsedFile, ParsedImport } from 'gitnexus-shared';
 import { EdgeConfidence, SupportedLanguages, getLanguageFromFilename } from 'gitnexus-shared';
 import { generateId } from '../../../../lib/utils.js';
 import { typescriptScopeResolver } from '../typescript/scope-resolver.js';
@@ -72,7 +72,10 @@ import {
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
   typescriptModuleExports,
 } from '../typescript/module-exports.js';
-import { loadNodeWorkspacePackages } from '../typescript/workspace-packages.js';
+import {
+  loadNodeWorkspacePackages,
+  type WorkspacePackageOptions,
+} from '../typescript/workspace-packages.js';
 import { typescriptArityCompatibility, typescriptMergeBindings } from '../typescript/index.js';
 import { makeVueResolveImportTarget } from './import-target.js';
 import { extractVueTemplateEdgeData } from '../../vue-sfc-extractor.js';
@@ -91,10 +94,10 @@ function isVueScopeContextLanguage(lang: SupportedLanguages | null): boolean {
   return lang !== null && VUE_SCOPE_CONTEXT_LANGUAGES.has(lang);
 }
 
-async function loadResolutionConfig(repoPath: string, fresh = false) {
+async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
   return {
     tsconfigs: await loadTsconfigIndex(repoPath),
-    nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, { fresh }),
+    nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, options),
   };
 }
 
@@ -111,10 +114,15 @@ const vueScopeResolver: ScopeResolver = {
   resolveDeclaredReceiverMember: typescriptScopeResolver.resolveDeclaredReceiverMember,
   receiverCallSite: typescriptScopeResolver.receiverCallSite,
   callResultAssignmentApplies: typescriptScopeResolver.callResultAssignmentApplies,
+  callResultElementType: typescriptScopeResolver.callResultElementType,
+  populateRangeBindings: typescriptScopeResolver.populateRangeBindings,
   receiverMemberLookupCoversAllCalls: true,
   // T[] has a built-in number index. A generic name (even Array) can instead
   // declare an index signature whose result is unrelated to its type argument.
-  elementTypeOf: (type, via) => (type.endsWith('[]') ? indexOnlyElementType(type, via) : undefined),
+  elementTypeOf(type, via) {
+    if (via.kind === 'await') return typescriptScopeResolver.elementTypeOf?.(type, via);
+    if (type.endsWith('[]')) return indexOnlyElementType(type, via);
+  },
   language: SupportedLanguages.Vue,
   languageProvider: vueProvider,
   importEdgeReason: 'vue-scope: import',
@@ -127,7 +135,9 @@ const vueScopeResolver: ScopeResolver = {
   // Vue projects universally use TypeScript — load tsconfig so path
   // aliases (`@/`, `~/`, `#/`) resolve through the standard branch.
   loadResolutionConfig,
-  refreshResolutionConfig: (repoPath) => loadResolutionConfig(repoPath, true),
+  captureResolutionConfig: (repoPath, scanFiles) => loadResolutionConfig(repoPath, { scanFiles }),
+  refreshResolutionConfig: (repoPath, filePaths) =>
+    loadResolutionConfig(repoPath, { fresh: true, filePaths }),
 
   // TypeScript LEGB semantics apply inside `<script>` / `<script setup>`.
   mergeBindings: (existing, incoming) => [...typescriptMergeBindings([...existing, ...incoming])],
@@ -184,12 +194,14 @@ const vueScopeResolver: ScopeResolver = {
     allScannedPaths,
     resolutionConfig,
   }) {
-    const resolveTargets = (targetRaw: string, fromFile: string): readonly string[] => {
+    const resolveTargets = (parsedImport: ParsedImport, owner: ParsedFile): readonly string[] => {
+      if (!parsedImport.targetRaw?.trim()) return [];
       const resolved = vueScopeResolver.resolveImportTarget(
-        targetRaw,
-        fromFile,
+        parsedImport.targetRaw,
+        owner.filePath,
         allScannedPaths,
         resolutionConfig,
+        { parsedFiles: [owner], parsedImport },
       );
       if (resolved === null) return [];
       if (typeof resolved === 'string') return [resolved];
@@ -214,8 +226,7 @@ const vueScopeResolver: ScopeResolver = {
       if (parsed === undefined) continue;
 
       for (const parsedImport of parsed.parsedImports) {
-        if (parsedImport.targetRaw.trim().length === 0) continue;
-        for (const targetPath of resolveTargets(parsedImport.targetRaw, current)) {
+        for (const targetPath of resolveTargets(parsedImport, parsed)) {
           if (!allScannedPaths.has(targetPath)) continue;
           if (!isVueScopeContextLanguage(getLanguageFromFilename(targetPath))) continue;
           if (visited.has(targetPath)) continue;

@@ -1,19 +1,102 @@
+import type { TypeParameter } from 'gitnexus-shared';
 import type { CallNullMode } from './global-declarations.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import {
   canonicalTypeScriptName,
-  literalMethodName,
+  constAssertionOperand,
+  templatePieceText,
+  unwrapLiteral,
   numericLiteralValue,
+  numericType,
+  unwrappedType,
+  primitiveInitializerType,
   signedNumericLiteral,
 } from './identifiers.js';
 
+const scalarConstraints = new Set(['string', 'number', 'boolean', 'bigint', 'symbol']);
+
+/** Preserve argument positions. 'any' and 'never' can satisfy a scalar
+ * constraint, and a reference may name a type parameter or an alias. */
+function constructionType(argument: SyntaxNode, preserveNames: boolean): string {
+  const type = unwrappedType(argument);
+  if (!type) return '';
+  if (type.type === 'predefined_type') {
+    const name = type.text;
+    return name === 'any' || name === 'never' ? '' : name;
+  }
+  if (type.type === 'type_identifier' && (preserveNames || type.text === 'bigint'))
+    return canonicalTypeScriptName(type.text);
+  if (type.type !== 'literal_type') return '';
+  const value = type.firstNamedChild;
+  const signed = value && signedNumericLiteral(value);
+  return signed ? numericType(signed) : (primitiveInitializerType(value) ?? '');
+}
+
+export function constructionTypes(types: SyntaxNode, preserveNames = false): string[] {
+  return types.namedChildren
+    .filter((type) => !type.isExtra)
+    .map((arg) => constructionType(arg, preserveNames));
+}
+
+export function acceptsConstructionTypes(
+  parameters: readonly TypeParameter[] | undefined,
+  supplied: true | readonly string[] | undefined,
+) {
+  if (!supplied) return true;
+  if (!parameters?.length) return false;
+  if (supplied === true) return true;
+  if (supplied.length > parameters.length) return false;
+  return parameters.every(({ bound, defaultType }, i) => {
+    if (i >= supplied.length) return defaultType !== undefined;
+    return !supplied[i] || !bound || !scalarConstraints.has(bound) || supplied[i] === bound;
+  });
+}
+
+/** A tag receives a template object, then one value per direct substitution.
+ * Keep the template node in slot zero so callable-flow indices agree with arity. */
+export function tsJsCallArguments(call: SyntaxNode): SyntaxNode[] {
+  const list = call.childForFieldName('arguments');
+  if (!list) return [];
+  if (list.type !== 'template_string')
+    return list.namedChildren.filter((node) => node.type !== 'comment');
+  const args = [list];
+  for (const child of list.namedChildren) {
+    if (child.type !== 'template_substitution') continue;
+    const value = child.namedChildren.find((node) => node.type !== 'comment');
+    args.push(value ?? child);
+  }
+  return args;
+}
+
+export interface ArgumentGuard {
+  narrowed?: string;
+  /** Excluded literal spelling, typeof result or the nullish pair from != null. */
+  exclude?: string;
+  /** Equality with null or undefined is sensitive to strictNullChecks. */
+  equalsNullish?: 'null' | 'undefined' | 'nullish';
+  truth?: boolean;
+  /** A coercive comparison does not establish the type of an unknown operand. */
+  looseEquality?: true;
+}
+
 export type ArgumentEvidence =
   | string
+  | (ArgumentGuard & {
+      binding: string;
+      optional?: boolean;
+      widened?: string;
+      assigned?: string;
+      /** Value contributed by a second, reachable assignment path. */
+      branch?: string;
+      union?: readonly string[];
+    })
+  | { deferredTemplate: true }
+  | { templateObject: true }
   | { fields: [string, string][] }
   | { parameters: number }
-  | { spread: string | null; tupleLength?: number };
+  | { spread: string | null; tupleLength?: number; types?: string[]; literals?: (string | null)[] };
 export type ArgumentCompatibility = boolean | 'assignable' | undefined;
 export type CallEvidence = Record<string, (ArgumentEvidence | null)[]>;
 
@@ -59,25 +142,130 @@ function arrowEvidence(arg: SyntaxNode): ArgumentEvidence | null {
   return { parameters: parameters.length };
 }
 
-/** A const assertion on an array literal fixes its length, including elisions. */
-function inlineTupleLength(value: SyntaxNode): number | undefined {
-  const parts = value.namedChildren.filter((node) => node.type !== 'comment');
-  let operand: SyntaxNode | undefined;
-  if (value.type === 'as_expression' && value.children.some((node) => node.type === 'const')) {
-    operand = parts[0];
-  } else if (
-    value.type === 'type_assertion' &&
-    parts[0]?.children.some((node) => node.type === 'const')
-  ) {
-    operand = parts[1];
+type TemplateLookup = (node: SyntaxNode, saved: boolean) => string | undefined;
+
+/** A contextual template can preserve literal substitutions. In a plain
+ * const initializer the compiler widens booleans, null and bigint to string. */
+function staticTemplateLiteral(value: SyntaxNode, saved: boolean, lookup?: TemplateLookup) {
+  let text = '';
+  for (const part of value.namedChildren) {
+    if (part.type !== 'template_substitution') {
+      const piece = templatePieceText(part);
+      if (piece === null) return null;
+      text += piece;
+      continue;
+    }
+    const spelling = templateSubstitution(part, saved, lookup);
+    if (!spelling || spelling === 'string') return spelling ?? null;
+    const item = literalValue(spelling);
+    if (item === undefined && spelling !== 'undefined' && spelling !== 'null') return null;
+    text += String(item ?? spelling);
   }
+  return JSON.stringify(text);
+}
+
+function templateSubstitution(part: SyntaxNode, saved: boolean, lookup?: TemplateLookup) {
+  const expression = unwrapLiteral(
+    part.namedChildren.find((child) => child.type !== 'comment') ?? null,
+  );
+  if (!expression) return;
+  const spelling = interpolatedSpelling(expression, saved, lookup);
+  if (!saved || !spelling || spelling === 'string') return spelling;
+  const value = literalValue(spelling);
+  return typeof value === 'number' || typeof value === 'string' ? spelling : 'string';
+}
+
+function interpolatedSpelling(expression: SyntaxNode, saved: boolean, lookup?: TemplateLookup) {
+  const fixed = constAssertionOperand(expression);
+  if (fixed && saved) return 'string';
+  const operand = fixed ?? expression;
+  if (operand.type === 'unary_expression') return signedNumericLiteral(operand);
+  if (
+    operand.type === 'null' ||
+    operand.type === 'string' ||
+    operand.type === 'number' ||
+    operand.type === 'true' ||
+    operand.type === 'false'
+  )
+    return operand.text;
+  if (
+    operand.type === 'as_expression' &&
+    operand.lastNamedChild?.type === 'predefined_type' &&
+    operand.lastNamedChild.text === 'string'
+  )
+    return 'string';
+  return lookup?.(operand, saved);
+}
+
+export function argumentLiteral(
+  value: SyntaxNode,
+  saved = false,
+  lookup?: TemplateLookup,
+): string | null {
+  if (value.type === 'unary_expression') return signedNumericLiteral(value) ?? null;
+  if (value.type !== 'template_string') return value.text;
+  return staticTemplateLiteral(value, saved, lookup);
+}
+
+export function constTupleSpread(value: SyntaxNode): ArgumentEvidence | undefined {
+  const operand = constAssertionOperand(value);
   if (!operand) return;
   const array = unwrapTransparentReceiver(operand);
   if (array.type !== 'array' || array.hasError) return;
   const items = array.children.filter((node) => node.type !== 'comment');
   if (items.some((node) => node.type === 'spread_element')) return;
+  const tupleLength = inlineTupleLength(items);
+  const elements = items.filter((node) => node.isNamed);
+  const types = elements.map(primitiveInitializerType);
+  if (types.length === tupleLength && types.every((item) => item !== undefined)) {
+    const literals = elements.map((element) => argumentLiteral(element));
+    return { spread: null, tupleLength, types, literals };
+  }
+  return { spread: null, tupleLength };
+}
+
+/** A const assertion on an array literal fixes its length, including elisions. */
+function inlineTupleLength(items: readonly SyntaxNode[]): number {
   const commas = items.filter((node) => node.type === ',').length;
   return commas + (items.at(-2)?.isNamed ? 1 : 0);
+}
+
+/** Parentheses preserve the operand unless a JSDoc cast owns that pair.
+ * A type assertion supplies its declared type. A const assertion or
+ * satisfies expression preserves the literal for overload selection. */
+export function argumentOperand(
+  node: SyntaxNode,
+  jsDocCast?: (node: SyntaxNode) => string | undefined,
+): SyntaxNode | string | null {
+  let value: SyntaxNode | null = node;
+  while (value) {
+    if (value.type === 'parenthesized_expression') {
+      const cast = jsDocCast?.(value);
+      if (cast !== undefined && cast !== 'const') return cast;
+      value = value.namedChildren.find((child) => child.type !== 'comment') ?? null;
+      continue;
+    }
+    if (value.type === 'satisfies_expression') {
+      value = value.firstNamedChild;
+      continue;
+    }
+    if (value.type !== 'as_expression' && value.type !== 'type_assertion') return value;
+    const fixed = constAssertionOperand(value);
+    if (!fixed) return assertionType(value);
+    value = fixed;
+  }
+  return null;
+}
+
+function assertionType(value: SyntaxNode) {
+  const type =
+    value.type === 'as_expression' ? value.lastNamedChild : value.firstNamedChild?.firstNamedChild;
+  return type?.text ?? null;
+}
+
+export function assertedArgument(annotation: string) {
+  if (scalarConstraints.has(annotation) || isLiteralParameter(annotation)) return annotation;
+  return null;
 }
 
 export function argumentEvidence(
@@ -90,20 +278,24 @@ export function argumentEvidence(
       if (!operand) return { spread: null };
       const value = unwrapTransparentReceiver(operand);
       if (value.type === 'identifier') return { spread: canonicalTypeScriptName(value.text) };
-      const tupleLength = inlineTupleLength(value);
-      return tupleLength === undefined ? { spread: null } : { spread: null, tupleLength };
+      return constTupleSpread(value) ?? { spread: null };
     }
     case 'string':
     case 'number':
     case 'true':
     case 'false':
-      return arg.text;
-    case 'template_string': {
-      const value = literalMethodName(arg);
-      return value === undefined ? null : JSON.stringify(value);
-    }
+    case 'template_string':
     case 'unary_expression':
-      return signedNumericLiteral(arg) ?? null;
+      return argumentLiteral(arg);
+    case 'binary_expression': {
+      if (arg.childForFieldName('operator')?.type !== '+') return null;
+      const left = arg.childForFieldName('left');
+      const right = arg.childForFieldName('right');
+      return primitiveInitializerType(left) === 'string' ||
+        primitiveInitializerType(right) === 'string'
+        ? 'string'
+        : null;
+    }
     case 'object':
       return objectEvidence(arg, typeOf);
     case 'arrow_function':
@@ -113,7 +305,7 @@ export function argumentEvidence(
   }
 }
 
-function literalValue(spelling: string): string | number | bigint | boolean | undefined {
+export function literalValue(spelling: string): string | number | bigint | boolean | undefined {
   if (/^(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')$/u.test(spelling))
     return decodeStringLiteral(spelling) ?? undefined;
   if (spelling === 'true' || spelling === 'false') return spelling === 'true';
@@ -214,10 +406,13 @@ export function acceptsArgumentEvidence(
   const literal = literalValue(annotation);
   if (literal !== undefined) {
     if (typeof evidence === 'string') return literalValue(evidence) === literal;
-    if (type === 'any' || type === '' || type === 'unknown') return undefined;
+    if (type === 'any') return 'assignable';
+    if (type === '') return undefined;
     return false;
   }
   if (typeof evidence !== 'object' || evidence === null || 'spread' in evidence) return undefined;
   if ('parameters' in evidence) return acceptsArrow(annotation, evidence.parameters);
-  return acceptsObject(annotation, evidence.fields, mode, fieldUndefinedType);
+  if ('fields' in evidence)
+    return acceptsObject(annotation, evidence.fields, mode, fieldUndefinedType);
+  return undefined;
 }

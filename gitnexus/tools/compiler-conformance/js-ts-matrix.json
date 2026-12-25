@@ -1,0 +1,1942 @@
+{
+  "references": {
+    "lexical": "https://tc39.es/ecma262/2026/#sec-ecmascript-language-lexical-grammar",
+    "legacyScript": "https://tc39.es/ecma262/2026/#sec-additional-ecmascript-features-for-web-browsers",
+    "scope": "https://tc39.es/ecma262/2026/#sec-environment-records",
+    "expressions": "https://tc39.es/ecma262/2026/#sec-ecmascript-language-expressions",
+    "finished": "https://github.com/tc39/proposals/blob/main/finished-proposals.md",
+    "statements": "https://tc39.es/ecma262/2026/#sec-ecmascript-language-statements-and-declarations",
+    "functions": "https://tc39.es/ecma262/2026/#sec-ecmascript-language-functions-and-classes",
+    "modules": "https://tc39.es/ecma262/2026/#sec-ecmascript-language-scripts-and-modules",
+    "object": "https://www.typescriptlang.org/docs/handbook/2/objects.html",
+    "class": "https://www.typescriptlang.org/docs/handbook/2/classes.html",
+    "call": "https://www.typescriptlang.org/docs/handbook/2/functions.html",
+    "generic": "https://www.typescriptlang.org/docs/handbook/2/generics.html",
+    "instantiation": "https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-7.html#instantiation-expressions",
+    "alias": "https://www.typescriptlang.org/docs/handbook/namespaces.html#aliases",
+    "mapped": "https://www.typescriptlang.org/docs/handbook/2/mapped-types.html#mapping-modifiers",
+    "narrow": "https://www.typescriptlang.org/docs/handbook/2/narrowing.html",
+    "projection": "https://www.typescriptlang.org/docs/handbook/2/indexed-access-types.html",
+    "merging": "https://www.typescriptlang.org/docs/handbook/declaration-merging.html",
+    "modulesTS": "https://www.typescriptlang.org/docs/handbook/modules/reference.html",
+    "deferred": "https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-9.html#support-for-import-defer",
+    "detection": "https://www.typescriptlang.org/tsconfig/#moduleDetection",
+    "options": "https://www.typescriptlang.org/tsconfig/",
+    "projects": "https://www.typescriptlang.org/docs/handbook/project-references.html",
+    "jsdoc": "https://www.typescriptlang.org/docs/handbook/jsdoc-supported-types.html",
+    "jsx": "https://www.typescriptlang.org/docs/handbook/jsx.html",
+    "compiler": "https://github.com/microsoft/TypeScript/wiki/Using-the-Compiler-API",
+    "decorators": "https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-0.html#decorators",
+    "using": "https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-2.html#using-declarations-and-explicit-resource-management",
+    "tag": "https://tc39.es/ecma262/2026/#sec-tagged-templates"
+  },
+  "productChecks": [
+    {
+      "feature": "Contextual identifiers",
+      "reference": "lexical",
+      "contract": "Preserve script, closure and generator ownership at the original token. A strict directive or a generator body can forbid the same identifier.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/contextual-keywords.test.ts",
+          "cases": [
+            "distinguishes lexical calls from generator and async operators in script.js",
+            "leaves strict, generator, module and malformed inputs untouched in script.js"
+          ]
+        },
+        "javascript/test/resolution/comment-line-terminators.test.ts"
+      ]
+    },
+    {
+      "feature": "Legacy script syntax",
+      "reference": "legacyScript",
+      "contract": "Preserve live calls across HTML-like comment boundaries. Keep call assignment targets only in eligible non-strict contexts.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/legacy-script-syntax.test.ts",
+          "cases": [
+            "ignores HTML close comments after multiline comments and keeps real decrement comparisons",
+            "preserves line boundaries and source spans around HTML close comments",
+            "ends HTML open comments at the first line terminator without shifting live calls",
+            "keeps strict directives after HTML comments in the directive prologue",
+            "treats an HTML open marker following a declaration as a Script comment",
+            "distinguishes imports and assignment targets inside a split HTML comment from real code",
+            "checks assignment targets only after finding the end of a legacy comment",
+            "retains the original calls in non-strict assignment and iteration targets",
+            "distinguishes loop targets from membership tests and standalone of identifiers",
+            "recovers call assignment targets only in permitted non-strict contexts"
+          ]
+        }
+      ]
+    },
+    {
+      "feature": "ASI and export boundaries",
+      "reference": "lexical",
+      "contract": "Keep the caller and declaration on the correct side of a class field, anonymous export or multiline comment.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/class-field-asi.test.ts",
+          "cases": ["a field before a generator keeps its own receiver in js"]
+        },
+        {
+          "test": "javascript/test/resolution/comment-line-terminators.test.ts",
+          "cases": [
+            "a comment after non-ASCII or control whitespace ends a restricted production in js",
+            "a comment after non-ASCII or control whitespace ends a restricted production in ts",
+            "a constructor after a bare return cannot supply the next receiver in js",
+            "a constructor after a bare return cannot supply the next receiver in ts",
+            "exposes restricted productions after a short first line in js",
+            "exposes restricted productions after a short first line in ts"
+          ]
+        },
+        "typescript/test/resolution/anonymous-default-asi.test.ts",
+        "javascript/test/resolution/export-attributes.test.ts"
+      ]
+    },
+    {
+      "feature": "Nested declarations and shadowing",
+      "reference": "scope",
+      "contract": "Resolve visible lexical names only. A unique name in a sibling function or private module is insufficient.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/script-visibility.test.ts",
+          "cases": [
+            "respects module and nested function ownership in .js",
+            "retains the first var receiver across repeated declarations in .js",
+            "retains the first var receiver across repeated declarations in .ts"
+          ]
+        },
+        "typescript/test/resolution/receiver-owner-visibility.test.ts",
+        "javascript/test/resolution/name-fallback-edges.test.ts",
+        "typescript/test/resolution/block-scope-shadowing.test.ts",
+        "typescript/test/resolution/global-script-classification.test.ts",
+        {
+          "test": "typescript/test/resolution/function-local-identity.test.ts",
+          "cases": ["distinguishes recursion from a call touching the end of a local declaration"]
+        },
+        {
+          "test": "javascript/test/resolution/function-local-identity.test.ts",
+          "cases": ["owns an adjacent call in the enclosing JavaScript function"]
+        },
+        "typescript/test/resolution/signature-parameters.test.ts"
+      ]
+    },
+    {
+      "feature": "Callbacks, closures and callable aliases",
+      "reference": "functions",
+      "contract": "Resolve locally established callable values and their enclosing functions. Preserve branch alternatives and keep unrelated callbacks separate.",
+      "tests": [
+        "typescript/test/resolution/typescript-callable-alternatives.test.ts",
+        {
+          "test": "typescript/test/resolution/callback-contract.test.ts",
+          "cases": [
+            "conditional call sites preserve every supported branch and exclude comparison operands",
+            "callback ownership follows the named function and keeps adjacent actions separate",
+            "wrapped call sites preserve lexical bindings and group sibling callbacks by initializer"
+          ]
+        },
+        "typescript/test/resolution/typescript-hoc-wrapped.test.ts",
+        "typescript/test/resolution/typescript-hof-callbacks.test.ts",
+        "javascript/test/resolution/callable-alias-ownership.test.ts",
+        {
+          "test": "javascript/test/resolution/local-callable-aliases.test.ts",
+          "cases": [
+            "carries a local callable through a property extraction or a single-receiver bind in aliases.js",
+            "excludes escaped, rewritten and overridden values while preserving a copied function in aliases.js"
+          ]
+        },
+        {
+          "test": "typescript/test/resolution/returned-callables.test.ts",
+          "cases": [
+            "generic factory calls and their returned closures have distinct exact spans",
+            "directly invoked factory results survive replay in js",
+            "generators and closures keep the exact caller after replay in js",
+            "directly invoked factory results survive replay in ts",
+            "generators and closures keep the exact caller after replay in ts"
+          ]
+        },
+        "typescript/test/resolution/grouped-object-callables.test.ts",
+        "typescript/test/resolution/arrow-signatures.test.ts",
+        "javascript/test/resolution/callable-value-flow.test.ts",
+        "javascript/test/resolution/closure-binding-labels.test.ts",
+        "javascript/test/resolution/js-array-method-callback-attribution.test.ts",
+        "typescript/test/resolution/callable-value-flow.test.ts",
+        "typescript/test/resolution/closure-binding-labels.test.ts",
+        "typescript/test/resolution/closure-review-findings.test.ts"
+      ]
+    },
+    {
+      "feature": "Default exports and re-exports",
+      "reference": "modules",
+      "contract": "Keep the default name and exact body through aliases and barrels. Do not publish a grouped invocation as a callable declaration.",
+      "tests": [
+        {
+          "test": "typescript/test/resolution/anonymous-default.test.ts",
+          "cases": ["resolves .js anonymous default calls and attributes their bodies on replay"]
+        },
+        "typescript/test/resolution/anonymous-grouped-default.test.ts",
+        "javascript/test/resolution/javascript-module-ownership.test.ts",
+        "javascript/test/resolution/javascript-quoted-exports.test.ts",
+        "javascript/test/resolution/javascript-barrel-review.test.ts",
+        "typescript/test/resolution/barrel-dir-index-wildcard.test.ts",
+        "typescript/test/resolution/barrel-named-import-class-method.test.ts",
+        "typescript/test/resolution/barrel-wildcard-arrow-const.test.ts"
+      ]
+    },
+    {
+      "feature": "ESM and CommonJS",
+      "reference": "modules",
+      "contract": "Distinguish loader form, import conditions, exports and conditional forwarding on fresh and cached paths.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/conditional-modules.test.ts",
+          "cases": [
+            "selects a Node URL before looking for any indexed implementation",
+            "uses root exports across a package boundary only through an explicit link",
+            "keeps Node package URLs distinct from direct require paths",
+            "uses implicit Bundler resolution for included JavaScript under Preserve",
+            "uses implicit Bundler resolution for included JavaScript under ESNext",
+            "uses implicit Bundler resolution for included JavaScript under CommonJS",
+            "ignores JavaScript glob matches in a TS-only solution project"
+          ]
+        },
+        {
+          "test": "javascript/test/resolution/js-ts-matrix.test.ts",
+          "cases": [
+            "declaration variants preserve each caller, range and target across module modes"
+          ]
+        },
+        {
+          "test": "typescript/test/resolution/conditional-modules.test.ts",
+          "cases": [
+            "replays package options across inherited flags, overrides and entry edits",
+            "separates root self-exports from linked dependencies and keeps compiler paths literal",
+            "stops cyclic and expanding private redirects without guessing an alternative",
+            "uses declarations and main before module in Preserve dependencies without exports",
+            "uses declarations and main before module in NodeNext dependencies without exports"
+          ]
+        },
+        {
+          "test": "javascript/test/resolution/commonjs-class-expressions.test.ts",
+          "cases": [
+            "keeps CommonJS class expressions on their assigned properties in .js",
+            "keeps CommonJS class expressions on their assigned properties in .ts",
+            "keeps unassigned local classes private while retaining real CommonJS stores"
+          ]
+        },
+        "javascript/test/resolution/cjs-exports-assignment.test.ts",
+        "typescript/test/resolution/cjs-exports-assignment.test.ts",
+        "javascript/test/resolution/javascript-property-package-format.test.ts",
+        "typescript/test/resolution/javascript-module-ownership.test.ts"
+      ]
+    },
+    {
+      "feature": "Namespace ownership and aliases",
+      "reference": "modulesTS",
+      "contract": "Bind qualified constructors and barrels to the published declaration. Reject masked names and ambiguous stars.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/qualified-constructors.test.ts",
+          "cases": [
+            "resolves a namespace constructor and its instance to the same export on replay"
+          ]
+        },
+        "typescript/test/resolution/qualified-constructors.test.ts",
+        "typescript/test/resolution/imported-namespace-overloads.test.ts",
+        "typescript/test/resolution/qualified-class-lookups.test.ts",
+        "typescript/test/resolution/type-star-exports.test.ts",
+        "typescript/test/resolution/deferred-import.test.ts",
+        "typescript/test/resolution/barrel-workspace-hop.test.ts",
+        "typescript/test/resolution/barrel-review-3182-repros.test.ts"
+      ]
+    },
+    {
+      "feature": "Project ownership and replay",
+      "reference": "projects",
+      "contract": "Re-evaluate target ownership when configuration changes even if import sites are unchanged. Compare incremental, cold and replayed edges.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/incremental-resolution-config.test.ts",
+          "cases": [
+            "an ignored package switches from CommonJS to ESM at unchanged HEAD matches a cold rebuild"
+          ]
+        },
+        "typescript/test/resolution/incremental-resolution-config.test.ts",
+        "typescript/test/resolution/local-import-persistence.test.ts",
+        "typescript/test/resolution/local-import-worker-parity.test.ts"
+      ]
+    },
+    {
+      "feature": "Class and prototype dispatch",
+      "reference": "functions",
+      "contract": "Preserve class and instance ownership, lexical this and inherited receivers. Exclude stale static methods and their return values after a proven replacement.",
+      "tests": [
+        {
+          "test": "typescript/test/resolution/class-prototype.test.ts",
+          "cases": ["requires an unchanged instance method for a prototype call in app.js"]
+        },
+        "typescript/test/resolution/class-static-block.test.ts",
+        {
+          "test": "typescript/test/resolution/static-method-replacement.test.ts",
+          "cases": [
+            "static initialization replaces only the written method in .js",
+            "static initialization replaces only the written method in .ts"
+          ]
+        },
+        "typescript/test/resolution/super-receiver-side.test.ts",
+        "typescript/test/resolution/explicit-this.test.ts",
+        "javascript/test/resolution/this-boundary.test.ts",
+        "typescript/test/resolution/this-boundary.test.ts",
+        "typescript/test/resolution/class-expression-owners.test.ts",
+        "typescript/test/resolution/class-value-members.test.ts",
+        {
+          "test": "typescript/test/resolution/static-getter-results.test.ts",
+          "cases": [
+            "static reads retain the constructor declaration of their getter in ts",
+            "static reads retain the constructor declaration of their getter in js",
+            "a computed field or a class reassignment can replace a getter",
+            "static initialization can overwrite a getter through this or a local alias"
+          ]
+        },
+        "typescript/test/resolution/map-lookups.test.ts",
+        {
+          "test": "typescript/test/resolution/method-result-identity.test.ts",
+          "cases": [
+            "generic constructor names keep their value bindings through capture and replay",
+            "factory visibility belongs to the selected declaration including its class side",
+            "a class argument must provide the required constructor and instance methods",
+            "a rejected type argument or overload cannot produce a constructed receiver",
+            "a method returning this follows the instance only after a valid invocation",
+            "indexed and awaited this results select the concrete receiver on replay",
+            "an imported constructor proves the factory result on replay in js",
+            "an imported constructor proves the factory result on replay in ts"
+          ]
+        },
+        {
+          "test": "typescript/test/resolution/assigned-member-result.test.ts",
+          "cases": [
+            "an immutable factory result follows the selected method in case.js",
+            "an immutable factory result follows the selected method in case.ts",
+            "a free factory requires one stable binding and class in .js",
+            "a free factory requires one stable binding and class in .ts"
+          ]
+        },
+        "typescript/test/resolution/inherited-member-result.test.ts",
+        "typescript/test/resolution/super-callable-fields.test.ts",
+        "javascript/test/resolution/class-expression-owners.test.ts",
+        "javascript/test/resolution/has-method.test.ts",
+        "typescript/test/resolution/has-method.test.ts"
+      ]
+    },
+    {
+      "feature": "Object, computed and callable properties",
+      "reference": "object",
+      "contract": "Distinguish local owners, numeric names, literal keys and call sites. An unknown receiver must not inherit unrelated properties.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/javascript-literal-method-keys.test.ts",
+          "cases": ["uses decoded static names consistently for definitions, callers and targets"]
+        },
+        "javascript/test/resolution/javascript-numeric-property-keys.test.ts",
+        "javascript/test/resolution/javascript-object-literal-this.test.ts",
+        "javascript/test/resolution/local-property-ownership.test.ts",
+        "typescript/test/resolution/object-literal-owner-resolution.test.ts",
+        "typescript/test/resolution/receiver-home-object.test.ts",
+        "typescript/test/resolution/static-callable-fields.test.ts",
+        "javascript/test/resolution/static-callable-fields.test.ts",
+        "javascript/test/resolution/javascript-object-properties.test.ts",
+        "typescript/test/resolution/ast-helpers-object-literal-binding.test.ts",
+        "typescript/test/resolution/javascript-numeric-property-keys.test.ts",
+        "typescript/test/resolution/object-literal-method-exports.test.ts",
+        "typescript/test/resolution/typescript-empty-method-key.test.ts"
+      ]
+    },
+    {
+      "feature": "Iteration and destructuring",
+      "reference": "statements",
+      "contract": "Bind tuple slots and destructured parameters to their exact values in the correct scope.",
+      "tests": [
+        {
+          "test": "typescript/test/resolution/file-iteration.test.ts",
+          "cases": ["keeps iterator keys distinct from values and rejects unsupported sources"]
+        },
+        "typescript/test/resolution/tuple-bindings.test.ts",
+        "typescript/test/resolution/tuple-binding-cost.test.ts",
+        "typescript/test/resolution/ts-js-param-destructuring.test.ts",
+        "javascript/test/resolution/javascript-param-destructuring.test.ts"
+      ]
+    },
+    {
+      "feature": "Promise unwrapping and nullish values",
+      "reference": "expressions",
+      "contract": "Preserve the producer after await and check nullish alternatives. Do not unwrap an unrelated user declaration.",
+      "tests": [
+        {
+          "test": "typescript/test/resolution/awaited-receivers.test.ts",
+          "cases": [
+            "requires both an invocation and an await to reach the returned service in app.ts",
+            "stops at a shadowed inner wrapper and preserves a same-named outer decoy"
+          ]
+        },
+        "javascript/test/resolution/javascript-null-ternary.test.ts",
+        "typescript/test/resolution/null-ternary.test.ts"
+      ]
+    },
+    {
+      "feature": "Resource bindings",
+      "reference": "using",
+      "contract": "Preserve the lexical lifetime of a resource declaration. Do not synthesize calls to implicit disposal methods.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/resource-bindings.test.ts",
+          "cases": ["limits using declarations to their lexical block in resources.js"]
+        }
+      ]
+    },
+    {
+      "feature": "Tagged templates",
+      "reference": "tag",
+      "contract": "Resolve the tag and the expressions within substitutions, retaining the original spelling of escapes.",
+      "tests": [
+        "javascript/test/resolution/tagged-template.test.ts",
+        "typescript/test/resolution/tagged-template.test.ts",
+        {
+          "test": "javascript/test/resolution/contextual-keywords.test.ts",
+          "cases": ["preserves the tag, raw escape and substitution ranges in script.js"]
+        }
+      ]
+    },
+    {
+      "feature": "Value aliases and nested literals",
+      "reference": "scope",
+      "contract": "Capture an immutable constructor at the initializer. Respect intervening writes, local shadows and explicit member types.",
+      "tests": [
+        {
+          "test": "typescript/test/resolution/value-aliases.test.ts",
+          "cases": [
+            "copies a constructor at its initializer, before a later write or a local shadow"
+          ]
+        },
+        "typescript/test/resolution/nested-literal-calls.test.ts",
+        "typescript/test/resolution/literal-class-bindings.test.ts"
+      ]
+    },
+    {
+      "feature": "Data modules and local loaders",
+      "reference": "modules",
+      "contract": "Keep the data file dependency. Exclude callable JavaScript exports and HTTP request facts from data and from shadowed loaders.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/data-imports.test.ts",
+          "cases": ["data imports keep dependencies without callable JS exports in js"]
+        }
+      ]
+    },
+    {
+      "feature": "Generic results and interface dispatch",
+      "reference": "generic",
+      "contract": "Follow instantiated receiver types and preserve agreement between implementation and contract signatures.",
+      "tests": [
+        {
+          "test": "typescript/test/resolution/generic-results.test.ts",
+          "cases": ["retains derived generic inputs when a guard tests their own base"]
+        },
+        "typescript/test/resolution/generic-interface-dispatch.test.ts",
+        "typescript/test/resolution/generic-field-receiver-matrix.test.ts",
+        "typescript/test/resolution/overload-method-contracts.test.ts"
+      ]
+    },
+    {
+      "feature": "Overload resolution",
+      "reference": "call",
+      "contract": "Select the public signature at the invocation and its implementation for the graph. Reject argument and explicit receiver mismatches.",
+      "tests": [
+        {
+          "test": "typescript/test/resolution/overload-empty-call.test.ts",
+          "cases": [
+            "selects a zero-argument signature without admitting the optional implementation"
+          ]
+        },
+        "typescript/test/resolution/overload-single-signature.test.ts",
+        "typescript/test/resolution/overload-implementation.test.ts",
+        "typescript/test/resolution/typescript-overload-project-modes.test.ts",
+        "typescript/test/resolution/overload-implementation-vue.test.ts",
+        "typescript/test/resolution/typescript-overload-index.test.ts",
+        "typescript/test/resolution/typescript-overload-record-receiver-side.test.ts"
+      ]
+    },
+    {
+      "feature": "Narrowing and unions",
+      "reference": "narrow",
+      "contract": "Use branch evidence, discriminants and guards only where valid. Do not carry a narrowing across conflicting writes.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/js-ts-matrix.test.ts",
+          "cases": ["invalid union members require an unresolved binding at every rejected call"]
+        },
+        {
+          "test": "typescript/test/resolution/guarded-receivers.test.ts",
+          "cases": [
+            "receiver guards survive file-result replay and do not leak to unguarded uses",
+            "constructor guards apply to direct member calls without a generic result",
+            "assignments narrow only incompatible union arms and retain no invalid constructors",
+            "uses incompatible method results while preserving compatible union owners",
+            "a token touching a closed block sees the outer receiver in .js",
+            "a token touching a closed block sees the outer receiver in .ts",
+            "assignments narrow destructured union parameters at the selected leaf"
+          ]
+        },
+        "typescript/test/resolution/tuple-guards.test.ts",
+        "typescript/test/resolution/guard-size.test.ts"
+      ]
+    },
+    {
+      "feature": "Mapped, conditional and indexed types",
+      "reference": "projection",
+      "contract": "Propagate justified members through indexed and projected types. Reject mismatched keys, domains and unknown receivers.",
+      "tests": [
+        "typescript/test/resolution/type-intersections.test.ts",
+        "typescript/test/resolution/type-mapped-keys.test.ts",
+        {
+          "test": "typescript/test/resolution/type-projections.test.ts",
+          "cases": [
+            "projected receiver calls and type references match the compiler after cache replay",
+            "projected owners require an exact key, declaration and non-overlapping field"
+          ]
+        },
+        "typescript/test/resolution/typed-indexed-invocations.test.ts",
+        "typescript/test/resolution/typed-subscript-operands.test.ts",
+        "typescript/test/resolution/typescript-augmented-index-property.test.ts",
+        "typescript/test/resolution/typescript-declared-index-domains.test.ts",
+        "typescript/test/resolution/typescript-native-index-shapes.test.ts"
+      ]
+    },
+    {
+      "feature": "Merged declaration spaces",
+      "reference": "merging",
+      "contract": "Keep type declarations distinct from value-producing members and respect enum and namespace ownership.",
+      "tests": [
+        "typescript/test/resolution/typescript-enum-members.test.ts",
+        "typescript/test/resolution/namespace-factories.test.ts",
+        "typescript/test/resolution/same-line-types.test.ts",
+        {
+          "test": "typescript/test/resolution/merged-namespace-types.test.ts",
+          "cases": [
+            "a value in the same namespace does not mask the merged type",
+            "a private type, a conflicting alias and a same-name type outside the namespace are not substitutes"
+          ]
+        },
+        "typescript/test/resolution/ambient-namespace-owners.test.ts",
+        "typescript/test/resolution/typescript-index-value-scopes.test.ts"
+      ]
+    },
+    {
+      "feature": "JavaScript type evidence",
+      "reference": "jsdoc",
+      "contract": "Use documented types for parameters, fields and returned receivers. Preserve conflicting or absent evidence.",
+      "tests": [
+        "javascript/test/resolution/javascript-type-inference.test.ts",
+        "javascript/test/resolution/inferred-field-receiver-matrix.test.ts",
+        "javascript/test/resolution/generic-field-receiver-matrix.test.ts",
+        "typescript/test/resolution/assigned-call-results.test.ts",
+        {
+          "test": "typescript/test/resolution/jsdoc-member-result.test.ts",
+          "cases": ["written types take precedence over the selected factory result in case.js"]
+        }
+      ]
+    },
+    {
+      "feature": "Built-in calls and completed proposals",
+      "reference": "finished",
+      "contract": "Keep calls in arguments to iterator helpers, Map, JSON and other built-ins. Resolve local shadows and reject unrelated project methods with the same name, including Temporal.Now.instant.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/runtime-receivers.test.ts",
+          "cases": [
+            "keeps calls in arguments to built-ins and honors a local shadow in dynamic.js",
+            "keeps calls in arguments to built-ins and honors a local shadow in dynamic.ts"
+          ]
+        }
+      ]
+    },
+    {
+      "feature": "Dynamic targets",
+      "reference": "expressions",
+      "contract": "Preserve independently known calls in arguments. Do not choose targets via eval, reflection, unknown computed keys or proxy handlers.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/runtime-receivers.test.ts",
+          "cases": [
+            "keeps arguments and key evaluation without guessing a dynamic callee in dynamic.js",
+            "keeps arguments and key evaluation without guessing a dynamic callee in dynamic.ts"
+          ]
+        },
+        "javascript/test/resolution/opaque-receiver-identity.test.ts",
+        "javascript/test/resolution/qualified-class-ownership.test.ts",
+        {
+          "test": "javascript/test/resolution/local-callable-aliases.test.ts",
+          "cases": [
+            "retains arguments and lexical shadowing when a computed value becomes a receiver in aliases.js"
+          ]
+        }
+      ]
+    },
+    {
+      "feature": "Incremental dispatch budgets",
+      "reference": "compiler",
+      "contract": "Check replayed calls, unchanged receivers, bounded propagation and the checked edge set.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/property-dispatch-budget-incremental.test.ts",
+          "cases": ["updates unchanged callers when a property key crosses the budget (js)"]
+        },
+        "typescript/test/resolution/property-dispatch-budget-incremental.test.ts",
+        "javascript/test/resolution/property-dispatch-edge-budget.test.ts",
+        "typescript/test/resolution/property-dispatch-edge-budget.test.ts",
+        "typescript/test/resolution/field-receiver-dispatch-counts.test.ts",
+        "typescript/test/resolution/typescript-property-rebind-cost.test.ts"
+      ]
+    },
+    {
+      "feature": "Downstream identity",
+      "reference": "compiler",
+      "contract": "Preserve owners and published endpoints for graph consumers, including worker and persisted lookups.",
+      "tests": [
+        {
+          "test": "typescript/test/resolution/dangling-owner-edges.test.ts",
+          "cases": ["leaves no dangling member edge and keeps every member reachable from its file"]
+        },
+        "typescript/test/resolution/worker-enclosing-scope.test.ts",
+        "typescript/test/resolution/pdg-chained-receiver-callees.test.ts",
+        "typescript/product/mcp-tools.ts"
+      ]
+    },
+    {
+      "feature": "Value references and declaration identity",
+      "reference": "compiler",
+      "contract": "Preserve the defining location of a value, field, function and nested type. Exclude unrelated declarations with the same name.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/javascript-const-references.test.ts",
+          "cases": ["emits ACCESSES from same-file readers of the const"]
+        },
+        "javascript/test/resolution/javascript-value-refs.test.ts",
+        "javascript/test/resolution/value-ref-locality.test.ts",
+        "typescript/test/resolution/const-function-twin.test.ts",
+        "typescript/test/resolution/nested-type-node-ids.test.ts",
+        "typescript/test/resolution/typescript-index-lexical-declarations.test.ts",
+        "typescript/test/resolution/typescript-value-refs.test.ts"
+      ]
+    },
+    {
+      "feature": "Receiver origins and overrides",
+      "reference": "class",
+      "contract": "Use evidence from parameters, fields and method results to select the declared receiver. An override with an unknown result stops inherited return inference.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/member-call-producer.test.ts",
+          "cases": [
+            "resolves a member-call producer to the METHOD that returned the shape",
+            "does not let a member-call reader reach the FREE function of the same shape"
+          ]
+        },
+        "javascript/test/resolution/parameter-producer.test.ts",
+        "javascript/test/resolution/receiver-origin-provider-review.test.ts",
+        "javascript/test/resolution/untyped-override-return-matrix.test.ts",
+        "typescript/test/resolution/global-receiver-dispatch.test.ts",
+        "typescript/test/resolution/hoisted-return-opt-in-boundaries.test.ts",
+        "typescript/test/resolution/inferred-field-receiver-matrix.test.ts",
+        "typescript/test/resolution/receiver-origin-library-boundary.test.ts",
+        "typescript/test/resolution/receiver-origin-provider-review.test.ts",
+        "typescript/test/resolution/receiver-walk-untyped-binder.test.ts",
+        "typescript/test/resolution/typescript-alias-fields.test.ts",
+        "typescript/test/resolution/typescript-inferred-field-receiver.test.ts",
+        "typescript/test/resolution/typescript-literal-method-returns.test.ts",
+        "typescript/test/resolution/untyped-override-return-matrix.test.ts"
+      ]
+    },
+    {
+      "feature": "Mixed projects and worker extraction",
+      "reference": "compiler",
+      "contract": "Compare declarations, bindings and graph relationships across JavaScript and TypeScript files and the bundled worker.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/cross-file-binding.test.ts",
+          "cases": ["limits assigned return types to their lexical owner and reaching write"]
+        },
+        "javascript/test/resolution/javascript-compiler-worker.test.ts",
+        "javascript/test/resolution/javascript.test.ts",
+        "typescript/test/resolution/javascript.test.ts",
+        "typescript/test/resolution/js-parsing-coverage.test.ts",
+        "typescript/test/resolution/typescript-js-call-scope.test.ts",
+        "typescript/test/resolution/typescript-js-cross-language.test.ts",
+        "typescript/test/resolution/typescript.test.ts"
+      ]
+    },
+    {
+      "feature": "Embedded scripts and request consumers",
+      "reference": "compiler",
+      "contract": "Preserve the caller, literal target and method where existing integrations extract JavaScript or TypeScript from a host or route.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/fetch-http-methods.test.ts",
+          "cases": [
+            "uses the GET default and explicit methods, preserving all candidates for unknown options"
+          ]
+        },
+        "typescript/test/resolution/fetch-consumer-attribution.test.ts",
+        "typescript/test/resolution/nest-fetch-mounts.test.ts",
+        "typescript/test/resolution/nuxt-scope.test.ts",
+        "typescript/test/resolution/route-literal-params.test.ts",
+        "typescript/test/resolution/vue-scope.test.ts",
+        "typescript/test/resolution/vue.test.ts"
+      ]
+    },
+    {
+      "feature": "Reference and audit controls",
+      "reference": "compiler",
+      "contract": "Check that missing receipts, wrong targets, changed ranges and incorrect parser modes produce a failing observation. These checks validate the audit itself.",
+      "tests": [
+        {
+          "test": "javascript/test/resolution/js-ts-matrix.test.ts",
+          "cases": [
+            "JSX call evidence retains full ranges, owner positions and the parsed source",
+            "every registered compiler project has a complete matrix contract",
+            "a passing file cannot prove a missing feature case in the same suite",
+            "malformed product receipts cannot satisfy a contract",
+            "the audit requires its negative controls by name"
+          ]
+        },
+        {
+          "test": "javascript/test/resolution/test262.test.ts",
+          "cases": [
+            "observes the Test262 goal, mode and parse phase without executing the test",
+            "malformed Test262 metadata cannot create a passing grammar example",
+            "the Test262 verdict requires every applicable comparison"
+          ]
+        },
+        {
+          "test": "typescript/controls.test.mjs",
+          "cases": [
+            "published calls retain the compiler target at each stored call range",
+            "a free alias and a namespace member need disjoint publication evidence"
+          ]
+        },
+        {
+          "test": "typescript/capture-controls.test.mjs",
+          "cases": ["CommonJS export writes agree between main-thread and worker parsing"]
+        }
+      ]
+    }
+  ],
+  "groups": [
+    {
+      "reference": "scope",
+      "contract": "Preserve ambient value and type bindings and distinguish declarations shadowed by a local value.",
+      "projects": {
+        "compiler-conformance/typescript-ambient-factory": ["CALLS", "USES"],
+        "compiler-conformance/typescript-ambient-shadow": ["USES", "IMPORTS"],
+        "compiler-conformance/typescript-private-type-imports": ["CALLS", "USES", "IMPORTS"],
+        "compiler-conformance/typescript-shadowed-receiver": ["CALLS", "USES", "IMPORTS"]
+      }
+    },
+    {
+      "reference": "class",
+      "contract": "Use the correct owner for an anonymous default class or local declaration, including same-line and nested declarations.",
+      "projects": {
+        "compiler-conformance/typescript-anonymous-default-class": [
+          "CALLS",
+          "IMPORTS",
+          "EXTENDS",
+          "METHOD_OVERRIDES"
+        ],
+        "compiler-conformance/typescript-local-classes": ["CALLS"],
+        "compiler-conformance/typescript-nested-call-sites": ["CALLS", "USES"],
+        "compiler-conformance/typescript-constructor-shadow": ["CALLS", "USES"],
+        "compiler-conformance/typescript-shadowed-namespace-constructor": ["CALLS", "IMPORTS"]
+      }
+    },
+    {
+      "reference": "generic",
+      "contract": "Associate type parameter references with the exact generic declaration and preserve literal bounds.",
+      "projects": {
+        "compiler-conformance/typescript-anonymous-generic-signatures": ["TYPE_PARAMETER_USES"],
+        "compiler-conformance/typescript-literal-type-parameters": [
+          "CALLS",
+          "TYPE_PARAMETER_USES",
+          "CLASS_TYPE_PARAMETERS"
+        ]
+      }
+    },
+    {
+      "reference": "call",
+      "contract": "Bind callback invocations to their formal parameter and its declared signature, including callback results and assignments.",
+      "projects": {
+        "compiler-conformance/typescript-callback-assignment": ["CALLS", "PARAMETER_CALLS"],
+        "compiler-conformance/typescript-callback-return-types": ["PARAMETER_CALLS"],
+        "compiler-conformance/typescript-conditional-callback-arguments": [
+          "CALLS",
+          "PARAMETER_CALLS"
+        ],
+        "compiler-conformance/typescript-constructor-callback": ["CALLS", "PARAMETER_CALLS"],
+        "compiler-conformance/typescript-overloaded-callback": ["CALLS", "PARAMETER_CALLS"]
+      }
+    },
+    {
+      "reference": "modulesTS",
+      "contract": "Follow default imports through wrappers without losing the exported function or its generic declaration.",
+      "projects": {
+        "compiler-conformance/typescript-default-import": [
+          "CALLS",
+          "IMPORTS",
+          "TYPE_PARAMETER_USES"
+        ],
+        "compiler-conformance/typescript-wrapped-default-export": [
+          "CALLS",
+          "IMPORTS",
+          "TYPE_PARAMETER_USES"
+        ]
+      }
+    },
+    {
+      "reference": "scope",
+      "contract": "Resolve value-producing factories with lexical ownership and preserve the order of deferred and immediate writes.",
+      "projects": {
+        "compiler-conformance/typescript-deferred-factory-write": ["CALLS", "IMPORTS"],
+        "compiler-conformance/typescript-factory-writes": ["CALLS", "IMPORTS", "VARIABLE_READS"]
+      }
+    },
+    {
+      "reference": "call",
+      "contract": "Use the selected signature, declaration scope and result owner when resolving overloads, including inherited overloads.",
+      "projects": {
+        "compiler-conformance/typescript-free-overload-order": ["CALLS"],
+        "compiler-conformance/typescript-inherited-overloads": [
+          "CALLS",
+          "USES",
+          "EXTENDS",
+          "METHOD_OVERRIDES"
+        ],
+        "compiler-conformance/typescript-overload-results": ["CALLS", "USES", "IMPORTS"],
+        "compiler-conformance/typescript-overload-return-bindings": ["CALLS", "USES", "IMPORTS"],
+        "compiler-conformance/typescript-overload-scopes": ["CALLS", "IMPORTS"],
+        "compiler-conformance/typescript-partial-overload-annotations": ["CALLS"],
+        "lang-resolution/ts-overload-disambiguation": ["CALLS"],
+        "lang-resolution/ts-overload-dispatch": [
+          "CALLS",
+          "IMPORTS",
+          "IMPLEMENTS",
+          "METHOD_IMPLEMENTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/ts-same-arity-cross-file": [
+          "CALLS",
+          "IMPORTS",
+          "IMPLEMENTS",
+          "METHOD_IMPLEMENTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-overloaded-receiver": [
+          "CALLS",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ]
+      }
+    },
+    {
+      "reference": "class",
+      "contract": "Preserve interface declarations and distinguish call-site signatures from method implementations.",
+      "projects": {
+        "compiler-conformance/typescript-generic-interface-dispatch": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "IMPLEMENTS",
+          "METHOD_IMPLEMENTS",
+          "TYPE_PARAMETER_USES"
+        ],
+        "compiler-conformance/typescript-interface-contracts": [
+          "CALLS",
+          "USES",
+          "EXTENDS",
+          "IMPLEMENTS",
+          "METHOD_OVERRIDES",
+          "METHOD_IMPLEMENTS",
+          "TYPE_PARAMETER_USES"
+        ],
+        "lang-resolution/ts-chain-interface-dispatch": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "EXTENDS",
+          "IMPLEMENTS",
+          "METHOD_OVERRIDES",
+          "METHOD_IMPLEMENTS"
+        ],
+        "lang-resolution/typescript-ambiguous": [
+          "CALLS",
+          "IMPORTS",
+          "EXTENDS",
+          "IMPLEMENTS",
+          "METHOD_IMPLEMENTS"
+        ],
+        "lang-resolution/typescript-interface-dispatch": [
+          "CALLS",
+          "IMPORTS",
+          "IMPLEMENTS",
+          "METHOD_IMPLEMENTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ]
+      }
+    },
+    {
+      "reference": "scope",
+      "contract": "Preserve receiver evidence from global bindings while following project and file ownership.",
+      "projects": {
+        "compiler-conformance/typescript-global-receivers": ["CALLS", "FUNCTION_VALUES"],
+        "compiler-conformance/typescript-imported-project-globals": ["CALLS", "USES", "IMPORTS"],
+        "compiler-conformance/typescript-standalone-project": ["CALLS", "USES"]
+      }
+    },
+    {
+      "reference": "merging",
+      "contract": "Distinguish namespace paths and constructor values from similarly named local declarations.",
+      "projects": {
+        "compiler-conformance/typescript-namespace-constructors": ["CALLS"],
+        "compiler-conformance/typescript-object-namespace": ["CALLS", "IMPORTS"],
+        "compiler-conformance/typescript-qualified-type-references": [
+          "USES",
+          "IMPORTS",
+          "TYPE_PARAMETER_USES"
+        ],
+        "lang-resolution/typescript-namespace-const": ["IMPORTS", "VARIABLE_READS"]
+      }
+    },
+    {
+      "reference": "class",
+      "contract": "Resolve private method results and construction at the declaring class while preserving runtime construction guards.",
+      "projects": {
+        "compiler-conformance/typescript-private-method-return": ["CALLS", "USES"],
+        "compiler-conformance/typescript-runtime-construction-guards": [
+          "CALLS",
+          "REJECTED_CALLS",
+          "USES",
+          "EXTENDS",
+          "METHOD_OVERRIDES"
+        ]
+      }
+    },
+    {
+      "reference": "object",
+      "contract": "Report property reads and writes at the correct range, including same-named lexical decoys.",
+      "projects": {
+        "compiler-conformance/typescript-property-access": ["USES", "IMPORTS", "PROPERTY_READS"],
+        "lang-resolution/ts-write-access": ["CALLS", "USES", "IMPORTS", "PROPERTY_WRITES"]
+      }
+    },
+    {
+      "reference": "class",
+      "contract": "Resolve qualified or inherited base classes and preserve overrides, static dispatch and implementation identities.",
+      "projects": {
+        "compiler-conformance/typescript-qualified-heritage": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "EXTENDS",
+          "METHOD_OVERRIDES"
+        ],
+        "lang-resolution/ts-grandparent-resolution": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "EXTENDS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/ts-virtual-dispatch": [
+          "CALLS",
+          "USES",
+          "EXTENDS",
+          "METHOD_OVERRIDES",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-ambient-base-class": [
+          "CALLS",
+          "IMPORTS",
+          "EXTENDS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-child-extends-parent": [
+          "CALLS",
+          "IMPORTS",
+          "EXTENDS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-parent-resolution": [
+          "IMPORTS",
+          "EXTENDS",
+          "IMPLEMENTS",
+          "METHOD_IMPLEMENTS"
+        ],
+        "lang-resolution/typescript-qualified-base": [
+          "IMPORTS",
+          "EXTENDS",
+          "IMPLEMENTS",
+          "METHOD_IMPLEMENTS",
+          "TYPE_PARAMETER_USES",
+          "CLASS_TYPE_PARAMETERS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-super-resolution": [
+          "CALLS",
+          "IMPORTS",
+          "EXTENDS",
+          "METHOD_OVERRIDES",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ]
+      }
+    },
+    {
+      "reference": "detection",
+      "contract": "Distinguish script globals from module-local bindings under package, JSX and explicit module detection settings.",
+      "projects": {
+        "compiler-conformance/typescript-script-auto-package": ["CALLS"],
+        "compiler-conformance/typescript-script-auto-preserve": ["CALLS", "USES"],
+        "compiler-conformance/typescript-script-force": ["CALLS"],
+        "compiler-conformance/typescript-script-pattern-bindings": ["VARIABLE_READS"]
+      }
+    },
+    {
+      "reference": "scope",
+      "contract": "Resolve variable reads at their lexical declarations, independently of names in sibling scopes.",
+      "projects": {
+        "compiler-conformance/typescript-variable-reads": ["IMPORTS", "VARIABLE_READS"]
+      }
+    },
+    {
+      "reference": "modulesTS",
+      "contract": "Preserve source declarations across import order, cycles, re-exports, type aliases and cross-file return types.",
+      "projects": {
+        "cross-file-binding/ts-circular": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "cross-file-binding/ts-consumer-before-provider": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "cross-file-binding/ts-deep-alias-chain": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "cross-file-binding/ts-reexport": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "cross-file-binding/ts-return-type": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "cross-file-binding/ts-simple": ["CALLS", "USES", "IMPORTS", "DECLARATIONS", "HAS_METHOD"]
+      }
+    },
+    {
+      "reference": "object",
+      "contract": "Preserve declared owners through assignments and method, field or mixed call chains across files.",
+      "projects": {
+        "lang-resolution/ts-assignment-chain": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/ts-call-result-binding": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/ts-deep-field-chain": ["CALLS", "USES", "IMPORTS"],
+        "lang-resolution/ts-field-type-disambig": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/ts-method-chain-binding": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/ts-mixed-chain": ["CALLS", "USES", "IMPORTS"],
+        "lang-resolution/ts-multi-hop-chain": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/ts-param-property-fields": ["CALLS", "USES", "IMPORTS"],
+        "lang-resolution/ts-return-type-inference": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-chain-call": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-factory-singleton": ["CALLS", "USES", "IMPORTS"],
+        "lang-resolution/typescript-receiver-resolution": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-scoped-receiver": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-static-chain": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-typed-param-chain": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ]
+      }
+    },
+    {
+      "reference": "statements",
+      "contract": "Bind destructured values and loop variables to their element or property owner, including readonly fields.",
+      "projects": {
+        "lang-resolution/ts-class-field-foreach": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/ts-fixpoint-for-loop": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/ts-object-destructuring": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/ts-readonly-foreach": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-destructured-for-of": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-for-of-call-expr": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-member-access-for-loop": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ]
+      }
+    },
+    {
+      "reference": "functions",
+      "contract": "Distinguish a lexical receiver from an ordinary function receiver and preserve enclosing method ownership.",
+      "projects": {
+        "lang-resolution/ts-dynamic-this-no-seed": ["CALLS"],
+        "lang-resolution/typescript-self-this-resolution": ["CALLS", "DECLARATIONS", "HAS_METHOD"]
+      }
+    },
+    {
+      "reference": "narrow",
+      "contract": "Select declarations for nullable and instanceof-narrowed values only when a branch establishes the receiver.",
+      "projects": {
+        "lang-resolution/ts-null-check-narrowing": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/ts-nullable-receiver": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-instanceof-narrowing": [
+          "CALLS",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ]
+      }
+    },
+    {
+      "reference": "call",
+      "contract": "Select calls with optional or variadic parameters at the supplying declaration.",
+      "projects": {
+        "lang-resolution/ts-optional-params": ["CALLS", "DECLARATIONS"],
+        "lang-resolution/typescript-variadic-resolution": ["CALLS", "IMPORTS", "DECLARATIONS"]
+      }
+    },
+    {
+      "reference": "object",
+      "contract": "Follow type alias fields and methods at their declaring shape.",
+      "projects": {
+        "lang-resolution/typescript-alias-fields": ["USES", "PROPERTY_READS"],
+        "lang-resolution/typescript-alias-methods": ["CALLS", "USES"]
+      }
+    },
+    {
+      "reference": "modulesTS",
+      "contract": "Resolve named and aliased imports, side effects and re-export chains to their source files and declarations.",
+      "projects": {
+        "lang-resolution/typescript-alias-imports": [
+          "CALLS",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-named-imports": ["CALLS", "IMPORTS", "DECLARATIONS"],
+        "lang-resolution/typescript-reexport-chain": [
+          "CALLS",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-side-effect-imports": ["CALLS", "IMPORTS", "DECLARATIONS"]
+      }
+    },
+    {
+      "reference": "call",
+      "contract": "Compare the selected signature and the possible callable declarations of nullish, logical and conditional expressions.",
+      "projects": {
+        "lang-resolution/typescript-callable-alternatives": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "REJECTED_CALLS"
+        ]
+      }
+    },
+    {
+      "reference": "call",
+      "contract": "Preserve cross-file call sites and distinguish a local shadow from an imported callable.",
+      "projects": {
+        "lang-resolution/typescript-calls": ["CALLS", "IMPORTS"],
+        "lang-resolution/typescript-local-shadow": ["CALLS", "IMPORTS", "DECLARATIONS"],
+        "lang-resolution/typescript-mcp-tools": ["CALLS", "IMPORTS"],
+        "lang-resolution/typescript-member-calls": [
+          "CALLS",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ]
+      }
+    },
+    {
+      "reference": "class",
+      "contract": "Select the constructed receiver through type assertions, inline construction and singleton exports.",
+      "projects": {
+        "lang-resolution/typescript-cast-constructor-inference": ["CALLS", "IMPORTS"],
+        "lang-resolution/typescript-class-instance-singleton": ["CALLS", "IMPORTS"],
+        "lang-resolution/typescript-constructor-type-inference": [
+          "CALLS",
+          "IMPORTS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-double-cast-inference": ["CALLS", "IMPORTS"],
+        "lang-resolution/typescript-inline-constructor-receiver": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "CLASS_TYPE_PARAMETERS"
+        ]
+      }
+    },
+    {
+      "reference": "generic",
+      "contract": "Preserve generic class, type parameter and heritage ownership through inheritance, aliases and instantiation.",
+      "projects": {
+        "lang-resolution/typescript-generic-base": [
+          "IMPORTS",
+          "EXTENDS",
+          "IMPLEMENTS",
+          "METHOD_IMPLEMENTS",
+          "TYPE_PARAMETER_USES",
+          "CLASS_TYPE_PARAMETERS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-generic-calls": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "EXTENDS",
+          "TYPE_PARAMETER_USES",
+          "VARIABLE_READS"
+        ],
+        "lang-resolution/typescript-generic-parent-resolution": [
+          "CALLS",
+          "IMPORTS",
+          "EXTENDS",
+          "METHOD_OVERRIDES",
+          "CLASS_TYPE_PARAMETERS",
+          "DECLARATIONS",
+          "HAS_METHOD"
+        ],
+        "lang-resolution/typescript-type-parameters": [
+          "USES",
+          "IMPORTS",
+          "FUNCTION_VALUES",
+          "TYPE_PARAMETER_USES"
+        ]
+      }
+    },
+    {
+      "reference": "call",
+      "contract": "Compare anonymous callbacks and wrapper-bound functions with their enclosing published callers and formal parameters.",
+      "projects": {
+        "lang-resolution/typescript-hoc-wrapped": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "CALLABLE_PROPERTIES",
+          "FUNCTION_VALUES",
+          "TYPE_PARAMETER_USES",
+          "PARAMETER_CALLS"
+        ],
+        "lang-resolution/typescript-hof-callbacks": [
+          "CALLS",
+          "USES",
+          "IMPORTS",
+          "TYPE_PARAMETER_USES",
+          "PARAMETER_CALLS"
+        ]
+      }
+    },
+    {
+      "reference": "class",
+      "contract": "Preserve published method metadata and exact override identities.",
+      "projects": {
+        "lang-resolution/typescript-method-enrichment": [
+          "CALLS",
+          "IMPORTS",
+          "EXTENDS",
+          "METHOD_OVERRIDES",
+          "DECLARATIONS",
+          "HAS_METHOD",
+          "METHOD_FACTS"
+        ]
+      }
+    }
+  ],
+  "projects": {
+    "compiler-conformance/typescript-accessor-receivers": {
+      "reference": "class",
+      "checks": ["CALLS", "USES", "IMPORTS", "EXTENDS"],
+      "contract": "Match instance and static getter and field chains by declaration, including inherited receivers, private calls and imported namesakes."
+    },
+    "compiler-conformance/typescript-tuple-guards": {
+      "reference": "narrow",
+      "checks": ["CALLS", "USES", "IMPORTS"],
+      "contract": "Narrow a tuple payload only when a discriminant identifies a unique arm and no intervening write or shadow invalidates the pair."
+    },
+    "compiler-conformance/typescript-namespace-factories": {
+      "reference": "merging",
+      "checks": ["CALLS", "USES", "IMPORTS"],
+      "contract": "Follow exported constructors and typed factories across reopened namespaces, imported aliases and namespace handles. Disambiguate body-local names and repeated private members."
+    },
+    "compiler-conformance/typescript-thenable-receivers": {
+      "reference": "object",
+      "checks": ["CALLS", "USES", "IMPORTS", "TYPE_PARAMETER_USES"],
+      "contract": "The fulfillment type of an instance then method comes from its callback. Look up a generic argument in the caller and a fixed type in the method's module. A static then preserves its instance."
+    },
+    "compiler-conformance/javascript-iterator-operations": {
+      "reference": "statements",
+      "checks": ["CALLS"],
+      "contract": "Track resource declarations, loop shadowing and JSDoc iterator values, keeping key and element ownership distinct."
+    },
+    "compiler-conformance/typescript-iterator-operations": {
+      "reference": "statements",
+      "checks": ["CALLS", "USES", "IMPORTS"],
+      "contract": "Select the binding for each iteration form, respecting map slots, custom iterators, promise elements and loop-local writes."
+    },
+    "compiler-conformance/typescript-mapped-keys": {
+      "reference": "projection",
+      "checks": ["CALLS", "USES", "IMPORTS", "TYPE_PARAMETER_USES"],
+      "contract": "Trace a mapped property or zero-argument getter back to one source key before dispatch. Decline ambiguous capitalization and shadowed intrinsics."
+    },
+    "compiler-conformance/typescript-intersections": {
+      "reference": "object",
+      "checks": ["CALLS", "USES", "IMPORTS", "EXTENDS"],
+      "contract": "A member shared across intersection arms requires a unique declaration. Resolve imported aliases and inherited members in their defining module."
+    },
+    "compiler-conformance/javascript-promise-receivers": {
+      "reference": "jsdoc",
+      "checks": ["CALLS"],
+      "contract": "Track imported JSDoc results through await, retaining the selected method and the producing module even when the consumer defines its own Service."
+    },
+    "compiler-conformance/typescript-promise-receivers": {
+      "reference": "call",
+      "checks": ["CALLS", "USES", "IMPORTS", "CLASS_TYPE_PARAMETERS"],
+      "contract": "Resolve awaited calls, assigned results and pending values in the producer’s module. A local class named Promise without a then method retains its own methods."
+    },
+    "compiler-conformance/typescript-returned-callables": {
+      "reference": "call",
+      "checks": ["CALLS", "IMPORTS", "TYPE_PARAMETER_USES"],
+      "contract": "An immediately invoked returned function has its own call span and declaration. Preserve both it and the inner factory, including through an import."
+    },
+    "compiler-conformance/typescript-explicit-this": {
+      "reference": "call",
+      "checks": ["CALLS", "USES"],
+      "contract": "Resolve the written this parameter before the enclosing class on static or instance members. Nested arrows inherit it and nested ordinary functions can replace it."
+    },
+    "compiler-conformance/javascript-explicit-this": {
+      "reference": "jsdoc",
+      "checks": ["CALLS"],
+      "contract": "Use a JSDoc receiver on a function, an object method and its lexical arrow. A nested ordinary function has its own receiver."
+    },
+    "compiler-conformance/typescript-callback-signatures": {
+      "reference": "call",
+      "checks": ["PARAMETER_CALLS"],
+      "contract": "Bind each callback invocation to its parameter on the correct arrow, function or generator. Defaults and a type-only this parameter must preserve the runtime position."
+    },
+    "compiler-conformance/javascript-prototypes": {
+      "reference": "functions",
+      "checks": ["CALLS"],
+      "contract": "Follow the prototype of an imported constructor through direct and literal properties. Keep an ordinary field with the same name on its declared object."
+    },
+    "compiler-conformance/typescript-prototypes": {
+      "reference": "class",
+      "checks": ["CALLS", "USES", "IMPORTS", "EXTENDS"],
+      "contract": "A constructor prototype exposes the instance method through a local or namespace alias and inheritance. A shadowing object can own a different prototype property."
+    },
+    "compiler-conformance/javascript-static-callable-fields": {
+      "reference": "jsdoc",
+      "checks": ["CALLS"],
+      "contract": "Separate static and instance arrow fields. Honor a written JSDoc receiver on an ordinary function field."
+    },
+    "compiler-conformance/typescript-static-callable-fields": {
+      "reference": "class",
+      "checks": ["CALLS", "USES", "EXTENDS"],
+      "contract": "Evaluate a computed field key in the outer scope and a static initializer with the class receiver. Preserve explicit function receivers."
+    },
+    "compiler-conformance/javascript-super-results": {
+      "reference": "jsdoc",
+      "checks": ["CALLS"],
+      "contract": "Dispatch super on the enclosing method's receiver side. Preserve JSDoc and single-constructor result evidence through assignment and chaining, including an explicit annotation on the local."
+    },
+    "compiler-conformance/typescript-super-results": {
+      "reference": "class",
+      "checks": ["CALLS", "IMPORTS", "EXTENDS", "USES"],
+      "contract": "Return to the selected method's file for an imported super result. Distinguish static and instance methods, and reject a same-named result class at the call site."
+    },
+    "compiler-conformance/typescript-type-projections": {
+      "reference": "projection",
+      "checks": ["CALLS", "USES", "IMPORTS", "TYPE_PARAMETER_USES", "CLASS_TYPE_PARAMETERS"],
+      "contract": "Preserve type identities through indexed access, intersections, Pick, mapped and conditional aliases. Respect local Pick and infer bindings."
+    },
+    "compiler-conformance/javascript-jsx-namespaced-attributes": {
+      "reference": "jsx",
+      "checks": ["CALLS"],
+      "contract": "Resolve the component and its imported namespaced attribute value. Keep JSX text and character references separate from calls."
+    },
+    "compiler-conformance/javascript-keyword-exports": {
+      "reference": "modules",
+      "checks": ["CALLS"],
+      "contract": "Resolve keywords used as exported names, including namespace exports. Reject access through unpublished local names."
+    },
+    "compiler-conformance/javascript-language-forms": {
+      "reference": "lexical",
+      "checks": ["CALLS"],
+      "contract": "Preserve Unicode, closure, JSX and generator call identities in JS, JSX, ESM and CommonJS. Keep the fallback call after await, optional chaining and nullish coalescing."
+    },
+    "compiler-conformance/javascript-tagged-template": {
+      "reference": "tag",
+      "checks": ["CALLS"],
+      "contract": "Resolve the tag and each substitution independently. Preserve grouped, inherited, computed and escaped method identities."
+    },
+    "compiler-conformance/typescript-tagged-template": {
+      "reference": "tag",
+      "checks": ["CALLS", "USES", "EXTENDS", "METHOD_OVERRIDES"],
+      "contract": "Resolve tags as calls whose first argument is the template object. Select overloads and inherited members at their declarations."
+    },
+    "compiler-conformance/typescript-iteration": {
+      "reference": "statements",
+      "checks": ["CALLS", "VARIABLE_READS"],
+      "contract": "Follow Unicode and generator calls through yield, yield*, for-await, async and top-level await. Preserve the nullish fallback."
+    },
+    "compiler-conformance/typescript-decorators": {
+      "reference": "decorators",
+      "checks": ["CALLS", "USES", "TYPE_PARAMETER_USES"],
+      "contract": "Preserve generic decorator annotations and distinguish public and private parameter property receivers inside a decorated class."
+    },
+    "compiler-conformance/typescript-resource-management": {
+      "reference": "using",
+      "checks": ["CALLS"],
+      "contract": "Retain the constructed owner of a using declaration and its explicit method call. Do not invent an explicit call site for implicit disposal."
+    },
+    "compiler-conformance/typescript-module-declarations": {
+      "reference": "modulesTS",
+      "checks": ["CALLS", "IMPORTS"],
+      "contract": "Resolve mixed ESM and CommonJS declaration extensions, including d.mts and d.cts, in host resolution order."
+    },
+    "compiler-conformance/typescript-mixed-sources": {
+      "reference": "modulesTS",
+      "checks": ["CALLS", "IMPORTS", "USES", "TYPE_PARAMETER_USES", "VARIABLE_READS"],
+      "contract": "Resolve cross-language factories and overloaded imports through aliases, literals, templates, spread tuples and narrowed parameters. Respect shadows and writes. Observe each call in its owning pass and preserve separate calls to the same target."
+    },
+    "compiler-conformance/typescript-constructor-identity": {
+      "reference": "class",
+      "checks": [
+        "CALLS",
+        "IMPORTS",
+        "USES",
+        "EXTENDS",
+        "TYPE_PARAMETER_USES",
+        "CLASS_TYPE_PARAMETERS"
+      ],
+      "contract": "Resolve the value in a construction at its lexical declaration, preserving aliases, access and class side when a type parameter has the same name. Respect declared factory results and inferred constructors with the same name as a consumer's class."
+    },
+    "compiler-conformance/typescript-annotated-call-results": {
+      "reference": "call",
+      "checks": ["CALLS", "IMPORTS", "USES", "TYPE_PARAMETER_USES"],
+      "contract": "Use the selected signature for direct and saved calls, tuple spreads, nullable returns and inherited methods returning this. Join reachable writes before dispatch. A parameter alias cannot supply a missing callback annotation."
+    },
+    "compiler-conformance/typescript-member-invocations": {
+      "reference": "call",
+      "checks": ["CALLS", "PARAMETER_CALLS"],
+      "contract": "Distinguish the invocation of a parameter from a call through one of its properties. Preserve the separately evaluated argument in both forms."
+    },
+    "compiler-conformance/typescript-map-lookup": {
+      "reference": "generic",
+      "checks": ["CALLS", "USES", "IMPORTS", "TYPE_PARAMETER_USES"],
+      "contract": "Resolve map lookups at the declaration of the value type, including saved results, fields and aliases with reordered parameters. Keep caller-local and imported values distinct."
+    },
+    "compiler-conformance/typescript-inherited-selection": {
+      "reference": "class",
+      "checks": [
+        "CALLS",
+        "USES",
+        "IMPORTS",
+        "EXTENDS",
+        "IMPLEMENTS",
+        "METHOD_OVERRIDES",
+        "METHOD_IMPLEMENTS"
+      ],
+      "contract": "Select the nearest inherited static and instance declarations independently, including when the leaf has no methods. Implemented contracts must not compete with inherited class methods."
+    },
+    "compiler-conformance/typescript-indexed-owners": {
+      "reference": "object",
+      "checks": ["CALLS", "USES", "IMPORTS"],
+      "contract": "Read numeric index signatures and array aliases at their declarations. Keep qualified, saved and destructured elements distinct from a caller's same-named class and unrelated generic arguments."
+    },
+    "compiler-conformance/typescript-tuple-bindings": {
+      "reference": "object",
+      "checks": ["CALLS", "USES", "IMPORTS"],
+      "contract": "Recover exact tuple element owners through nested bindings, elisions, iteration, rest, spread and explicit index access."
+    },
+    "compiler-conformance/typescript-local-callable-aliases": {
+      "reference": "call",
+      "checks": ["CALLS", "USES", "IMPORTS"],
+      "contract": "Use the binding at each literal, copied method and bind expression in TypeScript and checked JavaScript. Reject unrelated receivers with the same name."
+    },
+    "compiler-conformance/typescript-guarded-receivers": {
+      "reference": "narrow",
+      "checks": ["CALLS", "USES", "IMPORTS"],
+      "contract": "Narrow unions through branches, predicates and assignments. Retain compatible alternatives and the declaration selected when a value is copied. Reject invalid constructions and stale bindings."
+    },
+    "compiler-conformance/javascript-callable-fields": {
+      "reference": "functions",
+      "checks": ["CALLS"],
+      "contract": "Own arrows, private fields and generators by their callable fields. Distinguish same-named fields and literal keys."
+    },
+    "compiler-conformance/javascript-dispatch": {
+      "reference": "functions",
+      "checks": ["CALLS"],
+      "contract": "Follow inherited methods across files and preserve the overriding declaration."
+    },
+    "compiler-conformance/javascript-fluent-results": {
+      "reference": "jsdoc",
+      "checks": ["CALLS"],
+      "contract": "Keep an inherited return of this on its receiver unless JSDoc names a fixed class. Distinguish a constructor alias from an instance. For factories, preserve the exact constructor or explicit JSDoc contract across a repeated declaration."
+    },
+    "compiler-conformance/javascript-override-results": {
+      "reference": "expressions",
+      "checks": ["CALLS"],
+      "contract": "Select the declared method result on each receiver chain. Reject the missing member."
+    },
+    "compiler-conformance/javascript-jsdoc": {
+      "reference": "jsdoc",
+      "checks": ["CALLS"],
+      "contract": "Resolve a shared inherited method and Symbol.iterator. Reject a missing union member and an unsupported JSDoc base."
+    },
+    "compiler-conformance/typescript-literal-method-names": {
+      "reference": "lexical",
+      "checks": ["CALLS", "METHOD_OVERRIDES"],
+      "contract": "Unify equivalent numeric literals and Unicode escapes in computed method keys."
+    },
+    "compiler-conformance/typescript-script-legacy": {
+      "reference": "scope",
+      "checks": ["CALLS"],
+      "contract": "Keep hoisted var bindings, function scopes, static blocks and module boundaries distinct."
+    },
+    "compiler-conformance/typescript-local-binding-identities": {
+      "reference": "scope",
+      "checks": ["CALLS", "VARIABLE_READS"],
+      "contract": "Preserve enclosing functions for shadowed names and local arrows."
+    },
+    "compiler-conformance/typescript-block-shadowing": {
+      "reference": "scope",
+      "checks": ["PROPERTY_READS", "VARIABLE_READS"],
+      "contract": "Keep reads of lexically shadowed variables separate from property access."
+    },
+    "compiler-conformance/typescript-switch-scope": {
+      "reference": "statements",
+      "checks": ["CALLS"],
+      "contract": "Select the local declaration at each use across switch clauses."
+    },
+    "compiler-conformance/typescript-parameter-shadowing": {
+      "reference": "functions",
+      "checks": ["CALLS", "USES"],
+      "contract": "Keep parameter defaults and body scopes separate."
+    },
+    "compiler-conformance/typescript-async-generators": {
+      "reference": "functions",
+      "checks": ["CALLS", "DECLARATIONS"],
+      "contract": "Associate a yielded call with its async generator."
+    },
+    "compiler-conformance/typescript-callable-fields": {
+      "reference": "class",
+      "checks": ["CALLS", "USES"],
+      "contract": "Preserve private, computed, asserted and satisfies-checked field bodies and signatures."
+    },
+    "compiler-conformance/typescript-static-instance-methods": {
+      "reference": "class",
+      "checks": ["CALLS", "EXTENDS", "METHOD_OVERRIDES"],
+      "contract": "Disambiguate class and instance methods of equal name and arity."
+    },
+    "compiler-conformance/typescript-bindings": {
+      "reference": "class",
+      "checks": ["EXTENDS", "IMPLEMENTS", "METHOD_IMPLEMENTS", "METHOD_OVERRIDES", "CALLS"],
+      "contract": "Resolve aliased class heritage, interface implementation, super and the unrelated namesake."
+    },
+    "compiler-conformance/typescript-map-tuple-positions": {
+      "reference": "object",
+      "checks": ["CALLS", "REJECTED_CALLS", "USES"],
+      "contract": "Preserve iterable positions in elisions, defaults, nested patterns and for-await-of. Check rejected positions."
+    },
+    "compiler-conformance/typescript-instanceof-boundaries": {
+      "reference": "narrow",
+      "checks": ["CALLS", "USES"],
+      "contract": "Limit instanceof evidence to the right binding, branch and assignment."
+    },
+    "compiler-conformance/typescript-union-instance-members": {
+      "reference": "narrow",
+      "checks": ["CALLS", "REJECTED_CALLS", "USES"],
+      "contract": "Compare common union signatures and distinguish instance methods from static alternatives. Verify rejected calls at their exact ranges."
+    },
+    "compiler-conformance/typescript-type-value-namespaces": {
+      "reference": "modulesTS",
+      "checks": ["CALLS", "REJECTED_CALLS", "EXTENDS"],
+      "contract": "Separate type and value names including illegal calls through type-only imports."
+    },
+    "compiler-conformance/typescript-merged-interface-overloads": {
+      "reference": "merging",
+      "checks": ["CALLS", "METHOD_IMPLEMENTS"],
+      "contract": "Choose overloads across merged interfaces and preserve implementations."
+    },
+    "compiler-conformance/typescript-merged-script-namespace": {
+      "reference": "merging",
+      "checks": ["CALLS"],
+      "contract": "Join namespace declarations across script files."
+    },
+    "compiler-conformance/typescript-specialized-overloads": {
+      "reference": "call",
+      "checks": ["CALLS", "USES"],
+      "contract": "Select literal, enum, structural object, array and callback overload signatures."
+    },
+    "compiler-conformance/typescript-overload-nullability": {
+      "reference": "options",
+      "checks": ["CALLS", "USES"],
+      "contract": "Respect inherited strictNullChecks and exactOptionalPropertyTypes. Check optional arguments, equality, typeof, optional access and copied values against the visible declaration at each call."
+    },
+    "compiler-conformance/typescript-parameter-calls": {
+      "reference": "call",
+      "checks": ["PARAMETER_CALLS"],
+      "contract": "Bind calls to the annotated formal parameter at its own declaration."
+    },
+    "compiler-conformance/typescript-qualified-constructors": {
+      "reference": "modules",
+      "checks": ["CALLS", "IMPORTS"],
+      "contract": "Resolve a qualified constructor and its instance through the same namespace export, including aliases and nested re-exports. A shadowing value prevents use of the import."
+    },
+    "compiler-conformance/typescript-generic-constraints": {
+      "reference": "generic",
+      "checks": ["USES", "TYPE_PARAMETER_USES"],
+      "contract": "Bind type aliases, generic constraints and parameter references to their declaring scope."
+    },
+    "compiler-conformance/typescript-generic-results": {
+      "reference": "generic",
+      "checks": [
+        "CALLS",
+        "USES",
+        "IMPORTS",
+        "EXTENDS",
+        "METHOD_OVERRIDES",
+        "TYPE_PARAMETER_USES",
+        "PARAMETER_CALLS"
+      ],
+      "contract": "Bind generic results to the selected class through imports, aliases, type parameter bounds and inline properties. Preserve callback parameter scopes and invalidate stale guards after writes. An unknown argument supplies no concrete receiver."
+    },
+    "compiler-conformance/typescript-inherited-generic-method": {
+      "reference": "generic",
+      "checks": ["CLASS_TYPE_PARAMETERS", "TYPE_PARAMETER_USES", "METHOD_OVERRIDES"],
+      "contract": "Preserve inherited method and class type parameter owners."
+    },
+    "compiler-conformance/typescript-composite-heritage": {
+      "reference": "object",
+      "checks": ["EXTENDS", "IMPLEMENTS", "USES"],
+      "contract": "Bind composite heritage and interface implementation to the original declarations."
+    },
+    "compiler-conformance/typescript-ambient-module-exports": {
+      "reference": "modulesTS",
+      "checks": ["CALLS", "IMPORTS"],
+      "contract": "Resolve an ambient declaration and preserve missing export diagnostics."
+    },
+    "compiler-conformance/typescript-type-value-identity": {
+      "reference": "merging",
+      "checks": ["CALLS", "IMPORTS", "USES"],
+      "contract": "Keep a type distinct from the class value with the same name. Resolve direct, grouped and chained constructions, static members, imported type aliases and parameters typed with typeof."
+    },
+    "compiler-conformance/typescript-instantiation-aliases": {
+      "reference": "instantiation",
+      "checks": ["CALLS", "IMPORTS", "TYPE_PARAMETER_USES", "CLASS_TYPE_PARAMETERS"],
+      "contract": "Retain the original function, constructor and method through a specialized expression and a copied alias, even with a same-name local class."
+    },
+    "compiler-conformance/typescript-qualified-aliases": {
+      "reference": "alias",
+      "checks": ["CALLS", "IMPORTS", "USES"],
+      "contract": "Bind require and namespace aliases to the selected export, including re-exported classes and interfaces. Keep a same-name unexported function and a shadowing nested object local."
+    },
+    "compiler-conformance/typescript-mapped-modifiers": {
+      "reference": "mapped",
+      "checks": ["CALLS", "USES", "TYPE_PARAMETER_USES"],
+      "contract": "Follow a present field through optional and required mapped modifiers. Select the method on the field type belonging to the accessed key."
+    },
+    "compiler-conformance/typescript-assertion-control-flow": {
+      "reference": "narrow",
+      "checks": ["CALLS", "USES"],
+      "contract": "Narrow at assertion calls with predicates and conditions. Preserve call identities across labels, loop exits, catch and finally."
+    },
+    "compiler-conformance/typescript-jsx-qualified-names": {
+      "reference": "jsx",
+      "checks": ["CALLS", "IMPORTS"],
+      "contract": "Resolve the imported attribute expression inside a namespaced intrinsic element and preserve the import attributes and the embedded JSX text."
+    },
+    "compiler-conformance/typescript-deferred-namespace": {
+      "reference": "deferred",
+      "checks": ["CALLS", "IMPORTS"],
+      "contract": "Bind a deferred namespace to the requested module and its selected member. Preserve exact source spans and ignore the same-named decoy."
+    },
+    "compiler-conformance/typescript-local-type-identities": {
+      "reference": "merging",
+      "checks": ["USES"],
+      "contract": "Separate same-line type aliases, interfaces and enums by lexical owner and declaration column."
+    },
+    "compiler-conformance/typescript-ambient-namespace-merging": {
+      "reference": "merging",
+      "checks": ["IMPORTS", "USES"],
+      "contract": "Merge implicit declarations in ambient, nested and global namespaces. Bind each exported alias to its block-local type when a declaration has an export list."
+    },
+    "compiler-conformance/typescript-namespace-type-merging": {
+      "reference": "merging",
+      "checks": ["IMPORTS", "USES"],
+      "contract": "Keep the canonical exported interface and enum across reopened namespaces, aliases and module handles. Exclude same-name local decoys."
+    },
+    "compiler-conformance/typescript-import-attribute-bindings": {
+      "reference": "modulesTS",
+      "checks": ["CALLS", "USES", "IMPORTS"],
+      "contract": "Resolve a type-only resolution-mode import and a value import with empty attributes to their distinct owners despite same-named classes, methods and functions."
+    },
+    "compiler-conformance/typescript-module-ownership": {
+      "reference": "modules",
+      "checks": ["CALLS", "IMPORTS", "REJECTED_CALLS"],
+      "contract": "Follow explicit, wildcard and cyclic re-exports. Reject competing owners, unbound and type-only values."
+    },
+    "compiler-conformance/typescript-named-over-star": {
+      "reference": "modulesTS",
+      "checks": ["CALLS", "IMPORTS"],
+      "contract": "Prefer explicit exports in a workspace barrel over star collisions."
+    },
+    "compiler-conformance/typescript-esm-js-extension": {
+      "reference": "modulesTS",
+      "checks": ["CALLS", "IMPORTS"],
+      "contract": "Resolve the compiled .js spelling to its TypeScript source."
+    },
+    "compiler-conformance/typescript-solution-sibling-projects": {
+      "reference": "projects",
+      "checks": ["CALLS", "IMPORTS"],
+      "contract": "Keep sibling projects separate through solution references."
+    },
+    "compiler-conformance/typescript-solution-globals": {
+      "reference": "projects",
+      "checks": ["CALLS"],
+      "contract": "Limit global visibility to the declaring project."
+    },
+    "compiler-conformance/typescript-project-script-membership": {
+      "reference": "options",
+      "checks": ["CALLS", "USES"],
+      "contract": "Respect inherited include and exclude patterns at their config origin."
+    },
+    "compiler-conformance/typescript-script-auto-commonjs": {
+      "reference": "detection",
+      "checks": ["CALLS"],
+      "contract": "Honor module detection in a CommonJS package."
+    },
+    "compiler-conformance/typescript-tsx-component": {
+      "reference": "jsx",
+      "checks": [
+        "CALLS",
+        "IMPORTS",
+        "USES",
+        "EXTENDS",
+        "IMPLEMENTS",
+        "METHOD_OVERRIDES",
+        "METHOD_IMPLEMENTS",
+        "TYPE_PARAMETER_USES"
+      ],
+      "contract": "Follow mixed imports and typed props through a TSX component. Select the concrete formatter override and resolve the instantiated generic helper in its JSX expression."
+    },
+    "compiler-conformance/typescript-script-auto-jsx": {
+      "reference": "detection",
+      "checks": ["CALLS"],
+      "contract": "Respect automatic JSX module detection."
+    },
+    "lang-resolution/typescript-pnpm-workspace-imports": {
+      "reference": "modulesTS",
+      "checks": ["CALLS", "IMPORTS"],
+      "contract": "Resolve workspace package imports to exact in-repo declarations."
+    },
+    "lang-resolution/typescript-tsconfig-aliases": {
+      "reference": "modulesTS",
+      "checks": ["CALLS", "IMPORTS"],
+      "contract": "Follow compiler path aliases to their declaring file."
+    },
+    "lang-resolution/typescript-dynamic-import": {
+      "reference": "modules",
+      "checks": ["CALLS", "IMPORTS"],
+      "contract": "Resolve a literal dynamic import and its callable export."
+    },
+    "lang-resolution/typescript-reexport-namespace": {
+      "reference": "modules",
+      "checks": ["CALLS", "IMPORTS"],
+      "contract": "Follow namespace re-exports to the original declarations."
+    },
+    "lang-resolution/typescript-reexport-type": {
+      "reference": "modulesTS",
+      "checks": ["CALLS", "IMPORTS", "REJECTED_CALLS"],
+      "contract": "Distinguish the value export from a type-only re-export."
+    },
+    "lang-resolution/typescript-constructor-calls": {
+      "reference": "class",
+      "checks": ["CALLS", "HAS_METHOD"],
+      "contract": "Preserve constructor declarations and caller identity."
+    },
+    "lang-resolution/ts-nullable-chain": {
+      "reference": "expressions",
+      "checks": ["CALLS", "USES"],
+      "contract": "Propagate member identities through optional chains and non-null assertions."
+    },
+    "lang-resolution/typescript-satisfies-paren-constructor-inference": {
+      "reference": "class",
+      "checks": ["CALLS", "USES"],
+      "contract": "Preserve the constructor identity through assertions and satisfies."
+    },
+    "lang-resolution/typescript-jsx-as-call": {
+      "reference": "jsx",
+      "checks": ["CALLS", "CALLABLE_PROPERTIES", "FUNCTION_VALUES"],
+      "contract": "Resolve component tags and callable properties to their JSX declarations."
+    },
+    "lang-resolution/typescript-tsx-jsx": {
+      "reference": "jsx",
+      "checks": ["CALLS", "USES"],
+      "contract": "Connect TSX elements and imported component definitions."
+    },
+    "typescript-commonjs-forwarding/callers": {
+      "reference": "modulesTS",
+      "checks": ["CALLS", "IMPORTS"],
+      "contract": "Resolve forwarded CommonJS exports and their consumers."
+    }
+  }
+}

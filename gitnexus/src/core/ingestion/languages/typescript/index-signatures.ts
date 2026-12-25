@@ -1,13 +1,23 @@
-import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import {
+  soleBindingDefinition,
+  type SourcePosition,
+  type ParsedFile,
+  type Scope,
+  type ScopeId,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
-import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { bindsTypeParameter, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { publishedTypeMember } from '../../scope-resolution/scope/published-namespace-member.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { canonicalTypeScriptName, literalMethodName } from './identifiers.js';
 import { resolveTsTarget } from './import-target.js';
 import { indexedInvocationFiles, registerIndexedInvocations } from './indexed-invocations.js';
 import { declarationScope } from './module-kind.js';
+import { tupleElement, tupleElements, writtenArrayElement } from './tuple-elements.js';
+import { isNamedType, tsAppliedName } from './interpret.js';
 
 const INDEX_SIGNATURE_BODIES = new Set(['interface_body', 'object_type', 'class_body']);
 const DECLARATION_WRAPPERS = new Set([
@@ -22,6 +32,9 @@ export interface IndexProperty {
   value?: string;
 }
 export interface IndexSignature {
+  tuple?: readonly string[];
+  /** Array aliases expose their element under numeric keys. A named array can be shadowed. */
+  array?: true | 'Array' | 'ReadonlyArray';
   key?: IndexKeyType;
   enumKeys?: readonly string[];
   mappedKey?: string;
@@ -34,6 +47,7 @@ export interface IndexSignature {
 export type IndexSignatures = Record<string, IndexSignature>;
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 type Context = NonNullable<IndexRoute['declarationContext']>;
+type DeclarationContext = Pick<Context, 'scope' | 'indexes' | 'position'>;
 interface DeclaredSignature extends IndexSignature {
   def: SymbolDefinition;
   scope: ScopeId;
@@ -47,10 +61,29 @@ export function indexKeyType(spelling: string | undefined): IndexKeyType | undef
   if (spelling === 'number' || spelling === 'string' || spelling === 'symbol') return spelling;
 }
 
+function arrayAlias(value: SyntaxNode): IndexSignature | undefined {
+  if (value.type === 'generic_type') {
+    const name = value.childForFieldName('name')?.text;
+    if (name !== 'Array' && name !== 'ReadonlyArray') return;
+    const args = typeApplicationArguments(value.text);
+    const element = args?.length === 1 && tupleElement(args, 0);
+    if (element) return { key: 'number', array: name, value: element };
+  }
+  if (value.type === 'array_type' || value.type === 'readonly_type') {
+    const element = writtenArrayElement(value.text);
+    if (element) return { key: 'number', array: true, value: element };
+  }
+}
+
 /** Inherited members or a second call/index signature may change the result. */
 function soleIndexSignature(declaration: SyntaxNode): IndexSignature | undefined {
   const body = declaration.childForFieldName('body') ?? declaration.childForFieldName('value');
-  if (!body || !INDEX_SIGNATURE_BODIES.has(body.type)) return;
+  if (body?.type === 'tuple_type' || body?.type === 'readonly_type') {
+    const tuple = tupleElements(body.text);
+    if (tuple) return { tuple };
+  }
+  if (!body) return;
+  if (!INDEX_SIGNATURE_BODIES.has(body.type)) return arrayAlias(body);
   const heritage = declaration.namedChildren.find(
     (n) => n.type === 'extends_type_clause' || n.type === 'class_heritage',
   );
@@ -213,7 +246,12 @@ function declaredSignatures(file: ParsedFile): DeclaredSignature[] {
       const fact = facts[`${at.startLine}:${at.startCol}`];
       if (
         fact &&
-        (fact.key || fact.namedProperties || fact.enumKeys || fact.mappedKey || fact.base)
+        (fact.key ||
+          fact.namedProperties ||
+          fact.enumKeys ||
+          fact.mappedKey ||
+          fact.base ||
+          fact.tuple)
       )
         declarations.push({ ...fact, def, scope: scope.id });
     }
@@ -337,14 +375,38 @@ export function indexTsSignatures(
   signaturesByTree.set(indexes.scopeTree, byId);
 }
 
-function uniqueDeclaration(name: string, context: Context): SymbolDefinition | undefined {
+export function uniqueDeclaration(
+  name: string,
+  context: DeclarationContext,
+): SymbolDefinition | undefined {
   const { scope, indexes, position } = context;
-  const { bindings } = lookupNameClaim(scope, name, indexes, { purpose: 'type', position });
-  const first = bindings[0]?.def;
-  if (first && bindings.every(({ def }) => def.nodeId === first.nodeId)) return first;
+  const dot = name.indexOf('.');
+  const root = dot < 0 ? name : name.slice(0, dot);
+  const claim = lookupNameClaim(scope, root, indexes, { purpose: 'type', position });
+  if (dot < 0) return soleBindingDefinition(claim.bindings);
+  if (!isNamedType(name) || bindsTypeParameter(scope, root, indexes)) return;
+  return publishedTypeMember(claim, name.slice(dot + 1).split('.'), indexes);
 }
 
-export function boundIndexSignature(name: string, context: Context): DeclaredSignature | undefined {
+/** A named array alias may instead forward to a local class of that name.
+ * Follow it only if the element parameter passes through unchanged. */
+function signatureBase(signature: DeclaredSignature, indexes: ScopeResolutionIndexes) {
+  const { array, scope, def } = signature;
+  if (!array || array === true) return signature.base;
+  if (bindsTypeParameter(scope, array, indexes)) return null;
+  const claim = lookupNameClaim(scope, array, indexes, {
+    purpose: 'type',
+    position: def.declarationRange,
+  });
+  if (claim.status === 'absent') return;
+  const parameters = def.typeParameters;
+  return parameters?.length === 1 && parameters[0].name === signature.value ? array : null;
+}
+
+export function boundIndexSignature(
+  name: string,
+  context: DeclarationContext,
+): DeclaredSignature | undefined {
   const signatures = signaturesByTree.get(context.indexes.scopeTree);
   if (!signatures?.size) return;
   let declaration = uniqueDeclaration(name, context);
@@ -352,8 +414,11 @@ export function boundIndexSignature(name: string, context: Context): DeclaredSig
   while (declaration && !seen.has(declaration.nodeId)) {
     seen.add(declaration.nodeId);
     const signature = signatures.get(declaration.nodeId);
-    if (!signature?.base) return signature;
-    const base = uniqueDeclaration(signature.base, {
+    if (!signature) return;
+    const extended = signatureBase(signature, context.indexes);
+    if (extended === null) return;
+    if (!extended) return signature;
+    const base = uniqueDeclaration(extended, {
       ...context,
       scope: signature.scope,
       position: signature.def.declarationRange,
@@ -363,11 +428,19 @@ export function boundIndexSignature(name: string, context: Context): DeclaredSig
   }
 }
 
+/** The final indexed result may be private to the signature's module.
+ * Save the definition at the same source site used by the validation pass. */
+export const indexedOwners = new WeakMap<
+  SourcePosition,
+  { def: SymbolDefinition; declaredSpelling: string }
+>();
+
 export function signatureElement(
   signature: DeclaredSignature,
   container: string,
   context: Context,
   value: string | undefined,
+  selectedMember?: string,
 ): string | undefined {
   const { def } = signature;
   if (!value) return;
@@ -376,12 +449,18 @@ export function signatureElement(
   if (parameter >= 0) return typeApplicationArguments(container)?.[parameter];
   // The shared field walk will resolve this spelling at the container declaration. A
   // concrete result type from another declaration must denote the same symbol there.
-  const result = uniqueDeclaration(value, {
+  const result = uniqueDeclaration(tsAppliedName(value) ?? value, {
     ...context,
     scope: signature.scope,
     position: def.declarationRange,
   });
   if (!result) return;
+  if (
+    selectedMember &&
+    context.useSite.atRange &&
+    (result.type === 'Class' || result.type === 'Interface')
+  )
+    indexedOwners.set(context.useSite.atRange, { def: result, declaredSpelling: value });
   const spellings = [value, ...(typeApplicationArguments(container) ?? [])];
   return spellings.find((name) => uniqueDeclaration(name, context)?.nodeId === result.nodeId);
 }

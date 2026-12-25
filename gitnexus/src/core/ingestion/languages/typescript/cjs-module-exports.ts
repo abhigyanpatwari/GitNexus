@@ -17,17 +17,25 @@
  */
 
 import type { CaptureMatch, NameClaim } from 'gitnexus-shared';
+import type { NamedTree } from '../../utils/named-tree.js';
 import {
   FUNCTION_NODE_TYPES,
   nodeToCapture,
+  sourceRangeKey,
   outerParenthesizedExpression,
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
 import { deriveDefaultExportHocName } from '../../ts-js-hoc-utils.js';
-import { defaultExportNameCollides, isCommonJsModule } from './cjs-export-assignment.js';
+import {
+  defaultExportNameCollides,
+  isCommonJsModule,
+  isExportsObject,
+} from './cjs-export-assignment.js';
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { canonicalTypeScriptName, literalMethodName, numericLiteralValue } from './identifiers.js';
+import { literalBindings } from './callable-aliases.js';
+import { isClassField } from './callable-fields.js';
 import type { LocalImportFacts } from './local-loaders.js';
 import { recordPossibleCommonJsDefault } from './module-kind.js';
 
@@ -64,9 +72,11 @@ export function synthesizeCjsReExports(
       if (declarator.type !== 'variable_declarator') continue;
       const value = declarator.childForFieldName('value');
       if (value === null || value.type !== 'call_expression') continue;
-      if (value.childForFieldName('function')?.text !== 'require') continue;
-      if (validRequireCalls !== undefined && !validRequireCalls.has(value.id)) continue;
       const blockedNames = validRequireCalls?.get(value.id);
+      if (
+        validRequireCalls ? !blockedNames : value.childForFieldName('function')?.text !== 'require'
+      )
+        continue;
       const arg = value.childForFieldName('arguments')?.namedChild(0);
       if (arg === undefined || arg === null || arg.type !== 'string') continue;
       const source = arg.namedChild(0)?.text ?? arg.text.slice(1, -1);
@@ -75,12 +85,16 @@ export function synthesizeCjsReExports(
       if (nameNode === null) continue;
       if (nameNode.type === 'identifier') {
         if (blockedNames?.has(nameNode.text)) continue;
-        namespaceSources.set(nameNode.text, { source, node: arg });
+        namespaceSources.set(canonicalTypeScriptName(nameNode.text), { source, node: arg });
       } else if (nameNode.type === 'object_pattern') {
         for (const field of nameNode.namedChildren) {
           if (field.type === 'shorthand_property_identifier_pattern') {
             if (blockedNames?.has(field.text)) continue;
-            namedSources.set(field.text, { source, name: field.text, node: arg });
+            namedSources.set(canonicalTypeScriptName(field.text), {
+              source,
+              name: field.text,
+              node: arg,
+            });
           } else if (field.type === 'pair_pattern') {
             const key = field.childForFieldName('key');
             const local = field.childForFieldName('value');
@@ -90,7 +104,11 @@ export function synthesizeCjsReExports(
               local.type === 'identifier' &&
               !blockedNames?.has(local.text)
             )
-              namedSources.set(local.text, { source, name: key.text, node: arg });
+              namedSources.set(canonicalTypeScriptName(local.text), {
+                source,
+                name: key.text,
+                node: arg,
+              });
           }
         }
       }
@@ -125,11 +143,12 @@ export function synthesizeCjsReExports(
       const ns = right.childForFieldName('object');
       const member = right.childForFieldName('property');
       if (ns === null || member === null || ns.type !== 'identifier') continue;
-      const origin = namespaceSources.get(ns.text);
+      const origin = namespaceSources.get(canonicalTypeScriptName(ns.text));
       if (origin === undefined) continue;
       out.push({
         '@import.statement': syntheticCapture('@import.statement', assignment, origin.source),
         '@import.kind': syntheticCapture('@import.kind', assignment, 'reexport-alias'),
+        '@import.loader': syntheticCapture('@import.loader', origin.node, 'require'),
         '@import.name': syntheticCapture('@import.name', member, member.text),
         '@import.alias': syntheticCapture('@import.alias', exposed, exposed.text),
         '@import.source': syntheticCapture('@import.source', origin.node, origin.source),
@@ -139,11 +158,12 @@ export function synthesizeCjsReExports(
 
     // `exports.fwd = importedName`
     if (right.type === 'identifier') {
-      const origin = namedSources.get(right.text);
+      const origin = namedSources.get(canonicalTypeScriptName(right.text));
       if (origin === undefined) continue;
       out.push({
         '@import.statement': syntheticCapture('@import.statement', assignment, origin.source),
         '@import.kind': syntheticCapture('@import.kind', assignment, 'reexport-alias'),
+        '@import.loader': syntheticCapture('@import.loader', origin.node, 'require'),
         '@import.name': syntheticCapture('@import.name', right, origin.name),
         '@import.alias': syntheticCapture('@import.alias', exposed, exposed.text),
         '@import.source': syntheticCapture('@import.source', origin.node, origin.source),
@@ -614,13 +634,228 @@ export function synthesizeCjsDefaultExport(
   }
 }
 
+/** A read may continue through another member. Its eventual use decides
+ * whether the class or its members could have been overwritten. */
+function isCjsPropertyRead(member: SyntaxNode): boolean {
+  const start = outerParenthesizedExpression(member);
+  let value = start;
+  while (
+    value.parent?.type === 'member_expression' ||
+    value.parent?.type === 'subscript_expression'
+  ) {
+    value = outerParenthesizedExpression(value.parent);
+  }
+  const use = value.parent;
+  switch (use?.type) {
+    case 'assignment_expression':
+      if (use.childForFieldName('right')?.id !== value.id) return false;
+      return (
+        start !== value ||
+        (value.type === 'identifier' &&
+          isExportsObject(use.childForFieldName('left')?.childForFieldName('object') ?? null))
+      );
+    case 'unary_expression':
+      return use.childForFieldName('operator')?.type !== 'delete';
+    case 'binary_expression':
+      return !['||', '??', '&&'].includes(use.childForFieldName('operator')?.type ?? '');
+    case 'variable_declarator':
+      return start !== value || use.childForFieldName('name')?.id === value.id;
+    case 'return_statement':
+      return start !== value;
+    case 'class':
+    case 'class_declaration':
+    case 'class_heritage':
+    case 'extends_clause':
+    case 'expression_statement':
+    case 'new_expression':
+    case 'call_expression':
+    case 'type_query':
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** Both field initializers and method bodies bind this. Their computed
+ * keys are evaluated in the enclosing context, as are arrow functions. */
+function wrapperThisBinding(node: SyntaxNode): boolean {
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (isClassField(parent) && parent.childForFieldName('value')?.id === node.id) return false;
+    if (parent.type === 'method_definition') {
+      if (node.type === 'statement_block' || node.type === 'formal_parameters') return false;
+    } else if (
+      parent.type === 'class_static_block' ||
+      parent.type === 'generator_function' ||
+      (FUNCTION_NODE_TYPES.has(parent.type) && parent.type !== 'arrow_function')
+    )
+      return false;
+    node = parent;
+  }
+  return true;
+}
+
+/** A local class needs a store on the live CommonJS object. An expression
+ * keeps its inner name private, so anchor it at its original name range. */
+function publishCjsClassExpressions(
+  tree: NamedTree,
+  out: CaptureMatch[],
+  aliases: ReadonlySet<string>,
+) {
+  // A null entry blocks a duplicate. A deferred write can execute on
+  // either side of an object replacement, so it blocks its key throughout.
+  const slots = new Map<string, SyntaxNode | null>();
+  const blocked = new Set<string>();
+  // Alias uses in hoisted functions may precede their initializers.
+  const reads = new Map<string, string>();
+  const unsafe = new Set<string>();
+  let detached = false;
+
+  // Replacing exports only detaches the alias. Replacing module.exports
+  // also discards the old properties. Follow only a direct object literal.
+  function replace(owner: SyntaxNode, value: SyntaxNode | null) {
+    if (value?.type !== 'object') return false;
+    detached = true;
+    if (owner.type === 'identifier') return true;
+    const fields = literalBindings(value);
+    if (!fields) return false;
+    slots.clear();
+    for (const [key, field] of fields)
+      slots.set(key, ungroup(field.childForFieldName('value') ?? field));
+    return true;
+  }
+  function directValue(node: SyntaxNode) {
+    const assignment = node.parent;
+    if (
+      assignment?.type !== 'assignment_expression' ||
+      assignment.childForFieldName('left')?.id !== node.id ||
+      assignment.parent?.type !== 'expression_statement' ||
+      assignment.parent.parent?.id !== tree.root.id
+    )
+      return null;
+    return ungroup(assignment.childForFieldName('right'));
+  }
+
+  function observe(owner: SyntaxNode | null) {
+    if (!owner || !isExportsObject(owner)) return false;
+    const member = owner.parent;
+    if (member?.type === 'assignment_expression') return replace(owner, directValue(owner));
+    if (!member || member.childForFieldName('object')?.id !== owner.id) return false;
+    if (isCjsPropertyRead(member)) return true;
+    const property = member.childForFieldName('property');
+    const key = property
+      ? canonicalTypeScriptName(property.text)
+      : literalMethodName(member.childForFieldName('index'));
+    if (!key || key === '__proto__') return false;
+    const parent = member.parent;
+    if (parent?.type === 'variable_declarator') {
+      const alias = canonicalTypeScriptName(parent.childForFieldName('name')?.text ?? '');
+      if (!aliases.has(alias) || reads.has(alias)) return false;
+      reads.set(alias, key);
+      return true;
+    }
+    const value = directValue(member);
+    if (!value) blocked.add(key);
+    else if (!detached || owner.type !== 'identifier')
+      slots.set(key, slots.has(key) ? null : value);
+    return true;
+  }
+  function intact(node: SyntaxNode) {
+    if (
+      node.type === 'type_identifier' &&
+      (node.parent?.type === 'class_declaration' ||
+        node.parent?.type === 'abstract_class_declaration')
+    )
+      return !['exports', 'module'].includes(canonicalTypeScriptName(node.text));
+    if (
+      node.type !== 'identifier' &&
+      node.type !== 'shorthand_property_identifier' &&
+      node.type !== 'shorthand_property_identifier_pattern' &&
+      node.type !== 'this'
+    )
+      return true;
+    const spelling = canonicalTypeScriptName(node.text);
+    switch (spelling) {
+      case 'eval':
+        return node.parent?.type !== 'call_expression';
+      case 'module':
+        return observe(node.parent);
+      case 'exports':
+        return observe(node);
+      case 'this':
+      case 'arguments':
+        return !wrapperThisBinding(node);
+      default:
+        if (
+          aliases.has(spelling) &&
+          slots.get(spelling)?.id !== node.id &&
+          !isCjsPropertyRead(node)
+        )
+          unsafe.add(spelling);
+        return true;
+    }
+  }
+
+  if (!tree.nodes.every(intact)) slots.clear();
+  for (const [alias, key] of reads) if (unsafe.has(alias)) blocked.add(key);
+  for (const key of blocked) slots.delete(key);
+  const expressions = new Map<string, string>();
+  for (const [key, value] of slots) {
+    const name = value?.type === 'class' && value.childForFieldName('name');
+    if (name) expressions.set(sourceRangeKey(nodeToCapture('@declaration.name', name).range), key);
+  }
+  out.forEach((capture, i) => {
+    const name = capture['@declaration.name'];
+    if (!name || capture['@declaration.is-exported']) return;
+    const key = capture['@class.expression'] && expressions.get(sourceRangeKey(name.range));
+    const local = canonicalTypeScriptName(name.text);
+    const value = slots.get(local);
+    if (!key && !capture['@declaration.class'] && value?.type !== 'class') return;
+    // Preserve the existing name lookup only for a proven direct local store.
+    if (
+      !key &&
+      !unsafe.has(local) &&
+      (value?.type === 'identifier' || value?.type === 'shorthand_property_identifier') &&
+      canonicalTypeScriptName(value.text) === local
+    )
+      return;
+    out[i] = {
+      ...capture,
+      '@declaration.is-exported': {
+        ...name,
+        name: '@declaration.is-exported',
+        text: String(!!key),
+      },
+      ...(key && {
+        '@declaration.named-exports': {
+          ...name,
+          name: '@declaration.named-exports',
+          text: JSON.stringify([key]),
+        },
+      }),
+    };
+  });
+}
+
 /** Run every CommonJS export-capture synthesis pass for one file. */
 export function synthesizeCjsModuleExports(
-  root: SyntaxNode,
+  tree: NamedTree,
   filePath: string,
   out: CaptureMatch[],
   facts: LocalImportFacts,
 ): void {
+  const { root } = tree;
+  const aliases = new Set<string>();
+  let hasClass = false;
+  for (const capture of out) {
+    if (capture['@declaration.class'] && !capture['@declaration.is-exported']) {
+      hasClass = true;
+      const local = capture['@declaration.name'];
+      if (local && !capture['@class.expression']) aliases.add(canonicalTypeScriptName(local.text));
+    }
+    const alias = capture['@type-binding.member-alias'] && capture['@type-binding.name'];
+    if (alias) aliases.add(canonicalTypeScriptName(alias.text));
+  }
+  if (hasClass && isCommonJsModule(root, filePath)) publishCjsClassExpressions(tree, out, aliases);
   synthesizeCjsReExports(root, out, facts.validRequireCalls);
   synthesizeCjsDefaultExport(root, filePath, out, facts.wrapperWrites);
 }

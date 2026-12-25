@@ -40,7 +40,7 @@
  *   internal_module, namespace_export, namespace_import, import_specifier,
  *   export_specifier, enum_declaration, type_alias_declaration,
  *   abstract_class_declaration, abstract_method_signature, method_signature,
- *   generator_function_declaration, optional_parameter, rest_parameter,
+ *   generator_function_declaration, optional_parameter, rest_pattern,
  *   required_parameter, public_field_definition, private_property_identifier,
  *   new_expression (constructor field), call_expression with (import) fn.
  *
@@ -56,6 +56,8 @@ import { methodPropertyKeyQuery } from './identifiers.js';
 import { callableFieldQuery } from './callable-fields.js';
 import { propertyAssignmentQuery } from './property-assignment-loop.js';
 import { nullTernaryQuery } from './null-ternary-query.js';
+import { awaitAliasQuery } from './awaited.js';
+import { forOfQuery } from './iteration.js';
 import TS from 'tree-sitter-typescript';
 import {
   ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
@@ -91,8 +93,17 @@ const namedTypeReference = `[
   (type_identifier) @reference.name
   (nested_type_identifier name: (type_identifier) @reference.name) @reference.qualified-name
 ] @reference.type_reference`;
+
+// A required inline property belongs to the variable or parameter declaring
+// the object. Its type is looked up in that declaration's lexical scope.
+const inlineIterableMember = `(object_type
+  (property_signature
+    name: (property_identifier) @type.iterable-member
+    "?"? @type.optional-member
+    type: (type_annotation [(array_type) (readonly_type) (generic_type)] @type-binding.type)))`;
 const typeReferencePatterns = [
   'type_annotation',
+  'type_predicate',
   'type_arguments',
   'constraint',
   'default_type',
@@ -100,7 +111,13 @@ const typeReferencePatterns = [
   'union_type',
   'intersection_type',
   'index_type_query',
+  'lookup_type',
+  'conditional_type',
+  'mapped_type_clause type:',
+  'mapped_type_clause alias:',
   'tuple_type',
+  'optional_type',
+  'rest_type',
   'parenthesized_type',
   'satisfies_expression',
   'as_expression',
@@ -161,10 +178,12 @@ ${unboundCallableQuery('declaration.function')}
 (method_definition type_parameters: (type_parameters)? @scope.type-parameters) @scope.function @receiver-owner.this
 (method_signature type_parameters: (type_parameters)? @scope.type-parameters) @scope.function @receiver-owner.this
 (abstract_method_signature type_parameters: (type_parameters)? @scope.type-parameters) @scope.function @receiver-owner.this
-(function_type type_parameters: (type_parameters) @scope.type-parameters) @scope.function
-(constructor_type type_parameters: (type_parameters) @scope.type-parameters) @scope.function
-(call_signature type_parameters: (type_parameters) @scope.type-parameters) @scope.function
-(construct_signature type_parameters: (type_parameters) @scope.type-parameters) @scope.function
+;; Signature parameters are local even without type parameters. Otherwise
+;; a callback's annotation can overwrite a same-name parameter of its caller.
+(function_type type_parameters: (type_parameters)? @scope.type-parameters) @scope.function
+(constructor_type type_parameters: (type_parameters)? @scope.type-parameters) @scope.function
+(call_signature type_parameters: (type_parameters)? @scope.type-parameters) @scope.function
+(construct_signature type_parameters: (type_parameters)? @scope.type-parameters) @scope.function
 (arrow_function type_parameters: (type_parameters)? @scope.type-parameters) @scope.function
 (function_expression type_parameters: (type_parameters)? @scope.type-parameters) @scope.function @receiver-owner.this
 ;; \`function*(){}\` as an EXPRESSION. Absent from this list before #2701, so it
@@ -203,6 +222,13 @@ ${unboundCallableQuery('declaration.function')}
 
 ;; The alias owns its type parameters, members and references on its right-hand side.
 (type_alias_declaration) @scope.class
+
+;; The mapped key is local to this object type, including its value and remapping.
+(object_type
+  (index_signature
+    (mapped_type_clause name: (type_identifier) @scope.type-parameters))) @scope.block
+;; Capture the declaration site. Only the true branch can reference an inferred name.
+(infer_type . (type_identifier) @scope.type-parameters) @scope.block
 
 ;; Declarations — types
 ;; The type-parameter list is captured with \`?\` rather than as a second
@@ -254,7 +280,12 @@ ${unboundCallableQuery('declaration.function')}
 
 (generator_function_declaration
   name: (identifier) @declaration.name
-  type_parameters: (type_parameters)? @declaration.type-parameters) @declaration.function
+  type_parameters: (type_parameters)? @declaration.type-parameters
+  return_type: (type_annotation (_) @declaration.return-type)?) @declaration.function
+
+(generator_function_declaration
+  name: (identifier) @type-binding.name
+  return_type: (type_annotation (generic_type) @type-binding.type @type.projection)) @type-binding.return
 
 ;; Function overload signatures (declaration-only; body in a separate
 ;; function_declaration). Extractors dedup by (name, parameterTypes).
@@ -385,7 +416,7 @@ ${unboundCallableQuery('declaration.function')}
 ;; the name in the object's surrounding scope). Each pair-arrow becomes
 ;; an independent caller anchor in the walk.
 (pair
-  key: ${callablePairName}
+  key: (property_identifier) @declaration.name
   value: [(arrow_function) (function_expression)] @declaration.function)
 
 ;; HOC-wrapped pair values: create: procedure.mutation(async ({ input }) => { ... }).
@@ -705,6 +736,7 @@ ${callableFieldQuery('public_field_definition', 'scope')}
 ;; Imports — single anchor per statement; decomposer emits per-specifier markers.
 (import_statement) @import.statement
 
+
 ;; Re-exports: \`export { X } from './y'\` / \`export * from './y'\` /
 ;; \`export * as ns from './y'\` / \`export type { X } from './y'\`.
 ;; Only re-exports (those with a \`from\` clause) emit @import.statement;
@@ -735,10 +767,24 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
   type: (type_annotation
     [(type_identifier) (nested_type_identifier)] @type-binding.type)) @type-binding.parameter
 
+;; typeof a class names its constructor value. Keep the query intact until
+;; the provider can verify the declaration in the value namespace.
 (required_parameter
   pattern: (identifier) @type-binding.name
   type: (type_annotation
-    (generic_type) @type-binding.type)) @type-binding.parameter
+    (type_query [(identifier) (member_expression)] @type.constructor-value) @type-binding.type)) @type-binding.parameter
+
+[(required_parameter
+   pattern: (identifier) @type-binding.name
+   type: (type_annotation ${inlineIterableMember}))
+ (variable_declarator
+   name: (identifier) @type-binding.name
+   type: (type_annotation ${inlineIterableMember}))] @type-binding.inline-iterable
+
+(required_parameter
+  pattern: (identifier) @type-binding.name
+  type: (type_annotation
+    [(generic_type) (lookup_type) (intersection_type)] @type-binding.type)) @type-binding.parameter
 
 ;; In a parameter binding the TypeScript grammar names the legal spelling undefined separately.
 (required_parameter
@@ -815,7 +861,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (optional_parameter
   pattern: (identifier) @type-binding.name
   type: (type_annotation
-    (generic_type) @type-binding.type)) @type-binding.parameter
+    [(generic_type) (lookup_type) (intersection_type)] @type-binding.type)) @type-binding.parameter
 
 ;; A parameter named undefined can itself be omitted. Its bare annotation does
 ;; not establish the type at a use of that identifier.
@@ -848,7 +894,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (variable_declarator
   name: (identifier) @type-binding.name
   type: (type_annotation
-    (generic_type) @type-binding.type)) @type-binding.annotation
+    [(generic_type) (lookup_type) (intersection_type)] @type-binding.type)) @type-binding.annotation
 
 (variable_declarator
   name: (identifier) @type-binding.name
@@ -885,11 +931,12 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
     constructor: (identifier) @type-binding.type)) @type-binding.constructor
 
 ;; The returned type belongs to the selected overload. A constant cannot be
-;; reassigned between the initializer and its use as an argument.
+;; reassigned between the initializer and its use as an argument. Anchor
+;; at the binding name because the call can start in a synthetic guard scope.
 (lexical_declaration
   kind: "const"
   (variable_declarator
-    name: (identifier) @call-result-assignment.lhs
+    name: (identifier) @call-result-assignment.lhs @call-result-assignment.scope
     !type
     value: (call_expression) @call-result-assignment.call))
 
@@ -897,7 +944,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (lexical_declaration
   kind: "const"
   (variable_declarator
-    name: (identifier) @call-result-assignment.lhs
+    name: (identifier) @call-result-assignment.lhs @call-result-assignment.scope
     !type
     value: (ternary_expression
       consequence: (call_expression) @call-result-assignment.call
@@ -906,7 +953,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (lexical_declaration
   kind: "const"
   (variable_declarator
-    name: (identifier) @call-result-assignment.lhs
+    name: (identifier) @call-result-assignment.lhs @call-result-assignment.scope
     !type
     value: (ternary_expression
       consequence: (null)
@@ -969,17 +1016,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
     function: (member_expression) @type-binding.type)) @type-binding.alias
 
 ;; Type bindings — await chain: \`const u = await find()\` / \`await svc.m()\`.
-(variable_declarator
-  name: (identifier) @type-binding.name
-  value: (await_expression
-    (call_expression
-      function: (identifier) @type-binding.type))) @type-binding.alias
-
-(variable_declarator
-  name: (identifier) @type-binding.name
-  value: (await_expression
-    (call_expression
-      function: (member_expression) @type-binding.type))) @type-binding.alias
+${awaitAliasQuery}
 
 ;; Awaited generic calls re-associate: \`await fn<T>(...)\` parses as
 ;; \`call_expression(function: await_expression(identifier), type_arguments, arguments)\`
@@ -989,13 +1026,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
   name: (identifier) @type-binding.name
   value: (call_expression
     function: (await_expression
-      (identifier) @type-binding.type))) @type-binding.alias
-
-(variable_declarator
-  name: (identifier) @type-binding.name
-  value: (call_expression
-    function: (await_expression
-      (member_expression) @type-binding.type))) @type-binding.alias
+      [(identifier) (member_expression)] @type-binding.type) @type-binding.awaited)) @type-binding.alias
 
 ;; Type bindings — null ternary: \`const u = id ? new User() : null\` /
 ;; \`const u = id ? findUser(id) : null\` / \`const u = c ? user : null\`.
@@ -1014,6 +1045,17 @@ ${nullTernaryQuery('typescript')}
 (variable_declarator
   name: (identifier) @type-binding.name
   value: (identifier) @type-binding.type) @type-binding.alias
+
+;; Specializing a generic value does not change the declaration it names.
+(variable_declarator
+  name: (identifier) @type-binding.name
+  value: (instantiation_expression
+    (identifier) @type-binding.type)) @type-binding.alias
+
+(variable_declarator
+  name: (identifier) @type-binding.name
+  value: (instantiation_expression
+    (member_expression) @type-binding.type)) @type-binding.member-alias
 
 ;; Type bindings — \`as\` assertion: \`const u = x as User\`. Prefer
 ;; the assertion's target type over RHS inference. as_expression's right
@@ -1038,30 +1080,7 @@ ${nullTernaryQuery('typescript')}
     (call_expression
       function: (identifier) @type-binding.type))) @type-binding.alias
 
-;; Type bindings — for-of element: \`for (const u of users)\` — bind u to
-;; users (chain-follow unwraps to element type via stripGeneric).
-(for_in_statement
-  left: (identifier) @type-binding.name
-  right: (identifier) @type-binding.type) @type-binding.alias
-
-;; Type bindings — for-of call iterable: \`for (const u of getUsers())\`.
-(for_in_statement
-  left: (identifier) @type-binding.name
-  right: (call_expression
-    function: (identifier) @type-binding.type)) @type-binding.alias
-
-;; Type bindings — for-of member-call iterable: \`for (const u of svc.getUsers())\`.
-(for_in_statement
-  left: (identifier) @type-binding.name
-  right: (call_expression
-    function: (member_expression) @type-binding.type)) @type-binding.alias
-
-;; Type bindings — for-of member-access iterable: \`for (const u of this.users)\`.
-;; Preserve the explicit receiver so class fields are resolved as members,
-;; without treating them as lexical names visible in method bodies.
-(for_in_statement
-  left: (identifier) @type-binding.name
-  right: (member_expression) @type-binding.type) @type-binding.alias
+${forOfQuery}
 
 ;; Type bindings — class field annotation: \`private city: City\`.
 (public_field_definition
@@ -1293,7 +1312,7 @@ ${nullTernaryQuery('typescript')}
 ;; tree-sitter can't negate (import) with #not-eq?; the captures.ts layer
 ;; filters dynamic-imports BEFORE the free-call is consumed.
 (call_expression
-  function: (identifier) @reference.name) @reference.call.free
+  function: [(identifier) (parenthesized_expression)] @reference.name) @reference.call.free
 
 ;; Non-null asserted free call: \`fn!(args)\`, for an optional callback.
 (call_expression

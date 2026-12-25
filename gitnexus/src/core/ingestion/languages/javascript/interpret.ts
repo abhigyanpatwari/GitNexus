@@ -70,6 +70,12 @@ function jsUnionTypeBinding(
 }
 
 export function interpretJsImport(captures: CaptureMatch): ParsedImport | null {
+  // A path naming a declaration file can provide JSDoc types, but cannot
+  // import a runtime value (TS2846). Package keys can redirect anywhere.
+  const path = captures['@import.source'];
+  if (path && /^(?:\.{1,2})?\/.*\.d\.[cm]?ts$/.test(path.text)) {
+    return interpretTsImport({ ...captures, '@import.type-only': path });
+  }
   return interpretTsImport(captures);
 }
 

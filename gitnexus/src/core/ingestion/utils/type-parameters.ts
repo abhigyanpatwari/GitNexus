@@ -231,7 +231,7 @@ function angleOperatorEnd(text: string, i: number): number | undefined {
 }
 
 /** Comments and quoted strings are opaque even when they contain each other's delimiters. */
-function* opaqueSpans(text: string, start: number) {
+export function* opaqueSpans(text: string, start: number) {
   let lastCommentEnd = start;
   const hasApostrophe = text.includes("'");
   let cursor = start;

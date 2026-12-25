@@ -37,8 +37,34 @@ const targets = {
   before: ['Function:libA/work.ts:work'],
   after: ['Function:libB/work.ts:work'],
 };
+const vueDir = 'a/'.repeat(25);
+const vueManifest = (type: string) =>
+  JSON.stringify({
+    type,
+    imports: { '#widget': { import: './modern.vue', require: './legacy.vue' } },
+  });
 
 const CASES: ConfigCase[] = [
+  {
+    name: 'Vue-only package format changes in an ignored manifest beyond discovery depth',
+    sameHead: true,
+    files: {
+      '.gitignore': '.gitnexus/\n' + vueDir + 'package.json\n',
+      'tsconfig.json': '{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"}}',
+      [vueDir + 'package.json']: vueManifest('module'),
+      [vueDir + 'App.vue']: `<script setup lang="ts">
+import { work } from '#widget';
+function main() { return work(); }
+</script>`,
+      [vueDir + 'modern.vue']: '<script lang="ts">export function work() { return 1; }</script>',
+      [vueDir + 'legacy.vue']: '<script lang="ts">export function work() { return 2; }</script>',
+    },
+    edit: { [vueDir + 'package.json']: vueManifest('commonjs') },
+    caller: 'Function:' + vueDir + 'App.vue:main',
+    importsFrom: vueDir + 'App.vue',
+    before: ['Function:' + vueDir + 'modern.vue:work'],
+    after: ['Function:' + vueDir + 'legacy.vue:work'],
+  },
   {
     name: 'Nuxt rewrites the generated auto-import map at unchanged HEAD',
     files: {

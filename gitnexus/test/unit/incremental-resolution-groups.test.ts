@@ -459,11 +459,15 @@ describe('incremental resolution groups', () => {
       await fs.writeFile(target, manifest('module', '^4.18.0'));
       const module = await captureResolutionInputs(root, jsFamily, before.digests);
       expect(module.changed).toEqual(
-        new Set([SupportedLanguages.JavaScript, SupportedLanguages.TypeScript]),
+        new Set([
+          SupportedLanguages.JavaScript,
+          SupportedLanguages.TypeScript,
+          SupportedLanguages.Vue,
+        ]),
       );
       await fs.writeFile(target, manifest('module', '^5.0.0'));
       expect((await captureResolutionInputs(root, jsFamily, module.digests)).changed).toEqual(
-        module.changed,
+        new Set([SupportedLanguages.JavaScript, SupportedLanguages.TypeScript]),
       );
     });
 

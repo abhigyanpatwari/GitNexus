@@ -31,11 +31,8 @@ import { walkToScope } from '../../utils/scope-tree-walk.js';
  * node — there's no whitespace before the keyword in any well-formed
  * TS/JS source.
  *
- * Additionally hoists **method return-type bindings**
- * (`@type-binding.return`) all the way to the Module scope, matching
- * C#: the compound-receiver walker and `propagateImportedReturnTypes`
- * both read from module-level typeBindings for cross-file chain
- * propagation.
+ * Return annotations are available at the nearest publication scope
+ * (namespace or module) for cross-file chain propagation.
  */
 export function tsBindingScopeFor(
   decl: CaptureMatch,
@@ -48,7 +45,9 @@ export function tsBindingScopeFor(
     return innermost.id;
   // Literal member spellings can repeat across owners in the same module.
   if (decl['@type.member-return']) return walkToScope(innermost, tree, 'Class', 'Object');
-  if (decl['@type-binding.return']) return walkToScope(innermost, tree, 'Module');
+  // An enclosing namespace is its own publication boundary. Hoisting through it
+  // would merge same-named factories and lose the scope of their return type.
+  if (decl['@type-binding.return']) return walkToScope(innermost, tree, 'Namespace', 'Module');
 
   // Parameter property (`constructor(public address: Address)`): hoist
   // to the enclosing Class scope so `user.address` field access

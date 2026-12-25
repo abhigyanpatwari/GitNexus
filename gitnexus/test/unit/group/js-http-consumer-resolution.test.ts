@@ -33,12 +33,10 @@ async function scanRepo(files: Record<string, string>, target: string): Promise<
     parseSource: (parser, src) => parser.parse(src),
   });
   const inputs = paths.map((filePath) => ({ filePath, tree: tsParser.parse(files[filePath]) }));
+  const input = inputs.find((item) => item.filePath === target);
+  if (!input) throw new Error(`Missing fixture file ${target}`);
   return [
-    ...TYPESCRIPT_HTTP_PLUGIN.scan(
-      inputs.find((input) => input.filePath === target)!.tree,
-      repoContext,
-      target,
-    ),
+    ...TYPESCRIPT_HTTP_PLUGIN.scan(input.tree, repoContext, target),
     ...(runProjectScan(TYPESCRIPT_HTTP_PLUGIN, inputs, repoContext).find(
       (file) => normalizeRepoRelPath(file.filePath) === normalizeRepoRelPath(target),
     )?.detections ?? []),
@@ -702,6 +700,139 @@ describe('JS/TS HTTP consumer resolution', () => {
     expect(consumers(detections).map((d) => d.path)).toEqual(
       expect.arrayContaining(['/links', '/events']),
     );
+  });
+
+  it.each([
+    "import type axios from 'axios';",
+    "import type * as axios from './other';",
+    "import { type client as axios } from './other';",
+    "import axios from './other';",
+    "import * as axios from './other';",
+    "import { client as axios } from './other';",
+    "const axios = require('./other');",
+  ])('requires a live client when the file declares %s', async (binding) => {
+    const files = {
+      'src/other.ts':
+        'export const client = { get() {}, create() { return this; } }; export default client;',
+      'src/entry.ts': `${binding}
+        import live from 'axios';
+        const instance = axios.create();
+        axios.get('/shadow');
+        instance.get('/instance');
+        live.get('/actual');`,
+    };
+    const detections = await scanRepo(files, 'src/entry.ts');
+    expect(consumers(detections).map(({ path }) => path)).toEqual(['/actual']);
+  });
+
+  it('keeps forwarded bindings separate from private names in the barrel', async () => {
+    const files = {
+      'src/actual.ts': "export const Routes={save:'/remote'}; export const root='/external';",
+      'src/barrel.ts': `const Routes = { save: '/local' };
+        const namespace = { root: '/own' };
+        const __default__ = '/private';
+        export { Routes } from './actual';
+        export * as namespace from './actual';
+        export default '/public';
+        axios.get(Routes.save); axios.get(namespace.root); axios.get(__default__);`,
+      'src/entry.ts': `import value, { Routes, namespace } from './barrel';
+        axios.get(Routes.save); axios.get(namespace.root); axios.get(value);`,
+    };
+    const paths = async (file: string) =>
+      consumers(await scanRepo(files, file))
+        .map(({ path }) => path)
+        .sort();
+    expect(await paths('src/barrel.ts')).toEqual(['/local', '/own', '/private']);
+    expect(await paths('src/entry.ts')).toEqual(['/external', '/public', '/remote']);
+  });
+
+  it('checks public ownership before folding imported operands', async () => {
+    const detections = await scanRepo(
+      {
+        'src/base.ts': `const Hidden = '/private';
+        export type { Hidden };
+        const root = '/public';
+        export { root as Root };
+        export const Paths = { save: '/save' };`,
+        'src/barrel.ts': "export * from './base';",
+        'src/entry.ts': `import { Hidden } from './base';
+        import { Root, Paths } from './barrel';
+        const indirect = Hidden;
+        const secret = indirect + '/leaf';
+        const live = Root + Paths.save;
+        axios.get(indirect);
+        axios.get(secret);
+        axios.get(live);`,
+      },
+      'src/entry.ts',
+    );
+    expect(consumers(detections).map(({ path }) => path)).toEqual(['/public/save']);
+  });
+
+  it('resolves diamond stars by binding identity even when values match', async () => {
+    const detections = await scanRepo(
+      {
+        'src/base.ts': `import ax from 'axios';
+        export const api = ax.create();
+        export const Routes = { save: '/save' };
+        export { Routes as Alias };`,
+        'src/other.ts': "export const Routes = { save: '/save' };",
+        'src/mirror.ts': "export { Alias as Routes } from './base';",
+        'src/shared.ts': "export * from './base'; export * from './mirror';",
+        'src/conflict.ts': "export * from './base'; export * from './other';",
+        'src/deep.ts': "export * from './conflict'; export * from './mirror';",
+        'src/entry.ts': `import { Routes as Bad } from './conflict';
+        import { Routes as Deep } from './deep';
+        import { api, Routes as Good } from './shared';
+        axios.get(Bad.save);
+        axios.post(Deep.save);
+        api.put(Good.save);`,
+      },
+      'src/entry.ts',
+    );
+    expect(consumers(detections).map(({ method, path }) => [method, path])).toEqual([
+      ['PUT', '/save'],
+    ]);
+  });
+
+  it('resolves exported value aliases without reading private or erased clients and paths', async () => {
+    const detections = await scanRepo(
+      {
+        'src/hidden.ts': `import ax from 'axios';
+        const secret = ax.create();
+        const Hidden = { key: '/secret' };
+        const Private = { key: '/missing' };
+        const HiddenPath = '/hidden';
+        export type { secret, Hidden, HiddenPath };`,
+        'src/live.ts': `import ax from 'axios';
+        const real = ax.create();
+        export { real as published };
+        export const Paths = { key: '/actual' };
+        export const Root = '/service';
+        export const Erased = { key: '/erased' };`,
+        'src/mixed.ts': `import { Paths as Local, Erased } from './live';
+        export { Local as Forwarded };
+        export * as endpoints from './live';
+        export type { Erased };`,
+        'src/entry.ts': `import { secret, Hidden, Private, HiddenPath } from './hidden';
+        import { published } from './live';
+        import { Erased, Forwarded, endpoints } from './mixed';
+        secret.get('/fake');
+        published.get(Hidden.key);
+        published.get(Private.key);
+        published.get(HiddenPath);
+        published.get(Erased.key);
+        published.get(Forwarded.key);
+        published.get(endpoints.Root);
+        published.get('/real');`,
+      },
+      'src/entry.ts',
+    );
+    expect(
+      consumers(detections)
+        .map(({ path }) => path)
+        .sort(),
+    ).toEqual(['/actual', '/real', '/service']);
   });
 
   it('does NOT trust the spelling `axios` when the file binds that name itself', async () => {

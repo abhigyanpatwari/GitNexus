@@ -1,0 +1,241 @@
+import { it } from 'node:test';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+
+for (const file of ['aliases.js', 'aliases.ts']) {
+  const fn = (name: string) => 'Function:' + file + ':' + name;
+  const calls = (from: string, to: string) => fn(from) + ' -> ' + fn(to);
+
+  it(
+    'retains arguments and lexical shadowing when a computed value becomes a receiver in ' + file,
+    async () => {
+      await assertCachedCalls(
+        {
+          [file]: `function decoy() {}
+function trace() { return 'unknown'; }
+const registry = { run: decoy };
+export function direct() { registry.run(); }
+export function byKey(obj, key) { const p = obj[key]; p.run(trace()); }
+export function byCopy(obj, key) { const p = obj[key]; const copy = p; copy.run(trace()); }
+export function byCall(obj, key) { const p = obj[key](); p.run(trace()); }
+export function byGrouping(obj, key) { const p = ((obj[key])); (p).run(trace()); }
+export function byNested(obj, key) { const p = obj[key].nested; p.run(trace()); }
+export function byDeep(obj, key) { const p = obj[key]; p.nested.run(trace()); }
+export function byCallback(fn) { const p = fn(); p.run(trace()); }
+export function byReflect(obj, key) { const p = (Reflect.get(obj, key)); p.run(trace()); }
+export function byProxy(obj, handler) { const p = new Proxy(obj, handler); p.run(trace()); }
+export function byEval(code) { const p = (eval(code)); p.run(trace()); }
+export function byAssignment(obj, key) { let p; p = obj[key]; p.run(trace()); }
+export function byAssignmentCopy(obj, key) { let p; p = obj[key]; const q = p; q.run(trace()); }
+export function shadow(obj, key) {
+  const p = obj[key];
+  {
+    const p = registry;
+    p.run();
+  }
+}
+export function sameName() { const p = registry; p.run(); }
+export function withWrite(obj, key) { const p = obj[key]; p.run = trace; p.run(); }`,
+        },
+        [
+          calls('direct', 'decoy'),
+          fn('direct') + ' -> Property:' + file + ':registry.run',
+          calls('byKey', 'trace'),
+          calls('byCopy', 'trace'),
+          calls('byCall', 'trace'),
+          calls('byGrouping', 'trace'),
+          calls('byNested', 'trace'),
+          calls('byDeep', 'trace'),
+          calls('byCallback', 'trace'),
+          calls('byReflect', 'trace'),
+          calls('byProxy', 'trace'),
+          calls('byEval', 'trace'),
+          calls('byAssignment', 'trace'),
+          calls('byAssignmentCopy', 'trace'),
+          calls('shadow', 'decoy'),
+          calls('sameName', 'decoy'),
+          calls('withWrite', 'trace'),
+        ],
+      );
+    },
+  );
+
+  it(
+    'carries a local callable through a property extraction or a single-receiver bind in ' + file,
+    async () => {
+      await assertCachedCalls(
+        {
+          [file]: `function selected() {}
+function decoy() {}
+const registry = { run: selected };
+const other = { run: decoy };
+function invoke(cb) { cb(); }
+class Owner { act() {} }
+class Other { act() {} }
+export function alias() { const fn = registry.run; fn(); }
+export function bracket() { const fn = registry['run']; fn(); }
+export function copied() { const fn = registry.run; invoke(fn); }
+export function shadow() { function selected() {} const fn = registry.run; fn(); }
+export function bound() { const fn = selected.bind(undefined); fn(); }
+export function method() { const owner = new Owner(); const fn = owner.act.bind(owner); fn(); }
+export function property() { const fn = registry.run.bind(registry); fn(); }
+export function dynamic(key) { const fn = registry[key]; fn(); }
+export function masked(registry) { const fn = registry.run; fn(); }
+export function custom(obj) { const fn = obj.bind(obj); fn(); }`,
+        },
+        [
+          calls('alias', 'selected'),
+          calls('bracket', 'selected'),
+          calls('copied', 'invoke'),
+          calls('invoke', 'selected'),
+          calls('shadow', 'selected'),
+          calls('bound', 'selected'),
+          fn('method') + ' -> Class:' + file + ':Owner',
+          fn('method') + ' -> Method:' + file + ':Owner.act#0',
+          calls('property', 'selected'),
+        ],
+      );
+    },
+  );
+
+  it(
+    'excludes escaped, rewritten and overridden values while preserving a copied function in ' +
+      file,
+    async () => {
+      await assertCachedCalls(
+        {
+          [file]: `function selected() {}
+function decoy() {}
+const stable = { run: selected };
+const arrow = { run: () => 1 };
+const local = { run: function () {} };
+const computed = { ['run']() {} };
+export function byArrow() { const f = arrow.run; f(); }
+export function byExpression() { const f = local.run; f(); }
+export function byMethod() { const f = computed['run']; f(); }
+export function shadow(stable) { stable.run = decoy; }
+export function intact() { const f = stable.run; f(); }
+export function before() { const v = { run: selected }; const f = v.run; v.run = decoy; f(); }
+export function after(flag) { const v = { run: selected }; if (flag) v.run = decoy; const f = v.run; f(); }
+export function escaped(unknown) { const v = { run: selected }; unknown(v); const f = v.run; f(); }
+export function spread(unknown) { const v = { run: selected, ...unknown }; const f = v.run; f(); }
+function replaced() {}
+export function override(unknown) { replaced.bind = unknown; const f = replaced.bind(undefined); f(); }
+const wrapper = { run: replaced };
+export function wrapped() { const f = wrapper.run.bind(wrapper); f(); }
+class Service { static act() {} }
+export function masked(Service) { const f = Service.act.bind(Service); f(); }`,
+        },
+        [
+          calls('byArrow', 'arrow.run'),
+          calls('byExpression', 'local.run'),
+          fn('byMethod') + ' -> Method:' + file + ':computed.run#0',
+          calls('intact', 'selected'),
+          calls('before', 'selected'),
+        ],
+      );
+    },
+  );
+
+  it('ends the initial callback at its direct reassignment in ' + file, async () => {
+    const annotation = file.endsWith('.ts') ? ': number' : '';
+    await assertCachedCalls(
+      {
+        [file]: `function replacement() { return 2; }
+export function changed() {
+  let task = ()${annotation} => 1;
+  task = () => 2;
+  return task();
+}
+export function grouped() { let task = (() => 1); task = () => 2; return task(); }
+export function expression() { var task = function () { return 1; }; task = () => 2; return task(); }
+export function named() {
+  let task = () => 1;
+  const first = task();
+  task = replacement;
+  return first + task();
+}
+export function repeated() {
+  let task = () => 1;
+  const first = task();
+  task = () => 2;
+  return first + task();
+}
+export function saved() {
+  let task = () => 1;
+  const copy = task;
+  task = () => 2;
+  return copy();
+}
+export function shadow() {
+  let task = () => 1;
+  { let task = () => 2; task = replacement; }
+  return task();
+}
+export function captured() {
+  let task = () => 1;
+  function call() { return task(); }
+  const first = call();
+  task = () => 2;
+  return first;
+}
+export function restored() {
+  let task = () => 1;
+  const pair = [task];
+  [task] = pair;
+  return task();
+}`,
+      },
+      [
+        calls('named', 'named.task@9:2'),
+        calls('named', 'replacement'),
+        calls('repeated', 'repeated.task@15:2'),
+        calls('saved', 'saved.task@21:2'),
+        calls('shadow', 'shadow.task@27:2'),
+        calls('captured', 'captured.call@33:2'),
+        calls('captured.call@33:2', 'captured.task@32:2'),
+        calls('restored', 'restored.task@39:2'),
+      ],
+    );
+  });
+
+  it('snapshots mutable sources before later assignments in ' + file, async () => {
+    await assertCachedCalls(
+      {
+        [file]: `function selected() {}
+function decoy() {}
+let current = selected;
+const slots = { run: current };
+current = decoy;
+export function extracted() { const f = slots.run; f(); }
+export function local(flag) {
+  let value = selected;
+  const box = { run: value };
+  if (flag) value = decoy;
+  const f = box.run;
+  f();
+}
+export function bound() {
+  let value = selected;
+  const f = value.bind(undefined);
+  value = decoy;
+  f();
+}
+export function uncertain(flag) {
+  let value = selected;
+  if (flag) value = decoy;
+  const f = value.bind(undefined);
+  f();
+}
+function original() {}
+const operations = { run: original };
+export function overridden(replace) {
+  const method = operations.run;
+  method.bind = replace;
+  const f = operations.run.bind(operations);
+  f();
+}`,
+      },
+      [calls('extracted', 'selected'), calls('local', 'selected'), calls('bound', 'selected')],
+    );
+  });
+}

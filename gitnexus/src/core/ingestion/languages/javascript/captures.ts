@@ -32,9 +32,17 @@
 import { setTreeParseContext } from '../../file-parse-context.js';
 import {
   recordCommonJsModuleKind,
+  recordReceiverGuards,
   recordConditionalEsmExports,
+  recordReturnedCallables,
+  recordAwaitedValue,
 } from '../typescript/module-kind.js';
-import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import {
+  captureFactoryReturn,
+  captureResultCall,
+  type ReturnedCallables,
+} from '../typescript/returned-callables.js';
+import { makeScopeId, type Capture, type CaptureMatch } from 'gitnexus-shared';
 import { anonymousDefaultClassKeyword } from '../../class-extractors/configs/typescript-javascript.js';
 import { synthesizeTsJsClassIdentity } from '../typescript/class-identity.js';
 import {
@@ -45,12 +53,20 @@ import {
 } from '../../utils/ast-helpers.js';
 import { collectEsmExportEvidence, addEsmExportMarkerCaptures } from '../../ts-js-export-marker.js';
 import { splitImportStatement } from '../typescript/import-decomposer.js';
+import { callRangeKey, tsJsCallArguments } from '../typescript/argument-evidence.js';
 import { getJsParser, getJsScopeQuery, jsCachedTreeMatchesGrammar } from './query.js';
+import { validResourceDeclaration } from '../typescript/resource-declarations.js';
 import { computeTsArityMetadata } from '../typescript/arity-metadata.js';
-import { closureFieldInitializer } from '../typescript/callable-fields.js';
+import {
+  closureFieldInitializer,
+  hasMethodModifier,
+  initializerParent,
+} from '../typescript/callable-fields.js';
 import { synthesizeTsReceiverBinding } from '../typescript/receiver-binding.js';
+import { recoverJsTsSyntax } from '../typescript/syntax-recovery.js';
 import {
   JS_IDENT_PART,
+  newExprConstructorName,
   collectObjectPatternFields,
   createParamFieldEmitter,
   captureDestructuredParamNames,
@@ -63,12 +79,14 @@ import {
 } from '../typescript/param-destructuring.js';
 import {
   canonicalTypeScriptName,
+  isSymbolShadowed,
   methodPropertyName,
   isArrayElementIndex,
   numericLiteralValue,
 } from '../typescript/identifiers.js';
-import { jsDocArrayTypeCaptures } from './jsdoc-arrays.js';
-import { unboundCallableName } from '../typescript/unbound-callables.js';
+import { jsDocArrayTypeCaptures, jsDocTypeShadows } from './jsdoc-arrays.js';
+import { captureIteration } from '../typescript/iteration.js';
+import { callableFlowName, unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
 import {
   findSelfOrAncestorOfType,
@@ -77,17 +95,31 @@ import {
   synthesizeForOfMapTupleBindings,
   capturePropertyOwner,
   captureTsJsMethodReturn,
+  captureTsJsArguments,
+  captureTsJsReceiver,
+  classifyMemberAccess,
+  tsJsFunctionParameters,
+  dropRebindingFacts,
+  tsJsScopeCapture,
 } from '../typescript/captures.js';
 import { reducesToContainedType } from '../typescript/interpret.js';
 
-/** JavaScript's spelling of a class-field declaration — the TypeScript grammar
- *  calls the same construct `public_field_definition`. Named here, not in the
- *  shared predicate, so each literal is checked against the grammar of the file
- *  it lives in (`grammar-literal-validation`). */
-const JS_CLASS_FIELD_DEFINITION_TYPES: ReadonlySet<string> = new Set(['field_definition']);
+import { JS_CLASS_FIELD_DEFINITION_TYPES } from './class-elements.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import { synthesizeCjsModuleExports } from '../typescript/cjs-module-exports.js';
 import { synthesizeTsLocalImports } from '../typescript/local-loaders.js';
+import {
+  INTERSECTION_LIMIT,
+  recordProjection,
+  type TypeProjections,
+} from '../typescript/type-projections.js';
+import { applyCallableAliases } from '../typescript/callable-aliases.js';
+import {
+  preservePromiseShadows,
+  tsAwaitedType,
+  type ReceiverFacts,
+} from '../typescript/awaited.js';
+import { singleReturnExpression } from '../typescript/default-factory.js';
 import {
   fixedNodeModuleFormat,
   isShadowedCjsExportAssignment,
@@ -102,7 +134,7 @@ import {
   callableAssignment,
   type PropertyLoopContext,
 } from '../typescript/property-assignment-loop.js';
-import type { ElementIndexEvidence } from '../../utils/call-analysis.js';
+import { unwrapTransparentReceiver, type ElementIndexEvidence } from '../../utils/call-analysis.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 
 import {
@@ -159,6 +191,7 @@ const blockDeclaresBinding = (block: SyntaxNode): boolean => {
   for (let i = 0; i < block.namedChildCount; i++) {
     const child = block.namedChild(i);
     if (child !== null && BLOCK_BINDING_CHILD_TYPES.has(child.type)) return true;
+    if (child?.type === 'using_declaration' && validResourceDeclaration(child)) return true;
   }
   return false;
 };
@@ -174,8 +207,11 @@ const CALL_TAGS = [
 ] as const;
 
 const JS_CALLABLE_CAPTURE_OPTIONS = {
+  functionName: callableFlowName,
+  extractFunctionParameters: tsJsFunctionParameters,
   functionNodeTypes: new Set<string>(FUNCTION_NODE_TYPES),
   callNodeTypes: new Set(['call_expression']),
+  extractCallArguments: tsJsCallArguments,
   parameterListNodeTypes: new Set(['formal_parameters', 'arguments']),
   parameterNodeTypes: new Set(['identifier', 'rest_pattern', 'assignment_pattern']),
   bindingNodeTypes: new Set(['variable_declarator']),
@@ -208,26 +244,6 @@ function pickFirstNode(
   return undefined;
 }
 
-/** Filter `@reference.read.member` in non-read contexts (same logic as TS). */
-function shouldEmitReadMember(memberNode: SyntaxNode): boolean {
-  const parent = memberNode.parent;
-  if (parent === null) return true;
-  switch (parent.type) {
-    case 'call_expression':
-      return parent.childForFieldName('function')?.id !== memberNode.id;
-    case 'new_expression':
-      return parent.childForFieldName('constructor')?.id !== memberNode.id;
-    case 'assignment_expression':
-    case 'augmented_assignment_expression':
-      return parent.childForFieldName('left')?.id !== memberNode.id;
-    case 'jsx_self_closing_element':
-    case 'jsx_opening_element':
-      return parent.childForFieldName('name')?.id !== memberNode.id;
-    default:
-      return true;
-  }
-}
-
 /** Find the first JS function-like node at the given range.
  *  Prefers the threaded anchor node (walk up its parent chain) so the common
  *  case avoids a root re-scan; falls back to a range scan from root only when
@@ -246,34 +262,9 @@ function findFunctionNode(
   return null;
 }
 
-/** Infer a callsite argument's static type from literal shapes. */
-function inferArgType(argNode: SyntaxNode): string {
-  switch (argNode.type) {
-    case 'number':
-      return 'number';
-    case 'string':
-    case 'template_string':
-      return 'string';
-    case 'true':
-    case 'false':
-      return 'boolean';
-    case 'null':
-      return 'null';
-    case 'undefined':
-      return 'undefined';
-    case 'array':
-      return 'Array';
-    case 'object':
-      return 'object';
-    case 'regex':
-      return 'RegExp';
-    case 'new_expression': {
-      const ctor = argNode.childForFieldName('constructor');
-      return ctor?.text ?? '';
-    }
-    default:
-      return '';
-  }
+function argumentCast(node: SyntaxNode) {
+  const comment = jsDocTypeComment(node);
+  return comment ? (parseJsDocType(comment) ?? '') : undefined;
 }
 
 // ─── JSDoc type binding synthesis ────────────────────────────────────────
@@ -551,10 +542,17 @@ function parseJsDocReturn(text: string): string | null {
   return m ? m[1].trim() : null;
 }
 
-/** Extract `@type {Type}` from a JSDoc comment (variable-level annotation). */
+const JSDOC_TYPE_TAG = /(?:^|[\s*])@type(?=[\s{])/u;
+const BARE_TYPE_NAME = String.raw`[ \t]+(${JS_IDENT_PART})(?=[ \t]*(?:\*\/|[\r\n]|$))`;
+const TYPE_VALUE = new RegExp(String.raw`^(?:\s*\{([^}]+)\}|${BARE_TYPE_NAME})`, 'u');
+
+/** For unbraced types, accept only a complete identifier. A union or path
+ * cannot be shortened to a plausible but incorrect owner. */
 function parseJsDocType(text: string): string | null {
-  const m = /@type\s+\{([^}]+)\}/.exec(text);
-  return m ? m[1].trim() : null;
+  const tag = JSDOC_TYPE_TAG.exec(text);
+  if (!tag) return null;
+  const value = TYPE_VALUE.exec(text.slice(tag.index + tag[0].length));
+  return (value?.[1] ?? value?.[2])?.trim() ?? null;
 }
 
 interface JsDocHeritageEntry {
@@ -724,11 +722,8 @@ function jsDocFieldTypeSpelling(rawType: string): string | null {
  * gate, which is why they run before it:
  *
  *   - `static` fields are dropped, exactly as the query-driven annotation path
- *     drops them in `emitJsScopeCaptures` — a static member belongs to the class
- *     object and would silently RETYPE an instance field of the same name. The
- *     full cost of that trade, measured, is in `isStaticClassFieldBinding`
- *     (#2807). Re-checked here because the synthesis pass runs outside the
- *     match loop that applies it.
+ *     keeps them out of instance bindings. The synthesis pass runs outside
+ *     the match loop, so it needs the same `isStaticClassFieldBinding` guard.
  *   - a name that is not a plain identifier (a computed key, a string key)
  *     names nothing `this.x` could look up.
  *
@@ -1031,16 +1026,82 @@ const DOC_DECLARATIONS = [
   ...DOC_VARIABLE_DECLARATIONS,
 ];
 
+/** Primitive and complex JSDoc types may have no class binding. The
+ * annotation still precludes substituting the initializer's type. */
+function jsDocTypeComment(node: SyntaxNode | null | undefined) {
+  const comment = node && precedingJsDoc(node);
+  return comment && JSDOC_TYPE_TAG.test(comment) ? comment : undefined;
+}
+
+/** A JSDoc cast owns a parenthesized call's result even when the call
+ * itself has a more specific return type. Only a named type supplies a target. */
+function captureJsDocCallCast(grouped: Record<string, Capture>, nodes: Record<string, SyntaxNode>) {
+  const call = nodes['@reference.call.member'];
+  const receiver = nodes['@reference.receiver'];
+  if (!call || receiver?.type !== 'parenthesized_expression') return false;
+  const operand = unwrapTransparentReceiver(receiver);
+  if (operand.type !== 'call_expression' && operand.type !== 'new_expression') return false;
+  let doc: string | undefined;
+  for (let node = operand.parent; node?.type === 'parenthesized_expression'; node = node.parent) {
+    doc = jsDocTypeComment(node) ?? doc;
+  }
+  doc = jsDocTypeComment(call) ?? doc;
+  if (!doc) return false;
+  const type = parseJsDocType(doc);
+  if (type && JSDOC_IDENT_PATH_RE.test(type)) {
+    grouped['@reference.receiver'] = syntheticCapture(
+      '@reference.receiver',
+      receiver,
+      '(' + type + ') ' + operand.text,
+    );
+  }
+  return true;
+}
+
 function precedingJsDoc(node: SyntaxNode): string | undefined {
+  return documentationNode(node)?.text;
+}
+
+function documentationNode(node: SyntaxNode): SyntaxNode | undefined {
   for (
     let sibling = node.previousNamedSibling;
     sibling?.type === 'comment';
     sibling = sibling.previousNamedSibling
   ) {
-    if (sibling.text.startsWith('/**')) return sibling.text;
+    if (sibling.text.startsWith('/**')) return sibling;
   }
   // An exported declaration can also be documented before the export keyword.
-  return node.parent?.type === 'export_statement' ? precedingJsDoc(node.parent) : undefined;
+  return node.parent?.type === 'export_statement' ? documentationNode(node.parent) : undefined;
+}
+
+const JSDOC_THIS = new RegExp(
+  String.raw`(?:^|\s)@this\s*\{\s*(?:(typeof)\s+)?(${JS_IDENT_PART})\s*\}`,
+  'u',
+);
+
+function functionDocumentation(fn: SyntaxNode) {
+  let doc = precedingJsDoc(fn);
+  if (!doc) {
+    const parent = initializerParent(fn);
+    if (parent?.type === 'field_definition' || parent?.type === 'pair')
+      doc = precedingJsDoc(parent);
+    else if (parent?.type === 'variable_declarator') {
+      const declaration = parent.parent;
+      if (declaration?.namedChild(0)?.id === parent.id) doc = precedingJsDoc(declaration);
+    }
+  }
+  return doc;
+}
+
+/** An unsupported written receiver must not fall back to the enclosing class. */
+function declaredThis(fn: SyntaxNode): string | null | undefined {
+  if (fn.type === 'arrow_function' || fn.type === 'class_static_block') return;
+  const doc = functionDocumentation(fn);
+  if (!doc?.includes('@this')) return;
+  if (doc.indexOf('@this') !== doc.lastIndexOf('@this')) return null;
+  const match = JSDOC_THIS.exec(doc);
+  if (!match) return null;
+  return match[1] ? 'typeof ' + match[2] : match[2];
 }
 
 function documentedFunction(node: SyntaxNode): SyntaxNode | null {
@@ -1060,6 +1121,26 @@ function documentedReturnName(node: SyntaxNode): string | undefined {
 }
 
 type TypeCaptures = ReturnType<typeof jsDocArrayTypeCaptures>;
+
+/** A qualified JSDoc type may use a documentation-only namespace. A single
+ * matching construction can justify the local spelling independently. */
+function jsDocProducedType(node: SyntaxNode, type: string): string {
+  if (!type.includes('.')) return type;
+  const yielded = tsAwaitedType(type);
+  const fn = yielded && documentedFunction(node);
+  if (!fn || !yielded.includes('.') || !fn.children.some((child) => child.type === 'async'))
+    return type;
+  const expression = singleReturnExpression(fn);
+  const owner = newExprConstructorName(expression);
+  if (
+    !owner ||
+    owner.includes('.') ||
+    !yielded.endsWith('.' + owner) ||
+    isSymbolShadowed(expression, owner, fn.parent)
+  )
+    return type;
+  return `Promise<${owner}>`;
+}
 
 function emitJsDocVariableTypes(
   node: SyntaxNode,
@@ -1082,21 +1163,112 @@ function emitJsDocVariableTypes(
   }
 }
 
+const DOC_TYPE_NAME = new RegExp(
+  String.raw`(?:^|[\s*])@(?:(?:(returns?|param)\s+|type\s*)\{\s*(${JS_IDENT_PART})\s*\}|type${BARE_TYPE_NAME})`,
+  'gu',
+);
+const DOC_INTRINSICS = new Set([
+  'any',
+  'bigint',
+  'boolean',
+  'false',
+  'never',
+  'null',
+  'number',
+  'object',
+  'string',
+  'symbol',
+  'true',
+  'undefined',
+  'unknown',
+  'void',
+]);
+
+/** Keep the exact type token in its comment's lexical scope. Parameter and
+ * result references belong to the function even though its body starts later. */
+function emitDocTypeReferences(
+  node: SyntaxNode,
+  comment: SyntaxNode,
+  filePath: string,
+  shadowed: ReturnType<typeof jsDocTypeShadows>,
+  out: CaptureMatch[],
+) {
+  const text = comment.text;
+  let { row, column } = comment.startPosition;
+  let cursor = 0;
+  for (const match of text.matchAll(DOC_TYPE_NAME)) {
+    const name = match[2] ?? match[3];
+    if (DOC_INTRINSICS.has(name) || shadowed(node, [name])) continue;
+    const start = match.index + match[0].lastIndexOf(name);
+    while (cursor < start) {
+      if (text[cursor++] === '\n') {
+        row++;
+        column = 0;
+      } else column++;
+    }
+    const range = {
+      startLine: row + 1,
+      startCol: column,
+      endLine: row + 1,
+      endCol: column + name.length,
+    };
+    const fn = match[1] && documentedFunction(node);
+    const caller =
+      fn && makeScopeId({ filePath, kind: 'Function', range: syntheticCapture('', fn, '').range });
+    out.push({
+      '@reference.type_reference': { name: '@reference.type_reference', text: name, range },
+      '@reference.name': { name: '@reference.name', text: name, range },
+      '@reference.lookup-purpose': { name: '@reference.lookup-purpose', text: 'type', range },
+      ...(caller && {
+        '@reference.caller-scope': { name: '@reference.caller-scope', text: caller, range },
+      }),
+    });
+  }
+}
+
+function emitJsDocReturnBinding(
+  node: SyntaxNode,
+  text: string,
+  out: CaptureMatch[],
+  typeCaptures: TypeCaptures,
+) {
+  const returnType = parseJsDocReturn(text);
+  if (!returnType) return;
+  const name = documentedReturnName(node);
+  if (!name) return;
+  const getter = node.type === 'method_definition' && hasMethodModifier(node, 'get');
+  if (getter && hasMethodModifier(node, 'static')) return;
+  out.push({
+    '@type-binding.name': syntheticCapture('@type-binding.name', node, name),
+    ...typeCaptures(node, jsDocProducedType(node, returnType)),
+    '@type-binding.return': syntheticCapture('@type-binding.return', node, '1'),
+    ...(getter && {
+      '@type.member-return': syntheticCapture('@type.member-return', node, ''),
+    }),
+  });
+}
+
 function synthesizeJsDocBindings(
   root: SyntaxNode,
   out: CaptureMatch[],
   emit: EmitParamField,
+  filePath: string,
 ): Set<number> {
   const documented = new Set<number>();
-  const typeCaptures = jsDocArrayTypeCaptures(out);
-  for (const node of root.descendantsOfType(DOC_DECLARATIONS)) {
-    const text = precedingJsDoc(node);
-    if (!text) continue;
+  const nodes = root.descendantsOfType([...DOC_DECLARATIONS, 'comment']);
+  const shadowed = jsDocTypeShadows(nodes);
+  const typeCaptures = jsDocArrayTypeCaptures(out, shadowed);
+  for (const node of nodes) {
+    if (node.type === 'comment') continue;
+    const comment = documentationNode(node);
+    if (!comment) continue;
+    const text = comment.text;
     if (node.type === 'field_definition') {
       const field = jsDocBindableFieldName(node);
       if (field) emitJsDocFieldBinding(text, field, out);
       continue;
     }
+    emitDocTypeReferences(node, comment, filePath, shadowed, out);
     emitJsDocParamsForFunction(
       parseJsDocParams(text),
       documentedFunction(node),
@@ -1105,14 +1277,7 @@ function synthesizeJsDocBindings(
       emit,
       typeCaptures,
     );
-    const returnType = parseJsDocReturn(text);
-    const name = returnType && documentedReturnName(node);
-    if (name && returnType)
-      out.push({
-        '@type-binding.name': syntheticCapture('@type-binding.name', node, name),
-        ...typeCaptures(node, returnType),
-        '@type-binding.return': syntheticCapture('@type-binding.return', node, '1'),
-      });
+    emitJsDocReturnBinding(node, text, out, typeCaptures);
     emitJsDocVariableTypes(node, text, out, typeCaptures);
   }
   return documented;
@@ -1408,6 +1573,18 @@ function terminalJsHeritageNameNode(node: SyntaxNode): SyntaxNode | null {
 
 // ─── Main emitter ──────────────────────────────────────────────────────────
 
+// Keep the narrower JavaScript scan on files with no class guards.
+function jsGuardEvidence(sourceText: string) {
+  if (sourceText.includes('instanceof')) return {};
+}
+
+/** A guarded method and the class it returns may be in different modules. */
+function recordJsClassProjection(anchor: SyntaxNode | undefined, projections?: TypeProjections) {
+  const body = anchor?.childForFieldName('body');
+  if (!anchor || !body || body.namedChildCount > INTERSECTION_LIMIT) return projections;
+  return recordProjection(anchor, body, projections);
+}
+
 export function emitJsScopeCaptures(
   sourceText: string,
   filePath: string,
@@ -1425,9 +1602,10 @@ export function emitJsScopeCaptures(
       bufferSize: getTreeSitterBufferSize(sourceText),
     });
   }
+  tree = recoverJsTsSyntax(tree, sourceText);
 
   setTreeParseContext(tree, sourceMeta?.parseContext);
-  recordCommonJsModuleKind(tree.rootNode, filePath);
+  const mayImport = sourceText.includes('import') || sourceText.includes('require');
 
   const rawMatches = getJsScopeQuery(grammarPath).matches(tree.rootNode);
   // Export evidence, read once per file (see `ts-js-export-marker.ts`).
@@ -1441,6 +1619,13 @@ export function emitJsScopeCaptures(
   const propertyLoops = new Map<number, PropertyLoopContext | null>();
   const previousStatements = new Map<number, SyntaxNode | null>();
   const definiteBodies = new Map<number, boolean>();
+  const guards = jsGuardEvidence(sourceText);
+  let projections: TypeProjections | undefined;
+  const hasReceiverDocs = sourceText.includes('@this');
+  const hasTypeDocs = sourceText.includes('@type');
+  const returnedCallables: ReturnedCallables = {};
+  const receiverFacts: ReceiverFacts = {};
+  let lastResource: { id: number; valid: boolean } | undefined;
 
   for (const m of rawMatches) {
     const grouped: Record<string, Capture> = {};
@@ -1453,8 +1638,23 @@ export function emitJsScopeCaptures(
     const groupedNodes: Record<string, SyntaxNode> = {};
     for (const c of m.captures) {
       const tag = '@' + c.name;
-      grouped[tag] = nodeToCapture(tag, c.node);
+      grouped[tag] = tsJsScopeCapture(tag, c.node);
       groupedNodes[tag] = c.node;
+    }
+    projections = recordJsClassProjection(groupedNodes['@declaration.class'], projections);
+    const resultName = hasTypeDocs && groupedNodes['@call-result-assignment.lhs'];
+    if (
+      resultName &&
+      !grouped['@call-result-assignment.element'] &&
+      jsDocTypeComment(resultName.parent?.parent)
+    )
+      continue;
+    if (!classifyMemberAccess(grouped, groupedNodes)) continue;
+    const resource = groupedNodes['@declaration.const'];
+    if (resource?.type === 'using_declaration') {
+      if (lastResource?.id !== resource.id)
+        lastResource = { id: resource.id, valid: validResourceDeclaration(resource) };
+      if (!lastResource.valid) continue;
     }
     const literalKey = groupedNodes['@literal.key'];
     if (literalKey) {
@@ -1477,6 +1677,7 @@ export function emitJsScopeCaptures(
     )
       continue;
     if (Object.keys(grouped).length === 0) continue;
+    captureIteration(grouped, groupedNodes['@type-binding.alias']);
 
     // Decompose ESM import_statement / re-export export_statement.
     if (grouped['@import.statement'] !== undefined) {
@@ -1508,7 +1709,6 @@ export function emitJsScopeCaptures(
       continue;
     }
 
-    // Filter @reference.read.member false-positives.
     // See the matching filter in typescript/captures.ts: a `statement_block`
     // that IS a function body duplicates the enclosing Function scope, and
     // keeping it puts a redundant level inside every function for every
@@ -1518,16 +1718,6 @@ export function emitJsScopeCaptures(
       const parentType = blockNode?.parent?.type;
       if (parentType !== undefined && JS_FUNCTION_BODY_OWNER_TYPES.has(parentType)) continue;
       if (blockNode === undefined || !blockDeclaresBinding(blockNode)) continue;
-    }
-
-    if (grouped['@reference.read.member'] !== undefined) {
-      const anchor = grouped['@reference.read.member'];
-      const memberNode =
-        findSelfOrAncestorOfType(groupedNodes['@reference.read.member'], 'member_expression') ??
-        findNodeAtRange(tree.rootNode, anchor.range, 'member_expression');
-      if (memberNode === null || !shouldEmitReadMember(memberNode)) {
-        continue;
-      }
     }
 
     // A `static` class field is a member of the class object, not of instances,
@@ -1558,6 +1748,7 @@ export function emitJsScopeCaptures(
     const fnDeclAnchor = grouped['@declaration.function'];
     const unbound = groupedNodes['@callable.unbound'];
     if (unbound !== undefined) {
+      captureFactoryReturn(returnedCallables, unbound, grouped['@callable.unbound'].range);
       grouped['@declaration.name'] = syntheticCapture(
         '@declaration.name',
         unbound,
@@ -1701,23 +1892,18 @@ export function emitJsScopeCaptures(
         findNodeAtRange(tree.rootNode, callAnchor.range, 'call_expression') ??
         findNodeAtRange(tree.rootNode, callAnchor.range, 'new_expression');
       if (callNode !== null) {
-        const argList = callNode.childForFieldName('arguments');
-        const args: SyntaxNode[] =
-          argList === null
-            ? []
-            : argList.namedChildren.filter(
-                (c): c is SyntaxNode => c !== null && c.type !== 'comment',
-              );
-        grouped['@reference.arity'] = syntheticCapture(
-          '@reference.arity',
+        const { tagged, evidence } = captureTsJsArguments(
+          grouped,
           callNode,
-          String(args.length),
+          mayImport,
+          hasTypeDocs ? argumentCast : undefined,
         );
-        grouped['@reference.parameter-types'] = syntheticCapture(
-          '@reference.parameter-types',
-          callNode,
-          JSON.stringify(args.map(inferArgType)),
-        );
+        if (evidence) {
+          receiverFacts.callArguments ??= {};
+          receiverFacts.callArguments[callRangeKey(grouped[callAnchor.name].range)] = evidence;
+        }
+        if (grouped['@reference.call.free'] && !tagged)
+          captureResultCall(returnedCallables, callNode, callAnchor.range);
       }
     }
 
@@ -1726,12 +1912,15 @@ export function emitJsScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(
-      grouped,
-      groupedNodes['@reference.receiver'],
-      undefined,
-      isElementIndex ?? jsSubscriptSelectsElement,
-    );
+    if (!hasTypeDocs || !captureJsDocCallCast(grouped, groupedNodes)) {
+      captureTsJsReceiver(grouped, groupedNodes, receiverFacts);
+      synthesizeReceiverChainCapture(
+        grouped,
+        groupedNodes['@reference.receiver'],
+        undefined,
+        isElementIndex ?? jsSubscriptSelectsElement,
+      );
+    }
     // Fresh allocations and receiver evidence must precede loop classification.
     capturePropertyOwner(
       grouped,
@@ -1757,7 +1946,10 @@ export function emitJsScopeCaptures(
       );
       if (fnNode !== null) {
         captureDestructuredParamNames(fnNode, grouped);
-        const synth = synthesizeTsReceiverBinding(fnNode);
+        const synth = synthesizeTsReceiverBinding(
+          fnNode,
+          hasReceiverDocs ? declaredThis(fnNode) : undefined,
+        );
         if (synth !== null) out.push(synth);
       }
     }
@@ -1765,18 +1957,50 @@ export function emitJsScopeCaptures(
 
   // Post-query synthesis passes.
   const namedTree = indexNamedTree(tree.rootNode);
-  const localImports = synthesizeTsLocalImports(namedTree, filePath, out, undefined, cachedTree);
-  synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
+  const localImports = synthesizeTsLocalImports(
+    namedTree,
+    filePath,
+    out,
+    undefined,
+    cachedTree,
+    guards,
+    undefined,
+    (declaration) => {
+      if (
+        declaration.type !== 'function_declaration' &&
+        declaration.type !== 'function_expression' &&
+        declaration.type !== 'arrow_function'
+      )
+        return !!jsDocTypeComment(declaration);
+      const doc = functionDocumentation(declaration);
+      return !!doc && /(?:^|[\s*])@(?:type|returns?|overload|template)\b/u.test(doc);
+    },
+    receiverFacts,
+  );
+  synthesizeCjsModuleExports(namedTree, filePath, out, localImports);
   const emitField = createParamFieldEmitter(out);
-  const documented = synthesizeJsDocBindings(tree.rootNode, out, emitField);
+  const documented = synthesizeJsDocBindings(tree.rootNode, out, emitField, filePath);
   synthesizeJsDestructuredParamDefaults(tree.rootNode, documented, emitField);
+  recordCommonJsModuleKind(
+    tree.rootNode,
+    filePath,
+    undefined,
+    undefined,
+    receiverFacts.callArguments,
+  );
   recordParamAccessGuards(tree.rootNode, filePath, out);
   synthesizeConstructorFieldBindings(tree.rootNode, out);
   synthesizeDestructuringBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
   synthesizeJsInheritanceReferences(tree.rootNode, out);
   out.push(...synthesizeCallableFlowCaptures(namedTree, JS_CALLABLE_CAPTURE_OPTIONS));
+  applyCallableAliases(out, localImports.callableAliases, localImports.indexedCalls);
+  if (localImports.varRedeclarations) dropRebindingFacts(out, localImports.varRedeclarations);
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
+  recordReturnedCallables(filePath, returnedCallables);
+  preservePromiseShadows(out, tree.rootNode, localImports, receiverFacts);
+  recordAwaitedValue(filePath, receiverFacts);
+  recordReceiverGuards(filePath, guards, projections);
   return out;
 }

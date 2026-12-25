@@ -361,6 +361,179 @@ test('published calls retain the compiler target at each stored call range', () 
   );
 });
 
+test('a free alias and a namespace member need disjoint publication evidence', () => {
+  const pair = { caller: 'main', target: 'Tools.open' };
+  const free = { ...pair, file: 'a.ts', start: '4:2', end: '4:8' };
+  const member = { ...pair, file: 'a.ts', start: '4:11', end: '4:23' };
+  const expected = [free, { ...member, member: true }];
+  const check = (edges, receipts) => comparePublishedCalls(expected, edges, receipts);
+  check([member, pair], [free]);
+  assert.throws(() => check([member, pair]), /Mixed located and positionless/);
+  assert.throws(() => check([member, pair], []), /Missing aggregated/);
+  assert.throws(() => check([member, pair], [member]), /Unexpected aggregated/);
+  assert.throws(() => check([free, pair], [member]), /Mixed located and positionless/);
+  assert.throws(() => check([pair], [free, member]), /Missing published/);
+  assert.throws(() => check([member, member, pair], [free]), /Duplicate published/);
+  assert.throws(() => check([member, pair, pair], [free]), /Duplicate published/);
+});
+
+test('wrapped namespace calls keep their own member spans beside the bare import', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-member-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(path.join(project, 'target.ts'), 'export function open() {}');
+  writeFileSync(path.join(project, 'decoy.ts'), 'export function open() {}');
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    `import { open } from './target';
+import * as Tools from './target';
+import * as Other from './decoy';
+export function use() {
+  open();
+  (Tools.open)();
+  Tools['open']();
+  Tools.open!();
+  (Tools.open as typeof Tools.open)();
+  (Tools.open satisfies typeof Tools.open)();
+  (<typeof Tools.open>Tools.open)();
+  ((Tools.open) /* lhs*/ as typeof /* rhs*/ Tools.open)();
+  (Tools.open satisfies typeof Other.open)();
+  (Tools.open satisfies () => void)();
+}
+`,
+  );
+  let calls;
+  await compareProject(project, {}, [], ({ reference }) => {
+    calls = reference.publishedCalls;
+  });
+  assert.deepEqual(new Set(calls.map(({ target }) => target)), new Set(['target.ts#1:7']));
+  assert.deepEqual(
+    calls.map(({ start, end, member }) => [start, end, Boolean(member)]),
+    [
+      ['5:2', '5:8', false],
+      ['6:2', '6:16', true],
+      ['7:2', '7:17', true],
+      ['8:2', '8:15', true],
+      ['9:2', '9:37', true],
+      ['10:2', '10:44', true],
+      ['11:2', '11:35', true],
+      ['12:2', '12:57', true],
+      ['13:2', '13:44', true],
+      ['14:2', '14:37', true],
+    ],
+  );
+});
+
+test('a substituted call signature cannot identify the implementation of a cast member', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-member-cast-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(path.join(project, 'target.ts'), 'export function open() {}');
+  writeFileSync(path.join(project, 'decoy.ts'), 'export function open() {}');
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    `import * as Tools from './target';
+import * as Other from './decoy';
+export function unsafe() {
+  (Tools.open as typeof Other.open)();
+  (Tools.open as unknown as typeof Tools.open)();
+  (Tools.open as () => void)();
+  (<typeof Other.open>Tools.open)();
+  (Tools.open as typeof Other.open satisfies typeof Tools.open)();
+}
+`,
+  );
+  const { publishedCalls } = compilerReport(project);
+  assert.deepEqual(
+    publishedCalls.map(({ target }) => target),
+    ['decoy.ts#1:7', 'target.ts#1:7', 'app.ts#6:17', 'decoy.ts#1:7', 'decoy.ts#1:7'],
+  );
+  const { graph } = await runPipelineFromRepo(project, () => {});
+  assert.deepEqual([...graph.iterRelationshipsByType('CALLS')], []);
+});
+
+test('namespace tags and components publish spans while constructors aggregate', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-tsx-members-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'target.ts'),
+    `export function format(strings: TemplateStringsArray) { return strings[0]; }
+export function Button() { return null; }
+export class Widget { constructor() {} }
+`,
+  );
+  writeFileSync(
+    path.join(project, 'app.tsx'),
+    `import { Button, format, Widget } from './target';
+import * as UI from './target';
+export function use() {
+  format\`a\`;
+  UI.format\`b\`;
+  const a = <Button/>;
+  const b = <UI.Button/>;
+  const c = <UI.Button></UI.Button>;
+  new Widget();
+  new UI.Widget();
+}
+`,
+  );
+  let calls;
+  await compareProject(project, {}, [], ({ reference }) => {
+    calls = reference.publishedCalls;
+  });
+  assert.deepEqual(
+    calls.map(({ start, end, member }) => [start, end, Boolean(member)]),
+    [
+      ['4:2', '4:11', false],
+      ['5:2', '5:14', true],
+      ['6:12', '6:21', false],
+      ['7:12', '7:24', true],
+      ['8:12', '8:23', true],
+      ['9:2', '9:14', false],
+      ['10:2', '10:17', false],
+    ],
+  );
+});
+
+test('aggregated free calls retain each compiler range, caller and declaration', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-free-calls-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(path.join(project, 'defs.ts'), 'export function target() {}');
+  writeFileSync(
+    path.join(project, 'calls.ts'),
+    `import { target as run } from './defs.js';
+function other() {}
+export function left() { run(); run(); other(); }
+export function right() { run(); }
+`,
+  );
+  const emitted = [];
+  let reports;
+  await compareProject(project, { onFreeCallSite: (site) => emitted.push(site) }, [], (value) => {
+    reports = value;
+  });
+  const { reference, publishedCalls, freeCallSites } = reports;
+  assert.equal(reference.publishedCalls.length, 4);
+  assert.equal(emitted.length, 4);
+  assert.equal(publishedCalls.length, 3);
+  assert.ok(publishedCalls.every((edge) => !edge.site));
+  const [first, repeated, other, right] = reference.publishedCalls;
+  const published = publishedCalls.map(({ from, to }) => ({ caller: from, target: to }));
+  const verify = (sites) => comparePublishedCalls(reference.publishedCalls, published, sites);
+  verify(freeCallSites);
+  assert.throws(() => verify([first, other, right]), /Missing aggregated CALLS/);
+  assert.equal(freeCallSites.length, 4);
+  assert.throws(() => verify([first, first, other, right]), /Unexpected aggregated CALLS/);
+  const wrongCaller = { ...repeated, caller: right.caller };
+  const wrongTarget = { ...repeated, target: other.target };
+  assert.throws(
+    () => verify([first, wrongCaller, other, { ...right, caller: first.caller }]),
+    /Unexpected aggregated CALLS/,
+  );
+  assert.throws(
+    () => verify([first, wrongTarget, { ...other, target: first.target }, right]),
+    /Unexpected aggregated CALLS/,
+  );
+});
+
 test('an unchecked shadowed receiver cannot acquire the typed receiver’s published edge', () => {
   const key = 'compiler-conformance/typescript-shadowed-receiver';
   const project = path.resolve(root, '../..', key);
@@ -484,6 +657,155 @@ export function run(c: C) { C.m(); c['static.m'](); }
   await compareProject(project);
 });
 
+test('a decorator is outside the method that owns a call', async () => {
+  const project = path.resolve(root, '../typescript-decorators');
+  const { publishedCalls } = compilerReport(project);
+  const caller = JSON.stringify(['feature.ts#6:7', false, 'execute', 'feature.ts#9:2']);
+  assert.deepEqual(
+    publishedCalls.map((call) => call.caller),
+    [caller, caller],
+  );
+  const onDecorator = JSON.stringify(['feature.ts#6:7', false, 'execute', 'feature.ts#8:2']);
+  assert.throws(
+    () =>
+      comparePublishedCalls(
+        publishedCalls,
+        publishedCalls.map((call) => ({ ...call, caller: onDecorator })),
+      ),
+    /Unexpected published CALLS/,
+  );
+  await compareProject(project);
+});
+
+test('the compiler assigns getter and setter calls to the declaring accessor', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-accessor-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'items.ts'),
+    `class Item { save() {} }
+export class Store {
+  get item() { return new Item(); }
+  static get defaultItem() { return new Item(); }
+  set replacement(value: Item) { value.save(); }
+  static set defaultItem(value: Item) { value.save(); }
+}
+`,
+  );
+  const { publishedCalls } = compilerReport(project);
+  assert.deepEqual(
+    publishedCalls.map(({ start, caller }) => [start, caller]),
+    [
+      ['3:22', JSON.stringify(['items.ts#2:7', false, 'item', 'items.ts#3:2'])],
+      ['4:36', JSON.stringify(['items.ts#2:7', true, 'defaultItem', 'items.ts#4:2'])],
+      ['5:33', JSON.stringify(['items.ts#2:7', false, 'replacement', 'items.ts#5:2'])],
+      ['6:40', JSON.stringify(['items.ts#2:7', true, 'defaultItem', 'items.ts#6:2'])],
+    ],
+  );
+  const swapped = publishedCalls.map((call) => ({ ...call }));
+  [swapped[1].caller, swapped[3].caller] = [swapped[3].caller, swapped[1].caller];
+  assert.throws(() => comparePublishedCalls(publishedCalls, swapped), /Unexpected published CALLS/);
+  await compareProject(project);
+});
+
+test('a getter and setter referencing one type need separate declaration positions', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-accessor-types-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    `class Item {}
+class Wrapper {
+  get item(): Item { throw 0; }
+  set item(value: Item) {}
+}
+`,
+  );
+  let original;
+  await assert.rejects(
+    compareProject(project, {}, [], ({ reference, observed }) => {
+      const [get, set] = observed.USES.sites;
+      assert.deepEqual([get, set], reference.USES.sites);
+      original = [get, set].map(({ start, ownerDeclaration }) => [start, ownerDeclaration]);
+      [get.ownerDeclaration, set.ownerDeclaration] = [set.ownerDeclaration, get.ownerDeclaration];
+    }),
+    (error) => error.cause?.message.includes('Missing from GitNexus: app.ts:3:14..3:18'),
+  );
+  assert.deepEqual(original, [
+    ['3:14', 'app.ts#3:2'],
+    ['4:18', 'app.ts#4:2'],
+  ]);
+});
+
+test('property comparisons include alias fields and exclude same-name inline parameters', async () => {
+  const project = path.resolve(root, '../../lang-resolution/typescript-alias-fields');
+  let reports;
+  await compareProject(project, {}, [], (data) => {
+    reports = data;
+  });
+  for (const report of [reports.reference, reports.observed]) {
+    const reads = report.PROPERTY_READS.sites;
+    assert.equal(reads.length, 6);
+    assert.deepEqual(
+      reads
+        .filter(({ file, start }) => file === 'contracts.ts' && start.startsWith('14:'))
+        .map(({ start, end, target }) => [start, end, target])
+        .sort(compareStringTuples),
+      [
+        ['14:32', '14:45', 'contracts.ts#5:2'],
+        ['14:9', '14:29', 'contracts.ts#6:2'],
+      ],
+    );
+  }
+});
+
+test('property reads keep each span with the caller that owns it', async () => {
+  const project = path.resolve(root, '../typescript-property-access');
+  let original;
+  await assert.rejects(
+    compareProject(project, {}, [], ({ reference, observed }) => {
+      const reads = (report) =>
+        report.PROPERTY_READS.sites
+          .filter((site) => site.target === 'ts/owners.ts#8:2')
+          .sort((a, b) => compareCodeUnits(a.start, b.start));
+      const sites = reads(observed);
+      assert.deepEqual(sites, reads(reference));
+      original = sites.map(({ start, end, owner }) => [start, end, owner]);
+      // Both functions read the same property. The two edge sets and the
+      // site-target pairs survive this swap unchanged.
+      const [first, second] = sites;
+      [first.start, second.start] = [second.start, first.start];
+      [first.end, second.end] = [second.end, first.end];
+    }),
+    (error) => error.cause?.message.includes('Missing from GitNexus: ts/nested.ts:4:12..4:25'),
+  );
+  assert.deepEqual(original, [
+    ['4:12', '4:25', 'ts/nested.ts#3:7'],
+    ['9:9', '9:22', 'ts/nested.ts#8:7'],
+  ]);
+});
+
+test('a call mismatch preserves independent observations for the audit', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-partial-report-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    'export function wrap<T>(value: T): T { return value; }\nexport function read() { wrap(1); }\n',
+  );
+  let reports;
+  await assert.rejects(
+    compareProject(project, {}, [], (data) => {
+      reports = data;
+      const [edge] = data.publishedCalls;
+      data.publishedCalls.push({ ...edge, to: 'wrong.ts#1:1' });
+    }),
+    /Unexpected published CALLS/,
+  );
+  assert.ok(reports.reference.TYPE_PARAMETER_USES.sites.length > 0);
+  assert.deepEqual(
+    reports.observed.TYPE_PARAMETER_USES.sites,
+    reports.reference.TYPE_PARAMETER_USES.sites,
+  );
+});
+
 test('a call in a returned function belongs to that function', () => {
   const project = path.resolve(root, '../typescript-local-binding-identities');
   const calls = compilerReport(project).CALLS;
@@ -537,6 +859,38 @@ function invoke(value: Derived) { value['read-value'](); value[100](); }
   assert.deepEqual(targets('METHOD_OVERRIDES'), base);
   assert.deepEqual(targets('CALLS'), derived);
   assert.deepEqual(targets('HAS_METHOD'), [...base, ...derived]);
+  await compareProject(project);
+});
+
+test('same-line type declarations retain exact columns and distinct uses', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-type-positions-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const declarations = ['interface Shape {}', 'type Shape = string', 'enum Shape { Key }'];
+  const lines = declarations.map((declaration, i) =>
+    ['left', 'right']
+      .map((name) => `function ${name}${i}() { ${declaration}; let value: Shape; }`)
+      .join(' '),
+  );
+  writeFileSync(path.join(project, 'app.ts'), lines.join('\n'));
+  const expected = lines.flatMap((line, i) =>
+    [line.indexOf(declarations[i]), line.lastIndexOf(declarations[i])].map(
+      (column) => 'app.ts#' + (i + 1) + ':' + column,
+    ),
+  );
+  const { USES, DECLARATIONS } = compilerReport(project, [], true);
+  assert.deepEqual(
+    USES.sites.map((site) => site.target),
+    expected,
+  );
+  for (let i = 0; i < expected.length; i += 2) {
+    const sites = USES.sites.with(i, { ...USES.sites[i], target: expected[i + 1] });
+    assert.throws(() => compareReports(USES, { ...USES, sites }), /Missing from actual/);
+  }
+  const edges = DECLARATIONS.edges.filter((edge) => edge.to !== 'Interface:Shape@' + expected[1]);
+  assert.throws(
+    () => compareReports(DECLARATIONS, { ...DECLARATIONS, edges }),
+    /Missing from actual/,
+  );
   await compareProject(project);
 });
 
@@ -602,7 +956,7 @@ test('a diamond keeps both implementation contracts and the method selected on i
   const edges = contracts.edges.filter(({ to }) => to !== inherited);
   assert.throws(() => compareReports(contracts, { ...contracts, edges }), /Missing from actual/);
   const overrides = report.METHOD_OVERRIDES;
-  const selected = overrides.edges.find(({ from }) => from === 'index.ts#8:Joined');
+  const selected = overrides.edges.find(({ from }) => from === 'index.ts#8:7');
   assert.equal(selected?.to, specialized);
   const wrong = overrides.edges.map((edge) =>
     edge === selected ? { ...edge, to: inherited } : edge,
@@ -744,6 +1098,90 @@ test('type references carry the compiled source declaration', () => {
   assert.throws(() => compareReports(facts.USES, observed), /Missing from actual/);
 });
 
+test('type references and invocations select different sides of a shared spelling', (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-type-value-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'values.ts'),
+    'class Service { run() {} }\nexport const Remote = Service;\nexport interface Typed {}\n',
+  );
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    `import { Remote, type Typed } from './values.js';
+class Inner { run() {} }
+interface Other {}
+class Other { run() {} }
+const Local = Inner;
+interface Local { run(): void; }
+type Alias = Other;
+const Alias = Inner;
+type Remote = Other;
+export function use(l: Local, a: Alias, r: Remote) {
+  return [l.run(), a.run(), r.run(), new Local(), new Alias(), new Remote()];
+}
+const Typed = Inner;
+export function get(value: Typed) { return Typed; }
+export function identity<T>(T: T): T { return T; }
+`,
+  );
+  const { USES, CALLS, VARIABLE_READS, TYPE_PARAMETER_USES } = compilerReport(project);
+  assert.deepEqual(VARIABLE_READS.sites, [
+    { file: 'app.ts', start: '14:43', end: '14:48', status: 'resolved', target: 'app.ts#13:6' },
+  ]);
+  assert.deepEqual(
+    TYPE_PARAMETER_USES.sites.map(({ start, end, target }) => [start, end, target]),
+    [
+      ['15:31', '15:32', 'app.ts#15:16/T'],
+      ['15:35', '15:36', 'app.ts#15:16/T'],
+    ],
+  );
+  assert.deepEqual(
+    USES.sites.map(({ start, end, owner, target }) => [start, end, owner, target]),
+    [
+      ['7:13', '7:18', 'app.ts#7:0', 'app.ts#4:0'],
+      ['9:14', '9:19', 'app.ts#9:0', 'app.ts#4:0'],
+      ['10:23', '10:28', 'app.ts#10:7', 'app.ts#6:0'],
+      ['10:33', '10:38', 'app.ts#10:7', 'app.ts#7:0'],
+      ['10:43', '10:49', 'app.ts#10:7', 'app.ts#9:0'],
+      ['14:27', '14:32', 'app.ts#14:7', 'values.ts#3:7'],
+    ],
+  );
+  assert.deepEqual(
+    CALLS.sites.map(({ start, end, target }) => [start, end, target]),
+    [
+      ['11:10', '11:17', 'app.ts#6:18'],
+      ['11:19', '11:26', 'app.ts#4:14'],
+      ['11:28', '11:35', 'app.ts#4:14'],
+      ['11:37', '11:48', 'app.ts#2:0'],
+      ['11:50', '11:61', 'app.ts#2:0'],
+      ['11:63', '11:75', 'values.ts#1:0'],
+    ],
+  );
+});
+
+test('type references retain the correct source owner when one declaration is shared', async () => {
+  const project = path.resolve(root, '../typescript-composite-heritage');
+  let original;
+  await assert.rejects(
+    compareProject(project, {}, [], ({ reference, observed }) => {
+      const box = (report) =>
+        report.USES.sites
+          .filter((site) => site.target === 'keys.ts#12:7')
+          .sort((a, b) => compareCodeUnits(a.start, b.start));
+      const sites = box(observed);
+      assert.deepEqual(sites, box(reference));
+      original = sites.map(({ start, owner }) => [start, owner]);
+      // Swapping the class and method keeps both owner-target edges intact.
+      [sites[0].owner, sites[1].owner] = [sites[1].owner, sites[0].owner];
+    }),
+    (error) => error.cause?.message.includes('Missing from GitNexus: keys.ts:13:44..13:47'),
+  );
+  assert.deepEqual(original, [
+    ['13:44', 'keys.ts#13:7'],
+    ['14:27', JSON.stringify(['keys.ts#13:7', false, 'read'])],
+  ]);
+});
+
 test('a method with the same name in a different parent is a different override', () => {
   assert.equal(facts.METHOD_IMPLEMENTS.edges.length, 1);
   assert.equal(facts.METHOD_OVERRIDES.edges.length, 1);
@@ -765,6 +1203,45 @@ test('a local variable and an imported alias of the same name resolve to distinc
   const wrong = structuredClone(reads);
   wrong.sites[2].target = wrong.sites[0].target;
   assert.throws(() => compareReports(reads, wrong), /Missing from actual/);
+});
+
+test('overload signatures bind calls while only implementations call constructors', async () => {
+  const project = path.resolve(root, '../typescript-overload-return-bindings');
+  const { publishedCalls, CALLS } = compilerReport(project);
+  const bodies = publishedCalls.filter((call) => call.file === 'factory.ts');
+  const method = JSON.stringify(['factory.ts#10:7', false, 'make', 'factory.ts#13:2']);
+  assert.deepEqual(
+    bodies.map(({ caller }) => caller),
+    ['factory.ts#6:7', 'factory.ts#6:7', method, method],
+  );
+  const useSites = CALLS.sites.filter(({ file }) => file === 'use.ts');
+  for (const [start, end, target] of [
+    ['4:21', '4:29', '4:7'],
+    ['5:21', '5:33', '5:7'],
+    ['9:27', '9:42', '11:2'],
+    ['10:27', '10:46', '12:2'],
+    ['20:19', '20:39', '11:2'],
+    ['21:27', '21:52', '12:2'],
+  ]) {
+    const sites = useSites.filter((site) => site.start === start && site.end === end);
+    assert.deepEqual(
+      sites.map((site) => site.target),
+      ['factory.ts#' + target],
+    );
+  }
+  const onSignature = JSON.stringify(['factory.ts#10:7', false, 'make', 'factory.ts#11:2']);
+  assert.throws(
+    () =>
+      comparePublishedCalls(
+        bodies,
+        bodies.map((call) => ({
+          ...call,
+          caller: call.caller === method ? onSignature : 'factory.ts#4:7',
+        })),
+      ),
+    /Unexpected published CALLS/,
+  );
+  await compareProject(project);
 });
 
 test('a returned string selects the first applicable overload across files', () => {
@@ -918,4 +1395,69 @@ test('a write to a parameter with a non-union declared type keeps the declared t
     assert.ok(targets.includes(run('Base')), name + ' calls Base.run');
     assert.ok(!targets.includes(run('Second')), name + ' never calls Second.run');
   }
+});
+
+test('compiler evidence survives a graph collector rejecting an unpublished call', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-retained-report-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    'function open() {}\nexport function use() { open(); }\n',
+  );
+  let reference;
+  let complete = false;
+  const options = {
+    onCompilerReport(report) {
+      reference = report;
+    },
+    onFreeCallSite(site) {
+      site.targetId = 'missing-target';
+    },
+  };
+  await assert.rejects(
+    compareProject(project, options, [], () => {
+      complete = true;
+    }),
+    /Unpublished CALLS .*missing-target/,
+  );
+  assert.equal(complete, false);
+  assert.deepEqual(reference?.publishedCalls, [
+    {
+      file: 'app.ts',
+      start: '2:24',
+      end: '2:30',
+      status: 'resolved',
+      caller: 'app.ts#2:7',
+      target: 'app.ts#1:0',
+    },
+  ]);
+});
+
+test('a publication mismatch preserves independent binding and type failures', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-report-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'app.ts'),
+    'class Service { run() {} }\nexport function invoke(s: Service) { s.run(); }\n',
+  );
+  await assert.rejects(
+    compareProject(project, {}, [], ({ reference, observed }) => {
+      assert.equal(reference.publishedCalls.length, 1);
+      assert.equal(observed.CALLS.edges.length, 1);
+      assert.equal(observed.USES.sites.length, 1);
+      observed.CALLS.edges.length = 0;
+      observed.USES.sites.length = 0;
+    }),
+    (error) => {
+      assert.ok(error instanceof AggregateError, error.message);
+      const failures = error.errors.map((failure) => failure.message);
+      assert.equal(failures.length, 3);
+      assert.match(failures[0], /Missing published CALLS/);
+      assert.deepEqual(
+        new Set(failures.slice(1)),
+        new Set([path.basename(project) + ' CALLS', path.basename(project) + ' USES']),
+      );
+      return true;
+    },
+  );
 });

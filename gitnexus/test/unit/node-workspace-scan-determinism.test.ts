@@ -32,6 +32,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, it, expect, vi } from 'vitest';
 import { _captureLogger } from '../../src/core/logger.js';
+import type { NodeWorkspacePackage } from '../../src/core/ingestion/languages/typescript/workspace-packages.js';
 
 let root: string;
 const FILLER_COUNT = 50_010; // > WORKSPACE_ROOT_SCAN_MAX_DIRS (50_000)
@@ -144,7 +145,7 @@ describe('M7 — workspace-root scan: sorted readdir + a cap that warns (50,010-
     const results: {
       warned: boolean;
       onlyDir: string | undefined;
-      onlyEntries: readonly string[] | undefined;
+      onlyEntries: NodeWorkspacePackage['entries'] | undefined;
     }[] = [];
 
     for (const seed of [1, 2]) {
@@ -176,7 +177,7 @@ describe('M7 — workspace-root scan: sorted readdir + a cap that warns (50,010-
     // wide/capped `filler` subtree, identically.
     expect(results[0]!.onlyDir).toBe('members/only');
     expect(results[1]!.onlyDir).toBe('members/only');
-    expect(results[0]!.onlyEntries).toEqual(['members/only/index']);
+    expect(results[0]?.onlyEntries).toEqual(['members/only/index.ts']);
     expect(results[1]!.onlyEntries).toEqual(results[0]!.onlyEntries);
   }, 60_000);
 });

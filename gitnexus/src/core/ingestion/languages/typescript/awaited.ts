@@ -1,0 +1,430 @@
+import {
+  makeScopeId,
+  type CaptureMatch,
+  type IndexOperand,
+  type ReferenceSite,
+  type ScopeId,
+  type SymbolDefinition,
+  type TypeRef,
+} from 'gitnexus-shared';
+import { sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
+import type { LocalImportFacts } from './local-loaders.js';
+import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import {
+  bindsTypeParameter,
+  findClassBindingInScope,
+  lookupNameClaim,
+} from '../../scope-resolution/scope/walkers.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { declarationScope } from './module-kind.js';
+import { immutableAliasTarget } from './callable-aliases.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
+
+export interface ReceiverFacts {
+  callArguments?: import('./argument-evidence.js').CallEvidence;
+  /** A direct named export that can be checked against its class shape after import. */
+  exportedConstructors?: Record<string, string>;
+  /** A direct, argument-free construction whose value declaration is in another file. */
+  importedResults?: { scope: ScopeId; name: string; at: ReferenceSite['atRange']; getter?: true }[];
+  /** A type application is syntax on the call, independent of its value arguments. */
+  explicitCallTypes?: Record<string, true | readonly string[]>;
+  /** Namespace import assignments can introduce both a type and a value.
+   * Following them as instance assignments loses the type's declaration scope. */
+  namespaceAliases?: {
+    scope: ScopeId;
+    name: string;
+    target: string;
+    range: ReferenceSite['atRange'];
+    exported: boolean;
+  }[];
+  /** An unwrapped call starts inside the written receiver's parentheses. */
+  wrappedReceiverCalls?: Record<string, string>;
+  /** Exact producer under an await consumed by a member invocation. */
+  awaitedReceiverCalls?: Record<string, string>;
+  /** Indices applied to an exact call result without a lexical chain. */
+  indexedResults?: Record<string, IndexOperand[]>;
+  /** Direct nested method invocation to the object literal that declares it. */
+  nestedLiterals?: Record<string, ReferenceSite['atRange']>;
+  /** Direct immutable value aliases by their source binding, before chain following. */
+  valueAliases?: Record<string, string>;
+  /** Identifier values selected by the source range of a private object and its data key. */
+  literalValues?: Record<string, string>;
+  /** A getter, a computed key or a write during initialization can replace a static method. */
+  staticMemberBlockers?: { scope: ScopeId; key: string | null; write?: ReferenceSite['atRange'] }[];
+  /** Bare operand name, or null for an awaited invocation. */
+  awaitedValues?: Record<string, string | null>;
+  /** Arguments of locally declared Promise types, indexed by the original binding. */
+  shadowedPromises?: Record<string, { name: string; application: string; nested: boolean }>;
+}
+
+/** The chain follow consumes a promise only for an awaited initializer. */
+export const awaitAliasQuery = `
+(variable_declarator
+  name: (identifier) @type-binding.name
+  value: (await_expression [
+    (identifier) @type-binding.type @type.awaited-value
+    (call_expression function: [(identifier) (member_expression)] @type-binding.type)
+  ]) @type-binding.awaited) @type-binding.alias
+
+;; A method result belongs to the selected declaration in its own module.
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @call-result-assignment.lhs @call-result-assignment.scope
+    value: (await_expression
+      "await" @call-result-assignment.element
+      (call_expression
+        function: [(member_expression) (subscript_expression)]) @call-result-assignment.call)))
+`;
+
+export const PROMISE_APPLICATION = /^(Promise(?:Like)?)\s*</u;
+
+const SIMPLE_NAME = /^[$_\p{ID_Start}][$\p{ID_Continue}]*$/u;
+const FULFILLMENT =
+  /^\(\s*[$_\p{ID_Start}][$\p{ID_Continue}]*\s*:\s*([$_\p{ID_Start}][$\p{ID_Continue}]*)\s*\)\s*=>/u;
+
+// Receiver validation runs before the simple and compound lookup hooks.
+export const thenableResults = new WeakMap<
+  ReferenceSite,
+  { def: SymbolDefinition; declaredSpelling: string }
+>();
+
+type ReceiverContext = Parameters<NonNullable<ScopeResolver['suppressReceiverLookup']>>[1];
+
+export function classScope(scopes: ReceiverContext['scopes'], id: SymbolDefinition['nodeId']) {
+  const owner = scopes.defs.get(id);
+  if (!owner?.declarationRange) return;
+  return scopes.scopeTree.getScope(
+    makeScopeId({ filePath: owner.filePath, range: owner.declarationRange, kind: 'Class' }),
+  );
+}
+
+/** Select only a named, uniquely declared callback value. A type argument
+ * belongs to its use, while a fixed callback type belongs to the producer. */
+function fulfillment(
+  binding: TypeRef,
+  spelling: string,
+  owner: SymbolDefinition,
+  method: SymbolDefinition,
+  at: ScopeId,
+  scopes: ReceiverContext['scopes'],
+) {
+  const callback = method.declaredParameterTypes?.[0] ?? method.parameterTypes?.[0];
+  const name = callback && FULFILLMENT.exec(callback)?.[1];
+  if (!name || method.typeParameters?.length) return;
+  const slot = owner.typeParameters?.findIndex((p) => p.name === name) ?? -1;
+  const type = slot < 0 ? name : typeApplicationArguments(spelling)?.[slot];
+  const from = slot < 0 ? at : binding.declaredAtScope;
+  if (!type || !SIMPLE_NAME.test(type) || bindsTypeParameter(from, type, scopes)) return;
+  const def = findClassBindingInScope(from, type, scopes, undefined, {
+    position: slot < 0 ? method.declarationRange : binding.lookupPosition,
+    purpose: 'type',
+    uniqueQualifiedNameFallback: false,
+  });
+  if (!def) return;
+  // Await recursively assimilates thenables. A second wrapper cannot
+  // justify a method on that intermediate value.
+  if (
+    [def.nodeId, ...scopes.methodDispatch.mroFor(def.nodeId)].some((key) =>
+      classScope(scopes, key)?.bindings.has('then'),
+    )
+  )
+    return;
+  return {
+    def,
+    declaredSpelling: type,
+    declaredAtScope: from,
+    lookupPosition: slot < 0 ? method.declarationRange : binding.lookupPosition,
+  };
+}
+
+function awaitedOwner(binding: TypeRef, spelling: string, scopes: ReceiverContext['scopes']) {
+  const open = spelling.indexOf('<');
+  const base = open < 0 ? spelling : spelling.slice(0, open).trim();
+  return findClassBindingInScope(binding.declaredAtScope, base, scopes, undefined, {
+    position: binding.lookupPosition,
+    purpose: 'type',
+    uniqueQualifiedNameFallback: false,
+  });
+}
+
+/** No then member means identity. An unproved thenable must stop dispatch. */
+function thenable(binding: TypeRef, spelling: string, scopes: ReceiverContext['scopes']) {
+  if (bindsTypeParameter(binding.declaredAtScope, spelling, scopes)) return null;
+  const owner = awaitedOwner(binding, spelling, scopes);
+  if (!owner) return;
+  for (const id of [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)]) {
+    const scope = classScope(scopes, id);
+    const members = scope?.bindings.get('then');
+    if (!scope || !members?.length) continue;
+    const method = members[0].def;
+    if (members.length !== 1 || !method.declarationRange || method.type !== 'Method') return null;
+    const fn = makeScopeId({
+      filePath: method.filePath,
+      range: method.declarationRange,
+      kind: 'Function',
+    });
+    if (scopes.scopeTree.getScope(fn)?.lookupPolicy?.ownsClassStaticReceiver) continue;
+    if (id !== owner.nodeId) return null;
+    return fulfillment(binding, spelling, owner, method, scope.id, scopes) ?? null;
+  }
+}
+
+/** An inherited method still returns a type declared by its original owner. */
+function awaitedMemberBindings(
+  binding: TypeRef,
+  spelling: string,
+  name: string,
+  { scopes, index }: ReceiverContext,
+) {
+  const owner = awaitedOwner(binding, spelling, scopes);
+  if (!owner) return;
+  const own = index.classScopeByDefId.get(owner.nodeId)?.bindings.get(name);
+  if (own?.length) return own;
+  for (const base of scopes.methodDispatch.mroFor(owner.nodeId)) {
+    const inherited = index.classScopeByDefId.get(base)?.bindings.get(name);
+    if (inherited?.length) return inherited;
+  }
+}
+
+function checkAwaitedMember(
+  binding: TypeRef,
+  context: ReceiverContext,
+  spelling: string,
+  member: { kind: 'field' | 'call'; name: string } | undefined,
+  singleStep: boolean,
+) {
+  const { site, scopes, index } = context;
+  if (member) {
+    const members = awaitedMemberBindings(binding, spelling, member.name, context);
+    if (!members) return false;
+    if (member.kind === 'field') return members.some(({ def }) => def.type === 'Method');
+    if (members.length !== 1 || members[0].def.type !== 'Method') return false;
+    const method = members[0].def;
+    const type = index.declaredReturnTypeByCallableId.get(method.nodeId);
+    if (!type || !method.returnType) return false;
+    binding = type;
+    spelling = method.returnType;
+  }
+  const { value: target } = awaitedDelivery(binding, spelling, scopes);
+  if (target === undefined) return false;
+  if (!target || !singleStep) return true;
+  thenableResults.set(site, target);
+  return false;
+}
+
+/** Following a const alias replaces the binding range, even after await.
+ * Read each initializer in its own scope so a nested namesake cannot
+ * retroactively change which value the alias captured. */
+function awaitedOperand(
+  binding: TypeRef,
+  { site, scopes, parsed }: ReceiverContext,
+  facts: ReceiverFacts,
+) {
+  const { awaitedValues, valueAliases } = facts;
+  if (!awaitedValues || !binding.bindingRange) return;
+  const key = sourceRangeKey(binding.bindingRange);
+  if (!valueAliases?.[key] || !site.explicitReceiver) return awaitedValues[key];
+  const claim = lookupNameClaim(site.inScope, site.explicitReceiver.name, scopes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
+  const at = claim.typeBinding?.bindingRange;
+  if (
+    !at ||
+    claim.status === 'blocked' ||
+    claim.scope?.filePath !== parsed.filePath ||
+    sourceRangeKey(at) !== key
+  )
+    return;
+  const target = immutableAliasTarget(claim.scope.id, at, scopes, parsed.filePath, valueAliases);
+  if (!target || 'qualified' in target) return;
+  const source = target.typeBinding;
+  if (
+    target?.scope?.filePath === parsed.filePath &&
+    source?.bindingRange &&
+    source.rawName === binding.rawName &&
+    source.declaredAtScope === binding.declaredAtScope
+  )
+    return awaitedValues[sourceRangeKey(source.bindingRange)];
+}
+
+/** A function object and a call to that function have different types.
+ * Consult the original lexical claim before using a propagated result. */
+export const suppressAwaitedReceiver: ScopeResolver['suppressReceiverLookup'] = (
+  binding,
+  context,
+) => {
+  const { site, scopes, parsed } = context;
+  const facts = declarationScope(parsed.captureSideChannel);
+  const values = facts?.awaitedValues;
+  // Following an alias consumes its await flag when it unwraps a built-in
+  // promise. Its payload can still have a callable then of its own.
+  const operand = facts && awaitedOperand(binding, context, facts);
+  if (values && binding.source === 'return-annotation') {
+    const name = values[sourceRangeKey(site.atRange)] ?? operand;
+    if (
+      name &&
+      lookupNameClaim(site.inScope, name, scopes, {
+        purpose: 'value',
+        position: site.atRange,
+      }).bindings.some(({ def }) => def.type === 'Function')
+    )
+      return true;
+  }
+  const position = binding.lookupPosition;
+  const applications = facts?.shadowedPromises;
+  const shadow =
+    applications &&
+    position &&
+    scopes.scopeTree.getScope(binding.declaredAtScope)?.filePath === parsed.filePath &&
+    applications[position.startLine + ':' + position.startCol];
+  const delivered = operand !== undefined || (shadow?.nested && binding.rawName === shadow.name);
+  if (!binding.awaited && !delivered && !site.explicitReceiver?.name.startsWith('await'))
+    return false;
+  const steps = decodeReceiverChain(site.receiverChain)?.steps;
+  const first = steps?.[0];
+  const member =
+    (first?.kind === 'field' || first?.kind === 'call') && steps?.[1]?.kind === 'await'
+      ? first
+      : undefined;
+  if (!binding.awaited && !delivered && steps?.[0]?.kind !== 'await' && !member) return false;
+  return checkAwaitedMember(
+    binding,
+    context,
+    shadow?.application ?? binding.declaredSpelling ?? binding.rawName,
+    member,
+    !steps || steps.length === (member ? 2 : 1),
+  );
+};
+
+/** The await hook sees a spelling only. Preserve lexical shadowing before
+ * alias propagation, including in JavaScript's later JSDoc captures. */
+export function preservePromiseShadows(
+  matches: CaptureMatch[],
+  root: SyntaxNode,
+  { promiseShadows }: LocalImportFacts,
+  facts: ReceiverFacts,
+) {
+  if (!promiseShadows) return;
+  for (let i = 0; i < matches.length; i++) {
+    const match = matches[i];
+    const type = match['@type-binding.type'];
+    const name = type && PROMISE_APPLICATION.exec(type.text)?.[1];
+    if (!name) continue;
+    const { startLine, startCol } = type.range;
+    const origin = root.namedDescendantForPosition({ row: startLine - 1, column: startCol });
+    let shadow: { name: string; application: string; nested: boolean } | undefined;
+    tsAwaitedType(type.text, (wrapper, application) => {
+      for (let node: SyntaxNode | null = origin; node; node = node.parent) {
+        if (!promiseShadows.get(node.id)?.has(wrapper)) continue;
+        shadow = { name: wrapper, application, nested: application !== type.text };
+        return true;
+      }
+      return false;
+    });
+    if (!shadow) continue;
+    const anchor =
+      match['@type-binding.parameter'] ??
+      match['@type-binding.annotation'] ??
+      match['@type-binding.return'];
+    if (anchor) {
+      const at = anchor.range;
+      facts.shadowedPromises ??= {};
+      facts.shadowedPromises[at.startLine + ':' + at.startCol] = shadow;
+    }
+    const text = shadow.nested ? name + '<' + shadow.name + '>' : shadow.name;
+    const returned = match['@type-binding.return'];
+    const range = returned?.range;
+    const parent =
+      range &&
+      root.namedDescendantForPosition(
+        { row: range.startLine - 1, column: range.startCol },
+        { row: range.endLine - 1, column: range.endCol },
+      );
+    // Keep the provider's lexical decision on this owner. Hoisting under
+    // the bare method name would lose it on the next class with that name.
+    matches[i] = {
+      ...match,
+      '@type-binding.type': { ...type, text },
+      ...((parent?.type === 'method_definition' ||
+        parent?.type === 'method_signature' ||
+        parent?.type === 'abstract_method_signature') && {
+        '@type.member-return': { ...returned, name: '@type.member-return', text: '' },
+      }),
+    };
+  }
+}
+
+/** Only an await consumes this wrapper. Retain any namespace on the result
+ * so a producer's import cannot be rebound to a local namesake. */
+export function tsAwaitedType(
+  container: string,
+  shadowed?: (name: string, application: string) => boolean,
+): string | undefined {
+  let type = container;
+  for (let depth = 0; depth < 8; depth++) {
+    const wrapper = PROMISE_APPLICATION.exec(type)?.[1];
+    if (!wrapper) return depth ? type : undefined;
+    const args = typeApplicationArguments(type);
+    if (args?.length !== 1) return;
+    if (shadowed?.(wrapper, type)) return wrapper;
+    type = args[0];
+  }
+  if (!PROMISE_APPLICATION.test(type)) return type;
+}
+
+export const isAwaitedAssignment: ScopeResolver['callResultAssignmentApplies'] = (
+  site,
+  indexes,
+) => {
+  if (site.element !== 'await') return false;
+  const source = indexes.scopeTree.getScope(site.inScope)?.typeBindings.get(site.lhs)?.source;
+  // The selected method may already have delivered a receiver-relative this.
+  return source !== 'annotation' && source !== 'receiver-propagated';
+};
+
+function awaitedDelivery(
+  result: TypeRef,
+  spelling: string,
+  indexes: ReceiverContext['scopes'],
+  shadowed?: (name: string) => boolean,
+) {
+  let shadow: string | undefined;
+  const type = tsAwaitedType(spelling, (name, application) => {
+    const blocked =
+      shadowed?.(name) ??
+      (bindsTypeParameter(result.declaredAtScope, name, indexes) ||
+        lookupNameClaim(result.declaredAtScope, name, indexes, { purpose: 'type' }).status !==
+          'absent');
+    if (!blocked) return false;
+    shadow = application;
+    return true;
+  });
+  return { type, value: thenable(result, shadow ?? type ?? spelling, indexes) };
+}
+
+export function awaitedBinding(
+  result: TypeRef,
+  indexes: ReceiverContext['scopes'],
+  shadowed?: (name: string) => boolean,
+): TypeRef | undefined {
+  const spelling = result.declaredSpelling ?? result.rawName;
+  const { type, value } = awaitedDelivery(result, spelling, indexes, shadowed);
+  if (value === null) return;
+  if (value)
+    return {
+      rawName: value.declaredSpelling,
+      declaredAtScope: value.declaredAtScope,
+      lookupPosition: value.lookupPosition,
+      source: result.source,
+    };
+  return type ? { ...result, rawName: type, declaredSpelling: undefined } : result;
+}
+
+export const tsAwaitedResult: ScopeResolver['callResultElementType'] = (
+  _callee,
+  result,
+  route,
+  indexes,
+) => (route === 'await' ? awaitedBinding(result, indexes) : undefined);

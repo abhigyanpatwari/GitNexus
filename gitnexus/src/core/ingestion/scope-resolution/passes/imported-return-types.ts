@@ -67,6 +67,7 @@ import {
   namesAtScope,
   namespaceTypeBindingFor,
   isClassLike,
+  isShapeLike,
   namespaceImportAllowsMember,
   findClassBindingInScope,
 } from '../scope/walkers.js';
@@ -509,7 +510,7 @@ export function followChainPostFinalize(
     // answers a call of that name, never the type: a function and a struct may
     // share a name when the language keeps values and types apart.
     const namesType =
-      purpose === 'type' && claim.bindings.some((binding) => isClassLike(binding.def.type));
+      purpose === 'type' && claim.bindings.some((binding) => isShapeLike(binding.def.type));
     let next =
       namesType && claim.typeBinding?.source === 'return-annotation'
         ? undefined

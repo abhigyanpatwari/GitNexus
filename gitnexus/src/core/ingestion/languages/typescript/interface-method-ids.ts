@@ -8,7 +8,10 @@ const collisionsByTree = new WeakMap<SyntaxNode['tree'], Collisions>();
 const classCollisionsByTree = new WeakMap<SyntaxNode['tree'], Map<number, ReadonlySet<string>>>();
 
 function signatureKey(method: MethodInfo): string {
-  return (arityForIdFromInfo(method) ?? 'rest') + ':' + method.name;
+  // Field methods keep their unadorned IDs even when their arities differ.
+  // A variadic method also has no arity suffix.
+  const arity = method.graphIdSuffix === '' ? undefined : arityForIdFromInfo(method);
+  return (arity ?? 'rest') + ':' + method.name;
 }
 
 function interfaceGroups(root: SyntaxNode) {
@@ -113,7 +116,10 @@ export function withMergedInterfaceMethodIds(extractor: MethodExtractor): Method
       const result = extractor.extractFromNode?.(node, context) ?? null;
       if (
         result &&
-        ['method_signature', 'method_definition', 'abstract_method_signature'].includes(node.type)
+        (result.graphIdSuffix === '' ||
+          ['method_signature', 'method_definition', 'abstract_method_signature'].includes(
+            node.type,
+          ))
       ) {
         const owner = node.parent?.parent;
         if (owner) distinguishDeclaration(result, methodCollisions(owner, context, extractor));

@@ -41,6 +41,14 @@ case family, and negative controls require an empty target set.
 | Wide  |                32 |                2 |
 | Dense |                32 |                8 |
 
+The defaulted Map key in `[key = new Key(), value]` has its own slot-zero
+binding. Comparing captures with `ea43438b3` preserved all 97,332 existing
+matches in order and added 16, 64 and 256 key bindings respectively, each
+at the identifier's source range. Only `tupleBindings` and `captureFingerprint`
+changed. The graphs and exact call targets are unchanged because the benchmark
+calls only `value.save()`. The [tuple regression](../../tools/compiler-conformance/typescript/test/resolution/tuple-bindings.test.ts)
+also calls `key.save()` and checks both owners after cache replay.
+
 Five measured capture samples use pre-parsed ASTs. Three measured cold
 pipeline samples include worker parsing and resolution through in-memory
 graph construction. The harness rotates shape order and takes the median.

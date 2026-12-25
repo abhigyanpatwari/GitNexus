@@ -132,6 +132,8 @@ From a built `gitnexus/` checkout, run `npm run test:conformance:typescript` to 
 
 For JavaScript, run `npm run test:conformance:javascript`. The [JavaScript fixtures](gitnexus/tools/compiler-conformance/README.md#javascript-fixtures) use TypeScript's `checkJs` to compare individual calls, their target declarations and rejected members.
 
+The [JavaScript and TypeScript audit](gitnexus/tools/compiler-conformance/README.md#javascript-and-typescript-audit) checks registered projects and a pinned Test262 corpus. Run `node tools/compiler-conformance/js-ts-matrix.mjs /tmp/projects.json /tmp/products.json` to compare the compiler and graph and collect fresh evidence from both conformance commands. The strict comparison includes diagnostics-only projects. The reports distinguish raw grammar errors, provider recovery, missing test evidence and incorrect graph targets. The separate Test262 report compares source spans with Babel and records parse-phase negatives. A matching span alone supplies no evidence for a graph edge.
+
 For PHP, run `npm run test:conformance:php`. The [PHP reporter](gitnexus/tools/compiler-conformance/README.md#php-fixtures) checks syntax and executes a fixed dispatch fixture with the PHP CLI. Both commands also run the provider's resolution tests.
 
 Run `npm run test:conformance:python` from a built checkout for CPython 3.13 comparisons and the resolver graph, parser, and MCP tool checks. Vitest runs the Python scope-resolution unit suites and capture golden. Add each resolver fixture and its driver to the [Python manifest](gitnexus/tools/compiler-conformance/python/fixtures.json).

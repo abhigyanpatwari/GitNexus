@@ -158,65 +158,18 @@ const CASES: readonly LanguageCase[] = [
         targets: [`Method:${TS_FILE}:Inner.compute#1`, `Method:${TS_FILE}:Outer.inner#0`],
         status: 'resolves',
       },
-      // ── WHAT DROPPING THE STATIC BINDING COSTS, MEASURED ──────────────────
-      //
-      // The three rows above are bought by DROPPING a `static` field's type
-      // binding outright (`isStaticClassFieldBinding` in
-      // `languages/typescript/captures.ts`), because `Scope.typeBindings` is one
-      // map per Class scope with no static/instance split, so the static twin
-      // cannot be recorded without colliding with the instance one. The two rows
-      // here are the other side of that trade. They exist because the cost was
-      // described in a comment and pinned by nothing — a cost no row measures is
-      // a cost nobody notices changing (#2807 review, S7).
-      //
-      // Both were measured by disabling the drop and rebuilding. What the trade
-      // actually bought and sold:
-      //
-      //   shape                      with the drop      without it
-      //   -------------------------  -----------------  ------------------
-      //   `this.p` (instance twin)   Outer  ✓ correct    Alien  ✗ wrong
-      //   `Host.p` (static twin)     Outer  ✗ WRONG      Alien  ✓ correct
-      //   `Host.q` (static, no twin) — none, missed      Alien  ✓ correct
-      //
-      // The `Host.q` cell has moved since, without touching the drop: the
-      // class-level receiver route types ONE hop from the static Property node's
-      // initializer type, so `Host.q.m()` now resolves `Alien.m` (the second row
-      // below). Only the twin row still pays the trade in full.
-      //
-      // So the trade is NOT the "missed edge beats a wrong one" the comment on
-      // `isStaticClassFieldBinding` claims, and this row is why that comment now
-      // says otherwise. For a class with BOTH twins the wrong edge did not go
-      // away, it MOVED — a static read now picks up the INSTANCE twin's type.
-      // The trade is still right, because `this.p` is overwhelmingly the more
-      // common access and a rarely-written `Host.p` is the cheaper place to be
-      // wrong; but it is a wrong edge, and it is recorded as one rather than
-      // described as a missing one.
-      //
-      // Asserted as a POSITIVE target: this row goes red when the static read
-      // starts resolving `Alien` — which is what closing S7 properly looks like.
-      // It is a pin on today's measured behaviour, NOT an endorsement of it.
+      // StaticReadTwin.run uses the instance field. The class value instead
+      // reads Alien and continues the chain using Alien.inner's return type.
       {
-        name: 'static-read-of-a-same-name-twin-picks-up-the-instance-type',
+        name: 'static-read-of-a-same-name-twin-uses-the-static-declaration',
         callerId: `Method:${TS_FILE}:StaticReader.readTwin#1`,
-        targets: [`Method:${TS_FILE}:Inner.compute#1`, `Method:${TS_FILE}:Outer.inner#0`],
+        targets: [`Method:${TS_FILE}:Alien.inner#0`, `Method:${TS_FILE}:Inner.compute#1`],
         status: 'resolves',
       },
-      // The static-only shape — no instance twin, so nothing at all is left in
-      // the map. This was the genuine MISSED edge, and the common static shape.
-      // The class-level receiver route does not read the map: it types
-      // `StaticReadOnly.q` from the static Property NODE, which now carries the
-      // type its initializer constructs when the field declares none. So the
-      // first hop resolves to `Alien.inner` — and not to `Outer.inner`, which
-      // `Alien` shares the name with, so this cannot pass on a wrong type.
-      //
-      // `Inner.compute` is still absent, and that is the remaining gap: the
-      // second hop's receiver `StaticReadOnly.q.inner()` goes through the
-      // compound fold, which types a field step only from the class-scope map
-      // the static binding is kept out of.
       {
         name: 'static-read-without-a-twin-types-from-its-initializer',
         callerId: `Method:${TS_FILE}:StaticReader.readOnly#1`,
-        targets: [`Method:${TS_FILE}:Alien.inner#0`],
+        targets: [`Method:${TS_FILE}:Alien.inner#0`, `Method:${TS_FILE}:Inner.compute#1`],
         status: 'resolves',
       },
     ],

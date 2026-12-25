@@ -2300,6 +2300,14 @@ export interface ScopeResolver {
       }
     | undefined;
 
+  /** Select a signature from a single namespace publication using the
+   * consumer's argument evidence. Undefined retains the published target. */
+  readonly resolveNamespaceCall?: (
+    published: SymbolDefinition,
+    callsite: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+  ) => ReceiverMemberResolution | undefined;
+
   /** Resolve an unqualified call before implicit-receiver owner pruning.
    * Undefined declines handling; every returned result is authoritative and
    * must not resume first-match or global-name fallback. */

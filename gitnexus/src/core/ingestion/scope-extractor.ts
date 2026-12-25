@@ -104,6 +104,7 @@ import type {
 import {
   buildPositionIndex,
   buildScopeTree,
+  rangesEqual,
   canParentScope,
   lookupLexicalName,
   makeScopeId,
@@ -643,6 +644,21 @@ function parseScopeLexicalNames(match: CaptureMatch): ReadonlySet<string> | unde
   }
 }
 
+/** Empty captures retain the inclusive point lookup used by synthetic sites. */
+function scopeAtCapture(
+  index: Pick<ReturnType<typeof buildPositionIndex>, 'atPosition'>,
+  filePath: string,
+  range: Range,
+): ScopeId | undefined {
+  const empty = range.startLine === range.endLine && range.startCol === range.endCol;
+  return index.atPosition(
+    filePath,
+    range.startLine,
+    range.startCol,
+    empty ? 'inclusive' : 'exclusive',
+  );
+}
+
 // ─── Pass 2: attach declarations + local bindings ──────────────────────────
 
 function pass2AttachDeclarations(
@@ -704,11 +720,7 @@ function pass2AttachDeclarations(
     }
 
     // Find the innermost scope that contains the declaration's anchor range.
-    const innermostId = positionIndex.atPosition(
-      filePath,
-      anchor.range.startLine,
-      anchor.range.startCol,
-    );
+    const innermostId = scopeAtCapture(positionIndex, filePath, anchor.range);
     if (innermostId === undefined) continue;
     const innermost = draftById.get(innermostId);
     if (innermost === undefined) continue;
@@ -1325,11 +1337,7 @@ function pass3CollectImports(
     // unlocatable anchor leaves the import unmarked, which reads as
     // "runs at initialization" — the fail-safe direction, since it can only
     // make `check --cycles` over-report.
-    const inScopeId = positionIndex.atPosition(
-      filePath,
-      anchor.range.startLine,
-      anchor.range.startCol,
-    );
+    const inScopeId = scopeAtCapture(positionIndex, filePath, anchor.range);
     const deferred =
       positionCanDefer && inScopeId !== undefined && runsOnlyWhenCalled(scopeTree, inScopeId);
     const innermost = inScopeId === undefined ? undefined : scopeTree.getScope(inScopeId);
@@ -1380,11 +1388,7 @@ function pass4CollectTypeBindings(
     const parsed = provider.interpretTypeBinding?.(match);
     if (parsed === null || parsed === undefined) continue;
 
-    const innermostId = positionIndex.atPosition(
-      filePath,
-      anchor.range.startLine,
-      anchor.range.startCol,
-    );
+    const innermostId = scopeAtCapture(positionIndex, filePath, anchor.range);
     if (innermostId === undefined) continue;
     const innermost = draftById.get(innermostId);
     if (innermost === undefined) continue;
@@ -1890,11 +1894,7 @@ function pass5CollectReferences(
     // nothing at all — widening the kind would mint confident nonsense (#2912).
     const typeArguments =
       kind === 'inherits' ? heritageTypeArguments(match, anchor, nameCap) : undefined;
-    const inScopeId = positionIndex.atPosition(
-      filePath,
-      anchor.range.startLine,
-      anchor.range.startCol,
-    );
+    const inScopeId = scopeAtCapture(positionIndex, filePath, anchor.range);
     if (inScopeId === undefined) continue;
 
     const callForm =
@@ -2379,11 +2379,7 @@ function pass6CollectCallableFlows(
       }
       case 'invoke': {
         const callee = callableFlowOperand(match, 'callee', positionIndex, filePath);
-        const inScope = positionIndex.atPosition(
-          filePath,
-          anchor.range.startLine,
-          anchor.range.startCol,
-        );
+        const inScope = scopeAtCapture(positionIndex, filePath, anchor.range);
         const invocationKind = parseCallableInvocationKind(
           match['@callable-flow.invocation-kind']?.text,
         );
@@ -2421,11 +2417,7 @@ function pass7CollectCallResultAssignments(
     // is the call's scope unless the provider anchors a copy elsewhere (an
     // alias in a nested block that still carries an outer call's result).
     const anchor = match['@call-result-assignment.scope'] ?? call;
-    const inScope = positionIndex.atPosition(
-      filePath,
-      anchor.range.startLine,
-      anchor.range.startCol,
-    );
+    const inScope = scopeAtCapture(positionIndex, filePath, anchor.range);
     if (inScope === undefined) continue;
     const element = match['@call-result-assignment.element']?.text;
     out.push({
@@ -2449,7 +2441,7 @@ function callableFlowOperand(
 ): CallableFlowOperand | undefined {
   const cap = match[`@callable-flow.${role}`];
   if (cap === undefined || !nonEmpty(cap.text)) return undefined;
-  const inScope = positionIndex.atPosition(filePath, cap.range.startLine, cap.range.startCol);
+  const inScope = scopeAtCapture(positionIndex, filePath, cap.range);
   if (inScope === undefined) return undefined;
   const expressionKind = parseCallableOperandKind(match[`@callable-flow.${role}-kind`]?.text);
   const indirection = parseNonNegativeInt(match[`@callable-flow.${role}-indirection`]?.text);
@@ -2559,15 +2551,6 @@ function nonEmpty(value: string | undefined): value is string {
 }
 
 // ─── Internal: range + capture utilities ───────────────────────────────────
-
-function rangesEqual(a: Range, b: Range): boolean {
-  return (
-    a.startLine === b.startLine &&
-    a.startCol === b.startCol &&
-    a.endLine === b.endLine &&
-    a.endCol === b.endCol
-  );
-}
 
 const constructionEvidenceTags = {
   argumentDetails: '@reference.argument-details',

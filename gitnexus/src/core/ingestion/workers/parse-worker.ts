@@ -1865,7 +1865,8 @@ const processFileGroupFiles = (
         parsedFile.scopes.filter((scope) => scope.kind === 'Function'),
       );
       const { row, column } = node.startPosition;
-      return requestScopeIndex.atPosition(file.path, mapRow(row) + 1, column) === undefined
+      return requestScopeIndex.atPosition(file.path, mapRow(row) + 1, column, 'exclusive') ===
+        undefined
         ? null
         : undefined;
     };
@@ -2667,7 +2668,14 @@ const processFileGroupFiles = (
       // class-like node can key its id by its fully-qualified path. Derived from
       // the SAME extractQualifiedName the owner edge uses → owner id == node id.
       const classNodeForSymbol = definitionNode || nameNode;
+      // Aliases are not classes. A provider can still supply an identity
+      // for a shadowed alias through the member-owner qualification hook.
+      const qualifiedAliasName =
+        nodeLabel === 'TypeAlias' && classNodeForSymbol && provider.classExtractor?.qualifiedNodeId
+          ? provider.classExtractor.extractQualifiedName(classNodeForSymbol, nodeName)
+          : null;
       const qualifiedTypeName =
+        qualifiedAliasName ??
         extractedClassSymbol?.qualifiedName ??
         (classNodeForSymbol && provider.classExtractor?.isTypeDeclaration(classNodeForSymbol)
           ? (provider.classExtractor.extractQualifiedName(classNodeForSymbol, nodeName) ?? nodeName)
@@ -2733,31 +2741,33 @@ const processFileGroupFiles = (
           ? qualifyRustImplTargetByModScope(definitionNode, nodeName)
           : undefined;
 
-      const qualifiedNameBeforeModScope =
+      const callableOrImplName =
         inferredFunction?.identityName !== undefined && callableNode
           ? callableOwnQualifiedName(callableNode, file.path, provider)
-          : rustImplQualifiedName !== undefined
-            ? rustImplQualifiedName
-            : // #1991: LOCKSTEP — include Trait so a Ruby mixin module's qualified
-              // scope id keys the worker-path node, matching the sequential path.
-              (isClassLikeLabel || isQualifiableScopeLabel(nodeLabel)) &&
-                (extractedClassSymbol?.qualifiedNodeId ??
-                  provider.classExtractor?.qualifiedNodeId) === true &&
-                qualifiedTypeName !== undefined
-              ? qualifiedTypeName
-              : nestedCallablePrefix !== undefined && definitionNode
-                ? nestedCallableQualifiedName(nestedCallablePrefix, definitionNode, nodeName)
-                : enclosingClassInfo
-                  ? `${memberOwnerName(enclosingClassInfo)}.${nodeName}`
-                  : // A member whose owner is named by the assignment rather than
-                    // by an enclosing container (`Foo.prototype.bar = …`) qualifies
-                    // by that owner, so two constructors in one file that both
-                    // define `bar` stay distinct nodes.
-                    objectLiteralOwnerInfo?.ownerName !== undefined
-                    ? `${objectLiteralOwnerInfo.ownerName}.${nodeName}`
-                    : isArrayContainedObjectCallable
-                      ? positionQualifiedCallableName(nodeName, startPosition)
-                      : nodeName;
+          : rustImplQualifiedName;
+
+      // #1991: LOCKSTEP — include Trait so a Ruby mixin module's qualified
+      // scope id keys the worker-path node, matching the sequential path.
+      const qualifiedNameBeforeModScope =
+        callableOrImplName ??
+        ((isClassLikeLabel || qualifiedAliasName !== null || isQualifiableScopeLabel(nodeLabel)) &&
+        (extractedClassSymbol?.qualifiedNodeId ?? provider.classExtractor?.qualifiedNodeId) ===
+          true &&
+        qualifiedTypeName !== undefined
+          ? qualifiedTypeName
+          : nestedCallablePrefix !== undefined && definitionNode
+            ? nestedCallableQualifiedName(nestedCallablePrefix, definitionNode, nodeName)
+            : enclosingClassInfo
+              ? `${memberOwnerName(enclosingClassInfo)}.${nodeName}`
+              : // A member whose owner is named by the assignment rather than
+                // by an enclosing container (`Foo.prototype.bar = …`) qualifies
+                // by that owner, so two constructors in one file that both
+                // define `bar` stay distinct nodes.
+                objectLiteralOwnerInfo?.ownerName !== undefined
+                ? `${objectLiteralOwnerInfo.ownerName}.${nodeName}`
+                : isArrayContainedObjectCallable
+                  ? positionQualifiedCallableName(nodeName, startPosition)
+                  : nodeName);
 
       // #2742: qualify by the enclosing `mod` chain, so two same-named items at
       // different module depths in one file are DISTINCT nodes. Without this,
@@ -2850,13 +2860,14 @@ const processFileGroupFiles = (
           }
         }
 
-        // For top-level methods (e.g. Go method_declaration), try extractFromNode
+        // A declaration can wrap a callable. Its signature belongs to the
+        // captured expression, while definition identity stays on the wrapper.
         if (
           !enrichedByMethodExtractor &&
           provider.methodExtractor?.extractFromNode &&
-          definitionNode
+          callableNode
         ) {
-          const info = provider.methodExtractor.extractFromNode(definitionNode, {
+          const info = provider.methodExtractor.extractFromNode(callableNode, {
             filePath: file.path,
             language,
           });
@@ -2971,9 +2982,56 @@ const processFileGroupFiles = (
           constraintsTag = '';
         }
       }
+      let nameForId = qualifiedName;
+      if (nodeLabel === 'Property' && definitionNode && provider.fieldExtractor && typeEnv) {
+        const classNode = findEnclosingClassNodeOrFileOwner(definitionNode, provider, file.path);
+        if (classNode) {
+          const fieldMap = getFieldInfo(classNode, provider, {
+            typeEnv,
+            symbolTable: NOOP_SYMBOL_TABLE,
+            filePath: file.path,
+            language,
+          });
+          const declarations = fieldMap?.get(nodeName);
+          const info = selectFieldInfo(
+            declarations,
+            definitionNode.startPosition.row + 1,
+            definitionNode.startPosition.column,
+          );
+          if (info) {
+            // Only opposite-side twins need distinct IDs. Keep single-field IDs stable.
+            if (
+              provider.separateStaticAndInstanceMethods &&
+              declarations?.length === 2 &&
+              declarations[0].isStatic !== declarations[1].isStatic
+            ) {
+              nameForId = positionQualifiedCallableName(
+                qualifiedName,
+                definitionNode.startPosition,
+              );
+            }
+            declaredType = info.type ?? undefined;
+            // Mutate methodProps BEFORE the `{...methodProps}` spread below —
+            // rawDeclaredType is the verbatim generic type text (U1, PR #2200).
+            if (info.rawDeclaredType !== undefined) {
+              methodProps.rawDeclaredType = info.rawDeclaredType;
+            }
+            if (info.initializerType !== undefined) {
+              methodProps.initializerType = info.initializerType;
+            }
+            // Field annotations ('@Name' strings, U2 PR #2200) — omit when empty.
+            if (info.annotations !== undefined && info.annotations.length > 0) {
+              methodProps.annotations = info.annotations;
+            }
+            methodProps.visibility = info.visibility;
+            methodProps.isStatic = info.isStatic;
+            methodProps.isReadonly = info.isReadonly;
+          }
+        }
+      }
       const nodeId = generateId(
         nodeLabel,
-        `${file.path}:${qualifiedName}${classTemplateTag}${arityTag}${parameterShapeTag}${constraintsTag}`,
+        `${file.path}:${nameForId}${classTemplateTag}${arityTag}${parameterShapeTag}${constraintsTag}`,
       );
 
       let description: string | undefined;
@@ -3042,45 +3100,6 @@ const processFileGroupFiles = (
               });
             }
             fileDecorators.delete(checkLine);
-          }
-        }
-      }
-
-      // Property metadata extraction (not needed before nodeId — Properties don't overload)
-      if (nodeLabel === 'Property' && definitionNode) {
-        // FieldExtractor is the single source of truth when available
-        if (provider.fieldExtractor && typeEnv) {
-          const classNode = findEnclosingClassNodeOrFileOwner(definitionNode, provider, file.path);
-          if (classNode) {
-            const fieldMap = getFieldInfo(classNode, provider, {
-              typeEnv,
-              symbolTable: NOOP_SYMBOL_TABLE,
-              filePath: file.path,
-              language,
-            });
-            const info = selectFieldInfo(
-              fieldMap?.get(nodeName),
-              definitionNode.startPosition.row + 1,
-              definitionNode.startPosition.column,
-            );
-            if (info) {
-              declaredType = info.type ?? undefined;
-              // Mutate methodProps BEFORE the `{...methodProps}` spread below —
-              // rawDeclaredType is the verbatim generic type text (U1, PR #2200).
-              if (info.rawDeclaredType !== undefined) {
-                methodProps.rawDeclaredType = info.rawDeclaredType;
-              }
-              if (info.initializerType !== undefined) {
-                methodProps.initializerType = info.initializerType;
-              }
-              // Field annotations ('@Name' strings, U2 PR #2200) — omit when empty.
-              if (info.annotations !== undefined && info.annotations.length > 0) {
-                methodProps.annotations = info.annotations;
-              }
-              methodProps.visibility = info.visibility;
-              methodProps.isStatic = info.isStatic;
-              methodProps.isReadonly = info.isReadonly;
-            }
           }
         }
       }

@@ -216,6 +216,7 @@ export function createLexicalBindings(
       parsedFile.filePath,
       start.row + 1 + lineOffset,
       start.column,
+      'exclusive',
     );
     nodeScopes.set(id, scope);
     return scope;

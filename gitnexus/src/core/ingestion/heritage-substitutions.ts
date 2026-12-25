@@ -1,9 +1,20 @@
 import type { ScopeResolver } from './scope-resolution/contract/scope-resolver.js';
-import type { SymbolDefinition } from 'gitnexus-shared';
+import type { GraphNode, SymbolDefinition } from 'gitnexus-shared';
 import { heritageTypeArgumentsKey } from './scope-resolution/utils/generic-instantiation.js';
 import { syntaxOffsets } from './utils/type-parameters.js';
 
 type Bindings = ReadonlyMap<string, string | null>;
+
+export type MethodContract = Pick<
+  SymbolDefinition,
+  'parameterTypes' | 'parameterCount' | 'returnType'
+>;
+
+/** Public signatures sharing one implementation or one interface member.
+ * An empty list marks a secondary declaration represented by its sibling.
+ * Rebuilt from scope facts on every analysis, including parse-cache replay. */
+export const methodContractSignatures = new WeakMap<GraphNode, readonly MethodContract[]>();
+
 // Budget each expanded spelling independently so unrelated signatures still resolve.
 const maxExpandedTypeLength = 32 * 1024;
 

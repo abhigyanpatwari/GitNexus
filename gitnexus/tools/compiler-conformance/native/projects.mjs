@@ -132,7 +132,7 @@ export function checkReports(project, reference, actual) {
   assert.deepEqual(locations(actual), locations(reference), label + ' call names and ranges');
 }
 
-export async function checkProjects(projects, produce, observe = graphReport) {
+export async function checkProjects(projects, produce, observe = graphReport, verifyPublications) {
   let hits = 0;
   let edges = 0;
   const failures = [];
@@ -143,6 +143,7 @@ export async function checkProjects(projects, produce, observe = graphReport) {
       const reference = await produce(project);
       const actual = await observe(project.root, project.names, project.files);
       checkReports(project, reference, actual);
+      await verifyPublications?.(reference, actual);
       hits += reference.sites.length;
       edges += project.edges;
       console.log('PASS', project.project, project.sites, 'sites,', project.edges, 'edges');

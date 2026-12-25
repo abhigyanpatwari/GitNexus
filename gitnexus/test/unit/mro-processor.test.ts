@@ -438,6 +438,63 @@ describe('computeMRO', () => {
 
   // ---- No ambiguity: single parent ----------------------------------------
   describe('single parent, no ambiguity', () => {
+    it.each([false, true])(
+      'inherits a parent implementation without overriding it (static helper = %s)',
+      (hasHelper) => {
+        const graph = createKnowledgeGraph();
+        addClass(graph, 'Contract', 'typescript', 'Interface');
+        addClass(graph, 'Parent', 'typescript');
+        const child = addClass(graph, 'Child', 'typescript');
+        addImplements(graph, 'Parent', 'Contract');
+        addExtends(graph, 'Child', 'Parent');
+        const contract = addMethod(graph, 'Contract', 'save', 'Interface');
+        const implementation = addMethod(graph, 'Parent', 'save');
+        Object.assign(graph.getNode(contract).properties, { isStatic: false });
+        Object.assign(graph.getNode(implementation).properties, { isStatic: false });
+        if (hasHelper) {
+          const helper = addMethod(graph, 'Child', 'save');
+          Object.assign(graph.getNode(helper).properties, { isStatic: true });
+        }
+
+        const result = computeMRO(graph);
+        expect(result.entries.find((entry) => entry.classId === child)?.ambiguities).toEqual([]);
+        expect([...graph.iterRelationshipsByType('METHOD_OVERRIDES')]).toEqual([]);
+        expect([...graph.iterRelationshipsByType('METHOD_IMPLEMENTS')]).toHaveLength(1);
+      },
+    );
+
+    it('does not treat overloads from a single owner as an inheritance collision', () => {
+      const graph = createKnowledgeGraph();
+      addClass(graph, 'Parent', 'typescript');
+      addClass(graph, 'Child', 'typescript');
+      addExtends(graph, 'Child', 'Parent');
+      addMethod(graph, 'Parent', 'fetch');
+      addMethod(graph, 'Parent', 'fetch', 'Class', ['number']);
+
+      const result = computeMRO(graph);
+      expect(result.entries[0].ambiguities).toEqual([]);
+      expect([...graph.iterRelationshipsByType('METHOD_OVERRIDES')]).toEqual([]);
+    });
+
+    it.each(['javascript', 'typescript'])(
+      'keeps static and instance lookup separate across the %s ancestor chain',
+      (language) => {
+        const graph = createKnowledgeGraph();
+        addClass(graph, 'Root', language);
+        addClass(graph, 'Parent', language);
+        addClass(graph, 'Child', language);
+        addExtends(graph, 'Parent', 'Root');
+        addExtends(graph, 'Child', 'Parent');
+        const parent = addMethod(graph, 'Parent', 'load');
+        const root = addMethod(graph, 'Root', 'load');
+        Object.assign(graph.getNode(parent).properties, { isStatic: true });
+        Object.assign(graph.getNode(root).properties, { isStatic: false });
+        const result = computeMRO(graph);
+        expect(result.entries.flatMap((entry) => entry.ambiguities)).toEqual([]);
+        expect([...graph.iterRelationshipsByType('METHOD_OVERRIDES')]).toEqual([]);
+      },
+    );
+
     it('single parent with unique methods produces no ambiguities', () => {
       const graph = createKnowledgeGraph();
       addClass(graph, 'Parent', 'typescript');

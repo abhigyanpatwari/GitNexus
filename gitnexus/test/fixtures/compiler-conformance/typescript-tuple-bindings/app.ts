@@ -1,0 +1,234 @@
+import { Red, Blue, Outside, type Pair } from './owners.js';
+
+export function nested([, [first, second]]: readonly [Outside, readonly [Red, Blue]]) {
+  first.save();
+  second.save();
+}
+
+export function optional([, second]: [Red, Blue?]) {
+  second?.save();
+}
+
+export function labeled([, /* skip first */ second]: readonly [first: Red, second?: Blue]) {
+  if (second) second.save();
+}
+
+export function defaulted([, second = new Blue()]: [Red, Blue?]) {
+  second.save();
+}
+
+export function fixedRest([first, ...rest]: [Red, Blue]) {
+  first.save();
+  rest[0].save();
+}
+
+export function variadic([first, , last]: [first: Red, ...middle: any[], last: Blue]) {
+  first.save();
+  last.save();
+}
+
+export function unnamed([, second]: [...any[], Blue]) {
+  second.save();
+}
+
+export function local(pair: readonly [Red, Blue]) {
+  const [first, second] = pair;
+  first.save();
+  second.save();
+}
+
+export function annotated(pair: [Red, Blue]) {
+  const [, second]: [Red, Blue] = pair;
+  second.save();
+}
+
+export function constructed() {
+  const [first, second] = [new Red(), new Blue()] as const;
+  first.save();
+  second.save();
+}
+
+export function shadow(second: Outside, pair: [Red, Blue]) {
+  {
+    const [, second] = pair;
+    second.save();
+  }
+  second.save();
+}
+
+export function arrays([first]: Red[], [, second]: readonly Blue[], [last]: Array<Outside>) {
+  first.save();
+  second.save();
+  last.save();
+}
+
+export function iterate(pairs: [Red, Blue][]) {
+  for (const [first, second] of pairs) {
+    first.save();
+    second.save();
+  }
+}
+
+export function indexed(pair: readonly [left: Red, right: Blue]) {
+  pair[0].save();
+  pair['1'].save();
+}
+
+export function indexedNested(pair: [Red, [Blue, Outside]]) {
+  pair[1][0].save();
+}
+
+export function alias([first, second]: Pair) {
+  first.save();
+  second.save();
+}
+
+export function aliasLocal(pair: Pair) {
+  const [, second] = pair;
+  second.save();
+  pair[0].save();
+}
+
+export function terminal([head, first, second]: [Red, ...Blue[]]) {
+  head.save();
+  first.save();
+  second.save();
+}
+
+export function terminalNamed([, first]: [head: Red, ...tail: Blue[]]) {
+  first.save();
+}
+
+export function terminalLocal(pair: [head: Red, ...tail: Blue[]]) {
+  const [, first] = pair;
+  first.save();
+  pair[2].save();
+}
+
+export function localRest(pair: [Red, Blue]) {
+  const [first, ...rest] = pair;
+  first.save();
+  rest[0].save();
+}
+
+export function aliasRest([, ...rest]: Pair) {
+  rest[0].save();
+}
+
+export function readonlyIndex(values: readonly Blue[]) {
+  values[0].save();
+}
+
+export function indexedRow(values: [Red, Blue][]) {
+  values[0][1].save();
+}
+
+export function aliasRows(values: Pair[]) {
+  for (const [first, second] of values) {
+    first.save();
+    second.save();
+  }
+}
+
+export function optionalIndex(pair: [Red, Blue?]) {
+  pair[1]?.save();
+}
+
+export function optionalLocal(pair: [first: Red, second?: Blue]) {
+  const [, second] = pair;
+  second?.save();
+}
+
+export function optionalAssigned(pair: [Red, Blue?]) {
+  const [, second = new Blue()] = pair;
+  second.save();
+}
+
+export function optionalTyped(pair: [Red, Blue?]) {
+  const [, second]: [Red, Blue?] = pair;
+  second?.save();
+}
+
+export function restTail([, ...others]: [Red, ...Blue[]]) {
+  others[0].save();
+}
+
+export function nestedAlias([, [, second]]: [Outside, Pair]) {
+  second.save();
+}
+
+export function nestedIteration(rows: [Red, [Blue], Pair][]) {
+  for (const [first, [second], [, third]] of rows) {
+    first.save();
+    second.save();
+    third.save();
+  }
+}
+
+export function optionalIteration(rows: [Red, Blue?][]) {
+  for (const [, second] of rows) second?.save();
+}
+
+export function nestedContainers([first, second]: [[Red], Blue[]]) {
+  first[0].save();
+  second[0].save();
+}
+
+export function indexedContainers(row: [Pair, Blue[]]) {
+  row[0][0].save();
+  row[1][0].save();
+  const [, [second]] = row;
+  second.save();
+}
+
+export function nestedConstructed() {
+  const [, [second]] = [new Red(), [new Blue()]] as const;
+  second.save();
+}
+
+export function arrayRest([, ...rest]: readonly Blue[]) {
+  rest[0].save();
+}
+
+export function spreadRest([, ...tail]: [...[Red, Blue]]) {
+  tail[0].save();
+}
+
+export function spreadAliasRest([, , ...tail]: [Outside, ...Pair]) {
+  tail[0].save();
+}
+
+export function spreadAccess(pair: [...[Red, Blue]]) {
+  pair[1].save();
+}
+
+export function spreadAliasAccess(pair: [...Pair]) {
+  pair[1].save();
+}
+
+export function spreadOffset([, , ...tail]: [Red, ...Blue[]]) {
+  tail[0].save();
+}
+
+export function genericArrayRest([, ...tail]: [...Array<Blue>]) {
+  tail[0].save();
+}
+
+export function optionalDeclared(pair: [Red?]) {
+  const [item = new Red()]: [Red?] = pair;
+  item.save();
+}
+
+export function optionalUnionDefault([item = new Red()]: [Red | undefined]) {
+  item.save();
+}
+
+export function defaultIteration(rows: [Red?][]) {
+  for (const [item = new Red()] of rows) item.save();
+}
+
+type Optional<T> = [T?];
+
+export function optionalGeneric(pair: Optional<Blue>) {
+  pair[0]?.save();
+}

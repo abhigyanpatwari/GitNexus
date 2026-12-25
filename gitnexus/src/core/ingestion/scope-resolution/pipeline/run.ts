@@ -2094,6 +2094,14 @@ export function runScopeResolution(
           readonlyModel,
         )
       : 0;
+  // Context files contribute targets here and publish sites in their own pass.
+  const observe = input.onFreeCallSite;
+  const onFreeCallSite =
+    observe && providerFiles
+      ? (site: PublishedFreeCallSite) => {
+          if (providerFiles.has(site.filePath)) observe(site);
+        }
+      : observe;
   const freeCallExtras = callableFlowOnly
     ? 0
     : emitFreeCallFallback(
@@ -2145,7 +2153,7 @@ export function runScopeResolution(
           recordResolutionOutcome,
           recordSourceBinding,
           calleeIdSink: calleeIdAccumulator,
-          onFreeCallSite: input.onFreeCallSite,
+          onFreeCallSite,
           skipSites: deferredIndirectSites,
         },
       );
@@ -2452,6 +2460,8 @@ export function runScopeResolution(
           calleeIds: calleeIdAccumulator,
           language: provider.language,
           collapseByCallerTarget: provider.collapseMemberCallsByCallerTarget === true,
+          separateStaticAndInstanceMethods:
+            provider.languageProvider?.separateStaticAndInstanceMethods,
           isCallableValueTarget: provider.isCallableValueTarget,
           hasFileLocalCallableLinkage: provider.hasFileLocalCallableLinkage,
           qualifiedTypeLookupSpelling: provider.qualifiedTypeLookupSpelling,

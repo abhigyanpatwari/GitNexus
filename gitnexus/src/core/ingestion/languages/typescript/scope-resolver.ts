@@ -17,6 +17,11 @@ import type { NodeLabel, ParsedFile, ScopeId } from 'gitnexus-shared';
 import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import {
   bindGlobalDeclarations,
+  bindNamespaceAliases,
+  indexLocalNamespaceFamily,
+  isQualifiedClassReceiverCandidate,
+  resolveTsQualifiedConstructor,
+  constructedBinding,
   createGlobalReceiverLookup,
   projectNameFallback,
   rememberDeclarationProjects,
@@ -27,18 +32,40 @@ import { depthFirstAncestors } from '../../model/resolve.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import {
+  bindClassReceiverAliases,
+  indexClassReceivers,
+  memberCallReceivers,
+  nestedLiteralTargets,
   indexTsCallArguments,
+  registerTsMethodContracts,
+  rejectsFunctionCall,
+  resolveTsConstructorCall,
   resolveTsMemberArguments,
   tsCallResultAssignmentApplies,
   tsReceiverCallSite,
 } from './call-arguments.js';
-import { resolveTsFunctionOverload } from './function-overloads.js';
+import { resolveTsFunctionOverload, resolveTsNamespaceCall } from './function-overloads.js';
+import {
+  bindGenericAssignments,
+  hasGenericAssignment,
+  narrowedCallResult,
+  assignedUnionOwner,
+  selfResult,
+  narrowedReceiverOwner,
+  refineGenericResults,
+} from './generic-results.js';
 import { representativeUnionOwner } from './union-receiver.js';
-import { resolveLiteralReceiverMember } from './receiver-binding.js';
+import { indexTypeProjections, projectedChainOwner } from './type-projections.js';
+import { rejectInstanceFieldInvocation, resolveLiteralReceiverMember } from './receiver-binding.js';
 import { suppressDestructuredReceiver } from './destructured-receiver.js';
-import { populateTsRangeBindings } from './range-bindings.js';
+import {
+  populateTsRangeBindings,
+  tsIterationAssignment,
+  resolveIterationResult,
+} from './range-bindings.js';
 import { canonicalizeEcmaWorkspaceBindings } from './canonicalize-bindings.js';
-import { tsQualifiedTypeLookupSpelling } from './interpret.js';
+import { bindFunctionExpressionNames } from './unbound-callables.js';
+import { tsQualifiedTypeLookupSpelling, tsReceiverName } from './interpret.js';
 import { simpleKey } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { typescriptProvider, javascriptProvider } from '../typescript.js';
@@ -55,9 +82,18 @@ import {
   type WorkspacePackageOptions,
 } from './workspace-packages.js';
 import { tsElementType, validateTsIndexElement } from './index-operand.js';
+import {
+  isAwaitedAssignment,
+  tsAwaitedResult,
+  suppressAwaitedReceiver,
+  thenableResults,
+} from './awaited.js';
 import { resolveIndexedInvocation } from './indexed-invocations.js';
+import { emitReturnedCalls, returnedCallBindingSites } from './returned-callables.js';
 import { indexTsSignatures } from './index-signatures.js';
-import { typescriptArityCompatibility, typescriptMergeBindings, resolveTsTarget } from './index.js';
+import { typescriptArityCompatibility, typescriptMergeBindings } from './index.js';
+import { selectNamespaceType } from './merge-bindings.js';
+import { makeTsResolveImportTarget } from './import-target.js';
 import {
   getNuxtAutoImportEntry,
   hasNuxtAutoImports,
@@ -86,26 +122,6 @@ const TYPESCRIPT_TYPE_ONLY_BINDING_TYPES = new Set<NodeLabel>([
   'Decorator',
 ]);
 
-/**
- * Build the `resolveImportTarget` adapter.
- *
- * No per-file-set memo any more: the suffix index it existed to amortize is
- * gone with #2953. Real resolution derives nothing from the file list — every
- * candidate comes from a config the repo declares, and checking one is a
- * `Set.has` — so there is nothing left to cache per pass.
- */
-function makeTsResolveImportTarget(): ScopeResolver['resolveImportTarget'] {
-  return (targetRaw, fromFile, allFilePaths, resolutionConfig) => {
-    const cfg = resolutionConfig as TypescriptResolutionConfig | undefined;
-    return resolveTsTarget(targetRaw, {
-      fromFile,
-      allFilePaths,
-      tsconfigs: cfg?.tsconfigs ?? null,
-      nodeWorkspacePackages: cfg?.nodeWorkspacePackages ?? null,
-    });
-  };
-}
-
 async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
   return {
     tsconfigs: await loadTsconfigIndex(repoPath),
@@ -115,9 +131,11 @@ async function loadResolutionConfig(repoPath: string, options?: WorkspacePackage
 }
 
 const typescriptScopeResolver: ScopeResolver = {
+  postResolutionBindingSites: returnedCallBindingSites,
   // Scope hooks, including Nuxt auto-imports, consume the extracted facts.
   postExtractSourceTextPolicy: 'uncached-files',
   resolveUnqualifiedCall: resolveTsFunctionOverload,
+  resolveNamespaceCall: resolveTsNamespaceCall,
   populateWorkspaceReferences(files, context) {
     canonicalizeEcmaWorkspaceBindings(files);
     const config = context.resolutionConfig as TypescriptResolutionConfig | undefined;
@@ -129,23 +147,67 @@ const typescriptScopeResolver: ScopeResolver = {
     rememberDeclarationProjects(files, config);
   },
   populateImportNamespaces(files, indexes) {
+    bindFunctionExpressionNames(files, indexes);
     bindGlobalDeclarations(files, indexes);
-    indexPublishedNamespaceRoots(files, indexes);
-    indexTsCallArguments(files, indexes);
+    bindGenericAssignments(indexes);
+    indexPublishedNamespaceRoots(files, indexes, indexLocalNamespaceFamily, selectNamespaceType);
+    bindNamespaceAliases(files, indexes);
+    bindClassReceiverAliases(files, indexes);
     indexTsSignatures(files, indexes);
+    indexTypeProjections(files, indexes);
   },
+  // Inherited fluent calls need the receiver's MRO before return propagation.
+  populateNamespaceSiblings: indexTsCallArguments,
+  refineImportedReferences: refineGenericResults,
   isGlobalNameFallbackPlausible: projectNameFallback,
+  resolveConstructorCall: resolveTsConstructorCall,
+  isBareClassReceiverCandidate: isQualifiedClassReceiverCandidate,
+  resolveQualifiedConstructor: resolveTsQualifiedConstructor,
   createGlobalReceiverLookup,
-  selectReceiverTypeOwner: representativeUnionOwner,
+  selectReceiverTypeOwner(...args) {
+    if (args[0].source === 'constructor-inferred') {
+      const type = args[0];
+      const owner = constructedBinding(
+        type.declaredAtScope,
+        type.rawName,
+        type.lookupPosition,
+        args[2],
+      );
+      if (owner !== undefined) return owner;
+    }
+    const delivered = thenableResults.get(args[1]);
+    if (delivered) return delivered.def;
+    const assigned = assignedUnionOwner(...args);
+    if (assigned !== undefined) return assigned;
+    const narrowed = representativeUnionOwner(...args);
+    return narrowed === undefined ? narrowedReceiverOwner(args[0], args[1], args[2]) : narrowed;
+  },
+  resolveReceiverChainOwner: (site, scopes) =>
+    nestedLiteralTargets.get(site)?.owner ??
+    thenableResults.get(site) ??
+    memberCallReceivers.get(site) ??
+    narrowedCallResult(site, scopes) ??
+    projectedChainOwner(site, scopes),
   resolveDeclaredReceiverMember: resolveLiteralReceiverMember,
   interfaceMembersAreTypeOnly: true,
-  suppressReceiverLookup: suppressDestructuredReceiver,
+  suppressReceiverLookup: (binding, context) =>
+    suppressDestructuredReceiver(binding, context) || suppressAwaitedReceiver(binding, context),
   resolveReceiverMember: (...args) =>
-    resolveIndexedInvocation(...args) ?? resolveTsMemberArguments?.(...args),
+    nestedLiteralTargets.get(args[2])?.member ??
+    resolveIndexedInvocation(...args) ??
+    resolveTsMemberArguments?.(...args),
   receiverMemberLookupCoversAllCalls: true,
   receiverCallSite: tsReceiverCallSite,
-  callResultAssignmentApplies: tsCallResultAssignmentApplies,
-  populateRangeBindings: populateTsRangeBindings,
+  callResultAssignmentApplies: (site, indexes) =>
+    isAwaitedAssignment(site, indexes) ||
+    tsIterationAssignment(site, indexes) ||
+    (!hasGenericAssignment(site, indexes) && tsCallResultAssignmentApplies(site, indexes)),
+  callResultElementType: (...args) => tsAwaitedResult(...args) ?? resolveIterationResult(...args),
+  populateRangeBindings(files, indexes, context) {
+    populateTsRangeBindings(files, indexes, context);
+    // Both MROs and saved element types must be available to distinguish a factory from its namesake.
+    indexClassReceivers(files, indexes, selfResult);
+  },
   // One hook, both routes. TypeScript exposes collection views as METHOD calls
   // (`.values()`), which the call-expression branch already handles, so the
   // accessor route yields nothing here — but it is now the same hook rather
@@ -153,6 +215,7 @@ const typescriptScopeResolver: ScopeResolver = {
   elementTypeOf: tsElementType,
   indexValidationElementType: validateTsIndexElement,
   qualifiedTypeLookupSpelling: tsQualifiedTypeLookupSpelling,
+  stripTypePreservingDecoration: tsReceiverName,
   qualifiedTypeMemberKind: (owner) => (owner.type === 'Enum' ? 'Property' : undefined),
 
   // Construction is keyword-prefixed: `new Service(db).doWork()` (#2708).
@@ -211,12 +274,14 @@ const typescriptScopeResolver: ScopeResolver = {
 
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
 
-  // TypeScript uses `super` for super-class dispatch as a plain
-  // identifier or as `super()` in constructors. Match both — `super`
-  // on its own (`super.foo`, `super[x]`) and `super(...)` (constructor
-  // chain). This also correctly rejects identifiers that merely
-  // contain the substring `super` (e.g. `superman`).
-  isSuperReceiver: (text) => /^super(\s*\(|\s*\.|\s*\[|\s*$)/.test(text.trim()),
+  // In super.make().run(), only make is a base lookup. The receiver
+  // of run is the result of make.
+  isSuperReceiver: (text) => text.trim() === 'super',
+  invocationRejection: (def, site, file, indexes) =>
+    (site.callForm === 'free' || site.callForm === 'member') &&
+    rejectsFunctionCall(def, site, indexes, file)
+      ? 'inapplicable'
+      : rejectInstanceFieldInvocation?.(def, site, file, indexes),
 
   isModuleExportAssignment: isCommonJsExportAssignment,
 
@@ -246,25 +311,19 @@ const typescriptScopeResolver: ScopeResolver = {
   // `moduleExports` publishes the default export as `default`; `export *` must not forward it.
   wildcardReexportExcludedNames: ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
 
-  // TypeScript uses `.values()` / `.keys()` method-call syntax for collection
-  // views -- no property-style accessors like C#'s `Dictionary<K,V>.Values` --
-  // so `elementTypeOf` answers only the `index` route and lets the regular
-  // member-call branch handle the rest.
+  // `elementTypeOf` handles indexed access and awaited wrappers. Collection
+  // views such as `.values()` and `.keys()` use ordinary method calls.
   //
   // `collapseMemberCallsByCallerTarget` left undefined (= false) --
   // TypeScript legacy DAG emits one edge per call site, so
   // per-site dedup is the parity target.
-  //
-  // `populateNamespaceSiblings` left undefined -- TypeScript requires
-  // an explicit `import` / namespace augmentation for cross-file
-  // visibility; there's no implicit same-namespace sibling rule
-  // like C#'s.
   //
   // `hoistTypeBindingsToModule` -- `tsBindingScopeFor` DOES hoist
   // method return-type bindings to the enclosing Module scope
   // (mirrors C#), so enable the walk-up that lets the compound-
   // receiver resolver find them.
   hoistTypeBindingsToModule: true,
+  hoistedTypeBindingsRequireOwner: true,
 
   /**
    * Emit CALLS edges for Nuxt/Nitro auto-imported symbols that are used
@@ -289,6 +348,8 @@ const typescriptScopeResolver: ScopeResolver = {
    * signal that these edges are heuristic rather than type-checked.
    */
   emitPostResolutionEdges(graph, parsedFiles, nodeLookup, indexes, ctx) {
+    registerTsMethodContracts(graph, parsedFiles, nodeLookup, indexes, ctx);
+    emitReturnedCalls(graph, parsedFiles, nodeLookup, indexes, ctx);
     const cfg = ctx.resolutionConfig as TypescriptResolutionConfig | undefined;
     const autoImports = cfg?.nuxtAutoImports;
     if (!autoImports || !hasNuxtAutoImports(autoImports)) return;

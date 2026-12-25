@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   lookupLexicalName,
   nameClaimsFor,
+  soleBindingDefinition,
   rangesOverlap,
   type BindingRef,
   type ImportEdge,
@@ -20,6 +21,7 @@ import { findCallableBindingsAndAdlBlocker } from '../../../src/core/ingestion/l
 import { followChainPostFinalize } from '../../../src/core/ingestion/scope-resolution/passes/imported-return-types.js';
 import type { ScopeResolutionIndexes } from '../../../src/core/ingestion/model/scope-resolution-indexes.js';
 import { createEagerImportVisibility } from 'gitnexus-shared';
+import { withCachedNameLookups } from '../../../src/core/ingestion/scope-resolution/scope/name-lookup-cache.js';
 
 const range = { startLine: 4, startCol: 0, endLine: 4, endCol: 20 };
 const target: SymbolDefinition = { nodeId: 'outer:helper', filePath: 'outer.ts', type: 'Function' };
@@ -62,6 +64,30 @@ function indexes(
 }
 
 describe('lexical name ownership', () => {
+  it('resolves a parameter bound at its declaration and a local name at its use', () => {
+    const base = { ...target, type: 'Class' as const, nodeId: 'outer:Base' };
+    const local = { ...base, filePath: 'caller.ts', nodeId: 'inner:Base' };
+    const inner = scope('fn', 'owner', {
+      bindings: new Map([['Base', [{ def: local, origin: 'local' }]]]),
+    });
+    const owner = scope('owner', null, {
+      kind: 'Class',
+      typeParameters: [{ name: 'T', bound: 'Base' }],
+      bindings: new Map([['Base', [{ def: base, origin: 'import' }]]]),
+    });
+    const state = indexes(inner, owner);
+    expect(findClassBindingInScope('fn', 'Base', state)?.nodeId).toBe(local.nodeId);
+    expect(findClassBindingInScope('fn', 'T', state)?.nodeId).toBe(base.nodeId);
+  });
+  it('accepts duplicate paths to one declaration and rejects mixed or absent targets', () => {
+    const reexport: BindingRef = { origin: 'reexport', def: { ...target } };
+    const decoy: BindingRef = { origin: 'local', def: { ...target, nodeId: 'inner:helper' } };
+    expect(soleBindingDefinition([])).toBeUndefined();
+    expect(soleBindingDefinition([binding])).toBe(target);
+    expect(soleBindingDefinition([binding, reexport])).toBe(target);
+    expect(soleBindingDefinition([binding, reexport, decoy])).toBeUndefined();
+    expect(soleBindingDefinition([decoy, binding])).toBeUndefined();
+  });
   it.each(['Function', 'Class'] as const)(
     'keeps %s lookup snapshots after source bindings change',
     (kind) => {
@@ -352,6 +378,30 @@ describe('lexical name ownership', () => {
     });
     expect(lexical(inner, outer, 7).typeBinding).toBe(carried);
   });
+  it.each(['assignment-inferred', 'constructor-inferred'] as const)(
+    'keeps the %s value separate from the type declaration of the same name',
+    (source) => {
+      const fact: TypeRef = {
+        rawName: 'Value',
+        source,
+        declaredAtScope: 'fn',
+        bindingRange: at(3),
+      };
+      const outer = scope('module', null);
+      const inner = scope('fn', outer.id, {
+        lookupPolicy: { nameClaimsComplete: true },
+        nameClaims: [
+          { name: 'helper', kind: 'binding', purpose: 'value', range: at(3) },
+          { name: 'helper', kind: 'binding', purpose: 'type', range: at(4) },
+        ],
+        typeBindings: new Map([['helper', fact]]),
+      });
+      expect(lexical(inner, outer, 5, 'value').typeBinding).toBe(fact);
+      const type = lexical(inner, outer, 5, 'type');
+      expect(type.scope).toBe(inner);
+      expect(type.typeBinding).toBeUndefined();
+    },
+  );
   it('does not carry a declaration fact from another namespace', () => {
     const outer = scope('module', null, { bindings: new Map([['helper', [binding]]]) });
     const inner = scope('fn', outer.id, {
@@ -418,6 +468,42 @@ describe('lexical name ownership', () => {
     });
     expect(write.scope).toBe(outer);
     expect(write.bindings).toEqual([importedBinding]);
+  });
+  it('keeps declaration reads separate from invalidated values in the same lookup cache', () => {
+    const local: BindingRef = {
+      def: { ...target, nodeId: 'inner:helper' },
+      origin: 'local',
+      declarationRange: at(1),
+    };
+    const inner = scope('fn', 'module', {
+      bindings: new Map([['helper', [local]]]),
+      nameClaims: [
+        { name: 'helper', kind: 'binding', range: at(1) },
+        {
+          name: 'helper',
+          kind: 'blocked',
+          range: at(3),
+          availableFrom: at(4),
+          invalidatesValue: true,
+        },
+        { name: 'helper', kind: 'blocked', range: at(7), availableFrom: at(8) },
+      ],
+    });
+    const state = indexes(inner);
+    withCachedNameLookups(state, () => {
+      const position = at(5);
+      const declaration = { position, declarationOnly: true };
+      expect(lookupNameClaim('fn', 'helper', state, { position: at(2) }).bindings).toEqual([local]);
+      expect(lookupNameClaim('fn', 'helper', state, { position }).status).toBe('blocked');
+      expect(lookupNameClaim('fn', 'helper', state, declaration).bindings).toEqual([local]);
+      expect(lookupNameClaim('fn', 'helper', state, { ...declaration, callee: true }).status).toBe(
+        'blocked',
+      );
+      expect(lookupNameClaim('fn', 'helper', state, { position }).status).toBe('blocked');
+      expect(
+        lookupNameClaim('fn', 'helper', state, { ...declaration, position: at(8) }).status,
+      ).toBe('blocked');
+    });
   });
   it('keeps the write position across a module redirect only when requested', () => {
     const declared: BindingRef = { def: target, origin: 'local', declarationRange: at(6) };

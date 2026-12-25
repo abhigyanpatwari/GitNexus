@@ -794,6 +794,9 @@ export interface NameClaim {
   readonly isParameter?: true;
   readonly range: Range;
   readonly kind: 'binding' | 'import' | 'blocked';
+  /** A write can invalidate the previous value while retaining the same declaration.
+   * Only a blocked claim over an existing binding may set this flag. */
+  readonly invalidatesValue?: true;
   /** Proven compatible declarations may accumulate their import paths. */
   readonly merge?: boolean;
   /** Hoisted declarations rank before active ordered rebinding at this scope. */
@@ -831,6 +834,8 @@ export interface ScopeLookupPolicy {
   readonly allowImplicitReceiver?: boolean;
   /** All lexical declarations have claims; inferred assignments alone do not declare names. */
   readonly nameClaimsComplete?: boolean;
+  /** Type parameters declared here leave the value namespace untouched. */
+  readonly typeParametersAreTypeOnly?: boolean;
   /** Reference scopes already identify the evaluating environment; do not infer
    * a nested caller from physical source containment. */
   readonly callerScopeIsAuthoritative?: boolean;
@@ -854,6 +859,8 @@ export interface NameLookupOptions {
   readonly purpose?: LookupPurpose;
   /** The name is the callee of a call expression written without a receiver. */
   readonly callee?: boolean;
+  /** Locate the lexical declaration for a bare read without inferring its current value. */
+  readonly declarationOnly?: boolean;
 }
 
 /**

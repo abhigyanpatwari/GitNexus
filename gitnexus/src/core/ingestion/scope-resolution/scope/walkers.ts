@@ -27,6 +27,7 @@ import {
   importTargetDirectory,
   lookupLexicalName,
   nameClaimsFor,
+  soleBindingDefinition,
 } from 'gitnexus-shared';
 import type {
   NameLookupOptions,
@@ -155,6 +156,18 @@ function resolveIndexedName(
     },
     options,
   );
+}
+
+/** An immutable alias may have both a variable and an augmented class binding. */
+export function claimedClassValue(
+  claim: NameClaimResult,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+) {
+  if (claim.status === 'blocked' || !claim.scope) return;
+  const alias = scopes.bindingAugmentations.get(claim.scope.id)?.get(name);
+  const def = soleBindingDefinition(alias ?? claim.bindings);
+  if (def?.type === 'Class') return def;
 }
 
 /** Provider claims are strict; legacy records retain their historical kind namespaces. */
@@ -965,23 +978,25 @@ export function bindsTypeParameter(
  * parameter itself — and the memoized name set deliberately keeps no payload so
  * that the guard, which runs on every lookup, stays a single hash probe.
  */
-function typeParameterAt(
+export function typeParameterAt(
   scopeId: ScopeId,
   name: string,
   scopes: ScopeResolutionIndexes,
-): TypeParameter | undefined {
+): { parameter: TypeParameter; scope: Scope } | undefined {
   let cursor: ScopeId | null = scopeId;
   const seen = new Set<ScopeId>();
   while (cursor !== null && !seen.has(cursor)) {
     seen.add(cursor);
     const scope = scopes.scopeTree.getScope(cursor);
-    const local = scope?.typeParameters?.find((parameter) => parameter.name === name);
-    if (local) return local;
-    for (const def of scope?.ownedDefs ?? []) {
-      const hit = def.typeParameters?.find((parameter) => parameter.name === name);
-      if (hit !== undefined) return hit;
+    if (!scope) return;
+    const local = scope.typeParameters?.find((parameter) => parameter.name === name);
+    if (local) return { parameter: local, scope };
+    for (const def of scope.ownedDefs) {
+      if (!def.typeParameters || !declarationOpenedScope(def, scope)) continue;
+      const hit = def.typeParameters.find((parameter) => parameter.name === name);
+      if (hit !== undefined) return { parameter: hit, scope };
     }
-    cursor = scope?.parent ?? null;
+    cursor = scope.parent;
   }
   return undefined;
 }
@@ -1097,20 +1112,13 @@ export function findClassBindingInScope(
   stripDecoration?: DecorationStripper,
   lookup?: ClassBindingLookup,
 ): SymbolDefinition | undefined {
-  // A TYPE PARAMETER is not a class, and it is checked before every route below
-  // rather than inside one of them because each route would otherwise reach a
-  // same-named class by its own channel: the scope chain when the class is
-  // imported, the qualified-name index when it is not, and the decoration
-  // fallback after stripping. The declaration that introduced the parameter is
-  // the only thing that knows, and it knows for all three.
+  // A static receiver normally follows the parameter's bound. Only the
+  // declaring scope can opt a parameter out of the value namespace.
   if (bindsTypeParameter(startScope, receiverName, scopes)) {
-    return resolveThroughTypeParameterBound(
-      startScope,
-      receiverName,
-      scopes,
-      stripDecoration,
-      lookup,
-    );
+    const declared = typeParameterAt(startScope, receiverName, scopes);
+    if (!declared) return;
+    if (lookup?.purpose !== 'value' || !declared.scope.lookupPolicy?.typeParametersAreTypeOnly)
+      return resolveThroughTypeParameterBound(declared, scopes, stripDecoration, lookup);
   }
 
   const claim = lookupMatchingNameClaim(
@@ -1271,19 +1279,22 @@ export function findClassBindingInScope(
  * behind it, and an unbounded step in the middle would have to decline anyway.
  */
 function resolveThroughTypeParameterBound(
-  startScope: ScopeId,
-  parameterName: string,
+  declared: { parameter: TypeParameter; scope: Scope },
   scopes: ScopeResolutionIndexes,
   stripDecoration?: DecorationStripper,
   lookup?: ClassBindingLookup,
 ): SymbolDefinition | undefined {
-  const bound = typeParameterAt(startScope, parameterName, scopes)?.bound;
-  if (bound === undefined) return undefined;
-  const baseName = soleBoundBaseName(bound);
-  if (baseName === undefined || baseName === parameterName) return undefined;
+  if (!declared.parameter.bound) return undefined;
+  const baseName = soleBoundBaseName(declared.parameter.bound);
+  if (baseName === undefined || baseName === declared.parameter.name) return undefined;
+  // A local declaration at the use site cannot change an outer bound.
+  const { scope } = declared;
   // A bound naming another parameter terminates here rather than recursing.
-  if (bindsTypeParameter(startScope, baseName, scopes)) return undefined;
-  return findClassBindingInScope(startScope, baseName, scopes, stripDecoration, lookup);
+  if (bindsTypeParameter(scope.id, baseName, scopes)) return undefined;
+  return findClassBindingInScope(scope.id, baseName, scopes, stripDecoration, {
+    ...lookup,
+    position: scope.range,
+  });
 }
 
 function normalizeTemplateArgToken(value: string): string {

@@ -1,0 +1,244 @@
+import Parser from 'tree-sitter';
+import {
+  htmlCommentChanges,
+  legacyScriptChanges,
+  validLegacyScriptChanges,
+} from '../javascript/legacy-script-syntax.js';
+import { anonymousDefaultChange, validAnonymousDefaultChange } from './anonymous-default.js';
+import { classFieldChanges, validClassFieldChanges } from './class-field-asi.js';
+import {
+  exportAttributeChanges,
+  importAttributeChanges,
+  mergeAttributeChanges,
+  validImportAttributeChanges,
+} from './import-attribute-asi.js';
+import {
+  deferredImportChanges,
+  rememberExportLoaders,
+  rememberTypeStars,
+  typeStarChanges,
+  validDeferredImports,
+} from './import-decomposer.js';
+import { moduleExportNameChanges, validModuleExportNameChanges } from './module-export-names.js';
+import { resourceChanges, validResourceChanges } from './resource-declarations.js';
+import { keywordChanges, validKeywordChanges } from './contextual-keywords.js';
+import { taggedEscapeChanges, validTaggedEscapeChanges } from './tagged-escapes.js';
+import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { getTreeSitterBufferSize } from '../../constants.js';
+
+/** Preserve the input grammar (including JSX/TSX) and the normal parser budget. */
+export function reparseWithGrammar(tree: Parser.Tree, input: string): Parser.Tree | undefined {
+  const grammar = (tree as Parser.Tree & { language?: Parser.Language }).language;
+  if (!grammar) return undefined;
+  const parser = new Parser();
+  parser.setLanguage(grammar);
+  return parseSourceSafe(parser, input, undefined, {
+    bufferSize: getTreeSitterBufferSize(input),
+  });
+}
+
+/** Replace [at, end) by a token in a temporary parser input. */
+export interface Change {
+  at: number;
+  end: number;
+  token: string;
+}
+
+function advance(point: Parser.Point, source: string, from: number, end: number): Parser.Point {
+  let { row, column } = point;
+  for (let i = from; i < end; i++) {
+    if (source[i] === '\n') {
+      row++;
+      column = 0;
+    } else column++;
+  }
+  return { row, column };
+}
+
+/** Use the grammar to validate a set of boundary repairs. Tree-sitter's Node
+ * binding uses UTF-16 offsets. Undo the changes in reverse source order
+ * before inspecting any children. Tree.edit updates every cached node, so
+ * interleaving these operations would be quadratic on consecutive fields. */
+export function reparseWithChanges(
+  tree: Parser.Tree,
+  source: string,
+  changes: Change[],
+): Parser.Tree | undefined {
+  const candidate = projectSyntax(tree, source, changes);
+  if (candidate && !candidate.rootNode.hasError) return candidate;
+}
+
+/** An intermediate tree can still contain errors. Only a validated, clean tree
+ * may replace the original at the provider boundary. */
+function projectSyntax(
+  tree: Parser.Tree,
+  source: string,
+  changes: Change[],
+): Parser.Tree | undefined {
+  if (!changes.length) return;
+  const chunks: string[] = [];
+  const edits: Parser.Edit[] = [];
+  let from = 0,
+    offset = 0,
+    position = { row: 0, column: 0 };
+  for (const { at, end, token } of changes.sort((a, b) => a.at - b.at)) {
+    if (at < from || end < at || end > source.length) return;
+    chunks.push(source.slice(from, at), token);
+    const startIndex = at + offset;
+    const startPosition = advance(position, source, from, at);
+    position = advance(startPosition, token, 0, token.length);
+    edits.push({
+      startIndex,
+      oldEndIndex: startIndex + token.length,
+      newEndIndex: end + offset,
+      startPosition,
+      oldEndPosition: position,
+      newEndPosition: advance(startPosition, source, at, end),
+    });
+    offset += token.length - (end - at);
+    from = end;
+  }
+  chunks.push(source.slice(from));
+  const candidate = reparseWithGrammar(tree, chunks.join(''));
+  if (!candidate) return;
+  for (let i = edits.length - 1; i >= 0; i--) candidate.edit(edits[i]);
+  candidate.getText = (node) => source.slice(node.startIndex, node.endIndex);
+  return candidate;
+}
+
+// ECMA-262 §§12.3–12.5. A block comment can supply the line terminator
+// after a restricted production. Class bodies use their own field rules.
+function hasAsiComment(comment: Parser.SyntaxNode, source: string): boolean {
+  if (!comment.text.startsWith('/*') || !/[\r\n\u2028\u2029]/u.test(comment.text)) return false;
+  const parent = comment.parent;
+  if (parent?.type === 'class_body') return false;
+  if (
+    !parent?.hasError &&
+    parent?.type !== 'return_statement' &&
+    parent?.type !== 'yield_expression'
+  )
+    return false;
+  const previous = comment.previousSibling;
+  return (
+    !!previous && !/[\r\n\u2028\u2029]/u.test(source.slice(previous.endIndex, comment.startIndex))
+  );
+}
+
+// The scanner may stop at non-ASCII whitespace before it sees the inserted
+// newline. A restricted keyword needs the break before the whole trivia gap.
+function asiCommentPosition(comment: Parser.SyntaxNode): number {
+  let previous = comment.previousSibling;
+  while (previous?.type === 'comment' && !/[\r\n\u2028\u2029]/u.test(previous.text))
+    previous = previous.previousSibling;
+  return previous?.type === 'return' || previous?.type === 'yield'
+    ? previous.endIndex
+    : comment.startIndex;
+}
+
+function hashbangChange(root: Parser.SyntaxNode, source: string): Change | undefined {
+  // Both grammars can absorb the first declaration into a hashbang ending in CR, LS or PS.
+  if (source.startsWith('#!')) {
+    const hashbang = root.firstNamedChild;
+    if (hashbang?.type === 'hash_bang_line') {
+      const at = hashbang.text.search(/[\r\u2028\u2029]/u);
+      if (at >= 0 && !(source[at] === '\r' && source[at + 1] === '\n'))
+        return { at, end: at + 1, token: '\n' };
+    }
+  }
+}
+
+function lineTerminatorChanges(root: Parser.SyntaxNode, source: string): Change[] {
+  const changes: Change[] = [];
+  if (!source.includes('/*') || (!root.hasError && !/\b(?:return|yield)\s*\/\*/u.test(source)))
+    return changes;
+  for (const comment of root.descendantsOfType('comment')) {
+    if (!hasAsiComment(comment, source)) continue;
+    const at = asiCommentPosition(comment);
+    changes.push({ at, end: at, token: '\n' });
+  }
+  return changes;
+}
+
+/** Combine boundary repairs. Keep the original tree if any
+ * proposed boundary loses its declaration or leaves a syntax error. */
+export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tree {
+  // A single raw HTML comment or hashbang may contain later declarations,
+  // assignments or restricted productions. Establish the lexical boundary
+  // before collecting edits that depend on the exposed syntax.
+  const comments = htmlCommentChanges(tree, source);
+  const hashbang = hashbangChange(tree.rootNode, source);
+  const headers = hashbang ? [...comments, hashbang] : comments;
+  const input = headers.length ? projectSyntax(tree, source, headers) : tree;
+  if (!input) return tree;
+  const root = input.rootNode;
+  const declaration = anonymousDefaultChange(root, source);
+  const fields = classFieldChanges(root, source);
+  const attributes = importAttributeChanges(root, source);
+  const names = moduleExportNameChanges(root, source);
+  const stars = typeStarChanges(root, source);
+  const deferred = deferredImportChanges(root, source);
+  let lines = lineTerminatorChanges(root, source);
+  let resources = resourceChanges(root, source);
+  let keywords = keywordChanges(root, source);
+  const escapes = taggedEscapeChanges(root, source);
+  const legacyScript = legacyScriptChanges(input, source);
+  const checkExports = root.hasError && source.includes('with') && source.includes('export');
+  if (
+    !checkExports &&
+    !declaration &&
+    !fields.length &&
+    !attributes.length &&
+    !names.length &&
+    !stars.length &&
+    !deferred.length &&
+    !lines.length &&
+    !resources.length &&
+    !keywords.length &&
+    !escapes.length &&
+    !legacyScript.length
+  )
+    return root.hasError || !validLegacyScriptChanges(root, comments, source) ? tree : input;
+  const project = (extra: Change[]) => {
+    const result = reparseWithChanges(tree, source, [
+      ...headers,
+      ...(declaration ? [declaration] : []),
+      ...fields,
+      ...attributes,
+      ...names,
+      ...stars,
+      ...deferred,
+      ...lines,
+      ...resources,
+      ...keywords,
+      ...escapes,
+      ...legacyScript,
+      ...extra,
+    ]);
+    return result && rememberTypeStars(result, stars) ? result : undefined;
+  };
+  const clauses = checkExports ? exportAttributeChanges(root, source, attributes, project) : [];
+  if (!clauses) return tree;
+  if (clauses.length) {
+    lines = mergeAttributeChanges(lines, clauses);
+    resources = mergeAttributeChanges(resources, clauses);
+    keywords = mergeAttributeChanges(keywords, clauses);
+  }
+  const candidate = project(clauses);
+  if (
+    !candidate ||
+    !validAnonymousDefaultChange(candidate.rootNode, declaration) ||
+    !validClassFieldChanges(candidate.rootNode, fields) ||
+    !validDeferredImports(candidate.rootNode, deferred) ||
+    ((attributes.length || clauses.length || deferred.length) &&
+      !validImportAttributeChanges(candidate.rootNode, attributes)) ||
+    !validModuleExportNameChanges(candidate.rootNode, names) ||
+    !validResourceChanges(candidate.rootNode, resources) ||
+    !validKeywordChanges(candidate.rootNode, keywords, source) ||
+    !validTaggedEscapeChanges(candidate.rootNode, escapes) ||
+    !validLegacyScriptChanges(candidate.rootNode, comments, source) ||
+    !validLegacyScriptChanges(candidate.rootNode, legacyScript, source)
+  )
+    return tree;
+  if (clauses.length) rememberExportLoaders(candidate, clauses);
+  return candidate;
+}

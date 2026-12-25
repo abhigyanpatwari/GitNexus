@@ -1550,11 +1550,19 @@ export function foldReceiverChainPosition(
   scopes: ScopeResolutionIndexes,
   index: WorkspaceResolutionIndex,
   options: ResolveCompoundReceiverOptions = {},
+  firstField?: FoldedReceiverPosition,
 ): FoldedReceiverPosition | undefined {
-  const current = foldReceiverChainState(chain, inScope, scopes, index, {
-    ...options,
-    recordReceiverType: undefined,
-  });
+  const current = foldReceiverChainState(
+    chain,
+    inScope,
+    scopes,
+    index,
+    {
+      ...options,
+      recordReceiverType: undefined,
+    },
+    firstField,
+  );
   if (current === undefined) return undefined;
   return {
     def: current.def,
@@ -1648,6 +1656,7 @@ function foldReceiverChainState(
   scopes: ScopeResolutionIndexes,
   index: WorkspaceResolutionIndex,
   options: ResolveCompoundReceiverOptions,
+  firstField?: FoldedReceiverPosition,
 ): FoldState | undefined {
   // A truncated chain is missing the head that decides the final type. The
   // producer refuses to mint one, so this is defence in depth against a
@@ -1659,12 +1668,14 @@ function foldReceiverChainState(
   // `receiverChain` is dropped before resolving the base: it describes the
   // whole receiver, and handing it back to the resolver would re-enter this
   // fold on the base and never terminate.
-  const baseDef = resolveCompoundReceiverClass(chain.baseReceiverName, inScope, scopes, index, {
-    ...options,
-    fieldFallback: false,
-    receiverChain: undefined,
-    strictBaseBinding: true,
-  });
+  const baseDef = firstField
+    ? undefined
+    : resolveCompoundReceiverClass(chain.baseReceiverName, inScope, scopes, index, {
+        ...options,
+        fieldFallback: false,
+        receiverChain: undefined,
+        strictBaseBinding: true,
+      });
   // The base's own declared type is carried too, so a chain whose FIRST step is
   // an unwrap (`repos[0].save()` — index applied directly to the base) has the
   // container spelling available. Without it that shape declines at step 1.
@@ -1675,7 +1686,7 @@ function foldReceiverChainState(
   // every fold — and the U10 census says 86% of chains are pure field/call and
   // never read it.
   const needsBaseDeclaredType =
-    baseDef === undefined || chain.steps.some((step) => step.kind === 'index');
+    !firstField && (baseDef === undefined || chain.steps.some((step) => step.kind === 'index'));
   const baseBinding = needsBaseDeclaredType
     ? findReceiverTypeBinding(inScope, chain.baseReceiverName, scopes, {
         position: options.lookupPosition,
@@ -1688,8 +1699,8 @@ function foldReceiverChainState(
   // step unwraps it — which is exactly what an index step does. Carrying it
   // forward with the marker lets that step recover; every other step kind
   // declines on the marker, so nothing folds against a phantom owner.
-  if (baseDef === undefined && baseBinding === undefined) return undefined;
-  let current: FoldState = {
+  if (!firstField && baseDef === undefined && baseBinding === undefined) return undefined;
+  let current: FoldState = firstField ?? {
     def: baseDef,
     declaredType: baseBinding?.declaredSpelling ?? baseBinding?.rawName,
     declaredAtScope: baseBinding?.declaredAtScope,
@@ -1698,7 +1709,7 @@ function foldReceiverChainState(
   const callsOnValue = inferredResultForCallChain(chain, inScope, scopes, options);
 
   let indexOrdinal = 0;
-  for (let i = 0; i < chain.steps.length; i++) {
+  for (let i = firstField ? 1 : 0; i < chain.steps.length; i++) {
     const step = chain.steps[i];
     // A position whose declared type named no class can only be advanced by an
     // unwrapping step. Folding an ordinary member off it would look the member
@@ -2607,7 +2618,7 @@ function splitChainAtTopLevel(text: string): string[] {
  * identifiers (`'address'`) unchanged. Arguments inside the parens
  * are discarded — the compound resolver is return-type only.
  */
-function stripCallParens(segment: string): string {
+export function stripCallParens(segment: string): string {
   if (!segment.endsWith(')')) return segment;
   const open = segment.indexOf('(');
   if (open === -1) return segment;
