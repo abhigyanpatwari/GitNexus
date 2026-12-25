@@ -368,7 +368,7 @@ function inherentSpecialization(impl: SyntaxNode): RustInherentArgument[] | unde
     const name = param.childForFieldName('name')?.text;
     if (name) first.set(canonicalRustIdent(name), null);
   }
-  if (args.some((text) => text.includes('<') || /^[&([]/.test(text)))
+  if (args.some((text) => text.includes('<') || text.includes('(') || /^[&*[]/.test(text)))
     return specializationPattern(args, first.keys());
   const pattern: RustInherentArgument[] = [];
   for (const text of args) {

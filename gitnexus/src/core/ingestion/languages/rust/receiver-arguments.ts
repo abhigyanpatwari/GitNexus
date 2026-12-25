@@ -1,6 +1,11 @@
 import type { SymbolDefinition } from 'gitnexus-shared';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
-import { arrayLengthSeparator, canonicalRustIdent, unbraceArgument } from './visibility.js';
+import {
+  arrayLengthSeparator,
+  canonicalRustIdent,
+  rustSyntaxOffsets,
+  unbraceArgument,
+} from './visibility.js';
 
 export type ArgumentSite = Pick<SymbolDefinition, 'type' | 'filePath' | 'declarationRange'>;
 
@@ -37,6 +42,48 @@ function borrowed(text: string, nested: (child: string) => ReceiverArgument): Re
   return { head: mutable ? '&mut' : '&', args: [nested(referent)] };
 }
 
+function rawPointer(text: string, nested: (child: string) => ReceiverArgument): ReceiverArgument {
+  const pointer = /^\*\s*(const|mut)(?!\p{XID_Continue})\s*/u.exec(text);
+  if (!pointer) return UNKNOWN;
+  return { head: '*' + pointer[1], args: [nested(text.slice(pointer[0].length))] };
+}
+
+const FUNCTION_POINTER = /^(?:(unsafe)\s+)?(?:(extern)(?:\s*"([^"\\]*)")?\s+)?fn\s*\(/;
+
+function signatureEnd(text: string, start: number): number {
+  let depth = 1;
+  for (const i of rustSyntaxOffsets(text, start)) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** Parameter names are optional. A path starting with std:: has no name. */
+function functionParameterType(parameter: string): string {
+  return parameter.replace(/^(?:r#)?[_\p{XID_Start}]\p{XID_Continue}*\s*:(?!:)\s*/u, '');
+}
+
+/** The last child is always the result, including an implicit unit. Safety
+ * and ABI distinguish otherwise equal signatures. Bare extern means C. */
+function functionPointer(
+  text: string,
+  prefix: RegExpExecArray,
+  nested: (child: string) => ReceiverArgument,
+): ReceiverArgument {
+  const start = prefix[0].length;
+  const end = signatureEnd(text, start);
+  if (end < 0) return UNKNOWN;
+  const inputs = text.slice(start, end).trim();
+  const fields = inputs ? typeApplicationArguments('fn<' + inputs + '>') : [];
+  const output = text.slice(end + 1).trimStart();
+  if (!fields || (output && !output.startsWith('->'))) return UNKNOWN;
+  const args = fields.map((field) => nested(functionParameterType(field)));
+  args.push(nested(output ? output.slice(2).trimStart() : '()'));
+  const abi = prefix[2] ? (prefix[3] ?? 'C') : 'Rust';
+  return { head: (prefix[1] ? 'fn unsafe ' : 'fn ') + abi, args };
+}
+
 function sequence(text: string, nested: (child: string) => ReceiverArgument): ReceiverArgument {
   const body = text.slice(1, -1).trim();
   const split = arrayLengthSeparator(body);
@@ -56,6 +103,18 @@ function tuple(text: string, nested: (child: string) => ReceiverArgument): Recei
   return { head: '()', args: fields.map(nested) };
 }
 
+function structuralArgument(
+  text: string,
+  nested: (child: string) => ReceiverArgument,
+): ReceiverArgument | undefined {
+  if (text.startsWith('&')) return borrowed(text, nested);
+  if (text.startsWith('*')) return rawPointer(text, nested);
+  if (text.startsWith('(') && text.endsWith(')')) return tuple(text, nested);
+  if (text.startsWith('[') && text.endsWith(']')) return sequence(text, nested);
+  const signature = text.includes('(') && FUNCTION_POINTER.exec(text);
+  if (signature) return functionPointer(text, signature, nested);
+}
+
 export function argumentPattern(
   text: string,
   parameters: ReadonlyMap<string, ReceiverArgument>,
@@ -69,9 +128,8 @@ export function argumentPattern(
   const variable = parameters.get(canonicalRustIdent(bare));
   if (variable !== undefined) return variable;
   const nested = (arg: string) => argumentPattern(arg, parameters, at, hole, depth + 1);
-  if (text.startsWith('&')) return borrowed(text, nested);
-  if (text.startsWith('(') && text.endsWith(')')) return tuple(text, nested);
-  if (text.startsWith('[') && text.endsWith(']')) return sequence(text, nested);
+  const structural = structuralArgument(text, nested);
+  if (structural) return structural;
   const open = bare.startsWith("'") ? -1 : text.indexOf('<');
   if (open < 0) return at ? { head: text, at } : { head: text };
   const args = receiverTypeArguments(text);

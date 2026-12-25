@@ -48,6 +48,14 @@ function assertRustError(dir: string, code: string | RegExp, flags: readonly str
   );
 }
 
+function assertRustCompiles(dir: string, flags: readonly string[] = []) {
+  execFileSync(
+    compilerPath('rustc'),
+    ['--edition=2021', '--crate-type=lib', '--emit=metadata', ...flags, 'src/lib.rs'],
+    { cwd: dir, timeout: 30_000 },
+  );
+}
+
 async function assertAmbiguousModule(create: (dir: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'gn-rust-ambiguous-build-'));
   try {
@@ -131,6 +139,54 @@ it('preserves E0761 when a Cargo binary already selected the file-form module', 
       'mod build;\nuse crate::build::entry;\npub fn probe() { entry(); build::entry(); }\n',
     );
   });
+});
+
+const implicitBuild = '#[cfg(not(feature="alt"))] mod build;';
+const explicitBuild = '#[cfg(feature="alt")] #[path="build.rs"] mod build;';
+for (const [file, declaration, name] of [
+  ['tools.rs', 'mod tools;', 'tools'],
+  ['tools/mod.rs', 'mod tools;', 'tools'],
+  ['build.rs', implicitBuild + '\n' + explicitBuild, 'build'],
+  ['build.rs', explicitBuild + '\n' + implicitBuild, 'build'],
+]) {
+  it('preserves E0761 with target ' + file + ' and ' + declaration, () => {
+    return assertAmbiguousModule((dir) => {
+      mkdirSync(join(dir, 'src', name), { recursive: true });
+      writeFileSync(
+        join(dir, 'Cargo.toml'),
+        '[package]\nname="listed"\nversion="0.1.0"\nedition="2021"\n' +
+          '[[bin]]\nname="other"\npath="src/' +
+          file +
+          '"\n',
+      );
+      const entry = 'pub fn entry() {}\nfn main() {}\n';
+      writeFileSync(join(dir, 'src', name + '.rs'), entry);
+      writeFileSync(join(dir, 'src', name, 'mod.rs'), entry);
+      writeFileSync(
+        join(dir, 'src/lib.rs'),
+        declaration + '\npub fn probe() { ' + name + '::entry() }\n',
+      );
+    });
+  });
+}
+
+it('keeps the common target of opposite cfg branches when the sibling is absent', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gn-rust-common-target-'));
+  try {
+    mkdirSync(join(dir, 'src'));
+    writeFileSync(join(dir, 'src/build.rs'), 'pub fn entry() {}\n');
+    writeFileSync(
+      join(dir, 'src/lib.rs'),
+      [implicitBuild, explicitBuild, 'pub fn probe() { build::entry() }'].join('\n'),
+    );
+    assertRustCompiles(dir);
+    assertRustCompiles(dir, ['--cfg', 'feature="alt"']);
+    const result = await runPipelineFromRepo(dir, () => {});
+    const calls = getRelationships(result, 'CALLS').map(({ source, target }) => [source, target]);
+    assert.deepEqual(calls, [['probe', 'entry']]);
+  } finally {
+    cleanupTempDirSync(dir);
+  }
 });
 
 it('scans both compiler selections of a conditional inline module path', async () => {
@@ -350,6 +406,47 @@ const defaulted =
 const nested = 'pub struct Slot<T>(T); impl<T> Slot<Vec<T>> { pub fn make() -> u32 { 1 } }';
 const byte = 'pub struct Byte<const N:u8>; impl Byte<0> { pub fn make() -> u32 { 0 } }';
 
+it('matches aliases, raw pointers and callbacks in directory module receivers', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gn-rust-pointer-receivers-'));
+  try {
+    mkdirSync(join(dir, 'src/build'), { recursive: true });
+    writeFileSync(
+      join(dir, 'src/build/mod.rs'),
+      [
+        'pub struct Slot<T>(T);',
+        'impl Slot<Vec<u8>> { pub fn bytes() {} }',
+        'impl<T> Slot<*const T> { pub fn read() {} }',
+        'impl<T> Slot<Vec<*mut T>> { pub fn write() {} }',
+        'impl<T> Slot<fn(T) -> T> { pub fn call() {} }',
+        'impl Slot<unsafe extern "C" fn(*mut u8)> { pub fn callback() {} }',
+      ].join('\n'),
+    );
+    writeFileSync(
+      join(dir, 'src/lib.rs'),
+      [
+        'mod build;',
+        'type ByteVec = Vec<u8>;',
+        'pub fn probe() {',
+        '    build::Slot::<ByteVec>::bytes();',
+        '    build::Slot::<*const u8>::read();',
+        '    build::Slot::<Vec<*mut u8>>::write();',
+        '    build::Slot::<fn(u8) -> u8>::call();',
+        '    build::Slot::<unsafe extern "C" fn(ptr: *mut u8) -> ()>::callback();',
+        '}',
+      ].join('\n'),
+    );
+    assertRustCompiles(dir);
+    const result = await runPipelineFromRepo(dir, () => {});
+    const targets = getRelationships(result, 'CALLS')
+      .filter(({ source }) => source === 'probe')
+      .map(({ target }) => target);
+    assert.deepEqual(targets.sort(), ['bytes', 'call', 'callback', 'read', 'write']);
+    assert.deepEqual(findDanglingEdges(result), []);
+  } finally {
+    cleanupTempDirSync(dir);
+  }
+});
+
 for (const [description, attributes, rejected, flags = []] of [
   ['allowed on mod build', '#[allow(overflowing_literals)]', false],
   ['denied on mod build', '#![allow(overflowing_literals)]\n#[deny(overflowing_literals)]', true],
@@ -370,12 +467,7 @@ for (const [description, attributes, rejected, flags = []] of [
         `${byte}\npub fn probe() -> u32 { Byte::<256>::make() }`,
       );
       if (rejected) assertRustError(dir, 'overflowing_literals', flags);
-      else
-        execFileSync(
-          compilerPath('rustc'),
-          ['--edition=2021', '--crate-type=lib', '--emit=metadata', 'src/lib.rs'],
-          { cwd: dir, timeout: 30_000 },
-        );
+      else assertRustCompiles(dir, flags);
       const result = await runPipelineFromRepo(dir, () => {});
       const calls = getRelationships(result, 'CALLS').map(({ source, target }) => [source, target]);
       assert.deepEqual(calls, rejected ? [] : [['probe', 'make']]);
@@ -473,6 +565,30 @@ for (const [code, declaration, imports, path, parameters = '', body = `${path}::
     'build::Choice::<i32,_>',
   ],
   ['E0599', nested, '', 'build::Slot::<Option<u8>>'],
+  [
+    'E0599',
+    'pub struct Slot<T>(T); impl Slot<Vec<u8>> { pub fn make() -> u32 { 1 } }',
+    'type WideVec = Vec<u16>;',
+    'build::Slot::<WideVec>',
+  ],
+  [
+    'E0599',
+    'pub struct Slot<T>(T); impl<T> Slot<*const T> { pub fn make() -> u32 { 1 } }',
+    '',
+    'build::Slot::<*mut u8>',
+  ],
+  [
+    'E0599',
+    'pub struct Slot<T>(T); impl<T> Slot<fn(T) -> T> { pub fn make() -> u32 { 1 } }',
+    '',
+    'build::Slot::<fn(u8) -> u16>',
+  ],
+  [
+    'E0599',
+    'pub struct Slot<T>(T); impl Slot<unsafe extern "C" fn(u8)> { pub fn make() -> u32 { 1 } }',
+    '',
+    'build::Slot::<unsafe fn(u8)>',
+  ],
   [
     'E0599',
     nested + ' pub mod inner { pub struct Vec<T>(T); }',

@@ -9,6 +9,7 @@ import {
   isExcludedRustItem,
   outerAttributes,
   rustAttributesExcludeItem,
+  rustVisibilityTokens,
 } from './visibility.js';
 
 export interface RustModuleLink {
@@ -211,6 +212,8 @@ export interface RustModuleDeclaration {
   readonly inline: boolean;
   /** A null offset means multiple declarations led to the same Cargo link. */
   readonly declarationStart?: number | null;
+  /** A single direct cfg predicate, including its outer parentheses. */
+  readonly cfg?: string;
   /** File-local body offsets for scanning cfg alternatives. Multiple paths
    * can select one body, and distinct bodies can have the same module name. */
   readonly parentStart?: number;
@@ -254,6 +257,7 @@ export function inlineDirectory(
 interface ModulePaths {
   explicit?: string;
   conditional?: string[];
+  cfg?: string | null;
 }
 
 function addModulePath(
@@ -309,7 +313,14 @@ function modulePaths(item: Parser.SyntaxNode): ModulePaths | undefined {
   for (const attr of outerAttributes(item)) {
     const key = canonicalRustIdent(attr.firstNamedChild?.text ?? '');
     if (key === 'path' && !addModulePath(paths, attr.childForFieldName('value'))) return;
-    if (key === 'cfg_attr' && !collectCfgPaths(attr.childForFieldName('arguments'), paths)) return;
+    if (key === 'cfg_attr') {
+      if (!collectCfgPaths(attr.childForFieldName('arguments'), paths)) return;
+      paths.cfg = null;
+    } else if (key === 'cfg') {
+      const args = attr.childForFieldName('arguments');
+      // Multiple gates are a conjunction, not a single invertible predicate.
+      paths.cfg = paths.cfg === undefined && args ? rustVisibilityTokens(args) : null;
+    }
   }
   return paths;
 }
@@ -333,6 +344,7 @@ export function rustModuleDeclarations(
       name,
       inline: body !== null,
       declarationStart: body ? undefined : item.startIndex,
+      ...(!body && paths.cfg && { cfg: paths.cfg }),
       ...(includeConditionalPaths && {
         parentStart: container === root ? undefined : container.startIndex,
         bodyStart: body?.startIndex,
@@ -349,8 +361,25 @@ export function rustModuleDeclarations(
   return declarations;
 }
 
-/** A Cargo target may have satisfied discovery before the second spelling
- * was visited. Only an implicit declaration is subject to E0761. */
+/** A target or an explicit path may have populated just one spelling. On the
+ * discovery pass, batch its sibling with the other missing paths. A conflict
+ * observed during the manifest walk already proves E0761 without opening it. */
+function existingModules(
+  candidates: readonly string[],
+  files: ReadonlySet<string>,
+  missingFiles?: Set<string>,
+  conflictingFiles?: ReadonlySet<string>,
+): string[] {
+  const existing = candidates.filter((candidate) => files.has(candidate));
+  if (!missingFiles || existing.length === candidates.length) return existing;
+  if (existing.length === 1 && conflictingFiles?.has(existing[0])) return existing;
+  for (const candidate of candidates) {
+    if (!files.has(candidate)) missingFiles.add(candidate);
+  }
+  return [];
+}
+
+/** Only an implicit declaration is subject to E0761. */
 function moduleConflict(
   existing: readonly string[],
   override: string | undefined,
@@ -587,10 +616,9 @@ export function rustModuleFiles(
               path.posix.join(context.moduleDir, `${name}.rs`),
               path.posix.join(context.moduleDir, name, 'mod.rs'),
             ];
-      const existing = candidates.filter((candidate) => files.has(candidate));
+      const existing = existingModules(candidates, files, missingFiles, conflictingFiles);
       if (existing.length === 0) {
         if (!missingFiles) return undefined;
-        for (const candidate of candidates) missingFiles.add(candidate);
         unresolved = true;
         continue;
       }

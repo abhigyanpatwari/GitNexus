@@ -884,11 +884,18 @@ async function walkCargoModules(
     if (entries === undefined) index.set(key, (entries = new Map()));
     const address = moduleKey(location.file, location.module);
     const previous = entries.get(address);
-    // A single file may be selected by more than one conditional mod item.
-    // No one declaration proves that its lint attributes apply in every build.
-    if (previous && previous.declarationStart !== location.declarationStart)
-      entries.set(address, { ...location, declarationStart: null });
-    else entries.set(address, location);
+    if (!previous) {
+      entries.set(address, location);
+      return;
+    }
+    // Conditional declarations can agree on a file but differ on lint scope
+    // or E0761. An explicit path cannot clear an implicit sibling's conflict.
+    entries.set(address, {
+      ...location,
+      declarationStart:
+        previous.declarationStart === location.declarationStart ? location.declarationStart : null,
+      ...(previous.conflicting && { conflicting: true }),
+    });
   };
   // A file may be reached conventionally AND through #[path]. Those have
   // different submodule bases, so cache and visit both contexts separately.

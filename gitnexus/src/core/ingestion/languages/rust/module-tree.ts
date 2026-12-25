@@ -16,6 +16,7 @@ import { canonicalRustIdent } from './visibility.js';
 /** An occurrence of a module. Two targets may compile the same source file. */
 interface Module extends RustModuleLocation {
   readonly root: string;
+  readonly cfg?: string;
   readonly parent?: Module;
   readonly segment?: string;
   readonly children: Map<string, Module[]>;
@@ -108,6 +109,7 @@ function childModules(
       parent: at,
       segment: decl.name,
       declarationStart: decl.declarationStart,
+      ...(decl.cfg && { cfg: decl.cfg }),
       children: new Map(),
       childDir: ownsDir ? dir : file.slice(0, -3),
       attributeDir: dir,

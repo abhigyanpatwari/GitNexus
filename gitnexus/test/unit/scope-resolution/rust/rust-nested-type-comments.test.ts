@@ -1,7 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { rustProvider } from '../../../../src/core/ingestion/languages/rust.js';
+import { arrayLengthSeparator } from '../../../../src/core/ingestion/languages/rust/visibility.js';
 import { typescriptProvider } from '../../../../src/core/ingestion/languages/typescript.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
+
+describe('Rust array delimiters', () => {
+  it.each(["&'a str", "&'static [u8; 2]", "(&'a str, C<';'>)", "C<'\\''>", "C<'𐌀'>"])(
+    'finds the length after %s even when a character contains a semicolon',
+    (element) => {
+      expect(arrayLengthSeparator(element + "; { ';' as usize }")).toBe(element.length);
+    },
+  );
+});
 
 describe('comments inside generic type lists', () => {
   it('keeps Rust parameter names and bounds around nested block comments', () => {

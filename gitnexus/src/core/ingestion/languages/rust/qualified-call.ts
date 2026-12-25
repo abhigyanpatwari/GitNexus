@@ -630,7 +630,9 @@ function aliasPath(
     if (parents?.length) {
       const first = parents[0];
       if (!parents.every((at) => at.file === first.file && at.module === first.module)) return;
-      return visibleAliasBinding(first, parts[parts.length - 1], lookup);
+      const name = parts.at(-1);
+      if (!name) return;
+      return visibleAliasBinding(first, name, lookup);
     }
   }
   return lookupTypePath(nominal, lookup);
@@ -887,6 +889,19 @@ type DeclaredTarget = DeclaredCandidate | ImportedType | null | undefined;
 
 type ModuleLocations = NonNullable<ReturnType<typeof rustModuleLocations>>;
 
+/** Without Cargo, opposite cfg branches can select the same file through
+ * different paths. Retain both bases for any subsequent child lookup. */
+function matchingChildren(entries: ModuleLocations, first: ModuleLocations[number]): boolean {
+  if (entries.length === 2) {
+    const [a, b] = entries;
+    if (!a.cfg || !b.cfg || (a.cfg !== '(not' + b.cfg + ')' && b.cfg !== '(not' + a.cfg + ')'))
+      return false;
+  } else if (entries.length !== 1) return false;
+  return entries.every(
+    (at) => !at.conflicting && at.file === first.file && at.module === first.module,
+  );
+}
+
 /** A file can belong to several crate roots. Keep every occurrence until
  * the path is complete, refusing a disagreement at any step. */
 function declaredChildren(
@@ -895,21 +910,15 @@ function declaredChildren(
   files: ReadonlySet<string>,
 ): ModuleLocations | null | undefined {
   const children = parents[0].children.get(name);
-  if (!children) return undefined;
+  if (!children) return parents.some((at) => at.children.has(name)) ? null : undefined;
   const first = children[0];
-  if (children.length !== 1 || first.conflicting || !files.has(first.file)) return null;
-  if (parents.length === 1) return children;
+  if (!first || first.conflicting || !files.has(first.file)) return null;
+  if (parents.length === 1 && children.length === 1) return children;
   const next = [];
   for (const at of parents) {
     const entries = at.children.get(name);
-    if (
-      entries?.length !== 1 ||
-      entries[0].conflicting ||
-      entries[0].file !== first.file ||
-      entries[0].module !== first.module
-    )
-      return null;
-    next.push(entries[0]);
+    if (!entries || !matchingChildren(entries, first)) return null;
+    next.push(...entries);
   }
   return next;
 }
@@ -1346,10 +1355,10 @@ function visibleConstructor(
   );
 }
 
-const BUILTIN_ARGUMENTS = new Set(['&', '&mut', '()', '[]', '[;]']);
+const BUILTIN_ARGUMENTS = new Set(['&', '&mut', '*const', '*mut', '()', '[]', '[;]']);
 
 function argumentOwner(name: string, lookup: QualifiedLookup) {
-  if (BUILTIN_ARGUMENTS.has(name)) return { head: name };
+  if (BUILTIN_ARGUMENTS.has(name) || name.startsWith('fn ')) return { head: name };
   const selected = name.includes('::') ? aliasPath(name, lookup) : lookupTypePath(name, lookup);
   if (selected && visibleConstructor(selected, lookup, name)) {
     const owner = concreteOwner(selected, lookup);
@@ -1377,8 +1386,14 @@ function nonNominalAlias(
   if (!site || !isUniqueAlias(alias, site.site.inScope, lookup.scopes)) return;
   const parameters = new Map(alias.typeParameters?.map((param, i) => [param.name, { head: i }]));
   const body = argumentPattern(alias.declaredType, parameters, alias);
-  // Never retry a rejected nominal path or chase an unresolved alias cycle.
-  if (body.at && !PRIMITIVE_TYPE.test(alias.declaredType)) return;
+  // A standard type may have no indexed declaration. Keep its arguments
+  // and let argumentOwner check for shadowing in the alias's own scope.
+  if (
+    body.at &&
+    !PRIMITIVE_TYPE.test(alias.declaredType) &&
+    (typeof body.head !== 'string' || !STANDARD_TYPE.test(body.head))
+  )
+    return;
   return substitute([body], supplied)[0];
 }
 
