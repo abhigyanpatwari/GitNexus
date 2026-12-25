@@ -19,7 +19,45 @@ import { getExactScanLimit } from '../platform/capabilities.js';
 import { collectBestChunks } from './types.js';
 import { rankExactEmbeddingRows, type ExactSearchChunk } from './exact-search.js';
 import { assertQueryIdentity, rethrowSymbolIdentityError } from '../lbug/query-result-integrity.js';
+import { effectiveRamBytes } from '../ingestion/utils/effective-ram.js';
 import { logger } from '../logger.js';
+
+const MIB = 1024 * 1024;
+export const MIN_VECTOR_READER_POOL_BYTES = 64 * MIB;
+export const MAX_VECTOR_READER_POOL_BYTES = 2048 * MIB;
+
+/**
+ * Size the read-only LadybugDB vector buffer pool for a published generation.
+ * Scales from the artifact's float32 footprint (chunks * dimensions) so large
+ * HNSW stores (e.g. ~480k x 1024-d) do not exhaust the historical 64 MiB pool,
+ * while staying bounded by `effectiveMemoryBytes` (at most 25% of effective RAM,
+ * capped at 2 GiB, and never below the 64 MiB floor).
+ */
+export function resolveVectorReaderPoolBytes(
+  chunks: number,
+  dimensions: number,
+  effectiveMemoryBytes: number = effectiveRamBytes(),
+): number {
+  if (
+    !Number.isFinite(chunks) ||
+    chunks <= 0 ||
+    !Number.isFinite(dimensions) ||
+    dimensions <= 0
+  ) {
+    return MIN_VECTOR_READER_POOL_BYTES;
+  }
+  // 0.5x raw float32 footprint (2 bytes/dim) covers HNSW traversal working set
+  // (~937 MiB for 479k x 1024-d, well above the 512 MiB verified floor) without
+  // reserving the entire dense matrix on small or medium repos.
+  const estimatedMb = Math.ceil((chunks * dimensions * 2) / MIB);
+  const ramCapMb =
+    Number.isFinite(effectiveMemoryBytes) && effectiveMemoryBytes > 0
+      ? Math.floor((effectiveMemoryBytes * 0.25) / MIB)
+      : Math.floor(MIN_VECTOR_READER_POOL_BYTES / MIB);
+  const maxMb = Math.min(Math.floor(MAX_VECTOR_READER_POOL_BYTES / MIB), ramCapMb);
+  const minMb = Math.floor(MIN_VECTOR_READER_POOL_BYTES / MIB);
+  return Math.max(minMb, Math.min(estimatedMb, maxMb)) * MIB;
+}
 
 export interface VectorSearchSnapshot {
   metadataDirectory: string;
@@ -79,11 +117,15 @@ export async function searchVectorGeneration(
         path.basename(path.dirname(snapshot.metadataDirectory)) === 'branches'))
       ? snapshot.metadata
       : undefined;
+  const bufferPoolBytes = resolveVectorReaderPoolBytes(
+    selected.generation.chunks,
+    selected.generation.dimensions,
+  );
   const open = async () => {
     await assertOwnedVectorGeneration(snapshot.metadataDirectory, artifactIdentity);
     await initLbug(dbPath, dbPath, {
       kind: 'vector',
-      bufferPoolBytes: 64 * 1024 * 1024,
+      bufferPoolBytes,
       threads: 2,
     });
   };

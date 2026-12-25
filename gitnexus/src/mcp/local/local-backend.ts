@@ -2416,6 +2416,7 @@ export class LocalBackend {
    * degradation is visible once instead of silent.
    */
   private warnedMissingEmbeddingStack = false;
+  private warnedSemanticSearchError = false;
   private warnedNoEmbeddingVectors = false;
 
   /**
@@ -5459,12 +5460,11 @@ export class LocalBackend {
       return results;
     } catch (err) {
       rethrowSymbolIdentityError(err);
-      // Embeddings disabled is the common, silent case. But a missing or
-      // Node-unloadable local stack (#2370/#2372) also lands here — surface it
-      // once so semantic search doesn't silently degrade to BM25 with no hint
-      // (the exact silent-degradation mode #2370 exists to fix). Emitted once per
-      // LocalBackend instance to keep stderr quiet on hot paths (like the VECTOR
-      // fallback above). All other errors stay silent, as before.
+      // Embeddings disabled is the common, silent case. Missing/unloadable
+      // local stacks (#2370/#2372) surface their actionable message; any other
+      // unexpected vector failure (#4807) also reports degraded keyword-only
+      // mode and logs once per LocalBackend instance so silent vector failures
+      // cannot masquerade as healthy empty matches.
       const message = err instanceof Error ? err.message : '';
       const isDegradedVectorError =
         isMissingLocalEmbeddingStackMessage(message) ||
@@ -5472,12 +5472,24 @@ export class LocalBackend {
         isLocalEmbeddingSidecarAbortMessage(message);
       if (isDegradedVectorError) {
         if (degraded) degraded.reason = message;
+        if (!this.warnedMissingEmbeddingStack) {
+          this.warnedMissingEmbeddingStack = true;
+          logger.warn(`GitNexus [query:vector]: ${message}`);
+        }
       } else if (isBenignMissingTableError(err)) {
         this.logKeywordOnlyEmbeddings();
-      }
-      if (!this.warnedMissingEmbeddingStack && isDegradedVectorError) {
-        this.warnedMissingEmbeddingStack = true;
-        logger.warn(`GitNexus [query:vector]: ${message}`);
+      } else {
+        if (degraded) {
+          degraded.reason =
+            'Semantic search failed; results are keyword-only. Graph and keyword search remain available.';
+        }
+        if (!this.warnedSemanticSearchError) {
+          this.warnedSemanticSearchError = true;
+          logger.warn(
+            { err },
+            'GitNexus [query:vector]: semantic search failed; returning keyword-only results',
+          );
+        }
       }
       return [];
     }

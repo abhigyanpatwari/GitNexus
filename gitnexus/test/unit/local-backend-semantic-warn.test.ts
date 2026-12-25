@@ -13,12 +13,17 @@ import {
 } from '../../src/core/embeddings/runtime-support.js';
 
 const executeQueryMock = vi.fn();
+const executeParameterizedMock = vi.fn();
 const embedQueryMock = vi.fn();
 const selectMock = vi.fn();
+const searchVectorGenerationMock = vi.fn();
 
 vi.mock('../../src/core/lbug/pool-adapter.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/core/lbug/pool-adapter.js')>()),
   executeQuery: (...args: unknown[]) => executeQueryMock(...args),
+  executeParameterized: (...args: unknown[]) => executeParameterizedMock(...args),
+  initLbug: vi.fn().mockResolvedValue(true),
+  isLbugReady: vi.fn().mockReturnValue(true),
 }));
 vi.mock('../../src/mcp/core/embedder.js', () => ({
   embedQuery: (...args: unknown[]) => embedQueryMock(...args),
@@ -31,10 +36,7 @@ vi.mock('../../src/storage/vector-generation.js', async (importOriginal) => ({
 }));
 // A published generation embeds the query through the callback it is handed.
 vi.mock('../../src/core/embeddings/vector-generation-search.js', () => ({
-  searchVectorGeneration: async (_snapshot: unknown, embed: () => Promise<unknown>) => {
-    await embed();
-    return [];
-  },
+  searchVectorGeneration: (...args: unknown[]) => searchVectorGenerationMock(...args),
 }));
 
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
@@ -63,8 +65,15 @@ const stackWarns = (cap: LoggerCapture): number =>
 describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => {
   beforeEach(() => {
     executeQueryMock.mockReset().mockResolvedValue([{ cnt: 5 }]);
+    executeParameterizedMock.mockReset().mockResolvedValue([]);
     embedQueryMock.mockReset();
     selectMock.mockReset().mockReturnValue({ kind: 'legacy' });
+    searchVectorGenerationMock
+      .mockReset()
+      .mockImplementation(async (_snapshot: unknown, embed: () => Promise<unknown>) => {
+        await embed();
+        return [];
+      });
   });
 
   // Local query embedding happens only on a published generation: unproven
@@ -106,16 +115,135 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
     }
   });
 
-  it('stays silent for an unrelated error', async () => {
+  it('logs once and sets degraded.reason on unexpected semantic search errors (#4807)', async () => {
     publishedGeneration();
-    embedQueryMock.mockRejectedValue(new Error('some unrelated failure'));
+    embedQueryMock.mockRejectedValue(
+      new Error(
+        'Buffer manager exception: Unable to allocate memory! The buffer pool is full and no memory could be freed!',
+      ),
+    );
     const backend = new LocalBackend();
     const cap = _captureLogger();
+    const first = { reason: undefined as string | undefined };
+    const second = { reason: undefined as string | undefined };
     try {
-      expect(await callSemanticSearch(backend)).toEqual([]);
+      expect(await callSemanticSearch(backend, first)).toEqual([]);
+      expect(await callSemanticSearch(backend, second)).toEqual([]);
       expect(stackWarns(cap)).toBe(0);
+      expect(
+        cap
+          .records()
+          .filter(
+            (r) =>
+              typeof r.msg === 'string' &&
+              r.msg.includes('query:vector') &&
+              r.msg.includes('semantic search failed'),
+          ).length,
+      ).toBe(1);
+      expect(first.reason).toContain('Semantic search failed; results are keyword-only');
+      expect(second.reason).toContain('Semantic search failed; results are keyword-only');
     } finally {
       cap.restore();
+    }
+  });
+
+  it('returns keyword results and warning on two consecutive vector failures with one log entry, and stays quiet on zero-match vector search (#4807)', async () => {
+    publishedGeneration();
+    const backend = new LocalBackend();
+    const repo = {
+      id: 'repo-1',
+      name: 'demo',
+      repoPath: '/tmp/demo',
+      storagePath: '/tmp/demo/.gitnexus',
+      lbugPath: '/tmp/demo/.gitnexus/lbug',
+      indexedAt: '2026-12-25T00:00:00.000Z',
+      lastCommit: 'abc123',
+      stats: { nodes: 1, edges: 0 },
+    };
+    const internal = backend as unknown as {
+      readToolMetadata: (r: unknown) => Promise<unknown>;
+      bm25Search: (
+        r: unknown,
+        q: string,
+        limit: number,
+        disabledReason?: unknown,
+      ) => Promise<{ results: unknown[]; ftsUsed: boolean }>;
+      query: (
+        r: unknown,
+        params: { query: string; limit?: number },
+      ) => Promise<{ definitions: Array<{ name: string }>; warning?: string }>;
+    };
+    vi.spyOn(internal, 'readToolMetadata').mockResolvedValue(null);
+    vi.spyOn(internal, 'bm25Search').mockResolvedValue({
+      ftsUsed: true,
+      results: [
+        {
+          nodeId: 'Function:src/auth.ts:validateToken',
+          name: 'validateToken',
+          type: 'Function',
+          filePath: 'src/auth.ts',
+          score: 1.5,
+        },
+      ],
+    });
+
+    searchVectorGenerationMock.mockRejectedValue(
+      new Error('Buffer manager exception: Unable to allocate memory!'),
+    );
+
+    const cap = _captureLogger();
+    try {
+      const first = await internal.query(repo, { query: 'validateToken' });
+      const second = await internal.query(repo, { query: 'validateToken' });
+
+      expect(first.definitions.map((d) => d.name)).toContain('validateToken');
+      expect(second.definitions.map((d) => d.name)).toContain('validateToken');
+      expect(first.warning).toContain('Semantic search failed; results are keyword-only');
+      expect(second.warning).toContain('Semantic search failed; results are keyword-only');
+
+      const vectorFailureLogs = cap
+        .records()
+        .filter(
+          (r) =>
+            typeof r.msg === 'string' &&
+            r.msg.includes('query:vector') &&
+            r.msg.includes('semantic search failed'),
+        );
+      expect(vectorFailureLogs).toHaveLength(1);
+    } finally {
+      cap.restore();
+    }
+
+    // A successful vector search with zero matches must stay quiet (no warning, no log).
+    const quietBackend = new LocalBackend();
+    const quietInternal = quietBackend as unknown as typeof internal;
+    vi.spyOn(quietInternal, 'readToolMetadata').mockResolvedValue(null);
+    vi.spyOn(quietInternal, 'bm25Search').mockResolvedValue({
+      ftsUsed: true,
+      results: [
+        {
+          nodeId: 'Function:src/auth.ts:validateToken',
+          name: 'validateToken',
+          type: 'Function',
+          filePath: 'src/auth.ts',
+          score: 1.5,
+        },
+      ],
+    });
+    searchVectorGenerationMock.mockResolvedValue([]);
+
+    const quietCap = _captureLogger();
+    try {
+      const result = await quietInternal.query(repo, { query: 'validateToken' });
+      expect(result.definitions.map((d) => d.name)).toContain('validateToken');
+      expect(result.warning).toBeUndefined();
+      expect(
+        quietCap
+          .records()
+          .filter((r) => typeof r.msg === 'string' && r.msg.includes('query:vector')),
+      ).toHaveLength(0);
+    } finally {
+      quietCap.restore();
     }
   });
 
