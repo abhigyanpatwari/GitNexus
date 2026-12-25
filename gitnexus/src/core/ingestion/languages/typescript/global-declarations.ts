@@ -27,6 +27,7 @@ import {
   moduleScopeIdOf,
 } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { declarationScope } from './module-kind.js';
 import { constructorEvidence } from './type-projections.js';
@@ -37,7 +38,13 @@ import {
   registerNamespaceFamily,
   registerNamespaceAlias,
 } from '../../scope-resolution/scope/published-namespace-member.js';
-import { fileSelection, tsconfigFor, type TsconfigScope } from './tsconfig.js';
+import { tsconfigFor, type TsconfigScope } from './tsconfig.js';
+import {
+  effectivePrograms,
+  projectFileSelections,
+  selectProjectRoots,
+  type ProjectSelections,
+} from './declaration-companions.js';
 import {
   isProjectModule,
   topLevelDeclarationsAreProgramGlobal,
@@ -111,6 +118,25 @@ export function callStrictNullChecks(
 }
 
 const visibleGlobals = new WeakMap<ParsedFile, ReadonlyMap<string, readonly BindingRef[]>>();
+
+// JavaScript's import closure can omit declarations that apply to the whole
+// program. Keep their namespace names only, never a target for dispatch.
+type AmbientLookup = (scope: Scope, name: string) => boolean;
+const ambientNamespaces = new WeakMap<
+  ScopeResolutionIndexes['scopeTree'] | SemanticModel,
+  AmbientLookup
+>();
+
+export function shareAmbientNamespaces(indexes: ScopeResolutionIndexes, model?: SemanticModel) {
+  if (!model) return;
+  const names = ambientNamespaces.get(indexes.scopeTree);
+  if (names) ambientNamespaces.set(model, names);
+  else ambientNamespaces.delete(model);
+}
+
+export function hasAmbientNamespace(model: SemanticModel, scope: Scope | undefined, name: string) {
+  return !scope || ambientNamespaces.get(model)?.(scope, name) === true;
+}
 
 /** Keep a single project table when each importer shadows a different name. */
 class UnshadowedGlobals implements ReadonlyMap<string, BindingRef[]> {
@@ -482,16 +508,8 @@ export function rememberDeclarationProjects(
   }
 }
 
-function includeDirectory(pattern: string): string {
-  const prefix = pattern.split(/[?*]/, 1)[0];
-  if (prefix.endsWith('/')) return prefix.slice(0, -1);
-  if (prefix === pattern && !path.posix.extname(prefix)) return prefix;
-  return prefix.slice(0, Math.max(0, prefix.lastIndexOf('/')));
-}
-
 type GlobalProject = TsconfigScope | string;
 type ProjectRoots = Map<GlobalProject, Set<ParsedFile>>;
-type ProjectSelections = Map<string, Map<TsconfigScope, ReturnType<typeof fileSelection>>>;
 
 function addMember<K, V>(groups: Map<K, Set<V>>, key: K, member: V) {
   const group = groups.get(key);
@@ -503,18 +521,10 @@ function indexProjectRoots(
   project: TsconfigScope,
   byPath: ReadonlyMap<string, ParsedFile>,
   roots: ProjectRoots,
-  selections: ProjectSelections,
 ) {
   for (const name of project.files ?? []) {
     const file = byPath.get(name);
     if (file) addMember(roots, project, file);
-  }
-  const selected = fileSelection(project);
-  for (const pattern of project.include ?? (project.files ? [] : [project.dir])) {
-    const directory = includeDirectory(pattern);
-    const existing = selections.get(directory);
-    if (existing) existing.set(project, selected);
-    else selections.set(directory, new Map([[project, selected]]));
   }
 }
 
@@ -523,15 +533,11 @@ function selectFileProjects(
   owner: GlobalProject,
   roots: ProjectRoots,
   selections: ProjectSelections,
+  byPath: ReadonlyMap<string, ParsedFile>,
 ) {
   if (typeof owner === 'string') addMember(roots, owner, file);
-  let dir = file.filePath;
-  do {
-    dir = dir.slice(0, Math.max(0, dir.lastIndexOf('/')));
-    for (const [project, selected] of selections.get(dir) ?? []) {
-      if (selected(file.filePath)) addMember(roots, project, file);
-    }
-  } while (dir);
+  for (const project of selectProjectRoots(file.filePath, selections, byPath))
+    addMember(roots, project, file);
 }
 
 function includeDependencies(
@@ -559,12 +565,9 @@ function projectMembers(
   indexes: ScopeResolutionIndexes,
   projectOf: (file: ParsedFile) => GlobalProject,
 ) {
-  const index = config?.tsconfigs;
-  const scopes = index?.standalonePrograms?.length
-    ? [...(index.programs ?? []), ...index.standalonePrograms]
-    : (index?.programs ?? index?.scopes);
+  const scopes = effectivePrograms(config?.tsconfigs);
   if (
-    !scopes?.length ||
+    !scopes.length ||
     (scopes.length === 1 &&
       !scopes[0].dir &&
       !scopes[0].files &&
@@ -574,9 +577,9 @@ function projectMembers(
     return;
   const byPath = new Map(files.map((file) => [file.filePath, file]));
   const roots: ProjectRoots = new Map();
-  const selections: ProjectSelections = new Map();
-  for (const project of scopes) indexProjectRoots(project, byPath, roots, selections);
-  for (const file of files) selectFileProjects(file, projectOf(file), roots, selections);
+  const selections = projectFileSelections(scopes);
+  for (const project of scopes) indexProjectRoots(project, byPath, roots);
+  for (const file of files) selectFileProjects(file, projectOf(file), roots, selections, byPath);
 
   const membership = new Map<ParsedFile, Set<GlobalProject>>();
   for (const [project, members] of roots) {
@@ -645,6 +648,7 @@ function recordProjectNullModes(
 }
 
 class GlobalBindings {
+  readonly ambientNames = new Map<GlobalProject, Set<string>>();
   private readonly globals = new Map<GlobalProject, GlobalTable>();
   private readonly declaredNamespaces = new Map<ParsedFile, Set<SymbolDefinition>>();
   private readonly definitionsByBucket = new WeakMap<
@@ -699,7 +703,10 @@ class GlobalBindings {
       const refs = symbols.get(qualifiedName) ?? [];
       refs.push({ def, origin: 'namespace' });
       symbols.set(qualifiedName, refs);
-      if (def.type === 'Namespace') addMember(this.declaredNamespaces, file, def);
+      if (def.type === 'Namespace') {
+        addMember(this.declaredNamespaces, file, def);
+        addMember(this.ambientNames, project, qualifiedName);
+      }
     }
   }
 
@@ -797,7 +804,7 @@ export function declarationPrograms(
   indexes: ScopeResolutionIndexes,
   config: Projects | undefined,
 ) {
-  const projectOf = (file: ParsedFile) =>
+  const projectOf = (file: Pick<ParsedFile, 'filePath'>) =>
     tsconfigFor(config?.tsconfigs ?? null, file.filePath) ??
     owningPackage(file.filePath, config?.nodeWorkspacePackages)?.dir ??
     '';
@@ -1010,6 +1017,7 @@ export function bindGlobalDeclarations(
   indexes: ScopeResolutionIndexes,
 ) {
   implicitIndexFiles.delete(indexes.scopeTree);
+  ambientNamespaces.delete(indexes.scopeTree);
   const config = projectsByFiles.get(files);
   const nullModes = projectNullOverrides(indexes, config);
   if (!projectsByFiles.has(files)) return;
@@ -1019,6 +1027,13 @@ export function bindGlobalDeclarations(
   implicitIndexFiles.set(indexes.scopeTree, permissive);
   const bindings = new GlobalBindings(indexes, programIds, config?.nodeWorkspacePackages);
   for (const file of files) bindings.collect(file, membership, projectOf);
+  const { ambientNames } = bindings;
+  if (ambientNames.size) {
+    ambientNamespaces.set(
+      indexes.scopeTree,
+      (scope, name) => ambientNames.get(projectOf(scope))?.has(name) ?? false,
+    );
+  }
   for (const file of files) {
     visibleGlobals.delete(file);
     const owner = projectOf(file);

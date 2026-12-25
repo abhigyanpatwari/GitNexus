@@ -25,6 +25,7 @@ import {
   createGlobalReceiverLookup,
   projectNameFallback,
   rememberDeclarationProjects,
+  shareAmbientNamespaces,
 } from './global-declarations.js';
 import { generateId } from '../../../../lib/utils.js';
 import { buildMro } from '../../scope-resolution/passes/mro.js';
@@ -89,7 +90,11 @@ import {
   thenableResults,
 } from './awaited.js';
 import { resolveIndexedInvocation } from './indexed-invocations.js';
-import { emitReturnedCalls, returnedCallBindingSites } from './returned-callables.js';
+import {
+  blockDynamicCalls,
+  emitReturnedCalls,
+  returnedCallBindingSites,
+} from './returned-callables.js';
 import { indexTsSignatures } from './index-signatures.js';
 import { typescriptArityCompatibility, typescriptMergeBindings } from './index.js';
 import { selectNamespaceType } from './merge-bindings.js';
@@ -131,6 +136,7 @@ async function loadResolutionConfig(repoPath: string, options?: WorkspacePackage
 }
 
 const typescriptScopeResolver: ScopeResolver = {
+  resolveDependentReferences: blockDynamicCalls,
   postResolutionBindingSites: returnedCallBindingSites,
   // Scope hooks, including Nuxt auto-imports, consume the extracted facts.
   postExtractSourceTextPolicy: 'uncached-files',
@@ -203,7 +209,8 @@ const typescriptScopeResolver: ScopeResolver = {
     tsIterationAssignment(site, indexes) ||
     (!hasGenericAssignment(site, indexes) && tsCallResultAssignmentApplies(site, indexes)),
   callResultElementType: (...args) => tsAwaitedResult(...args) ?? resolveIterationResult(...args),
-  populateRangeBindings(files, indexes) {
+  populateRangeBindings(files, indexes, context) {
+    shareAmbientNamespaces(indexes, context?.model);
     populateTsRangeBindings(files, indexes);
     // Both MROs and saved element types must be available to distinguish a factory from its namesake.
     indexClassReceivers(files, indexes, selfResult);

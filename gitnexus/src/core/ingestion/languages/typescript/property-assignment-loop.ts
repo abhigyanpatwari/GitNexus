@@ -16,7 +16,7 @@ export function callableAssignment(node: SyntaxNode): readonly [] | undefined {
   return operator === '&&=' || operator === '||=' || operator === '??=' ? undefined : [];
 }
 
-const LOOP_TYPES: ReadonlySet<string> = new Set([
+export const LOOP_TYPES: ReadonlySet<string> = new Set([
   'for_statement',
   'for_in_statement',
   'while_statement',

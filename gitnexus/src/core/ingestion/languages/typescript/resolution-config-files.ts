@@ -10,6 +10,7 @@
 import { SupportedLanguages } from 'gitnexus-shared';
 import type { ResolutionInputScan } from '../analyze-config.js';
 import { keyedSettings } from '../resolution-settings.js';
+import { companionInputFiles } from './declaration-companions.js';
 import { loadNuxtAutoImports, type NuxtAutoImportConfig } from './nuxt-auto-imports.js';
 import { loadTsconfigIndex, tsconfigResolutionSettings, type TsconfigIndex } from './tsconfig.js';
 import {
@@ -28,7 +29,9 @@ const CONFIG_FILE_NAMES: ReadonlySet<string> = new Set([
 
 export function isJsResolutionConfigFile(filePath: string): boolean {
   const name = filePath.slice(Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\')) + 1);
-  return TS_CONFIG.test(name) || CONFIG_FILE_NAMES.has(name);
+  // Declaration files can change program globals without an import. Their
+  // edits and deletions require the same row-digest check as compiler options.
+  return TS_CONFIG.test(name) || CONFIG_FILE_NAMES.has(name) || /\.d\.[cm]?ts$/i.test(name);
 }
 
 /** Repo-relative files the tsconfig loader read or tried, whatever they are called. */
@@ -87,7 +90,7 @@ export async function readJsResolutionInputs(
         }
       : (loaded as JsResolutionInputs);
   return {
-    configFiles: config.tsconfigs?.configFiles ?? [],
+    configFiles: companionInputFiles(config.tsconfigs),
     settings: jsSettings(config),
     settingsFor: (id: SupportedLanguages) => scriptSettings(config, id),
   };

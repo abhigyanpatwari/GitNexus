@@ -30,6 +30,7 @@ import {
 } from './identifiers.js';
 import { declaredTupleOwner, indexedOwners, uniqueDeclaration } from './index-signatures.js';
 import { tsAppliedName } from './interpret.js';
+import { TUPLE_BINDING_PREFIX } from './tuple-elements.js';
 import { namedUnion } from './receiver-guards.js';
 import { isLiteralParameter } from './argument-evidence.js';
 import { declarationScope, memberShape } from './module-kind.js';
@@ -65,6 +66,7 @@ type Projection =
       restrictions?: Record<string, 'private' | 'protected'>;
       bases?: string[];
       nonRequired?: string[];
+      parameterFields?: string[];
       parameterProperties?: Record<string, string | true>;
       readonlyFields?: Record<string, string | true>;
     }
@@ -283,7 +285,19 @@ function recordClassMethod(
   if (constructions && member.type === 'method_definition') recordMethodResult(shape, member);
 }
 
-function shapeMembers(type: SyntaxNode) {
+/** Only a public instance field written as the parameter itself forwards its type. */
+function parameterField(shape: ProjectionShape, member: SyntaxNode, parameter: string) {
+  if (member.type !== 'public_field_definition' && member.type !== 'property_signature') return;
+  const key = member.childForFieldName('name');
+  if (key?.type !== 'property_identifier') return;
+  if (name(member.childForFieldName('type')?.lastNamedChild) !== parameter) return;
+  const access = member.namedChildren.find((child) => child.type === 'accessibility_modifier');
+  if (access && access.text !== 'public') return;
+  shape.parameterFields ??= [];
+  shape.parameterFields.push(canonicalTypeScriptName(key.text));
+}
+
+function shapeMembers(type: SyntaxNode, parameter?: string) {
   const shape: ProjectionShape = { kind: 'shape', members: 0 };
   // Avoid enumerating each member's tokens on the usual modifier-free
   // path. Bound the prefilter even for deeply nested declarations.
@@ -301,16 +315,21 @@ function shapeMembers(type: SyntaxNode) {
     if (shape.members > INTERSECTION_LIMIT) continue;
     if (parameters || constructions) recordClassMethod(shape, member, parameters, constructions);
     if (modifiers || hasReadonly) recordShape(shape, member, modifiers, hasReadonly);
+    if (parameter) parameterField(shape, member, parameter);
   }
   return shape;
 }
 
 /** A quoted property, computed key or index signature can be absent from scope
  * bindings. Comparing counts prevents an incomplete scope proving uniqueness. */
-function shapeEvidence(anchor: SyntaxNode, type: SyntaxNode): Projection | undefined {
+function shapeEvidence(
+  anchor: SyntaxNode,
+  type: SyntaxNode,
+  parameter?: string,
+): Projection | undefined {
   if (type.type !== 'interface_body' && type.type !== 'class_body' && type.type !== 'object_type')
     return;
-  const shape = shapeMembers(type);
+  const shape = shapeMembers(type, parameter);
   if (anchor.type === 'abstract_class_declaration') shape.abstract = true;
   if (anchor.namedChildCount === 2) return shape;
   const heritage = anchor.namedChildren.find(
@@ -519,14 +538,15 @@ export function recordProjection(
   const map = anchor.type === 'type_alias_declaration' && mapApplication(type);
   if (!map && parameters && (parameters.namedChildCount !== 1 || parameter?.namedChildCount !== 1))
     return facts;
+  const parameterName = name(parameter?.childForFieldName('name'));
   const fact: Projection | false | undefined =
     map ||
     (anchor.type === 'property_signature'
       ? { kind: 'optional', type: canonicalTypeScriptName(type.text) }
-      : (projection(type, name(parameter?.childForFieldName('name'))) ??
+      : (projection(type, parameterName) ??
         (!type.hasError &&
           ((anchor.type === 'type_alias_declaration' && typeAliasApplication(type)) ||
-            shapeEvidence(anchor, type)))));
+            shapeEvidence(anchor, type, parameterName)))));
   if (fact) {
     facts ??= {};
     const { row, column } = anchor.startPosition;
@@ -595,6 +615,7 @@ function includeProjection(
   return !!(
     channel?.projections ||
     channel?.receiverGuards ||
+    channel?.valueAliases ||
     channel?.explicitCallTypes ||
     channel?.callArguments
   );
@@ -942,6 +963,42 @@ function intersectionOwner(root: Intersection, source: Context, member: string) 
   return selected ?? null;
 }
 
+/** The field belongs to the class, but its type argument belongs to the application. */
+function genericFieldType(
+  receiver: TypeRef | undefined,
+  owner: SymbolDefinition,
+  field: SymbolDefinition,
+  key: string,
+  binding: TypeRef | undefined,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!receiver || owner.typeParameters?.length !== 1 || field.ownerId !== owner.nodeId) return;
+  const shape = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+  if (
+    shape?.kind !== 'shape' ||
+    shape.members > INTERSECTION_LIMIT ||
+    !shape.parameterFields?.includes(key) ||
+    shape.nonRequired?.includes(key)
+  )
+    return;
+  if (
+    binding?.source !== 'annotation' ||
+    !binding.bindingRange ||
+    !field.declarationRange ||
+    sourceRangeKey(binding.bindingRange) !== sourceRangeKey(field.declarationRange) ||
+    (binding.declaredSpelling ?? binding.rawName) !==
+      canonicalTypeScriptName(owner.typeParameters[0].name)
+  )
+    return;
+  const args = typeApplicationArguments(receiver.declaredSpelling ?? receiver.rawName);
+  if (args?.length !== 1) return;
+  const context = { scope: receiver.declaredAtScope, position: receiver.lookupPosition, indexes };
+  const type = canonicalTypeScriptName(args[0]);
+  const def = declaration(type, context);
+  if (def?.type === 'Class' || def?.type === 'Interface')
+    return { def, declaredSpelling: type, scope: context.scope, position: context.position };
+}
+
 /** Resolve the field's annotation where the field was declared. The caller can
  * have a different declaration with the same spelling, even in the same file. */
 function fieldType(
@@ -949,13 +1006,16 @@ function fieldType(
   key: string,
   indexes: ScopeResolutionIndexes,
   memberRead = false,
+  receiver?: TypeRef,
 ) {
-  if (!owner.declarationRange || owner.typeParameters?.length) return;
+  if (!owner.declarationRange) return;
   const context = contextFor(owner.filePath, owner.declarationRange, indexes);
   const body = indexes.scopeTree.getScope(context.scope);
   const entries = body?.bindings.get(key);
   const field = entries?.[0]?.def;
   if (entries?.length !== 1 || field?.type !== 'Property') return;
+  if (owner.typeParameters?.length)
+    return genericFieldType(receiver, owner, field, key, body?.typeBindings.get(key), indexes);
   let type = field.declaredType;
   if (owner.type === 'Class') {
     const binding = body?.typeBindings.get(key);
@@ -1210,11 +1270,44 @@ export function isProjectedCall(site: ReferenceSite, indexes: ScopeResolutionInd
   );
 }
 
+/** The slot was bound in the consuming file even if the applied type is private to its producer. */
+function immutableTupleBinding(
+  receiver: TypeRef,
+  indexes: ScopeResolutionIndexes,
+  bindingScope: Context['scope'],
+) {
+  if (
+    receiver.source !== 'assignment-inferred' ||
+    receiver.lookupPurpose !== 'type' ||
+    !receiver.bindingRange
+  )
+    return false;
+  const file = indexes.scopeTree.getScope(bindingScope)?.filePath;
+  if (!file) return false;
+  const aliases = workspaces.get(indexes.scopeTree)?.files.get(file)?.valueAliases;
+  return !!aliases?.[sourceRangeKey(receiver.bindingRange)]?.startsWith(TUPLE_BINDING_PREFIX);
+}
+
 export function projectedFieldType(
   receiver: TypeRef,
   name: string,
   indexes: ScopeResolutionIndexes,
+  bindingScope: Context['scope'],
 ) {
+  const head = tsAppliedName(receiver.declaredSpelling ?? receiver.rawName);
+  const annotated = receiver.source === 'annotation' || receiver.source === 'parameter-annotation';
+  if (head && (annotated || immutableTupleBinding(receiver, indexes, bindingScope))) {
+    const owner = declaration(head, {
+      scope: receiver.declaredAtScope,
+      position: receiver.lookupPosition,
+      indexes,
+    });
+    if (
+      (owner?.type === 'Class' || owner?.type === 'Interface') &&
+      owner.typeParameters?.length === 1
+    )
+      return fieldType(owner, name, indexes, true, receiver);
+  }
   const target = projectedMember(receiver, name, indexes, 'field');
   if (target) return fieldType(target.owner, target.key, indexes, true);
 }
@@ -1250,7 +1343,7 @@ export function projectedChainOwner(site: ReferenceSite, indexes: ScopeResolutio
     purpose: 'value',
   });
   if (!receiver) return;
-  if (step.kind === 'field') return projectedFieldType(receiver, step.name, indexes);
+  if (step.kind === 'field') return projectedFieldType(receiver, step.name, indexes, site.inScope);
   const target = projectedMember(receiver, step.name, indexes, step.kind);
   if (target) return fieldType(target.owner, target.key, indexes, true);
 }

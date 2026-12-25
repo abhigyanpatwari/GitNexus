@@ -253,10 +253,14 @@ test('accepts a unique hoisted var and rejects duplicate direct exports', async 
   }
 });
 
-test('recovers a contextual export owned by one overload set', async () => {
+test('recovers a contextual export with one value or overload set', async () => {
   for (const file of ['entry.ts', 'entry.tsx']) {
     const parser = await createParserForLanguage(typescriptProvider.id, file);
     for (const text of [
+      'interface type {} const type = 1; export { type };',
+      'const type = 1; type type = number; export { type as run };',
+      'interface type { a: string } interface type { b: number } class type {} export { type };',
+      'type type = string; function type(x: string): void; function type(x: unknown) {} export { type };',
       "function type(x: string): void; function type(x: unknown) {} export { type }; export type * from './m';",
       'function t\\u0079pe(): void; /* gap */ function type(x: number): void; function type(x?: number) {} export { type as run };',
       'export function type(): Iterable<number>; export function* type() { yield 1; } export { type as run };',
@@ -272,6 +276,11 @@ test('recovers a contextual export owned by one overload set', async () => {
       assert.equal(spec?.startIndex, text.indexOf('export { type') + 'export { '.length, text);
     }
     for (const text of [
+      'interface type {} const type = 1; function type() {} export { type };',
+      'type type = number; const type = 1; type type = string; export { type };',
+      'class type {} type type = number; export { type };',
+      'type type = string; enum type { Red } export { type };',
+      'interface type {} const type = 1; export { type, type };',
       'function type() {} function type() {} export { type };',
       'function type(): void; function type(x: number): void; export { type };',
       'function type(): void; const gap = 1; function type() {} export { type };',

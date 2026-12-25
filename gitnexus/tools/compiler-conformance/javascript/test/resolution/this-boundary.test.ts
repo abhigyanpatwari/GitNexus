@@ -23,3 +23,29 @@ describe('an arrow inherits `this`; every other function form binds it', () => {
     ]);
   });
 });
+
+it('an invalid first receiver blocks later tags and the enclosing class', async () => {
+  expect(
+    await callEdgesFor(
+      'h.js',
+      [
+        'export class Base { done() {} }',
+        'export class Host {',
+        '  done() {}',
+        '  /** @this. @this {Base} */',
+        '  dot() { this.done(); }',
+        '  /** @this? @this {Base} */',
+        '  question() { this.done(); }',
+        '  /** @this: @this {Base} */',
+        '  colon() { this.done(); }',
+        '  /** @this `Base` Base */',
+        '  code() { this.done(); }',
+        '  /** @this {@link Host} Base */',
+        '  link() { this.done(); }',
+        '  /** @this- @this {Base} */',
+        '  separateTag() { this.done(); }',
+        '}',
+      ].join('\n'),
+    ),
+  ).toEqual(['Method:h.js:Host.separateTag#0 -> Method:h.js:Base.done#0']);
+});

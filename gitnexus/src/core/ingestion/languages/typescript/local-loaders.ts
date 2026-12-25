@@ -18,6 +18,8 @@ import {
 } from '../../utils/ast-helpers.js';
 import { indexNamedTree, type NamedTree } from '../../utils/named-tree.js';
 import type { ReceiverFacts } from './awaited.js';
+import type { ReturnedCallables } from './returned-callables.js';
+import { scriptScopeCapture } from './script-scope.js';
 import {
   type ArgumentPaths,
   adjacentBranches,
@@ -70,7 +72,7 @@ import {
   newExprConstructorName,
   typedParameterElements,
 } from './param-destructuring.js';
-import { returnAfterConst, singleReturnExpression } from './default-factory.js';
+import { factoryResultUse, returnAfterConst, singleReturnExpression } from './default-factory.js';
 import { parseTypeParameterList } from '../../utils/type-parameters.js';
 import {
   acceptsArgumentEvidence,
@@ -184,7 +186,8 @@ type ParameterRegion = Pick<InstanceofGuard, 'scope' | 'uses' | 'name' | 'conseq
   readonly argumentType?: readonly string[];
 };
 
-const scopeKey = (range: Range, kind: ScopeKind) => `${kind}:${rangeKey(range)}`;
+const scopeKey = (range: Range | string, kind: ScopeKind) =>
+  `${kind}:${typeof range === 'string' ? range : rangeKey(range)}`;
 const rangeOf = (node: SyntaxNode): Range => {
   const start = node.startPosition;
   const end = node.endPosition;
@@ -210,12 +213,16 @@ export function boundNames(node: SyntaxNode | null): SyntaxNode[] {
   return assignmentTargets(node);
 }
 
-function assignmentTargets(node: SyntaxNode | null, members?: SyntaxNode[]): SyntaxNode[] {
+function assignmentTargets(
+  node: SyntaxNode | null,
+  kind: 'binding' | 'write' = 'binding',
+  members?: SyntaxNode[],
+): SyntaxNode[] {
   const names: SyntaxNode[] = [];
   const pending = [node];
   while (pending.length) {
     const next = pending.pop();
-    const current = members && next ? unwrapWriteTarget(next) : next;
+    const current = kind === 'write' && next ? unwrapWriteTarget(next) : next;
     if (!current) continue;
     switch (current.type) {
       case 'member_expression':
@@ -240,7 +247,7 @@ function assignmentTargets(node: SyntaxNode | null, members?: SyntaxNode[]): Syn
         pending.push(current.childForFieldName('left'));
         break;
       case 'rest_pattern':
-        pending.push(current.firstNamedChild);
+        pending.push(current.namedChildren.find((child) => !child.isExtra) ?? null);
         break;
       case 'object_pattern':
       case 'array_pattern':
@@ -550,7 +557,7 @@ function readWriteSite(
   target: SyntaxNode | null,
   members?: SyntaxNode[],
 ): WriteSite | undefined {
-  const names = assignmentTargets(unwrapWriteTarget(target), members);
+  const names = assignmentTargets(target, 'write', members);
   return names.length > 0 ? { node, scope, names } : undefined;
 }
 
@@ -3456,6 +3463,7 @@ interface LocalImportOptions {
   results?: GenericResults;
   hasDeclaredType?: (declaration: SyntaxNode) => boolean;
   receiverFacts?: ReceiverFacts;
+  returnedCallables?: ReturnedCallables;
 }
 
 /**
@@ -3515,6 +3523,7 @@ export function synthesizeTsLocalImports(
   const writes: WriteSite[] = [];
   const bindingWrites: Array<LocatedNode & { readonly name: string }> = [];
   const text = root.text;
+  const captureScriptScope = scriptScopeCapture(options.returnedCallables, root, text, filePath);
   const hasTemplates = !!argumentNames && text.includes('${');
   const hasBind = text.includes('bind');
   let aliasWrites: AliasWrite<LexicalScope>[] | undefined;
@@ -3662,6 +3671,8 @@ export function synthesizeTsLocalImports(
 
   // An overload, a reassignment or a competing declaration can give
   // the same spelling a different result.
+  const returned = options.returnedCallables?.factories;
+  const trackFactories = factories?.length || returned;
   let changedFactories: Map<LexicalScope, Set<string>> | undefined;
   let importedConstructors: Set<string> | undefined;
   function factoryWrite(owner: LexicalScope, name: string) {
@@ -3669,7 +3680,7 @@ export function synthesizeTsLocalImports(
       importedConstructors?.delete(name);
       delete receiverFacts?.exportedConstructors?.[':' + name];
     }
-    if (!factories?.length) return;
+    if (!trackFactories) return;
     changedFactories ??= new Map();
     const names = changedFactories.get(owner);
     if (names) names.add(name);
@@ -3684,7 +3695,7 @@ export function synthesizeTsLocalImports(
     for (const name of names) {
       const spelling = name.text;
       if (extra.purpose !== 'type') {
-        if (factories?.length && scope.names.has(spelling))
+        if (trackFactories && scope.names.has(spelling))
           factoryWrite(scope, canonicalTypeScriptName(spelling));
         scope.names.add(spelling);
         // Guards can read a preceding declaration during capture, before the
@@ -3926,6 +3937,7 @@ export function synthesizeTsLocalImports(
       for (const claim of owner.claims.slice(claimStart)) uninitializedVarClaims.add(claim);
     }
     declarations.push({ node, scope: owner });
+    captureScriptScope?.(node, valueAliases);
     // A top-level var initializer writes Node's module parameter at this site.
     if (uninitializedVar || !isVar || owner !== module) return;
     const wrapper = declared.find((name) => canonicalTypeScriptName(name.text) === 'module');
@@ -4045,7 +4057,11 @@ export function synthesizeTsLocalImports(
       case 'interface_declaration':
       case 'type_alias_declaration':
         return registerType(node, current, parent);
+      case 'with_statement':
+        captureScriptScope?.(node);
+        return;
       case 'call_expression':
+        captureScriptScope?.(node);
         calls.push({ node, scope: current });
         return;
       case 'assignment_expression':
@@ -4106,6 +4122,20 @@ export function synthesizeTsLocalImports(
     timerImports.set(key, records);
   };
 
+  let importedNamespaces: Set<string> | undefined;
+  function rememberImportedValue(kind: string, name: string) {
+    if (options.returnedCallables && kind === 'namespace') {
+      importedNamespaces ??= new Set();
+      importedNamespaces.add(canonicalTypeScriptName(name));
+    }
+    if (
+      (factories?.length || untypedMethods.length) &&
+      (kind === 'named' || kind === 'named-alias' || kind === 'default')
+    ) {
+      importedConstructors ??= new Set();
+      importedConstructors.add(canonicalTypeScriptName(name));
+    }
+  }
   // Static imports establish loader identity before any require call is inspected.
   function registerStaticImports() {
     for (const match of out) {
@@ -4123,15 +4153,7 @@ export function synthesizeTsLocalImports(
       const scope = scopesAt.get(rangeKey(anchor.range));
       if (!name || !scope) continue;
       scope.names.add(name);
-      if (
-        (factories?.length || untypedMethods.length) &&
-        scope === module &&
-        (kind === 'named' || kind === 'named-alias' || kind === 'default') &&
-        !match['@import.type-only']
-      ) {
-        importedConstructors ??= new Set();
-        importedConstructors.add(canonicalTypeScriptName(name));
-      }
+      if (scope === module && !match['@import.type-only']) rememberImportedValue(kind, name);
       rememberTimerImport(match, scope);
       const claim: NameClaim = {
         name,
@@ -4253,6 +4275,21 @@ export function synthesizeTsLocalImports(
       markDynamicReceiverUses(declarations, writes, calls, out, escaped, parameterNames);
   }
   resolveWrites();
+  // Function declarations can be reassigned, including from a nested scope.
+  if (returned && changedFactories) {
+    for (const key in returned) {
+      const factory = scopes.get(scopeKey(returned[key], 'Function'));
+      if (factory?.node?.type !== 'function_declaration') continue;
+      const name = factory.node.childForFieldName('name');
+      if (
+        !factory.parent ||
+        !name ||
+        changedFactories.get(factory.parent)?.has(canonicalTypeScriptName(name.text))
+      )
+        delete returned[key];
+    }
+    if (!Object.keys(returned).length) delete options.returnedCallables?.factories;
+  }
   // A receiver annotation belongs to the signature. A same-named class
   // declared in the function body is invisible there, even after hoisting.
   function resolveDeclaredReceivers() {
@@ -4978,6 +5015,7 @@ export function synthesizeTsLocalImports(
   let indexedCalls: Set<string> | undefined;
   function resolveCall({ node, scope }: LocatedNode) {
     const fn = node.childForFieldName('function');
+    if (importedNamespaces) captureNamespaceResult(node, scope, fn, importedNamespaces);
     const callee = propertyValueNode(fn ?? undefined);
     const body = replaced && scope.node?.type === 'class_static_block' && scope.parent;
     const replacedMember =
@@ -5022,6 +5060,29 @@ export function synthesizeTsLocalImports(
       } else entry.invalid = true;
     }
   }
+  function captureNamespaceResult(
+    node: SyntaxNode,
+    scope: LexicalScope,
+    fn: SyntaxNode | null,
+    names: ReadonlySet<string>,
+  ) {
+    const facts = options.returnedCallables;
+    if (
+      !facts ||
+      (fn?.type !== 'member_expression' &&
+        !(fn?.type === 'subscript_expression' && fn.childForFieldName('index')?.type === 'string'))
+    )
+      return;
+    const receiver = fn.childForFieldName('object');
+    if (receiver?.type !== 'identifier') return;
+    const name = canonicalTypeScriptName(receiver.text);
+    if (!names.has(name) || node.childForFieldName('arguments')?.type !== 'arguments') return;
+    const use = factoryResultUse(node);
+    if (!use || bindingOwner(scope, name, escaped) !== module) return;
+    facts.calls ??= {};
+    facts.calls[rangeKey(rangeOf(node))] = use;
+  }
+
   for (const call of calls) {
     if (argumentConstants || hasTemplates) recordLiteralArgument(call);
     resolveCall(call);

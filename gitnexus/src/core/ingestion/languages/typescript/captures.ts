@@ -554,15 +554,33 @@ const MEMBER_TARGETS = new Map<
 
 // A satisfaction check keeps the operand's signature. A cast can replace it,
 // so require a type query on the very same property path.
-function preservesMemberCall(wrapper: SyntaxNode, member: SyntaxNode): boolean {
+function preservesMemberCall(
+  wrapper: SyntaxNode,
+  member: SyntaxNode,
+  operand: SyntaxNode,
+): boolean {
   const kind = wrapper.type;
+  if (kind === 'instantiation_expression') return codeChildren(wrapper)[0]?.id === operand.id;
+  if (kind !== 'satisfies_expression' && kind !== 'as_expression' && kind !== 'type_assertion')
+    return false;
+  if (castOperand(wrapper)?.id !== operand.id) return false;
   if (kind === 'satisfies_expression') return true;
-  if (kind !== 'as_expression' && kind !== 'type_assertion') return false;
   const type = castTarget(wrapper);
   if (type?.type !== 'type_query') return false;
   const path = qualifiedHeritageName(member);
   const query = codeChildren(type)[0];
   return path !== undefined && !!query && qualifiedHeritageName(query) === path;
+}
+
+function appliedCallTypes(call: SyntaxNode) {
+  const direct = call.childForFieldName('type_arguments');
+  if (direct) return direct;
+  const callee = call.childForFieldName('function');
+  if (callee?.type !== 'parenthesized_expression') return;
+  const value = unwrapTransparentReceiver(callee);
+  return value.type === 'instantiation_expression'
+    ? value.childForFieldName('type_arguments')
+    : undefined;
 }
 
 /**
@@ -575,9 +593,10 @@ export function classifyMemberAccess(
 ): boolean {
   const callee = nodes['@reference.name'];
   if (grouped['@reference.call.free'] && callee?.type === 'parenthesized_expression') {
-    const name = unwrapTransparentReceiver(callee);
+    const value = unwrapTransparentReceiver(callee);
+    const name = value.type === 'instantiation_expression' ? codeChildren(value)[0] : value;
     // Member calls have their own match. A grouped call result is not another call of its producer.
-    if (name.type !== 'identifier') return false;
+    if (name?.type !== 'identifier') return false;
     grouped['@reference.name'] = nodeToCapture('@reference.name', name);
     nodes['@reference.name'] = name;
   }
@@ -600,7 +619,7 @@ function classifyMemberOperation(
   while (parent) {
     const kind = parent.type;
     if (kind !== 'parenthesized_expression' && kind !== 'non_null_expression') {
-      if (!preservesMemberCall(parent, member) || castOperand(parent)?.id !== operand.id) break;
+      if (!preservesMemberCall(parent, member, operand)) break;
       asserted = true;
     }
     operand = parent;
@@ -1829,7 +1848,7 @@ export function emitTsScopeCaptures(
           captureGenericCall(genericResults, callNode, grouped[callAnchor.name].range, args);
         }
         recordIndexedInvocation(indexedInvocations, callNode, grouped[callAnchor.name].range, args);
-        const applied = callNode.childForFieldName('type_arguments');
+        const applied = appliedCallTypes(callNode);
         if (applied) {
           receiverFacts.explicitCallTypes ??= {};
           receiverFacts.explicitCallTypes[callRangeKey(grouped[callAnchor.name].range)] =
@@ -1986,6 +2005,7 @@ export function emitTsScopeCaptures(
     receiverGuards,
     results: genericResults,
     receiverFacts,
+    returnedCallables,
   });
   applyCallableAliases(out, localImports.callableAliases, localImports.indexedCalls);
   if (returnedDefault && defaultDeclaration) {
@@ -2250,6 +2270,8 @@ function captureIndexedAssignment(
  *   - `@type-binding.type` → the compound path `rhs.field`
  *   - `@type-binding.destructured` anchor
  *
+ * For array patterns, record immutable slots alongside the positional bindings.
+ *
  * Only fires when the RHS is a bare identifier — more complex RHS
  * shapes (call_expression, member_expression) resolve via the normal
  * type-alias + chain-follow paths on the RHS first, then the field
@@ -2270,12 +2292,35 @@ function synthesizeDestructuringBindings(
       captureIndexedAssignment(nameNode, valueNode, out, facts, index);
       continue;
     }
-    if (nameNode.type !== 'object_pattern' || valueNode.type !== 'identifier') continue;
-    const immutable =
-      node.parent?.childForFieldName('kind')?.type === 'const' && !node.childForFieldName('type');
-    for (const field of nameNode.namedChildren) {
-      if (field) captureObjectSlot(field, valueNode.text, immutable, facts, out);
+    if (valueNode.type !== 'identifier') continue;
+    if (nameNode.type === 'object_pattern' || nameNode.type === 'array_pattern')
+      captureDestructuredAliases(node, nameNode, valueNode.text, facts, out);
+  }
+}
+
+function captureDestructuredAliases(
+  node: SyntaxNode,
+  pattern: SyntaxNode,
+  source: string,
+  facts: ReceiverFacts,
+  out: CaptureMatch[],
+) {
+  const immutable =
+    node.parent?.childForFieldName('kind')?.type === 'const' && !node.childForFieldName('type');
+  if (pattern.type === 'object_pattern') {
+    for (const field of pattern.namedChildren) {
+      if (field) captureObjectSlot(field, source, immutable, facts, out);
     }
+    return;
+  }
+  // The positional pass binds mutable locals too. Retain the exact source
+  // of an immutable slot before its binding is replaced by the element type.
+  if (!immutable) return;
+  for (const { local, path, rest, defaulted } of arrayBindings(pattern)) {
+    if (path.length !== 1 || rest || defaulted !== undefined) continue;
+    const anchor = nodeToCapture('@type-binding.destructured', local);
+    facts.valueAliases ??= {};
+    facts.valueAliases[sourceRangeKey(anchor.range)] = tupleBinding(source, path, false, undefined);
   }
 }
 

@@ -1,4 +1,5 @@
 import Parser from 'tree-sitter';
+import { genericCallChanges, validGenericCalls } from './postfix-precedence.js';
 import {
   htmlCommentChanges,
   legacyScriptChanges,
@@ -181,6 +182,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
   let lines = mergeAttributeChanges(lineTerminatorChanges(root, source), attributes);
   let resources = resourceChanges(root, source);
   let keywords = keywordChanges(root, source);
+  const genericCalls = genericCallChanges(root, source);
   const escapes = taggedEscapeChanges(root, source);
   const legacyScript = legacyScriptChanges(input, source);
   const checkExports = root.hasError && source.includes('with') && source.includes('export');
@@ -195,6 +197,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     !lines.length &&
     !resources.length &&
     !keywords.length &&
+    !genericCalls.length &&
     !escapes.length &&
     !legacyScript.length
   )
@@ -211,6 +214,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
       ...lines,
       ...resources,
       ...keywords,
+      ...genericCalls,
       ...escapes,
       ...legacyScript,
       ...extra,
@@ -235,6 +239,7 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
     !validModuleExportNameChanges(candidate.rootNode, names) ||
     !validResourceChanges(candidate.rootNode, resources) ||
     !validKeywordChanges(candidate.rootNode, keywords, source) ||
+    !validGenericCalls(candidate.rootNode, genericCalls) ||
     !validTaggedEscapeChanges(candidate.rootNode, escapes) ||
     !validLegacyScriptChanges(candidate.rootNode, comments, source) ||
     !validLegacyScriptChanges(candidate.rootNode, legacyScript, source)

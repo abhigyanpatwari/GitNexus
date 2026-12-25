@@ -370,6 +370,7 @@ function savedField(
   binding: TypeRef,
   aliases: Record<string, string>,
   indexes: ScopeResolutionIndexes,
+  projectTuple: (scope: ScopeId, binding: TypeRef, spelling: string) => TypeRef | undefined,
 ) {
   if (
     binding.source !== 'assignment-inferred' ||
@@ -381,11 +382,20 @@ function savedField(
   if (!path) return;
   const [name, key, suffix] = path.split('.');
   if (!key || suffix) return;
-  const source = findReceiverTypeBinding(binding.declaredAtScope, name, indexes, {
+  let source = findReceiverTypeBinding(binding.declaredAtScope, name, indexes, {
     position: binding.lookupPosition,
     purpose: 'value',
   });
-  const result = source && projectedFieldType(source, key, indexes);
+  // A saved field can precede the synthesized tuple binding in the map.
+  // Project only the immutable slot recorded at this exact local declaration.
+  const slot = source?.bindingRange && aliases[sourceRangeKey(source.bindingRange)];
+  if (
+    source &&
+    slot?.startsWith(TUPLE_BINDING_PREFIX) &&
+    slot === (source.declaredSpelling ?? source.rawName)
+  )
+    source = projectTuple(source.declaredAtScope, source, slot);
+  const result = source && projectedFieldType(source, key, indexes, binding.declaredAtScope);
   if (result)
     return {
       ...binding,
@@ -401,23 +411,26 @@ function populateFileRangeBindings(file: ParsedFile, indexes: ScopeResolutionInd
   // Siblings in `const [a, b] = row` read the same written tuple. Share only
   // its syntax within this file. Alias and type parameter lookups depend on scope.
   let inlineTuples: Map<string, readonly string[]> | undefined;
+  function projectTuple(scope: ScopeId, binding: TypeRef, spelling: string) {
+    inlineTuples ??= new Map();
+    return projectedBinding(
+      scope,
+      binding,
+      spelling.slice(TUPLE_BINDING_PREFIX.length),
+      indexes,
+      inlineTuples,
+    );
+  }
   for (const scope of file.scopes) {
     const bindings = scope.typeBindings as Map<string, TypeRef>;
     for (const [name, binding] of bindings) {
       const spelling = binding.declaredSpelling ?? binding.rawName;
       const sentinel = spelling.startsWith('__');
       let resolved: TypeRef | undefined;
-      if (!sentinel) resolved = aliases && savedField(binding, aliases, indexes);
-      else if (spelling.startsWith(TUPLE_BINDING_PREFIX)) {
-        inlineTuples ??= new Map();
-        resolved = projectedBinding(
-          scope.id,
-          binding,
-          spelling.slice(TUPLE_BINDING_PREFIX.length),
-          indexes,
-          inlineTuples,
-        );
-      } else resolved = iteratedBinding(scope.id, binding, indexes);
+      if (!sentinel) resolved = aliases && savedField(binding, aliases, indexes, projectTuple);
+      else if (spelling.startsWith(TUPLE_BINDING_PREFIX))
+        resolved = projectTuple(scope.id, binding, spelling);
+      else resolved = iteratedBinding(scope.id, binding, indexes);
       if (resolved) bindings.set(name, resolved);
       else if (
         sentinel &&

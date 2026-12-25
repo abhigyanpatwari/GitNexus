@@ -362,7 +362,7 @@ const tsExtractFunctionName = (
   // Function when it's actually a Const holding an array.
   if (parent.type === 'arguments') {
     const callExpr = parent.parent;
-    if (!callExpr || callExpr.type !== 'call_expression' || isComponentHelper(node)) {
+    if (callExpr?.type !== 'call_expression' || isComponentHelper(node)) {
       return { funcName: null, label: 'Function' };
     }
 

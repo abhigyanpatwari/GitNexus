@@ -1,5 +1,6 @@
 import { Red, Blue, Outside, type Pair, type Nested as Grid, type PrivateRow, type RowList } from './owners.js';
 import type { Cell, Cells, Column, Escaped, EscapedReadonly, EscapedSuffix, MixedCells, Piece, Pieces, PrivateCells } from './owners.js';
+import type { Crate, Crates, Holder, PrivateCrates } from './owners.js';
 
 export function nested([, [first, second]]: readonly [Outside, readonly [Red, Blue]]) {
   first.save();
@@ -21,6 +22,30 @@ export function defaulted([, second = new Blue()]: [Red, Blue?]) {
 export function fixedRest([first, ...rest]: [Red, Blue]) {
   first.save();
   rest[0].save();
+}
+
+type Duo<T> = [T, T];
+type Shifted<T> = [T, Red];
+type Extended<T> = [Red, ...Duo<T>];
+
+export function restAlias([, ...rest]: Duo<Blue>, pair: Duo<Red>, [, ...other]: Shifted<Blue>) {
+  const [, ...tail] = pair;
+  rest[0].save();
+  tail[0].save();
+  other[0].save();
+}
+
+export function spreadAlias([first, second, third]: [Red, ...Duo<Blue>]) {
+  first.save();
+  second.save();
+  third.save();
+}
+
+export function tupleAliases([, left, right]: Extended<Blue>, [, ...rest]: [Blue, ...Duo<Red>]) {
+  left.save();
+  right.save();
+  rest[0].save();
+  rest[1].save();
 }
 
 export function variadic([first, , last]: [first: Red, ...middle: any[], last: Blue]) {
@@ -350,4 +375,32 @@ export function direct(cell: Cell<Hidden>, piece: Piece<Hidden>, fixed: PrivateC
 export function privateSibling(items: MixedCells<Hidden>) {
   const [row] = items;
   row[1].save();
+}
+
+export function directField(box: Crate<Hidden>, entry: Holder<Blue>) {
+  box.value.save();
+  box.content.save();
+  box.fixed.save();
+  entry.item.save();
+}
+
+export function savedField(box: Crate<Hidden>) {
+  const value = box.value;
+  value.save();
+}
+
+export function boundField([box]: Crates<Hidden>, [fixed]: PrivateCrates) {
+  box.value.save();
+  fixed.value.save();
+}
+
+export function localFields(boxes: Crates<Hidden>, fixed: PrivateCrates) {
+  const [box] = boxes;
+  const [other] = fixed;
+  box.value.save();
+  other.value.save();
+  const local = box.value;
+  const imported = other.value;
+  local.save();
+  imported.save();
 }

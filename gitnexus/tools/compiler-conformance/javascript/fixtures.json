@@ -44,8 +44,8 @@
   {
     "project": "javascript-explicit-this",
     "families": ["done"],
-    "sites": 4,
-    "edges": 4
+    "sites": 19,
+    "edges": 19
   },
   {
     "project": "javascript-fluent-results",

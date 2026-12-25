@@ -1080,6 +1080,49 @@ test('an unchecked call and a typed call to the same method keep distinct source
   );
 });
 
+// These casts leave the checker without a selected signature. The compiler
+// comparison excludes the constructed method, so verify the raw graph as well.
+function assertConstructedSaveSites(expected, { reference, publishedCalls }) {
+  assert.deepEqual(
+    reference.uncheckedMemberSites,
+    expected.map(({ site, declaration }) => ({ ...site, constructedTarget: declaration })),
+  );
+  for (const edge of expected) {
+    const { file, start, end } = edge.site;
+    const atSite = publishedCalls.filter(
+      ({ site }) => site?.file === file && site.start === start && site.end === end,
+    );
+    assert.deepEqual(atSite, [edge]);
+  }
+}
+
+test('cast receivers publish one save call per site with the exact owner and caller', async () => {
+  const save = (caller, line, owner) => ({
+    from: 'src/app.ts#' + caller,
+    to: JSON.stringify(['src/' + owner + '.ts#1:7', false, 'save']),
+    site: { file: 'src/app.ts', start: line + ':2', end: line + ':13' },
+    declaration: 'src/' + owner + '.ts#2:2',
+  });
+  const cases = {
+    'typescript-cast-constructor-inference': [save('4:0', 6, 'user')],
+    'typescript-double-cast-inference': [save('4:0', 6, 'user'), save('4:0', 9, 'repo')],
+    'typescript-satisfies-paren-constructor-inference': [
+      save('49:7', 51, 'user'),
+      save('59:7', 61, 'user'),
+    ],
+  };
+  for (const [name, expected] of Object.entries(cases)) {
+    const key = 'lang-resolution/' + name;
+    const project = path.resolve(root, '../..', key);
+    let reports;
+    await compareProject(project, {}, diagnostics[key] ?? [], (data) => {
+      reports = data;
+    });
+    assert.ok(reports, name);
+    assertConstructedSaveSites(expected, reports);
+  }
+});
+
 test('the checker distinguishes derived, super and unrelated methods with the same spelling', () => {
   assert.equal(facts.CALLS.sites.length, 3);
   assert.equal(new Set(facts.CALLS.sites.map((site) => site.target)).size, 3);

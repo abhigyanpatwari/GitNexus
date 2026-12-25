@@ -201,13 +201,19 @@ it('preserves the declared JSDoc result across an implementation namesake', asyn
     {
       'api.js': 'export class User { run() {} }',
       'impl.js': 'export class User { run() {} hidden() {} }',
-      'unrelated.ts': 'export namespace api { export class User { run() {} hidden() {} } }',
+      'unrelated.ts': `export namespace api { export class User { run() {} hidden() {} } }
+export namespace models { export class User { run() {} } }`,
+      'augment.d.ts':
+        'export {}; declare global { namespace library { type User = {run(): void} } }',
       'global.d.ts': 'declare namespace contracts { interface User { run(): void; } }',
       'client.js': `const { User } = require('./impl.js');
 /** @returns {Promise<contracts.User>} */
 async function load() { return new User(); }
 async function invalid() { const user = await load(); user.hidden(); }
 async function chained() { (await load()).hidden(); }
+/** @returns {Promise<library.User>} */
+async function typed() { return new User(); }
+async function blocked() { const user = await typed(); user.hidden(); }
 /** @returns {Promise<models.User>} */
 async function legacy() { return new User(); }
 async function use() { const user = await legacy(); user.run(); }`,
@@ -226,6 +232,8 @@ export async function valid() { (await concrete()).hidden(); }`,
       'Function:client.js:load -> Class:impl.js:User',
       'Function:client.js:invalid -> Function:client.js:load',
       'Function:client.js:chained -> Function:client.js:load',
+      'Function:client.js:typed -> Class:impl.js:User',
+      'Function:client.js:blocked -> Function:client.js:typed',
       'Function:client.js:legacy -> Class:impl.js:User',
       'Function:client.js:use -> Function:client.js:legacy',
       'Function:client.js:use -> Method:impl.js:User.run#0',

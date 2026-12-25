@@ -499,10 +499,24 @@ function projectedAliasElement(
   slots: readonly string[] | string,
   context: DeclarationContext,
   index: number | undefined,
+  remaining: number,
 ) {
   if (!signature.def.typeParameters?.length) return { local: false, value: slots };
   const value =
     typeof slots === 'string' ? slots : index !== undefined && tupleElement(slots, index);
+  // A rest binding or an alias in a spread needs the whole applied tuple.
+  // Let tupleElement slice it or continue into the next spread.
+  if (
+    !value &&
+    typeof slots !== 'string' &&
+    remaining > 0 &&
+    (index === undefined || slots.at(-1)?.startsWith('...'))
+  ) {
+    return {
+      local: true,
+      value: signatureTupleSlots(signature, container, context, slots, remaining),
+    };
+  }
   if (!value) return;
   const suffix = value.endsWith('?') ? '?' : '';
   const type = suffix ? value.slice(0, -1) : value;
@@ -555,6 +569,9 @@ export function projectedSlot(
 ): TypeRef | undefined {
   const inlineTuples = projection?.inlineTuples;
   const indexed = projection?.indexed;
+  // Each applied spread creates a fresh array. A recursive alias can evade
+  // tupleElement's identity check, so bound these expansions as well.
+  let remaining = MAX_CHAIN_DEPTH;
   function projectedTuple(name: string) {
     const array = arrayElement(name, source, indexes);
     if (array) return array;
@@ -576,7 +593,8 @@ export function projectedSlot(
     applications?.push({ signature, source, spelling: name });
     const element = applications
       ? { local: false, value: slots }
-      : projectedAliasElement(signature, name, slots, context, selected);
+      : projectedAliasElement(signature, name, slots, context, selected, remaining);
+    remaining--;
     if (!element || element.local) return element?.value;
     source = {
       ...source,
@@ -643,7 +661,7 @@ function appliedSlot(
   indexes: ScopeResolutionIndexes,
 ) {
   while (applications.length) {
-    const { signature, source, spelling } = applications[applications.length - 1];
+    const { signature, source, spelling } = applications.at(-1)!;
     if (
       slot.lookupPosition !== signature.def.declarationRange ||
       slot.declaredAtScope !== signature.scope
@@ -724,7 +742,18 @@ export function signatureTuple(
   remaining = MAX_CHAIN_DEPTH,
 ): string | undefined {
   if (!remaining) return;
-  const slots = tuple.map((part) => {
+  const slots = signatureTupleSlots(signature, container, context, tuple, remaining);
+  return '[' + slots.join(', ') + ']';
+}
+
+function signatureTupleSlots(
+  signature: DeclaredSignature,
+  container: string,
+  context: ProjectionContext,
+  tuple: readonly string[],
+  remaining: number,
+) {
+  return tuple.map((part) => {
     const rest = part.startsWith('...');
     const optional = part.endsWith('?');
     const type = part.slice(rest ? 3 : 0, optional ? -1 : undefined);
@@ -732,7 +761,6 @@ export function signatureTuple(
     if (rest) return '...' + (slot ?? (writtenArrayElement(type) ? 'unknown[]' : ''));
     return (slot ?? 'unknown') + (optional ? '?' : '');
   });
-  return '[' + slots.join(', ') + ']';
 }
 
 export function signatureElement(

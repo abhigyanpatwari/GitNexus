@@ -20,13 +20,14 @@ export function immutableAliasTarget(
   scopes: ScopeResolutionIndexes,
   file: string,
   aliases: Record<string, string>,
+  mayRead?: (scope: ScopeId, at: Range, claim: ReturnType<typeof lookupNameClaim>) => boolean,
 ) {
   for (let depth = 0; depth < 8; depth++) {
     const original = aliases[sourceRangeKey(at)];
     if (!original) return;
     if (original.includes('.')) return { qualified: original, scope, at };
     const claim = lookupNameClaim(scope, original, scopes, { purpose: 'value', position: at });
-    if (claim.status === 'blocked') return;
+    if (claim.status === 'blocked' || (mayRead && !mayRead(scope, at, claim))) return;
     const next = claim.typeBinding?.bindingRange;
     if (!next || claim.scope?.filePath !== file || !aliases[sourceRangeKey(next)]) return claim;
     scope = claim.scope.id;

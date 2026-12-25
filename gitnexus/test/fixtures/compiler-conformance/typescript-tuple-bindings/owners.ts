@@ -43,3 +43,16 @@ type PrivatePiece<Value> = [Value, T, [Value, T], Piece<T>];
 export type Column<T> = [Piece<T>, Piece<Hidden>, PrivatePiece<T>];
 export type PrivateCells = Array<Piece<Hidden>>;
 export type MixedCells<T> = Array<[T[], Hidden]>;
+
+export class Crate<T> {
+  value!: T;
+  readonly content!: T;
+  fixed!: Hidden;
+}
+
+export interface Holder<T> {
+  item: T;
+}
+
+export type Crates<T> = Array<Crate<T>>;
+export type PrivateCrates = Array<Crate<Hidden>>;

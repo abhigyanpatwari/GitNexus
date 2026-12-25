@@ -3,3 +3,7 @@ export const create = <T>() => {
 };
 
 export const local = create<number>()(1);
+
+export function construct<T>() {
+  return function apply(value: T) { return value; };
+}

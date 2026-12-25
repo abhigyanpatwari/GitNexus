@@ -71,6 +71,7 @@ import {
   isQualifiedClassReceiverCandidate,
   resolveTsQualifiedConstructor,
   createGlobalReceiverLookup,
+  hasAmbientNamespace,
   receiverTypeIsOutOfScope,
 } from '../typescript/global-declarations.js';
 import {
@@ -113,7 +114,11 @@ import {
 } from '../typescript/generic-results.js';
 
 import { suppressDestructuredReceiver } from '../typescript/destructured-receiver.js';
-import { emitReturnedCalls, returnedCallBindingSites } from '../typescript/returned-callables.js';
+import {
+  blockDynamicCalls,
+  emitReturnedCalls,
+  returnedCallBindingSites,
+} from '../typescript/returned-callables.js';
 
 async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
   return {
@@ -145,7 +150,7 @@ const selectJsConstructedResult: NonNullable<ScopeResolver['selectReceiverTypeOw
   if (
     soleBindingDefinition(producer.bindings)?.type !== 'Function' ||
     lookupNameClaim(result.declaredAtScope, qualifier, scopes).status !== 'absent' ||
-    model.types.lookupClassByQualifiedName(written).length
+    hasAmbientNamespace(model, scopes.scopeTree.getScope(result.declaredAtScope), qualifier)
   )
     return null;
   const resolved = lookupNameClaim(result.declaredAtScope, owner, scopes, { purpose: 'value' });
@@ -159,6 +164,7 @@ const selectJsConstructedResult: NonNullable<ScopeResolver['selectReceiverTypeOw
 };
 
 const javascriptScopeResolver: ScopeResolver = {
+  resolveDependentReferences: blockDynamicCalls,
   postResolutionBindingSites: returnedCallBindingSites,
   emitPostResolutionEdges: emitReturnedCalls,
   postExtractSourceTextPolicy: 'uncached-files',

@@ -548,8 +548,7 @@ const TYPE_VALUE = new RegExp(String.raw`^(?:\s*\{([^}]+)\}|${BARE_TYPE_NAME})`,
 
 /** For unbraced types, accept only a complete identifier. A union or path
  * cannot be shortened to a plausible but incorrect owner. */
-function parseJsDocType(text: string): string | null {
-  const tag = JSDOC_TYPE_TAG.exec(text);
+function parseJsDocType(text: string, tag = JSDOC_TYPE_TAG.exec(text)): string | null {
   if (!tag) return null;
   const value = TYPE_VALUE.exec(text.slice(tag.index + tag[0].length));
   return (value?.[1] ?? value?.[2])?.trim() ?? null;
@@ -1076,10 +1075,15 @@ function documentationNode(node: SyntaxNode): SyntaxNode | undefined {
   return node.parent?.type === 'export_statement' ? documentationNode(node.parent) : undefined;
 }
 
-const JSDOC_THIS = new RegExp(
-  String.raw`(?:^|\s)@this\s*\{\s*(?:(typeof)\s+)?(${JS_IDENT_PART})\s*\}`,
+const JSDOC_THIS_TAG = /(?:^|[\s*])@this(?![$\p{ID_Continue}\p{Join_Control}-])/u;
+const INLINE_DOCUMENTATION = /\{@link(?:code|plain)?(?=[\s}])[^}\r\n]*\}?|`[^`]*`/gu;
+// A bare receiver can precede a description or another tag. Never truncate a
+// path, a conditional type, or a composite type to its leading identifier.
+const BARE_RECEIVER = new RegExp(
+  String.raw`^\s+((?:typeof\s+)?${JS_IDENT_PART})(?=\s*$|\s+(?!extends\b)[@#$\p{ID_Start}_-])`,
   'u',
 );
+const JSDOC_THIS = new RegExp(String.raw`^(?:(typeof)\s+)?(${JS_IDENT_PART})$`, 'u');
 
 function functionDocumentation(fn: SyntaxNode) {
   let doc = precedingJsDoc(fn);
@@ -1100,8 +1104,18 @@ function declaredThis(fn: SyntaxNode): string | null | undefined {
   if (fn.type === 'arrow_function' || fn.type === 'class_static_block') return;
   const doc = functionDocumentation(fn);
   if (!doc?.includes('@this')) return;
-  if (doc.indexOf('@this') !== doc.lastIndexOf('@this')) return null;
-  const match = JSDOC_THIS.exec(doc);
+  // Keep a non-type token so `@this {@link Other} Base` cannot become `@this Base`.
+  // Strip continuation stars but keep line breaks, which can end a bare type.
+  const text = doc
+    .slice(0, -2)
+    .replace(INLINE_DOCUMENTATION, '#')
+    .replace(/\n[ \t]*\*/gu, '\n');
+  const tag = JSDOC_THIS_TAG.exec(text);
+  if (!tag) return;
+  // A malformed first receiver also prevents using a later tag.
+  const type =
+    parseJsDocType(text, tag) ?? BARE_RECEIVER.exec(text.slice(tag.index + tag[0].length))?.[1];
+  const match = type && JSDOC_THIS.exec(type);
   if (!match) return null;
   return match[1] ? 'typeof ' + match[2] : match[2];
 }
@@ -1989,6 +2003,7 @@ export function emitJsScopeCaptures(
       return !!doc && /(?:^|[\s*])@(?:type|returns?|overload|template)\b/u.test(doc);
     },
     receiverFacts,
+    returnedCallables,
   });
   synthesizeCjsModuleExports(namedTree, filePath, out, localImports);
   const emitField = createParamFieldEmitter(out);

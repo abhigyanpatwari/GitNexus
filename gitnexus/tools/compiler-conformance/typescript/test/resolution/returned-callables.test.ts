@@ -10,7 +10,7 @@ test('generic factory calls and their returned closures have distinct exact span
     '../../../../../test/fixtures/compiler-conformance/typescript-returned-callables',
   );
   const result = await compareProject(root, { workerPoolSize: 1 });
-  assert.equal(result.counts.CALLS, 4);
+  assert.equal(result.counts.CALLS, 10);
 });
 
 for (const ext of ['js', 'ts']) {
@@ -43,6 +43,52 @@ export function call() { return load()(); }`,
     );
   });
 
+  test(
+    'requires an exact namespace factory before invoking its returned function in ' + ext,
+    async () => {
+      const app = 'app.' + ext;
+      const factory = 'factory.' + ext;
+      const local = 'Function:' + app + ':';
+      const create = ' -> Function:' + factory + ':create';
+      const inner = create + '.inner@0:24';
+      const erased =
+        ext === 'ts'
+          ? "import type * as types from './factory.js'; export function bad() { return types.create()(); }"
+          : '';
+      await assertCachedCalls(
+        {
+          [factory]: 'export const create=()=>function inner(){return 1;};',
+          ['decoy.' + ext]: 'export const create=()=>function inner(){return 2;};',
+          ['barrel.' + ext]: "export { create as run } from './factory.js';",
+          ['clash.' + ext]: "export * from './factory.js'; export * from './decoy.js';",
+          [app]: `import * as kit from './factory.js';
+import * as b from './barrel.js';
+import * as m from './clash.js';
+export function direct() { return kit.create()(); }
+export function saved() { const f = kit.create(); return f(); }
+export function literal() { return kit['create']()(); }
+export function renamed() { return b.run()(); }
+export function hidden(kit) { return kit.create()(); }
+export function computed(k) { return kit[k]()(); }
+export function ambiguous() { return m.create()(); }
+export function inspect() { const f = kit.create(); function shadow(f) { return f(); } return f; }
+${erased}`,
+        },
+        [
+          local + 'direct' + create,
+          local + 'direct' + inner,
+          local + 'saved' + create,
+          local + 'saved' + inner,
+          local + 'literal' + create,
+          local + 'literal' + inner,
+          local + 'renamed' + create,
+          local + 'renamed' + inner,
+          local + 'inspect' + create,
+        ],
+      );
+    },
+  );
+
   test('keeps returned names private to each arrow factory in ' + ext, async () => {
     const app = 'app.' + ext;
     const local = 'Function:' + app + ':';
@@ -68,6 +114,129 @@ export function inspect() { return a(); }`,
         local + 'second -> ' + local + 'b.inner@3:80',
         local + 'inspect -> ' + local + 'a',
       ],
+    );
+  });
+
+  test('resolves saved factory results by declaration and call site in ' + ext, async () => {
+    const app = 'app.' + ext;
+    const factory = 'factory.' + ext;
+    const local = 'Function:' + app + ':';
+    const create = ' -> Function:' + factory + ':create';
+    const alternate = ' -> Function:' + factory + ':alternate';
+    const first = create + '.inner@0:28';
+    const second = alternate + '.inner@1:31';
+    await assertCachedCalls(
+      {
+        [factory]: `export const create = () => function inner() { return 1; };
+export const alternate = () => function inner() { return 2; };`,
+        [app]: `import { create as start, alternate } from './factory.js';
+function one() { return 9; }
+export function nested() {
+  const one = start();
+  return () => one();
+}
+export function scoped() {
+  const one = (start());
+  { const one = alternate(); one(); }
+  return one?.();
+}
+export function twins() { const one = start(), other = alternate(); return one() + other(); }
+export function copied() {
+  const one = start(), second = one, third = second;
+  { const one = alternate(); return third(); }
+}
+export function replaced() {
+  const one = start();
+  let next = one;
+  next = alternate();
+  return next();
+}
+export function shadow(start) { const one = start(); return one(); }
+export function blocked() { const one = start(); return ((one) => one())(() => 5); }
+export function mutable() { let one = start(); one = alternate(); return one(); }
+export function inspect() { const one = start(); return one; }
+export function outer() { return one(); }`,
+      },
+      [
+        local + 'nested' + create,
+        local + 'nested.fn@4:9' + first,
+        local + 'scoped' + create,
+        local + 'scoped' + alternate,
+        local + 'scoped' + first,
+        local + 'scoped' + second,
+        local + 'twins' + create,
+        local + 'twins' + alternate,
+        local + 'twins' + first,
+        local + 'twins' + second,
+        local + 'copied' + create,
+        local + 'copied' + first,
+        local + 'copied' + alternate,
+        local + 'replaced' + create,
+        local + 'replaced' + alternate,
+        local + 'blocked' + create,
+        local + 'mutable' + create,
+        local + 'mutable' + alternate,
+        local + 'inspect' + create,
+        local + 'outer -> ' + local + 'one',
+      ],
+    );
+  });
+
+  test('only follows an unchanged named factory in ' + ext, async () => {
+    const file = 'factory.' + ext;
+    const owner = 'Function:' + file + ':';
+    await assertCachedCalls(
+      {
+        [file]: `function other() { return () => 9; }
+function create() { return () => 2; }
+function swap() { create = other; }
+function changed() { return create()(); }
+function choose(replace) {
+  function create() { return () => 4; }
+  if (replace) create = other;
+  const value = create(); return value();
+}
+function stable() {
+  function create() { return () => 1; }
+  const value = create(); return value();
+}`,
+      },
+      [
+        owner + 'changed -> ' + owner + 'create',
+        owner + 'choose -> ' + owner + 'choose.create@5:2',
+        owner + 'choose -> ' + owner + 'other',
+        owner + 'stable -> ' + owner + 'stable.create@10:2',
+        owner + 'stable -> ' + owner + 'stable.create@10:2.fn@10:29',
+      ],
+    );
+  });
+
+  test('invalidates copied results at nested assignment targets in ' + ext, async () => {
+    const asserted =
+      ext === 'ts'
+        ? `export function list() { const one = make(); let next = one; [next!] = [() => 2]; return next(); }
+export function pair() { const one = make(); let next = one; ({ x: next! } = { x: () => 2 }); return next(); }`
+        : '';
+    const source = `const make = () => function first() { return 1; };
+export function plain() { const one = make(); let next = one; [...[next]] = [() => 2]; return next(); }
+export function gap() { const one = make(); let next = one; [... /* gap */ [next]] = [() => 2]; return next(); }
+export function shadow() {
+  const one = make(); let next = one;
+  { let next = one; [... /* gap */ [next]] = [() => 2]; }
+  return next();
+}
+${asserted}`;
+    const files = { ['app.' + ext]: source, ['decoy.' + ext]: source + '\nvoid "bind";' };
+    const names = ['plain', 'gap', 'shadow', ...(asserted ? ['list', 'pair'] : [])];
+    await assertCachedCalls(
+      files,
+      Object.keys(files).flatMap((file) => {
+        const local = 'Function:' + file + ':';
+        return [
+          ...names.map((name) => local + name + ' -> ' + local + 'make'),
+          local + 'shadow -> ' + local + 'make.first@0:19',
+        ];
+      }),
     );
   });
 
@@ -144,3 +313,124 @@ export function outside() { return go(); }`,
     );
   });
 }
+
+test('stand-alone calls require lexical visibility through a dynamic environment', async () => {
+  const f = 'Function:dynamic.js:';
+  await assertCachedCalls(
+    {
+      'dynamic.js': `function run(){return 1;}
+function plain(){return run();}
+function indirect(){eval?.('');return run();}
+function wrapped(){(0, eval)('');return run();}
+function inside(table){with(table)return run();}
+function direct(text){eval(text);return run();}
+function before(text){run();eval(text);}
+function scoped(table){with(table){function run(){return 2;}return run();}}
+function strict(text){"use strict";eval(text);return run();}
+function operand(){with(run()){}}
+function step(text){for(let i=0;i<1;run(),i++) eval(text);}
+function body(text){for(let i=0;i<2;i++){run();eval(text);}}
+function nested(text){return eval((eval(text),run()));}
+function invoke(){return eval(run());}
+function mounted(table){with(table){var run=()=>2;return run();}}
+function earlier(text){run();for(let i=0;i<2;i++){eval(text);}}
+function block(text){if(text){run();}eval(text);}
+function first(text){return eval((run(),eval(text)));}
+function init(text){for(let i=run();i<2;i++){eval(text);}}
+function late(text){for(let i=eval(text),j=run();false;){}}
+function early(text){for(let i=run(),j=eval(text);false;){}}
+function comma(text){for(eval(text),run();false;){}}
+function captured(text){const task=()=>run();eval(text);return task;}
+`,
+    },
+    [
+      ...[
+        'plain',
+        'indirect',
+        'wrapped',
+        'before',
+        'strict',
+        'operand',
+        'invoke',
+        'earlier',
+        'block',
+        'first',
+        'init',
+        'early',
+      ].map((fn) => f + fn + ' -> ' + f + 'run'),
+      f + 'scoped -> ' + f + 'scoped.run@7:35',
+    ],
+  );
+});
+
+test('saved closures respect dynamic name lookup in sloppy scripts', async () => {
+  const owner = 'Function:script.js:';
+  const first = ' -> ' + owner + 'start.first@0:20';
+  await assertCachedCalls(
+    {
+      'script.js': `const start = () => function first() { return 1; };
+const saved = start();
+function shadow() { with ({ saved: () => 2 }) return saved(); }
+function captured() { with ({ saved: () => 2 }) { return () => saved(); } }
+function direct() { (/* direct */ eval)('var saved = () => 2'); return saved(); }
+function nested() { eval('var saved = () => 2'); return () => saved(); }
+function copied() { const copy = saved; return () => { eval('var copy = () => 2'); return copy(); }; }
+function assigned(values) { with (values) { const f = start(); return f(); } }
+function immediate(values) { with (values) return start()(); }
+function tagged(values) { with (values) return saved\`x\`; }
+function early() { const answer = saved(); eval('var saved = () => 2'); return answer; }
+function ordinary() { return saved(); }
+function strict() { 'use strict'; eval('var saved = () => 2'); return saved(); }
+function indirect() { (0, eval)('void 0'); return saved(); }
+function optional() { eval?.('void 0'); return saved(); }
+function number() { eval(42); return saved(); }
+function lexical() { const f = start(); eval('var other = 0'); return f(); }
+function nestedProducer(code) { function inner() { const f = start(); return f(); } eval(code); return inner(); }
+function argument() { return eval(saved()); }
+function fromWith(table) { with (table) { const a = saved, b = a; return b(); } }
+function fromEval(src) { eval(src); const a = saved, b = a; return b(); }
+function fromOrdinary() { const a = saved, b = a; return b(); }
+function firstCopy(src) { const a = saved; eval(src); const b = a; return b(); }
+function copiedInside() { const a = saved; return function inner(src) { eval(src); const b = a; return b(); }; }
+function declared() { return () => 1; }
+function ordinaryProducer() { return declared()(); }
+function withProducer(values) { with (values) return declared()(); }
+function evalProducer(code) { eval(code); return declared()(); }
+function local(values) { with (values) { const start = () => () => 2; return start()(); } }
+function lateInit(src) { for (let i = eval(src), j = saved(); false;) {} }
+function earlyInit(src) { for (let i = saved(), j = eval(src); false;) {} }
+function overwritten(src) { let go = saved; eval(src); return go(); }
+function copiedFunction(src) { eval(src); const go = declared; return go(); }
+function earlierFunction(src) { const go = declared; eval(src); return go(); }
+function copiedProducer(src) { eval(src); const go = declared; return go()(); }
+function maskedProducer(table) { with(table) { const go = declared; return go()(); } }
+function maskedCopy(table) { with(table) { const go = declared; return go(); } }`,
+      'esm.mjs': `const make = () => () => 1;
+const saved = make();
+function call() { eval('var saved = () => 2'); return saved(); }`,
+    },
+    [
+      'File:script.js -> ' + owner + 'start',
+      owner + 'early' + first,
+      owner + 'earlyInit' + first,
+      owner + 'earlierFunction -> ' + owner + 'declared',
+      owner + 'ordinary' + first,
+      owner + 'strict' + first,
+      owner + 'indirect' + first,
+      owner + 'optional' + first,
+      owner + 'number' + first,
+      owner + 'lexical -> ' + owner + 'start',
+      owner + 'lexical' + first,
+      owner + 'nestedProducer -> ' + owner + 'nestedProducer.inner@17:32',
+      owner + 'argument' + first,
+      owner + 'fromOrdinary' + first,
+      owner + 'firstCopy' + first,
+      owner + 'ordinaryProducer -> ' + owner + 'declared',
+      owner + 'ordinaryProducer -> ' + owner + 'declared.fn@24:29',
+      owner + 'local -> ' + owner + 'local.start@28:41',
+      owner + 'local -> ' + owner + 'local.start@28:55.fn@28:61',
+      'File:esm.mjs -> Function:esm.mjs:make',
+      'Function:esm.mjs:call -> Function:esm.mjs:make.fn@0:19',
+    ],
+  );
+});

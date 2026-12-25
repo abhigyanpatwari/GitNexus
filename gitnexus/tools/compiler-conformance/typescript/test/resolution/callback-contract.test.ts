@@ -77,6 +77,48 @@ export function app() {
   });
 }
 
+// TypeScript identifies the lexical body even when a file or a wrapper
+// owns the public graph edge. Check both observations on each pass.
+const callbackOwners: Record<string, Record<string, string>> = {
+  'typescript-hof-callbacks': {
+    'src/promise-ctor.ts@9:14': '8:22',
+    'src/promise-map.ts@8:35': '8:28',
+  },
+  'typescript-hoc-wrapped': {
+    'src/array-method-fp.ts@16:6': '15:43',
+    'src/array-method-fp.ts@19:57': '19:44',
+    'src/array-method-fp.ts@22:2': '21:43',
+    'src/negative-bare-call.ts@28:4': '27:22',
+    'src/nested.tsx@57:4': '56:40',
+    'src/block-callables.ts@32:17': '32:9',
+    'src/block-callables.ts@32:26': '32:9',
+    'src/block-callables.ts@37:29': '37:23',
+    'src/block-callables.ts@37:43': '37:37',
+    'src/block-callables.ts@41:29': '41:23',
+    'src/block-callables.ts@41:52': '41:38',
+    'src/block-callables.ts@44:31': '44:25',
+    'src/block-callables.ts@44:45': '44:39',
+  },
+};
+
+function callbackLexicalSites(
+  { parsedFiles, indexes }: Parameters<NonNullable<PipelineOptions['onScopeResolved']>>[0],
+  owners: Map<string, string[]>,
+) {
+  for (const file of parsedFiles) {
+    for (const site of file.referenceSites) {
+      if (site.kind !== 'call' || site.callForm !== 'free') continue;
+      let scope = indexes.scopeTree.getScope(site.inScope);
+      while (scope?.parent && scope.kind !== 'Function')
+        scope = indexes.scopeTree.getScope(scope.parent);
+      if (scope?.kind !== 'Function') continue;
+      const key = file.filePath + '@' + site.atRange.startLine + ':' + site.atRange.startCol;
+      const { startLine, startCol } = scope.range;
+      owners.set(key, [...(owners.get(key) ?? []), startLine + ':' + startCol]);
+    }
+  }
+}
+
 function captureFunctionNames(names: Map<string, string[]>): PipelineOptions['onScopeResolved'] {
   return ({ parsedFiles }) => {
     for (const file of parsedFiles) {
@@ -108,10 +150,15 @@ async function expectCallbackSites(
       const parseCache = await loadParseCache(storage, identity, storage);
       const free: PublishedFreeCallSite[] = [];
       const names = new Map<string, string[]>();
+      const owners = new Map<string, string[]>();
+      const captureNames = named && captureFunctionNames(names);
       const result = await runPipelineFromRepo(root, () => {}, {
         workerPoolSize: 1,
         parseCache,
-        onScopeResolved: named && captureFunctionNames(names),
+        onScopeResolved(data) {
+          captureNames?.(data);
+          if (callbackOwners[project]) callbackLexicalSites(data, owners);
+        },
         onFreeCallSite(site) {
           free.push(site);
         },
@@ -119,6 +166,8 @@ async function expectCallbackSites(
       assert.equal(result.usedWorkerPool, !replay);
       assert.deepEqual(result.scopeExtractionFailures, []);
       if (replay) assert.equal(result.parseCacheHitFileCount, result.totalFileCount);
+      for (const [site, owner] of Object.entries(callbackOwners[project] ?? {}))
+        assert.deepEqual(owners.get(site), [owner], site);
       const { graph } = result;
       if (named) {
         const anchors = graph.nodes

@@ -1,4 +1,9 @@
-import { FUNCTION_NODE_TYPES, type SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  FUNCTION_NODE_TYPES,
+  sourceRangeKey,
+  syntheticCapture,
+  type SyntaxNode,
+} from '../../utils/ast-helpers.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 
 const referenceWrappers = new Set([
@@ -28,6 +33,30 @@ const nonStringEvalArguments = new Set([
 function outerReference(node: SyntaxNode): SyntaxNode {
   while (node.parent && referenceWrappers.has(node.parent.type)) node = node.parent;
   return node;
+}
+
+/** The immutable result's declaration spelling or the invocation of the result itself. */
+export function factoryResultUse(inner: SyntaxNode) {
+  const result = outerReference(inner);
+  const outer = result.parent;
+  if (outer?.type === 'variable_declarator') {
+    const local = outer.childForFieldName('name');
+    if (
+      local?.type === 'identifier' &&
+      outer.childForFieldName('value')?.id === result.id &&
+      outer.parent?.childForFieldName('kind')?.type === 'const'
+    ) {
+      return sourceRangeKey(syntheticCapture('@type-binding.name', local, '').range);
+    }
+    return;
+  }
+  if (
+    outer?.type !== 'call_expression' ||
+    outer.childForFieldName('function')?.id !== result.id ||
+    outer.childForFieldName('arguments')?.type !== 'arguments'
+  )
+    return;
+  return syntheticCapture('@reference.call.free', outer, '').range;
 }
 
 /** Calling a factory creates its closure. A discarded result cannot execute the writer. */
@@ -61,14 +90,14 @@ function returnedCallableUses(
 }
 
 /** ECMA-262 13.3.6.1 requires an ordinary call to the identifier reference eval. */
-function mayCallDirectEval(ref: SyntaxNode): boolean {
+export function mayCallDirectEval(ref: SyntaxNode): boolean {
   if (ref.type !== 'identifier') return false;
   const callee = outerReference(ref);
   const call = callee.parent;
   if (
     call?.type !== 'call_expression' ||
     call.childForFieldName('function')?.id !== callee.id ||
-    call.children.some((child) => child.type === '?.')
+    call.children.some((child) => child.type === '?.' || child.type === 'optional_chain')
   )
     return false;
   const args = call.childForFieldName('arguments');

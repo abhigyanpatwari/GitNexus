@@ -188,6 +188,9 @@ class DeclarationNames {
   }
 
   private recordDeclaration(node: SyntaxNode | null, names: string[]) {
+    // Both script and declare-global bodies can wrap a namespace in a statement.
+    if (node?.type === 'expression_statement' && node.firstNamedChild?.type === 'internal_module')
+      node = node.firstNamedChild;
     if (!node) return;
     if (
       node.type === 'ambient_declaration' ||
@@ -232,14 +235,8 @@ class DeclarationNames {
     hasScriptVars: boolean,
   ) {
     if (!statement) return;
-    if (script) {
-      const declaration =
-        statement.type === 'expression_statement' &&
-        statement.firstNamedChild?.type === 'internal_module'
-          ? statement.firstNamedChild
-          : statement;
-      this.recordDeclaration(declaration, declarationFile ? this.globalNames : this.scriptNames);
-    }
+    if (script)
+      this.recordDeclaration(statement, declarationFile ? this.globalNames : this.scriptNames);
     if (hasScriptVars && statement.type !== 'variable_declaration')
       this.recordNestedVars(statement, this.scriptNames);
     if (
@@ -357,7 +354,7 @@ export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInv
 }
 
 export function recordReturnedCallables(filePath: string, facts: ReturnedCallables): void {
-  if (!facts.factories && !facts.calls) return;
+  if (!facts.factories && !facts.calls && !facts.dynamicScopes) return;
   const scope = pendingDeclarations(filePath);
   if (scope) scope.returnedCallables = facts;
 }

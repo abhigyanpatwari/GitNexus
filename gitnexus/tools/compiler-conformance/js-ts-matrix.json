@@ -148,14 +148,30 @@
           ]
         },
         {
+          "test": "typescript/test/resolution/generic-call-precedence.test.ts",
+          "cases": [
+            "preserves the callee, type arguments and spans in binary expressions in calls.ts",
+            "preserves the callee, type arguments and spans in binary expressions in calls.tsx",
+            "keeps JavaScript comparisons as comparisons"
+          ]
+        },
+        {
           "test": "typescript/test/resolution/returned-callables.test.ts",
           "cases": [
             "generic factory calls and their returned closures have distinct exact spans",
             "directly invoked factory results survive replay in js",
+            "requires an exact namespace factory before invoking its returned function in js",
             "keeps returned names private to each arrow factory in js",
+            "resolves saved factory results by declaration and call site in js",
+            "only follows an unchanged named factory in js",
+            "invalidates copied results at nested assignment targets in js",
             "generators and closures keep the exact caller after replay in js",
             "directly invoked factory results survive replay in ts",
+            "requires an exact namespace factory before invoking its returned function in ts",
             "keeps returned names private to each arrow factory in ts",
+            "resolves saved factory results by declaration and call site in ts",
+            "only follows an unchanged named factory in ts",
+            "invalidates copied results at nested assignment targets in ts",
             "generators and closures keep the exact caller after replay in ts"
           ]
         },
@@ -250,7 +266,13 @@
         "typescript/test/resolution/qualified-constructors.test.ts",
         "typescript/test/resolution/imported-namespace-overloads.test.ts",
         "typescript/test/resolution/qualified-class-lookups.test.ts",
-        "typescript/test/resolution/type-star-exports.test.ts",
+        {
+          "test": "typescript/test/resolution/type-star-exports.test.ts",
+          "cases": [
+            "recovers a contextual export with one value or overload set",
+            "forwards values named type alongside an erased class named as on replay"
+          ]
+        },
         "typescript/test/resolution/deferred-import.test.ts",
         "typescript/test/resolution/barrel-workspace-hop.test.ts",
         "typescript/test/resolution/barrel-review-3182-repros.test.ts"
@@ -264,6 +286,9 @@
         {
           "test": "javascript/test/resolution/incremental-resolution-config.test.ts",
           "cases": [
+            "a global type alias constrains an unchanged JavaScript caller matches a cold rebuild",
+            "explicit files restore a declaration beside an unchanged implementation matches a cold rebuild",
+            "an implementation stops shadowing a declaration retained by another project matches a cold rebuild",
             "an ignored package switches from CommonJS to ESM at unchanged HEAD matches a cold rebuild"
           ]
         },
@@ -291,7 +316,10 @@
         },
         "typescript/test/resolution/super-receiver-side.test.ts",
         "typescript/test/resolution/explicit-this.test.ts",
-        "javascript/test/resolution/this-boundary.test.ts",
+        {
+          "test": "javascript/test/resolution/this-boundary.test.ts",
+          "cases": ["an invalid first receiver blocks later tags and the enclosing class"]
+        },
         "typescript/test/resolution/this-boundary.test.ts",
         "typescript/test/resolution/class-expression-owners.test.ts",
         "typescript/test/resolution/class-value-members.test.ts",
@@ -366,7 +394,13 @@
           "test": "typescript/test/resolution/file-iteration.test.ts",
           "cases": ["keeps iterator keys distinct from values and rejects unsupported sources"]
         },
-        "typescript/test/resolution/tuple-bindings.test.ts",
+        {
+          "test": "typescript/test/resolution/tuple-bindings.test.ts",
+          "cases": [
+            "uses the applied arguments of tuple spreads and declines uncertain slots on replay",
+            "projects only the required public field of a proven generic receiver"
+          ]
+        },
         "typescript/test/resolution/tuple-binding-cost.test.ts",
         "typescript/test/resolution/ts-js-param-destructuring.test.ts",
         "javascript/test/resolution/javascript-param-destructuring.test.ts"
@@ -413,13 +447,21 @@
     {
       "feature": "Tagged templates",
       "reference": "tag",
-      "contract": "Resolve the tag and the expressions within substitutions, retaining the original spelling of escapes.",
+      "contract": "Resolve the tag and calls in substitutions, preserving raw escapes and source positions. Use explicit type arguments to select the TypeScript signature and the receiver of a chained call.",
       "tests": [
         "javascript/test/resolution/tagged-template.test.ts",
         "typescript/test/resolution/tagged-template.test.ts",
         {
           "test": "javascript/test/resolution/contextual-keywords.test.ts",
           "cases": ["preserves the tag, raw escape and substitution ranges in script.js"]
+        },
+        {
+          "test": "typescript/test/resolution/generic-call-precedence.test.ts",
+          "cases": [
+            "keeps specialized tags distinct from comparisons in calls.ts",
+            "keeps specialized tags distinct from comparisons in calls.tsx",
+            "selects the declared template overload and receiver after replay"
+          ]
         }
       ]
     },
@@ -594,6 +636,13 @@
           "test": "javascript/test/resolution/local-callable-aliases.test.ts",
           "cases": [
             "retains arguments and lexical shadowing when a computed value becomes a receiver in aliases.js"
+          ]
+        },
+        {
+          "test": "typescript/test/resolution/returned-callables.test.ts",
+          "cases": [
+            "stand-alone calls require lexical visibility through a dynamic environment",
+            "saved closures respect dynamic name lookup in sloppy scripts"
           ]
         }
       ]
@@ -1472,7 +1521,7 @@
     "compiler-conformance/typescript-returned-callables": {
       "reference": "call",
       "checks": ["CALLS", "IMPORTS", "TYPE_PARAMETER_USES"],
-      "contract": "An immediately invoked returned function has its own call span and declaration. Preserve both it and the inner factory, including through an import."
+      "contract": "Match the imported arrow or function declaration and its returned closure separately. Keep both call spans in a binary expression, including a closure held by a constant."
     },
     "compiler-conformance/typescript-explicit-this": {
       "reference": "call",
@@ -1482,7 +1531,7 @@
     "compiler-conformance/javascript-explicit-this": {
       "reference": "jsdoc",
       "checks": ["CALLS"],
-      "contract": "Use a JSDoc receiver on a function, an object method and its lexical arrow. A nested ordinary function has its own receiver."
+      "contract": "Use a JSDoc receiver on functions, generators and static or instance methods. Resolve compact and bare receiver types. Similar tag names, links and email addresses leave the method receiver intact."
     },
     "compiler-conformance/typescript-callback-signatures": {
       "reference": "call",

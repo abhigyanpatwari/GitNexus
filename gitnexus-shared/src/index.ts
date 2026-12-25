@@ -215,7 +215,7 @@ export {
   ScopeTreeInvariantError,
 } from './scope-resolution/scope-tree.js';
 export type { ScopeTree } from './scope-resolution/scope-tree.js';
-export { buildPositionIndex } from './scope-resolution/position-index.js';
+export { buildPositionIndex, buildRangeLookup } from './scope-resolution/position-index.js';
 export type { PositionIndex } from './scope-resolution/position-index.js';
 
 // Resilient fetch primitives — bounded retries + per-process circuit breaker.

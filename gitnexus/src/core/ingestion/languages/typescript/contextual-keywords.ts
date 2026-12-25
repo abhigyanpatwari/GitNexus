@@ -4,28 +4,14 @@ import { FUNCTION_NODE_TYPES } from '../../utils/ast-helpers.js';
 import { jsCachedTreeMatchesGrammar } from '../javascript/grammar.js';
 import { isField } from './class-field-asi.js';
 import { boundNames } from './local-loaders.js';
+import { strictBody } from './script-scope.js';
 import type { Change } from './syntax-recovery.js';
 
 const escapedYield = String.raw`\u0079ield`;
 const escapedAwait = String.raw`\u0061wait`;
 const escapedOf = String.raw`\u006ff`;
 
-export function strictBody(body: Parser.SyntaxNode | null): boolean {
-  if (!body) return false;
-  for (let statement = body.firstNamedChild; statement; statement = statement.nextNamedSibling) {
-    if (
-      statement.type === 'comment' ||
-      statement.type === 'html_comment' ||
-      statement.type === 'hash_bang_line'
-    )
-      continue;
-    if (statement.type !== 'expression_statement') break;
-    const directive = statement.firstNamedChild;
-    if (directive?.type !== 'string') break;
-    if (directive.text === '"use strict"' || directive.text === "'use strict'") return true;
-  }
-  return false;
-}
+export { strictBody };
 
 type ScriptContext = {
   directives: boolean;

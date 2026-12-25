@@ -102,9 +102,48 @@ function recordModuleName(table: Map<string, boolean> | undefined, raw?: string)
   if (name != null) table.set(name, !table.has(name));
 }
 
+type LocalBinding = 'type' | 'value' | 'interface' | 'class' | 'both';
+type LocalNames = Map<string, LocalBinding | false>;
+
+const declarationBindings = new Map<string, LocalBinding>([
+  ['type_alias_declaration', 'type'],
+  ['interface_declaration', 'interface'],
+  ['class_declaration', 'class'],
+  ['abstract_class_declaration', 'class'],
+  ['lexical_declaration', 'value'],
+  ['variable_declaration', 'value'],
+  ['for_in_statement', 'value'],
+  ['function_declaration', 'value'],
+  ['generator_function_declaration', 'value'],
+  ['function_signature', 'value'],
+]);
+
+// A class and an interface plus one value both permit further interfaces.
+// Imports and unclassified declarations reserve both spaces conservatively.
+function mergedBinding(
+  prior: LocalBinding | false | undefined,
+  next: LocalBinding,
+): LocalBinding | false {
+  if (prior === undefined) return next;
+  if (prior === 'interface' || next === 'interface') {
+    const other = prior === 'interface' ? next : prior;
+    if (other === 'interface') return 'interface';
+    if (other === 'class' || other === 'value') return 'class';
+  }
+  if ((prior === 'type' && next === 'value') || (prior === 'value' && next === 'type'))
+    return 'both';
+  return false;
+}
+
+function recordLocalName(table: LocalNames | undefined, raw?: string, kind: LocalBinding = 'both') {
+  if (!table || !raw) return;
+  const name = canonicalModuleExportName(raw);
+  if (name !== null) table.set(name, mergedBinding(table.get(name), kind));
+}
+
 function collectPublishedNames(
   statement: Parser.SyntaxNode,
-  locals: Map<string, boolean> | undefined,
+  locals: LocalNames | undefined,
   published: Map<string, boolean>,
 ) {
   const isDefault = statement.children.some((child) => child.type === 'default');
@@ -153,7 +192,7 @@ function unwrapAmbientDeclaration(statement: Parser.SyntaxNode) {
 
 function collectLocalNames(
   statement: Parser.SyntaxNode,
-  locals: Map<string, boolean> | undefined,
+  locals: LocalNames | undefined,
   published?: Map<string, boolean>,
 ) {
   const declaration = unwrapAmbientDeclaration(statement);
@@ -168,13 +207,13 @@ function collectLocalNames(
   const declarations = direct
     ? [declaration]
     : declaration.descendantsOfType(['variable_declaration', 'for_in_statement']);
-  // An interface or type alias can share its spelling with a re-exported value.
-  const value = kind !== 'interface_declaration' && kind !== 'type_alias_declaration';
   for (const node of declarations) {
     if (!direct && node.closest(varBoundaries)) continue;
+    const binding = declarationBindings.get(node.type) ?? 'both';
     for (const name of declaredNames(node)) {
-      recordModuleName(locals, name.text);
-      if (published && value) recordModuleName(published, name.text);
+      recordLocalName(locals, name.text, binding);
+      if (published && binding !== 'interface' && binding !== 'type')
+        recordModuleName(published, name.text);
     }
   }
 }
@@ -207,13 +246,13 @@ function sharesOverloadBinding(statement: Parser.SyntaxNode, ambient: Set<string
 }
 
 function indexModuleNames(root: Parser.SyntaxNode) {
-  const locals = new Map<string, boolean>();
+  const locals: LocalNames = new Map();
   const published = new Map<string, boolean>();
   const ambient = new Set<string>();
   for (const statement of root.namedChildren) {
     if (statement.type === 'import_statement') {
       for (const match of splitImportStatement(statement))
-        recordModuleName(locals, (match['@import.alias'] ?? match['@import.name'])?.text);
+        recordLocalName(locals, (match['@import.alias'] ?? match['@import.name'])?.text);
       continue;
     }
     // Each explicit export still occupies its public name, even on a signature.
@@ -259,7 +298,7 @@ export function validModuleExportNameChanges(
         original?.id === name.id &&
         local?.type === 'identifier' &&
         isModuleBinding(local.text) &&
-        locals.get(canonicalTypeScriptName(local.text)) === true
+        !!locals.get(canonicalTypeScriptName(local.text))
       );
     }
     if (spec?.type !== 'export_specifier') return false;
@@ -269,6 +308,6 @@ export function validModuleExportNameChanges(
     if (spec.parent?.parent?.childForFieldName('source')) return true;
     if (original?.type !== 'identifier') return false;
     const local = canonicalModuleExportName(original.text);
-    return local !== null && locals.get(local) === true;
+    return local !== null && !!locals.get(local);
   });
 }

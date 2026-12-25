@@ -69,6 +69,39 @@ it('walks deeply nested patterns and constructor literals without recursive stac
   );
 });
 
+it('uses the applied arguments of tuple spreads and declines uncertain slots on replay', async () => {
+  await assertCachedCalls(
+    {
+      'decl.ts': `class Hidden { save() {} }
+export type Pair<T> = [T, T];
+export type Maybe<T> = [T, T?];
+export type Mixed<T> = [T, Hidden, T];`,
+      'app.ts': `import type { Pair, Maybe, Mixed } from './decl.js';
+class Blue { save() {} }
+class Red { save() {} }
+class Hidden { save() {} }
+class T { save() {} }
+type Loop<T> = [...Loop<T>];
+function local(pair: Pair<Blue>) { const [, ...rest] = pair; rest[0].save(); }
+function spread([, item]: [Red, ...Pair<Blue>]) { item.save(); }
+function guarded([, ...tail]: Maybe<Red>) { tail[0]?.save(); }
+function unsafe([, ...tail]: Maybe<Red>) { tail[0].save(); }
+function outside([, ...tail]: Pair<Blue>) { tail[1].save(); }
+function shadow<Blue>([, ...tail]: Pair<Blue>) { tail[0].save(); }
+function union([, ...tail]: Pair<Blue | Red>) { tail[0].save(); }
+function recursive([item]: [...Loop<Blue>]) { item.save(); }
+function hidden([...rest]: Mixed<Blue>) { rest[1].save(); }
+function visible([...rest]: Mixed<Blue>) { rest[2].save(); }`,
+    },
+    [
+      'Function:app.ts:local -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:spread -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:guarded -> Method:app.ts:Red.save#0',
+      'Function:app.ts:visible -> Method:app.ts:Blue.save#0',
+    ],
+  );
+});
+
 it('keeps a defaulted Map key in the first slot and its value in the second', async () => {
   await assertCachedCalls(
     {
@@ -203,6 +236,58 @@ function cell<Hidden>(xs: Cells<Hidden>) { const [entry] = xs; entry[0].save(); 
       'Function:app.ts:exact -> Method:app.ts:Hidden.save#0',
       'Function:app.ts:direct -> Method:app.ts:Hidden.save#0',
       'Function:app.ts:sibling -> Method:owners.ts:Hidden.save#0',
+    ],
+  );
+});
+
+it('projects only the required public field of a proven generic receiver', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Product { save() {} }
+class Other { save() {} }
+class T { save() {} }
+class Box<T> { value!: T; }
+class Optional<T> { value?: T; }
+class Readable<T> { readonly value!: T; }
+class Secret<T> { private readonly value!: T; }
+class Protected<T> { protected value!: T; }
+class Mixed<T> { value!: T | Other; }
+class Static<T> { static value: Other; }
+type Boxes<T> = Array<Box<T>>;
+function exact(box: Box<Product>) { box.value.save(); }
+function readonlyField(box: Readable<Product>) { box.value.save(); }
+function shadow<Product>(box: Box<Product>) { box.value.save(); }
+function shadowSlot<Product>(boxes: Boxes<Product>) { const [box] = boxes; box.value.save(); }
+function optional(box: Optional<Product>) { box.value.save(); }
+function optionalSlot(xs: [Box<Product>?]) { const [box] = xs; box.value.save(); }
+function secret(box: Secret<Product>) { box.value.save(); }
+function protectedField(box: Protected<Product>) { box.value.save(); }
+function fixedUnion(box: Mixed<Product>) { box.value.save(); }
+function union(box: Box<Product | Other>) { box.value.save(); }
+function wrongSide(box: Static<Product>) { box.value.save(); }
+function rebound(box: Box<Product>, next: any) {
+  let value = box.value;
+  value = next;
+  value.save();
+}
+function replaced(boxes: Boxes<Product>, next: any) {
+  let [box] = boxes;
+  box = next;
+  box.value.save();
+}`,
+      'owner.ts': `class Product { save() {} }
+class Packet<T> { value!: T; }
+export type Packets = Array<Packet<Product>>;`,
+      'consumer.ts': `import type { Packets } from './owner.js';
+export function privateOwner(packets: Packets) {
+  const [, packet] = packets;
+  packet.value.save();
+}`,
+    },
+    [
+      'Function:app.ts:exact -> Method:app.ts:Product.save#0',
+      'Function:app.ts:readonlyField -> Method:app.ts:Product.save#0',
+      'Function:consumer.ts:privateOwner -> Method:owner.ts:Product.save#0',
     ],
   );
 });

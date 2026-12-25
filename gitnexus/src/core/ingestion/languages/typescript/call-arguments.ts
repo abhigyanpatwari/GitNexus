@@ -107,14 +107,18 @@ type AssignmentUse = {
   chainedReceiver?: { outer: ReferenceSite; inner: ReferenceSite };
 };
 const usesByAssignment = new WeakMap<CallResultAssignmentSite, AssignmentUse>();
-const freeOverloadNames = new WeakMap<ScopeResolutionIndexes['scopeTree'], ReadonlySet<string>>();
+const freeOverloadNames = new WeakMap<
+  ScopeResolutionIndexes['scopeTree'],
+  { names: ReadonlySet<string>; hasSignatures: boolean }
+>();
 const methodOverloads = new WeakMap<
   ScopeResolutionIndexes['scopeTree'],
   Pick<OverloadFamilies, 'methodOwners' | 'constructed' | 'contracts'>
 >();
 
 export function mayCallTsFunctionOverload(name: string, indexes: ScopeResolutionIndexes): boolean {
-  return freeOverloadNames.get(indexes.scopeTree)?.has(name) ?? true;
+  const functions = freeOverloadNames.get(indexes.scopeTree);
+  return !functions || (functions.hasSignatures && functions.names.has(name));
 }
 export const primitiveTypes: ReadonlySet<string> = new Set([
   'string',
@@ -191,7 +195,7 @@ function collectLocalOverloads(
   file: ParsedFile,
   families: OverloadFamilies,
   imported: ReturnType<typeof importedConstructionResults>,
-): void {
+): boolean {
   const firstOwner = new Map<string, SymbolDefinition>();
   let hasFreeSignatures = false;
   for (const def of file.localDefs) {
@@ -207,11 +211,12 @@ function collectLocalOverloads(
     }
     collectMethodOwner(def, firstOwner, families);
   }
-  if (!hasFreeSignatures) return;
+  if (!hasFreeSignatures) return false;
   for (const scope of file.scopes) collectOverloadedFunctionIds(scope, families.functionIds);
   // Extraction can bind only declarations from this file. Cross-file names
   // arrive through the finalized binding maps below.
   for (const scope of file.scopes) collectFunctionNames(scope.bindings, families);
+  return true;
 }
 
 function indexOverloadFamilies(files: readonly ParsedFile[], indexes: ScopeResolutionIndexes) {
@@ -223,11 +228,13 @@ function indexOverloadFamilies(files: readonly ParsedFile[], indexes: ScopeResol
     functionNames: new Set(),
   };
   const imported = importedConstructionResults(indexes);
-  for (const file of files) collectLocalOverloads(file, families, imported);
-  // A lookup can reach an overload only through a spelling bound to a member
-  // of its declaration family. Include the implementation since a default
-  // import or a re-export can expose just that member under a different name.
-  freeOverloadNames.set(indexes.scopeTree, families.functionNames);
+  let hasSignatures = false;
+  for (const file of files) {
+    if (collectLocalOverloads(file, families, imported)) hasSignatures = true;
+  }
+  // Plain return annotations need the same result bindings as overloads,
+  // but a second callable lookup is useful only if a signature exists.
+  freeOverloadNames.set(indexes.scopeTree, { names: families.functionNames, hasSignatures });
   methodOverloads.set(indexes.scopeTree, {
     methodOwners: families.methodOwners,
     constructed: families.constructed,
@@ -431,7 +438,7 @@ function recordArgumentUse(
 
 function receiverKey(outer: ReferenceSite) {
   const receiver = outer.explicitReceiver?.name;
-  if (!receiver?.endsWith(')')) return;
+  if (!receiver?.endsWith(')') && !receiver?.endsWith('`')) return;
   const { startLine, startCol } = outer.atRange;
   const lines = receiver.split('\n');
   return callRangeKey({
@@ -1328,7 +1335,8 @@ function bindFunctionResult(
     bindConstructedReceiver(site, consumers, indexes);
     return;
   }
-  if (site.callForm !== 'free' || !freeOverloadNames.get(indexes.scopeTree)?.has(site.name)) return;
+  if (site.callForm !== 'free' || !freeOverloadNames.get(indexes.scopeTree)?.names.has(site.name))
+    return;
   const uses = consumers.get(callRangeKey(site.atRange));
   if (uses) bindResultUses(uses, site, true);
 }
@@ -1354,7 +1362,7 @@ export function indexClassReceivers(
   // second pass there, and skip overload lookup in JavaScript-only projects.
   if (!freeOverloadNames.has(indexes.scopeTree)) {
     if (files.some(isTypedSource)) indexTsCallArguments(files, indexes);
-    else freeOverloadNames.set(indexes.scopeTree, new Set());
+    else freeOverloadNames.set(indexes.scopeTree, { names: new Set(), hasSignatures: false });
   }
   const split = splitResultOwners(files, indexes);
   const writes = literalClassWrites(files, indexes);
