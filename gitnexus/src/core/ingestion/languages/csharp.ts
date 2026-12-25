@@ -9,6 +9,7 @@
 import { CSHARP_INVOCABLE_FIELD_QUERIES, skipEventHandlerDefinition } from './csharp/query.js';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { collectExtensionFacts } from './csharp/extension-facts.js';
+import { preprocessCsharpConditionalDirectives } from './csharp/conditional-directive-preprocess.js';
 import { csharpTupleOverride } from './csharp/tuple-overrides.js';
 import { withCsharpConstructorIds } from './csharp/constructor-signatures.js';
 import { csharpRenameProvider } from './csharp/rename.js';
@@ -248,6 +249,7 @@ export const csharpProvider = defineLanguage({
   // C# is the second migration after Python. See ./csharp/index.ts for
   // the full per-hook rationale and the canonical capture vocabulary
   // in ./csharp/query.ts (CSHARP_SCOPE_QUERY constant).
+  preprocessSource: preprocessCsharpConditionalDirectives,
   recoverParseTree: recoverNativeTypeParameters,
   emitScopeCaptures: emitCsharpScopeCaptures,
   collectCaptureSideChannel(filePath) {
