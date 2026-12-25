@@ -436,13 +436,13 @@ function isBracketedSubscriptCall(node: SyntaxNode): boolean {
  */
 function isChainableReceiverNode(node: SyntaxNode): boolean {
   // A grouped intermediate receiver can contain another call, field or subscript.
-  const { type } = unwrapTransparentReceiver(node);
+  node = unwrapTransparentReceiver(node);
   return (
-    CALL_EXPRESSION_TYPES.has(type) ||
-    FIELD_ACCESS_NODE_TYPES.has(type) ||
-    AWAIT_EXPRESSION_NODE_TYPES.has(type) ||
-    SUBSCRIPT_NODE_TYPES.has(type) ||
-    CONDITIONAL_ACCESS_NODE_TYPES.has(type)
+    CALL_EXPRESSION_TYPES.has(node.type) ||
+    FIELD_ACCESS_NODE_TYPES.has(node.type) ||
+    AWAIT_EXPRESSION_NODE_TYPES.has(node.type) ||
+    SUBSCRIPT_NODE_TYPES.has(node.type) ||
+    CONDITIONAL_ACCESS_NODE_TYPES.has(node.type)
   );
 }
 
