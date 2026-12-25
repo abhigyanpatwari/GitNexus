@@ -183,3 +183,19 @@ constexpr int ReaderPair::read(int) const { return Origin::id(); }
 constexpr ReaderPair fixedReader{};
 static_assert(fixedReader.read() == 6 && ReaderPair{}.read() == 6);
 static_assert(fixedReader.read(1) == 6 && ReaderPair{}.read(1) == 6);
+
+namespace Library {
+struct Auditor;
+namespace detail {
+class Record {
+    friend struct Library::Auditor;
+    using Key = Root;
+    static constexpr int tag() { return 12; }
+};
+}
+struct Auditor {
+    static constexpr int inspectSecret() { return detail::Record::Key::tag(); }
+    static constexpr int inspectRecord() { return detail::Record::tag(); }
+};
+static_assert(Auditor::inspectSecret() == 7 && Auditor::inspectRecord() == 12);
+}

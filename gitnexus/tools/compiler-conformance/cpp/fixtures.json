@@ -163,8 +163,14 @@
   {
     "project": "cpp-alias-owners",
     "families": ["id", "tag"],
-    "sites": 43,
-    "edges": 43
+    "sites": 45,
+    "edges": 45
+  },
+  {
+    "project": "cpp-detached-access",
+    "families": ["read"],
+    "sites": 3,
+    "edges": 3
   },
   {
     "project": "cpp-alias-header",
@@ -235,8 +241,8 @@
   {
     "project": "cpp-alias-includes",
     "families": ["read", "id"],
-    "sites": 4,
-    "edges": 4
+    "sites": 5,
+    "edges": 5
   },
   {
     "project": "cpp-alias-ambiguous",

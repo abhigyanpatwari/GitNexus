@@ -51,15 +51,22 @@ describe('C++ member-lookup capture side-channel', () => {
 
   it('replays class friendships even when no other facts are present', () => {
     const file = 'friends.cpp';
-    const source = 'namespace N { class Host { friend struct Peer; }; }';
+    const source = `
+      namespace N {
+        struct Auditor;
+        class Host { friend struct Peer; friend struct N::Auditor; };
+      }
+    `;
     const parsed = extractParsedFile(cppProvider, source, file)!;
     const snapshot = JSON.parse(JSON.stringify(collectCppCaptureSideChannel(file)));
     clearCppMemberLookupState();
     applyCppCaptureSideChannel({ ...parsed, captureSideChannel: snapshot });
     expect(collectCppMemberLookupSideChannel(file).classFriends).toEqual([
       { childName: 'Host', childQualifiedName: 'N.Host', target: 'N::Peer' },
+      { childName: 'Host', childQualifiedName: 'N.Host', target: 'N::Auditor', relative: true },
     ]);
     snapshot.memberLookup.classFriends[0].target = 0;
+    snapshot.memberLookup.classFriends[1].relative = 1;
     applyCppCaptureSideChannel({ ...parsed, captureSideChannel: snapshot });
     expect(collectCppMemberLookupSideChannel(file).classFriends).toBeUndefined();
   });

@@ -65,6 +65,8 @@ interface CapturedClassFriend {
   readonly childName: string;
   readonly childQualifiedName: string;
   readonly target: string;
+  /** Resolve the leading qualifier in the granting class's lexical scope. */
+  readonly relative?: true;
 }
 
 export interface CppMemberLookupSideChannel {
@@ -87,6 +89,23 @@ interface CapturedTypeName {
 
 const capturedByFile = new Map<string, CppMemberLookupSideChannel>();
 const classFriendPairs = new Set<string>();
+const pendingClassFriends: { host: SymbolDefinition; spelling: string }[] = [];
+
+export function cppHasQualifiedFriends(): boolean {
+  return pendingClassFriends.length > 0;
+}
+
+/** Hierarchy construction identifies the host. Namespace and include
+ * visibility become available later, when the provider builds type scopes. */
+export function bindCppClassFriends(
+  resolve: (host: SymbolDefinition, spelling: string) => SymbolDefinition | undefined,
+): void {
+  for (const { host, spelling } of pendingClassFriends) {
+    const friend = resolve(host, spelling);
+    if (friend) classFriendPairs.add(`${host.nodeId}\0${friend.nodeId}`);
+  }
+  pendingClassFriends.length = 0;
+}
 
 export function cppClassGrantsFriendship(declaring: string, caller: string) {
   return classFriendPairs.size > 0 && classFriendPairs.has(`${declaring}\0${caller}`);
@@ -292,6 +311,7 @@ export function clearCppMemberLookupState(): void {
   clearCppImplicitObjects();
   capturedByFile.clear();
   classFriendPairs.clear();
+  pendingClassFriends.length = 0;
   directParentsByDefId = new Map();
   virtualEdges = new Set();
   ancestorsByDefId = new Map();
@@ -365,14 +385,17 @@ function isForwardDeclaration(node: SyntaxNode): boolean {
   }
 }
 
-/** A class friend names a type in a namespace, not a new nested class.
- * Keep a written global qualifier and ignore function and template friends. */
-function classFriendTarget(node: SyntaxNode): string | undefined {
+/** An unqualified elaborated friend can introduce a class in the nearest
+ * namespace. A qualified friend instead names an existing declaration. */
+function classFriendTarget(
+  node: SyntaxNode,
+): Pick<CapturedClassFriend, 'target' | 'relative'> | undefined {
   const target = node.namedChild(0);
   if (target?.type !== 'type_identifier' && target?.type !== 'qualified_identifier') return;
   const spelling = target.text.replaceAll(/\s/g, '');
   if (!/^(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$/.test(spelling)) return;
-  if (spelling.startsWith('::')) return spelling.slice(2);
+  if (spelling.startsWith('::')) return { target: spelling.slice(2) };
+  if (spelling.includes('::')) return { target: spelling, relative: true };
   const parts = [spelling];
   for (let parent = node.parent; parent; parent = parent.parent) {
     if (parent.type !== 'namespace_definition') continue;
@@ -380,7 +403,7 @@ function classFriendTarget(node: SyntaxNode): string | undefined {
     if (!name) return;
     parts.unshift(name.text.replaceAll(/\s/g, ''));
   }
-  return parts.join('::');
+  return { target: parts.join('::') };
 }
 
 function captureMemberDeclarations(
@@ -397,7 +420,7 @@ function captureMemberDeclarations(
       if (parsed) usings.push(parsed);
     } else if (child?.type === 'friend_declaration') {
       const target = classFriendTarget(child);
-      if (target) friends.push({ childName, childQualifiedName, target });
+      if (target) friends.push({ childName, childQualifiedName, ...target });
     }
   }
 }
@@ -527,7 +550,8 @@ export function applyCppMemberLookupSideChannel(
       (item) =>
         typeof item?.childName === 'string' &&
         typeof item.childQualifiedName === 'string' &&
-        typeof item.target === 'string',
+        typeof item.target === 'string' &&
+        (item.relative === undefined || item.relative === true),
     );
   const names = data?.typeNames ?? [];
   const validNames =
@@ -1167,6 +1191,7 @@ function attachHierarchyAccess(
   { defById, defsByFileAndName }: ReturnType<typeof indexHierarchyClasses>,
 ): void {
   classFriendPairs.clear();
+  pendingClassFriends.length = 0;
   const nextVirtualEdges = new Set<string>();
   const nextUsings = new Map<string, ResolvedMemberUsing[]>();
 
@@ -1199,17 +1224,21 @@ function attachHierarchyAccess(
 
   function attachClassFriends(file: string, friends: readonly CapturedClassFriend[]) {
     for (const friend of friends) {
-      const id = conversionClassIds.get(friend.target);
-      const target = id && defById.get(id);
-      // Conversion lookup accepts short names. Friendship requires an exact class.
-      if (!target || definitionQualifiedName(target).replaceAll('.', '::') !== friend.target)
-        continue;
       const hosts = matchingChildren(
         file,
         friend.childName,
         friend.childQualifiedName,
         defsByFileAndName,
       );
+      if (friend.relative) {
+        for (const host of hosts) pendingClassFriends.push({ host, spelling: friend.target });
+        continue;
+      }
+      const id = conversionClassIds.get(friend.target);
+      const target = id && defById.get(id);
+      // Conversion lookup accepts short names. Friendship requires an exact class.
+      if (!target || definitionQualifiedName(target).replaceAll('.', '::') !== friend.target)
+        continue;
       for (const host of hosts) classFriendPairs.add(`${host.nodeId}\0${id}`);
     }
   }

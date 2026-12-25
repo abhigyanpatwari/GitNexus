@@ -1,4 +1,5 @@
 struct Local { static int id(); };
+namespace supplied { struct Source { static constexpr int id() { return 14; } }; }
 #include "Types.hpp"
 #include "Middle.hpp"
 
@@ -13,3 +14,7 @@ constexpr auto expectedLocal = &Local::id;
 static_assert(&Provided::id == expectedLocal);
 static_assert(&Selected::id == expectedId);
 static_assert(&Frozen::read == &api::Impl::read);
+
+using FromIncluder = forwarded::Source;
+constexpr int throughNamespaceHeader() { return FromIncluder::id(); }
+static_assert(throughNamespaceHeader() == 14);

@@ -325,6 +325,60 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const headerAliases = useFixture('cpp-alias-include-context', {
+    'Alias.hpp': '#pragma once\nnamespace Alias = Source;\nnamespace Redirect = Alias;\n',
+    'Middle.hpp': '#include "Alias.hpp"\n',
+    'early.cpp': `
+      namespace Source { struct Item { static void run(); }; }
+      struct Item { static void run(); };
+      #include "Middle.hpp"
+      using Early = Alias::Item;
+      using Chained = Redirect::Item;
+      void validHeaderAlias() { Early::run(); }
+      void validHeaderChain() { Chained::run(); }
+      void validHeaderDirect() { Alias::Item::run(); }
+    `,
+    'late.cpp': `
+      #include "Alias.hpp"
+      namespace Source { struct Item { static void run(); }; }
+      using Late = Alias::Item;
+      void lateHeaderAlias() { Late::run(); }
+      void lateHeaderDirect() { Alias::Item::run(); }
+    `,
+  });
+
+  const detachedAccess = useFixture('cpp-detached-member-access', {
+    'main.cpp': `
+      struct Base { protected: void run(); };
+      struct Child : Base { void member(Child&); void invalid(Base&); };
+      void Child::member(Child& obj) { obj.run(); }
+      void Child::invalid(Base& obj) { obj.run(); }
+      void external(Child& obj) { obj.run(); }
+      struct Outer;
+      void tooEarly() { Outer::Nested::run(); }
+      struct Outer {
+        void inside() { Outer::Nested::run(); }
+        struct Nested { static void run(); };
+      };
+    `,
+  });
+
+  const qualifiedFriends = useFixture('cpp-alias-qualified-friends', {
+    'main.cpp': `
+      namespace Outer {
+        struct Inspector;
+        namespace detail {
+          class Secret {
+            friend struct Outer::Inspector;
+            static void run();
+          };
+          struct Inspector { static void impostor() { Secret::run(); } };
+        }
+        struct Inspector { static void permittedFriend() { detail::Secret::run(); } };
+      }
+    `,
+  });
+
   const directive = useFixture('cpp-alias-directive', {
     'main.cpp': `
       namespace api { struct Impl { static void run(); }; }
@@ -587,6 +641,18 @@ describe('C++ type-alias qualified calls', () => {
     ['tooLate', includeCycle, []],
     ['firstContext', conflicting, []],
     ['secondContext', conflicting, []],
+    ['validHeaderAlias', headerAliases, ['Method:early.cpp:Source.Item.run#0']],
+    ['validHeaderChain', headerAliases, ['Method:early.cpp:Source.Item.run#0']],
+    ['validHeaderDirect', headerAliases, ['Method:early.cpp:Source.Item.run#0']],
+    ['lateHeaderAlias', headerAliases, []],
+    ['lateHeaderDirect', headerAliases, []],
+    ['member', detachedAccess, ['Method:main.cpp:Base.run#0']],
+    ['invalid', detachedAccess, []],
+    ['external', detachedAccess, []],
+    ['tooEarly', detachedAccess, []],
+    ['inside', detachedAccess, ['Method:main.cpp:Outer.Nested.run#0']],
+    ['permittedFriend', qualifiedFriends, ['Method:main.cpp:Outer.detail.Secret.run#0']],
+    ['impostor', qualifiedFriends, []],
     ['beforeDirectiveMember', directive, []],
     ['afterDirectiveMember', directive, [api]],
     ['ambiguousCommon', directive, []],

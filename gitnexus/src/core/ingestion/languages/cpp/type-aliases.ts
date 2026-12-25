@@ -34,7 +34,9 @@ import {
 import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import {
+  bindCppClassFriends,
   cppCanNameInheritedAlias,
+  cppHasQualifiedFriends,
   cppClassGrantsFriendship,
   cppInheritedTypeDeclarations,
   cppTypeNameAt,
@@ -283,6 +285,41 @@ function indexNamespaceDirectives(index: AliasIndex) {
   }
 }
 
+// An inherited call in a detached member needs the same class lookup
+// whether or not the translation unit happens to contain a type alias.
+function needsClassLookup(file: ParsedFile): boolean {
+  return (
+    file.referenceSites.some(
+      ({ rawQualifiedName: name, callForm }) =>
+        name && (callForm === 'member' || name.indexOf('::') !== name.lastIndexOf('::')),
+    ) ||
+    file.localDefs.some(
+      (def) => def.type === 'Method' && !def.ownerId && def.qualifiedName?.includes('.'),
+    )
+  );
+}
+
+function classFriendDefinition(host: SymbolDefinition, spelling: string, index: AliasIndex) {
+  const from = classScope(host.nodeId, index.scopes);
+  if (!from) return;
+  const use = { file: from.filePath, point: from.range, index, declaring: host.nodeId };
+  const target = lookupType(spelling, from, use);
+  if (!target) return;
+  if (!('tag' in target)) return isClassLike(target.type) ? target : undefined;
+  // The friend can be defined after the declaration, even in a source
+  // that includes the granting header. Complete only its original tag.
+  const includes = cppIncludeClosure(index.scopes);
+  return (
+    uniqueTagDefinition(
+      target.tag,
+      target.declarations.all,
+      index,
+      (def) =>
+        includes(def.filePath).has(from.filePath) || includes(from.filePath).has(def.filePath),
+    ) ?? undefined
+  );
+}
+
 /** Store identities rather than parsed files, which may be released before dispatch. */
 export function populateCppTypeAliasScopes(
   parsedFiles: readonly ParsedFile[],
@@ -290,13 +327,7 @@ export function populateCppTypeAliasScopes(
 ): void {
   const index = createAliasIndex(scopes);
   for (const file of parsedFiles) indexFileAliases(file, index);
-  if (
-    !index.names.size &&
-    !parsedFiles.some((file) =>
-      file.referenceSites.some((site) => site.rawQualifiedName && site.callForm === 'member'),
-    )
-  )
-    return;
+  if (!index.names.size && !cppHasQualifiedFriends() && !parsedFiles.some(needsClassLookup)) return;
   // Index only the scopes contributing each name, including reopenings.
   for (const file of parsedFiles) {
     for (const scope of file.scopes) {
@@ -313,6 +344,7 @@ export function populateCppTypeAliasScopes(
   }
   indexNamespaceDirectives(index);
   byPass.set(scopes, index);
+  bindCppClassFriends((host, spelling) => classFriendDefinition(host, spelling, index));
 }
 
 function before(at: Position | undefined, point: Position): boolean {
@@ -524,12 +556,23 @@ function lookupAt(
 /** Only a definition of the original tag can complete it. A nearer type,
  * a using-directive or a declaration in a different translation unit cannot. */
 function completeTag({ tag, declarations }: ForwardTag, use: Use): SymbolDefinition | null {
+  return uniqueTagDefinition(tag, candidates(declarations, use), use.index, (def) =>
+    visible(def.filePath, def.declarationRange, use),
+  );
+}
+
+function uniqueTagDefinition(
+  tag: string,
+  declarations: readonly ScopeId[],
+  index: AliasIndex,
+  accept: (def: SymbolDefinition) => boolean,
+): SymbolDefinition | null {
   let target: SymbolDefinition | null = null;
-  for (const id of candidates(declarations, use)) {
-    const scope = use.index.scopes.scopeTree.getScope(id);
-    const bindings = use.index.corrected.get(id) ?? scope?.bindings;
+  for (const id of declarations) {
+    const scope = index.scopes.scopeTree.getScope(id);
+    const bindings = index.corrected.get(id) ?? scope?.bindings;
     for (const { def } of bindings?.get(tag) ?? []) {
-      if (!isClassLike(def.type) || !visible(def.filePath, def.declarationRange, use)) continue;
+      if (!isClassLike(def.type) || !accept(def)) continue;
       if (target && target.nodeId !== def.nodeId) return null;
       target = def;
     }
@@ -682,9 +725,17 @@ function detachedMember(
   parent: Scope | undefined,
   name: string,
   use: Use,
+  search: NamespaceSearch,
 ): Qualifier {
   const owner = detachedClass(scope, parent, use);
-  if (owner) return qualified(owner, name, use, scope);
+  if (!owner) return;
+  const member = qualified(owner, name, use, scope);
+  if (member !== undefined || 'tag' in owner) return member;
+  // In void A::C::f(), lookup continues in A after looking in C,
+  // even when the definition itself is written at global scope.
+  const outer = classScope(owner.nodeId, use.index.scopes)?.parent;
+  const path = outer && use.index.paths.get(outer);
+  if (path && outer !== parent?.id) return enclosingNamespace(path, name, use, search);
 }
 
 function detachedClass(scope: Scope, parent: Scope | undefined, use: Use) {
@@ -727,12 +778,30 @@ function unqualified(name: string, from: Scope, use: Use): Qualifier {
     if (scope.kind === 'Function') {
       // A member body sees the complete class.
       inBody = true;
-      const member = detachedMember(scope, parent, name, use);
+      const member = detachedMember(scope, parent, name, use, search);
       if (member !== undefined) return member;
     }
     scope = parent;
   }
   return undefined;
+}
+
+/** A method body sees later members even through an explicit qualifier.
+ * Merely naming a class from outside its body does not grant that visibility. */
+function inCompleteClassContext(
+  owner: Scope,
+  from: Scope,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  if (from.filePath !== owner.filePath || owner.range.endLine < from.range.startLine) return false;
+  let current: Scope | undefined = from;
+  let body = false;
+  while (current && current.parent !== null) {
+    if (current.kind === 'Function') body = true;
+    if (current.parent === owner.id) return body;
+    current = scopes.scopeTree.getScope(current.parent);
+  }
+  return false;
 }
 
 function qualified(
@@ -747,7 +816,7 @@ function qualified(
   if (!type || use.index.indirections.has(owner.nodeId)) return null;
   const { scopes } = use.index;
   const scope = classScope(type.nodeId, scopes);
-  return scope && classMember(scope, name, use, false, from);
+  return scope && classMember(scope, name, use, inCompleteClassContext(scope, from, scopes), from);
 }
 
 /** Check each written name in its lexical context. A public alias can
@@ -771,12 +840,12 @@ function accessibleQualifier(
 
 /** Bind the first component before looking inside it. A nearer qualifier
  * hides the global one even when it has no matching member. */
-function lookupType(
+function lookupQualifier(
   spelling: string,
   from: Scope,
   use: Use,
   receiver?: SymbolDefinition,
-): Lookup | ForwardTag {
+): Qualifier {
   const absolute = spelling.startsWith('::');
   const parts = (absolute ? spelling.slice(2) : spelling).split(/::|\./);
   let def = absolute
@@ -786,6 +855,16 @@ function lookupType(
   for (let i = 1; def && i < parts.length; i++) {
     def = qualified(def, parts[i], use, from);
   }
+  return def;
+}
+
+function lookupType(
+  spelling: string,
+  from: Scope,
+  use: Use,
+  receiver?: SymbolDefinition,
+): Lookup | ForwardTag {
+  const def = lookupQualifier(spelling, from, use, receiver);
   return typeof def === 'string' ? undefined : def;
 }
 
@@ -1131,7 +1210,7 @@ export function resolveCppAliasReceivers(
 ): ReadonlyMap<string, readonly ReferenceSite[]> {
   const replacements = new Map<string, readonly ReferenceSite[]>();
   const index = byPass.get(scopes);
-  if (!index?.names.size) return replacements;
+  if (!index) return replacements;
   for (const file of files) {
     const sites = resolveFileReceivers(file, index);
     if (sites) replacements.set(file.filePath, sites);
@@ -1179,6 +1258,23 @@ export function cppQualifiedMemberOwner(
   return { target, nameOwner };
 }
 
+/** Keep all components of N::C::f. Short-name fallback must not bind a
+ * different C when the qualifier is a namespace alias or a relative name. */
+function cppQualifiedClassOwner(spelling: string, site: ReferenceSite, index: AliasIndex): Lookup {
+  if (!spelling.includes('::') || !TYPE_NAME.test(spelling)) return;
+  const from = index.scopes.scopeTree.getScope(site.inScope);
+  if (!from) return;
+  const def = lookupQualifier(spelling, from, {
+    file: from.filePath,
+    point: site.atRange ?? from.range,
+    index,
+  });
+  // Namespace functions still use ordinary namespace-member resolution.
+  if (typeof def === 'string') return;
+  if (def && !('tag' in def) && isClassLike(def.type)) return def;
+  return null;
+}
+
 /** Only scope-qualified calls can use the receiver spelling as a type.
  * Object and pointer expressions get their type from the binding instead. */
 function cppQualifiedAliasOwner(
@@ -1187,16 +1283,18 @@ function cppQualifiedAliasOwner(
   index: AliasIndex,
 ): Lookup {
   if (site.kind !== 'call' || site.callForm !== 'free') return;
-  if (!index.names.has(aliasLeafName(receiverName))) return;
+  const alias = index.names.size > 0 && index.names.has(aliasLeafName(receiverName));
+  if (!alias && !site.rawQualifiedName) return;
   const raw = site.rawQualifiedName && normalizeSeparators(site.rawQualifiedName);
   const spelling = raw?.endsWith('::' + site.name)
     ? raw.slice(0, raw.lastIndexOf('::'))
     : receiverName;
-  const resolved = resolveAlias(spelling, site.inScope, site.atRange, index);
+  const resolved = alias ? resolveAlias(spelling, site.inScope, site.atRange, index) : undefined;
+  if (resolved === undefined) return cppQualifiedClassOwner(spelling, site, index);
   // Only class names can qualify a call. A pointer or reference alias
   // can still name the type of a member-access expression.
-  if (resolved === null || resolved?.indirection) return null;
-  return resolved?.target;
+  if (resolved === null || resolved.indirection) return null;
+  return resolved.target;
 }
 
 /** Look up a fixed result at the operator declaration, or a substituted
