@@ -348,7 +348,9 @@ describe('direct CLI tool commands', () => {
     );
     const preview = JSON.parse(writeSyncMock.mock.calls[0][1]);
     expect(preview.symbol).toEqual(symbol);
-    expect(preview.incoming.calls.items).toHaveLength(3);
+    expect(preview.incoming.calls.items).toEqual(refs.slice(0, 3));
+    expect(preview.outgoing.accesses.items[0].uid).toBe('a');
+    expect(preview.typed_properties.items[0].uid).toBe('a');
     expect(preview.incoming.calls.omitted).toBe(1);
     expect(preview.incoming.uses.omitted).toBe(0);
     expect(preview.outgoing.accesses.omitted).toBe(1);
@@ -356,6 +358,7 @@ describe('direct CLI tool commands', () => {
     expect(preview.processes.items[0]).toEqual(payload.processes[0]);
     expect(preview.staleness).toEqual(payload.staleness);
     await contextCommand('Frame.flush', { compact: true, uid: 'method', limit: '1' });
+    expect(JSON.parse(writeSyncMock.mock.calls[1][1]).hint).toContain('--compact and --limit');
     expect(callToolMock.mock.calls[1][1]).not.toHaveProperty('allow_qualified_method');
     expect(JSON.parse(writeSyncMock.mock.calls[1][1]).processes.omitted).toBe(3);
     await contextCommand('Frame.flush', { file: 'frame.ts' });

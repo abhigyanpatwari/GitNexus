@@ -13,9 +13,11 @@ import {
   resolveRegistryEntry,
 } from '../storage/repo-manager.js';
 import {
+  isUnusableIndexInspection,
   requireRegisteredStoragePath,
   requireStoragePath,
   STATUS_STORAGE_REQUIREMENTS,
+  StorageRequirementError,
 } from '../storage/storage-resolver.js';
 import { statusCommand, type StatusOptions } from './status.js';
 import { t } from './i18n/index.js';
@@ -29,7 +31,7 @@ async function compactStatus(repo?: string) {
     ? await requireRegisteredStoragePath(entry, STATUS_STORAGE_REQUIREMENTS)
     : await requireStoragePath(root, STATUS_STORAGE_REQUIREMENTS);
   let meta = await loadMeta(directory);
-  if (!meta) return { error: 'not-indexed', hint: t('status.compact.select') };
+  if (!meta) return { error: 'not-indexed', hint: t('common.runAnalyze') };
 
   // As in status, explicit registry targets use the registered index. Only a
   // checkout can prefer a pinned index for the currently checked-out branch.
@@ -73,6 +75,10 @@ export async function statusCliCommand(options: StatusOptions & { compact?: bool
     console.log(JSON.stringify(result));
   } catch (error) {
     process.exitCode = 1;
+    if (error instanceof StorageRequirementError && isUnusableIndexInspection(error.inspection)) {
+      console.log(JSON.stringify({ error: 'not-indexed', hint: t('common.runAnalyze') }));
+      return;
+    }
     console.log(
       JSON.stringify({
         error: error instanceof Error ? error.message : String(error),

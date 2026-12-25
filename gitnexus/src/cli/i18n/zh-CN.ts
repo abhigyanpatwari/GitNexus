@@ -374,7 +374,7 @@ export const zhCN = {
   'help.option.context.file': '用于消除常见名称歧义的文件路径',
   'help.option.context.limit': '最多返回的调用者/被调用者/流程数',
   'help.option.context.compact': '预览上下文及省略数量（默认每组 3 项）。--content 优先。',
-  'tool.context.full': '省略 --compact 以查看完整上下文。',
+  'tool.context.full': '省略 --compact 和 --limit 以查看完整上下文。',
   'help.option.query.flag': '搜索词（位置参数的别名）',
   'help.option.impact.kind': '用于消除常见名称歧义的类型过滤（如 Function、Class、Method）',
   'help.option.impact.direction': 'upstream（依赖它的项）或 downstream（它依赖的项）',

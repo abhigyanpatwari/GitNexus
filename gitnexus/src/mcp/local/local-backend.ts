@@ -1478,7 +1478,7 @@ async function uniqueOwnedMethod(repo: RepoHandle, qualified: string, filePath?:
     : undefined;
   const rows = await executeParameterized(
     repo.lbugPath,
-    `MATCH (owner:Class)-[r:CodeRelation]->(n:Method)
+    `MATCH (owner)-[r:CodeRelation]->(n:Method)
      WHERE r.type = 'HAS_METHOD' AND owner.name = $ownerName AND n.name = $methodName
      ${hint ? 'AND ' + FILE_HINT_PREDICATE[hint.match] : ''}
      RETURN DISTINCT owner.id AS ownerId, n.id AS methodId

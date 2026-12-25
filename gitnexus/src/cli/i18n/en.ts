@@ -415,7 +415,7 @@ export const en = {
   'help.option.context.limit': 'Max callers/callees/processes to return',
   'help.option.context.compact':
     'Preview context with omitted counts (default 3 per group). --content takes precedence.',
-  'tool.context.full': 'Omit --compact for full context.',
+  'tool.context.full': 'Omit --compact and --limit for full context.',
   'help.option.query.flag': 'Search query (alias for positional argument)',
   'help.option.impact.kind':
     'Kind filter to disambiguate common names (e.g. Function, Class, Method)',

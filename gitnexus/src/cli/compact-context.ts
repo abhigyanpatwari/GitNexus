@@ -1,6 +1,7 @@
 import { t } from './i18n/index.js';
 
 interface RelatedSymbol {
+  uid?: string;
   name: string;
   filePath: string;
   kind: string;
@@ -26,7 +27,8 @@ export function formatCompactContext(result: ContextPreview, limit: number): str
     items: entries.slice(0, limit).map(project),
     omitted: Math.max(0, entries.length - limit),
   });
-  const related = ({ name, kind, filePath, declaredType }: RelatedSymbol) => ({
+  const related = ({ uid, name, kind, filePath, declaredType }: RelatedSymbol) => ({
+    uid,
     name,
     kind,
     filePath,

@@ -84,11 +84,11 @@ vi.mock('../../src/core/index-content-drift.js', () => ({
   detectIndexContentDrift: vi.fn(),
 }));
 
-vi.mock('../../src/storage/storage-resolver.js', () => ({
+vi.mock('../../src/storage/storage-resolver.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/storage/storage-resolver.js')>()),
   requireStoragePath: vi.fn().mockResolvedValue('/repo/.gitnexus'),
   requireRegisteredStoragePath: vi.fn().mockResolvedValue('/registered/.gitnexus'),
   STATUS_STORAGE_REQUIREMENTS: { allowedStates: ['owned'], requireCodeIndexDB: true },
-  StorageRequirementError: class StorageRequirementError extends Error {},
 }));
 
 import { statusCommand } from '../../src/cli/status.js';
@@ -179,6 +179,33 @@ describe('compact status', () => {
     });
   });
 
+  it.each(['missing', 'empty', 'owned'] as const)(
+    'suggests indexing when %s storage has no usable graph',
+    async (state) => {
+      const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+      const { requireStoragePath, StorageRequirementError, STATUS_STORAGE_REQUIREMENTS } =
+        await import('../../src/storage/storage-resolver.js');
+      vi.mocked(requireStoragePath).mockRejectedValueOnce(
+        new StorageRequirementError(
+          { repoPath: '/repo', storagePath: '/repo/.gitnexus', state, hasCodeIndexDB: false },
+          STATUS_STORAGE_REQUIREMENTS,
+        ),
+      );
+      const previous = process.exitCode;
+      try {
+        await statusCliCommand({ compact: true });
+        expect(JSON.parse(output())).toMatchObject({
+          error: 'not-indexed',
+          hint: expect.stringContaining('gitnexus analyze'),
+        });
+        expect(loadMeta).not.toHaveBeenCalled();
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = previous;
+      }
+    },
+  );
+
   it.each(['not-indexed', 'registry unavailable'])(
     'reports %s and a recovery command',
     async (error) => {
@@ -191,7 +218,9 @@ describe('compact status', () => {
         await statusCliCommand({ compact: true, repo: 'example' });
         expect(JSON.parse(output())).toMatchObject({
           error,
-          hint: expect.stringContaining('--repo example'),
+          hint: expect.stringContaining(
+            error === 'not-indexed' ? 'gitnexus analyze' : '--repo example',
+          ),
         });
         expect(process.exitCode).toBe(1);
       } finally {
@@ -237,6 +266,7 @@ describe('compact status', () => {
     const { statusCliCommand } = await import('../../src/cli/compact-status.js');
     vi.mocked(detectIndexContentDrift).mockResolvedValue({ kind: 'current', coveredFileCount: 1 });
     await statusCliCommand({ json: true, compact: true });
+    expect(detectIndexContentDrift).toHaveBeenCalledOnce();
     expect(JSON.parse(output())).toMatchObject({
       schemaVersion: 1,
       index: { runnerIdentity, graphStatus: 'up-to-date' },
