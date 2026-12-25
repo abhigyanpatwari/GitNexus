@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import tsParser from '@typescript-eslint/parser';
 import { ESLint, RuleTester } from 'eslint';
-import rule from './no-inline-confidence.mjs';
+import rule from './no-inline-confidence.ts';
 
 RuleTester.describe = describe;
 RuleTester.it = it;

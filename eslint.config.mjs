@@ -3,8 +3,8 @@ import tsParser from '@typescript-eslint/parser';
 import unusedImports from 'eslint-plugin-unused-imports';
 import reactHooks from 'eslint-plugin-react-hooks';
 import prettierConfig from 'eslint-config-prettier';
-import requireSafeParse from './eslint-rules/require-safe-parse.mjs';
-import noInlineConfidence from './eslint-rules/no-inline-confidence.mjs';
+import requireSafeParse from './eslint-rules/require-safe-parse.ts';
+import noInlineConfidence from './eslint-rules/no-inline-confidence.ts';
 
 // Local plugin hosting custom rules that enforce GitNexus-specific invariants.
 const gitnexusLocalPlugin = {

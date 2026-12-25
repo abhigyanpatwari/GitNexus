@@ -44,13 +44,14 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci --ignore-scripts
-      - run: npx eslint .
-      - run: node --test eslint-rules/*.test.mjs
-      # CLI coverage already executes this guard against the same first parent.
+      # The eslint-rules typecheck takes @types/node from gitnexus's install.
       - uses: ./.github/actions/setup-gitnexus
-        if: github.event_name == 'pull_request' && !fromJSON(inputs.plan).run.cli
         with:
           lifecycle-scripts: 'false'
+      - run: npx eslint .
+      - run: npx tsc -p eslint-rules
+      - run: node --test eslint-rules/*.test.ts
+      # CLI coverage already executes this guard against the same first parent.
       - name: Check shared language boundaries and tracked source files
         if: github.event_name == 'pull_request' && !fromJSON(inputs.plan).run.cli
         working-directory: gitnexus
