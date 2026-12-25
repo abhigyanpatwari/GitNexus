@@ -216,15 +216,16 @@ function providerClassFqnsFromArrayNode(
 }
 
 function providersArrayFromConfigApp(rootArray: SyntaxNode): SyntaxNode | null {
+  let providersArray: SyntaxNode | null = null;
   for (const el of rootArray.namedChildren) {
     if (el === null || el.type !== 'array_element_initializer') continue;
     const keyNode = el.childForFieldName('key') ?? el.firstNamedChild;
     if (decodeSafePhpString(keyNode) !== 'providers') continue;
     const valueNode =
       el.childForFieldName('value') ?? el.namedChildren.find((c) => c !== null && c !== keyNode);
-    return valueNode?.type === 'array_creation_expression' ? valueNode : null;
+    providersArray = valueNode?.type === 'array_creation_expression' ? valueNode : null;
   }
-  return null;
+  return providersArray;
 }
 
 function parsePhpSafeOrNull(source: string, label: string) {

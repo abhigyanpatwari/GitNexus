@@ -731,6 +731,54 @@ return [
     }
   });
 
+  it('uses last providers key on duplicate providers entries in config/app.php', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gnx-laravel-dup-providers-'));
+    try {
+      await fs.mkdir(path.join(tempDir, 'config'), { recursive: true });
+      await fs.writeFile(
+        path.join(tempDir, 'config/app.php'),
+        `<?php
+return [
+  'providers' => [App\\Providers\\StaleEventServiceProvider::class],
+  'providers' => [App\\Providers\\ActiveEventServiceProvider::class],
+];
+`,
+      );
+      const replaced = await readRegisteredProviderFqns(tempDir, '', new Set(['config/app.php']));
+      expect([...replaced]).toEqual(['app.providers.activeeventserviceprovider']);
+
+      await fs.writeFile(
+        path.join(tempDir, 'config/app.php'),
+        `<?php
+return [
+  'providers' => [App\\Providers\\StaleEventServiceProvider::class],
+  'providers' => [],
+];
+`,
+      );
+      const cleared = await readRegisteredProviderFqns(tempDir, '', new Set(['config/app.php']));
+      expect([...cleared]).toEqual([]);
+
+      await fs.writeFile(
+        path.join(tempDir, 'config/app.php'),
+        `<?php
+return [
+  'providers' => [App\\Providers\\StaleEventServiceProvider::class],
+  'providers' => $dynamicProviders,
+];
+`,
+      );
+      const dynamicOverride = await readRegisteredProviderFqns(
+        tempDir,
+        '',
+        new Set(['config/app.php']),
+      );
+      expect([...dynamicOverride]).toEqual([]);
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it('uses last driver value on duplicate driver and connections keys in config/queue.php', () => {
     const overriddenToSync = parseQueueConfigSource(`<?php
 return [
@@ -758,6 +806,29 @@ return [
   ],
 ];`);
     expect(connectionIsProvenAsync('redis', overriddenToDynamic)).toBe(false);
+
+    const overriddenConnections = parseQueueConfigSource(`<?php
+return [
+  'default' => 'redis',
+  'connections' => [
+    'sqs' => ['driver' => 'sqs'],
+  ],
+  'connections' => [
+    'redis' => ['driver' => 'redis'],
+  ],
+];`);
+    expect(connectionIsProvenAsync('sqs', overriddenConnections)).toBe(false);
+    expect(connectionIsProvenAsync('redis', overriddenConnections)).toBe(true);
+
+    const clearedConnections = parseQueueConfigSource(`<?php
+return [
+  'default' => 'redis',
+  'connections' => [
+    'redis' => ['driver' => 'redis'],
+  ],
+  'connections' => [],
+];`);
+    expect(connectionIsProvenAsync('redis', clearedConnections)).toBe(false);
   });
 
   it('skips timed-out provider config, queue config, and phase PHP files on ParseTimeoutError', async () => {
