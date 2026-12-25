@@ -53,3 +53,40 @@ export function invalid(Alias: unknown) {
     ],
   );
 });
+
+it('binds aliases to namespaces exported directly from a module', async () => {
+  await assertCachedCalls(
+    {
+      'library.ts': `export namespace State {
+  export class Item { close() {} }
+  export function start(): Item { return new Item(); }
+  function hidden() {}
+}
+export namespace Other {
+  export function start() {}
+}
+`,
+      'client.ts': `import * as lib from './library.js';
+import type * as erased from './library.js';
+import S = lib.State;
+import T = lib.Other;
+import E = erased.State;
+class Item { close() {} }
+
+export function open() { S.start().close(); }
+export function other() { T.start(); }
+export function invalid(T: unknown) {
+  T.start();
+  S.hidden();
+  E.start();
+}
+`,
+    },
+    [
+      'Function:library.ts:State.start -> Class:library.ts:State.Item',
+      'Function:client.ts:open -> Function:library.ts:State.start',
+      'Function:client.ts:open -> Method:library.ts:State.Item.close#0',
+      'Function:client.ts:other -> Function:library.ts:Other.start',
+    ],
+  );
+});

@@ -1,11 +1,16 @@
 import type Parser from 'tree-sitter';
+import { FUNCTION_NODE_TYPES } from '../../utils/ast-helpers.js';
 import {
   canonicalModuleExportName,
   canonicalTypeScriptName,
   isModuleBinding,
   SIMPLE_IDENT_RE,
 } from './identifiers.js';
-import { splitImportStatement, typeOnlyModuleElement } from './import-decomposer.js';
+import {
+  isModuleExportSite,
+  splitImportStatement,
+  typeOnlyModuleElement,
+} from './import-decomposer.js';
 import { boundNames } from './local-loaders.js';
 import type { Change } from './syntax-recovery.js';
 
@@ -71,10 +76,10 @@ function keywordInSpecifier(error: Parser.SyntaxNode) {
 export function moduleExportNameChanges(root: Parser.SyntaxNode, source: string): Change[] {
   if (!root.hasError || (!source.includes('import') && !source.includes('export'))) return [];
   const changes: Change[] = [];
-  for (const statement of root.namedChildren) {
+  for (const statement of root.descendantsOfType(['import_statement', 'export_statement'])) {
     if (
       !statement.hasError ||
-      (statement.type !== 'import_statement' && statement.type !== 'export_statement') ||
+      !isModuleExportSite(statement) ||
       statement.childForFieldName('declaration') ||
       statement.childForFieldName('value')
     )
@@ -88,14 +93,22 @@ export function moduleExportNameChanges(root: Parser.SyntaxNode, source: string)
   return changes;
 }
 
-// Only one direct declaration can establish ownership. Remote targets are
+// Only one declaration can establish ownership. Remote targets are
 // resolved later by the normal import and re-export pipeline.
-function recordModuleName(table: Map<string, boolean>, raw?: string, direct = true) {
+function recordModuleName(table: Map<string, boolean>, raw?: string) {
   const name = raw && canonicalModuleExportName(raw);
-  if (name != null) table.set(name, direct && !table.has(name));
+  if (name != null) table.set(name, !table.has(name));
 }
 
-function collectPublishedNames(statement: Parser.SyntaxNode, published: Map<string, boolean>) {
+function collectPublishedNames(
+  statement: Parser.SyntaxNode,
+  locals: Map<string, boolean>,
+  published: Map<string, boolean>,
+) {
+  const isDefault = statement.children.some((child) => child.type === 'default');
+  if (isDefault) recordModuleName(published, 'default');
+  const declaration = statement.childForFieldName('declaration');
+  if (declaration) return collectLocalNames(declaration, locals, isDefault ? undefined : published);
   for (const item of statement.namedChildren) {
     if (item.type === 'namespace_export') recordModuleName(published, item.lastNamedChild?.text);
     if (item.type !== 'export_clause') continue;
@@ -106,16 +119,57 @@ function collectPublishedNames(statement: Parser.SyntaxNode, published: Map<stri
   }
 }
 
-function collectLocalNames(declaration: Parser.SyntaxNode, locals: Map<string, boolean>) {
-  const direct = declaration.type.endsWith('_declaration');
-  if (direct) recordModuleName(locals, declaration.childForFieldName('name')?.text);
-  // A control statement can hoist var. Treat such a name as ambiguous.
-  const variables = direct ? [declaration] : declaration.descendantsOfType('variable_declaration');
-  for (const variable of variables) {
-    for (const item of variable.namedChildren) {
-      if (item.type !== 'variable_declarator') continue;
-      for (const name of boundNames(item.childForFieldName('name')))
-        recordModuleName(locals, name.text, direct);
+const varBoundaries = [
+  ...FUNCTION_NODE_TYPES,
+  'generator_function',
+  'class_static_block',
+  'ambient_declaration',
+  'internal_module',
+  'module',
+];
+
+function declaredNames(node: Parser.SyntaxNode) {
+  let name = node.childForFieldName('name');
+  while (name?.type === 'nested_identifier' || name?.type === 'member_expression')
+    name = name.childForFieldName('object');
+  if (name) return [name];
+  if (node.type === 'for_in_statement') {
+    return node.childForFieldName('kind')?.type === 'var'
+      ? boundNames(node.childForFieldName('left'))
+      : [];
+  }
+  return node.namedChildren.flatMap((item) =>
+    item.type === 'variable_declarator' ? boundNames(item.childForFieldName('name')) : [],
+  );
+}
+
+function collectLocalNames(
+  statement: Parser.SyntaxNode,
+  locals: Map<string, boolean>,
+  published?: Map<string, boolean>,
+) {
+  const declaration =
+    statement.type === 'ambient_declaration'
+      ? statement.namedChildren.find((child) => child.type !== 'comment')
+      : statement;
+  if (!declaration || declaration.childForFieldName('name')?.type === 'string') return;
+  // Only var crosses a block, loop or conditional on its way to the module.
+  const kind = declaration.type;
+  const direct =
+    kind.endsWith('_declaration') ||
+    kind === 'function_signature' ||
+    kind === 'internal_module' ||
+    kind === 'module';
+  const declarations = direct
+    ? [declaration]
+    : declaration.descendantsOfType(['variable_declaration', 'for_in_statement']);
+  // An interface or type alias can share its spelling with a re-exported value.
+  const value = kind !== 'interface_declaration' && kind !== 'type_alias_declaration';
+  for (const node of declarations) {
+    if (!direct && node.closest(varBoundaries)) continue;
+    for (const name of declaredNames(node)) {
+      recordModuleName(locals, name.text);
+      if (published && value) recordModuleName(published, name.text);
     }
   }
 }
@@ -129,11 +183,8 @@ function indexModuleNames(root: Parser.SyntaxNode) {
         recordModuleName(locals, (match['@import.alias'] ?? match['@import.name'])?.text);
       continue;
     }
-    const exporting = statement.type === 'export_statement';
-    if (exporting) collectPublishedNames(statement, published);
-    const declaration = exporting ? statement.childForFieldName('declaration') : statement;
-    if (declaration && declaration.type !== 'expression_statement')
-      collectLocalNames(declaration, locals);
+    if (statement.type === 'export_statement') collectPublishedNames(statement, locals, published);
+    else if (statement.type !== 'expression_statement') collectLocalNames(statement, locals);
   }
   return { locals, published };
 }
@@ -144,10 +195,23 @@ export function validModuleExportNameChanges(
   changes: readonly Change[],
 ): boolean {
   if (!changes.length) return true;
-  const { locals, published } = indexModuleNames(root);
+  const modules = new Map<number, ReturnType<typeof indexModuleNames>>();
+  function namesAt(name: Parser.SyntaxNode) {
+    const statement = name.closest(['import_statement', 'export_statement']);
+    if (!statement?.parent || !isModuleExportSite(statement)) return;
+    const scope = statement.parent;
+    const existing = modules.get(scope.id);
+    if (existing) return existing;
+    const names = indexModuleNames(scope);
+    modules.set(scope.id, names);
+    return names;
+  }
   return changes.every(({ at, end }) => {
     const name = root.descendantForIndex(at);
-    if (name.type !== 'identifier' || name.startIndex !== at || name.endIndex !== end) return false;
+    const names = namesAt(name);
+    if (!names || name.type !== 'identifier' || name.startIndex !== at || name.endIndex !== end)
+      return false;
+    const { locals, published } = names;
     const spec = name.parent;
     if (spec?.type === 'namespace_export') return published.get(name.text) === true;
     const alias = spec?.childForFieldName('alias');

@@ -104,8 +104,7 @@ export function synthesizeTsReceiverBinding(
 ): CaptureMatch | null {
   if (fnNode.type !== 'arrow_function') {
     // A null annotation blocks implicit receiver inference.
-    let declared = jsDocThis;
-    if (declared === undefined) declared = thisParameter(fnNode);
+    const declared = jsDocThis === null ? null : (jsDocThis ?? thisParameter(fnNode));
     if (declared !== undefined) {
       if (!hasDeclaredReceiverOwner(fnNode)) return null;
       return buildDeclaredThisBinding(fnNode, declared);

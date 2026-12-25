@@ -111,13 +111,17 @@ function usesBundler(config: TsconfigScope) {
     : !nodeModule.test(config.module ?? '');
 }
 
-function isNativeJavaScript(ctx: TsModuleResolutionContext, bundled: boolean): boolean {
+function isNativeJavaScript(
+  ctx: TsModuleResolutionContext,
+  compilerScript: boolean,
+  bundled: boolean,
+): boolean {
   if (/\.[mc]js$/.test(ctx.fromFile)) return true;
-  return (
-    ctx.fromFile.endsWith('.js') &&
-    !bundled &&
-    nodePackageType(ctx.fromFile, ctx.workspacePackages) !== undefined
-  );
+  if (bundled || !ctx.fromFile.endsWith('.js')) return false;
+  // Without a declared package type, an unmanaged require still uses the
+  // runtime extension order. A compiler-selected script can prefer typed sources.
+  if (!compilerScript && ctx.loader === 'require') return true;
+  return nodePackageType(ctx.fromFile, ctx.workspacePackages) !== undefined;
 }
 
 /**
@@ -183,7 +187,7 @@ function resolveInProject(
     selectionOf(config)(ctx.fromFile);
   // Explicit Node launchers retain their loader's conditions and extensions.
   const bundled = compilerScript && usesBundler(config);
-  const nativeScript = script && isNativeJavaScript(ctx, bundled);
+  const nativeScript = script && isNativeJavaScript(ctx, compilerScript, bundled);
   const typescript = !script || (bundled && !nativeScript);
   const conditions = packageConditions(ctx, config, typescript, nativeScript);
   const files = projectFileOptions(conditions, config);

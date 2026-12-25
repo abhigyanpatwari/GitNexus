@@ -1,6 +1,8 @@
 import {
   soleBindingDefinition,
   type SourcePosition,
+  type TypeRef,
+  type MixedChainStep,
   type ParsedFile,
   type Scope,
   type ScopeId,
@@ -13,7 +15,7 @@ import { publishedTypeMember } from '../../scope-resolution/scope/published-name
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
-import { canonicalTypeScriptName, literalMethodName } from './identifiers.js';
+import { canonicalTypeScriptName, literalMethodName, isArrayElementIndex } from './identifiers.js';
 import { resolveTsTarget } from './import-target.js';
 import { indexedInvocationFiles, registerIndexedInvocations } from './indexed-invocations.js';
 import { declarationScope } from './module-kind.js';
@@ -429,6 +431,154 @@ export function boundIndexSignature(
   }
 }
 
+export function builtInContainer(
+  name: string,
+  source: TypeRef,
+  indexes: ScopeResolutionIndexes,
+): boolean {
+  const lookup = { purpose: 'type' as const, position: source.lookupPosition };
+  return (
+    !bindsTypeParameter(source.declaredAtScope, name, indexes) &&
+    lookupNameClaim(source.declaredAtScope, name, indexes, lookup).status === 'absent' &&
+    // Following a local constructor alias can replace constructor-inferred
+    // with assignment-inferred while retaining the original spelling.
+    ((source.source !== 'constructor-inferred' && source.source !== 'assignment-inferred') ||
+      lookupNameClaim(source.declaredAtScope, name, indexes, { ...lookup, purpose: 'value' })
+        .status === 'absent')
+  );
+}
+
+function arrayElement(
+  spelling: string,
+  source: TypeRef,
+  indexes: ScopeResolutionIndexes,
+): string | undefined {
+  if (spelling.endsWith('[]')) return writtenArrayElement(spelling);
+  const name = /^(Array|ReadonlyArray)\s*</u.exec(spelling)?.[1];
+  if (!name || !builtInContainer(name, source, indexes)) return;
+  const args = typeApplicationArguments(spelling);
+  if (args?.length === 1) return tupleElement(args, 0);
+}
+
+export function atSource(
+  binding: TypeRef,
+  source: Pick<TypeRef, 'declaredAtScope' | 'lookupPosition'>,
+  rawName: string,
+): TypeRef {
+  const optional = rawName.endsWith('?');
+  return {
+    ...binding,
+    rawName: optional ? rawName.slice(0, -1) : rawName,
+    declaredSpelling: optional ? rawName : undefined,
+    declaredAtScope: source.declaredAtScope,
+    lookupPosition: source.lookupPosition,
+    lookupPurpose: 'type',
+  };
+}
+
+/** Read an alias at its declaration. Its element names may be shadowed at the use site. */
+export function projectedSlot(
+  binding: TypeRef,
+  source: TypeRef,
+  spelling: string,
+  index: number,
+  rest: boolean,
+  indexes: ScopeResolutionIndexes,
+  projection?: {
+    inlineTuples?: Map<string, readonly string[]>;
+    indexed: boolean;
+    slots?: readonly string[];
+  },
+): TypeRef | undefined {
+  const inlineTuples = projection?.inlineTuples;
+  const indexed = projection?.indexed;
+  function projectedTuple(name: string) {
+    const array = arrayElement(name, source, indexes);
+    if (array)
+      return bindsTypeParameter(source.declaredAtScope, array, indexes) ? undefined : array;
+    if (bindsTypeParameter(source.declaredAtScope, name, indexes)) return;
+    const signature = boundIndexSignature(tsAppliedName(name) ?? name, {
+      scope: source.declaredAtScope,
+      position: source.lookupPosition,
+      indexes,
+    });
+    if (!signature) return;
+    if (
+      (signature.array || (indexed && signature.key === 'number' && !signature.namedProperties)) &&
+      signature.value
+    ) {
+      const parameter =
+        signature.def.typeParameters?.findIndex(({ name }) => name === signature.value) ?? -1;
+      if (parameter >= 0) return typeApplicationArguments(name)?.[parameter];
+    } else if (!signature.tuple || signature.def.typeParameters?.length) return;
+    source = {
+      ...source,
+      declaredAtScope: signature.scope,
+      lookupPosition: signature.def.declarationRange,
+    };
+    return signature.tuple ?? signature.value;
+  }
+  const prior = inlineTuples?.get(spelling);
+  const elements = prior ?? tupleElements(spelling);
+  if (!prior && elements) inlineTuples?.set(spelling, elements);
+  const slots = projection?.slots ?? elements ?? projectedTuple(spelling);
+  if (!slots) return;
+  if (typeof slots === 'string') return atSource(binding, source, rest ? spelling : slots);
+  const element = tupleElement(slots, index, rest, projectedTuple);
+  if (!element) return;
+  const result = atSource(binding, source, element);
+  if (!bindsTypeParameter(source.declaredAtScope, result.rawName, indexes)) return result;
+}
+
+export function tupleIndex(token: string | undefined): number | undefined {
+  if (!token?.startsWith('p:')) return;
+  const index = token.slice(2);
+  if (/^(0|[1-9]\d*)$/u.test(index) && isArrayElementIndex(Number(index))) return Number(index);
+}
+
+/** Nested indexes may select a type private to the tuple declaration. A public
+ * spelling at the call site cannot identify it. Follow only exact positions
+ * and leave formal slots to the regular use-site substitution path. */
+export function declaredTupleOwner(
+  receiver: TypeRef,
+  steps: readonly MixedChainStep[],
+  indexes: ScopeResolutionIndexes,
+) {
+  const name = tsAppliedName(receiver.declaredSpelling ?? receiver.rawName) ?? receiver.rawName;
+  if (bindsTypeParameter(receiver.declaredAtScope, name, indexes)) return;
+  const signature = boundIndexSignature(name, {
+    scope: receiver.declaredAtScope,
+    position: receiver.lookupPosition,
+    indexes,
+  });
+  if (!signature?.tuple) return;
+  let source: TypeRef = {
+    ...receiver,
+    declaredAtScope: signature.scope,
+    lookupPosition: signature.def.declarationRange,
+  };
+  for (const [depth, step] of steps.entries()) {
+    if (step.kind !== 'index' || step.operand?.kind !== 'literal') return;
+    const token = step.operand.value;
+    const index = tupleIndex(token.replace(/^n:(?:optional:)?/u, ''));
+    if (index === undefined) return;
+    const next = projectedSlot(receiver, source, source.rawName, index, false, indexes, {
+      indexed: true,
+      slots: depth === 0 ? signature.tuple : undefined,
+    });
+    if (!next || (next.declaredSpelling?.endsWith('?') && !token.startsWith('n:optional:'))) return;
+    if (signature.def.typeParameters?.some((p) => p.name === next.rawName)) return;
+    source = next;
+  }
+  const def = uniqueDeclaration(tsAppliedName(source.rawName) ?? source.rawName, {
+    scope: source.declaredAtScope,
+    position: source.lookupPosition,
+    indexes,
+  });
+  if (def?.type === 'Class' || def?.type === 'Interface')
+    return { def, declaredSpelling: source.rawName };
+}
+
 /** The final indexed result may be private to the signature's module.
  * Save the definition at the same source site used by the validation pass. */
 export const indexedOwners = new WeakMap<
@@ -451,7 +601,7 @@ export function signatureTuple(
     const optional = part.endsWith('?');
     const type = part.slice(rest ? 3 : 0, optional ? -1 : undefined);
     const slot = signatureElement(signature, container, context, type, undefined, remaining - 1);
-    if (rest) return '...' + (slot ?? '');
+    if (rest) return '...' + (slot ?? (writtenArrayElement(type) ? 'unknown[]' : ''));
     return (slot ?? 'unknown') + (optional ? '?' : '');
   });
   return '[' + slots.join(', ') + ']';
@@ -500,5 +650,7 @@ export function signatureElement(
   )
     indexedOwners.set(context.useSite.atRange, { def: result, declaredSpelling: value });
   const spellings = [value, ...(typeApplicationArguments(container) ?? [])];
-  return spellings.find((name) => uniqueDeclaration(name, context)?.nodeId === result.nodeId);
+  return spellings.find(
+    (name) => uniqueDeclaration(tsAppliedName(name) ?? name, context)?.nodeId === result.nodeId,
+  );
 }

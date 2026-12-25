@@ -34,6 +34,12 @@ export default async function* report(events) {
     if (output)
       results.push({ test: receiptPath(source), success, counts, cases: cases.splice(0) });
   }
+  function recordFailure(data) {
+    // A worker can fail after its summary or exit before emitting one.
+    // Keep the failure and never attribute its pending passes to the next file.
+    failedTests.push({ file: data.file, message: 'Test failed: ' + data.name });
+    if (data.details?.error?.exitCode !== undefined) cases.length = 0;
+  }
   async function* checked() {
     for await (const event of events) {
       const { type, data } = event;
@@ -41,10 +47,7 @@ export default async function* report(events) {
       if (type === 'test:plan' && data.count > 0) plans.add(location);
       if (type === 'test:pass' || type === 'test:fail')
         checkCompletedTest(data, location, plans, failures);
-      // A child process can exit unsuccessfully after a passing file summary.
-      // Preserve the event for receipts. Node already fails the run itself.
-      if (output && type === 'test:fail')
-        failedTests.push({ file: data.file, message: 'Test failed: ' + data.name });
+      if (output && type === 'test:fail') recordFailure(data);
       if (output && type === 'test:pass' && data.details?.type === 'test') cases.push(data.name);
       if (type === 'test:summary' && data.file) recordSummary(data);
       yield event;

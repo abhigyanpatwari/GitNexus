@@ -22,106 +22,15 @@ import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 import { declarationScope } from './module-kind.js';
 import { MAP_APPLICATION, projectedFieldType, projectedMapAlias } from './type-projections.js';
-import { boundIndexSignature, uniqueDeclaration } from './index-signatures.js';
+import {
+  atSource,
+  builtInContainer,
+  projectedSlot,
+  uniqueDeclaration,
+} from './index-signatures.js';
 import { isNamedType, tsAppliedName, tsQualifiedTypeLookupSpelling } from './interpret.js';
 import { ITERABLE_FIELD_PREFIX, ITERATOR_ALIAS_PREFIX, iterableContainer } from './iteration.js';
-import {
-  TUPLE_BINDING_PREFIX,
-  tupleElement,
-  tupleElements,
-  writtenArrayElement,
-} from './tuple-elements.js';
-
-function builtInContainer(name: string, source: TypeRef, indexes: ScopeResolutionIndexes): boolean {
-  const lookup = { purpose: 'type' as const, position: source.lookupPosition };
-  return (
-    !bindsTypeParameter(source.declaredAtScope, name, indexes) &&
-    lookupNameClaim(source.declaredAtScope, name, indexes, lookup).status === 'absent' &&
-    // Following a local constructor alias can replace constructor-inferred
-    // with assignment-inferred while retaining the original spelling.
-    ((source.source !== 'constructor-inferred' && source.source !== 'assignment-inferred') ||
-      lookupNameClaim(source.declaredAtScope, name, indexes, { ...lookup, purpose: 'value' })
-        .status === 'absent')
-  );
-}
-
-function arrayElement(
-  spelling: string,
-  source: TypeRef,
-  indexes: ScopeResolutionIndexes,
-): string | undefined {
-  if (spelling.endsWith('[]')) return writtenArrayElement(spelling);
-  const name = /^(Array|ReadonlyArray)\s*</u.exec(spelling)?.[1];
-  if (!name || !builtInContainer(name, source, indexes)) return;
-  const args = typeApplicationArguments(spelling);
-  if (args?.length === 1) return tupleElement(args, 0);
-}
-
-function atSource(
-  binding: TypeRef,
-  source: Pick<TypeRef, 'declaredAtScope' | 'lookupPosition'>,
-  rawName: string,
-): TypeRef {
-  const optional = rawName.endsWith('?');
-  return {
-    ...binding,
-    rawName: optional ? rawName.slice(0, -1) : rawName,
-    declaredSpelling: optional ? rawName : undefined,
-    declaredAtScope: source.declaredAtScope,
-    lookupPosition: source.lookupPosition,
-    lookupPurpose: 'type',
-  };
-}
-
-/** Read an alias at its declaration. Its element names may be shadowed at the use site. */
-function projectedSlot(
-  binding: TypeRef,
-  source: TypeRef,
-  spelling: string,
-  index: number,
-  rest: boolean,
-  indexes: ScopeResolutionIndexes,
-  projection?: { inlineTuples: Map<string, readonly string[]>; indexed: boolean },
-): TypeRef | undefined {
-  const inlineTuples = projection?.inlineTuples;
-  const indexed = projection?.indexed;
-  function projectedTuple(name: string) {
-    const array = arrayElement(name, source, indexes);
-    if (array)
-      return bindsTypeParameter(source.declaredAtScope, array, indexes) ? undefined : array;
-    if (bindsTypeParameter(source.declaredAtScope, name, indexes)) return;
-    const signature = boundIndexSignature(tsAppliedName(name) ?? name, {
-      scope: source.declaredAtScope,
-      position: source.lookupPosition,
-      indexes,
-    });
-    if (!signature) return;
-    if (
-      (signature.array || (indexed && signature.key === 'number' && !signature.namedProperties)) &&
-      signature.value
-    ) {
-      const parameter =
-        signature.def.typeParameters?.findIndex(({ name }) => name === signature.value) ?? -1;
-      if (parameter >= 0) return typeApplicationArguments(name)?.[parameter];
-    } else if (!signature.tuple || signature.def.typeParameters?.length) return;
-    source = {
-      ...source,
-      declaredAtScope: signature.scope,
-      lookupPosition: signature.def.declarationRange,
-    };
-    return signature.tuple ?? signature.value;
-  }
-  const prior = inlineTuples?.get(spelling);
-  const elements = prior ?? tupleElements(spelling);
-  if (!prior && elements) inlineTuples?.set(spelling, elements);
-  const slots = elements ?? projectedTuple(spelling);
-  if (!slots) return;
-  if (typeof slots === 'string') return atSource(binding, source, rest ? spelling : slots);
-  const element = tupleElement(slots, index, rest, projectedTuple);
-  if (!element) return;
-  const result = atSource(binding, source, element);
-  if (!bindsTypeParameter(source.declaredAtScope, result.rawName, indexes)) return result;
-}
+import { TUPLE_BINDING_PREFIX, writtenArrayElement } from './tuple-elements.js';
 
 /** A constructor default must supply the same owner, even across an imported alias. */
 function matchingDefault(

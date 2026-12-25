@@ -1,4 +1,4 @@
-import { Red, Blue, Outside, type Pair } from './owners.js';
+import { Red, Blue, Outside, type Pair, type Nested as Grid, type PrivateRow, type RowList } from './owners.js';
 
 export function nested([, [first, second]]: readonly [Outside, readonly [Red, Blue]]) {
   first.save();
@@ -257,4 +257,47 @@ export function mixed(items: Mixed<Red>) {
   items[3][0]?.[0].save();
   items[4][1].save();
   items[5][1].save();
+}
+
+class Item<T> {
+  save() {}
+}
+
+enum Slot {
+  First = 0,
+  Last = 1,
+}
+
+type Entries = [Red, Blue?];
+type Groups = [Item<number>[]];
+
+export function enumSlots(pair: [Red, Blue?], named: Entries, groups: Groups) {
+  pair[Slot.First].save();
+  pair[Slot.Last]?.save();
+  named[Slot.First].save();
+  named[Slot.Last]?.save();
+  groups[0][0].save();
+}
+
+class Hidden {
+  save() {}
+}
+
+export function hiddenSlots(items: Grid<Hidden>, pair: PrivateRow, nested: RowList) {
+  items[0][0].save();
+  items[0][1].save();
+  items[1][0].save();
+  items[1][1].save();
+  items[2][0]?.save();
+  items[3][0][1].save();
+  items[4][2].save();
+  items[5][0][0].save();
+  pair[0].save();
+  pair[1].save();
+  nested[0][1].save();
+}
+
+export function constrained<Rows extends [[Blue, Red]]>(items: Rows) {
+  items[0][0].save();
+  items[0][1].save();
 }

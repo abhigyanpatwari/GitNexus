@@ -189,6 +189,70 @@ test('distinguishes contextual type and as from erased specifiers', async () => 
   }
 });
 
+test('indexes contextual names separately in string-named ambient modules', async () => {
+  const parser = await createParserForLanguage(typescriptProvider.id, 'entry.d.ts');
+  const text = [
+    "declare module 'outer' { export { type as as } from 'lib'; }",
+    "declare module 'other' { export { type as as } from 'second'; }",
+    "declare module 'third' { import { type as } from 'types'; }",
+  ].join('\n');
+  const raw = parser.parse(text);
+  const tree = typescriptProvider.recoverParseTree?.(raw, text) ?? raw;
+  assert.equal(tree.rootNode.hasError, false);
+  assert.equal(tree.rootNode.text, text);
+  const statements = tree.rootNode.descendantsOfType(['import_statement', 'export_statement']);
+  assert.deepEqual(
+    statements.map((statement) => {
+      const [entry] = splitImportStatement(statement);
+      assert.ok(entry);
+      const fact = interpretTsImport(entry);
+      assert.ok(fact && 'importedName' in fact);
+      return [fact.targetRaw, fact.importedName, fact.localName, fact.typeOnly === true];
+    }),
+    [
+      ['lib', 'type', 'as', false],
+      ['second', 'type', 'as', false],
+      ['types', 'as', 'as', true],
+    ],
+  );
+});
+
+test('accepts a unique hoisted var and rejects duplicate direct exports', async () => {
+  const parser = await createParserForLanguage(typescriptProvider.id, 'entry.ts');
+  for (const text of [
+    'if (ready) { var type = 1; } export { type };',
+    'if (ready) { var { x: type } = item; function other() { var type; } } export { type };',
+    'for (var type of items) {} export { type };',
+    'declare global { var type: number; } if (true) { var type = 1; } export { type };',
+    "export default function bad() {} export { type as bad } from './m';",
+    "export type bad = number; export { type as bad } from './m';",
+  ]) {
+    const raw = parser.parse(text);
+    const tree = typescriptProvider.recoverParseTree?.(raw, text) ?? raw;
+    assert.equal(tree.rootNode.hasError, false, text);
+    assert.equal(tree.rootNode.text, text);
+    const [spec] = tree.rootNode.descendantsOfType('export_specifier');
+    assert.equal(spec?.childForFieldName('name')?.text, 'type', text);
+  }
+  for (const text of [
+    'if (ready) { let type = 1; } export { type };',
+    'if (ready) { function other() { var type; } } export { type };',
+    'if (ready) { class Other { static { var type; } } } export { type };',
+    "declare module 'one' { const type: number; } declare module 'two' { export { type }; }",
+    "declare namespace N { export { type as as } from 'lib'; }",
+    "export const bad = 1; export { type as bad } from './m';",
+    "export function bad() {} export { type as bad } from './m';",
+    "export declare function bad(): void; export { type as bad } from './m';",
+    "export namespace bad { export const x = 1; } export { type as bad } from './m';",
+    "export namespace bad.inner { export const x = 1; } export { type as bad } from './m';",
+    "export const { x: [bad] } = { x: [1] }; export { type as bad } from './m';",
+    "export default function ok() {} export { type as default } from './m';",
+  ]) {
+    const raw = parser.parse(text);
+    assert.ok((typescriptProvider.recoverParseTree?.(raw, text) ?? raw) === raw, text);
+  }
+});
+
 test('forwards values named type alongside an erased class named as on replay', async () => {
   await assertCachedCalls(
     {

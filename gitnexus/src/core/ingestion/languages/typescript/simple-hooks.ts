@@ -58,8 +58,8 @@ export function tsBindingScopeFor(
     return walkToScope(innermost, tree, 'Class');
   }
 
-  // JSDoc parameters are anchored on the whole function, unlike inline
-  // parameter annotations. They still belong to its body, not its parent.
+  // Both inline annotations and JSDoc tags anchored on a formal parameter
+  // bind in the enclosing function.
   if (decl['@type-binding.parameter'] !== undefined) {
     return walkToScope(innermost, tree, 'Function');
   }

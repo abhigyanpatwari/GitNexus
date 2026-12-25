@@ -435,8 +435,10 @@ function isBracketedSubscriptCall(node: SyntaxNode): boolean {
  * separate call sites.
  */
 function isChainableReceiverNode(node: SyntaxNode): boolean {
-  // A grouped intermediate receiver can contain another call, field or subscript.
-  node = unwrapTransparentReceiver(node);
+  // Keep grouped calls as bases. A grouped subscript needs an index step
+  // so the operand survives, for example in ((rows[0]))?.[1].save().
+  if (TRANSPARENT_RECEIVER_WRAPPERS.has(node.type))
+    return SUBSCRIPT_NODE_TYPES.has(unwrapTransparentReceiver(node).type);
   return (
     CALL_EXPRESSION_TYPES.has(node.type) ||
     FIELD_ACCESS_NODE_TYPES.has(node.type) ||

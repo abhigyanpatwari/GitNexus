@@ -17,10 +17,9 @@
  *      so `@type-binding.parameter` / `@type-binding.return` must be
  *      inferred from leading JSDoc comments. A lightweight regex scanner
  *      (`parseJsDocParams` / `parseJsDocReturn`) extracts `@param {T} n`
- *      and `@returns {T}` tags and emits synthetic captures positioned on
- *      the annotated function node. `@type {T}` on a class FIELD is the same
- *      story one level down — it is the only way JavaScript can declare a
- *      field's type at all — and emits `@type-binding.class-field` (#2833).
+ *      and `@returns {T}` tags. Parameters use their own formal slots and
+ *      returns use the documented declaration. A class field's `@type {T}`
+ *      tag emits `@type-binding.class-field` on its name (#2833).
  *
  *   4. **Shared synthesis passes** — Map tuple slots and instanceof guards use
  *      the same capture rules as TypeScript.
@@ -798,13 +797,12 @@ function emitJsDocFieldBinding(
  *   - `@type-binding.class-field` for `@type {T}` on a `field_definition`
  *     (#2833) — see {@link emitJsDocFieldBinding}.
  *
- * The binding is anchored on the function node so `tsBindingScopeFor`
- * can hoist method return-type bindings to Module scope (matching the
- * TypeScript path where `hoistTypeBindingsToModule: true`).
+ * Each parameter uses its formal slot so range-keyed facts, including
+ * shadowed Promise applications, stay distinct. Return types use the
+ * documented declaration so `tsBindingScopeFor` can find its owner.
  *
- * `field_definition` is a node kind of THIS walk rather than a pass of its own,
- * even though a field's anchor and name are the field itself while every other
- * branch keys off a function-like anchor. A separate pass would be a ninth
+ * This walk also visits `field_definition` nodes and anchors each field's
+ * type on its name. A separate pass would add a ninth
  * full-tree traversal of `emitJsScopeCaptures`, and measured on
  * `dist/core/ingestion/workers/parse-worker.js` (2.4k lines, 17.3k nodes) one
  * `namedChildren` walk costs 14.3 ms against 7.5 ms to PARSE the whole file —
@@ -979,7 +977,10 @@ function emitPatternSlotFromTag(
   for (const field of slot.fields) bindJsDocField(field, members, slot, emit);
 }
 
-/** A formal named by an identifier, typed from its tag; the array hook keeps the lexical ownership of `Array`. */
+/**
+ * The anchor is the formal identifier or its whole default assignment.
+ * The array hook checks the lexical owner of `Array` at that position.
+ */
 function emitJsDocDirectParam(
   name: string,
   type: string,
@@ -1010,7 +1011,7 @@ function emitJsDocParamsForFunction(
     if (slot.plainName !== undefined) {
       const tag = directParamTag(params, slot.plainName, taken);
       if (tag && !tag.type.startsWith('{'))
-        emitJsDocDirectParam(slot.plainName, tag.type, fn, out, typeCaptures);
+        emitJsDocDirectParam(slot.plainName, tag.type, slot.node, out, typeCaptures);
       continue;
     }
     emitPatternSlotFromTag(tagAtFormalIndex[index], slot, documented, emit);
@@ -1607,7 +1608,6 @@ export function emitJsScopeCaptures(
   tree = recoverJsTsSyntax(tree, sourceText);
 
   setTreeParseContext(tree, sourceMeta?.parseContext);
-  const mayImport = sourceText.includes('import') || sourceText.includes('require');
 
   const rawMatches = getJsScopeQuery(grammarPath).matches(tree.rootNode);
   // Export evidence, read once per file (see `ts-js-export-marker.ts`).
@@ -1897,7 +1897,6 @@ export function emitJsScopeCaptures(
         const { tagged, evidence } = captureTsJsArguments(
           grouped,
           callNode,
-          mayImport,
           hasTypeDocs ? argumentCast : undefined,
         );
         if (evidence) {

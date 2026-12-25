@@ -36,6 +36,8 @@ for (const [ext, provider] of [
       "export * from './lib.js' with { /* }\r\n */ k: 'v' };",
       "export * from './lib.js' with { /* }\n */ k: 'v' }\rexport * from './extra.js';",
       "export * from './lib.js' with { k: '}' }\u2028export * from './extra.js';",
+      "export * from './lib.js' with { \\u{78}\r: 'v' };",
+      "export * from './lib.js' with { a\\u{78}\\u{79}\u2028: 'v' }\rexport * from './extra.js';",
       "export * from './lib.js' with { k: 'v' }\u2028export * from './extra.js';",
       "export * from './lib.js' // before\nwith { lang: 'en' }",
       "export { run as 'foo bar' } from './lib.js' with\n{ π: 'ok' };",
@@ -107,6 +109,8 @@ for (const [ext, provider] of [
     for (const text of [
       start + " with {type:'json', 'typ\\u0065':'js'};",
       start + " with {\\u0078:'json', x:'js'};",
+      start + " with {\\u{78}\r:'json', x:'js'};",
+      start + " with {\\u{78}\r:'json'} next();",
       start + " with {['k']:'v'};",
       start + " with {42:'v'};",
       start + ' with {k:value};',

@@ -150,6 +150,24 @@ function optionalAliasShadow<Red>(pair: Optional<Red>) { pair[0]?.save(); }`;
   assert.deepEqual(projected, [undefined, undefined]);
 });
 
+it('uses the declared enum slot only with the right guard and binding on cold and replayed graphs', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Service { save() {} }
+class Decoy { save() {} }
+enum Slot { First = 0, Last = 1, Missing = 3 }
+type Selection = [Service, Decoy?];
+function valid(pair: Selection) { pair[Slot.Last]?.save(); }
+function unguarded(pair: Selection) { pair[Slot.Last].save(); }
+function wrong(pair: Selection) { pair[Slot.Missing]?.save(); }
+function dynamic(pair: Selection, key: 0 | 1) { pair[key]?.save(); }
+function shadow(pair: Selection, Slot: { First: number }) { pair[Slot.First]?.save(); }
+function nested(items: [[Service, Decoy]], key: 0 | 1) { items[0][key].save(); }`,
+    },
+    ['Function:app.ts:valid -> Method:app.ts:Decoy.save#0'],
+  );
+});
+
 it('keeps a fixed prefix and refuses uncertain receivers after spreads or at dynamic indices', async () => {
   await assertCachedCalls(
     {

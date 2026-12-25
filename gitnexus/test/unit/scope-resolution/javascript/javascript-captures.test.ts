@@ -13,6 +13,10 @@
 
 import { describe, it, expect } from 'vitest';
 import { emitJsScopeCaptures } from '../../../../src/core/ingestion/languages/javascript/captures.js';
+import {
+  collectCommonJsModuleKind,
+  declarationScope,
+} from '../../../../src/core/ingestion/languages/typescript/module-kind.js';
 
 function matchesFor(src: string) {
   return emitJsScopeCaptures(src, 'test.js');
@@ -420,6 +424,21 @@ describe('emitJsScopeCaptures — JSDoc @extends / @implements (#1646)', () => {
       ),
     ).toBe(true);
   });
+});
+
+it('captures local spread and literal arguments independently of import text', () => {
+  const source = [
+    'function local(a, b) {}',
+    "function invoke(...args) { local(...args, 'tag'); }",
+    'function empty() { local(); }',
+  ].join('\n');
+  const facts = (text: string) => {
+    matchesFor(text);
+    return declarationScope(collectCommonJsModuleKind('test.js'))?.callArguments;
+  };
+  const script = facts(source);
+  expect(Object.values(script ?? {})).toEqual([[{ spread: 'args' }, "'tag'"]]);
+  expect(facts(source + '\n/* unrelated import */')).toEqual(script);
 });
 
 it('anchors named JSDoc field types in the comment without adding function owners', () => {

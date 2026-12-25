@@ -326,6 +326,55 @@ async function exact() {
   }
 });
 
+it('uses Node require without a package type outside the compiler project', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-js-require-'));
+  try {
+    writeFixtureRepo(root, {
+      'package.json': '{}',
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: { module: 'NodeNext', allowJs: true, noEmit: true, types: [] },
+        files: ['checked.js'],
+      }),
+      'paint.js': 'exports.draw = function draw() {};\n',
+      'paint.ts': 'export function draw() {}\n',
+      'only.ts': 'export function draw() {}\n',
+      'entry.js': `const { draw } = require('./paint');
+const { draw: absent } = require('./only');
+function render() { draw(); }
+function refused() { absent(); }
+`,
+      'checked.js': "const { draw } = require('./paint'); function render() { draw(); }",
+    });
+    assert.deepEqual(nodeTargets(root, ['./paint', './only']), [
+      [null, 'paint.js'],
+      [null, 'MODULE_NOT_FOUND'],
+    ]);
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      [
+        ['File:checked.js', 'File:paint.ts'],
+        ['File:entry.js', 'File:paint.js'],
+      ],
+    );
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => [
+        edge.sourceId,
+        edge.targetId,
+      ]).sort(),
+      [
+        ['Function:checked.js:render', 'Function:paint.ts:draw'],
+        ['Function:entry.js:render', 'Function:paint.js:draw'],
+      ],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('applies compiler aliases only to native scripts selected by the project', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-aliases-'));
   try {

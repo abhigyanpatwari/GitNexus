@@ -474,7 +474,6 @@ export function tsJsFunctionParameters(node: SyntaxNode): SyntaxNode[] {
 export function captureTsJsArguments(
   grouped: Record<string, Capture>,
   call: SyntaxNode,
-  collectEvidence = true,
   jsDocCast?: (node: SyntaxNode) => string | undefined,
 ) {
   const args = tsJsCallArguments(call);
@@ -482,36 +481,30 @@ export function captureTsJsArguments(
   const types = args.map((arg, index) =>
     tagged && index === 0 ? 'TemplateStringsArray' : inferArgType(arg),
   );
-  const evidence =
-    collectEvidence && args.length
-      ? args.map((arg, index) => {
-          if (tagged && index === 0) return { templateObject: true as const };
-          const value = argumentOperand(arg, jsDocCast);
-          if (typeof value === 'string') return assertedArgument(value);
-          if (!value) return null;
-          // The grammar names this identifier like a literal. It can still be
-          // bound by a parameter, import or local declaration.
-          if (value.type === 'undefined') {
-            types[index] = '';
-            return { binding: 'undefined' };
-          }
-          if (
-            value.type === 'unary_expression' &&
-            value.childForFieldName('operator')?.type === 'void'
-          ) {
-            types[index] = 'undefined';
-            return null;
-          }
-          if (!types[index] && value.type === 'identifier')
-            return { binding: canonicalTypeScriptName(value.text) };
-          const fact = argumentEvidence(value, inferArgType);
-          if (value.type === 'template_string' && fact === null) {
-            types[index] = '';
-            return { deferredTemplate: true as const };
-          }
-          return fact;
-        })
-      : [];
+  const evidence = args.map((arg, index) => {
+    if (tagged && index === 0) return { templateObject: true as const };
+    const value = argumentOperand(arg, jsDocCast);
+    if (typeof value === 'string') return assertedArgument(value);
+    if (!value) return null;
+    // The grammar names this identifier like a literal. It can still be
+    // bound by a parameter, import or local declaration.
+    if (value.type === 'undefined') {
+      types[index] = '';
+      return { binding: 'undefined' };
+    }
+    if (value.type === 'unary_expression' && value.childForFieldName('operator')?.type === 'void') {
+      types[index] = 'undefined';
+      return null;
+    }
+    if (!types[index] && value.type === 'identifier')
+      return { binding: canonicalTypeScriptName(value.text) };
+    const fact = argumentEvidence(value, inferArgType);
+    if (value.type === 'template_string' && fact === null) {
+      types[index] = '';
+      return { deferredTemplate: true as const };
+    }
+    return fact;
+  });
   grouped['@reference.arity'] = syntheticCapture('@reference.arity', call, String(args.length));
   grouped['@reference.parameter-types'] = syntheticCapture(
     '@reference.parameter-types',

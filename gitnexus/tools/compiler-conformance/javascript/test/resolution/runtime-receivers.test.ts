@@ -148,6 +148,73 @@ export class JSON { static parse(source) {} }`,
   });
 }
 
+it('keeps shadowed Promise applications separate for each JSDoc parameter', async () => {
+  await assertCachedCalls(
+    {
+      'app.js': `/** @template T */
+class Promise { run() {} }
+/** @template T */
+class PromiseLike { then(fn) {} run() {} }
+class A { run() {} }
+class B { run() {} }
+/** @param {Promise<A>} left
+ * @param {PromiseLike<B>} right */
+export async function normal(left, right) {
+  (await left).run();
+  (await right).run();
+}
+/** @param {PromiseLike<B>} right
+ * @param {Promise<A>} left */
+export async function swapped(right, left) {
+  (await left).run();
+  (await right).run();
+}
+/** @param {PromiseLike<B>} right */
+export async function opaque(right) {
+  (await right).run();
+}
+/** @param {Promise<A>} left */
+export async function identity(left) {
+  (await left).run();
+}`,
+    },
+    [
+      'Function:app.js:normal -> Method:app.js:Promise.run#0',
+      'Function:app.js:swapped -> Method:app.js:Promise.run#0',
+      'Function:app.js:identity -> Method:app.js:Promise.run#0',
+    ],
+  );
+});
+
+it('matches escaped CommonJS loader calls to the exact overload result', async () => {
+  // Node loads the explicit path even with an identifier escape in require.
+  // The untyped spread cannot select an overload result.
+  await assertCachedCalls(
+    {
+      'types.ts': `export class Exact { run() {} }
+export class Other { run() {} }
+export function choose(kind: 'yes'): Exact;
+export function choose(kind: string): Other;
+export function choose(kind: string): Exact | Other { throw new Error(); }`,
+      'app.js': String.raw`const { choose } = requ\u0069re('./types.ts');
+function literal() { choose('yes').run(); }
+function constant() { const key = 'yes'; choose(key).run(); }
+/** @param {[string]} pair */
+function tuple(pair) { choose(...pair).run(); }
+function unknown(args) { choose(...args).run(); }`,
+    },
+    [
+      'Function:app.js:literal -> Function:types.ts:choose',
+      'Function:app.js:literal -> Method:types.ts:Exact.run#0',
+      'Function:app.js:constant -> Function:types.ts:choose',
+      'Function:app.js:constant -> Method:types.ts:Exact.run#0',
+      'Function:app.js:tuple -> Function:types.ts:choose',
+      'Function:app.js:tuple -> Method:types.ts:Other.run#0',
+      'Function:app.js:unknown -> Function:types.ts:choose',
+    ],
+  );
+});
+
 it('preserves a more specific JSDoc receiver on guarded calls and their results', async () => {
   await assertCachedCalls(
     {

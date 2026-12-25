@@ -155,14 +155,15 @@ function isExportAttributeKeyword(node: Parser.SyntaxNode, source: string) {
   return !next || source[next.startIndex] === '{';
 }
 
-// A brace inside a comment or a complete string cannot end the clause.
+// A brace in a comment, an identifier escape or a complete string cannot end the clause.
 // Recovery can swallow a real brace into an incomplete string fragment.
 function exportAttributeClose(root: Parser.SyntaxNode, source: string, from: number) {
   let at = source.indexOf('}', from);
   while (at >= 0) {
     const token = root.descendantForIndex(at);
     const parent = token.parent;
-    if (token.type === 'comment') at = source.indexOf('}', token.endIndex);
+    if (token.type === 'comment' || token.type.endsWith('identifier'))
+      at = source.indexOf('}', token.endIndex);
     else if (parent?.type === 'string' && !parent.hasError)
       at = source.indexOf('}', parent.endIndex);
     else return at + 1;

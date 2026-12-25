@@ -28,7 +28,7 @@ import {
   qualifiedHeritageName,
   staticGetterKey,
 } from './identifiers.js';
-import { indexedOwners, uniqueDeclaration } from './index-signatures.js';
+import { declaredTupleOwner, indexedOwners, uniqueDeclaration } from './index-signatures.js';
 import { tsAppliedName } from './interpret.js';
 import { namedUnion } from './receiver-guards.js';
 import { isLiteralParameter } from './argument-evidence.js';
@@ -1223,7 +1223,15 @@ export function projectedChainOwner(site: ReferenceSite, indexes: ScopeResolutio
   const chain = decodeReceiverChain(site.receiverChain);
   const prototype = prototypeOwner(site, indexes, chain);
   if (prototype) return prototype;
-  if (!chain || chain.truncated || chain.steps.length !== 1) return;
+  if (!chain || chain.truncated) return;
+  if (chain.steps.length !== 1) {
+    if (!chain.steps.every((s) => s.kind === 'index' && s.operand?.kind === 'literal')) return;
+    const tuple = findReceiverTypeBinding(site.inScope, chain.baseReceiverName, indexes, {
+      position: site.atRange,
+      purpose: 'value',
+    });
+    return tuple && declaredTupleOwner(tuple, chain.steps, indexes);
+  }
   const [step] = chain.steps;
   if (step.kind === 'index')
     return (

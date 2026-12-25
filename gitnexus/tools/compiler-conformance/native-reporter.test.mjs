@@ -28,6 +28,55 @@ test('discovers product and provider tests in order and preserves explicit platf
   ]);
 });
 
+function failingBatch(dir, files) {
+  const output = path.join(dir, 'receipts.jsonl');
+  const env = {
+    ...process.env,
+    GITNEXUS_CONFORMANCE_TEST_FILES: JSON.stringify(files),
+    GITNEXUS_CONFORMANCE_RESULTS: output,
+  };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(
+    process.execPath,
+    [
+      '--test',
+      '--test-concurrency=1',
+      '--test-reporter=' + new URL('./native-reporter.mjs', import.meta.url).href,
+      ...files,
+    ],
+    { env, encoding: 'utf8' },
+  );
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  return { result, receipt: JSON.parse(readFileSync(output, 'utf8')) };
+}
+
+test('keeps the next receipt separate when a worker exits before its summary', (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'gitnexus-conformance-exit-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const aborted = path.join(dir, 'aborted.mjs');
+  const passing = path.join(dir, 'passing.mjs');
+  writeFileSync(
+    aborted,
+    [
+      "import { it } from 'node:test';",
+      "import { setImmediate } from 'node:timers/promises';",
+      "it('before exit', () => {});",
+      "it('exits', async () => { await setImmediate(); process.exit(3); });",
+    ].join('\n'),
+  );
+  writeFileSync(passing, "import { it } from 'node:test'; it('sibling', () => {});");
+  const { result, receipt } = failingBatch(dir, [aborted, passing]);
+  assert.match(result.stdout, /^ok \d+ - before exit$/m);
+  const failed = receipt.results.find(({ test }) => test.endsWith('/aborted.mjs'));
+  assert.equal(failed.success, false);
+  assert.ok(receipt.failureFiles.includes(failed.test));
+  const sibling = receipt.results.find(({ test }) => test.endsWith('/passing.mjs'));
+  assert.equal(sibling.success, true);
+  assert.equal(sibling.counts.passed, 1);
+  assert.deepEqual(sibling.cases, ['sibling']);
+});
+
 test('native conformance fails on skipped cases, todos, and empty suites or files', (t) => {
   const dir = mkdtempSync(path.join(tmpdir(), 'gitnexus-conformance-reporter-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -51,26 +100,8 @@ test('native conformance fails on skipped cases, todos, and empty suites or file
       "describe('populated suite', () => { it('child', () => {}); });",
     ].join('\n'),
   );
-  const output = path.join(dir, 'receipts.jsonl');
-  const env = {
-    ...process.env,
-    GITNEXUS_CONFORMANCE_TEST_FILES: JSON.stringify(files),
-    GITNEXUS_CONFORMANCE_RESULTS: output,
-  };
-  delete env.NODE_TEST_CONTEXT;
-  const result = spawnSync(
-    process.execPath,
-    [
-      '--test',
-      '--test-concurrency=1',
-      '--test-reporter=' + new URL('./native-reporter.mjs', import.meta.url).href,
-      ...files,
-    ],
-    { env, encoding: 'utf8' },
-  );
-  assert.ifError(result.error);
-  assert.equal(result.status, 1);
-  const { results, failures, failureFiles } = JSON.parse(readFileSync(output, 'utf8'));
+  const { result, receipt } = failingBatch(dir, files);
+  const { results, failures, failureFiles } = receipt;
   assert.equal(results.find(({ test }) => test.endsWith('/cases.mjs')).counts.skipped, 1);
   assert.equal(results.find(({ test }) => test.endsWith('/passing.mjs')).counts.passed, 1);
   const lateFailure = results.find(({ test }) => test.endsWith('/failing.mjs'));

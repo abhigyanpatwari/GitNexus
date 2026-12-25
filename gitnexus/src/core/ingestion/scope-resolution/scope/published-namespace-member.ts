@@ -219,21 +219,22 @@ function importedNamespaceValue(
   scopes: ScopeResolutionIndexes,
   purpose: LookupPurpose,
 ) {
-  if (!members.length) return;
   let published = importedMember(edge, first, scopes, purpose);
-  if (!published) return;
+  // A direct namespace export may itself be an alias target. Other direct
+  // members retain their ordinary module lookup and overload handling.
+  if (!published || (!members.length && published.def.type !== 'Namespace')) return;
   // Every hop consumes a written segment, including in a cycle of re-exports.
   let index = 0;
-  while (published.namespaceTargetFile) {
+  while (published.namespaceTargetFile && index < members.length) {
     const next = scopes.moduleExports?.get(published.namespaceTargetFile, members[index++]);
     if (!next || (purpose === 'value' && next.typeOnly)) return null;
-    if (index === members.length) {
-      const { def } = next;
-      const scope = scopes.moduleScopes.get(def.filePath);
-      if (!scope || !def.qualifiedName) return;
-      return new Map([[def.nodeId, { def, local: def.qualifiedName, scope }]]);
-    }
     published = next;
+  }
+  if (index === members.length) {
+    const { def } = published;
+    const scope = scopes.moduleScopes.get(def.filePath);
+    if (!scope || !def.qualifiedName) return;
+    return new Map([[def.nodeId, { def, local: def.qualifiedName, scope }]]);
   }
   return namespaceCandidates(
     [{ def: published.def, origin: 'import', via: edge }],
