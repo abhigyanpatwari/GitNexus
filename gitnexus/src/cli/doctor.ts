@@ -1,6 +1,6 @@
 import { getRuntimeCapabilities, getRuntimeFingerprint } from '../core/platform/capabilities.js';
 import { findLegacyLocalIndex } from '../storage/shared-store-lifecycle.js';
-import { resolveEmbeddingConfig } from '../core/embeddings/config.js';
+import { InvalidEmbeddingConfigError, resolveEmbeddingConfig } from '../core/embeddings/config.js';
 import { isHttpMode } from '../core/embeddings/http-client.js';
 import {
   getLocalEmbeddingRuntimeBlocker,
@@ -271,7 +271,6 @@ export function cachedUpdateDoctorLine(options: {
 export const doctorCommand = async () => {
   const fingerprint = getRuntimeFingerprint();
   const capabilities = getRuntimeCapabilities();
-  const embeddingConfig = resolveEmbeddingConfig();
 
   console.log(t('doctor.title') + '\n');
   console.log(t('doctor.runtime'));
@@ -384,14 +383,25 @@ export const doctorCommand = async () => {
   console.log('');
   console.log(t('doctor.embeddings'));
   console.log(`  ${label('doctor.labels.backend', 12)}${isHttpMode() ? 'http' : 'local'}`);
-  console.log(`  ${label('doctor.labels.device', 12)}${embeddingConfig.device}`);
-  console.log(`  ${label('doctor.labels.threads', 12)}${embeddingConfig.threads}`);
-  console.log(
-    `  ${label('doctor.labels.batch', 12)}${t('doctor.nodes', { count: embeddingConfig.batchSize })}`,
-  );
-  console.log(
-    `  ${label('doctor.labels.subBatch', 12)}${t('doctor.chunks', { count: embeddingConfig.subBatchSize })}`,
-  );
+  try {
+    const embeddingConfig = resolveEmbeddingConfig();
+    console.log(`  ${label('doctor.labels.device', 12)}${embeddingConfig.device}`);
+    console.log(`  ${label('doctor.labels.threads', 12)}${embeddingConfig.threads}`);
+    console.log(
+      `  ${label('doctor.labels.batch', 12)}${t('doctor.nodes', { count: embeddingConfig.batchSize })}`,
+    );
+    console.log(
+      `  ${label('doctor.labels.subBatch', 12)}${t('doctor.chunks', { count: embeddingConfig.subBatchSize })}`,
+    );
+  } catch (error) {
+    if (!(error instanceof InvalidEmbeddingConfigError)) {
+      throw error;
+    }
+    // A diagnostic command must still report the other probes when this
+    // configuration is invalid. Do not print fallback settings as effective.
+    process.stderr.write(`\n  ${error.message}\n\n`);
+    process.exitCode = 1;
+  }
   // Surface local-runtime support so macOS Intel users see up front that local
   // embeddings can't load here (the bundled ONNX Runtime ships no darwin/x64
   // native binding, #1515) — rather than discovering it only when
