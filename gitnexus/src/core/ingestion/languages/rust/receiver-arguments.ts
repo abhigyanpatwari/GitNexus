@@ -15,6 +15,14 @@ export interface ReceiverArgument {
 const MAX_DEPTH = 32;
 const UNKNOWN: ReceiverArgument = { head: '' };
 
+/** Lifetimes can be elided and cannot distinguish overlapping impls.
+ * A character constant has a closing quote and occupies a const slot. */
+export function receiverTypeArguments(spelling: string): string[] | undefined {
+  const args = typeApplicationArguments(spelling);
+  if (!args || !spelling.includes("'")) return args;
+  return args.filter((arg) => !/^'(?:r#)?[_\p{XID_Start}][_\p{XID_Continue}]*$/u.test(arg));
+}
+
 function borrowed(text: string, nested: (child: string) => ReceiverArgument): ReceiverArgument {
   const type = text
     .slice(1)
@@ -43,14 +51,15 @@ export function argumentPattern(
 ): ReceiverArgument {
   if (depth > MAX_DEPTH) return UNKNOWN;
   if (text === '_' && hole) return { head: hole() };
-  const variable = parameters.get(canonicalRustIdent(unbraceArgument(text)));
+  const bare = unbraceArgument(text);
+  const variable = parameters.get(canonicalRustIdent(bare));
   if (variable !== undefined) return variable;
   const nested = (arg: string) => argumentPattern(arg, parameters, at, hole, depth + 1);
   if (text.startsWith('&')) return borrowed(text, nested);
   if (text.startsWith('(') && text.endsWith(')')) return tuple(text, nested);
-  const open = text.indexOf('<');
+  const open = bare.startsWith("'") ? -1 : text.indexOf('<');
   if (open < 0) return at ? { head: text, at } : { head: text };
-  const args = typeApplicationArguments(text);
+  const args = receiverTypeArguments(text);
   if (!args) return UNKNOWN;
   return { head: text.slice(0, open).trimEnd(), args: args.map(nested), ...(at && { at }) };
 }

@@ -34,9 +34,14 @@ export function rustConstInteger(
   const magnitude = unsignedMagnitude(digits);
   // rustc rejects magnitudes beyond u128 even with overflowing_literals allowed.
   if (magnitude === undefined || magnitude >= 1n << 128n) return;
-  const bits = type.endsWith('size') ? 64 : Number(type.slice(1));
   const value = negative ? -magnitude : magnitude;
-  const truncated = type.startsWith('i') ? BigInt.asIntN(bits, value) : BigInt.asUintN(bits, value);
+  const convert = type.startsWith('i') ? BigInt.asIntN : BigInt.asUintN;
+  // Cargo source roots carry no information about the compilation target.
+  // Without a known pointer width require the same value on 16/32/64-bit Rust.
+  const pointerSized = type.endsWith('size');
+  const truncated = convert(pointerSized ? 16 : Number(type.slice(1)), value);
+  if (pointerSized && (truncated !== convert(32, value) || truncated !== convert(64, value)))
+    return;
   if (truncated !== value && !permitsOverflow()) return;
   return 'integer:' + truncated;
 }

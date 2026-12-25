@@ -137,3 +137,16 @@ impl Byte<0> {
         0
     }
 }
+
+impl Code<'<'> {
+    pub(super) fn ascii() -> u32 {
+        60
+    }
+}
+
+pub struct View<'a>(pub &'a u8);
+impl<'a> Slot<View<'a>> {
+    pub(super) fn borrowed() -> u32 {
+        1
+    }
+}

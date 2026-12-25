@@ -23,9 +23,12 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { rustIndexOperand } from './index-operand.js';
 import { collectOverflowLints, type OverflowRule } from './literal-lints.js';
-import { argumentPattern, type ReceiverArgument } from './receiver-arguments.js';
+import {
+  argumentPattern,
+  receiverTypeArguments,
+  type ReceiverArgument,
+} from './receiver-arguments.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
-import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
   isExcludedRustItem,
   rustExportsMacro,
@@ -343,7 +346,7 @@ function inherentSpecialization(impl: SyntaxNode): RustInherentArgument[] | unde
   if (type?.type !== 'generic_type') return;
   // Read the same argument boundaries as the call site. A negative const
   // literal can span two named children in the grammar.
-  const args = typeApplicationArguments(
+  const args = receiverTypeArguments(
     rustTypeListCapture('@declaration.type-parameters', type).text,
   );
   if (!args?.length) return;

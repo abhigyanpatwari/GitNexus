@@ -43,6 +43,7 @@ import {
   rustInlineScopePath,
   rustMacroFactsOf,
   rustModuleScope,
+  rustNamedImports,
   rustVisibleAliasItems,
 } from './import-target.js';
 import type { RustImportModule } from './inline-imports.js';
@@ -53,6 +54,7 @@ import {
   applyDefaults,
   argumentPattern,
   receiverMatcher,
+  receiverTypeArguments,
   substitute,
   type ArgumentSite,
   type ReceiverArgument,
@@ -628,7 +630,7 @@ function aliasTarget(
 /** Compose substitutions at the declaration, including defaults on an
  * intermediate alias. The call supplies only the outer alias's arguments. */
 function applyAlias(alias: SymbolDefinition, target: AliasResolution): AliasResolution {
-  const written = typeApplicationArguments(alias.declaredType ?? '') ?? [];
+  const written = receiverTypeArguments(alias.declaredType ?? '') ?? [];
   const parameters = new Map(alias.typeParameters?.map((param, i) => [param.name, { head: i }]));
   const supplied = applyDefaults(
     target.alias ?? target.owner,
@@ -903,6 +905,64 @@ function declaredChildren(
   return next;
 }
 
+/** Follow a module use from the scope that wrote it, with visibility
+ * checked from the caller. Keep the inline path as well as the file. */
+function importedLocations(
+  parent: RustImportModule,
+  scope: Scope,
+  name: string,
+  { callerParsed, site }: QualifiedLookup,
+  workspace: ImportResolutionWorkspace,
+): ModuleLocations | null | undefined {
+  const sources = rustNamedImports(scope.id, name, workspace);
+  if (!sources) return;
+  if (sources.length !== 1) return null;
+  const source = sources[0];
+  if (
+    !rustRestrictionAdmits(
+      source.restrictedVisibility,
+      parent.file,
+      callerParsed.filePath,
+      workspace,
+      site.inScope,
+    )
+  )
+    return null;
+  const path = source.targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
+  const locations = rustModuleLocations(
+    parent.file,
+    parent.module,
+    path,
+    source.targetRaw.startsWith('::'),
+    workspace,
+  );
+  if (!locations?.length) return;
+  const first = locations[0];
+  return locations.every(
+    (at) => !at.conflicting && at.file === first.file && at.module === first.module,
+  )
+    ? locations
+    : null;
+}
+
+/** Through a chain of re-exports the written path can end in another
+ * alias. The linked namespace names the declaration in its own file. */
+function moduleAliasLocations(
+  def: SymbolDefinition,
+  target: DeclaredCandidate | undefined,
+  workspace: ImportResolutionWorkspace,
+): { readonly locations: ModuleLocations } | DeclaredCandidate | null {
+  if (!target) return null;
+  const name = target.segments.at(-1);
+  if (!name) return target;
+  const inline = def.namespacePrefix?.replaceAll('.', '::') ?? '';
+  const parents = rustModuleLocations(def.filePath, inline, ['self'], false, workspace);
+  if (!parents?.length) return target;
+  const locations = declaredChildren(parents, name, workspace.allFilePaths);
+  if (locations === null) return null;
+  return locations ? { locations } : target;
+}
+
 /** An anchored alias belongs to the named parent. A local use in the
  * calling function must not shadow that parent's declaration. */
 function declaredImport(
@@ -910,7 +970,7 @@ function declaredImport(
   name: string,
   lookup: QualifiedLookup,
   workspace: ImportResolutionWorkspace,
-): DeclaredTarget {
+): DeclaredTarget | { readonly locations: ModuleLocations } {
   const parent = parents[0];
   if (!parents.every((at) => at.file === parent.file && at.module === parent.module))
     return undefined;
@@ -923,13 +983,29 @@ function declaredImport(
     const alias = claim.bindings.find(({ def }) => def.type === 'TypeAlias');
     if (alias) return { importedType: alias.def, parent, name };
   }
+  const locations = importedLocations(parent, scope, name, lookup, workspace);
+  if (locations === null) return null;
+  if (locations) return { locations };
   const { imports } = claim;
   if (imports.length !== 1 || !scopes.imports.edgesAt(scope.id)?.includes(imports[0]))
     return undefined;
   const edge = imports[0];
   const def = edge.targetDefId === undefined ? undefined : scopes.defs.get(edge.targetDefId);
   if (def && isShapeLike(def.type)) return { importedType: def, parent, name };
-  return moduleOfImport(edge, scopes, workspaceIndex, index) ?? null;
+  const target = moduleOfImport(edge, scopes, workspaceIndex, index);
+  if (def?.type === 'Namespace') return moduleAliasLocations(def, target, workspace);
+  return target ?? null;
+}
+
+function declaredStep(
+  parents: ModuleLocations,
+  name: string,
+  lookup: QualifiedLookup,
+  workspace: ImportResolutionWorkspace,
+): ReturnType<typeof declaredImport> {
+  const children = declaredChildren(parents, name, workspace.allFilePaths);
+  if (children === undefined) return declaredImport(parents, name, lookup, workspace);
+  return children && { locations: children };
 }
 
 function declaredModuleTarget(
@@ -944,21 +1020,26 @@ function declaredModuleTarget(
   if (start === segments.length) return undefined;
   let parents = rustModuleLocations(file, inline, segments.slice(0, start), false, workspace);
   for (let i = start; i < segments.length && parents?.length; i++) {
-    const name = segments[i];
-    const children = declaredChildren(parents, name, workspace.allFilePaths);
-    if (children === null) return null;
-    if (children) {
-      parents = children;
+    const via = declaredStep(parents, segments[i], lookup, workspace);
+    if (via === null) return null;
+    if (via === undefined) return;
+    if ('locations' in via) {
+      parents = via.locations;
       continue;
     }
-    const via = declaredImport(parents, name, lookup, workspace);
-    if (i === segments.length - 1 || !via) return via;
+    if (i === segments.length - 1) return via;
     if ('importedType' in via || !via.declaredFile) return undefined;
     parents = rustModuleLocations(via.declaredFile, '', ['self'], false, workspace);
   }
-  const first = parents?.[0];
+  return asDeclaredModule(parents?.[0], lookup.index);
+}
+
+function asDeclaredModule(
+  first: RustImportModule | undefined,
+  index: RustModuleIndex,
+): DeclaredCandidate | undefined {
   if (!first) return undefined;
-  const target = moduleOfDef(first.file, first.module.replaceAll('::', '.'), lookup.index);
+  const target = moduleOfDef(first.file, first.module.replaceAll('::', '.'), index);
   return target && { ...target, declaredFile: first.file };
 }
 
@@ -968,11 +1049,11 @@ function declaredModule(target: DeclaredCandidate, lookup: QualifiedLookup): Dec
   if (!facts || !segments || segments.length < 2) return undefined;
   // A file import starts lookup in the selected file. Following the file
   // stem would lose both the alias and subsequent #[path] overrides.
-  const file = target.declaredFile ?? lookup.callerParsed.filePath;
-  const inline = target.declaredFile
-    ? ''
-    : rustInlineScopePath(lookup.site.inScope, facts.workspace.parsedFiles);
-  const key = [file, inline, ...segments].join('\0');
+  const caller = lookup.callerParsed.filePath;
+  const viewer = rustInlineScopePath(lookup.site.inScope, facts.workspace.parsedFiles);
+  const file = target.declaredFile ?? caller;
+  const inline = target.declaredFile ? '' : viewer;
+  const key = [caller, viewer, target.declaredFile ?? '', ...segments].join('\0');
   if (!facts.declaredModules.has(key)) {
     facts.declaredModules.set(
       key,
@@ -1216,7 +1297,7 @@ function receiverArguments(
   alias: AliasResolution | undefined,
   infer: boolean,
 ): readonly ReceiverArgument[] {
-  const written = typeApplicationArguments(path);
+  const written = receiverTypeArguments(path);
   const declaration = alias?.alias ?? owner;
   const parameters = new Map<string, ReceiverArgument>();
   let nextHole = 0;

@@ -21,8 +21,8 @@
   },
   "rust-build-type-alias": {
     "path": "compiler-conformance/rust-build-type-alias",
-    "edges": 28,
-    "declarations": 47
+    "edges": 32,
+    "declarations": 55
   },
   "rust-dir-build": {
     "path": "compiler-conformance/rust-dir-build",

@@ -584,6 +584,20 @@ function inlineProjection(context: ImportResolutionWorkspace): RustInlineImports
   return lookup;
 }
 
+/** Named uses retain the source path and restriction after import linking. */
+export function rustNamedImports(
+  scope: string,
+  name: string,
+  context: ImportResolutionWorkspace,
+): readonly ParsedImport[] | undefined {
+  const named = workspaceFor(context).importsByScope.get(scope);
+  if (!named) return;
+  const plain = named.get(name);
+  const raw = named.get(`r#${name}`);
+  // Both spellings bind the same Rust identifier (E0252).
+  return plain && raw ? [...plain, ...raw] : (plain ?? raw);
+}
+
 /** Check the visibility of each re-export, both for an alias and for
  * the name on its right-hand side. These can have different viewers. */
 export function* rustVisibleAliasItems(

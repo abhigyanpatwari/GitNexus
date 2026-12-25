@@ -133,3 +133,36 @@ pub fn through_trait_alias() -> u32 {
 pub fn through_overflow() -> u32 {
     build::Byte::<256>::zero()
 }
+
+pub fn through_less() -> u32 {
+    build::Code::<'<'>::ascii()
+}
+
+pub fn through_lifetime() -> u32 {
+    build::Slot::<build::View<'_>>::borrowed()
+}
+
+pub mod api {
+    pub fn produce() -> u32 {
+        1
+    }
+    pub mod sub {
+        pub fn produce() -> u32 {
+            2
+        }
+    }
+}
+
+pub mod facade {
+    pub use crate::api as alias;
+}
+
+pub fn through_namespace() -> u32 {
+    crate::facade::alias::sub::produce()
+}
+
+pub use crate::facade::alias as forwarded;
+
+pub fn through_module_alias() -> u32 {
+    crate::forwarded::sub::produce()
+}

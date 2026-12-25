@@ -22,10 +22,17 @@ for (const name of ['rust-dir-build', 'rust-file-build', 'rust-dir-build-path'])
   });
 }
 
-function assertRustError(dir: string, code: string | RegExp) {
+function assertRustError(dir: string, code: string | RegExp, flags: readonly string[] = []) {
   const check = spawnSync(
     compilerPath('rustc'),
-    ['--edition=2021', '--crate-type=lib', '--emit=metadata', '--error-format=json', 'src/lib.rs'],
+    [
+      '--edition=2021',
+      '--crate-type=lib',
+      '--emit=metadata',
+      '--error-format=json',
+      ...flags,
+      'src/lib.rs',
+    ],
     { cwd: dir, encoding: 'utf8', timeout: 30_000 },
   );
   if (check.error) throw check.error;
@@ -342,6 +349,43 @@ const defaulted =
   'pub struct Choice<T,U=u8>(T,U); impl<T> Choice<T> { pub fn make() -> u32 { 8 } }';
 const nested = 'pub struct Slot<T>(T); impl<T> Slot<Vec<T>> { pub fn make() -> u32 { 1 } }';
 const byte = 'pub struct Byte<const N:u8>; impl Byte<0> { pub fn make() -> u32 { 0 } }';
+
+for (const [description, attributes, rejected, flags = []] of [
+  ['allowed on mod build', '#[allow(overflowing_literals)]', false],
+  ['denied on mod build', '#![allow(overflowing_literals)]\n#[deny(overflowing_literals)]', true],
+  [
+    'denied by an enabled feature',
+    '#![allow(overflowing_literals)]\n#[cfg_attr(feature="strict",deny(overflowing_literals))]',
+    true,
+    ['--cfg', 'feature="strict"'],
+  ],
+] as const) {
+  it(`checks overflowing literals in the selected build module when ${description}`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gn-rust-module-lint-'));
+    try {
+      mkdirSync(join(dir, 'src/build'), { recursive: true });
+      writeFileSync(join(dir, 'src/lib.rs'), `${attributes}\npub mod build;`);
+      writeFileSync(
+        join(dir, 'src/build/mod.rs'),
+        `${byte}\npub fn probe() -> u32 { Byte::<256>::make() }`,
+      );
+      if (rejected) assertRustError(dir, 'overflowing_literals', flags);
+      else
+        execFileSync(
+          compilerPath('rustc'),
+          ['--edition=2021', '--crate-type=lib', '--emit=metadata', 'src/lib.rs'],
+          { cwd: dir, timeout: 30_000 },
+        );
+      const result = await runPipelineFromRepo(dir, () => {});
+      const calls = getRelationships(result, 'CALLS').map(({ source, target }) => [source, target]);
+      assert.deepEqual(calls, rejected ? [] : [['probe', 'make']]);
+      assert.ok(getNodesByLabel(result, 'Function').includes('probe'));
+    } finally {
+      cleanupTempDirSync(dir);
+    }
+  });
+}
+
 for (const [code, declaration, imports, path, parameters = '', body = `${path}::make()`] of [
   ['E0391', 'pub type Alias = Other; type Other = Alias;', exported, selected],
   ['E0432', excluded, exported, selected],
@@ -404,6 +448,12 @@ for (const [code, declaration, imports, path, parameters = '', body = `${path}::
   ],
   ['overflowing_literals', byte, '', 'build::Byte::<256>'],
   ['overflowing_literals', byte, '#[deny(overflowing_literals)]', 'build::Byte::<256>'],
+  [
+    'E0453',
+    byte,
+    '#[cfg_attr(all(),forbid(overflowing_literals),allow(overflowing_literals))]',
+    'build::Byte::<256>',
+  ],
   ['E0599', byte, '#[allow(overflowing_literals)]', 'build::Byte::<257>'],
   ['E0308', byte, '#[allow(overflowing_literals)]', 'build::Byte::<256u16>'],
   [
@@ -416,6 +466,24 @@ for (const [code, declaration, imports, path, parameters = '', body = `${path}::
   ['E0034', overloaded + ' pub type Alias<T> = Slot<T>;', exported, selected],
   ['E0603', 'type Alias = crate::Item;', 'use build::Alias;', 'Alias'],
   ['E0603', 'type Alias = crate::Item;', '', 'build::Alias'],
+  [
+    'E0252',
+    'pub fn make() -> u32 { 1 }',
+    'pub mod api { pub fn make() -> u32 { 2 } }\nmod facade { pub use crate::build as r#alias; pub use crate::api as alias; }',
+    'crate::facade::alias',
+  ],
+  [
+    'E0603',
+    'pub fn make() -> u32 { 1 }',
+    'mod facade { use crate::build as alias; }',
+    'crate::facade::alias',
+  ],
+  [
+    'E0603',
+    'pub mod sub { pub fn make() -> u32 { 1 } }',
+    'mod facade { pub(self) use crate::build as alias; }',
+    'crate::facade::alias::sub',
+  ],
   [
     'E0603',
     'pub struct Alias; impl Alias { pub fn make() -> u32 { 1 } }',
