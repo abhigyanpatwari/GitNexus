@@ -367,7 +367,15 @@ describe('direct CLI tool commands', () => {
 
   it('handles zero relationships and preserves ambiguity and failure payloads', async () => {
     const { contextCommand } = await import('../../src/cli/tool.js');
+    const evidence = {
+      epistemic: 'lower-bound',
+      boundaries: ['Cross-language references may be missing'],
+      unresolved: 'An empty incoming list does not prove this property is unused.',
+      anchorLanguages: ['java'],
+      staleness: { status: 'current', branch: 'feature/demo', lastCommit: 'abc123' },
+    };
     const empty = {
+      ...evidence,
       status: 'found',
       symbol: { name: 'A' },
       incoming: {},
@@ -381,7 +389,10 @@ describe('direct CLI tool commands', () => {
       .mockResolvedValueOnce(ambiguous)
       .mockResolvedValueOnce(failure);
     for (const name of ['A', 'B', 'C']) await contextCommand(name, { compact: true });
-    expect(JSON.parse(writeSyncMock.mock.calls[0][1]).processes).toEqual({ items: [], omitted: 0 });
+    expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toMatchObject({
+      ...evidence,
+      processes: { items: [], omitted: 0 },
+    });
     expect(JSON.parse(writeSyncMock.mock.calls[1][1])).toEqual(ambiguous);
     expect(JSON.parse(writeSyncMock.mock.calls[2][1])).toEqual(failure);
     expect(process.exitCode).toBe(1);

@@ -1,3 +1,4 @@
+import type { EpistemicCauses } from '../mcp/local/local-backend.js';
 import { t } from './i18n/index.js';
 
 interface RelatedSymbol {
@@ -15,9 +16,13 @@ interface ContextPreview {
   typed_properties?: RelatedSymbol[];
   processes: { name: string; step_index: number; step_count: number }[];
   epistemic?: string;
+  boundaries?: string[];
+  causes?: EpistemicCauses;
+  unresolved?: string;
+  anchorLanguages?: readonly string[];
   warning?: string;
   partial?: boolean;
-  staleness?: { status: string; hint?: string };
+  staleness?: { status: string; branch?: string; lastCommit?: string; hint?: string };
   graph_integrity?: { status: string };
 }
 
@@ -51,9 +56,13 @@ export function formatCompactContext(result: ContextPreview, limit: number): str
       step_count,
     })),
     epistemic: result.epistemic,
+    boundaries: result.boundaries,
+    causes: result.causes,
+    unresolved: result.unresolved,
+    anchorLanguages: result.anchorLanguages,
     graph_integrity:
       result.graph_integrity?.status === 'verified' ? undefined : result.graph_integrity,
-    staleness: result.staleness?.status === 'current' ? undefined : result.staleness,
+    staleness: result.staleness,
     warning: result.warning,
     partial: result.partial,
     hint: t('tool.context.full'),
