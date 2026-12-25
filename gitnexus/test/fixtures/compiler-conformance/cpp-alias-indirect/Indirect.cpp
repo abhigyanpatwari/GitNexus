@@ -19,6 +19,7 @@ using RefPointer = Pointer&;
 using TopConst = Left* const;
 typedef Left* TypedefPtr;
 typedef const Left& TypedefRef;
+typedef Left&& TypedefRRef;
 
 constexpr int pointerAlias(Pointer v) { return v->run(); }
 constexpr int referenceAlias(Reference v) { return v.run(); }
@@ -32,6 +33,7 @@ constexpr int topConst(TopConst v) { return v->read(); }
 constexpr int byPtrReference(RefPointer v) { return v->read(); }
 constexpr int tdPointer(TypedefPtr v) { return v->read(); }
 constexpr int tdReference(TypedefRef v) { return v.read(); }
+constexpr int tdRvalue(TypedefRRef v) { return v.read(); }
 
 constexpr bool check() {
     Left l;
@@ -41,7 +43,7 @@ constexpr bool check() {
            frozenPointer(p) == 3 && frozenReference(l) == 3 &&
            rvalueReference(Left{}) == 2 && cvPointer(p) == 2 &&
            topConst(p) == 2 && byPtrReference(p) == 2 &&
-           tdPointer(p) == 2 && tdReference(l) == 3;
+           tdPointer(p) == 2 && tdReference(l) == 3 && tdRvalue(Left{}) == 2;
 }
 
 static_assert(check());

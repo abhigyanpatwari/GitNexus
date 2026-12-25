@@ -459,17 +459,15 @@ export function resolveCppReceiverMember(
   model: SemanticModel,
 ): ReceiverMemberResolution | undefined {
   if (callsite.kind !== 'call') return undefined;
-  const ownMethods = model.methods.lookupAllByOwner(ownerDef.nodeId, memberName);
-  const introduced = introducedDefinitions(ownerDef.nodeId, memberName, model);
   const receiver = cppCallObject(
     scopes.scopeTree.getScope(callsite.inScope)?.filePath,
     callsite,
     scopes,
   );
 
-  // The declarations in this class and its using-declarations form one overload set.
-  if (ownMethods.length || introduced.length) {
-    return chooseOverload(uniqueDefinitions([...ownMethods, ...introduced]), callsite, receiver);
+  if (!memberUsingsByDefId.has(ownerDef.nodeId)) {
+    const own = model.methods.lookupAllByOwner(ownerDef.nodeId, memberName);
+    if (own.length) return chooseOverload(uniqueDefinitions(own), callsite, receiver);
   }
 
   const lookup = inheritedLookupSet(ownerDef.nodeId, memberName, model);
@@ -579,44 +577,57 @@ export function cppInheritedTypeDeclarations(
   return ambiguous || budget.truncated ? null : result;
 }
 
+interface MethodLookupWalk {
+  readonly active: Set<string>;
+  remaining: number;
+  truncated: boolean;
+  conflict?: Extract<CachedInheritedLookup, { kind: 'ambiguous' }>;
+}
+
 function inheritedLookupSet(
   ownerDefId: string,
   memberName: string,
   model: SemanticModel,
+  walk?: MethodLookupWalk,
 ): CachedInheritedLookup {
   const cacheKey = `${ownerDefId}\0${memberName}`;
   const cached = inheritedLookupCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
-  const budget = { remaining: MAX_INHERITANCE_VISITS, truncated: false };
+  const state: MethodLookupWalk = walk ?? {
+    active: new Set(),
+    remaining: MAX_INHERITANCE_VISITS,
+    truncated: false,
+  };
+  if (state.active.has(ownerDefId)) return { kind: 'ambiguous', candidateIds: [] };
+  state.active.add(ownerDefId);
   const occurrences = collectInheritedOccurrences(
     ownerDefId,
-    (id) =>
-      uniqueDefinitions([
-        ...model.methods.lookupAllByOwner(id, memberName),
-        ...introducedDefinitions(id, memberName, model),
-      ]),
+    (id) => introducedDefinitions(id, memberName, model, state),
     [],
     undefined,
     new Set(),
-    budget,
+    state,
   );
-  if (budget.truncated) {
-    const conservative: CachedInheritedLookup = {
-      kind: 'ambiguous',
-      candidateIds: uniqueDefinitions(occurrences.flatMap((entry) => entry.definitions)).map(
-        (definition) => definition.nodeId,
-      ),
-    };
-    inheritedLookupCache.set(cacheKey, conservative);
-    return conservative;
-  }
-  if (occurrences.length === 0) {
-    const none: CachedInheritedLookup = { kind: 'none' };
-    inheritedLookupCache.set(cacheKey, none);
-    return none;
-  }
+  state.active.delete(ownerDefId);
+  if (state.conflict) return state.conflict;
+  if (state.truncated) return ambiguousLookup(occurrences);
+  const result = classifyOccurrences(occurrences);
+  inheritedLookupCache.set(cacheKey, result);
+  return result;
+}
 
+function ambiguousLookup(occurrences: MemberOccurrence[]): CachedInheritedLookup {
+  return {
+    kind: 'ambiguous',
+    candidateIds: uniqueDefinitions(occurrences.flatMap((entry) => entry.definitions)).map(
+      (definition) => definition.nodeId,
+    ),
+  };
+}
+
+function classifyOccurrences(occurrences: MemberOccurrence[]): CachedInheritedLookup {
+  if (occurrences.length === 0) return { kind: 'none' };
   const undominated = undominatedOccurrences(occurrences);
   const groups = new Map<string, MemberOccurrence[]>();
   for (const occurrence of undominated) {
@@ -629,35 +640,53 @@ function inheritedLookupSet(
     else bucket.push(occurrence);
   }
 
-  let result: CachedInheritedLookup;
-  if (groups.size !== 1) {
-    result = {
-      kind: 'ambiguous',
-      candidateIds: uniqueDefinitions(undominated.flatMap((entry) => entry.definitions)).map(
-        (definition) => definition.nodeId,
-      ),
-    };
-  } else {
-    result = {
-      kind: 'candidates',
-      definitions: groups.values().next().value?.[0]?.definitions ?? [],
-    };
-  }
-  inheritedLookupCache.set(cacheKey, result);
-  return result;
+  if (groups.size !== 1) return ambiguousLookup(undominated);
+  return {
+    kind: 'candidates',
+    definitions: groups.values().next().value?.[0]?.definitions ?? [],
+  };
+}
+
+// A declaration in the derived class hides just the matching base overload.
+// Keep distinct parameter shapes and cv/ref-qualified methods in the set.
+function hidesIntroducedMethod(own: SymbolDefinition, base: SymbolDefinition): boolean {
+  const count = own.parameterCount;
+  if (count === undefined || count !== base.parameterCount) return false;
+  if (own.typeParameters?.length !== base.typeParameters?.length) return false;
+  if (differentObjectRequirements([own, base])) return false;
+  if (count === 0) return true;
+  if (own.parameterTypes?.length !== count || base.parameterTypes?.length !== count) return false;
+  return (
+    own.parameterTypes.every((type, i) => type === base.parameterTypes?.[i]) &&
+    parameterShapeIdTag(own.parameterTypes, own.parameterTypeClasses, true) ===
+      parameterShapeIdTag(base.parameterTypes, base.parameterTypeClasses, true)
+  );
 }
 
 function introducedDefinitions(
   ownerDefId: string,
   memberName: string,
   model: SemanticModel,
+  state: MethodLookupWalk,
 ): SymbolDefinition[] {
-  const definitions: SymbolDefinition[] = [];
+  const own = model.methods.lookupAllByOwner(ownerDefId, memberName);
+  const definitions = [...own];
   for (const entry of memberUsingsByDefId.get(ownerDefId) ?? []) {
     if (entry.memberName !== memberName) continue;
-    definitions.push(...model.methods.lookupAllByOwner(entry.baseDefId, memberName));
+    // Qualified lookup in the nominated base can itself follow another
+    // using-declaration. Share the visit budget across the complete lookup.
+    const lookup = inheritedLookupSet(entry.baseDefId, memberName, model, state);
+    if (lookup.kind === 'ambiguous') {
+      state.conflict = lookup;
+      break;
+    }
+    if (lookup.kind === 'candidates') {
+      for (const method of lookup.definitions) {
+        if (!own.some((local) => hidesIntroducedMethod(local, method))) definitions.push(method);
+      }
+    }
   }
-  return definitions;
+  return uniqueDefinitions(definitions);
 }
 
 function uniqueDefinitions(definitions: readonly SymbolDefinition[]): SymbolDefinition[] {

@@ -225,6 +225,13 @@ describe('C++ type-alias qualified calls', () => {
       struct Mixed : Override, Shared {};
       void distinctBases() { Mixed::Pick::run(); }
 
+      struct First { void run(int); };
+      struct Second { void run(int); };
+      struct Both : First, Second {};
+      struct Derived : Both { using Both::run; void run(double); };
+      using Invalid = Derived;
+      void ambiguousUsing(Invalid value) { value.run(1); }
+
       struct Item { static void run(); };
       void incompleteLocal() { struct Item; using Local = Item; Local::run(); }
     `,
@@ -334,6 +341,7 @@ describe('C++ type-alias qualified calls', () => {
     ['lateAlias', rejected, []],
     ['recursiveAlias', rejected, []],
     ['distinctBases', rejected, []],
+    ['ambiguousUsing', rejected, []],
     ['incompleteLocal', rejected, []],
     ['early', incomplete, []],
     ['late', incomplete, ['Method:main.cpp:Future.run#0']],

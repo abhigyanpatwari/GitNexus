@@ -454,9 +454,11 @@ export function emitCppScopeCaptures(
       nodeMap['@declaration.function'] ?? nodeMap['@declaration.method'],
       'function_definition',
     );
+    // Union declarations have a single capture, even for partial specializations.
+    const template = (callable ?? nodeMap['@declaration.union'])?.parent;
     const parameters =
-      callable?.parent?.type === 'template_declaration'
-        ? callable.parent.childForFieldName('parameters')
+      template?.type === 'template_declaration'
+        ? template.childForFieldName('parameters')
         : nodeMap['@declaration.type-parameters'];
     if (parameters) {
       grouped['@declaration.type-parameters'] = cppTypeParameterCapture(
@@ -1040,12 +1042,11 @@ function preserveIndirectTypedef(
   name: SyntaxNode | undefined,
 ): void {
   if (declaration?.type !== 'type_definition') return;
-  const parent = name?.parent?.type;
-  if (parent !== 'pointer_declarator' && parent !== 'reference_declarator') return;
+  const suffix = name?.parent?.firstChild?.type;
+  if (suffix !== '*' && suffix !== '&' && suffix !== '&&') return;
   const type = grouped['@declaration.field-type'];
   if (!type) return;
   const cv = cppMethodQualifiers(declaration).cv;
-  const suffix = parent === 'pointer_declarator' ? '*' : '&';
   grouped['@declaration.field-type'] = {
     ...type,
     text: (cv === 'none' ? '' : cv + ' ') + type.text + suffix,

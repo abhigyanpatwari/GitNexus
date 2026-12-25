@@ -68,3 +68,12 @@ static_assert(unionRepeated() == 9);
 static_assert(unionIntroduced() == 10);
 static_assert(unionForward() == 11);
 static_assert(unionNested() == 12);
+
+namespace templates {
+template<class T> union Payload { T value; };
+template<class T> union Payload<T*> { T* pointer; };
+using Stored = Payload<int>;
+using Address = Payload<int*>;
+static_assert(Stored{42}.value == 42);
+static_assert(Address{nullptr}.pointer == nullptr);
+}

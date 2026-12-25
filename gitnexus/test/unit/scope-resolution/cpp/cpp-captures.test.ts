@@ -360,6 +360,28 @@ describe('emitCppScopeCaptures — typedef/alias declarations', () => {
     },
   );
 
+  it('keeps union template parameters and partial specialization arguments', () => {
+    const source = `
+      template<class T> union Payload { T value; };
+      template<class T> union Payload<T*> { T* pointer; };
+    `;
+    const file = extractParsedFile(cppProvider, source, 'payload.cpp');
+    const unions = file?.localDefs.filter((def) => def.type === 'Union');
+    expect(unions).toHaveLength(2);
+    expect(unions?.map((def) => def.typeParameters?.map((param) => param.name))).toEqual([
+      ['T'],
+      ['T'],
+    ]);
+    expect(unions?.map((def) => def.templateArguments)).toEqual([undefined, ['T*']]);
+  });
+
+  it('distinguishes lvalue and rvalue references in typedef declarations', () => {
+    const source = 'struct X {}; typedef X& Left; typedef X&& Right;';
+    const file = extractParsedFile(cppProvider, source, 'refs.cpp');
+    const aliases = file?.localDefs.filter((def) => def.type === 'Typedef');
+    expect(aliases?.map((def) => def.declaredType)).toEqual(['X&', 'X&&']);
+  });
+
   it('keeps an anonymous union body out of the typedef target', () => {
     const src = 'typedef union { int field; } Handle;';
     const aliases = allMatches(src, (tags) => tags.includes('@declaration.typedef'));

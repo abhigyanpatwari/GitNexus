@@ -7,7 +7,7 @@ const CPP_SCOPE_QUERY = `
 (namespace_definition) @scope.namespace
 (class_specifier) @scope.class
 (struct_specifier) @scope.class
-(union_specifier name: (type_identifier)) @scope.class
+(union_specifier name: [(type_identifier) (template_type)]) @scope.class
 (function_definition) @scope.function
 (lambda_expression) @scope.function
 (compound_statement) @scope.block
@@ -59,6 +59,12 @@ const CPP_SCOPE_QUERY = `
   type: (struct_specifier !name
     body: (field_declaration_list))
   declarator: (type_identifier) @declaration.name) @declaration.struct
+
+(union_specifier
+  name: (template_type
+    (type_identifier) @declaration.name
+    (template_argument_list) @declaration.template-arguments)
+  body: (field_declaration_list)) @declaration.union
 
 ;; ─── Declarations — class / struct inside template_declaration ───────
 ;; \`parameters:\` is the DECLARED parameter list (\`template <class T>\`), which

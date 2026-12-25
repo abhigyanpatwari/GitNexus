@@ -74,6 +74,7 @@ interface AliasIndex {
   readonly indirections: Map<DefId, Indirection>;
   readonly templateArities: Map<DefId, AliasArity>;
   readonly namespaces: Map<string, Candidates<NamespaceOpening>>;
+  readonly anonymousParents: Set<string>;
   readonly members: Map<string, Candidates<ScopeId>>;
   readonly targets: Map<DefId, DefId | ForwardTag | null>;
   readonly includedAt: Map<string, DeclarationPoint[]>;
@@ -142,6 +143,7 @@ function createAliasIndex(scopes: ScopeResolutionIndexes): AliasIndex {
     corrected: new Map(),
     paths: new Map(),
     namespaces: new Map(),
+    anonymousParents: new Set(),
     forwards: new Map(),
     templateArities: new Map(),
     qualifiers: new Map(),
@@ -176,11 +178,19 @@ function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
   if (hasAliases) index.includedAt.set(file.filePath, []);
 }
 
+// Unnamed namespace reopenings share a path. The normal include and
+// source-order checks restrict declarations to the translation unit.
+const ANONYMOUS = '<unnamed>';
+
 /** A nested-namespace specifier opens each component, including through
  * enclosing inline namespaces. All spellings point to the same path. */
 function openNamespace(scope: Scope, parentPath: string, index: AliasIndex): string | undefined {
   const name = cppNamespaceName(scope);
-  if (!name) return isCppAnonymousNamespaceScope(scope.id) ? parentPath : undefined;
+  if (!name) {
+    if (!isCppAnonymousNamespaceScope(scope.id)) return;
+    index.anonymousParents.add(parentPath);
+    return key(parentPath, ANONYMOUS);
+  }
   let suffix = '';
   for (const part of name.split('.')) {
     suffix = key(suffix, part);
@@ -437,6 +447,31 @@ function namespaceOpening(qualifiedName: string, use: Use): string | undefined {
   return undefined;
 }
 
+function mergeQualifiers(left: Qualifier, right: Qualifier, use: Use): Qualifier {
+  if (left === undefined || left === right) return right;
+  if (right === undefined) return left;
+  if (!left || !right || typeof left === 'string' || typeof right === 'string') return null;
+  if ('tag' in left || 'tag' in right) return null;
+  return merge(left, right, use);
+}
+
+function namespaceBindings(declarations: Candidates<ScopeId> | undefined, name: string, use: Use) {
+  const { index } = use;
+  let match: Lookup;
+  let imported: Lookup;
+  for (const id of candidates(declarations, use)) {
+    const scope = index.scopes.scopeTree.getScope(id);
+    if (!scope) continue;
+    const bindings = index.corrected.get(id) ?? scope.bindings;
+    const own = matchBindings(bindings.get(name), scope.filePath, use);
+    match = merge(match, own, use);
+    if (match === null) break;
+    const refs = index.scopes.bindingAugmentations.get(id)?.get(name);
+    if (refs) imported = merge(imported, matchBindings(refs, scope.filePath, use), use);
+  }
+  return { match, imported };
+}
+
 function inNamespace(
   path: string,
   name: string,
@@ -446,18 +481,7 @@ function inNamespace(
   const { index } = use;
   const qualifiedName = key(path, name);
   const declarations = index.members.get(qualifiedName);
-  let match: Lookup;
-  let imported: Lookup;
-  for (const id of candidates(declarations, use)) {
-    const scope = index.scopes.scopeTree.getScope(id);
-    if (!scope) continue;
-    const bindings = index.corrected.get(id) ?? scope.bindings;
-    const own = matchBindings(bindings.get(name), scope.filePath, use);
-    match = merge(match, own, use);
-    if (match === null) return null;
-    const refs = index.scopes.bindingAugmentations.get(id)?.get(name);
-    if (refs) imported = merge(imported, matchBindings(refs, scope.filePath, use), use);
-  }
+  const { match, imported } = namespaceBindings(declarations, name, use);
   if (
     match === undefined &&
     (mode === 'introduced-tag' ||
@@ -467,10 +491,14 @@ function inNamespace(
   ) {
     return use.declaring && declarations ? { tag: name, declarations } : null;
   }
-  // Qualified namespace lookup follows directives only if the namespace
-  // itself supplied no declaration. At global scope unqualified sets join.
-  if (match === undefined || (mode === 'unqualified' && !path)) match = merge(match, imported, use);
-  return match === undefined ? namespaceOpening(qualifiedName, use) : match;
+  const direct = match === undefined ? namespaceOpening(qualifiedName, use) : match;
+  // Qualified lookup follows directives only after direct lookup fails.
+  // Each enclosing namespace implicitly imports its unnamed namespace.
+  // In unqualified lookup both declarations can contribute to ambiguity.
+  if (direct !== undefined && mode !== 'unqualified') return direct;
+  const found = direct === undefined || !path ? mergeQualifiers(direct, imported, use) : direct;
+  if (!index.anonymousParents.has(path)) return found;
+  return mergeQualifiers(found, inNamespace(key(path, ANONYMOUS), name, use), use);
 }
 
 function classMember(scope: Scope, name: string, use: Use, complete: boolean): Lookup | ForwardTag {
@@ -900,7 +928,7 @@ export function cppAliasReceiverOwner(
     site,
   );
   if (resolved?.indirection) {
-    if (!site || site.callForm !== 'member') return null;
+    if (site?.callForm !== 'member') return null;
     const arrow = cppReceiverUsesArrow(resolved.file, site);
     if (arrow !== (resolved.indirection === 'pointer')) return null;
     // A dereferenced pointer and a named reference (even T&&) are lvalues.
