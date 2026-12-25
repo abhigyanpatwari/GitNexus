@@ -2144,8 +2144,8 @@ describe('gitnexus review-agent workflow security contract', () => {
       const counter = path.join(dir, 'attempts');
       // Bash reads backslashes as escapes, so a raw Windows path would send the
       // stub's writes to a mangled file in the cwd. Forward slashes work in Git
-      // Bash too; quoting keeps paths with spaces intact.
-      const counterForBash = JSON.stringify(counter.replace(/\\/g, '/'));
+      // Bash too. Single quotes keep spaces, `$` and backticks literal.
+      const counterForBash = `'${counter.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`;
       writeFileSync(counter, '');
       writeFileSync(
         path.join(dir, 'npm'),
