@@ -29,6 +29,7 @@ const LOCAL_IDENTITY_SUFFIX = /@\d+:\d+$/;
 interface DefinitionPosition {
   readonly row: number;
   readonly column: number;
+  readonly nameRange?: SymbolDefinition['nameRange'];
 }
 
 /**
@@ -56,7 +57,7 @@ function bucketPositions(bucket: DefinitionBucket): readonly DefinitionPosition[
   for (const def of bucket.defs) {
     const position = definitionIdPosition(def.nodeId, def.filePath);
     if (position === undefined) continue;
-    positions.push({ row: position.line - 1, column: position.column });
+    positions.push({ row: position.line - 1, column: position.column, nameRange: def.nameRange });
   }
   positions.sort(compareDefinitionPositions);
   bucket.positions = positions;
@@ -138,19 +139,25 @@ export function boundCallableStartPosition(
   const end = definitionNode.endPosition;
   const origin = nameNode?.startPosition ?? start;
   const positions = bucketPositions(bucket);
-  let best: { row: number; column: number; distance: number } | undefined;
+  let best: { row: number; column: number; distance: number; sameNameToken: boolean } | undefined;
   let tied = false;
 
   // Positions inside [start, end] (both bounds inclusive) are a contiguous run
   // of the (row, column)-sorted bucket: begin at the first one >= start and stop
   // at the first one past end.
   for (let i = lowerBoundPosition(positions, start.row, start.column); i < positions.length; i++) {
-    const { row, column } = positions[i];
+    const { row, column, nameRange } = positions[i];
     if (row > end.row || (row === end.row && column > end.column)) break;
 
+    // Prefer the written binding token over a nearby same-name definition.
+    const sameNameToken =
+      nameNode != null &&
+      nameRange?.startLine === origin.row + 1 &&
+      nameRange.startCol === origin.column;
+    if (best?.sameNameToken && !sameNameToken) continue;
     const distance = Math.abs(row - origin.row) * 1_000_000 + Math.abs(column - origin.column);
-    if (best === undefined || distance < best.distance) {
-      best = { row, column, distance };
+    if (best === undefined || sameNameToken !== best.sameNameToken || distance < best.distance) {
+      best = { row, column, distance, sameNameToken };
       tied = false;
     } else if (distance === best.distance && (row !== best.row || column !== best.column)) {
       tied = true;

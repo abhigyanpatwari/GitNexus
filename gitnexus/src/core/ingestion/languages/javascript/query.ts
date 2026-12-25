@@ -234,9 +234,8 @@ ${callableFieldQuery('field_definition', 'scope')}
   ] @declaration.function)
 
 ;; \`this.X = fn\` at MODULE level of a CommonJS file — there \`this\` IS
-;; \`module.exports\`, so this declares an export. Pruned emit-side for ESM
-;; files (where top-level \`this\` is undefined) and for a \`this\` inside a
-;; function, which is an instance member rather than an export.
+;; \`module.exports\`, so this declares an export. The emitter drops unbound
+;; top-level assignments and keeps instance assignments as Method declarations.
 (assignment_expression
   left: (member_expression
     object: (this)
