@@ -60,9 +60,14 @@ describe('resolveVectorReaderPoolBytes (#4807)', () => {
     expect(bytes % MIB).toBe(0);
   });
 
-  it('bounds growth by 25% of effectiveRamBytes on constrained hosts', () => {
-    expect(resolveVectorReaderPoolBytes(479_364, 1024, 2 * GIB)).toBe(512 * MIB);
-    expect(resolveVectorReaderPoolBytes(479_364, 1024, 1 * GIB)).toBe(256 * MIB);
+  it('bounds growth by the aggregate 25%-of-RAM allowance divided across resident vector pools', () => {
+    // Default maxResidentPools = 5 (from pool-adapter):
+    // 16 GiB * 0.25 / 5 = 819 MiB per reader (5 * 819 MiB <= 25% of 16 GiB).
+    expect(resolveVectorReaderPoolBytes(479_364, 1024, 16 * GIB)).toBe(819 * MIB);
+    // 8 GiB * 0.25 / 5 = 409 MiB per reader.
+    expect(resolveVectorReaderPoolBytes(479_364, 1024, 8 * GIB)).toBe(409 * MIB);
+    // 2 GiB * 0.25 / 5 = 102 MiB per reader.
+    expect(resolveVectorReaderPoolBytes(479_364, 1024, 2 * GIB)).toBe(102 * MIB);
   });
 
   it('caps at MAX_VECTOR_READER_POOL_BYTES even on large hosts', () => {
@@ -89,7 +94,7 @@ describe('resolveVectorReaderPoolBytes (#4807)', () => {
       dimensions: 1024,
     };
     const artifactId = 'a'.repeat(64);
-    mocks.effectiveRamBytes.mockReturnValue(2 * GIB);
+    mocks.effectiveRamBytes.mockReturnValue(16 * GIB);
     mocks.selectVectorGeneration.mockReturnValue({
       kind: 'ready',
       path: '/tmp/vectors',
@@ -128,7 +133,7 @@ describe('resolveVectorReaderPoolBytes (#4807)', () => {
     expect(result).toEqual([]);
     expect(mocks.initLbug).toHaveBeenCalledWith('/tmp/vectors', '/tmp/vectors', {
       kind: 'vector',
-      bufferPoolBytes: 512 * MIB,
+      bufferPoolBytes: 819 * MIB,
       threads: 2,
     });
   });

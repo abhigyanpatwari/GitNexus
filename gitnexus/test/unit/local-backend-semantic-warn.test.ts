@@ -188,7 +188,9 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
     });
 
     searchVectorGenerationMock.mockRejectedValue(
-      new Error('Buffer manager exception: Unable to allocate memory!'),
+      new Error('Buffer manager exception: Unable to allocate memory!', {
+        cause: new Error('SECRET_RESPONSE_BODY_PREFIX'),
+      }),
     );
 
     const cap = _captureLogger();
@@ -210,6 +212,7 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
             r.msg.includes('semantic search failed'),
         );
       expect(vectorFailureLogs).toHaveLength(1);
+      expect(JSON.stringify(vectorFailureLogs[0])).not.toContain('SECRET_RESPONSE_BODY_PREFIX');
     } finally {
       cap.restore();
     }

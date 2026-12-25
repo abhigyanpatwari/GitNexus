@@ -5485,8 +5485,11 @@ export class LocalBackend {
         }
         if (!this.warnedSemanticSearchError) {
           this.warnedSemanticSearchError = true;
+          // Log only the sanitized top-level message (not the Error object with
+          // `.cause`) so HttpEmbeddingError parse causes cannot leak response
+          // body prefixes into logs.
           logger.warn(
-            { err },
+            { err: message || String(err) },
             'GitNexus [query:vector]: semantic search failed; returning keyword-only results',
           );
         }

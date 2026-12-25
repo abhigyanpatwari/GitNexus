@@ -13,6 +13,7 @@ import {
   pinRepo,
   executeParameterized,
   ensureVectorExtension,
+  getMaxResidentRepos,
 } from '../lbug/pool-adapter.js';
 import { VECTOR_STORE_SCHEMA } from '../lbug/vector-store.js';
 import { getExactScanLimit } from '../platform/capabilities.js';
@@ -30,13 +31,15 @@ export const MAX_VECTOR_READER_POOL_BYTES = 2048 * MIB;
  * Size the read-only LadybugDB vector buffer pool for a published generation.
  * Scales from the artifact's float32 footprint (chunks * dimensions) so large
  * HNSW stores (e.g. ~480k x 1024-d) do not exhaust the historical 64 MiB pool,
- * while staying bounded by `effectiveMemoryBytes` (at most 25% of effective RAM,
- * capped at 2 GiB, and never below the 64 MiB floor).
+ * while dividing the 25%-of-RAM aggregate vector allowance across all resident
+ * vector slots (`maxResidentPools`, default `getMaxResidentRepos()`), capped at
+ * 2 GiB per reader and floored at 64 MiB.
  */
 export function resolveVectorReaderPoolBytes(
   chunks: number,
   dimensions: number,
   effectiveMemoryBytes: number = effectiveRamBytes(),
+  maxResidentPools: number = getMaxResidentRepos(),
 ): number {
   if (
     !Number.isFinite(chunks) ||
@@ -50,11 +53,13 @@ export function resolveVectorReaderPoolBytes(
   // (~937 MiB for 479k x 1024-d, well above the 512 MiB verified floor) without
   // reserving the entire dense matrix on small or medium repos.
   const estimatedMb = Math.ceil((chunks * dimensions * 2) / MIB);
-  const ramCapMb =
+  const residentSlots =
+    Number.isSafeInteger(maxResidentPools) && maxResidentPools > 0 ? maxResidentPools : 1;
+  const perReaderRamCapMb =
     Number.isFinite(effectiveMemoryBytes) && effectiveMemoryBytes > 0
-      ? Math.floor((effectiveMemoryBytes * 0.25) / MIB)
+      ? Math.floor((effectiveMemoryBytes * 0.25) / residentSlots / MIB)
       : Math.floor(MIN_VECTOR_READER_POOL_BYTES / MIB);
-  const maxMb = Math.min(Math.floor(MAX_VECTOR_READER_POOL_BYTES / MIB), ramCapMb);
+  const maxMb = Math.min(Math.floor(MAX_VECTOR_READER_POOL_BYTES / MIB), perReaderRamCapMb);
   const minMb = Math.floor(MIN_VECTOR_READER_POOL_BYTES / MIB);
   return Math.max(minMb, Math.min(estimatedMb, maxMb)) * MIB;
 }
