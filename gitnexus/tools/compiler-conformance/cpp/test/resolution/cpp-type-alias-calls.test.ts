@@ -56,8 +56,6 @@ describe('C++ type-alias qualified calls', () => {
       using FrozenAlias = Frozen;
       void noMutation(Frozen& value) { value.run(); }
       void noAliasMutation(FrozenAlias& value) { value.run(); }
-      typedef const class { void run() const {} } Restricted;
-      void noPrivateCall(Restricted& value) { value.run(); }
       struct Wrapper { FrozenAlias item; private: Instance hidden; };
       void noFieldMutation(Wrapper& box) { box.item.run(); }
       void noPrivateField(Wrapper& box) { box.hidden.run(); }
@@ -97,6 +95,8 @@ describe('C++ type-alias qualified calls', () => {
       void privateUsing(HiddenUsing& d) { d.HiddenUsing::run(); }
       struct Restricted : protected Item {};
       void protectedViaDerived(Restricted& d) { d.Restricted::run(); }
+      struct Open : public Item {};
+      void publicViaDerived(Open& d) { d.Open::run(); }
 
       namespace Vendor::Inner { struct Tool { static void run() {} }; }
       namespace V = Vendor;
@@ -483,7 +483,29 @@ describe('C++ type-alias qualified calls', () => {
       struct Outer {
         void inside() { Outer::Nested::run(); }
         struct Nested { static void run(); };
+        struct Reader { void read(); };
+      private:
+        using Secret = Nested;
       };
+      void Outer::Reader::read() { Outer::Secret::run(); }
+      struct Reader { void deniedRead(); };
+      void Reader::deniedRead() { Outer::Secret::run(); }
+    `,
+  });
+
+  const templateBase = useFixture('cpp-qualified-template-base', {
+    'main.cpp': `
+      template<class T> struct Base { void run() {} };
+      struct Derived : Base<int> { void run() {} };
+      using Object = Derived;
+      void differentArgument(Object& d) { d.Base<float>::run(); }
+      void wrongCount(Derived& d) { d.Base<int, int>::run(); }
+      void missingArgument(Derived& d) { d.Base<>::run(); }
+      void wrongSelf(Base<int>& b) { b.Base<long>::run(); }
+      struct Locked : private Base<int> {};
+      void lockedBase(Locked& d) { d.Base<int>::run(); }
+      struct Plain { void run(); };
+      void notTemplate(Plain& p) { p.Plain<int>::run(); }
     `,
   });
 
@@ -524,6 +546,8 @@ describe('C++ type-alias qualified calls', () => {
       struct Right { static void run(); };
       using Duplicate = Left;
       using Duplicate = Right;
+      typedef const class { void run() const {} } PrivateValue;
+      void noPrivateCall(PrivateValue& value) { value.run(); }
       using Pointer = Left*;
       using Reference = Left&;
       namespace Alias { void run(); }
@@ -690,7 +714,7 @@ describe('C++ type-alias qualified calls', () => {
     ['anonymousUnion', simple, ['Method:main.cpp:Handle.run#0']],
     ['noMutation', simple, []],
     ['noAliasMutation', simple, []],
-    ['noPrivateCall', simple, []],
+    ['noPrivateCall', rejected, []],
     ['noFieldMutation', simple, []],
     ['noPrivateField', simple, []],
     ['namedImport', unnamedUsing, ['Function:Names.hpp:run#0']],
@@ -715,6 +739,7 @@ describe('C++ type-alias qualified calls', () => {
     ['exposedStatic', simple, [impl]],
     ['privateUsing', simple, []],
     ['protectedViaDerived', simple, []],
+    ['publicViaDerived', simple, ['Method:main.cpp:Item.run#0']],
     ['nestedAlias', simple, ['Method:main.cpp:Vendor.Inner.Tool.run#0']],
     ['noLeak', simple, []],
     ['byDirective', simple, ['Method:main.cpp:Vendor.Inner.Tool.run#0']],
@@ -807,6 +832,14 @@ describe('C++ type-alias qualified calls', () => {
     ['external', detachedAccess, []],
     ['tooEarly', detachedAccess, []],
     ['inside', detachedAccess, ['Method:main.cpp:Outer.Nested.run#0']],
+    ['read', detachedAccess, ['Method:main.cpp:Outer.Nested.run#0']],
+    ['deniedRead', detachedAccess, []],
+    ['differentArgument', templateBase, []],
+    ['wrongCount', templateBase, []],
+    ['missingArgument', templateBase, []],
+    ['wrongSelf', templateBase, []],
+    ['lockedBase', templateBase, []],
+    ['notTemplate', templateBase, []],
     ['permittedFriend', qualifiedFriends, ['Method:main.cpp:Outer.detail.Secret.run#0']],
     ['impostor', qualifiedFriends, []],
     ['beforeDirectiveMember', directive, []],

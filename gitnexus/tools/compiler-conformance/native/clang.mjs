@@ -38,8 +38,8 @@ function declaration(node, source, state, isTemplate) {
   const entry = { name, at };
   if (state.declarations.has(at)) assert.deepEqual(state.declarations.get(at), entry);
   state.declarations.set(at, entry);
-  // Clang gives a primary function template no linker symbol. Its instances
-  // point to the same source declaration, even when none is instantiated.
+  // A primary function template or a method in a class template can lack
+  // a linker symbol. Its instances point to the same source declaration.
   if (isTemplate && !mangledName) return { at };
   assert.ok(mangledName, 'No linkage name for ' + name);
   const local = node.kind === 'FunctionDecl' && node.storageClass === 'static';
@@ -136,7 +136,13 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
         });
       }
     }
-    for (const child of node.inner ?? []) visit(child, from, node.kind === 'FunctionTemplateDecl');
+    // A primary class wraps its methods in a CXXRecordDecl. Stop at a
+    // ClassTemplateSpecializationDecl so concrete methods still require linkage.
+    const template =
+      node.kind === 'FunctionTemplateDecl' ||
+      node.kind === 'ClassTemplateDecl' ||
+      (isTemplate && node.kind === 'CXXRecordDecl');
+    for (const child of node.inner ?? []) visit(child, from, template);
   }
 
   visit(ast);

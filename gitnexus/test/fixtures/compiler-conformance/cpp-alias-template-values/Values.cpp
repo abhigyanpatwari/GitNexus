@@ -80,3 +80,29 @@ int readLocal() {
     const Fixed<1>* local = ptr;
     return local->read();
 }
+
+template<class T = int> struct Base {
+    constexpr int read() const { return 5; }
+};
+struct Derived : Base<int> {
+    constexpr int read() const { return 6; }
+};
+struct Further : Derived {};
+struct DefaultBase : Base<> {};
+using Object = Derived;
+constexpr int directBase(const Derived& d) { return d.Base<int>::read(); }
+constexpr int throughObject(const Object& d) { return d.Base<int>::read(); }
+constexpr int throughAncestor(const Further& d) { return d.Base<int>::read(); }
+constexpr int sameObject(const Base<int>& b) { return b.Base<int>::read(); }
+constexpr int defaultBase(const DefaultBase& d) { return d.Base<>::read(); }
+static_assert(directBase({}) == 5 && throughObject({}) == 5);
+static_assert(throughAncestor({}) == 5 && sameObject({}) == 5);
+static_assert(defaultBase({}) == 5);
+
+namespace backend {
+template<class T> struct Source { constexpr int read() const { return 7; } };
+}
+struct Stream : backend::Source<long> {};
+constexpr int injectedBase(const Stream& s) { return s.Source<long>::read(); }
+constexpr int qualifiedBase(const Stream& s) { return s.backend::Source<long>::read(); }
+static_assert(injectedBase({}) == 7 && qualifiedBase({}) == 7);

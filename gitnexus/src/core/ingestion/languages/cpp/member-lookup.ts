@@ -16,9 +16,10 @@ import {
   narrowOverloadCandidates,
   narrowOverloads,
 } from '../../scope-resolution/passes/overload-narrowing.js';
-import { isClassLike } from '../../scope-resolution/scope/walkers.js';
+import { findReceiverTypeBinding, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
 import { cppInlineNamespaceNames } from './adl.js';
 import { extractCppVisibility } from './member-visibility.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
@@ -41,6 +42,7 @@ interface CapturedBaseEdge {
   readonly childQualifiedName?: string;
   readonly baseName: string;
   readonly baseQualifiedName?: string;
+  readonly templateArguments?: string;
   readonly isVirtual: boolean;
   readonly isPublic?: boolean;
   readonly isProtected?: true;
@@ -137,6 +139,7 @@ const possibleBaseNames = new Map<string, Set<string>>();
 const conversionClassIds = new Map<string, string>();
 interface ConversionParent {
   readonly id?: string;
+  readonly templateArguments?: string;
   readonly isVirtual: boolean;
   readonly isPublic: boolean;
   readonly isProtected?: true;
@@ -255,6 +258,47 @@ function baseAccess(
 export function cppHasPublicBase(source: string, target: string): boolean {
   const path = baseAccess(source, target);
   return path.accessible && path.unique;
+}
+
+// Keep the written argument list, including <>. A base graph ID alone
+// cannot distinguish Base<int> from Base<float>.
+function templateArgumentsOf(type: string): string | undefined {
+  const open = type.indexOf('<');
+  if (open < 0) return;
+  const args = type.slice(open);
+  if (!/\s|\//.test(args) || /['"]/.test(args)) return args;
+  return withoutTypeComments(args)
+    .replaceAll(/\s+/g, ' ')
+    .replaceAll(/ ?([<>,:]) ?/g, '$1');
+}
+
+/** Match only the written specialization of the object or a resolved base.
+ * The ordinary access and subobject checks still apply after lookup. */
+export function cppMatchesClassTemplate(
+  receiver: string,
+  target: SymbolDefinition,
+  qualifier: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  const args = templateArgumentsOf(qualifier);
+  if (!args || !target.typeParameters?.length) return false;
+  if (receiver === target.nodeId) {
+    if (!site.explicitReceiver) return false;
+    const binding = findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, scopes, {
+      position: site.atRange,
+    });
+    return !!binding && templateArgumentsOf(binding.rawName) === args;
+  }
+  const matches = (id: string) =>
+    conversionParents
+      .get(id)
+      ?.some((edge) => edge.id === target.nodeId && edge.templateArguments === args);
+  if (matches(receiver)) return true;
+  for (const base of ancestorsByDefId.get(receiver) ?? []) {
+    if (matches(base)) return true;
+  }
+  return false;
 }
 
 type CppMemberSelection = ReceiverMemberResolution & {
@@ -423,6 +467,8 @@ function classFriendTarget(
   if (!/^(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$/.test(spelling)) return;
   if (spelling.startsWith('::')) return { target: spelling.slice(2) };
   if (spelling.includes('::')) return { target: spelling, relative: true };
+  // [namespace.memdef] Lookup for an unqualified elaborated friend stops
+  // at the innermost namespace, even if an outer class has the same name.
   const parts = [spelling];
   for (let parent = node.parent; parent; parent = parent.parent) {
     if (parent.type !== 'namespace_definition') continue;
@@ -556,6 +602,7 @@ export function applyCppMemberLookupSideChannel(
     edges.every(
       (edge) =>
         hasBaseNames(edge) &&
+        (edge.templateArguments === undefined || typeof edge.templateArguments === 'string') &&
         typeof edge.isVirtual === 'boolean' &&
         (edge.isPublic === undefined || typeof edge.isPublic === 'boolean') &&
         (edge.isProtected === undefined || (edge.isProtected === true && !edge.isPublic)),
@@ -1251,6 +1298,7 @@ function attachHierarchyAccess(
     const links = conversionParents.get(child.nodeId) ?? [];
     links.push({
       id: parent?.nodeId,
+      templateArguments: edge.templateArguments,
       isVirtual: edge.isVirtual === true,
       isPublic: edge.isPublic === true,
       isProtected: edge.isProtected,
@@ -1429,11 +1477,14 @@ function captureBaseEdges(
       case 'type_identifier':
       case 'template_type':
       case 'qualified_identifier': {
-        const baseQualifiedName = qualifiedTypeName(child.text);
+        const spelling = child.text;
+        const baseQualifiedName = qualifiedTypeName(spelling);
         const baseName = baseQualifiedName.split('.').at(-1) ?? '';
         if (!baseName) break;
+        const templateArguments = templateArgumentsOf(spelling);
         output.push({
           ...baseNames(childName, childQualifiedName, baseName, baseQualifiedName),
+          ...(templateArguments && { templateArguments }),
           isVirtual,
           isPublic: access === 'public',
           ...(access === 'protected' && { isProtected: true }),

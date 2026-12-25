@@ -232,6 +232,10 @@ describe('C++ member-lookup capture side-channel', () => {
     null,
     { baseEdges: [null], memberUsings: [] },
     {
+      baseEdges: [{ childName: 'D', baseName: 'B', isVirtual: false, templateArguments: 1 }],
+      memberUsings: [],
+    },
+    {
       baseEdges: [{ childName: 'D', baseName: 'B', isVirtual: false, isPublic: 'true' }],
       memberUsings: [],
     },
@@ -252,6 +256,24 @@ describe('C++ member-lookup capture side-channel', () => {
       captureSideChannel: { kind: 'cpp', memberLookup: payload },
     });
     expect(collectCppMemberLookupSideChannel(file)).toEqual({ baseEdges: [], memberUsings: [] });
+  });
+
+  it('preserves template arguments on each resolved base through worker transfer', () => {
+    const file = 'specializations.cpp';
+    const source = 'struct D : api::Base< int >, Other<>, Plain {};';
+    const parsed = extractParsedFile(cppProvider, source, file)!;
+    const copy = structuredClone({
+      ...parsed,
+      captureSideChannel: collectCppCaptureSideChannel(file),
+    });
+    clearCppMemberLookupState();
+    applyCppCaptureSideChannel(copy);
+    const { baseEdges } = collectCppMemberLookupSideChannel(file);
+    expect(baseEdges.map((edge) => [edge.baseName, edge.templateArguments])).toEqual([
+      ['Base', '<int>'],
+      ['Other', '<>'],
+      ['Plain', undefined],
+    ]);
   });
 
   it('preserves qualified base identities through a worker-style JSON round trip', () => {

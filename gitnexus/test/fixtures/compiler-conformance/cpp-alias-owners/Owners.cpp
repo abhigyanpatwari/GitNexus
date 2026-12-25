@@ -231,3 +231,24 @@ struct Peer { static constexpr int readPrivate() { return Private::id(); } };
 static_assert(Peer::readPrivate() == 17);
 }
 }
+
+namespace Archive {
+struct Entry { static constexpr int id() { return 18; } };
+struct Fallback { static constexpr int id() { return 19; } };
+using Private = Fallback;
+class Registry {
+    using Private = Entry;
+public:
+    struct Reader {
+        static constexpr int lookup();
+        static constexpr int unqualified();
+        struct Nested { static constexpr int lookupNested(); };
+    };
+};
+constexpr int Registry::Reader::lookup() { return Registry::Private::id(); }
+constexpr int Registry::Reader::unqualified() { return Private::id(); }
+constexpr int Registry::Reader::Nested::lookupNested() { return Registry::Private::id(); }
+static_assert(Registry::Reader::lookup() == 18);
+static_assert(Registry::Reader::unqualified() == 18);
+static_assert(Registry::Reader::Nested::lookupNested() == 18);
+}

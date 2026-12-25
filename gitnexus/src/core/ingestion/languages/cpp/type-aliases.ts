@@ -40,6 +40,7 @@ import {
   cppHasQualifiedFriends,
   cppClassGrantsFriendship,
   cppInheritedTypeDeclarations,
+  cppMatchesClassTemplate,
   cppTypeNameAt,
 } from './member-lookup.js';
 import {
@@ -566,6 +567,17 @@ function lookupAt(
 ): Lookup | ForwardTag {
   const bindings = use.index.corrected.get(scope.id) ?? scope.bindings;
   const own = matchBindings(bindings.get(name), scope.filePath, use, completeClass);
+  // [temp.local] In d.Base<int>::f(), Base can be the injected name of
+  // a class template in a namespace that is not visible at the call.
+  if (own === undefined && scope.kind === 'Class') {
+    const owner = scope.ownedDefs.find((def) => isClassLike(def.type));
+    if (
+      owner?.typeParameters?.length &&
+      owner.qualifiedName &&
+      aliasLeafName(owner.qualifiedName) === name
+    )
+      return owner;
+  }
   if (own === undefined && use.index.forwards.size) {
     const forwards = use.index.forwards.get(key(scope.id, name));
     if (forwards?.all.some(({ at }) => before(at, use.point))) {
@@ -746,23 +758,21 @@ function enclosingNamespace(
   }
 }
 
-/** A detached member definition sees its class before the surrounding namespace. */
-function detachedMember(
-  scope: Scope,
-  parent: Scope | undefined,
-  name: string,
-  use: Use,
-  search: NamespaceSearch,
-): Qualifier {
+function qualifierScope(owner: SymbolDefinition | ForwardTag, use: Use) {
+  if ('tag' in owner) return null;
+  const type = isAlias(owner) ? chaseAlias(owner, use) : owner;
+  if (!type || use.index.indirections.has(owner.nodeId)) return null;
+  return classScope(type.nodeId, use.index.scopes);
+}
+
+/** Rejoin the lexical walk at C for an out-of-line A::B::C::f.
+ * This searches enclosing classes before the surrounding namespace. */
+function lookupParent(scope: Scope, use: Use) {
+  const next = scope.lookupPolicy?.parentScope ?? scope.parent;
+  const parent = next === null ? undefined : use.index.scopes.scopeTree.getScope(next);
+  if (scope.kind !== 'Function') return parent;
   const owner = detachedClass(scope, parent, use);
-  if (!owner) return;
-  const member = qualified(owner, name, use, scope);
-  if (member !== undefined || 'tag' in owner) return member;
-  // In void A::C::f(), lookup continues in A after looking in C,
-  // even when the definition itself is written at global scope.
-  const outer = classScope(owner.nodeId, use.index.scopes)?.parent;
-  const path = outer && use.index.paths.get(outer);
-  if (path && outer !== parent?.id) return enclosingNamespace(path, name, use, search);
+  return owner ? qualifierScope(owner, use) : parent;
 }
 
 function detachedClass(scope: Scope, parent: Scope | undefined, use: Use) {
@@ -800,14 +810,9 @@ function unqualified(name: string, from: Scope, use: Use): Qualifier {
     if (match !== undefined) return match;
     // Block directives contribute only at the common enclosing namespace.
     if (index.directives.size) nominatedNamespace(scope.id, name, use, search);
-    const next: ScopeId | null = scope.lookupPolicy?.parentScope ?? scope.parent;
-    const parent: Scope | undefined = next === null ? undefined : scopes.scopeTree.getScope(next);
-    if (scope.kind === 'Function') {
-      // A member body sees the complete class.
-      inBody = true;
-      const member = detachedMember(scope, parent, name, use, search);
-      if (member !== undefined) return member;
-    }
+    if (scope.kind === 'Function') inBody = true;
+    const parent = lookupParent(scope, use);
+    if (parent === null) return null;
     scope = parent;
   }
   return undefined;
@@ -838,12 +843,11 @@ function qualified(
   from: Scope,
 ): Qualifier {
   if (typeof owner === 'string') return inNamespace(owner, name, use);
-  if ('tag' in owner) return null;
-  const type = isAlias(owner) ? chaseAlias(owner, use) : owner;
-  if (!type || use.index.indirections.has(owner.nodeId)) return null;
-  const { scopes } = use.index;
-  const scope = classScope(type.nodeId, scopes);
-  return scope && classMember(scope, name, use, inCompleteClassContext(scope, from, scopes), from);
+  const scope = qualifierScope(owner, use);
+  return (
+    scope &&
+    classMember(scope, name, use, inCompleteClassContext(scope, from, use.index.scopes), from)
+  );
 }
 
 /** Check each written name in its lexical context. A public alias can
@@ -1085,7 +1089,11 @@ function resolveAlias(
   if (!def || 'tag' in def) return null;
   const alias = isAlias(def);
   if (!alias && (!includeClass || !isClassLike(def.type))) return;
-  if (!matchesAliasArguments(spelling, angle, index.templateArities.get(def.nodeId))) return null;
+  // Explicit class qualifiers are checked against the object and its bases
+  // by cppQualifiedMemberOwner. An alias template still needs an arity check.
+  if (alias || !receiver) {
+    if (!matchesAliasArguments(spelling, angle, index.templateArities.get(def.nodeId))) return null;
+  }
   const call = site?.atRange
     ? {
         file: index.scopes.scopeTree.getScope(site.inScope)?.filePath ?? use.file,
@@ -1171,14 +1179,13 @@ export function cppAccessCaller(
       if (!caller) return !!grantsFriendAccess(declaring, inScope, scopes);
       if (caller === declaring || cppClassGrantsFriendship(declaring, caller)) return true;
       // A nested class shares its enclosing class's access rights.
-      if (!lexical?.ownerId) return false;
-      let parent: DefId | undefined = lexical.ownerId;
+      let parent = (lexical ?? scopes.defs.get(caller))?.ownerId;
+      if (!parent) return false;
       const seen = new Set<DefId>();
       while (parent && !seen.has(parent)) {
         if (parent === declaring || cppClassGrantsFriendship(declaring, parent)) return true;
         seen.add(parent);
-        const owner = classScope(parent, scopes)?.ownedDefs.find((d) => d.nodeId === parent);
-        parent = owner?.ownerId;
+        parent = scopes.defs.get(parent)?.ownerId;
       }
       return false;
     },
@@ -1269,6 +1276,13 @@ export function cppQualifiedMemberOwner(
   const alias = resolveAlias(path, site.inScope, site.atRange, index, site, owner);
   if (!alias || alias.indirection) return;
   const { target } = alias;
+  const angle = path.indexOf('<');
+  if (
+    angle >= 0 &&
+    !isAlias(alias.definition) &&
+    !cppMatchesClassTemplate(owner.nodeId, target, path, site, scopes)
+  )
+    return;
   if (
     owner.nodeId !== target.nodeId &&
     !scopes.methodDispatch.mroFor(owner.nodeId).includes(target.nodeId)
@@ -1276,7 +1290,7 @@ export function cppQualifiedMemberOwner(
     return;
   // In d.Base::Key::f access to the first name is checked even if
   // Key is public. ::Base and unrelated external names bypass injection.
-  const separator = path.indexOf('::');
+  const separator = aliasBaseName(path, angle).indexOf('::');
   if (separator === 0) return { target };
   const first =
     separator < 0

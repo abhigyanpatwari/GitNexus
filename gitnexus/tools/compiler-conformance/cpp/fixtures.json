@@ -163,8 +163,8 @@
   {
     "project": "cpp-alias-owners",
     "families": ["id", "tag"],
-    "sites": 49,
-    "edges": 49
+    "sites": 52,
+    "edges": 52
   },
   {
     "project": "cpp-detached-access",
@@ -193,8 +193,8 @@
   {
     "project": "cpp-alias-template-values",
     "families": ["run", "read"],
-    "sites": 25,
-    "edges": 25
+    "sites": 32,
+    "edges": 32
   },
   {
     "project": "cpp-alias-indirect",
