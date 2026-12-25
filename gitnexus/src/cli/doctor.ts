@@ -28,6 +28,11 @@ import {
 import { diagnoseExtensionLoad, extractExtensionPath } from '../core/lbug/extension-load-error.js';
 import { resolveFtsVersionPair } from '../core/lbug/vendored-extension-path.js';
 import {
+  probeWindowsOpenSsl3,
+  windowsDllSearchDirs,
+  windowsOpenSslDoctorLine,
+} from '../core/lbug/windows-openssl-probe.js';
+import {
   getExtensionInstallPolicy,
   resolveAnalyzeInstallPolicy,
 } from '../core/lbug/extension-loader.js';
@@ -308,6 +313,16 @@ export const doctorCommand = async () => {
   console.log('');
   console.log(t('doctor.capabilities'));
   console.log(`  ${label('doctor.labels.graphStore', 18)}${capabilities.graph}`);
+  // Windows error 126 does not name the missing DLL. Check for the OpenSSL 3
+  // DLLs the extensions import and name what is missing (#4812). Printed at
+  // most once, under the first extension that needs it.
+  let openSslChecked = false;
+  const printOpenSslCheck = () => {
+    if (openSslChecked || process.platform !== 'win32') return;
+    openSslChecked = true;
+    const line = windowsOpenSslDoctorLine(probeWindowsOpenSsl3(windowsDllSearchDirs()));
+    console.log(`  ${padDisplayEnd('', 18)}${line}`);
+  };
   // Live LOAD probe, not the static platform capability — the static value
   // said "available" while analyze failed to load the extension (#2374).
   const ftsProbe = nativeCheck.ok
@@ -333,6 +348,7 @@ export const doctorCommand = async () => {
     if (kind !== 'unknown') {
       console.log(`  ${padDisplayEnd('', 18)}${remedy}`);
     }
+    if (kind === 'missing_dependency') printOpenSslCheck();
   }
   // Live LOAD probe for VECTOR too (#2623). The static capability is just
   // `platform !== 'win32'`, so it printed "available" on the very machines
@@ -351,6 +367,7 @@ export const doctorCommand = async () => {
     if (kind !== 'unknown') {
       console.log(`  ${padDisplayEnd('', 18)}${remedy}`);
     }
+    if (kind === 'missing_dependency') printOpenSslCheck();
   }
   // Doctor has no repository target, so this probe can report only whether the
   // runtime can load VECTOR. It cannot claim that a repository has built the
