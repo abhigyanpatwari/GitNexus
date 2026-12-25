@@ -67,6 +67,37 @@ namespace App\\B {
     expect(resolved[0]?.model).toBe('users');
     expect(resolved[0]?.lineNumber).toBe(5);
   });
+
+  it('applies use aliases only to references declared after the use statement', () => {
+    const otherModel = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace Other;
+use Illuminate\\Database\\Eloquent\\Model;
+class User extends Model {}
+`),
+      'app/Other/User.php',
+    )!;
+    const mixedOrder = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App;
+class Before {
+    public function f() { User::where('id', 1); }
+}
+use Other\\User;
+class After {
+    public function g() { User::where('id', 1); }
+}
+`),
+      'app/MixedOrder.php',
+    )!;
+    expect(mixedOrder.querySites.map((s) => s.resolvedCalleeFqn)).toEqual([
+      'app.user',
+      'other.user',
+    ]);
+    const resolved = resolvePhpOrmQueries([otherModel, mixedOrder], ROOT_COMPOSER);
+    expect(resolved).toHaveLength(1);
+    expect(resolved[0]?.lineNumber).toBe(7);
+  });
 });
 
 describe('resolvePhpOrmQueries — cross-file model and facade', () => {
@@ -165,9 +196,10 @@ describe('resolvePhpOrmQueries — negatives', () => {
     const plain = extractPhpOrmFileFacts(
       parse(`<?php
 namespace App;
-class User { public static function where() {} }
+class PlainUser {}
+class PlainCaller { function x() { PlainUser::where('a', 1); } }
 `),
-      'app/User.php',
+      'app/PlainUser.php',
     );
     const badDb = extractPhpOrmFileFacts(
       parse(`<?php
@@ -219,7 +251,7 @@ class User extends Model { protected $table = 'users'; }
       parse(`<?php
 namespace App\\Models;
 use Illuminate\\Database\\Eloquent\\Model;
-class User extends Model { protected $table; }
+class User extends Model { protected $table = self::TBL; }
 `),
       'apps/a/Models/User.php',
     );

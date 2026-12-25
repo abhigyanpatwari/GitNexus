@@ -132,6 +132,48 @@ class C { function x() { DB::table(...$extra, table: 'users'); } }
     expect(dbFacadeTableLiteral(afterUnpack)).toBeNull();
   });
 
+  it('strips inline SQL table aliases from DB::table literals', () => {
+    const lowerAs = parse(`<?php
+namespace App\\Http;
+use Illuminate\\Support\\Facades\\DB;
+class C { function x() { DB::table('users as u'); } }
+`).rootNode.descendantsOfType(['scoped_call_expression'])[0];
+    expect(dbFacadeTableLiteral(lowerAs)).toBe('users');
+
+    const upperSchemaAs = parse(`<?php
+namespace App\\Http;
+use Illuminate\\Support\\Facades\\DB;
+class C { function x() { DB::table('analytics.users AS u'); } }
+`).rootNode.descendantsOfType(['scoped_call_expression'])[0];
+    expect(dbFacadeTableLiteral(upperSchemaAs)).toBe('analytics.users');
+
+    const malformed = parse(`<?php
+namespace App\\Http;
+use Illuminate\\Support\\Facades\\DB;
+class C { function x() { DB::table('users as '); } }
+`).rootNode.descendantsOfType(['scoped_call_expression'])[0];
+    expect(dbFacadeTableLiteral(malformed)).toBeNull();
+  });
+
+  it('skips PHP 8.1+ first-class callable expressions', () => {
+    const facts = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use App\\Models\\User;
+use Illuminate\\Support\\Facades\\DB;
+class C {
+  function x() {
+    $a = User::find(...);
+    $b = User::where(...);
+    $c = DB::table(...);
+  }
+}
+`),
+      'app/Http/C.php',
+    );
+    expect(facts?.querySites ?? []).toHaveLength(0);
+  });
+
   it('resolves import alias Database for facade calls', () => {
     const facts = extractPhpOrmFileFacts(
       parse(`<?php

@@ -99,7 +99,8 @@ describe('Eloquent ORM dataflow', () => {
         parseCache: await loadParseCache(storage, identity, storage),
         workerPoolSize: 1,
       });
-      expect(warm.parseCacheHitFileCount).toBeGreaterThan(0);
+      expect(warm.reparsedFileCount).toBe(0);
+      expect(warm.parseCacheHitFileCount).toBe(cold.totalFileCount);
       expect(queryEdgeIds(warm)).toEqual(queryEdgeIds(cold));
       expectControllerQueries(warm);
     } finally {

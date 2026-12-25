@@ -5,12 +5,9 @@
 
 import pluralize from 'pluralize';
 
-/** Split StudlyCase / PascalCase into word segments (preserves inner casing per segment). */
+/** Split StudlyCase / PascalCase matching Laravel's `Str::snake(Str::pluralStudly(...))`. */
 export function studlyCaseWords(studly: string): string[] {
-  const spaced = studly
-    .replace(/([a-z\d])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-    .trim();
+  const spaced = studly.replace(/(.)(?=[A-Z])/gu, '$1 ').trim();
   return spaced.length === 0 ? [] : spaced.split(/\s+/);
 }
 

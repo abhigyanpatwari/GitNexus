@@ -122,8 +122,9 @@ const classMethodOverrides = (classNode: SyntaxNode): ReadonlySet<string> => {
 
 const staticInitializerEvidence = (
   init: SyntaxNode | null | undefined,
+  hasType = false,
 ): { evidence: OrmPropertyEvidence; literal: string | null } => {
-  if (!init) return { evidence: 'unknown', literal: null };
+  if (!init) return { evidence: hasType ? 'unknown' : 'null_literal', literal: null };
   if (init.type === 'null' || init.text === 'null')
     return { evidence: 'null_literal', literal: null };
   const folded = foldPhpStringLiteral(init);
@@ -145,13 +146,14 @@ const staticPropertyValue = (
   for (const child of classBodyMembers(classNode)) {
     if (child.type !== 'property_declaration') continue;
     const isStatic = child.namedChildren.some((c) => c.type === 'static_modifier');
+    const hasType = child.childForFieldName('type') !== null;
     for (const element of child.namedChildren) {
       if (element.type !== 'property_element') continue;
       const varNode = element.namedChildren.find((c) => c.type === 'variable_name');
       const nameNode = varNode?.namedChildren.find((c) => c.type === 'name');
       if (nameNode?.text !== propertyBaseName) continue;
       if (isStatic) return { evidence: 'invalid', literal: null };
-      return staticInitializerEvidence(element.childForFieldName('default_value'));
+      return staticInitializerEvidence(element.childForFieldName('default_value'), hasType);
     }
   }
   return { evidence: 'absent', literal: null };
@@ -163,6 +165,15 @@ const declaredClassFqn = (shortName: string, scope: NamespaceScope): string =>
 const resolveStaticClassScope = (scopeNode: SyntaxNode, scope: NamespaceScope): string | null => {
   if (!STATIC_CLASS_SCOPE_TYPES.has(scopeNode.type)) return null;
   return resolvePhpClassRef(scopeNode, scope);
+};
+
+const stripInlineTableAlias = (raw: string): string | null => {
+  const parts = raw.split(/\s+as\s+/i);
+  if (parts.length === 1) return raw;
+  if (parts.length !== 2) return null;
+  const table = parts[0].trim();
+  const alias = parts[1].trim();
+  return table === '' || alias === '' ? null : table;
 };
 
 export const dbFacadeTableLiteral = (call: SyntaxNode): string | null => {
@@ -187,7 +198,9 @@ export const dbFacadeTableLiteral = (call: SyntaxNode): string | null => {
   const expr = namedTable ?? positional0;
   if (expr === undefined) return null;
   const lit = foldPhpStringLiteral(expr);
-  return lit === null || lit === '' || hasInvalidGraphNodeIdChar(lit) ? null : lit;
+  if (lit === null) return null;
+  const table = stripInlineTableAlias(lit);
+  return table === null || table === '' || hasInvalidGraphNodeIdChar(table) ? null : table;
 };
 
 class PerAppModelResolver {
@@ -434,6 +447,8 @@ const extractQuerySites = (tree: Parser.Tree, filePath: string, scopes: Namespac
     const scopeNode = call.childForFieldName('scope');
     const methodNode = call.childForFieldName('name');
     if (!scopeNode || !methodNode) continue;
+    const args = call.childForFieldName('arguments');
+    if (args?.namedChildren.some((c) => c.type === 'variadic_placeholder')) continue;
     const scope = scopeAt(scopes, call);
     const resolvedCalleeFqn = resolveStaticClassScope(scopeNode, scope);
     if (!resolvedCalleeFqn) continue;

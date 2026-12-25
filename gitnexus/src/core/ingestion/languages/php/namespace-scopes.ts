@@ -13,15 +13,21 @@ import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 /** A name in dot-joined lowercase form (`\App\Models\User` → `app.models.user`). */
 export const normalizePhpFqn = (text: string): string => normalizeQualifiedName(text).toLowerCase();
 
+export interface ScopedImport {
+  fqn: string;
+  /** Byte offset after the `use` declaration; earlier references do not see this alias. */
+  declaredEnd: number;
+}
+
 export interface NamespaceScope {
   start: number;
   end: number;
   /** Namespace as written (`App\Http`), empty string for global block. */
   name: string;
-  /** Local class alias (lowercase) → imported class (normalized lowercase dots). */
-  classes: Map<string, string>;
-  /** Local function alias (lowercase) → imported function (normalized). */
-  functions: Map<string, string>;
+  /** Local class alias (lowercase) → imported class + declaration end offset. */
+  classes: Map<string, ScopedImport>;
+  /** Local function alias (lowercase) → imported function + declaration end offset. */
+  functions: Map<string, ScopedImport>;
   declaredFunctions: Set<string>;
 }
 
@@ -67,7 +73,10 @@ const recordStatement = (scope: NamespaceScope, statement: SyntaxNode): void => 
           const symbolKind = match['@import.symbol-kind']?.text;
           if (symbolKind === 'const') continue;
           const target = symbolKind === 'function' ? scope.functions : scope.classes;
-          target.set(local.toLowerCase(), normalizePhpFqn(source));
+          target.set(local.toLowerCase(), {
+            fqn: normalizePhpFqn(source),
+            declaredEnd: node.endIndex,
+          });
         }
       }
       continue;
@@ -115,6 +124,16 @@ export function scopeAt(scopes: readonly NamespaceScope[], node: SyntaxNode): Na
   return found ?? scopes[0];
 }
 
+/** Look up a `use` alias visible at `refStartIndex` (declared earlier in the block). */
+export function scopedImportTarget(
+  imports: ReadonlyMap<string, ScopedImport>,
+  localName: string,
+  refStartIndex: number,
+): string | undefined {
+  const entry = imports.get(localName);
+  return entry !== undefined && refStartIndex >= entry.declaredEnd ? entry.fqn : undefined;
+}
+
 /**
  * Resolve a class reference the way PHP does within one namespace block:
  * leading `\` is absolute; `namespace\...` targets the current namespace
@@ -132,7 +151,7 @@ export function resolvePhpClassRef(ref: SyntaxNode, scope: NamespaceScope): stri
   }
   const segments = written.split('.');
   const first = segments[0];
-  const imported = scope.classes.get(first);
+  const imported = scopedImportTarget(scope.classes, first, ref.startIndex);
   if (imported !== undefined) {
     return segments.length === 1 ? imported : [imported, ...segments.slice(1)].join('.');
   }

@@ -12,4 +12,10 @@ describe('laravelConventionTableName', () => {
   it('uses pluralize irregular rules on the final word', () => {
     expect(laravelConventionTableName('Person')).toBe('people');
   });
+
+  it('matches Laravel Str::snake(Str::pluralStudly) on consecutive capitals', () => {
+    expect(laravelConventionTableName('APIKey')).toBe('a_p_i_keys');
+    expect(laravelConventionTableName('HTTP2Client')).toBe('h_t_t_p2_clients');
+    expect(laravelConventionTableName('OAuthToken')).toBe('o_auth_tokens');
+  });
 });

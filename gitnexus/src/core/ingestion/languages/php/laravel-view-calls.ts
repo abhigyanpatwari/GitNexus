@@ -25,6 +25,7 @@ import {
   type NamespaceScope,
   resolvePhpClassRef,
   scopeAt,
+  scopedImportTarget,
 } from './namespace-scopes.js';
 import { namedOrPositionalArgument } from './call-argument.js';
 import { staticPhpStringLiteral } from './static-literal.js';
@@ -63,7 +64,7 @@ const globalFunctionMatch = (
   const helperOnly = { shadowedBy: [name] };
   if (raw.startsWith('\\')) return written === name ? helperOnly : null;
   // Aliases are single labels, so a qualified `App\render` never matches one.
-  const imported = scope.functions.get(written);
+  const imported = scopedImportTarget(scope.functions, written, fn.startIndex);
   if (imported !== undefined) return imported === name ? helperOnly : null;
   if (written !== name || scope.declaredFunctions.has(name)) return null;
   return scope.name === '' ? helperOnly : { shadowedBy: [`${scope.name}\\${raw}`, name] };

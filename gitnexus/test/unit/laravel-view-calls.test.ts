@@ -150,6 +150,14 @@ view('a.imported');
     expect(
       extract(`<?php
 namespace App\\Http;
+view('a.before-use');
+use function App\\Support\\view;
+view('a.after-use');
+`).map((c) => c.viewName),
+    ).toEqual(['a.before-use']);
+    expect(
+      extract(`<?php
+namespace App\\Http;
 function response() { return new Responder(); }
 response()->view('a.declared');
 view('a.global-helper');

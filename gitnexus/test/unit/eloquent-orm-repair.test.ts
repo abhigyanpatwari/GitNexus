@@ -68,8 +68,8 @@ class C { function x() { Note::where('a',1); } }
     expect(resolved[0]?.model).toBe('notes');
   });
 
-  it('marks declared $table without initializer as unknown', () => {
-    const facts = extractPhpOrmFileFacts(
+  it('treats untyped uninitialized $table as null_literal and typed uninitialized $table as unknown', () => {
+    const untyped = extractPhpOrmFileFacts(
       parse(`<?php
 namespace App\\Models;
 use Illuminate\\Database\\Eloquent\\Model;
@@ -77,7 +77,27 @@ class X extends Model { protected $table; }
 `),
       'app/Models/X.php',
     )!;
-    expect(facts.classRecords[0].tableEvidence).toBe('unknown');
+    expect(untyped.classRecords[0].tableEvidence).toBe('null_literal');
+
+    const typed = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class Y extends Model { protected ?string $table; }
+`),
+      'app/Models/Y.php',
+    )!;
+    expect(typed.classRecords[0].tableEvidence).toBe('unknown');
+
+    const untypedConn = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Models;
+use Illuminate\\Database\\Eloquent\\Model;
+class Z extends Model { protected $connection; }
+`),
+      'app/Models/Z.php',
+    )!;
+    expect(untypedConn.classRecords[0].connectionEvidence).toBe('null_literal');
   });
 });
 
@@ -203,9 +223,24 @@ class C { function x() { ShopItem::where('a',1); } }
       composerJsonPaths: paths,
     });
     expect(resolved).toHaveLength(2);
-    const keys = resolved.map((r) => r.ormTargetKey);
-    expect(keys).toContain(ormTargetKeyForTable('.', 'shared_tbl'));
-    expect(keys).toContain(ormTargetKeyForTable('apps/shop', 'shared_tbl'));
+    expect(
+      resolved.map((r) => ({
+        filePath: r.filePath,
+        method: r.method,
+        ormTargetKey: r.ormTargetKey,
+      })),
+    ).toEqual([
+      {
+        filePath: 'app/Http/C.php',
+        method: 'where',
+        ormTargetKey: ormTargetKeyForTable('.', 'shared_tbl'),
+      },
+      {
+        filePath: 'apps/shop/app/Http/C.php',
+        method: 'where',
+        ormTargetKey: ormTargetKeyForTable('apps/shop', 'shared_tbl'),
+      },
+    ]);
     expect(ormTargetKeyForTable('.', 'shared_tbl')).not.toBe(
       ormTargetKeyForTable('apps/shop', 'shared_tbl'),
     );
@@ -321,10 +356,29 @@ class C { function x() { Item::find(1); } }
     )!;
     const ctx = { composerJsonPaths: ['apps/a/composer.json', 'apps/b/composer.json'] };
     const resolved = resolvePhpOrmQueries([appA, appB, callerA, callerB], ctx);
-    const keys = new Set(resolved.map((r) => r.ormTargetKey));
-    expect(keys).toContain(ormTargetKeyForTable('apps/a', 'shared'));
-    expect(keys).toContain(ormTargetKeyForTable('apps/b', 'shared'));
-    expect(keys.size).toBeGreaterThanOrEqual(2);
+    expect(
+      resolved.map((r) => ({
+        filePath: r.filePath,
+        method: r.method,
+        ormTargetKey: r.ormTargetKey,
+      })),
+    ).toEqual([
+      {
+        filePath: 'apps/a/app/Http/C.php',
+        method: 'where',
+        ormTargetKey: ormTargetKeyForTable('apps/a', 'shared'),
+      },
+      {
+        filePath: 'apps/a/app/Http/C.php',
+        method: 'table',
+        ormTargetKey: ormTargetKeyForTable('apps/a', 'shared'),
+      },
+      {
+        filePath: 'apps/b/app/Http/C.php',
+        method: 'find',
+        ormTargetKey: ormTargetKeyForTable('apps/b', 'shared'),
+      },
+    ]);
     expect(ormTargetKeyForTable('apps/a', 'shared')).not.toBe(
       ormTargetKeyForTable('apps/b', 'shared'),
     );
@@ -404,7 +458,6 @@ use Illuminate\\Auth\\Authenticatable;
 class Base {}
 class Plain extends Base {
   use Authenticatable;
-  public static function where() {}
 }
 `),
       'app/Support/Plain.php',
@@ -483,13 +536,14 @@ class C { function x() { Product::find(1); } }
     expect(resolvePhpOrmQueries([facts, caller!], ROOT)[0]?.model).toBe('products');
   });
 
-  it('unknown $table on leaf does not inherit parent literal', () => {
+  it('untyped uninitialized $table on leaf resets parent literal to convention; typed blocks it', () => {
     const facts = extractPhpOrmFileFacts(
       parse(`<?php
 namespace App\\Models;
 use Illuminate\\Database\\Eloquent\\Model;
 class Base extends Model { protected $table = 'parent_tbl'; }
 class Child extends Base { protected $table; }
+class TypedChild extends Base { protected ?string $table; }
 `),
       'app/Models/Child.php',
     )!;
@@ -497,11 +551,17 @@ class Child extends Base { protected $table; }
       parse(`<?php
 namespace App\\Http;
 use App\\Models\\Child;
-class C { function x() { Child::where('a',1); } }
+use App\\Models\\TypedChild;
+class C {
+  function x() {
+    Child::where('a', 1);
+    TypedChild::where('a', 1);
+  }
+}
 `),
       'app/Http/C.php',
     )!;
-    expect(resolvePhpOrmQueries([facts, caller!], ROOT)).toHaveLength(0);
+    expect(resolvePhpOrmQueries([facts, caller!], ROOT).map((r) => r.model)).toEqual(['children']);
   });
 
   it('explicit null $table on leaf uses convention not parent custom table', () => {
