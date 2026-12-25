@@ -232,6 +232,22 @@ describe('C++ type-alias qualified calls', () => {
       using Invalid = Derived;
       void ambiguousUsing(Invalid value) { value.run(1); }
 
+      namespace Nested {
+        using Choice = Left;
+        namespace Source { using Choice = Right; }
+        using namespace Source;
+        using Conflict = Choice;
+      }
+      void ambiguousDirective() { Nested::Conflict::run(); }
+
+      namespace Late {
+        namespace Source { using Choice = Right; }
+        using namespace Source;
+        using Choice = Left;
+        using Conflict = Choice;
+      }
+      void lateConflict() { Late::Conflict::run(); }
+
       struct Item { static void run(); };
       void incompleteLocal() { struct Item; using Local = Item; Local::run(); }
     `,
@@ -342,6 +358,8 @@ describe('C++ type-alias qualified calls', () => {
     ['recursiveAlias', rejected, []],
     ['distinctBases', rejected, []],
     ['ambiguousUsing', rejected, []],
+    ['ambiguousDirective', rejected, []],
+    ['lateConflict', rejected, []],
     ['incompleteLocal', rejected, []],
     ['early', incomplete, []],
     ['late', incomplete, ['Method:main.cpp:Future.run#0']],

@@ -25,7 +25,12 @@ import {
 import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import { cppInheritedTypeDeclarations, cppTypeNameAt } from './member-lookup.js';
-import { cppClassScopeId, cppNamespaceAliasesAt, cppNamespaceName } from './using-bindings.js';
+import {
+  cppClassScopeId,
+  cppDirectiveScope,
+  cppNamespaceAliasesAt,
+  cppNamespaceName,
+} from './using-bindings.js';
 
 type Position = Pick<Range, 'startLine' | 'startCol'>;
 type Lookup = SymbolDefinition | null | undefined;
@@ -379,23 +384,46 @@ function merge(left: Lookup, right: Lookup, use: Use): Lookup {
   return null;
 }
 
+interface NamespaceSearch {
+  // Allocate only for directives that contribute at an outer namespace.
+  outer?: Map<string, Lookup>;
+}
+
+function deferDirective(ref: BindingRef, use: Use, search?: NamespaceSearch): boolean {
+  const scope = cppDirectiveScope(ref);
+  if (scope === null) return true; // Ordinary declaration, read at its own scope.
+  if (!search || scope === undefined) return false;
+  const path = use.index.paths.get(scope);
+  if (path === undefined) return false;
+  search.outer ??= new Map();
+  search.outer.set(path, merge(search.outer.get(path), ref.def, use));
+  return true;
+}
+
 /** A using declaration and the original definition must both be visible.
  * Finalized imports include hoisted names, so use only lexical bindings
  * and the provider's explicit using augmentations. */
+function visibleTypeBinding(ref: BindingRef, file: string, use: Use, complete: boolean): boolean {
+  const { def, availableFrom } = ref;
+  if (def.nodeId === use.declaring) return false;
+  if (!isAlias(def) && !isClassLike(def.type)) return false;
+  if (availableFrom && !visible(file, availableFrom, use)) return false;
+  return complete || visible(def.filePath, def.declarationRange ?? def.nameRange, use);
+}
+
 function matchBindings(
   refs: readonly BindingRef[] | undefined,
   file: string,
   use: Use,
   complete = false,
+  search?: NamespaceSearch,
 ): Lookup {
   if (!refs) return;
   let match: Lookup;
-  for (const { def, availableFrom } of refs) {
-    if (def.nodeId === use.declaring) continue;
-    if (!isAlias(def) && !isClassLike(def.type)) continue;
-    if (availableFrom && !visible(file, availableFrom, use)) continue;
-    if (!complete && !visible(def.filePath, def.declarationRange ?? def.nameRange, use)) continue;
-    match = merge(match, def, use);
+  for (const ref of refs) {
+    if (!visibleTypeBinding(ref, file, use, complete)) continue;
+    if (ref.origin === 'namespace' && deferDirective(ref, use, search)) continue;
+    match = merge(match, ref.def, use);
     if (match === null) return null;
   }
   return match;
@@ -454,7 +482,12 @@ function mergeQualifiers(left: Qualifier, right: Qualifier, use: Use): Qualifier
   return merge(left, right, use);
 }
 
-function namespaceBindings(declarations: Candidates<ScopeId> | undefined, name: string, use: Use) {
+function namespaceBindings(
+  declarations: Candidates<ScopeId> | undefined,
+  name: string,
+  use: Use,
+  search?: NamespaceSearch,
+) {
   const { index } = use;
   let match: Lookup;
   let imported: Lookup;
@@ -466,7 +499,10 @@ function namespaceBindings(declarations: Candidates<ScopeId> | undefined, name: 
     match = merge(match, own, use);
     if (match === null) break;
     const refs = index.scopes.bindingAugmentations.get(id)?.get(name);
-    if (refs) imported = merge(imported, matchBindings(refs, scope.filePath, use), use);
+    if (refs) {
+      const active = matchBindings(refs, scope.filePath, use, false, search);
+      imported = merge(imported, active, use);
+    }
   }
   return { match, imported };
 }
@@ -475,12 +511,13 @@ function inNamespace(
   path: string,
   name: string,
   use: Use,
-  mode: 'qualified' | 'unqualified' | 'introduced-tag' = 'qualified',
+  mode: 'qualified' | 'introduced-tag' | NamespaceSearch = 'qualified',
 ): Qualifier {
   const { index } = use;
   const qualifiedName = key(path, name);
   const declarations = index.members.get(qualifiedName);
-  const { match, imported } = namespaceBindings(declarations, name, use);
+  const search = typeof mode === 'string' ? undefined : mode;
+  const { match, imported } = namespaceBindings(declarations, name, use, search);
   if (
     match === undefined &&
     (mode === 'introduced-tag' ||
@@ -494,8 +531,9 @@ function inNamespace(
   // Qualified lookup follows directives only after direct lookup fails.
   // Each enclosing namespace implicitly imports its unnamed namespace.
   // In unqualified lookup both declarations can contribute to ambiguity.
-  if (direct !== undefined && mode !== 'unqualified') return direct;
-  const found = direct === undefined || !path ? mergeQualifiers(direct, imported, use) : direct;
+  if (direct !== undefined && !search) return direct;
+  const introduced = merge(imported, search?.outer?.get(path), use);
+  const found = mergeQualifiers(direct, introduced, use);
   if (!index.anonymousParents.has(path)) return found;
   return mergeQualifiers(found, inNamespace(key(path, ANONYMOUS), name, use), use);
 }
@@ -525,8 +563,9 @@ function classMember(scope: Scope, name: string, use: Use, complete: boolean): L
 /** One C++17 namespace A::B scope also encloses A. Search every
  * semantic parent, including those without a distinct AST node. */
 function enclosingNamespace(path: string, name: string, use: Use): Qualifier {
+  const search: NamespaceSearch = {};
   for (;;) {
-    const match = inNamespace(path, name, use, 'unqualified');
+    const match = inNamespace(path, name, use, search);
     if (match !== undefined || !path) return match;
     path = path.slice(0, Math.max(0, path.lastIndexOf('.')));
   }

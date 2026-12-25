@@ -395,6 +395,16 @@ const namespaceAliases = new WeakMap<
 >();
 const classScopeIds = new WeakMap<ScopeResolutionIndexes, ReadonlyMap<string, ScopeId>>();
 
+// A directive written inside a namespace can nominate a sibling. Unqualified
+// lookup considers its members only at their nearest common namespace.
+// The general overload set also contains copies of ordinary declarations
+// there. Namespace lookup reads those directly, so mark the copies with null.
+const directiveScopes = new WeakMap<BindingRef, ScopeId | null>();
+
+export function cppDirectiveScope(ref: BindingRef) {
+  return directiveScopes.get(ref);
+}
+
 /** Look up a member's result where its class was declared. */
 export function cppClassScopeId(indexes: ScopeResolutionIndexes, classId: string) {
   return classScopeIds.get(indexes)?.get(classId);
@@ -599,6 +609,8 @@ export function populateCppUsingBindings(
     name: string,
     refs: readonly BindingRef[],
     declaration: CppUsingDeclaration,
+    common?: Scope,
+    nominated = refs.length,
   ): void => {
     let bindings = augmentations.get(scope.id);
     if (bindings === undefined) {
@@ -606,13 +618,16 @@ export function populateCppUsingBindings(
       augmentations.set(scope.id, bindings);
     }
     const bucket = bindings.get(name) ?? [];
-    for (const ref of refs) {
-      bucket.push({
-        def: ref.def,
+    const outer = scope.kind === 'Namespace' && common && common.id !== scope.id;
+    for (let i = 0; i < refs.length; i++) {
+      const binding: BindingRef = {
+        def: refs[i].def,
         origin: 'namespace',
         declarationRange: declaration.range,
         availableFrom: end(declaration.range),
-      });
+      };
+      if (outer) directiveScopes.set(binding, i < nominated ? common.id : null);
+      bucket.push(binding);
     }
     bindings.set(name, bucket);
   };
@@ -722,7 +737,7 @@ export function populateCppUsingBindings(
           current =
             current.parent === null ? undefined : indexes.scopeTree.getScope(current.parent);
         }
-        if (!hidden) append(owner, name, candidates, declaration);
+        if (!hidden) append(owner, name, candidates, declaration, current, refs.length);
       }
     }
   }

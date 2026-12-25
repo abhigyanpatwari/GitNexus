@@ -239,7 +239,10 @@ function fixedAliasArity(alias: SyntaxNode, template: SyntaxNode) {
 }
 
 function isForwardDeclaration(node: SyntaxNode): boolean {
-  const parent = node.parent;
+  // An include guard can wrap the entire declaration list. Preserve its
+  // lexical owner, including blocks inside nested conditional branches.
+  let parent = node.parent;
+  while (parent?.type.startsWith('preproc_')) parent = parent.parent;
   switch (parent?.type) {
     case 'translation_unit':
     case 'declaration_list':

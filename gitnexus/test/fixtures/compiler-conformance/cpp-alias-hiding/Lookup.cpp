@@ -13,6 +13,19 @@ using Selected = api :: Pick;
 namespace own {
 using namespace api;
 using Pick = Second;
+using Local = Pick;
+}
+namespace through { using namespace lib; }
+namespace policy {
+using Pick = Second;
+namespace source { using Pick = First; }
+using namespace source;
+}
+namespace equivalent {
+using Pick = Second;
+namespace source { using Pick = Second; }
+using namespace source;
+using Local = Pick;
 }
 namespace versioned {
 inline namespace v1 { namespace detail { using Pick = Second; } }
@@ -47,6 +60,10 @@ constexpr int relative() { return client::Selected::id(); }
 constexpr int qualified() { return client::api :: Pick :: id(); }
 constexpr int absolute() { return ::global::Pick::id(); }
 constexpr int local() { return own::Pick::id(); }
+constexpr int unqualified() { return own::Local::id(); }
+constexpr int nominated() { return through::Pick::id(); }
+constexpr int direct() { return policy::Pick::id(); }
+constexpr int repeated() { return equivalent::Local::id(); }
 constexpr int exposed() { return versioned::detail::Pick::id(); }
 constexpr int outer() { return same::Also::id(); }
 constexpr int fixed() { return Fixed<int>::id(); }
@@ -64,6 +81,10 @@ static_assert(relative() == 2);
 static_assert(qualified() == 2);
 static_assert(absolute() == 2);
 static_assert(local() == 2);
+static_assert(unqualified() == 2);
+static_assert(nominated() == 2);
+static_assert(direct() == 2);
+static_assert(repeated() == 2);
 static_assert(exposed() == 2);
 static_assert(outer() == 1);
 static_assert(fixed() == 2);
