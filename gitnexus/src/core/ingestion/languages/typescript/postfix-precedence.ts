@@ -82,12 +82,16 @@ function typeJoin(node: Parser.SyntaxNode | null) {
 
 function runtimeOperand(node: Parser.SyntaxNode | null) {
   let head = node?.type === 'instantiation_expression' ? node.childForFieldName('function') : node;
-  while (head?.type === 'member_expression') {
+  while (head?.type === 'member_expression' || head?.type === 'subscript_expression') {
     if (head.childForFieldName('optional_chain') || head.children.some((n) => n.type === '?.'))
       return true;
+    const member = head.type === 'member_expression';
     head = head.childForFieldName('object');
     // An indexed access can end a type, but cannot qualify a dotted type name.
-    if (head?.type === 'parenthesized_expression' || head?.type === 'subscript_expression')
+    if (
+      member &&
+      (head?.type === 'parenthesized_expression' || head?.type === 'subscript_expression')
+    )
       return true;
   }
   return head?.type === 'call_expression' && head.childForFieldName('function')?.type !== 'import';
@@ -102,7 +106,8 @@ function validComparisonType(node: Parser.SyntaxNode | null) {
   const op = value.childForFieldName('operator')?.type;
   switch (value.type) {
     case 'binary_expression':
-      return typeJoin(value) || op === '<' || op === '>>' || op === '>>>';
+      if (op === '<') return !runtimeOperand(value.childForFieldName('left'));
+      return typeJoin(value) || op === '>>' || op === '>>>';
     case 'unary_expression': {
       const arg = value.childForFieldName('argument');
       return (
@@ -206,6 +211,127 @@ type CallChange = Change & {
   expected?: { start: number; end: number; kind: string; chainEnd?: number };
 };
 
+function expressionTypeArguments(args: Parser.SyntaxNode) {
+  const owner = args.parent;
+  return owner?.type === 'call_expression' ||
+    owner?.type === 'instantiation_expression' ||
+    (owner?.type === 'generic_type' && owner.parent?.type === 'ERROR')
+    ? owner
+    : undefined;
+}
+
+function runtimeQueryChange(
+  query: Parser.SyntaxNode,
+  operand: Parser.SyntaxNode,
+  last: number,
+  changes: CallChange[],
+  range?: Parser.SyntaxNode,
+) {
+  // In typeof a | typeof b?.c only the second operand proves a comparison,
+  // but the first one determines whether the parser enters a type argument.
+  let first: Parser.SyntaxNode | null | undefined =
+    range?.type === 'lookup_type' ? range : range && comparisonBoundary(range);
+  const firstEnd = first?.endIndex;
+  while (first?.type === 'lookup_type') first = first.firstNamedChild;
+  const target = first?.type === 'type_query' ? first : query;
+  const value = target.id === query.id ? operand : target.namedChildren.find((n) => !n.isExtra);
+  if (!value) return;
+  const at = value.startIndex;
+  const end = target.id === query.id ? last : (firstEnd ?? target.endIndex);
+  const expected = { start: target.startIndex, end, kind: 'unary_expression', chainEnd: end };
+  changes.push({ at, end: at, token: '(', expected }, { at: end, end, token: ')' });
+}
+
+/** An optional element can arrive detached after a type query, or after
+ * the same typeof operand in an ordinary comparison. */
+function optionalElementQuery(error: Parser.SyntaxNode, changes: CallChange[]) {
+  const member = error.firstChild?.type === 'member_expression' ? error.firstChild : undefined;
+  if ((member?.nextSibling ?? error.firstChild)?.type !== '?.')
+    return optionalLookupEnd(error, changes);
+  let close = error.lastChild;
+  if (close?.type === '>') close = close.previousSibling;
+  while (close?.type === 'comment') close = close.previousSibling;
+  if (close?.type !== ']') return;
+  const query = member ? error.parent : firstRuntimeQuery(error);
+  if (!query) return;
+  const range = comparisonTypeRange(query);
+  const args = range.parent;
+  if (query.type === 'type_query') {
+    if (args?.type !== 'type_arguments' || !expressionTypeArguments(args)) return;
+  } else if (
+    query.childForFieldName('operator')?.type !== 'typeof' ||
+    args?.childForFieldName('operator')?.type !== '<'
+  )
+    return;
+  const operand = member ?? query.namedChildren.find((n) => !n.isExtra);
+  if (!operand) return;
+  runtimeQueryChange(query, operand, close.endIndex, changes, range);
+  return args?.type === 'type_arguments' ? args : args?.childForFieldName('operator');
+}
+
+/** In typeof a[k]?.b, the lookup can absorb '?' into a recovery node.
+ * Only a contiguous ?. followed by an actual operand proves the chain. */
+function optionalLookupEnd(error: Parser.SyntaxNode, changes: CallChange[]) {
+  const owner = error.parent;
+  if (owner?.type === 'type_arguments' && !expressionTypeArguments(owner)) return;
+  const first = error.firstNamedChild;
+  let lookup = first?.type === 'lookup_type' ? first : error.previousNamedSibling;
+  if (lookup?.type !== 'lookup_type') return;
+  const marker = lookup.id === first?.id ? lookup.nextSibling : error.firstChild;
+  if (marker?.type !== '?') return;
+  const dot = marker.nextSibling ?? error.nextSibling;
+  if (dot?.type !== '.' || marker.endIndex !== dot.startIndex) return;
+  const field = dot.nextNamedSibling ?? error.nextNamedSibling;
+  while (lookup?.type === 'lookup_type') lookup = lookup.firstNamedChild;
+  if (!field || lookup?.type !== 'type_query') return;
+  const operand = lookup.namedChildren.find((n) => !n.isExtra);
+  if (!operand) return;
+  const end = owner?.type === 'member_expression' ? genericCallEnd(owner) : field.endIndex;
+  runtimeQueryChange(lookup, operand, end, changes);
+  if (owner?.type === 'binary_expression') return owner.childForFieldName('operator');
+  if (owner?.type === 'type_arguments') return owner;
+}
+
+function firstRuntimeQuery(error: Parser.SyntaxNode) {
+  let left = error.previousNamedSibling;
+  while (left?.type === 'comment') left = left.previousNamedSibling;
+  if (left?.type === 'binary_expression') return left.childForFieldName('right');
+  if (left?.type === 'union_type' || left?.type === 'intersection_type') return left.lastNamedChild;
+  if (error.parent?.type === 'call_expression') return error.parent.parent;
+  return left;
+}
+
+/** Require expression-only syntax in the index. The grammar can also
+ * report a damaged lookup for a valid import type. */
+function runtimeIndex(term: Parser.SyntaxNode) {
+  const tail = term.lastChild?.previousSibling;
+  // Negative literal types are valid. A unary plus forces a value expression.
+  if (!term.hasError)
+    return tail?.type === 'literal_type' && tail.firstNamedChild?.firstChild?.type === '+';
+  const error = tail?.type === 'ERROR' ? tail : tail?.previousSibling;
+  if (error?.type !== 'ERROR') return false;
+  if (error.firstChild?.type === 'identifier')
+    return error.lastChild?.type === 'formal_parameters' || tail?.type === 'parenthesized_type';
+  const dot = error.children.find((child) => child.type === '.');
+  if (!dot) return false;
+  const left = dot.previousSibling ?? error.previousSibling;
+  return left?.type === 'lookup_type' || (left?.type === '?' && left.endIndex === dot.startIndex);
+}
+
+function indexedQueryEnd(term: Parser.SyntaxNode, owner: Parser.SyntaxNode, missing: boolean) {
+  if (!missing) {
+    const suffix = term.nextNamedSibling;
+    return suffix?.type === 'ERROR' && suffix.lastChild?.type === ']'
+      ? suffix.endIndex
+      : term.endIndex;
+  }
+  if (term.type !== 'lookup_type') return;
+  if (owner.type === 'call_expression') return owner.endIndex;
+  // In f<typeof a[k].b>(x) the grammar inserts '>' before the member.
+  if (owner.type === 'instantiation_expression' && owner.parent?.type === 'member_expression')
+    return genericCallEnd(owner);
+}
+
 /** Tree-sitter accepts arbitrary invocations and optional chains in type
  * queries. In an expression these force a runtime comparison. Group only
  * the operand and require the parser to recover the original typeof span. */
@@ -214,38 +340,31 @@ function runtimeTypeQuery(
   changes: CallChange[],
   runtime?: ReadonlySet<number>,
 ) {
+  if (query.type === 'ERROR') return optionalElementQuery(query, changes);
   let term = query;
-  while (term.parent?.type === 'lookup_type') term = term.parent;
+  while (
+    (term.parent?.type === 'lookup_type' || term.parent?.type === 'array_type') &&
+    term.parent.firstNamedChild?.id === term.id
+  )
+    term = term.parent;
   const operand = query.namedChildren.find((n) => !n.isExtra);
   if (!operand) return;
-  const dynamic = runtimeOperand(operand);
+  const dynamic = runtimeOperand(operand) || (term !== query && runtimeIndex(term));
   // Most members of long typeof unions are plain names. Avoid walking
   // the same ancestor chain for each of them.
   if (!dynamic && !runtime && (term === query || !query.tree.rootNode.hasError)) return;
-  const args = comparisonTypeRange(term).parent;
+  const range = comparisonTypeRange(term);
+  const args = range.parent;
   if (args?.type !== 'type_arguments') return;
-  const owner = args.parent;
-  // The same generic tag can arrive as an instantiation or as an
-  // incomplete generic type after another comparison.
-  if (
-    owner?.type !== 'call_expression' &&
-    owner?.type !== 'instantiation_expression' &&
-    !(owner?.type === 'generic_type' && owner.parent?.type === 'ERROR')
-  )
-    return;
-  const missing = args.lastChild?.isMissing;
-  // A logical comparison also forces a plain typeof name into expression position.
-  if (
-    missing
-      ? term === query || owner?.type !== 'call_expression'
-      : !runtime?.has(args.startIndex) && !dynamic
-  )
-    return;
-  const at = operand.startIndex;
-  const end = missing ? owner.endIndex : term.endIndex;
-  const expected = { start: term.startIndex, end, kind: 'unary_expression', chainEnd: end };
-  changes.push({ at, end: at, token: '(', expected }, { at: end, end, token: ')' });
-  return args.startIndex;
+  const owner = expressionTypeArguments(args);
+  if (!owner) return;
+  const missing = args.lastChild?.isMissing ?? false;
+  if (!missing && !runtime?.has(args.startIndex) && !dynamic) return;
+  let end = indexedQueryEnd(term, owner, missing);
+  if (runtime && logicalTypeQuery(operand)) end = operand.childForFieldName('function')?.endIndex;
+  if (end === undefined) return;
+  runtimeQueryChange(query, operand, end, changes, range);
+  return args;
 }
 
 function addPostfixChange(
@@ -343,14 +462,16 @@ function taggedCallBounds(
         break;
       case '>':
       case '>>':
-      case '>>>':
-        // A shift token can close two or three nested argument lists.
-        open = opens.at(-node.type.length);
-        opens.length = Math.max(0, opens.length - node.type.length);
+      case '>>>': {
+        // Shift tokens close multiple lists. A synthetic '>' closes none.
+        const width = node.endIndex - node.startIndex;
+        open = opens[opens.length - width];
+        opens.length = Math.max(0, opens.length - width);
         end = node;
         gap = node.endIndex;
         if (open && open === arrow) shiftedCall(open, node, changes);
         break;
+      }
       case 'comment':
         if (open && !source.slice(gap, node.startIndex).trim()) gap = node.endIndex;
         break;
@@ -425,8 +546,20 @@ function comparisonBoundary(args: Parser.SyntaxNode) {
     if (first.isExtra) first = first.nextNamedSibling;
     else if (first.type === 'union_type' || first.type === 'intersection_type')
       first = first.firstNamedChild;
-    else return first.endIndex;
+    else return first;
   }
+}
+
+// In typeof f<T[k] && B>> the two closing tokens form a right shift.
+function logicalTypeQuery(owner: Parser.SyntaxNode | null | undefined) {
+  if (owner?.type !== 'instantiation_expression' || owner.parent?.type !== 'type_query') return;
+  const outer = owner.parent.parent;
+  if (
+    outer?.type === 'type_arguments' &&
+    owner.endIndex + 1 === outer.endIndex &&
+    expressionTypeArguments(outer)
+  )
+    return outer;
 }
 
 function logicalComparison(nodes: Parser.SyntaxNode[], changes: CallChange[]) {
@@ -443,7 +576,13 @@ function logicalComparison(nodes: Parser.SyntaxNode[], changes: CallChange[]) {
     through = type.endIndex;
     const args = type.parent;
     const owner = args?.parent;
-    // A nested instantiation in a type query cannot prove the outer comparison.
+    const outer = logicalTypeQuery(owner);
+    if (outer) {
+      runtime ??= new Set();
+      runtime.add(outer.startIndex);
+      through = outer.endIndex;
+      continue;
+    }
     if (
       args?.type !== 'type_arguments' ||
       (owner?.type !== 'call_expression' && owner?.type !== 'instantiation_expression') ||
@@ -451,7 +590,7 @@ function logicalComparison(nodes: Parser.SyntaxNode[], changes: CallChange[]) {
     )
       continue;
     through = args.endIndex;
-    const end = comparisonBoundary(args);
+    const end = comparisonBoundary(args)?.endIndex;
     if (end === undefined) continue;
     const start = owner.startIndex;
     const expected = { start, end, kind: 'binary_expression', chainEnd: end };
@@ -472,18 +611,21 @@ function postfixCandidates(
   const logical = source.includes('&&') || source.includes('||');
   const queries = source.includes('typeof');
   if (logical) kinds.push('&', '|');
-  if (queries) kinds.push('type_query');
+  if (queries) kinds.push('type_query', 'ERROR');
   const nodes = root.descendantsOfType(kinds);
   let runtime = logical ? logicalComparison(nodes, changes) : undefined;
   if (!queries) return { nodes, runtime };
   let through = 0;
+  let grouped = 0;
   for (const node of nodes) {
     if (node.type === 'type_arguments' && runtime?.has(node.startIndex)) through = node.endIndex;
-    if (node.type !== 'type_query') continue;
-    const at = runtimeTypeQuery(node, changes, node.startIndex < through ? runtime : undefined);
-    if (at === undefined) continue;
+    if (node.startIndex < grouped || (node.type !== 'type_query' && node.type !== 'ERROR'))
+      continue;
+    const args = runtimeTypeQuery(node, changes, node.startIndex < through ? runtime : undefined);
+    if (!args) continue;
+    grouped = args.endIndex;
     runtime ??= new Set();
-    runtime.add(at);
+    runtime.add(args.startIndex);
   }
   return { nodes, runtime };
 }

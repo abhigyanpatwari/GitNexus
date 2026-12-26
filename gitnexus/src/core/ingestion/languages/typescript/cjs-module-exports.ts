@@ -16,7 +16,7 @@
  * Pure given the input nodes. No I/O, no globals.
  */
 
-import type { CaptureMatch, NameClaim } from 'gitnexus-shared';
+import { rangesEqual, type CaptureMatch, type NameClaim } from 'gitnexus-shared';
 import type { NamedTree } from '../../utils/named-tree.js';
 import {
   FUNCTION_NODE_TYPES,
@@ -694,8 +694,25 @@ function wrapperThisBinding(node: SyntaxNode): boolean {
   return true;
 }
 
-/** A local class needs a store on the live CommonJS object. An expression
- * keeps its inner name private, so anchor it at its original name range. */
+function cjsExportAssignment(capture: CaptureMatch) {
+  return capture['@_cjs.receiver'] ?? capture['@_cjs.module'];
+}
+
+/** A bare module binding may be an unrelated local. Mark a named export
+ * only if the live property still holds this exact function expression. */
+function publishCjsCallable(capture: CaptureMatch, slots: ReadonlyMap<string, SyntaxNode | null>) {
+  const fn = capture['@declaration.function'];
+  const name = capture['@declaration.name']?.text;
+  if (!fn || !name) return capture;
+  const value = slots.get(name);
+  if (!value) return capture;
+  const tag = '@declaration.named-exports';
+  const marker = syntheticCapture(tag, value, JSON.stringify([name]));
+  return rangesEqual(fn.range, marker.range) ? { ...capture, [tag]: marker } : capture;
+}
+
+/** Classes and functions share the same live CommonJS object. Class
+ * expressions keep their inner name private, anchored at its original range. */
 function publishCjsClassExpressions(
   tree: NamedTree,
   out: CaptureMatch[],
@@ -778,9 +795,15 @@ function publishCjsClassExpressions(
       case 'eval':
         return node.parent?.type !== 'call_expression';
       case 'module':
-        return observe(node.parent);
       case 'exports':
-        return observe(node);
+        // A parameter shadows the wrapper locally. A default value can leak it.
+        if (
+          node.parent?.type === 'formal_parameters' ||
+          (node.parent?.type === 'required_parameter' &&
+            node.parent.childForFieldName('pattern')?.id === node.id)
+        )
+          return true;
+        return observe(spelling === 'module' ? node.parent : node);
       case 'this':
       case 'arguments':
         return !wrapperThisBinding(node);
@@ -804,6 +827,10 @@ function publishCjsClassExpressions(
     if (name) expressions.set(sourceRangeKey(nodeToCapture('@declaration.name', name).range), key);
   }
   out.forEach((capture, i) => {
+    if (!detached && cjsExportAssignment(capture)) {
+      out[i] = publishCjsCallable(capture, slots);
+      return;
+    }
     const name = capture['@declaration.name'];
     if (!name || capture['@declaration.is-exported']) return;
     const key = capture['@class.expression'] && expressions.get(sourceRangeKey(name.range));
@@ -846,7 +873,9 @@ export function synthesizeCjsModuleExports(
   const { root } = tree;
   const aliases = new Set<string>();
   let hasClass = false;
+  let hasCallableExport = false;
   for (const capture of out) {
+    if (cjsExportAssignment(capture)) hasCallableExport = true;
     if (capture['@declaration.class'] && !capture['@declaration.is-exported']) {
       hasClass = true;
       const local = capture['@declaration.name'];
@@ -855,7 +884,8 @@ export function synthesizeCjsModuleExports(
     const alias = capture['@type-binding.member-alias'] && capture['@type-binding.name'];
     if (alias) aliases.add(canonicalTypeScriptName(alias.text));
   }
-  if (hasClass && isCommonJsModule(root, filePath)) publishCjsClassExpressions(tree, out, aliases);
+  if ((hasClass || hasCallableExport) && isCommonJsModule(root, filePath))
+    publishCjsClassExpressions(tree, out, aliases);
   synthesizeCjsReExports(root, out, facts.validRequireCalls);
   synthesizeCjsDefaultExport(root, filePath, out, facts.wrapperWrites);
 }

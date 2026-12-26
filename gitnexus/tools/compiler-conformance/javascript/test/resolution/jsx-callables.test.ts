@@ -1,5 +1,6 @@
 import { assertCachedCalls } from '../../../support/cached-calls.js';
-import { it } from '../../../support/fixtures.js';
+import { expect, it } from '../../../support/fixtures.js';
+import { callableCallSiteLines } from '../../../../../test/helpers/callable-value-flow.js';
 
 for (const file of ['app.jsx', 'app.tsx']) {
   it('preserves component aliases and rejects shadowed or dynamic tags in ' + file, async () => {
@@ -136,37 +137,41 @@ export function inherited(){let Card=ui.Next;{var different=ui.View;}return <Car
     },
   );
 
-  it(
-    'retains a proven call before later writes exceed the callback budget in ' + file,
-    async () => {
-      const names = Array.from({ length: 33 }, (_, i) => 'Voice' + i);
-      const declarations = names.map((name) => 'function ' + name + '(){return null;}').join('\n');
-      const tail = names
-        .slice(2)
-        .map((name) => 'Card=' + name + ';')
-        .join('');
-      const run = (name: string, value: string) => `export function ${name}(){
+  it('keeps earlier and later component calls distinct across 33 targets in ' + file, async () => {
+    const names = Array.from({ length: 33 }, (_, i) => 'Voice' + i);
+    const declarations = names.map((name) => 'function ' + name + '(){return null;}').join('\n');
+    const tail = names
+      .slice(2)
+      .map((name) => 'Card=' + name + ';')
+      .join('');
+    const run = (name: string, value: string) => `export function ${name}(){
       let Card=Voice0;
       ${('Card=' + value + ';').repeat(33)}
       const saved=<Card/>;
       ${tail}
       return [saved,<Card/>];
     }`;
-      await assertCachedCalls(
-        {
-          [file]: [
-            declarations,
-            run('crossing', 'Voice1'),
-            run('reverse', 'alias'),
-            'const alias=Voice1;',
-          ].join('\n'),
-        },
-        ['crossing', 'reverse'].map(
-          (name) => `Function:${file}:${name} -> Function:${file}:Voice1`,
-        ),
-      );
-    },
-  );
+    await assertCachedCalls(
+      {
+        [file]: [
+          declarations,
+          run('crossing', 'Voice1'),
+          run('reverse', 'alias'),
+          'const alias=Voice1;',
+        ].join('\n'),
+      },
+      ['crossing', 'reverse'].flatMap((name) => [
+        `Function:${file}:${name} -> Function:${file}:Voice1`,
+        `Function:${file}:${name} -> Function:${file}:Voice32`,
+      ]),
+      (result) => {
+        expect(callableCallSiteLines(result, 'crossing', 'Voice1')).toEqual([37]);
+        expect(callableCallSiteLines(result, 'crossing', 'Voice32')).toEqual([39]);
+        expect(callableCallSiteLines(result, 'reverse', 'Voice1')).toEqual([44]);
+        expect(callableCallSiteLines(result, 'reverse', 'Voice32')).toEqual([46]);
+      },
+    );
+  });
 
   it('counts distinct callback targets without merging successive writes in ' + file, async () => {
     const repeats = 'Card=ui.Next;'.repeat(32);

@@ -445,6 +445,8 @@ async function readCompilerOptions(
   // load the right alias pattern and point every target at the wrong place.
   const inherited = await readExtended(parsed.extends, dir, depth, reads);
 
+  // tsc --showConfig treats the jsconfig default as a local option. Even
+  // an inherited allowJs: false yields to it. An explicit local false wins.
   const own: ResolvedOptions = path.basename(absPath) === 'jsconfig.json' ? { allowJs: true } : {};
   for (const key of ['files', 'include', 'exclude'] as const) {
     const list = parsed[key];

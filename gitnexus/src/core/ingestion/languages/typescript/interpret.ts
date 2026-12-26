@@ -90,7 +90,6 @@ export function interpretTsImport(captures: CaptureMatch): TsParsedImport | null
   if (data) form = { dataOnly: true };
   else if (loader === 'require' || loader === 'import') form = { loader };
   else form = {};
-  if (kind === 'side-effect') return { kind: 'side-effect', targetRaw: sourceCap.text, ...form };
 
   // Spread rather than `typeOnly: <boolean>` so a value import keeps the exact
   // object shape it had before this marker existed — every `ParsedImport`
@@ -100,6 +99,8 @@ export function interpretTsImport(captures: CaptureMatch): TsParsedImport | null
   // type-only would otherwise each allocate an object to contribute nothing.
   const typeOnly: { typeOnly?: true } =
     captures['@import.type-only'] !== undefined ? { typeOnly: true } : NO_TYPE_ONLY;
+  if (kind === 'side-effect')
+    return { kind: 'side-effect', targetRaw: sourceCap.text, ...form, ...typeOnly };
   if (kind.startsWith('reexport')) return reexportBinding(captures, sourceCap.text, form, typeOnly);
   return localImportBinding(captures, sourceCap.text, form, typeOnly);
 }

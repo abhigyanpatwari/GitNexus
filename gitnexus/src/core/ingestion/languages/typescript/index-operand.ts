@@ -1,10 +1,11 @@
 import {
   bindsTypeParameter,
+  findClassBindingInScope,
   lookupNameClaim,
   typeParameterAt,
 } from '../../scope-resolution/scope/walkers.js';
-import { createHash } from 'node:crypto';
-import type { IndexOperand } from 'gitnexus-shared';
+import type { IndexOperand, ReferenceSite } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
@@ -24,16 +25,24 @@ import {
   tsDeclaredIndexValue,
   type TsIndexValueFacts,
 } from './index-values.js';
-import { allowsImplicitIndex, projectAugmentsArray } from './global-declarations.js';
+import { allowsImplicitIndex, classValue, projectAugmentsArray } from './global-declarations.js';
+import {
+  declaredNamespaceValue,
+  type NamespaceMember,
+} from '../../scope-resolution/scope/published-namespace-member.js';
 import { tupleElement, tupleElements, writtenArrayElement } from './tuple-elements.js';
 import {
   boundIndexSignature,
+  boundStaticIndex,
   enumIndexValue,
   indexKeyType,
+  propertyToken,
   signatureElement,
   signatureTuple,
   tupleIndex,
+  uniqueDeclaration,
   type IndexKeyType,
+  type IndexSignature,
   type IndexProperty,
 } from './index-signatures.js';
 
@@ -233,14 +242,11 @@ function stringKey(value: string | undefined): 'string' | 'numeric-string' | und
   return String(Number(value)) === value ? 'numeric-string' : 'string';
 }
 
-/** Hash UTF-16 code units so even lone surrogates retain distinct identities. */
-function propertyToken(name: string): string {
-  if (name.length <= 64 && /^[$\w]+$/.test(name)) return 'p:' + name;
-  return 'h:' + createHash('sha256').update(name, 'utf16le').digest('hex');
-}
-
 const mapProperties = new Set(Object.getOwnPropertyNames(Map.prototype).map(propertyToken));
 const objectProperties = new Set(Object.getOwnPropertyNames(Object.prototype).map(propertyToken));
+const constructorProperties = new Set(
+  [...Object.getOwnPropertyNames(Function.prototype), 'prototype'].map(propertyToken),
+);
 const arrayProperties = new Set(Object.getOwnPropertyNames(Array.prototype).map(propertyToken));
 
 function literalStringKey(name: string | undefined): string | undefined {
@@ -422,6 +428,102 @@ function matchesIndex(key: IndexKeyType, operand: OperandType): boolean {
   if (operand === 'number' || operand === 'numeric-string')
     return key === 'number' || key === 'string';
   return operand === key;
+}
+
+// Class.prototype has no type arguments. A type parameter from an
+// enclosing function can still constrain an ordinary static field.
+function declaredIndexResult(
+  name: string,
+  context: Parameters<typeof uniqueDeclaration>[1],
+  prototype = false,
+) {
+  const { scope, indexes, position } = context;
+  if (!bindsTypeParameter(scope, name, indexes)) return uniqueDeclaration(name, context);
+  if (!prototype)
+    return findClassBindingInScope(scope, name, indexes, undefined, {
+      purpose: 'type',
+      position,
+      uniqueQualifiedNameFallback: false,
+    });
+}
+
+export function namespaceFieldOwner(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  base: string,
+  key: string,
+) {
+  const members = declaredNamespaceValue(base, key, site.inScope, indexes, site.atRange);
+  const member = members?.size === 1 && members.values().next().value;
+  if (member) return namespaceElement(member, indexes);
+}
+
+/** A namespace export keeps its own annotation or constructed type. */
+function namespaceElement(member: NamespaceMember, indexes: ScopeResolutionIndexes) {
+  const binding = indexes.scopeTree.getScope(member.scope)?.typeBindings.get(member.local);
+  const at = member.def.nameRange;
+  if (
+    !binding?.bindingRange ||
+    !at ||
+    binding.bindingRange.startLine !== at.startLine ||
+    binding.bindingRange.startCol !== at.startCol
+  )
+    return;
+  const { declaredAtScope: scope, rawName, lookupPosition: position } = binding;
+  const def =
+    binding.source === 'constructor-inferred'
+      ? classValue(scope, rawName, indexes, position)
+      : binding.source === 'annotation' &&
+        declaredIndexResult(rawName, { scope, indexes, position });
+  if (def && (def.type === 'Class' || def.type === 'Interface'))
+    return { def, declaredSpelling: rawName };
+}
+
+function staticElement(signature: IndexSignature, token: string, kind: OperandType) {
+  const fields = signature.staticIndex;
+  if (!fields) return;
+  const named = fields.properties?.[token];
+  if (named !== undefined) return named;
+  if (objectProperties.has(token) || constructorProperties.has(token)) return;
+  if (fields.number && matchesIndex('number', kind)) return fields.number;
+  if (matchesIndex('string', kind)) return fields.string;
+}
+
+/** An indexed constructor is a value. Resolve the result type at its declaration. */
+export function staticIndexOwner(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  base: string,
+  operand?: IndexOperand,
+  prototype = false,
+) {
+  if (operand?.kind !== 'literal') return;
+  const token = exactProperty({ kind: operand.kind, value: operand.value });
+  if (!token || !/^[hp]:/u.test(token) || (prototype && objectProperties.has(token))) return;
+  const owner = boundStaticIndex(base, token, {
+    scope: site.inScope,
+    position: site.atRange,
+    indexes,
+  });
+  if (!owner) return;
+  if (owner.member && !prototype) return namespaceElement(owner.member, indexes);
+  const kind = operandType(operand.value);
+  if (!kind) return;
+  const { signature } = owner;
+  const value = prototype
+    ? signature.key && matchesIndex(signature.key, kind) && signature.value
+    : staticElement(signature, token, kind);
+  if (!value) return;
+  const def = declaredIndexResult(
+    value,
+    {
+      scope: signature.scope,
+      position: signature.def.declarationRange,
+      indexes,
+    },
+    prototype,
+  );
+  if (def?.type === 'Class' || def?.type === 'Interface') return { def, declaredSpelling: value };
 }
 
 function mayNameProperty(

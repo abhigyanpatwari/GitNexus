@@ -818,6 +818,7 @@ it('applies the compiler jsconfig default before inherited options and honors an
       'actual.js': draw,
       'base.json': JSON.stringify({ compilerOptions: { allowJs: false } }),
       'enabled/jsconfig.json': JSON.stringify({ ...base, compilerOptions: options }),
+      'inherited/tsconfig.json': JSON.stringify({ ...base, compilerOptions: options }),
       'disabled/jsconfig.json': JSON.stringify({
         ...base,
         compilerOptions: { ...options, allowJs: false },
@@ -827,9 +828,12 @@ it('applies the compiler jsconfig default before inherited options and honors an
       'enabled/app.js': use,
       'disabled/app.js': use,
       'disabled/other.ts': 'export {};',
+      'inherited/app.js': use,
+      'inherited/alias.js': draw,
+      'inherited/other.ts': 'export {};',
     });
-    for (const dir of ['enabled', 'disabled']) {
-      const config = path.join(root, dir, 'jsconfig.json');
+    for (const dir of ['enabled', 'disabled', 'inherited']) {
+      const config = path.join(root, dir, dir === 'inherited' ? 'tsconfig.json' : 'jsconfig.json');
       const shown = JSON.parse(
         execFileSync(process.execPath, [compilerPath('tsc'), '--project', config, '--showConfig'], {
           encoding: 'utf8',
@@ -847,6 +851,7 @@ it('applies the compiler jsconfig default before inherited options and honors an
       [
         ['Function:disabled/app.js:render', 'Function:actual.js:draw'],
         ['Function:enabled/app.js:render', 'Function:enabled/alias.js:draw'],
+        ['Function:inherited/app.js:render', 'Function:actual.js:draw'],
       ],
     );
   } finally {

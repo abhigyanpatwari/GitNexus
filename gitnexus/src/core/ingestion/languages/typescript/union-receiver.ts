@@ -406,7 +406,7 @@ function strictTagOwner(
 function guardsForSite(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
-  receiver: TypeRef,
+  receiver: TypeRef | undefined,
   workspace: Workspace,
 ) {
   if (!site.nameRange) return;
@@ -415,7 +415,7 @@ function guardsForSite(
   if (!uses) return;
   const guards = uses[positionKey(site.nameRange)];
   if (
-    receiver.bindingRange &&
+    receiver?.bindingRange &&
     indexes.scopeTree.getScope(receiver.declaredAtScope)?.filePath === scope.filePath
   )
     return combineGuardTests(uses[positionKey(receiver.bindingRange)], guards);
@@ -446,7 +446,7 @@ export function snapshotGuard(
 // refine it to a descendant, but it cannot replace it with an unrelated class.
 export function guardedAliasOwner(
   owner: SymbolDefinition,
-  receiver: TypeRef,
+  receiver: TypeRef | undefined,
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
   current?: TypeRef,
@@ -460,7 +460,7 @@ export function guardedAliasOwner(
       continue;
     const target =
       test.kind === 'predicate'
-        ? (predicateTarget(test, workspace, indexes)?.owner ?? owner)
+        ? ((receiver && predicateTarget(test, workspace, indexes))?.owner ?? owner)
         : findClassBindingInScope(
             test.type.declaredAtScope,
             test.type.rawName,

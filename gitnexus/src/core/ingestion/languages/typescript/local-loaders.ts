@@ -2560,12 +2560,25 @@ function createInstanceofNarrowingCollector(
     if (region && facts && member && !guardedCall(member)) return;
     return region;
   }
+  // A test of C.key also guards the same literal selector in C['key'].run().
+  function recordSelectedUse(
+    node: SyntaxNode,
+    scope: LexicalScope,
+    receiver: SyntaxNode | undefined | null,
+  ) {
+    if (!facts || !receiver || !byName.size || !guardedCall(node)) return;
+    const key = genericArgumentName(receiver);
+    const selected = key && byName.get(key);
+    if (selected && !selected.deferred && !selected.checkReadonly)
+      collectInputGuards(selected, node, scope, receiver, facts);
+  }
+
   function recordMemberUse(node: SyntaxNode, scope: LexicalScope) {
     if (!byName.size && !parameters.size) return;
     let receiver = unwrapWriteTarget(node.childForFieldName('object'), false);
     while (receiver?.type === 'non_null_expression')
       receiver = unwrapWriteTarget(receiver.firstNamedChild, false);
-    if (receiver?.type !== 'identifier') return;
+    if (receiver?.type !== 'identifier') return recordSelectedUse(node, scope, receiver);
     const name = canonicalTypeScriptName(receiver.text);
     let guard = byName.get(name);
     const test = guard?.deferred?.test;
@@ -3574,6 +3587,8 @@ export function synthesizeTsLocalImports(
   type StaticAssignment = LocatedNode & { target: SyntaxNode };
   let staticAssignments: StaticAssignment[] | undefined;
   const memberWrites: SyntaxNode[] = [];
+  const guardClasses = narrowing && text.includes('instanceof');
+  const guardedMembers = resultCalls || (receiverGuards && guardClasses);
   const recordWrite = (node: SyntaxNode, scope: LexicalScope, target: SyntaxNode | null) => {
     if (
       receiverFacts &&
@@ -3588,9 +3603,9 @@ export function synthesizeTsLocalImports(
       node,
       scope,
       target,
-      hasBind || literals || (narrowing && resultCalls) ? memberWrites : undefined,
+      hasBind || literals || (narrowing && guardedMembers) ? memberWrites : undefined,
     );
-    if (memberWrites.length && narrowing && resultCalls)
+    if (memberWrites.length && narrowing && guardedMembers)
       narrowing.writes.push({ node, scope, names: memberWrites.slice() });
     if (hasBind || literals) {
       for (const member of memberWrites)
@@ -3630,7 +3645,6 @@ export function synthesizeTsLocalImports(
       factories.push(i);
   }
   const localClasses = new Map<LexicalScope, Map<string, SyntaxNode>>();
-  const guardClasses = narrowing && text.includes('instanceof');
   let namespaceNames: Map<LexicalScope, Set<string>> | undefined;
   function indexInitialCaptures() {
     const scopeTags = Object.entries(SCOPE_TAGS);

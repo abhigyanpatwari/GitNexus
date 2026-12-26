@@ -8,10 +8,20 @@ import {
   type ScopeId,
   type SymbolDefinition,
 } from 'gitnexus-shared';
+import { createHash } from 'node:crypto';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
-import { bindsTypeParameter, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
-import { publishedTypeMember } from '../../scope-resolution/scope/published-namespace-member.js';
+import {
+  bindsTypeParameter,
+  claimedClassValue,
+  lookupNameClaim,
+} from '../../scope-resolution/scope/walkers.js';
+import {
+  namespaceFamilyOwner,
+  publishedNamespaceMember,
+  publishedTypeMember,
+} from '../../scope-resolution/scope/published-namespace-member.js';
+import { isStaticField } from './callable-fields.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
@@ -41,6 +51,7 @@ export interface IndexProperty {
   value?: string;
 }
 export interface IndexSignature {
+  staticIndex?: { string?: string; number?: string; properties?: Record<string, string | null> };
   tuple?: readonly string[];
   /** Array aliases expose their element under numeric keys. A named array can be shadowed. */
   array?: true | 'Array' | 'ReadonlyArray';
@@ -105,6 +116,7 @@ function soleIndexSignature(declaration: SyntaxNode): IndexSignature | undefined
   const heritage = declaration.namedChildren.find(
     (n) => n.type === 'extends_type_clause' || n.type === 'class_heritage',
   );
+  if (body.type === 'class_body') return classIndices(body.namedChildren, !!heritage);
   if (heritage) return inheritedIndexSignature(declaration, heritage, body);
   const mapped = mappedIndexSignature(body);
   if (mapped) return mapped;
@@ -202,6 +214,62 @@ function signatureFromMembers(body: SyntaxNode): IndexSignature | undefined {
   return fact;
 }
 
+/** Hash UTF-16 code units so even lone surrogates retain distinct identities. */
+export function propertyToken(name: string): string {
+  if (name.length <= 64 && /^[$\w]+$/.test(name)) return 'p:' + name;
+  return 'h:' + createHash('sha256').update(name, 'utf16le').digest('hex');
+}
+
+// An explicit field can override an inherited member. A wildcard signature
+// cannot establish the result if an inherited or unmodelled member may match.
+function classIndices(
+  members: readonly SyntaxNode[],
+  inherited: boolean,
+): IndexSignature | undefined {
+  let fact: IndexSignature | undefined;
+  let other = false;
+  for (const member of members) {
+    if (member.isExtra) continue;
+    const index = member.type === 'index_signature' && !inherited;
+    if (!index && (member.type !== 'public_field_definition' || !isStaticField(member))) {
+      other = true;
+      continue;
+    }
+    fact ??= {};
+    const recorded = index ? addClassIndex(fact, member) : recordStaticField(fact, member);
+    if (!recorded) return;
+  }
+  if (other && (fact?.key || fact?.staticIndex?.number || fact?.staticIndex?.string)) return;
+  return fact;
+}
+
+function recordStaticField(fact: IndexSignature, member: SyntaxNode) {
+  const name = memberName(member);
+  if (name === undefined) return false;
+  const token = propertyToken(name);
+  const fields = (fact.staticIndex ??= {});
+  const properties = (fields.properties ??= {});
+  if (token in properties) return false;
+  properties[token] = resultSpelling(member) ?? null;
+  return true;
+}
+
+function addClassIndex(fact: IndexSignature, member: SyntaxNode) {
+  const key = indexKeyType(member.childForFieldName('index_type')?.text);
+  const value = resultSpelling(member);
+  if (!key || !value) return false;
+  if (member.firstChild?.text === 'static') {
+    fact.staticIndex ??= {};
+    if (key === 'symbol' || fact.staticIndex[key]) return false;
+    fact.staticIndex[key] = value;
+  } else {
+    if (fact.key) return false;
+    fact.key = key;
+    fact.value = value;
+  }
+  return true;
+}
+
 function enclosingMergeRegion(declaration: SyntaxNode): string | undefined {
   let statement = declaration;
   while (statement.parent && DECLARATION_WRAPPERS.has(statement.parent.type)) {
@@ -265,6 +333,7 @@ function declaredSignatures(file: ParsedFile): DeclaredSignature[] {
       if (
         fact &&
         (fact.key ||
+          fact.staticIndex ||
           fact.namedProperties ||
           fact.enumKeys ||
           fact.mappedKey ||
@@ -421,6 +490,30 @@ function signatureBase(signature: DeclaredSignature, indexes: ScopeResolutionInd
   return parameters?.length === 1 && parameters[0].name === signature.value ? array : null;
 }
 
+export function boundStaticIndex(
+  name: string,
+  token: string,
+  { scope, indexes, position }: DeclarationContext,
+) {
+  const signatures = signaturesByTree.get(indexes.scopeTree);
+  if (!signatures?.size) return;
+  const claim = lookupNameClaim(scope, name, indexes, { purpose: 'value', position });
+  if (claim.status === 'blocked') return;
+  const bindings =
+    (claim.scope && indexes.bindingAugmentations.get(claim.scope.id)?.get(name)) ?? claim.bindings;
+  const family = namespaceFamilyOwner(bindings, indexes);
+  const owner = family ?? claimedClassValue(claim, name, indexes);
+  if (owner?.type !== 'Class') return;
+  const signature = signatures.get(owner.nodeId);
+  if (!signature) return;
+  if (!family) return { signature };
+  // A namespace export can refine the class's index. A hashed spelling
+  // cannot be looked up in the namespace, so leave it unresolved.
+  if (!token.startsWith('p:')) return;
+  const member = publishedNamespaceMember(bindings, [token.slice(2)], indexes, 'value');
+  if (member !== null) return { signature, member };
+}
+
 export function boundIndexSignature(
   name: string,
   context: DeclarationContext,
@@ -432,7 +525,9 @@ export function boundIndexSignature(
   while (declaration && !seen.has(declaration.nodeId)) {
     seen.add(declaration.nodeId);
     const signature = signatures.get(declaration.nodeId);
-    if (!signature) return;
+    // Constructor metadata says nothing about whether an instance accepts
+    // this key. Keep it out of the instance validation pass for class aliases.
+    if (!signature || (signature.staticIndex && !signature.key)) return;
     const extended = signatureBase(signature, context.indexes);
     if (extended === null) return;
     if (!extended) return signature;

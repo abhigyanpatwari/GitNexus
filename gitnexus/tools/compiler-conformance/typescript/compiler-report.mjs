@@ -735,7 +735,12 @@ function reportProject(
         edge('CALLS', enclosingCaller(node), symbolDeclaration(type?.getSymbol(), project), node);
         return;
       }
-      if (node.expression.kind === SyntaxKind.ImportKeyword && node.arguments.length) {
+      const callee = node.expression;
+      const deferred =
+        callee.kind === SyntaxKind.MetaProperty &&
+        callee.keywordToken === SyntaxKind.ImportKeyword &&
+        callee.name.text === 'defer';
+      if ((callee.kind === SyntaxKind.ImportKeyword || deferred) && node.arguments.length) {
         edge('IMPORTS', node.getSourceFile(), importedDeclaration(node.arguments[0]));
       }
       const selected = call(node, node.expression);
@@ -793,6 +798,10 @@ function reportProject(
           break;
         case SyntaxKind.ReturnStatement:
           recordReturnRead(node);
+          break;
+        case SyntaxKind.ImportType:
+          if (node.argument.kind === SyntaxKind.LiteralType)
+            edge('IMPORTS', node.getSourceFile(), importedDeclaration(node.argument.literal));
           break;
         case SyntaxKind.ImportEqualsDeclaration: {
           // Only require("path") brings in a file. A qualified entity name

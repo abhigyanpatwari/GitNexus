@@ -481,6 +481,70 @@ export function use(value: Pen) {}
   }
 });
 
+it('selects each inline import type by loader without attaching a runtime dependency', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-inline-imports-'));
+  const typeImports = (mode: string) => `type Draw = import('#draw').Draw;
+type Selected = import('#draw', { with: { 'resolution-mode': '${mode}' } }).Draw;
+export function implicit(value: Draw) { return value.read(); }
+export function explicit(Draw: Selected) { return Draw.read(); }`;
+  try {
+    const fixture = await createFileResultsFixture(
+      root,
+      {
+        'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...node } }),
+        'package.json': JSON.stringify({
+          imports: { '#draw': { import: './modern.mts', require: './legacy.cts' } },
+        }),
+        'modern.mts': "export interface Draw { read(): 'modern' }",
+        'legacy.cts': "export interface Draw { read(): 'legacy' }",
+        'entry.cts': typeImports('import'),
+        'entry.mts': typeImports('require'),
+        'nested.cts': `type Maybe = import('#draw').Draw | undefined;
+type Future = Promise<import('#draw').Draw>;
+type Factory<T extends import('#draw').Draw = import('#draw').Draw> = () => T;
+type Fields = { [K in 'key']?: import('#draw').Draw };
+declare const data: unknown;
+const cast = data as import('#draw').Draw;
+const checked = cast satisfies import('#draw').Draw;`,
+        'runtime.cts': `const cast = import('#draw') as Promise<unknown>;
+const checked = import('#draw') satisfies Promise<unknown>;`,
+      },
+      bundledParseWorker,
+    );
+    const { counts } = await compareProject(fixture.repo);
+    assert.equal(counts.IMPORTS, 13);
+    assert.equal(counts.CALLS, 4);
+    for (const cache of ['cold', 'reuse'] as const) {
+      const result = await fixture.run(cache);
+      const typeOnly = 'typescript-scope: import (type-only)';
+      assert.deepEqual(
+        Array.from(result.graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+          edge.sourceId,
+          edge.targetId,
+          edge.reason,
+        ]).sort(),
+        [
+          ['File:entry.cts', 'File:legacy.cts', typeOnly],
+          ['File:entry.cts', 'File:modern.mts', typeOnly],
+          ['File:entry.mts', 'File:legacy.cts', typeOnly],
+          ['File:entry.mts', 'File:modern.mts', typeOnly],
+          ['File:nested.cts', 'File:legacy.cts', typeOnly],
+          ['File:runtime.cts', 'File:modern.mts', 'typescript-scope: import (deferred)'],
+        ],
+      );
+      assert.deepEqual(edgeIds(result.graph, 'CALLS'), [
+        ['Function:entry.cts:explicit', 'Method:modern.mts:Draw.read#0'],
+        ['Function:entry.cts:implicit', 'Method:legacy.cts:Draw.read#0'],
+        ['Function:entry.mts:explicit', 'Method:legacy.cts:Draw.read#0'],
+        ['Function:entry.mts:implicit', 'Method:modern.mts:Draw.read#0'],
+      ]);
+      if (cache === 'reuse') assert.equal(result.parseCacheHitFileCount, 6);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('uses only the nearest manifest for private imports, including unnamed packages', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-private-imports-'));
   const source = "import { draw } from '#draw';\nexport function render() { return draw(); }\n";

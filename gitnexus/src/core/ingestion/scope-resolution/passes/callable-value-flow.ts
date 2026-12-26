@@ -295,11 +295,12 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
       : undefined,
   };
 
-  const wideBindings = new Map<string, VersionGroup>();
+  // A definite write starts a separate value. Each bucket still has the full
+  // dispatch cap for alternatives that can reach the same invocation.
   const bindingKey = (filePath: string, operand: CallableFlowOperand): string =>
-    canonicalBindingKey(filePath, operand, input.scopes, false, wideBindings);
+    canonicalBindingKey(filePath, operand, input.scopes);
   const destinationKey = (filePath: string, operand: CallableFlowOperand): string =>
-    canonicalBindingKey(filePath, operand, input.scopes, true, wideBindings);
+    canonicalBindingKey(filePath, operand, input.scopes, true);
   // Lexical binding lookup is suppressed ONLY for cells bound by formal
   // facts: a parameter whose grammar emits no declaration binding must not
   // adopt a same-named outer function. Value cells (copy/alias/store/load
@@ -374,11 +375,6 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
       targetsByBinding.set(key, bucket);
     }
     if (bucket.has(target.id)) return false;
-    const group = wideBindings.size && wideBindings.get(key);
-    if (group && trackAssignedTarget(group, target.id)) {
-      warnOverflow(`target:${group.history.key}`, MAX_CALLABLE_VALUE_TARGETS + 1, context);
-      notify('target', group.history.key);
-    }
     if (bucket.size + 1 > MAX_CALLABLE_VALUE_TARGETS) {
       const count = bucket.size + 1;
       bucket.clear();
@@ -435,11 +431,9 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     key: string,
   ): { readonly targets: ReadonlyMap<string, Target>; readonly overflow: boolean } => {
     watch('target', key);
-    const group = wideBindings.size && wideBindings.get(key);
-    if (group) watch('target', group.history.key);
     return {
       targets: targetsByBinding.get(key) ?? new Map(),
-      overflow: overflowedTargets.has(key) || (!!group && group.order >= group.history.overflowAt),
+      overflow: overflowedTargets.has(key),
     };
   };
 
@@ -1523,42 +1517,8 @@ function lexicalCallableLookup(
   return { targets: dedupeTargets(targets), shadowed: claim.status !== 'absent' };
 }
 
-type VersionGroup = {
-  order: number;
-  history: { key: string; first: Map<string, number>; overflowAt: number };
-};
-
 function writeKey(key: string, { startLine, startCol }: Range) {
   return `${key}\0${startLine}:${startCol}`;
-}
-
-// A long series of assignments can still have few distinct targets.
-// Allocate a budget only for bindings wide enough to reach the cap.
-function trackVersion(groups: Map<string, VersionGroup>, key: string, writes: readonly Range[]) {
-  const history = { key: key + '\0*', first: new Map<string, number>(), overflowAt: Infinity };
-  groups.set(key, { history, order: 0 });
-  let order = 0;
-  for (const write of writes) groups.set(writeKey(key, write), { history, order: ++order });
-}
-
-// Discoveries can arrive out of order via a copy. Keep the earliest capped
-// set and the first write beyond it. Later writes cannot invalidate a call
-// that already ran, and a repeated target does not consume another slot.
-function trackAssignedTarget({ history, order }: VersionGroup, id: string) {
-  const first = history.first;
-  if (order >= history.overflowAt || (first.get(id) ?? Infinity) <= order) return false;
-  first.set(id, order);
-  if (first.size <= MAX_CALLABLE_VALUE_TARGETS) return false;
-  let latest = id;
-  let at = order;
-  for (const [other, position] of first) {
-    if (position <= at) continue;
-    latest = other;
-    at = position;
-  }
-  first.delete(latest);
-  history.overflowAt = at;
-  return true;
 }
 
 function deferredRead(scopes: ScopeResolutionIndexes, from: ScopeId, owner: ScopeId): boolean {
@@ -1626,7 +1586,6 @@ function canonicalBindingKey(
   operand: CallableFlowOperand,
   scopes: ScopeResolutionIndexes,
   destination = false,
-  wideBindings?: Map<string, VersionGroup>,
 ): string {
   let position = operand.atRange.startLine > 0 ? operand.atRange : undefined;
   if (operand.qualifiedName) {
@@ -1671,8 +1630,6 @@ function canonicalBindingKey(
     const byName = claim.scope.lookupPolicy?.callableWrites;
     if (!byName || !Object.hasOwn(byName, operand.name)) return key;
     const writes = byName[operand.name];
-    if (wideBindings && writes.length >= MAX_CALLABLE_VALUE_TARGETS && !wideBindings.has(key))
-      trackVersion(wideBindings, key, writes);
     if (!destination && deferredRead(scopes, operand.inScope, claim.scope.id)) {
       // A closure's source position cannot order its execution. Only a write
       // proven to reach every later invocation can supply a unique value.

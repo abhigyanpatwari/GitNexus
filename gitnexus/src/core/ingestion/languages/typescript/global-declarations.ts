@@ -30,7 +30,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { declarationScope } from './module-kind.js';
-import { constructorEvidence } from './type-projections.js';
+import { constructorEvidence, projectedOwner } from './type-projections.js';
 import { tsQualifiedTypeLookupSpelling } from './interpret.js';
 import {
   declaredNamespaceValue,
@@ -431,46 +431,24 @@ export const checkConstructorScope = ((owner, _constructors, site, indexes) => {
   }
 }) satisfies NonNullable<ScopeResolver['resolveConstructorCall']>;
 
-/** A unique spelling cannot make an out-of-scope receiver declaration visible. */
-export function receiverTypeIsOutOfScope(
-  owner: SymbolDefinition,
-  site: ReferenceSite,
+type ScriptVisibility = (
+  caller: ScopeId,
+  candidate: SymbolDefinition,
   indexes: ScopeResolutionIndexes,
-  visibleScript?: (
-    caller: ScopeId,
-    candidate: SymbolDefinition,
-    indexes: ScopeResolutionIndexes,
-  ) => boolean,
-): boolean {
-  if (!site.explicitReceiver?.name || !owner.qualifiedName) return false;
-  if (owner.type !== 'Class' && owner.type !== 'Interface') return false;
-  const local = hiddenLocalClass(owner, site.inScope, indexes);
-  if (!local && indexes.scopeTree.getScope(site.inScope)?.filePath === owner.filePath) return false;
-  const receiver = site.explicitReceiver.name;
+) => boolean;
+
+function hiddenReceiverBinding(
+  binding: TypeRef,
+  owner: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+  local: boolean,
+  visibleScript?: ScriptVisibility,
+) {
   if (
-    receiver === owner.qualifiedName ||
-    /^new\s+([\p{ID_Start}$_][\p{ID_Continue}$]*)\s*[(<]/u.exec(receiver)?.[1] ===
-      owner.qualifiedName
-  ) {
-    return (
-      !visibleScript?.(site.inScope, owner, indexes) &&
-      !findClassBindingInScope(site.inScope, owner.qualifiedName, indexes, undefined, {
-        purpose: 'value',
-        position: site.atRange,
-        uniqueQualifiedNameFallback: false,
-      })
-    );
-  }
-  const binding = findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, indexes, {
-    purpose: 'value',
-    position: site.atRange,
-  });
-  if (
-    !binding ||
+    binding.rawName !== owner.qualifiedName ||
     (binding.source !== 'annotation' &&
       binding.source !== 'parameter-annotation' &&
-      binding.source !== 'constructor-inferred') ||
-    binding.rawName !== owner.qualifiedName
+      binding.source !== 'constructor-inferred')
   )
     return false;
   if (!local && indexes.scopeTree.getScope(binding.declaredAtScope)?.filePath === owner.filePath)
@@ -488,6 +466,51 @@ export function receiverTypeIsOutOfScope(
       position: binding.lookupPosition,
       uniqueQualifiedNameFallback: false,
     },
+  );
+}
+
+/** A unique spelling cannot make an out-of-scope receiver declaration visible. */
+export function receiverTypeIsOutOfScope(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  visibleScript?: ScriptVisibility,
+): boolean {
+  if (!site.explicitReceiver?.name || !owner.qualifiedName) return false;
+  if (owner.type !== 'Class' && owner.type !== 'Interface') return false;
+  const local = hiddenLocalClass(owner, site.inScope, indexes);
+  if (!local && indexes.scopeTree.getScope(site.inScope)?.filePath === owner.filePath) return false;
+  const receiver = site.explicitReceiver.name;
+  // A visible alias or its parameter may share the imported owner's name.
+  // Only the selected type declaration establishes visibility through that alias.
+  function visibleProjectedType(binding: TypeRef | undefined) {
+    return (
+      binding?.lookupPurpose === 'type' &&
+      projectedOwner(binding, site, indexes)?.nodeId === owner.nodeId
+    );
+  }
+
+  const sameName = receiver === owner.qualifiedName;
+  const constructed = /^new\s+([\p{ID_Start}$_][\p{ID_Continue}$]*)\s*[(<]/u.exec(receiver)?.[1];
+  if (sameName || constructed === owner.qualifiedName) {
+    const visible =
+      visibleScript?.(site.inScope, owner, indexes) ||
+      findClassBindingInScope(site.inScope, owner.qualifiedName, indexes, undefined, {
+        purpose: 'value',
+        position: site.atRange,
+        uniqueQualifiedNameFallback: false,
+      });
+    if (visible || !sameName) return !visible;
+  }
+  const binding = findReceiverTypeBinding(site.inScope, receiver, indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
+  if (sameName) return !visibleProjectedType(binding);
+  return (
+    !!binding &&
+    hiddenReceiverBinding(binding, owner, indexes, local, visibleScript) &&
+    !visibleProjectedType(binding)
   );
 }
 

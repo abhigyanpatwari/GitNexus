@@ -94,7 +94,10 @@ import {
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
   typescriptModuleExports,
 } from '../typescript/module-exports.js';
-import { isCommonJsExportAssignment } from '../typescript/cjs-export-receiver.js';
+import {
+  createCommonJsReceiverNamespaceResolver,
+  isCommonJsExportAssignment,
+} from '../typescript/cjs-export-receiver.js';
 import {
   loadNodeWorkspacePackages,
   type WorkspacePackageOptions,
@@ -289,6 +292,7 @@ const javascriptScopeResolver: ScopeResolver = {
   isSuperReceiver: (text) => text.trim() === 'super',
   invocationRejection: rejectInstanceFieldInvocation,
 
+  createReceiverNamespaceResolver: createCommonJsReceiverNamespaceResolver,
   isModuleExportAssignment: isCommonJsExportAssignment,
 
   // JavaScript is dynamically typed — enable the field-fallback heuristic

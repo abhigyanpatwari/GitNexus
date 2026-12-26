@@ -68,6 +68,41 @@ test('only a complete TypeScript deferred namespace may lose its phase marker du
   }
 });
 
+test('deferred calls retain the original request and reject invalid arguments', async () => {
+  for (const ext of ['ts', 'tsx']) {
+    const parser = await createParserForLanguage(typescriptProvider.id, 'entry.' + ext);
+    for (const source of [
+      "import.defer('./api.js')",
+      "import /* phase */ . defer /* module */ ('./api.js', {})",
+      "import. /* keyword */ defer('./api.js',)",
+    ]) {
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false, source);
+      const call = tree.rootNode.descendantsOfType('call_expression')[0];
+      assert.equal(call.text, source);
+      const args = call.childForFieldName('arguments');
+      assert.equal(args?.startIndex, source.indexOf('('));
+      assert.deepEqual(interpretTsImport(splitImportStatement(call)[0]), {
+        kind: 'dynamic-resolved',
+        targetRaw: './api.js',
+      });
+    }
+    for (const source of [
+      'import.defer()',
+      'import.defer(...paths)',
+      'import.defer(, path)',
+      'import.defer(path,,options)',
+      'import.defer(path, options, extra)',
+      "type Bad = import.defer('./api.js').Item",
+      "import defer('./api.js')",
+    ]) {
+      const raw = parser.parse(source);
+      assert.equal(typescriptProvider.recoverParseTree?.(raw, source) ?? raw, raw, source);
+    }
+  }
+});
+
 test('only the namespace member is callable after a deferred import on replay', async () => {
   await assertCachedCalls(
     {

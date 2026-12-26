@@ -75,7 +75,10 @@ import {
   bindModuleFormatExports,
   typescriptModuleExports,
 } from './module-exports.js';
-import { isCommonJsExportAssignment } from './cjs-export-receiver.js';
+import {
+  createCommonJsReceiverNamespaceResolver,
+  isCommonJsExportAssignment,
+} from './cjs-export-receiver.js';
 import { loadTsconfigIndex, type TsconfigIndex } from './tsconfig.js';
 import {
   loadNodeWorkspacePackages,
@@ -290,6 +293,7 @@ const typescriptScopeResolver: ScopeResolver = {
       ? 'inapplicable'
       : rejectInstanceFieldInvocation?.(def, site, file, indexes),
 
+  createReceiverNamespaceResolver: createCommonJsReceiverNamespaceResolver,
   isModuleExportAssignment: isCommonJsExportAssignment,
 
   // TypeScript is statically typed — field-fallback heuristic off

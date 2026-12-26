@@ -8,6 +8,7 @@
  */
 import { describe, it, expect, runPipelineFromRepo } from '../../../support/fixtures.js';
 import { labelsFor, parseFilesWithWorkers } from '../../../support/worker.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { bundledParseWorker as DIST_WORKER_URL } from '../../../bundled-worker.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -291,6 +292,41 @@ describe('#2723 calls resolve to the CJS-exported function', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   };
+
+  it('keeps live CommonJS assignments with their module across closures and cache replay', async () => {
+    await assertCachedCalls(
+      {
+        'a.js': `exports.run = function (v) { return v; };
+exports.check = function (v) { return exports.run(v); };
+function local() {}
+function missing() { return exports.local(); }
+function shadow(exports) { return exports.run(); }
+function cross() { return module.exports.run(); }`,
+        'b.cts': `module.exports.run = (v: number) => v;
+module.exports.check = (v: number) => module.exports.run(v);
+function shadow(module: any) { return module.exports.run(); }
+function cross() { return exports.run(); }`,
+        'key.cjs':
+          'exports.run = () => 1; exports[key] = null; function use() { return exports.run(); }',
+        'replaced.cjs':
+          'module.exports.run = () => 1; module.exports = {}; function use() { return module.exports.run(); }',
+        'changed.cjs':
+          'exports.run = () => 1; exports.run = null; function use() { return exports.run(); }',
+        'escaped.cts': `exports.run = () => 1;
+function clear(alias: any = exports) { alias.run = null; }
+clear();
+function use() { return exports.run(); }`,
+        'native.mjs': 'exports.run = () => 1; function use() { return exports.run(); }',
+      },
+      [
+        'Function:a.js:check -> Function:a.js:run',
+        'Function:a.js:cross -> Function:a.js:run',
+        'Function:b.cts:check -> Function:b.cts:run',
+        'Function:b.cts:cross -> Function:b.cts:run',
+        'File:escaped.cts -> Function:escaped.cts:clear',
+      ],
+    );
+  });
 
   it('same-file call resolves', async () => {
     expect(

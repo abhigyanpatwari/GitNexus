@@ -67,6 +67,11 @@ function followingMemberBoundary(
   source: string,
   changes: Change[],
 ) {
+  if (next.type === 'index_signature' && member.text === 'static') {
+    projectStaticIndex(member, next.firstChild, changes);
+    joinModifier(member, next, changes);
+    return;
+  }
   if (next.type !== 'method_definition' && !isField(next)) return;
   const end = fieldEnd(member);
   if (end === undefined || !lineBreak.test(source.slice(end, next.startIndex))) return;
@@ -98,6 +103,27 @@ function staticAccessorModifier(
   if (!lineBreak.test(source.slice(modifier.endIndex, key.startIndex))) return modifier;
 }
 
+// The grammar accepts readonly on an index signature, but parses static
+// as a computed property. Project the accepted token and recover its source
+// text before deciding which side of the class owns the signature.
+function projectStaticIndex(
+  modifier: Parser.SyntaxNode,
+  next: Parser.SyntaxNode | null,
+  changes: Change[],
+) {
+  changes.push({ at: modifier.startIndex, end: modifier.endIndex, token: 'readonly' });
+  if (next?.type === 'readonly')
+    changes.push({ at: next.startIndex, end: next.endIndex, token: ' ' });
+}
+
+function staticIndexChanges(parts: readonly Parser.SyntaxNode[], changes: Change[]) {
+  const [modifier, second] = parts;
+  if (modifier?.type !== 'static') return;
+  const key = second?.type === 'readonly' ? parts[2] : second;
+  if (key?.type === 'computed_property_name' && key.hasError)
+    projectStaticIndex(modifier, second, changes);
+}
+
 function collectModifierChanges(
   member: Parser.SyntaxNode,
   next: Parser.SyntaxNode | undefined,
@@ -109,6 +135,7 @@ function collectModifierChanges(
   const accessor = hasAccessors && member.type === 'public_field_definition';
   if (!boundary && !accessor) return;
   const parts = member.children.filter((child) => child.type !== 'comment');
+  if (boundary && member.type === 'public_field_definition') staticIndexChanges(parts, changes);
   const at = boundary ? modifierBoundary(parts, source, changes) : undefined;
   if (at !== undefined) changes.push({ at, end: at, token: ';' });
   const modifier = accessor && staticAccessorModifier(member, next, parts, source);
@@ -143,7 +170,7 @@ export function classFieldChanges(root: Parser.SyntaxNode, source: string): Chan
   return insertionPoints(root, source);
 }
 
-/** Require a real uninitialised field at every proposed semicolon. */
+/** Check that each proposed repair preserved its declaration at the original site. */
 export function validClassFieldChanges(
   root: Parser.SyntaxNode,
   changes: readonly Change[],
@@ -155,5 +182,10 @@ export function validClassFieldChanges(
       if (!field.childForFieldName('value')) pending.delete(field.endIndex);
     }
   }
-  return pending.size === 0;
+  const indices = new Set(changes.filter((c) => c.token === 'readonly').map((c) => c.at));
+  if (indices.size) {
+    for (const signature of root.descendantsOfType('index_signature'))
+      indices.delete(signature.startIndex);
+  }
+  return pending.size === 0 && indices.size === 0;
 }

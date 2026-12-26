@@ -57,6 +57,41 @@ function unknown<T>(v: Decide<T>) { v.run(); }`,
   );
 });
 
+test('import types select only published declarations and introduce no local values', async () => {
+  await assertCachedCalls(
+    {
+      'library.ts': `export class Item { payload: any; read() {} }
+class Hidden { read() {} }`,
+      'decoy.ts': 'export class Item { read() {} }',
+      'barrel.ts': "export type { Item as Visible } from './library.js';",
+      'ambiguous.ts': "export * from './library.js'; export * from './decoy.js';",
+      'owners.ts': `export type Public = import('./barrel.js').Visible;
+export type Other = import('./decoy.js').Item;
+export type Missing = import('./missing.js').Item;
+export type Private = import('./library.js').Hidden;
+export type Ambiguous = import('./ambiguous.js').Item;`,
+      'app.ts': `import type { Public, Other, Missing, Private, Ambiguous } from './owners.js';
+type Field = import('./library.js').Item['payload'];
+class Item { read() {} }
+class Hidden { read() {} }
+function selected(x: Public) { x.read(); }
+function dynamic(x: Field) { x.read(); }
+function other(x: Other) { x.read(); }
+function local(x: Item) { x.read(); }
+function shadowed<Public>(x: Public) { x.read(); }
+function unknown(x: Missing) { x.read(); }
+function hidden(x: Private) { x.read(); }
+function ambiguous(x: Ambiguous) { x.read(); }
+function erased() { new Public().read(); }`,
+    },
+    [
+      'Function:app.ts:selected -> Method:library.ts:Item.read#0',
+      'Function:app.ts:other -> Method:decoy.ts:Item.read#0',
+      'Function:app.ts:local -> Method:app.ts:Item.read#0',
+    ],
+  );
+});
+
 test('resolves direct methods through imported applications in each alias scope', async () => {
   const foreign = ['chosen', 'forward', 'nested', 'relayed', 'qualified', 'rebound'];
   await assertCachedCalls(

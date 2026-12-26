@@ -1,5 +1,6 @@
 import {
   makeScopeId,
+  rangesEqual,
   rangesOverlap,
   type BindingRef,
   type ParsedFile,
@@ -18,8 +19,11 @@ import {
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
-import { sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  decodeReceiverChain,
+  type DecodedReceiverChain,
+} from '../../utils/receiver-chain-codec.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
   canonicalTypeScriptName,
@@ -45,16 +49,21 @@ import {
   indexReceiverGuards,
   snapshotGuard,
 } from './union-receiver.js';
+import { namespaceFieldOwner, staticIndexOwner } from './index-operand.js';
 
 // The key and owner names come from grammar nodes. Only their scopes and declaration
 // identities are deferred until imports and lexical bindings are available.
+type TypeAliasProjection =
+  | { kind: 'alias'; type: string }
+  | { kind: 'application'; type: string; argument?: string }
+  | { kind: 'import'; type: string; at: Range };
+
 type Projection =
+  | TypeAliasProjection
   | { kind: 'index' | 'pick'; base: string; key: string }
   | Intersection
   | { kind: 'opaque'; argumentType?: string }
-  | { kind: 'alias'; type: string }
   | { kind: 'map'; type: string; key: string; value: string }
-  | { kind: 'application'; type: string; argument?: string }
   | { kind: 'optional'; type: string }
   | { kind: 'method-access'; access: 'private' | 'protected' | 'accessor' }
   | {
@@ -458,7 +467,28 @@ function projection(type: SyntaxNode, parameter?: string): Projection | undefine
   if (type.type === 'intersection_type') return intersectionProjection(type) ?? { kind: 'opaque' };
 }
 
+/** An inline import names a published type without declaring a local binding. */
+function importTypeAlias(type: SyntaxNode): TypeAliasProjection | undefined {
+  // A missing semicolon can split Item['field'] or Item[] after Item.
+  // The member alone then names the wrong receiver.
+  if (type.parent?.hasError) return;
+  const call = type.childForFieldName('object');
+  const property = type.childForFieldName('property');
+  if (
+    property?.type !== 'property_identifier' ||
+    call?.type !== 'call_expression' ||
+    call.childForFieldName('function')?.type !== 'import'
+  )
+    return;
+  return {
+    kind: 'import',
+    type: canonicalTypeScriptName(property.text),
+    at: syntheticCapture('@import.statement', call, '').range,
+  };
+}
+
 function typeAliasApplication(type: SyntaxNode): Projection | undefined {
+  if (type.type === 'member_expression') return importTypeAlias(type);
   if (type.type === 'union_type') return primitiveUnionProjection(type);
   if (
     type.type === 'literal_type' ||
@@ -1149,25 +1179,46 @@ export function projectedOwner(
   return target && guardedAliasOwner(target.owner, receiver, site, indexes);
 }
 
-function aliasProjectionTarget(type: string, context: Context, member: string, direct: boolean) {
+function aliasTypeOwner(fact: TypeAliasProjection, context: Context) {
+  const { scope, indexes, position } = context;
+  if (fact.kind === 'import') {
+    const edge = indexes.imports
+      .edgesAt(scope)
+      ?.find((item) => item.typeOnly && item.atRange && rangesEqual(item.atRange, fact.at));
+    if (!edge?.targetFile) return;
+    const def = indexes.moduleExports?.get(edge.targetFile, fact.type)?.def;
+    return def && isShapeLike(def.type) ? def : undefined;
+  }
+  if (!fact.type.includes('.')) return declaration(fact.type, context);
+  return findClassBindingInScope(scope, fact.type, indexes, undefined, {
+    purpose: 'type',
+    position,
+    uniqueQualifiedNameFallback: false,
+  });
+}
+
+function aliasProjectionTarget(
+  fact: TypeAliasProjection,
+  context: Context,
+  member: string,
+  direct: boolean,
+) {
   const { indexes } = context;
   const workspace = workspaces.get(indexes.scopeTree);
   // Each alias supplies its own lexical scope, even across imported and
   // re-exported types. A cycle or an unknown target gives no owner.
   for (let depth = 0; depth < INTERSECTION_LIMIT; depth++) {
-    const owner = type.includes('.')
-      ? findClassBindingInScope(context.scope, type, indexes, undefined, {
-          purpose: 'type',
-          position: context.position,
-          uniqueQualifiedNameFallback: false,
-        })
-      : declaration(type, context);
+    const owner = aliasTypeOwner(fact, context);
     if (!owner?.declarationRange) return null;
     if (owner.type !== 'TypeAlias') return projectionTarget(owner, member);
     const next = at(workspace, owner.filePath, owner.declarationRange);
-    if (next?.kind !== 'alias' && (!direct || next?.kind !== 'application'))
+    if (
+      next?.kind !== 'alias' &&
+      next?.kind !== 'import' &&
+      (!direct || next?.kind !== 'application')
+    )
       return projectionTarget(owner, member);
-    type = next.type;
+    fact = next;
     context = contextFor(owner.filePath, owner.declarationRange, indexes);
   }
   return null;
@@ -1244,8 +1295,9 @@ function resolveProjectedMember(
     case 'opaque':
       return null;
     case 'application':
+    case 'import':
     case 'alias':
-      return aliasProjectionTarget(fact.type, context, member, !step);
+      return aliasProjectionTarget(fact, context, member, !step);
     case 'conditional':
       if (!argument || !primitives.has(argument)) return null;
       return projectionTarget(
@@ -1373,23 +1425,47 @@ export function projectedFieldType(
   if (target) return fieldType(target.owner, target.key, indexes, true);
 }
 
+function nestedIndexOwner(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  chain: DecodedReceiverChain,
+) {
+  const [first, second] = chain.steps;
+  if (
+    chain.steps.length === 2 &&
+    second.kind === 'index' &&
+    ((first.kind === 'field' && first.name === 'prototype') ||
+      (first.kind === 'index' &&
+        first.operand?.kind === 'literal' &&
+        first.operand.value === 'p:prototype'))
+  ) {
+    const instance = staticIndexOwner(site, indexes, chain.baseReceiverName, second.operand, true);
+    if (instance) return instance;
+  }
+  if (!chain.steps.every((s) => s.kind === 'index' && s.operand?.kind === 'literal')) return;
+  const tuple = findReceiverTypeBinding(site.inScope, chain.baseReceiverName, indexes, {
+    position: site.atRange,
+    purpose: 'value',
+  });
+  return tuple && declaredTupleOwner(tuple, chain.steps, indexes, site);
+}
+
 export function projectedChainOwner(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
   const chain = decodeReceiverChain(site.receiverChain);
   const prototype = prototypeOwner(site, indexes, prototypeMethod, chain);
   if (prototype) return prototype;
   if (!chain || chain.truncated) return;
-  if (chain.steps.length !== 1) {
-    if (!chain.steps.every((s) => s.kind === 'index' && s.operand?.kind === 'literal')) return;
-    const tuple = findReceiverTypeBinding(site.inScope, chain.baseReceiverName, indexes, {
-      position: site.atRange,
-      purpose: 'value',
-    });
-    return tuple && declaredTupleOwner(tuple, chain.steps, indexes, site);
+  if (chain.steps.length !== 1) return nestedIndexOwner(site, indexes, chain);
+  function guardedResult(result: ReturnType<typeof staticIndexOwner>) {
+    if (!result) return;
+    const def = guardedAliasOwner(result.def, undefined, site, indexes);
+    if (def) return def === result.def ? result : { def, declaredSpelling: def.qualifiedName };
   }
   const [step] = chain.steps;
   if (step.kind === 'index')
     return (
       guardedTupleChainOwner(site, indexes, chain.baseReceiverName) ??
+      guardedResult(staticIndexOwner(site, indexes, chain.baseReceiverName, step.operand)) ??
       indexedOwners.get(site.atRange)
     );
   if (step.kind !== 'field' && step.kind !== 'call') return;
@@ -1403,8 +1479,11 @@ export function projectedChainOwner(site: ReferenceSite, indexes: ScopeResolutio
     position: site.atRange,
     purpose: 'value',
   });
+  if (step.kind === 'field')
+    return receiver
+      ? projectedFieldType(receiver, step.name, indexes, site.inScope)
+      : guardedResult(namespaceFieldOwner(site, indexes, chain.baseReceiverName, step.name));
   if (!receiver) return;
-  if (step.kind === 'field') return projectedFieldType(receiver, step.name, indexes, site.inScope);
   const target = projectedMember(receiver, step.name, indexes, step.kind);
   if (target) return fieldType(target.owner, target.key, indexes, true);
 }

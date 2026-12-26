@@ -195,6 +195,50 @@ function isTypedGrammar(root: SyntaxNode): boolean {
   return grammar?.nodeTypeInfo?.some((node) => node.type === 'type_alias_declaration') === true;
 }
 
+function nextImportToken(node: SyntaxNode) {
+  let next = node.nextSibling;
+  while (next?.type === 'comment') next = next.nextSibling;
+  return next;
+}
+
+// TS7 accepts import.defer(source, options). The grammar isolates either
+// ".defer" or, with a comment after the dot, "import." before a defer call.
+function deferredCallMarker(keyword: SyntaxNode): Change | undefined {
+  const parent = keyword.parent;
+  if (!parent?.isError && parent?.type !== 'call_expression') return;
+  const marker = parent.isError ? parent : nextImportToken(keyword);
+  if (!marker?.isError) return;
+  const parts = marker.children.filter((node) => node.type !== 'comment');
+  if (parts.length !== 2 || (parent.isError && parts[0].type !== 'import')) return;
+  const dot = parent.isError ? parts[1] : parts[0];
+  const phase = parent.isError ? nextImportToken(marker)?.childForFieldName('function') : parts[1];
+  if (dot.type === '.' && phase?.type === 'identifier' && phase.text === 'defer')
+    return { at: dot.startIndex, end: phase.endIndex, token: ' ' };
+}
+
+function validDeferredCall(call: SyntaxNode, at: number, end: number): boolean {
+  const keyword = call.childForFieldName('function');
+  const args = call.childForFieldName('arguments');
+  if (
+    keyword?.type !== 'import' ||
+    keyword.endIndex > at ||
+    args?.type !== 'arguments' ||
+    args.startIndex < end ||
+    call.text[at - call.startIndex] !== '.' ||
+    importTypeMember(call)
+  )
+    return false;
+  // One or two arguments, with an optional trailing comma and no holes.
+  const values = args.children.filter((node) => node.type !== 'comment').slice(1, -1);
+  return (
+    values.length > 0 &&
+    values.length <= 4 &&
+    values.every((node, i) =>
+      i % 2 === 1 ? node.type === ',' : node.isNamed && node.type !== 'spread_element',
+    )
+  );
+}
+
 // TS 5.9 permits a deferred namespace. Deferral affects evaluation, not
 // the imported binding. Never remove an ordinary default named defer.
 export function deferredImportChanges(root: SyntaxNode, source: string): Change[] {
@@ -213,12 +257,20 @@ export function deferredImportChanges(root: SyntaxNode, source: string): Change[
     if (token?.isError && token.text === 'defer')
       changes.push({ at: token.startIndex, end: token.endIndex, token: ' ' });
   }
+  for (const keyword of root.descendantsOfType('import')) {
+    const phase = deferredCallMarker(keyword);
+    if (phase) changes.push(phase);
+  }
   return changes;
 }
 
 export function validDeferredImports(root: SyntaxNode, changes: readonly Change[]): boolean {
   for (const { at, end } of changes) {
     const owner = root.descendantForIndex(at);
+    if (owner.type === 'call_expression') {
+      if (!validDeferredCall(owner, at, end)) return false;
+      continue;
+    }
     if (owner.type !== 'import_statement' || owner.parent?.type !== 'program') return false;
     const [keyword, clause] = owner.children.filter((node) => node.type !== 'comment');
     if (
@@ -396,7 +448,11 @@ export function typeImportLoader(
   if (statement.hasError || !typeOnlyModuleElement(statement)) return;
   if (!attribute) return recoveredExportLoaders.get(statement.tree)?.get(statement.startIndex);
   if (attribute.firstChild?.type !== 'with') return null;
-  const entries = findChild(attribute, 'object')?.namedChildren.filter((n) => n.type !== 'comment');
+  return resolutionMode(findChild(attribute, 'object'));
+}
+
+function resolutionMode(object: SyntaxNode | undefined | null): Capture | null {
+  const entries = object?.namedChildren.filter((n) => n.type !== 'comment');
   if (entries?.length !== 1 || entries[0].type !== 'pair') return null;
   const key = entries[0].childForFieldName('key');
   const value = entries[0].childForFieldName('value');
@@ -776,6 +832,41 @@ function decomposeReexportSpecifier(
 
 // ─── dynamic imports ─────────────────────────────────────────────────────
 
+// An import type has the same call syntax as import() but no runtime load.
+// Its loader comes from the file's module format unless an attribute overrides it.
+function importTypeMember(call: SyntaxNode): boolean {
+  let expression = call;
+  let parent = call.parent;
+  while (parent?.type === 'member_expression') {
+    expression = parent;
+    parent = parent.parent;
+  }
+  if (!parent) return false;
+  const { type } = parent;
+  // An assertion has a runtime operand and a type operand. Both can use import().
+  if (type === 'as_expression' || type === 'satisfies_expression')
+    return parent.lastNamedChild?.id === expression.id;
+  return (
+    type.endsWith('_type') ||
+    type.endsWith('type_annotation') ||
+    type === 'type_alias_declaration' ||
+    type === 'type_arguments' ||
+    type === 'type_predicate' ||
+    type === 'type_query' ||
+    type === 'constraint' ||
+    type === 'index_signature' ||
+    type === 'mapped_type_clause'
+  );
+}
+
+function typeImportOptions(first: SyntaxNode): Capture | null | undefined {
+  let options = first.nextNamedSibling;
+  while (options?.type === 'comment') options = options.nextNamedSibling;
+  if (!options) return;
+  if (options.type !== 'object') return null;
+  return resolutionMode(moduleOption(options, 'with'));
+}
+
 function splitDynamicImport(callNode: SyntaxNode): CaptureMatch[] {
   // `call_expression` shape for dynamic imports:
   //   function: (import)                   — named leaf node in tree-sitter-typescript
@@ -812,6 +903,18 @@ function splitDynamicImport(callNode: SyntaxNode): CaptureMatch[] {
 
   if (firstArg.type === 'string') {
     const source = stripQuotes(firstArg.text);
+    if (importTypeMember(callNode)) {
+      const loader = typeImportOptions(firstArg);
+      if (loader === null) return [];
+      const match = buildImportMatch(callNode, {
+        kind: 'side-effect',
+        source,
+        name: '',
+        atNode: callNode,
+        typeOnly: true,
+      });
+      return [loader ? { ...match, '@import.loader': loader } : match];
+    }
     return [
       buildImportMatch(callNode, {
         kind: 'dynamic',

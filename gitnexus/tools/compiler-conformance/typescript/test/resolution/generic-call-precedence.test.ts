@@ -42,6 +42,27 @@ const expressions: [string, string[]][] = [
   ['make<typeof api?.field>(x)', []],
   ['make<typeof api[k]()>(x)', ['api[k]()']],
   ['make<typeof api.read>(x)', ['make<typeof api.read>(x)']],
+  ['fn<typeof x?.[k]>(x) || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x?.[0]>(x) || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x?.[read()]>(x) || q + run<T>()', ['read()', 'run<T>()']],
+  ['fn<typeof x?.[k] && B>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x /* gap */ ?. [k]>`v` || q + run<T>()', ['run<T>()']],
+  ['p < fn<typeof x[k].b>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x[k]?.b(c)>(x) || q + run<T>()', ['x[k]?.b(c)', 'run<T>()']],
+  ['fn<typeof x[k]?.[j]>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x.a?.[k]>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x[k?.b]>(x) || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x[read()]>(x) || q + run<T>()', ['read()', 'run<T>()']],
+  ['fn<typeof x[typeof read()]>(x) || q + run<T>()', ['read()', 'run<T>()']],
+  ['fn<a[k].b[c]>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<a[k].b<T>>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x[k] | typeof y?.z>`v` || q + run<T>()', ['run<T>()']],
+  ['p + fn<typeof x.a | typeof y?.b>(v).go() || q + run<T>()', ['(v).go()', 'run<T>()']],
+  ['p + fn<typeof f<T[k] && B>>(v).go() || q + run<T>()', ['(v).go()', 'run<T>()']],
+  ['fn<typeof x[+1]>(v) || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x[-1]>(v) || q + run<T>()', ['fn<typeof x[-1]>(v)', 'run<T>()']],
+  ['fn<typeof obj[K]>(x)', ['fn<typeof obj[K]>(x)']],
+  ['fn<typeof f<T[k] & B>>(x)', ['fn<typeof f<T[k] & B>>(x)']],
   ['a < typeof api?.read<T>()', ['api?.read<T>()']],
   ['a < make<read()>(x) || b + run<T>()', ['read()', 'run<T>()']],
   ['fn<typeof read()>`value` || b + run<T>()', ['read()', 'run<T>()']],
@@ -130,6 +151,8 @@ for (const file of ['calls.ts', 'calls.tsx']) {
       }
       for (const invalid of [
         'const result = a + make<T>(;',
+        'const result = fn<typeof x?.[]>(x) || q + run<T>();',
+        'const result = fn<typeof f<T[k] && >>(x) || q + run<T>();',
         'const broken = ; const result = fn<typeof read()>`value` || a + run<T>();',
       ]) {
         const broken = parser.parse(invalid);
@@ -159,6 +182,8 @@ for (const file of ['calls.ts', 'calls.tsx']) {
       'fn<A, { [(fn<A, T[k] && B>`v`)]: number }>`outer`',
       'fn<T /* && */ | U>`v`',
       'fn<typeof obj.field>`value`',
+      'fn<typeof f<T[k] | B>>`ok`',
+      'fn<typeof obj[K]>`ok`',
       'fn<<T>(x: T) => T>`value`',
     ]) {
       const source = "const π = '🕰'; const result = a + " + text + ';';

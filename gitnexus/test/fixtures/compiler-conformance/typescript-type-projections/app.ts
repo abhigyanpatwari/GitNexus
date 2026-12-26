@@ -72,3 +72,8 @@ export function customPick() {
   }
   return check;
 }
+
+export type ImportedRight = import('./store.js').Right;
+export function fromImportType(value: ImportedRight) {
+  value.run();
+}

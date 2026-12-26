@@ -437,6 +437,52 @@ it('keeps indexed and saved elements anchored to their original declarations on 
   );
 });
 
+it('keeps constructor indexes separate from instance indexes and follows guarded fields on replay', async () => {
+  const root = path.resolve(
+    import.meta.dirname,
+    '../../../../../test/fixtures/compiler-conformance/typescript-indexed-owners',
+  );
+  const consumer = 'Function:static-consumer.ts:';
+  const local = 'Function:static-catalog.ts:';
+  const catalog = ' -> Method:static-catalog.ts:';
+  await assertCachedCalls(
+    {
+      'static-consumer.ts': fs.readFileSync(path.join(root, 'static-consumer.ts'), 'utf8'),
+      'static-catalog.ts': fs.readFileSync(path.join(root, 'static-catalog.ts'), 'utf8'),
+    },
+    [
+      'File:static-catalog.ts -> Class:static-catalog.ts:Selected',
+      local + 'separateLine' + catalog + 'Entry.check#0',
+      local + 'distinct' + catalog + 'T.check#0',
+      ...['boundInstance', 'constrained', 'localMember'].map(
+        (name) => local + name + catalog + 'Selected.check#0',
+      ),
+      consumer + 'decoy -> Method:static-consumer.ts:Entry.check#0',
+      ...['instance', 'prototypeKey'].map((name) => consumer + name + catalog + 'Row.check#0'),
+      ...[
+        'byName',
+        'byNumber',
+        'ordinaryKey',
+        'otherKey',
+        'overwritten',
+        'plainString',
+        'later.fn@98:49',
+      ].map((name) => consumer + name + catalog + 'Entry.check#0'),
+      ...[
+        'dotMember',
+        'guardExits',
+        'guarded',
+        'importedMember',
+        'inheritedIndex',
+        'namedMember',
+        'numberKey',
+        'numericString',
+        'viaAlias',
+      ].map((name) => consumer + name + catalog + 'Selected.check#0'),
+    ],
+  );
+});
+
 it('declines hidden namespace members and ambiguous slot or field owners on replay', async () => {
   await assertCachedCalls(
     {

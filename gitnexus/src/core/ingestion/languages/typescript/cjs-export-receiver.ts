@@ -1,6 +1,7 @@
 import type { ParsedFile, ReferenceSite } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { findExportedDef, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { hasCommonJsWrapper } from './module-exports.js';
 
@@ -28,6 +29,29 @@ export function isCommonJsExportAssignment(
   });
   return claim.status === 'absent';
 }
+
+/** A live CommonJS export belongs to the same module even inside a nested
+ * function. The implicit wrapper bindings disappear under lexical shadowing. */
+export const createCommonJsReceiverNamespaceResolver: NonNullable<
+  ScopeResolver['createReceiverNamespaceResolver']
+> = (scopes, index) => (site, parsed) => {
+  if (site.kind !== 'call') return;
+  const name = site.explicitReceiver?.name;
+  if (name !== 'exports' && name !== 'module.exports') return;
+  if (!hasCommonJsWrapper(parsed)) return;
+  const target = findExportedDef(parsed.filePath, site.name, index);
+  if (target?.type !== 'Function' || !target.namedExports?.includes(site.name)) return;
+  const root = name === 'exports' ? name : 'module';
+  const claim = lookupNameClaim(site.inScope, root, scopes, {
+    position: site.atRange,
+    purpose: 'value',
+  });
+  if (claim.status !== 'absent') return;
+  return {
+    targetFiles: [parsed.filePath],
+    callResultOrigin: { name: root, inScope: site.inScope },
+  };
+};
 
 function isModuleExportsReceiver(site: ReferenceSite): boolean {
   const chain = decodeReceiverChain(site.receiverChain);

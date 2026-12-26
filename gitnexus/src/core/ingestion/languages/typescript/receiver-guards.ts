@@ -332,7 +332,8 @@ export function recordGuardedUse(
   }
   const guard: Guard = { test, negate };
   const receiver = use.childForFieldName('object');
-  if (receiver?.type === 'subscript_expression') {
+  // An instanceof test names the selected value itself, not the tuple containing it.
+  if (test.kind !== 'instanceof' && receiver?.type === 'subscript_expression') {
     const key = literalMethodName(receiver.childForFieldName('index'));
     if (key !== '0' && key !== '1') return;
     guard.slot = Number(key);
