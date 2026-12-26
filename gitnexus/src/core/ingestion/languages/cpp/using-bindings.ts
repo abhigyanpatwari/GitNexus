@@ -429,6 +429,29 @@ function visibleNamespaceAlias(
   return undefined;
 }
 
+/**
+ * Rewrite a qualifier whose first component is a visible namespace alias:
+ * after `namespace x = a::b;`, the qualifier `x::c` means `::a::b::c`.
+ * Returns undefined for a global qualifier, a head that is not an alias, or a
+ * head that a class or type alias of the same name hides.
+ */
+export function cppExpandNamespaceAliasQualifier(
+  qualifier: string,
+  inScope: ScopeId,
+  indexes: ScopeResolutionIndexes,
+  position?: Pick<Range, 'startLine' | 'startCol'>,
+): string | undefined {
+  if (qualifier.trimStart().startsWith('::')) return undefined;
+  const separator = qualifier.indexOf('::');
+  const head = (separator < 0 ? qualifier : qualifier.slice(0, separator)).trim();
+  if (head.length === 0 || isCppNamespaceQualifierShadowed(head, inScope, indexes, position))
+    return undefined;
+  const target = visibleNamespaceAlias(head, inScope, indexes, position);
+  if (target === undefined) return undefined;
+  const rest = separator < 0 ? '' : qualifier.slice(separator);
+  return `::${target.replace(/\./g, '::')}${rest}`;
+}
+
 /** Expand only aliases visible from the binding's declaration scope. */
 export function cppQualifiedTypeLookupSpelling(
   ref: TypeRef,
