@@ -191,6 +191,55 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const nullErrors = useFixture('cpp-template-nullptr-errors', {
+    'main.cpp': `
+      // A pointer literal and a zero integral literal select distinct specializations.
+      template<auto V> struct Data { void run(); };
+      struct Nil : Data<nullptr> {};
+      struct Int : Data<0> {};
+      void nullAsInt(Nil& d) { d.Data<0>::run(); }
+      void intAsNull(Int& d) { d.Data<nullptr>::run(); }
+      void boolAsNull(Nil& d) { d.Data<false>::run(); }
+      void nullType(Nil& d) { d.Data<decltype(nullptr)>::run(); }
+      template<auto V> using Selected = Data<V>;
+      void wrongAlias(Nil& d) { d.Selected<0>::run(); }
+      template<int* P> struct Pointer { void run(); };
+      struct Address : Pointer<nullptr> {};
+      void asNumber(Address& d) { d.Pointer<0>::run(); }
+      template<class T> struct Type { void run(); };
+      struct Named : Type<int> {};
+      void asType(Named& d) { d.Type<nullptr>::run(); }
+      template<auto N = nullptr> struct Default { void run(); };
+      struct Defaulted : Default<> {};
+      void wrongDefault(Defaulted& d) { d.Default<0>::run(); }
+      template<auto N> struct Hidden { void run(); };
+      template<> struct Hidden<nullptr> {};
+      void hiddenPrimary(Hidden<nullptr>& d) { d.run(); }
+    `,
+  });
+
+  const sizeErrors = useFixture('cpp-template-size-literals-errors', {
+    'main.cpp': `
+      // The value after negation is 1, and a deduced parameter preserves its type.
+      template<unsigned long long N> struct Count { void run(); };
+      struct Two : Count<2> {};
+      struct Max : Count<0xffffffffffffffffuz> {};
+      void offByOne(Two& d) { d.Count<-0xffffffffffffffffz>::run(); }
+      void positiveInsteadOfNegative(Max& d) { d.Count<-0xffffffffffffffffz>::run(); }
+      template<auto N> struct Deduced { void run(); };
+      struct Unsigned : Deduced<-0xffffffffffffffffuz> {};
+      void wrongSign(Unsigned& d) { d.Deduced<1z>::run(); }
+      void wrongWidth(Unsigned& d) { d.Deduced<1u>::run(); }
+      void wrongType(Unsigned& d) { d.Deduced<1>::run(); }
+      struct Signed : Deduced<-0x7fffffffffffffffz> {};
+      void positive(Signed& d) { d.Deduced<0x7fffffffffffffffz>::run(); }
+      void toZero(Signed& d) { d.Deduced<0uz>::run(); }
+      template<unsigned long long N> struct Other { void run(); };
+      template<> struct Other<1> {};
+      void specialized(Other<-0xffffffffffffffffz>& d) { d.run(); }
+    `,
+  });
+
   const classes = useFixture('cpp-alias-classes', {
     'main.cpp': `
       struct Alias { static void run(); };
@@ -1765,6 +1814,23 @@ describe('C++ type-alias qualified calls', () => {
     ['shadow', conversionErrors, []],
     ['quote', conversionErrors, []],
     ['denied', conversionErrors, []],
+    ['nullAsInt', nullErrors, []],
+    ['intAsNull', nullErrors, []],
+    ['boolAsNull', nullErrors, []],
+    ['nullType', nullErrors, []],
+    ['wrongAlias', nullErrors, []],
+    ['asNumber', nullErrors, []],
+    ['asType', nullErrors, []],
+    ['wrongDefault', nullErrors, []],
+    ['hiddenPrimary', nullErrors, []],
+    ['offByOne', sizeErrors, []],
+    ['positiveInsteadOfNegative', sizeErrors, []],
+    ['wrongSign', sizeErrors, []],
+    ['wrongWidth', sizeErrors, []],
+    ['wrongType', sizeErrors, []],
+    ['positive', sizeErrors, []],
+    ['toZero', sizeErrors, []],
+    ['specialized', sizeErrors, []],
     ['inspectBase', accessErrors, []],
     ['inspect', accessErrors, []],
     ['base', accessErrors, []],

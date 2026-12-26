@@ -73,6 +73,7 @@ function literalSuffix(literal: { digits: string; suffix: string }, value: bigin
   // [lex.icon] A non-decimal literal can select an unsigned type even
   // without a U suffix. LL always tries unsigned long long last.
   if (!literal.digits.startsWith('0') || value <= INT64_MAX) return suffix;
+  if (suffix === 'z') return 'uz';
   if (suffix === 'll') return 'ull';
   return !suffix || suffix === 'l' ? WIDE_UNSIGNED : suffix;
 }
@@ -83,8 +84,7 @@ function mayWrapBeforeConversion(digits: string, suffix: string, value: bigint) 
   if (!digits.startsWith('0')) return false;
   // At 2^32 and above even a 32-bit unsigned long cannot hold the
   // operand, so both models select a signed 64-bit type up to INT64_MAX.
-  if (suffix === 'l') return value > 0x7fffffffn && value <= UINT32_MAX;
-  if (suffix === 'z') return value > 0x7fffffffn;
+  if (suffix === 'l' || suffix === 'z') return value > 0x7fffffffn && value <= UINT32_MAX;
   return value > INT64_MAX;
 }
 
@@ -120,7 +120,11 @@ function negateUnsigned(value: bigint, suffix: string, deduced: boolean) {
   if (suffix === 'u' && value <= UINT32_MAX) {
     return BigInt.asUintN(32, -value).toString() + (deduced ? suffix : '');
   }
-  if ((suffix === 'ull' || suffix === WIDE_UNSIGNED) && value <= UINT64_MAX) {
+  // A size literal above UINT32_MAX requires a 64-bit size_t on the
+  // supported data models. Retain its type for a deduced parameter.
+  const wide =
+    suffix === 'ull' || suffix === WIDE_UNSIGNED || (suffix === 'uz' && value > UINT32_MAX);
+  if (wide && value <= UINT64_MAX) {
     return BigInt.asUintN(64, -value).toString() + (deduced ? suffix : '');
   }
   // Preserve the suffix when the operand's width is target-dependent.

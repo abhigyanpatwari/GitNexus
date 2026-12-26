@@ -100,6 +100,18 @@
     "edges": 76
   },
   {
+    "project": "cpp-template-nullptr",
+    "families": ["read"],
+    "sites": 14,
+    "edges": 14
+  },
+  {
+    "project": "cpp-template-size-literals",
+    "families": ["read"],
+    "sites": 13,
+    "edges": 13
+  },
+  {
     "project": "cpp-default-specialization",
     "families": ["read"],
     "sites": 4,

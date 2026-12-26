@@ -37,7 +37,7 @@ interface Argument {
 export type ArgumentList = readonly (Argument | undefined)[];
 export type ArgumentShapes = Map<string, { name: string; args: ArgumentList }>;
 type Term = CppTypeTerm | { readonly kind: 'constant'; readonly text: string };
-const VALUE_ARGUMENT = /^(?:[+-]?\d|'|true$|false$|sizeof\()/;
+const VALUE_ARGUMENT = /^(?:[+-]?\d|'|(?:true|false|nullptr)$|sizeof\()/;
 // One lookup can alternate between defaults and aliases in incomplete code.
 const MAX_DECLARATION_EXPANSIONS = 128;
 

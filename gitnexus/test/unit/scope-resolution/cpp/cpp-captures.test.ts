@@ -14,6 +14,7 @@ import { createMethodExtractor } from '../../../../src/core/ingestion/method-ext
 import { cppMethodConfig } from '../../../../src/core/ingestion/method-extractors/configs/c-cpp.js';
 import {
   canonicalArrayExtent,
+  integerId,
   splitIntegerArgument,
   splitIntegerLiteral,
 } from '../../../../src/core/ingestion/languages/cpp/integer-literal.js';
@@ -56,6 +57,17 @@ describe('C++ integer literal suffixes', () => {
     expect(canonicalArrayExtent('-4')).toBe('-4');
     expect(canonicalArrayExtent('+0x4')).toBe('4');
     expect(canonicalArrayExtent('true')).toBe('1');
+  });
+
+  it('applies unary minus after selecting the size literal type', () => {
+    // [lex.icon] Non-decimal z can fall back to size_t. The deduced
+    // argument keeps this type even when the result fits in int.
+    expect(integerId('-0xffffffffffffffffz', true)).toBe(integerId('1uz', true));
+    expect(integerId('-0x8000000000000000Z', true)).toBe(integerId('0x8000000000000000uz', true));
+    expect(integerId('-0xffffffffffffffffz', false)).toBe('1');
+    expect(integerId('-0x7fffffffffffffffz', true)).toBe(integerId('-9223372036854775807z', true));
+    // This one wraps only when size_t is 32 bits.
+    expect(integerId('-0xffffffffz', true)).not.toBe(integerId('1uz', true));
   });
 
   it.each(['lL', 'Ll', 'uLl', 'lLU', 'zZ', 'lz', 'zl', 'zuu', 'zz', 'uLz'])(
