@@ -12,7 +12,7 @@ import {
   enclosingCallableField,
 } from './callable-fields.js';
 import { receiverTypeIsOutOfScope } from './global-declarations.js';
-import { primitiveInitializerType } from './identifiers.js';
+import { primitiveInitializerType, unwrappedType } from './identifiers.js';
 import { declarationScope, memberShape } from './module-kind.js';
 
 // Strings denote non-callable values. A field can also contribute
@@ -31,6 +31,8 @@ export interface IndexedInvocations {
   /** Exact call below the trailing subscripts in e.g. xs[i].make(1)[j].save(). */
   producers?: Record<string, string>;
   members: Record<string, Shape>;
+  /** Required class method bodies with a written union parameter and return annotation. */
+  unionMethods?: Record<string, true>;
   arguments?: CallEvidence;
 }
 const primitiveTypes = new Set([
@@ -121,6 +123,15 @@ function fieldInvocationShape(member: SyntaxNode): Shape | undefined {
   if (primitiveInitializers.has(value.type)) return 'primitive';
 }
 
+function hasUnionParameter(member: SyntaxNode): boolean {
+  const params = member.childForFieldName('parameters');
+  if (!params?.text.includes('|')) return false;
+  return params.namedChildren.some(
+    (param) =>
+      unwrappedType(param.childForFieldName('type')?.lastNamedChild)?.type === 'union_type',
+  );
+}
+
 export function recordIndexedInvocationMember(
   facts: IndexedInvocations,
   nodes: Readonly<Record<string, SyntaxNode>>,
@@ -129,8 +140,19 @@ export function recordIndexedInvocationMember(
   if (!member) return;
   // A closure-valued field is declared at its function; the field holds the written type.
   const shape = invocationShape(enclosingCallableField(member) ?? member);
-  if (shape !== undefined)
-    facts.members[`${member.startPosition.row + 1}:${member.startPosition.column}`] = shape;
+  if (shape === undefined) return;
+  const key = `${member.startPosition.row + 1}:${member.startPosition.column}`;
+  facts.members[key] = shape;
+  if (
+    typeof shape === 'number' &&
+    member.type === 'method_definition' &&
+    member.childForFieldName('return_type') &&
+    hasUnionParameter(member) &&
+    !member.children.some((child) => child.type === '?')
+  ) {
+    facts.unionMethods ??= {};
+    facts.unionMethods[key] = true;
+  }
 }
 
 export function recordIndexedInvocation(

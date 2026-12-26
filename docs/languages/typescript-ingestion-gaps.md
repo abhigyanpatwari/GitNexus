@@ -1,23 +1,21 @@
 # TypeScript Ingestion Gaps
 
-Audited on 2026-10-23 with freshly built production sources at `c35806d24` and
-the accompanying benchmark changes. See the [measurement audit](receiver-resolution-audit.md)
-for commands, target checks, exclusions and test limits. Historical reports below
-remain separate from freshly measured receiver cases; broader ingestion is not
-exhaustively assessed.
+The static-analysis results below compare the same projects on `ea43438b3` and `d97aab7fd` with TypeScript 7.0.2. The [receiver snapshot](receiver-resolution-audit.md) uses the earlier `c35806d24` benchmark. Neither measurement establishes language-wide coverage.
 
 ## Static-analysis audit
 
 The [project matrix](../../gitnexus/tools/compiler-conformance/README.md#javascript-and-typescript-audit) checks the CLI parser and graph against the locked compiler. Each fixture identifies the source ranges and declaration owners covered. TypeScript-specific contracts come from the compiler, including [module resolution](https://www.typescriptlang.org/docs/handbook/modules/reference.html), [narrowing](https://www.typescriptlang.org/docs/handbook/2/narrowing.html) and [project references](https://www.typescriptlang.org/docs/handbook/project-references.html).
 
-Across 203 registered TypeScript projects, graph agreement rose from 153 at `ea43438b3` to 200. The strict result rose from 152 to 198. All 203 parse through the provider. The two raw grammar cases and three callback differences below remain open.
+Across 204 TypeScript projects the graph matched the compiler in 152 at baseline and 201 after the changes. The strict audit passed 151 and 196 respectively. All 204 parsed through the provider. The five projects needing grammar recovery and the three graph differences below are disjoint.
 
 - [Member identities](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/class-value-members.test.ts) cover inherited static getters, class and instance fields of the same name, same-line declarations and unrelated receivers. The compiler fixture also checks a consumer in another file.
 - [Configuration changes](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/conditional-modules.test.ts) exercise ordered package conditions, inherited module suffixes and resolution after edits. A suffix list without an empty string does not implicitly search the plain file.
 - [Generic results](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/generic-results.test.ts) exercise explicit substitutions, identity functions and constructor arguments. These cases give no general guarantee for structural inference or competing overloads.
+- [Tuple and index signatures](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/tuple-bindings.test.ts) distinguish numeric and string keys, static and instance members, and imported and local element types on cold indexing and disk replay.
+- [Type projections](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/type-projections.test.ts) check inline import types and the true branch that owns an inferred type parameter in nested conditionals.
 - [Guard limits](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/guard-size.test.ts) bound the evidence stored for deferred narrowing. A path requiring more than 32 distinct pending tests loses that refinement. Repeated identical checks must not grow the stored data quadratically.
 
-The installed grammar needs recovery for [type-only star exports](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/type-star-exports.test.ts) and [deferred namespace imports](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/deferred-import.test.ts). The provider preserves source positions for graph resolution. The matrix keeps both parser observations. The [resource tests](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/resource-bindings.test.ts) also check the receiver of a `for (using item of items)` loop.
+The installed grammar needs recovery for [type-only star exports](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/type-star-exports.test.ts), [deferred namespace imports](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/deferred-import.test.ts), [static index signatures](../../gitnexus/test/fixtures/compiler-conformance/typescript-indexed-owners/static-catalog.ts), [static accessors](../../gitnexus/test/fixtures/compiler-conformance/typescript-property-access/ts/static-accessor.ts) and [nested conditional types with `infer`](../../gitnexus/test/fixtures/compiler-conformance/typescript-type-projections/app.ts). The provider preserves source positions for graph resolution. The matrix keeps both parser observations. The [resource tests](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/resource-bindings.test.ts) also check the receiver of a `for (using item of items)` loop.
 
 [Local type identities](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/same-line-types.test.ts) distinguish same-line declarations and namespace-private types. [Reopened namespaces](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/merged-namespace-types.test.ts) check the opposite requirement for exported interfaces and enums. [Configuration replay](../../gitnexus/tools/compiler-conformance/typescript/test/resolution/incremental-resolution-config.test.ts) compares resolved targets after changing project inputs.
 

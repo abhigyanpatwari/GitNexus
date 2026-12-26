@@ -162,6 +162,7 @@ function collectMethodOwner(
   def: SymbolDefinition,
   firstOwner: Map<string, SymbolDefinition>,
   { methodOwners, contracts, constructed }: OverloadFamilies,
+  bodies?: Readonly<Record<string, true>>,
 ): void {
   if (def.type !== 'Method' || !def.qualifiedName || !def.ownerId) return;
   // Preserve the producing call (including its arguments) when a body
@@ -171,11 +172,15 @@ function collectMethodOwner(
     if (key) addResultOwner(constructed, key, def.ownerId);
   }
   const previous = firstOwner.get(def.qualifiedName);
-  if (!previous) {
-    if (def.isOverloadSignature) firstOwner.set(def.qualifiedName, def);
+  if (!def.isOverloadSignature && previous?.ownerId !== def.ownerId) {
+    const at = def.declarationRange;
+    if (bodies && at && bodies[at.startLine + ':' + at.startCol]) contracts.add(def);
     return;
   }
-  if (!def.isOverloadSignature && previous.ownerId !== def.ownerId) return;
+  if (!previous) {
+    firstOwner.set(def.qualifiedName, def);
+    return;
+  }
   contracts.add(previous);
   contracts.add(def);
   const name = simpleQualifiedName(def) ?? '';
@@ -202,6 +207,7 @@ function collectLocalOverloads(
   imported: ReturnType<typeof importedConstructionResults>,
 ): boolean {
   const firstOwner = new Map<string, SymbolDefinition>();
+  const bodies = declarationScope(file.captureSideChannel)?.indexedInvocations?.unionMethods;
   let hasFreeSignatures = false;
   for (const def of file.localDefs) {
     if (def.type === 'Function') {
@@ -214,7 +220,7 @@ function collectLocalOverloads(
         if (name) families.functionNames.add(name);
       }
     }
-    collectMethodOwner(def, firstOwner, families);
+    collectMethodOwner(def, firstOwner, families, bodies);
   }
   if (!hasFreeSignatures) return false;
   for (const scope of file.scopes) collectOverloadedFunctionIds(scope, families.functionIds);
@@ -1729,6 +1735,20 @@ type MethodGroup = {
   signatures: MethodContract[];
 };
 
+// A same-spelled result name in another file need not denote the same type.
+function coversOverload(
+  parameters: readonly string[],
+  required: readonly string[],
+  result: string,
+) {
+  if (parameters.length !== required.length) return false;
+  if (!primitiveTypes.has(result) && result !== 'void') return false;
+  return parameters.every(
+    (parameter, i) =>
+      primitiveUnionAccepts(parameter, required[i], undefined, false, false) === true,
+  );
+}
+
 function addMethodContract(
   groups: Map<string, MethodGroup>,
   owner: string,
@@ -1752,6 +1772,7 @@ function addMethodContract(
     parameterTypes: method.declaredParameterTypes ?? method.parameterTypes,
     parameterCount: method.parameterCount,
     returnType: method.returnType,
+    requiredParameterCount: isInterface ? method.requiredParameterCount : undefined,
   });
 }
 
@@ -1778,11 +1799,16 @@ export const registerTsMethodContracts = ((graph, _files, lookup, indexes) => {
 
 function publishMethodContracts(groups: ReadonlyMap<string, MethodGroup>) {
   for (const { representative, declarations, signatures } of groups.values()) {
-    if (!representative || !signatures.length) continue;
-    for (const node of declarations) {
-      if (node !== representative) methodContractSignatures.set(node, []);
+    if (!representative) continue;
+    if (!signatures.length) {
+      if (representative.properties.visibility === 'public')
+        methodContractSignatures.set(representative, { coversOverload });
+      continue;
     }
-    methodContractSignatures.set(representative, signatures);
+    for (const node of declarations) {
+      if (node !== representative) methodContractSignatures.set(node, { signatures: [] });
+    }
+    methodContractSignatures.set(representative, { signatures });
   }
 }
 

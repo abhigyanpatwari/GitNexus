@@ -25,7 +25,9 @@ export interface MethodInfo {
   graphIdSuffix?: string;
   receiverType: string | null;
   returnType: string | null;
+  /** Written parameters still determine source identity when the public signature is unknown. */
   parameters: readonly Readonly<ParameterInfo>[];
+  signatureUnknown?: true;
   visibility: MethodVisibility;
   isStatic: boolean;
   isAbstract: boolean;
@@ -97,7 +99,10 @@ export interface MethodExtractionConfig {
   extractName: (node: SyntaxNode) => string | undefined;
   /** A decoded literal key may be empty. Undefined falls back to the ordinary name. */
   extractLiteralName?: (node: SyntaxNode, filePath?: string) => string | undefined;
-  extractReturnType: (node: SyntaxNode) => string | undefined;
+  /** Select the public signature. Undefined from this hook means the declaration
+   * can be indexed, but its implementation does not establish its call contract. */
+  signatureNode?: (node: SyntaxNode) => SyntaxNode | undefined;
+  extractReturnType: (node: SyntaxNode, signature?: SyntaxNode) => string | undefined;
   /** The optional `filePath` (the extractor context's) is passed to
    *  `extractParameters`, `isStatic` and `extractReceiverType` for languages
    *  whose receiver rule depends on the file — Zig's file-struct, whose type

@@ -59,6 +59,24 @@ describe('ECMAScript identifier spellings at module boundaries', () => {
     expect([...typescriptModuleExports(parsed)]).toEqual([['calculate', definition]]);
   });
 
+  it('keeps a separate module value and rejects ambiguous or unresolved namespace aliases', () => {
+    const parsed = parse(`
+      namespace A { export function run() {} }
+      namespace B { export function run() {} }
+      export const run = 42;
+      export import start = A.run;
+      export import conflict = A.run;
+      export import conflict = B.run;
+      export import missing = A.absent;
+      export import unknown = Absent.run;
+    `);
+    const captureSideChannel = typescriptProvider.collectCaptureSideChannel?.(parsed.filePath);
+    const exports = typescriptModuleExports({ ...parsed, captureSideChannel });
+    expect([...exports.keys()].sort()).toEqual(['run', 'start']);
+    expect(exports.get('run')).toMatchObject({ type: 'Variable', qualifiedName: 'run' });
+    expect(exports.get('start')).toMatchObject({ type: 'Function', namedExports: ['start'] });
+  });
+
   it('forwards imported bindings with the original module and per-specifier erasure', () => {
     const parsed = parse(`
       import './init';

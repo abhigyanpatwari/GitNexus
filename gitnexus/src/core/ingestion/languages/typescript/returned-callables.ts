@@ -11,7 +11,11 @@ import {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { tryEmitEdge } from '../../scope-resolution/graph-bridge/edges.js';
-import type { SourceBindingResolution } from '../../scope-resolution/source-binding-resolution.js';
+import { referenceEdgeReason } from '../../scope-resolution/graph-bridge/references-to-edges.js';
+import {
+  sourceBindingForDefinition,
+  type SourceBindingResolution,
+} from '../../scope-resolution/source-binding-resolution.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
@@ -357,17 +361,46 @@ function returnedTarget(
   return targets.get(factory.filePath + '\0' + sourceRangeKey(factory.declarationRange));
 }
 
+/** An export property declares the callable at that exact key, without introducing
+ * a bare lexical name. Other writes, even to the same spelling, are not declarations. */
+function* commonJsDeclarationWrites(file: ParsedFile, indexes: ScopeResolutionIndexes) {
+  if (!hasCommonJsWrapper(file)) return;
+  const scope = indexes.scopeTree.getScope(file.moduleScope);
+  if (!scope) return;
+  for (const site of file.referenceSites) {
+    if (site.kind !== 'write' || !site.nameRange || site.inScope !== file.moduleScope) continue;
+    const receiver = site.explicitReceiver?.name;
+    if (receiver !== 'exports' && receiver !== 'module.exports') continue;
+    const target = soleBindingDefinition(
+      scope.bindings.get(site.name)?.filter(({ def }) => def.type === 'Function') ?? [],
+    );
+    if (!target?.nameRange || !rangesEqual(target.nameRange, site.nameRange)) continue;
+    const root = receiver === 'exports' ? receiver : 'module';
+    const claim = lookupNameClaim(site.inScope, root, indexes, {
+      position: site.atRange,
+      purpose: 'value',
+    });
+    if (claim.status === 'absent') yield { site, target };
+  }
+}
+
 /** Require a single resolved factory before attributing any call to its result. */
 export const emitReturnedCalls: NonNullable<ScopeResolver['emitPostResolutionEdges']> = (
   graph,
   files,
   lookup,
   indexes,
-  { sourceBindings },
+  { sourceBindings, recordSourceBinding },
 ) => {
+  const seen = new Set<string>();
+  for (const file of files) {
+    for (const { site, target } of commonJsDeclarationWrites(file, indexes)) {
+      recordSourceBinding?.(site, sourceBindingForDefinition(target, 'receiver'));
+      tryEmitEdge(graph, indexes, lookup, site, target, referenceEdgeReason(site, false), seen);
+    }
+  }
   if (!sourceBindings?.size) return;
   const { calls, targets } = indexReturnedCallables(files);
-  const seen = new Set<string>();
   for (const [site, binding] of sourceBindings) {
     const target = returnedTarget(site, binding, indexes, targets);
     if (!target) continue;

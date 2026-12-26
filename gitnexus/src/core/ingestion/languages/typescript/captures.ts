@@ -704,6 +704,18 @@ export function classifyMemberAccess(
   return !member || classifyMemberOperation(member, grouped, nodes);
 }
 
+/** The colliding export has no callable declaration in the graph (#2723).
+ * Its write cannot target the unrelated lexical callable of the same name. */
+function shadowedExportWrite(assignment: SyntaxNode): boolean {
+  if (assignment.type !== 'assignment_expression') return false;
+  const value = assignment.childForFieldName('right');
+  return (
+    !!value &&
+    callableKinds.has(value.type) &&
+    isShadowedCjsExportAssignment(value, assignment.tree.rootNode)
+  );
+}
+
 function classifyMemberOperation(
   member: SyntaxNode,
   grouped: Record<string, Capture>,
@@ -731,7 +743,7 @@ function classifyMemberOperation(
   const target = MEMBER_TARGETS.get(parent.type);
   if (!target || parent.childForFieldName(target[0])?.id !== operand.id) return true;
   const tag = target[1];
-  if (tag === null) return false;
+  if (tag === null || shadowedExportWrite(parent)) return false;
   delete grouped['@reference.read.member'];
   delete nodes['@reference.read.member'];
   grouped[tag] = nodeToCapture(tag, parent);

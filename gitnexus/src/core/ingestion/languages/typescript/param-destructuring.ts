@@ -299,6 +299,12 @@ function declaredFieldType(
   return name ? { name, consumed, anchor: node } : undefined;
 }
 
+function arrayBindingTarget(child: SyntaxNode) {
+  if (child.type === 'assignment_pattern') return child.childForFieldName('left');
+  if (child.type === 'rest_pattern') return child.namedChildren.find((node) => !node.isExtra);
+  return child;
+}
+
 /** Commas, including elisions, advance the slot. Nested patterns own their commas. */
 function* arrayPositions(pattern: SyntaxNode) {
   const stack = [{ children: pattern.children.values(), index: 0 }];
@@ -313,11 +319,16 @@ function* arrayPositions(pattern: SyntaxNode) {
     }
     if (child.type === ',') frame.index++;
     if (!child.isNamed || child.isExtra) continue;
-    const local = child.type === 'assignment_pattern' ? child.childForFieldName('left') : child;
-    if (local?.type === pattern.type) {
+    const local = arrayBindingTarget(child);
+    if (local?.type !== pattern.type) {
+      yield { path: [...path, frame.index], child, local };
+    } else if (child.type === 'rest_pattern') {
+      // Rest is last and destructures the remaining slots at the current offset.
+      frame.children = local.children.values();
+    } else {
       path.push(frame.index);
       stack.push({ children: local.children.values(), index: 0 });
-    } else yield { path: [...path, frame.index], child, local };
+    }
   }
 }
 
@@ -330,15 +341,13 @@ interface ArrayBinding {
 }
 
 export function* arrayBindings(pattern: SyntaxNode): Generator<ArrayBinding> {
-  for (const { path, child, local: target } of arrayPositions(pattern)) {
-    const rest = child.type === 'rest_pattern';
-    const local = rest ? child.firstNamedChild : target;
+  for (const { path, child, local } of arrayPositions(pattern)) {
     if (local?.type !== 'identifier') continue;
     const value = child.type === 'assignment_pattern' && child.childForFieldName('right');
     yield {
       local,
       path,
-      rest,
+      rest: child.type === 'rest_pattern',
       defaulted: value ? (newExprConstructorName(value) ?? '') : undefined,
     };
   }

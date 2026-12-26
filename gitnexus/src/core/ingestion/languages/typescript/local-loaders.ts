@@ -19,7 +19,6 @@ import {
 import { indexNamedTree, type NamedTree } from '../../utils/named-tree.js';
 import type { ReceiverFacts } from './awaited.js';
 import type { ReturnedCallables } from './returned-callables.js';
-import { deriveDefaultExportHocName } from '../../ts-js-hoc-utils.js';
 import { scriptScopeCapture } from './script-scope.js';
 import { cjsExportedName, isCommonJsModule, isExportsObject } from './cjs-export-assignment.js';
 import {
@@ -96,6 +95,7 @@ import {
 } from './callable-aliases.js';
 import {
   clearRegistrationHandles,
+  deriveDefaultExportHocName,
   nodeTimerFunctions,
   omitRegistrationFunctions,
   registrationGlobal,

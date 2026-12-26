@@ -708,14 +708,14 @@ function implementationKeys(
   signatures: readonly MethodContract[] | undefined,
   specialize: SpecializeMethod | undefined,
 ) {
-  const keys = new Set<string>();
+  const keys: { key: string; signature: MethodContract; types: string[]; result: string }[] = [];
   for (const signature of signatures ?? [node.properties as MethodContract]) {
     const params = signature.parameterTypes ?? [];
     if (params.length !== signature.parameterCount || !params.every(Boolean)) return;
     const types = specialize ? specialize(owner, node.id, params, contract) : params;
     const result = specializeReturn(specialize, owner, node.id, signature.returnType, contract);
     if (!types || !result) return;
-    keys.add(JSON.stringify([types, result]));
+    keys.push({ key: JSON.stringify([types, result]), signature, types, result });
   }
   return keys;
 }
@@ -732,8 +732,9 @@ function matchesMethodContract(
   specialize?: ReturnType<HeritageSubstitutions['forClass']>,
 ): { match: boolean; confident: boolean } {
   const declared = (method.properties.parameterTypes as string[] | undefined) ?? [];
-  const supplied = methodContractSignatures.get(method);
-  const required = methodContractSignatures.get(contract);
+  const implementation = methodContractSignatures.get(method);
+  const supplied = implementation?.signatures;
+  const required = methodContractSignatures.get(contract)?.signatures;
   if (!supplied && !required)
     return parameterTypesMatch(
       specialize ? specialize(owner, method.id, declared, contractOwner) : declared,
@@ -743,7 +744,18 @@ function matchesMethodContract(
     );
   const keys = implementationKeys(method, owner, contractOwner, supplied, specialize);
   const target = implementationKeys(contract, contractOwner, contractOwner, required, specialize);
-  const match = !!keys && !!target?.size && [...target].every((key) => keys.has(key));
+  if (!keys?.length || !target?.length) return { match: false, confident: false };
+  const exact = new Set(keys.map(({ key }) => key));
+  const covers = !supplied && implementation?.coversOverload;
+  const match =
+    target.every(({ key }) => exact.has(key)) ||
+    (!!covers &&
+      target.every(
+        ({ signature, types, result }) =>
+          result === keys[0].result &&
+          signature.requiredParameterCount === types.length &&
+          covers(keys[0].types, types, result),
+      ));
   return { match, confident: match };
 }
 
@@ -869,7 +881,7 @@ function emitMethodImplementsEdges(
       for (const ancestorMethodId of ancestorMethodIds) {
         const ancestorMethodNode = graph.getNode(ancestorMethodId);
         if (!ancestorMethodNode || ancestorMethodNode.label === 'Property') continue;
-        if (methodContractSignatures.get(ancestorMethodNode)?.length === 0) continue;
+        if (methodContractSignatures.get(ancestorMethodNode)?.signatures?.length === 0) continue;
 
         specialize ??= substitutions?.forClass(classId, parentMap);
         const ancestorName = ancestorMethodNode.properties.name as string;

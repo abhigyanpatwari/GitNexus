@@ -211,9 +211,10 @@ function extractDecoratorName(decorator: SyntaxNode): string | undefined {
   return undefined;
 }
 
-function fieldSignature(node: SyntaxNode): SyntaxNode {
+function fieldSignature(node: SyntaxNode): SyntaxNode | undefined {
   const initializer = closureFieldInitializer(node);
-  return initializer ? (callableFieldSignature(node, initializer) ?? initializer) : node;
+  if (!initializer) return node;
+  return node.type === 'field_definition' ? initializer : callableFieldSignature(node, initializer);
 }
 
 const parameters = memoizeDeclarationFact(extractTsJsParameters);
@@ -272,15 +273,18 @@ const shared: Omit<MethodExtractionConfig, 'language'> = {
   extractGraphIdSuffix(node) {
     return isClassField(node) || callableKinds.has(node.type) ? '' : undefined;
   },
-  extractReturnType(node) {
-    const signature = fieldSignature(node);
+  signatureNode: fieldSignature,
+  extractReturnType(node, signature = fieldSignature(node)) {
+    if (!signature) return;
     return (
       extractTsJsReturnType(signature) ??
       (signature === node ? undefined : extractJsDocReturnType(node))
     );
   },
   extractParameters(node) {
-    return parameters(fieldSignature(node));
+    // The declaration itself is also read for position-qualified IDs during rename.
+    if (!isClassField(node)) return parameters(node);
+    return parameters(fieldSignature(node) ?? closureFieldInitializer(node) ?? node);
   },
 
   extractVisibility: extractTsJsVisibility,

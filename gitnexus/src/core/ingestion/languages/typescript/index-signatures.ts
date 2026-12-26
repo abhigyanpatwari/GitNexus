@@ -307,12 +307,12 @@ function recordClassMember(fact: IndexSignature, member: SyntaxNode, indexed: bo
 
 // A parameter initializer sees the constructor's parameters, including
 // later bindings. Do not resolve their names in the enclosing class.
-function constructorBindingNames(parameters: readonly SyntaxNode[]) {
+function constructorBindingNames(parameters: readonly SyntaxNode[]): Set<string> | 'unknown' {
   const names = new Set<string>();
   for (const parameter of parameters) {
     if (parameter.isExtra) continue;
     const key = parameter.childForFieldName('pattern');
-    if (!isValueIdentifier(key)) return null;
+    if (!isValueIdentifier(key)) return 'unknown';
     names.add(canonicalTypeScriptName(key.text));
   }
   return names;
@@ -320,14 +320,15 @@ function constructorBindingNames(parameters: readonly SyntaxNode[]) {
 
 function recordParameterKeys(fact: IndexSignature, member: SyntaxNode) {
   const parameters = member.childForFieldName('parameters')?.namedChildren ?? [];
-  let bindings: Set<string> | null | undefined;
+  let bindings: ReturnType<typeof constructorBindingNames> | undefined;
   for (const parameter of parameters) {
     const key = parameter.childForFieldName('pattern');
     if (!isValueIdentifier(key) || !hasParameterPropertyModifier(parameter.children)) continue;
     let value = indexPropertyValue(parameter);
     if (typeof value === 'object') {
-      if (bindings === undefined) bindings = constructorBindingNames(parameters);
-      if (!bindings || bindings.has(value.constructed.split('.', 1)[0])) value = undefined;
+      bindings ??= constructorBindingNames(parameters);
+      if (bindings === 'unknown' || bindings.has(value.constructed.split('.', 1)[0]))
+        value = undefined;
     }
     recordNamedProperty(fact, canonicalTypeScriptName(key.text), value);
   }

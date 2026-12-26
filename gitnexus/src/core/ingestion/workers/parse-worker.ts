@@ -1193,9 +1193,7 @@ const enclosingFunctionIdAt = (
       let encParameterShapeTag = '';
       if (finalLabel === 'Method' || finalLabel === 'Constructor') {
         if (standaloneMethodInfo) {
-          arity = standaloneMethodInfo.parameters.some((p) => p.isVariadic)
-            ? undefined
-            : standaloneMethodInfo.parameters.length;
+          arity = arityForIdFromInfo(standaloneMethodInfo);
         } else {
           // Same owner lookup as the definition-phase Method id builder: a Zig
           // file-struct's top-level fn is owned by the file root, and its
@@ -1219,9 +1217,7 @@ const enclosingFunctionIdAt = (
                   language: encLang,
                 })?.graphIdSuffix;
             if (info) {
-              arity = info.parameters.some((p) => p.isVariadic)
-                ? undefined
-                : info.parameters.length;
+              arity = arityForIdFromInfo(info);
               if (methodMap && arity !== undefined) {
                 const g = getMethodCollisionGroups(methodMap);
                 encTypeTag =
@@ -1315,9 +1311,7 @@ const enclosingFunctionIdAt = (
           );
           if (info2) {
             graphIdSuffix2 = info2.graphIdSuffix;
-            arity2 = info2.parameters.some((p) => p.isVariadic)
-              ? undefined
-              : info2.parameters.length;
+            arity2 = arityForIdFromInfo(info2);
             if (methodMap2 && arity2 !== undefined) {
               const g2 = getMethodCollisionGroups(methodMap2);
               encTypeTag2 =

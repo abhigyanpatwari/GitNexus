@@ -75,6 +75,74 @@ export class Incomplete implements InOrder, OnlyString {
   );
 });
 
+it('checks a single implementation against every public signature of an overloaded interface', async () => {
+  await assertCachedCalls(
+    {
+      'contract.ts': `export interface Contract {
+  find(x: number): string;
+  find(x: string): string;
+}
+export interface Ordinary { find(x: string | number): string; }
+export interface Optional {
+  find(x?: number): string;
+  find(x: string): string;
+}
+export interface Mixed {
+  find(x: number): string;
+  find(x: string): number;
+}`,
+      'impl.ts': `import { Contract, Ordinary, Optional, Mixed } from './contract.js';
+class Wide implements Contract, Ordinary {
+  find(x: string | number): string { return ''; }
+}
+class Base {
+  find(x: number | (boolean | string)): string { return ''; }
+}
+class Derived extends Base implements Contract {}
+class Incompatible implements Optional, Mixed {
+  find(x: string | number): string { return ''; }
+}
+class MayBeAbsent implements Contract {
+  find?(x: string | number): string { return ''; }
+}
+class NoBody implements Contract {
+  find(x: string | number): string;
+}
+class Quoted implements Contract {
+  find(x: "number|string"): string { return ''; }
+}
+class Comment implements Contract {
+  find(x: string /* | number */): string { return ''; }
+}
+class Subset implements Contract {
+  find(x: number | boolean): string { return ''; }
+}
+class Nested implements Contract {
+  find(x: (number | string)[]): string { return ''; }
+}
+class Hidden implements Contract {
+  find(x: number): string;
+  find(x: boolean): string;
+  find(x: string | number | boolean): string { return ''; }
+}`,
+    },
+    [],
+    ({ graph }) => {
+      const target = 'Method:contract.ts:Contract.find#1@2:2';
+      assert.deepEqual(
+        [...graph.iterRelationshipsByType('METHOD_IMPLEMENTS')]
+          .map(({ sourceId, targetId }) => [sourceId, targetId])
+          .sort(),
+        [
+          ['Method:impl.ts:Base.find#1', target],
+          ['Method:impl.ts:Wide.find#1', target],
+          ['Method:impl.ts:Wide.find#1', 'Method:contract.ts:Ordinary.find#1'],
+        ],
+      );
+    },
+  );
+});
+
 it('checks overload return types on the required side and keeps one property across declarations and arities', async () => {
   await assertCachedCalls(
     {

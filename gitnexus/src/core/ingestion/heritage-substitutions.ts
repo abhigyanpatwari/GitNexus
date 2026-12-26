@@ -7,13 +7,23 @@ type Bindings = ReadonlyMap<string, string | null>;
 
 export type MethodContract = Pick<
   SymbolDefinition,
-  'parameterTypes' | 'parameterCount' | 'returnType'
+  'parameterTypes' | 'parameterCount' | 'requiredParameterCount' | 'returnType'
 >;
 
-/** Public signatures sharing one implementation or one interface member.
- * An empty list marks a secondary declaration represented by its sibling.
- * Rebuilt from scope facts on every analysis, including parse-cache replay. */
-export const methodContractSignatures = new WeakMap<GraphNode, readonly MethodContract[]>();
+/** A provider can prove that one public method accepts each required overload.
+ * A method with explicit overloads exposes only those signatures. An empty list
+ * marks a secondary declaration represented by its sibling. Rebuilt on replay. */
+export const methodContractSignatures = new WeakMap<
+  GraphNode,
+  {
+    readonly signatures?: readonly MethodContract[];
+    readonly coversOverload?: (
+      parameters: readonly string[],
+      required: readonly string[],
+      result: string,
+    ) => boolean;
+  }
+>();
 
 // Budget each expanded spelling independently so unrelated signatures still resolve.
 const maxExpandedTypeLength = 32 * 1024;

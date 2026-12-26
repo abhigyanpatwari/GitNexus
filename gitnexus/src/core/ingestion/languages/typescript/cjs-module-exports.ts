@@ -759,11 +759,15 @@ function storedNames(root: SyntaxNode, name: Capture, publication: ObjectPublica
 function withCjsNames(capture: CaptureMatch, name: Capture, names: readonly string[]) {
   return {
     ...capture,
-    '@declaration.is-exported': {
-      ...name,
-      name: '@declaration.is-exported',
-      text: String(names.length > 0),
-    },
+    // A shorthand or pair publishes a snapshot of a local value. Only the
+    // class expression itself is declared on the live export slot.
+    ...((!names.length || capture['@class.expression']) && {
+      '@declaration.is-exported': {
+        ...name,
+        name: '@declaration.is-exported',
+        text: String(names.length > 0),
+      },
+    }),
     ...(names.length > 0 && {
       '@declaration.named-exports': {
         ...name,

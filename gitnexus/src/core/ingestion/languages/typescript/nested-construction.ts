@@ -94,7 +94,6 @@ function nonNullConstructor(plan: Grouping, node: Node, name: Node, chain: Node[
 // A property named "new", a comment and new.target cannot introduce a constructor.
 function constructorRuns(root: Node, source: string) {
   const runs: number[][] = [];
-  let previous: number | undefined;
   for (const { index } of source.matchAll(/\bnew\b/gu)) {
     const node = root.descendantForIndex(index + 1);
     if (
@@ -104,10 +103,11 @@ function constructorRuns(root: Node, source: string) {
       node.parent?.type === 'meta_property'
     )
       continue;
-    if (previous !== undefined && afterTrivia(root, source, previous + 3) === index)
-      runs[runs.length - 1].push(index);
+    const run = runs.at(-1);
+    const previous = run?.at(-1);
+    if (run && previous !== undefined && afterTrivia(root, source, previous + 3) === index)
+      run.push(index);
     else runs.push([index]);
-    previous = index;
   }
   return runs;
 }
@@ -209,7 +209,9 @@ function constructorChanges(plan: Grouping, run: number[], chain: Node[]) {
     wrapStart = undefined;
     outer--;
   }
-  while (outer > 0) constructorBoundary(plan, run[outer--], chain[chain.length - 1].endIndex);
+  const last = chain.at(-1);
+  if (!last) return false;
+  while (outer > 0) constructorBoundary(plan, run[outer--], last.endIndex);
   return true;
 }
 
@@ -226,6 +228,31 @@ function specializedConstructor(plan: Grouping, run: number[], original: Node) {
   if (!list || !optionalConstructorCall(plan, list.endIndex)) return;
   if (assertion) groupedConstructor(plan, run[1], assertion.endIndex);
   constructorBoundary(plan, run[0], list.endIndex, 'outer');
+}
+
+function collectNestedConstructors(plan: Grouping, runs: number[][], probe: Node): boolean {
+  for (const run of runs) {
+    const inner = run.at(-1);
+    if (inner === undefined) return false;
+    const token = probe.descendantForIndex(inner + 2);
+    const prefix = token.parent;
+    const argument = prefix?.childForFieldName('argument');
+    if (token.type !== '!' || !prefix || !argument || argument.hasError) continue;
+    // The probe may split a multi-argument specialization around its comma.
+    const original = plan.root.descendantForIndex(inner + 1).parent;
+    if (
+      run.length === 2 &&
+      argument.type === 'identifier' &&
+      original?.type === 'new_expression' &&
+      original.childForFieldName('type_arguments') &&
+      original.childForFieldName('arguments')
+    ) {
+      specializedConstructor(plan, run, original);
+      continue;
+    }
+    if (!constructorChanges(plan, run, constructorChain(prefix, argument))) return false;
+  }
+  return true;
 }
 
 export function nestedNewChanges(root: Node, source: string, parse: typeof reparseWithGrammar) {
@@ -245,27 +272,7 @@ export function nestedNewChanges(root: Node, source: string, parse: typeof repar
   });
   if (!runs.length) return plan.edits.length ? plan : undefined;
   const probe = parse(root.tree, maskConstructors(source, runs))?.rootNode;
-  if (!probe) return;
-  for (const run of runs) {
-    const inner = run[run.length - 1];
-    const token = probe.descendantForIndex(inner + 2);
-    const prefix = token.parent;
-    const argument = prefix?.childForFieldName('argument');
-    if (token.type !== '!' || !prefix || !argument || argument.hasError) continue;
-    // The probe may split a multi-argument specialization around its comma.
-    const original = root.descendantForIndex(inner + 1).parent;
-    if (
-      run.length === 2 &&
-      argument.type === 'identifier' &&
-      original?.type === 'new_expression' &&
-      original.childForFieldName('type_arguments') &&
-      original.childForFieldName('arguments')
-    ) {
-      specializedConstructor(plan, run, original);
-      continue;
-    }
-    if (!constructorChanges(plan, run, constructorChain(prefix, argument))) return;
-  }
+  if (!probe || !collectNestedConstructors(plan, runs, probe)) return;
   if (plan.edits.length) return plan;
 }
 

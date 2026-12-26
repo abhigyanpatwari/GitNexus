@@ -293,6 +293,73 @@ describe('#2723 calls resolve to the CJS-exported function', () => {
     }
   };
 
+  it('binds only the declaring write to a CommonJS callable on cold and replayed graphs', async () => {
+    const source = `exports.read = function () {};
+module.exports.save = () => 1;
+function shadow(module, exports, box) {
+  module.exports.save = 2;
+  exports.read = 3;
+  box.read = 4;
+}
+function bare() { read(); return save; }
+read();
+save();`;
+    await assertCachedCalls(
+      { 'a.cjs': source, 'b.cts': source, 'native.mjs': source },
+      [],
+      ({ graph }) => {
+        const writes = [...graph.iterRelationshipsByType('ACCESSES')]
+          .filter((edge) => edge.reason === 'scope-resolution: write')
+          .map((edge) => edge.id)
+          .sort();
+        expect(writes).toEqual([
+          'rel:ACCESSES:File:a.cjs->Function:a.cjs:read:write:1:0:1:29',
+          'rel:ACCESSES:File:a.cjs->Function:a.cjs:save:write:2:0:2:29',
+          'rel:ACCESSES:File:b.cts->Function:b.cts:read:write:1:0:1:29',
+          'rel:ACCESSES:File:b.cts->Function:b.cts:save:write:2:0:2:29',
+        ]);
+      },
+    );
+  });
+
+  it('separates local callables from colliding export initializers on replay', async () => {
+    const source = `function save() {}
+exports.save = function () {};
+function load() {}
+module.exports.load = () => 1;
+function local() { save(); load(); }
+function keep() {}
+exports.keep = keep;
+function direct() { keep(); }
+let cache = null;
+exports.cache = function(v) { cache = v; return cache; };`;
+    const files = ['out.cjs', 'out.cts'];
+    await assertCachedCalls(
+      { 'out.cjs': source, 'out.cts': source },
+      files.flatMap((file) => [
+        `Function:${file}:local -> Function:${file}:save`,
+        `Function:${file}:local -> Function:${file}:load`,
+        `Function:${file}:direct -> Function:${file}:keep`,
+      ]),
+      ({ graph }) => {
+        const ids = (type: 'ACCESSES' | 'USES') =>
+          [...graph.iterRelationshipsByType(type)].map((edge) => edge.id).sort();
+        expect(ids('ACCESSES')).toEqual(
+          files
+            .flatMap((file) => [
+              `rel:ACCESSES:File:${file}->Function:${file}:cache:write:10:0:10:56`,
+              `rel:ACCESSES:File:${file}->Function:${file}:keep:write:7:0:7:19`,
+              `rel:ACCESSES:Function:${file}:cache->Const:${file}:cache:read:10:48:10:53`,
+            ])
+            .sort(),
+        );
+        expect(ids('USES')).toEqual(
+          files.map((file) => `rel:USES:File:${file}->Function:${file}:keep:7:15:7:19`),
+        );
+      },
+    );
+  });
+
   it('keeps live CommonJS assignments with their module across closures and cache replay', async () => {
     await assertCachedCalls(
       {

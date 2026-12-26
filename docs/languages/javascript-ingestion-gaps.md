@@ -1,23 +1,19 @@
 # JavaScript Ingestion Gaps
 
-Audited on 2026-10-23 with freshly built production sources at `c35806d24` and
-the accompanying benchmark changes. See the [measurement audit](receiver-resolution-audit.md)
-for commands, target checks, exclusions and test limits. Historical reports below
-remain separate from freshly measured receiver cases; broader ingestion is not
-exhaustively assessed.
+The static-analysis results below compare the same projects on `ea43438b3` and `d97aab7fd` with TypeScript 7.0.2. The [receiver snapshot](receiver-resolution-audit.md) uses the earlier `c35806d24` benchmark. Neither measurement establishes language-wide coverage.
 
 ## ECMAScript audit
 
 The [project matrix and Test262 audit](../../gitnexus/tools/compiler-conformance/README.md#javascript-and-typescript-audit) measure separate contracts. The project audit compares call sites, rejected members and the identities of published callers and targets against TypeScript with `checkJs`. It covers only the declaration families in the [fixture manifest](../../gitnexus/tools/compiler-conformance/javascript/fixtures.json).
 
-The graph matched 6 of 15 JavaScript projects at `ea43438b3` and all 15 with the provider changes. The strict audit passes 14. The installed grammar still misparses `javascript-keyword-exports` before provider recovery.
+On 16 JavaScript projects the graph matched the compiler in 6 at baseline and all 16 after the changes. The provider parsed all 16. The strict audit passed 15 because the installed grammar still needs recovery for `javascript-keyword-exports`.
 
 The [Test262 run at `3bdf15a`](https://github.com/tc39/test262/tree/3bdf15a6e251c469fea90cc613486b84272785a7) covers 25,062 files and 46,370 mode variants, including both script modes of a metadata-bearing source without a `.js` suffix. Each row separates the installed grammar from the provider and the independent Babel span comparison on valid inputs. Groups follow this checkout's feature catalogue. Recovery means an error or missing token. It says nothing about which early error the parser recognized.
 
 | Test262 group | Valid raw parses | Valid provider parses | Valid inputs with matching spans | Parse negatives with recovery | Parse negatives accepted |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Language | 35,903 / 36,012 | 36,012 / 36,012 | 36,012 / 36,012 | 1,945 / 8,098 | 6,153 |
-| Legacy script syntax (Annex B) | 1,280 / 1,287 | 1,287 / 1,287 | 1,287 / 1,287 | 6 / 12 | 6 |
+| Legacy script syntax | 1,280 / 1,287 | 1,287 / 1,287 | 1,287 / 1,287 | 6 / 12 | 6 |
 | Proposal flags | 108 / 505 | 108 / 505 | 108 / 505 | 456 / 456 | 0 |
 
 The provider reparsed 116 valid core and legacy script variants with grammar errors. A further 331 had clean trees whose spans differed from Babel at `ea43438b3`. These included 248 asynchronous loop patterns, 77 contextual keyword cases and six resource bindings. The [contextual keyword tests](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/contextual-keywords.test.ts) check when a call to a function named `await` can be distinguished from the operator. [Resource bindings](../../gitnexus/tools/compiler-conformance/javascript/test/resolution/resource-bindings.test.ts) have a separate production check. The runner found no rewrites of parse negatives. Tree-sitter still accepts strict-mode constructs such as `with`. The comparison verifies 668,720 spans against 663,244 on the original commit. The total includes 311,457 call, construction, tag and contextual keyword spans plus 357,263 binding, pattern and module spans. It does not establish declaration ownership across Test262 or test runtime behavior.
