@@ -26,9 +26,11 @@
  * - Skips the `safe-parse.ts` helper itself.
  */
 
+import type { Rule } from 'eslint';
+
 const SKIPPED_RECEIVERS = new Set(['JSON', 'URL', 'marked', 'Number', 'Math', 'path']);
 
-export default {
+const rule: Rule.RuleModule = {
   meta: {
     type: 'problem',
     docs: {
@@ -93,3 +95,5 @@ export default {
     };
   },
 };
+
+export default rule;
