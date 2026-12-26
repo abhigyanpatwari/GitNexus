@@ -177,12 +177,12 @@ struct ReaderPair : Root {
     constexpr int read(int) const;
 };
 constexpr int ReaderPair::read() const { return Origin::id(); }
-constexpr int ReaderPair::read() { return Origin::id(); }
-constexpr int ReaderPair::read(int) { return Origin::id(); }
-constexpr int ReaderPair::read(int) const { return Origin::id(); }
+constexpr int ReaderPair::read() { return Origin::tag(); }
+constexpr int ReaderPair::read(int) { return ViaNamespace::id(); }
+constexpr int ReaderPair::read(int) const { return Forward::id(); }
 constexpr ReaderPair fixedReader{};
-static_assert(fixedReader.read() == 6 && ReaderPair{}.read() == 6);
-static_assert(fixedReader.read(1) == 6 && ReaderPair{}.read(1) == 6);
+static_assert(fixedReader.read() == 6 && ReaderPair{}.read() == 7);
+static_assert(fixedReader.read(1) == 3 && ReaderPair{}.read(1) == 2);
 
 namespace Library {
 struct Auditor;

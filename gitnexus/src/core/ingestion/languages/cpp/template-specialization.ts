@@ -17,7 +17,12 @@
 import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { bindsTypeParameter } from '../../scope-resolution/scope/walkers.js';
-import { canonicalArrayExtent, integerId, splitIntegerArgument } from './integer-literal.js';
+import {
+  canonicalArrayExtent,
+  characterId,
+  integerId,
+  splitIntegerArgument,
+} from './integer-literal.js';
 
 export type CvFlag = 'const' | 'volatile';
 
@@ -52,6 +57,8 @@ export type CppTypeTerm =
       readonly name: string;
       readonly qualifier: string;
       readonly cv: ReadonlySet<CvFlag>;
+      /** An extent constrains the value of N without preserving its literal suffix. */
+      readonly fromArrayBound?: true;
     };
 
 const EMPTY_CV: ReadonlySet<CvFlag> = new Set();
@@ -199,6 +206,10 @@ function parseBaseTerm(text: string, knownParamNames?: ReadonlySet<string>): Cpp
   const literal = qualifier === '' && splitIntegerArgument(tail);
   if (literal) {
     return { kind: 'named', name: integerId(tail, true, literal), qualifier: '', cv };
+  }
+  if (!qualifier && tail.startsWith("'")) {
+    const name = characterId(tail, true);
+    return name ? { kind: 'named', name, qualifier, cv } : null;
   }
 
   const normalizedMultiWord = tail.replace(/\s+/g, ' ').trim();
@@ -598,7 +609,7 @@ function unifyArrayBounds(
   if (pattern === null || arg === null || !paramNames.has(pattern)) return pattern === arg;
   return bindTemplateParam(
     pattern,
-    { kind: 'named', name: arg, qualifier: '', cv: EMPTY_CV },
+    { kind: 'named', name: arg, qualifier: '', cv: EMPTY_CV, fromArrayBound: true },
     bindings,
   );
 }
@@ -665,6 +676,18 @@ function bindTemplateParam(
   bindings: Map<string, CppTypeTerm>,
 ): boolean {
   const existing = bindings.get(name);
+  // In Pair<Tag<N>, int[N]> either occurrence can be seen first.
+  // Keep the typed deduction so a later Tag<N> still checks the type.
+  if (
+    existing?.kind === 'named' &&
+    deduced.kind === 'named' &&
+    (existing.fromArrayBound || deduced.fromArrayBound)
+  ) {
+    if (existing.qualifier || deduced.qualifier) return false;
+    if (canonicalArrayExtent(existing.name) !== canonicalArrayExtent(deduced.name)) return false;
+    if (existing.fromArrayBound) bindings.set(name, deduced);
+    return true;
+  }
   if (existing !== undefined) return termsEqual(existing, deduced);
   bindings.set(name, deduced);
   return true;

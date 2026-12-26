@@ -38,8 +38,18 @@ export function integerLiteralValue(digits: string): bigint | undefined {
   return BigInt(/^0[0-7]+$/.test(digits) ? `0o${digits.slice(1)}` : digits);
 }
 
-// Keep the suffix for a deduced parameter. Larger unsuffixed literals can
-// also deduce different types in different radices, depending on the ABI.
+// Ordinary numeric escapes in the non-negative range of every char.
+// Other characters depend on the execution encoding or signedness.
+export function characterId(text: string, deduced: boolean): string | undefined {
+  const escape = /^'\\(?:x([\da-fA-F]+)|([0-7]{1,3}))'$/.exec(text);
+  if (!escape) return;
+  const value = escape[1] ? Number.parseInt(escape[1], 16) : Number.parseInt(escape[2], 8);
+  if (value > 127) return;
+  return deduced ? "'\\x" + value.toString(16) + "'" : String(value);
+}
+
+// Keep the literal type for a deduced parameter. Large literals without
+// an unsigned suffix can deduce different types in different radices.
 export function integerId(
   text: string,
   deduced: boolean,
@@ -47,13 +57,15 @@ export function integerId(
 ): string {
   if (!deduced && text === 'true') return '1';
   if (!deduced && text === 'false') return '0';
-  if (!literal) return text;
-  const value = integerLiteralValue(literal.digits);
-  if (value === undefined || (deduced && value > 0x7fffffffn)) return text;
-  const negative = value !== 0n && text.startsWith('-');
+  if (!literal) return characterId(text, deduced) ?? text;
   const suffix = literal.suffix.toLowerCase().replace(/^(l{1,2}|z)u$/, 'u$1');
-  if (negative && suffix.includes('u')) return text;
-  return (negative ? '-' : '') + value + (deduced ? suffix : '');
+  const unsigned = suffix.startsWith('u');
+  const value = integerLiteralValue(literal.digits);
+  if (value === undefined || (deduced && !unsigned && value > 0x7fffffffn)) return text;
+  const negative = value !== 0n && text.startsWith('-');
+  // Unary minus wraps at the width of the unsigned operand. Preserve
+  // that width instead of assuming a particular data model.
+  return (negative ? '-' : '') + value + (deduced || (negative && unsigned) ? suffix : '');
 }
 
 /** Equivalent literal extents denote one array type in declarations and calls. */

@@ -247,19 +247,13 @@ export const cppScopeResolver: ScopeResolver = {
     populateCppUserDefinedConversions(parsed);
   },
 
-  // Resolve recorded template-class → dependent-base simple names to
-  // class nodeIds for two-phase template lookup (U3 of plan
-  // 2026-05-13-001). Runs AFTER all files have had `populateOwners`
-  // applied so that cross-file base classes (e.g. Base in base.h,
-  // Derived in derived.h) are reachable in the workspace index.
-  populateWorkspaceOwners: (parsedFiles: readonly ParsedFile[]) => {
-    populateCppDependentBases(parsedFiles);
-  },
-
   refineImportedReferences: refineCppImportedCallbacks,
   resolveDependentReferences: resolveCppAliasReceivers,
 
   populateWorkspaceReferences: (parsedFiles, context) => {
+    // All owners are known. Refine relative base names before the shared
+    // inheritance pass publishes EXTENDS and builds method dispatch.
+    populateCppDependentBases(parsedFiles);
     const allFilePaths = new Set(parsedFiles.map((parsed) => parsed.filePath));
     populateCppIncludedUsingClaims(parsedFiles, (parsed, imported) =>
       cppScopeResolver.resolveImportTarget(

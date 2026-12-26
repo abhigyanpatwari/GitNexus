@@ -16,15 +16,12 @@
  *
  * Cross-file resolution: `Base<T>` may be declared in a different header
  * than `Derived<T>`. `populateCppDependentBases` therefore runs as a
- * workspace-wide pass (`populateWorkspaceOwners` hook) after every file
+ * workspace-wide pass (`populateWorkspaceReferences` hook) after every file
  * has had `populateOwners` applied, so all class defs are reachable.
  *
- * Namespace disambiguation: when multiple classes share a simple name
- * (e.g., `Box` in two namespaces), the resolver prefers the candidate
- * whose qualified-name prefix (namespace path) matches the deriving
- * class's prefix. If no namespace match is found, a unique simple-name
- * match is accepted; ambiguous matches (multiple candidates, no
- * namespace winner) are skipped conservatively.
+ * Search a relative path from the enclosing namespace outwards. A
+ * global qualifier starts at the root. An unqualified base can also
+ * use a unique simple name to accommodate imported declarations.
  *
  * NOTE: module-level state, single-process-single-repo use only.
  * `clearFileLocalNames()` clears this state alongside file-local linkage
@@ -41,7 +38,7 @@ import { findEnclosingClassDef } from '../../scope-resolution/scope/walkers.js';
  * qualifiers (e.g., `detail` for `detail::Inner<T>`).
  *
  * Key: filePath
- * Value: Map<declaration key, Map<baseName, qualifier>>
+ * Value: Map<declaration key, Map<baseName, Set<qualifier>>>
  *   qualifier is '' when the base was unqualified.
  */
 const dependentBasesByFile = new Map<string, Map<string, Map<string, Set<string>>>>();
@@ -173,31 +170,34 @@ interface ClassEntry {
   readonly nsPrefix: string;
 }
 
+// Most names identify only one definition. Build the per-namespace
+// index only on a collision. A null entry records a tie in one scope.
+type ClassGroup = ClassEntry | Map<string, ClassEntry | null>;
+
+function classAtPath(candidates: ClassGroup, path: string) {
+  if (candidates instanceof Map) return candidates.get(path);
+  return candidates.nsPrefix === path ? candidates : undefined;
+}
+
 function dependentBaseMatch(
-  candidates: readonly ClassEntry[],
+  candidates: ClassGroup,
   owner: string,
   qualifier: string,
 ): ClassEntry | undefined {
-  const written = qualifier.replaceAll('::', '.');
-  const expected = owner && written ? owner + '.' + written : written;
-  if (candidates.length === 1) {
-    const [only] = candidates;
-    if (!written || only.nsPrefix === written || only.nsPrefix === expected) return only;
-    return;
+  if (!qualifier && !(candidates instanceof Map)) return candidates;
+  const absolute = qualifier.startsWith('::');
+  const written = (absolute ? qualifier.slice(2) : qualifier).replaceAll('::', '.');
+  // Try the complete path relative to each enclosing namespace. A
+  // leading :: bypasses all of them, including namesakes in the class.
+  let prefix = absolute ? '' : owner;
+  for (;;) {
+    const path = prefix && written ? prefix + '.' + written : prefix || written;
+    const exact = classAtPath(candidates, path);
+    if (exact !== undefined) return exact ?? undefined;
+    if (!prefix) return;
+    const dot = prefix.lastIndexOf('.');
+    prefix = dot < 0 ? '' : prefix.slice(0, dot);
   }
-
-  // A fully spelled namespace distinguishes namesakes. For a relative
-  // qualifier keep the existing one-level limit and suppress sibling ties.
-  if (written) {
-    const exact = candidates.filter((c) => c.nsPrefix === written);
-    if (exact.length) return exact.length === 1 ? exact[0] : undefined;
-  }
-  const prefix = owner ? owner + '.' : '';
-  const near = candidates.filter(
-    ({ nsPrefix }) =>
-      nsPrefix === owner || (nsPrefix.startsWith(prefix) && !nsPrefix.includes('.', prefix.length)),
-  );
-  if (near.length === 1 && (!written || near[0].nsPrefix === expected)) return near[0];
 }
 
 function dependentClassEntry(def: SymbolDefinition) {
@@ -213,7 +213,7 @@ function dependentClassEntry(def: SymbolDefinition) {
 }
 
 function indexDependentClasses(parsedFiles: readonly ParsedFile[]) {
-  const classesBySimpleName = new Map<string, ClassEntry[]>();
+  const classesBySimpleName = new Map<string, ClassGroup>();
   const entryByNodeId = new Map<string, ClassEntry & { simple: string }>();
   for (const parsed of parsedFiles) {
     for (const def of parsed.localDefs) {
@@ -222,60 +222,98 @@ function indexDependentClasses(parsedFiles: readonly ParsedFile[]) {
     }
   }
   for (const entry of entryByNodeId.values()) {
-    let entries = classesBySimpleName.get(entry.simple);
-    if (entries === undefined) {
-      entries = [];
-      classesBySimpleName.set(entry.simple, entries);
+    const other = classesBySimpleName.get(entry.simple);
+    if (!other) {
+      classesBySimpleName.set(entry.simple, entry);
+      continue;
     }
-    entries.push(entry);
+    const group = other instanceof Map ? other : new Map([[other.nsPrefix, other]]);
+    group.set(entry.nsPrefix, group.has(entry.nsPrefix) ? null : entry);
+    classesBySimpleName.set(entry.simple, group);
   }
   return { classesBySimpleName, entryByNodeId };
 }
 
 function resolveDependentBases(
   owner: ClassEntry,
-  recorded: ReadonlyMap<string, Set<string>>,
-  classes: ReadonlyMap<string, ClassEntry[]>,
+  recorded: ReadonlyMap<string, Set<string>> | undefined,
+  classes: ReadonlyMap<string, ClassGroup>,
   bases: Set<string>,
 ) {
+  if (!recorded) return;
+  let qualified: Map<string, string> | undefined;
   for (const [baseName, qualifiers] of recorded) {
     const candidates = classes.get(baseName);
     if (!candidates) continue;
     for (const qualifier of qualifiers) {
       const match = dependentBaseMatch(candidates, owner.nsPrefix, qualifier);
-      if (match) bases.add(match.nodeId);
+      if (!match) continue;
+      bases.add(match.nodeId);
+      if (!qualifier || qualifier.startsWith('::') || !(candidates instanceof Map)) continue;
+      qualified ??= new Map();
+      qualified.set(
+        qualifier + '::' + baseName,
+        '::' + match.nsPrefix.replaceAll('.', '::') + '::' + baseName,
+      );
     }
+  }
+  return qualified;
+}
+
+function dependentOwnerEntry(
+  defs: readonly SymbolDefinition[],
+  entries: ReadonlyMap<string, ClassEntry>,
+) {
+  for (const def of defs) {
+    if (def.ownerId === def.nodeId) continue;
+    const owner = entries.get(def.nodeId);
+    if (owner) return owner;
   }
 }
 
 function bindDependentOwners(
-  { filePath, localDefs }: ParsedFile,
+  { filePath, scopes }: ParsedFile,
   { classesBySimpleName, entryByNodeId }: ReturnType<typeof indexDependentClasses>,
 ) {
   const perFile = dependentBasesByFile.get(filePath);
   const packs = dependentPackBaseClassesByFile.get(filePath);
   if (!perFile && !packs) return;
-  for (const def of localDefs) {
-    if (def.ownerId === def.nodeId) continue;
-    const owner = entryByNodeId.get(def.nodeId);
-    if (!owner) continue;
-    const key = dependentOwner(def, owner.simple);
+  let paths: Map<ScopeId, Map<string, string>> | undefined;
+  for (const scope of scopes) {
+    if (scope.kind !== 'Class') continue;
+    const key = cppDependentClassKey(scope.range.startLine, scope.range.startCol);
     const recorded = perFile?.get(key);
     const pack = packs?.has(key);
     if (!recorded && !pack) continue;
-    const bases = new Set<string>();
-    if (pack) bases.add('*pack-expansion*');
-    if (recorded) resolveDependentBases(owner, recorded, classesBySimpleName, bases);
+    const owner = dependentOwnerEntry(scope.ownedDefs, entryByNodeId);
+    if (!owner) continue;
+    const bases = new Set<string>(pack ? ['*pack-expansion*'] : undefined);
     dependentBaseNodeIds.set(owner.nodeId, bases);
+    const replacements = resolveDependentBases(owner, recorded, classesBySimpleName, bases);
+    if (replacements) {
+      paths ??= new Map();
+      paths.set(scope.id, replacements);
+    }
   }
+  return paths;
 }
 
-/** Resolve dependent bases once all files have contributed their classes. */
-export function populateCppDependentBases(parsedFiles: readonly ParsedFile[]): void {
+/** Keep inheritance and two-phase lookup on the same declaration.
+ * Replace only affected sites so cached extraction results stay reusable. */
+export function populateCppDependentBases(parsedFiles: ParsedFile[]): void {
   if (dependentBasesByFile.size === 0 && dependentPackBaseClassesByFile.size === 0) return;
 
   const index = indexDependentClasses(parsedFiles);
-  for (const file of parsedFiles) bindDependentOwners(file, index);
+  for (const [i, file] of parsedFiles.entries()) {
+    const paths = bindDependentOwners(file, index);
+    if (!paths) continue;
+    const referenceSites = file.referenceSites.map((site) => {
+      if (site.kind !== 'inherits' || !site.rawQualifiedName) return site;
+      const rawQualifiedName = paths.get(site.inScope)?.get(site.rawQualifiedName);
+      return rawQualifiedName ? { ...site, rawQualifiedName } : site;
+    });
+    parsedFiles[i] = { ...file, referenceSites };
+  }
 }
 
 /** A qualified dependent base can have a structural EXTENDS edge even

@@ -642,7 +642,9 @@ function classFriendTarget(
       return { target: spelling, relative: true };
     if (parent.type !== 'namespace_definition') continue;
     const name = parent.childForFieldName('name');
-    if (!name) return;
+    // The owning namespace has an identity but no writable name.
+    // Resolve it from the host after we have indexed its declarations.
+    if (!name) return { target: spelling, relative: true };
     parts.unshift(name.text.replaceAll(/\s/g, ''));
   }
   return { target: parts.join('::') };

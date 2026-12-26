@@ -955,6 +955,57 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const selectionErrors = useFixture('cpp-template-selection-errors', {
+    'main.cpp': `
+      // [class.friend] Unqualified elaborated friends stop at the nearest namespace.
+      struct Client;
+      namespace N {
+        class Safe { friend class Client; void run(); };
+        namespace {
+          class Hidden { friend class Client; void run(); };
+        }
+      }
+      struct Client {
+        void outerFriend(N::Safe& v) { v.run(); }
+        void anonymousFriend(N::Hidden& v) { v.run(); }
+      };
+
+      template<auto> struct Number { void run(); };
+      struct Unsigned : Number<-1u> {};
+      void signedInstead(Unsigned& d) { d.Number<-1>::run(); }
+      void wrongSuffix(Unsigned& d) { d.Number<-1ull>::run(); }
+      struct Letter : Number<'\\x41'> {};
+      void notAChar(Letter& d) { d.Number<65>::run(); }
+      template<int> struct Code { void run(); };
+      struct Numeric : Code<'\\101'> {};
+      void otherEscape(Numeric& d) { d.Code<'\\x42'>::run(); }
+
+      template<class> struct Box { static void run(); };
+      template<> struct Box<float> {};
+      using Replaced = Box<float>;
+      using Indirect = Replaced;
+      void selectedSpecialization() { Replaced::run(); }
+      void indirectSpecialization() { Indirect::run(); }
+      template<> struct Box<int> {};
+      using AlsoReplaced = Box<signed int>;
+      void equivalentType() { AlsoReplaced::run(); }
+
+      struct Target { static void run(); };
+      template<class> using Typed = Target;
+      template<bool> using Flag = Target;
+      constexpr int count = 1, bound = 3;
+      void valueInTypeSlot() { Typed<count < bound>::run(); }
+      void extraOperand() { Flag<count < 3, false>::run(); }
+
+      namespace east { template<class T> struct Base { void run(); }; }
+      namespace west { template<class T> struct Base { void run(); }; }
+      template<class T> struct Both : east::Base<T>, west::Base<T> {
+        void ambiguousBases() { this->run(); }
+      };
+      template struct Both<int>;
+    `,
+  });
+
   const lookupErrors = useFixture('cpp-template-lookup-errors', {
     'main.cpp': `
       struct F;
@@ -1206,6 +1257,18 @@ describe('C++ type-alias qualified calls', () => {
     ['partial', specializationErrors, []],
     ['external', specializationErrors, []],
     ['incompleteSpecialization', specializationErrors, []],
+    ['outerFriend', selectionErrors, []],
+    ['anonymousFriend', selectionErrors, []],
+    ['signedInstead', selectionErrors, []],
+    ['wrongSuffix', selectionErrors, []],
+    ['notAChar', selectionErrors, []],
+    ['otherEscape', selectionErrors, []],
+    ['selectedSpecialization', selectionErrors, []],
+    ['indirectSpecialization', selectionErrors, []],
+    ['equivalentType', selectionErrors, []],
+    ['valueInTypeSlot', selectionErrors, []],
+    ['extraOperand', selectionErrors, []],
+    ['ambiguousBases', selectionErrors, []],
     ['unrelated', lookupErrors, []],
     ['outsider', lookupErrors, []],
     ['dropConst', lookupErrors, []],

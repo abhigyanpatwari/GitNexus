@@ -21,6 +21,7 @@ import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import {
   parameterDelimiters,
   syntaxOffsets,
+  ungroupedOffsets,
   withoutTypeComments,
 } from '../../utils/type-parameters.js';
 import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
@@ -109,7 +110,14 @@ interface AliasIndex {
   readonly qualifiers: Map<DefId, CppImplicitObject['cv']>;
   readonly indirections: Map<DefId, Indirection>;
   readonly templateArities: Map<DefId, AliasArity>;
-  readonly specializations: Map<string, Candidates<DeclarationPoint>>;
+  readonly specializations: Map<
+    string,
+    Candidates<
+      DeclarationPoint & {
+        readonly args?: readonly string[];
+      }
+    >
+  >;
   /** Keep the declaration that supplied the arguments through alias chains. */
   readonly templateAliases: Map<DefId, SymbolDefinition>;
   readonly namespaces: Map<string, Candidates<NamespaceOpening>>;
@@ -403,7 +411,8 @@ function indexClassAliases(scope: Scope, index: AliasIndex): void {
   const fact = cppTypeNameAt(scope.filePath, scope.range);
   if (fact?.specialization) {
     const name = classSpecializationKey(scope, fact.name, index);
-    addScope(index.specializations, name, { file: scope.filePath, at: fact });
+    const args = scope.ownedDefs.find((def) => def.ownerId === def.nodeId)?.templateArguments;
+    addScope(index.specializations, name, { file: scope.filePath, at: fact, args });
   }
   if (scope.parent !== null && !scope.ownedDefs.length) {
     if (!fact || fact.specialization) return;
@@ -618,6 +627,10 @@ function deferDirective(ref: BindingRef, use: Use, search?: NamespaceSearch): bo
 function visibleTypeBinding(ref: BindingRef, file: string, use: Use, complete: boolean): boolean {
   const { def, availableFrom } = ref;
   if (def.nodeId === use.declaring) return false;
+  // Lookup of a template name in an alias finds its primary. Check
+  // visible specializations against the arguments at the point of use.
+  if (def.templateArguments && use.declaring && use.index.declaredIn.has(use.declaring))
+    return false;
   if (!isAlias(def) && !isClassLike(def.type)) return false;
   if (availableFrom && !visible(file, availableFrom, use)) return false;
   return complete || visible(def.filePath, def.declarationRange ?? def.nameRange, use);
@@ -1149,15 +1162,25 @@ function aliasLeafName(spelling: string, angle = spelling.indexOf('<')): string 
 
 function aliasArgumentTokens(spelling: string, start: number): string {
   if (!spelling.includes('<', start)) return spelling;
-  // A shift is a single token. A less-than sign after a numeric literal
-  // cannot start a template-id either. Preserve the original offsets.
-  return spelling.replaceAll('<<', '  ').replaceAll(/(\b\d[\w']*\s*)<(?!=)/g, '$1 ');
+  // Reserve the last '>' for the alias. Nested template-ids have
+  // matching closers. Unpaired '<' tokens (including a shift) belong
+  // to a value expression such as count < Limit<T>::value.
+  const opens: number[] = [];
+  for (const i of ungroupedOffsets(spelling, start)) {
+    if (i === spelling.length - 1) break;
+    if (spelling[i] === '<') opens.push(i);
+    else if (spelling[i] === '>') opens.pop();
+  }
+  if (!opens.length) return spelling;
+  const tokens = spelling.split('');
+  for (const i of opens) tokens[i] = ' ';
+  return tokens.join('');
 }
 
 function aliasArgumentCount(
   spelling: string,
   angle: number,
-  accepts: (argument: string, position: number) => boolean,
+  accepts: (argument: string, position: number, comparison: boolean) => boolean,
 ): number | undefined {
   // Only count top-level arguments. A comparison inside parentheses
   // cannot open or close a template argument list.
@@ -1168,7 +1191,9 @@ function aliasArgumentCount(
     const last = spelling[end] === '>';
     const argument = withoutTypeComments(spelling.slice(start, end)).trim();
     if (argument) {
-      if (!accepts(argument, count)) return;
+      const comparison =
+        tokens !== spelling && tokens.slice(start, end) !== spelling.slice(start, end);
+      if (!accepts(argument, count, comparison)) return;
       count++;
     } else if (count || !last) return;
     if (last) return end === spelling.length - 1 ? count : undefined;
@@ -1234,8 +1259,9 @@ function matchesAliasArguments(
   if (!arity) return false;
   if (arity.lastValid === spelling) return true;
   let independent = true;
-  const count = aliasArgumentCount(spelling, angle, (argument, i) => {
+  const count = aliasArgumentCount(spelling, angle, (argument, i, comparison) => {
     const needsType = arity.kinds[i] === 'type';
+    if (comparison) return !needsType;
     const written = writtenTypeArgument(argument);
     if (written !== undefined) return written === needsType;
     independent = false;
@@ -1256,17 +1282,36 @@ function matchesAliasArguments(
   return true;
 }
 
+// Only exclude a visible specialization when a concrete argument
+// proves it cannot match. A forward declaration may have no arguments
+// in the index, and a dependent pattern may still match the alias.
+function disjointSpecialization(alias: SymbolDefinition, args?: readonly string[]): boolean {
+  if (!args || !alias.declaredType) return false;
+  const term = parseCppTypeTerm(alias.declaredType);
+  if (term?.kind !== 'app') return false;
+  return args.some((raw, i) => {
+    const actual = term.args[i];
+    if (actual?.kind !== 'named' || actual.qualifier || !CPP_FUNDAMENTAL_POINTEE.test(raw))
+      return false;
+    const pattern = parseCppTypeTerm(raw);
+    if (pattern?.kind !== 'named') return false;
+    const simple = (name: string) => !name.includes(' ') && CPP_FUNDAMENTAL_POINTEE.test(name);
+    return simple(actual.name) && simple(pattern.name) && actual.name !== pattern.name;
+  });
+}
+
 function isAliasVisible(def: SymbolDefinition, target: SymbolDefinition, call: Use): boolean {
   // A specialization can be declared after the alias but before its first use.
   // Its members need not match the primary template's members.
   const { index } = call;
-  if (index.specializations.size && index.templateAliases.has(def.nodeId)) {
+  const template = index.specializations.size && index.templateAliases.get(def.nodeId);
+  if (template) {
     const scope = classScope(target.nodeId, index.scopes);
     if (!scope || !target.qualifiedName) return false;
     const name = classSpecializationKey(scope, aliasLeafName(target.qualifiedName), index);
     if (
-      candidates(index.specializations.get(name), call).some(({ file, at }) =>
-        visible(file, at, call),
+      candidates(index.specializations.get(name), call).some(
+        ({ file, at, args }) => visible(file, at, call) && !disjointSpecialization(template, args),
       )
     )
       return false;

@@ -341,6 +341,41 @@ function bindCppPointerChain(
   return true;
 }
 
+// Tree-sitter can parse Flag<n < limit>::run() as a comparison
+// against n<limit>::run(). A visible variable n cannot be a template.
+// Respect a genuine comparison when the left operand is itself a value.
+function recoverAliasComparison(
+  nodes: Record<string, SyntaxNode>,
+  grouped: Record<string, Capture>,
+): void {
+  const call = nodes['@reference.call.qualified'];
+  const receiver = nodes['@reference.receiver'];
+  if (!call || receiver?.type !== 'template_type') return;
+  const expression = call.parent;
+  if (
+    expression?.type !== 'binary_expression' ||
+    expression.childForFieldName('operator')?.type !== '<'
+  )
+    return;
+  if (expression.childForFieldName('right')?.id !== call.id) return;
+  const left = expression.childForFieldName('left');
+  const operand = receiver.childForFieldName('name');
+  if (left?.type !== 'identifier' || !operand) return;
+  if (!lookupCppVariableDeclarator(operand) || lookupCppVariableDeclarator(left)) return;
+  const anchor = nodeToCapture('@reference.call.qualified', expression);
+  const original = grouped['@reference.receiver'];
+  grouped[anchor.name] = anchor;
+  grouped['@reference.receiver'] = {
+    ...original,
+    text: anchor.text.slice(0, receiver.endIndex - expression.startIndex),
+    range: {
+      ...original.range,
+      startLine: anchor.range.startLine,
+      startCol: anchor.range.startCol,
+    },
+  };
+}
+
 /** Keep the written path for namespace lookup and the terminal receiver
  * for class and base lookup. Definitions keep their whole owning scope. */
 function captureCppQualifiedName(
@@ -450,6 +485,7 @@ export function emitCppScopeCaptures(
     recordCppIndexDeclaration(nodeMap, filePath);
     recordCppIndexSpecialization(nodeMap['@scope.class'], filePath);
     if (!captureCppQualifiedName(nodeMap, grouped)) continue;
+    recoverAliasComparison(nodeMap, grouped);
 
     if (Object.keys(grouped).length === 0) continue;
 
@@ -1712,17 +1748,7 @@ function extractQualifiedBaseName(baseNode: SyntaxNode): string {
     const nameNode = baseNode.childForFieldName('name');
     return nameNode !== null ? extractQualifiedBaseName(nameNode) : '';
   }
-  if (baseNode.type === 'qualified_identifier') {
-    // No template args anywhere → the raw text already IS the qualified name.
-    if (!baseNode.text.includes('<')) return baseNode.text;
-    // Template args present: reconstruct scope::name, recursing to strip them.
-    const scopeNode = baseNode.childForFieldName('scope');
-    const nameNode = baseNode.childForFieldName('name');
-    const left = scopeNode !== null ? extractQualifiedBaseName(scopeNode) : '';
-    const right = nameNode !== null ? extractQualifiedBaseName(nameNode) : '';
-    if (left.length > 0 && right.length > 0) return `${left}::${right}`;
-    return right.length > 0 ? right : left;
-  }
+  if (baseNode.type === 'qualified_identifier') return qualifiedBasePath(baseNode);
   if (
     baseNode.type === 'namespace_identifier' ||
     baseNode.type === 'type_identifier' ||
@@ -1733,25 +1759,25 @@ function extractQualifiedBaseName(baseNode: SyntaxNode): string {
   return '';
 }
 
-/** Extract the syntactic namespace qualifier from a base class node.
- *  For `detail::Inner<T>`, returns `'detail'`.
- *  For unqualified bases (`Inner<T>`, `Base<int>`), returns `''`.
- *  Nested qualifiers (`a::b::Inner<T>`) return the full scope text.
- */
+function qualifiedBasePath(baseNode: SyntaxNode): string {
+  if (!baseNode.text.includes('<')) return baseNode.text;
+  const scope = baseNode.childForFieldName('scope');
+  const name = baseNode.childForFieldName('name');
+  const left = scope && extractQualifiedBaseName(scope);
+  const right = name && extractQualifiedBaseName(name);
+  if (!right) return left ?? '';
+  if (left) return left + '::' + right;
+  return !scope && baseNode.firstChild?.type === '::' ? '::' + right : right;
+}
+
+/** Use the same template-stripped spelling as the inheritance site.
+ * Keep all qualifier components and distinguish a leading global ::. */
 function extractBaseLookupQualifier(baseNode: SyntaxNode): string {
-  if (baseNode.type === 'qualified_identifier') {
-    const scopeNode = baseNode.childForFieldName('scope');
-    if (scopeNode !== null) return scopeNode.text;
-  }
-  // template_type nodes may have a qualified_identifier as their name child
-  if (baseNode.type === 'template_type') {
-    const nameNode = baseNode.childForFieldName('name');
-    if (nameNode !== null && nameNode.type === 'qualified_identifier') {
-      const scopeNode = nameNode.childForFieldName('scope');
-      if (scopeNode !== null) return scopeNode.text;
-    }
-  }
-  return '';
+  if (baseNode.type !== 'qualified_identifier' && baseNode.type !== 'template_type') return '';
+  const name = extractQualifiedBaseName(baseNode);
+  const separator = name.lastIndexOf('::');
+  if (separator < 0) return '';
+  return separator === 0 ? '::' : name.slice(0, separator);
 }
 
 /**

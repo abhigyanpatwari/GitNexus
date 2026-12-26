@@ -148,7 +148,7 @@ export function templateArgumentKeys(
         CPP_FUNDAMENTAL_POINTEE.test(name) ||
         name === 'true' ||
         name === 'false' ||
-        /^[+-]?\d/.test(name)
+        /^(?:[+-]?\d|')/.test(name)
       )
         return { id: name, cv: 'none' };
       const resolved = resolve(name, origin);
@@ -211,7 +211,7 @@ export function templateArgumentKeys(
     if (!fillDefaults(owner, args)) return;
     for (let i = 0; i < args.length; i++) {
       const arg = args[i];
-      if (!arg || !/^(?:[+-]?\d|true$|false$)/.test(arg.id)) continue;
+      if (!arg || !/^(?:[+-]?\d|'|true$|false$)/.test(arg.id)) continue;
       const id = integerId(arg.id, deduced(owner, i));
       if (id !== arg.id) args[i] = { ...arg, id };
     }
