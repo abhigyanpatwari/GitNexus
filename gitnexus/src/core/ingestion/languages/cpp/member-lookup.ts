@@ -635,7 +635,12 @@ export function cppCanAccessQualifiedMember(
   const restricted = method?.isProtected ? 'protected' : 'private';
   const visibility = member.usingAccess ?? (method?.restrictedAccess ? restricted : 'public');
   if (visibility === 'public' || context.canAccessPrivate(declaring)) return true;
-  return visibility === 'protected' && hasProtectedAccess(declaring, receiver, context, instance);
+  // [class.access.base] A static member is designated by the qualifier.
+  // A friend of D may name D::f, but d.B::f still designates B.
+  return (
+    visibility === 'protected' &&
+    hasProtectedAccess(declaring, instance ? receiver : qualifier, context, instance)
+  );
 }
 
 /** A nested type has no object conversion. Its declaration can be

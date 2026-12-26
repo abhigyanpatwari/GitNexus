@@ -124,6 +124,24 @@
     "edges": 19
   },
   {
+    "project": "cpp-protected-static",
+    "families": ["read"],
+    "sites": 7,
+    "edges": 7
+  },
+  {
+    "project": "cpp-reopened-aliases",
+    "families": ["read"],
+    "sites": 11,
+    "edges": 11
+  },
+  {
+    "project": "cpp-symbolic-arguments",
+    "families": ["read"],
+    "sites": 14,
+    "edges": 14
+  },
+  {
     "project": "cpp-default-specialization",
     "families": ["read"],
     "sites": 4,

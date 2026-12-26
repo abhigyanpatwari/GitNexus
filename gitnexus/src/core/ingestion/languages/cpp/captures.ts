@@ -1301,7 +1301,7 @@ function isCppQualifiedCallee(node: SyntaxNode): boolean {
  *  scope: preprocessor conditionals (include guards nest every declaration of a
  *  guarded header in one), single-declaration `extern "C"`, and a `template`
  *  prefix. */
-const CPP_NAMESPACE_SCOPE_WRAPPERS: ReadonlySet<string> = new Set([
+export const CPP_NAMESPACE_SCOPE_WRAPPERS: ReadonlySet<string> = new Set([
   'preproc_if',
   'preproc_ifdef',
   'preproc_else',

@@ -482,6 +482,19 @@ describe('B1 — one-level template argument deduction (#1896)', () => {
 });
 
 describe('B2 — template type unifier & partial specialization ordering (#1896)', () => {
+  it.each([
+    ['0x100000000U', '4294967296u'],
+    ['0xffffffffffffffff', '18446744073709551615u'],
+    ['-4294967296ul', '18446744069414584320u'],
+    ['-0xffffffffffffffffu', '-18446744073709551615u'],
+  ])('round trips a deduced wide argument %s through a type spelling', (source, expected) => {
+    const term = parseCppTypeTerm('Box<' + source + '>');
+    if (!term) throw new Error('Expected a template-id');
+    const spelling = canonicalCppTypeTerm(term);
+    expect(spelling).toBe('Box<' + expected + '>');
+    expect(parseCppTypeTerm(spelling)).toEqual(term);
+  });
+
   it('canonicalizes east-const and west-const pointees identically while keeping top-level pointer const distinct', () => {
     const west = parseCppTypeTerm('const int*');
     const east = parseCppTypeTerm('int const*');

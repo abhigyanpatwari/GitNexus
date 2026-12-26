@@ -1546,11 +1546,36 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const distinctBases = useFixture('cpp-distinct-base-arguments', {
+    'main.cpp': `
+      template<auto N> struct Tag {};
+      template<int N> using Fixed = Tag<N>;
+      template<class T> struct Base { void run() {} };
+      struct Converted : Base<Fixed<sizeof(int)>> {};
+      struct Deduced : Base<Tag<sizeof(int)>> {};
+      void wrongSizeType(Converted& d) { d.Base<Tag<sizeof(int)>>::run(); }
+      void wrongFixedType(Deduced& d) { d.Base<Fixed<sizeof(int)>>::run(); }
+
+      struct B { protected: static void run() {} };
+      struct D : B { friend struct F; };
+      struct F {
+        void viaGrant(D& d) { d.D::run(); }
+        void viaBase(B& b) { b.B::run(); }
+        void viaBaseOnD(D& d) { d.B::run(); }
+      };
+    `,
+  });
+
   const impl = 'Method:main.cpp:Impl.run#0';
   const api = 'Method:main.cpp:api.Impl.run#0';
   const header = 'Method:api.h:api.Impl.run#0';
   it.each([
     ['direct', simple, [impl]],
+    ['wrongSizeType', distinctBases, []],
+    ['wrongFixedType', distinctBases, []],
+    ['viaGrant', distinctBases, ['Method:main.cpp:B.run#0']],
+    ['viaBase', distinctBases, []],
+    ['viaBaseOnD', distinctBases, []],
     ['viaUsing', simple, [impl]],
     ['viaTypedef', simple, [impl]],
     ['chain', simple, [impl]],

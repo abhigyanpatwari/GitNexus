@@ -1,5 +1,6 @@
 import { cppTypedefName, declaredCppMethodObject } from './cpp/captures.js';
 import { cppReceiverQualifier } from './cpp/implicit-object.js';
+import { cppNamespaceFunctionSuffix } from './cpp/namespace-function.js';
 import {
   findCppFunctionDeclarator,
   resolveCppDetachedOwnerName,
@@ -494,6 +495,8 @@ export const cppProvider = defineLanguage({
   fieldExtractor: createFieldExtractor(cppFieldConfig),
   methodExtractor: createMethodExtractor({
     ...cppMethodConfig,
+    extractGraphIdSuffix: (node) =>
+      cppNamespaceFunctionSuffix(node, cppClassExtractor.qualifyScopeName),
     // Use the class extractor's owner for the overload group too.
     extractOwnerName: (node) => cppTypedefOwner(node)?.text,
     extractFunctionName: cCppExtractFunctionName,

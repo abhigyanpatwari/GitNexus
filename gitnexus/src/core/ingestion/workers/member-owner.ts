@@ -10,6 +10,7 @@
 import type { LanguageProvider } from '../language-provider.js';
 import { singleLineName, type EnclosingClassInfo, type SyntaxNode } from '../utils/ast-helpers.js';
 import { stripTemplateArguments } from '../utils/template-arguments.js';
+import { normalizeQualifiedName } from '../utils/qualified-name.js';
 import { classNodeIndex } from './class-node-index.js';
 
 const POINTER_OR_REFERENCE_DECLARATORS = new Set(['pointer_declarator', 'reference_declarator']);
@@ -56,10 +57,7 @@ export const detachedMemberOwner = (
 export const memberOwnerName = (info: EnclosingClassInfo | null | undefined): string | undefined =>
   info?.qualifiedClassName ?? info?.className;
 
-/**
- * The first class in DFS order whose qualified name is `owner`, with or
- * without its template arguments.
- */
+/** Prefer the exact owner. Fall back to the primary for a dependent name. */
 function findClassNodeByOwnerName(
   root: SyntaxNode,
   owner: string,
@@ -67,9 +65,9 @@ function findClassNodeByOwnerName(
 ): SyntaxNode | null {
   const { byQualified } = classNodeIndex(root, provider);
   const exact = byQualified.get(owner);
-  const stripped = byQualified.get(stripTemplateArguments(owner));
-  if (exact && stripped) return exact.order <= stripped.order ? exact.node : stripped.node;
-  return (exact ?? stripped)?.node ?? null;
+  if (exact) return exact;
+  const normalized = normalizeQualifiedName(owner);
+  return byQualified.get(normalized) ?? byQualified.get(stripTemplateArguments(normalized)) ?? null;
 }
 
 /**

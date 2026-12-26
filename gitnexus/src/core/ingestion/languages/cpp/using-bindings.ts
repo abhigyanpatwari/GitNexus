@@ -658,11 +658,15 @@ function visibleNamespaceAlias(
   inScope: ScopeId,
   indexes: ScopeResolutionIndexes,
   position?: Pick<Range, 'startLine' | 'startCol'>,
+  blocksOnly = false,
 ): string | undefined {
+  if (!namespaceAliases.has(indexes)) return;
   let id: ScopeId | null = inScope;
   const seen = new Set<ScopeId>();
   while (id !== null && !seen.has(id)) {
     seen.add(id);
+    const scope = indexes.scopeTree.getScope(id);
+    if (blocksOnly && (scope?.kind === 'Namespace' || scope?.kind === 'Module')) break;
     const alias = cppNamespaceAliasesAt(indexes, id)?.get(name);
     if (
       alias !== undefined &&
@@ -671,7 +675,6 @@ function visibleNamespaceAlias(
         compare(alias.availableFrom, position) <= 0)
     )
       return alias.target;
-    const scope = indexes.scopeTree.getScope(id);
     if (
       scope?.bindings
         .get(name)
@@ -696,7 +699,9 @@ function aliasContext(
 ) {
   const [head, ...rest] = declaration.namespace.split('::').map((part) => part.trim());
   if (!head) return declaration;
-  const alias = visibleNamespaceAlias(head, owner, indexes, declaration.range);
+  // Only block aliases need lexical expansion. Let usingTarget search
+  // namespace paths from inside out, including previous openings.
+  const alias = visibleNamespaceAlias(head, owner, indexes, declaration.range, true);
   return !alias ? declaration : { ...declaration, namespace: `::${[alias, ...rest].join('::')}` };
 }
 
@@ -985,12 +990,15 @@ function indexNamespaceAliases(
     if (!bucket.has(name)) bucket.set(name, value);
     aliases.set(scope, bucket);
   };
-  const includeAlias = (site: AliasSite, module: Scope, at: Range, target?: string) => {
-    // The include changes the visibility point, not the namespace owning the alias.
-    if (target && site.qualifiedName) {
-      installAlias(module.id, site.qualifiedName, { target, availableFrom: end(at) });
+  const includeAlias = (site: AliasSite, module: Scope, at: Range | undefined, target?: string) => {
+    if (target) {
+      const binding = { target, availableFrom: at ? end(at) : site.range };
+      // A block alias belongs only to its lexical scope. Reopenings of a
+      // namespace have distinct scope IDs but share its qualified name.
+      if (!at && site.owner.id !== module.id) installAlias(site.owner.id, site.name, binding);
+      if (site.qualifiedName) installAlias(module.id, site.qualifiedName, binding);
     }
-    if (!parents.has(module.filePath)) {
+    if (at && !parents.has(module.filePath)) {
       shared.set(site, !shared.has(site) || shared.get(site) === target ? target : undefined);
     }
   };
@@ -1007,9 +1015,7 @@ function indexNamespaceAliases(
           ? shared.get(site)
           : usingTarget(declaration, site.owner, namespaceLookup, visible, lookup);
       if (target && site.qualifiedName) prior.set(site.qualifiedName, target);
-      if (at) includeAlias(site, module, at, target);
-      else if (target)
-        installAlias(site.owner.id, site.name, { target, availableFrom: site.range });
+      includeAlias(site, module, at, target);
     }
   };
   // A header's standalone lookup can disagree with every translation unit.

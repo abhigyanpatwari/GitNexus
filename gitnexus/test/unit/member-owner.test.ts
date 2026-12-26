@@ -217,13 +217,13 @@ describe('findClassNodeByQualifiedName', () => {
     );
   });
 
-  it('takes the first of the exact and template-stripped matches', () => {
-    const primaryFirst =
-      'template <class T> struct Box {};\ntemplate <> struct Box<bool> {};\nvoid Box<bool>::f() {}';
-    const specializationFirst =
-      'template <> struct Box<bool> {};\ntemplate <class T> struct Box {};\nvoid Box<bool>::f() {}';
-    expect(ownerRow(primaryFirst, cpp)).toBe(0);
-    expect(ownerRow(specializationFirst, cpp)).toBe(0);
+  it('prefers the written specialization even when the primary comes first', () => {
+    const source = [
+      'template <class T, class U> struct Box {};',
+      'template <> struct Box<int, bool> { void f(); };',
+      'void Box<int,bool>::f() {}',
+    ].join('\n');
+    expect(ownerRow(source, cpp)).toBe(1);
   });
 
   it('otherwise follows the declarator scope', () => {

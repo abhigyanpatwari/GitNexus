@@ -8,8 +8,8 @@ import type { LanguageProvider } from '../language-provider.js';
 export interface ClassNodeIndex {
   /** First definition per bare name, falling back to the first declaration. */
   readonly byName: Map<string, SyntaxNode>;
-  /** Same preference per provider-qualified name, with the selected node's DFS order. */
-  readonly byQualified: Map<string, { readonly node: SyntaxNode; readonly order: number }>;
+  /** Same preference per qualified owner, preserving the written name. */
+  readonly byQualified: Map<string, SyntaxNode>;
 }
 
 const CLASS_SPECIFIER_TYPES = new Set(['class_specifier', 'struct_specifier']);
@@ -32,7 +32,6 @@ export function classNodeIndex(root: SyntaxNode, provider?: LanguageProvider): C
   if (cached) return cached;
   const index: ClassNodeIndex = { byName: new Map(), byQualified: new Map() };
   const extractor = provider?.classExtractor;
-  let order = 0;
   const visit = (parent: SyntaxNode): void => {
     for (const child of parent.namedChildren) {
       const name =
@@ -41,11 +40,15 @@ export function classNodeIndex(root: SyntaxNode, provider?: LanguageProvider): C
           : undefined;
       if (name) {
         if (preferOwner(index.byName.get(name), child)) index.byName.set(name, child);
-        const qualified = extractor?.extractQualifiedName(child, name) ?? name;
-        if (preferOwner(index.byQualified.get(qualified)?.node, child)) {
-          index.byQualified.set(qualified, { node: child, order });
+        // The provider can group declarations under one symbol name.
+        // Detached definitions need the exact owner within that group.
+        const qualified =
+          extractor?.qualifyScopeName?.(child, name) ??
+          extractor?.extractQualifiedName(child, name) ??
+          name;
+        if (preferOwner(index.byQualified.get(qualified), child)) {
+          index.byQualified.set(qualified, child);
         }
-        order++;
       }
       if (
         !FUNCTION_NODE_TYPES.has(child.type) &&
