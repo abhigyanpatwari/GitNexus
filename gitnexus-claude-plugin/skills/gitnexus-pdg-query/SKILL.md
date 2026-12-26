@@ -56,6 +56,19 @@ pdg_query({ mode: 'controls', target: 'src/auth/login.ts' })
 Filter the results for `guard: true`. For function exits only, also check that
 `dependent.text` starts with `return` or `throw`.
 
+The page is bounded (`limit` defaults to 50 and caps at 200), so an empty filter
+means no guard in this page, not no guard in the file. Check `truncated` and
+`total` in the response before concluding anything: with `truncated: true` the
+guards you never received look exactly like guards that do not exist. Narrow the
+anchor from the file to the function and query again:
+
+```
+pdg_query({ mode: 'controls', target: 'login' })
+```
+
+Only report that a file has no guard clauses when the response is not truncated
+and the filtered page is empty.
+
 If you must use raw Cypher, anchor it on one file's BasicBlock id-prefix and
 add a `LIMIT`. The RFC #567 §2 form (`[:CDG {label:'F'}]`) does **not** run as
 written. Edges are values of the single `CodeRelation` table's `type` property,
@@ -72,6 +85,11 @@ LIMIT 50
 
 Replace `src/auth/login.ts` with your file path. Without the id-prefix anchor and
 `LIMIT`, this scans every CDG edge in the repository.
+
+A `LIMIT` page has the same blind spot. When a full page comes back with no
+guards, either count the matching rows first (`RETURN COUNT(*)` with the same
+`WHERE` clause) or narrow the id-prefix to one function's span
+(`BasicBlock:<file>:<fnLine>:`) before concluding the guard is absent.
 
 `r.reason` is the sense the predicate took to reach the early exit. For
 `if (!ok) return;` the return rides the predicate's **true** arm (`'T'`) and the
