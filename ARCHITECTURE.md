@@ -13,6 +13,15 @@ Monorepo: **CLI/MCP** (`gitnexus/`) + **browser UI** (`gitnexus-web/`).
 | `eval/`                                                               | Evaluation harnesses for benchmarking tool usage.                                                           |
 | `.github/`                                                            | CI workflows + composite actions (`setup-gitnexus/`, `setup-gitnexus-web/`).                                |
 
+### Import layers
+
+Inside `gitnexus/src`, the CLI, MCP server and HTTP server depend on the core engine. The [import boundary tests](gitnexus/test/unit/import-layer-boundaries.test.ts) enforce two rules.
+
+- **Layer dependencies.** No path from `core/` may enter `cli/`, `mcp/` or `server/`, even through another directory or a type-only or deferred import. Paths that share the same edge into an interface count as one violation.
+- **Initialization cycles.** Only static loads count. A deferred load or an import erased by TypeScript cannot close a cycle.
+
+The [baseline](gitnexus/tools/import-graph/import-boundary-baseline.ts) records each existing violation and each load the scanner cannot resolve. It identifies computed loads by their call expression and, for table entries, their computed key. When you fix a violation or remove a load, delete its entry. The test reports both additions and stale entries.
+
 ## End-to-end flow: index → graph → tools
 
 1. **Ingestion** — `analyze.ts` → `runFullAnalysis` (`run-analyze.ts`) → `runPipelineFromRepo` (`pipeline.ts`). The default DAG of 19 phases builds a `KnowledgeGraph` in memory, then loads into LadybugDB under `.gitnexus/`. Repo registered in `~/.gitnexus/registry.json` for MCP discovery.
