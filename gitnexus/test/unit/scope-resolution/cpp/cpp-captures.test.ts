@@ -264,6 +264,21 @@ describe('emitCppScopeCaptures — function declarations', () => {
     expect(m!['@type-binding.name'].text).toBe(name);
     expect(m!['@type-binding.type'].text).toBe('User');
   });
+
+  it.each([
+    'const Alias *pointer(), value(), &reference();',
+    'struct Factory { const Alias value(), &reference(), *pointer(); };',
+  ])('uses the matching return declarator in %s', (src) => {
+    const returns = allMatches(src, (tags) => tags.includes('@type-binding.return'));
+    expect(
+      Object.fromEntries(
+        returns.map((m) => [
+          m['@type-binding.name'].text,
+          m['@type-binding.declared-spelling']?.text,
+        ]),
+      ),
+    ).toEqual({ pointer: 'const Alias*', value: 'const Alias', reference: 'const Alias' });
+  });
 });
 
 // ── Declarations — fields ───────────────────────────────────────────────────

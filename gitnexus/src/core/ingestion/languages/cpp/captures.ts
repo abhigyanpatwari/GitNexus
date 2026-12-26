@@ -44,6 +44,7 @@ import { markCppInlineNamespaceRange } from './inline-namespaces.js';
 import { extractCppTemplateConstraints } from './constraint-extractor.js';
 import { captureCppMemberLookupFacts } from './member-lookup.js';
 import {
+  combineCppCv,
   cppMethodQualifiers,
   setCppImplicitObjects,
   type CppImplicitObject,
@@ -273,27 +274,32 @@ function cppTypeParameterCapture(node: SyntaxNode, source: string, existing?: Ca
 
 const objectTypes = new Set(['type_identifier', 'qualified_identifier', 'template_type']);
 
+function objectQualifiers(declaration: SyntaxNode, object: boolean) {
+  return declaration.namedChildren
+    .filter((node) => node.type === 'type_qualifier')
+    .map((node) => (object && node.text === 'constexpr' ? 'const' : node.text))
+    .filter((word) => word === 'const' || word === 'volatile');
+}
+
 /** Object cv-qualifiers sit beside the type node. Keep them for overload
  * resolution without qualifying the name used by ordinary class lookup. */
 function preserveCppObjectQualifiers(
   grouped: Record<string, Capture>,
   type: SyntaxNode | undefined,
-  pointerChain: boolean,
+  declarator: SyntaxNode | null | undefined,
 ): void {
+  const pointerChain = declarator?.type === 'pointer_declarator';
   if (!type?.parent || (!pointerChain && !objectTypes.has(type.type))) return;
   const declaration = type.parent;
   if (declaration.childForFieldName('type')?.id !== type.id) return;
   // In `auto p = new T` and `auto p = factory()`, the star belongs to
   // the expression or the function result, outside p's declarator.
+  // Follow the captured name. In `T *p(), v();` only p returns a pointer.
   const pointerResult =
     declaration.type === 'new_expression' ||
     (grouped['@type-binding.return'] !== undefined &&
-      declaration.childForFieldName('declarator')?.type === 'pointer_declarator');
-  const object = !pointerChain && !pointerResult;
-  const cv = declaration.namedChildren
-    .filter((node) => node.type === 'type_qualifier')
-    .map((node) => (object && node.text === 'constexpr' ? 'const' : node.text))
-    .filter((word) => word === 'const' || word === 'volatile');
+      declarator?.parent?.type === 'pointer_declarator');
+  const cv = objectQualifiers(declaration, !pointerChain && !pointerResult);
   if (cv.length || pointerResult)
     grouped['@type-binding.declared-spelling'] = syntheticCapture(
       '@type-binding.declared-spelling',
@@ -930,9 +936,12 @@ export function emitCppScopeCaptures(
     }
     const pointer = nodeMap['@type-binding.name']?.parent;
     const type = nodeMap['@type-binding.type'];
-    const pointerChain = pointer?.type === 'pointer_declarator';
-    preserveCppObjectQualifiers(grouped, type, pointerChain);
-    if (pointerChain && (!type || !bindCppPointerChain(grouped, pointer, type))) continue;
+    preserveCppObjectQualifiers(grouped, type, pointer);
+    if (
+      pointer?.type === 'pointer_declarator' &&
+      (!type || !bindCppPointerChain(grouped, pointer, type))
+    )
+      continue;
 
     // Structural receiver chain for a call whose receiver is itself an
     // expression, so resolution can type it by folding over structure
@@ -1173,9 +1182,32 @@ function recordCppMemberObject(
   if (object) facts.receivers[key] = object;
 }
 
+/** A named by-value auto variable is an lvalue. Its initializer determines
+ * the class, but only the declaration contributes top-level cv. A reference
+ * may also retain its initializer's qualifiers. */
+function classifyAutoObject(init: SyntaxNode): CppImplicitObject | undefined {
+  const declaration = init.parent;
+  if (
+    init.type !== 'init_declarator' ||
+    init.childForFieldName('declarator')?.type !== 'identifier' ||
+    declaration?.childForFieldName('type')?.text !== 'auto'
+  )
+    return;
+  const cv = objectQualifiers(declaration, true).reduce<CppImplicitObject['cv']>(
+    combineCppCv,
+    'none',
+  );
+  return { category: 'lvalue', cv };
+}
+
 function inferCppMemberObject(receiver: SyntaxNode, arrow: boolean): CppImplicitObject | undefined {
-  const type = inferCppExpressionTypeClass(receiver);
-  if (type.cv === 'unknown') return undefined;
+  // Resolve a name once. A placeholder can describe the receiver even when
+  // the initializer's type is still unknown at capture time.
+  const named = receiver.type === 'identifier';
+  const declarator = named ? lookupCppVariableDeclarator(receiver) : undefined;
+  const type = named ? typeClassForDeclarator(declarator) : inferCppExpressionTypeClass(receiver);
+  if (type.cv === 'unknown')
+    return !arrow && declarator ? classifyAutoObject(declarator) : undefined;
   if (arrow) {
     // Built-in arrow dereferences an object pointer. Its pointee is an lvalue,
     // irrespective of the pointer expression's own category or top-level cv.
@@ -1183,9 +1215,8 @@ function inferCppMemberObject(receiver: SyntaxNode, arrow: boolean): CppImplicit
       ? { cv: type.cvLevels?.[0] ?? type.cv, category: 'lvalue' }
       : undefined;
   }
-  return type.pointerDepth === 0 && type.valueCategory
-    ? { cv: type.cv, category: type.valueCategory }
-    : undefined;
+  const category = named ? 'lvalue' : type.valueCategory;
+  return type.pointerDepth === 0 && category ? { cv: type.cv, category } : undefined;
 }
 
 /**
@@ -2350,7 +2381,10 @@ function completeStringArrayBound(shape: ParameterTypeClass, declarator: SyntaxN
 }
 
 function lookupDeclaredTypeClassForIdentifier(identNode: SyntaxNode): ParameterTypeClass {
-  const declarator = lookupCppVariableDeclarator(identNode);
+  return typeClassForDeclarator(lookupCppVariableDeclarator(identNode));
+}
+
+function typeClassForDeclarator(declarator: SyntaxNode | undefined): ParameterTypeClass {
   const declaration = declarator?.parent;
   const type = declaration?.childForFieldName('type');
   if (!declarator || !declaration || !type || type.type === 'placeholder_type_specifier') {

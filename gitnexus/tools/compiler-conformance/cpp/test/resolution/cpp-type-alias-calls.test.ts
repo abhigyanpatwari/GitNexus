@@ -154,6 +154,22 @@ describe('C++ type-alias qualified calls', () => {
       using HiddenAgain = Further::Key;
       void hiddenAgain() { HiddenAgain::run(); }
 
+      class BaseKeys {
+        using Secret = Impl;
+      protected:
+        using Token = Impl;
+      };
+      struct WithKeys : BaseKeys {
+        struct NestedUser {
+          void baseToken() { BaseKeys::Token::run(); }
+          void inheritedToken() { WithKeys::Token::run(); }
+          void privateToken() { BaseKeys::Secret::run(); }
+          void detachedToken();
+        };
+      };
+      void WithKeys::NestedUser::detachedToken() { BaseKeys::Token::run(); }
+      struct Bystander { struct NestedUser { void outsideToken() { BaseKeys::Token::run(); } }; };
+
       namespace Storage {
         class Host { friend struct Peer; static void run() {} };
         using Handle = Host;
@@ -317,6 +333,43 @@ describe('C++ type-alias qualified calls', () => {
       struct Item { static void run(); };
       void tooLate() { Alias::run(); }
     `,
+  });
+
+  const factories = useFixture('cpp-alias-return-declarators', {
+    'main.cpp': `
+      struct Item { void run(); };
+      using Alias = Item;
+      Alias *firstPtr(), lastValue();
+      Alias firstValue(), *lastPtr();
+      void afterPointer() { auto x = lastValue(); x.run(); }
+      void afterValue() { auto x = lastPtr(); x->run(); }
+      void wrongArrow() { auto x = lastValue(); x->run(); }
+      void wrongDot() { auto x = lastPtr(); x.run(); }
+    `,
+  });
+
+  const namespaceHeaders = {
+    'Chosen.hpp': 'namespace N::X { struct Item { static void run(); }; }\n',
+    'Shared.hpp': `
+      namespace X { struct Item { static void run(); }; }
+      namespace N {
+        namespace selected = X;
+        using Alias = selected::Item;
+        static void inShared() { Alias::run(); }
+        static void directInShared() { selected::Item::run(); }
+      }
+    `,
+    'Forward.hpp': '#include "Shared.hpp"\n',
+    'one.cpp':
+      '#include "Chosen.hpp"\n#include "Forward.hpp"\nvoid fromOne() { N::selected::Item::run(); }\n',
+  };
+  const sameNamespace = useFixture('cpp-namespace-alias-agreement', {
+    ...namespaceHeaders,
+    'two.cpp': '#include "Chosen.hpp"\n#include "Shared.hpp"\n',
+  });
+  const splitNamespace = useFixture('cpp-namespace-alias-conflict', {
+    ...namespaceHeaders,
+    'two.cpp': '#include "Shared.hpp"\nvoid fromTwo() { N::selected::Item::run(); }\n',
   });
 
   const agreed = useFixture('cpp-alias-include-agreement', {
@@ -785,6 +838,11 @@ describe('C++ type-alias qualified calls', () => {
     ['reopenedInherited', simple, [impl]],
     ['throughUsing', simple, [impl]],
     ['hiddenAgain', simple, []],
+    ['baseToken', simple, [impl]],
+    ['inheritedToken', simple, [impl]],
+    ['detachedToken', simple, [impl]],
+    ['privateToken', simple, []],
+    ['outsideToken', simple, []],
     ['inspect', simple, ['Method:main.cpp:Storage.Host.run#0']],
     ['denied', simple, []],
     ['nestedAccess', simple, ['Method:main.cpp:Grant.run#0']],
@@ -824,6 +882,16 @@ describe('C++ type-alias qualified calls', () => {
     ['viaMiddle', nestedIncludes, ['Method:main.cpp:Item.run#0']],
     ['tooLate', includeCycle, []],
     ['fromHeader', agreed, ['Method:Type.hpp:Item.run#0']],
+    ['afterPointer', factories, ['Method:main.cpp:Item.run#0']],
+    ['afterValue', factories, ['Method:main.cpp:Item.run#0']],
+    ['wrongArrow', factories, []],
+    ['wrongDot', factories, []],
+    ['inShared', sameNamespace, ['Method:Chosen.hpp:N.X.Item.run#0']],
+    ['inShared', splitNamespace, []],
+    ['directInShared', sameNamespace, ['Method:Chosen.hpp:N.X.Item.run#0']],
+    ['directInShared', splitNamespace, []],
+    ['fromOne', splitNamespace, ['Method:Chosen.hpp:N.X.Item.run#0']],
+    ['fromTwo', splitNamespace, ['Method:Shared.hpp:X.Item.run#0']],
     ['inHeader', conflicting, []],
     ['firstContext', conflicting, ['Method:one.cpp:Item.run#0']],
     ['secondContext', conflicting, ['Method:two.cpp:Item.run#0']],

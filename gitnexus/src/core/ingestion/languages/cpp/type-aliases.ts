@@ -402,6 +402,8 @@ interface Use {
   readonly index: AliasIndex;
   /** A typedef or using name is not in scope in its own type-id. */
   readonly declaring?: DefId;
+  /** A qualified call in a header may name a class supplied by every includer. */
+  readonly qualifiedHeader?: boolean;
 }
 
 function groupByFile<T extends ScopeId | DeclarationPoint>(
@@ -425,7 +427,7 @@ function groupByFile<T extends ScopeId | DeclarationPoint>(
 function candidateUnit(use: Use): string | undefined {
   const { includedAt } = use.index;
   let file = use.file;
-  if (!use.declaring || !includedAt.has(file)) return file;
+  if ((!use.declaring && !use.qualifiedHeader) || !includedAt.has(file)) return file;
   if (use.index.unit) return use.index.unit;
   const seen = new Set<string>();
   while (!seen.has(file)) {
@@ -491,7 +493,7 @@ function visible(
   file: string,
   at: Position | undefined,
   use: Use,
-  throughAlias = use.declaring !== undefined,
+  throughAlias = use.declaring !== undefined || use.qualifiedHeader === true,
 ): boolean {
   if (file === use.file) return before(at, use.point);
   // Qualified and typed calls run in separate passes, not in source order.
@@ -886,11 +888,9 @@ function accessibleQualifier(
   if (!access) return value;
   const { scopes } = use.index;
   const context = cppAccessCaller(from.id, scopes);
-  if (context.canAccessPrivate(owner)) return value;
-  const { caller } = context;
-  return access === 'protected' && caller && scopes.methodDispatch.mroFor(caller).includes(owner)
-    ? value
-    : null;
+  const allowed =
+    access === 'protected' ? context.canNameProtectedType(owner) : context.canAccessPrivate(owner);
+  return allowed ? value : null;
 }
 
 /** Bind the first component before looking inside it. A nearer qualifier
@@ -1207,24 +1207,31 @@ export function cppAccessCaller(
 ): CppAccessContext {
   const lexical = findEnclosingClassDef(inScope, scopes);
   const caller = lexical?.nodeId ?? cppDetachedCallerId({ inScope }, scopes);
+  // A nested class has its enclosing class's access to protected type names.
+  // Keep the actual caller for non-static member object checks.
+  const canAccess = (declaring: string, protectedType = false) => {
+    if (!caller) return !!grantsFriendAccess(declaring, inScope, scopes);
+    const granted = (id: DefId) =>
+      id === declaring ||
+      cppClassGrantsFriendship(declaring, id) ||
+      (protectedType && scopes.methodDispatch.mroFor(id).includes(declaring));
+    if (granted(caller)) return true;
+    let parent = (lexical ?? scopes.defs.get(caller))?.ownerId;
+    if (!parent) return false;
+    const seen = new Set<DefId>();
+    while (parent && !seen.has(parent)) {
+      if (granted(parent)) return true;
+      seen.add(parent);
+      parent = scopes.defs.get(parent)?.ownerId;
+    }
+    return false;
+  };
   return {
     caller,
     // Free functions can have different grants even when neither has a class.
     cacheKey: caller ?? inScope,
-    canAccessPrivate(declaring) {
-      if (!caller) return !!grantsFriendAccess(declaring, inScope, scopes);
-      if (caller === declaring || cppClassGrantsFriendship(declaring, caller)) return true;
-      // A nested class shares its enclosing class's access rights.
-      let parent = (lexical ?? scopes.defs.get(caller))?.ownerId;
-      if (!parent) return false;
-      const seen = new Set<DefId>();
-      while (parent && !seen.has(parent)) {
-        if (parent === declaring || cppClassGrantsFriendship(declaring, parent)) return true;
-        seen.add(parent);
-        parent = scopes.defs.get(parent)?.ownerId;
-      }
-      return false;
-    },
+    canAccessPrivate: canAccess,
+    canNameProtectedType: (declaring) => canAccess(declaring, true),
   };
 }
 
@@ -1358,6 +1365,7 @@ function cppQualifiedClassOwner(spelling: string, site: ReferenceSite, index: Al
     file: from.filePath,
     point: site.atRange ?? from.range,
     index: indexForTranslationUnit(index, from.filePath),
+    qualifiedHeader: index.includedAt.has(from.filePath),
   });
   // Namespace functions still use ordinary namespace-member resolution.
   if (typeof def === 'string') return;

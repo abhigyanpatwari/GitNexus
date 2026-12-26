@@ -189,6 +189,7 @@ export interface CppAccessContext {
   readonly caller?: string;
   readonly cacheKey: string;
   canAccessPrivate(declaring: string): boolean;
+  canNameProtectedType(declaring: string): boolean;
 }
 
 function canTraverseBase(
@@ -367,14 +368,15 @@ export function cppCanNameInheritedAlias(
   context: CppAccessContext,
 ): boolean {
   if (!baseAccess(through, foundIn, context).accessible) return false;
-  if (context.canAccessPrivate(foundIn)) return true;
-  const { caller } = context;
   // A using-declaration controls access even when it was inherited in turn.
   const access =
     foundIn === alias.ownerId
       ? cppAliasAccess(alias)
       : memberUsingsByDefId.get(foundIn)?.find((entry) => entry.memberName === name)?.visibility;
-  return !access || (access === 'protected' && !!caller && isAncestor(foundIn, caller));
+  if (!access) return true;
+  return access === 'protected'
+    ? context.canNameProtectedType(foundIn)
+    : context.canAccessPrivate(foundIn);
 }
 
 export function cppBaseConversionRank(derived: string, base: string): number {

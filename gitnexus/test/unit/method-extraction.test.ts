@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   javascriptProvider,
   typescriptProvider,
@@ -1921,6 +1921,14 @@ describe('C++ MethodExtractor', () => {
       expect(params[1].isOptional).toBe(true);
     });
 
+    // Access through parent can produce a new wrapper for the same native node.
+    function watchReads(tree: Parser.Tree, property: 'namedChildren' | 'previousNamedSibling') {
+      let proto = Object.getPrototypeOf(tree.rootNode);
+      while (proto && !Object.hasOwn(proto, property)) proto = Object.getPrototypeOf(proto);
+      if (!proto) throw new Error(`Tree-sitter getter not found for ${property}`);
+      return vi.spyOn(proto as Parser.SyntaxNode, property, 'get');
+    }
+
     it('skips sibling scans outside class bodies, including namespace templates', () => {
       const tree = parseCPP(`
         struct T {};
@@ -1929,14 +1937,14 @@ describe('C++ MethodExtractor', () => {
       `);
       const definitions = tree.rootNode.descendantsOfType('function_definition');
       expect(definitions).toHaveLength(3);
-      for (const node of definitions) {
-        const anchor = node.parent?.type === 'template_declaration' ? node.parent : node;
-        Object.defineProperty(anchor, 'previousNamedSibling', {
-          get() {
-            throw new Error('Only a class body can have access labels');
-          },
-        });
-        expect(cppMethodConfig.extractVisibility(node)).toBe('private');
+      const siblings = watchReads(tree, 'previousNamedSibling');
+      try {
+        for (const node of definitions) {
+          expect(cppMethodConfig.extractVisibility(node)).toBe('private');
+        }
+        expect(siblings).not.toHaveBeenCalled();
+      } finally {
+        siblings.mockRestore();
       }
     });
 
@@ -1946,26 +1954,22 @@ describe('C++ MethodExtractor', () => {
         `class T { public: ${fields} protected: template<class U> void f() {} };`,
       );
       const body = tree.rootNode.descendantsOfType('field_declaration_list')[0];
-      const members = body.namedChildren;
       const declarations = tree.rootNode.descendantsOfType('field_declaration');
-      let scans = 0;
-      Object.defineProperty(body, 'namedChildren', {
-        get() {
-          scans++;
-          return members;
-        },
-      });
-      for (const field of declarations) {
-        Object.defineProperty(field, 'previousNamedSibling', {
-          get() {
-            throw new Error('Repeated sibling walks are quadratic');
-          },
-        });
-        expect(cppMethodConfig.extractVisibility(field)).toBe('public');
-      }
       const method = tree.rootNode.descendantsOfType('function_definition')[0];
-      expect(cppMethodConfig.extractVisibility(method)).toBe('protected');
-      expect(scans).toBe(1);
+      const siblings = watchReads(tree, 'previousNamedSibling');
+      const children = watchReads(tree, 'namedChildren');
+      try {
+        for (const field of declarations) {
+          expect(cppMethodConfig.extractVisibility(field)).toBe('public');
+        }
+        expect(cppMethodConfig.extractVisibility(method)).toBe('protected');
+        expect(siblings).not.toHaveBeenCalled();
+        const reads = children.mock.contexts as Parser.SyntaxNode[];
+        expect(reads.filter((n) => n.tree === tree && n.id === body.id)).toHaveLength(1);
+      } finally {
+        children.mockRestore();
+        siblings.mockRestore();
+      }
     });
 
     it('extracts access specifier visibility correctly', () => {

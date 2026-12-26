@@ -81,3 +81,15 @@ constexpr bool check() {
 }
 
 static_assert(check());
+
+// A pointer declarator applies only to its own function.
+Plain *firstPointer(), lastValue();
+Plain firstValue(), *lastPointer();
+int afterPointer() {
+    auto value = lastValue();
+    return value.read();
+}
+int afterValue() {
+    auto pointer = lastPointer();
+    return pointer->read();
+}

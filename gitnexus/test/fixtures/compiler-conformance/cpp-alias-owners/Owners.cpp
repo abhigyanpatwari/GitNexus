@@ -251,4 +251,17 @@ constexpr int Registry::Reader::Nested::lookupNested() { return Registry::Privat
 static_assert(Registry::Reader::lookup() == 18);
 static_assert(Registry::Reader::unqualified() == 18);
 static_assert(Registry::Reader::Nested::lookupNested() == 18);
+
+struct KeyBase {
+protected:
+    using Token = Entry;
+};
+struct KeyHolder : KeyBase {
+    struct Nested {
+        static constexpr int fromBase() { return KeyBase::Token::id(); }
+        static constexpr int fromDerived() { return KeyHolder::Token::id(); }
+    };
+};
+static_assert(KeyHolder::Nested::fromBase() == 18);
+static_assert(KeyHolder::Nested::fromDerived() == 18);
 }

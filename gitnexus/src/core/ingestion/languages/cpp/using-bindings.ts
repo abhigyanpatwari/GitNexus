@@ -777,8 +777,8 @@ function orderedAliasDeclarations(
 ) {
   const events = aliasEvents(byFile, namespacePath);
   const consumers = new Set(events.keys());
-  if (!consumers.size) return { events, consumers };
   const parents = new Map<string, string[]>();
+  if (!consumers.size) return { events, consumers, parents };
   for (const { filePath, moduleScope } of byFile.values()) {
     const items = events.get(filePath) ?? [];
     for (const edge of indexes.imports.edgesAt(moduleScope) ?? []) {
@@ -797,7 +797,7 @@ function orderedAliasDeclarations(
   for (const file of consumers) {
     for (const parent of parents.get(file) ?? []) consumers.add(parent);
   }
-  return { events, consumers };
+  return { events, consumers, parents };
 }
 
 /** An include has a single position in its consumer. Within it, advance
@@ -830,7 +830,7 @@ function indexNamespaceAliases(
   indexes: ScopeResolutionIndexes,
   namespaceLookup: ReturnType<typeof createNamespaceLookup>,
 ) {
-  const { events, consumers } = orderedAliasDeclarations(
+  const { events, consumers, parents } = orderedAliasDeclarations(
     byFile,
     indexes,
     namespaceLookup.namespacePath,
@@ -849,33 +849,39 @@ function indexNamespaceAliases(
     if (target && site.qualifiedName) {
       installAlias(module.id, site.qualifiedName, { target, availableFrom: end(at) });
     }
-    shared.set(site, !shared.has(site) || shared.get(site) === target ? target : undefined);
+    if (!parents.has(module.filePath)) {
+      shared.set(site, !shared.has(site) || shared.get(site) === target ? target : undefined);
+    }
   };
-  const resolveIncludedAliases = (file: string, module: Scope) => {
+  const resolveIncludedAliases = (module: Scope, header: boolean) => {
     // Resolve chains against just the preceding declarations in this translation unit.
     const prior = new Map<string, string>();
     const lookup = (path: string) => prior.get(path);
-    for (const { site, at, visible } of includedAliasSites(file, events)) {
+    for (const { site, at, visible } of includedAliasSites(module.filePath, events)) {
       const declaration = site.qualifiedName
         ? site.declaration
         : aliasContext(site.declaration, site.owner.id, indexes);
-      const target = usingTarget(declaration, site.owner, namespaceLookup, visible, lookup);
+      const target =
+        header && shared.has(site)
+          ? shared.get(site)
+          : usingTarget(declaration, site.owner, namespaceLookup, visible, lookup);
       if (target && site.qualifiedName) prior.set(site.qualifiedName, target);
       if (at) includeAlias(site, module, at, target);
       else if (target)
         installAlias(site.owner.id, site.name, { target, availableFrom: site.range });
     }
   };
+  // A header's standalone lookup can disagree with every translation unit.
+  // Resolve real roots first. Forwarding headers inherit the same consensus.
+  const headers: Scope[] = [];
   for (const file of consumers) {
     const id = byFile.get(file)?.moduleScope;
     const module = id && indexes.scopeTree.getScope(id);
-    if (module) resolveIncludedAliases(file, module);
+    if (!module) continue;
+    if (parents.has(file)) headers.push(module);
+    else resolveIncludedAliases(module, false);
   }
-  // A header may rely on a name supplied by its includer. Only expose a
-  // single agreed destination inside that header, after all consumers ran.
-  for (const [site, target] of shared) {
-    if (target) installAlias(site.owner.id, site.name, { target, availableFrom: site.range });
-  }
+  for (const header of headers) resolveIncludedAliases(header, true);
 }
 
 /** Materialize namespace identities once, then augment only the using's owner. */
