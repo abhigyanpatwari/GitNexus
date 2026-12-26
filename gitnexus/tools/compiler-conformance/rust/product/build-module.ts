@@ -158,6 +158,33 @@ for (const [description, root, file, declaration] of [
   });
 }
 
+it('follows a custom Cargo binary through a nested directory-form build module', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gn-rust-custom-target-'));
+  try {
+    mkdirSync(join(dir, 'src/foo/build'), { recursive: true });
+    writeFileSync(
+      join(dir, 'Cargo.toml'),
+      '[package]\nname="app"\nversion="0.1.0"\nedition="2021"\n[[bin]]\nname="tool"\npath="src/tool.rs"\n',
+    );
+    writeFileSync(join(dir, 'src/tool.rs'), 'mod foo; fn main() { foo::build::part::entry() }');
+    writeFileSync(join(dir, 'src/foo.rs'), 'pub mod build;');
+    writeFileSync(join(dir, 'src/foo/build/mod.rs'), 'pub mod part;');
+    writeFileSync(join(dir, 'src/foo/build/part.rs'), 'pub fn entry() {}');
+    execFileSync(compilerPath('rustc'), ['--edition=2021', '--emit=metadata', 'src/tool.rs'], {
+      cwd: dir,
+      timeout: 30_000,
+    });
+    const result = await runPipelineFromRepo(dir, () => {}, { workerPoolSize: 1 });
+    assert.deepEqual(
+      getRelationships(result, 'CALLS').map(({ source, target }) => [source, target]),
+      [['main', 'entry']],
+    );
+    assert.deepEqual(findDanglingEdges(result), []);
+  } finally {
+    cleanupTempDirSync(dir);
+  }
+});
+
 it('selects a path under an inline module even when implicit lookup is ambiguous', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'gn-rust-inline-build-'));
   try {
@@ -652,19 +679,33 @@ it('matches aliases, raw pointers and callbacks in directory module receivers', 
   }
 });
 
-for (const [description, attributes, rejected, flags = []] of [
+const strictFeature = ['--cfg', 'feature="strict"'] as const;
+for (const [description, attributes, rejected, flags] of [
   ['allowed on mod build', '#[allow(overflowing_literals)]', false],
+  ['allowed by raw names', '#[r#allow(r#overflowing_literals)]', false],
   [
     'a sibling cfg removes the denied module',
     '#![allow(overflowing_literals)]\n#[cfg_attr(feature="strict",cfg(any()),deny(overflowing_literals))]',
     false,
+    strictFeature,
   ],
   ['denied on mod build', '#![allow(overflowing_literals)]\n#[deny(overflowing_literals)]', true],
+  [
+    'denied by a raw lint name',
+    '#![allow(overflowing_literals)]\n#[deny(r#overflowing_literals)]',
+    true,
+  ],
+  [
+    'denied by raw conditional attributes',
+    '#![allow(overflowing_literals)]\n#[r#cfg_attr(feature="strict",r#deny(overflowing_literals))]',
+    true,
+    strictFeature,
+  ],
   [
     'denied by an enabled feature',
     '#![allow(overflowing_literals)]\n#[cfg_attr(feature="strict",deny(overflowing_literals))]',
     true,
-    ['--cfg', 'feature="strict"'],
+    strictFeature,
   ],
 ] as const) {
   it(`checks overflowing literals in the selected build module when ${description}`, async () => {
@@ -677,7 +718,10 @@ for (const [description, attributes, rejected, flags = []] of [
         `${byte}\npub fn probe() -> u32 { Byte::<256>::make() }`,
       );
       if (rejected) assertRustError(dir, 'overflowing_literals', flags);
-      else assertRustCompiles(dir, flags);
+      else {
+        assertRustCompiles(dir);
+        if (flags) assertRustCompiles(dir, flags);
+      }
       const result = await runPipelineFromRepo(dir, () => {});
       const calls = getRelationships(result, 'CALLS').map(({ source, target }) => [source, target]);
       assert.deepEqual(calls, rejected ? [] : [['probe', 'make']]);

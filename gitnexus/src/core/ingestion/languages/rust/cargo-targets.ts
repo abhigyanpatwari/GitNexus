@@ -58,11 +58,12 @@ function cargoPackageEdition(
     : undefined;
 }
 
-/** A target is identified by its entry file, not its package directory. */
+/** The scanner asks for candidate paths before the file inventory exists.
+ * Resolution additionally requires each named target to be in that inventory. */
 export function cargoTargetRoots(
   manifest: string,
   content: string,
-  files: ReadonlySet<string>,
+  files: ReadonlySet<string> | 'scan',
   workspaceEditions?: ReadonlyMap<string, string>,
 ): readonly string[] | undefined {
   let data: Table;
@@ -78,7 +79,10 @@ export function cargoTargetRoots(
     return undefined;
   const dir = path.posix.dirname(manifest);
   const edition = cargoPackageEdition(manifest, data, workspaceEditions);
-  if (edition === undefined) return undefined;
+  const scanning = files === 'scan';
+  if (edition === undefined && !(scanning && table(pkg.edition) && pkg.edition.workspace === true))
+    return undefined;
+  const available = (file: string) => scanning || files.has(file);
   const relative = (file: string): string => path.posix.normalize(path.posix.join(dir, file));
   const roots = new Set<string>();
   for (const [kind, folder] of [
@@ -98,13 +102,13 @@ export function cargoTargetRoots(
     if (pkg[autoKey] !== undefined && typeof pkg[autoKey] !== 'boolean') return undefined;
     const discovered = new Map<string, string>();
     if (kind === 'lib') {
-      if (files.has(relative('src/lib.rs'))) discovered.set(pkg.name, relative('src/lib.rs'));
+      if (available(relative('src/lib.rs'))) discovered.set(pkg.name, relative('src/lib.rs'));
     } else {
-      if (kind === 'bin' && files.has(relative('src/main.rs'))) {
+      if (kind === 'bin' && available(relative('src/main.rs'))) {
         discovered.set(pkg.name, relative('src/main.rs'));
       }
       const prefix = `${relative(folder)}/`;
-      for (const file of files) {
+      for (const file of scanning ? [] : files) {
         if (!file.startsWith(prefix)) continue;
         const tail = file.slice(prefix.length);
         const match = /^([^/]+)\.rs$/.exec(tail) ?? /^([^/]+)\/main\.rs$/.exec(tail);
@@ -124,7 +128,8 @@ export function cargoTargetRoots(
       if (entry.path !== undefined && typeof entry.path !== 'string') return undefined;
       if (typeof entry.path === 'string' && path.posix.isAbsolute(entry.path)) return undefined;
       const file = typeof entry.path === 'string' ? relative(entry.path) : discovered.get(name);
-      if (!file || !files.has(file)) return undefined;
+      if (!file && scanning) continue;
+      if (!file || !available(file)) return undefined;
       roots.add(file);
       overridden.add(name);
     }
@@ -135,10 +140,10 @@ export function cargoTargetRoots(
   // Build scripts are crates too, even when located outside src/.
   if (typeof pkg.build === 'string') {
     const file = relative(pkg.build);
-    if (!files.has(file)) return undefined;
+    if (!available(file)) return undefined;
     if (roots.has(file)) return undefined; // Multiple target roles need separate identities.
     roots.add(file);
-  } else if (pkg.build !== false && files.has(relative('build.rs'))) {
+  } else if (!scanning && pkg.build !== false && files.has(relative('build.rs'))) {
     if (roots.has(relative('build.rs'))) return undefined;
     roots.add(relative('build.rs'));
   }

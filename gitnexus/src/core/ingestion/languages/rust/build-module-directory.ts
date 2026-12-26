@@ -10,6 +10,7 @@ import {
   rustModuleDeclarations,
   type RustModuleDeclaration,
 } from './cargo-module-files.js';
+import { cargoTargetRoots } from './cargo-targets.js';
 
 const BUILD_DIRECTORY = /^((?:.*\/)?build)(?:\.rs|\/mod\.rs)?$/s;
 
@@ -23,18 +24,34 @@ function sourceRoot(directory: string): string | undefined {
   if (directory.startsWith('src/')) return 'src';
 }
 
-/** A module can itself be named src. Try every enclosing source root.
- * Follow explicit paths even when they leave the directory chain. Defer
+/** A module can itself be named src. Try every enclosing source root,
+ * using the same manifest paths and automatic target rules as resolution. */
+function moduleRoots(
+  directory: string,
+  readSource: (file: string) => string | undefined,
+): string[][] {
+  const roots: string[][] = [];
+  for (let root = sourceRoot(directory); root; root = sourceRoot(root)) {
+    const manifest = path.posix.join(path.posix.dirname(root), 'Cargo.toml');
+    const content = readSource(manifest);
+    const targets = content === undefined ? undefined : cargoTargetRoots(manifest, content, 'scan');
+    for (const file of targets ?? [root + '/lib.rs', root + '/main.rs']) {
+      // A crate root named build.rs is not itself a module declaration.
+      if (file === directory + '.rs' || file.startsWith(directory + '/')) continue;
+      if (file.endsWith('.rs') && relativeSpec(file) && !file.startsWith('../')) roots.push([file]);
+    }
+  }
+  return roots;
+}
+
+/** Follow explicit paths even when they leave the directory chain. Defer
  * ordinary siblings until a redirect is needed to reach the owner. */
 function* buildOwners(
   directory: string,
+  pending: string[][],
   declarations: (file: string) => readonly RustModuleDeclaration[],
-  exists: (file: string) => boolean,
+  exists: (file: string, mode?: 'probe') => boolean,
 ): Generator<[string, string]> {
-  const pending: string[][] = [];
-  for (let root = sourceRoot(directory); root; root = sourceRoot(root)) {
-    pending.push([root + '/lib.rs'], [root + '/main.rs']);
-  }
   const siblings: string[][] = [];
   const queueOwner = (group: string[]) => {
     const last = group.at(-1);
@@ -44,10 +61,33 @@ function* buildOwners(
       pending.push(group);
     } else siblings.push(group);
   };
-  let found = false;
   const visited = new Set<string>();
+  const flat = directory + '.rs';
+  const nested = directory + '/mod.rs';
+  const parent = path.posix.dirname(flat);
+  let redirectedChildren: boolean | undefined;
+  let sibling = 0;
+  const nextSibling = () => {
+    if (sibling === siblings.length) return;
+    // mod.rs has just one base. A plain build.rs can also be reached by
+    // #[path], which looks up its children beside the file. Probe those
+    // names before walking unrelated modules, even when absent, so the
+    // watcher will reconsider this shortcut when a child appears.
+    if (visited.has(nested + '\0' + directory) && !exists(flat, 'probe')) return;
+    if (visited.has(flat + '\0' + directory)) {
+      if (visited.has(flat + '\0' + parent)) return;
+      redirectedChildren ??= declarations(flat).some(
+        (item) =>
+          item.bodyStart !== undefined ||
+          (item.path === undefined &&
+            childFiles(item, parent, parent).some((file) => exists(file, 'probe'))),
+      );
+      if (!redirectedChildren) return;
+    }
+    return siblings[sibling++];
+  };
   for (;;) {
-    const candidate = pending.pop() ?? (found ? undefined : siblings.pop());
+    const candidate = pending.pop() ?? nextSibling();
     if (!candidate) return;
     const next = selectedChild(candidate, exists);
     if (!next) continue;
@@ -55,8 +95,7 @@ function* buildOwners(
     const key = file + '\0' + base;
     if (visited.has(key)) continue;
     visited.add(key);
-    if (file === directory + '.rs' || file === directory + '/mod.rs') {
-      found = true;
+    if (file === flat || file === nested) {
       yield next;
       continue;
     }
@@ -114,10 +153,11 @@ function selectedChild(
  * form, so its parent is the next plain module's search directory. */
 function collectCandidates(
   directory: string,
+  roots: string[][],
   declarations: (file: string) => readonly RustModuleDeclaration[],
   exists: (file: string) => boolean,
 ): string[][] {
-  const pending = [...buildOwners(directory, declarations, exists)];
+  const pending = [...buildOwners(directory, roots, declarations, exists)];
   const visited = new Set<string>();
   const candidates: string[][] = [];
   const prefix = directory + '/';
@@ -183,6 +223,6 @@ export const rustBuildModuleDirectory: DeclaredSourceDirectory = {
       parsed.set(file, items);
       return items;
     };
-    return collectCandidates(directory, declarations, exists);
+    return collectCandidates(directory, moduleRoots(directory, readSource), declarations, exists);
   },
 };

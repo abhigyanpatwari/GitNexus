@@ -2,7 +2,12 @@ import type { Range } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ImportResolutionWorkspace } from '../../scope-resolution/contract/scope-resolver.js';
 import { rustModuleLocations } from './module-tree.js';
-import { cfgOperands, cfgPredicate, rustAttributesExcludeItem } from './visibility.js';
+import {
+  canonicalRustIdent,
+  cfgOperands,
+  cfgPredicate,
+  rustAttributesExcludeItem,
+} from './visibility.js';
 
 type Level = 'allow' | 'deny' | 'forbid';
 
@@ -33,10 +38,12 @@ function conditionalLevel([predicate, ...attributes]: SyntaxNode[][]): Level | u
 function overflowLevel(name: string, args: SyntaxNode | null): Level | undefined {
   if (args?.type !== 'token_tree') return;
   const operands = cfgOperands(args);
-  if (name === 'cfg_attr') return conditionalLevel(operands);
-  if (!operands.some(([token]) => token?.text === 'overflowing_literals')) return;
-  if (name === 'deny' || name === 'forbid') return name;
-  if (name === 'allow' || name === 'warn' || name === 'expect') return 'allow';
+  const level = canonicalRustIdent(name);
+  if (level === 'cfg_attr') return conditionalLevel(operands);
+  if (!operands.some(([token]) => canonicalRustIdent(token?.text ?? '') === 'overflowing_literals'))
+    return;
+  if (level === 'deny' || level === 'forbid') return level;
+  if (level === 'allow' || level === 'warn' || level === 'expect') return 'allow';
 }
 
 function attributedItem(attr: SyntaxNode): SyntaxNode | null {

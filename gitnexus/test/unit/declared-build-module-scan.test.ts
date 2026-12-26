@@ -134,19 +134,84 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     expect(files.filter((file) => !ignored(file))).toEqual(files.slice(0, 2));
   });
 
-  it('keeps both child directories when two targets select the same file differently', async () => {
-    // main.rs uses plain mod build and lib.rs specifies the file.
-    await fs.writeFile(path.join(repo, 'src/lib.rs'), '#[path="build.rs"] mod build;');
-    await fs.writeFile(path.join(repo, 'src/build.rs'), 'mod bridge;');
-    await fs.writeFile(path.join(repo, 'src/bridge.rs'), '#[path="build/proof.rs"] mod proof;');
-    const implicit = 'src/build/bridge.rs';
-    await fs.writeFile(path.join(repo, implicit), 'pub fn other() {}');
-    const files = (await walkRepositoryPaths(repo)).map((entry) => entry.path);
-    const ignored = await createWatchIgnorePredicate(repo);
-    for (const file of [implicit, child]) {
-      expect(files).toContain(file);
-      expect(ignored(file)).toBe(false);
+  it.each(['src/lib.rs', 'src/route.rs'])(
+    'keeps both child directories when %s redirects a second target to build.rs',
+    async (redirect) => {
+      // main.rs selects a plain module. The library reaches the same file
+      // directly or through an ordinary sibling, changing the child base.
+      await fs.writeFile(path.join(repo, 'src/lib.rs'), 'mod route;');
+      await fs.writeFile(path.join(repo, redirect), '#[path="build.rs"] mod build;');
+      await fs.writeFile(path.join(repo, 'src/build.rs'), 'mod bridge;');
+      await fs.writeFile(path.join(repo, 'src/bridge.rs'), '#[path="build/proof.rs"] mod proof;');
+      const implicit = 'src/build/bridge.rs';
+      await fs.writeFile(path.join(repo, implicit), 'pub fn other() {}');
+      const files = (await walkRepositoryPaths(repo)).map((entry) => entry.path);
+      const ignored = await createWatchIgnorePredicate(repo);
+      for (const file of [implicit, child]) {
+        expect(files).toContain(file);
+        expect(ignored(file)).toBe(false);
+      }
+      await fs.writeFile(path.join(repo, redirect), '');
+      expect(ignored.declarationCoverageChanged(redirect)).toBe(true);
+      expect(ignored(child)).toBe(true);
+      expect(ignored(implicit)).toBe(false);
+    },
+  );
+
+  it('checks a second route only when its child can lead back into the build directory', async () => {
+    await fs.writeFile(path.join(repo, 'src/main.rs'), 'mod build; mod route; fn main() {}');
+    await fs.writeFile(path.join(repo, 'src/build.rs'), 'mod part;');
+    await fs.writeFile(path.join(repo, 'src/build/part.rs'), 'pub fn work() {}');
+    await fs.writeFile(path.join(repo, 'src/route.rs'), '#[path="build.rs"] mod redirected;');
+    const parse = vi.spyOn(Parser.prototype, 'parse');
+    try {
+      const ignored = await createWatchIgnorePredicate(repo);
+      expect(ignored('src/build/part.rs')).toBe(false);
+      expect(ignored(child)).toBe(true);
+      expect(parse).toHaveBeenCalledTimes(2);
+      // The probe of the other base must still invalidate this snapshot.
+      await fs.writeFile(path.join(repo, 'src/part.rs'), '#[path="build/proof.rs"] mod proof;');
+      expect(ignored.declarationCoverageChanged('src/part.rs')).toBe(true);
+      expect(ignored(child)).toBe(false);
+      await fs.unlink(path.join(repo, 'src/part.rs'));
+      expect(ignored.declarationCoverageChanged('src/part.rs')).toBe(true);
+      expect(ignored(child)).toBe(true);
+    } finally {
+      parse.mockRestore();
     }
+  });
+
+  it.each(['lib', 'bin', 'example', 'test', 'bench'])(
+    'tracks a nested build directory when Cargo changes the %s target path',
+    async (kind) => {
+      const target = kind === 'lib' ? '[lib]' : `[[${kind}]]\nname="tool"`;
+      const entry = manifest + `${target}\npath="src/tool.rs"\n`;
+      const leaf = 'src/foo/build/read.rs';
+      await fs.mkdir(path.join(repo, 'src/foo/build'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'src/tool.rs'), 'mod foo; fn main() {}');
+      await fs.writeFile(path.join(repo, 'src/foo.rs'), 'mod build;');
+      await fs.writeFile(path.join(repo, 'src/foo/build.rs'), 'mod read;');
+      await fs.writeFile(path.join(repo, leaf), 'pub fn read() {}');
+      const ignored = await createWatchIgnorePredicate(repo);
+      expect(ignored(leaf)).toBe(true);
+      for (const content of [entry, manifest]) {
+        await fs.writeFile(path.join(repo, 'Cargo.toml'), content);
+        expect(ignored.declarationCoverageChanged('Cargo.toml')).toBe(true);
+        expect(ignored(leaf)).toBe(content === manifest);
+        const scan = await walkRepositoryPaths(repo);
+        expect(scan.some((file) => file.path === leaf)).toBe(content === entry);
+      }
+    },
+  );
+
+  it('discards the default binary when Cargo disables automatic discovery', async () => {
+    await fs.writeFile(path.join(repo, 'src/lib.rs'), 'pub fn other() {}');
+    const ignored = await createWatchIgnorePredicate(repo);
+    expect(ignored(child)).toBe(false);
+    await fs.writeFile(path.join(repo, 'Cargo.toml'), manifest + 'autobins=false\n');
+    expect(ignored.declarationCoverageChanged('Cargo.toml')).toBe(true);
+    expect(ignored(child)).toBe(true);
+    expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).not.toContain(child);
   });
 
   it.each(['target', 'out', 'node_modules'])(

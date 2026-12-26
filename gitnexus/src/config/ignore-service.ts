@@ -544,14 +544,14 @@ async function createPathPolicy(repoPath: string, options?: IgnoreOptions) {
   const declarations = createDeclaredSourcePaths(
     repoPath,
     declaredSourceDirectories,
-    (rel, dir, defaultPath = rel, watchPresence) => {
+    (rel, dir, defaultPath, watchPresence) => {
       const decided = userRule(rel, dir);
       if (decided !== undefined) return decided;
       // The provider's directory has already been removed from defaultPath.
       // An ignored ancestor still excludes the source of a declaration.
       return dir
         ? isHardcodedIgnoredDirectoryAtPath(repoPath, nodePath.join(repoPath, rel), watchPresence)
-        : shouldIgnorePath(defaultPath);
+        : shouldIgnorePath(defaultPath ?? rel);
     },
     shouldIgnorePath,
     options?.maxFileSizeBytes,
