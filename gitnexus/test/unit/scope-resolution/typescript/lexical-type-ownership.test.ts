@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { assert, describe, expect, it } from 'vitest';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import {
   javascriptProvider,
@@ -34,6 +34,50 @@ describe('lexical type fact ownership', () => {
     { provider: typescriptProvider, extension: 'ts' },
     { provider: javascriptProvider, extension: 'js' },
   ])('$extension inferred writes', ({ provider, extension }) => {
+    it.each([
+      ['own receiver guard', 'while (box?.run()) { var box = {}; box.run = handler; }', true],
+      [
+        'another entry path',
+        'while (again || box?.run()) { var box = {}; box.run = handler; }',
+        false,
+      ],
+      [
+        'literal allocation',
+        'while (again) { /* fresh */ var box = { marker: 1 }; box.run = handler; }',
+        true,
+      ],
+      [
+        'initializer call',
+        'while (again) { var box = { marker: box?.run() }; box.run = handler; }',
+        false,
+      ],
+      [
+        'a call before allocation',
+        'while (again) { box?.run(); var box = {}; box.run = handler; }',
+        false,
+      ],
+      [
+        'independently initialized guard',
+        'while (box?.run()) { var box = {}; box.run = handler; }',
+        false,
+        'box = {};',
+      ],
+    ] as const)(
+      'records the loop range of a receiver with %s',
+      (_case, loop, perIteration, setup = '') => {
+        const source = ['function f(again, handler) {', setup, loop, '}'].join('\n');
+        const parsed = extractParsedFile(provider, source, `app.${extension}`);
+        assert.isDefined(parsed);
+        const loopRange = { startLine: 3, startCol: 0, endLine: 3, endCol: loop.length };
+        const definitions = parsed.localDefs.filter((def) => def.qualifiedName === 'box');
+        expect(definitions.map((def) => [def.freshObject, def.freshObjectLoop])).toEqual([
+          [true, perIteration ? loopRange : undefined],
+        ]);
+        const writes = parsed.referenceSites.filter((site) => site.propertyKey === 'run');
+        expect(writes.map((site) => site.propertyOwner?.loop)).toEqual([loopRange]);
+      },
+    );
+
     it.each([
       {
         shape: 'an unresolved assignment',

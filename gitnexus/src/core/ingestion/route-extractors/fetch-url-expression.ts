@@ -20,6 +20,7 @@ export interface FetchUrlArgument {
   callee: ForwardedCallee;
   argument: FetchUrlExpression;
   fetch: boolean;
+  httpMethod?: string;
 }
 
 /** Follow only stable lexical bindings and supported string syntax. */

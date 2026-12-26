@@ -17,7 +17,7 @@ export function checkRecoveredCalls(graph, reference, spec) {
   const expected = new Set(reference.calls.map((call) => call.from + ' -> ' + call.to));
   const actual = new Set();
   for (const edge of graph.iterRelationshipsByType('CALLS')) {
-    if (edge.reason === 'interface-dispatch') continue;
+    if (edge.reason === 'interface-dispatch' || edge.reason === 'interface-dispatch-self') continue;
     const from = graph.getNode(edge.sourceId);
     const to = graph.getNode(edge.targetId);
     if (

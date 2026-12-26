@@ -1,0 +1,145 @@
+[
+  {
+    "project": "cpp-redeclarations",
+    "families": ["value", "pointer", "pick", "route", "work", "external", "match"],
+    "sites": 15,
+    "edges": 15
+  },
+  {
+    "project": "cpp-constraint-order",
+    "families": [
+      "pick",
+      "cross",
+      "nested",
+      "away",
+      "adlpick",
+      "enabled",
+      "mixed",
+      "variable",
+      "defaulted",
+      "visible",
+      "alternative",
+      "compact",
+      "packed"
+    ],
+    "sites": 21,
+    "edges": 19,
+    "diagnostics": ["ambiguous", "ambiguous"]
+  },
+  {
+    "project": "cpp-deduced-traits",
+    "families": ["byValue", "qualifierOnly"],
+    "sites": 5,
+    "edges": 3,
+    "diagnostics": ["no matching function", "no matching function"]
+  },
+  {
+    "project": "cpp-allocated-ctad",
+    "families": ["mark"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "cpp-qualified-specialization",
+    "families": ["mark"],
+    "sites": 1,
+    "edges": 1
+  },
+  {
+    "project": "cpp-explicit-enumerator",
+    "families": ["numeric"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "cpp-overloads",
+    "families": ["pick"],
+    "sites": 4,
+    "edges": 3
+  },
+  {
+    "project": "cpp-members",
+    "families": ["mark"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "cpp-pointer-conversions",
+    "families": ["address"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "cpp-compiler-disagreement",
+    "families": ["address"],
+    "sites": 1,
+    "edges": 0
+  },
+  {
+    "project": "cpp-numeric-conversions",
+    "families": ["choose"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "cpp-reference-receivers",
+    "families": ["read"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "cpp-external-overloads",
+    "families": ["convert"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "cpp-user-conversions",
+    "families": ["promote", "widen", "truth"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "cpp-explicit-condition",
+    "families": ["selectNumber"],
+    "sites": 10,
+    "edges": 10
+  },
+  {
+    "project": "cpp-nested-index",
+    "families": ["read"],
+    "sites": 13,
+    "edges": 13
+  },
+  {
+    "project": "cpp-ambiguous-call",
+    "families": ["choose"],
+    "sites": 2,
+    "edges": 1,
+    "diagnostics": ["ambiguous"]
+  },
+  {
+    "project": "cpp-character-index",
+    "families": ["read"],
+    "sites": 5,
+    "edges": 5
+  },
+  {
+    "project": "cpp-index-access",
+    "families": ["save"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "cpp-shadowed-vector",
+    "families": ["save"],
+    "sites": 5,
+    "edges": 5
+  },
+  {
+    "project": "cpp-subscript-qualifiers",
+    "families": ["save"],
+    "sites": 7,
+    "edges": 7
+  }
+]

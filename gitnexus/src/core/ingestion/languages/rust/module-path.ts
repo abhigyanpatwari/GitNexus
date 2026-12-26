@@ -29,6 +29,8 @@
  * Everything here is pure path arithmetic over the workspace file set; no I/O.
  */
 
+import { canonicalRustIdent } from './visibility.js';
+
 /** Files that make their directory a crate root (`crate::` anchors here). */
 const CRATE_ROOT_FILES = new Set(['main.rs', 'lib.rs']);
 
@@ -186,7 +188,7 @@ export function moduleOfDef(
   if (namespacePrefix === undefined || namespacePrefix === '') return fileModule;
   return {
     crateRoot: fileModule.crateRoot,
-    segments: [...fileModule.segments, ...namespacePrefix.split('.')],
+    segments: [...fileModule.segments, ...namespacePrefix.split('.').map(canonicalRustIdent)],
   };
 }
 

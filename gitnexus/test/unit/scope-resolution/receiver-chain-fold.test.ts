@@ -17,6 +17,7 @@ import {
   resolveCompoundReceiverClass,
 } from '../../../src/core/ingestion/scope-resolution/passes/compound-receiver.js';
 import { decodeReceiverChain } from '../../../src/core/ingestion/utils/receiver-chain-codec.js';
+import { IndexOperandCheck } from '../../../src/core/ingestion/scope-resolution/passes/index-access.js';
 import { buildScopeModel, type ScopeModelFixture } from '../../helpers/scope-model.js';
 
 const SOURCE = `export class Address {
@@ -123,6 +124,18 @@ function foldIn(ctx: FoldContext, encoded: string, overrides: FoldOptions = {}) 
 }
 
 const fold = (encoded: string) => foldIn(ctx, encoded);
+
+it('matches literal construction keywords only at a whitespace boundary', () => {
+  const resolve = (expression: string, keyword = 'new') =>
+    resolveCompoundReceiverClass(expression, ctx.inScope, tsFixture.scopes, tsFixture.index, {
+      constructionSyntax: { keyword },
+    })?.qualifiedName;
+
+  expect(resolve('new\t\nService()')).toBe('Service');
+  expect(resolve('newService()')).toBeUndefined();
+  expect(resolve('new$ Service()', 'new$')).toBe('Service');
+  expect(resolve('new Service()', 'new$')).toBeUndefined();
+});
 
 describe('declaration-anchored receiver owners', () => {
   it('reuses hits and misses across sites and reports generic spelling on each hit', () => {
@@ -275,6 +288,53 @@ describe('foldReceiverChain', () => {
       expect(folded?.qualifiedName).toEqual(expected);
     },
   );
+  it('preserves receiver class across mixed-chain text fallback for hoisted self-returning methods', () => {
+    const src = `class Leaf { run() { return "Leaf.run"; } }
+class Box {
+  leaf: Leaf = new Leaf();
+  step() { return this; }
+}
+const box: Box = new Box();
+`;
+    const f = buildScopeModel(typescriptScopeResolver, src, 'mixed.ts');
+    const model = createSemanticModel();
+    reconcileOwnership([f.parsed], model);
+    const resolved = resolveCompoundReceiverClass(
+      'box.step().leaf',
+      f.moduleScope,
+      f.scopes,
+      f.index,
+      {
+        fieldFallback: false,
+        hoistTypeBindingsToModule: true,
+        lookupOwnedMethods: (owner, name) => model.methods.lookupAllByOwner(owner, name),
+      },
+    );
+    expect(resolved?.qualifiedName).toBe('Leaf');
+  });
+
+  it('stops at untyped override returning Other, preserves return this', () => {
+    const src = `class Other { step(): Q { return new Q(); } run() {} }
+class Q {
+  step(): Q { return this; }
+  run() {}
+}
+class SubOther extends Q {
+  step() { return new Other(); }
+  run() {}
+}
+class SubSelf extends Q {
+  step() { return this; }
+  run() {}
+}
+const so: SubOther = new SubOther();
+const ss: SubSelf = new SubSelf();
+`;
+    const f = buildScopeModel(typescriptScopeResolver, src, 'override.ts');
+    const c: FoldContext = { fixture: f, inScope: f.moduleScope };
+    expect(foldIn(c, '2|so|cstep')).toBeUndefined();
+    expect(foldIn(c, '2|ss|cstep')?.qualifiedName).toBe('SubSelf');
+  });
 });
 
 /**
@@ -283,33 +343,73 @@ describe('foldReceiverChain', () => {
  * `repos: User[]` and `grid: Grid`, so identity could not tell an element from
  * the thing that holds it.
  */
+it('preserves the selected member only on the final repeated subscript in a compound fold', () => {
+  const receiverChain = '3|nested|iln:p:0|iln:p:0';
+  const check = IndexOperandCheck.forChain(decodeReceiverChain(receiverChain), 'save');
+  const seen: (string | undefined)[] = [];
+  const result = resolveCompoundReceiverClass(
+    'nested[0][0]',
+    ctx.inScope,
+    tsFixture.scopes,
+    tsFixture.index,
+    {
+      receiverChain,
+      indexOperandCheck: check,
+      validatingIndexOperands: true,
+      elementTypeOf: (spelling, route) => {
+        if (route.kind === 'index') seen.push(route.selectedMember);
+        return typescriptScopeResolver.indexValidationElementType?.(spelling, route);
+      },
+    },
+  );
+  expect(result?.qualifiedName).toBe('User');
+  expect(seen).toEqual([undefined, 'save']);
+});
+
 describe('foldReceiverChain — index step', () => {
+  it('only falls back to a known textual receiver when the chain is incomplete', () => {
+    // The text alone names a valid receiver. A rejected step must veto that guess.
+    const resolve = (receiverChain: string) =>
+      resolveCompoundReceiverClass('svc', ctx.inScope, tsFixture.scopes, tsFixture.index, {
+        receiverChain,
+      });
+    expect(resolve('3|missing|i')?.qualifiedName).toBe('Service');
+    expect(resolve('3|repos|ix')).toBeUndefined();
+    expect(resolve('3|nested|ix|ix')).toBeUndefined();
+  });
+
+  it.each(['3|repos|ix', '3|nested|ix|ix'])('vetoes rejected-only operands in %s', (encoded) => {
+    const check = IndexOperandCheck.forChain(decodeReceiverChain(encoded));
+    expect(check?.rejected).toBe(true);
+    expect(check?.blocksMemberLookup).toBe(true);
+  });
+
   it('declines a subscript on a non-container class whose member name collides with the element type', () => {
     // `Grid` declares `[i: number]: Item` AND its own `run`. Identity kept the
     // fold on `Grid`, so `grid[0].run()` emitted `Grid.run`; the element's owner
     // is `Item`. The element type of a TypeScript index signature is not
     // recorded anywhere the fold can read, so declining is the only sound
     // answer — and it must never be the container.
-    expect(fold('2|grid|i')).toBeUndefined();
+    expect(fold('3|grid|i')).toBeUndefined();
   });
 
   it('declines a subscript on a class that is not subscriptable at all', () => {
     // `plain: Plain` reduces to nothing — `Plain` IS the written spelling — so
     // there is no container evidence and `plain[0]` types to nothing. Identity
     // answered `Plain`, which then owned every member looked up after it.
-    expect(fold('2|plain|i')).toBeUndefined();
+    expect(fold('3|plain|i')).toBeUndefined();
   });
 
   it('resolves a genuine container whose spelling capture already reduced away', () => {
     // `repos: User[]` binds to the bare `User`; only `declaredSpelling` still
     // says `User[]`. This is the shape the feature exists for.
-    expect(fold('2|repos|i')).toMatchObject({ qualifiedName: 'User', type: 'Class' });
+    expect(fold('3|repos|i')).toMatchObject({ qualifiedName: 'User', type: 'Class' });
   });
 
   it('resolves a container spelling capture left intact', () => {
     // A multi-arg generic survives TypeScript's capture-time normalization, so
     // `rawName` IS the container here and the hook unwraps it to the value type.
-    expect(fold('2|byId|i')).toMatchObject({ qualifiedName: 'Item', type: 'Class' });
+    expect(fold('3|byId|i')).toMatchObject({ qualifiedName: 'Item', type: 'Class' });
   });
 
   it('declines a nested container: ONE subscript leaves a container, not an element', () => {
@@ -317,26 +417,26 @@ describe('foldReceiverChain — index step', () => {
     // produces — the strip loop runs to a fixed point. So one index step leaves
     // `User[]`, and `nested[0].map(...)` is `Array.map`, never `User.map`.
     // Identity answered `User` and handed the next member to the wrong owner.
-    expect(fold('2|nested|i')).toBeUndefined();
+    expect(fold('3|nested|i')).toBeUndefined();
   });
 
   it('declines when the language answers no index route at all', () => {
     // Twelve of the fourteen wired languages leave `elementTypeOf` undefined.
     // They used to get identity — every index step in every one of them folded
     // onto the container. Answering the route is now the price of index folding.
-    expect(foldIn(ctx, '2|repos|i', { elementTypeOf: undefined })).toBeUndefined();
+    expect(foldIn(ctx, '3|repos|i', { elementTypeOf: undefined })).toBeUndefined();
   });
 
   it('declines when the hook names an element that binds to no class', () => {
     expect(
-      foldIn(ctx, '2|repos|i', { elementTypeOf: () => 'NoSuchClassAnywhere' }),
+      foldIn(ctx, '3|repos|i', { elementTypeOf: () => 'NoSuchClassAnywhere' }),
     ).toBeUndefined();
   });
 
   it('declines an index step on a position that carries no declared type', () => {
     // A static class-name base (`Service`) resolves to a def with NO type
     // binding behind it, so there is no spelling to hand the hook.
-    expect(fold('2|Service|i')).toBeUndefined();
+    expect(fold('3|Service|i')).toBeUndefined();
   });
 
   it('unwraps a container returned by a method, through the hoisted binding', () => {
@@ -344,7 +444,7 @@ describe('foldReceiverChain — index step', () => {
     // the spelling remembers `Item[]`. TypeScript hoists it out of the class
     // body, so this also pins that `typeOfMemberOnClass` carries the spelling
     // along the hoisted branch.
-    expect(fold('2|svc|cgetItems|i')).toMatchObject({ qualifiedName: 'Item', type: 'Class' });
+    expect(fold('3|svc|cgetItems|i')).toMatchObject({ qualifiedName: 'Item', type: 'Class' });
   });
 
   it('treats await as identity, and does not require container evidence for it', () => {
@@ -365,8 +465,8 @@ describe('foldReceiverChain — index step', () => {
 describe('foldReceiverChain — a member whose declared type names no class', () => {
   it('unwraps it identically whether the binding is reached by base lookup or by the hoisted walk', () => {
     // `Map<string, Item>` names no workspace class on either route.
-    expect(fold('2|byId|i')).toMatchObject({ qualifiedName: 'Item' });
-    expect(fold('2|svc|cgetMap|i')).toMatchObject({ qualifiedName: 'Item' });
+    expect(fold('3|byId|i')).toMatchObject({ qualifiedName: 'Item' });
+    expect(fold('3|svc|cgetMap|i')).toMatchObject({ qualifiedName: 'Item' });
   });
 
   it('still yields nothing when the chain ENDS on a type that named no class', () => {
@@ -400,7 +500,7 @@ describe('foldReceiverChain — dotted element spellings', () => {
   it('never consults the qualified hook for an undotted element', () => {
     const seen: TypeRef[] = [];
     const hook = hookOf(new Map([['User', null]]), seen);
-    expect(foldIn(ctx, '2|repos|i', { qualifiedTypeLookupSpelling: hook })).toMatchObject({
+    expect(foldIn(ctx, '3|repos|i', { qualifiedTypeLookupSpelling: hook })).toMatchObject({
       qualifiedName: 'User',
     });
     // Only the base's own declared type is asked about, never the element.
@@ -408,10 +508,10 @@ describe('foldReceiverChain — dotted element spellings', () => {
   });
 
   it('keeps the plain lookup when the provider has no hook or supplies no spelling', () => {
-    const plain = foldIn(ctx, '2|repos|i', { elementTypeOf: dottedElement });
+    const plain = foldIn(ctx, '3|repos|i', { elementTypeOf: dottedElement });
     expect(plain).toMatchObject({ qualifiedName: 'Item' });
     expect(
-      foldIn(ctx, '2|repos|i', {
+      foldIn(ctx, '3|repos|i', {
         elementTypeOf: dottedElement,
         qualifiedTypeLookupSpelling: hookOf(new Map(), []),
       }),
@@ -422,7 +522,7 @@ describe('foldReceiverChain — dotted element spellings', () => {
     const seen: TypeRef[] = [];
     const hook = hookOf(new Map([['ns.Item', 'Item']]), seen);
     expect(
-      foldIn(ctx, '2|repos|i', { elementTypeOf: dottedElement, qualifiedTypeLookupSpelling: hook }),
+      foldIn(ctx, '3|repos|i', { elementTypeOf: dottedElement, qualifiedTypeLookupSpelling: hook }),
     ).toMatchObject({ qualifiedName: 'Item' });
     expect(asked(seen)).toEqual([
       ['User', 'User[]', repos?.declaredAtScope],
@@ -436,7 +536,7 @@ describe('foldReceiverChain — dotted element spellings', () => {
   ])('declines when the hook %s the element, never guessing its simple name', (_label, answer) => {
     const hook = hookOf(new Map([['ns.Item', answer]]), []);
     expect(
-      foldIn(ctx, '2|repos|i', { elementTypeOf: dottedElement, qualifiedTypeLookupSpelling: hook }),
+      foldIn(ctx, '3|repos|i', { elementTypeOf: dottedElement, qualifiedTypeLookupSpelling: hook }),
     ).toBeUndefined();
   });
 });
@@ -444,6 +544,7 @@ describe('foldReceiverChain — dotted element spellings', () => {
 // ── C#: a real indexer, and the containers around it ────────────────────────
 
 const CSHARP_SOURCE = `using System.Collections.Generic;
+using System.Threading.Tasks;
 
 class Row {
     public void Render() {}
@@ -451,6 +552,8 @@ class Row {
 
 class Table {
     public Row this[int i] { get { return null; } }
+    public Task<Row> LoadAsync() { return null; }
+    public ValueTask<Row> FindAsync() { return default; }
     public void Render() {}
 }
 
@@ -476,23 +579,32 @@ if (csEntryScope === undefined) throw new Error('no C# scope binding `t`');
 const csCtx: FoldContext = { fixture: csFixture, inScope: csEntryScope.id as ScopeId };
 
 describe('foldReceiverChain — C# indexer vs C# containers', () => {
+  it.each(['LoadAsync', 'FindAsync'])(
+    'uses the normalized result only after awaiting %s',
+    (name) => {
+      const options = { hoistedTypeBindingsRequireOwner: true };
+      expect(foldIn(csCtx, `2|t|c${name}|a`, options)).toMatchObject({ qualifiedName: 'Row' });
+      expect(foldIn(csCtx, `2|t|c${name}`, options)).toBeUndefined();
+    },
+  );
+
   it('declines a subscript on a class that declares an indexer', () => {
     // `Table` has `public Row this[int i]` AND its own `Render`. `t[0].Render()`
     // is `Row.Render`; identity made it `Table.Render`.
-    expect(foldIn(csCtx, '2|t|i')).toBeUndefined();
+    expect(foldIn(csCtx, '3|t|i')).toBeUndefined();
   });
 
   it('declines a subscript on a class with neither indexer nor container spelling', () => {
-    expect(foldIn(csCtx, '2|bare|i')).toBeUndefined();
+    expect(foldIn(csCtx, '3|bare|i')).toBeUndefined();
   });
 
   it('resolves a dictionary subscript to the VALUE type', () => {
-    expect(foldIn(csCtx, '2|rows|i')).toMatchObject({ qualifiedName: 'Row', type: 'Class' });
+    expect(foldIn(csCtx, '3|rows|i')).toMatchObject({ qualifiedName: 'Row', type: 'Class' });
   });
 
   it('resolves a list subscript whose spelling capture reduced away', () => {
     // C#'s `stripGeneric` collapses `List<Row>` to `Row` at capture, so this
     // cell depends entirely on the retained spelling.
-    expect(foldIn(csCtx, '2|items|i')).toMatchObject({ qualifiedName: 'Row', type: 'Class' });
+    expect(foldIn(csCtx, '3|items|i')).toMatchObject({ qualifiedName: 'Row', type: 'Class' });
   });
 });

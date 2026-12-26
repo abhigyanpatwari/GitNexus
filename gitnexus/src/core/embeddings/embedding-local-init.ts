@@ -31,11 +31,85 @@ import {
   isEffectiveCudaAvailable,
 } from './onnxruntime-node-resolver.js';
 import { logger } from '../logger.js';
+import { assertEmbeddingDeviceParity } from './embedding-device-parity.js';
+import {
+  EmbeddingProbeTimeoutError,
+  withEmbeddingProbeTimeout,
+} from './embedding-probe-timeout.js';
 
 let embedderInstance: FeatureExtractionPipeline | null = null;
 let initPromise: Promise<FeatureExtractionPipeline> | null = null;
 let currentDevice: EmbeddingSidecarDevice | null = null;
 let activeDimensions = DEFAULT_EMBEDDING_CONFIG.dimensions;
+let fatalInitializationError: EmbeddingProbeTimeoutError | undefined;
+
+const DEVICE_PROBE_TEXTS = [
+  'function add(a, b) { return a + b; }',
+  'Read the configuration file and handle missing network credentials.',
+];
+
+const checkGpuParity = async (
+  device: 'dml' | 'cuda',
+  candidate: FeatureExtractionPipeline,
+  createCpu: () => Promise<FeatureExtractionPipeline>,
+  warn: (reason: string) => void,
+): Promise<{ embedder: FeatureExtractionPipeline; device: 'dml' | 'cuda' | 'cpu' }> => {
+  let cpu: FeatureExtractionPipeline | undefined;
+  let selected: FeatureExtractionPipeline | undefined;
+  let inferenceStillRunning = false;
+  try {
+    cpu = await createCpu();
+    const referenceEmbedder = cpu;
+    const options = { pooling: 'mean', normalize: true };
+    const reference = await withEmbeddingProbeTimeout(() =>
+      referenceEmbedder(DEVICE_PROBE_TEXTS, options),
+    );
+    try {
+      const result = await withEmbeddingProbeTimeout(() => candidate(DEVICE_PROBE_TEXTS, options));
+      assertEmbeddingDeviceParity(result, reference, DEVICE_PROBE_TEXTS.length, device);
+    } catch (error) {
+      if (error instanceof EmbeddingProbeTimeoutError) throw error;
+      warn((error instanceof Error ? error.message : String(error)) + '; falling back to CPU');
+      selected = cpu;
+      return { embedder: cpu, device: 'cpu' };
+    }
+    selected = candidate;
+    return { embedder: candidate, device };
+  } catch (error) {
+    if (error instanceof EmbeddingProbeTimeoutError) {
+      inferenceStillRunning = true;
+      fatalInitializationError = error;
+      warn('probe timed out; retiring the sidecar instead of reusing an active native session');
+      throw error;
+    }
+    // An unchecked CUDA session cannot be published in the same vector space
+    // as CPU. Retire both sessions and let the outer loop try a fresh CPU.
+    warn('could not complete the CPU reference probe; falling back to CPU');
+    throw error;
+  } finally {
+    // Do not dispose concurrently with timed-out native inference. The parent
+    // retires this process; no session from it can become queryable.
+    if (!inferenceStillRunning) await disposeUnusedSessions([candidate, cpu], selected);
+  }
+};
+
+/** Dispose every validation session except the one selected for use. */
+const disposeUnusedSessions = async (
+  sessions: readonly (FeatureExtractionPipeline | undefined)[],
+  selected: FeatureExtractionPipeline | undefined,
+): Promise<void> => {
+  await Promise.all(
+    sessions
+      .filter((session) => session !== undefined && session !== selected)
+      .map(async (session) => {
+        try {
+          await session?.dispose?.();
+        } catch (error) {
+          logger.warn({ err: error }, 'Failed to dispose an embedding validation session');
+        }
+      }),
+  );
+};
 
 const formatDeviceLabel = (device: EmbeddingSidecarDevice): string => {
   switch (device) {
@@ -54,7 +128,9 @@ export const initLocalEmbedder = async (
   onProgress?: ModelProgressCallback,
   config: Partial<EmbeddingConfig> = {},
   forceDevice?: EmbeddingSidecarDevice,
+  onWarning?: (message: string) => void,
 ): Promise<FeatureExtractionPipeline> => {
+  if (fatalInitializationError) throw fatalInitializationError;
   const runtimeBlocker = getLocalEmbeddingRuntimeBlocker();
   if (runtimeBlocker) {
     throw new Error(runtimeBlocker);
@@ -129,39 +205,57 @@ export const initLocalEmbedder = async (
             logger.info('🔧 Using WASM backend (slower)...');
           }
 
-          embedderInstance = await withHfDownloadRetry(
-            () =>
-              pipeline('feature-extraction', finalConfig.modelId, {
-                device: device,
-                dtype: 'fp32',
-                progress_callback: progressCallback,
-                session_options: {
-                  logSeverityLevel: 3,
-                  intraOpNumThreads: finalConfig.threads,
-                  interOpNumThreads: 1,
-                  executionMode: 'sequential',
-                },
-              }),
-            {
-              onRetry: isDev
-                ? (attempt, max, err) =>
-                    logger.warn(
-                      { attempt, max, err: err.message },
-                      `⚠️  Model download network error (attempt ${attempt}/${max}), retrying…`,
-                    )
-                : undefined,
-            },
-          );
-          currentDevice = device;
+          const createEmbedder = (target: EmbeddingSidecarDevice) =>
+            withHfDownloadRetry(
+              () =>
+                pipeline('feature-extraction', finalConfig.modelId, {
+                  device: target,
+                  dtype: 'fp32',
+                  progress_callback: progressCallback,
+                  session_options: {
+                    logSeverityLevel: 3,
+                    intraOpNumThreads: finalConfig.threads,
+                    interOpNumThreads: 1,
+                    executionMode: 'sequential',
+                  },
+                }),
+              {
+                onRetry: isDev
+                  ? (attempt, max, err) =>
+                      logger.warn(
+                        { attempt, max, err: err.message },
+                        `⚠️  Model download network error (attempt ${attempt}/${max}), retrying…`,
+                      )
+                  : undefined,
+              },
+            );
+          const candidate = await createEmbedder(device);
+          const selected =
+            device === 'dml' || device === 'cuda'
+              ? await checkGpuParity(
+                  device,
+                  candidate,
+                  () => createEmbedder('cpu'),
+                  (reason) => {
+                    const label = device === 'dml' ? 'DirectML' : 'CUDA';
+                    const message = `${label} embedding validation failed: ${reason}.`;
+                    logger.warn(message);
+                    onWarning?.(message);
+                  },
+                )
+              : { embedder: candidate, device };
+          embedderInstance = selected.embedder;
+          currentDevice = selected.device;
           activeDimensions = finalConfig.dimensions;
 
           if (isDev) {
-            logger.info(`✅ Using ${formatDeviceLabel(device)} backend`);
+            logger.info(`✅ Using ${formatDeviceLabel(selected.device)} backend`);
             logger.info('✅ Embedding model loaded successfully');
           }
 
-          return embedderInstance!;
+          return selected.embedder;
         } catch (deviceError) {
+          if (deviceError instanceof EmbeddingProbeTimeoutError) throw deviceError;
           const errMsg = deviceError instanceof Error ? deviceError.message : String(deviceError);
           if (isHfDownloadFailure(errMsg)) {
             const endpointHint = process.env.HF_ENDPOINT

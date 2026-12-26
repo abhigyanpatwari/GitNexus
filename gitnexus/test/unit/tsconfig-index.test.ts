@@ -12,6 +12,9 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   loadTsconfigIndex,
+  projectTsconfigFor,
+  sameModuleKind,
+  sameResolutionOptions,
   tsconfigFor,
 } from '../../src/core/ingestion/languages/typescript/tsconfig.js';
 
@@ -115,6 +118,37 @@ describe('extends chains', () => {
     // and `lib`, never `paths`) is a no-op here either way.
     expect(scope?.baseUrl).toBe('node_modules/@acme/tsconfig/src');
     expect(scope?.paths[0]?.targets).toEqual(['node_modules/@acme/tsconfig/src/shared/*']);
+  });
+
+  // tsc 7.0.2 on these three trees: TS6053 (file 'pkg/cfg' not found) and nothing inherited for
+  // the first, `cfg.json` read for the second, `cfg.json/tsconfig.json` read for the third.
+  it.each([
+    ['only a file with the name as written', 'pkg/cfg', { cfg: 'written' }, undefined],
+    [
+      'that file beside one ending in .json',
+      'pkg/cfg',
+      { cfg: 'written', 'cfg.json': 'json' },
+      ['node_modules/pkg/json/*'],
+    ],
+    [
+      'a directory whose name ends in .json',
+      'pkg/cfg.json',
+      { 'cfg.json/tsconfig.json': 'inside' },
+      ['node_modules/pkg/cfg.json/inside/*'],
+    ],
+  ])('reads a package-form `extends` as tsc does: %s', async (_label, spec, files, expected) => {
+    const aliasing = (dir: string) =>
+      JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '~/*': [`./${dir}/*`] } } });
+    const root = repo({
+      ...Object.fromEntries(
+        Object.entries(files).map(([file, dir]) => [`node_modules/pkg/${file}`, aliasing(dir)]),
+      ),
+      'tsconfig.json': JSON.stringify({ extends: spec }),
+    });
+
+    const scope = tsconfigFor(await loadTsconfigIndex(root), 'src/main.ts');
+
+    expect(scope?.paths[0]?.targets).toEqual(expected);
   });
 
   it('keeps the extending config’s own options when the package is not installed', async () => {
@@ -251,5 +285,292 @@ describe('parsing', () => {
 
   it('returns null for a repo with no config at all', async () => {
     expect(await loadTsconfigIndex(repo({ 'src/a.ts': '' }))).toBeNull();
+  });
+});
+
+describe('solution-style configs (#4613)', () => {
+  // A solution-style `tsconfig.json` (`"files": []` plus `references`) owns no
+  // files: tsserver opens a file in the referenced project that includes it.
+  // The nearest-config rule must not hand the file to the empty solution when
+  // that project sits in the same directory (the Vite default layout).
+  const references = [{ path: './tsconfig.app.json' }, { path: './tsconfig.node.json' }];
+  const viteLayout = {
+    'tsconfig.json': JSON.stringify({ files: [], references }),
+    'tsconfig.app.json': JSON.stringify({
+      compilerOptions: { module: 'esnext', paths: { '@/*': ['./src/*'] } },
+      include: ['src'],
+    }),
+    'tsconfig.node.json': JSON.stringify({
+      compilerOptions: { module: 'nodenext' },
+      include: ['vite.config.ts'],
+    }),
+  };
+
+  it.each([{ files: [] }, { include: [] }, { files: [], include: [] }])(
+    'delegates the explicit empty selection %j to referenced projects',
+    async (selection) => {
+      const index = await loadTsconfigIndex(
+        repo({
+          ...viteLayout,
+          'tsconfig.json': JSON.stringify({ ...selection, references }),
+        }),
+      );
+
+      const app = projectTsconfigFor(index, 'src/components/Panel.tsx', sameResolutionOptions);
+      expect(app?.paths.map((mapping) => mapping.pattern)).toEqual(['@/*']);
+      expect(app?.module).toBe('esnext');
+      expect(projectTsconfigFor(index, 'vite.config.ts', sameResolutionOptions)?.module).toBe(
+        'nodenext',
+      );
+    },
+  );
+
+  it('matches an explicit filename below a wildcard directory in a referenced project', async () => {
+    const index = await loadTsconfigIndex(
+      repo({
+        ...viteLayout,
+        'tsconfig.app.json': JSON.stringify({
+          compilerOptions: { paths: { '@/*': ['./src/*'] } },
+          include: ['src/*/entry.ts'],
+        }),
+      }),
+    );
+    const select = (file: string) => projectTsconfigFor(index, file, sameResolutionOptions);
+    expect(select('src/pkg/entry.ts')?.paths.map((mapping) => mapping.pattern)).toEqual(['@/*']);
+    expect(select('src/pkg/other.ts')?.files).toEqual([]);
+    expect(select('src/pkg/nested/entry.ts')?.files).toEqual([]);
+  });
+
+  it.each([
+    ['src/v1.0', false],
+    ['src/v1.0/**/*', true],
+  ] as const)(
+    'matches tsc project selection for the dotted include %s',
+    async (pattern, included) => {
+      const index = await loadTsconfigIndex(
+        repo({
+          ...viteLayout,
+          'tsconfig.app.json': JSON.stringify({
+            compilerOptions: { paths: { '@/*': ['./src/*'] } },
+            include: [pattern],
+          }),
+        }),
+      );
+      const project = projectTsconfigFor(index, 'src/v1.0/app.ts', sameResolutionOptions);
+      expect(project?.paths.some(({ pattern }) => pattern === '@/*')).toBe(included);
+    },
+  );
+
+  it('uses the recursive default include for a project inside a dotted directory', async () => {
+    const index = await loadTsconfigIndex(
+      repo({
+        'v1.0/tsconfig.json': viteLayout['tsconfig.json'],
+        'v1.0/tsconfig.app.json': JSON.stringify({ compilerOptions: { module: 'esnext' } }),
+        'v1.0/tsconfig.node.json': viteLayout['tsconfig.node.json'],
+      }),
+    );
+    expect(projectTsconfigFor(index, 'v1.0/src/app.ts', sameResolutionOptions)?.module).toBe(
+      'esnext',
+    );
+  });
+
+  it.each([
+    [{}, false, false],
+    [{ include: ['**/*'] }, false, false],
+    [{ exclude: [] }, true, true],
+    [{ exclude: ['src'] }, true, true],
+    [{ files: ['out/gen.ts'] }, true, false],
+  ] as const)('applies implicit output exclusions with %j', async (selection, out, types) => {
+    const index = await loadTsconfigIndex(
+      repo({
+        'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './app.json' }] }),
+        'config/base.json': JSON.stringify({
+          compilerOptions: { outDir: '../out', declaration: true, declarationDir: '../types.v1' },
+        }),
+        'app.json': JSON.stringify({
+          extends: './config/base.json',
+          compilerOptions: { module: 'esnext' },
+          ...selection,
+        }),
+      }),
+    );
+    const selected = (file: string) =>
+      projectTsconfigFor(index, file, sameModuleKind)?.module === 'esnext';
+    expect(selected('out/gen.ts')).toBe(out);
+    expect(selected('types.v1/gen.d.ts')).toBe(types);
+  });
+
+  it('applies the derived output directory after resolving extends', async () => {
+    const index = await loadTsconfigIndex(
+      repo({
+        'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './app.json' }] }),
+        'config/base.json': JSON.stringify({ compilerOptions: { outDir: '../out' } }),
+        'app.json': JSON.stringify({
+          extends: './config/base.json',
+          compilerOptions: { outDir: 'new', module: 'esnext' },
+        }),
+      }),
+    );
+    expect(projectTsconfigFor(index, 'out/gen.ts', sameModuleKind)?.module).toBe('esnext');
+    expect(projectTsconfigFor(index, 'new/gen.ts', sameModuleKind)?.module).toBeUndefined();
+  });
+
+  it('keeps the solution config for a file no referenced project includes', async () => {
+    const index = await loadTsconfigIndex(repo(viteLayout));
+
+    const scope = projectTsconfigFor(index, 'scripts/release.ts', sameResolutionOptions);
+    expect(scope?.files).toEqual([]);
+    expect(scope?.paths).toEqual([]);
+  });
+
+  it('uses the projects that include a file when they agree', async () => {
+    const options = { compilerOptions: { baseUrl: '.', paths: { '@lib/*': ['lib/*'] } } };
+    const index = await loadTsconfigIndex(
+      repo({
+        'tsconfig.json': JSON.stringify({
+          files: [],
+          references: [{ path: './a.project.json' }, { path: './b.project.json' }],
+        }),
+        'a.project.json': JSON.stringify({ ...options, include: ['src'] }),
+        'b.project.json': JSON.stringify({ ...options, include: ['src', 'test'] }),
+      }),
+    );
+
+    expect(
+      projectTsconfigFor(index, 'src/main.ts', sameResolutionOptions)?.paths.map((m) => m.pattern),
+    ).toEqual(['@lib/*']);
+  });
+
+  it('declines when the projects that include a file disagree', async () => {
+    const index = await loadTsconfigIndex(
+      repo({
+        'tsconfig.json': JSON.stringify({
+          files: [],
+          references: [{ path: './a.project.json' }, { path: './b.project.json' }],
+        }),
+        'a.project.json': JSON.stringify({
+          compilerOptions: { baseUrl: '.', paths: { '@lib/*': ['libA/*'] } },
+          include: ['src'],
+        }),
+        'b.project.json': JSON.stringify({
+          compilerOptions: { baseUrl: '.', paths: { '@lib/*': ['libB/*'] } },
+          include: ['src'],
+        }),
+      }),
+    );
+
+    // Two programs map `@lib/*` differently: picking either one would publish
+    // an edge the other program contradicts, so the file keeps the solution.
+    const scope = projectTsconfigFor(index, 'src/main.ts', sameResolutionOptions);
+    expect(scope?.files).toEqual([]);
+    expect(scope?.paths).toEqual([]);
+  });
+
+  it('compares only the options each caller reads', async () => {
+    const shared = { '@/*': ['./shared/*'] };
+    const index = await loadTsconfigIndex(
+      repo({
+        'tsconfig.json': JSON.stringify({
+          files: [],
+          references: [{ path: './tsconfig.app.json' }, { path: './tsconfig.node.json' }],
+        }),
+        'tsconfig.app.json': JSON.stringify({
+          compilerOptions: { module: 'esnext', paths: shared },
+          include: ['src', 'shared'],
+        }),
+        'tsconfig.node.json': JSON.stringify({
+          compilerOptions: { module: 'nodenext', paths: shared },
+          include: ['vite.config.ts', 'shared'],
+        }),
+      }),
+    );
+
+    // Both programs map `@/*` alike, so the alias resolves although their
+    // `module` kinds differ; the module kind itself stays undecided.
+    const resolution = projectTsconfigFor(index, 'shared/util.ts', sameResolutionOptions);
+    expect(resolution?.paths.map((m) => m.pattern)).toEqual(['@/*']);
+    expect(projectTsconfigFor(index, 'shared/util.ts', sameModuleKind)?.module).toBeUndefined();
+  });
+
+  it('reads the module kind when the including projects share it but not their aliases', async () => {
+    const index = await loadTsconfigIndex(
+      repo({
+        'tsconfig.json': JSON.stringify({
+          files: [],
+          references: [{ path: './a.project.json' }, { path: './b.project.json' }],
+        }),
+        'a.project.json': JSON.stringify({
+          compilerOptions: { module: 'nodenext', paths: { '@lib/*': ['libA/*'] } },
+          include: ['src'],
+        }),
+        'b.project.json': JSON.stringify({
+          compilerOptions: { module: 'nodenext', paths: { '@lib/*': ['libB/*'] } },
+          include: ['src'],
+        }),
+      }),
+    );
+
+    expect(projectTsconfigFor(index, 'src/main.ts', sameModuleKind)?.module).toBe('nodenext');
+    expect(projectTsconfigFor(index, 'src/main.ts', sameResolutionOptions)?.paths).toEqual([]);
+  });
+
+  it('leaves a dot-prefixed directory out of an include wildcard, as tsc does', async () => {
+    const index = await loadTsconfigIndex(repo(viteLayout));
+
+    // tsc's `include` wildcards skip names that start with a dot:
+    // `tsc -p tsconfig.app.json --listFilesOnly` does not list `src/.gen/g.ts`.
+    expect(projectTsconfigFor(index, 'src/.gen/g.ts', sameResolutionOptions)?.files).toEqual([]);
+    expect(
+      projectTsconfigFor(index, 'src/gen/g.ts', sameResolutionOptions)?.paths.map((m) => m.pattern),
+    ).toEqual(['@/*']);
+  });
+
+  it.each([
+    {},
+    { include: ['src'] },
+    { files: [], include: ['src'] },
+    { files: ['src/main.ts'], include: [] },
+  ])('keeps a config that selects files itself in charge for %j', async (selection) => {
+    const index = await loadTsconfigIndex(
+      repo({
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: { baseUrl: '.', paths: { '@root/*': ['src/*'] } },
+          ...selection,
+          references: [{ path: './tsconfig.app.json' }],
+        }),
+        'tsconfig.app.json': JSON.stringify({
+          compilerOptions: { baseUrl: '.', paths: { '@app/*': ['src/*'] } },
+          include: ['src'],
+        }),
+      }),
+    );
+
+    expect(
+      projectTsconfigFor(index, 'src/main.ts', sameResolutionOptions)?.paths.map((m) => m.pattern),
+    ).toEqual(['@root/*']);
+  });
+
+  it('leaves tsconfigFor, which global declarations use for ownership, on the nearest config', async () => {
+    const index = await loadTsconfigIndex(repo(viteLayout));
+
+    // Script globals keep their own program membership (#4084); only module
+    // options move to the referenced project.
+    expect(tsconfigFor(index, 'src/components/Panel.tsx')?.files).toEqual([]);
+  });
+
+  it('still prefers tsconfig.json over the base it extends in the same directory', async () => {
+    const index = await loadTsconfigIndex(
+      repo({
+        'tsconfig.base.json': JSON.stringify({ compilerOptions: { baseUrl: 'src' } }),
+        'tsconfig.json': JSON.stringify({
+          extends: './tsconfig.base.json',
+          compilerOptions: { paths: { '@/*': ['*'] } },
+        }),
+      }),
+    );
+
+    expect(
+      projectTsconfigFor(index, 'src/main.ts', sameResolutionOptions)?.paths.map((m) => m.pattern),
+    ).toEqual(['@/*']);
   });
 });

@@ -33,6 +33,9 @@ export async function publishVectorGeneration(
   if (
     !previous?.graphGeneration ||
     previous.incrementalInProgress ||
+    (previous.embeddingDeferred &&
+      previous.deferredVectorIdentity !== undefined &&
+      previous.deferredVectorIdentity !== generation.vectorIdentity) ||
     previous.graphGeneration.id !== generation.graphGeneration ||
     previous.embeddingJob?.identity !== generation.identity ||
     previous.embeddingJob?.graphGeneration !== generation.graphGeneration ||
@@ -44,6 +47,9 @@ export async function publishVectorGeneration(
     ...previous,
     vectorGeneration: generation,
     embeddingJob: undefined,
+    embeddingDeferred: undefined,
+    deferredVectorIdentity: undefined,
+    embeddingSkipped: undefined,
     embeddingCheckpoint: undefined,
     embeddingDims: generation.dimensions,
     stats: { ...previous.stats, embeddings: generation.chunks },

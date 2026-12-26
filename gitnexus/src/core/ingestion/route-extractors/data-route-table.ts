@@ -805,6 +805,49 @@ function isRouteHandlerDesignatorReference(node: SyntaxNode, routeEntry: SyntaxN
   );
 }
 
+function routeTableCandidate(node: SyntaxNode) {
+  const value = node.childForFieldName('value');
+  if (value?.type !== 'array') return undefined;
+  const name = node.childForFieldName('name');
+  if (name?.type !== 'identifier') return undefined;
+  const table = name.text;
+  if (!ROUTE_BINDING_HINT.test(table) || !isConstDeclarator(node)) return undefined;
+  return { table, value };
+}
+
+function routesFromTable(
+  value: SyntaxNode,
+  bindingCounts: ReadonlyMap<string, number>,
+  handlerReferences: HandlerReferenceIndex,
+  blockedIdentities: Set<string>,
+): DataRouteTableRoute[] | null {
+  const routes: DataRouteTableRoute[] = [];
+  let blocksFollowingCandidates = false;
+  for (const entry of value.namedChildren) {
+    if (entry.type === 'comment') continue;
+    if (entry.type !== 'object') return null;
+    const route = routeFromObject(entry);
+    if (route === null) {
+      const identity = staticRouteIdentity(entry);
+      if (identity === null) blocksFollowingCandidates = true;
+      else blockedIdentities.add(identity);
+      continue;
+    }
+    const handlerRoot = route.handlerDesignator.split('.')[0];
+    if (
+      blocksFollowingCandidates ||
+      handlerRoot === undefined ||
+      (bindingCounts.get(handlerRoot) ?? 0) > 1 ||
+      !hasStableHandlerBinding(handlerReferences, handlerRoot, entry)
+    ) {
+      blockedIdentities.add(`${route.method}\0${route.path}`);
+      continue;
+    }
+    routes.push(route);
+  }
+  return routes;
+}
+
 /** Return static route facts shared by ingestion and group contract extraction. */
 export function scanDataRouteTables(tree: Parser.Tree): DataRouteTableRoute[] {
   const source = tree.rootNode.text;
@@ -812,63 +855,29 @@ export function scanDataRouteTables(tree: Parser.Tree): DataRouteTableRoute[] {
 
   const routes: DataRouteTableRoute[] = [];
   const blockedIdentities = new Set<string>();
-  let hasUnknownTableEntries = false;
-  const bindingCounts = collectBindingCounts(tree.rootNode);
-  const handlerReferences = collectHandlerReferences(tree.rootNode);
-  const visit = (node: SyntaxNode): void => {
-    if (node.type === 'variable_declarator') {
-      const name = node.childForFieldName('name');
-      const value = node.childForFieldName('value');
-      if (
-        name?.type === 'identifier' &&
-        ROUTE_BINDING_HINT.test(name.text) &&
-        bindingCounts.get(name.text) === 1 &&
-        isConstDeclarator(node) &&
-        value?.type === 'array' &&
-        hasOnlyDispatchReferences(lexicalContainer(node), node, name.text) &&
-        hasOnlyIngressReferences(lexicalContainer(node)) &&
-        hasDispatchLoop(lexicalContainer(node), name.text, bindingCounts)
-      ) {
-        const parsedRoutes: DataRouteTableRoute[] = [];
-        let blocksFollowingCandidates = false;
-        for (const entry of value.namedChildren) {
-          if (entry.type === 'comment') continue;
-          if (entry.type !== 'object') {
-            hasUnknownTableEntries = true;
-            continue;
-          }
-          const route = routeFromObject(entry);
-          if (route === null) {
-            const identity = staticRouteIdentity(entry);
-            if (identity !== null) blockedIdentities.add(identity);
-            if (identity === null) {
-              blocksFollowingCandidates = true;
-            }
-            continue;
-          }
-          const identity = `${route.method}\0${route.path}`;
-          if (blocksFollowingCandidates) {
-            blockedIdentities.add(identity);
-            continue;
-          }
-          const handlerRoot = route.handlerDesignator.split('.')[0];
-          if (
-            handlerRoot === undefined ||
-            (bindingCounts.get(handlerRoot) ?? 0) > 1 ||
-            !hasStableHandlerBinding(handlerReferences, handlerRoot, entry)
-          ) {
-            blockedIdentities.add(identity);
-            continue;
-          }
-          parsedRoutes.push(route);
-        }
-        routes.push(...parsedRoutes);
-      }
-    }
-    for (const child of node.namedChildren) visit(child);
-  };
-  visit(tree.rootNode);
-  if (hasUnknownTableEntries) return [];
+  let bindingCounts: ReadonlyMap<string, number> | undefined;
+  let handlerReferences: HandlerReferenceIndex | undefined;
+  for (const node of tree.rootNode.descendantsOfType('variable_declarator')) {
+    const candidate = routeTableCandidate(node);
+    if (!candidate) continue;
+    const { table, value } = candidate;
+    // Build the file-wide indexes only after finding a potential route table.
+    bindingCounts ??= collectBindingCounts(tree.rootNode);
+    if (bindingCounts.get(table) !== 1) continue;
+    const container = lexicalContainer(node);
+    if (
+      !hasOnlyDispatchReferences(container, node, table) ||
+      !hasOnlyIngressReferences(container) ||
+      !hasDispatchLoop(container, table, bindingCounts)
+    )
+      continue;
+
+    handlerReferences ??= collectHandlerReferences(tree.rootNode);
+    const entries = routesFromTable(value, bindingCounts, handlerReferences, blockedIdentities);
+    // An unknown entry could shadow any route in the file.
+    if (!entries) return [];
+    for (const route of entries) routes.push(route);
+  }
   return routes.filter((route) => !blockedIdentities.has(`${route.method}\0${route.path}`));
 }
 

@@ -142,6 +142,21 @@ type QueryMatchLike = {
   captures: Array<{ name: string; node: SyntaxNode }>;
 };
 
+/** Resolve a provider-owned declarator once per capture map, before computing labels or positions. */
+export function definitionCaptureMap(
+  match: QueryMatchLike,
+  provider: LanguageProvider,
+): Record<string, SyntaxNode> {
+  const captures: Record<string, SyntaxNode> = {};
+  for (const capture of match.captures) captures[capture.name] = capture.node;
+  const declarator = captures['name.declarator'];
+  if (declarator) {
+    const name = provider.declaratorName?.(declarator);
+    if (name) captures.name = name;
+  }
+  return captures;
+}
+
 const nodeRangeKey = (node: SyntaxNode): string =>
   `${node.startPosition.row}:${node.startPosition.column}:${node.endPosition.row}:${node.endPosition.column}`;
 
@@ -272,10 +287,7 @@ export const buildDefinitionPreScan = (
     // ONE capture-map build per match feeds both suppression sets. These used
     // to be two independent passes over `matches` (each rebuilding this object)
     // on the hot per-file parse path.
-    const captureMap: Record<string, SyntaxNode> = {};
-    for (const capture of match.captures) {
-      captureMap[capture.name] = capture.node;
-    }
+    const captureMap = definitionCaptureMap(match, provider);
 
     const definitionNode = getDefinitionNodeFromCaptures(captureMap);
     if (definitionNode === null) continue;
@@ -704,6 +716,12 @@ export interface EnclosingClassInfo {
    * node id. When absent, `classId` (the simple-tail key) is unchanged.
    */
   qualifiedClassId?: string;
+  /**
+   * The enclosing type's qualified name (e.g. "N.Box<bool>" or "N.Box")
+   * when `qualifiedNodeId` is enabled and the qualified name adds scope or
+   * normalization beyond `className`. Used to qualify member node IDs.
+   */
+  qualifiedClassName?: string;
 }
 
 /** Walk up AST to find enclosing class/struct/interface/impl, return its ID and name.
@@ -989,6 +1007,16 @@ export const synthesizeJavaTypeIdentity = (
   return identity;
 };
 
+/**
+ * An owner name as one line (#4384). A name the source splits across lines,
+ * such as a C++ specialization `formatter<A,\n    B>`, keeps the line break
+ * and indentation in `node.text`, and a CRLF checkout adds a carriage return
+ * that no node id may contain. Each whitespace run that holds a line break
+ * becomes one space, so a name written on one line is returned unchanged.
+ */
+export const singleLineName = (text: string): string =>
+  /[\r\n]/.test(text) ? text.replace(/\s+/g, (run) => (/[\r\n]/.test(run) ? ' ' : run)) : text;
+
 export const findEnclosingClassInfo = (
   node: SyntaxNode,
   filePath: string,
@@ -1023,7 +1051,14 @@ export const findEnclosingClassInfo = (
    * through to the generic derivation.
    */
   resolveContainerTypeOwner?: LanguageProvider['resolveContainerTypeOwner'],
-  resolveDetachedOwnerName?: LanguageProvider['resolveDetachedOwnerName'],
+  {
+    resolveDetachedOwnerName,
+    qualifiedMemberIds = false,
+  }: {
+    resolveDetachedOwnerName?: LanguageProvider['resolveDetachedOwnerName'];
+    /** Also answer `qualifiedClassName` (`ClassExtractor.qualifiedMemberIds`). */
+    qualifiedMemberIds?: boolean;
+  } = {},
 ): EnclosingClassInfo | null => {
   let current = node.parent;
   let iterations = 0;
@@ -1037,7 +1072,7 @@ export const findEnclosingClassInfo = (
       return null;
     }
     const detachedOwnerName = resolveDetachedOwnerName?.(current);
-    if (detachedOwnerName !== undefined) return { className: detachedOwnerName };
+    if (detachedOwnerName !== undefined) return { className: singleLineName(detachedOwnerName) };
     // Go: the `type_spec` IS the declared type (`type User struct { ... }`, and
     // one per member of a grouped `type ( A struct{…}; B struct{…} )` block).
     //
@@ -1069,7 +1104,13 @@ export const findEnclosingClassInfo = (
     // enum constant, and every C# `object_creation_expression`), so the
     // walk continues unchanged for those — including on to
     // `enum_declaration`, which sits in CLASS_CONTAINER_TYPES below.
-    if (isJavaAnonymousBodyNode(current) || JAVA_ANON_HOST_TYPES.has(current.type)) {
+    // The synthetic body owns its members. The declaration's own name
+    // still belongs to the surrounding type.
+    if (
+      JAVA_ANON_HOST_TYPES.has(current.type) ||
+      (isJavaAnonymousBodyNode(current) &&
+        current.childForFieldName?.('name')?.startIndex !== node.startIndex)
+    ) {
       const identity = synthesizeJavaTypeIdentity(current);
       if (identity !== undefined) {
         return {
@@ -1282,6 +1323,21 @@ export const findEnclosingClassInfo = (
         // unchanged. (Go receiver / Rust impl branches return earlier and are
         // intentionally untouched here.)
         const qualifiedOwnerName = getQualifiedOwnerName?.(current, nameNode.text);
+        // Member ids keep the class's own template arguments (`N.Box<bool>`)
+        // unless the qualified path already carries them.
+        let qualifiedClassName: string | undefined;
+        if (qualifiedMemberIds && qualifiedOwnerName != null) {
+          const templateSuffix = nameNode.text.slice(stripTemplateArguments(nameNode.text).length);
+          const trailingOwnerSegment = qualifiedOwnerName.slice(
+            qualifiedOwnerName.lastIndexOf('.') + 1,
+          );
+          const memberOwnerName =
+            templateSuffix && !trailingOwnerSegment.includes('<')
+              ? `${qualifiedOwnerName}${templateSuffix}`
+              : qualifiedOwnerName;
+          const ownerName = singleLineName(memberOwnerName);
+          if (ownerName !== singleLineName(nameNode.text)) qualifiedClassName = ownerName;
+        }
         const qualifiedClassId =
           qualifiedOwnerName != null && qualifiedOwnerName !== nameNode.text
             ? generateId(
@@ -1295,8 +1351,9 @@ export const findEnclosingClassInfo = (
             : undefined;
         return {
           classId: generateId(label, `${filePath}:${classIdName}`),
-          className: nameNode.text,
+          className: singleLineName(nameNode.text),
           ...(qualifiedClassId !== undefined ? { qualifiedClassId } : {}),
+          ...(qualifiedClassName !== undefined ? { qualifiedClassName } : {}),
         };
       }
     }

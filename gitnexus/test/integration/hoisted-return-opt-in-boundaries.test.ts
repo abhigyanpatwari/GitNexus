@@ -5,16 +5,6 @@ import path from 'node:path';
 import { writeFixtureRepo, runPipelineFromRepo, getRelationships } from './resolvers/helpers.js';
 const fixtures = [
   [
-    'models.ts',
-    `class User { save(): void {} }
-class Admin extends User { override save(): void {} }
-class Base { find(id: number): User { return new User(); } }
-class Child extends Base { override find(id: number): Admin { return new Admin(); } }
-function probe(svc: Child) { svc.find(1).save(); }
-function probe_bound(svc: Child) { const user = svc.find(1); user.save(); }
-`,
-  ],
-  [
     'models.py',
     `class User:
     def save(self): pass

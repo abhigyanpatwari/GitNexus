@@ -57,6 +57,32 @@ describe.each(variants)('$extension local loader extraction', ({ extension, prov
     expect(parsed.parsedImports).toEqual([]);
   });
 
+  it('restores the enclosing loader after a block shadows require', () => {
+    const parsed = extract(`
+      function build() {
+        { const require = () => {}; const ignored = require('./ignored'); }
+        { const sibling = require('./sibling'); sibling(); }
+        const after = require('./after'); after();
+      }
+      const outside = require('./outside'); outside();
+    `);
+    const imports = parsed.parsedImports.map(({ targetRaw, declaredAtScope }) => [
+      targetRaw,
+      parsed.scopes.find((scope) => scope.id === declaredAtScope)?.kind,
+    ]);
+    expect(imports).toEqual([
+      ['./sibling', 'Block'],
+      ['./after', 'Function'],
+      ['./outside', 'Module'],
+    ]);
+    expect(parsed.callableFlowSites?.filter((site) => site.kind === 'invoke')).toMatchObject([
+      { callee: { name: 'require' } },
+      { callee: { name: 'sibling' } },
+      { callee: { name: 'after' } },
+      { callee: { name: 'outside' } },
+    ]);
+  });
+
   it('retains namespace, named, alias and immediately awaited bindings in their function', () => {
     const parsed = extract(`
       async function owner() {

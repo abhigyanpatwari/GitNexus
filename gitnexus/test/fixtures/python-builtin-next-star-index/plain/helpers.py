@@ -1,0 +1,2 @@
+def install(target):
+    pass

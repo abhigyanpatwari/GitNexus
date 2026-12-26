@@ -6,6 +6,7 @@
  */
 
 import type {
+  Capture,
   CaptureMatch,
   ParsedImport,
   Scope,
@@ -15,6 +16,22 @@ import type {
 } from 'gitnexus-shared';
 
 // ─── bindingScopeFor ──────────────────────────────────────────────────────
+
+/** A shadow starts after its initializer. The provider emits a block from
+ *  that position through the rest of the statement list. */
+function shadowBlockAfter(property: Capture, innermost: Scope, tree: ScopeTree): ScopeId | null {
+  const { endLine, endCol } = property.range;
+  for (const id of tree.getChildren(innermost.id)) {
+    const child = tree.getScope(id);
+    if (
+      child?.kind === 'Block' &&
+      child.range.startLine === endLine &&
+      child.range.startCol === endCol
+    )
+      return id;
+  }
+  return null;
+}
 
 /** Swift uses the central extractor's "innermost enclosing scope" default
  *  for most declarations: class-body declarations attach to the Class
@@ -35,6 +52,9 @@ export function swiftBindingScopeFor(
   innermost: Scope,
   tree: ScopeTree,
 ): ScopeId | null {
+  const property = decl['@type-binding.annotation'] ?? decl['@type-binding.constructor'];
+  const shadow = property ? shadowBlockAfter(property, innermost, tree) : null;
+  if (shadow !== null) return shadow;
   if (decl['@type-binding.return'] !== undefined) {
     let cur: Scope | undefined = innermost;
     while (cur !== undefined && cur.kind !== 'Module') {

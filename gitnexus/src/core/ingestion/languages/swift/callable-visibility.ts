@@ -1,6 +1,27 @@
 import type { ParsedFile, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js';
+import { swiftMemberAccessOf } from './overload-labels.js';
+import { swiftCanAccessFile } from './target-siblings.js';
+
+/** Apply the same access rules before narrowing free and member overloads. */
+export function swiftCallableAccess(
+  callerFile: string,
+  candidate: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+): boolean | undefined {
+  if (callerFile === candidate.filePath) return true;
+  const access = swiftMemberAccessOf(indexes, candidate);
+  if (access === undefined) return undefined;
+  if (access === 'private' || access === 'fileprivate') return false;
+  const visibility = access === 'public' || access === 'open' ? 'imported' : 'module';
+  return swiftCanAccessFile(
+    callerFile,
+    candidate.filePath,
+    indexes,
+    access === 'package' ? 'package' : visibility,
+  );
+}
 
 export function swiftIsCallableVisibleFromCaller(ctx: {
   readonly candidate: SymbolDefinition;
@@ -10,6 +31,15 @@ export function swiftIsCallableVisibleFromCaller(ctx: {
   readonly scopes?: ScopeResolutionIndexes;
 }): boolean {
   const indexes = ctx.scopes;
+  // A resolved import alone cannot make a different package's member visible.
+  // Apply the same package gate when owner stamping defers to generic lookup.
+  if (
+    indexes !== undefined &&
+    ctx.callerParsed !== undefined &&
+    swiftMemberAccessOf(indexes, ctx.candidate) === 'package' &&
+    !swiftCanAccessFile(ctx.callerParsed.filePath, ctx.candidate.filePath, indexes, 'package')
+  )
+    return false;
   if (ctx.callerScope === undefined || indexes === undefined || ctx.callArity !== 0) return true;
 
   const name = ctx.candidate.qualifiedName?.split('.').at(-1);

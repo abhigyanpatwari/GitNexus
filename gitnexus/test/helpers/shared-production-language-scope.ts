@@ -21,6 +21,8 @@ const registries = new Set([
   'gitnexus/src/core/analysis-feature-registry.ts',
   'gitnexus/src/core/ingestion/languages/index.ts',
   'gitnexus/src/core/ingestion/languages/analyze-config.ts',
+  'gitnexus/src/core/ingestion/languages/declared-source-directories.ts',
+  'gitnexus/src/core/ingestion/languages/fetch-wrapper-syntax.ts',
   'gitnexus/src/core/ingestion/languages/query-providers.ts',
   'gitnexus/src/core/ingestion/languages/import-candidates.ts',
   'gitnexus/src/core/ingestion/scope-resolution/pipeline/registry.ts',
@@ -57,7 +59,7 @@ export function isSharedProductionFile(
   // These directories are per-framework implementations and protocol pattern registries.
   if (/^gitnexus\/src\/core\/ingestion\/(?:frameworks\/spring|cobol)\//.test(file)) return false;
   if (
-    /^gitnexus\/src\/core\/group\/extractors\/(?:grpc|http|topic|thrift)-patterns\/(?:index|node|jvm)\.ts$/.test(
+    /^gitnexus\/src\/core\/group\/extractors\/(?:dubbo|grpc|http|topic|thrift)-patterns\/(?:index|node|jvm)\.ts$/.test(
       file,
     )
   )

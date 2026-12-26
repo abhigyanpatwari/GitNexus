@@ -37,6 +37,25 @@ describe('group query CLI cleanup', () => {
     expect(disposeMock).not.toHaveBeenCalled();
   });
 
+  it('handles a group query service error and disconnects the backend', async () => {
+    const originalExitCode = process.exitCode;
+    groupQueryMock.mockResolvedValue({ error: 'Group "team" not found.' });
+
+    try {
+      const { registerGroupCommands } = await import('../../src/cli/group.js');
+      const program = new Command().exitOverride();
+      registerGroupCommands(program);
+
+      await program.parseAsync(['node', 'gitnexus', 'group', 'query', 'team', 'auth flow']);
+
+      expect(process.exitCode).toBe(1);
+      expect(disconnectMock).toHaveBeenCalledOnce();
+      expect(disposeMock).not.toHaveBeenCalled();
+    } finally {
+      process.exitCode = originalExitCode;
+    }
+  });
+
   it('disconnects the backend when a group query fails', async () => {
     groupQueryMock.mockRejectedValue(new Error('query failed'));
     const { registerGroupCommands } = await import('../../src/cli/group.js');

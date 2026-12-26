@@ -1,12 +1,19 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import { glob } from 'glob';
 import {
   cargoTargetRoots,
   loadRustCargoTargets,
+  loadRustManifestConfig,
+  loadRustResolutionConfig,
+  rustCargoImportedModules,
+  rustCargoMayImportCrate,
   rustFilesShareCargoTarget,
   rustImportNamesCargoRoot,
+  rustResolutionSettings,
 } from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
 import { emitRustScopeCaptures } from '../../../src/core/ingestion/languages/rust/captures.js';
 import { interpretRustImport } from '../../../src/core/ingestion/languages/rust/interpret.js';
@@ -30,6 +37,185 @@ function fixture(files: Record<string, string>): string {
 }
 
 describe('Cargo manifest target metadata', () => {
+  it.each(['target', 'target/debug', 'node_modules', '.gitnexus'])(
+    'prunes metadata and Cargo output relative to a checkout named %s',
+    async (checkout) => {
+      const skipped = [
+        'nested/.git',
+        'nested/.gitnexus',
+        'nested/node_modules',
+        ...['debug', 'release', 'incremental', 'doc', 'tmp', '.fingerprint'].map(
+          (name) => 'nested/target/' + name,
+        ),
+      ];
+      const visible = [
+        'debug',
+        'nested/target/CACHEDIR.TAG', // A directory with the marker's name is still traversable.
+        'nested/target/custom',
+        'nested/target/debugger',
+        'src/release',
+        'with-marker/target/custom',
+      ];
+      // A checkout named target does not turn its own debug/ into Cargo output.
+      const owners = (parent: string) => [parent + '/src/build.rs', parent + '/src/build/mod.rs'];
+      const dir = fixture({
+        [checkout + '/with-marker/target/CACHEDIR.TAG']:
+          'Signature: 8a477f597d28d172789f06886806bc55\n',
+        ...Object.fromEntries(
+          [...skipped, ...visible].flatMap(owners).map((file) => [checkout + '/' + file, '']),
+        ),
+      });
+      for (const load of [loadRustManifestConfig, loadRustResolutionConfig]) {
+        const records = [...rustResolutionSettings(await load(path.join(dir, checkout)))];
+        expect(
+          records.filter(([key]) => key === 'module-conflict').map(([, file]) => file),
+        ).toEqual(visible.flatMap(owners));
+      }
+    },
+  );
+
+  it('publishes a sorted snapshot even when manifest collection reaches its cap', async () => {
+    const dir = fixture({
+      'z/src/build.rs': '',
+      'z/src/build/mod.rs': '',
+      'a/src/build.rs': '',
+      'a/src/build/mod.rs': '',
+      'late/src/build.rs': '',
+      'late/src/build/mod.rs': '',
+    });
+    let visitLate: (() => Promise<void>) | undefined;
+    vi.spyOn(glob, 'iterate').mockImplementationOnce(async function* (_, options) {
+      assert.isDefined(options.fs?.readdir);
+      const read = promisify(options.fs.readdir);
+      const visit = async (name: string) => {
+        const src = path.join(fs.realpathSync(dir), name, 'src');
+        await read(src, { withFileTypes: true });
+        await read(path.join(src, 'build'), { withFileTypes: true });
+      };
+      await visit('z');
+      await visit('a');
+      visitLate = () => visit('late');
+      for (let i = 0; i <= 100_000; i++) yield i + '/Cargo.toml';
+    });
+    const config = await loadRustManifestConfig(dir);
+    assert.isDefined(visitLate);
+    await visitLate();
+    expect(
+      [...rustResolutionSettings(config)].filter(([key]) => key === 'module-conflict'),
+    ).toEqual([
+      ['module-conflict', 'a/src/build.rs'],
+      ['module-conflict', 'a/src/build/mod.rs'],
+      ['module-conflict', 'z/src/build.rs'],
+      ['module-conflict', 'z/src/build/mod.rs'],
+    ]);
+  });
+
+  it('keeps build owner pairs local to each src directory and stable across visits', async () => {
+    const dir = fixture({
+      'z/src/build.rs': '',
+      'z/src/build/mod.rs': '',
+      'a/src/build.rs': '',
+      'a/src/build/mod.rs': '',
+      'b/src/build.rs': '',
+      'c/src/build/mod.rs': '',
+      'build.rs': '',
+      'build/mod.rs': '',
+      'target/debug/demo/src/build.rs': '',
+      'target/debug/demo/src/build/mod.rs': '',
+    });
+    for (const load of [loadRustManifestConfig, loadRustResolutionConfig]) {
+      const records = [...rustResolutionSettings(await load(dir))];
+      expect(records.filter(([key]) => key === 'module-conflict')).toEqual([
+        ['module-conflict', 'a/src/build.rs'],
+        ['module-conflict', 'a/src/build/mod.rs'],
+        ['module-conflict', 'z/src/build.rs'],
+        ['module-conflict', 'z/src/build/mod.rs'],
+      ]);
+    }
+  });
+
+  it.each([
+    ['cargo', 'src', 'lib.rs'],
+    ['layout', 'src', 'lib.rs'],
+    ['unsupported', 'src', 'lib.rs'],
+    ['cargo', 'examples', 'demo.rs'],
+    ['cargo', 'tests', 'demo.rs'],
+    ['layout', 'custom', 'entry.rs'],
+    ['layout', '.', 'entry.rs'],
+  ])(
+    'tracks a second build module owner in both %s resolution receipts under %s',
+    async (mode, base, entry) => {
+      const dir = fixture({
+        [base + '/' + entry]: 'mod build;',
+        [base + '/build.rs']: 'pub fn entry() {}',
+        [base + '/build/unrelated.rs']: '',
+      });
+      if (mode !== 'layout')
+        fs.writeFileSync(path.join(dir, 'Cargo.toml'), mode === 'cargo' ? PACKAGE : '[invalid');
+      const settings = async () => {
+        const snapshot = [...rustResolutionSettings(await loadRustManifestConfig(dir))];
+        expect([...rustResolutionSettings(await loadRustResolutionConfig(dir))]).toEqual(snapshot);
+        return snapshot;
+      };
+      const initial = await settings();
+      const other = path.join(dir, base, 'build/mod.rs');
+      fs.writeFileSync(other, 'pub fn entry() {}');
+      const conflict = await settings();
+      expect(conflict).not.toEqual(initial);
+      fs.writeFileSync(other, '// Content is irrelevant to a filename collision.');
+      expect(await settings()).toEqual(conflict);
+      fs.unlinkSync(other);
+      expect(await settings()).toEqual(initial);
+    },
+  );
+
+  it('keeps possible crate names without guessing module ownership after unknown expansion', async () => {
+    const root = fixture({
+      'Cargo.toml':
+        PACKAGE +
+        '[dependencies]\nother-crate = { package = "other-crate", version = "1" }\nvendor = { package = "tool", version = "1" }\n',
+      'src/lib.rs': '#[custom_macro] mod helper;',
+      'src/helper.rs': 'pub fn run() {}',
+    });
+    expect(await loadRustCargoTargets(root)).toBeUndefined();
+    const config = await loadRustResolutionConfig(root);
+    expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'vendor')).toBe(true);
+    expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'other_crate')).toBe(true);
+    expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'hidden')).toBe(false);
+    expect(rustFilesShareCargoTarget(config, 'src/lib.rs', 'src/helper.rs')).toBeUndefined();
+    expect(rustCargoImportedModules(config, 'src/lib.rs', ['vendor'], '', true)).toBeUndefined();
+  });
+
+  it.each(['"1"', '{ git = "https://example.invalid/upstream" }', '{ path = "../missing" }'])(
+    'allows an unknown library name for an unindexed dependency %s without inventing a target',
+    async (dependency) => {
+      const root = fixture({
+        'Cargo.toml': `${PACKAGE}[dependencies]\nupstream = ${dependency}\n`,
+        'src/lib.rs': '',
+        'build.rs': 'fn main() {}',
+      });
+      const config = await loadRustCargoTargets(root);
+      expect(config).toBeDefined();
+      expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'public_api')).toBe(true);
+      expect(rustCargoMayImportCrate(config, 'build.rs', 'public_api')).toBe(false);
+      expect(rustImportNamesCargoRoot(config, 'src/lib.rs', 'src/lib.rs', 'public_api')).toBe(
+        false,
+      );
+    },
+  );
+
+  it('preserves possible custom library names when the module walk stops', async () => {
+    const root = fixture({
+      'Cargo.toml': `${PACKAGE}[dependencies]\nupstream = "1"\n`,
+      'src/lib.rs': '#[custom_macro] mod helper;',
+      'src/helper.rs': 'pub fn run() {}',
+    });
+    expect(await loadRustCargoTargets(root)).toBeUndefined();
+    const config = await loadRustResolutionConfig(root);
+    expect(config).toBeDefined();
+    expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'public_api')).toBe(true);
+  });
+
   it.each(['2015', '2018'])(
     'keeps relative use lookup consistent with Cargo edition %s',
     async (edition) => {
@@ -68,7 +254,21 @@ describe('Cargo manifest target metadata', () => {
     const imports = emitRustScopeCaptures(`use ${keyword}::*;`, 'fixture.rs')
       .map(interpretRustImport)
       .filter((entry) => entry !== null);
-    expect(imports).toEqual([{ kind: 'wildcard', targetRaw: keyword }]);
+    // A private glob republishes only within its module (`self`).
+    expect(imports).toEqual([
+      { kind: 'wildcard', targetRaw: keyword, restrictedVisibility: 'self' },
+    ]);
+  });
+
+  it.each([
+    ['pub use m::*;', [{ kind: 'wildcard', targetRaw: 'm' }]],
+    ['pub(crate) use m::*;', [{ kind: 'wildcard', targetRaw: 'm', restrictedVisibility: 'crate' }]],
+    ['use m::*;', [{ kind: 'wildcard', targetRaw: 'm', restrictedVisibility: 'self' }]],
+  ])('preserves each glob re-export visibility: %s', (src, expected) => {
+    const imports = emitRustScopeCaptures(src, 'fixture.rs')
+      .map(interpretRustImport)
+      .filter((entry) => entry !== null);
+    expect(imports).toEqual(expected);
   });
   const files = new Set([
     'src/lib.rs',
@@ -280,6 +480,26 @@ describe('Rust module membership', () => {
     expect(await loadRustCargoTargets(dir)).toBeUndefined();
   });
 
+  // A glob shadows `println!` or a derive only with a macro its in-crate target,
+  // or a glob there, supplies; an unknown target may supply one.
+  it.each([
+    ['pub fn helper() {}', '', true],
+    ['', '', true],
+    ['pub use crate::n::*;', 'pub fn x() {}', true],
+    ['pub use custom::println;', '', false],
+    ['pub use custom::Debug;', '', false],
+    ['pub use custom::*;', '', false],
+    ['pub use crate::n::*;', 'pub use custom::println;', false],
+  ])('a glob of m.rs %j (n.rs %j) keeps Cargo metadata: %s', async (m, n, loads) => {
+    const dir = fixture({
+      'Cargo.toml': PACKAGE,
+      'src/lib.rs': 'mod m; mod n; use m::*; #[derive(Debug)] struct S; fn f() { println!(); }',
+      'src/m.rs': m,
+      'src/n.rs': n,
+    });
+    expect((await loadRustCargoTargets(dir)) !== undefined).toBe(loads);
+  });
+
   it('does not assume a child-module macro is std when its parent shadows that name', async () => {
     const dir = fixture({
       'Cargo.toml': PACKAGE,
@@ -324,6 +544,7 @@ describe('Rust module membership', () => {
         'consumer/src/lib.rs': '',
       });
       const config = await loadRustCargoTargets(dir);
+      expect(rustCargoMayImportCrate(config, 'consumer/src/lib.rs', 'unrelated')).toBe(false);
       expect(
         rustImportNamesCargoRoot(
           config,
@@ -668,5 +889,26 @@ describe('Rust module membership', () => {
     const config = await loadRustCargoTargets(dir);
     expect(replaced).toBe(true);
     expect(rustFilesShareCargoTarget(config, 'src/lib.rs', 'tests/helper.rs')).toBeUndefined();
+  });
+
+  it('admits unshadowed raw standard-library globs and macro prefixes', async () => {
+    const dir = fixture({
+      'Cargo.toml': PACKAGE,
+      'src/main.rs': 'use r#std::*;\nfn f() { println!("hi"); r#std::println!("ok"); }\n',
+      'tests/helper.rs': '',
+    });
+    const config = await loadRustCargoTargets(dir);
+    expect(rustFilesShareCargoTarget(config, 'src/main.rs', 'tests/helper.rs')).toBe(false);
+  });
+
+  it('keeps shadowed raw standard-library globs unproven', async () => {
+    const dir = fixture({
+      'Cargo.toml': PACKAGE,
+      'src/main.rs': 'use ext as r#std;\nuse r#std::*;\nfn f() { println!("hi"); }\n',
+      'tests/helper.rs': '',
+    });
+    expect(
+      rustFilesShareCargoTarget(await loadRustCargoTargets(dir), 'src/main.rs', 'tests/helper.rs'),
+    ).toBeUndefined();
   });
 });

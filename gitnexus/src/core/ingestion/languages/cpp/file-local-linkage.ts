@@ -1,6 +1,7 @@
 import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { perFileSet } from '../../utils/per-file-set.js';
-import { isCppInlineNamespaceScope } from './inline-namespaces.js';
+import { enclosingNamespaces, isCppInlineNamespaceScope } from './inline-namespaces.js';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 
 /**
  * Per-file set of symbol names with file-local linkage.
@@ -35,6 +36,9 @@ const fileLocalNames = new Map<string, Set<string>>();
  * this set encodes).
  */
 const nonGloballyVisibleNodeIds = new Map<string, Set<string>>();
+// An inline namespace injects names into its parent, which can itself
+// be a named namespace. Retain only scope IDs across the lookup pass.
+const inlineBindingOwners = new Map<string, ScopeId>();
 
 /**
  * Per-file set of source-range keys identifying `namespace { ... }` blocks.
@@ -141,6 +145,7 @@ export function applyCppFileLocalSideChannel(
 export function clearFileLocalNames(): void {
   fileLocalNames.clear();
   nonGloballyVisibleNodeIds.clear();
+  inlineBindingOwners.clear();
   anonymousNamespaceRangesByFile.clear();
   anonymousNamespaceScopeIds.clear();
 }
@@ -166,6 +171,31 @@ export function populateCppAnonymousNamespaceScopes(parsed: {
   }
 }
 
+interface CppVisibilityScope {
+  readonly id: ScopeId;
+  readonly kind: string;
+  readonly ownedDefs: readonly { readonly nodeId: string }[];
+  readonly bindings?: ReadonlyMap<string, readonly { readonly def: { readonly nodeId: string } }[]>;
+}
+
+/** A function owns its own body. Its lexical binding determines the
+ * namespace where its name is visible. Inline members also participate in
+ * the enclosing namespace's lookup (C++ [namespace.def]). */
+function recordBindingVisibility(scope: CppVisibilityScope, hidden: Set<string>): void {
+  const inline = scope.kind === 'Namespace' && isCppInlineNamespaceScope(scope.id);
+  if (!scope.bindings) {
+    // Compatibility for manually constructed records without binding facts.
+    if (!inline) for (const def of scope.ownedDefs) hidden.add(def.nodeId);
+    return;
+  }
+  for (const refs of scope.bindings.values()) {
+    for (const { def } of refs) {
+      if (inline) inlineBindingOwners.set(def.nodeId, scope.id);
+      else hidden.add(def.nodeId);
+    }
+  }
+}
+
 /**
  * Populate per-file "not globally visible" nodeIds by walking the parsed
  * file's scopes. Run as part of the `populateOwners` hook so every C++
@@ -179,15 +209,7 @@ export function populateCppAnonymousNamespaceScopes(parsed: {
  */
 export function populateCppNonGloballyVisible(parsed: {
   readonly filePath: string;
-  readonly scopes: readonly {
-    readonly id: ScopeId;
-    readonly kind: string;
-    readonly ownedDefs: readonly { readonly nodeId: string }[];
-    readonly bindings?: ReadonlyMap<
-      string,
-      readonly { readonly def: { readonly nodeId: string } }[]
-    >;
-  }[];
+  readonly scopes: readonly CppVisibilityScope[];
 }): void {
   let set = nonGloballyVisibleNodeIds.get(parsed.filePath);
   if (set === undefined) {
@@ -196,11 +218,6 @@ export function populateCppNonGloballyVisible(parsed: {
   }
   for (const scope of parsed.scopes) {
     if (scope.kind !== 'Namespace' && scope.kind !== 'Class') continue;
-    // Inline namespaces (`inline namespace v1 { ... }`) propagate their
-    // members to the enclosing namespace's unqualified-lookup scope per
-    // ISO C++ `[namespace.def]/p4`. Skip them here so cross-file
-    // unqualified lookup can still see their callable defs.
-    if (scope.kind === 'Namespace' && isCppInlineNamespaceScope(scope.id)) continue;
     // Anonymous namespaces give internal linkage but their contents are
     // visible at the enclosing scope within the same TU and propagate to
     // any TU that `#include`s the declaring file. The `isFileLocal` mark
@@ -208,16 +225,7 @@ export function populateCppNonGloballyVisible(parsed: {
     // unqualified lookup that does not go through #include, so dropping
     // the structural visibility exclusion here is safe.
     if (scope.kind === 'Namespace' && anonymousNamespaceScopeIds.has(scope.id)) continue;
-    // Scope-creating definitions own themselves structurally. Their lexical
-    // binding is what distinguishes a namespace function from a file function.
-    if (scope.bindings !== undefined) {
-      for (const bindings of scope.bindings.values()) {
-        for (const binding of bindings) set.add(binding.def.nodeId);
-      }
-    } else {
-      // Compatibility for manually constructed records without binding facts.
-      for (const def of scope.ownedDefs) set.add(def.nodeId);
-    }
+    recordBindingVisibility(scope, set);
   }
 }
 
@@ -234,6 +242,29 @@ export function populateCppNonGloballyVisible(parsed: {
  */
 export function isCppDefGloballyVisible(filePath: string, nodeId: string): boolean {
   return nonGloballyVisibleNodeIds.get(filePath)?.has(nodeId) !== true;
+}
+
+export function cppCallableNamespace(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+  const owner = inlineBindingOwners.get(def.nodeId);
+  return owner ? enclosingNamespaces(scopes, owner, 'transparent').join('.') : def.namespacePrefix;
+}
+
+/** A file-wide name index also contains namespace functions. A bare name
+ * can find one in an enclosing (possibly reopened) namespace. Using
+ * declarations and argument-dependent lookup have their own evidence. */
+export function cppUnqualifiedFunctionVisible(
+  def: SymbolDefinition,
+  caller: ScopeId | undefined,
+  scopes: ScopeResolutionIndexes | undefined,
+): boolean {
+  if (!caller || !scopes || def.type !== 'Function') return true;
+  const owner = cppCallableNamespace(def, scopes);
+  if (!owner) return true;
+  // A header needs an actual include before the call, checked by
+  // ordinary namespace lookup. A global name match cannot prove that.
+  if (scopes.scopeTree.getScope(caller)?.filePath !== def.filePath) return false;
+  const path = enclosingNamespaces(scopes, caller, 'callable').join('.');
+  return path === owner || path.startsWith(owner + '.');
 }
 
 /**

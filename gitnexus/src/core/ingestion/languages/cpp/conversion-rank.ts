@@ -7,31 +7,34 @@
  * graph IDs, so pointer/nullptr rules must consult `ParameterTypeClass`.
  *
  * Post-normalization ranking:
- *   - rank 0: exact (same normalized type)
+ *   - rank 0: exact (same normalized type, matching shape & qualifiers)
+ *   - rank (0, 1): qualification adjustment (+0.25 per added const/volatile)
  *   - rank 1: integral promotion (char -> int, bool -> int)
- *   - rank 2: standard conversion (arithmetic, nullptr -> T*, T* -> bool,
+ *   - rank 2 (+cv): standard conversion (arithmetic, nullptr -> T*, T* -> bool,
  *             T* -> void*)
- *   - rank 3: nullptr -> bool (kept worse than nullptr -> T*)
+ *   - NaN: applicability depends on unresolved type information
  *   - rank 4: user-defined conversion (one-step, conservative)
  *   - rank 5: ellipsis conversion (worst viable)
- *   - Infinity: mismatch (string -> int, user types, unsupported shapes)
+ *   - Infinity: mismatch (cv loss, string -> int, user types, unsupported shapes)
  *
  * This function is intentionally C++-specific. Other languages may define
  * their own `ConversionRankFn` in the future.
  */
 
 import type { ParameterTypeClass } from 'gitnexus-shared';
+import type { ConversionRankFn } from '../../scope-resolution/passes/overload-narrowing.js';
 import { normalizeCppParamType } from './arity-metadata.js';
-import { hasCppUserDefinedConversion } from './user-defined-conversions.js';
-
-/** Set of normalized arithmetic types that support implicit conversion. */
-const ARITHMETIC = new Set(['int', 'double', 'char', 'bool']);
-
-/** Integral promotion targets: char -> int and bool -> int are rank 1. */
-const INTEGRAL_PROMOTION = new Map([
-  ['char', 'int'],
-  ['bool', 'int'],
-]);
+import {
+  arrayReferenceBindingRank,
+  compareCppConversions,
+  cppStandardConversionRank,
+  isArithmeticType,
+} from './standard-conversions.js';
+import {
+  cppUserDefinedConversionOrder,
+  cppUserDefinedConversionRank,
+  hasUniqueCppConversionClass,
+} from './user-defined-conversions.js';
 
 export const CPP_BRACED_INIT_TYPE_PREFIX = 'braced-init:';
 export const CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES = [CPP_BRACED_INIT_TYPE_PREFIX] as const;
@@ -59,12 +62,65 @@ interface BracedInitArgType {
 /**
  * Return the conversion rank from `argType` to `paramType`.
  *
- * @returns 0 for exact match, 1 for integral promotion, 2 for standard
- *          conversion, 3 for nullptr -> bool, 4 for user-defined conversion,
- *          5 for ellipsis, Infinity
- *          for mismatch.
+ * @returns 0 for exact match, (0, 1) for added cv-qualification, 1 for
+ *          integral promotion, 2 (+cv) for standard conversion,
+ *          4 for user-defined conversion, 5 for ellipsis, Infinity for mismatch.
  */
-export function cppConversionRank(
+export const cppConversionRank: ConversionRankFn & { compare: typeof compareCppConversions } =
+  Object.assign(rankConversion, { compare: compareConversions, rejects: knownMismatch });
+
+function knownConversionType(type: ParameterTypeClass): boolean {
+  if (type.indirection === 'unknown') return false;
+  return (
+    isArithmeticType(type.typeIdentity ?? type.base) ||
+    // The size constructor is explicit and numeric element specializations do not interconvert.
+    (type.base === 'std::vector' && type.templateArguments?.every(isArithmeticType) === true) ||
+    type.base === 'null' ||
+    type.base === 'void' ||
+    type.base.startsWith('enum:') ||
+    type.pointeeKind === 'function' ||
+    hasUniqueCppConversionClass(type.base)
+  );
+}
+
+function knownMismatch(argument: ParameterTypeClass, parameter: ParameterTypeClass): boolean {
+  const arrayRank = arrayReferenceBindingRank(argument, parameter);
+  if (arrayRank !== undefined) return arrayRank === Infinity;
+  return (
+    knownConversionType(argument) &&
+    knownConversionType(parameter) &&
+    rankConversion(argument.base, parameter.base, argument, parameter) === Infinity
+  );
+}
+
+/** Rank 4 is a user-defined conversion; ranks from 5 up are the ellipsis. */
+function isUserDefinedRank(rank: number): boolean {
+  return rank >= 4 && rank < 5;
+}
+
+/** Even an ambiguous or deleted user-defined sequence ranks below a standard conversion. */
+function compareConversions(
+  leftRank: number,
+  rightRank: number,
+  argument?: ParameterTypeClass,
+  left?: ParameterTypeClass,
+  right?: ParameterTypeClass,
+): number {
+  const unresolvedUserConversion = (rank: number, param?: ParameterTypeClass) =>
+    Number.isNaN(rank) &&
+    argument &&
+    param &&
+    Number.isNaN(cppUserDefinedConversionRank(argument.base, param.base, argument, param));
+  if (rightRank < 4 && unresolvedUserConversion(leftRank, left)) return 1;
+  if (leftRank < 4 && unresolvedUserConversion(rightRank, right)) return -1;
+  if (argument && left && right && isUserDefinedRank(leftRank) && isUserDefinedRank(rightRank)) {
+    const order = cppUserDefinedConversionOrder(argument, left, right);
+    if (order !== undefined) return order;
+  }
+  return compareCppConversions(leftRank, rightRank, argument, left, right);
+}
+
+function rankConversion(
   argType: string,
   paramType: string,
   argTypeClass?: ParameterTypeClass,
@@ -84,18 +140,48 @@ export function cppConversionRank(
     }
     return bracedInitConversionRank(paramType, bracedInitType, paramTypeClass);
   }
-  if (argType === paramType) {
-    return exactShapeCompatible(argTypeClass, paramTypeClass) ? 0 : Infinity;
+  // The lexical binding may retain the namespace that the receiver name omitted.
+  const from = qualifiedConversionName(argType, argTypeClass);
+  // A caller's class T and the template parameter T can have the same spelling.
+  // Even then an exact match requires a deducible forwarding reference.
+  if (paramTypeClass?.forwardingReference) {
+    return forwardingReferenceRank(from, paramTypeClass, argTypeClass);
   }
-  if (paramType === '...') return 5;
-  if (INTEGRAL_PROMOTION.get(argType) === paramType) return 1;
-  if (ARITHMETIC.has(argType) && ARITHMETIC.has(paramType)) return 2;
-  if (argType === 'null' && isPointer(paramTypeClass)) return 2;
-  if (argType === 'null' && paramType === 'bool') return 3;
-  if (isPointer(argTypeClass) && paramType === 'bool') return 2;
-  if (isPointer(argTypeClass) && isPointer(paramTypeClass) && paramType === 'void') return 2;
-  if (hasCppUserDefinedConversion(argType, paramType)) return 4;
-  return Infinity;
+  const to = qualifiedConversionName(paramType, paramTypeClass);
+  const standard = cppStandardConversionRank(from, to, argTypeClass, paramTypeClass);
+  if (standard !== Infinity) return standard;
+  return cppUserDefinedConversionRank(from, to, argTypeClass, paramTypeClass);
+}
+
+function forwardingReferenceRank(
+  from: string,
+  parameter: ParameterTypeClass,
+  argument?: ParameterTypeClass,
+): number {
+  if (
+    !parameter.singleArgumentDeduction ||
+    !argument?.singleArgumentDeduction ||
+    !argument.valueCategory
+  )
+    return Number.NaN;
+  // Deduction binds the object directly, including pointers and class objects
+  // declared outside this file. It does not need a conversion registration.
+  if (argument.indirection === 'pointer' && argument.pointerDepth > 0) return 0;
+  // A named T& or T&& is an lvalue expression. Its declaration retains the
+  // reference, but deduction uses the expression's recorded category.
+  if (!from || from === '?') return Number.NaN;
+  switch (argument.indirection) {
+    case 'value':
+    case 'lvalue-ref':
+    case 'rvalue-ref':
+      return 0;
+    default:
+      return Number.NaN;
+  }
+}
+
+function qualifiedConversionName(name: string, shape?: ParameterTypeClass): string {
+  return shape?.base.endsWith('::' + name) ? shape.base : name;
 }
 
 function parseBracedInitArgType(argType: string): BracedInitArgType | undefined {
@@ -169,19 +255,4 @@ function firstTemplateArgument(rawType: string): string | undefined {
 
 function bracedInitTargetBase(paramType: string): string {
   return normalizeCppParamType(paramType);
-}
-
-function isPointer(typeClass: ParameterTypeClass | undefined): boolean {
-  return typeClass?.indirection === 'pointer' && typeClass.pointerDepth > 0;
-}
-
-function exactShapeCompatible(
-  argTypeClass: ParameterTypeClass | undefined,
-  paramTypeClass: ParameterTypeClass | undefined,
-): boolean {
-  if (argTypeClass === undefined || paramTypeClass === undefined) return true;
-  if (argTypeClass.indirection === 'unknown' || paramTypeClass.indirection === 'unknown') {
-    return true;
-  }
-  return isPointer(argTypeClass) === isPointer(paramTypeClass);
 }

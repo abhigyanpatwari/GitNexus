@@ -1098,6 +1098,19 @@ class RepoService {
     });
   });
 
+  describe('call results of a program callable named like a built-in receiver', () => {
+    it('keeps the return type of a user function named Reflect', () => {
+      const model = createSemanticModel();
+      model.symbols.add('src.ts', 'Reflect', 'function:0', 'Function', { returnType: 'Widget' });
+      const tree = parse(
+        'function Reflect(): Widget { return new Widget(); }\nconst w = Reflect();',
+        TypeScript.typescript,
+      );
+      const typeEnv = buildTypeEnv(tree, SupportedLanguages.TypeScript, { model });
+      expect(flatGet(typeEnv, 'w')).toBe('Widget');
+    });
+  });
+
   describe('destructured call results', () => {
     // Register only the callable return types needed by these fixtures.
     const makeSymbolTable = (
@@ -2639,6 +2652,24 @@ class User : BaseModel<string> {
   });
 
   describe('constructorBindings merged into buildTypeEnv', () => {
+    it('restores parent and file scopes after nested declarations', () => {
+      const code = [
+        'function outer() {',
+        '  const a = loadA();',
+        '  function inner() { const b = loadB(); }',
+        '  const c = loadC();',
+        '}',
+        'const d = loadD();',
+      ].join('\n');
+      const env = buildTypeEnv(parse(code, TypeScript.typescript), SupportedLanguages.TypeScript);
+      expect(env.constructorBindings).toEqual([
+        { scope: 'outer@0', varName: 'a', calleeName: 'loadA' },
+        { scope: `inner@${code.indexOf('function inner')}`, varName: 'b', calleeName: 'loadB' },
+        { scope: 'outer@0', varName: 'c', calleeName: 'loadC' },
+        { scope: '', varName: 'd', calleeName: 'loadD' },
+      ]);
+    });
+
     it('returns constructor bindings for Kotlin val x = UnknownClass()', () => {
       const tree = parse(
         `

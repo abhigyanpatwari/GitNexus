@@ -161,6 +161,37 @@ Run `gitnexus setup -c opencode` to also install skills and the auto-loaded plug
 }
 ```
 
+### Reasonix
+
+[Reasonix 2.x](https://reasonix.io/docs/) can run GitNexus as a local MCP server. In the repository you want to explore, run `npx -y gitnexus@latest analyze` to build the index.
+
+To register GitNexus in your Reasonix user configuration, run this once:
+
+```bash
+reasonix mcp add gitnexus -- npx -y gitnexus@latest mcp
+```
+
+On Windows, launch npm's `npx.cmd` shim through `cmd.exe`:
+
+```powershell
+reasonix mcp add gitnexus -- cmd.exe /d /c npx.cmd -y gitnexus@latest mcp
+```
+
+For a project-scoped setup, add the following to `.mcp.json` at the repository root. If the file already exists, merge the `gitnexus` entry into `mcpServers`. On Windows, use `"command": "cmd.exe"` and `"args": ["/d", "/c", "npx.cmd", "-y", "gitnexus@latest", "mcp"]` for that entry.
+
+```json
+{
+  "mcpServers": {
+    "gitnexus": {
+      "command": "npx",
+      "args": ["-y", "gitnexus@latest", "mcp"]
+    }
+  }
+}
+```
+
+From the repository root, run `reasonix mcp get gitnexus` to check the effective configuration. For a project-scoped entry, review the command and run `reasonix mcp enable gitnexus` to approve it in that workspace. Start a Reasonix session in the repository and use `/mcp` to check the server status and tools. If GitNexus cannot find the repository, rerun `npx -y gitnexus@latest analyze` from that repository.
+
 ## Install problems? npm 11 crash · slow cold install · no C++ toolchain
 
 > **On npm 11.x?** `npx` can crash during install with `Cannot destructure property 'package' of 'node.target'` (an npm/arborist bug, before GitNexus runs). Use pnpm instead — it builds the native deps explicitly:
@@ -176,5 +207,13 @@ Run `gitnexus setup -c opencode` to also install skills and the auto-loaded plug
 > **No C++ toolchain?** Vendored grammars use committed prebuilds when one matches the platform. Source-build fallback needs `python3`, `make` and `g++`. Set `GITNEXUS_SKIP_OPTIONAL_GRAMMARS=1` before `npm install -g gitnexus` to skip Dart, Proto, Swift, Kotlin and Zig grammar setup. The C grammar remains required. Only the exact value `1` enables this option; it does not skip other native dependencies.
 
 > **Local embeddings are opt-in.** Default `npm install` does not fetch `@huggingface/transformers` or `onnxruntime-node`. Run `gitnexus embeddings install` (or `gitnexus analyze --embeddings`, which auto-heals) to fetch the stack through your npm registry config into `~/.gitnexus/embedding-runtime`. CUDA GPU binaries still use NuGet via `--cuda` ([#2370](https://github.com/abhigyanpatwari/GitNexus/issues/2370)). The prefix needs Node with `module.registerHooks` (≥ 22.15 on 22.x, ≥ 23.5 on 23.x). A leftover 1.6.12 package-first tree is residual until a clean reinstall; `--force` only refreshes prefix overrides.
+
+> **GPU validation:** When GitNexus selects DirectML or CUDA, initialization compares two fixed-text embeddings with the same fp32 model on CPU. A shape mismatch, non-finite/zero vector, completed inference error, or per-text cosine below the device threshold (0.999 for DirectML, 0.99 for CUDA) produces a warning and falls back to CPU. Initialization briefly loads a CPU reference session; only the selected session is retained. If the CPU reference fails, both GPU backends retry on CPU rather than publishing unchecked vectors in the CPU-compatible space. Initialization fails if CPU fallback also fails. CPU and WASM skip the probe. The parent readiness deadline includes GPU initialization, CPU-reference initialization, a possible fresh CPU fallback, download retries and both probes.
+>
+> **Probe timeout:** Each validation inference has a 30-second observation deadline; this does not cancel an active ONNX invocation. A timeout fails initialization without reusing or disposing either session while inference may still be running. The parent retires the standalone sidecar and waits up to five seconds for confirmed process closure. If closure cannot be confirmed, local embeddings remain unavailable in that parent process. To retry on a fresh CPU sidecar, select `GITNEXUS_EMBEDDING_DEVICE=cpu`. The parent process deadline also bounds a child stuck in native inference or disposal.
+>
+> **Existing local indexes:** Local vectors now carry a validation-version identity. Run `gitnexus analyze --embeddings` once to rebuild indexes made before this validation boundary. Old artifacts are retained but cannot be mixed into the new vector space or served to new queries; semantic search stays unavailable until a compatible complete publication exists. HTTP embedding identities are unchanged. The two-text probe remains a startup sanity check, not a correctness guarantee for every input.
+>
+> If an interrupted legacy checkpoint reports a different runtime validation version, use `gitnexus analyze --force --embeddings` to rebuild while retaining the old source. Current checkpoints and legacy exports preserve the recorded version; indexes without that provenance are never stamped as validated during migration.
 
 > **About `tree-sitter-kotlin`:** like Dart/Proto/Swift, Kotlin is a **vendored** grammar (under `gitnexus/vendor/tree-sitter-kotlin`). Upstream ships **source only** (no prebuilt binaries), so GitNexus cross-builds the platform prebuilds itself (via the `build-tree-sitter-prebuilds` GitHub Actions workflow) and vendors them — the same uniform pipeline used for Dart, Proto, and Swift. `node-gyp-build` selects the right `.node` at require time, so **no C/C++ toolchain is needed**. If no prebuild matches your platform-arch, only Kotlin (`.kt`/`.kts`) parsing is unavailable; the rest of `gitnexus` is unaffected.

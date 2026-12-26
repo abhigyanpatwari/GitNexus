@@ -52,11 +52,16 @@
 
 import Parser from 'tree-sitter';
 import { unboundCallableQuery } from './unbound-callables.js';
-import { literalPropertyKeyQuery } from './identifiers.js';
+import { methodPropertyKeyQuery } from './identifiers.js';
+import { callableFieldQuery } from './callable-fields.js';
+import { propertyAssignmentQuery } from './property-assignment-loop.js';
+import { nullTernaryQuery } from './null-ternary-query.js';
 import TS from 'tree-sitter-typescript';
 import {
   ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
   DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE,
+  TS_INITIALIZER_WRAPPERS,
+  wrappedCallableDeclarationQueries,
 } from '../../ts-js-hoc-utils.js';
 
 // tree-sitter-typescript exports both `typescript` and `tsx` grammars on
@@ -114,9 +119,15 @@ const callablePairName = `[
   ]`;
 
 const methodNamePatterns = `(property_identifier) (string) (number)
-  (computed_property_name ${literalPropertyKeyQuery})`;
+  (computed_property_name ${methodPropertyKeyQuery})`;
 const returnTypePatterns = `(type_identifier) (nested_type_identifier) (generic_type)
   (array_type) (readonly_type) (union_type)`;
+
+const wrappedDeclarations = wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, {
+  name: '@declaration.name',
+  fn: ' @declaration.function',
+  definition: '',
+});
 
 export const TYPESCRIPT_SCOPE_QUERY = `
 ${unboundCallableQuery('declaration.function')}
@@ -159,6 +170,9 @@ ${unboundCallableQuery('declaration.function')}
 ;; \`function*(){}\` as an EXPRESSION. Absent from this list before #2701, so it
 ;; was not a scope at all and \`this\` inside one read as the enclosing method's.
 (generator_function type_parameters: (type_parameters)? @scope.type-parameters) @scope.function @receiver-owner.this
+;; ES2022 class static initialization blocks (§15.7.3.3): isolate \`var\` and
+;; bind their own (class-static) \`this\` without creating a named callable node.
+(class_static_block) @scope.function @receiver-owner.this
 
 ;; Object literals (the { ... } value expression, NOT object_type or
 ;; object_pattern) get their own scope boundary. Without it, a
@@ -556,6 +570,12 @@ ${unboundCallableQuery('declaration.function')}
         [(arrow_function) (function_expression)] @declaration.function)))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
 
+;; Wrapped callable initializers (#323): \`const F = (fn)\`, \`fn as T\`,
+;; \`fn satisfies T\`, \`((p) => ...) as FC\`, \`forwardRef((p, r) => ...) as FC\`.
+;; The shapes of the plain and HOC-wrapped rules above under one wrapper
+;; chain (\`TS_INITIALIZER_WRAPPERS\`), with the same anchors.
+${wrappedDeclarations}
+
 ;; HOC-wrapped default exports: \`export default defineEventHandler(async (e) => { ... })\`.
 ;; The emit phase rewrites @declaration.name to a file-derived name so
 ;; wrappers like \`defineEventHandler\` / \`React.memo\` do not collapse
@@ -651,14 +671,19 @@ ${unboundCallableQuery('declaration.function')}
 (public_field_definition
   name: (private_property_identifier) @declaration.name) @declaration.property
 
+${callableFieldQuery('public_field_definition', 'scope')}
+
 ;; Enum members: enum Color { Red, Green = 1, Blue }.
 ;; Bare members (no value): Red, Blue — property_identifier inside enum_body.
 ;; Members with value: Green = 1 — enum_assignment with name field.
 (enum_body
   (property_identifier) @declaration.name @declaration.property)
 
+(enum_body
+  (string) @declaration.name @declaration.property @enum.member)
+
 (enum_assignment
-  name: (_) @declaration.name) @declaration.property
+  name: (_) @declaration.name) @declaration.property @enum.member
 
 ;; Declarations — parameter properties: \`constructor(public name: string)\`.
 ;; The accessibility_modifier presence distinguishes these from regular
@@ -868,6 +893,25 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
     !type
     value: (call_expression) @call-result-assignment.call))
 
+;; The same for a call arm beside a null arm: \`const u = c ? parse(1) : null\`.
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @call-result-assignment.lhs
+    !type
+    value: (ternary_expression
+      consequence: (call_expression) @call-result-assignment.call
+      alternative: (null))))
+
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @call-result-assignment.lhs
+    !type
+    value: (ternary_expression
+      consequence: (null)
+      alternative: (call_expression) @call-result-assignment.call)))
+
 ;; Qualified constructor: \`const u = new models.User()\`. Captures the
 ;; member_expression's text as the type — resolver's QualifiedNameIndex
 ;; handles the dotted lookup.
@@ -892,6 +936,11 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
   value: (non_null_expression
     (new_expression
       constructor: (identifier) @type-binding.type))) @type-binding.constructor
+
+;; Other wrapper stacks around \`new\` — \`(new User())\`, \`((new User()))\`,
+;; \`new User() satisfies Shape\`, \`(new User() satisfies Shape)\` — are peeled
+;; in captures.ts (synthesizeWrappedConstructorBindings): a query pattern
+;; can only match a fixed nesting depth.
 
 ;; Double-cast: \`const u = new User() as unknown as any\` — as_expression
 ;; nested inside as_expression, with new_expression at the core.
@@ -948,6 +997,12 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
     function: (await_expression
       (member_expression) @type-binding.type))) @type-binding.alias
 
+;; Type bindings — null ternary: \`const u = id ? new User() : null\` /
+;; \`const u = id ? findUser(id) : null\` / \`const u = c ? user : null\`.
+;; A null arm adds no receiver type, so the other arm's binding holds. Limited
+;; to a literal null arm (same rule as Python's \`x if c else None\`); see
+;; null-ternary-query.ts for why \`undefined\` is excluded.
+${nullTernaryQuery('typescript')}
 ;; Type bindings — member-access alias: \`const addr = user.address\`.
 ;; Full \`member_expression\` text feeds compound-receiver Case 3b.
 (variable_declarator
@@ -1240,6 +1295,11 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (call_expression
   function: (identifier) @reference.name) @reference.call.free
 
+;; Non-null asserted free call: \`fn!(args)\`, for an optional callback.
+(call_expression
+  function: (non_null_expression
+    (identifier) @reference.name)) @reference.call.free
+
 ;; Awaited free call with generics: \`await fn<T>(...)\` — re-associated
 ;; by tree-sitter as \`call_expression(function: await_expression(identifier))\`.
 (call_expression
@@ -1252,41 +1312,6 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 ;; argument types for overload resolution (see free-call-fallback's
 ;; site.arity / site.argumentTypes filtering).
 
-;; References — member calls: \`obj.method()\` (includes optional chain).
-;; The (_) wildcard matches any named receiver including \`this\` /
-;; \`super\` (both are named nodes in tree-sitter-typescript, unlike C#'s
-;; anonymous tokens).
-(call_expression
-  function: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.call.member
-
-;; Awaited member call with generics: \`await svc.m<T>(...)\` — re-associated
-;; as \`call_expression(function: await_expression(member_expression))\`.
-(call_expression
-  function: (await_expression
-    (member_expression
-      object: (_) @reference.receiver
-      property: (property_identifier) @reference.name))) @reference.call.member
-
-;; Literal bracket calls use the evaluated property key.
-(call_expression
-  function: (subscript_expression
-    object: (_) @reference.receiver
-    index: ${literalPropertyKeyQuery} @reference.name)) @reference.call.member
-
-;; Private member call: \`this.#m()\`, and \`await this.#m<T>()\`.
-(call_expression
-  function: (member_expression
-    object: (_) @reference.receiver
-    property: (private_property_identifier) @reference.name)) @reference.call.member
-
-(call_expression
-  function: (await_expression
-    (member_expression
-      object: (_) @reference.receiver
-      property: (private_property_identifier) @reference.name))) @reference.call.member
-
 ;; References — constructor calls: \`new User()\` / \`new ns.User()\`.
 (new_expression
   constructor: (identifier) @reference.name) @reference.call.constructor
@@ -1295,34 +1320,9 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
   constructor: (member_expression
     property: (property_identifier) @reference.name) @reference.call.constructor.qualified @reference.qualified-name) @reference.call.constructor
 
-;; References — write access: \`obj.field = value\`.
-(assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.write.member
-
-(augmented_assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.write.member
-
-(assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (private_property_identifier) @reference.name)) @reference.write.member
-
-(augmented_assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (private_property_identifier) @reference.name)) @reference.write.member
-
-;; References — read access: \`obj.field\` used in a read context.
-;; Fires on EVERY member_expression; \`emitTsScopeCaptures\` filters out
-;; contexts that shouldn't emit a read ACCESSES edge (LHS of assignment,
-;; the \`function:\` of a call_expression, property_identifier inside a
-;; computed member name, etc.). Keeping the filter on the emit side lets
-;; tree-sitter's pattern stay simple and we don't replicate AST-context
-;; predicates in the query itself.
+;; A dot access or constant subscript supplies the receiver and name for a member
+;; reference. The emitter uses the enclosing operation, across grouping parentheses,
+;; to distinguish reads, method calls and writes. Constructors and JSX have their own rules.
 (member_expression
   object: (_) @reference.receiver
   property: (property_identifier) @reference.name) @reference.read.member
@@ -1330,6 +1330,11 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (member_expression
   object: (_) @reference.receiver
   property: (private_property_identifier) @reference.name) @reference.read.member
+
+;; A literal subscript names the same property as its declaration.
+(subscript_expression
+  object: (_) @reference.receiver
+  index: ${methodPropertyKeyQuery} @reference.name @reference.literal-key) @reference.read.member
 
 ;; References — value position (#2437): a function identifier assigned as an
 ;; object-literal property value (\`{ emitScopeCaptures: emitCppScopeCaptures }\`)
@@ -1350,6 +1355,12 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 
 (object
   (shorthand_property_identifier) @reference.name @reference.property-key @reference.value-ref)
+
+;; Same registration through property assignment (#70): \`api.getUser = getUser\`.
+;; The write.member rule still records the write; this adds the key so
+;; \`api.getUser()\` in another file dispatches to \`getUser\`. The owner is
+;; captured so dispatch reaches only calls whose receiver binds that object.
+${propertyAssignmentQuery}
 
 ;; Bare-identifier reads (A2), VALUE POSITIONS ONLY — a blanket \`(identifier)\`
 ;; rule would mint a site for every token in the file.
@@ -1461,6 +1472,34 @@ let _tsParser: Parser | null = null;
 let _tsxParser: Parser | null = null;
 let _tsQuery: Parser.Query | null = null;
 let _tsxQuery: Parser.Query | null = null;
+let compactTsQuery: Parser.Query | null = null;
+let compactTsxQuery: Parser.Query | null = null;
+const compactScopeQuery = TYPESCRIPT_SCOPE_QUERY.replace(wrappedDeclarations, '');
+const outerWrappers = [...new Set(TS_INITIALIZER_WRAPPERS.map(([outer]) => outer))];
+const callableExpressions = ['arrow_function', 'function_expression', 'generator_function'];
+const compactByRoot = new WeakMap<Parser.SyntaxNode, boolean>();
+
+/**
+ * Every omitted pattern needs a wrapped declarator value containing a callable.
+ * Leave the exact chain, HOC arguments and exclusions to the full native query.
+ * Definition and scope extraction normally share the same parsed root.
+ */
+export function canSkipWrappedCallables(root: Parser.SyntaxNode): boolean {
+  if (root.type !== 'program' || root.hasError !== false || root.hasChanges) return false;
+  const cached = compactByRoot.get(root);
+  if (cached !== undefined) return cached;
+  // Visit wrappers in source order. A negative search covers every nested
+  // initializer in that value, including declarations inside object methods.
+  let scannedUntil = 0;
+  const canSkip = !root.descendantsOfType(outerWrappers).some((value) => {
+    if (value.startIndex < scannedUntil || value.parent?.type !== 'variable_declarator')
+      return false;
+    scannedUntil = value.endIndex;
+    return value.descendantsOfType(callableExpressions).length > 0;
+  });
+  compactByRoot.set(root, canSkip);
+  return canSkip;
+}
 
 /**
  * Return the right tree-sitter parser for `filePath` (or the TS parser
@@ -1506,6 +1545,20 @@ export function getTsScopeQuery(filePath?: string): Parser.Query {
     _tsQuery = new Parser.Query(TS_GRAMMAR, TYPESCRIPT_SCOPE_QUERY);
   }
   return _tsQuery;
+}
+
+/** Once the full query exists for this grammar, no more tree scans are needed. */
+export function getTsScopeQueryForTree(filePath: string, root: Parser.SyntaxNode): Parser.Query {
+  const tsx = isTsxFile(filePath);
+  const full = tsx ? _tsxQuery : _tsQuery;
+  if (full) return full;
+  if (!canSkipWrappedCallables(root)) return getTsScopeQuery(filePath);
+  if (tsx) {
+    compactTsxQuery ??= new Parser.Query(TSX_GRAMMAR, compactScopeQuery + TSX_JSX_QUERY_SUFFIX);
+    return compactTsxQuery;
+  }
+  compactTsQuery ??= new Parser.Query(TS_GRAMMAR, compactScopeQuery);
+  return compactTsQuery;
 }
 
 /**

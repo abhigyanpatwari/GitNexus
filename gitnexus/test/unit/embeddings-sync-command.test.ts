@@ -14,6 +14,7 @@ const {
   ensurePrivateSharedGraphMock,
   releaseMock,
   getStoragePathsMock,
+  resolveBranchPlacementMock,
   loadMetaMock,
   saveMetaMock,
   initLbugMock,
@@ -27,12 +28,16 @@ const {
   installEmbeddingRuntimeMock,
   resolveEmbeddingRuntimeMock,
   isPrefixRuntimeLoadableMock,
+  assessLocalEmbeddingRuntimeMock,
+  getEmbeddingRuntimeDirMock,
+  getEmbeddingInstallTimeoutMsMock,
   reapEmbeddingSidecarMock,
 } = vi.hoisted(() => ({
   acquireIndexLockMock: vi.fn(),
   ensurePrivateSharedGraphMock: vi.fn(),
   releaseMock: vi.fn(),
   getStoragePathsMock: vi.fn(),
+  resolveBranchPlacementMock: vi.fn(),
   loadMetaMock: vi.fn(),
   saveMetaMock: vi.fn(),
   initLbugMock: vi.fn(),
@@ -46,6 +51,9 @@ const {
   installEmbeddingRuntimeMock: vi.fn(),
   resolveEmbeddingRuntimeMock: vi.fn(),
   isPrefixRuntimeLoadableMock: vi.fn(),
+  assessLocalEmbeddingRuntimeMock: vi.fn((..._args: unknown[]) => undefined as unknown),
+  getEmbeddingRuntimeDirMock: vi.fn(() => '/tmp/emb-runtime'),
+  getEmbeddingInstallTimeoutMsMock: vi.fn((..._args: unknown[]) => 1000),
   reapEmbeddingSidecarMock: vi.fn(),
 }));
 
@@ -64,6 +72,7 @@ vi.mock('../../src/storage/index-lock.js', async (importOriginal) => ({
 
 vi.mock('../../src/storage/repo-manager.js', () => ({
   getStoragePaths: (...args: unknown[]) => getStoragePathsMock(...args),
+  resolveBranchPlacement: (...args: unknown[]) => resolveBranchPlacementMock(...args),
   loadMeta: (...args: unknown[]) => loadMetaMock(...args),
   saveMeta: (...args: unknown[]) => saveMetaMock(...args),
 }));
@@ -93,7 +102,23 @@ vi.mock('../../src/core/embeddings/runtime-install.js', async (importOriginal) =
   installEmbeddingRuntime: (...args: unknown[]) => installEmbeddingRuntimeMock(...args),
   resolveEmbeddingRuntime: () => resolveEmbeddingRuntimeMock(),
   isPrefixRuntimeLoadable: () => isPrefixRuntimeLoadableMock(),
+  getEmbeddingRuntimeDir: () => getEmbeddingRuntimeDirMock(),
+  getEmbeddingInstallTimeoutMs: (...args: unknown[]) => getEmbeddingInstallTimeoutMsMock(...args),
 }));
+
+vi.mock('../../src/core/embeddings/runtime-support.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/core/embeddings/runtime-support.js')>();
+  return {
+    ...actual,
+    assessLocalEmbeddingRuntime: (...args: unknown[]) => {
+      const mocked = assessLocalEmbeddingRuntimeMock(...args);
+      return mocked !== undefined
+        ? mocked
+        : (actual.assessLocalEmbeddingRuntime as (...args: unknown[]) => unknown)(...args);
+    },
+  };
+});
 
 vi.mock('../../src/core/embeddings/embedding-sidecar-client.js', () => ({
   reapEmbeddingSidecar: () => reapEmbeddingSidecarMock(),
@@ -181,6 +206,7 @@ describe('embeddingsSyncCommand writer safety (#3065)', () => {
     ensurePrivateSharedGraphMock.mockReset().mockResolvedValue(true);
     releaseMock.mockReset();
     getStoragePathsMock.mockReset();
+    resolveBranchPlacementMock.mockReset().mockResolvedValue({});
     loadMetaMock.mockReset().mockResolvedValue({ ...BASE_META });
     saveMetaMock.mockReset().mockResolvedValue(undefined);
     initLbugMock.mockReset().mockResolvedValue(undefined);
@@ -214,6 +240,73 @@ describe('embeddingsSyncCommand writer safety (#3065)', () => {
     await Promise.all(tmpDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   });
 
+  it.each(['branch', 'generation'] as const)(
+    'rejects an explicitly empty %s before selecting or locking storage',
+    async (option) => {
+      const { embeddingsSyncCommand } = await import('../../src/cli/embeddings-sync.js');
+      await expect(embeddingsSyncCommand('/tmp/emb-sync-repo', { [option]: '' })).rejects.toThrow(
+        `--${option} must not be empty`,
+      );
+      expect(resolveBranchPlacementMock).not.toHaveBeenCalled();
+      expect(getStoragePathsMock).not.toHaveBeenCalled();
+      expect(acquireIndexLockMock).not.toHaveBeenCalled();
+      expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([undefined, ''])(
+    'syncs a selected flat legacy index with an unstamped branch (%s)',
+    async (owner) => {
+      const { dir, lbugPath } = await store();
+      loadMetaMock.mockResolvedValue({ ...BASE_META, branch: owner });
+      const { embeddingsSyncCommand } = await import('../../src/cli/embeddings-sync.js');
+      await embeddingsSyncCommand('/tmp/emb-sync-repo', { branch: 'main' });
+      expect(resolveBranchPlacementMock).toHaveBeenCalledWith('/tmp/emb-sync-repo', 'main');
+      expect(getStoragePathsMock).toHaveBeenCalledWith('/tmp/emb-sync-repo', undefined);
+      expect(acquireIndexLockMock).toHaveBeenCalledWith(dir, { sweep: false });
+      expect(runAnalysisEmbeddingPhaseMock).toHaveBeenCalledWith(
+        expect.objectContaining({ graphPath: lbugPath }),
+      );
+      expect(saveMetaMock).not.toHaveBeenCalled();
+      expect(releaseMock).toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { placement: {}, owner: 'other' },
+    { placement: { branch: 'main' }, owner: undefined },
+    { placement: { branch: 'main' }, owner: 'other' },
+  ])(
+    'rejects mismatched or unverified branch ownership after locking: %o',
+    async ({ placement, owner }) => {
+      const { dir } = await store();
+      resolveBranchPlacementMock.mockResolvedValue(placement);
+      loadMetaMock.mockResolvedValue({ ...BASE_META, branch: owner });
+      const { embeddingsSyncCommand } = await import('../../src/cli/embeddings-sync.js');
+      await expect(embeddingsSyncCommand('/tmp/emb-sync-repo', { branch: 'main' })).rejects.toThrow(
+        'Requested branch does not own this index slot',
+      );
+      expect(acquireIndexLockMock).toHaveBeenCalledWith(dir, { sweep: false });
+      expect(ensurePrivateSharedGraphMock).not.toHaveBeenCalled();
+      expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+      expect(releaseMock).toHaveBeenCalled();
+    },
+  );
+
+  it('still enforces a generation pin on an unowned flat index', async () => {
+    await store();
+    const { embeddingsSyncCommand } = await import('../../src/cli/embeddings-sync.js');
+    await expect(
+      embeddingsSyncCommand('/tmp/emb-sync-repo', {
+        branch: 'main',
+        generation: 'a'.repeat(32),
+      }),
+    ).rejects.toThrow('superseded by unpublished graph');
+    expect(ensurePrivateSharedGraphMock).not.toHaveBeenCalled();
+    expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+    expect(releaseMock).toHaveBeenCalled();
+  });
+
   it('accounts for the running process heap when sync cannot respawn', async () => {
     await store();
     await run();
@@ -234,6 +327,69 @@ describe('embeddingsSyncCommand writer safety (#3065)', () => {
       expect(ensurePrivateSharedGraphMock).not.toHaveBeenCalled();
       expect(initLbugMock).not.toHaveBeenCalled();
       expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['pending', 'skipped', 'completed'] as const)(
+    'does not reserve a local model for a %s over-limit generation',
+    async (state) => {
+      const { dir, metaPath } = await store();
+      const generation = 'a'.repeat(32);
+      const skipped = { reason: 'node-limit', nodeLimit: 1, nodeCount: 10 };
+      const meta = {
+        ...BASE_META,
+        stats: { nodes: 10, embeddings: 0 },
+        graphGeneration: { version: 1, id: generation, coveredContent: 'b'.repeat(64) },
+        ...(state === 'pending'
+          ? { embeddingDeferred: true }
+          : state === 'skipped'
+            ? { embeddingSkipped: skipped }
+            : { vectorGeneration: { graphGeneration: generation } }),
+      };
+      await writeFile(metaPath, JSON.stringify(meta));
+      loadMetaMock.mockImplementation(async () => JSON.parse(await readFile(metaPath, 'utf8')));
+      saveMetaMock.mockImplementation(async (directory, metadata) => {
+        expect(directory).toBe(dir);
+        await writeFile(metaPath, JSON.stringify(metadata));
+      });
+      // The running heap and local model cannot fit the mocked 8 GiB host.
+      heap.bytes = 2096 * 1024 ** 2;
+      const { embeddingsSyncCommand } = await import('../../src/cli/embeddings-sync.js');
+      await embeddingsSyncCommand('/tmp/emb-sync-repo', { generation, nodeLimit: '1' });
+      expect(saveMetaMock).toHaveBeenCalledTimes(state === 'pending' ? 1 : 0);
+      const published = JSON.parse(await readFile(metaPath, 'utf8'));
+      if (state !== 'completed') {
+        expect(published.embeddingSkipped).toEqual(skipped);
+        expect(published.embeddingDeferred).toBeUndefined();
+      } else {
+        expect(published).toEqual(meta);
+      }
+      expect(resolveEmbeddingIdentityMock).not.toHaveBeenCalled();
+      expect(installEmbeddingRuntimeMock).not.toHaveBeenCalled();
+      expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+      expect(releaseMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['0', '10'])(
+    'still admits embedding resources for a pinned generation within limit %s',
+    async (nodeLimit) => {
+      await store();
+      const generation = 'a'.repeat(32);
+      loadMetaMock.mockResolvedValue({
+        ...BASE_META,
+        stats: { nodes: 10, embeddings: 0 },
+        graphGeneration: { version: 1, id: generation, coveredContent: 'b'.repeat(64) },
+        embeddingDeferred: true,
+      });
+      heap.bytes = 2096 * 1024 ** 2;
+      const { embeddingsSyncCommand } = await import('../../src/cli/embeddings-sync.js');
+      await expect(
+        embeddingsSyncCommand('/tmp/emb-sync-repo', { generation, nodeLimit }),
+      ).rejects.toThrow('cannot admit');
+      expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+      expect(saveMetaMock).not.toHaveBeenCalled();
+      expect(releaseMock).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -349,6 +505,36 @@ describe('embeddingsSyncCommand writer safety (#3065)', () => {
     expect(runEmbeddingPipelineMock).not.toHaveBeenCalled();
     expect(releaseMock).toHaveBeenCalled();
   });
+
+  it.each(['partial', 'unverified-count'] as const)(
+    'fails closed on a %s checkpoint from another local runtime validation',
+    async (kind) => {
+      await store();
+      const checkpoint = {
+        at: '2026-01-01T00:00:00.000Z',
+        nodesProcessed: 1,
+        totalNodes: 2,
+        chunksProcessed: 1,
+        ...IDENTITY,
+        kind,
+        pendingNodeIds: kind === 'partial' ? ['n2'] : [],
+      };
+      loadMetaMock.mockResolvedValue({ ...BASE_META, embeddingCheckpoint: checkpoint });
+      resolveEmbeddingIdentityMock.mockReturnValue({ ...IDENTITY, runtimeVersion: 'validated' });
+
+      await expect(run()).rejects.toThrow(
+        /checkpoint was written by test-model \(local\) .* resolves test-model \(local, validation validated\)/,
+      );
+      expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+
+      loadMetaMock.mockResolvedValue({
+        ...BASE_META,
+        embeddingCheckpoint: { ...checkpoint, runtimeVersion: 'validated' },
+      });
+      await run();
+      expect(runAnalysisEmbeddingPhaseMock).toHaveBeenCalledOnce();
+    },
+  );
 
   it('refuses to sync when the recorded vector width differs from this run', async () => {
     await store();
@@ -564,5 +750,19 @@ describe('embeddingsSyncCommand writer safety (#3065)', () => {
     expect(fetchExistingEmbeddingHashesMock).not.toHaveBeenCalled();
     expect(runEmbeddingPipelineMock).not.toHaveBeenCalled();
     expect(saveMetaMock).not.toHaveBeenCalled();
+  });
+
+  it('runEmbeddingComputationPhase delegates to analysis embedding phase', async () => {
+    const { runEmbeddingComputationPhase } = await import('../../src/cli/embeddings-sync.js');
+    runAnalysisEmbeddingPhaseMock.mockResolvedValue({ stats: { embeddings: 2 } } as any);
+    const result = await runEmbeddingComputationPhase(
+      '/tmp/meta',
+      '/tmp/lbug',
+      { automatic: true } as any,
+      '/tmp/repo',
+      'a'.repeat(32),
+    );
+    expect(runAnalysisEmbeddingPhaseMock).toHaveBeenCalled();
+    expect(result).toEqual({ stats: { embeddings: 2 } });
   });
 });

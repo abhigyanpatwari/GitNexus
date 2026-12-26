@@ -16,6 +16,7 @@
  * the index metadata.
  */
 import { summarizeUnresolvedOverloads } from '../../src/core/ingestion/scope-resolution/unresolved-overloads.js';
+import { summarizeCompetingBindingDrops } from '../../src/core/ingestion/scope-resolution/competing-binding-drops.js';
 import { it, expect, beforeAll, vi } from 'vitest';
 import path from 'node:path';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
@@ -111,6 +112,7 @@ withTestLbugDB(
       await saveMeta(path.dirname(h.dbPath), {
         scopeExtractionReceipt: 1,
         unresolvedOverloads: summarizeUnresolvedOverloads([]),
+        competingBindingDrops: summarizeCompetingBindingDrops([]),
         undecidedInterfaceSatisfaction: {
           counts: { CtxStore: 2 },
           totalInterfaces: 1,

@@ -11,6 +11,11 @@ import { readLegacyEmbeddingSource } from '../../src/storage/legacy-embedding-so
 import { contentHashForNode } from '../../src/core/embeddings/embedding-pipeline.js';
 import { resolveEmbeddingConfig } from '../../src/core/embeddings/config.js';
 import type { EmbeddableNode } from '../../src/core/embeddings/types.js';
+import {
+  embeddingCheckpointIdentity,
+  mintUnverifiedCountCheckpoint,
+} from '../../src/core/embedding-checkpoint.js';
+import { LOCAL_EMBEDDING_VALIDATION_VERSION } from '../../src/core/embeddings/embedding-job-identity.js';
 
 const roots: string[] = [];
 const pool = 32 * 1024 * 1024;
@@ -75,18 +80,34 @@ async function fixture(rows = 1, prefix = "gn-legacy-export-'") {
   };
 }
 
-it.each(["gn-legacy-export-'", "gn-legacy-export-路径-'"])(
-  'exports a reusable vector table under %s without provider work',
-  async (prefix) => {
+it.each(
+  ["gn-legacy-export-'", "gn-legacy-export-路径-'"].flatMap((prefix) =>
+    [undefined, LOCAL_EMBEDDING_VALIDATION_VERSION].map((runtimeVersion) => ({
+      prefix,
+      runtimeVersion,
+    })),
+  ),
+)(
+  'exports a reusable vector table under $prefix with $runtimeVersion validation without provider work',
+  async ({ prefix, runtimeVersion }) => {
     const f = await fixture(1, prefix);
+    const recordedIdentity = embeddingCheckpointIdentity(
+      mintUnverifiedCountCheckpoint(
+        { ...identity, runtimeVersion },
+        { nodesProcessed: 1, totalNodes: 1, chunksProcessed: 1 },
+      ),
+    );
     const before = await fs.stat(f.file, { bigint: true });
     const copy = vi.spyOn(fs, 'copyFile');
     let store: VectorStore | undefined, source: LegacyVectorSource | undefined;
     try {
-      const id = await exportLegacyVectors(f.options);
+      const id = await exportLegacyVectors({
+        ...f.options,
+        provenance: { ...f.options.provenance, recordedIdentity },
+      });
       expect(id).toMatch(/^[a-f0-9]{64}$/);
       const receipt = await readLegacyEmbeddingSource(f.root, id!);
-      expect(receipt.recordedIdentity).toEqual(identity);
+      expect(receipt.recordedIdentity).toEqual(recordedIdentity);
       expect(copy).not.toHaveBeenCalled();
       expect((await fs.stat(f.file, { bigint: true })).ino).toBe(before.ino);
       expect(await f.query('MATCH (n:File) RETURN n.content AS content')).toEqual([
@@ -123,7 +144,7 @@ it.each(["gn-legacy-export-'", "gn-legacy-export-路径-'"])(
           path: receipt.path,
           sourceIdentity: receipt.identity,
           recordedIdentity: receipt.recordedIdentity,
-          expectedIdentity: identity,
+          expectedIdentity: recordedIdentity,
           expectedInputIdentity: 'c'.repeat(64),
           config,
           bufferPoolBytes: pool,
@@ -188,10 +209,34 @@ it('does not invent missing historical provider or input provenance', async () =
   }
 });
 
-it('does not create an artifact for an empty vector table', async () => {
+it('needs no export pool or artifact for an empty vector table', async () => {
   const f = await fixture(0);
   try {
-    expect(await exportLegacyVectors(f.options)).toBeUndefined();
+    expect(await exportLegacyVectors({ ...f.options, bufferPoolBytes: 0 })).toBeUndefined();
+    expect(
+      (await fs.readdir(f.root)).filter((name) => name.startsWith('lbug.generation.')),
+    ).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+it('rejects cancellation during the count of an empty vector table', async () => {
+  const f = await fixture(0);
+  try {
+    const abort = new AbortController();
+    const reason = new Error('cancel empty migration');
+    const query = vi.fn(async (sql: string) => {
+      const rows = await f.query(sql);
+      abort.abort(reason);
+      return rows;
+    });
+    await expect(
+      exportLegacyVectors({ ...f.options, query, signal: abort.signal, bufferPoolBytes: 0 }),
+    ).rejects.toBe(reason);
+    expect(query).toHaveBeenCalledExactlyOnceWith(
+      'MATCH (e:CodeEmbedding) RETURN count(e) AS count',
+    );
     expect(
       (await fs.readdir(f.root)).filter((name) => name.startsWith('lbug.generation.')),
     ).toEqual([]);

@@ -45,6 +45,8 @@ export interface HttpDetection {
    * not set it falls back to file-level boundary resolution downstream.
    */
   line?: number;
+  /** Request's 1-based line and 0-based column, shared with the graph capture. */
+  requestSite?: string;
   /**
    * When the handler is an IMPORTED symbol, the import resolved to its declared
    * (exported) `name` and the `module` specifier it came from. The extractor
@@ -166,6 +168,8 @@ export interface HttpLanguagePlugin {
     parser: Parser;
     readFile: (rel: string) => string | null;
     parseSource: (parser: Parser, src: string) => Parser.Tree | null;
+    /** Extra client identifiers configured for this group's HTTP consumers. */
+    httpClientAliases?: ReadonlySet<string>;
     /**
      * The extraction's tree releaser (see `createTreeReleaser`), so that the
      * pre-pass and the scans count their parses together. A caller without

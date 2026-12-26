@@ -28,6 +28,7 @@
     "lang-resolution/ts-assignment-chain",
     "lang-resolution/typescript-cast-constructor-inference",
     "lang-resolution/typescript-double-cast-inference",
+    "lang-resolution/typescript-satisfies-paren-constructor-inference",
     "lang-resolution/ts-call-result-binding",
     "lang-resolution/ts-chain-interface-dispatch",
     "lang-resolution/ts-class-field-foreach",

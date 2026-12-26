@@ -195,6 +195,51 @@ describe('direct CLI tool commands', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  // callTool throws, rather than returning an error payload, when it cannot
+  // select an index: an unknown --repo, or a --branch that was never indexed.
+  it.each([
+    [
+      'query',
+      (m: typeof import('../../src/cli/tool.js')) => m.queryCommand('auth', { repo: 'nope' }),
+    ],
+    [
+      'context',
+      (m: typeof import('../../src/cli/tool.js')) => m.contextCommand('auth', { repo: 'nope' }),
+    ],
+    [
+      'cypher',
+      (m: typeof import('../../src/cli/tool.js')) =>
+        m.cypherCommand('MATCH (n) RETURN n', { repo: 'nope' }),
+    ],
+    [
+      'detect-changes',
+      (m: typeof import('../../src/cli/tool.js')) => m.detectChangesCommand({ repo: 'nope' }),
+    ],
+  ])('%s prints a repository it cannot select as an error and fails', async (_name, run) => {
+    callToolMock.mockRejectedValue(new Error('Repository "nope" not found. Available: gitnexus'));
+
+    await run(await import('../../src/cli/tool.js'));
+
+    expect(writeSyncMock).toHaveBeenCalledWith(
+      1,
+      expect.stringContaining('not found. Available: gitnexus'),
+    );
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each(['', ' \n'])(
+    'still fails when the thrown error has a blank message: %j',
+    async (message) => {
+      callToolMock.mockRejectedValue(new Error(message));
+      const { cypherCommand } = await import('../../src/cli/tool.js');
+
+      await cypherCommand('MATCH (n) RETURN n');
+
+      expect(writeSyncMock).toHaveBeenCalledWith(1, expect.stringContaining('cypher failed'));
+      expect(process.exitCode).toBe(1);
+    },
+  );
+
   it('fails closed when cypher returns a backend error payload', async () => {
     callToolMock.mockResolvedValue({ error: 'Binder exception: missing relationship property' });
     const { cypherCommand } = await import('../../src/cli/tool.js');
@@ -243,8 +288,10 @@ describe('direct CLI tool commands', () => {
     callToolMock.mockRejectedValue(new Error('embedding failed'));
     const { queryCommand } = await import('../../src/cli/tool.js');
 
-    await expect(queryCommand('auth flow')).rejects.toThrow('embedding failed');
+    await queryCommand('auth flow');
 
+    expect(writeSyncMock).toHaveBeenCalledWith(1, expect.stringContaining('embedding failed'));
+    expect(process.exitCode).toBe(1);
     expect(disconnectMock).toHaveBeenCalledOnce();
   });
 
@@ -288,6 +335,7 @@ describe('direct CLI tool commands', () => {
         affected_count: 1,
         risk_level: 'low',
       },
+      process_coverage: { status: 'complete' },
     });
     const { detectChangesCommand } = await import('../../src/cli/tool.js');
 
@@ -324,6 +372,7 @@ describe('direct CLI tool commands', () => {
   it('prints "No changes detected." when changed_count is 0', async () => {
     callToolMock.mockResolvedValue({
       summary: { changed_files: 0, changed_count: 0, affected_count: 0, risk_level: 'low' },
+      process_coverage: { status: 'complete' },
     });
     const { detectChangesCommand } = await import('../../src/cli/tool.js');
 
@@ -351,12 +400,48 @@ describe('direct CLI tool commands', () => {
     callToolMock.mockResolvedValue({
       partial: true,
       summary: { changed_files: 1, changed_count: 0, affected_count: 0, risk_level: 'low' },
+      process_coverage: { status: 'complete' },
     });
     const { detectChangesCommand } = await import('../../src/cli/tool.js');
 
     await detectChangesCommand({});
 
     expect(writeSyncMock).toHaveBeenCalledWith(1, expect.stringContaining('PARTIAL RESULT'));
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each(['incomplete', 'unknown'] as const)(
+    'fails the CLI gate for %s process coverage without changing partial/truncated',
+    async (status) => {
+      callToolMock.mockResolvedValue({
+        summary: { changed_files: 0, changed_count: 0, affected_count: 0, risk_level: 'none' },
+        process_coverage: { status },
+      });
+      const { detectChangesCommand } = await import('../../src/cli/tool.js');
+
+      await detectChangesCommand({});
+
+      const output: string = writeSyncMock.mock.calls[0][1];
+      const expectedNote =
+        status === 'incomplete' ? 'PROCESS COVERAGE INCOMPLETE' : 'PROCESS COVERAGE UNKNOWN';
+      expect(output).toContain(expectedNote);
+      expect(output).not.toContain('PARTIAL RESULT');
+      expect(process.exitCode).toBe(1);
+    },
+  );
+
+  it('treats a missing process coverage field as unknown', async () => {
+    callToolMock.mockResolvedValue({
+      summary: { changed_files: 0, changed_count: 0, affected_count: 0, risk_level: 'none' },
+    });
+    const { detectChangesCommand } = await import('../../src/cli/tool.js');
+
+    await detectChangesCommand({});
+
+    expect(writeSyncMock).toHaveBeenCalledWith(
+      1,
+      expect.stringContaining('PROCESS COVERAGE UNKNOWN'),
+    );
     expect(process.exitCode).toBe(1);
   });
 
@@ -368,6 +453,7 @@ describe('direct CLI tool commands', () => {
     callToolMock.mockResolvedValue({
       truncated: true,
       summary: { changed_files: 40, changed_count: 500, affected_count: 3, risk_level: 'high' },
+      process_coverage: { status: 'complete' },
       changed_symbols: [{ type: 'function', name: 'fn0', filePath: 'src/file0.ts' }],
     });
     const { detectChangesCommand } = await import('../../src/cli/tool.js');
@@ -388,6 +474,7 @@ describe('direct CLI tool commands', () => {
     callToolMock.mockResolvedValue({
       summary: { changed_files: 17, changed_count: 17, affected_count: 0, risk_level: 'low' },
       changed_symbols: symbols,
+      process_coverage: { status: 'complete' },
     });
     const { detectChangesCommand } = await import('../../src/cli/tool.js');
 
@@ -408,6 +495,7 @@ describe('direct CLI tool commands', () => {
     callToolMock.mockResolvedValue({
       summary: { changed_files: 1, changed_count: 1, affected_count: 12, risk_level: 'low' },
       affected_processes: processes,
+      process_coverage: { status: 'complete' },
     });
     const { detectChangesCommand } = await import('../../src/cli/tool.js');
 
@@ -418,6 +506,83 @@ describe('direct CLI tool commands', () => {
     expect(output).not.toContain('proc10');
   });
 
+  // The reason is the validator's English text, as for analyze's integer flags;
+  // the usage line after it stays localized, so the locale dictionaries need
+  // no depth-specific entries.
+  it.each(
+    (['trace', 'impact'] as const).flatMap((command) =>
+      [
+        { language: 'en', usage: `Usage: gitnexus ${command} ` },
+        { language: 'zh-CN', usage: `用法：gitnexus ${command} ` },
+      ].flatMap(({ language, usage }) => [
+        { command, language, usage, depth: '0', reason: '--depth must be a positive integer' },
+        { command, language, usage, depth: '9007199254740992', reason: '--depth is too large' },
+      ]),
+    ),
+  )('reports invalid $command depth $depth in $language', async (c) => {
+    vi.stubEnv('GITNEXUS_LANG', c.language);
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+      throw new Error('process.exit');
+    });
+    try {
+      const { impactCommand, traceCommand } = await import('../../src/cli/tool.js');
+      const run =
+        c.command === 'trace'
+          ? traceCommand('A', 'B', { depth: c.depth })
+          : impactCommand('A', { depth: c.depth });
+      await expect(run).rejects.toThrow('process.exit');
+      expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+      const lines = stderr.mock.calls.map(([chunk]) => String(chunk));
+      const reasonAt = lines.indexOf(`${c.reason}\n`);
+      expect(reasonAt).toBeGreaterThanOrEqual(0);
+      expect(lines.findIndex((line) => line.startsWith(c.usage))).toBeGreaterThan(reasonAt);
+    } finally {
+      exit.mockRestore();
+      stderr.mockRestore();
+    }
+  });
+
+  it.each([
+    ['12.5', '--line must be a positive integer'],
+    ['12oops', '--line must be a positive integer'],
+    ['1e2', '--line must be a positive integer'],
+    ['0x10', '--line must be a positive integer'],
+    ['0', '--line must be a positive integer'],
+    ['-1', '--line must be a positive integer'],
+    ['', '--line must be a positive integer'],
+    ['9007199254740992', '--line is too large'],
+  ])('rejects malformed impact line %j before opening the graph', async (line, reason) => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+      throw new Error('process.exit');
+    });
+    try {
+      const { impactCommand } = await import('../../src/cli/tool.js');
+      await expect(impactCommand('A', { mode: 'pdg', line })).rejects.toThrow('process.exit');
+      expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+      expect(stderr).toHaveBeenCalledWith(`${reason}\n`);
+      expect(initMock).not.toHaveBeenCalled();
+      expect(callToolMock).not.toHaveBeenCalled();
+    } finally {
+      exit.mockRestore();
+      stderr.mockRestore();
+    }
+  });
+
+  it.each([
+    ['12', 12],
+    [' 0012 ', 12],
+  ])('forwards valid impact line %j', async (line, expected) => {
+    callToolMock.mockResolvedValue({});
+    const { impactCommand } = await import('../../src/cli/tool.js');
+    await impactCommand('A', { mode: 'pdg', line });
+    expect(callToolMock).toHaveBeenCalledExactlyOnceWith(
+      'impact',
+      expect.objectContaining({ mode: 'pdg', line: expected }),
+    );
+  });
+
   it('localizes detect_changes formatter labels for Simplified Chinese', async () => {
     vi.stubEnv('GITNEXUS_LANG', 'zh-CN');
     callToolMock.mockResolvedValue({
@@ -426,6 +591,7 @@ describe('direct CLI tool commands', () => {
       affected_processes: [
         { name: 'Auth Flow', step_count: 5, changed_steps: [{ symbol: 'foo' }] },
       ],
+      process_coverage: { status: 'complete' },
     });
     const { detectChangesCommand } = await import('../../src/cli/tool.js');
 

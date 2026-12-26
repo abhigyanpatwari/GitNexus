@@ -61,9 +61,18 @@ export function selectVectorGeneration(
 ): VectorReadSelection {
   if (metadata?.incrementalInProgress || metadata?.graphWriteCollapsed)
     return { kind: 'unavailable', reason: 'graph-generation-unverified' };
-  if (metadata?.embeddingCheckpoint && metadata.embeddingCheckpoint.kind !== 'unverified-count')
+  if (
+    !metadata?.embeddingSkipped &&
+    metadata?.embeddingCheckpoint &&
+    metadata.embeddingCheckpoint.kind !== 'unverified-count'
+  )
     return { kind: 'unavailable', reason: 'embedding-pending' };
-  if (!metadata?.graphGeneration && !metadata?.vectorGeneration && !metadata?.embeddingJob)
+  if (
+    !metadata?.graphGeneration &&
+    !metadata?.vectorGeneration &&
+    !metadata?.embeddingJob &&
+    !metadata?.embeddingDeferred
+  )
     return { kind: 'legacy' };
   const graph = metadata?.graphGeneration;
   const vector = metadata?.vectorGeneration;
@@ -75,6 +84,8 @@ export function selectVectorGeneration(
     !metadataMatchesGraph(metadataDirectory, metadata, graphPath)
   )
     return { kind: 'unavailable', reason: 'graph-generation-unverified' };
+  if (metadata.embeddingSkipped) return { kind: 'unavailable', reason: 'embedding-node-limit' };
+  if (metadata.embeddingDeferred) return { kind: 'unavailable', reason: 'embedding-pending' };
   if (
     !vector &&
     !metadata.embeddingJob &&
@@ -145,4 +156,61 @@ export async function assertOwnedVectorGeneration(
   if (!stat.isFile() || stat.isSymbolicLink())
     throw new Error('Vector generation must be an owned regular file');
   return file;
+}
+
+/** The generation's own worker writes its attempt receipt under the snapshot lease.
+ * A failed attempt is resumable; a missing or obsolete receipt remains pending. */
+export async function deferredFailure(
+  directory: string,
+  metadata: RepoMeta | null | undefined,
+): Promise<string | undefined> {
+  if (
+    !metadata?.embeddingDeferred ||
+    metadata.embeddingSkipped ||
+    !metadata.graphGeneration ||
+    !metadata.deferredVectorIdentity
+  )
+    return;
+  try {
+    const { deferredSnapshotPath } = await import('./deferred-embedding-snapshot.js');
+    const { embeddingJobDirectory, readEmbeddingJobRecord } = await import('./embedding-job.js');
+    const root = await embeddingJobDirectory(directory);
+    const snapshot = deferredSnapshotPath(root, metadata.graphGeneration.id);
+    const value = (await readEmbeddingJobRecord(snapshot, 'attempt.json')) as {
+      version?: unknown;
+      graphGeneration?: unknown;
+      vectorIdentity?: unknown;
+      state?: unknown;
+    } | null;
+    if (
+      value?.version === 1 &&
+      value.graphGeneration === metadata.graphGeneration.id &&
+      value.vectorIdentity === metadata.deferredVectorIdentity &&
+      value.state === 'failed'
+    ) {
+      const repoArg = metadata.repoPath || '.';
+      const quotedValues = metadata.branch ? [repoArg, metadata.branch] : [repoArg];
+      const usePowerShell =
+        process.platform === 'win32' && quotedValues.some((v) => /[\0\r\n"%$`]/.test(v));
+      const quote = (value: string) => {
+        if (process.platform === 'win32') {
+          // If any quoted arg needs PowerShell fallback, quote the whole command
+          // with PowerShell single quotes so safe args don't keep cmd.exe-only
+          // double-quote interpolation ($var/$(), %VAR%, or backticks) in a
+          // PowerShell command.
+          if (usePowerShell) return "'" + value.replaceAll("'", "''") + "'";
+          let trailingBackslashes = 0;
+          for (let i = value.length - 1; i >= 0 && value[i] === '\\'; i--) trailingBackslashes++;
+          return `"${value}${'\\'.repeat(trailingBackslashes)}"`;
+        }
+        return "'" + value.replaceAll("'", String.raw`'\''`) + "'";
+      };
+      const parts = ['gitnexus', 'embeddings', 'sync', quote(repoArg)];
+      if (metadata.branch) parts.push('--branch', quote(metadata.branch));
+      parts.push('--generation', metadata.graphGeneration.id);
+      return `Deferred embedding attempt failed. Run${usePowerShell ? ' (PowerShell)' : ''}: ${parts.join(' ')}`;
+    }
+  } catch {
+    // Missing, corrupt or retired receipts never make a usable graph unavailable.
+  }
 }

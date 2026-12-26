@@ -185,6 +185,26 @@ describe('CLI help surface', () => {
     expect(untranslated).toEqual([]);
   });
 
+  it('explains in Chinese how to sync deferred vectors and limit generation', () => {
+    const result = runHelp('analyze', { GITNEXUS_LANG: 'zh-CN' } as NodeJS.ProcessEnv);
+
+    expect(result.status).toBe(0);
+    const help = result.stdout.replace(/\s+/g, ' ');
+    expect(help).toContain('先发布图，向量待后续单独执行 gitnexus embeddings sync');
+    expect(help).toContain('超限时仅跳过向量生成');
+    expect(help).toContain('--embeddings 0 可取消上限');
+  });
+
+  it('explains that the deferred node limit skips only embedding generation', () => {
+    const result = runHelp('analyze', { GITNEXUS_LANG: 'en' } as NodeJS.ProcessEnv);
+
+    expect(result.status).toBe(0);
+    const help = result.stdout.replace(/\s+/g, ' ');
+    expect(help).toContain('Publish the graph now and run gitnexus embeddings sync later');
+    expect(help).toContain('only embedding generation is skipped');
+    expect(help).toContain('--embeddings 0 to disable the limit');
+  });
+
   it('analyze help localizes custom environment variable help text', () => {
     const result = runHelp('analyze', { GITNEXUS_LANG: 'zh-CN' } as NodeJS.ProcessEnv);
 
@@ -301,6 +321,35 @@ describe('CLI help surface', () => {
     const startAction = runCliArgs(['watch', 'start'], {});
     expect(startAction.status).toBe(1);
     expect(startAction.stderr).toContain('gitnexus auto-sync start');
+  });
+
+  it('group add and remove preserve other repositories and settings', async () => {
+    const { loadGroupConfig } = await import('../../src/core/group/config-parser.js');
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-group-cli-'));
+    try {
+      const env = { GITNEXUS_HOME: home };
+      const dir = path.join(home, 'groups', 'team');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'group.yaml'),
+        'version: 1\nname: team\ndescription: Example\nrepos:\n  app/ui: frontend\n',
+      );
+      const initial = await loadGroupConfig(dir);
+
+      // A registry name that looks like a YAML boolean must round-trip as a string.
+      const added = runCliArgs(['group', 'add', 'team', 'app/api', 'true'], env);
+      expect(added.status, added.stderr).toBe(0);
+      expect(await loadGroupConfig(dir)).toEqual({
+        ...initial,
+        repos: { ...initial.repos, 'app/api': 'true' },
+      });
+
+      const removed = runCliArgs(['group', 'remove', 'team', 'app/api'], env);
+      expect(removed.status, removed.stderr).toBe(0);
+      expect(await loadGroupConfig(dir)).toEqual(initial);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it('auto-sync init creates the default watch_config.yml and does not overwrite it', () => {

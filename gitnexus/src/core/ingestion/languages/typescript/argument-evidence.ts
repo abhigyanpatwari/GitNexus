@@ -1,5 +1,6 @@
 import type { CallNullMode } from './global-declarations.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import {
   canonicalTypeScriptName,
@@ -12,7 +13,7 @@ export type ArgumentEvidence =
   | string
   | { fields: [string, string][] }
   | { parameters: number }
-  | { spread: string | null };
+  | { spread: string | null; tupleLength?: number };
 export type ArgumentCompatibility = boolean | 'assignable' | undefined;
 export type CallEvidence = Record<string, (ArgumentEvidence | null)[]>;
 
@@ -58,14 +59,39 @@ function arrowEvidence(arg: SyntaxNode): ArgumentEvidence | null {
   return { parameters: parameters.length };
 }
 
+/** A const assertion on an array literal fixes its length, including elisions. */
+function inlineTupleLength(value: SyntaxNode): number | undefined {
+  const parts = value.namedChildren.filter((node) => node.type !== 'comment');
+  let operand: SyntaxNode | undefined;
+  if (value.type === 'as_expression' && value.children.some((node) => node.type === 'const')) {
+    operand = parts[0];
+  } else if (
+    value.type === 'type_assertion' &&
+    parts[0]?.children.some((node) => node.type === 'const')
+  ) {
+    operand = parts[1];
+  }
+  if (!operand) return;
+  const array = unwrapTransparentReceiver(operand);
+  if (array.type !== 'array' || array.hasError) return;
+  const items = array.children.filter((node) => node.type !== 'comment');
+  if (items.some((node) => node.type === 'spread_element')) return;
+  const commas = items.filter((node) => node.type === ',').length;
+  return commas + (items.at(-2)?.isNamed ? 1 : 0);
+}
+
 export function argumentEvidence(
   arg: SyntaxNode,
   typeOf: (node: SyntaxNode) => string,
 ): ArgumentEvidence | null {
   switch (arg.type) {
     case 'spread_element': {
-      const value = arg.namedChildren.find((node) => node.type !== 'comment');
-      return { spread: value?.type === 'identifier' ? canonicalTypeScriptName(value.text) : null };
+      const operand = arg.namedChildren.find((node) => node.type !== 'comment');
+      if (!operand) return { spread: null };
+      const value = unwrapTransparentReceiver(operand);
+      if (value.type === 'identifier') return { spread: canonicalTypeScriptName(value.text) };
+      const tupleLength = inlineTupleLength(value);
+      return tupleLength === undefined ? { spread: null } : { spread: null, tupleLength };
     }
     case 'string':
     case 'number':

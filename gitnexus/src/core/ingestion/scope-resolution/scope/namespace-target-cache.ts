@@ -1,4 +1,5 @@
 import type { BindingRef, ParsedFile, Scope, ScopeId, SourcePosition } from 'gitnexus-shared';
+import { importEdgeNamesFiles } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { collectNamespaceTargets, type NamespaceTargetOptions } from './namespace-targets.js';
 
@@ -50,11 +51,18 @@ export function createNamespaceTargetCache(
       continue;
     }
     fileScopes.set(id, scope);
-    if (scope.nameClaims !== undefined) requiresLexicalLookup = true;
-    for (const edge of scopes.imports?.edgesAt(id) ?? scope.imports) {
+    // A scope with position-scoped facts (name claims, or a later declaration
+    // that takes over a parameter's type, #4483) answers by position.
+    if (scope.nameClaims !== undefined || scope.typeBindingTakeovers !== undefined)
+      requiresLexicalLookup = true;
+    for (const edge of scopes.imports?.statementsAt(id) ?? scope.imports) {
       scopesWithImports.add(id);
       importNames.add(edge.localName);
-      if (edge.kind === 'namespace' && edge.targetFile !== null && edge.linkStatus !== 'unresolved')
+      if (
+        edge.kind === 'namespace' &&
+        importEdgeNamesFiles(edge) &&
+        edge.linkStatus !== 'unresolved'
+      )
         hasNamespaceImports = true;
     }
     for (const namespace of scopes.accessibleNamespacesByScope?.get(id) ?? []) {
@@ -81,6 +89,16 @@ export function createNamespaceTargetCache(
       if (claim.availableSpans !== undefined) boundaries.push(...claim.availableSpans);
     }
     for (const name of scope.lexicalNames ?? []) if (importNames.has(name)) relevant = true;
+    // A type fact that owns a name over a span (#4483) changes what a lookup
+    // sees on either side of the span's ends.
+    for (const [name, takeovers] of scope.typeBindingTakeovers ?? []) {
+      if (!importNames.has(name)) continue;
+      relevant = true;
+      for (const takeover of takeovers) {
+        boundaries.push(takeover.from);
+        if (takeover.until !== undefined) boundaries.push(takeover.until);
+      }
+    }
     relevant = collectBindings(scope.bindings) || relevant;
     relevant = collectBindings(scopes.bindings?.get(id)) || relevant;
     relevant = collectBindings(scopes.bindingAugmentations?.get(id)) || relevant;

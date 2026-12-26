@@ -268,8 +268,8 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.artifact != '' }}
     runs-on: ubuntu-latest
     # Full-suite tracing runs candidate files twice, including their runnable siblings.
-    # The 31k-case inventory exceeded 50 minutes; leave room for both passes and uploads.
-    timeout-minutes: 100
+    # Tracing 195k pairs took 160 minutes locally. Reserve 10 minutes for setup and uploads.
+    timeout-minutes: 220
     continue-on-error: true
     permissions:
       contents: read
@@ -289,7 +289,7 @@ jobs:
           name: ${{ needs.plan.outputs.artifact }}
           path: ${{ runner.temp }}/scenario-map
       - name: Run value flow
-        timeout-minutes: 90
+        timeout-minutes: 210
         env:
           GITNEXUS_WORKER_READY_TIMEOUT_MS: '120000'
         run: |
@@ -544,6 +544,7 @@ jobs:
       - name: Merge
         id: merge
         env:
+          NODE_OPTIONS: --max-old-space-size=8192
           BASELINE: ${{ steps.baseline.outputs.report }}
           ON_DEFAULT_BRANCH: ${{ needs.plan.outputs.default_branch }}
           RUN_ATTEMPT: ${{ github.run_attempt }}

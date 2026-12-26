@@ -16,11 +16,10 @@ dependencies. Each report identifies the revision, working-tree changes,
 extractor, lockfile, harness and scaling-guard hashes.
 
 The harness calls the production `HttpRouteExtractor.extract()` with real
-LadybugDB Function, Method and CodeElement tables. Its executor replays fixed
-HANDLES_ROUTE rows and an empty FETCHES result, so symbol loading is isolated
-from route-discovery query order. The repository directory is empty: this is
-an extractor/symbol-loading benchmark, not an indexing or complete group-sync
-benchmark. Database creation, imports and correctness assertions are outside
+LadybugDB tables for Function, Method, CodeElement and Constructor. Its executor
+replays fixed HANDLES_ROUTE rows and an empty FETCHES result to isolate symbol
+loading from route-discovery query order. The repository directory is empty.
+Database creation, imports and correctness assertions are outside
 the timed operation. Query preparation, native execution, row transfer, cache
 construction, handler lookup and contract assembly are inside it.
 
@@ -30,9 +29,10 @@ construction, handler lookup and contract assembly are inside it.
 | `dense`  | One file, 6N symbols and N handlers                  | N exact provider contracts  |
 | `sparse` | N files, six symbols per file, one requested handler | One exact provider contract |
 
-N is 256, 1,024 and 4,096. All three node labels are populated. Each handler
-selects the second Function in its unit, so dense lookups cannot pass by always
-choosing the first row. Every invocation compares the full contract array,
+N is 256, 1,024 and 4,096. The Constructor table stays empty to preserve the
+original workload of two symbols per unit in each of the other three tables.
+Each handler selects the second Function in its unit, so dense lookups cannot
+pass by always choosing the first row. Every invocation compares the full contract array,
 including identity, name, file, method and metadata, to an independently
 generated expectation. Merely preserving the number of contracts is insufficient.
 
@@ -72,8 +72,8 @@ path in the extractor.
 Each pass of the extractor names the files it is about to read: the route files
 before the graph provider pass, then the scanned files with detections. The
 first lookup after that loads every named file with one query, which joins the
-three symbol tables to the list of paths. The engine plans that as a hash join:
-one scan per table whatever the length of the list, and only the named files'
+four symbol tables to the list of paths. The engine plans a hash join with
+one scan per table regardless of the length of the list. Only the named files'
 rows are returned and kept. A healthy extraction therefore issues two symbol
 queries, and its work grows with the size of the tables plus the rows it needs.
 

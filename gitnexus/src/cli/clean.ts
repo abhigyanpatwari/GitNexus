@@ -263,7 +263,10 @@ export const cleanCommand = async (options?: {
   // --branch <name>: remove a single non-primary branch's index (#2106 R7).
   // Resolve against the RECORDED branches[] summary (never by slugging the
   // user's raw input, which can disagree with the index-time-sanitized label).
-  if (options?.branch) {
+  // An empty name is still a name, one that no index is recorded under: tested
+  // for truthiness, `--branch ""` fell through to the arms below, which take
+  // every indexed repository (`--all`) or the whole index of this one.
+  if (options?.branch !== undefined) {
     const owned = await resolveOwnedCwdStorage('Refusing to clean branch index: ');
     if (!owned) return;
     const { repo, entry, storagePath } = owned;

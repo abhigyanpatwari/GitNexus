@@ -1,10 +1,11 @@
 import { useRef, useEffect, useCallback, useState } from 'react';
-import Sigma from 'sigma';
+import Sigma, { DEFAULT_STYLES } from 'sigma';
+import { pathCurved, pathLoop } from 'sigma/rendering';
+import type { EdgeDisplayData, NodeDisplayData } from 'sigma/types';
 import Graph from 'graphology';
 import FA2Layout from 'graphology-layout-forceatlas2/worker';
 import forceAtlas2 from 'graphology-layout-forceatlas2';
 import noverlap from 'graphology-layout-noverlap';
-import EdgeCurveProgram from '@sigma/edge-curve';
 import { SigmaNodeAttributes, SigmaEdgeAttributes } from '../lib/graph-adapter';
 import type { NodeAnimation } from './useAppState';
 import type { EdgeType } from '../lib/constants';
@@ -54,6 +55,95 @@ const brightenColor = (hex: string, factor: number): string => {
   );
 };
 
+const HIGHLIGHT_COLOR = '#06b6d4';
+const BLAST_RADIUS_COLOR = '#ef4444';
+const ACTIVE_NODE_LABEL = {
+  depth: 'topNodes',
+  labelDepth: 'topNodes',
+  labelVisibility: 'visible',
+  labelPosition: 'above',
+  labelColor: '#f5f5f7',
+  backdropVisibility: 'visible',
+} as const;
+
+function getAnimatedNodeStyle({ type, startTime, duration }: NodeAnimation, size: number) {
+  const progress = Math.min((Date.now() - startTime) / duration, 1);
+  const phase = (Math.sin(progress * Math.PI * 4) + 1) / 2;
+  switch (type) {
+    case 'pulse':
+      return {
+        size: size * (1.5 + phase * 0.8),
+        color: phase > 0.5 ? HIGHLIGHT_COLOR : brightenColor(HIGHLIGHT_COLOR, 1.3),
+      };
+    case 'ripple':
+      return {
+        size: size * (1.3 + phase * 1.2),
+        color: phase > 0.5 ? BLAST_RADIUS_COLOR : '#f87171',
+      };
+    case 'glow':
+      return {
+        size: size * (1.4 + phase * 0.6),
+        color: phase > 0.5 ? '#a855f7' : '#c084fc',
+      };
+  }
+}
+
+function getHighlightedNodeStyle(
+  node: string,
+  data: NodeDisplayData,
+  highlighted: ReadonlySet<string>,
+  blastRadius: ReadonlySet<string>,
+) {
+  const size = data.size || 8;
+  const hasBlastRadius = blastRadius.size > 0;
+  if (blastRadius.has(node)) {
+    return { ...ACTIVE_NODE_LABEL, color: BLAST_RADIUS_COLOR, size: size * 1.8, zIndex: 3 };
+  }
+  if (highlighted.has(node)) {
+    return {
+      ...ACTIVE_NODE_LABEL,
+      color: HIGHLIGHT_COLOR,
+      size: size * (hasBlastRadius ? 1.4 : 1.6),
+      zIndex: 2,
+    };
+  }
+  return {
+    color: dimColor(data.color, hasBlastRadius ? 0.15 : 0.2),
+    size: size * (hasBlastRadius ? 0.4 : 0.5),
+    zIndex: 0,
+  };
+}
+
+// Method and property edges share the visibility controls of their parent categories.
+function isEdgeVisible(relationType: string, visibleTypes: readonly string[]) {
+  if (relationType === 'HAS_METHOD') return visibleTypes.includes('DEFINES');
+  if (relationType === 'HAS_PROPERTY') return visibleTypes.includes('CONTAINS');
+  return visibleTypes.includes(relationType);
+}
+
+function getHighlightedEdgeStyle(
+  [source, target]: [string, string],
+  data: EdgeDisplayData,
+  highlighted: ReadonlySet<string>,
+  blastRadius: ReadonlySet<string>,
+) {
+  const sourceInBlast = blastRadius.has(source);
+  const targetInBlast = blastRadius.has(target);
+  const sourceActive = sourceInBlast || highlighted.has(source);
+  const targetActive = targetInBlast || highlighted.has(target);
+  if (sourceActive && targetActive) {
+    return {
+      color: sourceInBlast && targetInBlast ? BLAST_RADIUS_COLOR : HIGHLIGHT_COLOR,
+      size: Math.max(2, (data.size || 1) * 3),
+      zIndex: 2,
+    };
+  }
+  if (sourceActive || targetActive) {
+    return { color: dimColor(HIGHLIGHT_COLOR, 0.4), size: 1, zIndex: 1 };
+  }
+  return { color: dimColor(data.color, 0.08), size: 0.2, zIndex: 0 };
+}
+
 interface UseSigmaOptions {
   onNodeClick?: (nodeId: string) => void;
   onNodeHover?: (nodeId: string | null) => void;
@@ -65,9 +155,11 @@ interface UseSigmaOptions {
   layoutMode?: 'force' | 'tree' | 'circles';
 }
 
+type GraphRenderer = Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>;
+
 interface UseSigmaReturn {
   containerRef: React.RefObject<HTMLDivElement | null>;
-  sigmaRef: React.RefObject<Sigma | null>;
+  sigmaRef: React.RefObject<GraphRenderer | null>;
   setGraph: (graph: Graph<SigmaNodeAttributes, SigmaEdgeAttributes>) => void;
   zoomIn: () => void;
   zoomOut: () => void;
@@ -230,7 +322,7 @@ const clamp = (value: number, min: number, max: number): number => {
 
 export const useSigma = (options: UseSigmaOptions = {}): UseSigmaReturn => {
   const containerRef = useRef<HTMLDivElement>(null);
-  const sigmaRef = useRef<Sigma | null>(null);
+  const sigmaRef = useRef<GraphRenderer | null>(null);
   const graphRef = useRef<Graph<SigmaNodeAttributes, SigmaEdgeAttributes> | null>(null);
   const layoutRef = useRef<FA2Layout | null>(null);
   const selectedNodeRef = useRef<string | null>(null);
@@ -309,17 +401,7 @@ export const useSigma = (options: UseSigmaOptions = {}): UseSigmaReturn => {
   const setSelectedNode = useCallback((nodeId: string | null) => {
     selectedNodeRef.current = nodeId;
     setSelectedNodeState(nodeId);
-
-    const sigma = sigmaRef.current;
-    if (!sigma) return;
-
-    // Tiny camera nudge to force edge refresh (workaround for Sigma edge caching)
-    const camera = sigma.getCamera();
-    const currentRatio = camera.ratio;
-    // Imperceptible zoom change that triggers re-render
-    camera.animate({ ratio: currentRatio * 1.0001 }, { duration: 50 });
-
-    sigma.refresh();
+    sigmaRef.current?.refresh();
   }, []);
 
   const stopTreeLayout = useCallback((refresh: boolean = false) => {
@@ -339,7 +421,7 @@ export const useSigma = (options: UseSigmaOptions = {}): UseSigmaReturn => {
       sigmaRef.current?.refresh();
       // Re-fit camera to the actual settled positions — nodes may have drifted
       // from their initial anchors during simulation (especially small/leaf nodes).
-      sigmaRef.current?.getCamera().animatedReset({ duration: 600 });
+      sigmaRef.current?.getCamera().reset({ duration: 600 });
     }
   }, []);
 
@@ -358,7 +440,7 @@ export const useSigma = (options: UseSigmaOptions = {}): UseSigmaReturn => {
 
     if (refresh) {
       sigmaRef.current?.refresh();
-      sigmaRef.current?.getCamera().animatedReset({ duration: 600 });
+      sigmaRef.current?.getCamera().reset({ duration: 600 });
     }
   }, []);
 
@@ -397,285 +479,96 @@ export const useSigma = (options: UseSigmaOptions = {}): UseSigmaReturn => {
     const graph = new Graph<SigmaNodeAttributes, SigmaEdgeAttributes>();
     graphRef.current = graph;
 
-    const sigma = new Sigma(graph, containerRef.current, {
-      renderLabels: true,
-      labelFont: 'JetBrains Mono, monospace',
-      labelSize: 11,
-      labelWeight: '500',
-      labelColor: { color: '#e4e4ed' },
-      labelRenderedSizeThreshold: 8,
-      labelDensity: 0.1,
-      labelGridCellSize: 70,
-
-      defaultNodeColor: '#6b7280',
-      defaultEdgeColor: '#2a2a3a',
-
-      defaultEdgeType: 'curved',
-      edgeProgramClasses: {
-        curved: EdgeCurveProgram,
+    const sigma = new Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>(graph, containerRef.current, {
+      settings: {
+        renderLabels: true,
+        labelRenderedSizeThreshold: 8,
+        labelDensity: 0.1,
+        labelGridCellSize: 70,
+        itemSizesReference: 'screen',
+        minCameraRatio: 0.002,
+        maxCameraRatio: 50,
+        hideEdgesOnMove: true,
+      },
+      primitives: {
+        edges: { paths: [pathCurved(), pathLoop()] },
+      },
+      styles: {
+        nodes: {
+          ...DEFAULT_STYLES.nodes,
+          color: { attribute: 'color', defaultValue: '#6b7280' },
+          labelFont: '500 "JetBrains Mono", monospace',
+          labelSize: 11,
+          labelColor: '#e4e4ed',
+          backdropArea: 'label',
+          backdropColor: '#12121c',
+          backdropBorderColor: { attribute: 'color' },
+          backdropBorderWidth: 2,
+          backdropCornerRadius: 4,
+          backdropPadding: 5,
+        },
+        edges: {
+          ...DEFAULT_STYLES.edges,
+          path: 'curved',
+          color: { attribute: 'color', defaultValue: '#2a2a3a' },
+        },
       },
 
-      // Custom hover renderer - dark background instead of white
-      defaultDrawNodeHover: (context, data, settings) => {
-        const label = data.label;
-        if (!label) return;
-
-        const size = settings.labelSize || 11;
-        const font = settings.labelFont || 'JetBrains Mono, monospace';
-        const weight = settings.labelWeight || '500';
-
-        context.font = `${weight} ${size}px ${font}`;
-        const textWidth = context.measureText(label).width;
-
-        const nodeSize = data.size || 8;
-        const x = data.x;
-        const y = data.y - nodeSize - 10;
-        const paddingX = 8;
-        const paddingY = 5;
-        const height = size + paddingY * 2;
-        const width = textWidth + paddingX * 2;
-        const radius = 4;
-
-        // Dark background pill
-        context.fillStyle = '#12121c';
-        context.beginPath();
-        context.roundRect(x - width / 2, y - height / 2, width, height, radius);
-        context.fill();
-
-        // Border matching node color
-        context.strokeStyle = data.color || '#6366f1';
-        context.lineWidth = 2;
-        context.stroke();
-
-        // Label text - light color
-        context.fillStyle = '#f5f5f7';
-        context.textAlign = 'center';
-        context.textBaseline = 'middle';
-        context.fillText(label, x, y);
-
-        // Also draw a subtle glow ring around the node
-        context.beginPath();
-        context.arc(data.x, data.y, nodeSize + 4, 0, Math.PI * 2);
-        context.strokeStyle = data.color || '#6366f1';
-        context.lineWidth = 2;
-        context.globalAlpha = 0.5;
-        context.stroke();
-        context.globalAlpha = 1;
-      },
-
-      minCameraRatio: 0.002,
-      maxCameraRatio: 50,
-      hideEdgesOnMove: true,
-      zIndex: true,
-
-      nodeReducer: (node, data) => {
-        const res = { ...data };
-
-        if (data.hidden) {
-          res.hidden = true;
-          return res;
-        }
-
-        const currentSelected = selectedNodeRef.current;
-        const highlighted = highlightedRef.current;
-        const blastRadius = blastRadiusRef.current;
-        const animatedNodes = animatedNodesRef.current;
-        const hasHighlights = highlighted.size > 0;
-        const hasBlastRadius = blastRadius.size > 0;
-        const isQueryHighlighted = highlighted.has(node);
-        const isBlastRadiusNode = blastRadius.has(node);
-
-        // Apply animation effects FIRST (before other highlighting)
-        const animation = animatedNodes.get(node);
+      nodeReducer: (node, data, attrs, state, _graphState, graph) => {
+        if (attrs.hidden) return { visibility: 'hidden' };
+        const size = data.size || 8;
+        const animation = animatedNodesRef.current.get(node);
         if (animation) {
-          const now = Date.now();
-          const elapsed = now - animation.startTime;
-          const progress = Math.min(elapsed / animation.duration, 1);
-
-          // Calculate animation phase (0-1-0-1... oscillation)
-          const phase = (Math.sin(progress * Math.PI * 4) + 1) / 2;
-
-          if (animation.type === 'pulse') {
-            // Cyan pulse for search results
-            const sizeMultiplier = 1.5 + phase * 0.8;
-            res.size = (data.size || 8) * sizeMultiplier;
-            res.color = phase > 0.5 ? '#06b6d4' : brightenColor('#06b6d4', 1.3);
-            res.zIndex = 5;
-            res.highlighted = true;
-          } else if (animation.type === 'ripple') {
-            // Red ripple for blast radius
-            const sizeMultiplier = 1.3 + phase * 1.2;
-            res.size = (data.size || 8) * sizeMultiplier;
-            res.color = phase > 0.5 ? '#ef4444' : '#f87171';
-            res.zIndex = 5;
-            res.highlighted = true;
-          } else if (animation.type === 'glow') {
-            // Purple glow for highlight
-            const sizeMultiplier = 1.4 + phase * 0.6;
-            res.size = (data.size || 8) * sizeMultiplier;
-            res.color = phase > 0.5 ? '#a855f7' : '#c084fc';
-            res.zIndex = 5;
-            res.highlighted = true;
-          }
-
-          return res;
+          return { ...ACTIVE_NODE_LABEL, ...getAnimatedNodeStyle(animation, size), zIndex: 5 };
         }
 
-        // Blast radius takes priority (red highlighting)
-        if (hasBlastRadius && !currentSelected) {
-          if (isBlastRadiusNode) {
-            res.color = '#ef4444'; // Red for blast radius
-            res.size = (data.size || 8) * 1.8;
-            res.zIndex = 3;
-            res.highlighted = true;
-          } else if (isQueryHighlighted) {
-            // Regular cyan highlight for non-blast-radius nodes
-            res.color = '#06b6d4';
-            res.size = (data.size || 8) * 1.4;
-            res.zIndex = 2;
-            res.highlighted = true;
-          } else {
-            res.color = dimColor(data.color, 0.15);
-            res.size = (data.size || 8) * 0.4;
-            res.zIndex = 0;
-          }
-          return res;
+        const selected = selectedNodeRef.current;
+        if (node === selected) return { ...ACTIVE_NODE_LABEL, size: size * 1.8, zIndex: 2 };
+        const hover = state.isHovered ? ACTIVE_NODE_LABEL : {};
+        if (selected) {
+          const neighbor = graph.hasEdge(node, selected) || graph.hasEdge(selected, node);
+          return neighbor
+            ? { ...hover, size: size * 1.3, zIndex: 1 }
+            : { ...hover, color: dimColor(data.color, 0.25), size: size * 0.6, zIndex: 0 };
         }
 
-        if (hasHighlights && !currentSelected) {
-          if (isQueryHighlighted) {
-            res.color = '#06b6d4';
-            res.size = (data.size || 8) * 1.6;
-            res.zIndex = 2;
-            res.highlighted = true;
-          } else {
-            res.color = dimColor(data.color, 0.2);
-            res.size = (data.size || 8) * 0.5;
-            res.zIndex = 0;
-          }
-          return res;
-        }
-
-        if (currentSelected) {
-          const graph = graphRef.current;
-          if (graph) {
-            const isSelected = node === currentSelected;
-            const isNeighbor =
-              graph.hasEdge(node, currentSelected) || graph.hasEdge(currentSelected, node);
-
-            if (isSelected) {
-              res.color = data.color;
-              res.size = (data.size || 8) * 1.8;
-              res.zIndex = 2;
-              res.highlighted = true;
-            } else if (isNeighbor) {
-              res.color = data.color;
-              res.size = (data.size || 8) * 1.3;
-              res.zIndex = 1;
-            } else {
-              res.color = dimColor(data.color, 0.25);
-              res.size = (data.size || 8) * 0.6;
-              res.zIndex = 0;
-            }
-          }
-        }
-
-        return res;
-      },
-
-      edgeReducer: (edge, data) => {
-        const res = { ...data };
-
-        // Check edge type visibility first.
-        // HAS_METHOD / HAS_PROPERTY are Kotlin/Java hierarchy edges not in the
-        // EdgeType union — normalize them so they follow DEFINES / CONTAINS
-        // visibility instead of being silently hidden.
-        const visibleTypes = visibleEdgeTypesRef.current;
-        if (visibleTypes && data.relationType) {
-          const normalizedType =
-            data.relationType === 'HAS_METHOD'
-              ? 'DEFINES'
-              : data.relationType === 'HAS_PROPERTY'
-                ? 'CONTAINS'
-                : data.relationType;
-          if (!visibleTypes.includes(normalizedType as EdgeType)) {
-            res.hidden = true;
-            return res;
-          }
-        }
-
-        // Tree view: hierarchy edges are subtle, cross-cutting edges are more visible
-        const isHierarchyEdge = (data as any).isHierarchyEdge;
-        if (isHierarchyEdge !== undefined) {
-          if (isHierarchyEdge) {
-            // Subtle hierarchy edges in tree view
-            res.color = dimColor(data.color, 0.5);
-            res.size = Math.max(0.3, (data.size || 1) * 0.5);
-          } else {
-            // Cross-cutting edges are more visible
-            res.color = brightenColor(data.color, 1.2);
-            res.size = Math.max(1, (data.size || 1) * 1.2);
-          }
-        }
-
-        const currentSelected = selectedNodeRef.current;
         const highlighted = highlightedRef.current;
         const blastRadius = blastRadiusRef.current;
-        const hasHighlights = highlighted.size > 0 || blastRadius.size > 0; // Check BOTH sets
+        if (!highlighted.size && !blastRadius.size) return hover;
+        return { ...hover, ...getHighlightedNodeStyle(node, data, highlighted, blastRadius) };
+      },
 
-        if (hasHighlights && !currentSelected) {
-          const graph = graphRef.current;
-          if (graph) {
-            const [source, target] = graph.extremities(edge);
-
-            // Check if nodes are in EITHER set
-            const isSourceActive = highlighted.has(source) || blastRadius.has(source);
-            const isTargetActive = highlighted.has(target) || blastRadius.has(target);
-
-            const bothHighlighted = isSourceActive && isTargetActive;
-            const oneHighlighted = isSourceActive || isTargetActive;
-
-            if (bothHighlighted) {
-              // If both nodes are in blast radius, use red edge
-              if (blastRadius.has(source) && blastRadius.has(target)) {
-                res.color = '#ef4444';
-              } else {
-                res.color = '#06b6d4';
-              }
-              res.size = Math.max(2, (data.size || 1) * 3);
-              res.zIndex = 2;
-            } else if (oneHighlighted) {
-              res.color = dimColor('#06b6d4', 0.4);
-              res.size = 1;
-              res.zIndex = 1;
-            } else {
-              res.color = dimColor(data.color, 0.08);
-              res.size = 0.2;
-              res.zIndex = 0;
-            }
-          }
-          return res;
+      edgeReducer: (edge, data, { relationType, isHierarchyEdge }, _state, _graphState, graph) => {
+        const visibleTypes = visibleEdgeTypesRef.current;
+        if (visibleTypes && relationType && !isEdgeVisible(relationType, visibleTypes)) {
+          return { visibility: 'hidden' };
         }
 
-        if (currentSelected) {
-          const graph = graphRef.current;
-          if (graph) {
-            const [source, target] = graph.extremities(edge);
-            const isConnected = source === currentSelected || target === currentSelected;
-
-            if (isConnected) {
-              res.color = brightenColor(data.color, 1.5);
-              res.size = Math.max(3, (data.size || 1) * 4);
-              res.zIndex = 2;
-            } else {
-              res.color = dimColor(data.color, 0.1);
-              res.size = 0.3;
-              res.zIndex = 0;
-            }
+        const size = data.size || 1;
+        const selected = selectedNodeRef.current;
+        if (selected) {
+          const [source, target] = graph.extremities(edge);
+          if (source === selected || target === selected) {
+            return {
+              color: brightenColor(data.color, 1.5),
+              size: Math.max(3, size * 4),
+              zIndex: 2,
+            };
           }
+          return { color: dimColor(data.color, 0.1), size: 0.3, zIndex: 0 };
         }
 
-        return res;
+        const highlighted = highlightedRef.current;
+        const blastRadius = blastRadiusRef.current;
+        if (highlighted.size || blastRadius.size) {
+          return getHighlightedEdgeStyle(graph.extremities(edge), data, highlighted, blastRadius);
+        }
+
+        // In tree view, emphasize cross-cutting edges over hierarchy edges.
+        if (isHierarchyEdge === undefined) return {};
+        return isHierarchyEdge
+          ? { color: dimColor(data.color, 0.5), size: Math.max(0.3, size * 0.5) }
+          : { color: brightenColor(data.color, 1.2), size: Math.max(1, size * 1.2) };
       },
     });
 
@@ -726,7 +619,7 @@ export const useSigma = (options: UseSigmaOptions = {}): UseSigmaReturn => {
       sigmaRef.current = null;
       graphRef.current = null;
     };
-  }, []);
+  }, [setSelectedNode]);
 
   const runTreeLayout = useCallback(
     (graph: Graph<SigmaNodeAttributes, SigmaEdgeAttributes>) => {
@@ -1495,7 +1388,7 @@ export const useSigma = (options: UseSigmaOptions = {}): UseSigmaReturn => {
         runLayout(newGraph);
       }
 
-      sigma.getCamera().animatedReset({ duration: 500 });
+      sigma.getCamera().reset({ duration: 500 });
     },
     [
       options.layoutMode,
@@ -1507,37 +1400,29 @@ export const useSigma = (options: UseSigmaOptions = {}): UseSigmaReturn => {
     ],
   );
 
-  const focusNode = useCallback((nodeId: string) => {
-    const sigma = sigmaRef.current;
-    const graph = graphRef.current;
-    if (!sigma || !graph || !graph.hasNode(nodeId)) return;
+  const focusNode = useCallback(
+    (nodeId: string) => {
+      const sigma = sigmaRef.current;
+      const graph = graphRef.current;
+      if (!sigma || !graph?.hasNode(nodeId) || selectedNodeRef.current === nodeId) return;
 
-    // Skip if already focused on this node (prevents double-click issues)
-    const alreadySelected = selectedNodeRef.current === nodeId;
-
-    // Set selection state directly (without the camera nudge from setSelectedNode)
-    selectedNodeRef.current = nodeId;
-    setSelectedNodeState(nodeId);
-
-    // Only animate camera if selecting a new node
-    if (!alreadySelected) {
-      const nodeAttrs = graph.getNodeAttributes(nodeId);
-      sigma.getCamera().animate({ x: nodeAttrs.x, y: nodeAttrs.y, ratio: 0.15 }, { duration: 400 });
-    }
-
-    sigma.refresh();
-  }, []);
+      setSelectedNode(nodeId);
+      const position = sigma.graphToFramedGraph(graph.getNodeAttributes(nodeId));
+      sigma.getCamera().animate({ ...position, ratio: 0.15 }, { duration: 400 });
+    },
+    [setSelectedNode],
+  );
 
   const zoomIn = useCallback(() => {
-    sigmaRef.current?.getCamera().animatedZoom({ duration: 200 });
+    sigmaRef.current?.getCamera().zoomIn({ duration: 200 });
   }, []);
 
   const zoomOut = useCallback(() => {
-    sigmaRef.current?.getCamera().animatedUnzoom({ duration: 200 });
+    sigmaRef.current?.getCamera().zoomOut({ duration: 200 });
   }, []);
 
   const resetZoom = useCallback(() => {
-    sigmaRef.current?.getCamera().animatedReset({ duration: 300 });
+    sigmaRef.current?.getCamera().reset({ duration: 300 });
     setSelectedNode(null);
   }, [setSelectedNode]);
 

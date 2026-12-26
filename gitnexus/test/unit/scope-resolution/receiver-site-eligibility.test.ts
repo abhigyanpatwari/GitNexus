@@ -4,8 +4,21 @@ import { createKnowledgeGraph } from '../../../src/core/graph/graph.js';
 import { typescriptScopeResolver } from '../../../src/core/ingestion/languages/typescript/scope-resolver.js';
 import { createSemanticModel } from '../../../src/core/ingestion/model/semantic-model.js';
 import { buildGraphNodeLookup } from '../../../src/core/ingestion/scope-resolution/graph-bridge/node-lookup.js';
-import { emitReceiverBoundCalls } from '../../../src/core/ingestion/scope-resolution/passes/receiver-bound-calls.js';
+import {
+  emitReceiverBoundCalls,
+  receiverQualifier,
+} from '../../../src/core/ingestion/scope-resolution/passes/receiver-bound-calls.js';
 import { buildScopeModel } from '../../helpers/scope-model.js';
+
+it.each([
+  ['Outer<models.User>.Inner', 'Outer<models.User>'],
+  ['Outer<Box<models.User>>.Inner<types.Key>', 'Outer<Box<models.User>>'],
+  ['api.Outer<models.User>.Inner', 'api'],
+  ['Outer<models.User>', undefined],
+  ['@import("lib.zig").Inner', '@import("lib.zig")'],
+] as const)('takes the first top-level qualifier of %s', (spelling, head) => {
+  expect(receiverQualifier(spelling, undefined)).toBe(head);
+});
 
 it('skips receiver setup for free calls and checks the current sites on replay', () => {
   const fixture = buildScopeModel(

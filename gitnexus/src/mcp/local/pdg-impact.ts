@@ -1427,6 +1427,25 @@ export function validateImpactMode(rawMode: unknown): { mode: ImpactMode } | { e
   };
 }
 
+/**
+ * Validate impact's `direction`. Absent is left to the caller's default; any
+ * other value than "upstream" or "downstream" is a hard error. The traversal
+ * branches on `direction === 'upstream'` / `=== 'downstream'`, so an unknown
+ * value (e.g. "Upstream") silently ran a partial walk and reported its count
+ * and risk as if they answered the question that was asked.
+ */
+export function validateImpactDirection(
+  rawDirection: unknown,
+): { direction: 'upstream' | 'downstream' | undefined } | { error: string } {
+  if (rawDirection === undefined) return { direction: undefined };
+  if (rawDirection === 'upstream' || rawDirection === 'downstream') {
+    return { direction: rawDirection };
+  }
+  return {
+    error: `Invalid "direction": expected "upstream" or "downstream", got ${JSON.stringify(rawDirection)}.`,
+  };
+}
+
 /** The two independently-stamped PDG sub-layers (KTD7). */
 export type PdgSubLayer = 'CDG' | 'REACHING_DEF';
 

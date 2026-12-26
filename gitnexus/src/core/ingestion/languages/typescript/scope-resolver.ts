@@ -14,9 +14,10 @@
 
 import { indexPublishedNamespaceRoots } from '../../scope-resolution/scope/published-namespace-member.js';
 import type { NodeLabel, ParsedFile, ScopeId } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import {
   bindGlobalDeclarations,
+  createGlobalReceiverLookup,
   projectNameFallback,
   rememberDeclarationProjects,
 } from './global-declarations.js';
@@ -33,12 +34,14 @@ import {
 } from './call-arguments.js';
 import { resolveTsFunctionOverload } from './function-overloads.js';
 import { representativeUnionOwner } from './union-receiver.js';
+import { resolveLiteralReceiverMember } from './receiver-binding.js';
+import { suppressDestructuredReceiver } from './destructured-receiver.js';
 import { populateTsRangeBindings } from './range-bindings.js';
 import { canonicalizeEcmaWorkspaceBindings } from './canonicalize-bindings.js';
 import { tsQualifiedTypeLookupSpelling } from './interpret.js';
 import { simpleKey } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { typescriptProvider } from '../typescript.js';
+import { typescriptProvider, javascriptProvider } from '../typescript.js';
 import {
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
   bindModuleFormatExports,
@@ -51,7 +54,9 @@ import {
   type NodeWorkspacePackages,
   type WorkspacePackageOptions,
 } from './workspace-packages.js';
-import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import { tsElementType, validateTsIndexElement } from './index-operand.js';
+import { resolveIndexedInvocation } from './indexed-invocations.js';
+import { indexTsSignatures } from './index-signatures.js';
 import { typescriptArityCompatibility, typescriptMergeBindings, resolveTsTarget } from './index.js';
 import {
   getNuxtAutoImportEntry,
@@ -59,6 +64,7 @@ import {
   loadNuxtAutoImports,
   type NuxtAutoImportConfig,
 } from './nuxt-auto-imports.js';
+import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
 
 /** Shape the orchestrator threads in via `RunScopeResolutionInput.resolutionConfig`. */
 interface TypescriptResolutionConfig {
@@ -126,11 +132,16 @@ const typescriptScopeResolver: ScopeResolver = {
     bindGlobalDeclarations(files, indexes);
     indexPublishedNamespaceRoots(files, indexes);
     indexTsCallArguments(files, indexes);
+    indexTsSignatures(files, indexes);
   },
   isGlobalNameFallbackPlausible: projectNameFallback,
+  createGlobalReceiverLookup,
   selectReceiverTypeOwner: representativeUnionOwner,
+  resolveDeclaredReceiverMember: resolveLiteralReceiverMember,
   interfaceMembersAreTypeOnly: true,
-  resolveReceiverMember: resolveTsMemberArguments,
+  suppressReceiverLookup: suppressDestructuredReceiver,
+  resolveReceiverMember: (...args) =>
+    resolveIndexedInvocation(...args) ?? resolveTsMemberArguments?.(...args),
   receiverMemberLookupCoversAllCalls: true,
   receiverCallSite: tsReceiverCallSite,
   callResultAssignmentApplies: tsCallResultAssignmentApplies,
@@ -139,7 +150,8 @@ const typescriptScopeResolver: ScopeResolver = {
   // (`.values()`), which the call-expression branch already handles, so the
   // accessor route yields nothing here — but it is now the same hook rather
   // than a second one left undefined.
-  elementTypeOf: indexOnlyElementType,
+  elementTypeOf: tsElementType,
+  indexValidationElementType: validateTsIndexElement,
   qualifiedTypeLookupSpelling: tsQualifiedTypeLookupSpelling,
   qualifiedTypeMemberKind: (owner) => (owner.type === 'Enum' ? 'Property' : undefined),
 
@@ -153,6 +165,25 @@ const typescriptScopeResolver: ScopeResolver = {
 
   resolveImportTarget: makeTsResolveImportTarget(),
   moduleExports: typescriptModuleExports,
+
+  /**
+   * Expand the scope-resolution file universe with JavaScript files
+   * imported from TypeScript files (and transitively from those), so
+   * TS → JS imports resolve to IMPORTS/CALLS edges instead of staying
+   * unresolved (#4252). Mixed TS/JS codebases (`allowJs`, gradual
+   * migrations, TS apps consuming untyped JS utilities) import across
+   * the boundary constantly, but the phase partitions files by
+   * language, so without this hook the TS pass never sees the `.js`
+   * target. Mirrors Vue's `.vue` → TS/JS closure.
+   */
+  collectScopeContextPaths: (options) =>
+    collectJsFamilyScopeContextPaths({
+      resolveImportTarget: typescriptScopeResolver.resolveImportTarget,
+      provider: typescriptProvider,
+      siblingProvider: javascriptProvider,
+      siblingLanguage: SupportedLanguages.JavaScript,
+      ...options,
+    }),
 
   // Threaded into `resolveImportTarget` so tsconfig path aliases
   // (`@/services/user`, `~/x`, ...) resolve through the same standard
@@ -195,6 +226,13 @@ const typescriptScopeResolver: ScopeResolver = {
   // behavior: explicit return-type annotations flow across `export`
   // boundaries and resolve chained member calls).
   fieldFallbackOnMethodLookup: false,
+  // `(x as Svc).run()` reaches the resolver as `(Svc) x`; peel it to the cast type.
+  // A TypeScript cast is a type assertion, so the resolver treats it as one.
+  stripReceiverCastExpressions: true,
+  castsAreTypeAssertions: true,
+  // Untyped reads still contribute inference diagnostics. An enum member is
+  // reached through its enum and cannot explain an unrelated property name.
+  excludeEnumMembersFromNameFallback: true,
   propagatesReturnTypesAcrossImports: true,
 
   // ECMAScript: `export * from './a'; export * from './b'` with a name declared
@@ -316,7 +354,7 @@ const typescriptScopeResolver: ScopeResolver = {
               sourceId: fileId,
               targetId: targetFileId,
               type: 'IMPORTS',
-              confidence: 0.75,
+              confidence: EdgeConfidence.frameworkAutoImport,
               reason: 'nuxt-auto-import-file',
             });
           }
@@ -340,7 +378,7 @@ const typescriptScopeResolver: ScopeResolver = {
           sourceId: fileId,
           targetId: targetNodeId,
           type: 'CALLS',
-          confidence: 0.75,
+          confidence: EdgeConfidence.frameworkAutoImport,
           reason: 'nuxt-auto-import',
         });
       }

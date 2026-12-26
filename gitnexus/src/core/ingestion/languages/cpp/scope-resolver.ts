@@ -27,6 +27,7 @@ import {
   clearFileLocalNames,
   populateCppAnonymousNamespaceScopes,
   populateCppNonGloballyVisible,
+  cppUnqualifiedFunctionVisible,
   isCppDefGloballyVisible,
 } from './file-local-linkage.js';
 import {
@@ -34,8 +35,14 @@ import {
   clearCppDependentBases,
   isCppDependentBaseMember,
 } from './two-phase-lookup.js';
-import { populateCppAssociatedNamespaces, clearCppAdlState, pickCppAdlCandidates } from './adl.js';
 import {
+  populateCppAssociatedNamespaces,
+  clearCppAdlState,
+  pickCppAdlCandidates,
+  refineCppImportedCallbacks,
+} from './adl.js';
+import {
+  collapseCppRedeclarations,
   findCallableBindingsAndAdlBlocker,
   populateCppIncludedOverloads,
 } from './callable-bindings.js';
@@ -48,6 +55,7 @@ import {
 } from './inline-namespaces.js';
 import { populateCppRangeBindings } from './range-bindings.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
+import { preferCppConstraint } from './constraint-order.js';
 import {
   clearCppUserDefinedConversions,
   populateCppUserDefinedConversions,
@@ -57,7 +65,14 @@ import {
   clearCppMemberLookupState,
   resolveCppReceiverMember,
 } from './member-lookup.js';
+import {
+  cppDeclaredIndexResult,
+  cppIndexValidationElementType,
+  incompatibleCppKey,
+  registerCppIndexSpecializations,
+} from './index-operand.js';
 import { stripCppSpecifiers } from './interpret.js';
+import { shadowsCppIndexContainer } from './index-declarations.js';
 import { perFileSet } from '../../utils/per-file-set.js';
 import {
   clearCppUsingDeclarations,
@@ -65,6 +80,8 @@ import {
   populateCppUsingBindings,
   cppQualifiedTypeLookupSpelling,
 } from './using-bindings.js';
+import { clearCppCtadState, populateCppCtadBindings } from './ctad.js';
+import { matchCppTemplateSpecializations } from './template-specialization.js';
 
 /** A pointee worth binding: a bare identifier, not `T**`, `T[]`, `A::B` or a
  *  template spelling. Hoisted — a literal here would mint a fresh RegExp on
@@ -127,6 +144,7 @@ export const cppScopeResolver: ScopeResolver = {
     clearCppUserDefinedConversions();
     clearCppMemberLookupState();
     clearCppUsingDeclarations();
+    clearCppCtadState();
     return loadCFamilyResolutionConfig(repoPath, CPP_HEADER_EXTENSIONS);
   },
 
@@ -163,6 +181,8 @@ export const cppScopeResolver: ScopeResolver = {
   // C++20 `requires P`) provably fail at the call site. Three-valued —
   // `'unknown'` keeps the candidate, preserving "degrade not lie".
   constraintCompatibility: cppConstraintCompatibility,
+  selectMostConstrained: preferCppConstraint,
+  matchTemplateSpecializations: matchCppTemplateSpecializations,
 
   buildMro: buildCppMemberLookupMro,
 
@@ -219,6 +239,8 @@ export const cppScopeResolver: ScopeResolver = {
     populateCppDependentBases(parsedFiles);
   },
 
+  refineImportedReferences: refineCppImportedCallbacks,
+
   populateWorkspaceReferences: (parsedFiles, context) => {
     const allFilePaths = new Set(parsedFiles.map((parsed) => parsed.filePath));
     populateCppIncludedUsingClaims(parsedFiles, (parsed, imported) =>
@@ -236,6 +258,7 @@ export const cppScopeResolver: ScopeResolver = {
     // Name-keyed return facts cannot choose between free overloads whose
     // return types differ. Keep their declaration identities, drop the guess.
     for (const parsed of parsedFiles) {
+      registerCppIndexSpecializations(parsed, indexes);
       for (const scope of parsed.scopes) {
         if (scope.kind !== 'Module' && scope.kind !== 'Namespace') continue;
         const returns = new Map<string, Set<string | undefined>>();
@@ -254,6 +277,7 @@ export const cppScopeResolver: ScopeResolver = {
       }
     }
     populateCppUsingBindings(parsedFiles, indexes);
+    populateCppCtadBindings(parsedFiles, indexes);
     populateCppIncludedOverloads(indexes);
   },
 
@@ -323,12 +347,16 @@ export const cppScopeResolver: ScopeResolver = {
   elementTypeOf: (containerType, via) => {
     if (via.kind !== 'index') return undefined;
     const t = stripCppSpecifiers(containerType);
+    if (!via.operandChecked && incompatibleCppKey(containerType, via)) return via.rejectOperand?.();
     if (t.endsWith('*')) {
       const pointee = t.slice(0, -1).trim();
       return CPP_SIMPLE_POINTEE_RE.test(pointee) ? pointee : undefined;
     }
+    const declared = cppDeclaredIndexResult(containerType, via);
+    if (declared !== undefined || shadowsCppIndexContainer(t, via)) return declared;
     return extractElementTypeFromString(t);
   },
+  indexValidationElementType: cppIndexValidationElementType,
 
   // C++ is statically typed — disable field fallback heuristic
   fieldFallbackOnMethodLookup: false,
@@ -336,6 +364,11 @@ export const cppScopeResolver: ScopeResolver = {
   propagatesReturnTypesAcrossImports: true,
   // C++ #include brings in all symbols — enable global free call fallback
   allowGlobalFreeCallFallback: true,
+  // Do not reintroduce an unrelated same-file namespace function after
+  // neither ordinary lookup nor ADL found a visible declaration.
+  isGlobalNameFallbackPlausible: ({ candidate, site, scopes }) =>
+    site.rawQualifiedName !== undefined ||
+    cppUnqualifiedFunctionVisible(candidate, site.inScope, scopes),
   // C++ standard-conversion-sequence ranking for overload resolution (#1578).
   // Disambiguates `f(int)` vs `f(double)` called with `f(2.5)` by scoring
   // each candidate's conversion cost; exact match wins over standard conversion.
@@ -356,6 +389,7 @@ export const cppScopeResolver: ScopeResolver = {
   resolveQualifiedTypeSpellings: true,
   qualifiedTypeLookupSpelling: cppQualifiedTypeLookupSpelling,
   resolveReceiverMember: resolveCppReceiverMember,
+  receiverMemberLookupCoversAllCalls: true,
   // The `isFileLocalDef` hook on the global free-call fallback names
   // file-local linkage historically, but semantically gates "logically
   // invisible cross-file" defs. C++ extends this to also reject class-
@@ -414,6 +448,7 @@ export const cppScopeResolver: ScopeResolver = {
   // excluded.
   resolveAdlCandidates: pickCppAdlCandidates,
   resolveOrdinaryCallables: findCallableBindingsAndAdlBlocker,
+  collapseCallableRedeclarations: collapseCppRedeclarations,
 
   // C++ qualified namespace-member resolution (U5 of plan 2026-05-13-001).
   // Handles `outer::foo()` where `outer` is a namespace (not a class).

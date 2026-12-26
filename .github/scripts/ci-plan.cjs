@@ -1,5 +1,6 @@
 const { execFileSync } = require('node:child_process');
 const { gitExecutable } = require('./git-executable.cjs');
+const providers = require('./conformance-providers.cjs');
 
 // A lane can reuse its listed jobs. CLI and compiler conformance also share one LCOV report.
 const coverage = 'tests / ubuntu / coverage merge';
@@ -10,28 +11,49 @@ const checks = {
   eval: ['tests / eval / locked pytest'],
   docker: [coverage],
   browser: ['e2e / e2e (chromium)'],
-  abi: ['ubuntu-latest', 'windows-latest', 'macos-latest'].map(
+  abi: ['ubuntu-latest', 'windows-latest', 'macos-26'].map(
     (os) => `tests / tree-sitter ABI (${os})`,
   ),
-  conformance: [
-    'tests / Java compiler conformance',
-    'tests / TypeScript compiler conformance',
-    coverage,
-  ],
+  conformance: [...providers.map(({ label }) => `tests / ${label} compiler conformance`), coverage],
   workflows: ['quality / Workflow concurrency convention'],
 };
 const lanes = Object.keys(checks);
+const providerIds = providers.map(({ id }) => id).join('|');
+// Native product checks live beside each compiler runner and import shared test helpers.
+// Most fixture paths contain their provider ID. Some older projects use a
+// shorthand or the name of the feature under test instead.
+const conformanceInputs = new RegExp(
+  String.raw`^(src/|tools/compiler-conformance/|test/helpers/|test/.*\b(?:compiler-conformance|${providerIds})(?:\b|[A-Z])|scripts/|vendor/)`,
+);
+const conformanceFixtureRoots = [
+  'lang-resolution/field-types/',
+  'lang-resolution/member-call-producer/',
+  'lang-resolution/nuxt-auto-imports/',
+  'lang-resolution/parameter-producer/',
+  'lang-resolution/polyglot-property-isolation/',
+  'lang-resolution/spring-conditional-app/',
+  'lang-resolution/spring-constructor-bean-lookup/',
+  'lang-resolution/vue-basic/',
+  'mini-repo/src/',
+  'nullable-reference-heritage/',
+  'vue-scope/',
+];
+
+function conformanceFixture(file) {
+  if (!file.startsWith('test/fixtures/')) return false;
+  const project = file.slice('test/fixtures/'.length);
+  return (
+    /^(?:cross-file-binding|lang-resolution)\/(?:ts|tsx|js|rs|py|rb)-/.test(project) ||
+    conformanceFixtureRoots.some((root) => project.startsWith(root))
+  );
+}
 
 function cliLanes(file) {
   const selected = ['quality', 'cli'];
   const install = /^package(?:-lock)?\.json$/.test(file);
-  if (
-    install ||
-    /^(src\/|tools\/compiler-conformance\/|test\/.*\b(?:compiler-conformance|java|typescript)(?:\b|[A-Z])|scripts\/|vendor\/)/.test(
-      file,
-    )
-  )
+  if (install || conformanceInputs.test(file) || conformanceFixture(file)) {
     selected.push('conformance');
+  }
   if (
     install ||
     /^(vendor\/|scripts\/|src\/core\/tree-sitter|.*(?:parser-loader|grpc-extractor))/.test(file)
@@ -268,4 +290,4 @@ async function plan({ github, context, core }) {
   }
 }
 
-module.exports = { affected, plan };
+module.exports = { affected, checks, plan };

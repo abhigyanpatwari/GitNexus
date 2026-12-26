@@ -14,6 +14,16 @@
 import type { CaptureMatch } from 'gitnexus-shared';
 import { nodeToCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
+/** `Depends(dependency=None, *, use_cache=True)`: the callable is the first positional
+ * argument, or else the keyword named `dependency`. */
+function dependencyArgument(args: SyntaxNode): SyntaxNode | undefined {
+  const written = args.namedChildren.filter((arg) => arg.type !== 'comment');
+  const [first] = written;
+  if (first?.type !== 'keyword_argument') return first;
+  const named = written.find((arg) => arg.childForFieldName('name')?.text === 'dependency');
+  return named?.childForFieldName('value') ?? undefined;
+}
+
 /**
  * Inspect a `function_definition` node's parameters for `Depends(callable)`
  * defaults. Returns one `@reference.call.free` CaptureMatch per dependency.
@@ -42,10 +52,8 @@ export function synthesizeDependsReferences(fnNode: SyntaxNode): readonly Captur
     if (fnIdent === null || fnIdent.type !== 'identifier' || fnIdent.text !== 'Depends') continue;
 
     const args = callNode.childForFieldName('arguments');
-    if (args === null || args.namedChildCount === 0) continue;
-
-    const firstArg = args.namedChild(0);
-    if (firstArg === null) continue;
+    const firstArg = args === null ? undefined : dependencyArgument(args);
+    if (firstArg === undefined) continue;
 
     if (firstArg.type === 'identifier') {
       results.push({

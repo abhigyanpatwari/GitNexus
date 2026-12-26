@@ -1,7 +1,10 @@
 import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
-import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
+import {
+  findAllCallableBindingsInScope,
+  populateClassOwnedMembers,
+} from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { cProvider } from '../c-cpp.js';
 import { cArityCompatibility, cMergeBindings } from './index.js';
@@ -112,6 +115,37 @@ export const cScopeResolver: ScopeResolver = {
   mergeBindings: (existing, incoming, scopeId) => cMergeBindings(existing, incoming, scopeId),
 
   arityCompatibility: (callsite, def) => cArityCompatibility(def, callsite),
+
+  // There is no overload set to narrow in C. A visible prototype still
+  // constrains a direct call, while an old-style declaration leaves it open.
+  resolveUnqualifiedCall(site, scopes) {
+    if (site.arity === undefined) return;
+    const candidates = findAllCallableBindingsInScope(site.inScope, site.name, scopes, {
+      position: site.atRange,
+      purpose: 'value',
+      callee: true,
+    });
+    // The binding list also includes definitions later in this file.
+    // An old-style declaration leaves arity open only until a prototype
+    // becomes visible. It cannot relax an earlier prototype.
+    const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
+    const call = site.atRange;
+    const visible = candidates.filter((def) => {
+      const name = def.nameRange;
+      return (
+        !name ||
+        def.filePath !== file ||
+        name.startLine < call.startLine ||
+        (name.startLine === call.startLine && name.startCol <= call.startCol)
+      );
+    });
+    if (!visible.some((def) => cArityCompatibility(def, site) === 'incompatible')) return;
+    return {
+      kind: 'inapplicable',
+      detail: 'c-prototype-arity',
+      candidateIds: visible.map((def) => def.nodeId),
+    };
+  },
 
   buildMro: (graph, parsedFiles, nodeLookup) =>
     buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),

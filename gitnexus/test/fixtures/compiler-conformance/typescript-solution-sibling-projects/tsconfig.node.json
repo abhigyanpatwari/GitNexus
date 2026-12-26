@@ -1,0 +1,10 @@
+{
+  "compilerOptions": {
+    "composite": true,
+    "strict": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "paths": { "@/*": ["./tools/*"] }
+  },
+  "include": ["build.ts", "tools"]
+}

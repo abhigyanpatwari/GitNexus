@@ -95,12 +95,14 @@ export const internGraphStrings = (root: unknown, pool: Map<string, string>): un
     if (seen.has(value)) return value;
     seen.add(value);
     if (value instanceof Map) {
+      if (value.size === 0) return value;
       const entries = [...value];
       value.clear();
       for (const [k, v] of entries) value.set(walk(k), walk(v));
       return value;
     }
     if (value instanceof Set) {
+      if (value.size === 0) return value;
       const entries = [...value];
       value.clear();
       for (const v of entries) value.add(walk(v));
@@ -111,9 +113,8 @@ export const internGraphStrings = (root: unknown, pool: Map<string, string>): un
       return value;
     }
     const rec = value as Record<string, unknown>;
-    const keys = Object.keys(rec);
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i];
+    for (const key in rec) {
+      if (!Object.hasOwn(rec, key)) continue;
       const child = rec[key];
       if (typeof child === 'string') rec[key] = internString(child, pool);
       else if (child !== null && typeof child === 'object') {

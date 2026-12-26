@@ -28,7 +28,34 @@ export interface EmbeddingRunIdentity {
   model: string;
   dimensions: number;
   provider: string;
+  runtimeVersion?: string;
 }
+
+/** Copy historical identity without inventing provenance or persisting checkpoint state. */
+export const embeddingCheckpointIdentity = (
+  identity: EmbeddingRunIdentity,
+): EmbeddingRunIdentity => ({
+  model: identity.model,
+  dimensions: identity.dimensions,
+  provider: identity.provider,
+  ...(identity.runtimeVersion === undefined ? {} : { runtimeVersion: identity.runtimeVersion }),
+});
+
+const localRuntimeDiffers = (
+  recorded: EmbeddingRunIdentity,
+  identity: EmbeddingRunIdentity,
+): boolean => identity.provider === 'local' && recorded.runtimeVersion !== identity.runtimeVersion;
+
+/** The one vector-space comparison every checkpoint gate shares, so none can
+ * drift from `decideEmbeddingResume` (a local runtime change is a new space). */
+export const embeddingIdentityDiffers = (
+  recorded: EmbeddingRunIdentity,
+  identity: EmbeddingRunIdentity,
+): boolean =>
+  recorded.provider !== identity.provider ||
+  localRuntimeDiffers(recorded, identity) ||
+  recorded.model !== identity.model ||
+  recorded.dimensions !== identity.dimensions;
 
 export interface EmbeddingCheckpointProgress {
   nodesProcessed: number;
@@ -100,9 +127,7 @@ export const mintInterruptedCheckpoint = (
 ): EmbeddingCheckpoint => ({
   at,
   ...progress,
-  model: identity.model,
-  dimensions: identity.dimensions,
-  provider: identity.provider,
+  ...embeddingCheckpointIdentity(identity),
   kind: 'interrupted',
   pendingNodeIds,
 });
@@ -124,9 +149,7 @@ export const mintPartialCheckpoint = (
   nodesProcessed: result.nodesProcessed,
   totalNodes: result.nodesProcessed + result.failedNodeIds.length,
   chunksProcessed: result.chunksProcessed,
-  model: identity.model,
-  dimensions: identity.dimensions,
-  provider: identity.provider,
+  ...embeddingCheckpointIdentity(identity),
   kind: 'partial',
   attempts: nextAttemptCount(resumedFrom, result.failedNodeIds),
   pendingNodeIds: result.failedNodeIds,
@@ -151,9 +174,7 @@ export const mintUnverifiedCountCheckpoint = (
 ): EmbeddingCheckpoint => ({
   at,
   ...progress,
-  model: identity.model,
-  dimensions: identity.dimensions,
-  provider: identity.provider,
+  ...embeddingCheckpointIdentity(identity),
   kind: 'unverified-count',
   pendingNodeIds: [],
 });
@@ -246,10 +267,8 @@ export const decideEmbeddingResume = (
   }
 
   const providerDiffers = checkpoint.provider !== identity.provider;
-  const identityDiffers =
-    providerDiffers ||
-    checkpoint.model !== identity.model ||
-    checkpoint.dimensions !== identity.dimensions;
+  const runtimeDiffers = localRuntimeDiffers(checkpoint, identity);
+  const identityDiffers = embeddingIdentityDiffers(checkpoint, identity);
 
   if (identityDiffers && kind !== 'interrupted') {
     // Those nodes hold zero rows, so there is no vector space to mix. Throwing
@@ -272,6 +291,15 @@ export const decideEmbeddingResume = (
       error:
         'Cannot resume embedding checkpoint: the embedding provider configuration differs. ' +
         'Restore the matching endpoint configuration or pass --drop-embeddings to rebuild without it.',
+    };
+  }
+  if (runtimeDiffers) {
+    return {
+      action: 'abort',
+      error:
+        'Cannot resume embedding checkpoint: local runtime validation differs. ' +
+        'Restore the matching embedding configuration or run gitnexus analyze --force --embeddings ' +
+        'to rebuild while retaining existing vector artifacts.',
     };
   }
   if (identityDiffers) {

@@ -1,0 +1,26 @@
+{
+  "diagnostics": {"compiler.err.prob.found.req": 12},
+  "calls": [
+    {"caller": "validCast", "member": "save", "source": ["Keys.java#4:2"]},
+    {"caller": "wrongCast", "member": "save", "source": ["Keys.java#5:2"], "targets": 0},
+    {"caller": "wrongNested", "member": "save", "source": ["Keys.java#6:2"], "targets": 0},
+    {"caller": "wrongArray", "member": "save", "source": ["Keys.java#7:2"], "targets": 0},
+    {"caller": "wrongString", "member": "save", "source": ["Keys.java#8:2"], "targets": 0},
+    {"caller": "goodCall", "member": "save", "source": ["Keys.java#9:2"]},
+    {"caller": "wrongCall", "member": "save", "source": ["Keys.java#11:2"], "targets": 0},
+    {"caller": "validHex", "member": "save", "source": ["Keys.java#13:2"]},
+    {"caller": "wrongLambda", "member": "save", "source": ["Keys.java#14:2"], "targets": 0},
+    {"caller": "rightBox", "member": "save", "source": ["Keys.java#15:2"]},
+    {"caller": "wrongEnum", "member": "save", "source": ["Keys.java#17:2"], "targets": 0},
+    {"caller": "wrongNestedEnum", "member": "save", "source": ["Keys.java#18:2"], "targets": 0},
+    {"caller": "goodEnumField", "member": "save", "source": ["Keys.java#19:2"]},
+    {"caller": "wrongFormatted", "member": "save", "source": ["Keys.java#20:2"], "targets": 0},
+    {"caller": "goodLength", "member": "save", "source": ["Keys.java#21:2"]},
+    {"caller": "rightNeg", "member": "save", "source": ["Keys.java#22:2"]},
+    {"caller": "wrongLong", "member": "save", "source": ["Keys.java#23:2"], "targets": 0},
+    {"caller": "wrongRefCast", "member": "save", "source": ["Keys.java#24:2"], "targets": 0},
+    {"caller": "goodBoxCast", "member": "save", "source": ["Keys.java#25:2"]},
+    {"caller": "goodBoundCast", "member": "save", "source": ["Keys.java#26:2"]},
+    {"caller": "wrongBoundCast", "member": "save", "source": ["Keys.java#27:2"], "targets": 0}
+  ]
+}
