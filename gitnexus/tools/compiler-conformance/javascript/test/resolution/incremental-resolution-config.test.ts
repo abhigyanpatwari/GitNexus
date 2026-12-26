@@ -38,12 +38,38 @@ const cases: ConfigCase[] = [
     ...ambientTargets,
   },
   {
+    name: 'an including project constrains a JavaScript caller outside its own directory',
+    files: {
+      ...ambientCaller,
+      'tsconfig.json': '{"files":["other.ts"]}',
+      'other.ts': 'export {};',
+      'types/global.d.ts': 'declare namespace api { type User = { run(): void } }',
+      'types/tsconfig.json':
+        '{"compilerOptions":{"allowJs":true,"checkJs":true},"include":["*.d.ts"]}',
+    },
+    edit: {
+      'types/tsconfig.json':
+        '{"compilerOptions":{"allowJs":true,"checkJs":true},"include":["*.d.ts","../*.js"]}',
+    },
+    ...ambientTargets,
+  },
+  {
     name: 'explicit files restore a declaration beside an unchanged implementation',
     files: companionFiles,
     edit: {
       'tsconfig.json':
         '{"compilerOptions":{"allowJs":true,"checkJs":true},"include":["*.js","*.ts"],"files":["global.d.ts"]}',
     },
+    ...ambientTargets,
+  },
+  {
+    name: 'removing an implementation exposes the declaration kept by an unused alias',
+    files: {
+      ...companionFiles,
+      'tsconfig.json':
+        '{"compilerOptions":{"allowJs":true,"checkJs":true,"paths":{"unused":["./global.d.ts"]}}}',
+    },
+    edit: { 'global.ts': null },
     ...ambientTargets,
   },
   {

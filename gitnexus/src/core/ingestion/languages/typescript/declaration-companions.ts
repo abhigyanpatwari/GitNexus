@@ -1,7 +1,9 @@
 import path from 'node:path';
+import { JS_TO_TS, scriptExtension } from './file-candidates.js';
 import {
   loadTsconfigIndex,
   selectionOf,
+  type TsPathMapping,
   type TsconfigIndex,
   type TsconfigScope,
 } from './tsconfig.js';
@@ -65,7 +67,9 @@ export function* selectProjectRoots(
   selections: ProjectSelections,
   files: { has(path: string): boolean },
 ) {
-  const peers = companionImplementations(filePath);
+  // TypeScript 7 includes .d.cts beside .cts in wildcard projects. The
+  // same selection suppresses .d.mts and .d.ts beside their implementations.
+  const peers = filePath.endsWith('.d.cts') ? undefined : companionImplementations(filePath);
   let dir = filePath;
   do {
     dir = dir.slice(0, Math.max(0, dir.lastIndexOf('/')));
@@ -76,10 +80,65 @@ export function* selectProjectRoots(
   } while (dir);
 }
 
+/** A typed wildcard can supply the entire ".d" in "*.ts", or just the
+ * missing part of "lib.*.ts" or "lib.d*.ts", before suffix insertion. */
+function* declarationTemplates({ pattern, targets }: TsPathMapping) {
+  for (const pathTemplate of targets) {
+    // An emitted path such as "*.js" may expand to "lib.d.js" and then
+    // resolve to "lib.d.ts" before looking for any sibling of "lib".
+    const extension = scriptExtension(pathTemplate);
+    const source = JS_TO_TS.get(extension)?.find((candidate) => candidate.endsWith('ts'));
+    const target = source ? pathTemplate.slice(0, -extension.length) + source : pathTemplate;
+    if (!target.includes('*')) {
+      yield target;
+      continue;
+    }
+    if (!pattern.includes('*')) continue;
+    yield target.replace(/\*d?(\.[cm]?ts)$/, '*.d$1');
+    const exact = target.replace(/\.(?:\*d?|d\*)(\.[cm]?ts)$/, '.d$1');
+    if (exact !== target) yield exact;
+  }
+}
+
+/** An explicit paths substitution can select a declaration before its sibling.
+ * Preserve it for import resolution without adding it to the project roots. */
+export function* mappedDeclarationTargets(project: TsconfigScope) {
+  const suffixes = project.moduleSuffixes?.length ? project.moduleSuffixes : [''];
+  for (const mapping of project.paths) {
+    for (const target of declarationTemplates(mapping)) {
+      const extension = scriptExtension(target);
+      if (!extension.startsWith('.d.')) continue;
+      const stem = target.slice(0, -extension.length);
+      for (const suffix of suffixes) yield stem + suffix + extension;
+    }
+  }
+}
+
+function declarationAliases(projects: readonly TsconfigScope[]) {
+  const targets = new Set<string>();
+  for (const project of projects)
+    for (const target of mappedDeclarationTargets(project)) targets.add(target);
+  if (!targets.size) return null;
+  const patterns: [string, string][] = [];
+  for (const target of targets) {
+    const star = target.indexOf('*');
+    if (star >= 0) patterns.push([target.slice(0, star), target.slice(star + 1)]);
+  }
+  return (file: string) =>
+    targets.has(file) ||
+    patterns.some(
+      ([prefix, suffix]) =>
+        file.length >= prefix.length + suffix.length &&
+        file.startsWith(prefix) &&
+        file.endsWith(suffix),
+    );
+}
+
 function companionRoots(
   omitted: Set<string>,
   files: ReadonlySet<string>,
   projects: readonly TsconfigScope[],
+  mapped = declarationAliases(projects),
 ) {
   for (const project of projects) {
     for (const file of project.files ?? []) omitted.delete(file);
@@ -87,12 +146,13 @@ function companionRoots(
   if (!omitted.size) return;
   const selections = projectFileSelections(projects);
   for (const file of omitted) {
-    if (!selectProjectRoots(file, selections, files).next().done) omitted.delete(file);
+    if (mapped?.(file) || !selectProjectRoots(file, selections, files).next().done)
+      omitted.delete(file);
   }
 }
 
-// In competing projects an added or removed implementation can change one
-// program's roots while another program keeps the declaration in the scan.
+// An implementation can change the wildcard roots while an alias or another
+// project keeps the declaration in the scan.
 const watchedCompanions = new WeakMap<TsconfigIndex, readonly string[]>();
 
 export function companionInputFiles(index: TsconfigIndex | null) {
@@ -121,18 +181,21 @@ export async function ignoredCompanions(
     (config) => (config as { tsconfigs: TsconfigIndex | null })?.tsconfigs,
   );
   const projects = indexes.length ? effectivePrograms(indexes[0]) : undefined;
-  const watched =
-    projects && projects.length > 1 ? new Map<string, readonly string[]>() : undefined;
+  const mapped = projects && declarationAliases(projects);
+  const competing = projects && projects.length > 1;
+  const watched = competing || mapped ? new Map<string, readonly string[]>() : undefined;
   const omitted = new Set<string>();
   for (const file of files) {
     const peers = companionImplementations(file);
     if (!peers) continue;
     if (hasImplementationSibling(peers, files)) omitted.add(file);
-    watched?.set(file, peers);
+    if (competing || mapped?.(file)) watched?.set(file, peers);
   }
 
-  if (omitted.size)
-    companionRoots(omitted, files, projects ?? effectivePrograms(await loadTsconfigIndex(root)));
+  if (omitted.size) {
+    const programs = projects ?? effectivePrograms(await loadTsconfigIndex(root));
+    companionRoots(omitted, files, programs, mapped);
+  }
   if (watched) collectCompanionInputs(indexes, watched, omitted);
   return omitted;
 }

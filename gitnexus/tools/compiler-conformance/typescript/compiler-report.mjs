@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { compareCodeUnits } from '../compare.mjs';
 import {
+  aliasInvocation,
   callableClassField,
   callableFieldBody,
   declarationKey,
   diagnosticKey,
+  isConstVariable,
   isMemberInvocation,
   position,
   programDiagnostics,
@@ -21,7 +23,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { API, SymbolFlags } from 'typescript/unstable/sync';
-import { NodeFlags, SyntaxKind } from 'typescript/unstable/ast';
+import { SyntaxKind } from 'typescript/unstable/ast';
 
 export { sourceRange };
 
@@ -314,7 +316,14 @@ function reportProject(
         result[kind].sites.push(binding);
         if (kind === 'CALLS') {
           const member = isMemberInvocation(site);
-          result.publishedCalls.push({ ...binding, caller, target, ...(member && { member }) });
+          const alias = !member && aliasInvocation(site, project, root);
+          result.publishedCalls.push({
+            ...binding,
+            caller,
+            target,
+            ...(member && { member }),
+            ...(alias && { alias }),
+          });
         }
       }
     }
@@ -522,9 +531,8 @@ function reportProject(
       if (receiver.kind !== SyntaxKind.Identifier) return false;
       const declaration = symbolDeclaration(checker.getSymbolAtLocation(receiver), project);
       return (
-        declaration?.kind === SyntaxKind.VariableDeclaration &&
+        isConstVariable(declaration) &&
         !declaration.type &&
-        (declaration.parent.flags & NodeFlags.Const) !== 0 &&
         rejectedConstruction(declaration.initializer)
       );
     }
@@ -534,11 +542,7 @@ function reportProject(
     function constructedMember(access) {
       if (access.expression.kind !== SyntaxKind.Identifier) return undefined;
       const variable = symbolDeclaration(checker.getSymbolAtLocation(access.expression), project);
-      if (
-        variable?.kind !== SyntaxKind.VariableDeclaration ||
-        !(variable.parent.flags & NodeFlags.Const)
-      )
-        return undefined;
+      if (!isConstVariable(variable)) return undefined;
       let value = variable.initializer;
       while (
         value &&

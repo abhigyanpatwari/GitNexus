@@ -52,6 +52,7 @@ import { callableFieldQuery } from '../typescript/callable-fields.js';
 import { unboundCallableQuery } from '../typescript/unbound-callables.js';
 import { propertyAssignmentQuery } from '../typescript/property-assignment-loop.js';
 import { nullTernaryQuery } from '../typescript/null-ternary-query.js';
+import { TSX_JSX_QUERY_SUFFIX as JSX_QUERY_SUFFIX } from '../typescript/jsx.js';
 import { awaitAliasQuery } from '../typescript/awaited.js';
 import { forOfQuery } from '../typescript/iteration.js';
 import { JS_GRAMMAR } from './grammar.js';
@@ -904,30 +905,6 @@ ${propertyAssignmentQuery}
       key: (property_identifier) @reference.name
         @reference.write.property-key) @_r2b.returned) @reference.receiver)
 
-`;
-
-/** JSX-only suffix — appended when compiling against the JSX grammar for .jsx files. */
-const JSX_QUERY_SUFFIX = `
-;; <Foo />
-((jsx_self_closing_element
-  name: (identifier) @reference.name) @reference.call.free
-  (#match? @reference.name "^[A-Z]"))
-
-;; <Foo> ... </Foo>
-((jsx_opening_element
-  name: (identifier) @reference.name) @reference.call.free
-  (#match? @reference.name "^[A-Z]"))
-
-;; <Foo.Bar />
-(jsx_self_closing_element
-  name: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.call.member
-
-(jsx_opening_element
-  name: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.call.member
 `;
 
 let _jsParser: Parser | null = null;

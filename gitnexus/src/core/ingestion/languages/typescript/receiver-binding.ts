@@ -52,6 +52,7 @@ import {
   type Capture,
   type CaptureMatch,
   type ReferenceSite,
+  type SymbolDefinition,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findClassBindingInScope, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
@@ -107,7 +108,7 @@ export function synthesizeTsReceiverBinding(
     const declared = jsDocThis === null ? null : (jsDocThis ?? thisParameter(fnNode));
     if (declared !== undefined) {
       if (!hasDeclaredReceiverOwner(fnNode)) return null;
-      return buildDeclaredThisBinding(fnNode, declared);
+      return buildDeclaredThisBinding(fnNode, declared, jsDocThis !== undefined);
     }
   }
   // Object-literal method: `this` is the literal, which a variable declarator
@@ -238,9 +239,13 @@ function hasDeclaredReceiverOwner(fn: SyntaxNode): boolean {
 /** A static method keeps its home object for super, even if the explicit
  * receiver is ambiguous. Only a reference to the enclosing constructor
  * itself can use the implicit static receiver. */
-function buildDeclaredThisBinding(fn: SyntaxNode, declared: string | null): CaptureMatch | null {
+function buildDeclaredThisBinding(
+  fn: SyntaxNode,
+  declared: string | null,
+  documented = false,
+): CaptureMatch | null {
   const isStatic = fn.type === 'method_definition' && hasMethodModifier(fn, 'static');
-  if (declared?.startsWith('typeof ')) {
+  if (!documented && declared?.startsWith('typeof ')) {
     if (isStatic && declared.slice(7) === fn.parent?.parent?.childForFieldName('name')?.text)
       return null;
     declared = null;
@@ -249,8 +254,12 @@ function buildDeclaredThisBinding(fn: SyntaxNode, declared: string | null): Capt
   // because its explicit receiver is too complex to represent.
   if (declared === null && !isStatic && fn.type !== 'method_signature') return null;
   const name = declared ?? 'unknown';
+  const anchor = fn.childForFieldName('parameters') ?? fn;
   return {
-    ...buildThisBinding(fn.childForFieldName('parameters') ?? fn, name),
+    ...buildThisBinding(anchor, name),
+    ...(name.startsWith('typeof ') && {
+      '@type-binding.value-owner': syntheticCapture('@type-binding.value-owner', anchor, ''),
+    }),
     '@type.declared-this': syntheticCapture('@type.declared-this', fn, name),
   };
 }
@@ -313,18 +322,27 @@ export function recordPrototypeWrite(site: ReferenceSite, indexes: ScopeResoluti
 export function prototypeOwner(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
+  methodOwner: (
+    path: readonly string[],
+    name: string,
+    indexes: ScopeResolutionIndexes,
+  ) => SymbolDefinition | undefined,
   chain = decodeReceiverChain(site.receiverChain),
 ) {
   if (site.kind !== 'call' || site.name.startsWith('#') || site.name === 'constructor') return;
-  const def = prototypeClass(site, indexes, chain);
+  let def = prototypeClass(site, indexes, chain);
   if (!def) return;
   const writes = prototypeWrites.get(indexes.scopeTree);
-  if (
-    writes &&
-    (writes.get(def.nodeId)?.has(site.name) ||
-      indexes.methodDispatch.mroFor(def.nodeId).some((id) => writes.get(id)?.has(site.name)))
-  )
-    return;
+  if (writes) {
+    // Only a nearer prototype method can hide a write. A write on that
+    // method's own prototype still replaces its original declaration.
+    const path = [def.nodeId, ...indexes.methodDispatch.mroFor(def.nodeId)];
+    const replaced = path.findIndex((id) => writes.get(id)?.has(site.name));
+    if (replaced >= 0) {
+      def = methodOwner(path.slice(0, replaced), site.name, indexes);
+      if (!def) return;
+    }
+  }
   return { def, declaredSpelling: def.qualifiedName };
 }
 

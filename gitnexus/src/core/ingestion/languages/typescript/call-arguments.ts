@@ -69,6 +69,7 @@ import { isNamedType, tsAppliedName } from './interpret.js';
 import {
   accessibleFrom,
   constructorEvidence,
+  documentedMethodRejection,
   importedConstructionResults,
   methodAccess,
   isProjectedCall,
@@ -148,7 +149,10 @@ function collectFunctionNames(
   families: OverloadFamilies,
 ): void {
   for (const [name, refs] of bindings) {
-    if (refs.some(({ def }) => families.functionIds.has(def.nodeId)))
+    if (
+      !families.functionNames.has(name) &&
+      refs.some(({ def }) => families.functionIds.has(def.nodeId))
+    )
       families.functionNames.add(name);
   }
 }
@@ -742,22 +746,60 @@ function literalClassWrites(files: readonly ParsedFile[], indexes: ScopeResoluti
   };
 }
 
+// A documented class refers to its instance. A type query selects the constructor
+// in the signature's value scope without evaluating it at declaration time.
+export const resolveDocumentedClassMember: NonNullable<
+  ScopeResolver['resolveDeclaredReceiverMember']
+> = (receiver, name, site, indexes) => {
+  if (receiver.source !== 'self') return;
+  const spelling = receiver.declaredSpelling ?? receiver.rawName;
+  const query = spelling.startsWith('typeof ');
+  if (!query && !spelling.includes('.')) return;
+  const target = query ? spelling.slice(7) : spelling;
+  const owner = target.includes('.')
+    ? findClassBindingInScope(receiver.declaredAtScope, target, indexes, undefined, {
+        purpose: query ? 'value' : 'type',
+        uniqueQualifiedNameFallback: false,
+      })
+    : classValue(receiver.declaredAtScope, target, indexes);
+  const side = query ? 'static' : 'instance';
+  const selected =
+    owner?.type === 'Class' && site.kind === 'call'
+      ? methodOnClassSide(owner, name, indexes, side)
+      : undefined;
+  if (selected?.kind !== 'resolved') return selected ?? { kind: 'unknown', candidateIds: [] };
+  const def = selected.definition;
+  const rejection = documentedMethodRejection(def, site, indexes);
+  if (rejection) return { kind: rejection, candidateIds: [def.nodeId] };
+  return resolveTsOverloadSet([def], site, indexes);
+};
+
 function literalStaticMember(
   owner: SymbolDefinition,
   name: string,
   indexes: ScopeResolutionIndexes,
-  { writes }: ReturnType<typeof literalClassWrites>,
+  changes: ReturnType<typeof literalClassWrites>,
 ): ReceiverMemberResolution | undefined {
-  let instance = false;
+  return methodOnClassSide(owner, name, indexes, 'static', changes);
+}
+
+function methodOnClassSide(
+  owner: SymbolDefinition,
+  name: string,
+  indexes: ScopeResolutionIndexes,
+  requested: 'static' | 'instance',
+  changes?: ReturnType<typeof literalClassWrites>,
+): ReceiverMemberResolution | undefined {
+  let opposite = false;
   for (const id of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
-    const changed = writes?.get(id);
+    const changed = changes?.writes?.get(id);
     if (changed === null || changed?.has(name)) return { kind: 'inapplicable', candidateIds: [] };
     const members = classScope(indexes, id)?.bindings.get(name);
     let method: SymbolDefinition | undefined;
     for (const { def } of members ?? []) {
       const side = classMemberSide(def, id, indexes);
-      if (side === 'instance') {
-        instance = true;
+      if (side && side !== requested) {
+        opposite = true;
         continue;
       }
       if (!side || method) return;
@@ -765,7 +807,7 @@ function literalStaticMember(
     }
     if (method) return { kind: 'resolved', definition: method };
   }
-  if (instance) return { kind: 'inapplicable', candidateIds: [] };
+  if (opposite) return { kind: 'inapplicable', candidateIds: [] };
 }
 
 /** A copied class uses its existing binding. For a direct lookup on an object,
@@ -856,25 +898,42 @@ function indexNestedLiteral(
   const chain = decodeReceiverChain(site.receiverChain);
   const field = chain?.steps[0];
   if (!chain || chain.truncated || chain.steps.length !== 1 || field?.kind !== 'field') return;
+  const target = literalMethodOwner(file, site, range, indexes, chain.baseReceiverName, field.name);
+  if (target) nestedLiteralTargets.set(site, target);
+}
+
+function literalMethodOwner(
+  file: ParsedFile,
+  site: ReferenceSite,
+  range: Range,
+  indexes: ScopeResolutionIndexes,
+  name: string,
+  field?: string,
+) {
   // A written type or JSDoc binding owns the member even when its
   // initializer supplies an anonymous implementation.
-  const root = lookupNameClaim(site.inScope, chain.baseReceiverName, indexes, {
+  const root = lookupNameClaim(site.inScope, name, indexes, {
     purpose: 'value',
     position: site.atRange,
   });
-  if (root.typeBinding || !soleBindingDefinition(root.bindings)?.freshObject) return;
+  const binding = soleBindingDefinition(root.bindings);
+  if (root.typeBinding || !binding?.freshObject) return;
   const id = makeScopeId({ filePath: file.filePath, kind: 'Object', range });
-  const owner = soleBindingDefinition(
-    indexes.scopeTree.getParent(id)?.bindings.get(field.name) ?? [],
-  );
+  const owner =
+    field === undefined
+      ? binding
+      : soleBindingDefinition(indexes.scopeTree.getParent(id)?.bindings.get(field) ?? []);
   const method = soleBindingDefinition(
     indexes.scopeTree.getScope(id)?.bindings.get(site.name) ?? [],
   );
-  if (owner?.type === 'Property' && method?.type === 'Method')
-    nestedLiteralTargets.set(site, {
-      owner: { def: owner, declaredSpelling: field.name },
-      member: { kind: 'resolved', definition: method },
-    });
+  if (method?.type !== 'Method' || !owner) return;
+  if (field === undefined ? owner.type !== 'Const' || method.ownerId : owner.type !== 'Property')
+    return;
+  // A JavaScript method can accept omitted or extra positional arguments.
+  const member: ReceiverMemberResolution = /\.[cm]?jsx?$/iu.test(file.filePath)
+    ? { kind: 'resolved', definition: method }
+    : resolveTsOverloadSet([method], site, indexes);
+  return { owner: { def: owner, declaredSpelling: field ?? name }, member };
 }
 
 /** A class and its prototype can return different types from the same method name.
@@ -1002,8 +1061,8 @@ function splitResultOwners(files: readonly ParsedFile[], indexes: ScopeResolutio
   return { owners, self };
 }
 
-/** Attach only the declaration chosen by the construction. A class value
- * copied by an assignment is distinct from an instance constructed there. */
+/** Attach the receiver selected by a literal method or construction.
+ * A copied class value remains distinct from a constructed instance. */
 export function refineLiteralConstructions(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
@@ -1013,9 +1072,9 @@ export function refineLiteralConstructions(
   const end = (r: Range) => r.endLine + ':' + r.endCol;
   for (const file of files) {
     const facts = declarationScope(file.captureSideChannel);
-    if (!facts?.literalValues) continue;
+    if (!facts?.literalValues && !facts?.nestedLiterals) continue;
     const constructors = constructorCalls(file);
-    if (!constructors.size) continue;
+    if (!constructors.size && !facts.nestedLiterals) continue;
     const constructed = new Set<string>();
     for (const call of constructors.values()) constructed.add(end(call.atRange));
 
@@ -1054,16 +1113,23 @@ export function refineLiteralConstructions(
         );
     }
 
-    for (const site of file.referenceSites) {
+    function refineLiteralCall(site: ReferenceSite) {
       const receiver = site.explicitReceiver;
-      if (site.kind !== 'call' || !receiver?.name) continue;
-      const owner = receiverOwner(site, receiver.name);
-      if (owner)
-        replacements.set(site, {
-          ...site,
-          explicitReceiver: { ...receiver, typeId: owner.nodeId },
-        });
+      if (site.kind !== 'call' || !receiver?.name) return;
+      // A bare receiver has no chain to project. Keep its literal member
+      // attached to the refined call without changing the method's ownerId.
+      const range = !site.receiverChain && facts.nestedLiterals?.[sourceRangeKey(site.atRange)];
+      const target = range
+        ? literalMethodOwner(file, site, range, indexes, receiver.name)
+        : undefined;
+      const owner =
+        target?.owner.def ?? (constructors.size ? receiverOwner(site, receiver.name) : undefined);
+      if (!owner) return;
+      const refined = { ...site, explicitReceiver: { ...receiver, typeId: owner.nodeId } };
+      if (target) nestedLiteralTargets.set(refined, target);
+      replacements.set(site, refined);
     }
+    for (const site of file.referenceSites) refineLiteralCall(site);
   }
   return replacements;
 }
@@ -1935,6 +2001,7 @@ function primitiveUnionAccepts(
   looseNull: boolean,
   optional: boolean,
 ) {
+  if (evidence == null && type === annotation && primitiveTypes.has(annotation)) return true;
   // A pipe within a string literal is part of the value.
   const alternatives = primitiveAlternatives(annotation);
   if (optional) alternatives.push('undefined');
@@ -2523,14 +2590,30 @@ function primitiveChoice(parts: readonly string[], arg: BindingArgument) {
   if (types.size) return [...types].join('|');
 }
 
+function singleBindingEvidence(facts: readonly Argument[] | undefined, site: ReferenceSite) {
+  if (facts?.length !== 1 || facts[0].source.expressionKind !== 'binding') return;
+  const { parameterIndex } = facts[0];
+  const arg = evidenceByCall.get(site)?.[parameterIndex];
+  if (arg && typeof arg === 'object' && 'binding' in arg) return parameterIndex;
+}
+
 function boundCallArguments(
   site: ReferenceSite,
   argumentTypes: readonly string[],
   indexes: ScopeResolutionIndexes,
 ): CallArguments {
   const types = [...argumentTypes];
+  const facts = argumentsByCall.get(site);
+  // An explicit binding value supersedes the simple primitive fallback below.
+  // Check it first for a single binding, whose slot is empty by construction.
+  const slot = singleBindingEvidence(facts, site);
+  let evidence: CallArguments['evidence'];
+  if (slot !== undefined) {
+    evidence = applyArgumentEvidence(types, site, indexes);
+    if (types[slot]) return { types, evidence };
+  }
   let enumArguments: Map<number, EnumArgument> | undefined;
-  for (const { source, parameterIndex } of argumentsByCall.get(site) ?? []) {
+  for (const { source, parameterIndex } of facts ?? []) {
     if (source.expressionKind === 'bound-member') {
       const value =
         source.qualifiedName &&
@@ -2548,7 +2631,11 @@ function boundCallArguments(
     const type = binding?.declaredSpelling ?? binding?.rawName;
     if (type && primitiveTypes.has(type)) types[parameterIndex] = type;
   }
-  return { types, evidence: applyArgumentEvidence(types, site, indexes), enumArguments };
+  return {
+    types,
+    evidence: evidence ?? applyArgumentEvidence(types, site, indexes),
+    enumArguments,
+  };
 }
 
 function spreadBinding(name: string, site: ReferenceSite, indexes: ScopeResolutionIndexes) {

@@ -26,24 +26,34 @@ export function ordinaryStar() {}`,
         ['main.' + ext]: String.raw`import ordinary from './service.js';
 import doc from './service.js' with { type: 'text' };
 import blob from './service.js' with {type: 'json'};
+import sheet from './service.js' with {type: 'css'};
+import custom from './service.js' with {type: 'custom'};
 import * as data from './service.js' with { 'typ\u0065': 'te\x78t' };
 import require from './service.js' with {type:'text'};
 import self from './main.js' with {type:'text'};
 export default function origin() {}
 export function plain() { return ordinary(); }
+import empty from './service.js' with {};
+export function plainAttributes() { return empty(); }
+export async function ordinaryOptions() {
+  const mod = await import('./service.js', {with:{}});
+  return mod.run();
+}
 export async function lazy() { const ns = await import('./service.js'); return ns.run(); }
 export function blocked() { doc(); blob(); data.default(); data.run(); self(); }
+export function attributed() { sheet(); custom(); }
 export function shadow() { const other = require('./decoy.js'); other.run(); }`,
         ['barrel.' + ext]: `export {default as forwarded} from './service.js' with {type:'text'};
 export * as contents from './service.js' with {type:'json'};
+export {default as style} from './service.js' with {type:'css'};
 export * from './service.js' with {type:'text'};
 import raw from './service.js' with {type:'text'};
 export {raw as local};
 export * from './star.js';`,
         ['reader.' + ext]:
-          `import {forwarded, contents, run, local, ordinaryStar} from './barrel.js';
+          `import {forwarded, contents, run, local, ordinaryStar, style} from './barrel.js';
 export function allowed() { ordinaryStar(); }
-export function blocked() { forwarded(); contents.run(); run(); local(); }`,
+export function blocked() { forwarded(); contents.run(); run(); local(); style(); }`,
         ['delayed.' + ext]: `export async function blocked() {
   const data = await import(/* asset */ './service.js', {with:{type:'text'}});
   data.run();
@@ -52,12 +62,17 @@ export function blocked() { forwarded(); contents.run(); run(); local(); }`,
         ['options.' + ext]: `export async function blocked(options) {
   const {run: dynamic} = await import('./service.js', {with:{type:'json'}});
   const ns = await import('./service.js', {['with']:{['type']:'text'}});
+  const sheet = await import('./service.js', {with:{type:'css'}});
+  const other = await import('./service.js', {with:{type:'custom'}});
+  sheet.default(); other.run();
   const unknown = await import('./service.js', options);
   dynamic(); ns.run(); unknown.run();
 }`,
       },
       [
         'Function:main.' + ext + ':plain -> Function:service.js:invoke',
+        'Function:main.' + ext + ':plainAttributes -> Function:service.js:invoke',
+        'Function:main.' + ext + ':ordinaryOptions -> Function:service.js:run',
         'Function:main.' + ext + ':lazy -> Function:service.js:run',
         'Function:reader.' + ext + ':allowed -> Function:star.js:ordinaryStar',
       ],
@@ -98,6 +113,7 @@ export * from './star.js';`),
           app,
           facts(`import ordinary from './service.js';
 import data from './service.js' with {type:'text'};
+import sheet from './service.js' with {type:'css'};
 import {named, route, ordinaryStar} from './barrel.${ext}';
 import axios from 'axios' with {type:'json'};`),
         ],
@@ -105,7 +121,7 @@ import axios from 'axios' with {type:'json'};`),
     );
     assert.equal(resolveJsMemberPath(app, 'ordinary', repo), '/direct');
     assert.equal(resolveJsMemberPath(app, 'ordinaryStar', repo), '/star');
-    for (const name of ['data', 'named', 'route'])
+    for (const name of ['data', 'sheet', 'named', 'route'])
       assert.equal(resolveJsMemberPath(app, name, repo), null, name);
     assert.equal(isAxiosNamespace(app, 'axios', repo), false);
   });

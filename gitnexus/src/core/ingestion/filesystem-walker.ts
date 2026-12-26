@@ -15,7 +15,6 @@ import { createIgnoreFilter } from '../../config/ignore-service.js';
 import { mapConcurrent } from '../../lib/utils.js';
 
 import type { SupportedLanguages } from 'gitnexus-shared';
-import { resolutionInputReaders } from './languages/analyze-config.js';
 import { logger } from '../logger.js';
 
 /** Lightweight entry — path + size from stat, no content in memory */
@@ -114,6 +113,8 @@ async function filterCompanions(
   entries: ScannedFile[],
   snapshots: WalkRepositoryOptions['resolutionConfigs'],
 ) {
+  // The MCP backend imports the walker without scanning a repository.
+  const { resolutionInputReaders } = await import('./languages/analyze-config.js');
   const scannedPaths = new Set(entries.map((entry) => entry.path));
   let deduplicatedEntries = entries;
   for (const reader of resolutionInputReaders) {

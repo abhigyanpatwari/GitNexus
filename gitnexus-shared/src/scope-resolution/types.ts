@@ -846,6 +846,9 @@ export interface ScopeLookupPolicy {
   readonly skipFromChildren?: boolean;
   /** Child execution is deferred, so source order in parents cannot imply a TDZ. */
   readonly deferParentActivation?: boolean;
+  /** Definite writes in execution order for callable lookup, grouped by local
+   *  binding name. The new value is available at the end of each write. */
+  readonly callableWrites?: Readonly<Record<string, readonly Range[]>>;
   /** True when this scope owns its receiver as a class-level (static) reference
    *  to its enclosing class rather than an unbound call-site receiver. */
   readonly ownsClassStaticReceiver?: boolean;

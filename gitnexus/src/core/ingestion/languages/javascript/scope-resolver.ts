@@ -83,6 +83,7 @@ import {
   bindClassReceiverAliases,
   indexClassReceivers,
   refineLiteralConstructions,
+  resolveDocumentedClassMember,
   memberCallReceivers,
   nestedLiteralTargets,
   isMemberResultAssignment,
@@ -106,7 +107,11 @@ import {
 } from './callable-visibility.js';
 import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
 import { selectJsUnionReceiverOwner } from './union-receiver.js';
-import { guardedReceiverBinding, indexTypeProjections } from '../typescript/type-projections.js';
+import {
+  guardedReceiverBinding,
+  indexTypeProjections,
+  prototypeMethod,
+} from '../typescript/type-projections.js';
 import {
   narrowedCallResult,
   narrowedReceiverOwner,
@@ -182,7 +187,8 @@ const javascriptScopeResolver: ScopeResolver = {
   constructionSyntax: { keyword: 'new' },
   language: SupportedLanguages.JavaScript,
   languageProvider: javascriptProvider,
-  resolveDeclaredReceiverMember: resolveLiteralReceiverMember,
+  resolveDeclaredReceiverMember: (...args) =>
+    resolveDocumentedClassMember(...args) ?? resolveLiteralReceiverMember?.(...args),
   resolveConstructorCall: checkConstructorScope,
   isBareClassReceiverCandidate: isQualifiedClassReceiverCandidate,
   resolveQualifiedConstructor: resolveTsQualifiedConstructor,
@@ -268,7 +274,7 @@ const javascriptScopeResolver: ScopeResolver = {
     thenableResults.get(site) ??
     memberCallReceivers.get(site) ??
     narrowedCallResult(site, scopes) ??
-    prototypeOwner(site, scopes),
+    prototypeOwner(site, scopes, prototypeMethod),
   resolveNamespaceCall: resolveTsNamespaceCall,
   resolveUnqualifiedCall: resolveTsFunctionOverload,
   receiverCallSite: tsReceiverCallSite,

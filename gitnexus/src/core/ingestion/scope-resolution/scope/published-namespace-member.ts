@@ -197,19 +197,34 @@ function importedMember(
   if (def) return { def, namespaceTargetFile: undefined };
 }
 
+/** A single segment on an imported module must be looked up in its
+ * published exports. Null means the import owns this name but cannot
+ * provide a target. Undefined leaves other receiver forms to the caller. */
+export function publishedImportMember(
+  claim: NameClaimResult,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  purpose: LookupPurpose,
+): SymbolDefinition | null | undefined {
+  const { imports } = claim;
+  if (imports.length !== 1 || imports[0].kind !== 'namespace') return;
+  if (claim.status === 'blocked' || claim.bindings.some((binding) => binding.origin === 'local'))
+    return null;
+  return importedMember(imports[0], name, scopes, purpose)?.def ?? null;
+}
+
 /** Resolve a type as published, including aliases with no class body. */
 export function publishedTypeMember(
   claim: NameClaimResult,
   members: readonly string[],
   scopes: ScopeResolutionIndexes,
 ) {
-  const { bindings, imports } = claim;
   if (claim.status === 'blocked') return;
-  if (members.length === 1 && imports.length === 1 && imports[0].kind === 'namespace') {
-    if (bindings.some((binding) => binding.origin === 'local')) return;
-    return importedMember(imports[0], members[0], scopes, 'type')?.def;
+  if (members.length === 1) {
+    const member = publishedImportMember(claim, members[0], scopes, 'type');
+    if (member !== undefined) return member ?? undefined;
   }
-  return publishedNamespaceMember(bindings, members, scopes, 'type', imports)?.def;
+  return publishedNamespaceMember(claim.bindings, members, scopes, 'type', claim.imports)?.def;
 }
 
 /** A module can publish another module handle before a declared namespace. */

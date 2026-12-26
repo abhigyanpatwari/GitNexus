@@ -269,6 +269,18 @@ function literalDataRead(parent: SyntaxNode | null) {
   );
 }
 
+function literalInvocation(member: SyntaxNode | null | undefined) {
+  if (member?.type !== 'member_expression') return;
+  const site = member.parent;
+  if (site?.type === 'call_expression' && site.childForFieldName('function')?.id === member.id)
+    return site;
+  if (
+    (site?.type === 'jsx_opening_element' || site?.type === 'jsx_self_closing_element') &&
+    site.childForFieldName('name')?.id === member.id
+  )
+    return site;
+}
+
 export type LiteralUse<Scope> = { node: SyntaxNode; scope: Scope } | { receiver: number };
 
 /** Resolve object methods and data fields only after checking all uses of
@@ -307,24 +319,31 @@ function captureNestedLiterals<Scope>(
     });
   }
 
+  function inspectDirectMethod(root: SyntaxNode, call: SyntaxNode, field: SyntaxNode | undefined) {
+    if (literalCallable(field)?.type === 'method_definition')
+      pending.push({ root, call, inner: root });
+    else unsafe.add(root.id);
+  }
+
   function inspectField(node: SyntaxNode, root: SyntaxNode, owner: Scope) {
     const field = node.parent;
     const method = field?.parent;
-    const call = method?.parent;
-    const invoking =
-      method?.type === 'member_expression' &&
-      call?.type === 'call_expression' &&
-      call.childForFieldName('function')?.id === method.id;
+    if (method?.type === 'jsx_closing_element' || method?.parent?.type === 'jsx_closing_element')
+      return;
+    const direct = literalInvocation(field);
+    const call = literalInvocation(method);
     if (
       node.startIndex < root.endIndex ||
       field?.type !== 'member_expression' ||
-      (!invoking && !literalDataRead(method))
+      (!direct && !call && !literalDataRead(method))
     ) {
       unsafe.add(root.id);
       return;
     }
     const key = propertyName(field.childForFieldName('property'));
     const entry = key ? fields.get(root.id)?.get(key) : undefined;
+    if (direct) return inspectDirectMethod(root, direct, entry);
+    if (!call && literalCallable(entry)?.type === 'method_definition') return;
     const inner =
       entry?.type === 'shorthand_property_identifier' ? entry : entry?.childForFieldName('value');
     if (inner?.type === 'identifier' || inner?.type === 'shorthand_property_identifier') {
@@ -333,10 +352,19 @@ function captureNestedLiterals<Scope>(
     }
     if (inner?.type === 'number' || inner?.type === 'string') return;
     // An accessor or an escaped nested object can change any sibling property.
-    if (!invoking || inner?.type !== 'object') {
+    if (!call || !method || inner?.type !== 'object') {
       unsafe.add(root.id);
       return;
     }
+    inspectNestedMethod(root, inner, method, call);
+  }
+
+  function inspectNestedMethod(
+    root: SyntaxNode,
+    inner: SyntaxNode,
+    method: SyntaxNode,
+    call: SyntaxNode,
+  ) {
     if (unsafe.has(inner.id)) return;
     if (!fields.has(inner.id)) fields.set(inner.id, literalBindings(inner));
     const member = propertyName(method.childForFieldName('property'));

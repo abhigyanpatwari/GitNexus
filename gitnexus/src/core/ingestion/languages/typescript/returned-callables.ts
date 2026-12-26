@@ -15,6 +15,7 @@ import type { SourceBindingResolution } from '../../scope-resolution/source-bind
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { immutableAliasTarget } from './callable-aliases.js';
 
 import { directFactoryReturn, factoryResultUse } from './default-factory.js';
@@ -173,7 +174,12 @@ function dynamicLookup(
   const at = site.nameRange ?? site.atRange;
   const entry = lookup(at);
   if (!entry) return false;
-  const claim = lookupNameClaim(site.inScope, site.name, indexes, {
+  // A dynamic environment can supply the root of a property chain.
+  const chain = site.receiverChain ? decodeReceiverChain(site.receiverChain) : undefined;
+  const name =
+    site.callForm === 'free' ? site.name : (chain?.baseReceiverName ?? site.explicitReceiver?.name);
+  if (!name || name === 'this' || name === 'super') return false;
+  const claim = lookupNameClaim(site.inScope, name, indexes, {
     purpose: 'value',
     position: site.atRange,
   });
@@ -229,10 +235,7 @@ export const blockDynamicCalls: NonNullable<ScopeResolver['resolveDependentRefer
     const lookup = dynamicScopesAt(file);
     if (!lookup) continue;
     const remaining = file.referenceSites.filter(
-      (site) =>
-        site.kind !== 'call' ||
-        site.callForm !== 'free' ||
-        !dynamicLookup(lookup, file, site, indexes),
+      (site) => site.kind !== 'call' || !dynamicLookup(lookup, file, site, indexes),
     );
     if (remaining.length !== file.referenceSites.length) replacements.set(file.filePath, remaining);
   }

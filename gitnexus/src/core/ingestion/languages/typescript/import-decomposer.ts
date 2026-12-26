@@ -367,13 +367,10 @@ function moduleOption(object: SyntaxNode | null, key: string): SyntaxNode | null
   return result;
 }
 
-// HostLoadImportedModule requires a synthetic module or an error for these
-// requests, even if the same URL is also imported as JavaScript.
+// HTML and Node use the absence of a type attribute for ordinary JS.
+// An explicit or unknown type cannot establish the source's JS exports.
 function hasDataAttributes(object: SyntaxNode | null): boolean {
-  const value = moduleOption(object, 'type');
-  if (value === undefined) return false;
-  const type = literalMethodName(value);
-  return type === undefined || type === 'json' || type === 'text';
+  return moduleOption(object, 'type') !== undefined;
 }
 
 export function dynamicImportAllowsCode(options: SyntaxNode): boolean {

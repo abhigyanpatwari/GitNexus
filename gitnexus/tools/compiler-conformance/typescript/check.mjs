@@ -1,3 +1,4 @@
+import { availableParallelism } from 'node:os';
 import { runResolutionChecks } from '../check-resolution.mjs';
 import { runTestFiles } from '../test-runner.mjs';
 import assert from 'node:assert/strict';
@@ -283,10 +284,12 @@ function compareCallObservations(reference, calls, freeCallSites, failures) {
 // Free calls publish one edge per caller/target pair. Verify each contributing
 // range before aggregation independently of the lexical binding at that site.
 export function comparePublishedCalls(expected, published, freeCallSites) {
-  // A namespace call and an alias can name the same declaration. Separate
-  // compiler-identified member spans only when we can independently verify
-  // every contributing free-call site against its aggregate.
-  const members = new Set(freeCallSites && expected.filter((call) => call.member).map(siteKey));
+  // Member calls and local aliases can share a target with a direct call.
+  // Only separate their compiler-proven spans if every site contributing
+  // to the direct aggregate can be verified independently.
+  const members = new Set(
+    freeCallSites && expected.filter((call) => call.member || call.alias).map(siteKey),
+  );
   const pair = (call) =>
     JSON.stringify([call.caller, call.target, !!call.start && members.has(siteKey(call))]);
   const row = (call) => JSON.stringify([siteKey(call), call.caller, call.target]);
@@ -655,6 +658,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       diagnostics,
       new Set(manifest.diagnosticsOnly),
     );
-    runResolutionChecks(import.meta.url);
+    // Each suite may launch both a native compiler and a parse worker.
+    // Leave small hosts serial and cap larger hosts at two test processes.
+    runResolutionChecks(import.meta.url, {
+      parallel: availableParallelism() > 1 && process.availableMemory() >= 4 * 1024 ** 3,
+    });
   }
 }

@@ -51,6 +51,50 @@ function failingBatch(dir, files) {
   return { result, receipt: JSON.parse(readFileSync(output, 'utf8')) };
 }
 
+test('concurrent resolution files use independent registries and keep their test receipts', (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'gitnexus-resolution-home-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const files = ['first', 'second', 'third'].map((name) => {
+    const file = path.join(dir, name + '.test.ts');
+    writeFileSync(
+      file,
+      `import { it } from 'node:test';
+import { writeFileSync } from 'node:fs';
+import path from 'node:path';
+it('${name}', () => {
+  const home = process.env.GITNEXUS_HOME;
+  writeFileSync(path.join(home, 'exclusive'), 'owner', { flag: 'wx' });
+  writeFileSync(import.meta.filename + '.home', home);
+});`,
+    );
+    return file;
+  });
+  const output = path.join(dir, 'receipts.jsonl');
+  const env = { ...process.env, GITNEXUS_CONFORMANCE_RESULTS: output };
+  delete env.NODE_TEST_CONTEXT;
+  const runner = new URL('./check-resolution.mjs', import.meta.url);
+  const result = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '--eval',
+      `import { runNativeTests } from '${runner.href}';
+     runNativeTests(${JSON.stringify(files)}, { parallel: true });`,
+    ],
+    { env, encoding: 'utf8' },
+  );
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const { results } = JSON.parse(readFileSync(output, 'utf8'));
+  assert.equal(results.length, files.length);
+  for (const entry of results)
+    assert.deepEqual(entry.cases, [path.basename(entry.test, '.test.ts')]);
+  assert.equal(
+    new Set(files.map((file) => readFileSync(file + '.home', 'utf8'))).size,
+    files.length,
+  );
+});
+
 test('keeps the next receipt separate when a worker exits before its summary', (t) => {
   const dir = mkdtempSync(path.join(tmpdir(), 'gitnexus-conformance-exit-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

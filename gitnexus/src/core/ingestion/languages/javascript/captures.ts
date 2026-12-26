@@ -98,6 +98,7 @@ import {
   captureTsJsReceiver,
   classifyMemberAccess,
   tsJsFunctionParameters,
+  tsJsCallableReference,
   dropRebindingFacts,
   tsJsScopeCapture,
 } from '../typescript/captures.js';
@@ -128,6 +129,7 @@ import {
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { jsxCallableSites } from '../typescript/jsx.js';
 import { indexNamedTree } from '../../utils/named-tree.js';
 import {
   callableAssignment,
@@ -207,10 +209,11 @@ const CALL_TAGS = [
 ] as const;
 
 const JS_CALLABLE_CAPTURE_OPTIONS = {
+  extractCallableReference: tsJsCallableReference,
   functionName: callableFlowName,
   extractFunctionParameters: tsJsFunctionParameters,
   functionNodeTypes: new Set<string>(FUNCTION_NODE_TYPES),
-  callNodeTypes: new Set(['call_expression']),
+  ...jsxCallableSites,
   extractCallArguments: tsJsCallArguments,
   parameterListNodeTypes: new Set(['formal_parameters', 'arguments']),
   parameterNodeTypes: new Set(['identifier', 'rest_pattern', 'assignment_pattern']),
@@ -1080,10 +1083,10 @@ const INLINE_DOCUMENTATION = /\{@link(?:code|plain)?(?=[\s}])[^}\r\n]*\}?|`[^`]*
 // A bare receiver can precede a description or another tag. Never truncate a
 // path, a conditional type, or a composite type to its leading identifier.
 const BARE_RECEIVER = new RegExp(
-  String.raw`^\s+((?:typeof\s+)?${JS_IDENT_PART})(?=\s*$|\s+(?!extends\b)[@#$\p{ID_Start}_-])`,
+  String.raw`^\s+((?:typeof\s+)?${JSDOC_PARAM_DOTTED})(?=\s*$|\s+(?!extends\b)[@#$\p{ID_Start}_-])`,
   'u',
 );
-const JSDOC_THIS = new RegExp(String.raw`^(?:(typeof)\s+)?(${JS_IDENT_PART})$`, 'u');
+const JSDOC_THIS = new RegExp(String.raw`^(?:(typeof)\s+)?(${JSDOC_PARAM_DOTTED})$`, 'u');
 
 function functionDocumentation(fn: SyntaxNode) {
   let doc = precedingJsDoc(fn);
@@ -1609,6 +1612,35 @@ function jsGuardEvidence(sourceText: string) {
   if (sourceText.includes('instanceof')) return {};
 }
 
+// Large classes and complex heritage can lack a shape. Preserve accessor
+// and visibility evidence at the declaration when the shape cannot carry it.
+function documentMethodVisibility(
+  node: SyntaxNode,
+  doc: string | undefined,
+  facts?: TypeProjections,
+) {
+  const body = node.parent;
+  if (body?.type !== 'class_body') return facts;
+  const tag =
+    doc?.includes('@') &&
+    /(?:^|[\s*])@(private|protected)(?![$\p{ID_Continue}\p{Join_Control}-])/u.exec(
+      doc.replace(INLINE_DOCUMENTATION, '#'),
+    )?.[1];
+  let access: 'private' | 'protected' | 'accessor' | undefined;
+  if (tag === 'private' || tag === 'protected') access = tag;
+  const owner = body.parent?.startPosition;
+  if (
+    (access || !owner || !facts?.[owner.row + 1 + ':' + owner.column]) &&
+    (hasMethodModifier(node, 'get') || hasMethodModifier(node, 'set'))
+  )
+    access = 'accessor';
+  if (!access) return facts;
+  const { row, column } = node.startPosition;
+  facts ??= {};
+  facts[row + 1 + ':' + column] = { kind: 'method-access', access };
+  return facts;
+}
+
 /** A guarded method and the class it returns may be in different modules. */
 function recordJsClassProjection(anchor: SyntaxNode | undefined, projections?: TypeProjections) {
   const body = anchor?.childForFieldName('body');
@@ -1898,6 +1930,7 @@ export function emitJsScopeCaptures(
         if (grouped['@declaration.method']) {
           const doc = precedingJsDoc(fnNode);
           captureTsJsMethodReturn(fnNode, grouped, doc && parseJsDocReturn(doc));
+          projections = documentMethodVisibility(fnNode, doc, projections);
         }
       }
     }

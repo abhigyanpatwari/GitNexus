@@ -3754,13 +3754,13 @@ export function synthesizeTsLocalImports(
   }
 
   function recordLiteralUse(node: SyntaxNode, current: LexicalScope) {
-    if (node.type === 'this') {
+    if (node.type === 'this' || node.type === 'super') {
       // A method can publish or replace members through its receiver.
       let owner = functionOwner(current);
       while (owner.node?.type === 'arrow_function' && owner.parent)
         owner = functionOwner(owner.parent);
       const literal = owner.parent;
-      if (literal?.kind === 'Object' && literal.parent?.kind === 'Object' && literal.node) {
+      if (literal?.kind === 'Object' && literal.node) {
         literalUses ??= [];
         literalUses.push({ receiver: literal.node.id });
       }
@@ -3912,6 +3912,27 @@ export function synthesizeTsLocalImports(
     if (type) narrowing?.annotate(owner, local, type);
     return false;
   }
+  function recordVarWrite(
+    node: SyntaxNode,
+    current: LexicalScope,
+    owner: LexicalScope,
+    declared: readonly SyntaxNode[],
+  ) {
+    const name = node.childForFieldName('name');
+    if (name?.type === 'identifier') {
+      const local = canonicalTypeScriptName(name.text);
+      // A repeated var with an initializer writes the existing binding.
+      if (owner.names.has(local) && !isParameter(owner, local, parameterNames)) {
+        writes.push({ node, scope: current, names: [name] });
+        return;
+      }
+    }
+    // A top-level var initializer writes Node's module parameter at this site.
+    if (owner !== module) return;
+    const wrapper = declared.find((part) => canonicalTypeScriptName(part.text) === 'module');
+    if (wrapper && !node.closest(['ambient_declaration', 'class_static_block']))
+      writes.push({ node, scope: current, names: [wrapper] });
+  }
   function registerVariable(node: SyntaxNode, current: LexicalScope) {
     const isVar = node.parent?.type === 'variable_declaration';
     const owner = isVar ? functionOwner(current) : current;
@@ -3926,6 +3947,7 @@ export function synthesizeTsLocalImports(
     const uninitializedVar = isVar && node.childForFieldName('value') === null;
     const claimStart = owner.claims.length;
     const declared = boundNames(name);
+    if (isVar && !uninitializedVar) recordVarWrite(node, current, owner, declared);
     if (!repeated)
       add(
         owner,
@@ -3938,11 +3960,6 @@ export function synthesizeTsLocalImports(
     }
     declarations.push({ node, scope: owner });
     captureScriptScope?.(node, valueAliases);
-    // A top-level var initializer writes Node's module parameter at this site.
-    if (uninitializedVar || !isVar || owner !== module) return;
-    const wrapper = declared.find((name) => canonicalTypeScriptName(name.text) === 'module');
-    if (wrapper && !node.closest(['ambient_declaration', 'class_static_block']))
-      writes.push({ node, scope: current, names: [wrapper] });
   }
 
   function recordImportAlias(node: SyntaxNode, current: LexicalScope) {
@@ -4298,11 +4315,7 @@ export function synthesizeTsLocalImports(
       const receiver = out[i]['@type.declared-this'];
       const scope = scopes.get(scopeKey(receiver.range, 'Function'));
       if (!scope?.parent) continue;
-      const name = canonicalTypeScriptName(receiver.text);
-      if (
-        !scope.claims.some((c) => c.purpose !== 'value' && canonicalTypeScriptName(c.name) === name)
-      )
-        continue;
+      if (!bodyShadowsReceiver(scope, receiver.text)) continue;
       const owner = scope.parent;
       out[i] = {
         ...out[i],
@@ -4313,6 +4326,24 @@ export function synthesizeTsLocalImports(
         },
       };
     }
+  }
+
+  function bodyShadowsReceiver(scope: LexicalScope, spelling: string) {
+    const value = spelling.startsWith('typeof ');
+    const path = value ? spelling.slice(7) : spelling;
+    const name = canonicalTypeScriptName(path.split('.', 1)[0]);
+    let bodyValue = false;
+    for (const claim of scope.claims) {
+      if (canonicalTypeScriptName(claim.name) !== name) continue;
+      if (!value) {
+        if (claim.purpose !== 'value' || path.includes('.')) return true;
+      } else if (claim.purpose !== 'type') {
+        // Parameters and hoisted functions remain visible to a value query.
+        if (claim.hoisted) return false;
+        bodyValue = true;
+      }
+    }
+    return bodyValue;
   }
 
   function resolveCreationReceivers() {
@@ -4471,46 +4502,101 @@ export function synthesizeTsLocalImports(
   }
 
   function callbackWrites() {
-    const unique = new Map<string, Map<LexicalScope, SyntaxNode | null>>();
+    type Updates = { writes: SyntaxNode[]; deferred?: boolean };
+    const byName = new Map<string, Map<LexicalScope, Updates>>();
     for (const { scope, name, node } of bindingWrites) {
-      const writes = unique.get(name) ?? new Map<LexicalScope, SyntaxNode | null>();
-      writes.set(scope, writes.has(scope) ? null : node);
-      unique.set(name, writes);
+      const owners = byName.get(name) ?? new Map<LexicalScope, Updates>();
+      const entry = owners.get(scope);
+      if (entry) entry.writes.push(node);
+      else owners.set(scope, { writes: [node] });
+      byName.set(name, owners);
     }
     // A deferred callee can execute on either side of the write.
     for (const { node, scope } of calls) {
       const callee = propertyValueNode(node.childForFieldName('function') ?? undefined);
       if (callee?.type !== 'identifier') continue;
       const name = canonicalTypeScriptName(callee.text);
-      const writes = unique.get(name);
-      const owner = writes && bindingOwner(scope, name, escaped);
-      if (owner && propertyBody(scope) !== propertyBody(owner)) writes.delete(owner);
+      const owners = byName.get(name);
+      const owner = owners && bindingOwner(scope, name, escaped);
+      const entry = owner && owners.get(owner);
+      if (owner && entry && propertyBody(scope) !== propertyBody(owner)) entry.deferred = true;
     }
-    return unique;
+    return byName;
+  }
+
+  function directWriteBody(node: SyntaxNode) {
+    let owner = node.parent?.parent;
+    if (owner?.type === 'export_statement') owner = owner.parent;
+    // Ordinary nested blocks are unconditional. Stop at control flow,
+    // including a loop or a conditional around the block.
+    while (
+      owner?.type === 'statement_block' &&
+      (owner.parent?.type === 'statement_block' || owner.parent?.type === 'program')
+    )
+      owner = owner.parent;
+    return owner?.id;
+  }
+
+  function replacementValue(node: SyntaxNode, write: SyntaxNode, name: string, declared: boolean) {
+    const variable = write.type === 'variable_declarator';
+    if (
+      !variable &&
+      (write.type !== 'assignment_expression' ||
+        unwrapWriteTarget(write.childForFieldName('left'))?.type !== 'identifier' ||
+        write.parent?.type !== 'expression_statement')
+    )
+      return;
+    if (write.startIndex < node.endIndex || directWriteBody(write) !== directWriteBody(node))
+      return;
+    const right = propertyValueNode(
+      write.childForFieldName(variable ? 'value' : 'right') ?? undefined,
+    );
+    if (!right || (declared && right.type !== 'identifier' && !FUNCTION_TYPES.has(right.type)))
+      return;
+    if (right.type === 'identifier' && canonicalTypeScriptName(right.text) === name) return;
+    return right;
   }
 
   let replacements: ReturnType<typeof callbackWrites> | undefined;
-  // A direct, same-block reassignment ends the initial function's ownership.
-  // A named replacement can still supply a target via callable-value flow.
-  function recordReplacedFunction(entry: LocatedNode) {
+  let callableWrites: Map<LexicalScope, Record<string, Range[]>> | undefined;
+  // Keep activation separate from lexical claims: saving or passing a new
+  // value must not erase the type of the receiver or hide its declaration.
+  function recordReplacedAlias(
+    node: SyntaxNode,
+    scope: LexicalScope,
+    name: string,
+    writes: readonly SyntaxNode[],
+  ) {
+    const ranges: Range[] = [];
+    for (const write of writes)
+      if (replacementValue(node, write, name, false)) ranges.push(rangeOf(write));
+    if (!ranges.length) return;
+    callableWrites ??= new Map();
+    const names = callableWrites.get(scope) ?? Object.create(null);
+    names[name] = ranges;
+    callableWrites.set(scope, names);
+  }
+
+  function recordReplacedFunction(entry: LocatedNode, value?: SyntaxNode) {
     const { node, scope } = entry;
-    if (node.parent?.firstChild?.type === 'const') return;
+    if (!bindingWrites.length || node.parent?.firstChild?.type === 'const') return;
+    const declared = value !== undefined && FUNCTION_TYPES.has(value.type);
+    if (value && !declared && value.type !== 'identifier' && value.type !== 'member_expression')
+      return;
     const key = node.childForFieldName('name');
     if (key?.type !== 'identifier') return;
     replacements ??= callbackWrites();
     const name = canonicalTypeScriptName(key.text);
-    const write = replacements.get(name)?.get(scope);
-    if (
-      write?.type !== 'assignment_expression' ||
-      unwrapWriteTarget(write.childForFieldName('left'))?.type !== 'identifier' ||
-      write.startIndex < node.endIndex ||
-      write.parent?.type !== 'expression_statement' ||
-      write.parent.parent?.id !== node.parent?.parent?.id
-    )
-      return;
-    const right = propertyValueNode(write.childForFieldName('right') ?? undefined);
-    if (!right || (right.type !== 'identifier' && !FUNCTION_TYPES.has(right.type))) return;
-    if (right.type === 'identifier' && canonicalTypeScriptName(right.text) === name) return;
+    const owners = replacements.get(name);
+    const changes = owners?.get(scope);
+    if (!owners || !changes) return;
+    // Later var declarations must not reset earlier writes or rescan them.
+    owners.delete(scope);
+    if (!declared) return recordReplacedAlias(node, scope, name, changes.writes);
+    if (changes.deferred || changes.writes.length !== 1) return;
+    const write = changes.writes[0];
+    const right = replacementValue(node, write, name, true);
+    if (!right) return;
     scope.claims.push({
       name: key.text,
       range: rangeOf(write),
@@ -4795,7 +4881,10 @@ export function synthesizeTsLocalImports(
   function indexInitializers() {
     for (const entry of declarations) {
       const value = entry.node.childForFieldName('value');
-      if (!value) continue;
+      if (!value) {
+        recordReplacedFunction(entry);
+        continue;
+      }
       recordArgumentConstant(entry, value);
       aliases?.declaration(entry.node, entry.scope, value);
       if (constFunctionResult(value)) recordFunction(entry);
@@ -4804,8 +4893,7 @@ export function synthesizeTsLocalImports(
         continue;
       }
       const call = unwrapWriteTarget(value);
-      if (bindingWrites.length && call && FUNCTION_TYPES.has(call.type))
-        recordReplacedFunction(entry);
+      if (call) recordReplacedFunction(entry, call);
       if (call?.type === 'call_expression') {
         wrappedCalls ??= new Map();
         wrappedCalls.set(call.id, entry.node);
@@ -5084,6 +5172,7 @@ export function synthesizeTsLocalImports(
   }
 
   for (const call of calls) {
+    if (call.node.type !== 'call_expression') continue;
     if (argumentConstants || hasTemplates) recordLiteralArgument(call);
     resolveCall(call);
   }
@@ -5309,6 +5398,7 @@ export function synthesizeTsLocalImports(
         text: JSON.stringify({
           // An assignment can update a binding, but cannot declare a local.
           nameClaimsComplete: true,
+          callableWrites: callableWrites?.get(scope),
           ...(scope.node?.childForFieldName('type_parameters') && {
             typeParametersAreTypeOnly: true,
           }),

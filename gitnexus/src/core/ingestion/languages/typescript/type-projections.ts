@@ -34,7 +34,8 @@ import { TUPLE_BINDING_PREFIX } from './tuple-elements.js';
 import { namedUnion } from './receiver-guards.js';
 import { isLiteralParameter } from './argument-evidence.js';
 import { declarationScope, memberShape } from './module-kind.js';
-import { classScope, type ReceiverFacts } from './awaited.js';
+import { isCallableFieldDefinition } from './callable-fields.js';
+import { classMemberSide, classScope, type ReceiverFacts } from './awaited.js';
 import { returnAfterConst, singleReturnExpression } from './default-factory.js';
 import { newExprConstructorName } from './param-destructuring.js';
 import { prototypeOwner } from './receiver-binding.js';
@@ -55,6 +56,7 @@ type Projection =
   | { kind: 'map'; type: string; key: string; value: string }
   | { kind: 'application'; type: string; argument?: string }
   | { kind: 'optional'; type: string }
+  | { kind: 'method-access'; access: 'private' | 'protected' | 'accessor' }
   | {
       kind: 'shape';
       members: number;
@@ -64,6 +66,7 @@ type Projection =
       // null means a method body with no proved return type.
       methodResults?: Record<string, string | null>;
       restrictions?: Record<string, 'private' | 'protected'>;
+      accessors?: Record<string, true>;
       bases?: string[];
       nonRequired?: string[];
       parameterFields?: string[];
@@ -205,6 +208,11 @@ function recordShape(
   // A static or optional key is not required on the instance.
   if (member.childCount === member.namedChildCount) return;
   const tokens = member.children;
+  if (tokens.some((token) => token.type === 'get' || token.type === 'set')) {
+    const { row, column } = member.startPosition;
+    shape.accessors ??= {};
+    shape.accessors[row + 1 + ':' + column] = true;
+  }
   if (modifiers && tokens.some((token) => token.type === '?' || token.type === 'static')) {
     const name = shapeMemberName(member.childForFieldName('name'));
     if (name !== undefined) {
@@ -304,7 +312,8 @@ function shapeMembers(type: SyntaxNode, parameter?: string) {
   const classBody = type.type === 'class_body';
   const text = type.endIndex - type.startIndex <= 4096 ? type.text : '';
   const modifiers =
-    (classBody || type.type === 'interface_body') && (!text || /static|\?/.test(text));
+    (classBody || type.type === 'interface_body') &&
+    (!text || /static|\?|\b(?:get|set)\b/u.test(text));
   const hasReadonly = !text || text.includes('readonly');
   const constructions = classBody && (!text || text.includes('return') || /\{\s*\}/u.test(text));
   const parameters = classBody && (!text || /private|protected|constructor|\\/.test(text));
@@ -642,7 +651,8 @@ export function indexTypeProjections(
     if (!facts || (workspace.getters && restricted)) continue;
     for (const key in facts) {
       const fact = facts[key];
-      workspace.active ||= fact.kind !== 'shape' && fact.kind !== 'optional';
+      workspace.active ||=
+        fact.kind !== 'shape' && fact.kind !== 'optional' && fact.kind !== 'method-access';
       restricted ||= restrictsConstruction(fact);
       workspace.getters ||= fact.kind === 'mapped' && fact.remap?.step === 'call';
     }
@@ -670,6 +680,57 @@ function at(workspace: Workspace | undefined, file: string, range?: SourcePositi
 }
 
 type InlineConstruction = { file: ParsedFile; inner: ReferenceSite; outer: ReferenceSite };
+
+// Static members and instance fields aren't on the prototype. An accessor
+// can supply a callable result, but the accessor itself isn't the callee.
+export function prototypeMethod(
+  path: readonly string[],
+  name: string,
+  indexes: ScopeResolutionIndexes,
+) {
+  for (const id of path) {
+    const members = classScope(indexes, id)?.bindings.get(name);
+    const member = members?.find(
+      ({ def }) => classMemberSide(def, id, indexes) === 'instance',
+    )?.def;
+    if (!member || isCallableFieldDefinition(member)) continue;
+    const owner = indexes.defs.get(id);
+    const { declarationRange: range, nameRange: key } = member;
+    if (!owner || !range) return;
+    if (key?.startLine === range.startLine && key.startCol === range.startCol) return owner;
+    const shape = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+    if (
+      shape?.kind !== 'shape' ||
+      shape.members > INTERSECTION_LIMIT ||
+      shape.accessors?.[range.startLine + ':' + range.startCol]
+    )
+      return;
+    return owner;
+  }
+}
+
+/** A documented receiver does not turn a getter's result into the getter method. */
+export function documentedMethodRejection(
+  def: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!def.ownerId || !def.declarationRange) return 'unknown';
+  const workspace = workspaces.get(indexes.scopeTree);
+  const member = at(workspace, def.filePath, def.declarationRange);
+  if (member?.kind === 'method-access') {
+    if (member.access === 'accessor') return 'unknown';
+    return accessibleFrom(def.ownerId, member.access, site, indexes) ? undefined : 'inapplicable';
+  }
+  const owner = indexes.defs.get(def.ownerId);
+  const shape = owner && at(workspace, owner.filePath, owner.declarationRange);
+  if (shape?.kind !== 'shape' || shape.members > INTERSECTION_LIMIT)
+    return /\.[cm]?jsx?$/iu.test(def.filePath) ? undefined : 'unknown';
+  const { startLine, startCol } = def.declarationRange;
+  const key = startLine + ':' + startCol;
+  if (shape.accessors?.[key]) return 'unknown';
+  if (!accessibleFrom(def.ownerId, shape.restrictions?.[key], site, indexes)) return 'inapplicable';
+}
 
 export function methodAccess(def: SymbolDefinition, indexes: ScopeResolutionIndexes) {
   if (!def.ownerId || !def.declarationRange) return;
@@ -1314,7 +1375,7 @@ export function projectedFieldType(
 
 export function projectedChainOwner(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
   const chain = decodeReceiverChain(site.receiverChain);
-  const prototype = prototypeOwner(site, indexes, chain);
+  const prototype = prototypeOwner(site, indexes, prototypeMethod, chain);
   if (prototype) return prototype;
   if (!chain || chain.truncated) return;
   if (chain.steps.length !== 1) {

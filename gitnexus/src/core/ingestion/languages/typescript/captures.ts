@@ -134,6 +134,7 @@ import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { jsxCallableSites } from './jsx.js';
 import { indexNamedTree } from '../../utils/named-tree.js';
 import { synthesizeCjsModuleExports } from './cjs-module-exports.js';
 import { boundNames, constFunctionResult, synthesizeTsLocalImports } from './local-loaders.js';
@@ -428,11 +429,29 @@ const CALL_TAGS = [
   '@reference.call.constructor',
 ] as const;
 
+// Preserve the property span while normalizing the receiver path. A call,
+// index expression or other computed receiver cannot identify a module here.
+export function tsJsCallableReference(node: SyntaxNode) {
+  if (node.type !== 'member_expression' || !/[?(\s/\\]/.test(node.text)) return;
+  const object = node.childForFieldName('object');
+  const anchor = node.childForFieldName('property');
+  if (!object || anchor?.type !== 'property_identifier') return;
+  const receiver = unwrapTransparentReceiver(object);
+  const owner =
+    receiver.type === 'identifier'
+      ? canonicalTypeScriptName(receiver.text)
+      : qualifiedHeritageName(receiver);
+  if (!owner) return;
+  const name = canonicalTypeScriptName(anchor.text);
+  return { anchor, name, qualifiedName: owner + '.' + name };
+}
+
 const TS_CALLABLE_CAPTURE_OPTIONS = {
+  extractCallableReference: tsJsCallableReference,
   functionName: callableFlowName,
   extractFunctionParameters: tsJsFunctionParameters,
   functionNodeTypes: new Set<string>(FUNCTION_NODE_TYPES),
-  callNodeTypes: new Set(['call_expression']),
+  ...jsxCallableSites,
   extractCallArguments: tsJsCallArguments,
   parameterListNodeTypes: new Set(['formal_parameters', 'arguments']),
   parameterNodeTypes: new Set([
@@ -1047,7 +1066,7 @@ function awaitReceiverChain(
   const call = value && unwrapTransparentReceiver(value);
   if (member && call?.type === 'identifier') {
     facts.awaitedValues ??= {};
-    facts.awaitedValues[sourceRangeKey(member.range)] = call.text;
+    facts.awaitedValues[sourceRangeKey(member.range)] = canonicalTypeScriptName(call.text);
   }
   if (call?.type !== 'call_expression') return;
   const callee = call.childForFieldName('function');
@@ -1112,6 +1131,20 @@ function captureIndexedCall(
   return call;
 }
 
+function captureAwaitedValue(
+  grouped: Record<string, Capture>,
+  alias: Capture | undefined,
+  facts: ReceiverFacts,
+) {
+  if (alias && grouped['@type-binding.awaited']) {
+    facts.awaitedValues ??= {};
+    const value = grouped['@type.awaited-value'];
+    facts.awaitedValues[sourceRangeKey(alias.range)] = value
+      ? canonicalTypeScriptName(value.text)
+      : null;
+  }
+}
+
 /** Keep the receiver's written range and use the operand for lookup. A grouped
  * bare name like `(s)` or `s!` has no chain steps to identify the binding. */
 export function captureTsJsReceiver(
@@ -1126,10 +1159,7 @@ export function captureTsJsReceiver(
   const queried = nodes['@type.constructor-value'];
   const parameter = grouped['@type-binding.parameter'];
   if (queried && parameter) recordValueAlias(queried, parameter, facts);
-  if (alias && grouped['@type-binding.awaited']) {
-    facts.awaitedValues ??= {};
-    facts.awaitedValues[sourceRangeKey(alias.range)] = grouped['@type.awaited-value']?.text ?? null;
-  }
+  captureAwaitedValue(grouped, alias, facts);
   if (!receiver || !grouped['@reference.receiver']) return;
   const operand = unwrapTransparentReceiver(receiver);
   const wrapped = receiver.id !== operand.id;

@@ -634,6 +634,9 @@ export async function planGraphRename(
           continue;
         }
       }
+      // Resolution can withhold a captured site when its binding is dynamic.
+      // Let the provider explain that refusal before the generic coverage error.
+      if (occurrence.referenceSite) add(source, occurrence, false, [], occurrence.referenceSite);
       throw new RenameFailure(
         'incomplete_semantics',
         `Uncovered occurrence in ${source.path}:${occurrence.range.startLine}.`,

@@ -1,4 +1,5 @@
 import type Parser from 'tree-sitter';
+import { jsxComponentName } from './jsx.js';
 import {
   CLASS_KINDS,
   SupportedLanguages,
@@ -77,7 +78,7 @@ function jsxTagRole(node: Parser.SyntaxNode): 'intrinsic' | 'component' | undefi
     ) &&
     parent.childForFieldName('name')?.id === node.id
   )
-    return /^[a-z]/.test(node.text) ? 'intrinsic' : 'component';
+    return jsxComponentName.test(node.text) ? 'component' : 'intrinsic';
   return undefined;
 }
 

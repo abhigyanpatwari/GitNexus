@@ -37,6 +37,38 @@ const expressions: [string, string[]][] = [
   ['a < make<T | U>(x)', ['make<T | U>(x)']],
   ['a < kit.make<[T, U]>(x)', ['kit.make<[T, U]>(x)']],
   ['a < make<(T)>(x)', ['make<(T)>(x)']],
+  ['make<typeof read()>(x)', ['read()']],
+  ['a + make</* first */ typeof /* operand */ api.read()>(x)', ['api.read()']],
+  ['make<typeof api?.field>(x)', []],
+  ['make<typeof api[k]()>(x)', ['api[k]()']],
+  ['make<typeof api.read>(x)', ['make<typeof api.read>(x)']],
+  ['a < typeof api?.read<T>()', ['api?.read<T>()']],
+  ['a < make<read()>(x) || b + run<T>()', ['read()', 'run<T>()']],
+  ['fn<typeof read()>`value` || b + run<T>()', ['read()', 'run<T>()']],
+  ['fn<typeof obj?.field>`value`', []],
+  ['a < make<A | B | C>(x)', ['make<A | B | C>(x)']],
+  ['a < make<A | B & C>(x)', ['make<A | B & C>(x)']],
+  ['p & a < make<A | B>(x)', ['make<A | B>(x)']],
+  ['p | a < fn<A | B>(x) & r < t<C | D>(y)', ['fn<A | B>(x)', 't<C | D>(y)']],
+  ['a < fn<A | B & C>(x) | q | r | s > (z)', ['fn<A | B & C>(x)']],
+  ['a < make<A<B>[]>(x)', ['make<A<B>[]>(x)']],
+  ['() => a < make<A<B>[]>(x)', ['make<A<B>[]>(x)']],
+  ['a < make<new (x: T) => U>(x)', ['make<new (x: T) => U>(x)']],
+  ['a < make<A | read()>(x) || b + run<T>()', ['read()', 'run<T>()']],
+  ['a < make<read() | B>(x) || b + run<T>()', ['read()', 'run<T>()']],
+  ['a < read() > `value` || b + run<T>()', ['read()', 'run<T>()']],
+  ['a < b || c > `value` || b + run<T>()', ['run<T>()']],
+  ['fn<A, T[k] && B>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<T[k] || B, C>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<T[A[k] && B]>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<T[(A || B)][k]>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<a[k].b>`v` || q + run<T>()', ['run<T>()']],
+  ['a < b | read() > `value` || b + run<T>()', ['read()', 'run<T>()']],
+  ['a < b ? c : d > `value` || b + run<T>()', ['run<T>()']],
+  ['a < make<<T>(x: T) => T>(x)', ['make<<T>(x: T) => T>(x)']],
+  ['a + make<<T extends U>(x: T) => T>(x)', ['make<<T extends U>(x: T) => T>(x)']],
+  ['a << b > (x) || b + run<T>()', ['run<T>()']],
+  ['a << b > (x) || (() => x) > (v) || q + run<Y>()', ['run<Y>()']],
   ['a < make<A + B>(x)', []],
   ['a < make<(b && c)>(x)', []],
   ['a < make<(b + c)>(x) || a + run<T>()', ['run<T>()']],
@@ -45,6 +77,20 @@ const expressions: [string, string[]][] = [
   ['a<typeof make<T>>()', ['a<typeof make<T>>()']],
   ['a < typeof kit[k] > (v)', ['a < typeof kit[k] > (v)']],
   ['make<T>(v) + a', ['make<T>(v)']],
+  ['fn<T[k] && B>(x)', []],
+  ['fn<F<T> || B>(x).go()', ['(x).go()']],
+  ['fn<(T) /* note */ || B>(x) || a + run<T>()', ['run<T>()']],
+  ['fn<typeof obj.fn && B>`value` || a + run<T>()', ['run<T>()']],
+  ['fn<A, T[k] && B>(x) || a + run<T>()', ['run<T>()']],
+  ['fn<T[A[k] && B]>(x) || a + run<T>()', ['run<T>()']],
+  ['fn<T[A[k] & B]>(x) || a + run<T>()', ['fn<T[A[k] & B]>(x)', 'run<T>()']],
+  [
+    'fn<T[k] && B>(x) || read<typeof O[k] | typeof P[k]>(x)',
+    ['read<typeof O[k] | typeof P[k]>(x)'],
+  ],
+  ['fn<T[k] & B>(x) || a + run<T>()', ['fn<T[k] & B>(x)', 'run<T>()']],
+  ['fn<"&&" | B>(x)', ['fn<"&&" | B>(x)']],
+  ['fn<T /* || */ & B>(x)', ['fn<T /* || */ & B>(x)']],
   ['a + make < n && n > (v)', []],
   ['a + make < n > +v', []],
   ['a + make < n > v', []],
@@ -82,12 +128,17 @@ for (const file of ['calls.ts', 'calls.tsx']) {
           assert.equal(call.childForFieldName('type_arguments')?.type, 'type_arguments');
         }
       }
-      const invalid = 'const result = a + make<T>(;';
-      const broken = parser.parse(invalid);
-      assert.equal(
-        (typescriptProvider.recoverParseTree?.(broken, invalid) ?? broken).rootNode.hasError,
-        true,
-      );
+      for (const invalid of [
+        'const result = a + make<T>(;',
+        'const broken = ; const result = fn<typeof read()>`value` || a + run<T>();',
+      ]) {
+        const broken = parser.parse(invalid);
+        assert.equal(
+          (typescriptProvider.recoverParseTree?.(broken, invalid) ?? broken).rootNode.hasError,
+          true,
+          invalid,
+        );
+      }
     },
   );
 }
@@ -102,6 +153,13 @@ for (const file of ['calls.ts', 'calls.tsx']) {
       'fn<Promise<T>>`nested`',
       'fn<T[]> /* note */ `value`',
       'fn<T | U>`value`',
+      'fn<A, T[k] & B>`v`',
+      'fn<A.B[k]>`v`',
+      'fn<A, { [k || v]: number }>`v`',
+      'fn<A, { [(fn<A, T[k] && B>`v`)]: number }>`outer`',
+      'fn<T /* && */ | U>`v`',
+      'fn<typeof obj.field>`value`',
+      'fn<<T>(x: T) => T>`value`',
     ]) {
       const source = "const π = '🕰'; const result = a + " + text + ';';
       const raw = parser.parse(source);
@@ -124,6 +182,19 @@ for (const file of ['calls.ts', 'calls.tsx']) {
     assert.deepEqual(tree.rootNode.descendantsOfType('call_expression'), []);
   });
 }
+
+test('preserves the callee across TSX expression boundaries', async () => {
+  const parser = await createParserForLanguage(typescriptProvider.id, 'view.tsx');
+  const source =
+    'const view = <Panel a={p < make<A | B | C>(x)} b={fn<typeof read()>`v`} c={q + run<T>()} />;';
+  const raw = parser.parse(source);
+  const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+  assert.equal(tree.rootNode.hasError, false);
+  assert.deepEqual(
+    tree.rootNode.descendantsOfType('call_expression').map((n) => n.text),
+    ['make<A | B | C>(x)', 'read()', 'run<T>()'],
+  );
+});
 
 test('selects the declared template overload and receiver after replay', async () => {
   const fn = 'Function:app.ts:';

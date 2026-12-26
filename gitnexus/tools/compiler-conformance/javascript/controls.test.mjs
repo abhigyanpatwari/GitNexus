@@ -62,6 +62,67 @@ test('detects a missing or unexpected JavaScript call even when the edge set is 
   assert.throws(() => checkReports(project, reference, extra), /GitNexus sites/);
 });
 
+test('checkJs identifies the local declaration that owns an alias invocation', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-js-alias-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'target.js'), 'export function open() {}');
+  writeFileSync(
+    path.join(root, 'app.js'),
+    `import { open } from './target.js';
+import * as Tools from './target.js';
+export function use() { open(); { const open = Tools.open; open(); } }
+`,
+  );
+  const files = ['app.js', 'target.js'];
+  const names = new Set(['open']);
+  const expected = javascriptReport({ root, files, names });
+  assert.deepEqual(expected.diagnostics, []);
+  const [direct, copy] = expected.publishedCalls;
+  assert.equal(direct.alias, undefined);
+  assert.deepEqual(copy.alias, { file: 'app.js', start: '3:40', end: '3:44' });
+  assert.equal(copy.target, 'target.js#1:7');
+  const observed = await javascriptGraphReport(root, names, files);
+  checkJavaScriptPublications(expected, observed);
+  assert.deepEqual(observed.freeCallSites, [direct]);
+  const located = observed.edges.find((call) => call.site);
+  assert.deepEqual(located?.site, { file: 'app.js', start: '3:59', end: '3:65' });
+  assert.throws(
+    () => checkJavaScriptPublications(expected, { ...observed, freeCallSites: [copy] }),
+    /Unexpected aggregated CALLS/,
+  );
+});
+
+test('checkJs separates a literal element alias from direct calls and runtime keys', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-js-bracket-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const files = ['app.js'];
+  const names = new Set(['selected']);
+  writeFileSync(
+    path.join(root, 'app.js'),
+    `function selected() {}
+const registry = {run:selected};
+export function bracket(){selected();{const selected=registry['run'];selected();}}
+export function template(){selected();{const selected=registry[\`run\`];selected();}}
+`,
+  );
+  const reference = javascriptReport({ root, files, names });
+  assert.deepEqual(reference.diagnostics, []);
+  assert.deepEqual(
+    reference.publishedCalls.map((call) => call.alias?.start),
+    [undefined, '3:44', undefined, '4:45'],
+  );
+  const observed = await javascriptGraphReport(root, names, files);
+  checkJavaScriptPublications(reference, observed);
+  assert.equal(observed.freeCallSites.length, 2);
+  writeFileSync(
+    path.join(root, 'app.js'),
+    `function selected() {}
+const registry = {run:selected};
+export function runtime(key){const selected=registry[key];selected();}`,
+  );
+  assert.throws(() => javascriptReport({ root, files, names }), /Missing checker evidence/);
+});
+
 test('a JavaScript named import and namespace call need separate publication evidence', async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-js-member-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

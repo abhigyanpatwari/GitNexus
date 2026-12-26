@@ -56,6 +56,7 @@ import { methodPropertyKeyQuery } from './identifiers.js';
 import { callableFieldQuery } from './callable-fields.js';
 import { propertyAssignmentQuery } from './property-assignment-loop.js';
 import { nullTernaryQuery } from './null-ternary-query.js';
+import { TSX_JSX_QUERY_SUFFIX } from './jsx.js';
 import { awaitAliasQuery } from './awaited.js';
 import { forOfQuery } from './iteration.js';
 import TS from 'tree-sitter-typescript';
@@ -1434,58 +1435,8 @@ ${typeReferencePatterns}
 (type_alias_declaration value: (generic_type name: ${namedTypeReference}))
 `;
 
-/**
- * JSX-only query suffix. Appended to the base query when compiling
- * against the TSX grammar; NOT compiled against the plain TS grammar
- * (which has no \`jsx_*\` node types and would reject these patterns).
- *
- * Why JSX as a CALLS edge: \`<Foo />\` is syntactic sugar for \`Foo(props)\`
- * and the React component is invoked by the renderer, so for blast-radius
- * (\`gitnexus_impact("Badge", direction: "upstream")\`) and call-graph
- * (\`gitnexus_context("Foo")\`) purposes JSX usage IS a call. Routing
- * through \`@reference.call.free\` / \`@reference.call.member\` makes the
- * downstream caller-walk + edge-emission paths handle JSX uniformly with
- * ordinary call expressions — no new edge type, no schema changes.
- *
- * Identifier-only JSX is filtered to PascalCase via \`(#match? ... "^[A-Z]")\`
- * so \`<div>\`, \`<span>\`, \`<button>\` and other native HTML elements (which
- * by JSX convention start lowercase) don't emit edges to nonexistent
- * "div" / "span" symbols. Member-form JSX (\`<Foo.Bar />\`) is always a
- * component (HTML element names can't contain dots), so no predicate
- * filter is applied there.
- *
- * Both \`jsx_self_closing_element\` (\`<Foo />\`) and \`jsx_opening_element\`
- * (\`<Foo>...</Foo>\`) emit; the closing tag is intentionally NOT captured —
- * each JSX element should emit exactly one CALLS edge per use site.
- */
-/**
- * Exported alongside `TYPESCRIPT_SCOPE_QUERY` so
- * `value-ref-dispatchability.test.ts` checks the whole query a `.tsx` file is
- * analyzed with. Checking the base alone would miss a `value-ref` rule added
- * here. Not part of the provider surface — use `getTsScopeQuery`.
- */
-export const TSX_JSX_QUERY_SUFFIX = `
-;; <Foo />
-((jsx_self_closing_element
-  name: (identifier) @reference.name) @reference.call.free
-  (#match? @reference.name "^[A-Z]"))
-
-;; <Foo> ... </Foo>  (paired form — match the opening tag only)
-((jsx_opening_element
-  name: (identifier) @reference.name) @reference.call.free
-  (#match? @reference.name "^[A-Z]"))
-
-;; <Foo.Bar />  /  <Container.Section.Title />  — namespaced JSX
-(jsx_self_closing_element
-  name: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.call.member
-
-(jsx_opening_element
-  name: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.call.member
-`;
+// Include JSX patterns in the value-reference dispatchability contract.
+export { TSX_JSX_QUERY_SUFFIX };
 
 let _tsParser: Parser | null = null;
 let _tsxParser: Parser | null = null;

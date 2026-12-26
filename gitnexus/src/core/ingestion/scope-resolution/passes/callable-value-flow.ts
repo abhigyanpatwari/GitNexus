@@ -18,7 +18,7 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
-import { EdgeConfidence } from 'gitnexus-shared';
+import { EdgeConfidence, nameClaimsFor } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
@@ -35,7 +35,10 @@ import {
   lookupNameClaim,
   findReceiverTypeBinding,
 } from '../scope/walkers.js';
-import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
+import {
+  declaredNamespaceValue,
+  publishedImportMember,
+} from '../scope/published-namespace-member.js';
 import { definitionIdPosition } from '../utils/definition-id.js';
 import { narrowOverloadCandidates } from './overload-narrowing.js';
 import { classOfQualifiedTypeSpelling } from './compound-receiver.js';
@@ -292,10 +295,11 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
       : undefined,
   };
 
+  const wideBindings = new Map<string, VersionGroup>();
   const bindingKey = (filePath: string, operand: CallableFlowOperand): string =>
-    canonicalBindingKey(filePath, operand, input.scopes);
+    canonicalBindingKey(filePath, operand, input.scopes, false, wideBindings);
   const destinationKey = (filePath: string, operand: CallableFlowOperand): string =>
-    canonicalBindingKey(filePath, operand, input.scopes, true);
+    canonicalBindingKey(filePath, operand, input.scopes, true, wideBindings);
   // Lexical binding lookup is suppressed ONLY for cells bound by formal
   // facts: a parameter whose grammar emits no declaration binding must not
   // adopt a same-named outer function. Value cells (copy/alias/store/load
@@ -370,6 +374,11 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
       targetsByBinding.set(key, bucket);
     }
     if (bucket.has(target.id)) return false;
+    const group = wideBindings.size && wideBindings.get(key);
+    if (group && trackAssignedTarget(group, target.id)) {
+      warnOverflow(`target:${group.history.key}`, MAX_CALLABLE_VALUE_TARGETS + 1, context);
+      notify('target', group.history.key);
+    }
     if (bucket.size + 1 > MAX_CALLABLE_VALUE_TARGETS) {
       const count = bucket.size + 1;
       bucket.clear();
@@ -426,9 +435,11 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     key: string,
   ): { readonly targets: ReadonlyMap<string, Target>; readonly overflow: boolean } => {
     watch('target', key);
+    const group = wideBindings.size && wideBindings.get(key);
+    if (group) watch('target', group.history.key);
     return {
       targets: targetsByBinding.get(key) ?? new Map(),
-      overflow: overflowedTargets.has(key),
+      overflow: overflowedTargets.has(key) || (!!group && group.order >= group.history.overflowAt),
     };
   };
 
@@ -1287,6 +1298,9 @@ function callableReceiver(
   const owner = qualified.slice(0, split);
   const claim = lookupNameClaim(inScope, owner, scopes, { purpose: 'value', position });
   if (!claim.claims.length) return;
+  const member = publishedImportMember(claim, qualified.slice(split + 1), scopes, 'value');
+  if (member !== undefined)
+    return member?.type === 'Function' && !member.isOverloadSignature ? member : null;
   const selected = claimedClassValue(claim, owner, scopes);
   if (selected) return selected;
   // A typed parameter can own the name without a callable value definition.
@@ -1317,6 +1331,10 @@ function qualifiedSeedTargets(
     ? callableReceiver(qualified, inScope, scopes, position)
     : undefined;
   if (receiver === null) return [];
+  if (receiver && receiver !== 'instance' && receiver.type === 'Function') {
+    const target = targetForDef(receiver, graphTargets);
+    return target ? [target] : [];
+  }
   if (receiver === undefined) {
     const exact = directCallableTargets(qualified, scopes, graphTargets, targetIndexes);
     if (exact?.length) return exact;
@@ -1505,11 +1523,84 @@ function lexicalCallableLookup(
   return { targets: dedupeTargets(targets), shadowed: claim.status !== 'absent' };
 }
 
+type VersionGroup = {
+  order: number;
+  history: { key: string; first: Map<string, number>; overflowAt: number };
+};
+
+// A long series of assignments can still have few distinct targets.
+// Allocate a budget only for bindings wide enough to reach the cap.
+function trackVersion(groups: Map<string, VersionGroup>, key: string, writes: readonly Range[]) {
+  const history = { key: key + '\0*', first: new Map<string, number>(), overflowAt: Infinity };
+  groups.set(key, { history, order: 0 });
+  let order = 0;
+  for (const { startLine, startCol } of writes)
+    groups.set(`${key}\0${startLine}:${startCol}`, { history, order: ++order });
+}
+
+// Discoveries can arrive out of order via a copy. Keep the earliest capped
+// set and the first write beyond it. Later writes cannot invalidate a call
+// that already ran, and a repeated target does not consume another slot.
+function trackAssignedTarget({ history, order }: VersionGroup, id: string) {
+  const first = history.first;
+  if (order >= history.overflowAt || (first.get(id) ?? Infinity) <= order) return false;
+  first.set(id, order);
+  if (first.size <= MAX_CALLABLE_VALUE_TARGETS) return false;
+  let latest = id;
+  let at = order;
+  for (const [other, position] of first) {
+    if (position <= at) continue;
+    latest = other;
+    at = position;
+  }
+  first.delete(latest);
+  history.overflowAt = at;
+  return true;
+}
+
+function deferredRead(scopes: ScopeResolutionIndexes, from: ScopeId, owner: ScopeId): boolean {
+  if (from === owner) return false;
+  let id: ScopeId | null = from;
+  const seen = new Set<ScopeId>();
+  while (id !== null && id !== owner && !seen.has(id)) {
+    seen.add(id);
+    const scope = scopes.scopeTree.getScope(id);
+    if (!scope || scope.lookupPolicy?.deferParentActivation) return true;
+    id = scope.lookupPolicy?.parentScope ?? scope.parent;
+  }
+  return id !== owner;
+}
+
+// A destination belongs to its own write. Its initializer still reads
+// the preceding value, including when the next statement is adjacent.
+function assignedValueKey(
+  key: string,
+  writes: readonly Range[],
+  operand: CallableFlowOperand,
+  destination: boolean,
+) {
+  const at = operand.atRange;
+  let low = 0;
+  let high = writes.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    const write = writes[mid];
+    const line = destination ? write.startLine : write.endLine;
+    const col = destination ? write.startCol : write.endCol;
+    if (line < at.startLine || (line === at.startLine && col <= at.startCol)) low = mid + 1;
+    else high = mid;
+  }
+  if (low === 0) return key;
+  const { startLine, startCol } = writes[low - 1];
+  return `${key}\0${startLine}:${startCol}`;
+}
+
 function canonicalBindingKey(
   filePath: string,
   operand: CallableFlowOperand,
   scopes: ScopeResolutionIndexes,
   destination = false,
+  wideBindings?: Map<string, VersionGroup>,
 ): string {
   let position = operand.atRange.startLine > 0 ? operand.atRange : undefined;
   if (operand.qualifiedName) {
@@ -1521,7 +1612,10 @@ function canonicalBindingKey(
       position,
     );
     if (member) return `${member.def.filePath}\0${member.scope}\0${member.local}`;
-    if (member === null) return `${filePath}\0${operand.inScope}\0${operand.qualifiedName}`;
+    // A qualified callable is not the unqualified value of its final segment.
+    // Seeding one member must not publish it through another receiver or a local.
+    if (member === null || operand.expressionKind === 'bound-member')
+      return `${filePath}\0${operand.inScope}\0${operand.qualifiedName}`;
   }
   if (destination && position !== undefined) {
     const destinationPosition = position;
@@ -1534,15 +1628,14 @@ function canonicalBindingKey(
       seen.add(owner);
       const scope = scopes.scopeTree.getScope(owner);
       if (scope === undefined) break;
-      const declaration = scope.nameClaims?.find(
+      const declaration = nameClaimsFor(scope, operand.name).find(
         (claim) =>
-          claim.name === operand.name &&
           (claim.range.startLine < destinationPosition.startLine ||
             (claim.range.startLine === destinationPosition.startLine &&
               claim.range.startCol <= destinationPosition.startCol)) &&
           (claim.range.endLine > destinationPosition.startLine ||
             (claim.range.endLine === destinationPosition.startLine &&
-              claim.range.endCol >= destinationPosition.startCol)),
+              claim.range.endCol > destinationPosition.startCol)),
       );
       if (declaration !== undefined) {
         if (declaration.availableFrom !== undefined) {
@@ -1558,7 +1651,16 @@ function canonicalBindingKey(
     purpose: 'value',
   });
   if (claim.scope !== undefined) {
-    return `${filePath}\0${claim.scope.id}\0${operand.name}`;
+    const key = `${filePath}\0${claim.scope.id}\0${operand.name}`;
+    const byName = claim.scope.lookupPolicy?.callableWrites;
+    if (!byName || !Object.hasOwn(byName, operand.name)) return key;
+    const writes = byName[operand.name];
+    if (wideBindings && writes.length >= MAX_CALLABLE_VALUE_TARGETS && !wideBindings.has(key))
+      trackVersion(wideBindings, key, writes);
+    // A closure may execute before or after the write. Its own source
+    // location cannot determine which value it sees.
+    if (!destination && deferredRead(scopes, operand.inScope, claim.scope.id)) return key + '\0?';
+    return assignedValueKey(key, writes, operand, destination);
   }
   let current: ScopeId | null = operand.inScope;
   const visited = new Set<ScopeId>();

@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { SyntaxKind } from 'typescript/unstable/ast';
+import { NodeFlags, SyntaxKind } from 'typescript/unstable/ast';
 import { skipTrivia } from 'typescript/unstable/ast/scanner';
 
 const fieldWrappers = new Set([
@@ -30,6 +30,32 @@ export function isMemberInvocation(node, callee) {
     target.kind === SyntaxKind.PropertyAccessExpression ||
     target.kind === SyntaxKind.ElementAccessExpression
   );
+}
+
+export function isConstVariable(node) {
+  return (
+    node?.kind === SyntaxKind.VariableDeclaration && (node.parent.flags & NodeFlags.Const) !== 0
+  );
+}
+
+// Only a compiler-bound variable initialized from another named value
+// provides alias evidence. Keep the declaration range for control tests.
+export function aliasInvocation(node, project, root) {
+  if (node.kind === SyntaxKind.NewExpression) return;
+  const target = unwrapExpression(node.tagName ?? node.tag ?? node.expression);
+  if (target?.kind !== SyntaxKind.Identifier) return;
+  const declaration = project.checker
+    .getSymbolAtLocation(target)
+    ?.valueDeclaration?.resolve(project);
+  if (!isConstVariable(declaration)) return;
+  const source = unwrapExpression(declaration.initializer);
+  if (
+    source?.kind === SyntaxKind.Identifier ||
+    source?.kind === SyntaxKind.PropertyAccessExpression ||
+    (source?.kind === SyntaxKind.ElementAccessExpression &&
+      computedLiteralName(source, project.checker) !== undefined)
+  )
+    return sourceRange(root, declaration.name);
 }
 
 // A call in a field initializer belongs to the containing class member.

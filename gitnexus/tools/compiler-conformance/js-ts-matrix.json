@@ -1573,6 +1573,11 @@
       "checks": ["CALLS", "USES", "IMPORTS", "TYPE_PARAMETER_USES", "CLASS_TYPE_PARAMETERS"],
       "contract": "Preserve type identities through indexed access, intersections, Pick, mapped and conditional aliases. Respect local Pick and infer bindings."
     },
+    "compiler-conformance/javascript-jsx-components": {
+      "reference": "jsx",
+      "checks": ["CALLS"],
+      "contract": "Bind unqualified component tags starting with a dollar sign, underscore or non-ASCII letter to the imported value."
+    },
     "compiler-conformance/javascript-jsx-namespaced-attributes": {
       "reference": "jsx",
       "checks": ["CALLS"],
@@ -1930,6 +1935,11 @@
       "reference": "detection",
       "checks": ["CALLS"],
       "contract": "Honor module detection in a CommonJS package."
+    },
+    "compiler-conformance/typescript-jsx-aliases": {
+      "reference": "jsx",
+      "checks": ["CALLS", "IMPORTS", "USES", "TYPE_PARAMETER_USES"],
+      "contract": "Resolve direct and aliased component tags to their exact declarations, including namespace imports and non-ASCII names. Keep intrinsic and closing tags out of the call graph."
     },
     "compiler-conformance/typescript-tsx-component": {
       "reference": "jsx",

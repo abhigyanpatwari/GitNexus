@@ -38,9 +38,10 @@ import {
   registerNamespaceFamily,
   registerNamespaceAlias,
 } from '../../scope-resolution/scope/published-namespace-member.js';
-import { tsconfigFor, type TsconfigScope } from './tsconfig.js';
+import { selectionOf, tsconfigFor, type TsconfigScope } from './tsconfig.js';
 import {
   effectivePrograms,
+  mappedDeclarationTargets,
   projectFileSelections,
   selectProjectRoots,
   type ProjectSelections,
@@ -572,7 +573,8 @@ function projectMembers(
       !scopes[0].dir &&
       !scopes[0].files &&
       !scopes[0].include &&
-      !scopes[0].exclude)
+      !scopes[0].exclude &&
+      mappedDeclarationTargets(scopes[0]).next().done)
   )
     return;
   const byPath = new Map(files.map((file) => [file.filePath, file]));
@@ -1011,6 +1013,32 @@ export function bindNamespaceAliases(
   }
 }
 
+/** Remember the programs of imported scripts without retaining their parsed files. */
+function indexAmbientNamespaces(
+  tree: ScopeResolutionIndexes['scopeTree'],
+  ambientNames: GlobalBindings['ambientNames'],
+  { membership, projectOf }: ReturnType<typeof declarationPrograms>,
+) {
+  if (!ambientNames.size) return;
+  const scripts = membership ? new Map<string, readonly GlobalProject[]>() : undefined;
+  ambientNamespaces.set(tree, (scope, name) => {
+    if (!scripts) return ambientNames.get(projectOf(scope))?.has(name) ?? false;
+    const projects = scripts.get(scope.filePath);
+    if (projects) return projects.some((project) => ambientNames.get(project)?.has(name));
+    // A JavaScript root can be absent from the TypeScript import closure.
+    for (const [project, names] of ambientNames) {
+      if (!names.has(name)) continue;
+      const included =
+        typeof project === 'string'
+          ? project === projectOf(scope)
+          : selectionOf(project)(scope.filePath);
+      if (included) return true;
+    }
+    return false;
+  });
+  return scripts;
+}
+
 /** Publish globals at the module scope so lexical declarations retain precedence. */
 export function bindGlobalDeclarations(
   files: readonly ParsedFile[],
@@ -1021,19 +1049,14 @@ export function bindGlobalDeclarations(
   const config = projectsByFiles.get(files);
   const nullModes = projectNullOverrides(indexes, config);
   if (!projectsByFiles.has(files)) return;
-  const { projectOf, membership, standalone } = declarationPrograms(files, indexes, config);
+  const programs = declarationPrograms(files, indexes, config);
+  const { projectOf, membership, standalone } = programs;
   const programIds = new Map(config?.tsconfigs?.scopes.map((scope, index) => [scope, index]));
   const permissive = new Set<string>();
   implicitIndexFiles.set(indexes.scopeTree, permissive);
   const bindings = new GlobalBindings(indexes, programIds, config?.nodeWorkspacePackages);
   for (const file of files) bindings.collect(file, membership, projectOf);
-  const { ambientNames } = bindings;
-  if (ambientNames.size) {
-    ambientNamespaces.set(
-      indexes.scopeTree,
-      (scope, name) => ambientNames.get(projectOf(scope))?.has(name) ?? false,
-    );
-  }
+  const scriptPrograms = indexAmbientNamespaces(indexes.scopeTree, bindings.ambientNames, programs);
   for (const file of files) {
     visibleGlobals.delete(file);
     const owner = projectOf(file);
@@ -1042,6 +1065,8 @@ export function bindGlobalDeclarations(
     const visible = visiblePrograms(owner, projects, standalone);
     if (nullModes) recordProjectNullModes(file.filePath, visible, nullModes);
     if (visible.some(acceptsImplicitAny)) permissive.add(file.filePath);
+    if (scriptPrograms && /\.[cm]?jsx?$/i.test(file.filePath))
+      scriptPrograms.set(file.filePath, visible);
     bindings.publish(file, visible.includes(owner) ? [owner] : visible);
   }
 }

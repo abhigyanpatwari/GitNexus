@@ -1,5 +1,11 @@
 [
   {
+    "project": "javascript-jsx-components",
+    "families": ["View", "$Badge", "_Banner", "Ω", "é"],
+    "sites": 5,
+    "edges": 5
+  },
+  {
     "project": "javascript-iterator-operations",
     "families": ["run"],
     "sites": 17,
@@ -44,8 +50,8 @@
   {
     "project": "javascript-explicit-this",
     "families": ["done"],
-    "sites": 19,
-    "edges": 19
+    "sites": 25,
+    "edges": 25
   },
   {
     "project": "javascript-fluent-results",

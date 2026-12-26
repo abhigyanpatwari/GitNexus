@@ -377,6 +377,25 @@ test('a free alias and a namespace member need disjoint publication evidence', (
   assert.throws(() => check([member, pair, pair], [free]), /Duplicate published/);
 });
 
+test('a local alias requires its own span and a receipt for the direct call', () => {
+  const pair = { caller: 'view.tsx#1:0', target: 'ui.tsx#1:7' };
+  const direct = { ...pair, file: 'view.tsx', start: '3:2', end: '3:10' };
+  const local = { ...pair, file: 'view.tsx', start: '3:12', end: '3:20' };
+  const alias = { file: 'view.tsx', start: '2:8', end: '2:12' };
+  const expected = [direct, { ...local, alias }];
+  const check = (edges, receipts) => comparePublishedCalls(expected, edges, receipts);
+  check([local, pair], [direct]);
+  assert.throws(() => check([local, pair]), /Mixed located and positionless/);
+  assert.throws(() => check([direct, pair], [local]), /Mixed located and positionless/);
+  assert.throws(() => check([local, pair], [local]), /Unexpected aggregated/);
+  assert.throws(() => check([local, pair], []), /Missing aggregated/);
+  assert.throws(() => check([pair], [direct, local]), /Missing published/);
+  assert.throws(() => check([local, local, pair], [direct]), /Duplicate published/);
+  assert.throws(() => check([local, pair], [direct, direct]), /Unexpected aggregated/);
+  const decoy = { ...local, target: 'other.tsx#1:7' };
+  assert.throws(() => check([decoy, pair], [direct]), /Unexpected published/);
+});
+
 test('wrapped namespace calls keep their own member spans beside the bare import', async (t) => {
   const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-ts-member-'));
   t.after(() => rmSync(project, { recursive: true, force: true }));

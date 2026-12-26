@@ -42,6 +42,12 @@ export async function invalid(api${param}) {
   const ref = await load;
   ref.run();
 }
+export async function escaped() {
+  (await lo\\u0061d()).run();
+  (await lo\\u0061d).run();
+  const callback = await l\\u{6F}ad;
+  callback.run();
+}
 export function pending() {
   const task = load();
   task.run();
@@ -56,6 +62,8 @@ export function pending() {
           fn + 'valid -> ' + method + 'Service.run#0',
           fn + 'invalid -> ' + fn + 'load',
           fn + 'invalid -> ' + method + 'Api.request#0',
+          fn + 'escaped -> ' + fn + 'load',
+          fn + 'escaped -> ' + method + 'Service.run#0',
           fn + 'pending -> ' + fn + 'load',
         ],
       );

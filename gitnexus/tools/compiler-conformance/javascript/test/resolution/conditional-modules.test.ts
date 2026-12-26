@@ -408,14 +408,14 @@ it('keeps Node self-references inside their package with legacy compiler setting
   }
 });
 
-it('applies compiler aliases only to native scripts selected by the project', async () => {
+it.each(['module', undefined])('limits aliases to selected scripts with type %s', async (type) => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-node-aliases-'));
   try {
     const draw = 'export function draw() { return 1; }';
     const use = "import { draw } from 'palette'; export function render() { return draw(); }";
     const paths = { palette: ['./alias.js'], 'node:fs': ['./alias.js'] };
     writeFixtureRepo(root, {
-      'package.json': JSON.stringify({ name: 'palette', type: 'module', exports: './actual.js' }),
+      'package.json': JSON.stringify({ name: 'palette', type, exports: './actual.js' }),
       'tsconfig.json': JSON.stringify({
         compilerOptions: {
           allowJs: true,

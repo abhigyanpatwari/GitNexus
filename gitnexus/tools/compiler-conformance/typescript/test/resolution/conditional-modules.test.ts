@@ -123,6 +123,120 @@ export function forbidden() { return draw(); }
   }
 });
 
+it('uses the compiler root set for declarations beside implementations', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-declaration-roots-'));
+  try {
+    writeFixtureRepo(root, {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...node } }),
+      'entry.ts': `export function use() { return selectCommon(); }
+export function absent() { hidden(); decoy(); }`,
+      'common.cts': draw,
+      'common.d.cts': 'export {}; declare global { function selectCommon(): number; }',
+      'modern.mts': draw,
+      'modern.d.mts': 'export {}; declare global { function hidden(): number; }',
+      'plain.ts': draw,
+      'plain.d.ts': 'export {}; declare global { function decoy(): number; }',
+    });
+    const { counts } = await compareProject(root, {}, [
+      'entry.ts:2:27 TS2304',
+      'entry.ts:2:37 TS2304',
+    ]);
+    assert.equal(counts.CALLS, 1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('keeps declarations supplied by typed wildcard aliases after a suffix reset', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-declaration-wildcards-'));
+  try {
+    const signature = 'export declare function draw(): number;';
+    writeFixtureRepo(root, {
+      'base.json': JSON.stringify({ compilerOptions: { moduleSuffixes: ['.native'] } }),
+      'tsconfig.json': JSON.stringify({
+        extends: './base.json',
+        compilerOptions: {
+          ...options,
+          ...node,
+          allowImportingTsExtensions: true,
+          moduleSuffixes: [],
+          paths: {
+            'slot-*': ['./src/*.ts'],
+            'output-*': ['./src/*.js'],
+            'part-*': ['./src/view.*.ts'],
+            'source-*': ['./src/*'],
+          },
+        },
+      }),
+      'entry.ts': `import { draw } from 'slot-lib.d';
+import { draw as second } from 'part-d';
+import { draw as emitted } from 'output-exports.d';
+import type { Choice } from 'source-lib.d.ts';
+export function render(value: Choice = 'source') { return draw() + second() + emitted(); }
+export function blocked() { secret(); }
+`,
+      'src/lib.ts': "export type Choice = 'source'; " + draw,
+      'src/lib.d.ts': "export type Choice = 'type'; " + signature,
+      'src/lib.native.d.ts': signature,
+      'src/view.ts': draw,
+      'src/view.d.ts': signature,
+      'src/exports.ts': draw,
+      'src/exports.d.ts': signature,
+      'src/idle.ts': 'export {};',
+      'src/idle.d.ts': 'declare function secret(): void;',
+    });
+    const { counts } = await compareProject(root, {}, ['entry.ts:6:28 TS2304']);
+    assert.equal(counts.IMPORTS, 4);
+    assert.equal(counts.CALLS, 3);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('selects declaration aliases without exposing unused globals', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-declaration-aliases-'));
+  try {
+    const signature = 'export declare function draw(): number;';
+    writeFixtureRepo(root, {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          ...options,
+          ...node,
+          allowImportingTsExtensions: true,
+          moduleSuffixes: ['.native', ''],
+          paths: {
+            exact: ['./lib.d.ts'],
+            'modern/*': ['./*.d.mts'],
+            legacy: ['./legacy.d.cts'],
+            unused: ['./idle.d.ts'],
+          },
+        },
+      }),
+      'entry.ts': `import { draw } from 'exact';
+import type { Choice } from './lib.d.ts';
+export function render(value: Choice = 'source') { return draw(); }
+export function blocked() { secret(); }
+`,
+      'entry.mts':
+        "import { draw } from 'modern/paint'; export function render() { return draw(); }",
+      'entry.cts': "import { draw } from 'legacy'; export function render() { return draw(); }",
+      'lib.ts': "export type Choice = 'source'; " + draw,
+      'lib.d.ts': "export type Choice = 'type'; " + signature,
+      'paint.mts': draw,
+      'paint.d.mts': signature,
+      'legacy.native.cts': draw,
+      'legacy.native.d.cts': signature,
+      'idle.ts': 'export {};',
+      'idle.d.ts': 'declare function secret(): void;',
+    });
+    const { counts } = await compareProject(root, {}, ['entry.ts:4:28 TS2304']);
+    assert.equal(counts.IMPORTS, 4);
+    assert.equal(counts.CALLS, 3);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('replays loader forms and reselects workspace exports after a condition-only edit', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-workspace-conditions-'));
   try {

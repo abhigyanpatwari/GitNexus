@@ -362,8 +362,8 @@ export function emitReturnShapeMemberAccesses(
   // own files is what actually closes it.
   const ownFilePaths = new Set(parsedFiles.map((p) => p.filePath));
 
-  // Caller-derived parameter types (W2-2) — see `buildParameterProducers`.
-  const parameterProducers = buildParameterProducers(indexes, parsedFiles);
+  // Index caller-derived types only when an untyped member access needs them.
+  let parameterProducers: ReadonlyMap<string, string> | undefined;
 
   for (const parsed of parsedFiles) {
     for (const site of parsed.referenceSites) {
@@ -385,6 +385,7 @@ export function emitReturnShapeMemberAccesses(
       // whose callers all pass the same producer. Consulted only where the
       // direct binding declined, so a receiver that already had a type keeps it.
       if (producerRef === undefined || producerRef.length === 0) {
+        parameterProducers ??= buildParameterProducers(indexes, parsedFiles);
         producerRef = parameterProducerFor(site.inScope, receiver, parameterProducers, indexes);
       }
       if (producerRef === undefined || producerRef.length === 0) continue;

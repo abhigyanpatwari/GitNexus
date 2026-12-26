@@ -10,6 +10,7 @@ import { checkProjects, readProjects } from '../native/projects.mjs';
 import { compilerReport } from '../native/report.mjs';
 import { comparePublishedCalls } from '../typescript/check.mjs';
 import {
+  aliasInvocation,
   callableClassField,
   computedLiteralName,
   declarationKey,
@@ -57,7 +58,8 @@ function collect(project, { root, files, names }) {
     const target = checker.getResolvedSignature(node)?.declaration?.resolve(project);
     if (target) {
       const member = isMemberInvocation(node, callee);
-      calls.push({ file, start, end, name, from, id: address(target), member });
+      const alias = !member && aliasInvocation(node, project, root);
+      calls.push({ file, start, end, name, from, id: address(target), member, alias });
       return;
     }
     // A missing signature alone is inconclusive. The checker must reject the
@@ -104,13 +106,14 @@ function collect(project, { root, files, names }) {
   }
   const report = compilerReport('TypeScript checkJs', definitions, calls);
   report.sites.push(...rejected);
-  const publishedCalls = calls.map(({ file, start, end, from, id, member }) => ({
+  const publishedCalls = calls.map(({ file, start, end, from, id, member, alias }) => ({
     file,
     start,
     end,
     caller: from,
     target: id,
     ...(member && { member }),
+    ...(alias && { alias }),
   }));
   return { ...report, diagnostics, publishedCalls };
 }
