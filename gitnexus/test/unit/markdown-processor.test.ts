@@ -93,4 +93,56 @@ describe('markdown-processor fenced code blocks', () => {
       'Real Heading',
     ]);
   });
+
+  it('does not treat fence markers inside HTML comments or <pre> blocks as fence openers', () => {
+    const filePath = 'html.md';
+    const graph = setupGraph(filePath);
+    const content = [
+      '# Top',
+      '<!--',
+      '```',
+      '-->',
+      '',
+      '## After comment',
+      '<pre>',
+      '```',
+      '</pre>',
+      '',
+      '## After pre',
+      '',
+    ].join('\n');
+
+    const stats = processMarkdown(graph, [{ path: filePath, content }], new Set([filePath]));
+
+    expect(stats.sections).toBe(3);
+    expect(getSections(graph, filePath).map((s) => s.properties.name)).toEqual([
+      'Top',
+      'After comment',
+      'After pre',
+    ]);
+  });
+
+  it('ends an unclosed indented list fence when the enclosing list ends', () => {
+    const filePath = 'list.md';
+    const graph = setupGraph(filePath);
+    const content = [
+      '# Doc',
+      '- Example',
+      '  ```',
+      '  # comment inside list code block',
+      '',
+      '  # still inside list code block',
+      '',
+      '# Next section',
+      '',
+    ].join('\n');
+
+    const stats = processMarkdown(graph, [{ path: filePath, content }], new Set([filePath]));
+
+    expect(stats.sections).toBe(2);
+    expect(getSections(graph, filePath).map((s) => s.properties.name)).toEqual([
+      'Doc',
+      'Next section',
+    ]);
+  });
 });

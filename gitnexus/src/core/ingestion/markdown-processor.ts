@@ -16,8 +16,11 @@ import type { GraphNode } from 'gitnexus-shared';
 import { KnowledgeGraph } from '../graph/types.js';
 
 const HEADING_RE = /^(#{1,6})\s+(.+)$/;
-const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
-const FENCE_CLOSE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/;
+const FENCE_OPEN_RE = /^([ ]{0,3})(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^([ ]*)(`{3,}|~{3,})[ \t]*$/;
+const HTML_COMMENT_OPEN_RE = /^[ ]{0,3}<!--/;
+const HTML_PRE_OPEN_RE = /^[ ]{0,3}<pre(?:\s|>|$)/i;
+const HTML_PRE_CLOSE_RE = /<\/pre>/i;
 const LINK_RE = /\[([^\]]*)\]\(([^)]+)\)/g;
 
 interface MdFile {
@@ -52,27 +55,79 @@ export const processMarkdown = (
     const headings: { level: number; heading: string; lineNum: number }[] = [];
     let fenceChar: '`' | '~' | null = null;
     let fenceLen = 0;
+    let fenceIndent = 0;
+    let sawBlankInFence = false;
+    let inHtmlComment = false;
+    let inPreBlock = false;
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (fenceChar !== null) {
         const closeMatch = FENCE_CLOSE_RE.exec(line);
-        if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        if (
+          closeMatch &&
+          closeMatch[2][0] === fenceChar &&
+          closeMatch[2].length >= fenceLen &&
+          closeMatch[1].length <= fenceIndent + 3
+        ) {
           fenceChar = null;
           fenceLen = 0;
+          fenceIndent = 0;
+          sawBlankInFence = false;
+          continue;
         }
+        if (fenceIndent > 0) {
+          if (line.trim() === '') {
+            sawBlankInFence = true;
+            continue;
+          }
+          const indent = line.length - line.trimStart().length;
+          if (sawBlankInFence && indent < fenceIndent) {
+            // An unclosed fence indented inside a list item ends when the list ends.
+            fenceChar = null;
+            fenceLen = 0;
+            fenceIndent = 0;
+            sawBlankInFence = false;
+          } else {
+            continue;
+          }
+        } else {
+          continue;
+        }
+      }
+
+      if (inHtmlComment) {
+        if (line.includes('-->')) inHtmlComment = false;
+        continue;
+      }
+
+      if (inPreBlock) {
+        if (HTML_PRE_CLOSE_RE.test(line)) inPreBlock = false;
+        continue;
+      }
+
+      if (HTML_COMMENT_OPEN_RE.test(line)) {
+        if (!line.includes('-->')) inHtmlComment = true;
+        continue;
+      }
+
+      if (HTML_PRE_OPEN_RE.test(line)) {
+        if (!HTML_PRE_CLOSE_RE.test(line)) inPreBlock = true;
         continue;
       }
 
       const openMatch = FENCE_OPEN_RE.exec(line);
       if (openMatch) {
-        const marker = openMatch[1];
-        const info = openMatch[2];
+        const indent = openMatch[1].length;
+        const marker = openMatch[2];
+        const info = openMatch[3];
         // CommonMark: backtick fence info strings cannot contain backticks
         // (also prevents inline code spans like ```code``` from opening a fence).
         if (marker[0] === '~' || !info.includes('`')) {
           fenceChar = marker[0] as '`' | '~';
           fenceLen = marker.length;
+          fenceIndent = indent;
+          sawBlankInFence = false;
           continue;
         }
       }
