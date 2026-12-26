@@ -686,6 +686,14 @@ describe('emitCppScopeCaptures — type bindings', () => {
     expect(m!['@type-binding.name'].text).toBe('x');
   });
 
+  it('keeps function pointer and reference parameter names without binding the return type', () => {
+    const source = 'void use(int (*fp)(), int (&ref)(), int (*fallback)() = nullptr) {}';
+    const file = extractParsedFile(cppProvider, source, 'callbacks.cpp');
+    const fn = file?.scopes.find((scope) => scope.kind === 'Function');
+    expect(fn?.nameClaims?.map((claim) => claim.name)).toEqual(['fp', 'ref', 'fallback']);
+    expect(fn?.typeBindings.size).toBe(0);
+  });
+
   it.each([
     ['Bare& local = source', 'Bare'],
     ['api::Handle& local{source}', 'api::Handle'],

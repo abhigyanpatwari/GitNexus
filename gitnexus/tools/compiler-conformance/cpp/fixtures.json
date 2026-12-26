@@ -46,6 +46,18 @@
     "edges": 1
   },
   {
+    "project": "cpp-template-arguments",
+    "families": ["read"],
+    "sites": 14,
+    "edges": 14
+  },
+  {
+    "project": "cpp-template-subobjects",
+    "families": ["read", "count"],
+    "sites": 16,
+    "edges": 16
+  },
+  {
     "project": "cpp-template-base",
     "families": ["read"],
     "sites": 13,

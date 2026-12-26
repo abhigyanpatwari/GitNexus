@@ -934,12 +934,15 @@ export function emitCppScopeCaptures(
       if (!isCppLexicalParameter(parameterNode)) continue;
       grouped['@type-binding.lexical-parameter'] = parameterCapture;
     }
+    // Function-pointer parameters claim their names without an object type.
+    // Dropping the capture would expose a same-named outer variable.
     const pointer = nodeMap['@type-binding.name']?.parent;
     const type = nodeMap['@type-binding.type'];
     preserveCppObjectQualifiers(grouped, type, pointer);
     if (
+      type &&
       pointer?.type === 'pointer_declarator' &&
-      (!type || !bindCppPointerChain(grouped, pointer, type))
+      !bindCppPointerChain(grouped, pointer, type)
     )
       continue;
 

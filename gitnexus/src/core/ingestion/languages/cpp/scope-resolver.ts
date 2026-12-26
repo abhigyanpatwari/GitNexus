@@ -405,7 +405,8 @@ export const cppScopeResolver: ScopeResolver = {
     cppAliasReceiverOwner(receiver, scopes, site),
   resolveReceiverMember: (owner, name, site, scopes, model) => {
     const explicit = site.rawQualifiedName && site.callForm === 'member' && site.name === name;
-    const qualified = explicit ? cppQualifiedMemberOwner(owner, site, scopes) : undefined;
+    const access = explicit ? cppAccessCaller(site.inScope, scopes) : undefined;
+    const qualified = access ? cppQualifiedMemberOwner(owner, site, scopes, access) : undefined;
     if (explicit && !qualified) return { kind: 'unknown', candidateIds: [] };
     const base = qualified?.target ?? owner;
     const member = resolveCppReceiverMember(base, name, site, scopes, model);
@@ -416,7 +417,8 @@ export const cppScopeResolver: ScopeResolver = {
       base.nodeId,
       qualified?.nameOwner,
       member,
-      cppAccessCaller(site.inScope, scopes),
+      access ?? cppAccessCaller(site.inScope, scopes),
+      qualified?.specialization,
     )
       ? member
       : { kind: 'ambiguous', candidateIds: [member.definition.nodeId] };

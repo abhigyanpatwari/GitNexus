@@ -565,6 +565,86 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const argumentsAndFriends = useFixture('cpp-arguments-and-friends', {
+    'main.cpp': `
+      struct Impl { static void run(); };
+      template<class> using Fixed = Impl;
+      template<int> using Value = Impl;
+      void literalForType() { Fixed<42>::run(); }
+      void builtinForValue() { Value<int>::run(); }
+      void classForValue() { Value<Impl>::run(); }
+      void pointerForValue() { Value<int*>::run(); }
+      using Wrong = Fixed<42>;
+      void throughWrong() { Wrong::run(); }
+      void objectWrong() { Fixed<42> f; f.run(); }
+      struct Reader { void read(); void read(int); void sibling(); };
+      class Host {
+        friend void Reader::read();
+        using Key = Impl;
+      };
+      void Reader::read() { Host::Key::run(); }
+      void Reader::read(int) { Host::Key::run(); }
+      void Reader::sibling() { Host::Key::run(); }
+      namespace unrelated { struct Reader { void read() { Host::Key::run(); } }; }
+      template<int N> struct Size { void run(); };
+      struct Four : Size<4> {};
+      void wrongValue(Four& f) { f.Size<0x40>::run(); }
+      template<auto N> struct Tag { void run(); };
+      struct Number : Tag<4> {};
+      void wrongDeduced(Number& x) { x.Tag<4u>::run(); }
+      template<class T> struct Base { void run(); };
+      template<class T> struct R : Base<T&&> {};
+      void wrongRef(R<int&>& x) { x.Base<int&&>::run(); }
+      template<class T, class F = int> struct Box {};
+      void nestedForValue() { Value<Box<char>>::run(); }
+      struct Item : Base<Box<char>> {};
+      void wrongNested(Item& i) { i.Base<Box<char, long>>::run(); }
+    `,
+  });
+
+  const qualifiedSubobjects = useFixture('cpp-qualified-subobjects', {
+    'main.cpp': `
+      template<class T> struct Base { void run(); };
+      template<class T> struct Middle : Base<T> {};
+      struct L : Middle<int> {};
+      struct R : Middle<float> {};
+      struct D : L, R {};
+      void absent(D& d) { d.Base<long>::run(); }
+      struct Same : Middle<int> {};
+      struct Ambiguous : L, Same {};
+      void repeated(Ambiguous& a) { a.Base<int>::run(); }
+      struct Public : Base<int> {};
+      struct Hidden : private Base<float> {};
+      struct Allowed : Public, Hidden {};
+      void hiddenSpecialization(Allowed& a) { a.Base<float>::run(); }
+      struct X : virtual Base<int> {};
+      struct Y : Base<int> {};
+      struct Mixed : X, Y {};
+      void virtualAndOwn(Mixed& m) { m.Base<int>::run(); }
+      template<class T> struct Fixed : Base<int> {};
+      struct Both : Fixed<int>, Fixed<float> {};
+      void separateParents(Both& b) { b.Base<int>::run(); }
+      struct V1 : virtual Fixed<int> {};
+      struct V2 : virtual Fixed<float> {};
+      struct Virtual : V1, V2 {};
+      void separateVirtualParents(Virtual& b) { b.Base<int>::run(); }
+      using P = int*;
+      struct Ptr : Base<P> {};
+      void wrongPointee(Ptr& p) { p.Base<const int*>::run(); }
+      void wrongConst(Ptr& p) { p.Base<int* const>::run(); }
+      void wrongPointer(Ptr& p) { p.Base<int>::run(); }
+      using Q = const P;
+      struct C : Base<Q> {};
+      void aliasConst(C& c) { c.Base<const int*>::run(); }
+      namespace api { struct Thing {}; using Pointer = Thing*; }
+      struct Thing {};
+      struct Foreign : Base<api::Pointer> {};
+      void shadow(Foreign& p) { p.Base<Thing*>::run(); }
+      template<class T> struct Ref : Base<const T> {};
+      void wrongCv(Ref<int&>& r) { r.Base<const int&>::run(); }
+    `,
+  });
+
   const templateBase = useFixture('cpp-qualified-template-base', {
     'main.cpp': `
       template<class T> struct Base { void run() {} };
@@ -959,6 +1039,30 @@ describe('C++ type-alias qualified calls', () => {
     ['differentCharacter', templateBase, []],
     ['differentString', templateBase, []],
     ['mixedShadow', templateBase, []],
+    ['literalForType', argumentsAndFriends, []],
+    ['builtinForValue', argumentsAndFriends, []],
+    ['classForValue', argumentsAndFriends, []],
+    ['pointerForValue', argumentsAndFriends, []],
+    ['nestedForValue', argumentsAndFriends, []],
+    ['throughWrong', argumentsAndFriends, []],
+    ['objectWrong', argumentsAndFriends, []],
+    ['sibling', argumentsAndFriends, []],
+    ['wrongValue', argumentsAndFriends, []],
+    ['wrongDeduced', argumentsAndFriends, []],
+    ['wrongRef', argumentsAndFriends, []],
+    ['wrongNested', argumentsAndFriends, []],
+    ['absent', qualifiedSubobjects, []],
+    ['repeated', qualifiedSubobjects, []],
+    ['hiddenSpecialization', qualifiedSubobjects, []],
+    ['virtualAndOwn', qualifiedSubobjects, []],
+    ['separateParents', qualifiedSubobjects, []],
+    ['separateVirtualParents', qualifiedSubobjects, []],
+    ['wrongPointee', qualifiedSubobjects, []],
+    ['wrongConst', qualifiedSubobjects, []],
+    ['wrongPointer', qualifiedSubobjects, []],
+    ['aliasConst', qualifiedSubobjects, []],
+    ['shadow', qualifiedSubobjects, []],
+    ['wrongCv', qualifiedSubobjects, []],
     ['permittedFriend', qualifiedFriends, ['Method:main.cpp:Outer.detail.Secret.run#0']],
     ['impostor', qualifiedFriends, []],
     ['beforeDirectiveMember', directive, []],
@@ -1028,6 +1132,17 @@ describe('C++ type-alias qualified calls', () => {
     }
     expect(findDanglingEdges(result)).toEqual([]);
     expect(runTarget(result, caller)).toEqual(expected);
+  });
+
+  it('limits private alias friendship to the declared member overload', () => {
+    const result = argumentsAndFriends();
+    expect(result.scopeExtractionFailures).toEqual([]);
+    expect(findDanglingEdges(result)).toEqual([]);
+    expect(
+      getRelationships(result, 'CALLS')
+        .filter((edge) => edge.target === 'run')
+        .map((edge) => [edge.rel.sourceId, edge.rel.targetId]),
+    ).toEqual([['Method:main.cpp:Reader.read#0', 'Method:main.cpp:Impl.run#0']]);
   });
 
   const param = useFixture('cpp-alias-dependent', {

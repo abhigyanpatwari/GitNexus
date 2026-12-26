@@ -2,19 +2,54 @@ import type { SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { parameterDelimiters, syntaxOffsets } from '../../utils/type-parameters.js';
 import { combineCppCv, type CppImplicitObject } from './implicit-object.js';
+import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import { parseCppTypeTerm, type CppTypeTerm, type CvFlag } from './template-specialization.js';
 
 // An argument comes from the object declaration, a base specifier, or the
 // qualifier at the call site (no origin). Each has a different lookup scope.
 type Origin = TypeRef | SymbolDefinition | undefined;
-export type ResolveArgument = (name: string, origin: Origin) => string | undefined;
+// A compound alias must be expanded where it was declared, in the same
+// interning table as the written template arguments.
+export type ResolveArgument = (
+  name: string,
+  origin: Origin,
+) => string | SymbolDefinition | undefined;
 interface Argument {
   readonly id: string;
   readonly cv: CppImplicitObject['cv'];
+  readonly reference?: 'lvalue-ref' | 'rvalue-ref';
 }
 export type ArgumentList = readonly (Argument | undefined)[];
 type Term = CppTypeTerm | { readonly kind: 'constant'; readonly text: string };
+// One lookup can alternate between defaults and aliases in incomplete code.
+const MAX_DECLARATION_EXPANSIONS = 128;
+
+function integer(text: string) {
+  return splitIntegerLiteral(text.replace(/^[+-]/, '').replaceAll("'", ''));
+}
+
+// Keep the suffix for a deduced parameter. Larger unsuffixed literals can
+// also deduce different types in different radices, depending on the ABI.
+function integerId(text: string, deduced: boolean): string {
+  const literal = integer(text);
+  if (!literal) return text;
+  const value = integerLiteralValue(literal.digits);
+  if (value === undefined || (deduced && value > 0x7fffffffn)) return text;
+  const negative = value !== 0n && text.startsWith('-');
+  const suffix = literal.suffix.toLowerCase();
+  if (negative && suffix.includes('u')) return text;
+  return (negative ? '-' : '') + value + (deduced ? suffix : '');
+}
+
+function constantTerm(text: string): Term | undefined {
+  if (!integer(text)) {
+    const code = Array.from(syntaxOffsets(text), (i) => text[i]).join('');
+    const names = code.match(/[A-Za-z_]\w*/g) ?? [];
+    if (names.some((name) => name !== 'sizeof' && !CPP_FUNDAMENTAL_POINTEE.test(name))) return;
+  }
+  return { kind: 'constant', text };
+}
 
 // A character literal can itself contain a comma. Keep opaque constant
 // expressions such as sizeof("a :: b") intact, but never compare an
@@ -26,15 +61,9 @@ function parseList(list: string): readonly Term[] | null {
   for (const end of parameterDelimiters(list, start)) {
     const text = list.slice(start, end).trim();
     if (!text) return null;
-    const term = parseCppTypeTerm(text);
-    if (term) terms.push(term);
-    else {
-      const code = Array.from(syntaxOffsets(text), (i) => text[i]).join('');
-      const names = code.match(/[A-Za-z_]\w*/g) ?? [];
-      if (names.some((name) => name !== 'sizeof' && !CPP_FUNDAMENTAL_POINTEE.test(name)))
-        return null;
-      terms.push({ kind: 'constant', text });
-    }
+    const term = parseCppTypeTerm(text) ?? constantTerm(text);
+    if (!term) return null;
+    terms.push(term);
     if (list[end] === '>') return end === list.length - 1 ? terms : null;
     start = end + 1;
   }
@@ -60,7 +89,7 @@ function parseArguments(list: string, scopes: ScopeResolutionIndexes) {
 }
 
 function qualify(arg: Argument | undefined, flags: ReadonlySet<CvFlag>): Argument | undefined {
-  if (!arg || !flags.size) return arg;
+  if (!arg || arg.reference || !flags.size) return arg;
   let cv = arg.cv;
   for (const flag of flags) cv = combineCppCv(cv, flag);
   return { id: arg.id, cv };
@@ -75,8 +104,15 @@ function qualifiedName(term: Extract<CppTypeTerm, { name: string }>) {
 /** Compare only explicit template qualifiers. Intern compound arguments for
  * this one lookup so e.g. D<T> : B<Pair<T, T>> cannot double the size of the
  * substituted type at every hop. No state is shared between instantiations. */
-export function templateArgumentKeys(scopes: ScopeResolutionIndexes, resolve: ResolveArgument) {
+export function templateArgumentKeys(
+  scopes: ScopeResolutionIndexes,
+  resolve: ResolveArgument,
+  deduced: (owner: SymbolDefinition, index: number) => boolean,
+) {
   let compounds: Map<string, string> | undefined;
+  let expanding: Set<string> | undefined;
+  let aliases: Map<string, Argument | undefined> | undefined;
+  let remaining = MAX_DECLARATION_EXPANSIONS;
   function compound(name: string, args: ArgumentList): Argument | undefined {
     if (args.includes(undefined)) return;
     compounds ??= new Map();
@@ -89,7 +125,24 @@ export function templateArgumentKeys(scopes: ScopeResolutionIndexes, resolve: Re
     return { id, cv: 'none' };
   }
 
-  function substitute(list: string, origin?: Origin, actual?: ArgumentList) {
+  function aliasArgument(def: SymbolDefinition): Argument | undefined {
+    if (!def.declaredType) return;
+    if (aliases?.has(def.nodeId)) return aliases.get(def.nodeId);
+    if (--remaining < 0) return;
+    aliases ??= new Map();
+    // Keep cycles unresolved and bound recursion through nested declarations.
+    aliases.set(def.nodeId, undefined);
+    const args = substitute('<' + def.declaredType + '>', def);
+    const result = args?.length === 1 ? args[0] : undefined;
+    aliases.set(def.nodeId, result);
+    return result;
+  }
+
+  function substitute(
+    list: string,
+    origin?: Origin,
+    actual?: ArgumentList,
+  ): (Argument | undefined)[] | undefined {
     const parsed = parseArguments(list, scopes);
     if (!parsed) return;
     const params = origin && 'nodeId' in origin ? origin.typeParameters : undefined;
@@ -103,8 +156,9 @@ export function templateArgumentKeys(scopes: ScopeResolutionIndexes, resolve: Re
         /^-?\d/.test(name)
       )
         return { id: name, cv: 'none' };
-      const id = resolve(name, origin);
-      return id ? { id, cv: 'none' } : undefined;
+      const resolved = resolve(name, origin);
+      if (!resolved) return;
+      return typeof resolved === 'string' ? { id: resolved, cv: 'none' } : aliasArgument(resolved);
     }
     function key(term: Term): Argument | undefined {
       switch (term.kind) {
@@ -114,13 +168,19 @@ export function templateArgumentKeys(scopes: ScopeResolutionIndexes, resolve: Re
           return qualify(lookup(qualifiedName(term)), term.cv);
         case 'app': {
           const template = lookup(qualifiedName(term));
-          return template && qualify(compound(template.id, term.args.map(key)), term.cv);
+          if (!template) return;
+          const args = complete(scopes.defs.get(template.id), term.args.map(key));
+          return args && qualify(compound(template.id, args), term.cv);
         }
         case 'pointer':
           return qualify(compound('*', [key(term.pointee)]), term.cv);
         case 'lvalue-ref':
-        case 'rvalue-ref':
-          return compound(term.kind, [key(term.target)]);
+        case 'rvalue-ref': {
+          // [dcl.ref] Only an rvalue reference to an rvalue reference stays one.
+          const target = key(term.target);
+          if (!target || target.reference === 'lvalue-ref') return target;
+          return { ...target, reference: term.kind };
+        }
         case 'array':
           return compound(
             '[]',
@@ -131,6 +191,37 @@ export function templateArgumentKeys(scopes: ScopeResolutionIndexes, resolve: Re
     return parsed.map(key);
   }
 
+  // Expand defaults at every template-id, including nested ones. A default
+  // may refer to an earlier parameter, or lead back to itself in broken code.
+  function fillDefaults(owner: SymbolDefinition, args: (Argument | undefined)[]): boolean {
+    const params = owner.typeParameters;
+    if (!params || args.length >= params.length) return true;
+    expanding ??= new Set();
+    if (expanding.has(owner.nodeId) || --remaining < 0) return false;
+    expanding.add(owner.nodeId);
+    for (let i = args.length; i < params.length; i++) {
+      const fallback = params[i].defaultType;
+      args.push(fallback ? substitute('<' + fallback + '>', owner, args)?.[0] : undefined);
+    }
+    expanding.delete(owner.nodeId);
+    return true;
+  }
+
+  function complete(
+    owner: SymbolDefinition | undefined,
+    args: (Argument | undefined)[],
+  ): ArgumentList | undefined {
+    if (!owner) return args;
+    if (!fillDefaults(owner, args)) return;
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (!arg || !/^[+-]?\d/.test(arg.id)) continue;
+      const id = integerId(arg.id, deduced(owner, i));
+      if (id !== arg.id) args[i] = { ...arg, id };
+    }
+    return args;
+  }
+
   return (
     owner: SymbolDefinition,
     list: string | undefined,
@@ -139,21 +230,17 @@ export function templateArgumentKeys(scopes: ScopeResolutionIndexes, resolve: Re
   ): ArgumentList | undefined => {
     if (!list) return;
     const args = substitute(list, origin, actual);
-    const params = owner.typeParameters;
-    if (!args || !params) return args;
-    // Defaults belong to the class declaration and can name earlier arguments.
-    for (let i = args.length; i < params.length; i++) {
-      const fallback = params[i].defaultType;
-      if (!fallback) return;
-      args.push(substitute('<' + fallback + '>', owner, args)?.[0]);
-    }
-    return args;
+    return args && complete(owner, args);
   };
 }
 
 export function sameTemplateArguments(wanted: ArgumentList, actual?: ArgumentList) {
   return (
     actual?.length === wanted.length &&
-    wanted.every((arg, i) => arg && arg.id === actual[i]?.id && arg.cv === actual[i]?.cv)
+    wanted.every((arg, i) => {
+      const other = actual[i];
+      if (!arg || !other) return false;
+      return arg.id === other.id && arg.cv === other.cv && arg.reference === other.reference;
+    })
   );
 }

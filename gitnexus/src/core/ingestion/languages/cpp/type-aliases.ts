@@ -38,8 +38,10 @@ import { parseCppTypeTerm } from './template-specialization.js';
 import {
   bindCppClassFriends,
   type CppAccessContext,
+  type BaseAccess,
   cppCanNameInheritedAlias,
   cppHasQualifiedFriends,
+  cppHasMemberFriends,
   cppClassGrantsFriendship,
   cppInheritedTypeDeclarations,
   cppMatchesClassTemplate,
@@ -85,7 +87,8 @@ interface ForwardTag {
 interface AliasArity {
   readonly required: number;
   readonly total: number;
-  /** One spelling per declaration per pass. Visibility still depends on the call site. */
+  readonly kinds: readonly ('type' | 'value' | 'auto')[];
+  /** Only cache spellings whose argument kinds are independent of lookup. */
   lastValid?: string;
 }
 
@@ -224,8 +227,9 @@ function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
       index.names.add(name);
       if (isClassLike(def.type)) continue;
       const fact = def.declarationRange && cppTypeNameAt(file.filePath, def.declarationRange);
-      if (fact?.templateArity) {
+      if (fact?.templateArity && fact.parameterKinds) {
         index.templateArities.set(def.nodeId, {
+          kinds: fact.parameterKinds,
           total: fact.templateArity,
           required: fact.requiredTemplateArity ?? fact.templateArity,
         });
@@ -984,7 +988,7 @@ function declaredAliasTarget(def: SymbolDefinition, index: AliasIndex): Lookup |
   const target = lookupType(base, scope, use);
   if (target && !('tag' in target) && isAlias(target)) {
     const arity = index.templateArities.get(target.nodeId);
-    return matchesAliasArguments(spelling, angle, arity) ? target : null;
+    return matchesAliasArguments(spelling, angle, arity, scope, use) ? target : null;
   }
   // An ordinary class template can have specializations with different members.
   if (angle >= 0) return null;
@@ -1075,7 +1079,11 @@ function aliasArgumentTokens(spelling: string, start: number): string {
   return spelling.replaceAll('<<', '  ').replaceAll(/(\b\d[\w']*\s*)<(?!=)/g, '$1 ');
 }
 
-function aliasArgumentCount(spelling: string, angle: number): number | undefined {
+function aliasArgumentCount(
+  spelling: string,
+  angle: number,
+  accepts: (argument: string, position: number) => boolean,
+): number | undefined {
   // Only count top-level arguments. A comparison inside parentheses
   // cannot open or close a template argument list.
   let count = 0;
@@ -1083,24 +1091,53 @@ function aliasArgumentCount(spelling: string, angle: number): number | undefined
   const tokens = aliasArgumentTokens(spelling, start);
   for (const end of parameterDelimiters(tokens, start)) {
     const last = spelling[end] === '>';
-    if (withoutTypeComments(spelling.slice(start, end)).trim()) count++;
-    else if (count || !last) return;
+    const argument = withoutTypeComments(spelling.slice(start, end)).trim();
+    if (argument) {
+      if (!accepts(argument, count)) return;
+      count++;
+    } else if (count || !last) return;
     if (last) return end === spelling.length - 1 ? count : undefined;
     start = end + 1;
   }
+}
+
+function writtenTypeArgument(argument: string): boolean | undefined {
+  if (
+    CPP_FUNDAMENTAL_POINTEE.test(argument) ||
+    /^(?:typename|decltype|class|struct|union|enum|const|volatile)\b/.test(argument)
+  )
+    return true;
+  if (/^(?:[\d'"(+-]|(?:true|false|nullptr|sizeof|alignof|noexcept)\b)/.test(argument))
+    return false;
+  if (/[*&]$/.test(argument)) return true;
 }
 
 function matchesAliasArguments(
   spelling: string,
   angle: number,
   arity: AliasArity | undefined,
+  from: Scope,
+  use: Use,
 ): boolean {
   if (angle < 0) return arity === undefined;
   if (!arity) return false;
   if (arity.lastValid === spelling) return true;
-  const count = aliasArgumentCount(spelling, angle);
+  let independent = true;
+  const count = aliasArgumentCount(spelling, angle, (argument, i) => {
+    const needsType = arity.kinds[i] === 'type';
+    const written = writtenTypeArgument(argument);
+    if (written !== undefined) return written === needsType;
+    independent = false;
+    const base = aliasBaseName(argument, argument.indexOf('<'));
+    if (!TYPE_NAME.test(base)) return true;
+    if (lookupType(base, from, use)) return needsType;
+    const binding = findReceiverTypeBinding(from.id, base, use.index.scopes, {
+      position: use.point,
+    });
+    return !binding || !needsType;
+  });
   if (count === undefined || count < arity.required || count > arity.total) return false;
-  arity.lastValid = spelling;
+  if (independent) arity.lastValid = spelling;
   return true;
 }
 
@@ -1138,7 +1175,8 @@ function resolveAlias(
   // Explicit class qualifiers are checked against the object and its bases
   // by cppQualifiedMemberOwner. An alias template still needs an arity check.
   if (alias || !receiver) {
-    if (!matchesAliasArguments(spelling, angle, index.templateArities.get(def.nodeId))) return null;
+    if (!matchesAliasArguments(spelling, angle, index.templateArities.get(def.nodeId), scope, use))
+      return null;
   }
   const call = site?.atRange ? { file, point: site.atRange, index } : use;
   const target = alias ? chaseAlias(def, call) : def;
@@ -1209,13 +1247,17 @@ export function cppAccessCaller(
 ): CppAccessContext {
   const lexical = findEnclosingClassDef(inScope, scopes);
   const caller = lexical?.nodeId ?? cppDetachedCallerId({ inScope }, scopes);
+  const method =
+    caller && cppHasMemberFriends(caller)
+      ? enclosingFunction({ inScope }, scopes)?.ownedDefs.find((d) => d.type === 'Method')
+      : undefined;
   // A nested class has its enclosing class's access to protected type names.
   // Keep the actual caller for non-static member object checks.
   const canAccess = (declaring: string, protectedType = false) => {
     if (!caller) return !!grantsFriendAccess(declaring, inScope, scopes);
     const granted = (id: DefId) =>
       id === declaring ||
-      cppClassGrantsFriendship(declaring, id) ||
+      cppClassGrantsFriendship(declaring, id, id === caller ? method : undefined) ||
       (protectedType && scopes.methodDispatch.mroFor(id).includes(declaring));
     if (granted(caller)) return true;
     let parent = (lexical ?? scopes.defs.get(caller))?.ownerId;
@@ -1230,8 +1272,8 @@ export function cppAccessCaller(
   };
   return {
     caller,
-    // Free functions can have different grants even when neither has a class.
-    cacheKey: caller ?? inScope,
+    // Sibling overloads and free functions can have different grants.
+    cacheKey: method?.nodeId ?? caller ?? inScope,
     canAccessPrivate: canAccess,
     canNameProtectedType: (declaring) => canAccess(declaring, true),
   };
@@ -1318,8 +1360,8 @@ function templateArgumentName(
   let point: Position | undefined = site.atRange;
   if (origin) {
     if ('nodeId' in origin) {
-      id = classScope(origin.nodeId, scopes)?.parent;
-      point = origin.declarationRange;
+      id = index.declaredIn.get(origin.nodeId) ?? classScope(origin.nodeId, scopes)?.parent;
+      point = origin.nameRange ?? origin.declarationRange;
     } else {
       id = origin.declaredAtScope;
       point = origin.lookupPosition ?? origin.bindingRange;
@@ -1339,7 +1381,7 @@ function templateArgumentName(
   }
   const target = chaseAlias(type, use);
   if (!target || index.indirections.has(type.nodeId) || index.qualifiers.has(type.nodeId))
-    return type.nodeId;
+    return type;
   return target.nodeId;
 }
 
@@ -1350,6 +1392,7 @@ export function cppQualifiedMemberOwner(
   owner: SymbolDefinition,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
+  access?: CppAccessContext,
 ) {
   const index = byPass.get(scopes);
   const name = site.rawQualifiedName;
@@ -1365,36 +1408,41 @@ export function cppQualifiedMemberOwner(
   const { target } = alias;
   const angle = path.indexOf('<');
   if (
-    angle >= 0 &&
-    !isAlias(alias.definition) &&
-    !cppMatchesClassTemplate(owner, target, path, site, scopes, (argument, origin) =>
-      templateArgumentName(argument, origin, site, index),
-    )
-  )
-    return;
-  if (
     owner.nodeId !== target.nodeId &&
     !scopes.methodDispatch.mroFor(owner.nodeId).includes(target.nodeId)
   )
     return;
+  let specialization: BaseAccess | undefined;
+  if (angle >= 0 && !isAlias(alias.definition)) {
+    specialization = cppMatchesClassTemplate(
+      owner,
+      target,
+      path,
+      site,
+      scopes,
+      (argument, origin) => templateArgumentName(argument, origin, site, index),
+      access ?? cppAccessCaller(site.inScope, scopes),
+    );
+    if (!specialization) return;
+  }
   // In d.Base::Key::f access to the first name is checked even if
   // Key is public. ::Base and unrelated external names bypass injection.
   const base = aliasBaseName(path, angle);
   const separator = base.indexOf('::');
-  if (separator === 0) return { target };
+  if (separator === 0) return { target, specialization };
   const first =
     separator < 0
       ? alias
       : resolveAlias(base.slice(0, separator), site.inScope, site.atRange, index, site, owner);
-  if (!first || isAlias(first.definition)) return { target };
+  if (!first || isAlias(first.definition)) return { target, specialization };
   const nameOwner = first.target.nodeId;
   if (
     nameOwner &&
     nameOwner !== owner.nodeId &&
     !scopes.methodDispatch.mroFor(owner.nodeId).includes(nameOwner)
   )
-    return { target };
-  return { target, nameOwner };
+    return { target, specialization };
+  return { target, nameOwner, specialization };
 }
 
 /** Keep all components of N::C::f. Short-name fallback must not bind a

@@ -77,6 +77,7 @@ describe('C++ member-lookup capture side-channel', () => {
     for (const [index, field] of [
       [0, 'target'],
       [1, 'relative'],
+      [1, 'member'],
     ] as const) {
       applyCppCaptureSideChannel({ ...parsed, captureSideChannel: snapshot });
       expect(collectCppMemberLookupSideChannel(file).classFriends, field).toEqual(classFriends);
@@ -173,10 +174,12 @@ describe('C++ member-lookup capture side-channel', () => {
     expect(cppTypeNameAt(file, at(10))).toMatchObject({
       templateArity: 2,
       requiredTemplateArity: 1,
+      parameterKinds: ['value', 'type'],
     });
     expect(cppTypeNameAt(file, at(12))).toMatchObject({
       templateArity: 1,
       requiredTemplateArity: 0,
+      parameterKinds: ['value'],
     });
     expect(cppTypeNameAt(file, at(14))).toBeUndefined();
     expect(cppTypeNameAt(file, at(16))).toBeUndefined();
@@ -196,6 +199,8 @@ describe('C++ member-lookup capture side-channel', () => {
     [{ name: 'X', startLine: 1, startCol: 0, requiredTemplateArity: 0 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, requiredTemplateArity: -1 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 2, requiredTemplateArity: 3 }],
+    [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, parameterKinds: ['bad'] }],
+    [{ name: 'X', startLine: 1, startCol: 0, templateArity: 2, parameterKinds: ['value'] }],
     [{ name: null, startLine: 1, startCol: 0 }],
   ])('discards invalid type name evidence (%#)', (record) => {
     const file = 'invalid.cpp';
