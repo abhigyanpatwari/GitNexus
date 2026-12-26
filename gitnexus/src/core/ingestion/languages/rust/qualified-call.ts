@@ -28,18 +28,49 @@
  * Other candidates use the file and inline identities from `module-path.ts`.
  */
 
-import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import {
+  makeScopeId,
+  type ParsedFile,
+  type Range,
+  type Scope,
+  type ScopeId,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import type { ImportResolutionWorkspace } from '../../scope-resolution/contract/scope-resolver.js';
-import { rustWildcardCollisionNamespaces } from './simple-hooks.js';
+import { rustRestrictionAdmits, rustWildcardCollisionNamespaces } from './simple-hooks.js';
 import { rustModuleLocations } from './module-tree.js';
-import { rustInlineScopePath, rustMacroFactsOf } from './import-target.js';
-import { canonicalRustIdent } from './visibility.js';
+import {
+  rustInlineScopePath,
+  rustMacroFactsOf,
+  rustModuleScope,
+  rustNamedImports,
+  rustVisibleAliasItems,
+} from './import-target.js';
+import type { RustImportModule } from './inline-imports.js';
+import type { RustInherentArgument } from './captures.js';
+import { rustConstInteger } from './integer-literal.js';
+import { permitsOverflow, type OverflowRule } from './literal-lints.js';
+import {
+  applyDefaults,
+  argumentPattern,
+  isMutableBorrow,
+  parameterCounts,
+  receiverMatcher,
+  receiverTypeArguments,
+  substitute,
+  type ArgumentSite,
+  type ReceiverArgument,
+} from './receiver-arguments.js';
+import { rustCharValue } from './string-literal.js';
+import { canonicalRustIdent, unbraceArgument } from './visibility.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { perFileSet } from '../../utils/per-file-set.js';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
 import {
+  bindsTypeParameter,
   findClassBindingInScope,
   isClassLike,
+  isShapeLike,
   lookupBindingsAt,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
@@ -67,15 +98,26 @@ const moduleIndexFor = perFileSet(
 
 type QualifiedSite = {
   readonly name: string;
+  readonly atRange?: Range;
   readonly rawQualifiedName?: string;
   readonly inScope: ScopeId;
   readonly arity?: number;
   readonly argumentTypes?: readonly string[];
 };
 
+interface AliasResolution {
+  readonly owner: SymbolDefinition;
+  readonly alias?: SymbolDefinition;
+  readonly args?: readonly ReceiverArgument[];
+}
+
 interface QualifiedFacts {
   readonly workspace: ImportResolutionWorkspace;
-  readonly declaredModules: Map<string, RustModule | null | undefined>;
+  readonly overflowRules: Map<string, readonly OverflowRule[]>;
+  readonly declaredModules: Map<string, DeclaredTarget>;
+  readonly aliasOwners: Map<string, AliasResolution | undefined>;
+  readonly inherentVisibility: Map<string, Readonly<Record<string, string>>>;
+  readonly specializations: Map<string, Readonly<Record<string, readonly RustInherentArgument[]>>>;
   readonly typeClaims: Set<string>;
   readonly unresolvedTraitCalls: WeakSet<QualifiedSite>;
   implementations?: TraitImplMaps;
@@ -161,21 +203,12 @@ function traitArgumentKey(
   lookup: QualifiedLookup,
 ): string | undefined {
   if (!args?.length) return;
-  const identities: string[] = [];
-  for (const arg of args) {
-    if (arg.includes('<') || arg === '_') return;
-    const owner = resolveUfcsTypeOwner(arg, lookup);
-    if (owner) identities.push(owner.nodeId);
-    else {
-      if (!/^(?:[iu](?:8|16|32|64|128|size)|f32|f64|bool|char|str)$/u.test(arg)) return;
-      const claim = lookupRustNameClaim(lookup.site.inScope, arg, lookup.scopes, {
-        purpose: 'type',
-      });
-      if (claim.status !== 'absent') return;
-      identities.push(arg);
-    }
-  }
-  return identities.join('\0');
+  // An alias used as a trait argument carries its full application, just
+  // as it does in Self. Distinct specializations can share an owner.
+  const resolve = argumentResolver(lookup, false);
+  const parameters = new Map<string, ReceiverArgument>();
+  const keys = args.map((arg) => resolve(argumentPattern(arg, parameters)));
+  if (!keys.includes(undefined)) return JSON.stringify(keys);
 }
 
 /** Resolve the nominal path in its own module, retaining all borrows.
@@ -190,18 +223,24 @@ function qualifiedReceiver(type: string, lookup: QualifiedLookup): string | unde
       .trimStart()
       .replace(/^'[_\p{XID_Start}][_\p{XID_Continue}]*/u, '')
       .trimStart();
-    const mutable = /^mut[\s&]/u.test(path);
+    const mutable = isMutableBorrow(path);
     if (mutable) path = path.slice(3).trimStart();
     prefix += mutable ? '&mut ' : '&';
   }
-  const owner = resolveUfcsTypeOwner(path, lookup);
-  if (!owner) return;
+  const selected = lookupTypePath(path, lookup);
+  const owner = concreteOwner(selected, lookup);
+  if (!owner || !selected) return;
   const key = prefix + owner.nodeId;
-  if (!path.includes('<')) return key;
-  // A nominal lookup intentionally erases type arguments. Dispatch must
-  // distinguish impls for Slot<u8> and Slot<u16> in their own scopes.
-  const argumentsKey = traitArgumentKey(typeApplicationArguments(path), lookup);
-  return argumentsKey && key + '<' + argumentsKey + '>';
+  const alias = qualifiedFacts.get(lookup.scopes.defs)?.aliasOwners.get(selected.nodeId);
+  if (!path.includes('<') && !alias?.args?.length && !owner.typeParameters?.length) return key;
+  // Use the same substitutions on both sides of trait dispatch, including
+  // a fixed application hidden behind a bare alias such as ByteSlot.
+  const args = receiverArguments(path, owner, alias, false);
+  if (!args.length) return;
+  const resolve = argumentResolver(lookup, false);
+  const keys = args.map((arg, i) => resolve(arg, owner.typeParameters?.[i]?.bound));
+  if (keys.includes(undefined)) return;
+  return key + '<' + JSON.stringify(keys) + '>';
 }
 
 function traitImplementations(
@@ -319,14 +358,29 @@ export function prepareRustQualifiedCalls(
   scopes: ScopeResolutionIndexes,
   resolutionConfig: unknown,
 ): ImportResolutionWorkspace {
-  const workspace = {
-    parsedFiles,
-    allFilePaths: new Set(parsedFiles.map((file) => file.filePath)),
-    resolutionConfig,
-  };
+  const allFilePaths = new Set<string>();
+  const overflowRules = new Map<string, readonly OverflowRule[]>();
+  const inherentVisibility = new Map<string, Readonly<Record<string, string>>>();
+  const specializations = new Map<
+    string,
+    Readonly<Record<string, readonly RustInherentArgument[]>>
+  >();
+  for (const file of parsedFiles) {
+    allFilePaths.add(file.filePath);
+    const facts = rustMacroFactsOf(file);
+    if (facts.overflowRules) overflowRules.set(file.filePath, facts.overflowRules);
+    if (facts.inherentVisibility) inherentVisibility.set(file.filePath, facts.inherentVisibility);
+    if (facts.inherentSpecializations)
+      specializations.set(file.filePath, facts.inherentSpecializations);
+  }
+  const workspace = { parsedFiles, allFilePaths, resolutionConfig };
   qualifiedFacts.set(scopes.defs, {
     workspace,
+    overflowRules,
+    inherentVisibility,
+    specializations,
     declaredModules: new Map(),
+    aliasOwners: new Map(),
     typeClaims: new Set(),
     unresolvedTraitCalls: new WeakSet(),
   });
@@ -358,6 +412,13 @@ function claimType(scopes: ScopeResolutionIndexes, site: QualifiedSite): void {
   qualifiedFacts.get(scopes.defs)?.typeClaims.add(site.inScope + '\0' + site.rawQualifiedName);
 }
 
+/** Neither a local impl nor a global name guess can repair a rejected path. */
+function rejectQualifiedCall({ site, scopes }: Pick<QualifiedLookup, 'site' | 'scopes'>): null {
+  claimType(scopes, site);
+  qualifiedFacts.get(scopes.defs)?.unresolvedTraitCalls.add(site);
+  return null;
+}
+
 /** The local fallback can also see impl items by their bare name. Only
  * reject the individual call that lacked evidence for a concrete impl. */
 export function rustTraitCallRejection(
@@ -378,7 +439,7 @@ function lookupRustNameClaim(
   inScope: ScopeId,
   name: string,
   scopes: ScopeResolutionIndexes,
-  options: { readonly purpose: 'type' },
+  options: { readonly purpose: 'type' | 'value' },
 ) {
   const canonical = canonicalRustIdent(name);
   const primary = lookupNameClaim(inScope, canonical, scopes, options);
@@ -476,10 +537,149 @@ function parseRustTypePath(expr: string): { modules: string[]; tail: string } {
 
 /** Resolve a path in the type namespace. A written module path rules out
  * both a same-tailed lexical binding and a workspace-wide bare name guess. */
-function resolveUfcsTypeOwner(
-  expr: string,
-  { site, scopes, callerParsed, workspaceIndex, index }: QualifiedLookup,
+function resolveUfcsTypeOwner(expr: string, lookup: QualifiedLookup): SymbolDefinition | undefined {
+  return concreteOwner(lookupTypePath(expr, lookup), lookup);
+}
+
+/** Import edges can select one of several declarations. Require a unique
+ * type on the module's visible surface, even if a value has the same name. */
+function visibleAliasBinding(
+  at: RustImportModule,
+  name: string,
+  { scopes, callerParsed, site }: QualifiedLookup,
 ): SymbolDefinition | undefined {
+  const workspace = rustImportWorkspaceOf(scopes);
+  if (!workspace) return undefined;
+  const items = rustVisibleAliasItems(at, name, callerParsed.filePath, site.inScope, workspace);
+  let unique: SymbolDefinition | undefined;
+  for (const def of items) {
+    if (!isShapeLike(def.type)) continue;
+    if (unique && unique.nodeId !== def.nodeId) return undefined;
+    unique = def;
+  }
+  return unique;
+}
+
+/** A named import can carry just one target even when its defining
+ * scope contains duplicate declarations (E0428). */
+function isUniqueAlias(
+  alias: SymbolDefinition,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  const parent = scopes.scopeTree.getScope(inScope)?.parent;
+  const outer = parent && scopes.scopeTree.getScope(parent);
+  if (!outer || !alias.qualifiedName) return false;
+  for (const key of rustIdentVariants(tailSegment(alias.qualifiedName))) {
+    if (
+      outer.bindings
+        .get(key)
+        ?.some(({ def }) => def.type === 'TypeAlias' && def.nodeId !== alias.nodeId)
+    )
+      return false;
+  }
+  return true;
+}
+
+/** A type alias is transparent. Follow only nominal paths, in the scope
+ * of the alias rather than that of the use. Never guess a type argument. */
+function aliasTarget(
+  alias: SymbolDefinition,
+  lookup: QualifiedLookup,
+): SymbolDefinition | undefined {
+  const { declaredType, declarationRange: range, filePath } = alias;
+  if (!declaredType || !range) return undefined;
+  // Only a balanced application at the end can be removed. In particular
+  // the separators inside Item<other::Type> are not part of the owner path.
+  const open = declaredType.indexOf('<');
+  if (open >= 0 && !typeApplicationArguments(declaredType)) return;
+  const nominal = open < 0 ? declaredType : declaredType.slice(0, open).trimEnd();
+  const parts = nominal.split('::').map((s) => s.trim());
+  if (!parts.every((part) => /^(?:r#)?[_\p{XID_Start}]\p{XID_Continue}*$/u.test(part)))
+    return undefined;
+  const moduleScope = lookup.workspaceIndex.moduleScopeByFile.get(filePath);
+  const inScope = makeScopeId({ filePath, range, kind: 'Block' });
+  if (!moduleScope || !isUniqueAlias(alias, inScope, lookup.scopes)) return undefined;
+  if (bindsTypeParameter(inScope, parts[0], lookup.scopes)) return undefined;
+  const declaration = {
+    ...lookup,
+    callerParsed: { filePath, moduleScope: moduleScope.id },
+    site: { inScope, name: declaredType },
+  };
+  return aliasPath(nominal, declaration, parts);
+}
+
+/** A qualified argument can name a re-export on the visible module
+ * surface, even when that module declares no type with this name. */
+function aliasPath(
+  nominal: string,
+  lookup: QualifiedLookup,
+  parts = nominal.split('::').map((part) => part.trim()),
+): SymbolDefinition | undefined {
+  const workspace = rustImportWorkspaceOf(lookup.scopes);
+  if (workspace && parts.length > 1) {
+    const inline = rustInlineScopePath(lookup.site.inScope, workspace.parsedFiles);
+    const path = parts.slice(0, -1).map(canonicalRustIdent);
+    const parents = rustModuleLocations(
+      lookup.callerParsed.filePath,
+      inline,
+      path,
+      false,
+      workspace,
+    );
+    if (parents?.length) {
+      const first = parents[0];
+      if (!parents.every((at) => at.file === first.file && at.module === first.module)) return;
+      const name = parts.at(-1);
+      if (!name) return;
+      return visibleAliasBinding(first, name, lookup);
+    }
+  }
+  return lookupTypePath(nominal, lookup);
+}
+
+/** Compose substitutions at the declaration, including defaults on an
+ * intermediate alias. The call supplies only the outer alias's arguments. */
+function applyAlias(alias: SymbolDefinition, target: AliasResolution): AliasResolution {
+  const written = receiverTypeArguments(alias.declaredType ?? '') ?? [];
+  const parameters = new Map(alias.typeParameters?.map((param, i) => [param.name, { head: i }]));
+  const supplied = applyDefaults(
+    target.alias ?? target.owner,
+    written.map((text) => argumentPattern(text, parameters, alias)),
+  );
+  return {
+    owner: target.owner,
+    alias,
+    args: target.args ? substitute(target.args, supplied) : supplied,
+  };
+}
+
+/** Memoize each chain once per resolution pass. A provisional miss
+ * terminates cycles without recursion, including across files. */
+function concreteOwner(
+  owner: SymbolDefinition | undefined,
+  lookup: QualifiedLookup,
+): SymbolDefinition | undefined {
+  if (owner?.type !== 'TypeAlias') return owner;
+  const facts = qualifiedFacts.get(lookup.scopes.defs);
+  if (!facts) return undefined;
+  const cache = facts.aliasOwners;
+  const chain: SymbolDefinition[] = [];
+  while (owner?.type === 'TypeAlias' && !cache.has(owner.nodeId)) {
+    cache.set(owner.nodeId, undefined);
+    chain.push(owner);
+    owner = aliasTarget(owner, lookup);
+  }
+  let resolution = owner?.type === 'TypeAlias' ? cache.get(owner.nodeId) : owner && { owner };
+  for (const alias of chain.reverse()) {
+    if (resolution) resolution = applyAlias(alias, resolution);
+    cache.set(alias.nodeId, resolution);
+  }
+  return resolution?.owner;
+}
+
+function lookupTypePath(expr: string, lookup: QualifiedLookup): SymbolDefinition | undefined {
+  const { site, scopes, callerParsed, workspaceIndex, index } = lookup;
   const { modules, tail } = parseRustTypePath(expr);
   if (!tail || modules.includes('')) return undefined;
   if (modules.length === 0) return lexicalTypeOwner(tail, site.inScope, scopes);
@@ -489,26 +689,12 @@ function resolveUfcsTypeOwner(
   const anchored = resolveAnchoredModulePath(modules, caller);
   if (!anchored) return undefined;
 
-  for (const target of candidateModules(
-    anchored,
-    modules,
-    caller,
-    callerParsed,
-    scopes,
-    workspaceIndex,
-    index,
-    site.inScope,
-  )) {
-    const location = declaredModule(target, callerParsed.filePath, site.inScope, index, scopes);
+  for (const target of candidateModules(anchored, modules, caller, lookup)) {
+    const location = declaredModule(target, lookup);
     if (location === null) return undefined;
-    const owner = findMemberInModule(
-      location ?? target,
-      tail,
-      scopes,
-      workspaceIndex,
-      index,
-      isClassLike,
-    );
+    const selected = location ?? target;
+    if ('importedType' in selected) return undefined;
+    const owner = findMemberInModule(selected, tail, scopes, workspaceIndex, index, isShapeLike);
     if (owner) return owner;
   }
   return undefined;
@@ -558,23 +744,21 @@ function resolveUfcsOrTraitImpl(
       lookup,
       ufcs.trait,
     );
-    if (!target) {
-      claimType(scopes, site);
-      prepared.unresolvedTraitCalls.add(site);
-    }
-    return target ?? null;
+    return target ?? rejectQualifiedCall(lookup);
   }
 
   // A module path already selected its owner. Repeating a lexical lookup
   // for the tail could substitute a different trait with the same name.
-  const owner =
+  const selected =
     typeof qualifier === 'string' ? lexicalTypeOwner(qualifier, site.inScope, scopes) : qualifier;
-  if (!owner) return undefined;
+  if (!selected) return undefined;
+  const owner = concreteOwner(selected, lookup);
+  if (!owner) return rejectQualifiedCall(lookup);
   if (owner.type !== 'Trait' && owner.type !== 'Interface')
-    return associatedMember(owner, site, scopes) ?? null;
+    return associatedMember(owner, lookup, prepared.aliasOwners.get(selected.nodeId)) ?? null;
   indexInheritedMethods(facts, owner, name);
   if (!facts.traitImpls.has(owner.nodeId + '\0' + name))
-    return associatedMember(owner, site, scopes) ?? null;
+    return associatedMember(owner, lookup) ?? null;
 
   // Method arity omits self. An associated function's first ordinary
   // parameter cannot disambiguate two implementations of the trait.
@@ -590,9 +774,7 @@ function resolveUfcsOrTraitImpl(
     if (target?.parameterCount === site.arity - 1) return target;
   }
   // An impl count alone cannot determine Self for Trait::make() (E0790).
-  claimType(scopes, site);
-  prepared.unresolvedTraitCalls.add(site);
-  return null;
+  return rejectQualifiedCall(lookup);
 }
 
 export function resolveRustQualifiedFreeCall(
@@ -655,34 +837,31 @@ function resolveQualifiedModuleCall(
   // lookup. What the filter still buys is skipping the per-site candidate search,
   // which is the part that scales with the workspace.
   const pass = passIndexFor(workspaceIndex, index, scopes);
-  // A `use crate::modx as rp;` alias is a module name only in this file, so the
-  // workspace-wide filter cannot know it; candidate 2 resolves it.
-  // In `crate::Trait::method` the trait itself need not be a module.
-  const modulePath = qualifier.length > 1 ? qualifier.slice(0, -1) : qualifier;
+  // Only the head is searchable here. After a crate/self/super anchor,
+  // the next segment may be an alias bound in the named module.
+  const modulePath = qualifier.length > 1 ? qualifier.slice(0, 1) : qualifier;
   if (
     !couldNameAModule(modulePath, pass.knownModuleNames) &&
-    importedModulesNamed(qualifier[0], scopes, workspaceIndex, index, site.inScope).next().done ===
-      true
+    importedModulesNamed(qualifier[0], scopes, workspaceIndex, index, site).next().done === true
   ) {
     return undefined;
   }
 
   const callerModule = callerModuleOf(callerParsed, site.inScope, scopes, index);
-  if (callerModule === undefined) return undefined;
+  if (callerModule === undefined) {
+    // A custom entry point (e.g. examples/demo.rs) has no conventional
+    // crate directory. Its declared modules can still rule out a global
+    // name guess when the compiler rejects the path.
+    const anchored = ['self', 'super', 'crate', '$crate'].includes(qualifier[0]);
+    const declaredPath = anchored ? qualifier : ['self', ...qualifier];
+    if (declaredModule({ declaredPath }, lookup) === null) rejectQualifiedCall(lookup);
+    return undefined;
+  }
 
   const anchored = resolveAnchoredModulePath(qualifier, callerModule);
   if (anchored === undefined) return undefined;
 
-  for (const targetModule of candidateModules(
-    anchored,
-    qualifier,
-    callerModule,
-    callerParsed,
-    scopes,
-    workspaceIndex,
-    index,
-    site.inScope,
-  )) {
+  for (const targetModule of candidateModules(anchored, qualifier, callerModule, lookup)) {
     const member = qualifiedModuleMember(targetModule, qualifier.length > 1, lookup);
     if (member !== undefined) return member ?? undefined;
   }
@@ -703,52 +882,224 @@ interface QualifiedLookup {
  * targets still owns its name (including the E0761 case). */
 interface DeclaredCandidate extends RustModule {
   readonly declaredPath?: readonly string[];
+  /** A unique declaration distinguishes x.rs from x/mod.rs even though
+   * both have the same module segments in the layout index. */
+  readonly declaredFile?: string;
 }
 
-function declaredModuleTarget(
-  segments: readonly string[],
-  callerFile: string,
-  inline: string,
-  index: RustModuleIndex,
+interface ImportedType {
+  readonly importedType: SymbolDefinition;
+  readonly parent: RustImportModule;
+  readonly name: string;
+}
+
+type DeclaredTarget = DeclaredCandidate | ImportedType | null | undefined;
+
+type ModuleLocations = NonNullable<ReturnType<typeof rustModuleLocations>>;
+
+/** Without Cargo, opposite cfg branches can select the same file through
+ * different paths. Retain both bases for any subsequent child lookup. */
+function matchingChildren(entries: ModuleLocations, first: ModuleLocations[number]): boolean {
+  if (entries.length === 2) {
+    const [a, b] = entries;
+    if (!a.cfg || !b.cfg || (a.cfg !== '(not' + b.cfg + ')' && b.cfg !== '(not' + a.cfg + ')'))
+      return false;
+  } else if (entries.length !== 1) return false;
+  return entries.every(
+    (at) => !at.conflicting && at.file === first.file && at.module === first.module,
+  );
+}
+
+/** A file can belong to several crate roots. Keep every occurrence until
+ * the path is complete, refusing a disagreement at any step. */
+function declaredChildren(
+  parents: ModuleLocations,
+  name: string,
+  files: ReadonlySet<string>,
+): ModuleLocations | null | undefined {
+  const children = parents[0].children.get(name);
+  if (!children) return parents.some((at) => at.children.has(name)) ? null : undefined;
+  const first = children[0];
+  if (!first || first.conflicting || !files.has(first.file)) return null;
+  if (parents.length === 1 && children.length === 1) return children;
+  const next = [];
+  for (const at of parents) {
+    const entries = at.children.get(name);
+    if (!entries || !matchingChildren(entries, first)) return null;
+    next.push(...entries);
+  }
+  return next;
+}
+
+/** Follow a module use from the scope that wrote it, with visibility
+ * checked from the caller. Keep the inline path as well as the file. */
+function importedLocations(
+  parent: RustImportModule,
+  scope: Scope,
+  name: string,
+  { callerParsed, site }: QualifiedLookup,
   workspace: ImportResolutionWorkspace,
-): RustModule | null | undefined {
-  const leaf = segments.at(-1)!;
-  const parents = rustModuleLocations(callerFile, inline, segments.slice(0, -1), false, workspace);
-  const children = parents?.map((parent) => parent.children.get(leaf));
-  if (!children?.length || children.includes(undefined)) return undefined;
-  const first = children[0]?.[0];
-  if (!first || !workspace.allFilePaths.has(first.file)) return null;
+): ModuleLocations | null | undefined {
+  const sources = rustNamedImports(scope.id, name, workspace);
+  if (!sources) return;
+  if (sources.length !== 1) return null;
+  const source = sources[0];
   if (
-    children.some(
-      (entries) =>
-        entries?.length !== 1 ||
-        entries[0].file !== first.file ||
-        entries[0].module !== first.module,
+    !rustRestrictionAdmits(
+      source.restrictedVisibility,
+      parent.file,
+      callerParsed.filePath,
+      workspace,
+      site.inScope,
     )
   )
     return null;
-  return moduleOfDef(first.file, first.module.replaceAll('::', '.'), index);
+  const path = source.targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
+  const locations = rustModuleLocations(
+    parent.file,
+    parent.module,
+    path,
+    source.targetRaw.startsWith('::'),
+    workspace,
+  );
+  if (!locations?.length) return;
+  const first = locations[0];
+  return locations.every(
+    (at) => !at.conflicting && at.file === first.file && at.module === first.module,
+  )
+    ? locations
+    : null;
+}
+
+/** Through a chain of re-exports the written path can end in another
+ * alias. The linked namespace names the declaration in its own file. */
+function moduleAliasLocations(
+  def: SymbolDefinition,
+  target: DeclaredCandidate | undefined,
+  workspace: ImportResolutionWorkspace,
+): { readonly locations: ModuleLocations } | DeclaredCandidate | null {
+  if (!target) return null;
+  const name = target.segments.at(-1);
+  if (!name) return target;
+  const inline = def.namespacePrefix?.replaceAll('.', '::') ?? '';
+  const parents = rustModuleLocations(def.filePath, inline, ['self'], false, workspace);
+  if (!parents?.length) return target;
+  const locations = declaredChildren(parents, name, workspace.allFilePaths);
+  if (locations === null) return null;
+  return locations ? { locations } : target;
+}
+
+/** An anchored alias belongs to the named parent. A local use in the
+ * calling function must not shadow that parent's declaration. */
+function declaredImport(
+  parents: readonly RustImportModule[],
+  name: string,
+  lookup: QualifiedLookup,
+  workspace: ImportResolutionWorkspace,
+): DeclaredTarget | { readonly locations: ModuleLocations } {
+  const parent = parents[0];
+  if (!parents.every((at) => at.file === parent.file && at.module === parent.module))
+    return undefined;
+  const scope = rustModuleScope(parent, workspace.parsedFiles);
+  if (!scope) return undefined;
+  const { scopes, workspaceIndex, index } = lookup;
+  const claim = lookupRustNameClaim(scope.id, name, scopes, { purpose: 'type' });
+  if (claim.scope?.id === scope.id) {
+    if (claim.status === 'blocked' && claim.imports.length === 0) return null;
+    const alias = claim.bindings.find(({ def }) => def.type === 'TypeAlias');
+    if (alias) return { importedType: alias.def, parent, name };
+  }
+  const locations = importedLocations(parent, scope, name, lookup, workspace);
+  if (locations === null) return null;
+  if (locations) return { locations };
+  const { imports } = claim;
+  if (imports.length !== 1 || !scopes.imports.edgesAt(scope.id)?.includes(imports[0]))
+    return undefined;
+  const edge = imports[0];
+  const def = edge.targetDefId === undefined ? undefined : scopes.defs.get(edge.targetDefId);
+  if (def && isShapeLike(def.type)) return { importedType: def, parent, name };
+  const target = moduleOfImport(edge, scopes, workspaceIndex, index);
+  if (def?.type === 'Namespace') return moduleAliasLocations(def, target, workspace);
+  return target ?? null;
+}
+
+function declaredStep(
+  parents: ModuleLocations,
+  name: string,
+  lookup: QualifiedLookup,
+  workspace: ImportResolutionWorkspace,
+): ReturnType<typeof declaredImport> {
+  const children = declaredChildren(parents, name, workspace.allFilePaths);
+  if (children === undefined) return declaredImport(parents, name, lookup, workspace);
+  return children && { locations: children };
+}
+
+function declaredModuleTarget(
+  file: string,
+  segments: readonly string[],
+  inline: string,
+  lookup: QualifiedLookup,
+  workspace: ImportResolutionWorkspace,
+): DeclaredTarget {
+  let start = 1;
+  while (segments[start] === 'super') start++;
+  if (start === segments.length) return undefined;
+  let parents = rustModuleLocations(file, inline, segments.slice(0, start), false, workspace);
+  for (let i = start; i < segments.length && parents?.length; i++) {
+    const via = declaredStep(parents, segments[i], lookup, workspace);
+    if (via === null) return null;
+    if (via === undefined) return;
+    if ('locations' in via) {
+      parents = via.locations;
+      continue;
+    }
+    if (i === segments.length - 1) return via;
+    if ('importedType' in via || !via.declaredFile) return undefined;
+    parents = rustModuleLocations(via.declaredFile, '', ['self'], false, workspace);
+  }
+  return asDeclaredModule(parents?.[0], lookup.index);
+}
+
+function asDeclaredModule(
+  first: RustImportModule | undefined,
+  index: RustModuleIndex,
+): DeclaredCandidate | undefined {
+  if (!first) return undefined;
+  const target = moduleOfDef(first.file, first.module.replaceAll('::', '.'), index);
+  return target && { ...target, declaredFile: first.file };
 }
 
 function declaredModule(
-  target: DeclaredCandidate,
-  callerFile: string,
-  inScope: ScopeId,
-  index: RustModuleIndex,
-  scopes: ScopeResolutionIndexes,
-): RustModule | null | undefined {
-  const facts = qualifiedFacts.get(scopes.defs);
+  target: Pick<DeclaredCandidate, 'declaredPath' | 'declaredFile'>,
+  lookup: QualifiedLookup,
+): DeclaredTarget {
+  const facts = qualifiedFacts.get(lookup.scopes.defs);
   const segments = target.declaredPath;
   if (!facts || !segments || segments.length < 2) return undefined;
-  const inline = rustInlineScopePath(inScope, facts.workspace.parsedFiles);
-  const key = [callerFile, inline, ...segments].join('\0');
+  // A file import starts lookup in the selected file. Following the file
+  // stem would lose both the alias and subsequent #[path] overrides.
+  const caller = lookup.callerParsed.filePath;
+  const viewer = rustInlineScopePath(lookup.site.inScope, facts.workspace.parsedFiles);
+  const file = target.declaredFile ?? caller;
+  const inline = target.declaredFile ? '' : viewer;
+  const key = [caller, viewer, target.declaredFile ?? '', ...segments].join('\0');
   if (!facts.declaredModules.has(key)) {
     facts.declaredModules.set(
       key,
-      declaredModuleTarget(segments, callerFile, inline, index, facts.workspace),
+      declaredModuleTarget(file, segments, inline, lookup, facts.workspace),
     );
   }
   return facts.declaredModules.get(key);
+}
+
+/** The same cached import may be visible to only some of its callers. */
+function importedTypeMember(
+  { importedType, parent, name }: ImportedType,
+  lookup: QualifiedLookup,
+): SymbolDefinition | null {
+  const visible = visibleAliasBinding(parent, name, lookup);
+  if (visible?.nodeId !== importedType.nodeId) return rejectQualifiedCall(lookup);
+  return resolveUfcsOrTraitImpl(importedType, lookup) ?? null;
 }
 
 /** Null means the written path selected a module or type without a callable target. */
@@ -757,36 +1108,36 @@ function qualifiedModuleMember(
   hasTypeQualifier: boolean,
   lookup: QualifiedLookup,
 ): SymbolDefinition | null | undefined {
-  const { site, callerParsed, scopes, workspaceIndex, index } = lookup;
-  const location = declaredModule(targetModule, callerParsed.filePath, site.inScope, index, scopes);
-  if (location === null) {
-    claimType(scopes, site);
-    return null;
-  }
-  targetModule = location ?? targetModule;
+  const { scopes, workspaceIndex, index } = lookup;
+  const location = declaredModule(targetModule, lookup);
+  if (location === null) return rejectQualifiedCall(lookup);
+  const selected = location ?? targetModule;
+  if ('importedType' in selected) return importedTypeMember(selected, lookup);
+  targetModule = selected;
   const typeName = targetModule.segments.at(-1);
   if (location === undefined && hasTypeQualifier && typeName !== undefined) {
     const parentPath = targetModule.declaredPath?.slice(0, -1);
     const declaredParent =
       parentPath !== undefined && parentPath.length >= 2
-        ? declaredModule(
-            { ...targetModule, declaredPath: parentPath },
-            callerParsed.filePath,
-            site.inScope,
-            index,
-            scopes,
-          )
+        ? declaredModule({ ...targetModule, declaredPath: parentPath }, lookup)
         : undefined;
-    if (declaredParent === null) {
-      claimType(scopes, site);
-      return null;
-    }
-    const fallbackParent = { ...targetModule, segments: targetModule.segments.slice(0, -1) };
-    const parent = declaredParent ?? fallbackParent;
-    const owner = findMemberInModule(parent, typeName, scopes, workspaceIndex, index, isClassLike);
+    const parent = declaredParent ?? {
+      ...targetModule,
+      segments: targetModule.segments.slice(0, -1),
+    };
+    if (declaredParent === null || 'importedType' in parent) return rejectQualifiedCall(lookup);
+    const owner = findMemberInModule(parent, typeName, scopes, workspaceIndex, index, isShapeLike);
     if (owner !== undefined) return resolveUfcsOrTraitImpl(owner, lookup) ?? null;
   }
 
+  return moduleValueMember(targetModule, lookup);
+}
+
+/** Functions and tuple struct constructors occupy the value namespace. */
+function moduleValueMember(
+  targetModule: DeclaredCandidate,
+  { site, callerParsed, scopes, workspaceIndex, index }: QualifiedLookup,
+): SymbolDefinition | null | undefined {
   const memberName = canonicalRustIdent(site.name);
   const fn =
     findMemberInModule(targetModule, memberName, scopes, workspaceIndex, index) ??
@@ -826,11 +1177,34 @@ function qualifiedModuleMember(
  */
 function associatedMember(
   owner: SymbolDefinition,
-  site: QualifiedSite,
-  scopes: ScopeResolutionIndexes,
-): SymbolDefinition | undefined {
-  const method = findAssociatedFn(owner, canonicalRustIdent(site.name), scopes);
-  if (!method) claimType(scopes, site);
+  lookup: QualifiedLookup,
+  alias?: AliasResolution,
+): SymbolDefinition | null | undefined {
+  const { site, scopes, callerParsed } = lookup;
+  const method = findAssociatedFn(owner, canonicalRustIdent(site.name), lookup, alias);
+  // A same-name local method may belong to a different instantiation.
+  if (method === null) return rejectQualifiedCall(lookup);
+  if (!method) {
+    claimType(scopes, site);
+    return undefined;
+  }
+  const facts = qualifiedFacts.get(scopes.defs);
+  const range = method.declarationRange;
+  if (!facts || !range) return method;
+  const restriction = facts.inherentVisibility.get(method.filePath)?.[
+    range.startLine + ':' + range.startCol
+  ];
+  if (
+    restriction &&
+    !rustRestrictionAdmits(
+      restriction,
+      method.filePath,
+      callerParsed.filePath,
+      facts.workspace,
+      site.inScope,
+    )
+  )
+    return rejectQualifiedCall(lookup);
   return method;
 }
 
@@ -849,15 +1223,287 @@ function* rustDefinitionsNamed(
   }
 }
 
+/** A closure inherits its enclosing generics, a nested function item does
+ * not (E0401). Only function items carry declaration arity. */
+function parameterVisibleFrom(owner: ScopeId, lookup: QualifiedLookup): boolean {
+  let id = lookup.site.inScope;
+  while (id !== owner) {
+    const scope = lookup.scopes.scopeTree.getScope(id);
+    if (!scope?.parent || scope.kind === 'Class' || scope.kind === 'Namespace') return false;
+    if (
+      scope.kind === 'Function' &&
+      scope.ownedDefs.some((def) => def.type === 'Function' && def.parameterCount !== undefined)
+    )
+      return false;
+    id = scope.parent;
+  }
+  return true;
+}
+
+/** A type or const parameter owns its name even when it has no concrete
+ * definition. Compare such names by their declaration, never by spelling. */
+function parameterKey(
+  claim: ReturnType<typeof lookupRustNameClaim>,
+  lookup: QualifiedLookup,
+  atCall: boolean,
+): string | undefined {
+  if (claim.status === 'resolved') {
+    const constant = claim.bindings[0]?.def;
+    if (
+      constant?.type === 'Const' &&
+      claim.bindings.every(({ def }) => def.nodeId === constant.nodeId)
+    )
+      return constant.nodeId;
+    return;
+  }
+  // An alias or impl cannot capture its enclosing function's generics.
+  if (!atCall) return;
+  const scope = claim.scope;
+  if (scope?.kind !== 'Function' && scope?.kind !== 'Class') return;
+  if (claim.status !== 'blocked' || claim.claims.length !== 1) return;
+  const parameter = claim.claims[0];
+  if (parameter.kind !== 'binding' || !parameter.hoisted || !parameterVisibleFrom(scope.id, lookup))
+    return;
+  return 'parameter:' + scope.id + ':' + parameter.name;
+}
+
+const PRIMITIVE_TYPE = /^(?:[iu](?:8|16|32|64|128|size)|f32|f64|bool|char|str)$/;
+
+function inherentArgumentKey(
+  text: string,
+  bound: string | undefined,
+  lookup: QualifiedLookup,
+  atCall = false,
+): string | undefined {
+  const arg = unbraceArgument(text);
+  if (/^[-\d]/.test(arg))
+    return rustConstInteger(arg, bound, () => {
+      const facts = qualifiedFacts.get(lookup.scopes.defs);
+      if (!facts) return false;
+      const at =
+        lookup.site.atRange ?? lookup.scopes.scopeTree.getScope(lookup.site.inScope)?.range;
+      return permitsOverflow(
+        facts.overflowRules,
+        lookup.callerParsed.filePath,
+        at,
+        facts.workspace,
+      );
+    });
+  if (arg === 'true' || arg === 'false') return bound === 'bool' ? arg : undefined;
+  if (arg.startsWith("'")) return bound === 'char' ? rustCharValue(arg) : undefined;
+  const isConst = bound && CONST_BOUND.test(bound);
+  if (!/^(?:r#)?[_\p{XID_Start}]\p{XID_Continue}*$/u.test(arg)) return;
+  const claim = lookupRustNameClaim(lookup.site.inScope, arg, lookup.scopes, {
+    purpose: isConst ? 'value' : 'type',
+  });
+  if (!isConst && claim.status === 'absent' && PRIMITIVE_TYPE.test(arg)) return arg;
+  return parameterKey(claim, lookup, atCall);
+}
+
+/** Bind each fixed argument in the scope that wrote it, including
+ * defaults on a nominal declaration and the receiver of an impl. */
+function argumentKeyAt(def: ArgumentSite, lookup: QualifiedLookup): QualifiedLookup | undefined {
+  const { filePath, declarationRange: range } = def;
+  const moduleScope = lookup.workspaceIndex.moduleScopeByFile.get(filePath);
+  if (!range || !moduleScope) return;
+  const item = def.type === 'Method' ? 'Function' : 'Class';
+  const kind = def.type === 'TypeAlias' ? 'Block' : item;
+  const inScope = makeScopeId({ filePath, range, kind });
+  const atRange = kind === 'Function' ? lookup.scopes.scopeTree.getParent(inScope)?.range : range;
+  return {
+    ...lookup,
+    callerParsed: { filePath, moduleScope: moduleScope.id },
+    site: { inScope, atRange, name: lookup.site.name },
+  };
+}
+
+function receiverArguments(
+  path: string,
+  owner: SymbolDefinition,
+  alias: AliasResolution | undefined,
+  infer: boolean,
+): readonly ReceiverArgument[] {
+  const written = receiverTypeArguments(path);
+  const declaration = alias?.alias ?? owner;
+  const parameters = new Map<string, ReceiverArgument>();
+  let nextHole = 0;
+  const hole = infer ? () => --nextHole : undefined;
+  const args =
+    !written && infer
+      ? (declaration.typeParameters?.map((_, i) => ({ head: -1 - i })) ?? [])
+      : applyDefaults(
+          declaration,
+          (written ?? []).map((text) => argumentPattern(text, parameters, undefined, hole)),
+        );
+  return alias?.args ? substitute(alias.args, args) : args;
+}
+
+const CONST_BOUND = /^(?:bool|char|[iu](?:8|16|32|64|128|size))$/;
+
+function literalOrParameter(name: string, bound?: string): boolean {
+  return /^[-'{\d]/.test(name) || (bound !== undefined && CONST_BOUND.test(bound));
+}
+
+const STANDARD_TYPE =
+  /^(?:(?:(?:std|alloc)::(?:vec::Vec|boxed::Box|string::String)|(?:std|core)::(?:option::Option|result::Result))|Vec|Box|String|Option|Result)$/;
+
+/** The file-wide binding table can include a sibling inline module's
+ * declaration. A bare path reaches it only through an import. */
+function visibleConstructor(
+  selected: SymbolDefinition,
+  site: QualifiedLookup,
+  name: string,
+): boolean {
+  const { scopes, callerParsed } = site;
+  if (name.includes('::') || selected.filePath !== callerParsed.filePath) return true;
+  const declaration = argumentKeyAt(selected, site);
+  const workspace = rustImportWorkspaceOf(scopes);
+  if (!declaration || !workspace) return true;
+  const module = (scope: ScopeId) => rustInlineScopePath(scope, workspace.parsedFiles);
+  if (module(declaration.site.inScope) === module(site.site.inScope)) return true;
+  return (
+    lookupRustNameClaim(site.site.inScope, name, scopes, { purpose: 'type' }).imports.length > 0
+  );
+}
+
+const BUILTIN_ARGUMENTS = new Set(['&', '&mut', '*const', '*mut', '()', '[]', '[;]']);
+
+function argumentOwner(name: string, lookup: QualifiedLookup) {
+  if (BUILTIN_ARGUMENTS.has(name) || name.startsWith('fn ')) return { head: name };
+  const selected = name.includes('::') ? aliasPath(name, lookup) : lookupTypePath(name, lookup);
+  if (selected && visibleConstructor(selected, lookup, name)) {
+    const owner = concreteOwner(selected, lookup);
+    const alias = qualifiedFacts.get(lookup.scopes.defs)?.aliasOwners.get(selected.nodeId);
+    if (owner) return { head: owner.nodeId, owner, alias };
+    if (selected.type === 'TypeAlias') return { head: selected.nodeId, owner: selected };
+    return;
+  }
+  if (!STANDARD_TYPE.test(name)) return;
+  const root = name.split('::', 1)[0];
+  const claim = lookupRustNameClaim(lookup.site.inScope, root, lookup.scopes, { purpose: 'type' });
+  if (!selected && claim.status !== 'absent') return;
+  return { head: 'prelude:' + name.split('::').at(-1) };
+}
+
+/** Arrays, tuples, primitives and a forwarded parameter have no nominal
+ * definition. Substitute them only within an argument, never as an owner. */
+function nonNominalAlias(
+  alias: SymbolDefinition,
+  supplied: readonly ReceiverArgument[],
+  lookup: QualifiedLookup,
+): ReceiverArgument | undefined {
+  if (!alias.declaredType || supplied.length !== (alias.typeParameters?.length ?? 0)) return;
+  const site = argumentKeyAt(alias, lookup);
+  if (!site || !isUniqueAlias(alias, site.site.inScope, lookup.scopes)) return;
+  const parameters = new Map(alias.typeParameters?.map((param, i) => [param.name, { head: i }]));
+  const body = argumentPattern(alias.declaredType, parameters, alias);
+  // A standard type may have no indexed declaration. Keep its arguments
+  // and let argumentOwner check for shadowing in the alias's own scope.
+  if (
+    body.at &&
+    !PRIMITIVE_TYPE.test(alias.declaredType) &&
+    (typeof body.head !== 'string' || !STANDARD_TYPE.test(body.head))
+  )
+    return;
+  return substitute([body], supplied)[0];
+}
+
+/** Resolve leaves in their own scopes. The budget limits expansion of
+ * cyclic aliases and repeated default arguments. */
+function argumentResolver(lookup: QualifiedLookup, atCall: boolean) {
+  let remaining = 1024;
+  function resolve(arg: ReceiverArgument, bound?: string, depth = 0): ReceiverArgument | undefined {
+    if (--remaining < 0 || depth > 32 || arg.head === '') return;
+    if (typeof arg.head === 'number') return arg;
+    const site = arg.at ? argumentKeyAt(arg.at, lookup) : lookup;
+    if (!site) return;
+    const target = literalOrParameter(arg.head, bound) ? undefined : argumentOwner(arg.head, site);
+    if (!target) {
+      if (arg.args) return;
+      const head = inherentArgumentKey(arg.head, bound, site, atCall && !arg.at);
+      return head === undefined ? undefined : { head };
+    }
+    return application(target, arg.args ?? [], depth);
+  }
+  function application(
+    { head, owner, alias }: NonNullable<ReturnType<typeof argumentOwner>>,
+    args: readonly ReceiverArgument[],
+    depth: number,
+  ): ReceiverArgument | undefined {
+    const supplied = owner ? applyDefaults(alias?.alias ?? owner, args) : args;
+    if (owner?.type === 'TypeAlias') {
+      const body = nonNominalAlias(owner, supplied, lookup);
+      return body && resolve(body, undefined, depth + 1);
+    }
+    const children = alias?.args ? substitute(alias.args, supplied) : supplied;
+    if (!children.length) return { head };
+    const keys: ReceiverArgument[] = [];
+    for (const [i, child] of children.entries()) {
+      const bound = head === '[;]' && i === 1 ? 'usize' : owner?.typeParameters?.[i]?.bound;
+      const key = resolve(child, bound, depth + 1);
+      if (key === undefined) return;
+      keys.push(key);
+    }
+    return { head, args: keys };
+  }
+  return resolve;
+}
+
+/** Infer a bare receiver from a unique impl, but retain defaults and
+ * explicit holes when matching a written application or alias. */
+function matchesInherentReceiver(
+  owner: SymbolDefinition,
+  method: SymbolDefinition,
+  lookup: QualifiedLookup,
+  alias?: AliasResolution,
+): boolean {
+  if (!alias && !lookup.writtenOwner.endsWith('>')) return true;
+  const range = method.declarationRange;
+  if (!range) return true;
+  const captured = qualifiedFacts.get(lookup.scopes.defs)?.specializations.get(method.filePath)?.[
+    range.startLine + ':' + range.startCol
+  ];
+  if (!captured) return true;
+  const omitted = captured.length < (owner.typeParameters?.length ?? 0);
+  if (!omitted && captured.every((arg) => arg === null)) return true;
+  const args = applyDefaults(
+    owner,
+    captured.map((arg, i) => {
+      const value = arg ?? i;
+      return typeof value === 'object' ? value : { head: value };
+    }),
+  );
+  const declaration = argumentKeyAt(method, lookup);
+  if (!declaration) return false;
+  const written = receiverArguments(lookup.writtenOwner, owner, alias, true);
+  const implKey = argumentResolver(declaration, false);
+  const callKey = argumentResolver(lookup, true);
+  const match = receiverMatcher();
+  const uses = omitted ? parameterCounts(args) : undefined;
+  return args.every((required, i) => {
+    if (captured[i] === null && (!omitted || uses?.get(i) === 1)) return true;
+    const bound = owner.typeParameters?.[i]?.bound;
+    const expected = implKey(required, bound);
+    if (expected === undefined || written[i] === undefined) return false;
+    const supplied = callKey(written[i], bound);
+    return supplied !== undefined && match(expected, supplied);
+  });
+}
+
 function findAssociatedFn(
   owner: SymbolDefinition,
   name: string,
-  scopes: ScopeResolutionIndexes,
-): SymbolDefinition | undefined {
-  let unique: SymbolDefinition | undefined;
-  for (const def of rustDefinitionsNamed(name, scopes)) {
+  lookup: QualifiedLookup,
+  alias?: AliasResolution,
+): SymbolDefinition | null | undefined {
+  let unique: SymbolDefinition | null | undefined;
+  for (const def of rustDefinitionsNamed(name, lookup.scopes)) {
     if (def.ownerId !== owner.nodeId || !isOverloadableCallable(def.type)) continue;
-    if (unique !== undefined) return undefined;
+    if (!matchesInherentReceiver(owner, def, lookup, alias)) {
+      unique ??= null;
+      continue;
+    }
+    if (unique) return null;
     unique = def;
   }
   return unique;
@@ -868,16 +1514,24 @@ function lexicalTypeOwner(
   inScope: ScopeId,
   scopes: ScopeResolutionIndexes,
 ): SymbolDefinition | undefined {
-  if (name !== 'Self') {
-    for (const key of rustIdentVariants(name)) {
-      const owner = findClassBindingInScope(inScope, key, scopes, undefined, {
-        purpose: 'type',
-        uniqueQualifiedNameFallback: false,
-      });
-      if (owner !== undefined) return owner;
-    }
-    return undefined;
+  if (name === 'Self') return enclosingSelfType(inScope, scopes);
+  for (const key of rustIdentVariants(name)) {
+    const owner = findClassBindingInScope(inScope, key, scopes, undefined, {
+      purpose: 'type',
+      uniqueQualifiedNameFallback: false,
+    });
+    if (owner !== undefined) return owner;
+    const { bindings } = lookupNameClaim(inScope, key, scopes, { purpose: 'type' });
+    const alias = bindings.find(({ def }) => def.type === 'TypeAlias');
+    if (alias && !bindsTypeParameter(inScope, key, scopes)) return alias.def;
   }
+  return undefined;
+}
+
+function enclosingSelfType(
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
   // An item nested in a method cannot inherit the outer item's Self (E0401).
   for (let id: ScopeId | null = inScope; id !== null; ) {
     const scope = scopes.scopeTree.getScope(id);
@@ -931,11 +1585,7 @@ function* candidateModules(
   anchored: { readonly module: RustModule; readonly anchored: boolean },
   qualifier: readonly string[],
   callerModule: RustModule,
-  callerParsed: RustCaller,
-  scopes: ScopeResolutionIndexes,
-  workspaceIndex: WorkspaceResolutionIndex,
-  index: RustModuleIndex,
-  inScope: ScopeId,
+  { callerParsed, scopes, workspaceIndex, index, site }: QualifiedLookup,
 ): Generator<DeclaredCandidate> {
   if (anchored.anchored) {
     yield { ...anchored.module, declaredPath: qualifier };
@@ -955,30 +1605,13 @@ function* candidateModules(
   //    bound in the declaring scope, so the check is a binding lookup.
   const head = qualifier[0];
   if (head === undefined) return;
-  const claim = lookupRustNameClaim(inScope, head, scopes, { purpose: 'type' });
+  const claim = lookupRustNameClaim(site.inScope, head, scopes, { purpose: 'type' });
   if (claim.status !== 'absent' && claim.bindings.length === 0 && claim.imports.length === 0)
     return;
-  if (
-    claim.bindings.some(
-      (binding) =>
-        isClassLike(binding.def.type) ||
-        binding.def.type === 'Typedef' ||
-        binding.def.type === 'TypeAlias',
-    )
-  )
-    return;
+  if (claim.bindings.some(({ def }) => isShapeLike(def.type) || def.type === 'Typedef')) return;
   if (claim.imports.length > 0) {
-    for (const importedModule of importedModulesNamed(
-      head,
-      scopes,
-      workspaceIndex,
-      index,
-      inScope,
-    )) {
-      yield {
-        crateRoot: importedModule.crateRoot,
-        segments: [...importedModule.segments, ...qualifier.slice(1)],
-      };
+    for (const importedModule of importedModulesNamed(head, scopes, workspaceIndex, index, site)) {
+      yield importedCandidate(importedModule, qualifier);
     }
     return;
   }
@@ -994,7 +1627,7 @@ function* candidateModules(
     if (claimed !== null) yield claimed;
     return;
   }
-  if (declaresSubmodule(callerParsed, callerModule, head, workspaceIndex, index, scopes)) {
+  if (declaresSubmodule(callerParsed, callerModule, head, workspaceIndex, index, scopes, claim)) {
     yield {
       crateRoot: callerModule.crateRoot,
       segments: [...callerModule.segments, ...qualifier],
@@ -1036,6 +1669,19 @@ function* candidateModules(
   }
 }
 
+function importedCandidate(
+  imported: DeclaredCandidate,
+  qualifier: readonly string[],
+): DeclaredCandidate {
+  if (qualifier.length === 1) return imported;
+  const tail = qualifier.slice(1);
+  return {
+    ...imported,
+    declaredPath: imported.declaredFile ? ['self', ...tail] : undefined,
+    segments: [...imported.segments, ...tail],
+  };
+}
+
 /** A namespace binding selects one module. A tie prevents lower-priority candidates. */
 function namespaceClaimCandidate(
   claim: ReturnType<typeof lookupNameClaim>,
@@ -1075,13 +1721,17 @@ function* importedModulesNamed(
   scopes: ScopeResolutionIndexes,
   workspaceIndex: WorkspaceResolutionIndex,
   index: RustModuleIndex,
-  inScope: ScopeId,
-): Generator<RustModule> {
+  site: QualifiedSite,
+): Generator<DeclaredCandidate> {
   if (name === undefined) return;
   const canonical = canonicalRustIdent(name);
   for (const key of rustIdentVariants(canonical)) {
-    for (const edge of lookupNameClaim(inScope, key, scopes, { purpose: 'type' }).imports) {
+    for (const edge of lookupNameClaim(site.inScope, key, scopes, { purpose: 'type' }).imports) {
       if (canonicalRustIdent(edge.localName) !== canonical) continue;
+      // An unresolved use still owns the qualifier. In particular E0761
+      // must not fall through to the only indexed function with this name.
+      if (edge.targetFile === null && edge.targetDefId === undefined)
+        rejectQualifiedCall({ site, scopes });
       const importedModule = moduleOfImport(edge, scopes, workspaceIndex, index);
       if (importedModule !== undefined) yield importedModule;
     }
@@ -1108,7 +1758,7 @@ function moduleOfImport(
   scopes: ScopeResolutionIndexes,
   workspaceIndex: WorkspaceResolutionIndex,
   index: RustModuleIndex,
-): RustModule | undefined {
+): DeclaredCandidate | undefined {
   const declaration =
     edge.targetDefId === undefined ? undefined : scopes.defs.get(edge.targetDefId);
   if (declaration !== undefined && declaration.type !== 'Namespace') return undefined;
@@ -1123,7 +1773,16 @@ function moduleOfImport(
   if (edge.targetFile === null) return undefined;
   const importedModule = moduleOfFile(edge.targetFile, index);
   if (importedModule === undefined) return undefined;
-  return importNamesModule(edge.targetExportedName, importedModule) ? importedModule : undefined;
+  if (!importNamesModule(edge.targetExportedName, importedModule)) {
+    // A path attribute can give a file a different logical name. Require
+    // evidence for that name in every occurrence of the imported file.
+    const workspace = qualifiedFacts.get(scopes.defs)?.workspace;
+    const locations =
+      workspace && rustModuleLocations(edge.targetFile, '', ['self'], false, workspace);
+    const name = canonicalRustIdent(edge.targetExportedName);
+    if (!locations?.length || !locations.every((at) => at.segment === name)) return undefined;
+  }
+  return { ...importedModule, declaredFile: edge.targetFile };
 }
 
 /**
@@ -1180,7 +1839,16 @@ function declaresSubmodule(
   workspaceIndex: WorkspaceResolutionIndex,
   index: RustModuleIndex,
   scopes: ScopeResolutionIndexes,
+  claim: ReturnType<typeof lookupNameClaim>,
 ): boolean {
+  // A file-backed child of an inline module is bound in that namespace,
+  // outside the file root. Use the lexical claim we already looked up.
+  if (
+    claim.scope?.kind === 'Namespace' &&
+    claim.bindings.some((ref) => ref.origin === 'local' && ref.def.type === 'Namespace')
+  )
+    return true;
+
   // Inline modules at any depth, keyed by full path.
   const inline = passIndexFor(workspaceIndex, index, scopes).inlineModuleKeys;
   if (
@@ -1268,7 +1936,7 @@ function isModuleLevelMember(
 
 /** A callable named `name` declared directly in `targetModule`. Refuses on a tie. */
 function findMemberInModule(
-  targetModule: RustModule,
+  targetModule: DeclaredCandidate,
   name: string,
   scopes: ScopeResolutionIndexes,
   workspaceIndex: WorkspaceResolutionIndex,
@@ -1278,6 +1946,8 @@ function findMemberInModule(
   let unique: SymbolDefinition | undefined;
   for (const def of rustDefinitionsNamed(name, scopes)) {
     if (!accepts(def.type)) continue;
+    if (targetModule.declaredFile !== undefined && def.filePath !== targetModule.declaredFile)
+      continue;
     const defModule = moduleOfDef(def.filePath, def.namespacePrefix, index);
     if (defModule === undefined || !sameModule(defModule, targetModule)) continue;
     if (!isModuleLevelMember(def, name, workspaceIndex)) continue;
@@ -1306,7 +1976,7 @@ function findMemberInModule(
  * here falls through to the unchanged chain rather than guessing (#2741 review).
  */
 function findReexportedMember(
-  targetModule: RustModule,
+  targetModule: DeclaredCandidate,
   name: string,
   scopes: ScopeResolutionIndexes,
   workspaceIndex: WorkspaceResolutionIndex,
@@ -1317,6 +1987,11 @@ function findReexportedMember(
 
   const canonical = canonicalRustIdent(name);
   for (const moduleScope of moduleScopesFor(targetModule, workspaceIndex, index, scopes)) {
+    if (
+      targetModule.declaredFile !== undefined &&
+      moduleScope.filePath !== targetModule.declaredFile
+    )
+      continue;
     for (const edge of scopes.imports.edgesAt(moduleScope.id) ?? []) {
       if (canonicalRustIdent(edge.localName) !== canonical) continue;
       // Only a `pub use` re-exports. A private `use` (`named`) makes the name

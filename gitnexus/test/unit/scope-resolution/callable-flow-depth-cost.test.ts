@@ -24,6 +24,7 @@ import {
 import { emitDartScopeCaptures } from '../../../src/core/ingestion/languages/dart/captures.js';
 import { emitKotlinScopeCaptures } from '../../../src/core/ingestion/languages/kotlin/index.js';
 import { emitCsharpScopeCaptures } from '../../../src/core/ingestion/languages/csharp/index.js';
+import { emitCppScopeCaptures } from '../../../src/core/ingestion/languages/cpp/captures.js';
 import { emitPhpScopeCaptures } from '../../../src/core/ingestion/languages/php/index.js';
 import { emitPythonScopeCaptures } from '../../../src/core/ingestion/languages/python/index.js';
 import { emitJsScopeCaptures } from '../../../src/core/ingestion/languages/javascript/index.js';
@@ -122,6 +123,24 @@ describe('a call argument wrapping a function literal is not searched again per 
   it.skipIf(!kotlinAvailable)('Kotlin', () => expectLinear(NESTS.kotlin, 12, 0));
   it('C#', () => expectLinear(NESTS.csharp, 12, 1));
   it('PHP', () => expectLinear(NESTS.php, 14, 1));
+});
+
+it('skips enclosing local bindings for qualified calls in nested blocks', () => {
+  for (const depth of [8, 64]) {
+    const source =
+      'namespace ns { int target(); auto fp = target; void run() {' +
+      '{ auto fp = target; ns::fp();'.repeat(depth) +
+      '}'.repeat(depth) +
+      '} }';
+    resetCallableFlowCaptureStats(true);
+    try {
+      const captures = emitCppScopeCaptures(source, 'nested.cpp');
+      expect(captures.filter((match) => match['@callable-flow.invoke'])).toHaveLength(depth);
+      expect(getCallableFlowCaptureStats().qualifiedAnchorVisits).toBeLessThanOrEqual(2 * depth);
+    } finally {
+      resetCallableFlowCaptureStats();
+    }
+  }
 });
 
 function pythonOperandNodeVisits(source: string): number {

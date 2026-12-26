@@ -20,7 +20,8 @@
  */
 
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { rustQualifiedPathClaimsType } from './qualified-call.js';
+import { rustImportWorkspaceOf, rustQualifiedPathClaimsType } from './qualified-call.js';
+import { rustImportHasConflictingOwners } from './import-target.js';
 import type { ParsedFile, ParsedImport, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import {
   rustFilesShareCargoTarget,
@@ -357,8 +358,12 @@ export function rustIsGlobalNameFallbackPlausible(ctx: {
         )
       )
         continue;
-      if (importedRoot || candidateModule === '' || modulePathReaches(usePath, candidateModule))
+      if (importedRoot || candidateModule === '' || modulePathReaches(usePath, candidateModule)) {
+        const workspace = ctx.scopes && rustImportWorkspaceOf(ctx.scopes);
+        if (workspace && rustImportHasConflictingOwners(imp, ctx.callerParsed.filePath, workspace))
+          continue;
         return true;
+      }
       continue;
     }
     if (!('localName' in imp) || imp.localName !== ctx.site.name) continue;

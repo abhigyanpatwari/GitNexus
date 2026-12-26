@@ -356,6 +356,21 @@ const CPP_SCOPE_QUERY = `
   declarator: (pointer_declarator
     declarator: (identifier) @declaration.name)) @declaration.variable
 
+;; A pointer declaration claims a variable, even without an initializer.
+(declaration
+  declarator: (function_declarator
+    declarator: (parenthesized_declarator
+      (pointer_declarator declarator: (identifier) @declaration.name)))) @declaration.variable
+
+;; The grammar reads int (*fp)(); as two calls. A primitive type cast
+;; cannot itself be called. Do not apply this rule to callable objects.
+(expression_statement
+  (call_expression
+    function: (call_expression
+      function: (primitive_type)
+      arguments: (argument_list . (pointer_expression
+        operator: "*" argument: (identifier) @declaration.name) .)))) @declaration.variable
+
 ;; ─── Declarations — macro definitions ───────────────────────────────
 (preproc_def
   name: (identifier) @declaration.name) @declaration.macro
@@ -377,6 +392,21 @@ const CPP_SCOPE_QUERY = `
 (parameter_declaration
   type: (_) @type-binding.type
   declarator: (identifier) @type-binding.name) @type-binding.parameter
+
+;; A function pointer or reference parameter owns its name. Capture only
+;; that claim. The function's return type is not the parameter's type.
+(parameter_declaration
+  declarator: (function_declarator
+    declarator: (parenthesized_declarator [
+      (pointer_declarator declarator: (identifier) @type-binding.name)
+      (reference_declarator (identifier) @type-binding.name)
+    ]))) @type-binding.parameter
+(optional_parameter_declaration
+  declarator: (function_declarator
+    declarator: (parenthesized_declarator [
+      (pointer_declarator declarator: (identifier) @type-binding.name)
+      (reference_declarator (identifier) @type-binding.name)
+    ]))) @type-binding.parameter
 
 ;; Type bindings — reference parameter (const std::string& name)
 (parameter_declaration

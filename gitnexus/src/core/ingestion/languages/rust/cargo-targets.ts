@@ -1,8 +1,9 @@
 /** Cargo target evidence for the name-guess veto, never a directory heuristic. */
 import fs from 'node:fs/promises';
+import { readdir } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { glob, escape } from 'glob';
+import { glob, escape, type FSOption } from 'glob';
 import { canonicalRustIdent } from './visibility.js';
 import Parser from 'tree-sitter';
 import { SupportedLanguages } from 'gitnexus-shared';
@@ -57,11 +58,12 @@ function cargoPackageEdition(
     : undefined;
 }
 
-/** A target is identified by its entry file, not its package directory. */
+/** The scanner asks for candidate paths before the file inventory exists.
+ * Resolution additionally requires each named target to be in that inventory. */
 export function cargoTargetRoots(
   manifest: string,
   content: string,
-  files: ReadonlySet<string>,
+  files: ReadonlySet<string> | { readonly binaries: (folder: string) => Iterable<string> },
   workspaceEditions?: ReadonlyMap<string, string>,
 ): readonly string[] | undefined {
   let data: Table;
@@ -77,7 +79,10 @@ export function cargoTargetRoots(
     return undefined;
   const dir = path.posix.dirname(manifest);
   const edition = cargoPackageEdition(manifest, data, workspaceEditions);
-  if (edition === undefined) return undefined;
+  const scanning = 'binaries' in files;
+  if (edition === undefined && !(scanning && table(pkg.edition) && pkg.edition.workspace === true))
+    return undefined;
+  const available = (file: string) => scanning || files.has(file);
   const relative = (file: string): string => path.posix.normalize(path.posix.join(dir, file));
   const roots = new Set<string>();
   for (const [kind, folder] of [
@@ -95,26 +100,36 @@ export function cargoTargetRoots(
       example: 'autoexamples',
     }[kind];
     if (pkg[autoKey] !== undefined && typeof pkg[autoKey] !== 'boolean') return undefined;
-    const discovered = new Map<string, string>();
-    if (kind === 'lib') {
-      if (files.has(relative('src/lib.rs'))) discovered.set(pkg.name, relative('src/lib.rs'));
-    } else {
-      if (kind === 'bin' && files.has(relative('src/main.rs'))) {
-        discovered.set(pkg.name, relative('src/main.rs'));
-      }
-      const prefix = `${relative(folder)}/`;
-      for (const file of files) {
-        if (!file.startsWith(prefix)) continue;
-        const tail = file.slice(prefix.length);
-        const match = /^([^/]+)\.rs$/.exec(tail) ?? /^([^/]+)\/main\.rs$/.exec(tail);
-        if (match) discovered.set(match[1]!, file);
-      }
-    }
-    const explicit = data[kind] === undefined ? [] : kind === 'lib' ? [data[kind]] : data[kind];
+    const listed = data[kind];
+    const explicit = kind === 'lib' && listed !== undefined ? [listed] : (listed ?? []);
     if (!Array.isArray(explicit)) return undefined;
     // Cargo 2015's opt-in discovery rule is PER target kind: an explicit
     // binary does not disable integration tests, examples, benches or the lib.
     const legacy = edition === '2015' && explicit.length > 0;
+    const automatic = pkg[autoKey] === true || (pkg[autoKey] !== false && !legacy);
+    if (!automatic && explicit.length === 0) continue;
+    const discovered = new Map<string, string>();
+    if (kind === 'lib') {
+      if (available(relative('src/lib.rs'))) discovered.set(pkg.name, relative('src/lib.rs'));
+    } else {
+      if (kind === 'bin' && available(relative('src/main.rs'))) {
+        discovered.set(pkg.name, relative('src/main.rs'));
+      }
+      const directory = relative(folder);
+      const prefix = directory + '/';
+      // All four kinds support both name.rs and name/main.rs. A pathless
+      // explicit target still needs discovery even with auto-discovery off.
+      const infer = automatic || explicit.some((entry) => table(entry) && entry.path === undefined);
+      const binaries = scanning && infer ? files.binaries(directory) : [];
+      const candidates = scanning ? binaries : files;
+      for (const file of candidates) {
+        if (!file.startsWith(prefix)) continue;
+        const tail = file.slice(prefix.length);
+        const match = /^([^/]+)\.rs$/.exec(tail) ?? /^([^/]+)\/main\.rs$/.exec(tail);
+        if (match) discovered.set(match[1]!, file);
+        if (discovered.size > MAX_FILES) return undefined;
+      }
+    }
     const overridden = new Set<string>();
     for (const entry of explicit) {
       if (!table(entry)) return undefined;
@@ -123,21 +138,22 @@ export function cargoTargetRoots(
       if (entry.path !== undefined && typeof entry.path !== 'string') return undefined;
       if (typeof entry.path === 'string' && path.posix.isAbsolute(entry.path)) return undefined;
       const file = typeof entry.path === 'string' ? relative(entry.path) : discovered.get(name);
-      if (!file || !files.has(file)) return undefined;
+      if (!file && scanning) continue;
+      if (!file || !available(file)) return undefined;
       roots.add(file);
       overridden.add(name);
     }
-    if (pkg[autoKey] === true || (pkg[autoKey] !== false && !legacy)) {
+    if (automatic) {
       for (const [name, file] of discovered) if (!overridden.has(name)) roots.add(file);
     }
   }
   // Build scripts are crates too, even when located outside src/.
   if (typeof pkg.build === 'string') {
     const file = relative(pkg.build);
-    if (!files.has(file)) return undefined;
+    if (!available(file)) return undefined;
     if (roots.has(file)) return undefined; // Multiple target roles need separate identities.
     roots.add(file);
-  } else if (pkg.build !== false && files.has(relative('build.rs'))) {
+  } else if (pkg.build !== false && available(relative('build.rs'))) {
     if (roots.has(relative('build.rs'))) return undefined;
     roots.add(relative('build.rs'));
   }
@@ -148,6 +164,8 @@ export interface RustModuleLocation {
   readonly file: string;
   /** Namespace within this source file; external file modules start empty. */
   readonly module: string;
+  readonly declarationStart?: number | null;
+  readonly conflicting?: true;
 }
 
 const moduleKey = (file: string, module: string): string => JSON.stringify([file, module]);
@@ -191,6 +209,7 @@ class RustCargoTargets {
     readonly relativeUseByFile: ReadonlyMap<string, boolean | null>,
     readonly moduleChildren: ReadonlyMap<string, readonly RustModuleLocation[]>,
     readonly moduleParents: ReadonlyMap<string, readonly RustModuleLocation[]>,
+    readonly moduleConflicts: readonly string[],
   ) {}
 }
 
@@ -253,12 +272,16 @@ export function rustCargoImportedModules(
     }
   }
   for (const part of parts) {
-    locations = locations.flatMap(
-      (location) =>
+    locations = locations.flatMap((location) => {
+      const children =
         config.moduleChildren.get(
           moduleKey(location.file, [location.module, part].filter(Boolean).join('::')),
-        ) ?? [],
-    );
+        ) ?? [];
+      // A unique descendant cannot repair an ambiguous parent.
+      return location.conflicting
+        ? children.map((child) => ({ ...child, conflicting: true as const }))
+        : children;
+    });
   }
   return [
     ...new Map(
@@ -288,7 +311,14 @@ export function rustCargoModuleDeclarations(
     const name = parts.pop()!;
     const owner = parts.join('::');
     for (const child of children) {
-      files.get(file)?.push({ name, owner, inline: child.module !== '', resolvedFile: child.file });
+      files.get(file)?.push({
+        name,
+        owner,
+        inline: child.module !== '',
+        resolvedFile: child.file,
+        declarationStart: child.declarationStart,
+        ...(child.conflicting && { conflicting: true }),
+      });
     }
   }
   return files;
@@ -296,7 +326,10 @@ export function rustCargoModuleDeclarations(
 
 /** A repository directory can supply the conventional crate name of a sibling library. */
 export class RustLayoutCrateName {
-  constructor(readonly name: string) {}
+  constructor(
+    readonly name: string | undefined,
+    readonly moduleConflicts: readonly string[] = [],
+  ) {}
 }
 
 export function isRustCargoTargetConfig(config: unknown): boolean {
@@ -310,19 +343,33 @@ class RustExternPrelude {
   constructor(
     readonly imports: RustCargoTargets['rootImports'],
     readonly relativeUseByTarget: RustCargoTargets['relativeUseByTarget'],
+    readonly moduleConflicts: readonly string[],
   ) {}
+}
+
+/** File names only. A pruned owner can invalidate implicit module lookup
+ * without supplying source, symbols or Cargo membership. */
+export function rustModuleConflicts(config: unknown): readonly string[] {
+  return config instanceof RustCargoTargets ||
+    config instanceof RustExternPrelude ||
+    config instanceof RustLayoutCrateName
+    ? config.moduleConflicts
+    : [];
 }
 
 /** The no-op check needs Cargo's target, edition and extern-name evidence.
  * Avoid parsing the module tree just to recover those facts. */
 export async function loadRustManifestConfig(repoPath: string) {
-  const workspace = await readCargoWorkspace(repoPath);
-  return workspace?.prelude ?? loadRustLayout(repoPath);
+  const conflicts: string[] = [];
+  const workspace = await readCargoWorkspace(repoPath, conflicts);
+  return workspace?.prelude ?? loadRustLayout(repoPath, conflicts);
 }
 
 export function* rustResolutionSettings(config: unknown) {
+  // A second owner may be invisible to the ordinary file drift check.
+  for (const file of rustModuleConflicts(config)) yield ['module-conflict', file];
   if (config instanceof RustLayoutCrateName) {
-    yield ['layout', config.name];
+    if (config.name !== undefined) yield ['layout', config.name];
     return;
   }
   if (!(config instanceof RustCargoTargets || config instanceof RustExternPrelude)) return;
@@ -335,20 +382,24 @@ export function* rustResolutionSettings(config: unknown) {
 }
 
 export async function loadRustResolutionConfig(repoPath: string): Promise<unknown> {
-  const workspace = await readCargoWorkspace(repoPath);
-  if (!workspace) return loadRustLayout(repoPath);
+  const conflicts: string[] = [];
+  const workspace = await readCargoWorkspace(repoPath, conflicts);
+  if (!workspace) return loadRustLayout(repoPath, conflicts);
   // Even an incomplete module walk can retain the manifest's extern prelude.
   return (await resolveCargoWorkspace(workspace)) ?? workspace.prelude;
 }
 
-async function loadRustLayout(repoPath: string) {
+async function loadRustLayout(repoPath: string, conflicts: readonly string[]) {
   // An unsupported manifest can name its targets independently of the directory.
   const manifestMissing = await fs.lstat(path.join(repoPath, 'Cargo.toml')).then(
     () => false,
     (err: NodeJS.ErrnoException) => err.code === 'ENOENT',
   );
-  if (!manifestMissing) return undefined;
-  return new RustLayoutCrateName(path.basename(path.resolve(repoPath)).replaceAll('-', '_'));
+  if (!manifestMissing && conflicts.length === 0) return undefined;
+  const name = manifestMissing
+    ? path.basename(path.resolve(repoPath)).replaceAll('-', '_')
+    : undefined;
+  return new RustLayoutCrateName(name, conflicts);
 }
 
 /** A dependency in the extern prelude can share its name with a value or a
@@ -588,16 +639,59 @@ export function rustFilesShareCargoTarget(
   return [...callers].some((root) => candidates.has(root));
 }
 
+/** The scanner may omit build/mod.rs when its sibling build.rs exists.
+ * Observe the manifest walk's existing entries for all target layouts
+ * so we can detect E0761 without an extra probe or reading the hidden source. */
+function observeBuildOwners(root: string, conflicts: string[]): FSOption {
+  const pending = new Set<string>();
+  return {
+    readdir(directory, options, done) {
+      readdir(directory, options, (error, entries) => {
+        if (!error) {
+          const present = (name: string) =>
+            entries.some((e) => e.name === name && (e.isFile() || e.isSymbolicLink()));
+          if (pending.delete(directory) && present('mod.rs')) {
+            const stem = path.relative(root, directory).split(path.sep).join('/');
+            conflicts.push(stem + '.rs', stem + '/mod.rs');
+          }
+          if (pending.size < MAX_FILES && present('build.rs')) {
+            // A lone build script has no parent. A manifest, a sibling
+            // entry point or a source tree can make it a module as well.
+            const hasModuleParent =
+              directory !== root ||
+              present('Cargo.toml') ||
+              entries.some(
+                (entry) =>
+                  (entry.name === 'src' && entry.isDirectory()) ||
+                  (entry.name !== 'build.rs' &&
+                    entry.name.endsWith('.rs') &&
+                    (entry.isFile() || entry.isSymbolicLink())),
+              );
+            if (hasModuleParent) pending.add(path.join(directory, 'build'));
+          }
+        }
+        done(error, entries);
+      });
+    },
+  };
+}
+
+const CARGO_ARTIFACT_DIRS = ['debug', 'release', 'incremental', 'doc', 'tmp', '.fingerprint'];
+
 /** One bounded inventory shared by manifest discovery and the module walk. */
 class CargoSources {
   readonly files = new Set<string>();
 
-  constructor(private readonly root: string) {}
+  constructor(
+    private readonly root: string,
+    readonly moduleConflicts: string[],
+  ) {}
 
   async collectManifests(): Promise<string[] | undefined> {
     const { root, files } = this;
     const manifests: string[] = [];
-    for await (const entry of glob.iterate('**/Cargo.toml', {
+    const conflicts: string[] = [];
+    const inventory = glob.iterate('**/Cargo.toml', {
       // Cargo metadata must include targets the graph scanner omits (notably
       // src/bin). An omitted target can share a source file with another crate.
       cwd: root,
@@ -605,22 +699,30 @@ class CargoSources {
       follow: false,
       posix: true,
       dot: true,
-      ignore: [
-        '**/.git/**',
-        '**/node_modules/**',
-        '**/.gitnexus/**',
-        '**/target/debug/**',
-        '**/target/release/**',
-        '**/target/incremental/**',
-        '**/target/doc/**',
-        '**/target/tmp/**',
-        '**/target/.fingerprint/**',
-        '**/target/CACHEDIR.TAG',
-      ],
-    })) {
-      if (files.size >= MAX_FILES) return undefined;
-      files.add(entry);
-      manifests.push(entry);
+      fs: observeBuildOwners(root, conflicts),
+      // Match excluded directories before descending so ordinary files
+      // never need a full-path glob check. Only paths below this root count.
+      ignore: {
+        childrenIgnored(entry) {
+          if (entry.fullpath() === root) return false;
+          if (entry.isNamed('.git') || entry.isNamed('node_modules') || entry.isNamed('.gitnexus'))
+            return true;
+          const parent = entry.parent;
+          if (!parent?.isNamed('target') || parent.fullpath() === root) return false;
+          return CARGO_ARTIFACT_DIRS.some((name) => entry.isNamed(name));
+        },
+      },
+    });
+    try {
+      for await (const entry of inventory) {
+        if (files.size >= MAX_FILES) return undefined;
+        files.add(entry);
+        manifests.push(entry);
+      }
+    } finally {
+      // A cap or I/O failure still publishes a layout snapshot. Outstanding
+      // readdir callbacks must never mutate that snapshot after this point.
+      for (const file of conflicts.sort(compareCodeUnits)) this.moduleConflicts.push(file);
     }
     if (manifests.length === 0) return undefined;
     // Artifact-layout pruning (`target/debug`, `target/release`, …) must not
@@ -807,11 +909,25 @@ async function walkCargoModules(
   ): void => {
     let entries = index.get(key);
     if (entries === undefined) index.set(key, (entries = new Map()));
-    entries.set(moduleKey(location.file, location.module), location);
+    const address = moduleKey(location.file, location.module);
+    const previous = entries.get(address);
+    if (!previous) {
+      entries.set(address, location);
+      return;
+    }
+    // Conditional declarations can agree on a file but differ on lint scope
+    // or E0761. An explicit path cannot clear an implicit sibling's conflict.
+    entries.set(address, {
+      ...location,
+      declarationStart:
+        previous.declarationStart === location.declarationStart ? location.declarationStart : null,
+      ...(previous.conflicting && { conflicting: true }),
+    });
   };
   // A file may be reached conventionally AND through #[path]. Those have
   // different submodule bases, so cache and visit both contexts separately.
   const childrenByFile = new Map<string, NonNullable<ReturnType<typeof rustModuleFiles>>>();
+  const conflictingFiles = new Set(sources.moduleConflicts);
   const namesByModule = new Map<string, RustModuleNames>();
   const globChecks: { readonly file: string; readonly check: RustGlobCheck }[] = [];
 
@@ -827,7 +943,7 @@ async function walkCargoModules(
     const missing = new Set<string>();
     const moduleLinks: RustModuleLink[] = [];
     const checks: RustGlobCheck[] = [];
-    const options = { isCrateRoot, moduleLinks, globChecks: checks };
+    const options = { isCrateRoot, moduleLinks, globChecks: checks, conflictingFiles };
     let result = rustModuleFiles(tree.rootNode, file, ownsDirectory, sources.files, {
       ...options,
       missingFiles: missing,
@@ -848,6 +964,8 @@ async function walkCargoModules(
       addLocation(moduleChildren, moduleKey(file, link.module), {
         file: link.file,
         module: link.inline ? link.module : '',
+        declarationStart: link.declarationStart,
+        ...(link.conflicting && { conflicting: true }),
       });
       if (!link.inline) {
         addLocation(moduleParents, link.file, {
@@ -894,6 +1012,7 @@ async function walkCargoModules(
     relativeUseByFile,
     new Map([...moduleChildren].map(([key, entries]) => [key, [...entries.values()]])),
     new Map([...moduleParents].map(([key, entries]) => [key, [...entries.values()]])),
+    sources.moduleConflicts,
   );
   for (const { file, check } of globChecks) {
     if (globMaySupply(config, namesByModule, file, check.module, check.path, check.names)) {
@@ -932,15 +1051,20 @@ async function resolveCargoWorkspace({ sources, prelude }: CargoWorkspace) {
   }
 }
 
-async function readCargoWorkspace(repoPath: string): Promise<CargoWorkspace | undefined> {
+// Keep filename evidence even when no manifest exists or Cargo metadata
+// is unusable. Both the no-op probe and full resolution consume the same list.
+async function readCargoWorkspace(
+  repoPath: string,
+  conflicts: string[] = [],
+): Promise<CargoWorkspace | undefined> {
   toml(); // Fail here on a broken install. The handler below treats an error as an unusable manifest.
   try {
-    const sources = new CargoSources(await fs.realpath(repoPath));
+    const sources = new CargoSources(await fs.realpath(repoPath), conflicts);
     const roots = await collectCargoRoots(sources);
     if (roots === undefined) return undefined;
     return {
       sources,
-      prelude: new RustExternPrelude(roots.rootImports, roots.relativeUseByTarget),
+      prelude: new RustExternPrelude(roots.rootImports, roots.relativeUseByTarget, conflicts),
     };
   } catch {
     // I/O, parse or containment failure cannot establish target separation.
