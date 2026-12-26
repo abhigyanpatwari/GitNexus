@@ -110,6 +110,7 @@ import {
   rememberJsProjects,
 } from './callable-visibility.js';
 import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
+import { scriptProjectWorklist } from '../typescript/module-resolution.js';
 import { selectJsUnionReceiverOwner } from './union-receiver.js';
 import {
   guardedReceiverBinding,
@@ -226,6 +227,7 @@ const javascriptScopeResolver: ScopeResolver = {
    */
   collectScopeContextPaths: (options) =>
     collectJsFamilyScopeContextPaths({
+      project: scriptProjectWorklist(options, false),
       resolveImportTarget: javascriptScopeResolver.resolveImportTarget,
       provider: javascriptProvider,
       siblingProvider: typescriptProvider,

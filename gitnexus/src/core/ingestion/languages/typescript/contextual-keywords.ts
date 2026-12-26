@@ -3,6 +3,7 @@ import { hasEsmSyntax } from '../../ts-js-export-marker.js';
 import { FUNCTION_NODE_TYPES } from '../../utils/ast-helpers.js';
 import { jsCachedTreeMatchesGrammar } from '../javascript/grammar.js';
 import { isField } from './class-field-asi.js';
+import { importKeywordChanges, validateImportKeyword } from './import-decomposer.js';
 import { boundNames } from './local-loaders.js';
 import { strictBody } from './script-scope.js';
 import type { Change } from './syntax-recovery.js';
@@ -10,6 +11,9 @@ import type { Change } from './syntax-recovery.js';
 const escapedYield = String.raw`\u0079ield`;
 const escapedAwait = String.raw`\u0061wait`;
 const escapedOf = String.raw`\u006ff`;
+
+const escapedAbstract = String.raw`\u0061bstract`;
+const escapedAccessor = String.raw`\u0061ccessor`;
 
 export { strictBody };
 
@@ -41,10 +45,22 @@ function declaresAwait(statement: Parser.SyntaxNode): boolean {
   return false;
 }
 
-function scriptContext(root: Parser.SyntaxNode, source: string): ScriptContext {
+function scriptContext(
+  root: Parser.SyntaxNode,
+  source: string,
+  recoverArrows = false,
+): ScriptContext {
+  // A broken arrow head can hide both a parameter named await and its
+  // uses. Validation rechecks the recovered tree without this assumption.
+  const brokenArrow =
+    recoverArrows &&
+    root.hasError &&
+    source.includes('=>') &&
+    root.descendantsOfType('=>').some((op) => op.parent?.isError);
   return {
     directives: source.includes('use strict'),
-    declaresAwait: source.includes('await') && root.namedChildren.some(declaresAwait),
+    declaresAwait:
+      brokenArrow || (source.includes('await') && root.namedChildren.some(declaresAwait)),
   };
 }
 
@@ -63,20 +79,29 @@ function isArrowParameter(
   return owner.type === 'arrow_function' && body && node.startIndex < body.startIndex;
 }
 
+function functionAwaitRole(owner: Parser.SyntaxNode, node: Parser.SyntaxNode) {
+  const body = owner.childForFieldName('body');
+  if (isArrowParameter(owner, body, node))
+    return owner.firstChild?.type === 'async' ? 'reserved' : 'parameter';
+  if (!owner.children.some((child) => child.type === 'async')) return 'identifier';
+  return body && node.startIndex >= body.startIndex ? 'operator' : 'reserved';
+}
+
 // Computed names and arrow parameters use the surrounding context.
 // Field initializers and plain function bodies reset Await.
 function awaitContext(node: Parser.SyntaxNode) {
+  let arrowParameter = false;
   const inside = (part: Parser.SyntaxNode | null) => part && node.startIndex >= part.startIndex;
   for (let owner = node.parent; owner; owner = owner.parent) {
     if (owner.type === 'class_static_block') return 'reserved';
     if (isField(owner) && inside(owner.childForFieldName('value'))) return 'identifier';
     if (inheritsContext(owner, node)) continue;
-    const body = owner.childForFieldName('body');
-    if (isArrowParameter(owner, body, node)) continue;
-    if (!owner.children.some((child) => child.type === 'async')) return 'identifier';
-    return inside(body) ? 'operator' : 'reserved';
+    const role = functionAwaitRole(owner, node);
+    if (role !== 'parameter') return role;
+    // At script scope a plain arrow can introduce the name itself.
+    arrowParameter = true;
   }
-  return 'script';
+  return arrowParameter ? 'identifier' : 'script';
 }
 
 // The nearest function supplies Yield, while strict mode is inherited.
@@ -154,7 +179,7 @@ function scriptKeywords(root: Parser.SyntaxNode, source: string, changes: Change
   if (awaitName && jsCachedTreeMatchesGrammar(root.tree))
     awaitOperandChanges(root, source, module, changes);
   if (module) return;
-  const context = scriptContext(root, source);
+  const context = scriptContext(root, source, awaitName);
   const strict = context.directives && strictBody(root);
   for (const node of root.descendantsOfType(['yield', 'await'])) {
     if (!keywordCandidate(node, strict, awaitName)) continue;
@@ -240,9 +265,75 @@ function validLoopBinding(root: Parser.SyntaxNode, at: number): boolean {
   );
 }
 
+// A line terminator, including one inside a comment, separates an identifier
+// from a following declaration. An async function can also have been read as
+// the initializer at the end of the preceding statement.
+const declarationHeads = new Set([
+  'abstract_class_declaration',
+  'ambient_declaration',
+  'interface_declaration',
+  'internal_module',
+  'module',
+  'type_alias_declaration',
+]);
+
+function afterKeyword(word: Parser.SyntaxNode) {
+  let next = word.nextSibling;
+  while (next?.type === 'comment') next = next.nextSibling;
+  return next;
+}
+
+function separatedDeclaration(word: Parser.SyntaxNode, source: string) {
+  const owner = word.parent;
+  if (!owner || owner.startIndex !== word.startIndex) return false;
+  const next = afterKeyword(word);
+  if (!next || !/[\r\n\u2028\u2029]/u.test(source.slice(word.endIndex, next.startIndex)))
+    return false;
+  // After insertion this must be a declaration, which requires a name.
+  if (word.type === 'async') return next.type === 'function' && !!owner.childForFieldName('name');
+  return declarationHeads.has(owner.type);
+}
+
+function declarationKeywordChanges(root: Parser.SyntaxNode, source: string, changes: Change[]) {
+  const candidates =
+    /\b(?:abstract|async|declare|interface|module|namespace|type)\b(?=[^\S\r\n\u2028\u2029]*(?:[\r\n\u2028\u2029]|\/[*/]))/gu;
+  for (const { index: at, 0: name } of source.matchAll(candidates)) {
+    const word = root.descendantForIndex(at);
+    if (word.type !== name || word.startIndex !== at || !separatedDeclaration(word, source))
+      continue;
+    const escaped = '\\u00' + name.charCodeAt(0).toString(16) + name.slice(1);
+    changes.push({ at, end: word.endIndex, token: escaped + ';' });
+  }
+  if (!source.includes('abstract') && !source.includes('accessor')) return;
+  for (const word of root.descendantsOfType(['abstract', 'accessor'])) {
+    const name = word.type === 'abstract' ? escapedAbstract : escapedAccessor;
+    const token = memberNameChange(word, name, source);
+    if (token) changes.push({ at: word.startIndex, end: word.endIndex, token });
+  }
+}
+
+// A line break separates a field named abstract or accessor from the next
+// member. An error at the name also occurs when a modifier consumed the key.
+function memberNameChange(word: Parser.SyntaxNode, name: string, source: string) {
+  const owner = word.parent;
+  if (owner?.isError) {
+    // A misparsed method can also leave this.abstract inside that error.
+    if (word.previousSibling?.type !== '.') return name;
+    return;
+  }
+  if (owner?.type !== 'public_field_definition' && owner?.type !== 'abstract_method_signature')
+    return;
+  const next = afterKeyword(word);
+  if (owner.childForFieldName('name')?.isMissing || next?.isError) return name;
+  if (next && /[\r\n\u2028\u2029]/u.test(source.slice(word.endIndex, next.startIndex)))
+    return name + ';';
+}
+
 export function keywordChanges(root: Parser.SyntaxNode, source: string): Change[] {
   const changes: Change[] = [];
+  importKeywordChanges(root, source, changes);
   scriptKeywords(root, source, changes);
+  declarationKeywordChanges(root, source, changes);
   const arrow = root.hasError && source.includes('async') && source.includes('=>');
   const loop =
     source.includes('await') &&
@@ -259,6 +350,21 @@ export function keywordChanges(root: Parser.SyntaxNode, source: string): Change[
   return changes;
 }
 
+function validSeparatedKeyword(node: Parser.SyntaxNode, token: string) {
+  if (
+    (token === escapedAbstract + ';' || token === escapedAccessor + ';') &&
+    node.type === 'property_identifier'
+  )
+    return (
+      node.parent?.type === 'public_field_definition' && node.parent.endIndex === node.endIndex
+    );
+  return (
+    node.type === 'identifier' &&
+    (node.text === 'async' ||
+      (node.parent?.type === 'expression_statement' && node.parent.endIndex === node.endIndex))
+  );
+}
+
 export function validKeywordChanges(
   root: Parser.SyntaxNode,
   changes: readonly Change[],
@@ -267,6 +373,8 @@ export function validKeywordChanges(
   if (!changes.length) return true;
   const context = scriptContext(root, source);
   return changes.every(({ at, end, token }, index) => {
+    const imported = validateImportKeyword(root, source, changes[index]);
+    if (imported !== undefined) return imported;
     if (token === ',') return validLoopBinding(root, at);
     if (token === ')') return changes[index - 1]?.token === ' (';
     if (token === ' (') {
@@ -280,6 +388,12 @@ export function validKeywordChanges(
     }
     const node = root.descendantForIndex(at);
     if (node.startIndex !== at || node.endIndex !== end) return false;
+    if (token === escapedAbstract || token === escapedAccessor)
+      return (
+        node.type === 'property_identifier' &&
+        node.parent?.childForFieldName('name')?.id === node.id
+      );
+    if (token.endsWith(';')) return validSeparatedKeyword(node, token);
     if (token === escapedOf)
       return (
         node.parent?.type === 'arrow_function' &&

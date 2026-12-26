@@ -116,6 +116,7 @@ import {
 } from './iteration.js';
 import { callableFlowName, callableKinds, unboundCallableName } from './unbound-callables.js';
 import {
+  constructedOperand,
   recordIndexedInvocation,
   recordIndexedInvocationMember,
   type IndexedInvocations,
@@ -641,8 +642,8 @@ function appliedCallTypes(call: SyntaxNode) {
     : undefined;
 }
 
-// Only a direct name or a static member path can name the constructed value.
-// A grouped factory call or computed choice must not bind its inner name.
+// A construction can supply another constructor. Keep the outer operand's
+// written range. Its identity comes from the inner invocation, never its name.
 function captureGroupedConstructor(
   grouped: Record<string, Capture>,
   nodes: Record<string, SyntaxNode>,
@@ -654,7 +655,13 @@ function captureGroupedConstructor(
     operand.parent?.type === 'variable_declarator' ? unwrapTransparentReceiver(operand) : undefined;
   const callee = value ? value.childForFieldName('constructor') : operand;
   const qualified = callee && constructorPath(callee);
-  if (!qualified) return false;
+  if (!qualified)
+    return (
+      tag === '@reference.name' &&
+      operand.parent?.type === 'new_expression' &&
+      !tsJsCallArguments(operand.parent).length &&
+      !!constructedOperand(operand)
+    );
   const { target, path } = qualified;
   if (tag === '@reference.name' && target.type === 'member_expression') {
     const property = target.childForFieldName('property');

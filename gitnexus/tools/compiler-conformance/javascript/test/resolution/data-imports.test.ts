@@ -94,6 +94,74 @@ export function blocked() { forwarded(); contents.run(); run(); local(); style()
     );
   });
 
+  test('resolves star ambiguity before selecting a namespace member in ' + ext, async () => {
+    const app = 'app.' + ext;
+    const parser = await createParserForLanguage(language, app);
+    const facts = (source: string) => extractJsModuleFacts(parser.parse(source));
+    const repo = buildJsRepoFacts(
+      new Map([
+        ['base.js', facts("export const X = '/path';")],
+        ['mirror.js', facts("export { X } from './base.js';")],
+        ['left.js', facts("export * as ns from './base.js';")],
+        ['right.js', facts("export * as ns from './mirror.js';")],
+        ['via.js', facts("export { ns } from './left.js';")],
+        ['local.js', facts("import * as ns from './base.js'; export { ns };")],
+        ['mixed.js', facts("export * from './left.js'; export * from './local.js';")],
+        ['shared.js', facts("export * from './left.js'; export * from './via.js';")],
+        ['ambiguous.js', facts("export * from './left.js'; export * from './right.js';")],
+        ['deep.js', facts("export * from './ambiguous.js'; export * from './via.js';")],
+        ['explicit.js', facts("export * from './ambiguous.js'; export { ns } from './left.js';")],
+        [
+          app,
+          facts(`import { ns as distinct } from './ambiguous.js';
+import { ns as shared } from './shared.js';
+import { ns as local } from './local.js';
+import { ns as mixed } from './mixed.js';
+import * as deep from './deep.js';
+import { ns as explicit } from './explicit.js';`),
+        ],
+      ]),
+    );
+    assert.equal(resolveJsMemberPath(app, 'shared.X', repo), '/path');
+    assert.equal(resolveJsMemberPath(app, 'explicit.X', repo), '/path');
+    assert.equal(resolveJsMemberPath(app, 'distinct.X', repo), null);
+    assert.equal(resolveJsMemberPath(app, 'deep.ns.X', repo), null);
+    assert.equal(resolveJsMemberPath(app, 'local.X', repo), '/path');
+    assert.equal(resolveJsMemberPath(app, 'mixed.X', repo), null);
+  });
+
+  test('a default expression has its own export binding in ' + ext, async () => {
+    const app = 'app.' + ext;
+    const parser = await createParserForLanguage(language, app);
+    const facts = (source: string) => extractJsModuleFacts(parser.parse(source));
+    for (const [declaration, suffix] of [
+      ["import * as route from './base.js';", '.path'],
+      ["import { path as route } from './base.js';", ''],
+      ["const route = { path: '/path' };", '.path'],
+      ["const route = '/path';", ''],
+    ]) {
+      for (const live of [true, false]) {
+        const publish = live ? 'export { route as default };' : 'export default route;';
+        const repo = buildJsRepoFacts(
+          new Map([
+            ['base.js', facts("export const path = '/path';")],
+            ['holder.js', facts(declaration + ' export { route }; ' + publish)],
+            ['named.js', facts("export { route } from './holder.js';")],
+            ['alias.js', facts("export { default as route } from './holder.js';")],
+            ['barrel.js', facts("export * from './named.js'; export * from './alias.js';")],
+            [app, facts("import direct from './holder.js'; import { route } from './barrel.js';")],
+          ]),
+        );
+        assert.equal(resolveJsMemberPath(app, 'direct' + suffix, repo), '/path', declaration);
+        assert.equal(
+          resolveJsMemberPath(app, 'route' + suffix, repo),
+          live ? '/path' : null,
+          declaration,
+        );
+      }
+    }
+  });
+
   test('data modules cannot supply JS route constants or an axios client in ' + ext, async () => {
     const app = 'app.' + ext;
     const barrel = 'barrel.' + ext;

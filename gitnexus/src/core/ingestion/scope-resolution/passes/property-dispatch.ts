@@ -459,7 +459,13 @@ function makeExecutionScopeLookup(scopes: ScopeResolutionIndexes): (id: ScopeId)
     if (known !== undefined) return known;
     const path: ScopeId[] = [];
     let scope = scopes.scopeTree.getScope(id);
-    while (scope?.kind === 'Block' && scope.parent && !cache.has(scope.id)) {
+    // An object initializer runs in the surrounding body. A method or
+    // callback inside the literal still has its own function scope.
+    while (
+      (scope?.kind === 'Block' || scope?.kind === 'Object') &&
+      scope.parent &&
+      !cache.has(scope.id)
+    ) {
       path.push(scope.id);
       scope = scopes.scopeTree.getScope(scope.parent);
     }

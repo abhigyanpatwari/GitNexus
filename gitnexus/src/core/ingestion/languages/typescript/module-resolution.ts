@@ -31,6 +31,7 @@
  *   6. anything else — external. `null`.
  */
 
+import type { JsFamilyScopeContextOptions } from '../js-family-scope-context.js';
 import type { NodeWorkspacePackages, PackageConditions } from './workspace-packages.js';
 import {
   matchSubpathMap,
@@ -168,6 +169,93 @@ function projectFileOptions(
   };
 }
 
+/** A files/include list selects roots. Their imports can pull additional
+ * scripts into the same program. Both family passes share a scan, while
+ * final import linking receives the config index for just that pass. */
+const importsByScan = new WeakMap<
+  ReadonlySet<string>,
+  {
+    members: Set<string>;
+    typedImports: Map<string, string[]>;
+  }
+>();
+const importsByIndex = new WeakMap<TsconfigIndex, { members: Set<string>; typedPass: boolean }>();
+
+const scriptFile = /\.[cm]?jsx?$/i;
+
+function followsImports(scope: TsconfigScope | null): scope is TsconfigScope {
+  return (
+    scope !== null &&
+    !scope.noResolve &&
+    (scope.allowJs ?? scope.checkJs) === true &&
+    !!(scope.files || scope.include || scope.exclude)
+  );
+}
+
+export function scriptProjectWorklist(
+  options: Pick<
+    JsFamilyScopeContextOptions,
+    'resolutionConfig' | 'allScannedPaths' | 'primaryFilePaths'
+  >,
+  typedPass: boolean,
+) {
+  const { resolutionConfig: config, allScannedPaths: scan, primaryFilePaths: paths } = options;
+  const index = (config as { tsconfigs?: TsconfigIndex } | undefined)?.tsconfigs;
+  if (!index?.scopes.some(followsImports)) return;
+  const state = importsByScan.get(scan) ?? {
+    members: new Set<string>(),
+    typedImports: new Map<string, string[]>(),
+  };
+  const { members, typedImports } = state;
+  importsByScan.set(scan, state);
+  importsByIndex.set(index, { members, typedPass });
+
+  const queue: string[] = [];
+  const deferred = new Set<string>();
+  const included = (project: TsconfigScope, file: string) =>
+    members.has(file) || selectionOf(project)(file);
+  for (const file of paths) {
+    const scope = tsconfigFor(index, file);
+    if (followsImports(scope)) {
+      if (!included(scope, file)) {
+        deferred.add(file);
+        continue;
+      }
+      members.add(file);
+    }
+    queue.push(file);
+  }
+  const include = (target: string) => {
+    const work = [target];
+    for (const file of work) {
+      if (members.has(file)) continue;
+      members.add(file);
+      if (deferred.delete(file)) queue.push(file);
+      const dependencies = typedImports.get(file);
+      if (!dependencies) continue;
+      typedImports.delete(file);
+      for (const path of dependencies) work.push(path);
+    }
+  };
+  return {
+    queue,
+    deferred,
+    follow(from: string, target: string) {
+      if (members.has(target)) return;
+      const scope = tsconfigFor(index, from);
+      if (!followsImports(scope) || tsconfigFor(index, target) !== scope) return;
+      if (included(scope, from)) include(target);
+      // Typed files use the same compiler resolution inside and outside
+      // a project. Retain only their resolved paths until a script imports them.
+      else if (typedPass && !scriptFile.test(from)) {
+        const edges = typedImports.get(from);
+        if (edges) edges.push(target);
+        else typedImports.set(from, [target]);
+      }
+    },
+  };
+}
+
 interface ImportRedirects {
   readonly active: Set<string>;
   attempts: number;
@@ -180,20 +268,43 @@ function resolveInProject(
   config: TsconfigScope | null,
   redirects?: ImportRedirects,
 ): string | null {
-  const script = /\.[cm]?jsx?$/i.test(ctx.fromFile);
-  // A nearby compiler project can select ordinary JavaScript or even a
-  // native launcher. Its paths and suffixes do not govern excluded scripts.
-  const compilerScript =
-    script &&
-    config !== null &&
-    (config.allowJs ?? config.checkJs) === true &&
-    selectionOf(config)(ctx.fromFile);
+  const script = scriptFile.test(ctx.fromFile);
+  if (script && config) {
+    const program = ctx.tsconfigs && importsByIndex.get(ctx.tsconfigs);
+    const selected =
+      (config.allowJs ?? config.checkJs) === true &&
+      (program?.members.has(ctx.fromFile) || selectionOf(config)(ctx.fromFile));
+    if (!selected) {
+      const runtime = resolveWithOptions(specifier, ctx, null, true, redirects);
+      // A context script may still be imported by a JavaScript root. Leave
+      // conflicting choices to its own pass until membership is established.
+      if (
+        runtime &&
+        program?.typedPass &&
+        followsImports(config) &&
+        resolveWithOptions(specifier, ctx, config, true, redirects) !== runtime
+      )
+        return null;
+      return runtime;
+    }
+  }
+  return resolveWithOptions(specifier, ctx, config, script, redirects);
+}
+
+function resolveWithOptions(
+  specifier: string,
+  ctx: TsModuleResolutionContext,
+  project: TsconfigScope | null,
+  script: boolean,
+  redirects?: ImportRedirects,
+): string | null {
+  const compilerScript = script && project !== null;
   // Explicit Node launchers retain their loader's conditions and extensions.
-  const bundled = compilerScript && usesBundler(config);
+  const bundled = compilerScript && usesBundler(project);
   const nativeScript = script && isNativeJavaScript(ctx, compilerScript, bundled);
   const typescript = !script || (bundled && !nativeScript);
-  const conditions = packageConditions(ctx, config, typescript, nativeScript);
-  const files = projectFileOptions(conditions, config);
+  const conditions = packageConditions(ctx, project, typescript, nativeScript);
+  const files = projectFileOptions(conditions, project);
 
   // 1. A path specifier.
   if (specifier.startsWith('/') || specifier.startsWith('.'))
@@ -201,13 +312,13 @@ function resolveInProject(
 
   const internal = specifier.startsWith('#');
 
-  if (config && (!script || compilerScript)) {
-    const alias = resolveCompilerAlias(specifier, ctx, config, files, nativeScript);
+  if (project) {
+    const alias = resolveCompilerAlias(specifier, ctx, project, files, nativeScript);
     if (alias !== null) return alias;
   }
 
   if (!ctx.workspacePackages) return null;
-  if (internal) return resolveSubpathImport(specifier, ctx, conditions, config, redirects);
+  if (internal) return resolveSubpathImport(specifier, ctx, conditions, project, redirects);
   return resolveNodeWorkspaceImport(specifier, ctx.workspacePackages, ctx.allFilePaths, conditions);
 }
 

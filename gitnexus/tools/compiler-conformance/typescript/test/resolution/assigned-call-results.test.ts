@@ -97,3 +97,62 @@ export function unresolved() { return null; }
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('reads the declared variable after a typed closure write without losing receiver evidence', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-closure-write-'));
+  try {
+    writeFixtureRepo(root, {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          module: 'NodeNext',
+          strict: true,
+          noEmit: true,
+          types: ['node'],
+          typeRoots: [path.resolve(import.meta.dirname, '../../../../../node_modules/@types')],
+        },
+      }),
+      'entry.cts': `let cache: number | null = null;
+exports.cache = function(value: number) {
+  cache = value;
+  return cache;
+};
+`,
+      'scopes.ts': `class Item { run() {} }
+class Decoy { run() {} }
+let current: Item | Decoy | null = null;
+export function save(value: Item) {
+  current = value;
+  current.run();
+  return current;
+}
+export function outer() {
+  let current = 0;
+  function replace(value: number) {
+    const copy = value;
+    current = copy;
+    return current;
+  }
+  return replace;
+}
+export function shadow(current: number, value: number) {
+  current = value;
+  return current;
+}
+`,
+    });
+    const { pipeline, counts } = await compareProject(root, { workerPoolSize: 1 });
+    assert.equal(counts.VARIABLE_READS, 3);
+    assert.equal(counts.CALLS, 1);
+    assert.deepEqual(
+      [...pipeline.graph.iterRelationshipsByType('ACCESSES')].map((edge) => edge.id).sort(),
+      [
+        'rel:ACCESSES:File:entry.cts->Function:entry.cts:cache:write:2:0:5:1',
+        'rel:ACCESSES:Function:entry.cts:cache->Const:entry.cts:cache:read:4:9:4:14',
+        'rel:ACCESSES:Function:scopes.ts:outer->Function:scopes.ts:outer.replace@10:2:read:16:9:16:16',
+        'rel:ACCESSES:Function:scopes.ts:save->Const:scopes.ts:current:read:7:9:7:16',
+      ],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

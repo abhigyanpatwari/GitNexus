@@ -116,7 +116,9 @@ function projectSyntax(
 function hasAsiComment(comment: Parser.SyntaxNode, source: string): boolean {
   if (!comment.text.startsWith('/*') || !/[\r\n\u2028\u2029]/u.test(comment.text)) return false;
   const parent = comment.parent;
-  if (parent?.type === 'class_body') return false;
+  // A displaced member name can wrap the comment and parameters in ERROR.
+  const owner = parent?.isError ? parent.parent : parent;
+  if (owner?.type === 'class_body' || owner?.type === 'abstract_method_signature') return false;
   if (
     !parent?.hasError &&
     parent?.type !== 'return_statement' &&
@@ -189,7 +191,12 @@ export function recoverJsTsSyntax(tree: Parser.Tree, source: string): Parser.Tre
   let resources = resourceChanges(root, source);
   let keywords = keywordChanges(root, source);
   const constructors = nestedNewChanges(root, source, reparseWithGrammar);
-  const genericCalls = genericCallChanges(root, source);
+  // A type argument recovered from a comparison can expose a call that
+  // needs grouping under await or a binary operator. Use its original spans.
+  const callRoot = typeImports.some((edit) => edit.token === '|')
+    ? projectSyntax(input, source, typeImports)?.rootNode
+    : root;
+  const genericCalls = genericCallChanges(callRoot ?? root, source);
   const escapes = taggedEscapeChanges(root, source);
   const legacyScript = legacyScriptChanges(input, source);
   const checkExports = root.hasError && source.includes('with') && source.includes('export');

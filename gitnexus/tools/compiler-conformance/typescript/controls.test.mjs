@@ -1055,6 +1055,159 @@ test('same-line type declarations retain exact columns and distinct uses', async
   await compareProject(project);
 });
 
+test('repeated recovery preserves nested, optional and asserted constructor ranges', () => {
+  const source = 'new new Maker()(); new (new Maker!())!()?.run(); new Factory()?.();';
+  for (const grammar of [TypeScript.typescript, TypeScript.tsx]) {
+    const parser = new Parser();
+    parser.setLanguage(grammar);
+    let tree = parser.parse(source);
+    for (let pass = 0; pass < 2; pass++) {
+      tree = typescriptProvider.recoverParseTree(tree, source);
+      assert.equal(tree.rootNode.hasError, false);
+      assert.deepEqual(
+        tree.rootNode
+          .descendantsOfType('new_expression')
+          .map(({ startIndex, endIndex }) => source.slice(startIndex, endIndex)),
+        [
+          'new new Maker()()',
+          'new Maker()',
+          'new (new Maker!())!()',
+          'new Maker!()',
+          'new Factory()',
+        ],
+      );
+    }
+  }
+});
+
+test('merged constructors retain the producer class through grouping and assertions', async (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'gitnexus-constructor-result-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(project, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: {
+        target: 'ESNext',
+        module: 'ESNext',
+        moduleResolution: 'bundler',
+        strict: true,
+        types: [],
+        lib: ['esnext'],
+        noEmit: true,
+      },
+    }),
+  );
+  const library = path.join(project, 'library.ts');
+  const consumer = path.join(project, 'consumer.ts');
+  const producer = `export class Child { run() { return 1; } }
+export interface Factory { /** Class object. */ new (/* empty */): Child; }
+export class Factory { /** Factory. */ constructor(/* empty */) { return Child; } }
+`;
+  writeFileSync(library, producer);
+  writeFileSync(
+    consumer,
+    `import {Factory as Maker} from './library.js';
+class Child { run() { return 2; } }
+export function nested() { return new new Maker()().run(); }
+export function grouped() { return new (new Maker(/*empty*/))(/*empty*/).run(); }
+export function separated() { const C = new Maker(); return new C().run(); }
+export function asserted() { return new new Maker!()!().run(); }
+export function optional() { return new (new Maker())()?.run(); }
+export function both() { return new (new Maker!())!()?.run(); }
+export function decoy(item: Child) { return item.run(); }
+`,
+  );
+  await compareProject(project, {}, [], ({ reference }) => {
+    const sites = reference.CALLS.sites;
+    assert.equal(sites.length, 19);
+    for (let line = 3; line <= 8; line++)
+      assert.deepEqual(
+        sites
+          .filter(({ start }) => start.startsWith(line + ':'))
+          .map(({ target }) => target)
+          .sort(compareCodeUnits),
+        ['library.ts#1:21', 'library.ts#1:7', 'library.ts#3:7'],
+      );
+  });
+  // A compatible signature can describe a different class from the returned value.
+  const members = Array.from({ length: 34 }, (_, i) => 'static m' + i + '() {}').join('\n');
+  writeFileSync(
+    consumer,
+    `import {Factory as Maker} from './library.js';
+export class Child { run() { return 2; } }
+export class Decoy { run() { return 3; } }
+export interface Different { new (): Child; }
+export class Different { constructor() { return Decoy; } }
+export interface Dynamic { new (): Child; }
+export class Dynamic { constructor(Child = Decoy) { return Child; } }
+export interface F { new (): Child; }
+export class F { constructor() { if (Math.random()) return Decoy; return Child; } }
+export class Trap {
+  'new F()'() { return Child; }
+  '(new F())'() { return Decoy; }
+  nested() { return new new F()().run(); }
+  grouped() { return new (new F())().run(); }
+  control() { return this['new F()'](); }
+}
+export class Wide { run() { return 5; } ${members} constructor() { return new Decoy(); } }
+export interface Large { new (): Wide; }
+export class Large { constructor() { return Wide; } }
+export function truncated() { return new (new Large())().run(); }
+export function mismatch() { return new (new Different())().run(); }
+export function shadow() { return new (new Dynamic())().run(); }
+export function stale() { let C = new Maker(); C = Child; return new C().run(); }
+export function deferred() { let C = new Maker(); const change = () => { C = Child }; change(); return new C().run(); }
+export function parameter(source: typeof Maker) { return new (new source())().run(); }
+`,
+  );
+  compilerReport(project);
+  const { graph } = await runPipelineFromRepo(project, () => {});
+  const calls = [...graph.iterRelationshipsByType('CALLS')];
+  const targets = (source) =>
+    calls.filter(({ sourceId }) => sourceId === source).map(({ targetId }) => targetId);
+  for (const method of ['nested', 'grouped', 'control']) {
+    assert.deepEqual(targets(`Method:consumer.ts:Trap.${method}#0`), [
+      method === 'control' ? 'Method:consumer.ts:Trap.new F()#0' : 'Class:consumer.ts:F',
+    ]);
+  }
+  for (const [source, factory, file] of [
+    ['truncated', 'Large', 'consumer.ts'],
+    ['mismatch', 'Different', 'consumer.ts'],
+    ['shadow', 'Dynamic', 'consumer.ts'],
+    ['stale', 'Factory', 'library.ts'],
+    ['deferred', 'Factory', 'library.ts'],
+    ['parameter', 'Factory', 'library.ts'],
+  ]) {
+    const actual = targets('Function:consumer.ts:' + source);
+    assert.ok(actual.includes(`Class:${file}:${factory}`));
+    assert.ok(!actual.some((id) => id.endsWith('.run#0') || /:(?:Child|Wide|Decoy)$/.test(id)));
+  }
+
+  // A direct eval in the producing module can replace even a class binding.
+  writeFileSync(
+    library,
+    producer +
+      `export class Decoy { run() { return 0; } }
+export function change() { if (Math.random()) return; (eval)('Child = Decoy'); }
+change();
+`,
+  );
+  writeFileSync(
+    consumer,
+    `import {Factory as Maker} from './library.js';
+export function guarded() { return new new Maker()().run(); }
+`,
+  );
+  compilerReport(project);
+  const modified = await runPipelineFromRepo(project, () => {});
+  assert.deepEqual(
+    [...modified.graph.iterRelationshipsByType('CALLS')]
+      .filter(({ sourceId }) => sourceId === 'Function:consumer.ts:guarded')
+      .map(({ targetId }) => targetId),
+    ['Class:library.ts:Factory'],
+  );
+});
+
 test('constructors with the same class name resolve in their own namespaces', () => {
   const calls = compilerReport(path.resolve(root, '../typescript-namespace-constructors')).CALLS;
   const [localA, localB, qualifiedA, qualifiedB] = calls.sites;

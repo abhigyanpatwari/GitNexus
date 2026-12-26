@@ -167,6 +167,60 @@ for (const file of ['calls.ts', 'calls.tsx']) {
 }
 
 for (const file of ['calls.ts', 'calls.tsx']) {
+  test('preserves an import type in the first call argument in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    for (const [type, args] of [
+      ["typeof import('./api.js')", '()'],
+      ["typeof /* 🧪 */ import('./api.js')", '(0)'],
+      ["typeof import('./api.js')['load']", '(value)'],
+      ["import('./api.js').Item", '()'],
+    ]) {
+      const call = 'load<' + type + '>' + args;
+      const source = 'async function read() { return { ...(await ' + call + ') }; }';
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      const at = source.indexOf(call);
+      const node = tree.rootNode.namedDescendantForIndex(at, at + call.length);
+      assert.equal(tree.rootNode.hasError, false, source);
+      assert.equal(node.type, 'call_expression', source);
+      assert.equal(node.text, call);
+      assert.equal(node.childForFieldName('function')?.text, 'load');
+      assert.equal(node.childForFieldName('type_arguments')?.text, '<' + type + '>');
+      const [specifier] = node.descendantsOfType('string');
+      assert.equal(specifier?.startIndex, source.indexOf("'./api.js'"));
+      assert.equal(typescriptProvider.recoverParseTree?.(tree, source), tree);
+    }
+    for (const comparison of [
+      "n < typeof import('./api.js') > other",
+      "n < typeof import('./api.js') > +other",
+      'n < typeof import(path) > (other)',
+      "n < typeof import('./api.js') && n > (other)",
+    ]) {
+      const raw = parser.parse(comparison);
+      assert.equal(typescriptProvider.recoverParseTree?.(raw, comparison), raw, comparison);
+    }
+    await assertCachedCalls(
+      {
+        'api.ts': 'export function load() {}',
+        [file]: `function load<T>(x?: unknown) { return x as T; }
+export async function read() { return await load<typeof import('./api.js')>(); }
+export function apply() { return load<typeof import('./api.js')>(0); }`,
+      },
+      [
+        'Function:' + file + ':read -> Function:' + file + ':load',
+        'Function:' + file + ':apply -> Function:' + file + ':load',
+      ],
+      ({ graph }) => {
+        const imports = Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+          edge.sourceId,
+          edge.targetId,
+          edge.reason?.endsWith('(deferred)'),
+        ]);
+        assert.deepEqual(imports, [['File:' + file, 'File:api.ts', false]]);
+      },
+    );
+  });
+
   test('keeps the arguments of nested constructors with their owners in ' + file, async () => {
     const parser = await createParserForLanguage(typescriptProvider.id, file);
     // The compiler distinguishes every NewExpression from a call on its result.

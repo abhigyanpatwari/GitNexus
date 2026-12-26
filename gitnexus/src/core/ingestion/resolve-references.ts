@@ -233,6 +233,11 @@ function withBoundTypes(input: ResolveReferencesInput, lookup: ReferenceLookup):
   };
 }
 
+function hasValueBarrier(claim: NameClaimResult): boolean {
+  if (claim.claims.length) return claim.claims.some((entry) => entry.invalidatesValue);
+  return claim.typeBinding !== undefined && claim.scope?.lookupPolicy?.nameClaimsComplete === true;
+}
+
 /** Preserve every candidate for callers that must reject ambiguous edits. */
 export function createReferenceLookup(
   input: ResolveReferencesInput,
@@ -260,7 +265,7 @@ export function createReferenceLookup(
         currentSite?.kind !== 'read' ||
         currentSite.explicitReceiver !== undefined ||
         name !== currentSite.name ||
-        !claim.claims.some((entry) => entry.invalidatesValue)
+        !hasValueBarrier(claim)
       )
         return claim;
       // A source read still names the declaration after a write. Value and

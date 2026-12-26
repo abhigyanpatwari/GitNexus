@@ -1737,13 +1737,20 @@ function canonicalBindingKey(
   const byName = lexical.lookupPolicy?.callableWrites;
   if (!byName || !Object.hasOwn(byName, operand.name)) return key;
   const writes = byName[operand.name];
-  if (!destination && deferredRead(scopes, operand.inScope, lexical.id)) {
-    // A closure's source position cannot order its execution. Only a write
-    // proven to reach every later invocation can supply a unique value.
-    const last = writes.at(-1);
-    return last?.reachesDeferredReads ? writeKey(key, last) : key + '\0?';
+  if (!deferredRead(scopes, operand.inScope, lexical.id))
+    return assignedValueKey(key, writes, operand, destination);
+  // A closure can order its own writes, but its destinations must not
+  // contaminate a captured initializer or a sibling closure's reads.
+  const own = scopes.scopeTree.getScope(operand.inScope)?.lookupPolicy?.callableWrites;
+  if (own && Object.hasOwn(own, operand.name)) {
+    const assigned = assignedValueKey(key, own[operand.name], operand, destination);
+    if (assigned !== key) return assigned;
   }
-  return assignedValueKey(key, writes, operand, destination);
+  if (destination) return writeKey(key, operand.atRange);
+  // A closure's source position cannot order its execution. Only a write
+  // proven to reach every later invocation can supply a unique value.
+  const last = writes.at(-1);
+  return last?.reachesDeferredReads ? writeKey(key, last) : key + '\0?';
 }
 
 function unresolvedBindingKey(

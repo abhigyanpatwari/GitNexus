@@ -72,6 +72,7 @@ type Projection =
       members: number;
       abstract?: true;
       explicitConstructor?: true;
+      constructorResult?: string;
       // A leading colon marks an inferred primitive (e.g. :number).
       // null means a method body with no proved return type.
       methodResults?: Record<string, string | null>;
@@ -559,6 +560,25 @@ export function projectedMapAlias(name: string, source: TypeRef, indexes: ScopeR
   return { ...fact, parameters: alias.typeParameters, source: binding };
 }
 
+/** Only an unparameterized construct signature or a single return of a
+ * class value can establish a constructor result without substitution. */
+function constructorResult(body: SyntaxNode, shape: ProjectionShape) {
+  if (shape.members !== 1 || (!shape.explicitConstructor && body.type !== 'interface_body')) return;
+  const member = body.namedChildren.find((child) => !child.isExtra);
+  const parameters = member?.childForFieldName('parameters');
+  if (!member || !parameters || parameters.namedChildren.some((child) => !child.isExtra)) return;
+  if (member.type === 'construct_signature' && !member.childForFieldName('type_parameters'))
+    return name(member.childForFieldName('type')?.lastNamedChild);
+  if (
+    member.type !== 'method_definition' ||
+    shape.methodResults?.[':constructor'] !== null ||
+    shape.restrictions?.[':constructor']
+  )
+    return;
+  const result = singleReturnExpression(member);
+  if (result?.type === 'identifier') return canonicalTypeScriptName(result.text);
+}
+
 export function recordProjection(
   anchor: SyntaxNode,
   type: SyntaxNode | null,
@@ -580,6 +600,10 @@ export function recordProjection(
           ((anchor.type === 'type_alias_declaration' && typeAliasApplication(type)) ||
             shapeEvidence(anchor, type, parameterName)))));
   if (fact) {
+    if (fact.kind === 'shape' && anchor.namedChildCount === 2) {
+      const result = constructorResult(type, fact);
+      if (result) fact.constructorResult = result;
+    }
     facts ??= {};
     const { row, column } = anchor.startPosition;
     facts[row + 1 + ':' + column] = fact;
@@ -600,6 +624,15 @@ function restrictsConstruction(fact: Projection) {
   return fact.kind === 'shape' && !!(fact.abstract || fact.restrictions?.[':constructor']);
 }
 
+/** The lexical pass removes a published constructor if its value changes. */
+function exportedClassName(def: SymbolDefinition, workspace?: Workspace) {
+  if (def.type !== 'Class' || !def.declarationRange) return;
+  const key = simpleQualifiedName(def);
+  const source = workspace?.files.get(def.filePath);
+  if (key && source?.exportedConstructors?.[':' + key] === sourceRangeKey(def.declarationRange))
+    return key;
+}
+
 /** Look up the actual constructor in the producer, never by its name at the call. */
 function bindImportedResult(
   { scope, name, at: position, getter }: NonNullable<ReceiverFacts['importedResults']>[number],
@@ -612,10 +645,7 @@ function bindImportedResult(
   if (origin !== 'import' || def.type !== 'Class' || !def.declarationRange) return;
   const type = lookupNameClaim(value.scope.id, name, indexes, { position, purpose: 'type' });
   if (type.bindings.length !== 1 || type.bindings[0].def.nodeId !== def.nodeId) return;
-  const key = simpleQualifiedName(def);
-  const source = workspace.files.get(def.filePath);
-  if (!key || source?.exportedConstructors?.[':' + key] !== sourceRangeKey(def.declarationRange))
-    return;
+  if (!exportedClassName(def, workspace)) return;
   const target = constructorDeclaration(def.nodeId, def.nodeId, indexes);
   if (!target || target.shape.explicitConstructor) return;
   const fn = indexes.scopeTree.getScope(scope);
@@ -700,6 +730,33 @@ export function importedConstructionResults(indexes: ScopeResolutionIndexes) {
 
 function at(workspace: Workspace | undefined, file: string, range?: SourcePosition) {
   return range && workspace?.files.get(file)?.projections?.[range.startLine + ':' + range.startCol];
+}
+
+/** The construct signature and the implementation must name the same
+ * unmodified class in the producer's module. Structural compatibility
+ * alone would permit another class with identical methods. */
+export function constructedResult(factory: SymbolDefinition, indexes: ScopeResolutionIndexes) {
+  const workspace = workspaces.get(indexes.scopeTree);
+  const shape = at(workspace, factory.filePath, factory.declarationRange);
+  if (shape?.kind !== 'shape' || !shape.explicitConstructor || !shape.constructorResult) return;
+  const key = exportedClassName(factory, workspace);
+  if (!key) return;
+  const owner = classScope(indexes, factory.nodeId);
+  const scope = owner && indexes.scopeTree.getParent(owner.id);
+  const peers = scope?.bindings.get(key);
+  if (!scope || peers?.length !== 2 || !peers.some(({ def }) => def.nodeId === factory.nodeId))
+    return;
+  const signature = peers.find(({ def }) => def.type === 'Interface')?.def;
+  if (!signature || signature.filePath !== factory.filePath) return;
+  const contract = at(workspace, signature.filePath, signature.declarationRange);
+  const result = shape.constructorResult;
+  if (contract?.kind !== 'shape' || contract.constructorResult !== result) return;
+  const values = scope.bindings.get(result);
+  const target = values?.length === 1 ? values[0].def : undefined;
+  if (target?.filePath !== factory.filePath || exportedClassName(target, workspace) !== result)
+    return;
+  const child = constructorDeclaration(target.nodeId, target.nodeId, indexes);
+  if (child && !child.shape.explicitConstructor) return target;
 }
 
 type InlineConstruction = { file: ParsedFile; inner: ReferenceSite; outer: ReferenceSite };

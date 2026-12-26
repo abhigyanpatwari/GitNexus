@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { writeFixtureRepo } from '../../../support/fixtures.js';
+import { compareProject } from '../../check.mjs';
 
 const project = new URL(
   '../../../../../test/fixtures/compiler-conformance/typescript-namespace-type-merging/',
@@ -9,6 +14,34 @@ const project = new URL(
 );
 const api = readFileSync(new URL('api.ts', project), 'utf8');
 const app = readFileSync(new URL('app.ts', project), 'utf8');
+
+test('only namespace-capable values support an unqualified import alias', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-namespace-alias-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  writeFixtureRepo(root, {
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: { module: 'Preserve', strict: true, types: [], noEmit: true },
+    }),
+    'index.ts': `namespace Values {
+  export class Plain { run() {} }
+  export class Merged { run() {} }
+  export namespace Merged { export function create() { return new Merged(); } }
+  export enum State { Active }
+}
+import Box = Values.Plain;
+import Invalid = Box;
+import Task = Values.Merged;
+import Copy = Task;
+import Code = Values.State;
+import Other = Code;
+export function identity(value: Other): Code { return value; }
+export function accepted() { new Box().run(); new Copy().run(); Copy.create().run(); }
+export function rejected() { new Invalid().run(); }`,
+  });
+  const { counts } = await compareProject(root, {}, ['index.ts:8:17 TS2702']);
+  assert.equal(counts.USES, 2);
+  assert.equal(counts.CALLS, 7);
+});
 
 test('a type parameter leaves a same-name namespace import available as a qualifier', async () => {
   await assertCachedCalls(

@@ -187,3 +187,101 @@ export function localKeys(rows: Rows, dict: Dictionary) {
     dict[asserted].save(),
   ];
 }
+
+export function writtenKeys(rows: Rows) {
+  let slot: 0 | 1 = 0;
+  const before = rows[slot].save();
+  const original = slot;
+  slot = 1;
+  return [before, rows[slot].save(), rows[original].save()];
+}
+
+export function keyAfterInitializer(rows: Rows) {
+  let slot: 0 | 1 = 1, replacement = (slot = 0);
+  return rows[slot].save();
+}
+
+export function orderedKeyWrites(rows: Rows) {
+  let slot: 0 | 1 = 0;
+  const initial = 0, second = (slot = 1);
+  const before = rows[slot].save();
+  const next = (slot = 1), last = (slot = 0);
+  return [before, rows[slot].save()];
+}
+
+export function patternKeys(rows: Rows) {
+  let slot: 0 | 1 = 0, other: 0 | 1 = 1;
+  [other, slot] = [0, 1];
+  const first = rows[slot].save();
+  ({ left: slot, other } = { left: 0, other: 1 });
+  return [first, rows[slot].save(), rows[other].save()];
+}
+
+export function keyChoice(dict: Dictionary, name: string) {
+  return name === 'start' ? dict[name].save() : dict[name].save();
+}
+
+export function guardedCopies(rows: Rows, slot: number) {
+  if (slot === 0) {
+    const saved = slot;
+    return rows[saved].save();
+  }
+  const saved = slot;
+  return rows[saved].save();
+}
+
+export function samePrimitive(mixed: Mixed, name: string) {
+  if (name == '0') {
+    mixed[name].save();
+  } else {
+    const saved = name;
+    mixed[saved].save();
+  }
+}
+
+export function aliasChoice(mixed: Mixed, name: string) {
+  const key = name;
+  if (key !== '0') return mixed[key].save();
+  return mixed[key].save();
+}
+
+export function shadowedKey(rows: Rows) {
+  const slot: 0 | 1 = 0;
+  {
+    const slot = 1;
+    rows[slot].save();
+  }
+  return rows[slot].save();
+}
+
+export function skippedWrite(rows: Rows) {
+  let slot: 0 | 1 = 0;
+  if (false) slot = 1;
+  return rows[slot].save();
+}
+
+export function independentChoice(rows: Rows, slot: number) {
+  const saved = slot;
+  if (slot === 0) return rows[saved].save();
+  return rows[saved].save();
+}
+
+export function writtenPatternSlots(rows: Rows) {
+  let slot: 0 | 1 = 0;
+  [slot = 1] = [];
+  const missing = rows[slot].save();
+  [, slot] = [1, 0];
+  const skipped = rows[slot].save();
+  [slot, slot] = [0, 1];
+  const repeated = rows[slot].save();
+  ({first: slot, last: slot} = {first: 1, last: 0});
+  return [missing, skipped, repeated, rows[slot].save()];
+}
+
+export function spreadPatternSlots(rows: Rows) {
+  let slot: 0 | 1 = 0, other: 0 | 1 = 1;
+  [other, slot] = [0, ...([1] as const)];
+  const before = rows[slot].save();
+  ({value: slot} = {...{value: 0 as const}});
+  return [before, rows[slot].save()];
+}

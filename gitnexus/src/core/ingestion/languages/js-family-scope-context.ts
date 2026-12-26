@@ -47,6 +47,12 @@ export interface JsFamilyScopeContextOptions {
   readonly entryFileContents: ReadonlyMap<string, string>;
   readonly allScannedPaths: ReadonlySet<string>;
   readonly resolutionConfig: unknown;
+  /** Visit project roots first, promoting dependencies as they are discovered. */
+  readonly project?: {
+    readonly queue: string[];
+    readonly deferred: Set<string>;
+    follow(from: string, target: string): void;
+  };
 }
 
 /**
@@ -100,8 +106,8 @@ export function collectJsFamilyScopeContextPaths(
     entryFileContents,
     allScannedPaths,
     resolutionConfig,
+    project,
   } = options;
-
   const resolveTargets = (
     parsedImport: ParsedImport,
     fromFile: string,
@@ -118,8 +124,9 @@ export function collectJsFamilyScopeContextPaths(
       },
     );
     if (resolved === null) return [];
-    if (typeof resolved === 'string') return [resolved];
-    return resolved;
+    if (typeof resolved !== 'string') return resolved;
+    if (project && allScannedPaths.has(resolved)) project.follow(fromFile, resolved);
+    return [resolved];
   };
 
   const getParsed = (filePath: string): ParsedFile | undefined => {
@@ -136,11 +143,16 @@ export function collectJsFamilyScopeContextPaths(
   };
 
   const visited = new Set<string>(primaryFilePaths);
-  const queue = [...primaryFilePaths];
-  // for...of reads the array length on every step, so files appended to
-  // the queue while traversing are visited in order — the same order
-  // the previous head-index loop visited them, without the O(n) shift().
-  for (const current of queue) {
+  const queue = project?.queue ?? [...primaryFilePaths];
+  const deferred = project?.deferred;
+  // Follow selected roots and their dependencies before resolving unrelated
+  // files as standalone scripts. Every file is still visited exactly once.
+  for (let i = 0; i < queue.length || deferred?.size; i++) {
+    if (i === queue.length && deferred) {
+      for (const file of deferred) queue.push(file);
+      deferred.clear();
+    }
+    const current = queue[i];
     const parsed = getParsed(current);
     if (parsed === undefined) continue;
     enqueueSiblingTargets(

@@ -3,6 +3,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import {
   nodeToCapture,
+  outerParenthesizedExpression,
   sourceRangeKey,
   syntheticCapture,
   type SyntaxNode,
@@ -147,7 +148,13 @@ export type AliasWrite<Scope> = {
   write?: SyntaxNode;
 };
 
-type Change = { at: number; reassigned: boolean; initial?: SyntaxNode; write?: SyntaxNode };
+type Change = {
+  at: number;
+  reassigned: boolean;
+  escaped: boolean;
+  initial?: SyntaxNode;
+  write?: SyntaxNode;
+};
 
 function firstAliasWrites<Scope>(
   writes: readonly AliasWrite<Scope>[],
@@ -163,6 +170,7 @@ function firstAliasWrites<Scope>(
     first.set(name, {
       at: owner === scope ? Math.min(previous?.at ?? at, at) : 0,
       reassigned: !!assignment || !!previous?.reassigned,
+      escaped: !write || !!previous?.escaped,
       write: !previous && owner === scope ? write : undefined,
     });
     changed.set(owner, first);
@@ -443,11 +451,14 @@ export function localCallableAliases<Scope>(
     const bindings = objects.get(key) ?? new Map<Scope, SyntaxNode>();
     bindings.set(scope, value);
     objects.set(key, bindings);
-    if (!changed.get(scope)?.has(key) && node.parent?.parent?.type !== 'export_statement') {
-      const entries = literalBindings(value);
-      fields.set(value.id, entries);
-      localRegistrations(name, entries, registrations);
-    }
+    const change = changed.get(scope)?.get(key);
+    if (change?.escaped || change?.reassigned || node.parent?.parent?.type === 'export_statement')
+      return;
+    const entries = literalBindings(value);
+    // A property write invalidates a literal's saved values, but the same
+    // private receiver still owns its initial registrations.
+    if (!change) fields.set(value.id, entries);
+    localRegistrations(name, entries, registrations);
   }
 
   function recordAlias(
@@ -575,6 +586,10 @@ export function escapesLiteral(
   parent: SyntaxNode | undefined,
   localNames: ReadonlySet<string>,
 ) {
+  if (parent?.type === 'parenthesized_expression') {
+    node = outerParenthesizedExpression(parent);
+    parent = node.parent ?? undefined;
+  }
   if (!parent) return false;
   switch (parent.type) {
     case 'member_expression':

@@ -193,6 +193,10 @@ export function rangesOverlap(a: Range, b: Range): boolean {
   );
 }
 
+function isDeclarationRead(options: NameLookupOptions) {
+  return options.declarationOnly && !options.callee;
+}
+
 /** The claims a lookup can see: a callee lookup skips declarations that are never callees. */
 function visibleClaims(
   scope: Scope,
@@ -200,7 +204,7 @@ function visibleClaims(
   options: NameLookupOptions,
 ): readonly NameClaim[] {
   const claims = nameClaimsFor(scope, name);
-  if (options.declarationOnly && !options.callee && claims.some((c) => c.invalidatesValue))
+  if (isDeclarationRead(options) && claims.some((c) => c.invalidatesValue))
     return claims.filter((c) => !c.invalidatesValue);
   if (options.callee !== true || !claims.some((c) => c.neverCallee === true)) return claims;
   return claims.filter((c) => c.neverCallee !== true);
@@ -481,12 +485,12 @@ export function lookupLexicalName(
     const ownType = takeover !== undefined ? takeover.type : scope.typeBindings.get(name);
     // A takeover whose value has no known type still owns the name over its
     // span: the local holds that value, never an enclosing binding. Under
-    // complete claims a fact without a claim is a write, and an untyped write
-    // declares nothing.
-    const typeFactOwnsName =
-      ownType !== undefined
-        ? !(scope.lookupPolicy?.nameClaimsComplete && isInferredWrite(ownType.source))
-        : takeover !== undefined && scope.lookupPolicy?.nameClaimsComplete !== true;
+    // complete claims a fact without a claim is a write. Following an alias
+    // may copy the source's annotation, but cannot give the write ownership
+    // of a declaration. Receiver lookups still need the copied type.
+    const typeFactOwnsName = scope.lookupPolicy?.nameClaimsComplete
+      ? !isDeclarationRead(options) && ownType !== undefined && !isInferredWrite(ownType.source)
+      : ownType !== undefined || takeover !== undefined;
     const visibleImports = imports.length === 0 ? imports : usableImports(imports, options.purpose);
     const ownsDeclaration =
       bindings.length === 0 && imports.length === 0

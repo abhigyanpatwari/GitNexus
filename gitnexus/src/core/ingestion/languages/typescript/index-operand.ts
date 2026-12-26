@@ -11,6 +11,8 @@ import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { tsAwaitedType } from './awaited.js';
+import { isDirectEval } from './script-scope.js';
+import { terminatesBranch } from './write-paths.js';
 import { outerParenthesizedExpression, type SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   canonicalTypeScriptName,
@@ -69,17 +71,33 @@ const INVALID_INDEX_TYPE_NAMES = new Set([
 ]);
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
-type StatementEvidence<T = boolean> = Map<string, Map<number, T>>;
+type StatementEvidence<T> = Map<string, Map<number, T>>;
+type IndexEffect = boolean | 'call';
+type IndexBinding = boolean | string | { name: string; statement: SyntaxNode };
+type IndexState = IndexBinding | { declaration: SyntaxNode; key: IndexBinding; exposed: boolean };
+
 interface BindingEvidence extends TsIndexValueFacts {
-  parameters: StatementEvidence;
-  bindings: StatementEvidence<boolean | string>;
+  parameters: StatementEvidence<IndexEffect>;
+  bindings: StatementEvidence<IndexState>;
+  captures?: Map<number, number>;
 }
 
 function parameterNamed(owner: SyntaxNode | null, name: string): SyntaxNode | undefined {
-  return owner?.childForFieldName('parameters')?.namedChildren.find((parameter) => {
+  const parameters = owner?.childForFieldName('parameters');
+  if (!parameters) return;
+  let match: SyntaxNode | undefined;
+  for (const parameter of parameters.namedChildren) {
+    // Another default can write the parameter or close over it before the body.
+    if (hasEffectfulInitializer(parameter)) return;
     const binding = parameter.childForFieldName('pattern');
-    return binding?.type === 'identifier' && canonicalTypeScriptName(binding.text) === name;
-  });
+    if (binding?.type === 'identifier') {
+      if (canonicalTypeScriptName(binding.text) === name) match = parameter;
+    } else if (
+      binding?.namedChildren.some((item) => !item.isExtra && !assignedTarget(item, undefined))
+    )
+      return;
+  }
+  return match;
 }
 
 function simpleReceiver(node: SyntaxNode | null): boolean {
@@ -101,10 +119,34 @@ function simpleReceiver(node: SyntaxNode | null): boolean {
   return node !== null;
 }
 
-const INDEX_IDENTIFIERS = ['identifier', 'shorthand_property_identifier_pattern'];
+const INDEX_IDENTIFIERS = [
+  'identifier',
+  'shorthand_property_identifier_pattern',
+  'call_expression',
+];
 
-function preservesIndexType(statement: SyntaxNode, name: string): boolean {
-  if (statement.type === 'comment') return true;
+function plainInitializer(value: SyntaxNode, name: string) {
+  const parent = value.parent;
+  if (parent?.type !== 'variable_declarator' || parent.childForFieldName('value')?.id !== value.id)
+    return false;
+  const target = parent.childForFieldName('name');
+  return target?.type === 'identifier' && canonicalTypeScriptName(target.text) !== name;
+}
+
+function preservesIndexType(statement: SyntaxNode, name: string): IndexEffect {
+  if (statement.type === 'comment' || statement.type === 'empty_statement') return true;
+  // Shadowing blocks direct writes, but the block can still call a closure.
+  if (statement.type === 'statement_block')
+    return statement.namedChildren.some(
+      (child) => child.type === 'lexical_declaration' && localIndexDeclarator(child, name),
+    )
+      ? 'call'
+      : false;
+  if (statement.type === 'if_statement')
+    return (
+      !statement.childForFieldName('alternative') &&
+      unwrapLiteral(statement.childForFieldName('condition'))?.type === 'false'
+    );
   if (
     statement.parent?.type !== 'array' &&
     statement.type !== 'expression_statement' &&
@@ -113,30 +155,40 @@ function preservesIndexType(statement: SyntaxNode, name: string): boolean {
     statement.type !== 'variable_declaration'
   )
     return false;
-  return !statement
-    .descendantsOfType(INDEX_IDENTIFIERS)
-    .some(
-      (id) =>
-        canonicalTypeScriptName(id.text) === name &&
-        id.parent?.childForFieldName('index')?.id !== id.id,
-    );
+  return indexReferences(statement, name);
+}
+
+function indexReferences(statement: SyntaxNode, name: string) {
+  for (const id of statement.descendantsOfType(INDEX_IDENTIFIERS)) {
+    if (id.type === 'call_expression') {
+      if (isDirectEval(id)) return false;
+    } else if (
+      canonicalTypeScriptName(id.text) === name &&
+      id.parent?.childForFieldName('index')?.id !== id.id &&
+      !plainInitializer(id, name)
+    )
+      return false;
+  }
+  // Iteration, coercion and destructuring can also invoke a captured writer.
+  if (statement.type === 'variable_declarator' && !mayCaptureLocal(statement)) return true;
+  return CONSTANT_ARGUMENTS.has(statement.type) ? true : 'call';
 }
 
 /** Each statement's result for a name is fixed within this parse. Share it
  * across uses, including sites visited in a different order by the query. */
-function evidenceBefore<T>(
+function evidenceBefore<T extends IndexState>(
   statement: SyntaxNode,
   name: string,
   cache: StatementEvidence<T>,
   initial: T,
-  changed: (previous: SyntaxNode) => T | undefined,
+  changed: (previous: SyntaxNode) => T | ((prior: T) => T) | undefined,
 ): T {
   let facts = cache.get(name);
   if (!facts) {
     facts = new Map();
     cache.set(name, facts);
   }
-  const pending: number[] = [];
+  const pending: (number | ((prior: T) => T))[] = [];
   let result = initial;
   for (
     let previous = statement.previousNamedSibling;
@@ -150,18 +202,26 @@ function evidenceBefore<T>(
     }
     pending.push(previous.id);
     const fact = changed(previous);
-    if (fact !== undefined) {
+    if (typeof fact === 'function') pending.push(fact);
+    else if (fact !== undefined) {
       result = fact;
       break;
     }
   }
-  for (const id of pending) facts.set(id, result);
+  // Apply writes in source order. Each cache entry sees only the preceding writes.
+  for (let i = pending.length - 1; i >= 0; i--) {
+    const entry = pending[i];
+    if (typeof entry === 'number') facts.set(entry, result);
+    else result = entry(result);
+  }
   return result;
 }
 
 function stableIndexBefore(statement: SyntaxNode, name: string, evidence: BindingEvidence) {
-  return evidenceBefore(statement, name, evidence.parameters, true, (previous) => {
-    if (!preservesIndexType(previous, name)) return false;
+  return evidenceBefore<IndexEffect>(statement, name, evidence.parameters, true, (previous) => {
+    const effect = preservesIndexType(previous, name);
+    if (effect === false) return false;
+    if (effect === 'call') return (prior) => (prior === false ? false : 'call');
   });
 }
 
@@ -173,7 +233,7 @@ function initialParameter(
 ): boolean {
   if (parameterNamed(owner, name)?.childForFieldName('type')?.lastNamedChild?.text !== 'string')
     return false;
-  return stableIndexBefore(statement, name, evidence);
+  return !!stableIndexBefore(statement, name, evidence);
 }
 
 // A mutable string initializer widens to the string index, even when the
@@ -234,7 +294,7 @@ function localIndexType(
   declaration: SyntaxNode,
   owner: SyntaxNode | null,
   evidence: BindingEvidence,
-): boolean | string {
+): IndexBinding {
   const type = declaration.childForFieldName('type')?.lastNamedChild;
   if (type?.type === 'literal_type' && type.firstNamedChild)
     return literalIndexType(type.firstNamedChild) ?? true;
@@ -242,8 +302,11 @@ function localIndexType(
   if (!initial) return !!type;
   const { node, exact } = initial;
   if (!type) {
-    const fixed = exact || declaration.parent?.firstChild?.type === 'const';
-    return inferredIndexType(node, fixed) ?? false;
+    const statement = declaration.parent;
+    const immutable = statement?.firstChild?.type === 'const';
+    if (immutable && node.type === 'identifier' && statement.namedChildCount === 1)
+      return { name: canonicalTypeScriptName(node.text), statement };
+    return inferredIndexType(node, exact || immutable) ?? false;
   }
   if (type.type === 'union_type' || type.type === 'parenthesized_type')
     return literalUnionKey(type, node) ?? false;
@@ -258,63 +321,396 @@ function localIndexType(
   return literalMethodName(node) !== undefined;
 }
 
+function localIndexDeclarator(statement: SyntaxNode, name: string) {
+  if (statement.type !== 'lexical_declaration' && statement.type !== 'variable_declaration') return;
+  return statement.namedChildren.find(
+    (child) =>
+      child.type === 'variable_declarator' &&
+      canonicalTypeScriptName(child.childForFieldName('name')?.text ?? '') === name,
+  );
+}
+
+function plainPatternValue(raw: SyntaxNode | null) {
+  const value = indexInitializer(raw)?.node;
+  if (value && (CONSTANT_ARGUMENTS.has(value.type) || literalMethodName(value) !== undefined))
+    return value;
+}
+
+function assignedTarget(entry: SyntaxNode, position: number | undefined) {
+  const field = entry.childForFieldName('key');
+  if (field && field.type !== 'property_identifier') return;
+  const binding = field ? entry.childForFieldName('value') : entry;
+  const target = binding?.childForFieldName('left') ?? binding;
+  if (target?.type !== 'identifier' && target?.type !== 'shorthand_property_identifier_pattern')
+    return;
+  const initial = binding?.childForFieldName('right');
+  const fallback = initial && plainPatternValue(initial);
+  // A default on another binding could overwrite the selected index.
+  if (initial && !fallback) return;
+  const key = position ?? canonicalTypeScriptName((field ?? target).text);
+  return { key, name: canonicalTypeScriptName(target.text), fallback };
+}
+
+// Elisions advance the index. For a repeated target the last plain write wins.
+function assignedPatternSlot(pattern: SyntaxNode, name: string) {
+  let result;
+  let position = 0;
+  for (const entry of pattern.children) {
+    if (entry.type === ',') position++;
+    if (!entry.isNamed || entry.isExtra) continue;
+    const slot = assignedTarget(entry, pattern.type === 'array_pattern' ? position : undefined);
+    if (!slot) return;
+    if (slot.name === name) result = slot;
+  }
+  return result;
+}
+
+// Inline one spread of the same literal shape. A hole in a source array can
+// consult its prototype, so it cannot be treated like an elision in a pattern.
+function* assignmentEntries(source: SyntaxNode, nested = false): Generator<SyntaxNode | undefined> {
+  let present = false;
+  for (const entry of source.children) {
+    if (entry.isExtra) continue;
+    if (entry.type === ',' && !present) yield undefined;
+    present = entry.isNamed;
+    if (!present) continue;
+    if (entry.type !== 'spread_element') {
+      yield entry;
+      continue;
+    }
+    const spread = indexInitializer(entry.firstNamedChild)?.node;
+    if (nested || spread?.type !== source.type) yield undefined;
+    else yield* assignmentEntries(spread, true);
+  }
+}
+
+function assignmentKey(source: SyntaxNode, entry: SyntaxNode, position: number) {
+  if (source.type === 'array') return position;
+  const field = entry.childForFieldName('key');
+  if (entry.type === 'pair' && field?.type === 'property_identifier')
+    return canonicalTypeScriptName(field.text);
+}
+
+function assignedPatternValue(pattern: SyntaxNode, source: SyntaxNode, name: string) {
+  const slot = assignedPatternSlot(pattern, name);
+  if (!slot) return;
+  let position = 0;
+  let selected: SyntaxNode | undefined;
+  for (const entry of assignmentEntries(source)) {
+    if (!entry) return;
+    const key = assignmentKey(source, entry, position);
+    if (key === undefined || key === '__proto__') return;
+    const value = plainPatternValue(
+      source.type === 'array' ? entry : entry.childForFieldName('value'),
+    );
+    // A second slot can install a closure that mutates the index on a later call.
+    if (!value) return;
+    if (key === slot.key) selected = value;
+    position++;
+  }
+  // A missing object key or conflicting defaults can leave a union in TypeScript.
+  if (selected && slot.fallback && slot.fallback.text !== selected.text) return;
+  return selected ?? (source.type === 'array' ? slot.fallback : undefined);
+}
+
+function assignedIndexValue(statement: SyntaxNode, name: string) {
+  if (
+    statement.type !== 'expression_statement' &&
+    (statement.type !== 'variable_declarator' ||
+      statement.childForFieldName('name')?.type !== 'identifier')
+  )
+    return;
+  const assignment = unwrapLiteral(
+    statement.type === 'expression_statement'
+      ? statement.firstNamedChild
+      : statement.childForFieldName('value'),
+  );
+  if (assignment?.type !== 'assignment_expression') return;
+  const target = unwrapLiteral(assignment.childForFieldName('left'));
+  const value = indexInitializer(assignment.childForFieldName('right'))?.node;
+  if (!value || !target) return;
+  if (target.type === 'identifier' && canonicalTypeScriptName(target.text) === name) return value;
+  if (
+    (target.type === 'array_pattern' && value.type === 'array') ||
+    (target.type === 'object_pattern' && value.type === 'object')
+  )
+    return assignedPatternValue(target, value, name);
+}
+
+function assignedIndexKey(declaration: SyntaxNode, value: SyntaxNode): string | false {
+  const type = declaration.childForFieldName('type')?.lastNamedChild;
+  if (type) return literalUnionKey(type, value) ?? false;
+  const initial = indexInitializer(declaration.childForFieldName('value'));
+  if (!initial || initial.exact) return false;
+  const domain = inferredIndexType(initial.node, false);
+  return (domain === 'number' || domain === WIDENED_STRING) &&
+    inferredIndexType(value, false) === domain
+    ? domain
+    : false;
+}
+
+function mutableIndex(state: IndexState) {
+  return typeof state === 'object' && 'declaration' in state;
+}
+
+function hasEffectfulInitializer(declaration: SyntaxNode) {
+  const value = declaration.childForFieldName('value');
+  return !!value && !CONSTANT_ARGUMENTS.has(indexInitializer(value)?.node.type ?? '');
+}
+
+function mayCaptureLocal(declaration: SyntaxNode) {
+  return (
+    declaration.childForFieldName('name')?.type !== 'identifier' ||
+    hasEffectfulInitializer(declaration)
+  );
+}
+
+// A closure can capture a later let. Scan only the block's direct statements
+// once, keeping the earliest possible capture. Hoisted functions apply throughout.
+function firstCapture(block: SyntaxNode) {
+  let first = Infinity;
+  for (const node of block.namedChildren) {
+    if (node.type === 'function_declaration' || node.type === 'generator_function_declaration')
+      return block.startIndex;
+    if (node.isExtra || node.type === 'empty_statement' || first < Infinity) continue;
+    if (node.type === 'lexical_declaration' || node.type === 'variable_declaration')
+      first = node.namedChildren.find(mayCaptureLocal)?.startIndex ?? Infinity;
+    else first = node.startIndex;
+  }
+  return first;
+}
+
+function exposedIndex(block: SyntaxNode | null, local: SyntaxNode, evidence: BindingEvidence) {
+  if (!block) return true;
+  evidence.captures ??= new Map();
+  let first = evidence.captures.get(block.id);
+  if (first === undefined) {
+    first = firstCapture(block);
+    evidence.captures.set(block.id, first);
+  }
+  return first <= local.startIndex;
+}
+
+function afterIndexCall(prior: IndexState): IndexState {
+  return mutableIndex(prior) && prior.exposed ? { ...prior, key: false } : prior;
+}
+
+// An uncertain write drops the declaration proof too. Otherwise a later
+// assignment could revive a key that an earlier closure can still change.
+function indexWrite(statement: SyntaxNode, name: string) {
+  const preserved = preservesIndexType(statement, name);
+  if (preserved === true) return;
+  if (preserved === 'call') return afterIndexCall;
+  const value = assignedIndexValue(statement, name);
+  if (!value) return false;
+  return (prior: IndexState): IndexState => {
+    if (!mutableIndex(prior) || prior.declaration.type !== 'variable_declarator') return false;
+    const key = assignedIndexKey(prior.declaration, value);
+    return key && { ...prior, key };
+  };
+}
+
+function applyIndexDeclarators(first: SyntaxNode | null, name: string, prior: IndexState) {
+  for (let next = first; next; next = next.nextNamedSibling) {
+    const write = indexWrite(next, name);
+    if (write === false) return false;
+    if (write) prior = write(prior);
+  }
+  return prior;
+}
+
 /** A test, assignment or assertion can narrow an annotation to a numeric key. */
 function unchangedBinding(
   statement: SyntaxNode,
   owner: SyntaxNode | null,
   name: string,
   evidence: BindingEvidence,
-): boolean | string {
-  const parameter = indexParameterValue(parameterNamed(owner, name));
-  return evidenceBefore(statement, name, evidence.bindings, parameter, (previous) => {
-    const local = previous.namedChildren.find(
-      (child) =>
-        child.type === 'variable_declarator' &&
-        canonicalTypeScriptName(child.childForFieldName('name')?.text ?? '') === name,
-    );
+): IndexState {
+  const parameter = parameterNamed(owner, name);
+  const block = statement.parent;
+  let initial: IndexState = indexParameterValue(parameter);
+  // A hoisted function can capture a parameter before the first statement.
+  if (parameter && block && exposedIndex(block, block, evidence))
+    initial = { declaration: parameter, key: initial, exposed: true };
+  return evidenceBefore<IndexState>(statement, name, evidence.bindings, initial, (previous) => {
+    const local = localIndexDeclarator(previous, name);
+    if (!local) {
+      if (previous.type === 'lexical_declaration' || previous.type === 'variable_declaration')
+        return (prior) => applyIndexDeclarators(previous.firstNamedChild, name, prior);
+      return indexWrite(previous, name);
+    }
+    const key = localIndexType(local, owner, evidence);
+    const current: IndexState =
+      previous.firstChild?.type === 'let' || previous.type === 'variable_declaration'
+        ? { declaration: local, key, exposed: exposedIndex(previous.parent, local, evidence) }
+        : key;
     // A subsequent declarator can assign to this key in the same statement.
-    for (let next = local?.nextNamedSibling; next; next = next.nextNamedSibling)
-      if (!preservesIndexType(next, name)) return false;
-    if (local) return localIndexType(local, owner, evidence);
-    if (!preservesIndexType(previous, name)) return false;
+    return applyIndexDeclarators(local.nextNamedSibling, name, current);
   });
 }
 
-function indexParameterValue(parameter: SyntaxNode | undefined) {
+function indexParameterValue(parameter: SyntaxNode | undefined, primitive = false) {
   if (!parameter) return false;
+  if (parameter.type !== 'required_parameter') return !primitive;
   const type = parameter.childForFieldName('type')?.lastNamedChild;
-  if (
-    parameter.type === 'required_parameter' &&
-    type?.type === 'literal_type' &&
-    type.firstNamedChild
-  )
+  if (type?.type === 'literal_type' && type.firstNamedChild)
     return literalIndexType(type.firstNamedChild) ?? true;
-  return true;
+  if (!primitive) return true;
+  if (type?.text === 'string') return WIDENED_STRING;
+  return type?.text === 'number' ? 'number' : false;
+}
+
+function indexKeyAt(
+  statement: SyntaxNode,
+  name: string,
+  evidence: BindingEvidence,
+  primitive: boolean,
+  invoked: boolean,
+) {
+  const scope = statement.parent;
+  if (scope?.type === 'arrow_function')
+    return indexParameterValue(parameterNamed(scope, name), primitive);
+  const owner = scope?.parent ?? null;
+  const prior = unchangedBinding(statement, owner, name, evidence);
+  const state = invoked ? afterIndexCall(prior) : prior;
+  const binding = mutableIndex(state) ? state.key : state;
+  return binding === true && primitive
+    ? indexParameterValue(parameterNamed(owner, name), true)
+    : binding;
+}
+
+// Follow immutable aliases at their initializer, excluding later writes
+// to the source. Other unchanged names keep using the ordinary binding.
+function visibleIndexKey(
+  statement: SyntaxNode | undefined,
+  name: string,
+  evidence: BindingEvidence,
+  guarded: boolean,
+  invoked: boolean,
+) {
+  if (!statement) return false;
+  for (let depth = 0; depth < MAX_CHAIN_DEPTH; depth++) {
+    const guard = depth > 0 ? priorIndexGuard(statement) : undefined;
+    const key = indexKeyAt(
+      guard?.test ?? statement,
+      name,
+      evidence,
+      guarded || depth > 0,
+      invoked && depth === 0,
+    );
+    if (guard)
+      return (
+        typeof key !== 'object' && (guardedIndexKey(guard.test, name, key, guard.positive) ?? false)
+      );
+    if (typeof key !== 'object') return key;
+    statement = key.statement;
+    name = key.name;
+  }
+  return false;
+}
+
+function guardedIndexKey(
+  guard: SyntaxNode,
+  name: string,
+  key: string | boolean,
+  positive: boolean,
+) {
+  const test = unwrapLiteral(guard.childForFieldName('condition'));
+  if (test?.type !== 'binary_expression') return;
+  const op = test.childForFieldName('operator')?.text;
+  const strict = op === '===' || op === '!==';
+  if (!strict && op !== '==' && op !== '!=') return;
+  const left = unwrapLiteral(test.childForFieldName('left'));
+  const right = unwrapLiteral(test.childForFieldName('right'));
+  const binding = left?.type === 'identifier' ? left : right;
+  const literal = binding === left ? right : left;
+  if (binding?.type !== 'identifier' || typeof key !== 'string') return;
+  if (literal?.type !== 'string' && literal?.type !== 'number') return;
+  // A test of the source does not narrow a separately saved key.
+  if (canonicalTypeScriptName(binding.text) !== name) return strict ? key : undefined;
+  // Loose equality has the same effect here only within one primitive type.
+  if (key !== (literal.type === 'string' ? WIDENED_STRING : 'number')) return;
+  return (op === '===' || op === '==') === positive ? literalIndexType(literal) : key;
+}
+
+// A guard can narrow a direct read or the initializer of a copied key.
+// Do not cross intervening statements that might change the binding.
+function priorIndexGuard(statement: SyntaxNode | undefined) {
+  const prior = statement?.previousNamedSibling;
+  if (
+    prior?.type === 'if_statement' &&
+    !prior.childForFieldName('alternative') &&
+    terminatesBranch(prior.childForFieldName('consequence'))
+  )
+    return { test: prior, positive: false };
+  const block = statement?.parent;
+  if (prior || block?.type !== 'statement_block') return;
+  const branch = block.parent;
+  const test = branch?.type === 'else_clause' ? branch.parent : branch;
+  if (test?.type === 'if_statement')
+    return { test, positive: test.childForFieldName('consequence')?.id === block.id };
+}
+
+function indexExpressionParent(node: SyntaxNode, parent: SyntaxNode, name: string) {
+  if (parent.type === 'variable_declarator')
+    return plainInitializer(node, name) && parent.parent?.namedChildCount === 1
+      ? parent.parent
+      : undefined;
+  if (parent.firstNamedChild?.id === node.id && RECEIVER_PATH.has(parent.type)) return parent;
 }
 
 // Only follow an operand up to its first execution scope. A condition or
 // another expression evaluated first can narrow or replace the binding.
+function indexUse(subscript: SyntaxNode, name: string, evidence: BindingEvidence) {
+  let guard: SyntaxNode | undefined;
+  let positive = false;
+  let invoked = false;
+  let node: SyntaxNode | undefined = subscript;
+  while (node?.parent) {
+    const parent = node.parent;
+    if (parent.type === 'arrow_function' || parent.type === 'statement_block') break;
+    switch (parent.type) {
+      case 'if_statement':
+      case 'ternary_expression':
+        if (guard || parent.childForFieldName('condition')?.id === node.id) return;
+        guard = parent;
+        positive = parent.childForFieldName('consequence')?.id === node.id;
+        break;
+      case 'array': {
+        const effect = stableIndexBefore(node, name, evidence);
+        if (!effect) return;
+        invoked ||= effect === 'call';
+        break;
+      }
+      default:
+        node = indexExpressionParent(node, parent, name);
+        continue;
+    }
+    node = parent;
+  }
+  const prior = guard ? undefined : priorIndexGuard(node);
+  return {
+    statement: prior?.test ?? node,
+    guard: guard ?? prior?.test,
+    positive: prior?.positive ?? positive,
+    invoked,
+  };
+}
+
 function indexOperandFromName(
   subscript: SyntaxNode,
   name: string,
   evidence: BindingEvidence,
 ): IndexOperand | undefined {
-  if (!simpleReceiver(subscript.childForFieldName('object'))) return;
-  let value: boolean | string = false;
-  for (let node = subscript; node.parent; node = node.parent) {
-    const parent = node.parent;
-    if (parent.type === 'arrow_function') {
-      value = indexParameterValue(parameterNamed(parent, name));
-      break;
-    }
-    if (parent.type === 'statement_block') {
-      value = unchangedBinding(node, parent.parent, name, evidence);
-      break;
-    }
-    if (parent.type === 'array') {
-      if (!stableIndexBefore(node, name, evidence)) return;
-    } else if (parent.firstNamedChild?.id !== node.id || !RECEIVER_PATH.has(parent.type)) break;
-  }
+  const receiver = subscript.childForFieldName('object');
+  if (!simpleReceiver(receiver)) return;
+  const use = indexUse(subscript, name, evidence);
+  if (!use) return;
+  const { statement, guard, positive } = use;
+  // A compound receiver is evaluated before the key and can invoke a getter.
+  const invoked = use.invoked || (receiver?.type !== 'identifier' && receiver?.type !== 'this');
+  const value = visibleIndexKey(statement, name, evidence, !!guard, invoked);
+  if (guard) return literalIndexBinding(subscript, guardedIndexKey(guard, name, value, positive));
   if (typeof value === 'string') return literalIndexBinding(subscript, value);
   if (value || outerTsIndexParameter(subscript, name)) return { kind: 'binding', value: name };
 }
@@ -326,6 +722,7 @@ const RECEIVER_PATH = new Set([
   'parenthesized_expression',
   'expression_statement',
   'return_statement',
+  'else_clause',
 ]);
 
 function stringKey(value: string | undefined): 'string' | 'numeric-string' | undefined {

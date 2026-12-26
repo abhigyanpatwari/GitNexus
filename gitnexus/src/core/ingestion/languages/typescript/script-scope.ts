@@ -30,7 +30,7 @@ export function strictBody(body: SyntaxNode | null): boolean {
   return false;
 }
 
-function isDirectEval(call: SyntaxNode): boolean {
+export function isDirectEval(call: SyntaxNode): boolean {
   const ref = unwrapWriteTarget(call.childForFieldName('function'));
   return (
     ref?.type === 'identifier' &&

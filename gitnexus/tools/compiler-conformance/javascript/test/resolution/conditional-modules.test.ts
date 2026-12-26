@@ -936,6 +936,7 @@ it.each(['allowJs', 'checkJs'])(
       const signature = 'export declare function draw(): void;\n';
       writeFixtureRepo(root, {
         'tsconfig.json': JSON.stringify({
+          files: ['entry.js'],
           compilerOptions: {
             [option]: true,
             noEmit: true,
@@ -944,6 +945,8 @@ it.each(['allowJs', 'checkJs'])(
             moduleResolution: 'bundler',
           },
         }),
+        'excluded.js': `import { draw } from './paint.js';
+export function excluded() { draw(); }`,
         'entry.js': `import { draw } from './paint.js';
 import { draw as modern } from './modern.mjs';
 import { draw as legacy } from './legacy.cjs';
@@ -956,6 +959,47 @@ export function render() { draw(); modern(); legacy(); }
       const { counts } = await compareProject(root);
       assert.equal(counts.IMPORTS, 3);
       assert.equal(counts.CALLS, 3);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(['entry.js', 'entry.ts', 'bridge.ts'])(
+  'includes transitive JavaScript dependencies through %s without admitting disconnected scripts',
+  async (source) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-js-transitive-'));
+    try {
+      const entry = source === 'entry.ts' ? source : 'entry.js';
+      const bridge = source === 'bridge.ts' ? source : 'bridge.js';
+      writeFixtureRepo(root, {
+        'tsconfig.json': JSON.stringify({
+          files: [entry],
+          compilerOptions: {
+            allowJs: true,
+            checkJs: true,
+            noEmit: true,
+            types: [],
+            module: 'ESNext',
+            moduleResolution: 'bundler',
+          },
+        }),
+        // The dependency sorts before its importer, and the re-export creates a cycle.
+        'a.js': `import { draw } from './paint.js';
+import './bridge.js';
+export function used() { draw(); }`,
+        [bridge]: "export { used } from './a.js';",
+        [entry]: `import { used } from './bridge.js';
+export function render() { used(); }`,
+        'outside.js': `import { draw } from './other.js';
+export function unused() { draw(); }`,
+        'other.d.ts': 'export declare function draw(): void;',
+        'paint.d.ts': 'export declare function draw(): void;',
+        'paint.js': 'export function draw() {}',
+      });
+      const { counts } = await compareProject(root);
+      assert.equal(counts.IMPORTS, 4);
+      assert.equal(counts.CALLS, 2);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

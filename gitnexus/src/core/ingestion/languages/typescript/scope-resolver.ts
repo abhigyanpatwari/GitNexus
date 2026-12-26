@@ -110,6 +110,7 @@ import {
   type NuxtAutoImportConfig,
 } from './nuxt-auto-imports.js';
 import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
+import { scriptProjectWorklist } from './module-resolution.js';
 
 /** Shape the orchestrator threads in via `RunScopeResolutionInput.resolutionConfig`. */
 interface TypescriptResolutionConfig {
@@ -252,6 +253,7 @@ const typescriptScopeResolver: ScopeResolver = {
    */
   collectScopeContextPaths: (options) =>
     collectJsFamilyScopeContextPaths({
+      project: scriptProjectWorklist(options, true),
       resolveImportTarget: typescriptScopeResolver.resolveImportTarget,
       provider: typescriptProvider,
       siblingProvider: javascriptProvider,

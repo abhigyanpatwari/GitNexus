@@ -81,6 +81,8 @@ export interface JsModuleFacts {
   readonly constants: ModuleConstants;
   /** Exported name (incl. `default`) → local binding name in this file. */
   readonly exports: Map<string, string>;
+  /** Identifier evaluated by `export default value`, distinct from a live export. */
+  readonly defaultExpression?: string;
   /**
    * Module specifiers this file re-exports wholesale (`export * from './m'`).
    * A directory barrel is built almost entirely out of these, and a barrel is
@@ -757,6 +759,7 @@ export function extractJsModuleFacts(tree: Parser.Tree): JsModuleFacts {
   const exprs = new Map<string, readonly Operand[]>();
   const imports = new Map<string, { module: string; originalName: string }>();
   const exports = new Map<string, string>();
+  let defaultExpression: string | undefined;
   const starExports: string[] = [];
   const clients = new Set<string>();
 
@@ -828,13 +831,13 @@ export function extractJsModuleFacts(tree: Parser.Tree): JsModuleFacts {
     }
 
     if (value) {
-      // `export default routeApiClient` / `export default axios.create(...)`
-      if (value.type === 'identifier') {
-        exports.set('default', value.text);
-      } else {
-        recordBinding(DEFAULT_LOCAL, value, literals, exprs, clients, imports, axiosShadowed);
-        exports.set('default', DEFAULT_LOCAL);
-      }
+      // The default expression owns a separate binding even when its
+      // value is an imported name. Dereference it only after ResolveExport.
+      const expression = unwrapTsExpression(value);
+      if (expression.type === 'identifier') defaultExpression = expression.text;
+      else
+        recordBinding(DEFAULT_LOCAL, expression, literals, exprs, clients, imports, axiosShadowed);
+      exports.set('default', DEFAULT_LOCAL);
       continue;
     }
 
@@ -878,7 +881,14 @@ export function extractJsModuleFacts(tree: Parser.Tree): JsModuleFacts {
     }
   }
 
-  return { constants: { literals, exprs, imports }, exports, starExports, clients, axiosShadowed };
+  return {
+    constants: { literals, exprs, imports },
+    exports,
+    defaultExpression,
+    starExports,
+    clients,
+    axiosShadowed,
+  };
 }
 
 /**
@@ -915,6 +925,7 @@ function resolveJsValueBinding(
   fileKey: string,
   ref: string,
   facts: JsRepoFacts,
+  depth = 0,
 ): ImportBinding | null | undefined {
   const dot = ref.indexOf('.');
   const base = dot < 0 ? ref : ref.slice(0, dot);
@@ -923,13 +934,44 @@ function resolveJsValueBinding(
   const targetKey = facts.resolveImport(fileKey, binding.module, facts.keys);
   if (targetKey === null) return null;
   const member = dot < 0 ? '' : ref.slice(dot + 1);
-  return (
-    resolveExportedMember(targetKey, binding.originalName, member, facts, 0, new Set()) ?? null
-  );
+  return resolveExportedPath(targetKey, binding.originalName, member, facts, depth);
+}
+
+// ResolveExport selects a binding before property access. Two namespace
+// objects can expose the same member without being the same export.
+function resolveExportedPath(
+  fileKey: string,
+  exported: string,
+  member: string,
+  facts: JsRepoFacts,
+  depth: number,
+): ImportBinding | null {
+  if (exported === '*') {
+    if (!member) return null;
+    const dot = member.indexOf('.');
+    exported = dot < 0 ? member : member.slice(0, dot);
+    member = dot < 0 ? '' : member.slice(dot + 1);
+  }
+  const target = resolveExportedMember(fileKey, exported, facts, depth, new Set());
+  if (!target) return null;
+  if (target.namespace)
+    return resolveExportedPath(target.namespace.file, '*', member, facts, target.namespace.depth);
+  const name = target.expression?.name ?? target.originalName;
+  const ref = member ? name + '.' + member : name;
+  if (target.expression) {
+    const binding = resolveJsValueBinding(target.module, ref, facts, target.expression.depth);
+    if (binding !== undefined) return binding;
+  }
+  return { module: target.module, originalName: ref };
+}
+
+interface ExportBinding extends ImportBinding {
+  readonly namespace?: { file: string; depth: number };
+  readonly expression?: { name: string; depth: number };
 }
 
 /**
- * Resolve `<exported>.<member>` against a module's PUBLIC surface, following
+ * Resolve a name against a module's public surface, following
  * whatever indirection stands between the name and its definition.
  *
  * Three ways a module can expose a name, tried in order:
@@ -946,23 +988,14 @@ function resolveJsValueBinding(
 function resolveExportedMember(
   fileKey: string,
   exported: string,
-  member: string,
   facts: JsRepoFacts,
   depth: number,
   seen: Set<string>,
-): ImportBinding | null | undefined {
+): ExportBinding | null | undefined {
   // null means absent or already visited. Propagate an ambiguous or
   // incomplete branch (undefined) even through a second star barrel.
   if (depth > MAX_REEXPORT_HOPS) return undefined;
-  // Namespace imports and re-exports both address the public name
-  // in the first segment after the namespace.
-  if (exported === '*') {
-    if (!member) return null;
-    const dot = member.indexOf('.');
-    exported = dot < 0 ? member : member.slice(0, dot);
-    member = dot < 0 ? '' : member.slice(dot + 1);
-  }
-  const guard = `${fileKey}::${exported}.${member}`;
+  const guard = `${fileKey}::${exported}`;
   if (seen.has(guard)) return null;
   seen.add(guard);
 
@@ -971,25 +1004,34 @@ function resolveExportedMember(
 
   const local = file.exports.get(exported);
   if (local !== undefined) {
-    const binding = file.constants.imports.get(local);
-    if (!binding) {
-      const name = member ? `${local}.${member}` : local;
-      return { module: fileKey, originalName: name };
+    if (local === DEFAULT_LOCAL && file.defaultExpression) {
+      const expression = { name: file.defaultExpression, depth: depth + 1 };
+      return { module: fileKey, originalName: local, expression };
     }
+    const binding = file.constants.imports.get(local);
+    if (!binding) return { module: fileKey, originalName: local };
     const targetKey = facts.resolveImport(fileKey, binding.module, facts.keys);
     if (targetKey === null) return undefined;
-    return resolveExportedMember(targetKey, binding.originalName, member, facts, depth + 1, seen);
+    if (binding.originalName === '*') {
+      const namespace = { file: targetKey, depth: depth + 1 };
+      // `export * as ns` forwards a module namespace. A locally imported
+      // namespace exposed by `export { ns }` retains its local binding.
+      return local.startsWith('*')
+        ? { module: targetKey, originalName: '*', namespace }
+        : { module: fileKey, originalName: local, namespace };
+    }
+    return resolveExportedMember(targetKey, binding.originalName, facts, depth + 1, seen);
   }
   if (exported === 'default') return null;
 
   // ECMA-262 ResolveExport compares the defining module and binding.
   // Distinct declarations can have identical strings, and two aliases
   // can lead to the same declaration.
-  let viaStar: ImportBinding | null = null;
+  let viaStar: ExportBinding | null = null;
   for (const spec of file.starExports) {
     const targetKey = facts.resolveImport(fileKey, spec, facts.keys);
     if (targetKey === null) return undefined;
-    const found = resolveExportedMember(targetKey, exported, member, facts, depth + 1, seen);
+    const found = resolveExportedMember(targetKey, exported, facts, depth + 1, seen);
     if (found === null) continue;
     if (
       !found ||

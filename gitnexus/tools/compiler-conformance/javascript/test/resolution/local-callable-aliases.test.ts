@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
@@ -38,6 +39,63 @@ export function seeded(box) { function other(){} box.go=other; const cb=box.go; 
         calls('seeded', 'go'),
         calls('seeded', 'seeded.other@15:30'),
       ],
+    );
+  });
+
+  it('keeps callback writes local to their execution and argument in ' + file, async () => {
+    await assertCachedCalls(
+      {
+        [file]: `function first() { return 1; }
+function last() { return 2; }
+let current = first;
+let direct = () => 0;
+export function swap(next) { current = next; current(); return current; }
+export function set(next) { direct = next; direct(); return direct; }
+export function later() { current(); direct(); }
+export function shadow() { const current = first; current(); }
+export function known() { current = last; current(); }
+export function invoke(cb, next) {
+  cb();
+  cb = next;
+  cb();
+}
+invoke(first, last);
+export function conditional(flag, next) {
+  current = last;
+  if (flag) current = next;
+  current();
+}
+export function guarded(cb, flag) {
+  cb = first;
+  if (flag) cb = last;
+  cb();
+}
+export function early(next) { future = next; future(); return future; }
+let future = () => 0;
+export function laterRead() { future(); }`,
+      },
+      [
+        calls('shadow', 'first'),
+        calls('known', 'last'),
+        calls('invoke', 'first'),
+        calls('invoke', 'last'),
+        'File:' + file + ' -> ' + fn('invoke'),
+      ],
+      ({ graph }) => {
+        const callsAtInvoke = [...graph.iterRelationshipsByType('CALLS')]
+          .filter((edge) => edge.sourceId === fn('invoke'))
+          .map((edge) => edge.id)
+          .sort();
+        assert.deepEqual(callsAtInvoke, [
+          `rel:CALLS:${fn('invoke')}->${fn('first')}:11:2:11:6`,
+          `rel:CALLS:${fn('invoke')}->${fn('last')}:13:2:13:6`,
+        ]);
+        const reads = [...graph.iterRelationshipsByType('ACCESSES')]
+          .filter((edge) => edge.sourceId === fn('swap') || edge.sourceId === fn('set'))
+          .map((edge) => edge.targetId)
+          .sort();
+        assert.deepEqual(reads, [`Const:${file}:current`, fn('direct')]);
+      },
     );
   });
 

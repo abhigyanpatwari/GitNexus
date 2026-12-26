@@ -3,7 +3,7 @@ import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolv
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
-import type { CallEvidence } from './argument-evidence.js';
+import { tsJsCallArguments, type CallEvidence } from './argument-evidence.js';
 import { expandedSpreadArity } from './call-arguments.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
 import {
@@ -12,7 +12,8 @@ import {
   enclosingCallableField,
 } from './callable-fields.js';
 import { receiverTypeIsOutOfScope } from './global-declarations.js';
-import { primitiveInitializerType, unwrappedType } from './identifiers.js';
+import { canonicalTypeScriptName, primitiveInitializerType, unwrappedType } from './identifiers.js';
+import { returnAfterConst } from './default-factory.js';
 import { declarationScope, memberShape } from './module-kind.js';
 
 // Strings denote non-callable values. A field can also contribute
@@ -28,6 +29,8 @@ type Shape =
   | { min: number; max: number };
 export interface IndexedInvocations {
   calls: Record<string, number>;
+  /** Source and use of a constructor returned by another construction. */
+  constructionSources?: Record<string, string>;
   /** Exact call below the trailing subscripts in e.g. xs[i].make(1)[j].save(). */
   producers?: Record<string, string>;
   members: Record<string, Shape>;
@@ -155,12 +158,48 @@ export function recordIndexedInvocationMember(
   }
 }
 
+export function constructedOperand(operand: SyntaxNode) {
+  const inner = unwrapTransparentReceiver(operand);
+  if (inner.type !== 'new_expression' || inner.childForFieldName('type_arguments')) return;
+  const callee = inner.childForFieldName('constructor');
+  if (
+    callee &&
+    unwrapTransparentReceiver(callee).type === 'identifier' &&
+    !tsJsCallArguments(inner).length
+  )
+    return inner;
+}
+
+/** A mutable binding can change inside another function or through eval.
+ * Accept only a direct nested expression or an immediate immutable copy. */
+function constructionSource(call: SyntaxNode) {
+  const target = call.childForFieldName('constructor');
+  if (target?.type === 'parenthesized_expression') return constructedOperand(target);
+  if (target?.type !== 'identifier') return;
+  const parent = call.parent;
+  const statement = parent?.type === 'member_expression' ? parent.parent?.parent : parent;
+  if (statement?.type !== 'return_statement') return;
+  const pair = returnAfterConst(statement.parent);
+  if (pair?.local === canonicalTypeScriptName(target.text))
+    return constructedOperand(pair.initializer);
+}
+
 export function recordIndexedInvocation(
   facts: IndexedInvocations,
   call: SyntaxNode,
   at: Range,
   args: readonly SyntaxNode[],
 ): void {
+  if (call.type === 'new_expression') {
+    const source = !args.length && constructionSource(call);
+    if (source) {
+      facts.constructionSources ??= {};
+      facts.constructionSources[sourceRangeKey(at)] = sourceRangeKey(
+        syntheticCapture('@reference.call.constructor', source, '').range,
+      );
+    }
+    return;
+  }
   const object = call.childForFieldName('function')?.childForFieldName('object');
   const receiver = object && unwrapTransparentReceiver(object);
   // A spread may be empty. Every other argument contributes to the minimum count.

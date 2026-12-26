@@ -91,16 +91,30 @@ function nonNullConstructor(plan: Grouping, node: Node, name: Node, chain: Node[
   constructorBoundary(plan, start, end, group ? 'outer' : 'none');
 }
 
+// The worker can pass a repaired tree into scope capture. Its synthetic
+// parentheses span exactly the construction. Written parentheses are wider.
+// Reparsing the original text here could undo other repairs in the file.
+function projectedConstruction(node: Node) {
+  const group = node.parent;
+  return (
+    group?.type === 'parenthesized_expression' &&
+    group.startIndex === node.startIndex &&
+    group.endIndex === node.endIndex
+  );
+}
+
 // A property named "new", a comment and new.target cannot introduce a constructor.
 function constructorRuns(root: Node, source: string) {
   const runs: number[][] = [];
   for (const { index } of source.matchAll(/\bnew\b/gu)) {
     const node = root.descendantForIndex(index + 1);
+    const parent = node.parent;
     if (
       node.startIndex !== index ||
       node.endIndex !== index + 3 ||
       (node.type !== 'new' && node.type !== 'identifier') ||
-      node.parent?.type === 'meta_property'
+      parent?.type === 'meta_property' ||
+      (parent?.type === 'new_expression' && projectedConstruction(parent))
     )
       continue;
     const run = runs.at(-1);

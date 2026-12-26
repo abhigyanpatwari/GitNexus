@@ -195,6 +195,127 @@ function isTypedGrammar(root: SyntaxNode): boolean {
   return grammar?.nodeTypeInfo?.some((node) => node.type === 'type_alias_declaration') === true;
 }
 
+const escapedFrom = String.raw`\u0066rom`;
+const escapedType = String.raw`\u0074ype`;
+interface AssignmentExports {
+  direct?: CaptureMatch[];
+  aliases?: CaptureMatch[];
+}
+
+const exportedAssignments = new WeakMap<Parser.Tree, Map<number, AssignmentExports>>();
+
+function assignmentExports(statement: SyntaxNode): AssignmentExports {
+  const entries = exportedAssignments.get(statement.tree) ?? new Map<number, AssignmentExports>();
+  const entry = entries.get(statement.startIndex) ?? {};
+  entries.set(statement.startIndex, entry);
+  exportedAssignments.set(statement.tree, entries);
+  return entry;
+}
+
+// "type" can itself name a require binding, or modify a binding named
+// "from". A single from before a string still imports a value named type.
+function contextualImportBinding(first: SyntaxNode | null, changes: Change[]) {
+  if (first?.text !== 'type') return;
+  const second = nextImportToken(first);
+  if (second?.type === '=') {
+    changes.push({ at: first.startIndex, end: first.endIndex, token: escapedType });
+    return;
+  }
+  if (second?.text !== 'from') return;
+  const next = nextImportToken(second);
+  if (next?.type === '=' || (next?.isError && next.text === 'from'))
+    changes.push({ at: second.startIndex, end: second.endIndex, token: escapedFrom });
+}
+
+// A missing semicolon or ASI splits an exported require into an internal
+// alias and a string expression. An explicit semicolon keeps them separate.
+function exportedAssignmentChange(statement: SyntaxNode, changes: Change[]) {
+  const alias = statement.childForFieldName('declaration');
+  if (alias?.type !== 'import_alias') return;
+  const last = alias.children
+    .filter((child) => !child.isMissing && child.type !== 'comment')
+    .at(-1);
+  if (
+    last?.text !== 'require' ||
+    nextImportToken(statement)?.firstNamedChild?.type !== 'parenthesized_expression'
+  )
+    return;
+  const keyword = statement.firstChild;
+  if (keyword?.type !== 'export') return;
+  changes.push({ at: keyword.startIndex, end: keyword.endIndex, token: ' ' });
+  if (alias.firstChild) contextualImportBinding(nextImportToken(alias.firstChild), changes);
+}
+
+function brokenImportHead(statement: SyntaxNode) {
+  if (statement.type === 'import_statement' && statement.firstChild)
+    return nextImportToken(statement.firstChild);
+  // A broken import assignment can look like a dynamic import with
+  // the binding and require keyword inside one error node.
+  if (statement.type !== 'expression_statement') return null;
+  const keyword = statement.firstNamedChild?.childForFieldName('function');
+  const error = keyword?.type === 'import' && nextImportToken(keyword);
+  return error && error.isError ? error.firstChild : null;
+}
+
+export function importKeywordChanges(root: SyntaxNode, source: string, changes: Change[]) {
+  if (!source.includes('import')) return;
+  if (
+    !root.hasError &&
+    (!source.includes('require') || !/\bexport\b\s*(?:import\b|\/[*/])/u.test(source))
+  )
+    return;
+  if (!isTypedGrammar(root)) return;
+  for (const statement of root.namedChildren) {
+    if (statement.type === 'export_statement') exportedAssignmentChange(statement, changes);
+    else if (statement.hasError) contextualImportBinding(brokenImportHead(statement), changes);
+  }
+}
+
+// Temporarily omit "export" to parse the real require clause. Only the
+// validated, top-level assignment can publish the resulting namespace.
+function rememberExportedAssignment(root: SyntaxNode, source: string, end: number) {
+  const keyword = root.descendantForIndex(afterTrivia(root, source, end));
+  const statement = keyword.parent;
+  if (
+    keyword.type !== 'import' ||
+    statement?.type !== 'import_statement' ||
+    statement.parent?.type !== 'program'
+  )
+    return false;
+  const clause = findChild(statement, 'import_require_clause');
+  const name = clause && findChild(clause, 'identifier');
+  const specifier = clause && extractSource(clause);
+  if (!name || !isModuleBinding(name.text) || specifier === null) return false;
+  assignmentExports(statement).direct = assignmentNamespace(
+    statement,
+    name,
+    specifier,
+    hasTypeKeyword(statement),
+  );
+  return true;
+}
+
+export function validateImportKeyword(
+  root: SyntaxNode,
+  source: string,
+  { at, end, token }: Change,
+) {
+  if (token === ' ') return rememberExportedAssignment(root, source, end);
+  if (token !== escapedFrom && token !== escapedType) return;
+  const name = root.descendantForIndex(at);
+  const clause = name.parent;
+  const statement = clause?.parent;
+  return (
+    name.type === 'identifier' &&
+    name.startIndex === at &&
+    name.endIndex === end &&
+    (clause?.type === 'import_clause' || clause?.type === 'import_require_clause') &&
+    statement?.type === 'import_statement' &&
+    statement.parent?.type === 'program' &&
+    hasTypeKeyword(statement) === (token === escapedFrom)
+  );
+}
+
 function nextImportToken(node: SyntaxNode) {
   let next = node.nextSibling;
   while (next?.type === 'comment') next = next.nextSibling;
@@ -481,7 +602,8 @@ export function splitImportStatement(
   if (!importing && stmtNode.type !== 'export_statement') return [];
   let matches = importing ? splitImport(stmtNode) : splitReexport(stmtNode);
   if (importing && exportEvidence?.localSpecifiers && stmtNode.parent?.type === 'program') {
-    matches = matches.concat(forwardedImportMatches(matches, exportEvidence.localSpecifiers));
+    if (!matches.length) rememberAssignmentAliases(stmtNode, exportEvidence.localSpecifiers);
+    else matches = matches.concat(forwardedImportMatches(matches, exportEvidence.localSpecifiers));
   }
   if (isDataModuleRequest(stmtNode)) return dataModuleMatches(stmtNode, matches);
   const loader = matches[0]?.['@import.type-only'] && typeImportLoader(stmtNode);
@@ -696,6 +818,62 @@ function decomposeNamedSpecifier(
 
 // ─── re-exports ──────────────────────────────────────────────────────────
 
+function namespaceReexport(
+  statement: SyntaxNode,
+  origin: SyntaxNode,
+  alias: SyntaxNode,
+  source: string,
+  typeOnly: boolean,
+) {
+  return [
+    buildImportMatch(statement, {
+      kind: 'reexport-namespace',
+      source,
+      name: source,
+      alias: alias.text,
+      atNode: origin,
+      typeOnly,
+    }),
+    buildNamespaceDeclarationMatch(origin, alias),
+  ];
+}
+
+function assignmentNamespace(
+  statement: SyntaxNode,
+  name: SyntaxNode,
+  source: string,
+  typeOnly: boolean,
+) {
+  const [match, declaration] = namespaceReexport(statement, name, name, source, typeOnly);
+  return [
+    { ...match, '@import.loader': syntheticCapture('@import.loader', statement, 'require') },
+    declaration,
+  ];
+}
+
+// Import assignments are checked for a shadowed loader later in local-loaders.
+// Retain just the selected captures until that check accepts the assignment.
+function rememberAssignmentAliases(
+  statement: SyntaxNode,
+  specifiers: NonNullable<EsmExportEvidence['localSpecifiers']>,
+) {
+  const clause = findChild(statement, 'import_require_clause');
+  const name = clause && findChild(clause, 'identifier');
+  const aliases = name && specifiers.get(decodeIdentifierEscapes(name.text));
+  const source = clause && extractSource(clause);
+  if (!aliases || source === null) return;
+  const erased = hasTypeKeyword(statement);
+  assignmentExports(statement).aliases = aliases.flatMap(({ publicName, typeOnly }) =>
+    assignmentNamespace(publicName, publicName, source, erased || typeOnly),
+  );
+}
+
+export function publishExportedAssignment(out: CaptureMatch[], statement: SyntaxNode) {
+  const entry = exportedAssignments.get(statement.tree)?.get(statement.startIndex);
+  if (entry?.direct) out.push(...entry.direct);
+  if (entry?.aliases) out.push(...entry.aliases);
+}
+
 function splitReexport(stmtNode: SyntaxNode): CaptureMatch[] {
   // `export_statement` with a `source:` field is a re-export. Forms:
   //
@@ -738,17 +916,7 @@ function splitReexport(stmtNode: SyntaxNode): CaptureMatch[] {
         }),
       ];
     }
-    return [
-      buildImportMatch(stmtNode, {
-        kind: 'reexport-namespace',
-        source,
-        name: source,
-        alias: aliasId.text,
-        atNode: namespaceExport,
-        typeOnly: statementTypeOnly,
-      }),
-      buildNamespaceDeclarationMatch(namespaceExport, aliasId),
-    ];
+    return namespaceReexport(stmtNode, namespaceExport, aliasId, source, statementTypeOnly);
   }
 
   // `export * from './m'` — no clause, no namespace_export. The bare
@@ -877,6 +1045,26 @@ function validImportTypeArguments(call: SyntaxNode): boolean {
   );
 }
 
+// A leading import type can make the grammar read load<typeof import('m')>(x)
+// as two comparisons, even on a clean tree. A single leading union bar
+// disambiguates the type without adding an operand or changing the callee.
+function importCallTypeStart(call: SyntaxNode, source: string) {
+  let type = call;
+  while (type.parent?.type === 'member_expression' || type.parent?.type === 'subscript_expression')
+    type = type.parent;
+  if (type.parent?.type === 'unary_expression' && type.parent.firstChild?.type === 'typeof')
+    type = type.parent;
+  else if (type === call) return;
+  while (type.parent?.type === 'parenthesized_expression') type = type.parent;
+  const comparison = type.parent;
+  const op = comparison?.childForFieldName('operator');
+  if (op?.type !== '<' || comparison?.childForFieldName('right')?.id !== type.id) return;
+  const root = call.tree.rootNode;
+  const end = afterTrivia(root, source, type.endIndex);
+  if (source[end] !== '>' || source[afterTrivia(root, source, end + 1)] !== '(') return;
+  if (validImportTypeArguments(call)) return op.endIndex;
+}
+
 function importTypeSuffix(node: SyntaxNode, source: string): boolean {
   const at = afterTrivia(node.tree.rootNode, source, node.endIndex);
   return (
@@ -899,7 +1087,13 @@ export function importTypeChanges(root: SyntaxNode, source: string): Change[] {
   const changes: Change[] = [];
   for (const keyword of root.descendantsOfType('import')) {
     const call = keyword.parent;
-    if (call?.type !== 'call_expression' || call.parent?.type !== 'member_expression') continue;
+    if (call?.type !== 'call_expression') continue;
+    const start = importCallTypeStart(call, source);
+    if (start !== undefined) {
+      changes.push({ at: start, end: start, token: '|' });
+      continue;
+    }
+    if (call.parent?.type !== 'member_expression') continue;
     let member = call.parent;
     while (member.parent?.type === 'member_expression') member = member.parent;
     const owner = member.parent;
@@ -946,9 +1140,17 @@ function validImportTypeBoundary(query: SyntaxNode): boolean {
 // Reject unary expressions and require the synthetic marker to disappear
 // completely when the parser's offsets are restored.
 export function validImportTypeChanges(root: SyntaxNode, changes: readonly Change[]): boolean {
-  return changes.every(({ at }) => {
+  return changes.every(({ at, token }) => {
     const marker = root.descendantForIndex(at);
     const query = marker.parent;
+    if (token === '|')
+      return (
+        marker.type === '|' &&
+        marker.endIndex === at &&
+        query?.type === 'union_type' &&
+        query.parent?.type === 'type_arguments' &&
+        query.parent.parent?.type === 'call_expression'
+      );
     return (
       marker.type === 'typeof' &&
       marker.endIndex === at &&

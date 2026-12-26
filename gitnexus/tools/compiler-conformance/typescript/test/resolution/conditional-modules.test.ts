@@ -22,6 +22,92 @@ const options = { rootDir: '.', target: 'ES2022', strict: true, noEmit: true, ty
 const node = { module: 'NodeNext', moduleResolution: 'NodeNext' };
 const bundler = { module: 'Preserve', moduleResolution: 'Bundler' };
 
+it('preserves the two meanings of type and from in import bindings across replay', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-import-names-'));
+  try {
+    const fixture = await createFileResultsFixture(
+      root,
+      {
+        'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...node } }),
+        'default.ts': 'export default class Service { read() { return 1; } }',
+        'named.ts': 'export class Service { read() { return 2; } }',
+        'utility.ts': draw,
+        'decoy.ts': 'export class Service { read() { return 3; } }\n' + draw,
+        'first.ts': `import type /* name */ from from './default.js';
+export function first(item: from) { return item.read(); }`,
+        'second.ts': `import type from = require('./named.js');
+export function second(item: from.Service) { return item.read(); }`,
+        'third.ts': `import type = require('./utility.js');
+export function third() { return type.draw(); }`,
+        'types.ts': "export import type from = require('./named.js');",
+        'consumer.ts': `import type { from } from './types.js';
+export function consume(item: from.Service){return item.read();}`,
+      },
+      bundledParseWorker,
+    );
+    const { counts } = await compareProject(fixture.repo);
+    assert.equal(counts.CALLS, 4);
+    assert.equal(counts.IMPORTS, 5);
+    for (const cache of ['cold', 'reuse'] as const) {
+      const result = await fixture.run(cache);
+      const erased = 'typescript-scope: import (type-only)';
+      assert.deepEqual(
+        Array.from(result.graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+          edge.sourceId,
+          edge.targetId,
+          edge.reason,
+        ]).sort(),
+        [
+          ['File:consumer.ts', 'File:types.ts', erased],
+          ['File:first.ts', 'File:default.ts', erased],
+          ['File:second.ts', 'File:named.ts', erased],
+          ['File:third.ts', 'File:utility.ts', 'typescript-scope: import'],
+          ['File:types.ts', 'File:named.ts', erased],
+        ],
+      );
+      if (cache === 'reuse') assert.equal(result.parseCacheHitFileCount, 9);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each(['c', 'm'])('publishes a local require namespace in a .%sts barrel', async (prefix) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-export-import-'));
+  try {
+    writeFixtureRepo(root, {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...node } }),
+      'package.json': JSON.stringify({
+        imports: { '#tools': { import: './decoy.js', require: './tools.js' } },
+      }),
+      'tools.ts': draw,
+      'decoy.ts': draw,
+      [`barrel.${prefix}ts`]: `/** Public tools. */
+export /* retain this */ import tools = require('#tools');
+export import type = require
+  ('#tools');
+import helper = require('#tools');
+export { helper as renamed, tools as another };
+export function local() { return tools.draw(); }`,
+      [`entry.${prefix}ts`]: `import { tools, type as second, renamed, another } from './barrel.${prefix}js';
+export function consumer() { return tools.draw(); }
+export function additional() { return second.draw(); }
+export function forwarded() { return renamed.draw(); }
+export function repeated() { return another.draw(); }`,
+    });
+    const { counts, pipeline } = await compareProject(root);
+    assert.equal(counts.CALLS, 5);
+    // Three require sites in the barrel contribute one file dependency.
+    assert.equal(counts.IMPORTS, 4);
+    assert.deepEqual(edgeIds(pipeline.graph, 'IMPORTS'), [
+      ['File:barrel.' + prefix + 'ts', 'File:tools.ts'],
+      ['File:entry.' + prefix + 'ts', 'File:barrel.' + prefix + 'ts'],
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it.each([node, bundler, { module: 'ESNext' }])(
   'selects $module conditions and explicit aliases',
   async (mode) => {

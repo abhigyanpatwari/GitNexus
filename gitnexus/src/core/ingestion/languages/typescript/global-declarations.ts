@@ -30,7 +30,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { declarationScope } from './module-kind.js';
-import { constructorEvidence, projectedOwner } from './type-projections.js';
+import { constructorEvidence, constructedResult, projectedOwner } from './type-projections.js';
 import { tsQualifiedTypeLookupSpelling } from './interpret.js';
 import {
   declaredNamespaceValue,
@@ -354,12 +354,36 @@ function qualifiedConstructorOwner(
   if (owner?.type === 'Class') return owner;
 }
 
+/** Keep source sites only. A new run must resolve imports and declarations again. */
+const constructionSources = new WeakMap<ReferenceSite, ReferenceSite>();
+
+export function indexConstructorSources(
+  sources: Readonly<Record<string, string>>,
+  constructors: ReadonlyMap<string, ReferenceSite>,
+) {
+  for (const key in sources) {
+    const outer = constructors.get(key);
+    const inner = constructors.get(sources[key]);
+    if (outer && inner) constructionSources.set(outer, inner);
+  }
+}
+
 /** Type parameters shadow types only. In a construction, consult the
  * independently claimed value rather than the parameter's bound. */
 export function constructorValue(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
 ): SymbolDefinition | undefined | null {
+  const source = constructionSources.get(site);
+  if (source) {
+    const claim = lookupNameClaim(source.inScope, source.name, scopes, {
+      purpose: 'value',
+      position: source.atRange,
+    });
+    if (claim.status !== 'resolved' || claim.typeBinding) return null;
+    const factory = soleBindingDefinition(claim.bindings);
+    return factory?.type === 'Class' ? (constructedResult(factory, scopes) ?? null) : null;
+  }
   return constructedBinding(site.inScope, site.name, site.atRange, scopes);
 }
 
@@ -390,7 +414,7 @@ export const resolveTsQualifiedConstructor: NonNullable<
 > = ({ call, rawQualifiedName, callerParsed }) => {
   if (!call) return;
   const { site, scopes } = call;
-  if (!rawQualifiedName.includes('.')) {
+  if (!rawQualifiedName.includes('.') || constructionSources.has(site)) {
     const value = constructorValue(site, scopes);
     if (value === undefined) return;
     return value ? [[value]] : [];
@@ -1009,6 +1033,10 @@ export function bindNamespaceAliases(
     const dot = target.lastIndexOf('.');
     if (dot < 0) {
       const root = lookupNameClaim(scope, target, indexes, { purpose: 'value', position: range });
+      // An unqualified import alias requires a namespace (TS2702 for a
+      // plain class). An enum has one even without a namespace declaration.
+      const [only] = root.bindings;
+      if (root.bindings.length === 1 && only.def.type === 'Enum') return only.def;
       return namespaceFamilyOwner(root.bindings, indexes);
     }
     const members = declaredNamespaceValue(

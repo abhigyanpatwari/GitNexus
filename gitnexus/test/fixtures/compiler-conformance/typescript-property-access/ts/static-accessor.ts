@@ -27,3 +27,19 @@ export function replace() {
   Store.item = new Counter();
   return Store.item.read() + Literal.accessor + Factory.accessor();
 }
+
+abstract class Registry {
+  abstract accessor source: Counter;
+
+  readSource() {
+    return this.source.read();
+  }
+}
+
+class LocalRegistry extends Registry {
+  override accessor source = new Counter();
+}
+
+export function localRead(registry: LocalRegistry) {
+  return registry.source.read();
+}

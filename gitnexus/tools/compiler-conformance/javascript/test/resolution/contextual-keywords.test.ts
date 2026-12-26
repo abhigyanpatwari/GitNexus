@@ -8,11 +8,242 @@ import {
 } from '../../../../../dist/core/ingestion/languages/typescript.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+for (const file of ['names.ts', 'names.tsx']) {
+  it('keeps await as a parameter of a non-async script arrow in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    for (const body of ['{}', 'await(1)', '{ return await + 1; }']) {
+      const source = 'var f = (await) => ' + body;
+      parse(source, { sourceType: 'script' });
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false, source);
+      const [parameter] = tree.rootNode.descendantsOfType('required_parameter');
+      assert.equal(parameter?.childForFieldName('pattern')?.text, 'await');
+      assert.equal(tree.rootNode.descendantsOfType('await_expression').length, 0);
+      assert.equal(typescriptProvider.recoverParseTree?.(tree, source), tree);
+    }
+    // In these forms the parser can also lose the arrow boundary.
+    for (const source of [
+      'const fn = (x, await, y) => await(x, y)',
+      'const fn = await => await(1)',
+      'const fn = (await = 1) => await',
+      'const fn = ({ await }) => await()',
+      'const fn = (await: string) => await.length',
+    ]) {
+      parse(source, { sourceType: 'script', plugins: ['typescript'] });
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false, source);
+      assert.equal(tree.rootNode.descendantsOfType('arrow_function').length, 1);
+      assert.equal(tree.rootNode.descendantsOfType('await_expression').length, 0);
+    }
+    for (const source of [
+      'const f = async (await) => {}',
+      'const await = 0; const f = async (await) => {}',
+      'async function run() { const f = (await) => {} }',
+      'export const f = (await) => {}',
+    ]) {
+      const sourceType = source.startsWith('export') ? 'module' : 'script';
+      assert.throws(() => parse(source, { sourceType }), SyntaxError);
+      const raw = parser.parse(source);
+      assert.equal(typescriptProvider.recoverParseTree?.(raw, source), raw, source);
+    }
+  });
+
+  it('keeps abstract member names separate from modifiers in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    const source = [
+      'type Shape = { abstract?: true };',
+      'interface Flags { abstract<T>(value: T): T }',
+      'class Options { abstract?: Shape }',
+      'abstract class Base { abstract run(): void; }',
+    ].join('\n');
+    const raw = parser.parse(source);
+    const fixed = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+    const root = fixed.rootNode;
+    assert.equal(root.hasError, false);
+    const names = root
+      .descendantsOfType('property_identifier')
+      .filter((n) => n.text === 'abstract');
+    assert.deepEqual(
+      names.map((n) => n.parent?.type),
+      ['property_signature', 'method_signature', 'public_field_definition'],
+    );
+    assert.deepEqual(
+      names.map((n) => n.startIndex),
+      [...source.matchAll(/abstract/gu)].slice(0, 3).map((m) => m.index),
+    );
+    assert.equal(
+      root.descendantsOfType('abstract_class_declaration')[0]?.text,
+      'abstract class Base { abstract run(): void; }',
+    );
+    assert.equal(typescriptProvider.recoverParseTree?.(fixed, source), fixed);
+    for (const bad of ['abstract??: true', 'abstract field: true', 'abstract: ;']) {
+      const invalid = 'interface Broken { ' + bad + ' }';
+      const tree = parser.parse(invalid);
+      assert.equal(typescriptProvider.recoverParseTree?.(tree, invalid), tree);
+    }
+  });
+
+  it('retains the key of a modified auto-accessor in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    const source = [
+      'abstract class Base { protected abstract accessor /* 🧪 */ value: string; }',
+      'class Actual extends Base { override accessor value = "ok"; }',
+      'abstract class Named { abstract accessor: string; }',
+      'class Method { accessor() {} }',
+      'class Field { accessor = 1; }',
+      'class Optional { accessor?: string; }',
+      'class Generator { accessor\n *items() {} }',
+      'abstract class Split { abstract accessor\n other = 1; }',
+    ].join('\n');
+    const raw = parser.parse(source);
+    const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+    assert.equal(tree.rootNode.hasError, false);
+    const members = tree.rootNode.descendantsOfType([
+      'public_field_definition',
+      'method_definition',
+    ]);
+    assert.deepEqual(
+      members.map((member) => member.childForFieldName('name')?.text),
+      [
+        'value',
+        'value',
+        'accessor',
+        'accessor',
+        'accessor',
+        'accessor',
+        'accessor',
+        'items',
+        'accessor',
+        'other',
+      ],
+    );
+    for (const member of members) {
+      const key = member.childForFieldName('name');
+      assert.ok(key);
+      assert.equal(source.slice(key.startIndex, key.endIndex), key.text);
+    }
+    assert.equal(typescriptProvider.recoverParseTree?.(tree, source), tree);
+  });
+
+  it('separates abstract fields from following class members in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    const source = [
+      'class Call { abstract(): void {} }',
+      'class Typed { abstract: boolean = false; }',
+      'class Box { abstract\n next() { return this.abstract; } constructor() { this.abstract = 1; } }',
+      'class Table { abstract /* 🧪\n */ item = 1; constructor() { this.abstract = 2; } }',
+      'abstract class Base { protected abstract /* same line */ next(): void; }',
+    ].join('\n');
+    const raw = parser.parse(source);
+    const fixed = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+    const root = fixed.rootNode;
+    assert.equal(root.hasError, false);
+    const members = root.descendantsOfType([
+      'public_field_definition',
+      'method_definition',
+      'abstract_method_signature',
+    ]);
+    assert.deepEqual(
+      members.map((node) => [node.type, node.childForFieldName('name')?.text]),
+      [
+        ['method_definition', 'abstract'],
+        ['public_field_definition', 'abstract'],
+        ['public_field_definition', 'abstract'],
+        ['method_definition', 'next'],
+        ['method_definition', 'constructor'],
+        ['public_field_definition', 'abstract'],
+        ['public_field_definition', 'item'],
+        ['method_definition', 'constructor'],
+        ['abstract_method_signature', 'next'],
+      ],
+    );
+    for (const index of [2, 5]) {
+      const field = members[index];
+      assert.ok(field);
+      assert.equal(source.slice(field.startIndex, field.endIndex), 'abstract');
+    }
+    assert.equal(typescriptProvider.recoverParseTree?.(fixed, source), fixed);
+  });
+
+  for (const name of ['abstract', 'accessor']) {
+    it('keeps a method named ' + name + ' across a line break in ' + file, async () => {
+      const parser = await createParserForLanguage(typescriptProvider.id, file);
+      for (const tail of ['\n () {}', ' /* 🧪\n */ () {}', '\n<T>(x: T) { return x; }']) {
+        const method = name + tail;
+        const source = 'class Box { ' + method + ' }';
+        const raw = parser.parse(source);
+        const fixed = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+        const [node] = fixed.rootNode.descendantsOfType('method_definition');
+        assert.equal(fixed.rootNode.hasError, false, source);
+        assert.equal(node?.childForFieldName('name')?.text, name);
+        assert.equal(node?.text, method);
+        assert.equal(typescriptProvider.recoverParseTree?.(fixed, source), fixed);
+      }
+    });
+  }
+
+  it('requires a name on the same line as its declaration keyword in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    for (const [word, tail] of [
+      ['abstract', 'class Next {}'],
+      ['declare', 'function next() {}'],
+      ['type', 'value = 1'],
+      ['namespace', 'value\n{}'],
+      ['module', 'value\n{}'],
+      ['interface', 'value\n{}'],
+    ]) {
+      const source = word + ' /* 🧪\n */ ' + tail;
+      const tree = parser.parse(source);
+      const fixed = typescriptProvider.recoverParseTree?.(tree, source) ?? tree;
+      assert.equal(fixed.rootNode.hasError, false, source);
+      const first = fixed.rootNode.firstNamedChild;
+      assert.equal(first?.type, 'expression_statement', source);
+      assert.equal(first?.text, word);
+      assert.equal(first?.firstNamedChild?.type, 'identifier');
+      assert.equal(typescriptProvider.recoverParseTree?.(fixed, source), fixed);
+    }
+  });
+}
+
 for (const [file, provider] of [
   ['script.js', javascriptProvider],
   ['script.ts', typescriptProvider],
 ] as const) {
   const fn = (name: string) => 'Function:' + file + ':' + name;
+
+  it('splits async from a following function across a line terminator in ' + file, async () => {
+    const parser = await createParserForLanguage(provider.id, file);
+    for (const gap of ['\r', '\u2028', '\u2029', '/* 🧪\n*/', ' /*first*/ /*\r*/ ']) {
+      const source = 'var async = 1; async' + gap + 'function* next() {}';
+      parse(source, { sourceType: 'script' });
+      const raw = parser.parse(source);
+      const fixed = provider.recoverParseTree?.(raw, source) ?? raw;
+      const [fn] = fixed.rootNode.descendantsOfType('generator_function_declaration');
+      assert.equal(fn?.startIndex, source.indexOf('function*'), source);
+      assert.equal(fn?.text, 'function* next() {}');
+      assert.equal(fixed.rootNode.descendantsOfType('expression_statement')[0]?.text, 'async');
+      assert.equal(provider.recoverParseTree?.(fixed, source), fixed);
+    }
+    for (const source of [
+      'async /* same line */ function next() {}',
+      'const text = "async/*\\n*/function next() {}";',
+      'async /*\n*/ function () {}',
+      'export async /*\n*/ function next() {}',
+    ]) {
+      const raw = parser.parse(source);
+      assert.equal(provider.recoverParseTree?.(raw, source), raw, source);
+    }
+    const source =
+      'function helper() {}\nconst async = 1;\n' +
+      'const saved = async /*\n*/ function task() { helper(); }\nfunction run() { task(); }';
+    parse(source, { sourceType: 'script' });
+    await assertCachedCalls({ [file]: source }, [
+      fn('task') + ' -> ' + fn('helper'),
+      fn('run') + ' -> ' + fn('task'),
+    ]);
+  });
 
   it('keeps async loop destructuring local to its loop in ' + file, async () => {
     const source = `function action() {}

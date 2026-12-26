@@ -348,7 +348,12 @@ export function memberShape(
 
 export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInvocations): void {
   if (/\.[cm]?jsx?$/iu.test(filePath)) return;
-  if (!Object.keys(facts.calls).length && !Object.keys(facts.members).length) return;
+  if (
+    !facts.constructionSources &&
+    !Object.keys(facts.calls).length &&
+    !Object.keys(facts.members).length
+  )
+    return;
   const scope = pendingDeclarations(filePath);
   if (scope) scope.indexedInvocations = facts;
 }

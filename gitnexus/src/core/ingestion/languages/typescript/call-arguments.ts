@@ -41,6 +41,7 @@ import {
   callNullModes,
   callStrictNullChecks,
   checkConstructorScope,
+  indexConstructorSources,
   constructorValue,
   classValue,
   type CallNullMode,
@@ -1698,6 +1699,8 @@ function indexFileCallArguments(
   const declarations = declarationScope(file.captureSideChannel);
   const argumentFacts = declarations?.callArguments;
   const producers = declarations?.indexedInvocations?.producers;
+  const sources = declarations?.indexedInvocations?.constructionSources;
+  if (sources) indexConstructorSources(sources, constructorCalls(file));
   const assignments = file.callResultAssignmentSites ?? [];
   if (
     !fluent.names.size &&

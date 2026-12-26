@@ -60,6 +60,20 @@ function joinModifier(field: Parser.SyntaxNode, next: Parser.SyntaxNode, changes
   if (at < next.startIndex) changes.push({ at, end: next.startIndex, token: ' ' });
 }
 
+// The grammar displaces a field or method named accessor into ERROR.
+// A parameter list belongs to that name. A generator starts a new member.
+function displacedAccessorBoundary(
+  member: Parser.SyntaxNode,
+  next: Parser.SyntaxNode,
+  source: string,
+  changes: Change[],
+) {
+  if (!lineBreak.test(source.slice(member.endIndex, next.startIndex))) return;
+  if (next.type === '(' || next.type === '<') joinModifier(member, next, changes);
+  else if (source[next.startIndex] === '*')
+    changes.push({ at: member.endIndex, end: member.endIndex, token: ';' });
+}
+
 function followingMemberBoundary(
   member: Parser.SyntaxNode,
   next: Parser.SyntaxNode,
@@ -67,6 +81,8 @@ function followingMemberBoundary(
   source: string,
   changes: Change[],
 ) {
+  if (member.type === 'accessor' && member.parent?.isError)
+    return displacedAccessorBoundary(member, next, source, changes);
   if (next.type === 'index_signature' && member.text === 'static') {
     projectStaticIndex(member, next.firstChild, changes);
     joinModifier(member, next, changes);
@@ -83,9 +99,9 @@ function followingMemberBoundary(
   else if (hasError && ['*', '['].includes(marker)) changes.push({ at: end, end, token: ';' });
 }
 
-// The TS grammar can read "accessor" as a static field name, displacing
-// the real key into an error or a second field. Keep ordinary fields named
-// accessor and respect the line terminator restriction after the modifier.
+// After a class modifier the TS grammar can read "accessor" as the name,
+// displacing the real key into an error or a second field. Keep ordinary
+// fields named accessor and respect line terminators after the modifier.
 function staticAccessorModifier(
   member: Parser.SyntaxNode,
   next: Parser.SyntaxNode | undefined,
@@ -93,7 +109,10 @@ function staticAccessorModifier(
   source: string,
 ) {
   if (next?.firstChild?.type === 'accessor' && member.text === 'static') return next.firstChild;
-  const prefix = parts.findIndex((child) => child.type === 'static');
+  const prefix = parts.findIndex(
+    (child) =>
+      child.type === 'static' || child.type === 'abstract' || child.type === 'override_modifier',
+  );
   if (prefix < 0) return;
   const index = prefix + (parts[prefix + 1]?.type === 'override_modifier' ? 2 : 1);
   const modifier = parts[index];
@@ -131,6 +150,16 @@ function collectModifierChanges(
   source: string,
   changes: Change[],
 ) {
+  // A line break before the parameters of a method named abstract
+  // stays inside the method. Preserve any comments while parsing its name.
+  if (member.type === 'abstract_method_signature' && member.childForFieldName('name')?.isMissing) {
+    const parts = member.children.filter((node) => node.type !== 'comment' && !node.isMissing);
+    const i = parts.findIndex((node) => node.type === 'abstract');
+    const next = parts[i + 1];
+    if (i >= 0 && next && lineBreak.test(source.slice(parts[i].endIndex, next.startIndex)))
+      joinModifier(parts[i], next, changes);
+    return;
+  }
   const boundary = member.type === 'method_definition' || (isField(member) && member.hasError);
   const accessor = hasAccessors && member.type === 'public_field_definition';
   if (!boundary && !accessor) return;

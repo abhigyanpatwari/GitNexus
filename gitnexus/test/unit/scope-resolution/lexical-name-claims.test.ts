@@ -469,6 +469,28 @@ describe('lexical name ownership', () => {
     expect(write.scope).toBe(outer);
     expect(write.bindings).toEqual([importedBinding]);
   });
+  it('keeps a copied annotation for receiver lookups without moving the declaration', () => {
+    const type: TypeRef = {
+      rawName: 'Item',
+      source: 'parameter-annotation',
+      declaredAtScope: 'fn',
+    };
+    const inner = scope('fn', 'module', {
+      nameClaims: [],
+      lookupPolicy: { nameClaimsComplete: true },
+      typeBindings: new Map([['helper', type]]),
+    });
+    const state = indexes(inner);
+    const read = { position: at(5), declarationOnly: true };
+    withCachedNameLookups(state, () => {
+      expect(lookupNameClaim('fn', 'helper', state, read).bindings).toEqual([binding]);
+      expect(lookupNameClaim('fn', 'helper', state, { ...read, callee: true }).scope).toBe(inner);
+      expect(lookupNameClaim('fn', 'helper', state, { position: at(5) }).typeBinding).toBe(type);
+      expect(lookupNameClaim('fn', 'helper', state, read).bindings).toEqual([binding]);
+    });
+    const incomplete = scope('fn', 'module', { typeBindings: inner.typeBindings });
+    expect(lookupNameClaim('fn', 'helper', indexes(incomplete), read).scope).toBe(incomplete);
+  });
   it('keeps declaration reads separate from invalidated values in the same lookup cache', () => {
     const local: BindingRef = {
       def: { ...target, nodeId: 'inner:helper' },
