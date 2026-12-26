@@ -7,17 +7,22 @@
     "format:check": "prettier --check .",
     "lint": "eslint .",
     "lint:fix": "eslint --fix .",
+    "typecheck:eslint": "node ./node_modules/@typescript/native/bin/tsc -p eslint-rules",
     "gitnexus:refresh": "gitnexus analyze --embeddings --skills",
     "gitnexus:full": "gitnexus analyze --force --embeddings --skills"
   },
   "devDependencies": {
+    "@types/estree": "^1.0.8",
+    "@types/node": "^22.20.5",
     "@typescript-eslint/eslint-plugin": "^8.57.2",
     "@typescript-eslint/parser": "^8.57.2",
+    "@typescript/native": "npm:typescript@^7.1.2",
     "eslint": "^9.39.4",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-react-hooks": "^7.0.1",
     "eslint-plugin-unused-imports": "^4.4.1",
     "husky": "^9.1.7",
+    "jiti": "^2.7.0",
     "lint-staged": "^16.4.0",
     "prettier": "^3.8.0",
     "prettier-plugin-tailwindcss": "^0.7.0",
@@ -29,7 +34,7 @@
     }
   },
   "lint-staged": {
-    "*.{ts,tsx}": [
+    "{*.ts,*.tsx,eslint.config.mts}": [
       "eslint --fix",
       "prettier --write"
     ],
