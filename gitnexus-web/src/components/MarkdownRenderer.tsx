@@ -7,6 +7,7 @@ import { MermaidDiagram } from './MermaidDiagram';
 import { ToolCallCard } from './ToolCallCard';
 import { useTranslation } from 'react-i18next';
 import { Copy, Check } from '@/lib/lucide-icons';
+import { decodeGroundingTarget } from '@/lib/grounding-patterns';
 
 // Custom syntax theme
 const customTheme = {
@@ -113,7 +114,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
         // Grounding links (Code refs & Node refs)
         if (hrefStr.startsWith('code-ref:') || hrefStr.startsWith('node-ref:')) {
           const isNodeRef = hrefStr.startsWith('node-ref:');
-          const inner = decodeURIComponent(hrefStr.slice(isNodeRef ? 9 : 9)); // length is same? wait.. code-ref: (9), node-ref: (9). Yes.
+          // `code-ref:` and `node-ref:` are both 9 characters.
+          const inner = decodeGroundingTarget(hrefStr.slice(9));
 
           // Styles
           const baseParams =
