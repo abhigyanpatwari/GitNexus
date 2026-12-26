@@ -24,6 +24,39 @@ import {
 
 const VUE_SCOPE_FIXTURES = path.resolve(__dirname, '..', '..', 'fixtures', 'vue-scope');
 
+describe('call sources for functions assigned to this in Vue scripts', () => {
+  const script = `function multilineTarget() {}
+function firstTarget() {}
+function secondTarget() {}
+function Widget() {
+  this.layout =
+    () => multilineTarget();
+  this.layout = () => firstTarget(); this.layout = () => secondTarget();
+}`;
+  const result = useFixture(
+    'vue-this-assigned-call-sources',
+    {
+      'Js.vue': `<script lang="js">\n${script}\n</script>`,
+      'Ts.vue': `<script lang="ts">\n${script}\n</script>`,
+    },
+    { skipDerivedGraphPhases: true, workerPoolSize: 1 },
+  );
+
+  it.each(['Js.vue', 'Ts.vue'])(
+    'preserves each assigned function as its own caller in %s',
+    (file) => {
+      const calls = [...result().graph.iterRelationshipsByType('CALLS')].filter((edge) =>
+        edge.targetId.startsWith(`Function:${file}:`),
+      );
+      expect(calls.map(({ sourceId, targetId }) => `${sourceId} -> ${targetId}`).sort()).toEqual([
+        `Function:${file}:Widget.layout@5:2 -> Function:${file}:multilineTarget`,
+        `Function:${file}:Widget.layout@7:2 -> Function:${file}:firstTarget`,
+        `Function:${file}:Widget.layout@7:37 -> Function:${file}:secondTarget`,
+      ]);
+    },
+  );
+});
+
 describe('inherited method resolution in Vue scripts', () => {
   const classes = [
     'export class Base { read() {} }',
