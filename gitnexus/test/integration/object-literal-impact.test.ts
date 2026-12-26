@@ -38,6 +38,19 @@ withTestLbugDB(
       });
 
       it.each([
+        ['first.handler', FIRST_HANDLER],
+        ['second.handler', SECOND_HANDLER],
+        ['service.run', SERVICE_RUN],
+      ])('resolves the owned callable for %s after a literal miss', async (name, uid) => {
+        const result = await backend.callTool('context', {
+          name,
+          allow_qualified_method: true,
+          file_path: 'src/convex.ts',
+        });
+        expect(result).toMatchObject({ status: 'found', symbol: { uid } });
+      });
+
+      it.each([
         ['first', HELPER_A, HELPER_B],
         ['second', HELPER_B, HELPER_A],
       ])('%s reaches only its own helper', async (target, expected, excluded) => {

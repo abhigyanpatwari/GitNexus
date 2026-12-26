@@ -71,6 +71,33 @@ and `serve` processes reopen a newly published index automatically; MCP observes
 the replacement on its next tool call, typically within five seconds, so no
 restart is required.
 
+## Compact context and status
+
+```sh
+gitnexus context FrameReader --compact --file frame.ts
+gitnexus context FrameReader.flushBuffer --compact --file frame.ts -l 2
+gitnexus context FrameReader.flushBuffer --file frame.ts
+gitnexus status --compact --repo example
+gitnexus status --json --repo example
+```
+
+Compact context shows the symbol location, incoming and outgoing relationships,
+typed properties, HTTP routes, process IDs and step positions. Each group
+reports how many returned entries the preview omitted. The default is three
+per group. Omit both `--compact` and `--limit` for full context. Explicit
+`--content` requests keep the full response.
+The CLI tries literal names first. Only a miss can resolve `Class.method`
+through a unique ownership edge in the selected index and file. An explicit
+`--uid` bypasses that fallback.
+
+Parsing a flag doesn't select an index. Outside a checkout, run `gitnexus list`
+and replace `example` with a registered name. Compact status compares commits
+and reports indexed search capabilities and runner state. A matching commit
+doesn't check local edits or guarantee a search hit. Run `gitnexus status --json`
+inside the checkout for working-tree freshness and provenance. `--json` takes
+precedence over `--compact`. Check for `status: "found"` in the context reply
+before using a location.
+
 ## Authenticated eval-server binding
 
 `gitnexus eval-server` binds to `127.0.0.1` by default. On loopback, `/health` and the tool endpoints can be used without a token when none is configured. Any non-loopback bind, including `0.0.0.0`, a LAN address, or a hostname that resolves to a LAN IPv4 address, requires `GITNEXUS_AUTH_TOKEN`. Once a token is configured, requests must send `Authorization: Bearer <token>`, even on loopback.

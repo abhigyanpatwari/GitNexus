@@ -8,7 +8,9 @@
  * comparison decides when it can run, and the repo-wide dirty flag survives
  * only as the fallback for metadata written before `fileHashes` existed.
  */
+import path from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { BRANCHES_DIR, branchSlug } from '../../src/storage/branch-index.js';
 
 const { runnerIdentity } = vi.hoisted(() => ({
   runnerIdentity: {
@@ -40,7 +42,18 @@ const { runnerIdentity } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('../../src/storage/repo-manager.js', () => ({
+vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => ({
+  resolveRegistryEntry: (await importOriginal<typeof import('../../src/storage/repo-manager.js')>())
+    .resolveRegistryEntry,
+  readRegistryStrict: vi.fn().mockResolvedValue([
+    {
+      name: 'example',
+      path: '/registered',
+      storagePath: '/registered/.gitnexus',
+      indexedAt: '2026-08-28T12:00:00.000Z',
+      lastCommit: 'headsha0',
+    },
+  ]),
   listRegisteredRepos: vi.fn(),
   getStoragePaths: vi.fn((repoPath: string) => ({
     storagePath: `${repoPath}/.gitnexus`,
@@ -56,7 +69,9 @@ vi.mock('../../src/core/analyzer-identity.js', () => ({
   analyzerRunnerIdentitiesEqual: vi.fn((indexed: unknown, current: unknown) => indexed === current),
 }));
 
-vi.mock('../../src/storage/git.js', () => ({
+vi.mock('../../src/storage/git.js', async (importOriginal) => ({
+  sanitizeRepoName: (await importOriginal<typeof import('../../src/storage/git.js')>())
+    .sanitizeRepoName,
   isGitRepo: vi.fn().mockReturnValue(true),
   getCurrentCommit: vi.fn().mockReturnValue('headsha0'),
   getCurrentBranch: vi.fn().mockReturnValue('main'),
@@ -69,16 +84,16 @@ vi.mock('../../src/core/index-content-drift.js', () => ({
   detectIndexContentDrift: vi.fn(),
 }));
 
-vi.mock('../../src/storage/storage-resolver.js', () => ({
+vi.mock('../../src/storage/storage-resolver.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/storage/storage-resolver.js')>()),
   requireStoragePath: vi.fn().mockResolvedValue('/repo/.gitnexus'),
-  requireRegisteredStoragePath: vi.fn().mockResolvedValue('/repo/.gitnexus'),
+  requireRegisteredStoragePath: vi.fn().mockResolvedValue('/registered/.gitnexus'),
   STATUS_STORAGE_REQUIREMENTS: { allowedStates: ['owned'], requireCodeIndexDB: true },
-  StorageRequirementError: class StorageRequirementError extends Error {},
 }));
 
 import { statusCommand } from '../../src/cli/status.js';
 import { setCliLanguage } from '../../src/cli/i18n/index.js';
-import { loadMeta } from '../../src/storage/repo-manager.js';
+import { getStoragePaths, loadMeta } from '../../src/storage/repo-manager.js';
 import { getCurrentCommit, isWorkingTreeDirty } from '../../src/storage/git.js';
 import { detectIndexContentDrift } from '../../src/core/index-content-drift.js';
 
@@ -112,6 +127,165 @@ beforeEach(() => {
 afterEach(() => {
   setCliLanguage(null);
   logSpy.mockRestore();
+});
+
+describe('compact status', () => {
+  it('selects a registered index without requiring a checkout', async () => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    const { getGitRoot } = await import('../../src/storage/git.js');
+    vi.mocked(getCurrentCommit).mockReturnValue('');
+    await statusCliCommand({ compact: true, repo: 'example' });
+    expect(loadMeta).toHaveBeenCalledWith('/registered/.gitnexus');
+    expect(getGitRoot).not.toHaveBeenCalled();
+    expect(JSON.parse(output())).toMatchObject({
+      repository: '/registered',
+      commitStatus: 'unknown',
+      fts: 'unknown',
+      vectorSearch: 'unknown',
+    });
+  });
+
+  it('rejects an unknown alias without reading another index', async () => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    const previous = process.exitCode;
+    try {
+      await statusCliCommand({ compact: true, repo: 'missing' });
+      expect(JSON.parse(output()).error).toContain('No registered repo matches "missing"');
+      expect(loadMeta).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previous;
+    }
+  });
+
+  it('prefers a pinned branch over a stale workspace index', async () => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    const storage = await vi.importActual<typeof import('../../src/storage/repo-manager.js')>(
+      '../../src/storage/repo-manager.js',
+    );
+    vi.mocked(getStoragePaths).mockImplementationOnce(storage.getStoragePaths);
+    const workspace = repoWithCoverage.storagePath;
+    const pinned = path.join(workspace, BRANCHES_DIR, branchSlug('main'));
+    vi.mocked(loadMeta).mockImplementation(async (directory) =>
+      directory === pinned
+        ? repoWithCoverage.meta
+        : { ...repoWithCoverage.meta, branch: 'other', lastCommit: 'older' },
+    );
+    await statusCliCommand({ compact: true });
+    expect(vi.mocked(loadMeta).mock.calls).toEqual([[workspace], [pinned]]);
+    expect(JSON.parse(output())).toMatchObject({
+      indexedCommit: 'headsha0',
+      commitStatus: 'matches-HEAD',
+    });
+  });
+
+  it.each(['missing', 'empty', 'owned'] as const)(
+    'suggests indexing when %s storage has no usable graph',
+    async (state) => {
+      const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+      const { requireStoragePath, StorageRequirementError, STATUS_STORAGE_REQUIREMENTS } =
+        await import('../../src/storage/storage-resolver.js');
+      vi.mocked(requireStoragePath).mockRejectedValueOnce(
+        new StorageRequirementError(
+          { repoPath: '/repo', storagePath: '/repo/.gitnexus', state, hasCodeIndexDB: false },
+          STATUS_STORAGE_REQUIREMENTS,
+        ),
+      );
+      const previous = process.exitCode;
+      try {
+        await statusCliCommand({ compact: true });
+        expect(JSON.parse(output())).toMatchObject({
+          error: 'not-indexed',
+          hint: expect.stringContaining('gitnexus analyze'),
+        });
+        expect(loadMeta).not.toHaveBeenCalled();
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = previous;
+      }
+    },
+  );
+
+  it.each(['not-indexed', 'registry unavailable'])(
+    'reports %s and a recovery command',
+    async (error) => {
+      const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+      const { readRegistryStrict } = await import('../../src/storage/repo-manager.js');
+      if (error === 'not-indexed') vi.mocked(loadMeta).mockResolvedValueOnce(null);
+      else vi.mocked(readRegistryStrict).mockRejectedValueOnce(new Error(error));
+      const previous = process.exitCode;
+      try {
+        await statusCliCommand({ compact: true, repo: 'example' });
+        expect(JSON.parse(output())).toMatchObject({
+          error,
+          hint: expect.stringContaining(
+            error === 'not-indexed' ? 'gitnexus analyze' : '--repo example',
+          ),
+        });
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = previous;
+      }
+    },
+  );
+
+  it.each([
+    ['headsha0', 'matches-HEAD'],
+    ['', 'unknown'],
+  ])('reports commit freshness for HEAD %j', async (head, expected) => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    vi.mocked(getCurrentCommit).mockReturnValue(head);
+    await statusCliCommand({ compact: true });
+    expect(JSON.parse(output())).toMatchObject({
+      commitStatus: expected,
+      workingTree: 'not-checked',
+    });
+  });
+
+  it('reports stale commits and unavailable search independently of runner identity', async () => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    vi.mocked(getCurrentCommit).mockReturnValue('different');
+    vi.mocked(loadMeta).mockResolvedValue({
+      ...repoWithCoverage.meta,
+      capabilities: {
+        graph: { provider: 'ladybugdb', status: 'available' },
+        fts: { provider: 'fts', status: 'unavailable' },
+        vectorSearch: { provider: 'exact-scan', status: 'unavailable', exactScanLimit: 0 },
+      },
+    });
+    await statusCliCommand({ compact: true });
+    expect(JSON.parse(output())).toMatchObject({
+      commitStatus: 'stale',
+      runner: 'current',
+      fts: 'unavailable',
+      vectorSearch: 'unavailable',
+    });
+  });
+
+  it('keeps --json provenance and content drift checks when both flags are passed', async () => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    vi.mocked(detectIndexContentDrift).mockResolvedValue({ kind: 'current', coveredFileCount: 1 });
+    await statusCliCommand({ json: true, compact: true });
+    expect(detectIndexContentDrift).toHaveBeenCalledOnce();
+    expect(JSON.parse(output())).toMatchObject({
+      schemaVersion: 1,
+      index: { runnerIdentity, graphStatus: 'up-to-date' },
+    });
+  });
+
+  it('gives a registered index example and fails outside a checkout', async () => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    const { getGitRoot } = await import('../../src/storage/git.js');
+    const previous = process.exitCode;
+    try {
+      vi.mocked(getGitRoot).mockReturnValueOnce(null);
+      await statusCliCommand({ compact: true });
+      expect(JSON.parse(output()).hint).toContain('--repo example');
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previous;
+    }
+  });
 });
 
 describe('status freshness from per-file drift (#3077)', () => {
