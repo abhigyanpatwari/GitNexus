@@ -183,6 +183,44 @@ DB::table('global_users');
     ]);
   });
 
+  it('skips global DB::table and \\DB::table when the app declares a non-Laravel global DB class', () => {
+    const customGlobalDb = extractPhpOrmFileFacts(
+      parse(`<?php
+class DB { public static function table($name) {} }
+`),
+      'app/Legacy/DB.php',
+    )!;
+    const callers = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+DB::table('ignored_local');
+\\DB::table('ignored_global');
+`),
+      'app/Http/LegacyCaller.php',
+    )!;
+    const globalCaller = extractPhpOrmFileFacts(
+      parse(`<?php
+DB::table('ignored_root');
+`),
+      'routes/legacy.php',
+    )!;
+    const facadeCaller = extractPhpOrmFileFacts(
+      parse(`<?php
+namespace App\\Http;
+use Illuminate\\Support\\Facades\\DB;
+DB::table('facade_users');
+`),
+      'app/Http/FacadeCaller.php',
+    )!;
+    const resolved = resolvePhpOrmQueries(
+      [customGlobalDb, callers, globalCaller, facadeCaller],
+      ROOT_COMPOSER,
+    );
+    expect(resolved.map((r) => ({ file: r.filePath, model: r.model }))).toEqual([
+      { file: 'app/Http/FacadeCaller.php', model: 'facade_users' },
+    ]);
+  });
+
   it('accepts extends via imported Model alias', () => {
     const facts = extractPhpOrmFileFacts(
       parse(`<?php

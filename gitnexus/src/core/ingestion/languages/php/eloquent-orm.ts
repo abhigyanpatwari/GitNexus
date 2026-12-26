@@ -402,6 +402,14 @@ class PerAppModelResolver {
     return this.chainDeclaresOverride(fqn, method);
   }
 
+  isLaravelDbFacade(fqn: string): boolean {
+    if (fqn === LARAVEL_DB_FACADE) return true;
+    if (fqn !== 'db') return false;
+    if (this.ambiguous.has('db')) return false;
+    const rec = this.byFqn.get('db');
+    return !rec || rec.extendsFqn === LARAVEL_DB_FACADE;
+  }
+
   resolveTable(fqn: string): ModelResolve {
     const cached = this.tableOut.get(fqn);
     if (cached) return cached;
@@ -528,6 +536,7 @@ export function resolvePhpOrmQueries(
     for (const site of file.querySites) {
       if (site.kind === 'facade-table') {
         if (
+          !resolver.isLaravelDbFacade(site.resolvedCalleeFqn) ||
           !site.tableLiteral ||
           hasInvalidGraphNodeIdChar(appKey) ||
           hasInvalidGraphNodeIdChar(site.tableLiteral)
