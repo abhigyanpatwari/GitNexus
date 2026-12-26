@@ -145,4 +145,64 @@ describe('markdown-processor fenced code blocks', () => {
       'Next section',
     ]);
   });
+
+  it('keeps unclosed top-level indented fences open across blank lines', () => {
+    const filePath = 'top-indented.md';
+    const graph = setupGraph(filePath);
+    const content = [
+      '# Doc',
+      '  ```',
+      '  # comment',
+      '',
+      '# example',
+      '',
+    ].join('\n');
+
+    const stats = processMarkdown(graph, [{ path: filePath, content }], new Set([filePath]));
+
+    expect(stats.sections).toBe(1);
+    expect(getSections(graph, filePath).map((s) => s.properties.name)).toEqual(['Doc']);
+  });
+
+  it('does not close a top-level indented fence with a marker indented 4+ spaces', () => {
+    const filePath = 'close-indent.md';
+    const graph = setupGraph(filePath);
+    const content = [
+      '# Doc',
+      '  ```',
+      '    ```',
+      '# still inside fence',
+      '```',
+      '## Real Heading',
+      '',
+    ].join('\n');
+
+    const stats = processMarkdown(graph, [{ path: filePath, content }], new Set([filePath]));
+
+    expect(stats.sections).toBe(2);
+    expect(getSections(graph, filePath).map((s) => s.properties.name)).toEqual([
+      'Doc',
+      'Real Heading',
+    ]);
+  });
+
+  it('closes a list-indented fence on an unindented marker and opens a new top-level fence', () => {
+    const filePath = 'list-boundary.md';
+    const graph = setupGraph(filePath);
+    const content = [
+      '- item',
+      '  ```',
+      '  code',
+      '```',
+      '# code',
+      '```',
+      '# Actual',
+      '',
+    ].join('\n');
+
+    const stats = processMarkdown(graph, [{ path: filePath, content }], new Set([filePath]));
+
+    expect(stats.sections).toBe(1);
+    expect(getSections(graph, filePath).map((s) => s.properties.name)).toEqual(['Actual']);
+  });
 });
