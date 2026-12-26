@@ -164,11 +164,17 @@ describe('intended standard-skill improvements stay in every applicable copy', (
   // resolve-analyze-cmd.cjs can silently miss them. The
   // audience that most needs bunx documented — a bun-only machine with no npm,
   // npx or pnpm — is exactly the one an npx/pnpm-only bootstrap line strands.
-  it('documents the bunx runner and bootstrap in every CLI copy', () => {
+  it('pins the recovery commands in every CLI copy (#4655)', () => {
     for (const file of standardSkillCopies('gitnexus-cli')) {
       const content = fs.readFileSync(file, 'utf-8');
       expect(content).toContain('else `bunx`');
-      expect(content).toContain('bunx gitnexus@latest analyze');
+      const recovery = content.split('## Execution provenance')[0];
+      const pin = recovery.match(/npx (gitnexus@\d+\.\d+\.\d+) analyze/)?.[1];
+      expect(pin, file).toBeDefined();
+      expect(recovery, file).toContain(`bunx ${pin} analyze`);
+      expect(recovery, file).toContain(`dlx ${pin} analyze`);
+      expect(recovery, file).toContain(`npm install -g ${pin}`);
+      expect(recovery, file).not.toContain('gitnexus@latest');
     }
   });
 
