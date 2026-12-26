@@ -13,6 +13,7 @@ import path from 'node:path';
 import { generate } from '@babel/generator';
 import * as t from '@babel/types';
 import { findImportCycles } from '../../src/core/graph/import-cycles.js';
+import { compareCodeUnits } from '../../src/lib/utils.js';
 import {
   collectDescendants,
   parseTypeScript,
@@ -85,7 +86,7 @@ export function listSourceFiles(root: string): string[] {
   }
   visit(root);
   const listed = new Set(files);
-  return files.filter((file) => !isShadowedDeclaration(file, listed)).sort();
+  return files.filter((file) => !isShadowedDeclaration(file, listed)).sort(compareCodeUnits);
 }
 
 const isCall = (node: t.Node | null | undefined) =>
@@ -156,7 +157,7 @@ function isTypeOnly(
   );
 }
 
-/** Computed keys execute at definition time, instance initializers at construction. */
+/** Decorators and computed keys run at definition time, instance fields at construction. */
 function runsLater(parent: AstNode, child: AstNode): boolean {
   if (
     t.isClassProperty(parent) ||
@@ -165,19 +166,23 @@ function runsLater(parent: AstNode, child: AstNode): boolean {
   ) {
     return !parent.static && parent.value === child;
   }
-  if (!t.isFunction(parent) || ('key' in parent && parent.key === child)) return false;
+  if (!t.isFunction(parent) || t.isDecorator(child)) return false;
+  if ('key' in parent && parent.key === child) return false;
   const call = parent.parent;
-  return !(isCall(call) && call.callee === parent);
+  return parent.generator || !isCall(call) || call.callee !== parent;
 }
 
 /** Only inspect execution context for actual loads. Synchronous require needs no await. */
 function loadKind(node: AstNode): ImportKind {
-  let atLoad = isCall(node);
+  let awaited = false;
   for (let child = node; child.parent; child = child.parent) {
-    if (runsLater(child.parent, child)) return 'deferred';
-    if (t.isAwaitExpression(child.parent)) atLoad = true;
+    const parent = child.parent;
+    if (runsLater(parent, child)) return 'deferred';
+    if (t.isAwaitExpression(parent)) awaited = true;
+    // An await in an async IIFE suspends that function. The module must await its call.
+    if (t.isFunction(parent) && parent.body === child) awaited = false;
   }
-  return atLoad ? 'static' : 'deferred';
+  return isCall(node) || awaited ? 'static' : 'deferred';
 }
 
 function rawImportOf(
@@ -279,7 +284,9 @@ export function importsOfFile(
 ): { edges: SourceImport[]; unresolvedSpecifiers: string[] } {
   const edges = new Map<string, SourceImport>();
   const unresolvedSpecifiers: string[] = [];
-  const nodes = collectDescendants(parseTypeScript(file, text).ast);
+  // Without an explicit ESM mode, Babel can parse `await (expr)` as a call to an identifier.
+  const mode = isCommonJsFile(file) ? 'unambiguous' : 'module';
+  const nodes = collectDescendants(parseTypeScript(file, text, mode).ast);
   const bindings = fileBindings(nodes);
   for (const node of nodes) {
     const raw = rawImportOf(node, bindings);
@@ -374,5 +381,5 @@ export function findLayerViolations(
   }
   return edges
     .filter((e) => reached.has(e.source) && upper.includes(layerOf(e.target)))
-    .sort((a, b) => `${a.source}>${a.target}`.localeCompare(`${b.source}>${b.target}`));
+    .sort((a, b) => compareCodeUnits(a.source, b.source) || compareCodeUnits(a.target, b.target));
 }

@@ -5,7 +5,7 @@
  * These guards only need syntax, so they parse with `@babel/parser` (already a
  * CLI dependency) rather than spawning the native TypeScript 7 program API.
  */
-import { parse } from '@babel/parser';
+import { parse, type ParserOptions } from '@babel/parser';
 import {
   VISITOR_KEYS,
   isBinaryExpression,
@@ -28,7 +28,7 @@ export interface ParsedSource {
   fileName: string;
 }
 
-const PARSE_PLUGINS: NonNullable<NonNullable<Parameters<typeof parse>[1]>['plugins']> = [
+const PARSE_PLUGINS: NonNullable<ParserOptions['plugins']> = [
   'typescript',
   'decoratorAutoAccessors',
   'decorators',
@@ -88,10 +88,14 @@ function attachParents(node: AstNode, parent?: AstNode): void {
   forEachChild(node, (child) => attachParents(child, node));
 }
 
-export function parseTypeScript(fileName: string, source: string): ParsedSource {
+export function parseTypeScript(
+  fileName: string,
+  source: string,
+  sourceType: ParserOptions['sourceType'] = 'unambiguous',
+): ParsedSource {
   const ast = parse(source, {
     sourceFilename: fileName,
-    sourceType: 'unambiguous',
+    sourceType,
     plugins: /\.[jt]sx$/i.test(fileName) ? [...PARSE_PLUGINS, 'jsx'] : PARSE_PLUGINS,
     errorRecovery: true,
     attachComment: true,
