@@ -166,6 +166,26 @@ With multiple repos, specify repo for reads unless an MCP default applies or the
     },
   },
   {
+    name: 'repo_overview',
+    description: `Get a bounded orientation overview of one indexed repository: modules, sampled hubs, workflows, cross-module boundaries, stats and completeness.
+
+WHEN TO USE: First orientation step after list_repos, before query()/context().
+AFTER THIS: use query for a concept or context for a sampled hub.
+
+Hubs/boundaries are SAMPLED CANDIDATES, not globally ranked. Neighbor selection is nondeterministic; sorting is presentation only. Responsibilities are INFERRED from sampled CALLS evidence. Results include structured sections, markdown, completeness, warnings and query-budget metadata. No group mode or maxTokens.`,
+    annotations: READ_ONLY_TOOL_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: {
+          type: 'string',
+          description: `Indexed repository name or path. ${CWD_AWARE_REPO_OMISSION}`,
+        },
+      },
+      required: [],
+    },
+  },
+  {
     name: 'query',
     description: `Find execution flows by concept or keyword. BM25 and vector ranks merge by reciprocal rank fusion. Use context() for a symbol's callers and callees. With include_content, context() also returns that symbol's source.
 
@@ -1025,6 +1045,7 @@ export const CHECKOUT_SOURCE_TOOLS = new Set(['read_file', 'grep', 'rename', 're
 export const REPO_SCOPED_TOOLS = new Set([
   'read_file',
   'grep',
+  'repo_overview',
   'query',
   'cypher',
   'context',
