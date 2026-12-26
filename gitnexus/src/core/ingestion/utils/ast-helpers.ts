@@ -93,7 +93,18 @@ export const qualifyByEnclosingModScope = (node: SyntaxNode, rawText: string): s
  */
 export const qualifyRustImplTargetByModScope = (node: SyntaxNode, rawText: string): string => {
   const trait = node.childForFieldName?.('trait');
-  return qualifyByEnclosingModScope(node, trait ? `<${rawText} as ${trait.text}>` : rawText);
+  if (!trait) return qualifyByEnclosingModScope(node, rawText);
+
+  const owner = `<${rawText} as ${trait.text}>`;
+  // Separate blocks can declare identically named local types. The nearest
+  // block also distinguishes sibling scopes within a single function.
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (parent.type === 'block') {
+      const { row, column } = parent.startPosition;
+      return qualifyByEnclosingModScope(node, `${owner}~block:${row}:${column}`);
+    }
+  }
+  return qualifyByEnclosingModScope(node, owner);
 };
 
 /**

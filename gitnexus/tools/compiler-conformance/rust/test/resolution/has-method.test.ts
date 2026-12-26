@@ -157,3 +157,36 @@ impl Announce for Vec<u8> { fn speak(&self) {} }
     );
   });
 });
+
+describe('Rust block-local trait implementations', () => {
+  const result = useFixture('rust-local-trait-owners', {
+    'src/lib.rs': `
+trait Run { fn run(&self); }
+fn first() {
+    struct Local;
+    impl Run for Vec<Local> { fn run(&self) {} }
+}
+fn second() {
+    struct Local;
+    impl Run for Vec<Local> { fn run(&self) {} }
+}
+`,
+  });
+
+  it('keeps each method on the impl in its own block', () => {
+    const { graph } = result();
+    const owners = Array.from(graph.iterRelationshipsByType('HAS_METHOD'))
+      .filter(({ sourceId }) => graph.getNode(sourceId)?.label === 'Impl')
+      .map(({ sourceId, targetId }) => [
+        graph.getNode(sourceId)?.properties.startLine,
+        graph.getNode(targetId)?.properties.startLine,
+      ]);
+    expect(owners).toHaveLength(2);
+    expect(owners).toEqual(
+      expect.arrayContaining([
+        [4, 4],
+        [8, 8],
+      ]),
+    );
+  });
+});
