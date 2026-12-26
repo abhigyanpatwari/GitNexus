@@ -77,6 +77,10 @@ namespace { namespace q = ::a::b; }
 namespace q { void process(); }
 void anonymous_hidden() { q::process(); }
 }
+namespace outer4 {
+inline namespace v4 { namespace lib4 { namespace api = ::a::b; } }
+void inline_head() { lib4::api::process(); }
+}
 `,
     );
     result = await runPipelineFromRepo(root, () => {}, {});
@@ -110,6 +114,7 @@ void anonymous_hidden() { q::process(); }
     'later_namespace',
     'inline_sub',
     'from_anonymous',
+    'inline_head',
   ])('%s resolves to the namespace the alias names', (caller) => {
     expect(targets(caller)).toEqual(['Function:lib.h:process#0']);
   });

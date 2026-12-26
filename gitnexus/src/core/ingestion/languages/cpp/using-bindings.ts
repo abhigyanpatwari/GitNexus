@@ -598,26 +598,27 @@ function qualifiedAlias(
     ?.target;
 }
 
-/** `lib::sub` where `sub` lives in an inline namespace of `lib` is `lib.v.sub`. */
-function namespaceMemberPath(
+/** The visible namespace `name` in `path` or one of its inline namespaces:
+ *  `lib::sub` where `sub` lives in an inline namespace of `lib` is `lib.v.sub`. */
+function visibleMemberNamespace(
   path: string,
   name: string,
   filePath: string,
   indexes: ScopeResolutionIndexes,
   index: NamespaceAliasIndex,
   position?: Pick<Range, 'startLine' | 'startCol'>,
-): string {
+): string | undefined {
   const pending = [path];
   const seen = new Set<string>();
   for (let current = pending.shift(); current !== undefined; current = pending.shift()) {
     if (seen.has(current)) continue;
     seen.add(current);
-    const candidate = `${current}.${name}`;
+    const candidate = current ? `${current}.${name}` : name;
     if (firstVisible(index.known.get(candidate), filePath, indexes, position) !== undefined)
       return candidate;
     pending.push(...(index.inlineChildren.get(current) ?? []));
   }
-  return `${path}.${name}`;
+  return undefined;
 }
 
 export function cppExpandNamespaceAliasQualifier(
@@ -657,18 +658,19 @@ export function cppExpandNamespaceAliasQualifier(
         id = scope.parent;
       }
     enclosing.push('');
-    path = enclosing
-      .map((prefix) => (prefix ? `${prefix}.${head}` : head))
-      .find(
-        (candidate) =>
-          firstVisible(index.known.get(candidate), filePath, indexes, position) !== undefined,
-      );
+    for (const prefix of enclosing) {
+      path = visibleMemberNamespace(prefix, head, filePath, indexes, index, position);
+      if (path !== undefined) break;
+    }
     if (path === undefined) return undefined;
   }
   for (const part of rest) {
     const target = qualifiedAlias(path, part, filePath, indexes, index, position);
     expanded ||= target !== undefined;
-    path = target ?? namespaceMemberPath(path, part, filePath, indexes, index, position);
+    path =
+      target ??
+      visibleMemberNamespace(path, part, filePath, indexes, index, position) ??
+      `${path}.${part}`;
   }
   return expanded ? `::${path.replace(/\./g, '::')}` : undefined;
 }
