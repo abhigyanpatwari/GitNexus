@@ -115,10 +115,14 @@ export function cppHasQualifiedFriends(): boolean {
 /** Hierarchy construction identifies the host. Namespace and include
  * visibility become available later, when the provider builds type scopes. */
 export function bindCppClassFriends(
-  resolve: (host: SymbolDefinition, spelling: string) => SymbolDefinition | undefined,
+  resolve: (
+    host: SymbolDefinition,
+    spelling: string,
+    member?: string,
+  ) => SymbolDefinition | undefined,
 ): void {
   for (const { host, spelling, member } of pendingClassFriends) {
-    const friend = resolve(host, spelling);
+    const friend = resolve(host, spelling, member);
     if (!friend) continue;
     const pair = `${host.nodeId}\0${friend.nodeId}`;
     if (member) memberFriendClasses.add(friend.nodeId);
@@ -630,10 +634,12 @@ function classFriendTarget(
   if (!/^(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$/.test(spelling)) return;
   if (spelling.startsWith('::')) return { target: spelling.slice(2) };
   if (spelling.includes('::')) return { target: spelling, relative: true };
-  // [namespace.memdef] Lookup for an unqualified elaborated friend stops
-  // at the innermost namespace, even if an outer class has the same name.
+  // A nested class can befriend an earlier declaration in an enclosing
+  // class. Its scope bindings become available after capture.
   const parts = [spelling];
   for (let parent = node.parent; parent; parent = parent.parent) {
+    if (parent.type === 'field_declaration_list' && parent.id !== node.parent?.id)
+      return { target: spelling, relative: true };
     if (parent.type !== 'namespace_definition') continue;
     const name = parent.childForFieldName('name');
     if (!name) return;

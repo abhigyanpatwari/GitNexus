@@ -64,6 +64,12 @@
     "edges": 26
   },
   {
+    "project": "cpp-template-lookup",
+    "families": ["read"],
+    "sites": 25,
+    "edges": 25
+  },
+  {
     "project": "cpp-template-base",
     "families": ["read"],
     "sites": 13,

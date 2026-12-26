@@ -33,7 +33,11 @@ import {
   normalizeCppParamType,
 } from './arity-metadata.js';
 import { markCppAnonymousNamespaceRange, markFileLocal } from './file-local-linkage.js';
-import { markCppDependentBase, markCppDependentPackBase } from './two-phase-lookup.js';
+import {
+  cppDependentClassKey,
+  markCppDependentBase,
+  markCppDependentPackBase,
+} from './two-phase-lookup.js';
 import {
   markCppAdlSiteArgs,
   markCppAdlSiteNoAdl,
@@ -1514,7 +1518,13 @@ function detectCppDependentBases(root: SyntaxNode, filePath: string): void {
                 const baseName = extractBaseLookupName(base.node);
                 const baseQualifier = extractBaseLookupQualifier(base.node);
                 if (baseName !== '') {
-                  markCppDependentBase(filePath, className, baseName, baseQualifier);
+                  const { row, column } = classNode.startPosition;
+                  markCppDependentBase(
+                    filePath,
+                    cppDependentClassKey(row + 1, column),
+                    baseName,
+                    baseQualifier,
+                  );
                 }
               }
             }
@@ -1540,7 +1550,8 @@ function collectTemplateParameterNames(templateDecl: SyntaxNode): Set<string> {
     if (
       param.type === 'type_parameter_declaration' ||
       param.type === 'optional_type_parameter_declaration' ||
-      param.type === 'variadic_type_parameter_declaration'
+      param.type === 'variadic_type_parameter_declaration' ||
+      param.type === 'template_template_parameter_declaration'
     ) {
       const idNode = findFirstDescendantOfType(param, 'type_identifier');
       if (idNode !== null) names.add(idNode.text);
@@ -1552,10 +1563,6 @@ function collectTemplateParameterNames(templateDecl: SyntaxNode): Set<string> {
       // Non-type template parameter (e.g. `template<int N>`).
       const idNode = findFirstDescendantOfType(param, 'identifier');
       if (idNode !== null) names.add(idNode.text);
-    } else if (param.type === 'template_template_parameter_declaration') {
-      // template-template parameter (e.g. `template<template<class> class TT>`)
-      const idNode = findFirstDescendantOfType(param, 'type_identifier');
-      if (idNode !== null) names.add(idNode.text);
     }
   }
   return names;
@@ -1563,7 +1570,10 @@ function collectTemplateParameterNames(templateDecl: SyntaxNode): Set<string> {
 
 function markClassWithPackExpandedBase(filePath: string, classNode: SyntaxNode): void {
   const className = getTypeIdentifierName(classNode);
-  if (className !== '') markCppDependentPackBase(filePath, className);
+  if (className !== '') {
+    const { row, column } = classNode.startPosition;
+    markCppDependentPackBase(filePath, cppDependentClassKey(row + 1, column));
+  }
 }
 
 interface CppBaseClassEntry {

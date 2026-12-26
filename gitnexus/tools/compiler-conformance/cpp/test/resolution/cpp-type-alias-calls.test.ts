@@ -955,6 +955,48 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const lookupErrors = useFixture('cpp-template-lookup-errors', {
+    'main.cpp': `
+      struct F;
+      struct Outer {
+        class F;
+        class X { friend class F; void run(); };
+        class F {};
+      };
+      struct F {
+        void unrelated(Outer::X& x) { x.run(); }
+      };
+      namespace N {
+        struct Enclosing {
+          class X { friend class F; void run(); };
+        };
+      }
+      void outsider(N::Enclosing::X& x) { x.run(); }
+
+      template<class T> struct Parent { void run(); };
+      template<class T> struct Child : Parent<const T> {};
+      using Row = int[4];
+      using Ptr = int*[4];
+      void dropConst(Child<Row>& x) { x.Parent<int[4]>::run(); }
+      void wrongWidth(Child<Row>& x) { x.Parent<const int[5]>::run(); }
+      void wrongElement(Child<Row>& x) { x.Parent<const long[4]>::run(); }
+      void pointAtConst(Child<Ptr>& x) { x.Parent<const int*[4]>::run(); }
+      void innerExtent(Child<int[4][2]>& x) { x.Parent<const int[4][3]>::run(); }
+      void reordered(Child<int[4][2]>& x) { x.Parent<const int[2][4]>::run(); }
+
+      struct Owner { static constexpr int value = 4; using Inner = int; };
+      Owner obj;
+      struct Target { static void run(); };
+      template<int> using Fixed = Target;
+      template<class> using Typed = Target;
+      void typeInValueSlot() { Fixed<decltype(obj)>::run(); }
+      void parenthesizedType() { Fixed<decltype((obj))>::run(); }
+      void expressionInTypeSlot() { Typed<decltype(0)(4)>::run(); }
+      void nestedInValueSlot() { Fixed<decltype(obj)::Inner>::run(); }
+      void memberInTypeSlot() { Typed<decltype(obj)::value>::run(); }
+    `,
+  });
+
   const impl = 'Method:main.cpp:Impl.run#0';
   const api = 'Method:main.cpp:api.Impl.run#0';
   const header = 'Method:api.h:api.Impl.run#0';
@@ -1164,6 +1206,19 @@ describe('C++ type-alias qualified calls', () => {
     ['partial', specializationErrors, []],
     ['external', specializationErrors, []],
     ['incompleteSpecialization', specializationErrors, []],
+    ['unrelated', lookupErrors, []],
+    ['outsider', lookupErrors, []],
+    ['dropConst', lookupErrors, []],
+    ['wrongWidth', lookupErrors, []],
+    ['wrongElement', lookupErrors, []],
+    ['pointAtConst', lookupErrors, []],
+    ['innerExtent', lookupErrors, []],
+    ['reordered', lookupErrors, []],
+    ['typeInValueSlot', lookupErrors, []],
+    ['parenthesizedType', lookupErrors, []],
+    ['expressionInTypeSlot', lookupErrors, []],
+    ['nestedInValueSlot', lookupErrors, []],
+    ['memberInTypeSlot', lookupErrors, []],
     ['permittedFriend', qualifiedFriends, ['Method:main.cpp:Outer.detail.Secret.run#0']],
     ['impostor', qualifiedFriends, []],
     ['beforeDirectiveMember', directive, []],

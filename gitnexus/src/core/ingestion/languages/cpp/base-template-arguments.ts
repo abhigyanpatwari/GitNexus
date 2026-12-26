@@ -2,11 +2,7 @@ import type { SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { parameterDelimiters, syntaxOffsets } from '../../utils/type-parameters.js';
 import { combineCppCv, type CppImplicitObject } from './implicit-object.js';
-import {
-  canonicalArrayExtent,
-  integerLiteralValue,
-  splitIntegerArgument,
-} from './integer-literal.js';
+import { canonicalArrayExtent, integerId, splitIntegerArgument } from './integer-literal.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import { parseCppTypeTerm, type CppTypeTerm, type CvFlag } from './template-specialization.js';
 
@@ -29,21 +25,6 @@ export type ArgumentList = readonly (Argument | undefined)[];
 type Term = CppTypeTerm | { readonly kind: 'constant'; readonly text: string };
 // One lookup can alternate between defaults and aliases in incomplete code.
 const MAX_DECLARATION_EXPANSIONS = 128;
-
-// Keep the suffix for a deduced parameter. Larger unsuffixed literals can
-// also deduce different types in different radices, depending on the ABI.
-function integerId(text: string, deduced: boolean): string {
-  if (!deduced && text === 'true') return '1';
-  if (!deduced && text === 'false') return '0';
-  const literal = splitIntegerArgument(text);
-  if (!literal) return text;
-  const value = integerLiteralValue(literal.digits);
-  if (value === undefined || (deduced && value > 0x7fffffffn)) return text;
-  const negative = value !== 0n && text.startsWith('-');
-  const suffix = literal.suffix.toLowerCase();
-  if (negative && suffix.includes('u')) return text;
-  return (negative ? '-' : '') + value + (deduced ? suffix : '');
-}
 
 function constantTerm(text: string): Term | undefined {
   if (!splitIntegerArgument(text)) {
@@ -128,6 +109,17 @@ export function templateArgumentKeys(
     return { id, cv: 'none' };
   }
 
+  // [basic.type.qualifier] An array and its elements have the same cv.
+  // Keep it at the top level so "const T" with T=int[4] and "const int[4]"
+  // build the same key, including for multidimensional arrays.
+  function array(element: Argument | undefined, bound?: Argument): Argument | undefined {
+    if (!element || element.reference) return;
+    const parts: Argument[] = [{ id: element.id, cv: 'none' }];
+    if (bound) parts.push({ id: canonicalArrayExtent(bound.id), cv: 'none' });
+    const type = compound('[]', parts);
+    return type && { id: type.id, cv: element.cv };
+  }
+
   function aliasArgument(def: SymbolDefinition): Argument | undefined {
     if (!def.declaredType) return;
     if (aliases?.has(def.nodeId)) return aliases.get(def.nodeId);
@@ -186,11 +178,9 @@ export function templateArgumentKeys(
         }
         case 'array': {
           const element = key(term.element);
-          if (!term.bound) return compound('[]', [element]);
+          if (!term.bound) return array(element);
           const bound = lookup(term.bound);
-          if (!bound) return;
-          const extent = canonicalArrayExtent(bound.id);
-          return compound('[]', [element, { id: extent, cv: 'none' }]);
+          return bound && array(element, bound);
         }
       }
     }

@@ -136,11 +136,12 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
         });
       }
     }
-    // A primary class wraps its methods in a CXXRecordDecl. Stop at a
-    // ClassTemplateSpecializationDecl so concrete methods still require linkage.
+    // A partial specialization is still a template. Its concrete instances
+    // use ClassTemplateSpecializationDecl and must still supply linkage.
     const template =
       node.kind === 'FunctionTemplateDecl' ||
       node.kind === 'ClassTemplateDecl' ||
+      node.kind === 'ClassTemplatePartialSpecializationDecl' ||
       (isTemplate && node.kind === 'CXXRecordDecl');
     for (const child of node.inner ?? []) visit(child, from, template);
   }

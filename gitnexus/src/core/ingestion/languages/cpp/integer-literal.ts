@@ -38,6 +38,24 @@ export function integerLiteralValue(digits: string): bigint | undefined {
   return BigInt(/^0[0-7]+$/.test(digits) ? `0o${digits.slice(1)}` : digits);
 }
 
+// Keep the suffix for a deduced parameter. Larger unsuffixed literals can
+// also deduce different types in different radices, depending on the ABI.
+export function integerId(
+  text: string,
+  deduced: boolean,
+  literal = splitIntegerArgument(text),
+): string {
+  if (!deduced && text === 'true') return '1';
+  if (!deduced && text === 'false') return '0';
+  if (!literal) return text;
+  const value = integerLiteralValue(literal.digits);
+  if (value === undefined || (deduced && value > 0x7fffffffn)) return text;
+  const negative = value !== 0n && text.startsWith('-');
+  const suffix = literal.suffix.toLowerCase().replace(/^(l{1,2}|z)u$/, 'u$1');
+  if (negative && suffix.includes('u')) return text;
+  return (negative ? '-' : '') + value + (deduced ? suffix : '');
+}
+
 /** Equivalent literal extents denote one array type in declarations and calls. */
 export function canonicalArrayExtent(text: string): string {
   if (text === 'true') return '1';

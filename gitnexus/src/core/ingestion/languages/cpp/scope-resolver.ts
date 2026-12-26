@@ -72,6 +72,7 @@ import {
   buildCppMemberLookupMro,
   clearCppMemberLookupState,
   cppCanAccessQualifiedMember,
+  cppTypeNameAt,
   resolveCppReceiverMember,
 } from './member-lookup.js';
 
@@ -192,7 +193,13 @@ export const cppScopeResolver: ScopeResolver = {
   // `'unknown'` keeps the candidate, preserving "degrade not lie".
   constraintCompatibility: cppConstraintCompatibility,
   selectMostConstrained: preferCppConstraint,
-  matchTemplateSpecializations: matchCppTemplateSpecializations,
+  matchTemplateSpecializations(candidates, wanted, context) {
+    const primary = candidates.find((def) => !def.templateArguments && def.typeParameters?.length);
+    const kinds = primary?.declarationRange
+      ? cppTypeNameAt(primary.filePath, primary.declarationRange)?.parameterKinds
+      : undefined;
+    return matchCppTemplateSpecializations(candidates, wanted, context, kinds);
+  },
 
   buildMro: buildCppMemberLookupMro,
 

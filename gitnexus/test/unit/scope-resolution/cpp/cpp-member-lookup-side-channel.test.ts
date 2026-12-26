@@ -7,6 +7,7 @@ import {
   type CppMemberLookupSideChannel,
 } from '../../../../src/core/ingestion/languages/cpp/member-lookup.js';
 import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
+import { clearCppDependentBases } from '../../../../src/core/ingestion/languages/cpp/two-phase-lookup.js';
 import { populateCppIncludedUsingClaims } from '../../../../src/core/ingestion/languages/cpp/using-bindings.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import {
@@ -48,6 +49,31 @@ it.each([
 describe('C++ member-lookup capture side-channel', () => {
   beforeEach(() => {
     clearCppMemberLookupState();
+  });
+
+  it('preserves separate base facts for namesakes on the same line during worker replay', () => {
+    const file = 'dependent-owners.cpp';
+    const source = [
+      'template<class T> struct Base {};',
+      'namespace A { template<class T> struct X : Base<T> {}; }',
+      'namespace B { template<class... P> struct X : P... {}; }',
+    ].join(' ');
+    clearCppDependentBases();
+    try {
+      const parsed = extractParsedFile(cppProvider, source, file);
+      if (!parsed) throw new Error('missing dependent-base fixture');
+      const data = collectCppCaptureSideChannel(file);
+      const owners = data?.twoPhase.dependentBases.map(([owner]) => owner);
+      expect(new Set(owners).size).toBe(2);
+      const packs = data?.twoPhase.dependentPackBaseClasses;
+      expect(packs).toHaveLength(1);
+      expect(owners).toContain(packs?.[0]);
+      clearCppDependentBases();
+      applyCppCaptureSideChannel({ ...parsed, captureSideChannel: structuredClone(data) });
+      expect(collectCppCaptureSideChannel(file)?.twoPhase).toEqual(data?.twoPhase);
+    } finally {
+      clearCppDependentBases();
+    }
   });
 
   it('replays class friendships even when no other facts are present', () => {

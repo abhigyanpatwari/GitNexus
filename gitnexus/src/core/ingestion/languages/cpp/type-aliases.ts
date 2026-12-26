@@ -18,7 +18,11 @@ import {
   isClassLike,
 } from '../../scope-resolution/scope/walkers.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
-import { parameterDelimiters, withoutTypeComments } from '../../utils/type-parameters.js';
+import {
+  parameterDelimiters,
+  syntaxOffsets,
+  withoutTypeComments,
+} from '../../utils/type-parameters.js';
 import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
 import {
   combineCppCv,
@@ -344,11 +348,36 @@ function needsClassLookup(file: ParsedFile): boolean {
   );
 }
 
-function classFriendDefinition(host: SymbolDefinition, spelling: string, index: AliasIndex) {
+/** [namespace.memdef] Search enclosing classes before introducing a tag
+ * in the innermost namespace. Never continue into an outer namespace. */
+function nestedFriend(name: string, host: Scope, use: Use): Lookup | ForwardTag {
+  for (let scope = lookupParent(host, use); scope; scope = lookupParent(scope, use)) {
+    if (scope.kind === 'Class') {
+      const found = lookupAt(scope, name, use);
+      if (found !== undefined) return found;
+    } else {
+      const path = use.index.paths.get(scope.id);
+      if (path === undefined) return;
+      const declarations = use.index.members.get(key(path, name));
+      if (declarations) return { tag: name, declarations };
+      return;
+    }
+  }
+}
+
+function classFriendDefinition(
+  host: SymbolDefinition,
+  spelling: string,
+  index: AliasIndex,
+  member?: string,
+) {
   const from = classScope(host.nodeId, index.scopes);
   if (!from) return;
   const use = { file: from.filePath, point: from.range, index, declaring: host.nodeId };
-  const target = lookupType(spelling, from, use);
+  const target =
+    !member && !spelling.includes('::')
+      ? nestedFriend(spelling, from, use)
+      : lookupType(spelling, from, use);
   if (!target) return;
   if (!('tag' in target)) return isClassLike(target.type) ? target : undefined;
   // The friend can be defined after the declaration, even in a source
@@ -410,7 +439,9 @@ export function populateCppTypeAliasScopes(
   }
   indexNamespaceDirectives(index);
   byPass.set(scopes, index);
-  bindCppClassFriends((host, spelling) => classFriendDefinition(host, spelling, index));
+  bindCppClassFriends((host, spelling, member) =>
+    classFriendDefinition(host, spelling, index, member),
+  );
 }
 
 function before(at: Position | undefined, point: Position): boolean {
@@ -1088,7 +1119,8 @@ function cacheAliasChain(
 ): boolean {
   let cv = inner === undefined ? 'none' : (index.qualifiers.get(inner) ?? 'none');
   let indirect = inner === undefined ? undefined : index.indirections.get(inner);
-  const template = index.templateAliases.get(inner ?? chain[chain.length - 1]);
+  const last = inner ?? chain.at(-1);
+  const template = last && index.templateAliases.get(last);
   for (let i = chain.length - 1; i >= 0; i--) {
     const id = chain[i];
     const outer = index.indirections.get(id);
@@ -1144,10 +1176,46 @@ function aliasArgumentCount(
   }
 }
 
+// A decltype-specifier is a type, but a member of that type can be
+// either a type or a value. Do not cache its kind from the prefix alone.
+function decltypeArgument(argument: string): boolean | undefined {
+  let depth = 0;
+  for (const i of syntaxOffsets(argument)) {
+    if (argument[i] === '(') depth++;
+    if (argument[i] !== ')') continue;
+    depth--;
+    if (depth !== 0) continue;
+    const rest = argument.slice(i + 1).trimStart();
+    if (rest.startsWith('::')) return rest.endsWith(')') ? false : undefined;
+    return !rest || /^(?:\*|&|\[|const\b|volatile\b)/.test(rest);
+  }
+}
+
+function decltypeMemberType(argument: string, from: Scope, use: Use): boolean | undefined {
+  const member = /^decltype\s*\(\s*([A-Za-z_]\w*)\s*\)\s*::\s*([A-Za-z_]\w*)$/.exec(argument);
+  if (!member) return;
+  const { scopes } = use.index;
+  const binding = findReceiverTypeBinding(from.id, member[1], scopes, { position: use.point });
+  if (!binding?.declaredAtScope) return;
+  // Resolve the object's type where it was declared. A class of the same
+  // name at the call site must not change a value argument into a type.
+  const declared = scopes.scopeTree.getScope(binding.declaredAtScope);
+  if (!declared) return;
+  const owner = lookupType(binding.rawName, declared, {
+    file: declared.filePath,
+    point: binding.lookupPosition ?? binding.bindingRange ?? declared.range,
+    index: use.index,
+  });
+  if (!owner) return;
+  const refs = qualifierScope(owner, use)?.bindings.get(member[2]);
+  if (refs?.length) return refs.some(({ def }) => isAlias(def) || isClassLike(def.type));
+}
+
 function writtenTypeArgument(argument: string): boolean | undefined {
+  if (/^decltype\b/.test(argument)) return decltypeArgument(argument);
   if (
     CPP_FUNDAMENTAL_POINTEE.test(argument) ||
-    /^(?:typename|decltype|class|struct|union|enum|const|volatile)\b/.test(argument)
+    /^(?:typename|class|struct|union|enum|const|volatile)\b/.test(argument)
   )
     return true;
   if (/^(?:[\d'"(+-]|(?:true|false|nullptr|sizeof|alignof|noexcept)\b)/.test(argument))
@@ -1171,6 +1239,10 @@ function matchesAliasArguments(
     const written = writtenTypeArgument(argument);
     if (written !== undefined) return written === needsType;
     independent = false;
+    if (argument.startsWith('decltype')) {
+      const memberType = decltypeMemberType(argument, from, use);
+      if (memberType !== undefined) return memberType === needsType;
+    }
     const base = aliasBaseName(argument, argument.indexOf('<'));
     if (!TYPE_NAME.test(base)) return true;
     if (lookupType(base, from, use)) return needsType;
