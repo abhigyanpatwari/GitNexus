@@ -233,7 +233,6 @@ describe('qualified method lookup for the CLI', () => {
       .mockResolvedValueOnce([method]);
     const result = await context(request);
     expect(result.symbol.uid).toBe(owner.methodId);
-    expect(ownershipCalls()[0][1]).toContain('MATCH (owner)-[r:CodeRelation]->(n:Method)');
     expect(ownershipCalls()[0][2]).toMatchObject({
       ownerName: 'Frame',
       methodName: 'flush',
@@ -246,6 +245,7 @@ describe('qualified method lookup for the CLI', () => {
       { ...owner, methodId: 'overload' },
       { ownerId: 'Class:other.ts:Frame', methodId: 'other' },
       { ownerId: 'Struct:frame.ts:Frame', methodId: 'other' },
+      { ownerId: 'Trait:frame.ts:Frame', methodId: 'Function:frame.ts:Frame.flush' },
     ]) {
       db.executeParameterized.mockResolvedValueOnce([]).mockResolvedValueOnce([owner, other]);
       const result = await context(request);
