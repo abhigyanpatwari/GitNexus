@@ -554,8 +554,8 @@ export function captureTsJsArguments(
   let details: NonNullable<ReferenceSite['argumentDetails']>[number][] | undefined;
   const types = args.map((arg, index) => {
     if (tagged && index === 0) return 'TemplateStringsArray';
-    const ctor = arg.type === 'new_expression' && arg.childForFieldName('constructor');
-    if (ctor && ctor.type === 'identifier') {
+    const ctor = arg.type === 'new_expression' ? arg.childForFieldName('constructor') : null;
+    if (ctor?.type === 'identifier') {
       // Array and RegExp literals have the same type spelling as a direct
       // construction. Only a written callee requires a value lookup.
       details ??= args.map(() => ({}));

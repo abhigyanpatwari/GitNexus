@@ -471,6 +471,72 @@ function blocked(rows: Store) { rows[1].save(); }`,
   );
 });
 
+it('hides only overridden static keys on an anonymous base', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Entry { save() {} }
+class Narrow extends Entry { override save() {} }
+class Exact extends Narrow { override save() {} }
+class Child extends (class { static 0: Narrow; static 1: Narrow; 0!: Entry; }) {
+  static override 0: Exact;
+  static [n: number]: Entry;
+}
+function selected() { Child[0].save(); }
+function present() { Child[1].save(); }
+function fallback() { Child[2].save(); }
+function instance(c: Child) { c[0].save(); }
+class Masked extends (class { static 0: Narrow; static 1: Narrow; }) {
+  static override 0: any;
+  static [n: number]: Entry;
+}
+function hidden() { Masked[0].save(); }
+function sibling() { Masked[1].save(); }
+function wider() { Masked[2].save(); }`,
+    },
+    [
+      'Function:app.ts:selected -> Method:app.ts:Exact.save#0',
+      'Function:app.ts:present -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:fallback -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:instance -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:sibling -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:wider -> Method:app.ts:Entry.save#0',
+    ],
+    ({ graph }) => {
+      assert.ok(graph.getNode('Function:app.ts:hidden'));
+    },
+  );
+});
+
+it('keeps an opaque instance override from exposing an anonymous base field', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Entry { save() {} }
+class Narrow extends Entry { override save() {} }
+class Other extends Entry { override save() {} }
+class Store extends (class { 0!: Entry; 1!: Narrow; static 0: Other; }) {
+  declare 0: Narrow | Other;
+}
+function ambiguous(store: Store) { store[0].save(); }
+function inherited(store: Store) { store[1].save(); }
+function opposite() { Store[0].save(); }
+class Selected extends (class { 0!: Entry; 1!: Entry }) {
+  declare 0: Narrow;
+}
+function refined(store: Selected) { store[0].save(); }
+function sibling(store: Selected) { store[1].save(); }`,
+    },
+    [
+      'Function:app.ts:inherited -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:opposite -> Method:app.ts:Other.save#0',
+      'Function:app.ts:refined -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:sibling -> Method:app.ts:Entry.save#0',
+    ],
+    ({ graph }) => {
+      assert.ok(graph.getNode('Function:app.ts:ambiguous'));
+    },
+  );
+});
+
 it('captures each typed local once without copying the whole annotation to every binding', () => {
   const names = Array.from({ length: 32 }, (_, i) => 'item' + i);
   const types = names.map((_, i) => (i % 2 ? 'Blue' : 'Red'));

@@ -19,6 +19,9 @@ import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { declarationScope } from './module-kind.js';
 import { immutableAliasTarget } from './callable-aliases.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { nullablePromiseArm, PROMISE_APPLICATION } from './interpret.js';
+
+export { PROMISE_APPLICATION };
 
 export interface ReceiverFacts {
   callArguments?: import('./argument-evidence.js').CallEvidence;
@@ -76,8 +79,6 @@ export const awaitAliasQuery = `
       (call_expression
         function: [(member_expression) (subscript_expression)]) @call-result-assignment.call)))
 `;
-
-export const PROMISE_APPLICATION = /^(Promise(?:Like)?)\s*</u;
 
 const SIMPLE_NAME = /^[$_\p{ID_Start}][$\p{ID_Continue}]*$/u;
 const FULFILLMENT =
@@ -329,15 +330,16 @@ export function preservePromiseShadows(
   for (let i = 0; i < matches.length; i++) {
     const match = matches[i];
     const type = match['@type-binding.type'];
-    const name = type && PROMISE_APPLICATION.exec(type.text)?.[1];
+    const spelling = type && (nullablePromiseArm(type.text)?.rawTypeName ?? type.text);
+    const name = spelling && PROMISE_APPLICATION.exec(spelling)?.[1];
     if (!name) continue;
     const { startLine, startCol } = type.range;
     const origin = root.namedDescendantForPosition({ row: startLine - 1, column: startCol });
     let shadow: { name: string; application: string; nested: boolean } | undefined;
-    tsAwaitedType(type.text, (wrapper, application) => {
+    tsAwaitedType(spelling, (wrapper, application) => {
       for (let node: SyntaxNode | null = origin; node; node = node.parent) {
         if (!promiseShadows.get(node.id)?.has(wrapper)) continue;
-        shadow = { name: wrapper, application, nested: application !== type.text };
+        shadow = { name: wrapper, application, nested: application !== spelling };
         return true;
       }
       return false;

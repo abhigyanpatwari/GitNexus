@@ -257,3 +257,36 @@ export async function unknown(value: Promise<Unknown>) { const x = await value; 
     ],
   );
 });
+
+it('keeps either order of a nullable promise on its own receiver until await', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `export class Service { read() {} catch() {} finally() {} }
+export function pending(a: null | Promise<Service>, b: Promise<Service> | null) {
+  a?.catch(); b?.catch();
+}
+export function optional(a: undefined | Promise<Service>, b: Promise<Service> | undefined) {
+  a?.finally(); b?.finally();
+}
+export async function direct(task: null | Promise<Service>) { if (task) (await task).read(); }
+export async function saved(task: Promise<Service> | null) { const v = await task; v?.read(); }
+export function ordinary(task: null | Service) { task?.catch(); }`,
+      'shadow.ts': `import { Service } from './app.js';
+class Promise<T> { read() {} }
+class PromiseLike<T> { read() {} }
+export function first(task: null | Promise<Service>) { task?.read(); }
+export function last(task: Promise<Service> | null) { task?.read(); }
+export function like(task: undefined | PromiseLike<Service>) { task?.read(); }
+export async function same(task: Promise<Service> | undefined) { if (task) (await task).read(); }`,
+    },
+    [
+      'Function:app.ts:direct -> Method:app.ts:Service.read#0',
+      'Function:app.ts:saved -> Method:app.ts:Service.read#0',
+      'Function:app.ts:ordinary -> Method:app.ts:Service.catch#0',
+      'Function:shadow.ts:first -> Method:shadow.ts:Promise.read#0',
+      'Function:shadow.ts:last -> Method:shadow.ts:Promise.read#0',
+      'Function:shadow.ts:like -> Method:shadow.ts:PromiseLike.read#0',
+      'Function:shadow.ts:same -> Method:shadow.ts:Promise.read#0',
+    ],
+  );
+});

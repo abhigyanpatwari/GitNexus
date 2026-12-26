@@ -480,8 +480,8 @@ export function collectionGuard(
   const state = workspaces.get(indexes.scopeTree);
   if (!state) return;
   const guards = guardsForSite(site, indexes, binding, state.files);
-  const guard = guards?.length === 1 && guards[0];
-  if (!guard || !guard.negate) return;
+  const guard = guards?.length === 1 ? guards[0] : undefined;
+  if (!guard?.negate) return;
   const { test } = guard;
   const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
   const refs = file && state.sites.get(file);

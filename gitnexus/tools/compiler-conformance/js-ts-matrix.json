@@ -525,7 +525,8 @@
           "test": "typescript/test/resolution/awaited-receivers.test.ts",
           "cases": [
             "requires both an invocation and an await to reach the returned service in app.ts",
-            "stops at a shadowed inner wrapper and preserves a same-named outer decoy"
+            "stops at a shadowed inner wrapper and preserves a same-named outer decoy",
+            "keeps either order of a nullable promise on its own receiver until await"
           ]
         },
         {
@@ -728,7 +729,9 @@
             "retains the fields of an anonymous class heritage expression",
             "keeps declared indexes when a local Array shadows the built-in",
             "uses inherited instance indexes below exact keys and narrower index domains",
-            "follows forwarded type parameters through inherited and static indexes"
+            "follows forwarded type parameters through inherited and static indexes",
+            "hides only overridden static keys on an anonymous base",
+            "keeps an opaque instance override from exposing an anonymous base field"
           ]
         },
         "typescript/test/resolution/typed-indexed-invocations.test.ts",

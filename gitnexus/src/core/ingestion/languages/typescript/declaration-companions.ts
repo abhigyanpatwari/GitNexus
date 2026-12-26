@@ -161,7 +161,7 @@ function* packageDeclarations(
 function wildcardDeclaration(target: string) {
   const parts = target.split('*');
   const prefix = parts[0];
-  const suffix = parts[parts.length - 1];
+  const suffix = parts.at(-1) ?? '';
   const stars = parts.length - 1;
   const fixed = target.length - stars;
   return (file: string) => {
@@ -245,7 +245,7 @@ export async function ignoredCompanions(
   const configs = loaded as readonly ModuleConfig[];
   const indexes = configs.map((config) => config?.tsconfigs ?? null);
   const projects = indexes.length ? effectivePrograms(indexes[0]) : undefined;
-  const mapped = projects && declarationAliases(projects, configs[0]?.nodeWorkspacePackages);
+  const mapped = projects ? declarationAliases(projects, configs[0]?.nodeWorkspacePackages) : null;
   const competing = projects && projects.length > 1;
   const watched = competing || mapped ? new Map<string, readonly string[]>() : undefined;
   const omitted = new Set<string>();
@@ -258,13 +258,12 @@ export async function ignoredCompanions(
 
   if (omitted.size) {
     const programs = projects ?? effectivePrograms(await loadTsconfigIndex(root));
-    const aliases =
-      mapped === undefined
-        ? declarationAliases(
-            programs,
-            await loadNodeWorkspacePackages(root, { fresh: true, filePaths: [...files] }),
-          )
-        : mapped;
+    const aliases = projects
+      ? mapped
+      : declarationAliases(
+          programs,
+          await loadNodeWorkspacePackages(root, { fresh: true, filePaths: [...files] }),
+        );
     companionRoots(omitted, files, programs, aliases);
   }
   if (watched) collectCompanionInputs(indexes, watched, omitted);

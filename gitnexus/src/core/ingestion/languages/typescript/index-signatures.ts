@@ -304,6 +304,24 @@ function recordClassIndexBase(
   return true;
 }
 
+// An override hides one inherited property before duplicate declarations
+// within the same class are checked.
+function withAnonymousBaseFields(members: readonly SyntaxNode[], fields: readonly SyntaxNode[]) {
+  const statics = new Set<string>();
+  const instances = new Set<string>();
+  const keys = (member: SyntaxNode) => (isStaticField(member) ? statics : instances);
+  for (const member of members) {
+    const name = memberName(member);
+    if (name !== undefined) keys(member).add(name);
+  }
+  const visible = [...members];
+  for (const field of fields) {
+    const name = memberName(field);
+    if (name === undefined || !keys(field).has(name)) visible.push(field);
+  }
+  return visible;
+}
+
 /** An anonymous class expression has no named heritage target. Its fields
  * can use the surrounding scope when neither class introduces type names. */
 function declaredClassIndices(body: SyntaxNode, heritage?: SyntaxNode) {
@@ -318,7 +336,7 @@ function declaredClassIndices(body: SyntaxNode, heritage?: SyntaxNode) {
   ) {
     const fields = base.childForFieldName('body')?.namedChildren;
     if (fields?.every((m) => m.isExtra || m.type === 'public_field_definition'))
-      return classIndices([...body.namedChildren, ...fields]);
+      return classIndices(withAnonymousBaseFields(body.namedChildren, fields));
   }
   return classIndices(body.namedChildren, parent);
 }

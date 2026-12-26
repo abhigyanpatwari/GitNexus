@@ -16,7 +16,6 @@
  */
 
 import { publishedNamespaceMember } from '../../scope-resolution/scope/published-namespace-member.js';
-import { PROMISE_APPLICATION } from './awaited.js';
 import type {
   CaptureMatch,
   ParsedImport,
@@ -37,6 +36,17 @@ import {
 } from '../../utils/template-arguments.js';
 import { syntaxOffsets, ungroupedOffsets } from '../../utils/type-parameters.js';
 import { ITERABLE_FIELD_PREFIX, iterableContainer } from './iteration.js';
+
+export const PROMISE_APPLICATION = /^(Promise(?:Like)?)\s*</u;
+
+/** Only await consumes a promise. Keep the same wrapper and arguments
+ * whichever side of the annotation contains null or undefined. */
+export function nullablePromiseArm(text: string) {
+  if (!text.includes('|') || !text.includes('Promise')) return;
+  const arm = stripNullableUnion(text);
+  if (arm !== text && PROMISE_APPLICATION.test(arm))
+    return { rawTypeName: arm, declaredSpelling: arm };
+}
 
 /** Shared empty result for the non-type-only path — see `typeOnly` below. */
 const NO_TYPE_ONLY: { typeOnly?: true } = Object.freeze({});
@@ -315,14 +325,16 @@ export function interpretTsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
 
   // A qualifier or union can belong to an inner type or conditional branch.
   // Keep the whole annotation until its receiver is known.
+  const promise = nullablePromiseArm(typeCap.text);
   if (
+    promise ||
     captures['@type.projection'] ||
     PROMISE_APPLICATION.test(typeCap.text) ||
     hasOuterConditional(typeCap.text)
   ) {
     return {
       boundName: canonicalTypeScriptName(nameCap.text),
-      rawTypeName: typeCap.text,
+      ...(promise ?? { rawTypeName: typeCap.text }),
       source: bindingSource(captures),
     };
   }
