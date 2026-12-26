@@ -20,6 +20,8 @@ import { writeSync } from 'node:fs';
 import { LocalBackend, VALID_NODE_LABELS } from '../mcp/local/local-backend.js';
 import { cliError, cliErrorKey, cliWarnKey } from './cli-message.js';
 import { formatDetectChangesResult } from './detect-changes-format.js';
+import { formatCompactQuery } from './compact-query.js';
+import { t } from './i18n/index.js';
 import { IntegerOptionError, parseIntegerOption } from './int-option.js';
 import {
   ImpactBudgetExceededError,
@@ -177,6 +179,34 @@ function parseOffset(raw: string | undefined): number | undefined {
   return Number.isInteger(n) && n >= 0 ? n : undefined;
 }
 
+function compactFileLimit(raw?: string): number | undefined {
+  if (raw === undefined) return 5;
+  try {
+    return parseIntegerOption(raw, '--limit', { minimum: 1, maximum: 20 });
+  } catch (error) {
+    if (!(error instanceof IntegerOptionError)) throw error;
+    return undefined;
+  }
+}
+
+async function outputCompactQuery(
+  backend: LocalBackend,
+  params: Parameters<LocalBackend['queryCompact']>[0],
+  fileLimit: number,
+) {
+  try {
+    const { root, result } = await backend.queryCompact(params);
+    if (result.error) output(result);
+    else
+      output(result, (data) =>
+        formatCompactQuery(data, root, fileLimit, process.cwd(), params.search_query),
+      );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    output({ error: message.trim() || 'query failed' });
+  }
+}
+
 export async function queryCommand(
   queryText: string | undefined,
   options?: {
@@ -187,6 +217,7 @@ export async function queryCommand(
     goal?: string;
     limit?: string;
     content?: boolean;
+    compact?: boolean;
   },
 ): Promise<void> {
   const resolvedQuery = queryText?.trim() || options?.query?.trim();
@@ -195,19 +226,38 @@ export async function queryCommand(
     process.exit(1);
   }
 
+  if (options?.compact && options.content) {
+    output({ error: t('tool.query.contentConflict') });
+    return;
+  }
+  const compact = options?.compact && !options.repo?.startsWith('@');
+  const fileLimit = compactFileLimit(compact ? options.limit : undefined);
+  if (fileLimit === undefined) {
+    output({ error: t('tool.query.limit') });
+    return;
+  }
+
   const backend = await getBackend();
   try {
-    const result = await callToolOrError(backend, 'query', {
+    const params = {
       // #2175: canonical param is search_query; the backend still accepts legacy "query".
       search_query: resolvedQuery,
       task_context: options?.context,
       goal: options?.goal,
-      limit: parseLimit(options?.limit),
-      include_content: options?.content ?? false,
       repo: options?.repo,
       branch: options?.branch,
-    });
-    output(result);
+    };
+    if (compact) {
+      await outputCompactQuery(backend, params, fileLimit);
+    } else {
+      output(
+        await callToolOrError(backend, 'query', {
+          ...params,
+          limit: parseLimit(options?.limit),
+          include_content: options?.content ?? false,
+        }),
+      );
+    }
   } finally {
     // A local embedding query may start the sidecar. Direct CLI commands are
     // one-shot, so leaving the backend connected keeps that child (and Node's

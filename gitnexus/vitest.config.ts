@@ -34,6 +34,7 @@ const LBUG_DB_TESTS = [
   'test/integration/rename-provider-*.test.ts',
   'test/integration/pdg-explicit-owner.test.ts',
   'test/integration/skip-fts.test.ts',
+  'test/integration/compact-query.test.ts',
   'test/integration/impact-callable-value-references.test.ts',
   'test/integration/impact-private-type-file-seed.test.ts',
   'test/integration/impact-private-type-source.test.ts',
