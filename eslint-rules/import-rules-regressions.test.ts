@@ -181,6 +181,57 @@ const CASES: { name: string; from: string; files: Tree; expect: string[] }[] = [
     },
     expect: ['a.cts:1 cycle', 'b.cts:1 cycle'],
   },
+  {
+    name: 'a require() in an instance field runs on construction: a layer edge, never a cycle',
+    from: `${PR}5056109529`,
+    files: {
+      'core/a.cts': "class A { dep = require('../server/b.cjs'); }",
+      'server/b.cts': "import '../core/a.cjs';",
+    },
+    expect: ['core/a.cts:1 layer'],
+  },
+  {
+    name: 'a createRequire() alias loads like require()',
+    from: 'https://github.com/abhigyanpatwari/GitNexus/pull/4822#discussion_r5056144566',
+    files: {
+      'core/a.ts':
+        "import { createRequire } from 'node:module';\nconst r = createRequire(import.meta.url);\nr('../server/b.cjs');",
+      'server/b.cts': '',
+    },
+    expect: ['core/a.ts:3 layer'],
+  },
+  {
+    name: 'a computed require() is reported, like a computed import()',
+    from: 'https://github.com/abhigyanpatwari/GitNexus/pull/4822#discussion_r5056144577',
+    files: { 'a.cts': "const t = './b.cjs';\nrequire(t);" },
+    expect: ['a.cts:2 unresolved'],
+  },
+  {
+    name: 'a computed import() is reported on the import, not its argument',
+    from: `${PR}5056072568`,
+    files: { 'cli/x.ts': 'export const a = (n: string) =>\n  import(\n    n\n  );' },
+    expect: ['cli/x.ts:2 unresolved'],
+  },
+  {
+    name: 'a createRequire() alias name is matched file-wide, as the scanner reads it',
+    from: 'https://github.com/abhigyanpatwari/GitNexus/pull/4822#discussion_r5056144566',
+    files: {
+      'core/a.ts':
+        "import { createRequire } from 'node:module';\nfunction f() { const req = createRequire(import.meta.url); return req('./c.cjs'); }\nfunction g(req: (s: string) => unknown) { return req('../server/b.cjs'); }",
+      'core/c.cts': '',
+      'server/b.cts': "import '../core/a.js';",
+    },
+    expect: ['core/a.ts:3 layer'],
+  },
+  {
+    name: "a require() in an instance field's computed key runs at load time",
+    from: `${PR}5056109529`,
+    files: {
+      'a.cts': "class A { [require('./b.cjs')] = 1; }",
+      'b.cts': "import './a.cjs';",
+    },
+    expect: ['a.cts:1 cycle', 'b.cts:1 cycle'],
+  },
 ];
 
 const config = (root: string): Linter.Config => ({

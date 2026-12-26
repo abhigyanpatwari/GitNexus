@@ -111,7 +111,7 @@ function cacheEntry(
   const jsonImports = [
     ...imports.edges.map((e) => e.target),
     ...imports.unresolvedSpecifiers
-      .filter((s) => s !== scanner.COMPUTED_IMPORT)
+      .filter((s) => s !== scanner.COMPUTED_IMPORT && s !== scanner.COMPUTED_REQUIRE)
       .map((s) => path.posix.join(path.posix.dirname(file), s))
       // An extensionless require() would find `<path>.json` once it exists.
       .flatMap((target) => [target, `${target}.json`]),
@@ -228,6 +228,7 @@ export interface ImportGraph {
   unparsed: Finding[];
   resolve: (specifier: string, commonJs?: boolean) => string;
   computedImport: string;
+  computedRequire: string;
 }
 
 /**
@@ -300,5 +301,6 @@ export function importGraphFor(context: Rule.RuleContext): ImportGraph | undefin
     unparsed,
     resolve,
     computedImport: scanner.COMPUTED_IMPORT,
+    computedRequire: scanner.COMPUTED_REQUIRE,
   };
 }

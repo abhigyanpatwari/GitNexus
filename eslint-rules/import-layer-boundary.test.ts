@@ -111,11 +111,11 @@ new RuleTester({ languageOptions: { parser: tsParser } }).run('import-layer-boun
       errors: [layer(2)],
     },
     {
-      name: 'a relative require(), on the call; a computed one is left alone',
+      name: 'a relative require(), on the call; a computed one is unresolved',
       filename: fixtureFile('core/legacy.cts'),
       code: "const name = 'x';\nrequire(name);\nconst run = require('../cli/run');",
       options,
-      errors: [layer(3)],
+      errors: [unresolved(2), layer(3)],
     },
     {
       name: 'an extensionless import() in a .cts file: still ESM, so unresolved, on the import',
