@@ -531,10 +531,49 @@ export interface ExtractedToolDef {
 
 export interface ExtractedORMQuery {
   filePath: string;
-  orm: 'prisma' | 'supabase';
+  orm: 'prisma' | 'supabase' | 'eloquent';
+  /** Display name (table string for Eloquent). */
   model: string;
   method: string;
   lineNumber: number;
+  /**
+   * When set, the ORM phase keys graph targets on this identity instead of
+   * `model` alone (legacy rows omit it). Eloquent uses per-application table identity.
+   */
+  ormTargetKey?: string;
+}
+
+export interface ExtractedOrmClassRecord {
+  filePath: string;
+  /** Lowercase dotted FQCN scalar. */
+  qualifiedClassName: string;
+  /** Class basename spelling preserved for Laravel table convention. */
+  shortClassName: string;
+  extendsFqn: string | null;
+  tableEvidence: 'absent' | 'null_literal' | 'literal' | 'unknown' | 'invalid';
+  tableLiteral: string | null;
+  connectionEvidence: 'absent' | 'null_literal' | 'literal' | 'unknown' | 'invalid';
+  connectionLiteral: string | null;
+  lineNumber: number;
+  /** Declared `getTable` / static query methods on this class (blocks static edges). */
+  methodOverrides?: readonly string[];
+}
+
+export interface ExtractedOrmQuerySite {
+  filePath: string;
+  lineNumber: number;
+  kind: 'model-static' | 'facade-table';
+  /** Resolved lowercase dotted FQCN at extraction time. */
+  resolvedCalleeFqn: string;
+  method: string;
+  tableLiteral?: string;
+}
+
+/** Per-file ORM evidence from a provider hook (optional; cache-compatible). */
+export interface ExtractedOrmFileFacts {
+  filePath: string;
+  classRecords: ExtractedOrmClassRecord[];
+  querySites: ExtractedOrmQuerySite[];
 }
 
 /** Constructor bindings keyed by filePath for cross-file type resolution */
@@ -636,6 +675,8 @@ export interface ParseWorkerResult {
   /** View-render call sites (optional for cache backward compatibility). */
   viewRenderCalls?: ExtractedViewRenderCall[];
   ormQueries: ExtractedORMQuery[];
+  /** Unresolved ORM facts for provider resolve (optional for parse-cache). */
+  ormFileFacts?: ExtractedOrmFileFacts[];
   constructorBindings: FileConstructorBindings[];
   /** All-scope type bindings from TypeEnv for BindingAccumulator (includes function-local). */
   fileScopeBindings: FileScopeBindings[];
@@ -3349,6 +3390,11 @@ const processFileGroupFiles = (
 
     // Extract ORM queries (Prisma, Supabase)
     extractORMQueries(file.path, parseContent, result.ormQueries);
+
+    if (provider.extractOrmFileFacts) {
+      const facts = provider.extractOrmFileFacts(tree, file.path);
+      if (facts) (result.ormFileFacts ??= []).push(facts);
+    }
 
     // Extract FastAPI include_router(prefix=...) and `from <mod> import router`
     // sites. parse-impl aggregates these into a per-module prefix map and

@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import Parser from 'tree-sitter';
 import PHP from 'tree-sitter-php';
 import { extractLaravelViewCalls } from '../../src/core/ingestion/languages/php/laravel-view-calls.js';
+import { staticPhpStringLiteral } from '../../src/core/ingestion/languages/php/static-literal.js';
+import type { SyntaxNode } from '../../src/core/ingestion/utils/ast-helpers.js';
 
 const parser = new Parser();
 parser.setLanguage(PHP.php_only);
@@ -148,11 +150,49 @@ view('a.imported');
     expect(
       extract(`<?php
 namespace App\\Http;
+view('a.before-use');
+use function App\\Support\\view;
+view('a.after-use');
+`).map((c) => c.viewName),
+    ).toEqual(['a.before-use']);
+    expect(
+      extract(`<?php
+namespace App\\Http;
 function response() { return new Responder(); }
 response()->view('a.declared');
 view('a.global-helper');
 `).map((c) => c.viewName),
     ).toEqual(['a.global-helper']);
+  });
+
+  it('treats conditional namespace-level function definitions as shadowing global helpers', () => {
+    expect(
+      extract(`<?php
+namespace App\\Http;
+if (!function_exists('App\\Http\\view')) {
+    function view() {}
+}
+view('a.conditionally-shadowed');
+`),
+    ).toEqual([]);
+    expect(
+      extract(`<?php
+if (getenv('USE_CUSTOM_VIEW')) {
+    function view() {}
+}
+view('a.global-conditionally-shadowed');
+`),
+    ).toEqual([]);
+    // Class methods named view() must not shadow the namespace-level view() helper.
+    expect(
+      extract(`<?php
+namespace App\\Http;
+class Helper {
+    public function view() {}
+}
+view('a.not-shadowed-by-method');
+`).map((c) => c.viewName),
+    ).toEqual(['a.not-shadowed-by-method']);
   });
 
   it('names the project functions that could shadow a helper call', () => {
@@ -267,7 +307,7 @@ Route::view('/x', $view);
     ).toEqual([]);
   });
 
-  it('binds a named view argument as PHP does, but skips unpacked arguments', () => {
+  it('binds a named view argument as PHP does, keeps args bound before trailing unpack, and skips args after unpack', () => {
     // Every entry point names the parameter $view; names are case-sensitive.
     expect(
       extract(`<?php
@@ -277,8 +317,19 @@ Route::view(view: 'a.named', uri: '/x');
 Route::view('/y', view: 'a.mixed');
 view(VIEW: 'posts.upper');
 view(...$args);
+view('posts.before_unpack', ...$data);
+view(view: 'posts.named_before_unpack', ...$data);
+Route::view('/welcome', ...$args);
+view(...$args, view: 'posts.after_unpack');
 `).map((c) => c.viewName),
-    ).toEqual(['posts.show', 'posts.second', 'a.named', 'a.mixed']);
+    ).toEqual([
+      'posts.show',
+      'posts.second',
+      'a.named',
+      'a.mixed',
+      'posts.before_unpack',
+      'posts.named_before_unpack',
+    ]);
   });
 
   it('ignores look-alike calls that do not render a view', () => {
@@ -290,6 +341,28 @@ Route::get('/posts', 'posts.index');
 preview('posts.show');
 `),
     ).toEqual([]);
+  });
+
+  it("decodes single-quoted escapes only for \\\\ and \\', even if an escape_sequence node appears", () => {
+    const fakeSingleQuoted = {
+      type: 'string',
+      namedChildren: [
+        { type: 'string_content', text: 'admin' },
+        { type: 'escape_sequence', text: String.raw`\x2e` },
+        { type: 'string_content', text: 'users' },
+      ],
+    } as unknown as SyntaxNode;
+    expect(staticPhpStringLiteral(fakeSingleQuoted)).toBe(String.raw`admin\x2eusers`);
+
+    const fakeDoubleQuotedApostrophe = {
+      type: 'encapsed_string',
+      namedChildren: [
+        { type: 'string_content', text: 'admin' },
+        { type: 'escape_sequence', text: String.raw`\'` },
+        { type: 'string_content', text: 'users' },
+      ],
+    } as unknown as SyntaxNode;
+    expect(staticPhpStringLiteral(fakeDoubleQuotedApostrophe)).toBe(String.raw`admin\'users`);
   });
 
   it('finds calls nested in closures and arguments', () => {
