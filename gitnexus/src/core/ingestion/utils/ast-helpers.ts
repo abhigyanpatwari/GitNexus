@@ -42,11 +42,11 @@ export function outerParenthesizedExpression(node: SyntaxNode): SyntaxNode {
  * TWO callers, with different contracts — read both before widening either:
  *
  *  1. The Rust impl target (`impl Inner { … }`) — the #1982 follow-up to
- *     #1975, reachable through the {@link qualifyRustImplTargetByModScope} alias
+ *     #1975, reachable through the {@link qualifyRustImplTargetByModScope} helper
  *     and mirrored by the inherent-impl branch in `findEnclosingClassInfo` so the
  *     owner edge and the node id agree byte-for-byte. Inherent impls only
  *     qualify an unscoped `type_identifier`, keeping `impl a::Inner` on its
- *     raw text. Specialized trait impls qualify the whole receiver.
+ *     raw text. Specialized trait impls qualify both receiver and trait.
  *
  *  2. Free items, for module node identity (#2742). That caller gates on the node
  *     being on neither side of an owner edge (`MEMBER_OWNER_NODE_TYPES`,
@@ -87,10 +87,14 @@ export const qualifyByEnclosingModScope = (node: SyntaxNode, rawText: string): s
 };
 
 /**
- * Impl targets use the module path for unscoped inherent impls and
- * preserve the full receiver syntax for specialized trait impls.
+ * Two traits can define the same method on the same receiver. Use Rust's
+ * `<Type as Trait>` syntax for both the Impl node and its method owner so
+ * each points to the correct implementation block.
  */
-export const qualifyRustImplTargetByModScope = qualifyByEnclosingModScope;
+export const qualifyRustImplTargetByModScope = (node: SyntaxNode, rawText: string): string => {
+  const trait = node.childForFieldName?.('trait');
+  return qualifyByEnclosingModScope(node, trait ? `<${rawText} as ${trait.text}>` : rawText);
+};
 
 /**
  * #1991: scope-label predicate that single-sources the `nodeLabel === 'Trait'`

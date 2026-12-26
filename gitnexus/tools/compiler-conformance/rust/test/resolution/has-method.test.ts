@@ -121,6 +121,8 @@ mod refs {
     impl super::Speak for &mut T { fn speak(&self) {} }
     impl super::Speak for &mutT { fn speak(&self) {} }
 }
+trait Announce { fn speak(&self); }
+impl Announce for Vec<u8> { fn speak(&self) {} }
 `,
   });
 
@@ -132,23 +134,25 @@ mod refs {
       const target = graph.getNode(targetId);
       return [sourceId, target?.properties.name, target?.properties.startLine];
     });
-    expect(owners).toHaveLength(14);
+    expect(owners).toHaveLength(16);
     expect(owners, 'Each receiver must own the method at its source line').toEqual(
       expect.arrayContaining([
         ['Trait:src/lib.rs:Speak', 'speak', 3],
         ['Struct:src/lib.rs:Plain', 'speak', 7],
         ['Enum:src/lib.rs:Choice', 'speak', 8],
         ['Struct:src/other.rs:Remote', 'speak', 9],
-        ['Impl:src/lib.rs:Wrap<T>', 'speak', 10],
-        ['Impl:src/lib.rs:&Plain', 'speak', 11],
-        ['Impl:src/lib.rs:u64', 'speak', 12],
-        ['Impl:src/lib.rs:Vec<u8>', 'speak', 13],
+        ['Impl:src/lib.rs:<Wrap<T> as Speak>', 'speak', 10],
+        ['Impl:src/lib.rs:<&Plain as Speak>', 'speak', 11],
+        ['Impl:src/lib.rs:<u64 as Speak>', 'speak', 12],
+        ['Impl:src/lib.rs:<Vec<u8> as Speak>', 'speak', 13],
+        ['Trait:src/lib.rs:Announce', 'speak', 32],
+        ['Impl:src/lib.rs:<Vec<u8> as Announce>', 'speak', 33],
         ['Impl:src/lib.rs:Choice', 'own', 14],
-        ['Impl:src/lib.rs:a.S<T>', 'speak', 17],
-        ['Impl:src/lib.rs:b.S<T>', 'speak', 21],
+        ['Impl:src/lib.rs:a.<S<T> as super::Speak>', 'speak', 17],
+        ['Impl:src/lib.rs:b.<S<T> as super::Speak>', 'speak', 21],
         ['Struct:src/lib.rs:Local', 'speak', 25],
-        ['Impl:src/lib.rs:refs.&mut T', 'speak', 29],
-        ['Impl:src/lib.rs:refs.&mutT', 'speak', 30],
+        ['Impl:src/lib.rs:refs.<&mut T as super::Speak>', 'speak', 29],
+        ['Impl:src/lib.rs:refs.<&mutT as super::Speak>', 'speak', 30],
       ]),
     );
   });
