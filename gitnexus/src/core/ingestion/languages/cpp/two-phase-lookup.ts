@@ -16,15 +16,12 @@
  *
  * Cross-file resolution: `Base<T>` may be declared in a different header
  * than `Derived<T>`. `populateCppDependentBases` therefore runs as a
- * workspace-wide pass (`populateWorkspaceOwners` hook) after every file
+ * workspace-wide pass (`populateWorkspaceReferences` hook) after every file
  * has had `populateOwners` applied, so all class defs are reachable.
  *
- * Namespace disambiguation: when multiple classes share a simple name
- * (e.g., `Box` in two namespaces), the resolver prefers the candidate
- * whose qualified-name prefix (namespace path) matches the deriving
- * class's prefix. If no namespace match is found, a unique simple-name
- * match is accepted; ambiguous matches (multiple candidates, no
- * namespace winner) are skipped conservatively.
+ * Search a relative path from the enclosing namespace outwards. A
+ * global qualifier starts at the root. An unqualified base can also
+ * use a unique simple name to accommodate imported declarations.
  *
  * NOTE: module-level state, single-process-single-repo use only.
  * `clearFileLocalNames()` clears this state alongside file-local linkage
@@ -41,7 +38,7 @@ import { findEnclosingClassDef } from '../../scope-resolution/scope/walkers.js';
  * qualifiers (e.g., `detail` for `detail::Inner<T>`).
  *
  * Key: filePath
- * Value: Map<className, Map<baseName, qualifier>>
+ * Value: Map<declaration key, Map<baseName, Set<qualifier>>>
  *   qualifier is '' when the base was unqualified.
  */
 const dependentBasesByFile = new Map<string, Map<string, Map<string, Set<string>>>>();
@@ -60,16 +57,23 @@ const dependentPackBaseClassesByFile = new Map<string, Set<string>>();
  */
 const dependentBaseNodeIds = new Map<string, Set<string>>();
 
+// Captures and definitions share the class specifier's start, even before
+// the registry assigns node IDs. A simple name can repeat within one file.
+export function cppDependentClassKey(line: number, column: number) {
+  return line + ':' + column;
+}
+
+function dependentOwner(def: SymbolDefinition, simple: string) {
+  const at = def.declarationRange;
+  return at ? cppDependentClassKey(at.startLine, at.startCol) : simple;
+}
+
 /**
  * Record a dependent-base relationship discovered during scope-capture
- * emission. `className` is the simple name of the template class;
+ * emission. `className` identifies the declaring class in this file;
  * `baseName` is the simple name of the dependent base class.
  * `qualifier` is the syntactic namespace qualifier (e.g. `detail` for
  * `detail::Inner<T>`), or '' for unqualified bases.
- *
- * The capture-time recorder uses simple names because the registry
- * resolution that maps names → nodeIds runs later (in
- * `populateCppDependentBases`).
  */
 export function markCppDependentBase(
   filePath: string,
@@ -161,172 +165,173 @@ export function clearCppDependentBases(): void {
   dependentBaseNodeIds.clear();
 }
 
-/**
- * Resolve recorded dependent-base simple names to class nodeIds using a
- * workspace-wide index. Run as `populateWorkspaceOwners` after every
- * file has had `populateOwners` applied, so class defs from ALL files
- * are reachable.
- *
- * Disambiguation strategy (multiple classes sharing a simple name):
- *  1. Prefer the candidate whose qualified-name namespace prefix matches
- *     the deriving class's namespace prefix (same-namespace bias).
- *  2. When a syntactic qualifier is available (`detail` in
- *     `detail::Inner<T>`), target the exact namespace derived from it.
- *  3. Fall back to accepting a unique simple-name match.
- *  4. Skip when multiple candidates exist and no namespace match is
- *     found (conservative: avoids false associations).
- */
-export function populateCppDependentBases(parsedFiles: readonly ParsedFile[]): void {
-  if (dependentBasesByFile.size === 0 && dependentPackBaseClassesByFile.size === 0) return;
+interface ClassEntry {
+  readonly nodeId: string;
+  readonly nsPrefix: string;
+}
 
-  // Build workspace-wide index: simpleName → {nodeId, nsPrefix}[]
-  // nsPrefix is the dot-joined namespace path (qualifiedName without the
-  // last segment). Classes at global scope have nsPrefix = ''.
-  // Dedup by nodeId, keeping the LAST occurrence: parsed.localDefs may
-  // list the same class def multiple times — the scope-extractor creates
-  // a def with simple-name qualifiedName first, then the class extractor
-  // replaces it with the correct fully-qualified qualifiedName. Keeping
-  // the later entry ensures we capture the full namespace path.
-  const classesBySimpleName = new Map<string, { nodeId: string; nsPrefix: string }[]>();
-  const entryByNodeId = new Map<string, { nodeId: string; nsPrefix: string; simple: string }>();
+// Most names identify only one definition. Build the per-namespace
+// index only on a collision. A null entry records a tie in one scope.
+type ClassGroup = ClassEntry | Map<string, ClassEntry | null>;
+
+function classAtPath(candidates: ClassGroup, path: string) {
+  if (candidates instanceof Map) return candidates.get(path);
+  return candidates.nsPrefix === path ? candidates : undefined;
+}
+
+function dependentBaseMatch(
+  candidates: ClassGroup,
+  owner: string,
+  qualifier: string,
+): ClassEntry | undefined {
+  if (!qualifier && !(candidates instanceof Map)) return candidates;
+  const absolute = qualifier.startsWith('::');
+  const written = (absolute ? qualifier.slice(2) : qualifier).replaceAll('::', '.');
+  // Try the complete path relative to each enclosing namespace. A
+  // leading :: bypasses all of them, including namesakes in the class.
+  let prefix = absolute ? '' : owner;
+  for (;;) {
+    const path = prefix && written ? prefix + '.' + written : prefix || written;
+    const exact = classAtPath(candidates, path);
+    if (exact !== undefined) return exact ?? undefined;
+    if (!prefix) return;
+    const dot = prefix.lastIndexOf('.');
+    prefix = dot < 0 ? '' : prefix.slice(0, dot);
+  }
+}
+
+function dependentClassEntry(def: SymbolDefinition) {
+  if (def.type !== 'Class' && def.type !== 'Struct' && def.type !== 'Interface') return;
+  // An injected X.X has the same ID as X and is not a child namespace.
+  if (def.ownerId === def.nodeId) return;
+  const qn = def.qualifiedName ?? '';
+  const lastDot = qn.lastIndexOf('.');
+  const simple = qn.slice(lastDot + 1);
+  if (!simple) return;
+  const nsPrefix = lastDot >= 0 ? qn.slice(0, lastDot) : (def.namespacePrefix ?? '');
+  return { nodeId: def.nodeId, nsPrefix, simple };
+}
+
+function indexDependentClasses(parsedFiles: readonly ParsedFile[]) {
+  const classesBySimpleName = new Map<string, ClassGroup>();
+  const entryByNodeId = new Map<string, ClassEntry & { simple: string }>();
   for (const parsed of parsedFiles) {
     for (const def of parsed.localDefs) {
-      if (def.type !== 'Class' && def.type !== 'Struct' && def.type !== 'Interface') continue;
-      const qn = def.qualifiedName ?? '';
-      const lastDot = qn.lastIndexOf('.');
-      const simple = lastDot >= 0 ? qn.slice(lastDot + 1) : qn;
-      if (simple === '') continue;
-      const nsPrefix = lastDot >= 0 ? qn.slice(0, lastDot) : '';
-      entryByNodeId.set(def.nodeId, { nodeId: def.nodeId, nsPrefix, simple });
+      const entry = dependentClassEntry(def);
+      if (entry) entryByNodeId.set(entry.nodeId, entry);
     }
   }
   for (const entry of entryByNodeId.values()) {
-    let entries = classesBySimpleName.get(entry.simple);
-    if (entries === undefined) {
-      entries = [];
-      classesBySimpleName.set(entry.simple, entries);
+    const other = classesBySimpleName.get(entry.simple);
+    if (!other) {
+      classesBySimpleName.set(entry.simple, entry);
+      continue;
     }
-    entries.push({ nodeId: entry.nodeId, nsPrefix: entry.nsPrefix });
+    const group = other instanceof Map ? other : new Map([[other.nsPrefix, other]]);
+    group.set(entry.nsPrefix, group.has(entry.nsPrefix) ? null : entry);
+    classesBySimpleName.set(entry.simple, group);
   }
+  return { classesBySimpleName, entryByNodeId };
+}
 
-  // Build a filePath → ParsedFile lookup for fast per-file access.
-  const parsedByFile = new Map<string, ParsedFile>();
-  for (const parsed of parsedFiles) parsedByFile.set(parsed.filePath, parsed);
-
-  for (const [filePath, perFile] of dependentBasesByFile) {
-    const parsed = parsedByFile.get(filePath);
-    if (parsed === undefined) continue;
-
-    // Build a simple-name → {nodeId, nsPrefix} map for THIS file's
-    // class-like defs so we can identify each template class precisely
-    // (avoids cross-file name collisions for the deriving class itself).
-    const localClassByName = new Map<string, { nodeId: string; nsPrefix: string }>();
-    for (const def of parsed.localDefs) {
-      if (def.type !== 'Class' && def.type !== 'Struct' && def.type !== 'Interface') continue;
-      const qn = def.qualifiedName ?? '';
-      const lastDot = qn.lastIndexOf('.');
-      const simple = lastDot >= 0 ? qn.slice(lastDot + 1) : qn;
-      if (simple === '') continue;
-      const nsPrefix = lastDot >= 0 ? qn.slice(0, lastDot) : '';
-      localClassByName.set(simple, { nodeId: def.nodeId, nsPrefix });
+function resolveDependentBases(
+  owner: ClassEntry,
+  recorded: ReadonlyMap<string, Set<string>> | undefined,
+  classes: ReadonlyMap<string, ClassGroup>,
+  bases: Set<string>,
+) {
+  if (!recorded) return;
+  let qualified: Map<string, string> | undefined;
+  for (const [baseName, qualifiers] of recorded) {
+    const candidates = classes.get(baseName);
+    if (!candidates) continue;
+    for (const qualifier of qualifiers) {
+      const match = dependentBaseMatch(candidates, owner.nsPrefix, qualifier);
+      if (!match) continue;
+      bases.add(match.nodeId);
+      if (!qualifier || qualifier.startsWith('::') || !(candidates instanceof Map)) continue;
+      qualified ??= new Map();
+      qualified.set(
+        qualifier + '::' + baseName,
+        '::' + match.nsPrefix.replaceAll('.', '::') + '::' + baseName,
+      );
     }
+  }
+  return qualified;
+}
 
-    const packBaseClasses = dependentPackBaseClassesByFile.get(filePath);
-    if (packBaseClasses !== undefined) {
-      for (const className of packBaseClasses) {
-        const classEntry = localClassByName.get(className);
-        if (classEntry !== undefined) {
-          dependentBaseNodeIds.set(classEntry.nodeId, new Set(['*pack-expansion*']));
-        }
-      }
-    }
-
-    // V3: qualifier-based exact targeting. When the base specifier carries
-    // a syntactic qualifier (e.g., `detail` in `detail::Inner<T>`), compute
-    // the expected namespace prefix and use exact (===) match. Falls back to
-    // the V2 prefix-contains heuristic when the qualifier isn't available or
-    // the exact match fails (absolute qualifier edge cases like `::std`).
-    for (const [className, baseEntries] of perFile) {
-      const classEntry = localClassByName.get(className);
-      if (classEntry === undefined) continue;
-
-      let bases = dependentBaseNodeIds.get(classEntry.nodeId);
-      if (bases === undefined) {
-        bases = new Set();
-        dependentBaseNodeIds.set(classEntry.nodeId, bases);
-      }
-
-      for (const [baseName, qualsSet] of baseEntries) {
-        for (const baseQualifier of qualsSet) {
-          const candidates = classesBySimpleName.get(baseName);
-          if (candidates === undefined || candidates.length === 0) continue;
-
-          // Compute the expected namespace prefix from the qualifier.
-          // Relative qualifier (e.g. `inner`): prepend deriving class's prefix.
-          // Absolute qualifiers (`::std`, `ns::other`) will fail the relative
-          // lookup and fall through to the prefix-heuristic below.
-          const normalizedQualifier = baseQualifier.replace(/::/g, '.');
-          const expectedNs =
-            baseQualifier && classEntry.nsPrefix
-              ? classEntry.nsPrefix + '.' + normalizedQualifier
-              : normalizedQualifier;
-
-          if (candidates.length === 1) {
-            // Unqualified base: accept unique match (pre-existing behavior).
-            if (!baseQualifier) {
-              bases.add(candidates[0].nodeId);
-              continue;
-            }
-            // Qualified base: verify namespace before accepting.
-            if (
-              candidates[0].nsPrefix === expectedNs ||
-              candidates[0].nsPrefix === normalizedQualifier
-            ) {
-              bases.add(candidates[0].nodeId);
-            }
-            // else: suppress — qualifier doesn't match. #1564 policy.
-            continue;
-          }
-
-          // V3: qualifier-based exact targeting. When the base specifier
-          // carries a syntactic qualifier, compute the expected namespace
-          // prefix and attempt an exact (===) match using the deduplicated
-          // nsPrefix. Dedup by nodeId removes broken entries from the
-          // classesBySimpleName index, making the surviving nsPrefix reliable.
-          if (baseQualifier) {
-            const qualifierMatch = candidates.find(
-              (c) => c.nsPrefix === expectedNs || c.nsPrefix === normalizedQualifier,
-            );
-            if (qualifierMatch !== undefined) {
-              bases.add(qualifierMatch.nodeId);
-              continue;
-            }
-            continue; // qualifier was explicit but no match — suppress, don't fall through to V2
-          }
-
-          // V2 fallback: filter by prefix-match capped at one level deeper,
-          // then accept only if exactly one candidate survives.
-          const nsMatches = candidates.filter((c) => {
-            if (c.nsPrefix === classEntry.nsPrefix) return true;
-            if (classEntry.nsPrefix === '') {
-              return c.nsPrefix !== '' && !c.nsPrefix.includes('.');
-            }
-            if (c.nsPrefix.startsWith(classEntry.nsPrefix + '.')) {
-              const suffix = c.nsPrefix.slice(classEntry.nsPrefix.length + 1);
-              return !suffix.includes('.');
-            }
-            return false;
-          });
-          const nsMatch = nsMatches.length === 1 ? nsMatches[0] : undefined;
-          if (nsMatch !== undefined) {
-            bases.add(nsMatch.nodeId);
-          }
-          // else: ambiguous (multiple candidates, no namespace match) → skip.
-        }
-      }
-    }
+function dependentOwnerEntry(
+  defs: readonly SymbolDefinition[],
+  entries: ReadonlyMap<string, ClassEntry>,
+) {
+  for (const def of defs) {
+    if (def.ownerId === def.nodeId) continue;
+    const owner = entries.get(def.nodeId);
+    if (owner) return owner;
   }
 }
+
+function bindDependentOwners(
+  { filePath, scopes }: ParsedFile,
+  { classesBySimpleName, entryByNodeId }: ReturnType<typeof indexDependentClasses>,
+) {
+  const perFile = dependentBasesByFile.get(filePath);
+  const packs = dependentPackBaseClassesByFile.get(filePath);
+  if (!perFile && !packs) return;
+  let paths: Map<ScopeId, Map<string, string>> | undefined;
+  for (const scope of scopes) {
+    if (scope.kind !== 'Class') continue;
+    const key = cppDependentClassKey(scope.range.startLine, scope.range.startCol);
+    const recorded = perFile?.get(key);
+    const pack = packs?.has(key);
+    if (!recorded && !pack) continue;
+    const owner = dependentOwnerEntry(scope.ownedDefs, entryByNodeId);
+    if (!owner) continue;
+    const bases = new Set<string>(pack ? ['*pack-expansion*'] : undefined);
+    dependentBaseNodeIds.set(owner.nodeId, bases);
+    const replacements = resolveDependentBases(owner, recorded, classesBySimpleName, bases);
+    if (replacements) {
+      paths ??= new Map();
+      paths.set(scope.id, replacements);
+    }
+  }
+  return paths;
+}
+
+/** Keep inheritance and two-phase lookup on the same declaration.
+ * Replace only affected sites so cached extraction results stay reusable. */
+export function populateCppDependentBases(parsedFiles: ParsedFile[]): void {
+  if (dependentBasesByFile.size === 0 && dependentPackBaseClassesByFile.size === 0) return;
+
+  const index = indexDependentClasses(parsedFiles);
+  for (const [i, file] of parsedFiles.entries()) {
+    const paths = bindDependentOwners(file, index);
+    if (!paths) continue;
+    const referenceSites = file.referenceSites.map((site) => {
+      if (site.kind !== 'inherits' || !site.rawQualifiedName) return site;
+      const rawQualifiedName = paths.get(site.inScope)?.get(site.rawQualifiedName);
+      return rawQualifiedName ? { ...site, rawQualifiedName } : site;
+    });
+    parsedFiles[i] = { ...file, referenceSites };
+  }
+}
+
+/** A qualified dependent base can have a structural EXTENDS edge even
+ * when two-phase lookup could not disambiguate the captured qualifier. */
+export function cppUnresolvedQualifiedBase(
+  owner: SymbolDefinition,
+  baseName: string,
+  baseId: string,
+): boolean {
+  const name = getQualifiedSimpleName(owner.qualifiedName);
+  if (!name || dependentBaseNodeIds.get(owner.nodeId)?.has(baseId)) return false;
+  const qualifiers = dependentBasesByFile
+    .get(owner.filePath)
+    ?.get(dependentOwner(owner, name))
+    ?.get(baseName);
+  return !!qualifiers?.size && !qualifiers.has('');
+}
+
 /**
  * Two-phase lookup predicate: is the candidate def a member of a
  * dependent base of the caller's enclosing template class?

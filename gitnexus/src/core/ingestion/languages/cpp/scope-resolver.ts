@@ -55,6 +55,14 @@ import {
 } from './inline-namespaces.js';
 import { populateCppRangeBindings } from './range-bindings.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
+import {
+  cppAliasFieldOwner,
+  cppAliasReceiverOwner,
+  cppQualifiedMemberOwner,
+  cppAccessCaller,
+  populateCppTypeAliasScopes,
+  resolveCppAliasReceivers,
+} from './type-aliases.js';
 import { preferCppConstraint } from './constraint-order.js';
 import {
   clearCppUserDefinedConversions,
@@ -63,8 +71,11 @@ import {
 import {
   buildCppMemberLookupMro,
   clearCppMemberLookupState,
+  cppCanAccessQualifiedMember,
+  cppTypeNameAt,
   resolveCppReceiverMember,
 } from './member-lookup.js';
+
 import {
   cppDeclaredIndexResult,
   cppIndexValidationElementType,
@@ -182,7 +193,13 @@ export const cppScopeResolver: ScopeResolver = {
   // `'unknown'` keeps the candidate, preserving "degrade not lie".
   constraintCompatibility: cppConstraintCompatibility,
   selectMostConstrained: preferCppConstraint,
-  matchTemplateSpecializations: matchCppTemplateSpecializations,
+  matchTemplateSpecializations(candidates, wanted, context) {
+    const primary = candidates.find((def) => !def.templateArguments && def.typeParameters?.length);
+    const kinds = primary?.declarationRange
+      ? cppTypeNameAt(primary.filePath, primary.declarationRange)?.parameterKinds
+      : undefined;
+    return matchCppTemplateSpecializations(candidates, wanted, context, kinds);
+  },
 
   buildMro: buildCppMemberLookupMro,
 
@@ -230,18 +247,13 @@ export const cppScopeResolver: ScopeResolver = {
     populateCppUserDefinedConversions(parsed);
   },
 
-  // Resolve recorded template-class → dependent-base simple names to
-  // class nodeIds for two-phase template lookup (U3 of plan
-  // 2026-05-13-001). Runs AFTER all files have had `populateOwners`
-  // applied so that cross-file base classes (e.g. Base in base.h,
-  // Derived in derived.h) are reachable in the workspace index.
-  populateWorkspaceOwners: (parsedFiles: readonly ParsedFile[]) => {
-    populateCppDependentBases(parsedFiles);
-  },
-
   refineImportedReferences: refineCppImportedCallbacks,
+  resolveDependentReferences: resolveCppAliasReceivers,
 
   populateWorkspaceReferences: (parsedFiles, context) => {
+    // All owners are known. Refine relative base names before the shared
+    // inheritance pass publishes EXTENDS and builds method dispatch.
+    populateCppDependentBases(parsedFiles);
     const allFilePaths = new Set(parsedFiles.map((parsed) => parsed.filePath));
     populateCppIncludedUsingClaims(parsedFiles, (parsed, imported) =>
       cppScopeResolver.resolveImportTarget(
@@ -277,6 +289,7 @@ export const cppScopeResolver: ScopeResolver = {
       }
     }
     populateCppUsingBindings(parsedFiles, indexes);
+    populateCppTypeAliasScopes(parsedFiles, indexes);
     populateCppCtadBindings(parsedFiles, indexes);
     populateCppIncludedOverloads(indexes);
   },
@@ -388,7 +401,29 @@ export const cppScopeResolver: ScopeResolver = {
   // binds the nearer same-named class the qualifier was written to exclude.
   resolveQualifiedTypeSpellings: true,
   qualifiedTypeLookupSpelling: cppQualifiedTypeLookupSpelling,
-  resolveReceiverMember: resolveCppReceiverMember,
+  resolveReceiverChainOwner: cppAliasFieldOwner,
+  selectReceiverTypeOwner: (receiver, site, scopes) =>
+    cppAliasReceiverOwner(receiver, scopes, site),
+  resolveReceiverMember: (owner, name, site, scopes, model) => {
+    const explicit = site.rawQualifiedName && site.callForm === 'member' && site.name === name;
+    const access = explicit ? cppAccessCaller(site.inScope, scopes) : undefined;
+    const qualified = access ? cppQualifiedMemberOwner(owner, site, scopes, access) : undefined;
+    if (explicit && !qualified) return { kind: 'unknown', candidateIds: [] };
+    const base = qualified?.target ?? owner;
+    const member = resolveCppReceiverMember(base, name, site, scopes, model);
+    if (!member && qualified) return { kind: 'unknown', candidateIds: [] };
+    if (member?.kind !== 'resolved' || (!qualified && !member.foundIn)) return member;
+    return cppCanAccessQualifiedMember(
+      owner.nodeId,
+      base.nodeId,
+      qualified?.nameOwner,
+      member,
+      access ?? cppAccessCaller(site.inScope, scopes),
+      qualified?.specialization,
+    )
+      ? member
+      : { kind: 'ambiguous', candidateIds: [member.definition.nodeId] };
+  },
   receiverMemberLookupCoversAllCalls: true,
   // The `isFileLocalDef` hook on the global free-call fallback names
   // file-local linkage historically, but semantically gates "logically

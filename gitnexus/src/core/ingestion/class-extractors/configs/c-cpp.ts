@@ -3,6 +3,7 @@
 import { SupportedLanguages } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ClassExtractionConfig } from '../../class-types.js';
+import { localIdentity } from '../../workers/callable-id.js';
 import {
   extractTemplateArguments,
   stripTemplateArguments,
@@ -80,16 +81,51 @@ export const cClassConfig: ClassExtractionConfig = {
   typeDeclarationNodes: ['struct_specifier', 'enum_specifier'],
 };
 
+const typedefOwners = new WeakMap<SyntaxNode['tree'], Map<number, SyntaxNode | null>>();
+
+// Use the first direct declarator to group members of an unnamed type.
+// For a cv-qualified typedef this is a graph identity only. The qualified
+// name does not give the unnamed type a linkage name ([dcl.typedef]).
+// Cache the common specifier so long declarator lists need only one scan.
+export function cppTypedefOwner(node: SyntaxNode | null | undefined): SyntaxNode | undefined {
+  if (
+    node?.type !== 'union_specifier' &&
+    node?.type !== 'class_specifier' &&
+    node?.type !== 'struct_specifier' &&
+    node?.type !== 'enum_specifier'
+  )
+    return;
+  const parent = node.parent;
+  if (parent?.type !== 'type_definition' || node.childForFieldName('name')) return;
+  let owners = typedefOwners.get(node.tree);
+  if (!owners) {
+    owners = new Map();
+    typedefOwners.set(node.tree, owners);
+  }
+  const cached = owners.get(node.id);
+  if (cached !== undefined) return cached ?? undefined;
+  const owner = parent.namedChildren.find((child) => child.type === 'type_identifier');
+  owners.set(node.id, owner ?? null);
+  return owner;
+}
+
 export const cppClassConfig: ClassExtractionConfig = {
   language: SupportedLanguages.CPlusPlus,
-  typeDeclarationNodes: ['class_specifier', 'struct_specifier', 'enum_specifier'],
+  typeDeclarationNodes: [
+    'class_specifier',
+    'struct_specifier',
+    'union_specifier',
+    'enum_specifier',
+  ],
+  extractType: (node) => (node.type === 'union_specifier' ? 'Union' : undefined),
   // #1995: `union_specifier` is included so a type nested in a NAMED union
-  // (`union U1 { struct Inner {...} }`) qualifies as `U1.Inner`. Anonymous unions
-  // have no `name` child → extractScopeSegmentsFromNode returns [] → they correctly
-  // contribute nothing (members inject into the enclosing scope). C uses the
+  // (`union U1 { struct Inner {...} }`) qualifies as `U1.Inner`. A typedef can
+  // also name a union. Anonymous unions without a typedef still inject
+  // their members into the enclosing scope. C uses the
   // separate cClassConfig (no qualifiedNodeId), so it is intentionally untouched.
   ancestorScopeNodeTypes: [
     'namespace_definition',
+    'compound_statement',
     'class_specifier',
     'struct_specifier',
     'union_specifier',
@@ -104,15 +140,17 @@ export const cppClassConfig: ClassExtractionConfig = {
   // a deterministic per-parent ordinal (`@anon1`, `@anon2`, ... — stable across the
   // sequential and worker full-file parses and across edits above the block) so the
   // nested types stay distinct.
-  // Returning `undefined` for every other scope — named namespaces (incl. `inline
-  // namespace`), classes, structs, named unions — falls through to the default
-  // name-based extraction, leaving them unchanged. Anonymous UNIONS are not matched
-  // here (members inject into the enclosing scope), so they keep yielding [].
-  extractScopeSegments: (node) =>
-    isCppAnonymousNamespace(node) ? [cppAnonymousNamespaceSegment(node)] : undefined,
+  // A block anchors both the forward declaration and definition of a local
+  // class. Its methods must not merge into a same-named outer class.
+  extractScopeSegments: (node) => {
+    if (node.type === 'compound_statement') return [localIdentity(node, 'block')];
+    const owner = cppTypedefOwner(node);
+    if (owner) return [owner.text];
+    return isCppAnonymousNamespace(node) ? [cppAnonymousNamespaceSegment(node)] : undefined;
+  },
   extractName: (node) => {
     const nameNode = node.childForFieldName?.('name');
-    if (!nameNode) return undefined;
+    if (!nameNode) return cppTypedefOwner(node)?.text;
     if (nameNode.type !== 'template_type') return undefined;
     return stripTemplateArguments(nameNode.text);
   },

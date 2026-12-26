@@ -17,6 +17,12 @@
 import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { bindsTypeParameter } from '../../scope-resolution/scope/walkers.js';
+import {
+  canonicalArrayExtent,
+  characterId,
+  integerId,
+  splitIntegerArgument,
+} from './integer-literal.js';
 
 export type CvFlag = 'const' | 'volatile';
 
@@ -51,6 +57,8 @@ export type CppTypeTerm =
       readonly name: string;
       readonly qualifier: string;
       readonly cv: ReadonlySet<CvFlag>;
+      /** An extent constrains the value of N without preserving its literal suffix. */
+      readonly fromArrayBound?: true;
     };
 
 const EMPTY_CV: ReadonlySet<CvFlag> = new Set();
@@ -74,7 +82,6 @@ const FUNDAMENTAL_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const VALID_SIMPLE_NAME_RE = /^[A-Za-z_]\w*$/;
-const VALID_NONTYPE_LITERAL_RE = /^(?:true|false|-?(?:0x[0-9a-fA-F]+|\d+)[uUlL]*)$/;
 
 const SQUEEZED_FUNDAMENTAL_NAMES: ReadonlySet<string> = new Set([
   'void',
@@ -160,11 +167,11 @@ function parseArrayTerm(s: string, knownParamNames?: ReadonlySet<string>): CppTy
   if (
     boundRaw.length > 0 &&
     !VALID_SIMPLE_NAME_RE.test(boundRaw) &&
-    !VALID_NONTYPE_LITERAL_RE.test(boundRaw)
+    !splitIntegerArgument(boundRaw)
   ) {
     return null;
   }
-  return { kind: 'array', element, bound: boundRaw.length > 0 ? boundRaw : null };
+  return { kind: 'array', element, bound: boundRaw ? canonicalArrayExtent(boundRaw) : null };
 }
 
 function peelTrailingPointer(text: string): { rest: string; cv: ReadonlySet<CvFlag> } | null {
@@ -196,8 +203,13 @@ function parseBaseTerm(text: string, knownParamNames?: ReadonlySet<string>): Cpp
   const ltIdx = findTopLevelChar(tail, '<');
   if (ltIdx >= 0) return parseTemplateApplication(tail, ltIdx, qualifier, cv, knownParamNames);
 
-  if (qualifier === '' && VALID_NONTYPE_LITERAL_RE.test(tail)) {
-    return { kind: 'named', name: tail, qualifier: '', cv };
+  const literal = qualifier === '' && splitIntegerArgument(tail);
+  if (literal) {
+    return { kind: 'named', name: integerId(tail, true, literal), qualifier: '', cv };
+  }
+  if (!qualifier && tail.startsWith("'")) {
+    const name = characterId(tail, true);
+    return name ? { kind: 'named', name, qualifier, cv } : null;
   }
 
   const normalizedMultiWord = tail.replace(/\s+/g, ' ').trim();
@@ -597,7 +609,7 @@ function unifyArrayBounds(
   if (pattern === null || arg === null || !paramNames.has(pattern)) return pattern === arg;
   return bindTemplateParam(
     pattern,
-    { kind: 'named', name: arg, qualifier: '', cv: EMPTY_CV },
+    { kind: 'named', name: arg, qualifier: '', cv: EMPTY_CV, fromArrayBound: true },
     bindings,
   );
 }
@@ -664,6 +676,18 @@ function bindTemplateParam(
   bindings: Map<string, CppTypeTerm>,
 ): boolean {
   const existing = bindings.get(name);
+  // In Pair<Tag<N>, int[N]> either occurrence can be seen first.
+  // Keep the typed deduction so a later Tag<N> still checks the type.
+  if (
+    existing?.kind === 'named' &&
+    deduced.kind === 'named' &&
+    (existing.fromArrayBound || deduced.fromArrayBound)
+  ) {
+    if (existing.qualifier || deduced.qualifier) return false;
+    if (canonicalArrayExtent(existing.name) !== canonicalArrayExtent(deduced.name)) return false;
+    if (existing.fromArrayBound) bindings.set(name, deduced);
+    return true;
+  }
   if (existing !== undefined) return termsEqual(existing, deduced);
   bindings.set(name, deduced);
   return true;
@@ -806,16 +830,26 @@ function specializationPatterns(
   return patterns;
 }
 
+type ParameterKinds = readonly ('type' | 'value' | 'auto')[] | undefined;
+
+// Only a declared value parameter converts its arguments before comparison.
+// Without a primary declaration, keep the literal type as for template<auto>.
+function specializationArguments(args: readonly string[], kinds: ParameterKinds) {
+  if (!kinds?.includes('value')) return args;
+  return args.map((raw, i) => (kinds[i] === 'value' ? integerId(raw.trim(), false) : raw));
+}
+
 function collectSpecializations(
   candidates: readonly SymbolDefinition[],
   parsedWanted: readonly CppTypeTerm[],
+  kinds: ParameterKinds,
 ) {
   // Redeclarations with the same node id represent one specialization.
   const explicit = new Map<string, SymbolDefinition>();
   const partialCandidates: ParsedPartialSpec[] = [];
   for (const def of candidates) {
-    const defArgs = def.templateArguments;
-    if (defArgs === undefined || defArgs.length !== parsedWanted.length) continue;
+    if (def.templateArguments?.length !== parsedWanted.length) continue;
+    const defArgs = specializationArguments(def.templateArguments, kinds);
 
     const typeParams = def.typeParameters;
     if (typeParams === undefined || typeParams.length === 0) {
@@ -841,11 +875,12 @@ export function matchCppTemplateSpecializations(
   candidates: readonly SymbolDefinition[],
   wantedArgs: readonly string[],
   context: { readonly scopeId: ScopeId; readonly scopes: ScopeResolutionIndexes },
+  kinds?: ParameterKinds,
 ): readonly SymbolDefinition[] | 'ambiguous' {
   if (candidates.length === 0 || wantedArgs.length === 0) return [];
 
   const parsedWanted: CppTypeTerm[] = [];
-  for (const raw of wantedArgs) {
+  for (const raw of specializationArguments(wantedArgs, kinds)) {
     const parsed = parseCppTypeTerm(raw);
     if (parsed === null) return [];
     if (termReferencesInScopeTypeParameter(parsed, context.scopeId, context.scopes)) {
@@ -857,7 +892,11 @@ export function matchCppTemplateSpecializations(
   }
 
   // 1. Explicit full specializations (`template<> struct S<int*>`) take precedence.
-  const { uniqueExplicit, partialCandidates } = collectSpecializations(candidates, parsedWanted);
+  const { uniqueExplicit, partialCandidates } = collectSpecializations(
+    candidates,
+    parsedWanted,
+    kinds,
+  );
   if (uniqueExplicit.length === 1) return uniqueExplicit;
   if (uniqueExplicit.length > 1) return 'ambiguous';
 

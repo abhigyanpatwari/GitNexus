@@ -46,6 +46,42 @@
     "edges": 1
   },
   {
+    "project": "cpp-template-arguments",
+    "families": ["read"],
+    "sites": 14,
+    "edges": 14
+  },
+  {
+    "project": "cpp-template-subobjects",
+    "families": ["read", "count"],
+    "sites": 16,
+    "edges": 16
+  },
+  {
+    "project": "cpp-template-specializations",
+    "families": ["read", "count"],
+    "sites": 26,
+    "edges": 26
+  },
+  {
+    "project": "cpp-template-selection",
+    "families": ["read"],
+    "sites": 29,
+    "edges": 29
+  },
+  {
+    "project": "cpp-template-lookup",
+    "families": ["read"],
+    "sites": 25,
+    "edges": 25
+  },
+  {
+    "project": "cpp-template-base",
+    "families": ["read"],
+    "sites": 13,
+    "edges": 13
+  },
+  {
     "project": "cpp-explicit-enumerator",
     "families": ["numeric"],
     "sites": 4,
@@ -141,5 +177,114 @@
     "families": ["save"],
     "sites": 7,
     "edges": 7
+  },
+  {
+    "project": "cpp-type-alias-lookup",
+    "families": ["run", "read"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "cpp-alias-declaration",
+    "families": ["id"],
+    "sites": 9,
+    "edges": 9
+  },
+  {
+    "project": "cpp-alias-dispatch",
+    "families": ["pick"],
+    "sites": 6,
+    "edges": 6
+  },
+  {
+    "project": "cpp-alias-owners",
+    "families": ["id", "tag"],
+    "sites": 54,
+    "edges": 54
+  },
+  {
+    "project": "cpp-detached-access",
+    "families": ["read"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "cpp-alias-header",
+    "families": ["id", "read"],
+    "sites": 9,
+    "edges": 9
+  },
+  {
+    "project": "cpp-alias-parameter",
+    "families": ["run"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "cpp-alias-hiding",
+    "families": ["id"],
+    "sites": 23,
+    "edges": 23
+  },
+  {
+    "project": "cpp-alias-template-values",
+    "families": ["run", "read"],
+    "sites": 35,
+    "edges": 35
+  },
+  {
+    "project": "cpp-alias-indirect",
+    "families": ["run", "read"],
+    "sites": 28,
+    "edges": 28
+  },
+  {
+    "project": "cpp-alias-using-methods",
+    "families": ["run"],
+    "sites": 7,
+    "edges": 7
+  },
+  {
+    "project": "cpp-alias-anonymous",
+    "families": ["run"],
+    "sites": 10,
+    "edges": 10
+  },
+  {
+    "project": "cpp-alias-forward",
+    "families": ["id", "read"],
+    "sites": 8,
+    "edges": 8
+  },
+  {
+    "project": "cpp-alias-qualifiers",
+    "families": ["read"],
+    "sites": 12,
+    "edges": 12
+  },
+  {
+    "project": "cpp-alias-subscript",
+    "families": ["read"],
+    "sites": 17,
+    "edges": 17
+  },
+  {
+    "project": "cpp-alias-tags",
+    "families": ["read", "id"],
+    "sites": 36,
+    "edges": 36
+  },
+  {
+    "project": "cpp-alias-includes",
+    "families": ["read", "id"],
+    "sites": 9,
+    "edges": 9
+  },
+  {
+    "project": "cpp-alias-ambiguous",
+    "families": ["choose"],
+    "sites": 2,
+    "edges": 1,
+    "diagnostics": ["ambiguous"]
   }
 ]

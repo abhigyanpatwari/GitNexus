@@ -7,6 +7,44 @@ const parseNodes = async (path: string, content: string) => {
 };
 
 describe('C/C++ legacy parse typedef captures', () => {
+  it('emits the concrete owner and each secondary typedef, including indirect names', async () => {
+    const nodes = await parseNodes(
+      'types.cpp',
+      `typedef struct { int x; } A, B;
+       typedef union { int code; } *Ptr, U, Copy, &Ref;
+       typedef enum Color { Red } *ColorPtr, Shade, &ColorRef;
+       typedef enum { Blue } *HuePtr, Hue, Tint, &HueRef;
+       typedef A **Double, *const& Stable, *List;
+       typedef A (*Factory)();
+       typedef struct Tagged { int x; } Tagged, Different;`,
+    );
+    const types = nodes
+      .filter((node) => ['Struct', 'Union', 'Enum', 'Typedef'].includes(node.label))
+      .map((node) => [node.properties.name, node.label])
+      .sort();
+    expect(types).toEqual([
+      ['A', 'Struct'],
+      ['B', 'Typedef'],
+      ['Color', 'Enum'],
+      ['ColorPtr', 'Typedef'],
+      ['ColorRef', 'Typedef'],
+      ['Copy', 'Typedef'],
+      ['Different', 'Typedef'],
+      ['Double', 'Typedef'],
+      ['Hue', 'Enum'],
+      ['HuePtr', 'Typedef'],
+      ['HueRef', 'Typedef'],
+      ['List', 'Typedef'],
+      ['Ptr', 'Typedef'],
+      ['Ref', 'Typedef'],
+      ['Shade', 'Typedef'],
+      ['Stable', 'Typedef'],
+      ['Tagged', 'Struct'],
+      ['Tint', 'Typedef'],
+      ['U', 'Union'],
+    ]);
+  });
+
   it('emits one concrete C++ symbol for anonymous typedef structs and enums', async () => {
     const nodes = await parseNodes(
       'include/types.cpp',

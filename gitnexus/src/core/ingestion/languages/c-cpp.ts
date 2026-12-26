@@ -1,4 +1,4 @@
-import { declaredCppMethodObject } from './cpp/captures.js';
+import { cppTypedefName, declaredCppMethodObject } from './cpp/captures.js';
 import { cppReceiverQualifier } from './cpp/implicit-object.js';
 import {
   findCppFunctionDeclarator,
@@ -21,7 +21,11 @@ import { isCFamilyResolutionConfigFile } from './c/resolution-config.js';
 
 import { SupportedLanguages } from 'gitnexus-shared';
 import { createClassExtractor } from '../class-extractors/generic.js';
-import { cClassConfig, cppClassConfig } from '../class-extractors/configs/c-cpp.js';
+import {
+  cClassConfig,
+  cppClassConfig,
+  cppTypedefOwner,
+} from '../class-extractors/configs/c-cpp.js';
 import { defineLanguage } from '../language-provider.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { typeConfig as cCppConfig } from '../type-extractors/c-cpp.js';
@@ -458,8 +462,18 @@ export const cppProvider = defineLanguage({
       ],
     },
   ] satisfies AstFrameworkPatternConfig[],
-  treeSitterQueries: CPP_QUERIES,
+  treeSitterQueries: `${CPP_QUERIES}
+    (type_definition
+      type: [
+        (union_specifier !name body: (field_declaration_list)) @definition.union
+        (class_specifier !name body: (field_declaration_list)) @definition.class
+      ]
+      declarator: (type_identifier) @name)
+    (type_definition
+      declarator: [(pointer_declarator) (reference_declarator)] @name.declarator) @definition.typedef
+  `,
   declaratorName(declarator) {
+    if (declarator.parent?.type === 'type_definition') return cppTypedefName(declarator);
     if (declarator.parent?.type !== 'function_declarator')
       return conversionDeclaratorName(declarator);
     const name = unwrapCppQualifiedNameNode(declarator);
@@ -475,9 +489,45 @@ export const cppProvider = defineLanguage({
   fieldExtractor: createFieldExtractor(cppFieldConfig),
   methodExtractor: createMethodExtractor({
     ...cppMethodConfig,
+    // Use the class extractor's owner for the overload group too.
+    extractOwnerName: (node) => cppTypedefOwner(node)?.text,
     extractFunctionName: cCppExtractFunctionName,
   }),
   resolveDetachedOwnerName: resolveCppDetachedOwnerName,
+  shouldSkipDefinitionCapture(captures, label) {
+    if (
+      label !== 'Union' &&
+      label !== 'Class' &&
+      label !== 'Struct' &&
+      label !== 'Enum' &&
+      label !== 'Typedef'
+    )
+      return false;
+    const definition =
+      captures['definition.typedef'] ??
+      captures['definition.struct'] ??
+      captures['definition.enum'];
+    const specifier =
+      captures['definition.union'] ??
+      captures['definition.class'] ??
+      definition?.childForFieldName('type');
+    // A named body already emits its own tag. Only a different typedef
+    // name needs a second symbol, and that symbol is an alias.
+    const tag = specifier?.childForFieldName('name');
+    if (tag && definition?.type === 'type_definition' && specifier?.childForFieldName('body')) {
+      return label !== 'Typedef' || tag.text === captures.name?.text;
+    }
+    const owner = cppTypedefOwner(specifier);
+    if (!owner) return false;
+    // The owner is a concrete type. Further declarators only name aliases.
+    const primary = owner.id === captures.name?.id;
+    return label === 'Typedef' ? primary : !primary;
+  },
+  resolveContainerTypeOwner(node, filePath) {
+    if (!cppTypedefOwner(node)) return null;
+    const owner = cppClassExtractor.extract(node, { filePath });
+    return owner ? { name: owner.qualifiedName ?? owner.name, label: owner.type } : null;
+  },
   variableExtractor: createVariableExtractor(cppVariableConfig),
   classExtractor: cppClassExtractor,
   // ── Doxygen doc comment → description (issue #2270) ──

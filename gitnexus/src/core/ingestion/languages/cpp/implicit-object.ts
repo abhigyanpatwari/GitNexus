@@ -4,6 +4,7 @@ import type {
   SourcePosition,
   SymbolDefinition,
 } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
 
 type KnownCv = Exclude<ParameterTypeClass['cv'], 'unknown'>;
@@ -19,12 +20,23 @@ export interface CppMethodObject extends CppImplicitObject {
   readonly isConversionFunction?: true;
   readonly conditionalExplicit?: true;
   readonly restrictedAccess?: true;
+  readonly isProtected?: true;
+  /** Static members can still have an access record, but no implicit object. */
+  readonly isStatic?: true;
 }
+
+export type CppFieldAccess = 'restricted' | 'mutable' | 'independent';
 
 /** Per-file capture ranges survive worker transfer without retaining syntax trees. */
 export interface CppImplicitObjectFacts {
   readonly methods: Record<string, CppMethodObject>;
   readonly receivers: Record<string, CppImplicitObject>;
+  /** The pointer may be hidden behind a typedef in a different file. */
+  arrows?: Record<string, true>;
+  /** Only fields whose access or cv rules differ from a public data member. */
+  fields?: Record<string, CppFieldAccess>;
+  /** Only non-public type aliases need an access check at the use. */
+  aliases?: Record<string, 'private' | 'protected'>;
 }
 
 const factsByFile = new Map<string, CppImplicitObjectFacts>();
@@ -44,8 +56,24 @@ function isObjectTable(value: unknown): boolean {
         object.category === 'lvalue') &&
       (object.isConversionFunction === undefined || object.isConversionFunction === true) &&
       (object.conditionalExplicit === undefined || object.conditionalExplicit === true) &&
-      (object.restrictedAccess === undefined || object.restrictedAccess === true),
+      (object.restrictedAccess === undefined || object.restrictedAccess === true) &&
+      (object.isProtected === undefined || object.isProtected === true) &&
+      (object.isStatic === undefined || object.isStatic === true),
   );
+}
+
+function validSiteValues(sites: unknown, allowed: readonly unknown[]): boolean {
+  return (
+    sites === undefined ||
+    (sites !== null &&
+      typeof sites === 'object' &&
+      !Array.isArray(sites) &&
+      Object.values(sites).every((value) => allowed.includes(value)))
+  );
+}
+
+function validArrowSites(sites: unknown): boolean {
+  return validSiteValues(sites, [true]);
 }
 
 export function setCppImplicitObjects(file: string, facts?: CppImplicitObjectFacts): void {
@@ -53,7 +81,14 @@ export function setCppImplicitObjects(file: string, facts?: CppImplicitObjectFac
     facts &&
     isObjectTable(facts.methods) &&
     isObjectTable(facts.receivers) &&
-    (Object.keys(facts.methods).length || Object.keys(facts.receivers).length)
+    validArrowSites(facts.arrows) &&
+    validSiteValues(facts.fields, ['restricted', 'mutable', 'independent']) &&
+    validSiteValues(facts.aliases, ['private', 'protected']) &&
+    (Object.keys(facts.methods).length ||
+      Object.keys(facts.receivers).length ||
+      facts.arrows ||
+      facts.fields ||
+      facts.aliases)
   ) {
     factsByFile.set(file, facts);
   } else {
@@ -63,6 +98,19 @@ export function setCppImplicitObjects(file: string, facts?: CppImplicitObjectFac
 
 export function cppImplicitObjectFacts(file: string): CppImplicitObjectFacts | undefined {
   return factsByFile.get(file);
+}
+
+export function cppReceiverUsesArrow(file: string, site: ReferenceSite): boolean {
+  return factsByFile.get(file)?.arrows?.[sourceRangeKey(site.atRange)] === true;
+}
+
+export function cppFieldAccess(def: SymbolDefinition): CppFieldAccess | undefined {
+  if (def.nameRange) return factsByFile.get(def.filePath)?.fields?.[sourceRangeKey(def.nameRange)];
+}
+
+export function cppAliasAccess(def: SymbolDefinition) {
+  if (!def.ownerId || !def.nameRange) return;
+  return factsByFile.get(def.filePath)?.aliases?.[sourceRangeKey(def.nameRange)];
 }
 
 export function cppMethodObject(def: SymbolDefinition): CppMethodObject | undefined {
@@ -84,12 +132,42 @@ export function recordCppSubscriptObject(at: SourcePosition, object: string): vo
   });
 }
 
+// A type alias may add cv to the object written at a call site. This is
+// resolved workspace evidence, so keep it out of the cached parse.
+const aliasObjects = new WeakMap<
+  ScopeResolutionIndexes,
+  WeakMap<SourcePosition, CppImplicitObject>
+>();
+
+export function combineCppCv(left: KnownCv, right: KnownCv): KnownCv {
+  if (left === right || left === 'none') return right;
+  return right === 'none' ? left : 'const volatile';
+}
+
+export function recordCppAliasObject(
+  scopes: ScopeResolutionIndexes,
+  at: SourcePosition,
+  object: CppImplicitObject,
+): void {
+  let objects = aliasObjects.get(scopes);
+  if (!objects) {
+    objects = new WeakMap();
+    aliasObjects.set(scopes, objects);
+  }
+  objects.set(at, object);
+}
+
 export function cppCallObject(
   file: string | undefined,
   site: ReferenceSite,
+  scopes?: ScopeResolutionIndexes,
 ): CppImplicitObject | undefined {
+  const subscript = subscriptObjects.get(site.atRange);
+  const alias = scopes && aliasObjects.get(scopes)?.get(site.atRange);
+  if (subscript && alias) return { ...subscript, cv: combineCppCv(subscript.cv, alias.cv) };
   return (
-    subscriptObjects.get(site.atRange) ??
+    subscript ??
+    alias ??
     (file === undefined
       ? undefined
       : factsByFile.get(file)?.receivers[sourceRangeKey(site.atRange)])
@@ -133,10 +211,10 @@ function includesCv(target: KnownCv, source: KnownCv): boolean {
 }
 
 export function cppObjectCanBind(
-  method: CppImplicitObject | undefined,
+  method: CppMethodObject | undefined,
   receiver: CppImplicitObject | undefined,
 ): boolean {
-  if (!method || !receiver) return true;
+  if (!method || method.isStatic || !receiver) return true;
   if (!includesCv(method.cv, receiver.cv)) return false;
   if (!method.category || !receiver.category || method.category === receiver.category) return true;
   // An explicitly lvalue-qualified const member can bind a temporary through const X&. A
@@ -146,11 +224,11 @@ export function cppObjectCanBind(
 
 /** Check the implicit argument before accepting a winner found from its explicit arguments. */
 export function cppObjectNoWorse(
-  selected: CppImplicitObject | undefined,
-  other: CppImplicitObject | undefined,
+  selected: CppMethodObject | undefined,
+  other: CppMethodObject | undefined,
   receiver: CppImplicitObject | undefined,
 ): boolean {
-  if (!selected || !other) return true;
+  if (!selected || !other || selected.isStatic || other.isStatic) return true;
   if (!includesCv(other.cv, selected.cv)) return false;
   return !(
     receiver?.category === 'rvalue' &&

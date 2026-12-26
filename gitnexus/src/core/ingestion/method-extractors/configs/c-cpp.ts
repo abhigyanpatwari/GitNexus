@@ -2,11 +2,8 @@
 // Verified against tree-sitter-cpp ^0.23.4
 
 import { SupportedLanguages } from 'gitnexus-shared';
-import type {
-  MethodExtractionConfig,
-  ParameterInfo,
-  MethodVisibility,
-} from '../../method-types.js';
+import type { MethodExtractionConfig, ParameterInfo } from '../../method-types.js';
+import { extractCppVisibility } from '../../languages/cpp/member-visibility.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import {
   classifyCppParameterDeclaration,
@@ -216,31 +213,6 @@ function extractParamName(declNode: SyntaxNode | null): string | undefined {
     }
   }
   return undefined;
-}
-
-/**
- * Detect C++ access specifier by walking backwards through siblings.
- * Mirrors the field extractor pattern in c-cpp.ts.
- */
-function extractCppVisibility(node: SyntaxNode): MethodVisibility {
-  // If this node was unwrapped from a template_declaration, the access_specifier
-  // is a sibling of the template_declaration in field_declaration_list, not of
-  // this node — climb up one level before walking backward.
-  const startNode = node.parent?.type === 'template_declaration' ? node.parent : node;
-
-  let sibling = startNode.previousNamedSibling;
-  while (sibling) {
-    if (sibling.type === 'access_specifier') {
-      const text = sibling.text.replace(':', '').trim();
-      if (text === 'public' || text === 'private' || text === 'protected') return text;
-    }
-    sibling = sibling.previousNamedSibling;
-  }
-  // Default: struct/union = public, class = private
-  const parent = startNode.parent?.parent;
-  return parent?.type === 'struct_specifier' || parent?.type === 'union_specifier'
-    ? 'public'
-    : 'private';
 }
 
 /**

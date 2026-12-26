@@ -18,12 +18,13 @@ import {
   stripCppSpecifiers,
 } from './interpret.js';
 import type { CppCaptureSideChannel } from './capture-side-channel.js';
-import { recordCppSubscriptObject } from './implicit-object.js';
+import { recordCppAliasObject, recordCppSubscriptObject } from './implicit-object.js';
 import {
   cppDeclaredIndexKey,
   cppExpressionOperand,
   cppIndexDeclaration,
   cppIndexSubscripts,
+  cppIndexValueType,
   cppLexicalOperand,
   registerCppIndexDeclarations,
   resetCppIndexDeclarations,
@@ -673,14 +674,19 @@ export function cppDeclaredIndexResult(container: string, via: CppIndexRoute): s
   const useConst = /\bconst\b/u.test(object) || methods.every((entry) => entry.isConst);
   const matches = methods.filter((entry) => entry.isConst === useConst && entry.key === key);
   if (matches.length !== 1) return;
-  const written = matches[0].result;
-  const result = indexContainer(written);
-  if (cppIndexDeclaration(result, via)?.kind !== 'class') return;
+  const selected = matches[0];
+  const written = selected.result;
+  const result = cppIndexValueType(name, indexContainer(written), selected, via);
+  if (!result) return;
   // valueSubscript accepts only by-value results. Class lookup needs the
   // unqualified name, but the implicit argument keeps its own cv qualifiers.
-  const at = via.declarationContext?.useSite.atRange;
-  if (at && via.selectedMember) recordCppSubscriptObject(at, indexObjectSpelling(written));
-  return result;
+  const ctx = via.declarationContext;
+  const at = ctx?.useSite.atRange;
+  if (at && via.selectedMember) {
+    recordCppSubscriptObject(at, indexObjectSpelling(written));
+    if (result.cv) recordCppAliasObject(ctx.indexes, at, { cv: result.cv });
+  }
+  return result.type;
 }
 
 export function incompatibleCppKey(

@@ -435,6 +435,11 @@ export type ElementAccessRoute =
       readonly markMemberlessElement?: () => void;
       /** Member selected directly on this indexed value, when validating the final subscript. */
       readonly selectedMember?: string;
+      /** Per-step output for a subscript whose result is known by identity.
+       * Its spelling alone can select a different class at the container. */
+      readonly elementResult?: {
+        binding?: { readonly definition: SymbolDefinition; readonly scope: ScopeId };
+      };
       /** An independent walk already checked the operand using established
        * container types. A candidate from a heuristic cannot reject it again. */
       readonly operandChecked?: boolean;

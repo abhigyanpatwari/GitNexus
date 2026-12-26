@@ -1,0 +1,1861 @@
+import type {
+  BindingRef,
+  DefId,
+  ParsedFile,
+  Range,
+  ReferenceSite,
+  Scope,
+  ScopeId,
+  SymbolDefinition,
+  TypeRef,
+} from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
+import {
+  bindsTypeParameter,
+  findReceiverTypeBinding,
+  findEnclosingClassDef,
+  isClassLike,
+} from '../../scope-resolution/scope/walkers.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import {
+  parameterDelimiters,
+  syntaxOffsets,
+  ungroupedOffsets,
+  withoutTypeComments,
+} from '../../utils/type-parameters.js';
+import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
+import {
+  combineCppCv,
+  cppAliasAccess,
+  cppCallObject,
+  cppFieldAccess,
+  type CppFieldAccess,
+  cppReceiverUsesArrow,
+  cppMethodObject,
+  recordCppAliasObject,
+  type CppImplicitObject,
+} from './implicit-object.js';
+import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
+import { isCppInlineNamespaceScope } from './inline-namespaces.js';
+import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
+import { parseCppTypeTerm } from './template-specialization.js';
+import {
+  bindCppClassFriends,
+  type CppAccessContext,
+  type BaseAccess,
+  cppCanNameInheritedAlias,
+  cppHasQualifiedFriends,
+  cppHasMemberFriends,
+  cppClassGrantsFriendship,
+  cppInheritedTypeDeclarations,
+  cppMatchesClassTemplate,
+  cppTypeNameAt,
+} from './member-lookup.js';
+import {
+  CPP_UNNAMED_NAMESPACE as ANONYMOUS,
+  cppClassScopeId,
+  cppDirectiveScope,
+  cppNamespaceAliasesAt,
+  cppNamespaceDirectives,
+  type CppNamespaceDirective,
+  cppNamespaceName,
+} from './using-bindings.js';
+
+type Position = Pick<Range, 'startLine' | 'startCol'>;
+type Lookup = SymbolDefinition | null | undefined;
+// A namespace has one logical path, possibly spread across many scopes.
+type Qualifier = Lookup | ForwardTag | string;
+const TYPE_NAME = /^(?:::)?[A-Za-z_]\w*(?:(?:::|\.)[A-Za-z_]\w*)*$/;
+
+interface DeclarationPoint {
+  readonly file: string;
+  readonly at?: Position;
+}
+
+interface NamespaceOpening extends DeclarationPoint {
+  readonly target: string;
+}
+
+interface Candidates<T> {
+  readonly all: T[];
+  byFile?: Map<string, T[]>;
+}
+
+/** A tag can establish the type before its definition is visible. Cache
+ * its namespace bucket across callers, never another file's completion. */
+interface ForwardTag {
+  readonly tag: string;
+  readonly declarations: Candidates<ScopeId>;
+}
+
+interface AliasArity {
+  readonly required: number;
+  readonly total: number;
+  readonly kinds: readonly ('type' | 'value' | 'auto')[];
+  /** Only cache spellings whose argument kinds are independent of lookup. */
+  lastValid?: string;
+}
+
+type Indirection = 'pointer' | 'reference';
+
+interface AliasIndex {
+  readonly scopes: ScopeResolutionIndexes;
+  readonly names: Set<string>;
+  readonly aliasFields: Set<string>;
+  readonly declaredIn: Map<DefId, ScopeId>;
+  readonly corrected: Map<ScopeId, Map<string, readonly BindingRef[]>>;
+  readonly paths: Map<ScopeId, string>;
+  readonly forwards: Map<string, Candidates<DeclarationPoint>>;
+  readonly qualifiers: Map<DefId, CppImplicitObject['cv']>;
+  readonly indirections: Map<DefId, Indirection>;
+  readonly templateArities: Map<DefId, AliasArity>;
+  readonly specializations: Map<
+    string,
+    Candidates<
+      DeclarationPoint & {
+        readonly args?: readonly string[];
+      }
+    >
+  >;
+  /** Keep the declaration that supplied the arguments through alias chains. */
+  readonly templateAliases: Map<DefId, SymbolDefinition>;
+  readonly namespaces: Map<string, Candidates<NamespaceOpening>>;
+  readonly directives: Map<string, Candidates<CppNamespaceDirective>>;
+  readonly anonymousParents: Set<string>;
+  readonly members: Map<string, Candidates<ScopeId>>;
+  readonly targets: Map<DefId, DefId | ForwardTag | null>;
+  readonly includedAt: Map<string, Candidates<DeclarationPoint>>;
+  readonly visibleFrom: Map<string, Map<string, number>>;
+  readonly units: Map<string, AliasIndex>;
+  readonly unit?: string;
+}
+
+const byPass = new WeakMap<ScopeResolutionIndexes, AliasIndex>();
+
+function isAlias(def: SymbolDefinition): boolean {
+  return (
+    def.type === 'Typedef' ||
+    def.type === 'TypeAlias' ||
+    (def.declaredType !== undefined &&
+      (def.type === 'Struct' || def.type === 'Union' || def.type === 'Class'))
+  );
+}
+
+function key(path: string, name: string): string {
+  return path === '' ? name : path + '.' + name;
+}
+
+function addScope<T>(table: Map<string, Candidates<T>>, name: string, id: T): void {
+  const bucket = table.get(name)?.all;
+  if (!bucket) table.set(name, { all: [id] });
+  else if (bucket.at(-1) !== id) bucket.push(id);
+}
+
+/** Tree-sitter end positions are exclusive. At the exact boundary in
+ * `namespace n {}using A = T;`, range lookup can assign A to n. Correct
+ * only those binding buckets in this pass, leaving cached scopes intact. */
+function aliasScope(
+  scope: Scope,
+  name: string,
+  def: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+  corrected: Map<ScopeId, Map<string, readonly BindingRef[]>>,
+): ScopeId {
+  const at = def.declarationRange;
+  if (!at) return scope.id;
+  let owner = scope;
+  while (
+    owner.parent &&
+    owner.range.endLine === at.startLine &&
+    owner.range.endCol === at.startCol
+  ) {
+    const parent = scopes.scopeTree.getScope(owner.parent);
+    if (!parent) break;
+    owner = parent;
+  }
+  if (owner === scope) return scope.id;
+  const from = corrected.get(scope.id) ?? new Map(scope.bindings);
+  const to = corrected.get(owner.id) ?? new Map(owner.bindings);
+  const refs = from.get(name) ?? [];
+  const ref = refs.find((entry) => entry.def.nodeId === def.nodeId);
+  if (!ref) return scope.id;
+  from.set(
+    name,
+    refs.filter((entry) => entry !== ref),
+  );
+  to.set(name, [...(to.get(name) ?? []), ref]);
+  corrected.set(scope.id, from);
+  corrected.set(owner.id, to);
+  return owner.id;
+}
+
+function createAliasIndex(scopes: ScopeResolutionIndexes): AliasIndex {
+  return {
+    scopes,
+    names: new Set(),
+    aliasFields: new Set(),
+    declaredIn: new Map(),
+    corrected: new Map(),
+    paths: new Map(),
+    namespaces: new Map(),
+    directives: new Map(),
+    anonymousParents: new Set(),
+    forwards: new Map(),
+    templateArities: new Map(),
+    specializations: new Map(),
+    templateAliases: new Map(),
+    qualifiers: new Map(),
+    indirections: new Map(),
+    members: new Map(),
+    targets: new Map(),
+    includedAt: new Map(),
+    visibleFrom: new Map(),
+    units: new Map(),
+  };
+}
+
+/** Declarations and include edges are shared. An alias in a header can
+ * pick up a different target, cv or indirection from each including file.
+ * A call in a shared header still requires agreement across its includers. */
+function indexForTranslationUnit(index: AliasIndex, file: string): AliasIndex {
+  if (!index.includedAt.size || index.includedAt.has(file)) return index;
+  let local = index.units.get(file);
+  if (!local) {
+    local = {
+      ...index,
+      unit: file,
+      targets: new Map(),
+      templateAliases: new Map(),
+      qualifiers: new Map(),
+      indirections: new Map(),
+    };
+    index.units.set(file, local);
+  }
+  return local;
+}
+
+function templateArityOf(def: SymbolDefinition): AliasArity | undefined {
+  const fact = def.declarationRange && cppTypeNameAt(def.filePath, def.declarationRange);
+  if (!fact?.templateArity || !fact.parameterKinds) return;
+  return {
+    kinds: fact.parameterKinds,
+    total: fact.templateArity,
+    required: fact.requiredTemplateArity ?? fact.templateArity,
+  };
+}
+
+function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
+  for (const scope of file.scopes) {
+    for (const def of scope.ownedDefs) {
+      if (!isAlias(def) || !def.qualifiedName) continue;
+      const name = def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1);
+      const owner = aliasScope(scope, name, def, index.scopes, index.corrected);
+      index.declaredIn.set(def.nodeId, owner);
+      index.names.add(name);
+      if (isClassLike(def.type)) continue;
+      const arity = templateArityOf(def);
+      if (arity) index.templateArities.set(def.nodeId, arity);
+    }
+  }
+}
+
+/** A nested-namespace specifier opens each component, including through
+ * enclosing inline namespaces. All spellings point to the same path. */
+function openNamespace(scope: Scope, parentPath: string, index: AliasIndex): string | undefined {
+  const name = cppNamespaceName(scope);
+  if (!name) {
+    if (!isCppAnonymousNamespaceScope(scope.id)) return;
+    index.anonymousParents.add(parentPath);
+    return key(parentPath, ANONYMOUS);
+  }
+  let suffix = '';
+  for (const part of name.split('.')) {
+    suffix = key(suffix, part);
+    const target = key(parentPath, suffix);
+    const opening = { file: scope.filePath, at: scope.range, target };
+    addScope(index.namespaces, target, opening);
+    let parent = scope.parent;
+    while (parent && isCppInlineNamespaceScope(parent)) {
+      parent = index.scopes.scopeTree.getScope(parent)?.parent ?? null;
+      const enclosing = parent && index.paths.get(parent);
+      addScope(index.namespaces, key(enclosing ?? '', suffix), opening);
+    }
+  }
+  return key(parentPath, name);
+}
+
+function indexNamespaceMembers(scope: Scope, path: string, index: AliasIndex): void {
+  const aliases = cppNamespaceAliasesAt(index.scopes, scope.id);
+  if (aliases) {
+    for (const [name, alias] of aliases) {
+      addScope(index.namespaces, key(path, name), {
+        file: scope.filePath,
+        at: alias.availableFrom,
+        target: alias.target,
+      });
+    }
+  }
+  const imports = index.scopes.bindingAugmentations.get(scope.id);
+  for (const bindings of [index.corrected.get(scope.id) ?? scope.bindings, imports]) {
+    if (!bindings) continue;
+    for (const [name, refs] of bindings) {
+      if (refs.some(({ def }) => isAlias(def) || isClassLike(def.type))) {
+        addScope(index.members, key(path, name), scope.id);
+      }
+    }
+  }
+}
+
+function indexNamespace(scope: Scope, index: AliasIndex): void {
+  let path = scope.parent === null ? '' : (index.paths.get(scope.parent) ?? '');
+  if (scope.kind === 'Namespace') {
+    const opened = openNamespace(scope, path, index);
+    if (opened === undefined) return;
+    path = opened;
+  } else {
+    index.scopes.imports.forEachTarget(scope.id, (target, edge) => {
+      if (edge.linkStatus === 'unresolved') return;
+      // A forwarding header need not declare any aliases of its own.
+      addScope(index.includedAt, target, { file: scope.filePath, at: edge.atRange });
+    });
+  }
+  index.paths.set(scope.id, path);
+  let owner: Scope | undefined = scope;
+  while (owner) {
+    indexNamespaceMembers(scope, path, index);
+    if (!isCppInlineNamespaceScope(owner.id) || owner.parent === null) break;
+    owner = index.scopes.scopeTree.getScope(owner.parent);
+    path = owner ? (index.paths.get(owner.id) ?? '') : '';
+  }
+}
+
+function indexNamespaceDirectives(index: AliasIndex) {
+  for (const directive of cppNamespaceDirectives(index.scopes)) {
+    // Namespace reopenings share a path. A block directive stays lexical.
+    let owner: ScopeId | null = directive.owner;
+    while (owner) {
+      addScope(index.directives, index.paths.get(owner) ?? owner, directive);
+      if (!isCppInlineNamespaceScope(owner)) break;
+      owner = index.scopes.scopeTree.getScope(owner)?.parent ?? null;
+    }
+  }
+}
+
+// An inherited call in a detached member needs the same class lookup
+// whether or not the translation unit happens to contain a type alias.
+function needsClassLookup(file: ParsedFile): boolean {
+  return (
+    file.referenceSites.some(
+      ({ rawQualifiedName: name, callForm }) =>
+        name && (callForm === 'member' || name.indexOf('::') !== name.lastIndexOf('::')),
+    ) ||
+    file.localDefs.some(
+      (def) => def.type === 'Method' && !def.ownerId && def.qualifiedName?.includes('.'),
+    )
+  );
+}
+
+/** [namespace.memdef] Search enclosing classes before introducing a tag
+ * in the innermost namespace. Never continue into an outer namespace. */
+function nestedFriend(name: string, host: Scope, use: Use): Lookup | ForwardTag {
+  for (let scope = lookupParent(host, use); scope; scope = lookupParent(scope, use)) {
+    if (scope.kind === 'Class') {
+      const found = lookupAt(scope, name, use);
+      if (found !== undefined) return found;
+    } else {
+      const path = use.index.paths.get(scope.id);
+      if (path === undefined) return;
+      const declarations = use.index.members.get(key(path, name));
+      if (declarations) return { tag: name, declarations };
+      return;
+    }
+  }
+}
+
+function classFriendDefinition(
+  host: SymbolDefinition,
+  spelling: string,
+  index: AliasIndex,
+  member?: string,
+) {
+  const from = classScope(host.nodeId, index.scopes);
+  if (!from) return;
+  const use = { file: from.filePath, point: from.range, index, declaring: host.nodeId };
+  const target =
+    !member && !spelling.includes('::')
+      ? nestedFriend(spelling, from, use)
+      : lookupType(spelling, from, use);
+  if (!target) return;
+  if (!('tag' in target)) return isClassLike(target.type) ? target : undefined;
+  // The friend can be defined after the declaration, even in a source
+  // that includes the granting header. Complete only its original tag.
+  const includes = cppIncludeClosure(index.scopes);
+  return (
+    uniqueTagDefinition(
+      target.tag,
+      target.declarations.all,
+      index,
+      (def) =>
+        includes(def.filePath).has(from.filePath) || includes(from.filePath).has(def.filePath),
+    ) ?? undefined
+  );
+}
+
+function classSpecializationKey(scope: Scope, name: string, index: AliasIndex) {
+  const parent = scope.parent;
+  return key(parent ? (index.paths.get(parent) ?? parent) : '', name);
+}
+
+function indexClassAliases(scope: Scope, index: AliasIndex): void {
+  const fact = cppTypeNameAt(scope.filePath, scope.range);
+  if (fact?.specialization) {
+    const name = classSpecializationKey(scope, fact.name, index);
+    const args = scope.ownedDefs.find((def) => def.ownerId === def.nodeId)?.templateArguments;
+    addScope(index.specializations, name, { file: scope.filePath, at: fact, args });
+  }
+  if (scope.parent !== null && !scope.ownedDefs.length) {
+    if (!fact || fact.specialization) return;
+    // A block or class declaration hides outer tags only in that lexical scope.
+    const name = key(index.paths.get(scope.parent) ?? scope.parent, fact.name);
+    addScope(index.forwards, name, { file: scope.filePath, at: fact });
+    return;
+  }
+  // Limit the additional owner lookup to fields that could have an alias type.
+  if (!index.names.size || !scope.typeBindings.size) return;
+  for (const [name, type] of scope.typeBindings) {
+    if (index.names.has(aliasLeafName(type.rawName))) index.aliasFields.add(name);
+  }
+}
+
+/** Store identities rather than parsed files, which may be released before dispatch. */
+export function populateCppTypeAliasScopes(
+  parsedFiles: readonly ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+): void {
+  const index = createAliasIndex(scopes);
+  for (const file of parsedFiles) indexFileAliases(file, index);
+  if (!index.names.size && !cppHasQualifiedFriends() && !parsedFiles.some(needsClassLookup)) return;
+  // Index only the scopes contributing each name, including reopenings.
+  for (const file of parsedFiles) {
+    for (const scope of file.scopes) {
+      if (scope.kind === 'Namespace' || scope.kind === 'Module') {
+        indexNamespace(scope, index);
+      } else if (scope.kind === 'Class') {
+        indexClassAliases(scope, index);
+      }
+    }
+  }
+  indexNamespaceDirectives(index);
+  byPass.set(scopes, index);
+  bindCppClassFriends((host, spelling, member) =>
+    classFriendDefinition(host, spelling, index, member),
+  );
+}
+
+function before(at: Position | undefined, point: Position): boolean {
+  return (
+    !at ||
+    at.startLine < point.startLine ||
+    (at.startLine === point.startLine && at.startCol <= point.startCol)
+  );
+}
+
+interface Use {
+  readonly file: string;
+  readonly point: Position;
+  readonly index: AliasIndex;
+  /** A typedef or using name is not in scope in its own type-id. */
+  readonly declaring?: DefId;
+  /** A qualified call in a header may name a class supplied by every includer. */
+  readonly qualifiedHeader?: boolean;
+}
+
+function groupByFile<T extends ScopeId | DeclarationPoint>(
+  items: readonly T[],
+  scopes: ScopeResolutionIndexes,
+): Map<string, T[]> {
+  const byFile = new Map<string, T[]>();
+  for (const item of items) {
+    const file = typeof item === 'string' ? scopes.scopeTree.getScope(item)?.filePath : item.file;
+    if (file === undefined) continue;
+    const group = byFile.get(file);
+    if (group) group.push(item);
+    else byFile.set(file, [item]);
+  }
+  return byFile;
+}
+
+/** Prefer the call's translation unit. For a shared header, any one
+ * includer bounds the candidates that can agree across all includers.
+ * Keep the full bucket if the first chain cycles. */
+function candidateUnit(use: Use): string | undefined {
+  const { includedAt } = use.index;
+  let file = use.file;
+  if ((!use.declaring && !use.qualifiedHeader) || !includedAt.has(file)) return file;
+  if (use.index.unit) return use.index.unit;
+  const seen = new Set<string>();
+  while (!seen.has(file)) {
+    const parent = includedAt.get(file)?.all[0];
+    if (!parent) return file;
+    seen.add(file);
+    file = parent.file;
+  }
+}
+
+/** Intersect common names with the existing include closure. This only
+ * narrows the search. visible() still checks declaration and include order.
+ * Build the file index lazily when it saves a walk of the whole bucket. */
+function candidates<T extends ScopeId | DeclarationPoint>(
+  bucket: Candidates<T> | undefined,
+  use: Use,
+): readonly T[] {
+  if (!bucket) return [];
+  if (bucket.all.length === 1) return bucket.all;
+  const { scopes } = use.index;
+  const unit = candidateUnit(use);
+  if (!unit) return bucket.all;
+  const files = cppIncludeClosure(scopes)(unit);
+  if (files.size >= bucket.all.length || !files.has(use.file)) return bucket.all;
+  bucket.byFile ??= groupByFile(bucket.all, scopes);
+  const matches: T[] = [];
+  for (const file of files) {
+    const group = bucket.byFile.get(file);
+    if (group) for (const item of group) matches.push(item);
+  }
+  return matches;
+}
+
+/** Check each path up to its first source of the declaration. A root
+ * without evidence vetoes the shared alias, and a cycle alone proves nothing.
+ * Visit each forwarding header once, even in a diamond of includes. */
+function suppliedByIncluders(file: string, at: Position | undefined, use: Use): boolean {
+  const { includedAt, scopes, unit } = use.index;
+  if (!includedAt.has(use.file)) return false;
+  const active = unit && cppIncludeClosure(scopes)(unit);
+  if (active && !active.has(file)) return false;
+  const pending = new Set([use.file]);
+  let supplied = false;
+  const follow = ({ file: parent, at: include }: DeclarationPoint): boolean => {
+    if (active && !active.has(parent)) return true;
+    if (!include) return false;
+    if (parent === file) {
+      supplied = true;
+      return at !== undefined && at.startLine < include.startLine;
+    }
+    if (cppHeaderVisibleBefore(scopes, parent, include.startLine, file)) supplied = true;
+    else pending.add(parent);
+    return true;
+  };
+  for (const header of pending) {
+    const parents = includedAt.get(header);
+    if (!parents || !(active ? candidates(parents, use) : parents.all).every(follow)) return false;
+  }
+  return supplied;
+}
+
+function visible(
+  file: string,
+  at: Position | undefined,
+  use: Use,
+  throughAlias = use.declaring !== undefined || use.qualifiedHeader === true,
+): boolean {
+  if (file === use.file) return before(at, use.point);
+  // Qualified and typed calls run in separate passes, not in source order.
+  // A successful include check covers later lines only. Store only pairs
+  // actually used, without copying the transitive closure into this index.
+  const line = use.point.startLine;
+  let headers = use.index.visibleFrom.get(use.file);
+  const known = headers?.get(file);
+  if (known !== undefined && known <= line) return true;
+  if (!cppHeaderVisibleBefore(use.index.scopes, use.file, line, file)) {
+    // Includer evidence applies only to this declaration, not the whole file.
+    return throughAlias && suppliedByIncluders(file, at, use);
+  }
+  if (!headers) {
+    headers = new Map();
+    use.index.visibleFrom.set(use.file, headers);
+  }
+  headers.set(file, line);
+  return true;
+}
+
+function merge(left: Lookup, right: Lookup, use: Use): Lookup {
+  if (left === undefined) return right;
+  if (right === undefined || left?.nodeId === right?.nodeId) return left;
+  // A repeated typedef can also share the tag's name (typedef struct X X).
+  // Only merge equal types, including any qualifiers added by the alias.
+  if (left && right && (isAlias(left) || isAlias(right))) {
+    const target = isAlias(left) ? chaseAlias(left, use) : left;
+    const other = isAlias(right) ? chaseAlias(right, use) : right;
+    if (
+      target &&
+      target.nodeId === other?.nodeId &&
+      use.index.templateAliases.get(left.nodeId) === use.index.templateAliases.get(right.nodeId) &&
+      use.index.indirections.get(left.nodeId) === use.index.indirections.get(right.nodeId) &&
+      use.index.qualifiers.get(left.nodeId) === use.index.qualifiers.get(right.nodeId)
+    )
+      return isAlias(left) ? left : right;
+  }
+  return null;
+}
+
+interface NamespaceSearch {
+  // Allocate only for directives that contribute at an outer namespace.
+  outer?: Map<string, Qualifier>;
+}
+
+function deferQualifier(search: NamespaceSearch, path: string, value: Qualifier, use: Use) {
+  search.outer ??= new Map();
+  search.outer.set(path, mergeQualifiers(search.outer.get(path), value, use));
+}
+
+function deferDirective(ref: BindingRef, use: Use, search?: NamespaceSearch): boolean {
+  const scope = cppDirectiveScope(ref);
+  if (scope === null) return true; // Ordinary declaration, read at its own scope.
+  if (!search || scope === undefined) return false;
+  const anchor = use.index.paths.get(scope.id);
+  if (anchor === undefined) return false;
+  const path = scope.suffix ? key(anchor, scope.suffix) : anchor;
+  deferQualifier(search, path, ref.def, use);
+  return true;
+}
+
+/** A using declaration and the original definition must both be visible.
+ * Finalized imports include hoisted names, so use only lexical bindings
+ * and the provider's explicit using augmentations. */
+function visibleTypeBinding(ref: BindingRef, file: string, use: Use, complete: boolean): boolean {
+  const { def, availableFrom } = ref;
+  if (def.nodeId === use.declaring) return false;
+  // Lookup of a template name in an alias finds its primary. Check
+  // visible specializations against the arguments at the point of use.
+  if (def.templateArguments && use.declaring && use.index.declaredIn.has(use.declaring))
+    return false;
+  if (!isAlias(def) && !isClassLike(def.type)) return false;
+  if (availableFrom && !visible(file, availableFrom, use)) return false;
+  return complete || visible(def.filePath, def.declarationRange ?? def.nameRange, use);
+}
+
+function matchBindings(
+  refs: readonly BindingRef[] | undefined,
+  file: string,
+  use: Use,
+  complete = false,
+  search?: NamespaceSearch,
+): Lookup {
+  if (!refs) return;
+  let match: Lookup;
+  for (const ref of refs) {
+    if (!visibleTypeBinding(ref, file, use, complete)) continue;
+    if (ref.origin === 'namespace' && deferDirective(ref, use, search)) continue;
+    match = merge(match, ref.def, use);
+    if (match === null) return null;
+  }
+  return match;
+}
+
+function lookupAt(
+  scope: Scope,
+  name: string,
+  use: Use,
+  completeClass = false,
+): Lookup | ForwardTag {
+  const bindings = use.index.corrected.get(scope.id) ?? scope.bindings;
+  const own = matchBindings(bindings.get(name), scope.filePath, use, completeClass);
+  // [temp.local] In d.Base<int>::f(), Base can be the injected name of
+  // a class template in a namespace that is not visible at the call.
+  if (own === undefined && scope.kind === 'Class') {
+    const owner = scope.ownedDefs.find((def) => isClassLike(def.type));
+    if (
+      owner?.typeParameters?.length &&
+      owner.qualifiedName &&
+      aliasLeafName(owner.qualifiedName) === name
+    )
+      return owner;
+  }
+  if (own === undefined && use.index.forwards.size) {
+    const forwards = use.index.forwards.get(key(scope.id, name));
+    if (forwards?.all.some(({ at }) => before(at, use.point))) {
+      // A forward declaration hides outer types immediately. Defer completion
+      // until the call, just as for a namespace tag.
+      return use.declaring && !completeClass
+        ? { tag: name, declarations: { all: [scope.id] } }
+        : null;
+    }
+  }
+  const imported = use.index.scopes.bindingAugmentations.get(scope.id)?.get(name);
+  return imported ? merge(own, matchBindings(imported, scope.filePath, use), use) : own;
+}
+
+/** Only a definition of the original tag can complete it. A nearer type,
+ * a using-directive or a declaration in a different translation unit cannot. */
+function completeTag({ tag, declarations }: ForwardTag, use: Use): SymbolDefinition | null {
+  return uniqueTagDefinition(tag, candidates(declarations, use), use.index, (def) =>
+    visible(def.filePath, def.declarationRange, use),
+  );
+}
+
+function uniqueTagDefinition(
+  tag: string,
+  declarations: readonly ScopeId[],
+  index: AliasIndex,
+  accept: (def: SymbolDefinition) => boolean,
+): SymbolDefinition | null {
+  let target: SymbolDefinition | null = null;
+  for (const id of declarations) {
+    const scope = index.scopes.scopeTree.getScope(id);
+    const bindings = index.corrected.get(id) ?? scope?.bindings;
+    for (const { def } of bindings?.get(tag) ?? []) {
+      if (!isClassLike(def.type) || !accept(def)) continue;
+      if (target && target.nodeId !== def.nodeId) return null;
+      target = def;
+    }
+  }
+  return target;
+}
+
+function namespaceOpening(qualifiedName: string, use: Use): string | undefined {
+  for (const opening of candidates(use.index.namespaces.get(qualifiedName), use)) {
+    if (visible(opening.file, opening.at, use)) return opening.target;
+  }
+  return undefined;
+}
+
+function mergeQualifiers(left: Qualifier, right: Qualifier, use: Use): Qualifier {
+  if (left === undefined || left === right) return right;
+  if (right === undefined) return left;
+  if (!left || !right || typeof left === 'string' || typeof right === 'string') return null;
+  if ('tag' in left || 'tag' in right) return null;
+  return merge(left, right, use);
+}
+
+function nominatedNamespace(path: string, name: string, use: Use, search?: NamespaceSearch) {
+  const bucket = use.index.directives.get(path);
+  if (!bucket) return;
+  let match: Qualifier;
+  for (const directive of candidates(bucket, use)) {
+    if (!visible(directive.file, directive.at, use)) continue;
+    const child = namespaceOpening(key(directive.target, name), use);
+    if (child === undefined) continue;
+    if (search && directive.common !== path) deferQualifier(search, directive.common, child, use);
+    else match = mergeQualifiers(match, child, use);
+  }
+  return match;
+}
+
+function namespaceBindings(
+  declarations: Candidates<ScopeId> | undefined,
+  name: string,
+  use: Use,
+  search?: NamespaceSearch,
+) {
+  const { index } = use;
+  let match: Lookup;
+  let imported: Lookup;
+  for (const id of candidates(declarations, use)) {
+    const scope = index.scopes.scopeTree.getScope(id);
+    if (!scope) continue;
+    const bindings = index.corrected.get(id) ?? scope.bindings;
+    const own = matchBindings(bindings.get(name), scope.filePath, use);
+    match = merge(match, own, use);
+    if (match === null) break;
+    const refs = index.scopes.bindingAugmentations.get(id)?.get(name);
+    if (refs) {
+      const active = matchBindings(refs, scope.filePath, use, false, search);
+      imported = merge(imported, active, use);
+    }
+  }
+  return { match, imported };
+}
+
+function inNamespace(
+  path: string,
+  name: string,
+  use: Use,
+  mode: 'qualified' | 'introduced-tag' | NamespaceSearch = 'qualified',
+): Qualifier {
+  const { index } = use;
+  const qualifiedName = key(path, name);
+  const declarations = index.members.get(qualifiedName);
+  const search = typeof mode === 'string' ? undefined : mode;
+  const { match, imported } = namespaceBindings(declarations, name, use, search);
+  if (
+    match === undefined &&
+    (mode === 'introduced-tag' ||
+      candidates(index.forwards.get(qualifiedName), use).some(({ file, at }) =>
+        visible(file, at, use),
+      ))
+  ) {
+    return use.declaring && declarations ? { tag: name, declarations } : null;
+  }
+  const direct = match === undefined ? namespaceOpening(qualifiedName, use) : match;
+  // Qualified lookup follows directives only after direct lookup fails.
+  // Each enclosing namespace implicitly imports its unnamed namespace.
+  // In unqualified lookup both declarations can contribute to ambiguity.
+  if (direct !== undefined && !search) return direct;
+  const nested = nominatedNamespace(path, name, use, search);
+  const introduced = mergeQualifiers(imported, search?.outer?.get(path), use);
+  const local = mergeQualifiers(direct, nested, use);
+  const found = mergeQualifiers(local, introduced, use);
+  if (!index.anonymousParents.has(path)) return found;
+  return mergeQualifiers(found, inNamespace(key(path, ANONYMOUS), name, use), use);
+}
+
+function classMember(
+  scope: Scope,
+  name: string,
+  use: Use,
+  complete: boolean,
+  from: Scope,
+): Lookup | ForwardTag {
+  const own = lookupAt(scope, name, use, complete);
+  if (own !== undefined) return accessibleQualifier(own, from, use);
+  const owner = scope.ownedDefs.find((def) => isClassLike(def.type));
+  if (!owner) return;
+  const { scopes } = use.index;
+  const inherited = cppInheritedTypeDeclarations(owner.nodeId, name, (base) => {
+    const id = cppClassScopeId(scopes, base);
+    const parent = id === undefined ? undefined : scopes.scopeTree.getScope(id);
+    const found = parent && lookupAt(parent, name, use, true);
+    if (found === undefined) return;
+    return found === null || 'tag' in found ? null : found;
+  });
+  if (!inherited) return null;
+  let match: Lookup;
+  let accessible = false;
+  for (const { ownerDefId, definitions } of inherited) {
+    for (const def of definitions) {
+      match = merge(match, def, use);
+      if (match === null) return null;
+      if (accessible || !isAlias(def)) {
+        accessible = true;
+        continue;
+      }
+      const context = cppAccessCaller(from.id, scopes);
+      accessible = cppCanNameInheritedAlias(owner.nodeId, ownerDefId, name, def, context);
+    }
+  }
+  return accessible || !match ? match : null;
+}
+
+/** One C++17 namespace A::B scope also encloses A. Search every
+ * semantic parent, including those without a distinct AST node. */
+function enclosingNamespace(
+  path: string,
+  name: string,
+  use: Use,
+  search: NamespaceSearch,
+): Qualifier {
+  for (;;) {
+    const match = inNamespace(path, name, use, search);
+    if (match !== undefined || !path) return match;
+    path = path.slice(0, Math.max(0, path.lastIndexOf('.')));
+  }
+}
+
+function qualifierScope(owner: SymbolDefinition | ForwardTag, use: Use) {
+  if ('tag' in owner) return null;
+  const type = isAlias(owner) ? chaseAlias(owner, use) : owner;
+  if (!type || use.index.indirections.has(owner.nodeId)) return null;
+  return classScope(type.nodeId, use.index.scopes);
+}
+
+/** Rejoin the lexical walk at C for an out-of-line A::B::C::f.
+ * This searches enclosing classes before the surrounding namespace. */
+function lookupParent(scope: Scope, use: Use) {
+  const next = scope.lookupPolicy?.parentScope ?? scope.parent;
+  const parent = next === null ? undefined : use.index.scopes.scopeTree.getScope(next);
+  if (scope.kind !== 'Function') return parent;
+  const owner = detachedClass(scope, parent, use);
+  return owner ? qualifierScope(owner, use) : parent;
+}
+
+function detachedClass(scope: Scope, parent: Scope | undefined, use: Use) {
+  if (!parent || parent.kind === 'Class') return;
+  const method = scope.ownedDefs.find((def) => def.type === 'Method')?.qualifiedName;
+  if (!method?.includes('.')) return;
+  return lookupType(method.slice(0, method.lastIndexOf('.')), parent, use);
+}
+
+function lexicalQualifier(
+  scope: Scope,
+  name: string,
+  use: Use,
+  inBody: boolean,
+  from: Scope,
+): Qualifier {
+  const alias = cppNamespaceAliasesAt(use.index.scopes, scope.id)?.get(name);
+  if (alias && before(alias.availableFrom, use.point)) return alias.target;
+  return scope.kind === 'Class'
+    ? classMember(scope, name, use, inBody, from)
+    : lookupAt(scope, name, use);
+}
+
+function unqualified(name: string, from: Scope, use: Use): Qualifier {
+  const { index } = use;
+  const { scopes } = index;
+  if (bindsTypeParameter(from.id, name, scopes)) return null;
+  const search: NamespaceSearch = {};
+  let scope: Scope | undefined = from;
+  let inBody = false;
+  while (scope) {
+    const path = index.paths.get(scope.id);
+    if (path !== undefined) return enclosingNamespace(path, name, use, search);
+    const match = lexicalQualifier(scope, name, use, inBody, from);
+    if (match !== undefined) return match;
+    // Block directives contribute only at the common enclosing namespace.
+    if (index.directives.size) nominatedNamespace(scope.id, name, use, search);
+    if (scope.kind === 'Function') inBody = true;
+    const parent = lookupParent(scope, use);
+    if (parent === null) return null;
+    scope = parent;
+  }
+  return undefined;
+}
+
+/** A method body sees later members even through an explicit qualifier.
+ * Merely naming a class from outside its body does not grant that visibility. */
+function inCompleteClassContext(
+  owner: Scope,
+  from: Scope,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  if (from.filePath !== owner.filePath || owner.range.endLine < from.range.startLine) return false;
+  let current: Scope | undefined = from;
+  let body = false;
+  while (current && current.parent !== null) {
+    if (current.kind === 'Function') body = true;
+    if (current.parent === owner.id) return body;
+    current = scopes.scopeTree.getScope(current.parent);
+  }
+  return false;
+}
+
+function qualified(
+  owner: SymbolDefinition | ForwardTag | string,
+  name: string,
+  use: Use,
+  from: Scope,
+): Qualifier {
+  if (typeof owner === 'string') return inNamespace(owner, name, use);
+  const scope = qualifierScope(owner, use);
+  return (
+    scope &&
+    classMember(scope, name, use, inCompleteClassContext(scope, from, use.index.scopes), from)
+  );
+}
+
+/** Check each written name in its lexical context. A public alias can
+ * expose a type whose private spelling was used inside its class. */
+function accessibleQualifier(
+  value: Lookup | ForwardTag,
+  from: Scope,
+  use: Use,
+): Lookup | ForwardTag {
+  if (!value || 'tag' in value || !value.ownerId || !isAlias(value)) return value;
+  const access = cppAliasAccess(value);
+  const owner = value.ownerId;
+  if (!access) return value;
+  const { scopes } = use.index;
+  const context = cppAccessCaller(from.id, scopes);
+  const allowed =
+    access === 'protected' ? context.canNameProtectedType(owner) : context.canAccessPrivate(owner);
+  return allowed ? value : null;
+}
+
+/** Bind the first component before looking inside it. A nearer qualifier
+ * hides the global one even when it has no matching member. */
+function lookupQualifier(
+  spelling: string,
+  from: Scope,
+  use: Use,
+  receiver?: SymbolDefinition,
+): Qualifier {
+  const absolute = spelling.startsWith('::');
+  const parts = (absolute ? spelling.slice(2) : spelling).split(/::|\./);
+  let def = absolute
+    ? inNamespace('', parts[0], use)
+    : receiver && qualified(receiver, parts[0], use, from);
+  if (!absolute && def === undefined) def = unqualified(parts[0], from, use);
+  for (let i = 1; def && i < parts.length; i++) {
+    def = qualified(def, parts[i], use, from);
+  }
+  return def;
+}
+
+function lookupType(
+  spelling: string,
+  from: Scope,
+  use: Use,
+  receiver?: SymbolDefinition,
+): Lookup | ForwardTag {
+  const def = lookupQualifier(spelling, from, use, receiver);
+  return typeof def === 'string' ? undefined : def;
+}
+
+function normalizeSeparators(spelling: string): string {
+  if (!/\s/.test(spelling)) return spelling;
+  return spelling
+    .split('::')
+    .map((part) => part.trim())
+    .join('::');
+}
+
+/** A using-declaration includes cv in its descriptor. Peel at most one
+ * const and one volatile before normalizing separators, so const ::X
+ * stays absolute. A typedef may already have cv from its sibling nodes. */
+function stripAliasCv(raw: string, id: DefId, index: AliasIndex): string {
+  let type = raw.trim();
+  for (let i = 0; i < 2; i++) {
+    const token = /^(?:const|volatile)(?=\s|::)/.exec(type) ?? /\s(?:const|volatile)$/.exec(type);
+    if (!token) break;
+    const cv = token[0].trim() === 'const' ? 'const' : 'volatile';
+    index.qualifiers.set(id, combineCppCv(index.qualifiers.get(id) ?? 'none', cv));
+    type = (token.index === 0 ? type.slice(token[0].length) : type.slice(0, token.index)).trim();
+  }
+  return type;
+}
+
+/** Only the pointee's cv affects a call through a pointer. A reference
+ * to a pointer uses the same built-in arrow as the pointer itself. */
+function aliasObjectType(raw: string, id: DefId, index: AliasIndex): string {
+  let type = raw.trim();
+  if (type.endsWith('&')) {
+    index.indirections.set(id, 'reference');
+    type = type.slice(0, type.endsWith('&&') ? -2 : -1).trimEnd();
+  }
+  const pointer = /\*(?:\s*(?:const|volatile)){0,2}$/.exec(type);
+  if (pointer) {
+    index.indirections.set(id, 'pointer');
+    type = type.slice(0, pointer.index);
+  }
+  return stripAliasCv(type, id, index);
+}
+
+function classAliasTarget(
+  def: SymbolDefinition,
+  target: SymbolDefinition,
+  spelling: string,
+  angle: number,
+  scope: Scope,
+  use: Use,
+): Lookup {
+  if (angle < 0) {
+    // A bare primary name can stand for its injected-class-name inside the class.
+    if (!target.typeParameters?.length) return target;
+    return findEnclosingClassDef(scope.id, use.index.scopes)?.nodeId === target.nodeId
+      ? target
+      : null;
+  }
+  if (target.templateArguments) return null;
+  if (!matchesAliasArguments(spelling, angle, templateArityOf(target), scope, use)) return null;
+  use.index.templateAliases.set(def.nodeId, def);
+  return target;
+}
+
+/** Resolve one link at its declaration, even if the use is in another file. */
+function declaredAliasTarget(def: SymbolDefinition, index: AliasIndex): Lookup | ForwardTag {
+  const id = index.declaredIn.get(def.nodeId);
+  const scope = id === undefined ? undefined : index.scopes.scopeTree.getScope(id);
+  if (!scope || !def.declaredType) return null;
+  const type = aliasObjectType(def.declaredType, def.nodeId, index);
+  const spelling = normalizeSeparators(type.replace(/^(?:struct|class|union)(?:\s+|(?=::))/, ''));
+  const angle = spelling.indexOf('<');
+  const base = aliasBaseName(spelling, angle);
+  if (!TYPE_NAME.test(base)) return null;
+  const use: Use = {
+    file: def.filePath,
+    // A named class defined inside a typedef precedes its declarator.
+    point: def.nameRange ?? def.declarationRange ?? scope.range,
+    index,
+    declaring: def.nodeId,
+  };
+  const target = lookupType(base, scope, use);
+  if (target && !('tag' in target)) {
+    if (!isAlias(target)) return classAliasTarget(def, target, spelling, angle, scope, use);
+    const arity = index.templateArities.get(target.nodeId);
+    return matchesAliasArguments(spelling, angle, arity, scope, use) ? target : null;
+  }
+  if (angle >= 0) return null;
+  if (target !== undefined || spelling.includes('::') || !/^(?:struct|class|union)\s/.test(type))
+    return target;
+  // An unqualified elaborated type can itself declare a class. Look for
+  // the later definition only after exhausting visible enclosing types.
+  const path = index.paths.get(scope.id);
+  if (path === undefined) return;
+  const tag = inNamespace(path, spelling, use, 'introduced-tag');
+  if (typeof tag !== 'string') return tag;
+}
+
+/** A cv-qualified typedef of an unnamed class owns its members. Seed
+ * that identity and its qualifiers on first use in the current unit. */
+function cachedAliasTarget(def: SymbolDefinition, index: AliasIndex) {
+  const cached = index.targets.get(def.nodeId);
+  if (cached !== undefined || !def.declaredType || !isClassLike(def.type)) return cached;
+  stripAliasCv(def.declaredType, def.nodeId, index);
+  index.targets.set(def.nodeId, def.nodeId);
+  return def.nodeId;
+}
+
+/** Cache by identity. Seed a negative result before following a link to
+ * terminate cycles, including aliases used as qualifiers. Simple chains
+ * need no recursion or depth cap. */
+function chaseAlias(alias: SymbolDefinition, at: Use): SymbolDefinition | null {
+  const { index } = at;
+  let def: Lookup | ForwardTag = alias;
+  const chain: DefId[] = [];
+  let inner: DefId | undefined;
+  while (def && !('tag' in def) && isAlias(def)) {
+    const cached = cachedAliasTarget(def, index);
+    if (cached !== undefined) {
+      inner = def.nodeId;
+      def = typeof cached === 'string' ? index.scopes.defs.get(cached) : cached;
+      break;
+    }
+    chain.push(def.nodeId);
+    index.targets.set(def.nodeId, null);
+    def = declaredAliasTarget(def, index);
+  }
+  if (!def || (!('tag' in def) && !isClassLike(def.type))) return null;
+  const identity = 'tag' in def ? def : def.nodeId;
+  if (chain.length && !cacheAliasChain(index, chain, identity, inner)) return null;
+  return 'tag' in def ? completeTag(def, at) : def;
+}
+
+/** Propagate qualifiers outwards from the resolved suffix, leaving the
+ * shared target untouched. A forward tag is completed separately at each use. */
+function cacheAliasChain(
+  index: AliasIndex,
+  chain: readonly DefId[],
+  identity: DefId | ForwardTag,
+  inner: DefId | undefined,
+): boolean {
+  let cv = inner === undefined ? 'none' : (index.qualifiers.get(inner) ?? 'none');
+  let indirect = inner === undefined ? undefined : index.indirections.get(inner);
+  const last = inner ?? chain.at(-1);
+  const template = last && index.templateAliases.get(last);
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const id = chain[i];
+    const outer = index.indirections.get(id);
+    // A second pointer needs another dereference. A reference to a
+    // pointer preserves its pointee, as does top-level cv on that pointer.
+    if (indirect && outer === 'pointer') return false;
+    if (!indirect) cv = combineCppCv(cv, index.qualifiers.get(id) ?? 'none');
+    indirect ??= outer;
+    if (indirect) index.indirections.set(id, indirect);
+    if (cv !== 'none' || indirect) index.qualifiers.set(id, cv);
+    if (template) index.templateAliases.set(id, template);
+    index.targets.set(id, identity);
+  }
+  return true;
+}
+
+function aliasBaseName(spelling: string, angle: number): string {
+  if (angle < 0) return spelling;
+  return normalizeSeparators(withoutTypeComments(spelling.slice(0, angle)).trimEnd());
+}
+
+function aliasLeafName(spelling: string, angle = spelling.indexOf('<')): string {
+  const base = aliasBaseName(spelling, angle);
+  return base.slice(Math.max(base.lastIndexOf(':'), base.lastIndexOf('.')) + 1);
+}
+
+function aliasArgumentTokens(spelling: string, start: number): string {
+  if (!spelling.includes('<', start)) return spelling;
+  // Reserve the last '>' for the alias. Nested template-ids have
+  // matching closers. Unpaired '<' tokens (including a shift) belong
+  // to a value expression such as count < Limit<T>::value.
+  const opens: number[] = [];
+  for (const i of ungroupedOffsets(spelling, start)) {
+    if (i === spelling.length - 1) break;
+    if (spelling[i] === '<') opens.push(i);
+    else if (spelling[i] === '>') opens.pop();
+  }
+  if (!opens.length) return spelling;
+  const tokens = spelling.split('');
+  for (const i of opens) tokens[i] = ' ';
+  return tokens.join('');
+}
+
+function aliasArgumentCount(
+  spelling: string,
+  angle: number,
+  accepts: (argument: string, position: number, comparison: boolean) => boolean,
+): number | undefined {
+  // Only count top-level arguments. A comparison inside parentheses
+  // cannot open or close a template argument list.
+  let count = 0;
+  let start = angle + 1;
+  const tokens = aliasArgumentTokens(spelling, start);
+  for (const end of parameterDelimiters(tokens, start)) {
+    const last = spelling[end] === '>';
+    const argument = withoutTypeComments(spelling.slice(start, end)).trim();
+    if (argument) {
+      const comparison =
+        tokens !== spelling && tokens.slice(start, end) !== spelling.slice(start, end);
+      if (!accepts(argument, count, comparison)) return;
+      count++;
+    } else if (count || !last) return;
+    if (last) return end === spelling.length - 1 ? count : undefined;
+    start = end + 1;
+  }
+}
+
+// A decltype-specifier is a type, but a member of that type can be
+// either a type or a value. Do not cache its kind from the prefix alone.
+function decltypeArgument(argument: string): boolean | undefined {
+  let depth = 0;
+  for (const i of syntaxOffsets(argument)) {
+    if (argument[i] === '(') depth++;
+    if (argument[i] !== ')') continue;
+    depth--;
+    if (depth !== 0) continue;
+    const rest = argument.slice(i + 1).trimStart();
+    if (rest.startsWith('::')) return rest.endsWith(')') ? false : undefined;
+    return !rest || /^(?:\*|&|\[|const\b|volatile\b)/.test(rest);
+  }
+}
+
+function decltypeMemberType(argument: string, from: Scope, use: Use): boolean | undefined {
+  const member = /^decltype\s*\(\s*([A-Za-z_]\w*)\s*\)\s*::\s*([A-Za-z_]\w*)$/.exec(argument);
+  if (!member) return;
+  const { scopes } = use.index;
+  const binding = findReceiverTypeBinding(from.id, member[1], scopes, { position: use.point });
+  if (!binding?.declaredAtScope) return;
+  // Resolve the object's type where it was declared. A class of the same
+  // name at the call site must not change a value argument into a type.
+  const declared = scopes.scopeTree.getScope(binding.declaredAtScope);
+  if (!declared) return;
+  const owner = lookupType(binding.rawName, declared, {
+    file: declared.filePath,
+    point: binding.lookupPosition ?? binding.bindingRange ?? declared.range,
+    index: use.index,
+  });
+  if (!owner) return;
+  const refs = qualifierScope(owner, use)?.bindings.get(member[2]);
+  if (refs?.length) return refs.some(({ def }) => isAlias(def) || isClassLike(def.type));
+}
+
+function writtenTypeArgument(argument: string): boolean | undefined {
+  if (/^decltype\b/.test(argument)) return decltypeArgument(argument);
+  if (
+    CPP_FUNDAMENTAL_POINTEE.test(argument) ||
+    /^(?:typename|class|struct|union|enum|const|volatile)\b/.test(argument)
+  )
+    return true;
+  if (/^(?:[\d'"(+-]|(?:true|false|nullptr|sizeof|alignof|noexcept)\b)/.test(argument))
+    return false;
+  if (/[*&]$/.test(argument)) return true;
+}
+
+function matchesAliasArguments(
+  spelling: string,
+  angle: number,
+  arity: AliasArity | undefined,
+  from: Scope,
+  use: Use,
+): boolean {
+  if (angle < 0) return arity === undefined;
+  if (!arity) return false;
+  if (arity.lastValid === spelling) return true;
+  let independent = true;
+  const count = aliasArgumentCount(spelling, angle, (argument, i, comparison) => {
+    const needsType = arity.kinds[i] === 'type';
+    if (comparison) return !needsType;
+    const written = writtenTypeArgument(argument);
+    if (written !== undefined) return written === needsType;
+    independent = false;
+    if (argument.startsWith('decltype')) {
+      const memberType = decltypeMemberType(argument, from, use);
+      if (memberType !== undefined) return memberType === needsType;
+    }
+    const base = aliasBaseName(argument, argument.indexOf('<'));
+    if (!TYPE_NAME.test(base)) return true;
+    if (lookupType(base, from, use)) return needsType;
+    const binding = findReceiverTypeBinding(from.id, base, use.index.scopes, {
+      position: use.point,
+    });
+    return !binding || !needsType;
+  });
+  if (count === undefined || count < arity.required || count > arity.total) return false;
+  if (independent) arity.lastValid = spelling;
+  return true;
+}
+
+// Only exclude a visible specialization when a concrete argument
+// proves it cannot match. A forward declaration may have no arguments
+// in the index, and a dependent pattern may still match the alias.
+function disjointSpecialization(alias: SymbolDefinition, args?: readonly string[]): boolean {
+  if (!args || !alias.declaredType) return false;
+  const term = parseCppTypeTerm(alias.declaredType);
+  if (term?.kind !== 'app') return false;
+  return args.some((raw, i) => {
+    const actual = term.args[i];
+    if (actual?.kind !== 'named' || actual.qualifier || !CPP_FUNDAMENTAL_POINTEE.test(raw))
+      return false;
+    const pattern = parseCppTypeTerm(raw);
+    if (pattern?.kind !== 'named') return false;
+    const simple = (name: string) => !name.includes(' ') && CPP_FUNDAMENTAL_POINTEE.test(name);
+    return simple(actual.name) && simple(pattern.name) && actual.name !== pattern.name;
+  });
+}
+
+function isAliasVisible(def: SymbolDefinition, target: SymbolDefinition, call: Use): boolean {
+  // A specialization can be declared after the alias but before its first use.
+  // Its members need not match the primary template's members.
+  const { index } = call;
+  const template = index.specializations.size && index.templateAliases.get(def.nodeId);
+  if (template) {
+    const scope = classScope(target.nodeId, index.scopes);
+    if (!scope || !target.qualifiedName) return false;
+    const name = classSpecializationKey(scope, aliasLeafName(target.qualifiedName), index);
+    if (
+      candidates(index.specializations.get(name), call).some(
+        ({ file, at, args }) => visible(file, at, call) && !disjointSpecialization(template, args),
+      )
+    )
+      return false;
+  }
+  if (def.ownerId && def.ownerId === target.ownerId) return true;
+  // A call inside a header can depend on a declaration supplied before
+  // the include. Require the same evidence as at the alias declaration.
+  return visible(target.filePath, target.declarationRange, call, def.nodeId !== target.nodeId);
+}
+
+function resolveAlias(
+  spelling: string,
+  scopeId: ScopeId,
+  position: Position | undefined,
+  index: AliasIndex,
+  site?: { readonly inScope: ScopeId; readonly atRange?: Position },
+  receiver?: SymbolDefinition,
+  includeClass = receiver !== undefined,
+) {
+  const angle = spelling.indexOf('<');
+  const base = aliasBaseName(spelling, angle);
+  if (!TYPE_NAME.test(base)) return;
+  const scope = index.scopes.scopeTree.getScope(scopeId);
+  if (!scope) return;
+  const file = site?.atRange
+    ? (index.scopes.scopeTree.getScope(site.inScope)?.filePath ?? scope.filePath)
+    : scope.filePath;
+  index = indexForTranslationUnit(index, file);
+  const use = { file: scope.filePath, point: position ?? scope.range, index };
+  const def = lookupType(base, scope, use, receiver);
+  if (def === undefined) return;
+  if (!def || 'tag' in def) return null;
+  const alias = isAlias(def);
+  if (!alias && (!includeClass || !isClassLike(def.type))) return;
+  // Explicit class qualifiers are checked against the object and its bases
+  // by cppQualifiedMemberOwner. An alias template still needs an arity check.
+  if (alias || !receiver) {
+    if (!matchesAliasArguments(spelling, angle, index.templateArities.get(def.nodeId), scope, use))
+      return null;
+  }
+  const call = site?.atRange ? { file, point: site.atRange, index } : use;
+  const target = alias ? chaseAlias(def, call) : def;
+  if (!target || !isAliasVisible(def, target, call)) return null;
+  const indirection = index.indirections.get(def.nodeId);
+  return {
+    target,
+    template: index.templateAliases.get(def.nodeId),
+    cv: index.qualifiers.get(def.nodeId),
+    indirection,
+    file: call.file,
+    definition: def,
+  };
+}
+
+function enclosingFunction(site: Pick<ReferenceSite, 'inScope'>, scopes: ScopeResolutionIndexes) {
+  let scope = scopes.scopeTree.getScope(site.inScope);
+  while (scope && scope.kind !== 'Function') {
+    if (scope.parent === null || scope.kind === 'Namespace' || scope.kind === 'Module') return;
+    scope = scopes.scopeTree.getScope(scope.parent);
+  }
+  return scope;
+}
+
+/** An out-of-line definition has a qualified method name rather than a
+ * lexical class scope. Resolve the owner in its declaration context. */
+function cppDetachedCallerId(site: Pick<ReferenceSite, 'inScope'>, scopes: ScopeResolutionIndexes) {
+  const index = byPass.get(scopes);
+  const scope = enclosingFunction(site, scopes);
+  if (!index || !scope?.parent) return;
+  const owner = detachedClass(scope, scopes.scopeTree.getScope(scope.parent), {
+    file: scope.filePath,
+    point: scope.range,
+    index,
+  });
+  if (owner && !('tag' in owner) && isClassLike(owner.type)) return owner.nodeId;
+}
+
+function classScope(id: DefId, scopes: ScopeResolutionIndexes) {
+  const key = cppClassScopeId(scopes, id);
+  return key === undefined ? undefined : scopes.scopeTree.getScope(key);
+}
+
+function sameParameters(left: SymbolDefinition, right: SymbolDefinition): boolean {
+  const a = left.parameterTypes;
+  const b = right.parameterTypes;
+  return !!a && a.length === b?.length && a.every((item, i) => item === b[i]);
+}
+
+/** A friend function belongs to the enclosing namespace. Its prototype
+ * is captured as a Function in the granting class, unlike a Method. */
+function grantsFriendAccess(declaring: DefId, inScope: ScopeId, scopes: ScopeResolutionIndexes) {
+  const host = classScope(declaring, scopes);
+  const fn = enclosingFunction({ inScope }, scopes)?.ownedDefs.find((d) => d.type === 'Function');
+  if (!host || !fn?.qualifiedName) return false;
+  const name = fn.qualifiedName.split('.').at(-1);
+  if (!name) return false;
+  return host.bindings.get(name)?.some(({ def }) => {
+    if (def.type !== 'Function' || def.ownerId !== declaring || !sameParameters(def, fn))
+      return false;
+    const ns = def.qualifiedName?.split('.').slice(0, -2).join('.') ?? '';
+    return fn.qualifiedName === key(ns, name) && fn.namespacePrefix === def.namespacePrefix;
+  });
+}
+
+export function cppAccessCaller(
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): CppAccessContext {
+  const lexical = findEnclosingClassDef(inScope, scopes);
+  const caller = lexical?.nodeId ?? cppDetachedCallerId({ inScope }, scopes);
+  const method =
+    caller && cppHasMemberFriends(caller)
+      ? enclosingFunction({ inScope }, scopes)?.ownedDefs.find((d) => d.type === 'Method')
+      : undefined;
+  // A nested class has its enclosing class's access to protected type names.
+  // Keep the actual caller for non-static member object checks.
+  const canAccess = (declaring: string, protectedType = false) => {
+    if (!caller) return !!grantsFriendAccess(declaring, inScope, scopes);
+    const granted = (id: DefId) =>
+      id === declaring ||
+      cppClassGrantsFriendship(declaring, id, id === caller ? method : undefined) ||
+      (protectedType && scopes.methodDispatch.mroFor(id).includes(declaring));
+    if (granted(caller)) return true;
+    let parent = (lexical ?? scopes.defs.get(caller))?.ownerId;
+    if (!parent) return false;
+    const seen = new Set<DefId>();
+    while (parent && !seen.has(parent)) {
+      if (granted(parent)) return true;
+      seen.add(parent);
+      parent = scopes.defs.get(parent)?.ownerId;
+    }
+    return false;
+  };
+  return {
+    caller,
+    // Sibling overloads and free functions can have different grants.
+    cacheKey: method?.nodeId ?? caller ?? inScope,
+    canAccessPrivate: canAccess,
+    canNameProtectedType: (declaring) => canAccess(declaring, true),
+  };
+}
+
+/** Out-of-line definitions omit static. Use the matching class declaration
+ * to decide whether an unqualified body has an implicit object. */
+function detachedObject(method: SymbolDefinition, owner: DefId, scopes: ScopeResolutionIndexes) {
+  const name = method.qualifiedName?.split('.').at(-1);
+  if (!name) return;
+  const declarations = classScope(owner, scopes)
+    ?.bindings.get(name)
+    ?.filter(({ def }) => {
+      if (def.type !== 'Method' || !sameParameters(def, method)) return false;
+      // A cv- or ref-qualified body already carries its own object. For a
+      // plain definition, exclude qualified siblings before checking uniqueness.
+      const object = cppMethodObject(def);
+      return !object || (object.cv === 'none' && !object.category);
+    });
+  if (declarations?.length === 1) return cppMethodObject(declarations[0].def);
+}
+
+/** BaseAlias::f() inside a non-static member uses *this, an lvalue
+ * with the enclosing method's qualifiers, even in an && member. */
+function implicitObject(
+  site: ReferenceSite,
+  owner: DefId,
+  scopes: ScopeResolutionIndexes,
+): CppImplicitObject | undefined {
+  const scope = enclosingFunction(site, scopes);
+  const method = scope?.ownedDefs.find((def) => def.type === 'Method');
+  if (!method) return;
+  const caller = method.ownerId ?? cppDetachedCallerId(site, scopes);
+  if (!caller || (caller !== owner && !scopes.methodDispatch.mroFor(caller).includes(owner)))
+    return;
+  const object =
+    cppMethodObject(method) ?? (!method.ownerId && detachedObject(method, caller, scopes));
+  if (object && !object.isStatic) return { cv: object.cv, category: 'lvalue' };
+}
+
+function resolveFileReceivers(file: ParsedFile, index: AliasIndex): ReferenceSite[] | undefined {
+  let sites: ReferenceSite[] | undefined;
+  for (let i = 0; i < file.referenceSites.length; i++) {
+    const site = file.referenceSites[i];
+    const receiver = site.explicitReceiver;
+    if (!receiver || receiver.typeId !== undefined) continue;
+    const owner = cppQualifiedAliasOwner(receiver.name, site, index);
+    if (owner === undefined) continue;
+    const object = owner && implicitObject(site, owner.nodeId, index.scopes);
+    if (object) recordCppAliasObject(index.scopes, site.atRange, object);
+    sites ??= file.referenceSites.slice();
+    sites[i] = { ...site, explicitReceiver: { ...receiver, typeId: owner?.nodeId ?? null } };
+  }
+  return sites;
+}
+
+/** Attach the type to this pass's sites without changing cached captures.
+ * An exact receiver uses the ordinary member, overload and inheritance
+ * lookup. A null type blocks unrelated class and namespace fallbacks. */
+export function resolveCppAliasReceivers(
+  files: readonly ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+): ReadonlyMap<string, readonly ReferenceSite[]> {
+  const replacements = new Map<string, readonly ReferenceSite[]>();
+  const index = byPass.get(scopes);
+  if (!index) return replacements;
+  for (const file of files) {
+    const sites = resolveFileReceivers(file, index);
+    if (sites) replacements.set(file.filePath, sites);
+  }
+  return replacements;
+}
+
+/** The base specifier, receiver declaration and written qualifier can each
+ * name a different type with the same spelling. Look up each at its source. */
+function templateArgumentName(
+  name: string,
+  origin: SymbolDefinition | TypeRef | undefined,
+  site: ReferenceSite,
+  index: AliasIndex,
+  role?: 'receiver',
+) {
+  const { scopes } = index;
+  let id: ScopeId | null | undefined = site.inScope;
+  let point: Position | undefined = site.atRange;
+  if (origin) {
+    if ('nodeId' in origin) {
+      id = index.declaredIn.get(origin.nodeId) ?? classScope(origin.nodeId, scopes)?.parent;
+      point = origin.nameRange ?? origin.declarationRange;
+    } else {
+      id = origin.declaredAtScope;
+      point = origin.lookupPosition ?? origin.bindingRange;
+    }
+  }
+  const from = id && scopes.scopeTree.getScope(id);
+  if (!from) return;
+  const unit = scopes.scopeTree.getScope(site.inScope)?.filePath ?? from.filePath;
+  index = indexForTranslationUnit(index, unit);
+  const use = { file: from.filePath, point: point ?? from.range, index };
+  const type = lookupType(name, from, use);
+  if (!type || 'tag' in type) return;
+  if (!isAlias(type)) return type.nodeId;
+  return aliasTemplateArgument(type, use, role);
+}
+
+function aliasTemplateArgument(type: SymbolDefinition, use: Use, role?: 'receiver') {
+  const { index } = use;
+  if (type.declaredType && CPP_FUNDAMENTAL_POINTEE.test(type.declaredType)) {
+    const builtin = parseCppTypeTerm(type.declaredType);
+    if (builtin?.kind === 'named') return builtin.name;
+  }
+  const target = chaseAlias(type, use);
+  // Receiver cv and indirection have already been checked by member lookup.
+  if (role === 'receiver') return target ? index.templateAliases.get(type.nodeId) : undefined;
+  if (!target || index.indirections.has(type.nodeId) || index.qualifiers.has(type.nodeId))
+    return type;
+  return index.templateAliases.get(type.nodeId) ?? target.nodeId;
+}
+
+/** In object.Alias::f(), look up Alias in the object's class before the
+ * surrounding scope. Explicit qualification selects that class's member,
+ * even if a derived declaration hides or overrides it. */
+export function cppQualifiedMemberOwner(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  access?: CppAccessContext,
+) {
+  const index = byPass.get(scopes);
+  const name = site.rawQualifiedName;
+  if (!name || !index) return;
+  const member = name.lastIndexOf('::');
+  if (member < 0 || name.slice(member + 2).trim() !== site.name) return;
+  // aliasBaseName normalizes the type prefix. A :: inside a template
+  // argument may be literal data, so preserve the argument spelling.
+  const written = name.slice(0, member).trim();
+  const path = written.includes('<') ? written : normalizeSeparators(written);
+  const alias = resolveAlias(path, site.inScope, site.atRange, index, site, owner);
+  if (!alias || alias.indirection) return;
+  const { target } = alias;
+  const angle = path.indexOf('<');
+  if (
+    owner.nodeId !== target.nodeId &&
+    !scopes.methodDispatch.mroFor(owner.nodeId).includes(target.nodeId)
+  )
+    return;
+  let specialization: BaseAccess | undefined;
+  if (alias.template || (angle >= 0 && !isAlias(alias.definition))) {
+    specialization = cppMatchesClassTemplate(
+      owner,
+      target,
+      alias.template ?? path,
+      site,
+      scopes,
+      (argument, origin, role) => templateArgumentName(argument, origin, site, index, role),
+      access ?? cppAccessCaller(site.inScope, scopes),
+    );
+    if (!specialization) return;
+  }
+  // In d.Base::Key::f access to the first name is checked even if
+  // Key is public. ::Base and unrelated external names bypass injection.
+  const base = aliasBaseName(path, angle);
+  const separator = base.indexOf('::');
+  if (separator === 0) return { target, specialization };
+  const first =
+    separator < 0
+      ? alias
+      : resolveAlias(base.slice(0, separator), site.inScope, site.atRange, index, site, owner);
+  if (!first || isAlias(first.definition)) return { target, specialization };
+  const nameOwner = first.target.nodeId;
+  if (
+    nameOwner &&
+    nameOwner !== owner.nodeId &&
+    !scopes.methodDispatch.mroFor(owner.nodeId).includes(nameOwner)
+  )
+    return { target, specialization };
+  return { target, nameOwner, specialization };
+}
+
+/** Keep all components of N::C::f. Short-name fallback must not bind a
+ * different C when the qualifier is a namespace alias or a relative name. */
+function cppQualifiedClassOwner(spelling: string, site: ReferenceSite, index: AliasIndex): Lookup {
+  if (!spelling.includes('::') || !TYPE_NAME.test(spelling)) return;
+  const from = index.scopes.scopeTree.getScope(site.inScope);
+  if (!from) return;
+  const def = lookupQualifier(spelling, from, {
+    file: from.filePath,
+    point: site.atRange ?? from.range,
+    index: indexForTranslationUnit(index, from.filePath),
+    qualifiedHeader: index.includedAt.has(from.filePath),
+  });
+  // Namespace functions still use ordinary namespace-member resolution.
+  if (typeof def === 'string') return;
+  if (def && !('tag' in def) && isClassLike(def.type)) return def;
+  return null;
+}
+
+/** Only scope-qualified calls can use the receiver spelling as a type.
+ * Object and pointer expressions get their type from the binding instead. */
+function cppQualifiedAliasOwner(
+  receiverName: string,
+  site: ReferenceSite,
+  index: AliasIndex,
+): Lookup {
+  if (site.kind !== 'call' || site.callForm !== 'free') return;
+  const alias = index.names.size > 0 && index.names.has(aliasLeafName(receiverName));
+  if (!alias && !site.rawQualifiedName) return;
+  const raw = site.rawQualifiedName && normalizeSeparators(site.rawQualifiedName);
+  const spelling = raw?.endsWith('::' + site.name)
+    ? raw.slice(0, raw.lastIndexOf('::'))
+    : receiverName;
+  const resolved = alias ? resolveAlias(spelling, site.inScope, site.atRange, index) : undefined;
+  if (resolved === undefined) return cppQualifiedClassOwner(spelling, site, index);
+  // Only class names can qualify a call. A pointer or reference alias
+  // can still name the type of a member-access expression.
+  if (resolved === null || resolved.indirection) return null;
+  return resolved.target;
+}
+
+/** Look up a fixed result at the operator declaration, or a substituted
+ * argument at its binding. A forward declaration need only be complete
+ * at the eventual call. */
+export function cppSubscriptAlias(
+  result: string,
+  container: string,
+  fixedScope: ScopeId | undefined,
+  ctx: NonNullable<Extract<ElementAccessRoute, { kind: 'index' }>['declarationContext']>,
+  resultAt?: Position,
+) {
+  const index = byPass.get(ctx.indexes);
+  if (!index?.names.has(aliasLeafName(result))) return;
+  if (fixedScope) return resolveAlias(result, fixedScope, resultAt, index, ctx.useSite);
+  if (container.includes('<'))
+    return resolveAlias(result, ctx.scope, ctx.position, index, ctx.useSite);
+
+  const scope = ctx.indexes.scopeTree.getScope(ctx.scope);
+  if (!scope) return null;
+  const use = { file: scope.filePath, point: ctx.position ?? scope.range, index };
+  const owner = lookupType(container, scope, use);
+  if (!owner || 'tag' in owner || !isClassLike(owner.type)) return null;
+  const id = cppClassScopeId(ctx.indexes, owner.nodeId);
+  return id ? resolveAlias(result, id, resultAt ?? owner.nameRange, index, ctx.useSite) : null;
+}
+
+/** The capture pass writes the pointee's qualifiers before the type. */
+function pointeeCv(spelling: string): CppImplicitObject['cv'] {
+  if (spelling.startsWith('const volatile ') || spelling.startsWith('volatile const '))
+    return 'const volatile';
+  if (spelling.startsWith('const ')) return 'const';
+  if (spelling.startsWith('volatile ')) return 'volatile';
+  return 'none';
+}
+
+/** A single built-in arrow consumes one pointer. A star inside a
+ * template argument belongs to the type, not the receiver declarator. */
+function matchesAliasAccess(
+  spelling: string | undefined,
+  indirect: Indirection | undefined,
+  arrow: boolean | undefined,
+): boolean {
+  const pointer = spelling?.endsWith('*');
+  if (
+    pointer &&
+    (indirect || spelling.indexOf('*', spelling.lastIndexOf('>') + 1) !== spelling.length - 1)
+  )
+    return false;
+  // Owner-only queries have no access operator to check.
+  if (arrow === undefined) return !indirect;
+  return arrow === (pointer || indirect === 'pointer');
+}
+
+/** The normalized name strips cv/ref and pointer declarators. Keep the
+ * leading global qualifier and reject erased container specializations. */
+function receiverAlias(
+  receiver: TypeRef,
+  index: AliasIndex,
+  site?: ReferenceSite,
+  includeClass = false,
+) {
+  const raw = receiver.rawName;
+  const open = raw.indexOf('<');
+  const name = aliasLeafName(raw, open);
+  if (
+    (!includeClass && !index.names.has(name)) ||
+    (open < 0 && receiver.declaredSpelling?.includes('<'))
+  )
+    return;
+  const absolute = /^(?:(?:const|volatile)\s+)*::/.test(receiver.declaredSpelling ?? '');
+  return resolveAlias(
+    absolute && !raw.startsWith('::') ? '::' + raw : raw,
+    receiver.declaredAtScope,
+    receiver.lookupPosition ?? receiver.bindingRange,
+    index,
+    site,
+    undefined,
+    includeClass,
+  );
+}
+
+function aliasFieldBase(site: ReferenceSite, index: AliasIndex) {
+  const chain = decodeReceiverChain(site.receiverChain);
+  if (!chain || chain.truncated || chain.steps.length !== 1) return;
+  const [step] = chain.steps;
+  if (step.kind !== 'field') return;
+  const base = findReceiverTypeBinding(site.inScope, chain.baseReceiverName, index.scopes, {
+    position: site.atRange,
+  });
+  const alias = base && receiverAlias(base, index, site, index.aliasFields.has(step.name));
+  if (!base || !alias) return;
+  // The structural chain records the field name but erases the operator.
+  // Check the one built-in access against the captured receiver spelling.
+  const spelling = site.explicitReceiver?.name.replaceAll(/\s/g, '');
+  const arrow = spelling === chain.baseReceiverName + '->' + step.name;
+  if (!arrow && spelling !== chain.baseReceiverName + '.' + step.name) return;
+  if (!matchesAliasAccess(base.declaredSpelling, alias.indirection, arrow)) return;
+  const scope = classScope(alias.target.nodeId, index.scopes);
+  if (!scope) return;
+  const bindings = scope.bindings.get(step.name);
+  const field = scope.typeBindings.get(step.name);
+  if (bindings?.length !== 1 || !field) return;
+  const property = bindings[0].def;
+  if (property.type !== 'Property' || property.ownerId !== alias.target.nodeId) return;
+  const cv = alias.indirection ? 'none' : pointeeCv(base.declaredSpelling ?? '');
+  return {
+    scope,
+    field,
+    property,
+    cv: combineCppCv(cv, alias.cv ?? 'none'),
+    file: alias.file,
+    throughAlias: isAlias(alias.definition),
+  };
+}
+
+/** [expr.ref] A non-static data member inherits the containing object's
+ * qualifiers, except that mutable removes const. References, static members
+ * and a dereferenced pointer use the referred object's own qualifiers. */
+function fieldObjectCv(cv: CppImplicitObject['cv'], access?: CppFieldAccess) {
+  if (access === 'independent') return 'none';
+  if (access !== 'mutable') return cv;
+  return cv.includes('volatile') ? 'volatile' : 'none';
+}
+
+/** Resolve one directly declared data member if the object or the member
+ * is alias-typed. Leave other receivers to the shared structural fold. */
+export function cppAliasFieldOwner(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+  if (site.callForm !== 'member') return;
+  const index = byPass.get(scopes);
+  if (!index?.names.size) return;
+  const base = aliasFieldBase(site, index);
+  if (!base) return;
+  const { property, field, scope } = base;
+  const access = cppFieldAccess(property);
+  if (access === 'restricted' || !TYPE_NAME.test(field.rawName)) return;
+  const alias = receiverAlias(field, index, site);
+  if (!base.throughAlias && !alias) return;
+  const arrow = cppReceiverUsesArrow(base.file, site);
+  if (alias === null || !matchesAliasAccess(field.declaredSpelling, alias?.indirection, arrow))
+    return;
+  const def =
+    alias?.target ??
+    lookupType(field.rawName, scope, {
+      index,
+      file: scope.filePath,
+      point: field.lookupPosition ?? field.bindingRange ?? scope.range,
+    });
+  if (!def || 'tag' in def || !isClassLike(def.type)) return;
+  const declaredSpelling = field.declaredSpelling ?? field.rawName;
+  const inherited = arrow || alias?.indirection ? 'none' : fieldObjectCv(base.cv, access);
+  const direct = alias?.indirection ? 'none' : pointeeCv(declaredSpelling);
+  recordCppAliasObject(scopes, site.atRange, {
+    category: 'lvalue',
+    cv: combineCppCv(inherited, combineCppCv(direct, alias?.cv ?? 'none')),
+  });
+  return { def, declaredSpelling };
+}
+
+export function cppAliasReceiverOwner(
+  receiver: TypeRef,
+  scopes: ScopeResolutionIndexes,
+  site?: ReferenceSite,
+): Lookup {
+  const index = byPass.get(scopes);
+  if (!index) return;
+  const resolved = receiverAlias(receiver, index, site);
+  if (resolved === null) return null;
+  // A plain class can still have an alias qualifying its member.
+  if (!resolved && (!site?.rawQualifiedName || site.callForm !== 'member')) return;
+  const file = resolved?.file ?? (site && scopes.scopeTree.getScope(site.inScope)?.filePath);
+  if (!file) return null;
+  const arrow = site?.callForm === 'member' ? cppReceiverUsesArrow(file, site) : undefined;
+  if (!matchesAliasAccess(receiver.declaredSpelling, resolved?.indirection, arrow)) return null;
+  if (!resolved || !site) return resolved?.target;
+  const spelling = receiver.declaredSpelling;
+  if (resolved.indirection || spelling?.endsWith('*')) {
+    // A dereferenced pointer and a named reference (even T&&) are lvalues.
+    // Qualifiers on an alias for a pointer qualify the pointer itself.
+    const cv = resolved.indirection ? 'none' : pointeeCv(spelling);
+    recordCppAliasObject(scopes, site.atRange, {
+      category: 'lvalue',
+      cv: combineCppCv(resolved.cv ?? 'none', cv),
+    });
+  } else if (resolved.cv) {
+    const object = cppCallObject(resolved.file, site);
+    recordCppAliasObject(scopes, site.atRange, {
+      ...object,
+      cv: combineCppCv(resolved.cv, object?.cv ?? 'none'),
+    });
+  }
+  return resolved.target;
+}

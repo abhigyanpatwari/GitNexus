@@ -7,6 +7,9 @@ const CPP_SCOPE_QUERY = `
 (namespace_definition) @scope.namespace
 (class_specifier) @scope.class
 (struct_specifier) @scope.class
+(union_specifier name: [(type_identifier) (template_type)]) @scope.class
+(type_definition
+  type: (union_specifier !name body: (field_declaration_list)) @scope.class)
 (function_definition) @scope.function
 (lambda_expression) @scope.function
 (compound_statement) @scope.block
@@ -27,7 +30,7 @@ const CPP_SCOPE_QUERY = `
 ;; Anonymous namespace (no name child) — captured as scope only, names
 ;; inside are marked file-local by captures.ts.
 
-;; ─── Declarations — class / struct (named) ───────────────────────────
+;; ─── Declarations — class / struct / union (named) ───────────────────
 (class_specifier
   name: (type_identifier) @declaration.name
   body: (field_declaration_list)) @declaration.class
@@ -42,17 +45,21 @@ const CPP_SCOPE_QUERY = `
   name: (type_identifier) @declaration.name
   body: (field_declaration_list)) @declaration.struct
 
+(union_specifier
+  name: (type_identifier) @declaration.name
+  body: (field_declaration_list)) @declaration.union
+
 (struct_specifier
   name: (template_type
     (type_identifier) @declaration.name
     (template_argument_list) @declaration.template-arguments)
   body: (field_declaration_list)) @declaration.struct
 
-;; Declarations — struct (typedef struct { ... } Name)
-(type_definition
-  type: (struct_specifier
-    body: (field_declaration_list))
-  declarator: (type_identifier) @declaration.name) @declaration.struct
+(union_specifier
+  name: (template_type
+    (type_identifier) @declaration.name
+    (template_argument_list) @declaration.template-arguments)
+  body: (field_declaration_list)) @declaration.union
 
 ;; ─── Declarations — class / struct inside template_declaration ───────
 ;; \`parameters:\` is the DECLARED parameter list (\`template <class T>\`), which
@@ -98,12 +105,6 @@ const CPP_SCOPE_QUERY = `
 ;; ─── Declarations — enum ─────────────────────────────────────────────
 (enum_specifier
   name: (type_identifier) @declaration.name) @declaration.enum
-
-;; ─── Declarations — enum (typedef enum { ... } Name) ─────────────────
-(type_definition
-  type: (enum_specifier
-    body: (enumerator_list))
-  declarator: (type_identifier) @declaration.name) @declaration.enum
 
 ;; ─── Declarations — enum constants ───────────────────────────────────
 (enumerator
@@ -282,8 +283,27 @@ const CPP_SCOPE_QUERY = `
       declarator: (operator_name) @declaration.name))) @declaration.function
 
 ;; ─── Declarations — typedef ─────────────────────────────────────────
+;; Capture the tag alone for an inline definition, never its whole body.
+;; Keep the elaborated spelling on a declaration without a body, since
+;; it can introduce a previously undeclared class.
 (type_definition
-  declarator: (type_identifier) @declaration.name) @declaration.typedef
+  type: [
+    (struct_specifier name: (_) @declaration.field-type body: (_))
+    (class_specifier name: (_) @declaration.field-type body: (_))
+    (union_specifier name: (_) @declaration.field-type body: (_))
+    (enum_specifier name: (_) @declaration.field-type body: (_))
+    (_ !body) @declaration.field-type
+    ;; Use the first direct declarator as the owner, even after a pointer.
+    (class_specifier !name body: (_))
+    (struct_specifier !name body: (_))
+    (union_specifier !name body: (_))
+    (enum_specifier !name body: (_))
+  ]
+  declarator: [
+    (type_identifier) @declaration.name
+    (pointer_declarator) @declaration.name
+    (reference_declarator) @declaration.name
+  ]) @declaration.typedef
 
 (namespace_alias_definition
   name: (namespace_identifier) @import.name
@@ -291,7 +311,8 @@ const CPP_SCOPE_QUERY = `
 
 ;; ─── Declarations — type alias (using Name = Type) ──────────────────
 (alias_declaration
-  name: (type_identifier) @declaration.name) @declaration.typedef
+  name: (type_identifier) @declaration.name
+  type: (_) @declaration.field-type) @declaration.typedef
 
 ;; ─── Declarations — method prototype in class body (forward decl) ────
 ;; Covers: class User { void save(); std::string getName(); };
@@ -458,20 +479,23 @@ const CPP_SCOPE_QUERY = `
   type: (qualified_identifier) @type-binding.type
   declarator: (identifier) @type-binding.name) @type-binding.annotation
 
-;; ─── Type bindings — pointer variable declaration ───────────────────
-;; Covers: User* ptr = new User()
+;; A pointer or reference can be declared before its class is complete.
+;; Capture the written type even without an initializer (extern Handle& ref).
 (declaration
-  type: (type_identifier) @type-binding.type
-  declarator: (init_declarator
-    declarator: (pointer_declarator
-      declarator: (identifier) @type-binding.name))) @type-binding.annotation
+  type: [(type_identifier) (qualified_identifier) (template_type)] @type-binding.type
+  declarator: [
+    (pointer_declarator declarator: (identifier) @type-binding.name)
+    (reference_declarator (identifier) @type-binding.name)
+  ]) @type-binding.annotation
 
-;; Covers: rp::C* ptr = nullptr; (the qualified twin of the rule above)
+;; An initializer wraps the same declarator in init_declarator.
 (declaration
-  type: (qualified_identifier) @type-binding.type
+  type: [(type_identifier) (qualified_identifier) (template_type)] @type-binding.type
   declarator: (init_declarator
-    declarator: (pointer_declarator
-      declarator: (identifier) @type-binding.name))) @type-binding.annotation
+    declarator: [
+      (pointer_declarator declarator: (identifier) @type-binding.name)
+      (reference_declarator (identifier) @type-binding.name)
+    ])) @type-binding.annotation
 
 ;; ─── Type bindings — auto + constructor call ────────────────────────
 ;; Covers: auto user = User("alice")
@@ -797,7 +821,10 @@ const CPP_SCOPE_QUERY = `
 (call_expression
   function: (field_expression
     argument: (_) @reference.receiver
-    field: (field_identifier) @reference.name)) @reference.call.member
+    field: [
+      (field_identifier) @reference.name
+      (qualified_identifier) @reference.qualified-name
+    ])) @reference.call.member
 
 ;; Conservative operator-call support (#1636): model a + b as a
 ;; member-style operator+ lookup, and lhs << rhs as a free
