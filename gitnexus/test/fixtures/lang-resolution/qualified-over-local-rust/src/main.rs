@@ -1,3 +1,4 @@
+mod constant;
 mod shadowed;
 mod tools;
 
@@ -26,4 +27,9 @@ fn main() {
     with_let(&ctx, "a");
     with_parameter(&ctx, "b", 1);
     plain(&ctx, "c");
+    shadowed::with_let_value(&ctx, "d");
+    shadowed::with_for(&ctx, "e");
+    shadowed::with_match(&ctx, "f", Some(1));
+    shadowed::with_if_let(&ctx, "g", Some(2));
+    constant::with_const(&ctx, "h");
 }

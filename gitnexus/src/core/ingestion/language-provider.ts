@@ -341,16 +341,21 @@ export interface TypeImportAttribution {
 /** Source declarations can identify individual members of a normally ignored directory. */
 export interface DeclaredSourceDirectory {
   readonly directoryName: string;
-  ownerFile(directory: string): string | undefined;
-  /** Each group lists the alternative file spellings of a single declaration. */
-  fileCandidates(
-    source: string,
-    context: {
-      readonly directory: string;
-      readonly readSource: (relativePath: string) => string | undefined;
-      readonly exists: (relativePath: string) => boolean;
-    },
-  ): readonly (readonly string[])[];
+  /** Map the directory or one of its possible owner files to the directory. */
+  directoryFor(relativePath: string, watching?: boolean): string | undefined;
+  /** Each group lists the alternative file spellings of a single declaration,
+   * relative to the ignored directory. Only read owners selected by the source. */
+  fileCandidates(context: {
+    readonly directory: string;
+    readonly readSource: (relativePath: string) => string | undefined;
+    /** Immediate names in a visible directory. Directory names end with a slash.
+     * Changes under this directory invalidate the declaration snapshot. */
+    readonly readDirectory?: (relativePath: string) => Iterable<string>;
+    /** A preliminary probe does not establish a declared owner for the watcher. */
+    readonly exists: (relativePath: string, mode?: 'probe') => boolean;
+    /** Creation or removal changes resolution even if the source is ignored. */
+    readonly watchPresence?: (relativePath: string) => void;
+  }): readonly (readonly string[])[];
 }
 
 /** Select independent first-pass captures when a provider cannot rescan a file. */

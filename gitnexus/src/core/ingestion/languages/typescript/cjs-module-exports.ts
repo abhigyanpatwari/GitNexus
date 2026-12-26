@@ -678,7 +678,7 @@ function isCjsPropertyRead(member: SyntaxNode): boolean {
 
 /** Both field initializers and method bodies bind this. Their computed
  * keys are evaluated in the enclosing context, as are arrow functions. */
-function wrapperThisBinding(node: SyntaxNode): boolean {
+export function wrapperThisBinding(node: SyntaxNode): boolean {
   for (let parent = node.parent; parent; parent = parent.parent) {
     if (isClassField(parent) && parent.childForFieldName('value')?.id === node.id) return false;
     if (parent.type === 'method_definition') {

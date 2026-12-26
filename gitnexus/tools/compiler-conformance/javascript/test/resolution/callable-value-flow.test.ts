@@ -27,6 +27,36 @@ const { runSource } = createCallableFixtures(runPipelineFromRepo);
 
 describe('callable value flow', () => {
   registerCallableCases(PROVIDER_FLOW_CASES);
+
+  for (const file of ['object.js', 'object.ts']) {
+    it('keeps a grouped member store on the lexical receiver in ' + file, async () => {
+      const type = file.endsWith('.ts') ? ': { cb: () => void }' : '';
+      const fn = (name: string) => 'Function:' + file + ':' + name;
+      await assertCachedCalls(
+        {
+          [file]: `function target() {}
+function other() {}
+function plain(obj${type}) {
+  { const guard = 1; obj.cb = target; }
+  const alias = obj.cb; alias();
+}
+function grouped(obj${type}) {
+  { const guard = 2; (obj).cb = target; }
+  const alias = obj.cb; alias();
+}
+function spaced(obj${type}) {
+  { const guard = 3; obj /* receiver */ .cb = target; }
+  const alias = obj.cb; alias();
+}
+function hidden(obj${type}) {
+  { const obj = { cb: other }; (obj).cb = target; }
+  const alias = obj.cb; alias();
+}`,
+        },
+        ['plain', 'grouped', 'spaced'].map((name) => fn(name) + ' -> ' + fn('target')),
+      );
+    });
+  }
   it('keeps the declaration as a target when a function is reassigned through its own name and the RHS is unresolvable (#2522 review)', async () => {
     const result = await runSource(
       'js',

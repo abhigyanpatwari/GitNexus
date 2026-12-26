@@ -137,7 +137,7 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { jsxCallableSites } from './jsx.js';
 import { indexNamedTree } from '../../utils/named-tree.js';
-import { synthesizeCjsModuleExports } from './cjs-module-exports.js';
+import { synthesizeCjsModuleExports, wrapperThisBinding } from './cjs-module-exports.js';
 import { boundNames, constFunctionResult, synthesizeTsLocalImports } from './local-loaders.js';
 import { applyCallableAliases } from './callable-aliases.js';
 import { preservePromiseShadows, type ReceiverFacts } from './awaited.js';
@@ -473,6 +473,9 @@ export function tsJsCallableReference(node: SyntaxNode) {
   const anchor = member.childForFieldName('property');
   if (!object || anchor?.type !== 'property_identifier') return;
   const receiver = unwrapTransparentReceiver(object);
+  // A method or field supplies its own receiver. Only the enclosing
+  // module's this can refer to the implicit exports object.
+  if (receiver.type === 'this' && !wrapperThisBinding(receiver)) return;
   const owner =
     receiver.type === 'identifier' || receiver.type === 'this'
       ? canonicalTypeScriptName(receiver.text)

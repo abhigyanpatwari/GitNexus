@@ -181,6 +181,7 @@ interface OperandSyntax {
   readonly indirection: number;
   readonly addressOf: boolean;
   readonly qualifiedName?: string;
+  readonly wrapped?: boolean;
   readonly directDesignator: boolean;
   readonly callableReference: boolean;
   readonly anonymousCallable: boolean;
@@ -205,6 +206,9 @@ interface FunctionInfo {
 
 interface ValueBindingIndex {
   readonly assignmentRegionIdsByName: ReadonlyMap<string, ReadonlySet<number>>;
+  /** A qualified assignment can initialize a pointer from another function.
+   * Only the scope pass can decide which namespace owns that pointer. */
+  readonly qualifiedStoreNames: Set<string>;
   /**
    * Regions holding a store whose destination is a MEMBER path (`o->run =
    * handler`, `self.f = target`), keyed by the member name. Only these gate a
@@ -232,6 +236,8 @@ interface ValueBindingIndex {
    * spine to the root, so the chain cost grew quadratically in its length.
    */
   readonly nearestAnchorById: Map<number, SyntaxNode | null>;
+  /** Reuse ownership walks when qualifying a call past a local binding. */
+  readonly functionOwnerById: Map<number, SyntaxNode | null>;
   /**
    * Terminal identifier of every node a call argument's operand search
    * entered, memoized for the whole file (null: none). An argument that wraps
@@ -523,12 +529,14 @@ function buildValueBindingIndex(
   for (const owner of formalByOwner.keys()) if (owner !== undefined) anchorIds.add(owner);
   return {
     assignmentRegionIdsByName,
+    qualifiedStoreNames: new Set(),
     memberStoreRegionIdsByName,
     formalByOwner,
     formalNames,
     signatureByNameAndRegion,
     anchorIds,
     parentById,
+    functionOwnerById,
     nearestAnchorById: new Map(),
     terminalIdentifierById,
     identifierLeavesById: new Map(),
@@ -912,13 +920,25 @@ function emitAssignmentFact(
   options: CallableFlowCaptureOptions,
   out: CaptureMatch[],
 ): void {
-  const destination = operandSyntax(
+  const written = operandSyntax(
     assignment.destination,
     options,
     options.bindingNodeTypes.has(assignment.container.type),
   );
   const source = operandSyntax(assignment.source, options, false, undefined, valueBindings);
-  if (destination === undefined || source === undefined) return;
+  if (written === undefined || source === undefined) return;
+  // A write to a qualified variable and an invocation of it must share
+  // the declaring scope. An ordinary object field stays a member store.
+  const destination = asValueBinding(written, assignment.destination, options);
+  // An assignment (unlike a declaration) can write through a bare name
+  // to an enclosing namespace. The scope pass checks its exact owner.
+  if (
+    destination.expressionKind === 'binding' &&
+    options.assignmentNodeTypes.has(assignment.container.type) &&
+    options.callableReferenceNodeTypes
+  ) {
+    valueBindings.qualifiedStoreNames.add(destination.name);
+  }
 
   const signature =
     options.expectedSignature?.(assignment.container, assignment.destination) ??
@@ -996,7 +1016,9 @@ function emitAssignmentFact(
     const match: Record<string, ReturnType<typeof nodeToCapture>> = {
       '@callable-flow.seed': nodeToCapture('@callable-flow.seed', assignment.container),
       '@callable-flow.destination': operandCapture('@callable-flow.destination', destination),
-      ...(destination.qualifiedName && operandMetadataCaptures('destination', destination)),
+      ...(destination.qualifiedName !== undefined
+        ? operandMetadataCaptures('destination', destination)
+        : {}),
       '@callable-flow.target': operandCapture('@callable-flow.target', flowSource),
       '@callable-flow.target-name': syntheticCapture(
         '@callable-flow.target-name',
@@ -1054,6 +1076,83 @@ function emitFormalFacts(
   }
 }
 
+/** Only nonlocal bindings can supply a qualified callee. Skip over
+ * unrelated locals and leave the exact owner lookup to the scope pass. */
+function hasCalleeBinding(
+  call: SyntaxNode,
+  callee: OperandSyntax,
+  bindings: ValueBindingIndex,
+  options: CallableFlowCaptureOptions,
+): boolean {
+  const { name } = callee;
+  if (!callee.callableReference) return isVisibleValueBinding(call, name, bindings, options);
+  if (bindings.qualifiedStoreNames.has(name)) return true;
+  const assignments = bindings.assignmentRegionIdsByName.get(name);
+  const signatures = bindings.signatureByNameAndRegion.get(name);
+  if (!assignments && !signatures) return false;
+  let node = nearestAnchor(call, bindings);
+  while (node !== null) {
+    if (countOperandNodeVisits) qualifiedAnchorVisits++;
+    const owner = nearestFunctionOwner(
+      node,
+      bindings.parentById,
+      bindings.functionOwnerById,
+      options,
+    );
+    if (!owner && (assignments?.has(node.id) || signatures?.has(node.id))) return true;
+    // No binding inside this function can supply a qualified name. Jump
+    // past the whole function, even when every block shadows the callee.
+    node = nearestAnchor(parentOf(owner ?? node, bindings), bindings);
+  }
+  return false;
+}
+
+/** Strip extras using the grammar's token boundaries. A comment can
+ * contain separators, and a separator can precede the first identifier. */
+function qualifiedTokens(node: SyntaxNode): string {
+  const parts: string[] = [];
+  const pending = [node];
+  for (let part = pending.pop(); part; part = pending.pop()) {
+    if (part.isExtra) continue;
+    if (part.childCount === 0) parts.push(part.text);
+    else {
+      const children = part.children;
+      for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
+    }
+  }
+  return parts.join('');
+}
+
+function invokeBinding(
+  callee: OperandSyntax,
+  node: SyntaxNode,
+  options: CallableFlowCaptureOptions,
+  isBinding: boolean,
+  knownCallableNames: ReadonlySet<string>,
+): OperandSyntax {
+  if (!isBinding)
+    return knownCallableNames.has(callee.name) ? asCallableDesignator(callee) : callee;
+  return asValueBinding(callee, node, options);
+}
+
+function asValueBinding(
+  operand: OperandSyntax,
+  node: SyntaxNode,
+  options: CallableFlowCaptureOptions,
+): OperandSyntax {
+  // A provider can normalize a member expression for its spelling alone.
+  // Only a declared reference syntax denotes a qualified variable here.
+  if (!operand.callableReference || !options.callableReferenceNodeTypes) return operand;
+  // A root-qualified reference may have just one identifier leaf.
+  const written = operand.qualifiedName ?? coreOperandNode(node, options).text;
+  const raw = written.includes('/') ? qualifiedTokens(coreOperandNode(node, options)) : written;
+  return {
+    ...operand,
+    expressionKind: 'binding',
+    qualifiedName: (options.normalizeQualifiedName?.(raw) ?? raw).replace(/\s+/g, ''),
+  };
+}
+
 function emitCallFacts(
   call: SyntaxNode,
   knownCallableNames: ReadonlySet<string>,
@@ -1083,7 +1182,7 @@ function emitCallFacts(
   // Subscripts (`tbl[i]()`) and identifier cells (`fn(2)`) stay eligible.
   const calleeIsValueBinding =
     callee !== undefined &&
-    isVisibleValueBinding(call, callee.name, valueBindings, options) &&
+    hasCalleeBinding(call, callee, valueBindings, options) &&
     !producesOtherValue(coreOperandNode(calleeNode, options), options);
   // A direct callee NAME exists only when the call spells its callee as a
   // designator (`f(x)`, `ns.f(x)`). A receiver-less member (Zig's decl
@@ -1225,10 +1324,13 @@ function emitCallFacts(
 
   if (callee === undefined) return;
   if (callee.indirection > 0 || calleeIsValueBinding) {
-    const invokeCallee =
-      !calleeIsValueBinding && knownCallableNames.has(callee.name)
-        ? asCallableDesignator(callee)
-        : callee;
+    const invokeCallee = invokeBinding(
+      callee,
+      calleeNode,
+      options,
+      calleeIsValueBinding,
+      knownCallableNames,
+    );
     emitInvoke(callSite, invokeCallee, 'indirect', args.length, out, options);
   }
 }
@@ -1279,7 +1381,15 @@ function emitInvoke(
       '@reference.name': operandCapture('@reference.name', callee),
       '@reference.arity': syntheticCapture('@reference.arity', call, String(arity)),
     });
-  } else if (options.emitCanonicalInvokeReference === true) {
+  } else if (
+    options.emitCanonicalInvokeReference === true &&
+    (callee.expressionKind !== 'binding' ||
+      callee.wrapped ||
+      !callee.qualifiedName ||
+      callee.qualifiedName === '.' + callee.name)
+  ) {
+    // Only direct multi-segment callees already carry a qualified reference.
+    // A wrapper hides the designator from the ordinary call query.
     out.push({
       '@reference.call.free': nodeToCapture('@reference.call.free', call),
       '@reference.name': operandCapture('@reference.name', callee),
@@ -1478,7 +1588,7 @@ function operandSyntax(
     node: id,
     indirection,
     addressOf,
-    ...(isQualified ? { qualifiedName: node.text } : {}),
+    ...(isQualified ? { qualifiedName: node.text, wrapped: node.id !== input.id } : {}),
     directDesignator:
       options.identifierNodeTypes.has(node.type) ||
       (!isQualified && singleNameText === id.text) ||
@@ -1627,20 +1737,23 @@ function bindingIdentifier(
 /** Operation count for the depth-linearity test (test hook). */
 let operandNodeVisits = 0;
 let operatorScanLength = 0;
+let qualifiedAnchorVisits = 0;
 let countOperandNodeVisits = false;
 
 /** Nodes visited and total length of the spans searched for unary operators. */
 export function getCallableFlowCaptureStats(): {
   operandNodeVisits: number;
   operatorScanLength: number;
+  qualifiedAnchorVisits: number;
 } {
-  return { operandNodeVisits, operatorScanLength };
+  return { operandNodeVisits, operatorScanLength, qualifiedAnchorVisits };
 }
 
 /** Clear counters; tests opt in with `true` and disable again in `finally`. */
 export function resetCallableFlowCaptureStats(enabled = false): void {
   operandNodeVisits = 0;
   operatorScanLength = 0;
+  qualifiedAnchorVisits = 0;
   countOperandNodeVisits = enabled;
 }
 
