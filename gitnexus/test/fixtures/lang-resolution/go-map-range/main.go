@@ -1,6 +1,6 @@
-package main
+package maprange
 
-import "models"
+import "example.com/maprange/models"
 
 func processMap(userMap map[string]models.User) {
 	for _, user := range userMap {

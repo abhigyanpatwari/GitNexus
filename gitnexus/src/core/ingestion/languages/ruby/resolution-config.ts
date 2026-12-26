@@ -1,5 +1,7 @@
 import { readdirSync, readFileSync, type Dirent } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
+import { keyedSettings, sortedEntries } from '../resolution-settings.js';
+import { compareCodeUnits } from '../../../../lib/utils.js';
 
 export interface RubyResolutionScope {
   /** Require prefixes provided by gems whose source is outside this repository. */
@@ -377,4 +379,11 @@ export function loadRubyResolutionConfig(repoPath: string): RubyResolutionConfig
     scopesByDirectory.set(directory, freezeScope(scope));
   }
   return { scopesByDirectory };
+}
+
+export function* rubyResolutionSettings(config: RubyResolutionConfig) {
+  for (const [dir, scope] of sortedEntries(config.scopesByDirectory)) {
+    yield ['scope', dir, [...scope.externalRequirePrefixes].sort(compareCodeUnits)];
+    yield* keyedSettings('roots', scope.localLoadRootsByPrefix);
+  }
 }

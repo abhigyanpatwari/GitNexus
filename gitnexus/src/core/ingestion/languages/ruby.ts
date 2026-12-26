@@ -18,6 +18,7 @@ import {
   rubyFactoryType,
 } from '../class-extractors/configs/ruby.js';
 import { defineLanguage } from '../language-provider.js';
+import { shebangClassifier } from '../utils/shebang.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { createLeadingDocDescriptionExtractor, type SyntaxNode } from '../utils/ast-helpers.js';
 import { typeConfig as rubyConfig } from '../type-extractors/ruby.js';
@@ -179,7 +180,10 @@ const rubyResolveContainerTypeOwner = (
 export const rubyProvider = defineLanguage({
   rename: rubyRenameProvider,
   id: SupportedLanguages.Ruby,
+  isResolutionConfigFile: (file) =>
+    file.endsWith('.gemspec') || /(?:^|[\\/])Gemfile(?:\.lock)?$/.test(file),
   extensions: ['.rb', '.rake', '.gemspec'],
+  ...shebangClassifier(/^j?ruby[\d.]*$/),
   entryPointPatterns: [/^call$/, /^perform$/, /^execute$/],
   astFrameworkPatterns: [
     {

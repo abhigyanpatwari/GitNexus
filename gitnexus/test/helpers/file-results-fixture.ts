@@ -11,7 +11,11 @@ import {
 import { mergeStagedDurableParsedFileStore } from '../../src/storage/parsedfile-store.js';
 import { TEST_PARSE_IDENTITY } from './cache-identity.js';
 const worker = pathToFileURL(path.resolve('dist/core/ingestion/workers/parse-worker.js'));
-export async function createFileResultsFixture(root: string, files: Record<string, string>) {
+export async function createFileResultsFixture(
+  root: string,
+  files: Record<string, string>,
+  parseWorkerUrl = worker,
+) {
   const repo = path.join(root, 'repo'),
     live = path.join(root, 'live');
   await fs.mkdir(repo);
@@ -41,7 +45,7 @@ export async function createFileResultsFixture(root: string, files: Record<strin
           if (p.phase === 'parsing' && p.percent >= 20 && p.percent <= 70) progress.push(p.percent);
         },
         {
-          parseWorkerUrl: worker,
+          parseWorkerUrl,
           workerPoolSize: 2,
           parseCache: cache,
           parsedFileStorePath: stage,

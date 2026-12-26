@@ -1068,15 +1068,6 @@ public class Service {
     ext: '.rb',
     // Typed with YARD for the same reason the JavaScript row uses JSDoc, with
     // `untypedChain` as the one untyped control.
-    //
-    // Each function names its parameter after its own cell. YARD `@param`
-    // bindings used to land on the Module scope (RUBY-01: the method-anchored
-    // binding was auto-hoisted), so every function in the file shared ONE
-    // binding per parameter name and a shared `svc` let a cell resolve through
-    // a sibling's tag. The provider now pins the binding to its own method; the
-    // distinct names stay so this row keeps measuring each spelling on its own,
-    // and the sibling-isolation contract is owned by
-    // test/integration/resolvers/ruby-yard-param-scope.test.ts.
     extraShapeIds: ['untypedChain'],
     support: {
       'models.rb': `class Address
@@ -1624,7 +1615,7 @@ class Service {
         // wildcard import's first-declared `save` (DART-04). The emitter now
         // mints the receiver text and the chain `2|svc|cgetUserAsync|a`; the
         // owner contract lives in
-        // test/integration/resolvers/dart-awaited-receiver-owner.test.ts.
+        // tools/compiler-conformance/dart/test/resolution/dart-awaited-receiver-owner.test.ts.
         id: 'awaitParen',
         expectedTarget: 'Method:models.dart:User.save#0',
         member: 'save',

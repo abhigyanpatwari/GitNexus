@@ -13,6 +13,7 @@ import type {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
+import { cppIncludeClosure, createIncludeClosure } from './include-closure.js';
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
 
 /** Namespace lookup facts, deliberately distinct from preprocessor file imports. */
@@ -95,7 +96,11 @@ export function attachCppUsingClaims(captures: CaptureMatch[], filePath: string)
     const claims = byOwner.get(owner.match) ?? [];
     // A namespace using-declaration extends the existing overload set, while a
     // block using-declaration still hides functions declared in outer scopes.
-    if (callable && !claims.some((existing) => existing.name === claim.name && existing.merge))
+    if (
+      callable &&
+      owner.capture.name !== '@scope.namespace' &&
+      !claims.some((existing) => existing.name === claim.name && existing.merge)
+    )
       return;
     claims.push(claim);
     byOwner.set(owner.match, claims);
@@ -155,14 +160,24 @@ interface NamespaceNode {
   readonly inlineChildren: NamespaceNode[];
 }
 
-function usingDeclarations(parsed: ParsedFile): readonly CppUsingDeclaration[] {
+function validUsingDeclaration(declaration: CppUsingDeclaration): boolean {
+  const range = declaration?.range;
+  if (typeof declaration?.namespace !== 'string' || !range) return false;
+  const names = [declaration.name, declaration.alias];
+  const coordinates = [range.startLine, range.startCol, range.endLine, range.endCol];
   return (
-    (
-      parsed.captureSideChannel as
-        | { usingDeclarations?: readonly CppUsingDeclaration[] }
-        | undefined
-    )?.usingDeclarations ?? collectCppUsingDeclarations(parsed.filePath)
+    names.every((name) => name === undefined || typeof name === 'string') &&
+    coordinates.every((n) => Number.isSafeInteger(n) && n >= 0) &&
+    range.startLine > 0 &&
+    compare(range, end(range)) <= 0
   );
+}
+
+function usingDeclarations(parsed: ParsedFile): readonly CppUsingDeclaration[] {
+  const raw = (parsed.captureSideChannel as { usingDeclarations?: unknown } | undefined)
+    ?.usingDeclarations;
+  if (raw === undefined) return collectCppUsingDeclarations(parsed.filePath);
+  return Array.isArray(raw) && raw.every(validUsingDeclaration) ? raw : [];
 }
 
 function createNamespaceLookup(
@@ -253,24 +268,6 @@ function resolveUsingMembers(
     }
   }
   return { target, members };
-}
-
-function createIncludeClosure(targetsOf: (filePath: string) => readonly string[]) {
-  const visibleByFile = new Map<string, Set<string>>();
-  return (filePath: string): Set<string> => {
-    const cached = visibleByFile.get(filePath);
-    if (cached !== undefined) return cached;
-    const visible = new Set<string>();
-    const pending = [filePath];
-    while (pending.length > 0) {
-      const file = pending.pop()!;
-      if (visible.has(file)) continue;
-      visible.add(file);
-      pending.push(...targetsOf(file));
-    }
-    visibleByFile.set(filePath, visible);
-    return visible;
-  };
 }
 
 /** Preserve unresolved header declarations in the ordinary pre-finalize scope facts. */
@@ -390,6 +387,11 @@ const namespaceAliases = new WeakMap<
   Map<ScopeId, Map<string, NamespaceAliasTarget>>
 >();
 const classScopeIds = new WeakMap<ScopeResolutionIndexes, ReadonlyMap<string, ScopeId>>();
+
+/** Look up a member's result where its class was declared. */
+export function cppClassScopeId(indexes: ScopeResolutionIndexes, classId: string) {
+  return classScopeIds.get(indexes)?.get(classId);
+}
 
 function visibleNamespaceAlias(
   name: string,
@@ -542,13 +544,7 @@ export function populateCppUsingBindings(
     bucket.set(name, value);
   };
   const byFile = new Map(parsedFiles.map((parsed) => [parsed.filePath, parsed]));
-  const visibleFiles = createIncludeClosure((filePath) => {
-    const parsed = byFile.get(filePath);
-    if (parsed === undefined) return [];
-    return (indexes.imports.edgesAt(parsed.moduleScope) ?? []).flatMap((edge) =>
-      edge.targetFile !== null && edge.linkStatus !== 'unresolved' ? [edge.targetFile] : [],
-    );
-  });
+  const visibleFiles = cppIncludeClosure(indexes);
   const consumersByHeader = new Map<
     string,
     Map<ScopeId, Pick<Range, 'startLine' | 'startCol'> | undefined>

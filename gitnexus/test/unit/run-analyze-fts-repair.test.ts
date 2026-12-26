@@ -1360,18 +1360,28 @@ describe('runFullAnalysis wipe-and-restore vector-index stamp (tri-review 466951
         { onProgress: () => {} },
       );
 
-      // The recreation seam fired exactly once…
       expect(buildVectorIndex).toHaveBeenCalledTimes(1);
-      // …the restore first clears the exact target id, then submits the
-      // cached row (one 200-row batch)…
+      // The restore clears only the target key before writing the cached chunk.
       expect(executeWithReusedStatement).toHaveBeenCalledTimes(2);
       const [deleteCall, restoreCall] = executeWithReusedStatement.mock.calls;
+      const id = `${RESTORED_NODE_ID}:0`;
       expect(deleteCall[0]).toContain('DELETE e');
-      expect(deleteCall[1]).toEqual([{ id: `${RESTORED_NODE_ID}:0` }]);
+      expect(deleteCall[1]).toEqual([{ ids: [id] }]);
       expect(restoreCall[0]).toContain('CREATE (e:CodeEmbedding');
-      expect(restoreCall[1]).toHaveLength(1);
-      // …and the persisted stamp reflects the DB's ACTUAL state, not the
-      // platform capability fallback.
+      expect(restoreCall[1]).toEqual([
+        {
+          row0: {
+            id,
+            nodeId: RESTORED_NODE_ID,
+            chunkIndex: 0,
+            startLine: 0,
+            endLine: 3,
+            embedding: new Array(EMBEDDING_DIMS).fill(0),
+            contentHash: 'stub-hash',
+          },
+        },
+      ]);
+      // The persisted stamp reflects the actual state after the failed rebuild.
       const meta = JSON.parse(await fs.readFile(`${storagePath}/meta.json`, 'utf-8')) as RepoMeta;
       expect(meta.capabilities?.vectorSearch.status).toBe('exact-scan');
       expect(meta.stats?.embeddings).toBe(1);

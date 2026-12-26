@@ -1,7 +1,8 @@
 import { expect, it } from 'vitest';
 import { tmpdir } from 'node:os';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import manifest from '../../../package.json' with { type: 'json' };
 import { assertionEvidence } from '../../../tools/scenario-map/consolidation/assertions.js';
 import {
   FixtureCloneIndex,
@@ -266,6 +267,59 @@ it('measures clone coverage using weighted byte spans instead of whole matching 
   expect(found?.kind).toBe('clone');
 });
 
+it('reports the pinned jscpd version without running the engine for empty input', async () => {
+  const run = await runFixtureClones({}, tmpdir(), 'missing-jscpd.js');
+  expect(run.version).toBe(`${manifest.devDependencies.jscpd} (not run: no captured sources)`);
+});
+
+it.each([
+  { method: 'gap', start: 8, retryStart: 2, recover: true },
+  { method: 'gap', start: 8, retryStart: 8, recover: false },
+  { method: 'gap', start: 999, retryStart: 2, recover: false },
+  { method: 'ast', start: 8, retryStart: 2, recover: false },
+])(
+  'rechecks only reversed in-bounds corpus gaps ($method, $start → $retryStart)',
+  async ({ method, start, retryStart, recover }) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'fixture-gap-'));
+    const other: [string, string][] = [['main.ts', SOURCE + '// other']];
+    const otherKey = sha1(JSON.stringify(other));
+    const cli = path.join(root, 'detector.cjs');
+    try {
+      writeFileSync(
+        cli,
+        `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      if (process.argv.includes('--version')) { console.log('test'); process.exit(0); }
+      const inputs = process.argv.slice(2, process.argv.indexOf('--config'));
+      const out = process.argv[process.argv.indexOf('--output') + 1];
+      const pair = inputs.length === 2;
+      const file = key => ({
+        name: path.join(pair ? path.dirname(inputs[0]) : inputs[0], key, 'main.ts'),
+        startLoc: { position: pair ? ${retryStart} : ${start} }, endLoc: { position: 6 },
+        start: 1, end: 1,
+      });
+      const match = { kind: 'similar', method: '${method}', tokens: 15,
+        firstFile: file('${key}'), secondFile: file('${otherKey}') };
+      fs.writeFileSync(path.join(out, 'jscpd-report.json'), JSON.stringify({ duplicates: [match] }));
+    `,
+      );
+      const result = runFixtureClones({ ...sources, [otherKey]: other }, root, cli);
+      if (!recover) {
+        await expect(result).rejects.toThrow('invalid jscpd source span');
+        return;
+      }
+      const run = await result;
+      expect(run.verifiedPairs).toBe(1);
+      expect(run.clones).toMatchObject([
+        { a: { source: key, start: 2, end: 6 }, b: { source: otherKey, start: 2, end: 6 } },
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
 it('runs the pinned external clone engine on renamed and partial fixture functions', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'fixture-clone-test-'));
   const renamed: [string, string][] = [
@@ -282,7 +336,7 @@ it('runs the pinned external clone engine on renamed and partial fixture functio
   try {
     const all = { ...sources, [renamedKey]: renamed, [longerKey]: longer };
     const run = await runFixtureClones(all, root);
-    expect(run.version).toContain('5.4.3');
+    expect(run.version).toBe(`jscpd ${manifest.devDependencies.jscpd}`);
     const index = new FixtureCloneIndex(all, run);
     expect(
       index.compare(profile, { ...profile, sourceKeys: [renamedKey], contentKey: 'renamed' })

@@ -58,6 +58,16 @@ export default defineConfig({
   test: {
     ...rootTest,
     dangerouslyIgnoreUnhandledErrors: false,
-    projects: [{ extends: true, test: { name: 'mutation', include: scope.testFiles } }],
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'mutation',
+          include: scope.testFiles,
+          // The runners prepend setup that must finish before the project hooks.
+          sequence: { setupFiles: 'list' },
+        },
+      },
+    ],
   },
 });

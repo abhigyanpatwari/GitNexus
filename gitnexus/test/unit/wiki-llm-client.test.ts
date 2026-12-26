@@ -17,6 +17,7 @@ import {
   parseLLMAllowedInsecureHttpHosts,
   resolveLLMConfig,
   validateLLMBaseUrl,
+  type LLMConfig,
 } from '../../src/core/wiki/llm-client.js';
 
 describe('isAzureProvider', () => {
@@ -727,6 +728,150 @@ describe('callLLM — Azure content_filter error', () => {
         temperature: 0,
       }),
     ).rejects.toThrow('LLM API error (400)');
+  });
+});
+
+describe('callLLM: provider error inside a 200 response', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const config: LLMConfig = {
+    apiKey: 'sk-test',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'some/model',
+    maxTokens: 100,
+    temperature: 0,
+    provider: 'openrouter',
+  };
+  const error = { code: 502, message: 'Provider disconnected' };
+
+  function stubStream(...chunks: unknown[]): void {
+    const body = chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)));
+  }
+
+  it.each([
+    [
+      'on the chunk',
+      { error, choices: [{ delta: { content: '' }, finish_reason: 'error' }] },
+      '502: Provider disconnected',
+    ],
+    ['on a chunk without choices', { error }, '502: Provider disconnected'],
+    [
+      'on the choice',
+      { choices: [{ delta: {}, finish_reason: 'error', error }] },
+      '502: Provider disconnected',
+    ],
+    [
+      'on the choice alongside an empty top-level error',
+      { error: '', choices: [{ delta: {}, error }] },
+      '502: Provider disconnected',
+    ],
+    ['as a string', { error: 'upstream closed' }, 'error: upstream closed'],
+    [
+      'as a finish reason only',
+      { choices: [{ delta: {}, finish_reason: 'error' }] },
+      'error: no message',
+    ],
+  ])('rejects a partial streamed answer with the error %s', async (_where, chunk, reason) => {
+    stubStream({ choices: [{ delta: { content: '# Auth\n\nThe auth mod' } }] }, chunk);
+
+    await expect(callLLM('prompt', config, undefined, { onChunk: () => {} })).rejects.toThrow(
+      `LLM API error mid-stream: ${reason}`,
+    );
+  });
+
+  it.each(['\n', '\r\n', '\r'])('rejects a multiline SSE error with %j separators', async (eol) => {
+    const wire = [
+      'data: {"choices":[{"delta":{"content":"partial page"}}]}',
+      '',
+      'data: {"error":',
+      ': keep-alive',
+      'data: {"code":502,"message":"Provider disconnected"}}',
+      '',
+      '',
+    ].join(eol);
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of new TextEncoder().encode(wire)) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)));
+
+    await expect(callLLM('prompt', config, undefined, { onChunk: vi.fn() })).rejects.toThrow(
+      'LLM API error mid-stream: 502: Provider disconnected',
+    );
+  });
+
+  it('keeps complete records after a malformed line and assembles the next multiline event', async () => {
+    const wire = [
+      'data: malformed',
+      'data: {"choices":[{"delta":{"content":"complete"}}]}',
+      '',
+      'data: {"choices":',
+      'data: [{"delta":{"content":" page"}}]}',
+      '',
+      '',
+    ].join('\n');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(wire)));
+
+    await expect(callLLM('prompt', config, undefined, { onChunk: vi.fn() })).resolves.toMatchObject(
+      {
+        content: 'complete page',
+      },
+    );
+  });
+
+  it('keeps a completed Anthropic page when the provider rejects stream cancellation', async () => {
+    const wire = [
+      'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"complete page"}}',
+      'data: {"type":"message_stop"}',
+      '',
+    ].join('\n\n');
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(wire));
+      },
+      cancel() {
+        throw new Error('provider already closed');
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)));
+
+    const anthropic: LLMConfig = { ...config, provider: 'anthropic' };
+    await expect(callLLM('prompt', anthropic, undefined, { onChunk: vi.fn() })).resolves.toEqual({
+      content: 'complete page',
+    });
+    expect(body.locked).toBe(false);
+  });
+
+  it('accepts chunks with a null error field', async () => {
+    stubStream(
+      { error: null, choices: [{ delta: { content: 'done' }, finish_reason: null, error: null }] },
+      { error: null, choices: [{ delta: {}, finish_reason: 'stop', error: null }] },
+    );
+
+    await expect(
+      callLLM('prompt', config, undefined, { onChunk: () => {} }),
+    ).resolves.toMatchObject({ content: 'done' });
+  });
+
+  it.each([
+    ['body', { error }],
+    [
+      'choice alongside an empty top-level error',
+      { error: '', choices: [{ message: { content: 'partial page' }, error }] },
+    ],
+    [
+      'choice, next to partial content',
+      { choices: [{ message: { content: 'The auth mod' }, finish_reason: 'error', error }] },
+    ],
+  ])('rejects a non-streaming answer with the error on the %s', async (_where, body) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(body)));
+
+    await expect(callLLM('prompt', config)).rejects.toThrow(
+      'LLM API error: 502: Provider disconnected',
+    );
   });
 });
 

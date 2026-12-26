@@ -1,5 +1,18 @@
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
 
+/**
+ * A fold outside portable Express syntax can still prove a Hono path. `rejected-literal` marks
+ * paths written as string literals of which at least one is rejected by Express 5 (`hono` holds
+ * them as written). `throws` marks a path read before the declaration that holds it has run: the
+ * registration throws under every framework, so nothing chained after it runs.
+ */
+export type FrameworkPaths =
+  | string[]
+  | {
+      hono: string[];
+      express: 'unknown' | 'unverified' | 'optional-parameter' | 'rejected-literal' | 'throws';
+    };
+
 /** Provider-private facts. Only JSON values cross the worker/cache boundary. */
 export type FrameworkExpression =
   | { kind: 'unknown' }
@@ -19,15 +32,19 @@ export type FrameworkExpression =
       callee: FrameworkExpression;
       construct: boolean;
       argumentCount: number;
-      paths: string[] | null;
+      paths: FrameworkPaths | null;
     };
 
 export interface FrameworkCallFact {
   receiver: FrameworkExpression;
   method: string;
   arguments: FrameworkExpression[];
-  paths: string[] | null;
+  paths: FrameworkPaths | null;
   lineNumber: number;
+  /** Source position of a method also captured as a possible HTTP client request. */
+  methodSite?: string;
+  /** Calls in the same block can be ordered, including multiple calls on one line. */
+  position?: { block: number; offset: number };
   handlerName?: string;
 }
 
@@ -35,8 +52,9 @@ export interface FrameworkCallFact {
 export interface FrameworkInvocationFact {
   callee: FrameworkExpression;
   arguments: FrameworkExpression[];
-  /** Literal paths of each argument, for a path forwarded as a parameter. */
-  paths: (string[] | null)[];
+  /** The paths each argument can hold (a literal, or constants the provider folds), for a path
+   * forwarded as a parameter. */
+  paths: (FrameworkPaths | null)[];
 }
 
 export interface FrameworkRouteFacts {
@@ -54,11 +72,16 @@ export interface FrameworkRouteFacts {
 export interface FrameworkAllocation {
   id: string;
   kind: 'app' | 'router' | 'hono';
+  optionalParameters?: true;
 }
 
 /** Source registration identity survives mount expansion for provider adapters. */
 export interface FrameworkRoute extends ExtractedDecoratorRoute {
   frameworkCall?: FrameworkCallFact;
+  /** A saved builder and a direct call can register on the same router. */
+  frameworkReceiverId?: string;
+  /** Registrations on one route builder share the position where the builder was created. */
+  headOrder?: { stack: string; offset: number };
 }
 
 export interface FrameworkRegistration {

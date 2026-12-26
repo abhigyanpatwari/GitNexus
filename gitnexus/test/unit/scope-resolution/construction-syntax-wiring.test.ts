@@ -25,6 +25,9 @@ describe('constructionSyntax wiring inventory', () => {
     expect(Object.fromEntries(wired)).toEqual({
       csharp: { keyword: 'new' },
       javascript: { keyword: 'new' },
+      // The compiler fixture Inherited.kt needs the constructed receiver
+      // to select the extension on its base class in Renderer().asText().
+      kotlin: { bare: true },
       python: { bare: true },
       ruby: { selector: 'new' },
       typescript: { keyword: 'new' },
@@ -33,13 +36,12 @@ describe('constructionSyntax wiring inventory', () => {
 
   it('leaves the languages that already resolve the shape unwired', () => {
     // Java resolves it via the #2564 object_creation_expression capture
-    // rewrite; php/swift/dart/kotlin via their own capture-side paths.
+    // rewrite; php/swift/dart via their own capture-side paths.
     for (const language of [
       SupportedLanguages.Java,
       SupportedLanguages.PHP,
       SupportedLanguages.Swift,
       SupportedLanguages.Dart,
-      SupportedLanguages.Kotlin,
     ] as const) {
       const resolver = SCOPE_RESOLVERS.get(language);
       expect(resolver, `${language} resolver is registered`).toBeDefined();

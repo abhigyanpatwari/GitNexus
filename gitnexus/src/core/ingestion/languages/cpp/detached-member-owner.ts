@@ -35,6 +35,7 @@ const CPP_QUALIFIED_NAME_TYPES = new Set([
   'qualified_identifier',
   'identifier',
   'operator_name',
+  'operator_cast',
   'destructor_name',
 ]);
 
@@ -140,6 +141,12 @@ export function findCppFunctionDeclarator(node: SyntaxNode): SyntaxNode | null {
   return declarator?.type === 'function_declarator' ? declarator : null;
 }
 
+/** Locate the `qualified_identifier` on an out-of-line function/operator declarator. */
+function directQualifiedDeclarator(node: SyntaxNode): SyntaxNode | null {
+  const declarator = node.childForFieldName?.('declarator');
+  return declarator?.type === 'qualified_identifier' ? declarator : null;
+}
+
 /** Extract the leaf name node from a C++ `qualified_identifier` chain (`N::Box::save` -> `save`). */
 export function unwrapCppQualifiedNameNode(qualNode: SyntaxNode): SyntaxNode | null {
   let current: SyntaxNode | null = qualNode;
@@ -155,12 +162,26 @@ export function unwrapCppQualifiedNameNode(qualNode: SyntaxNode): SyntaxNode | n
  * looking through one `(...)` wrapper, or null for an unqualified name.
  */
 export function findCppQualifiedDeclarator(funcDeclarator: SyntaxNode): SyntaxNode | null {
+  if (funcDeclarator.type === 'qualified_identifier') return funcDeclarator;
   const inner = funcDeclarator.childForFieldName?.('declarator');
   const named =
     inner?.type === 'parenthesized_declarator'
       ? inner.namedChildren?.find((c) => c.type === 'qualified_identifier')
       : inner;
   return named?.type === 'qualified_identifier' ? named : null;
+}
+
+/** The `qualified_identifier` for an out-of-line function, method, or conversion operator. */
+export function findCppOutOfLineQualifiedDeclarator(node: SyntaxNode): SyntaxNode | null {
+  const funcDeclarator = findCppFunctionDeclarator(node);
+  if (funcDeclarator !== null) return findCppQualifiedDeclarator(funcDeclarator);
+  return directQualifiedDeclarator(node);
+}
+
+/** Accept only conversion operators under a qualified definition declarator. */
+export function conversionDeclaratorName(declarator: SyntaxNode): SyntaxNode | null {
+  const name = unwrapCppQualifiedNameNode(declarator);
+  return name?.type === 'operator_cast' ? name : null;
 }
 
 /** The scope segments a qualified name writes (`N::Box<int>::save` → `N`, `Box<int>`). */
@@ -244,8 +265,7 @@ function joinOwnerSegments(segments: readonly string[]): string {
  */
 export function resolveCppDetachedOwnerName(node: SyntaxNode): string | undefined {
   if (node.type !== 'function_definition') return undefined;
-  const funcDeclarator = findCppFunctionDeclarator(node);
-  const qualified = funcDeclarator ? findCppQualifiedDeclarator(funcDeclarator) : null;
+  const qualified = findCppOutOfLineQualifiedDeclarator(node);
   if (!qualified) return undefined;
   const qualifier = qualifierScopes(qualified);
   if (qualifier.length === 0) return undefined;

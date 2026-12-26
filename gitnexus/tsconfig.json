@@ -13,6 +13,7 @@
     "forceConsistentCasingInFileNames": true,
     "declaration": true,
     "stripInternal": true,
+    "removeComments": true,
     "types": ["node"]
   },
   "include": ["src/**/*"]

@@ -56,12 +56,12 @@ function typeName(typeNode: SyntaxNode): string | null {
  *  its type and constructor arguments in `primary_constructor_base_type`,
  *  so read its `type` field instead of leaking `(args)` into the binding.
  *  Returns null when the type has no base (or an empty base_list). */
-function firstBaseText(typeNode: SyntaxNode): string | null {
+export function firstBaseText(typeNode: SyntaxNode): string | null {
   for (let i = 0; i < typeNode.namedChildCount; i++) {
     const child = typeNode.namedChild(i);
     if (child === null || child.type !== 'base_list') continue;
-    const firstBase = child.namedChild(0);
-    if (firstBase === null) return null;
+    const firstBase = child.namedChildren.find((node) => node.type !== 'comment');
+    if (!firstBase) return null;
     return firstBase.type === 'primary_constructor_base_type'
       ? (firstBase.childForFieldName('type')?.text ?? firstBase.text)
       : firstBase.text;

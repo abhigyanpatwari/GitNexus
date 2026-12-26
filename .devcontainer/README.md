@@ -1,6 +1,6 @@
 # GitNexus Devcontainer
 
-A cross-platform Dev Container with Claude Code, OpenAI Codex CLI, Cursor CLI, Bun, and the native build chain. Every declared mount uses **Linux Docker volumes**. Windows bind mounts, `/workspace-host`, `SYS_ADMIN`, and automatic 9P tuning have been removed.
+A cross-platform Dev Container with Bun and the native build chain. Claude Code, OpenAI Codex CLI and Cursor CLI are installed when the container starts. Every declared mount uses **Linux Docker volumes**. Windows bind mounts, `/workspace-host`, `SYS_ADMIN`, and automatic 9P tuning have been removed.
 
 ## Quick start
 
@@ -193,6 +193,28 @@ VS Code can still copy `~/.gitconfig` and forward credential/SSH-agent helpers s
 
 The legacy `tune-9p.sh` and host-directory helper remain for their existing tests and CI checks. No runtime profile invokes them.
 
+## Installing the CLIs
+
+The image does not contain Claude Code, Codex or Cursor. `post-create.sh` installs them with `agent-clis.cjs` when the container is created, using each vendor's official installer over HTTPS, so you always get the current release and the image build never depends on a vendor release. **The first start needs network access and takes longer.** A CLI that already runs (`~/.local/bin/claude`, `codex`, `cursor-agent`) is skipped.
+
+`~/.local` is the named volume `agent-local-<id>`, so the CLIs install once: a rebuild or recreation reuses the volume and finds them in place, and they update themselves afterwards. To force a reinstall of one CLI, delete its launcher in `~/.local/bin` and run `node .devcontainer/agent-clis.cjs`; to reinstall all of them, remove the container, then only the `agent-local-<id>` volume, and create the container again. Anything under `~/.local` persists, so the image keeps its own files elsewhere (Bun is in `~/.bun`).
+
+A failed install never fails container creation. It prints one warning per CLI and carries on with the others:
+
+```text
+[agent-clis] WARNING: could not install Codex (download failed: curl: (6) Could not resolve host: chatgpt.com). The container works without it. Install it later with: node .devcontainer/agent-clis.cjs (applies the host CA bundle, if one was passed in). Or run the vendor installer directly: curl --proto =https --proto-redir =https -fsSL --retry 3 --max-time 120 https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh (behind a TLS-intercepting proxy, first point CURL_CA_BUNDLE and SSL_CERT_FILE at a PEM bundle that includes your CA).
+```
+
+Run `node .devcontainer/doctor.cjs` to see each CLI's version, installation instructions for a missing launcher, or the error code from a failed version check. Run `node .devcontainer/agent-clis.cjs` to retry installation for any CLI that fails its version check, then `node .devcontainer/agent-setup.cjs` to configure it.
+
+### Behind a TLS-intercepting proxy
+
+When the host has `NODE_EXTRA_CA_CERTS` set to a PEM bundle, the CLI installs trust it too. `initialize-volumes.cjs` copies the file into the read-only `/host` snapshot as `/host/.devcontainer-extra-ca.pem`, and `agent-clis.cjs` builds a temporary bundle of the system roots plus that file, as `build-ca.sh` does for the image build. It sets `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` for the download and the installer only, then deletes the bundle. TLS verification stays on, and the image never contains the bundle. The log shows `[agent-clis] <CLI>: trusting the host CA bundle (NODE_EXTRA_CA_CERTS)`.
+
+The file is accepted when it is a regular file (a symlink is followed and copied as its contents) of at most 4 MiB that holds a PEM certificate. Anything else prints `[volumes] NODE_EXTRA_CA_CERTS not passed to the container: <reason>` on the host and is skipped without failing initialization. With the variable unset or unusable, an earlier copy is removed.
+
+`initializeCommand` runs on the host at every container start, so the copy is refreshed each time. VS Code must have been started with the variable set (restart it after changing its environment). The installs themselves run at container creation, so after changing the bundle either rebuild/recreate the container, or restart it and run `node .devcontainer/agent-clis.cjs` in the existing one.
+
 ## First-time CLI authentication
 
 A host login present when snapshots are first created can seed the container. Otherwise log in inside it. In-container credentials persist in writable volumes and do not flow back to the host.
@@ -203,7 +225,7 @@ A host login present when snapshots are first created can seed the container. Ot
 claude login
 ```
 
-Opens a browser auth flow. VS Code's port forwarding handles the OAuth callback automatically. After auth, `~/.claude/` is populated in the container volume. The `DISABLE_AUTOUPDATER=1` env var prevents the in-container CLI from auto-updating — rebuild the container to pick up a newer Claude Code.
+Opens a browser auth flow. VS Code's port forwarding handles the OAuth callback automatically. After auth, `~/.claude/` is populated in the container volume. The CLI updates itself; recreating the container installs the current release.
 
 ### OpenAI Codex CLI
 
@@ -306,7 +328,7 @@ claude plugin test .devcontainer/agent-assets/side-panels
 
 ## Rebuild / reset
 
-- **Rebuild Container** reuses source, snapshots, credentials, sessions, dependencies, and caches. An initialized source volume is never re-seeded.
+- **Rebuild Container** reuses source, snapshots, credentials, sessions, dependencies, caches, and the installed CLIs (`agent-local-<id>`). An initialized source volume is never re-seeded.
 - **Rebuild Container Without Cache** refreshes image layers while retaining volumes.
 - For ownership errors, first rebuild: source preparation runs as root, and lifecycle hooks repair writable config and dependency volumes.
 - To reset a CLI, back up its container-only configuration/plugins, then remove only its `<cli>-config-<id>` volume after removing the container. Reopening seeds from the existing snapshot. Separate session volumes remain.
@@ -316,19 +338,26 @@ claude plugin test .devcontainer/agent-assets/side-panels
 
 ## Bumping CLI versions
 
-Claude Code, Codex, and Cursor install the latest available release at image build time using their official shell installers. Rebuild without the Docker cache to refresh those image layers. Bun's version is pinned by `BUN_VERSION` in `.devcontainer/devcontainer.json` `build.args`; the Node base image is pinned by digest in the Dockerfile.
+Claude Code, Codex, and Cursor are not pinned and not part of the image: they install the latest release when the container is created (see Installing the CLIs). Bun's version is pinned by `BUN_VERSION` in `.devcontainer/devcontainer.json` `build.args`; the Node base image is pinned by digest in the Dockerfile.
 
-The Dockerfile checks the four installer scripts against pinned SHA-256 hashes before running them. If an upstream script changes, review the new script from the official HTTPS URL before updating its hash.
+The Dockerfile downloads Bun's release artifact for `BUN_VERSION` and checks it against the SHA-256 values of the `linux-x64`, `linux-x64-baseline` and `linux-aarch64` builds in that release's published `SHASUMS256.txt` (x64 takes the baseline build when the build machine has no AVX2, as Bun's own installer does) (`https://github.com/oven-sh/bun/releases/download/bun-v<version>/SHASUMS256.txt`). When you change `BUN_VERSION`, replace all three values in the Dockerfile from that file.
 
-Codex uses the [official standalone installer](https://developers.openai.com/codex/cli/) (`curl -fsSL https://chatgpt.com/codex/install.sh | sh`) rather than npm. The build runs it non-interactively and checks `codex --version`. Its native packages normally live under `~/.codex/packages/standalone`, inside the persistent config volume. The image keeps a package seed outside that mount; `post-create.sh` restores it when Codex cannot run, including when rebuilding with a config volume created by the previous npm-based image. A working standalone release already in the volume is kept. This avoids another download during setup and leaves credentials, configuration, and sessions intact.
+Codex's standalone packages live under `~/.codex/packages/standalone`, inside the persistent config volume; its launcher is `~/.local/bin/codex`, inside `agent-local-<id>`. Reused volumes behave as follows:
+
+- **Both volumes kept** (the usual rebuild): the launcher runs, nothing is downloaded.
+- **`agent-local-<id>` is new** (first rebuild after this change, or after removing it) and `codex-config-<id>` has packages from an older image: the launcher is missing, so the installer runs once and restores it, reusing the packages if it finds them or downloading a newer release. Credentials, config and sessions are not touched.
+- **`codex-config-<id>` reset but `agent-local-<id>` kept**: the launcher is a dangling link, `codex --version` fails, and the installer reinstalls.
+- The older image's `~/.local/share/codex-standalone` seed is gone with that image and is no longer used.
 
 ## Troubleshooting
 
-If an installer fails with `curl: (60) SSL certificate problem`, make sure the
+If the image build fails with `curl: (60) SSL certificate problem`, make sure the
 host VS Code process has `NODE_EXTRA_CA_CERTS` set to the path of your trusted
 PEM CA bundle. Restart VS Code if you changed its environment, then run
 **Dev Containers: Rebuild Container**. BuildKit mounts the bundle only during
 the download steps, which keep TLS verification enabled.
+
+The same bundle is used for the CLI installs at container start; see Installing the CLIs. If they still report `SSL certificate problem`, check the `[volumes]` output of the last start for a rejected bundle.
 
 If a native addon fails with `GLIBCXX_3.4.31 not found`, run **Dev Containers:
 Rebuild Container** after updating this checkout. The image uses Debian 13

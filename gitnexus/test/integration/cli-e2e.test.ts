@@ -375,6 +375,9 @@ describe('CLI end-to-end', () => {
   // an earlier sibling test's analyze cannot push this one onto the
   // alreadyUpToDate fast path, which would skip the very wiring this
   // test is here to protect.
+  //
+  // The same run guards #1194: with piped stdio (Docker without -t, CI),
+  // analyze used to print no progress at all until it finished.
   it('analyze persists meta.json AND a matching registry entry (#1169)', () => {
     const gnHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-1169-home-'));
     const repo = makeMiniRepoCopy('mini-repo', 'gn-1169-repo-');
@@ -400,6 +403,13 @@ describe('CLI end-to-end', () => {
           `stderr: ${result.stderr}`,
         ].join('\n'),
       ).toBe(0);
+
+      // #1194: no terminal here, so progress arrives as plain lines, with no
+      // bar characters and no cursor controls in what is a log.
+      expect(result.stderr).toMatch(/^\s*0% \| Initializing\.\.\./m);
+      expect(result.stderr).toMatch(/^\s*100% \| Done/m);
+      expect(result.stderr).not.toMatch(/[█░]/);
+      expect(`${result.stdout}${result.stderr}`).not.toContain('\x1b');
 
       // Both metadata filenames must exist after a successful analyze:
       // gitnexus.json is the primary (what assertAnalysisFinalized checks —
@@ -444,7 +454,7 @@ describe('CLI end-to-end', () => {
 
   it('already-up-to-date analyze fails when registry entry is missing (#1169)', () => {
     const gnHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-1169-fastpath-home-'));
-    const repo = makeMiniRepoCopy('mini-repo', 'gn-1169-fastpath-repo-');
+    const repo = makeMiniRepoCopy('mini repo', 'gn-1169-fastpath-repo-');
     const repoParent = path.dirname(repo);
 
     try {
@@ -467,7 +477,13 @@ describe('CLI end-to-end', () => {
       // not discoverable because the global registry entry is missing.
       fs.writeFileSync(path.join(gnHome, 'registry.json'), '[]', 'utf-8');
 
-      const second = runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 90_000);
+      // Repair must target the analyzed checkout even when invoked from outside it.
+      const second = runCliWithEnv(
+        ['analyze', repo],
+        repoParent,
+        { GITNEXUS_HOME: gnHome },
+        90_000,
+      );
       expect(
         second.status,
         [
@@ -479,6 +495,23 @@ describe('CLI end-to-end', () => {
       expect(`${second.stdout}${second.stderr}`).toMatch(/Analysis did not finalize/i);
       expect(`${second.stdout}${second.stderr}`).toMatch(/registry entry/i);
       expect(second.status).toBe(1);
+
+      // Re-running the same command fails the same way, so the output has to
+      // name the command that registers the existing index, and it has to work.
+      expect(`${second.stdout}${second.stderr}`).toContain(`Run gitnexus index "${repo}"`);
+      expect(`${second.stdout}${second.stderr}`).not.toMatch(/Re-run "gitnexus analyze"/);
+      const registered = runCliWithEnv(
+        ['index', repo],
+        repoParent,
+        { GITNEXUS_HOME: gnHome },
+        90_000,
+      );
+      expect(registered.status, `stdout: ${registered.stdout}\nstderr: ${registered.stderr}`).toBe(
+        0,
+      );
+      const third = runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 90_000);
+      expect(third.status, `stdout: ${third.stdout}\nstderr: ${third.stderr}`).toBe(0);
+      expect(third.stdout).toMatch(/Already up to date/);
     } finally {
       cleanupTempDirSync(gnHome);
       cleanupTempDirSync(repoParent);

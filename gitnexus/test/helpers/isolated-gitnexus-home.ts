@@ -20,6 +20,9 @@ import path from 'node:path';
 
 export default function setup(): () => void {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-test-home-'));
+  // Setup and uninstall tests redirect HOME. An inherited CODEX_HOME would
+  // still point them at the developer's real MCP config and hooks.
+  delete process.env.CODEX_HOME;
   process.env.GITNEXUS_HOME = home;
   process.env.GITNEXUS_EMBEDDING_RUNTIME_DIR = path.join(home, 'embedding-runtime');
   return () => {

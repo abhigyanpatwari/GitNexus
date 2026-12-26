@@ -45,7 +45,12 @@ import {
   type RefinementFileContext,
 } from './typescript-refinement.js';
 import type { FunctionCfg } from '../types.js';
-import type { StatementValueFacts, ValueExpression } from '../../taint/value-refinement.js';
+import { readBarrierEffects } from '../../languages/typescript/barrier-effects.js';
+import type {
+  BarrierEffects,
+  StatementValueFacts,
+  ValueExpression,
+} from '../../taint/value-refinement.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { BindingEntry, SiteArgOccurrence, SiteRecord, StatementFacts } from '../types.js';
 import { alphabetFromAnchoredPattern, barrierRegexFlagsOk } from '../../taint/barrier-alphabet.js';
@@ -58,16 +63,10 @@ const NESTED_FUNCTION_TYPES = new Set([
   'method_definition',
   'generator_function_declaration',
   'generator_function',
-  'async_function_declaration',
-  'async_arrow_function',
 ]);
 
 /** Function-ish declaration statements whose NAME still binds in the enclosing scope. */
-const FUNCTION_DECL_TYPES = new Set([
-  'function_declaration',
-  'generator_function_declaration',
-  'async_function_declaration',
-]);
+const FUNCTION_DECL_TYPES = new Set(['function_declaration', 'generator_function_declaration']);
 
 /**
  * Nodes that open a lexical scope for `let`/`const`/`class`/catch bindings.
@@ -146,6 +145,7 @@ export class TsHarvester {
   private captureShapes = false;
   private readonly checkDynamicNames: boolean;
   private readonly hasGuardCandidate: boolean;
+  private readonly hasBarrierCandidate: boolean;
   private activeShapes?: {
     sites?: Map<number, number>;
     definitions?: NonNullable<StatementValueFacts['definitions']>[number][];
@@ -194,6 +194,9 @@ export class TsHarvester {
     const source = fnNode.text;
     this.checkDynamicNames =
       source.includes('eval') || source.includes('arguments') || source.includes('\\');
+    // All supported alphabet validator names contain this stem. Most functions
+    // need no additional operand facts or call-end anchors.
+    this.hasBarrierCandidate = /valid/i.test(source);
     this.hasGuardCandidate =
       source.includes('test') || source.includes('===') || source.includes('!==');
     if (
@@ -456,12 +459,28 @@ export class TsHarvester {
 
   // ── phase 2: per-statement fact extraction ───────────────────────────────
 
+  private accumulator(node: SyntaxNode): FactAccumulator {
+    const line = node.startPosition.row + 1;
+    if (!this.hasBarrierCandidate) return new FactAccumulator(line);
+    return new FactAccumulator(
+      line,
+      () =>
+        readBarrierEffects(node, {
+          resolve: (id) => this.resolve(id),
+          key: staticTsKeyName,
+          opaque: (n) => NESTED_FUNCTION_TYPES.has(n.type) || TYPE_CONTEXT_TYPES.has(n.type),
+          external: (id) => this.bindings[this.resolve(id)]?.synthetic === true,
+        }),
+      [node.startIndex, node.endIndex],
+    );
+  }
+
   /**
    * Def/use facts for one statement (or construct-header expression) node.
    * Safe from any walk order — resolution consults the completed scope tree.
    */
   facts(node: SyntaxNode): StatementFacts {
-    const acc = new FactAccumulator(node.startPosition.row + 1);
+    const acc = this.accumulator(node);
     if (!this.refinementSafe || (!this.hasGuardCandidate && !this.needsValueFacts)) {
       this.walkValue(node, acc);
       return acc.finish();
@@ -506,14 +525,14 @@ export class TsHarvester {
    * inside becomes a may-def.
    */
   factsConditional(node: SyntaxNode): StatementFacts {
-    const acc = new FactAccumulator(node.startPosition.row + 1);
+    const acc = this.accumulator(node);
     this.conditional(() => this.walkValue(node, acc));
     return acc.finish();
   }
 
   /** Facts for a `for (left in/of right)` head: left binds/assigns, right is used. */
   forInHeadFacts(stmt: SyntaxNode): StatementFacts {
-    const acc = new FactAccumulator(stmt.startPosition.row + 1);
+    const acc = this.accumulator(stmt);
     const left = stmt.childForFieldName('left');
     const right = stmt.childForFieldName('right');
     if (left) this.walkDefPattern(left, acc);
@@ -623,7 +642,8 @@ export class TsHarvester {
   }
 
   private use(nameNode: SyntaxNode, acc: FactAccumulator): void {
-    acc.addUse(this.resolve(nameNode));
+    // Bare identifier in value position — mark for barrier property-path (#4399).
+    acc.addUse(this.resolve(nameNode), 'argBare');
   }
 
   /** Value-position walk: collect uses; route def positions to the pattern walk. */
@@ -909,7 +929,7 @@ export class TsHarvester {
     // `node` IS the call_expression/new_expression — the SAME node the
     // scope-extractor anchors `@reference.call.*` (its `atRange`) on (KTD7).
     const position = node.startPosition;
-    const siteIdx = acc.openCallSite(kind, [position.row + 1, position.column]);
+    const siteIdx = acc.openCallSite(kind, [position.row + 1, position.column], node.endIndex);
     let capturedArgs: SyntaxNode[] | undefined;
     let argumentValues: ValueExpression[] | undefined;
     if (argsNode?.type === 'arguments' && argsNode.namedChildCount > 0 && this.captureShapes) {
@@ -986,7 +1006,8 @@ export class TsHarvester {
           const value = argumentValues?.[pos];
           // Value capture already resolved a bare identifier against the same
           // completed scopes. Still record its use in the active call frame.
-          if (arg.type === 'identifier' && value?.kind === 'binding') acc.addUse(value.binding);
+          if (arg.type === 'identifier' && value?.kind === 'binding')
+            acc.addUse(value.binding, 'argBare');
           else this.walkValue(arg, acc);
         }
         pos++;
@@ -1038,9 +1059,12 @@ export class TsHarvester {
     }
     let rootIdx: number | undefined;
     let rootSegment: string | undefined;
+    // Dynamic keys (`data[key]`) are unproven properties — mark the root so
+    // barriers on the whole binding or on one property cannot vouch for it (#4424).
+    const hasDynamicAccess = accesses.some((a) => a.dynamicIndex !== undefined);
     if (cur.type === 'identifier') {
       rootIdx = this.resolve(cur);
-      acc.addUse(rootIdx);
+      acc.addUse(rootIdx, hasDynamicAccess ? 'argDynamic' : undefined);
       rootSegment = cur.text;
     } else if (cur.type === 'this' || cur.type === 'super') {
       rootSegment = cur.text; // path segment only — `this`/`super` never bind
@@ -1078,6 +1102,10 @@ interface MutableSite {
   callee?: string;
   receiver?: number;
   args?: SiteArgOccurrence[][];
+  /** See {@link SiteRecord.argBare}. */
+  argBare?: number[][];
+  /** See {@link SiteRecord.argDynamic}. */
+  argDynamic?: number[][];
   resultDefs?: number[];
   spread?: number;
   template?: boolean;
@@ -1119,7 +1147,14 @@ class FactAccumulator {
   /** Stack of open call/new sites — the occurrence fan-out targets. */
   private readonly frames: SiteFrame[] = [];
 
-  constructor(private readonly line: number) {}
+  private barrierCalls?: [number, number][];
+
+  constructor(
+    private readonly line: number,
+    private readonly readEffects?: () => BarrierEffects | undefined,
+    /** Source offsets of the statement; the bound of every barrier offset it records. */
+    private readonly span?: readonly [number, number],
+  ) {}
 
   addDef(idx: number): void {
     if (this.defSeen.has(idx)) return;
@@ -1134,10 +1169,18 @@ class FactAccumulator {
     this.mayDefs.push(idx);
   }
 
-  addUse(idx: number): void {
+  /**
+   * @param argUse — `'argBare'` when the use is a bare identifier in value
+   *   position (`data` in `exec(data)` / `exec(data.host + data)`), `'argDynamic'`
+   *   when it is the root of a dynamic subscript (`data[key]`), absent when it is
+   *   only the object root of a static member chain (`data` in `exec(data.host)`).
+   *   Barrier guards need the distinction (#4399).
+   */
+  addUse(idx: number, argUse?: 'argBare' | 'argDynamic'): void {
     // Occurrence fan-out happens BEFORE the statement-level dedup: `exec(x, x)`
     // records x at BOTH arg positions even though `uses` lists it once.
     this.recordOccurrence(idx);
+    if (argUse) this.recordArgUse(idx, argUse);
     this.addUseWithoutOccurrence(idx);
   }
 
@@ -1177,11 +1220,17 @@ class FactAccumulator {
    * the SAME position the CALLS-edge resolution keys on (KTD7; see
    * {@link SiteRecord.at}).
    */
-  openCallSite(kind: 'call' | 'new', at?: readonly [number, number]): number {
-    const site: MutableSite = { kind };
+  openCallSite(kind: 'call' | 'new', at: readonly [number, number], end: number): number {
+    // Always allocate argBare so its presence marks a provider that tracks
+    // bare-vs-member uses; empty means "no bare identifier in any arg" (#4424).
+    const site: MutableSite = { kind, argBare: [] };
     const parent = this.innermostArgPosition();
     if (parent) site.parent = parent;
-    if (at) site.at = [at[0], at[1]];
+    site.at = [at[0], at[1]];
+    if (this.readEffects) {
+      this.barrierCalls ??= [];
+      this.barrierCalls.push([this.sites.length, end]);
+    }
     this.sites.push(site);
     return this.sites.length - 1;
   }
@@ -1312,7 +1361,31 @@ class FactAccumulator {
     list.push(via === undefined ? bindingIdx : [bindingIdx, via]);
   }
 
+  /** Bare or dynamic-index occurrence in an open argument (#4399 property-path). */
+  private recordArgUse(idx: number, field: 'argBare' | 'argDynamic'): void {
+    for (let i = this.frames.length - 1; i >= 0; i--) {
+      const f = this.frames[i];
+      if (f.argIdx < 0) continue;
+      const site = this.sites[f.siteIdx];
+      const positions = (site[field] ??= []);
+      while (positions.length <= f.argIdx) positions.push([]);
+      const list = positions[f.argIdx];
+      if (!list.includes(idx)) list.push(idx);
+      // Only the innermost arg-active frame — same as a direct identifier use.
+      return;
+    }
+  }
+
   finish(refinement?: StatementValueFacts): StatementFacts {
+    const effects = this.readEffects?.();
+    if (effects || this.barrierCalls) {
+      const barrier = {
+        ...effects,
+        ...(this.barrierCalls ? { calls: this.barrierCalls } : {}),
+        ...(this.span ? { span: this.span } : {}),
+      };
+      refinement = { ...refinement, barrier };
+    }
     return {
       line: this.line,
       defs: this.defs,
@@ -1567,7 +1640,12 @@ function alphabetFromRegexTestCall(expr: SyntaxNode, param: string): string | un
     node.type === 'as_expression' ||
     node.type === 'non_null_expression'
   ) {
-    node = node.namedChildren[0] ?? node;
+    // Tree-sitter never emits an empty wrapper in practice, but a MISSING/ERROR
+    // recovery shape with no named child would make `?? node` spin forever
+    // (#4399). Stop instead of under-killing via an infinite loop.
+    const inner = node.namedChildren[0];
+    if (inner === undefined) return undefined;
+    node = inner;
   }
   if (node.type !== 'call_expression') return undefined;
   const fn = node.childForFieldName('function') ?? node.namedChildren[0];
@@ -1630,7 +1708,30 @@ export function resolveTsFunctionName(fnNode: SyntaxNode): string | undefined {
   return staticTsKeyName(fnNode.childForFieldName('name'));
 }
 
-/** Trim trailing empty arg positions; drop `args` entirely when all-empty. */
+/** Trim trailing empty bare-argument positions, keeping `[]` as the "tracked, no bare uses" sentinel (#4424). */
+function trimBareArguments(site: MutableSite): void {
+  const bare = site.argBare;
+  if (bare === undefined) return;
+  let end = bare.length;
+  while (end > 0 && bare[end - 1].length === 0) end--;
+  if (end < bare.length) site.argBare = bare.slice(0, end);
+}
+
+/** Trim trailing empty dynamic-argument positions; drop `argDynamic` when all-empty. */
+function trimDynamicArguments(site: MutableSite): void {
+  const dynamic = site.argDynamic;
+  if (dynamic === undefined) return;
+  let end = dynamic.length;
+  while (end > 0 && dynamic[end - 1].length === 0) end--;
+  if (end === 0) delete site.argDynamic;
+  else if (end < dynamic.length) site.argDynamic = dynamic.slice(0, end);
+}
+
+/**
+ * Trim trailing empty arg positions; drop `args` when all-empty.
+ * Keep `argBare` even when empty — absence means the provider did not track
+ * bare uses (non-TS harvesters); `[]` means tracked with no bare identifiers.
+ */
 const finalizeSite = (site: MutableSite): SiteRecord => {
   const args = site.args;
   if (args !== undefined) {
@@ -1639,5 +1740,7 @@ const finalizeSite = (site: MutableSite): SiteRecord => {
     if (end === 0) delete site.args;
     else if (end < args.length) site.args = args.slice(0, end);
   }
+  trimBareArguments(site);
+  trimDynamicArguments(site);
   return site as SiteRecord;
 };

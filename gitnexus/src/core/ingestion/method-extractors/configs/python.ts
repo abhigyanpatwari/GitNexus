@@ -309,7 +309,7 @@ export const pythonMethodConfig: MethodExtractionConfig = {
     return (
       hasDecorator(node, 'staticmethod') ||
       hasDecorator(node, 'classmethod') ||
-      funcNode.childForFieldName('name')?.text === '__new__' ||
+      isPythonStaticLikeMethod(funcNode) ||
       classifyPythonBoundReceiver(funcNode)?.kind === 'class'
     );
   },

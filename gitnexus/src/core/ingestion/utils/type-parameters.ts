@@ -71,7 +71,7 @@ export function parseTypeParameterList(text: string): TypeParameter[] | undefine
 }
 
 /** Top-level commas and the closing angle of the parameter list. */
-function* parameterDelimiters(text: string, start: number): Generator<number> {
+export function* parameterDelimiters(text: string, start: number): Generator<number> {
   const finalCloser = text.lastIndexOf('>');
   let depth = 0;
   let inDefault = false;
@@ -186,7 +186,7 @@ function isWholeWord(text: string, index: number, length: number): boolean {
 }
 
 /** Operators in a grouped expression, e.g. `(N >= 1)`, cannot close the outer parameter list. */
-function* ungroupedOffsets(text: string, start = 0): Generator<number> {
+export function* ungroupedOffsets(text: string, start = 0): Generator<number> {
   let depth = 0;
   for (const i of syntaxOffsets(text, start)) {
     const ch = text[i];

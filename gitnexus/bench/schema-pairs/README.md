@@ -34,7 +34,7 @@ Production's former 450-pair surface came out _faster_ than 332 on three of the
 four runs, so at this size the pair count is inside run-to-run noise. Everything
 past ~640 is not.
 
-#2801 remeasured the new 461-pair production surface on Windows six times:
+#2801 measured the 461-pair production surface on Windows six times:
 
 | run | untyped ratio | typed ratio | interpretation                      |
 | --- | ------------- | ----------- | ----------------------------------- |
@@ -50,6 +50,21 @@ The three comparable Windows runs below the 1.5× operational ceiling span
 silently discarded: no pre-registered rule excludes it, and `--check` would
 correctly reject it. These Windows measurements are not combined with the
 historical reference-box rows to infer cross-size ordering.
+
+The current DDL declares 628 pairs. These six Linux x64 runs used Node 22.23.3
+and the same 332-pair reference. The operational ceiling stays at 1.5×.
+
+| Run | Untyped ratio | Typed ratio | Interpretation |
+| --- | --- | --- | --- |
+| 1 | 1.431× | 1.062× | Within budget |
+| 2 | 0.951× | 1.539× | Noise-dominated |
+| 3 | 1.494× | 1.195× | Within budget |
+| 4 | 1.238× | 0.916× | Within budget |
+| 5 | 1.393× | 1.930× | Noise-dominated |
+| 6 | 1.636× | 1.260× | Over budget |
+
+Other benchmarks ran concurrently. The four comparable untyped ratios span
+1.238–1.636×. Run 6 exceeds the ceiling and would fail `--check`.
 
 **Quote the range, not a single run** — one run is not evidence here.
 
@@ -87,7 +102,7 @@ harness fails if the row counts ever differ across sizes.
 | ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 332  | the pre-#2792 hand-written list — the reference for every ratio                                                                                                                                           |
 | 450  | production before Record became linkable (#2801)                                                                                                                                                          |
-| 461  | production today (two cross products + 69 hand-declared pairs)                                                                                                                                            |
+| 628  | current production DDL, checked against the database before timing |
 | 641  | the third cross product `schema.ts` defers (`DEFINITION_ANCHOR_LABELS × {CodeElement, Section, Typedef, Union, Namespace, Impl, TypeAlias, Static, Template}`), which would leave ~29 hand-declared lines |
 | 786  | the size an earlier revision of that comment attributed to the third rule — it is 641; kept as a measured waypoint                                                                                        |
 | 1024 | the full cross product, the ceiling                                                                                                                                                                       |

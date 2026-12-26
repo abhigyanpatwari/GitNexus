@@ -43,8 +43,10 @@ function patternNames(pattern: SyntaxNode): string[] {
     return name?.type === 'shorthand_field_identifier' ? [name.text] : [];
   }
   const type = pattern.childForFieldName('type');
+  // A match arm's guard is the `condition` field of its `match_pattern`. It reads names, it binds none.
+  const guard = pattern.childForFieldName('condition');
   return pattern.namedChildren.flatMap((child) =>
-    child.id === type?.id ? [] : patternNames(child),
+    child.id === type?.id || child.id === guard?.id ? [] : patternNames(child),
   );
 }
 
@@ -90,6 +92,14 @@ export function collectRustNameClaims(root: SyntaxNode): ReadonlyMap<number, rea
     add(ownerOf(node.parent), names, node, { kind: 'import', purpose: 'both', hoisted: true });
     if (gates.has(undefined)) cfgGatedUses.add(rangeKey(nodeToCapture('', node).range));
   };
+  const addGenericParameter = (node: SyntaxNode) => {
+    const name = node.childForFieldName('name');
+    if (name === null) return;
+    add(ownerOf(node.parent), [name.text], node, {
+      purpose: node.type === 'type_parameter' ? 'type' : 'value',
+      hoisted: true,
+    });
+  };
   walkNamedTree(root, (node) => {
     if (node.type === 'use_declaration') {
       addUse(node);
@@ -100,10 +110,8 @@ export function collectRustNameClaims(root: SyntaxNode): ReadonlyMap<number, rea
           availableFrom: { startLine: node.endPosition.row + 1, startCol: node.endPosition.column },
           inactive: 'outer',
         });
-    } else if (node.type === 'type_parameter') {
-      const name = node.childForFieldName('name');
-      if (name !== null)
-        add(ownerOf(node.parent), [name.text], node, { purpose: 'type', hoisted: true });
+    } else if (node.type === 'type_parameter' || node.type === 'const_parameter') {
+      addGenericParameter(node);
     } else if (node.type === 'parameter') {
       const pattern = node.childForFieldName('pattern');
       if (pattern !== null) add(ownerOf(node.parent), patternNames(pattern), node);

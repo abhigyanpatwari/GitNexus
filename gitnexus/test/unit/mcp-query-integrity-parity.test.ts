@@ -15,6 +15,43 @@ const verified = {
 };
 const indexes = { baseline: {}, candidate: { relationshipIntegrity: receipt } };
 
+describe('MCP benchmark definition type parity', () => {
+  const baseline = {
+    definitions: [
+      { id: 'Function:small/0.ts:lookupSmallSource', name: 'lookupSmallSource' },
+      { id: 'File:small/0.ts', name: '0.ts' },
+    ],
+  };
+  const candidate = {
+    definitions: [
+      { ...baseline.definitions[0], type: 'Function' },
+      { ...baseline.definitions[1], type: 'File' },
+    ],
+  };
+  const both = { ...indexes, baseline: indexes.candidate };
+
+  it('derives missing legacy types from the fixture IDs without changing measured rows', () => {
+    const expected = parityBody(baseline, 'baseline', both);
+    expect(expected).toEqual(parityBody(candidate, 'candidate', both));
+    expect(baseline.definitions[0]).not.toHaveProperty('type');
+    expect(expected).toEqual(
+      parityBody({ ...candidate, graph_integrity: verified }, 'candidate', indexes),
+    );
+    expect(parityBody(baseline, 'baseline', indexes)).toEqual(expected);
+  });
+
+  it('still detects missing, wrong or reordered candidate types and changed baseline types', () => {
+    const expected = parityBody(baseline, 'baseline', both);
+    const wrong = { definitions: candidate.definitions.map((row) => ({ ...row, type: 'File' })) };
+    expect(parityBody(baseline, 'candidate', both)).not.toEqual(expected);
+    expect(parityBody(wrong, 'candidate', both)).not.toEqual(expected);
+    expect(parityBody(wrong, 'baseline', both)).not.toEqual(expected);
+    expect(
+      parityBody({ definitions: [...candidate.definitions].reverse() }, 'candidate', both),
+    ).not.toEqual(expected);
+  });
+});
+
 describe('MCP benchmark legacy receipt parity', () => {
   it('validates and removes only the candidate receipt for a legacy baseline', () => {
     const baseline = { definitions: [{ id: 'one' }] };

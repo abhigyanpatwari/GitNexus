@@ -4,10 +4,13 @@
  * `emitCppScopeCaptures` populates several MODULE-LEVEL maps as a side effect
  * that are NOT part of the returned `ParsedFile`'s scopes/defs:
  *
- *   - `argInfoBySite` / `noAdlSites`            (adl.ts)
+ *   - `argInfoBySite` / `noAdlSites` / `headerCallbacks` (adl.ts)
  *   - `inlineNamespaceRangesByFile`             (inline-namespaces.ts)
  *   - `fileLocalNames` / `anonymousNamespaceRangesByFile` (file-local-linkage.ts)
  *   - `dependentBasesByFile` / `dependentPackBaseClassesByFile` (two-phase-lookup.ts)
+ *   - `capturedByFile`                         (member-lookup.ts)
+ *   - `factsByFile` via `cppImplicitObjectFacts` (implicit-object.ts)
+ *   - `declarationsByFile`                     (using-bindings.ts)
  *
  * On the worker path those maps are filled in the WORKER process and lost
  * across the worker→main MessageChannel (and the disk-backed parsedfile-store),
@@ -27,6 +30,13 @@
  */
 
 import type { ParsedFile } from 'gitnexus-shared';
+import {
+  cppImplicitObjectFacts,
+  setCppImplicitObjects,
+  type CppImplicitObjectFacts,
+} from './implicit-object.js';
+import { cppIndexDeclarations, type CppIndexDeclaration } from './index-declarations.js';
+import { cppIndexSpecializations, type CppIndexSpecialization } from './index-operand.js';
 import { collectCppUsingDeclarations, type CppUsingDeclaration } from './using-bindings.js';
 import { collectCppAdlSideChannel, applyCppAdlSideChannel, type CppAdlSideChannel } from './adl.js';
 import {
@@ -48,6 +58,11 @@ import {
   collectCppMemberLookupSideChannel,
   type CppMemberLookupSideChannel,
 } from './member-lookup.js';
+import {
+  applyCppCtadSideChannel,
+  collectCppCtadSideChannel,
+  type CppCtadSideChannel,
+} from './ctad.js';
 
 /**
  * Plain JSON-serializable composite of every C++ capture-time side-channel
@@ -69,7 +84,11 @@ export interface CppCaptureSideChannel {
   readonly fileLocal: CppFileLocalSideChannel;
   readonly twoPhase: CppTwoPhaseSideChannel;
   readonly memberLookup: CppMemberLookupSideChannel;
+  readonly implicitObjects?: CppImplicitObjectFacts;
   readonly usingDeclarations?: readonly CppUsingDeclaration[];
+  readonly indexDeclarations?: readonly CppIndexDeclaration[];
+  readonly indexSpecializations?: readonly CppIndexSpecialization[];
+  readonly ctad?: CppCtadSideChannel;
 }
 
 /**
@@ -83,9 +102,16 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
   const fileLocal = collectCppFileLocalSideChannel(filePath);
   const twoPhase = collectCppTwoPhaseSideChannel(filePath);
   const memberLookup = collectCppMemberLookupSideChannel(filePath);
+  const implicitObjects = cppImplicitObjectFacts(filePath);
   const usingDeclarations = collectCppUsingDeclarations(filePath);
+  const indexDeclarations = cppIndexDeclarations(filePath);
+  const indexSpecializations = cppIndexSpecializations(filePath);
+  const ctad = collectCppCtadSideChannel(filePath);
+  const hasCtad =
+    ctad.sites.length > 0 || ctad.classShapes.length > 0 || ctad.deductionGuides.length > 0;
 
   const isEmpty =
+    !adl.callbacks &&
     adl.argInfoBySite.length === 0 &&
     adl.noAdlSites.length === 0 &&
     inlineNamespaceRanges.length === 0 &&
@@ -95,7 +121,9 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     twoPhase.dependentPackBaseClasses.length === 0 &&
     memberLookup.baseEdges.length === 0 &&
     memberLookup.memberUsings.length === 0 &&
-    usingDeclarations.length === 0;
+    usingDeclarations.length + indexSpecializations.length + indexDeclarations.length === 0 &&
+    implicitObjects === undefined &&
+    !hasCtad;
   if (isEmpty) return undefined;
 
   return {
@@ -105,7 +133,11 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     fileLocal,
     twoPhase,
     memberLookup,
+    ...(implicitObjects && { implicitObjects }),
     usingDeclarations,
+    ...(indexDeclarations.length ? { indexDeclarations } : {}),
+    ...(indexSpecializations.length ? { indexSpecializations } : {}),
+    ...(hasCtad ? { ctad } : {}),
   };
 }
 
@@ -123,13 +155,13 @@ export function applyCppCaptureSideChannel(parsed: ParsedFile): void {
   // with C (`{ kind: 'c' }`) and Kotlin (`{ kind: 'kotlin' }`); cleanly
   // ignore a non-C++ payload rather than mis-applying it.
   if (data.kind !== 'cpp') return;
+  setCppImplicitObjects(parsed.filePath, data.implicitObjects);
   if (data.adl !== undefined) applyCppAdlSideChannel(parsed.filePath, data.adl);
   if (data.inlineNamespaceRanges !== undefined) {
     applyCppInlineNamespaceSideChannel(parsed.filePath, data.inlineNamespaceRanges);
   }
   if (data.fileLocal !== undefined) applyCppFileLocalSideChannel(parsed.filePath, data.fileLocal);
   if (data.twoPhase !== undefined) applyCppTwoPhaseSideChannel(parsed.filePath, data.twoPhase);
-  if (data.memberLookup !== undefined) {
-    applyCppMemberLookupSideChannel(parsed.filePath, data.memberLookup);
-  }
+  applyCppMemberLookupSideChannel(parsed.filePath, data.memberLookup);
+  applyCppCtadSideChannel(parsed.filePath, data.ctad);
 }

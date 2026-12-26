@@ -579,7 +579,7 @@ describe('runImpactPDG — empty-ascent note over an incomplete callee set (P2-4
 const FILE = 'src/svc.ts';
 // Ids a real `calleeIds` cell genuinely carries and the descent can never enter.
 // The `Class:` id is the reproduced case — a `new Outer()` call site contributes
-// it (see test/integration/cfg/pdg-chained-receiver-callees.test.ts), which is
+// it (see the TypeScript pdg-chained-receiver-callees conformance suite), which is
 // what inflated the quoted number from 1 to 3 there.
 const UNENTERABLE_CALLEES = [`Class:${FILE}:Outer`, `Interface:${FILE}:Sink.write`] as const;
 const MIXED_CALLEES = [helperCalleeId(FILE), ...UNENTERABLE_CALLEES] as const;

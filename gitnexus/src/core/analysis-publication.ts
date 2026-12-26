@@ -57,7 +57,11 @@ export interface PreparedAnalysisPublication {
 export type AnalysisPublicationOptions = (
   | { mode?: 'staged' }
   | { mode: 'in-place'; attemptId: string }
-) & { waitForProcessExit?: boolean };
+) & {
+  waitForProcessExit?: boolean;
+  deferredSourceFiles?: ReadonlySet<string>;
+  deferredSourceRoot?: string;
+};
 
 export interface AnalysisPublicationActions {
   /** Open read-only and verify graph/schema/FTS against the prepared metadata.
@@ -266,12 +270,34 @@ export async function prepareAnalysisPublication(
   const graphFile =
     mode === 'in-place' && sourceFile !== 'lbug' ? sourceFile : `lbug.generation.${id}`;
   const metadataFile = `analysis-meta-${id}.json`;
+  const processDetection = metadata.processDetection?.coverage
+    ? {
+        ...metadata.processDetection,
+        coverage: { ...metadata.processDetection.coverage, generation: id },
+      }
+    : metadata.processDetection;
   const preparedMeta: RepoMeta = {
     ...metadata,
     vectorGeneration: preserveVectorCoverage(metadata, id),
     graphPath: graphFile,
     graphGeneration: { version: 1, id, coveredContent },
+    processGraphGeneration: processDetection?.coverage ? { version: 1, id } : undefined,
+    processDetection,
   };
+  if (metadata.embeddingDeferred) {
+    const { captureDeferredSources } = await import('../storage/deferred-embedding-snapshot.js');
+    const { embeddingVectorIdentity } = await import('./embeddings/embedding-job-identity.js');
+    const { resolveEmbeddingIdentity } = await import('./embeddings/embedding-identity.js');
+    await captureDeferredSources(
+      root,
+      id,
+      { ...metadata, repoPath: options.deferredSourceRoot ?? metadata.repoPath },
+      options.deferredSourceFiles,
+    );
+    preparedMeta.deferredVectorIdentity = embeddingVectorIdentity(resolveEmbeddingIdentity());
+  } else {
+    delete preparedMeta.deferredVectorIdentity;
+  }
   const bytes = Buffer.from(JSON.stringify(preparedMeta));
   if (bytes.length > MAX_METADATA_BYTES)
     throw new Error('Graph metadata exceeds the supported publication size');

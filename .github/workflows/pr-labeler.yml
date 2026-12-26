@@ -11,12 +11,12 @@ name: PR Conventional Labeler
 #
 #   autolabel (on: pull_request_target)
 #     Needs `pull-requests: write` to apply labels, so must be
-#     pull_request_target. Uses `release-drafter/release-drafter` with
-#     `dry-run: true` to only run the autolabeler against the
-#     `.github/release-drafter.yml` config from the BASE ref (release-
-#     drafter reads the config from the repository's default branch, NOT
-#     the PR head — verify with `gh api repos/release-drafter/release-drafter/contents/...`
-#     or a fork-test PR before merging if the repo is high-value).
+#     pull_request_target. GitHub blocks that event in public repositories
+#     unless an Actions policy allows it for this file (Settings → Actions →
+#     Policies; allow `pull_request` too, or validate-title is blocked).
+#     Uses `release-drafter/release-drafter/autolabeler` with the
+#     `.github/release-drafter.yml` config from the repository's default
+#     branch, NOT the PR head.
 #     `sync-labels: true` in the config removes managed autolabels that no
 #     longer match (e.g. when `!` or `BREAKING CHANGE:` is dropped).
 #
@@ -93,7 +93,10 @@ jobs:
     # Never checks out fork code, never executes fork-controlled input; only
     # reads the PR metadata (title, body, labels) and calls the GitHub API.
     name: Apply conventional label
-    if: github.event_name == 'pull_request_target'
+    # Dependabot labels its own PRs; `sync-labels` would strip those labels.
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -105,12 +108,11 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      # Pinned to v7.2.0. Verify SHA via:
-      #   gh api repos/release-drafter/release-drafter/git/refs/tags/v7.2.0
-      # v7 removed `disable-releaser`; use `dry-run: true` to only autolabel.
-      - uses: release-drafter/release-drafter@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0
+      # Pinned to v7.11.0. Verify SHA via:
+      #   gh api repos/release-drafter/release-drafter/git/refs/tags/v7.11.0
+      # Since v7 the root action only drafts releases; labels need /autolabeler.
+      - uses: release-drafter/release-drafter/autolabeler@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0
         with:
           config-name: release-drafter.yml
-          dry-run: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

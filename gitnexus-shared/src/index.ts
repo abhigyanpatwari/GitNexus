@@ -59,6 +59,7 @@ export type {
   BindingRef,
   ImportEdge,
   TypeRef,
+  TypeBindingTakeover,
   Scope,
   ResolutionEvidence,
   Resolution,
@@ -74,6 +75,7 @@ export type {
 } from './scope-resolution/types.js';
 
 // Evidence + tie-break constants (RFC Appendix A, Appendix B)
+export { EdgeConfidence } from './scope-resolution/edge-confidence.js';
 export { EvidenceWeights, typeBindingWeightAtDepth } from './scope-resolution/evidence-weights.js';
 export { ORIGIN_PRIORITY } from './scope-resolution/origin-priority.js';
 export type { OriginForTieBreak } from './scope-resolution/origin-priority.js';
@@ -106,6 +108,7 @@ export type {
   ReferenceSite,
   ReferenceKind,
   CallForm,
+  IndexOperand,
   MixedChainStep,
 } from './scope-resolution/reference-site.js';
 export type {
@@ -257,6 +260,11 @@ export {
   selectClaimsAtScope,
   rangesOverlap,
 } from './scope-resolution/name-claims.js';
+export {
+  declarationSlotsAt,
+  typeBindingAt,
+  typeBindingTakeoverAt,
+} from './scope-resolution/type-binding-takeovers.js';
 export type {
   NameClaimResult,
   NameClaimSources,

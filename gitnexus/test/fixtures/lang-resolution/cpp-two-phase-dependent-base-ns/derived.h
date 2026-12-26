@@ -6,13 +6,17 @@ namespace geom {
 
 template<class T>
 struct Derived : Base<T> {
-  // Unqualified call to compute() inside a template body whose base is
-  // dependent.  Two-phase lookup: the compiler does NOT look into
-  // Base<T> for this name — so GitNexus must also suppress the edge.
+  // The free function is visible when the template is defined.
   void g() {
     compute();
   }
-  // Unqualified field access — same reasoning applies.
+  void qualified() {
+    this->compute();
+  }
+  // Neither bare name below is declared outside the dependent base.
+  void missing() {
+    memberOnly();
+  }
   int h() {
     return area;
   }

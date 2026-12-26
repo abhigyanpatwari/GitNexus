@@ -407,6 +407,7 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
           : provider.loadResolutionConfig !== undefined
             ? await provider.loadResolutionConfig(ctx.repoPath)
             : undefined;
+        await ctx.options?.onResolutionConfig?.(lang, resolutionConfig);
 
         // Load stored facts before applying the provider's source-read policy.
         // Cached files may need no source text, including during context discovery.
@@ -546,6 +547,7 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
               resolutionOutcomes.push(outcome);
             },
             onResolved: ctx.options?.onScopeResolved,
+            onFreeCallSite: ctx.options?.onFreeCallSite,
             heritageSubstitutions,
             onWarn: (msg) => {
               if (isSemanticModelValidatorEnabled()) {

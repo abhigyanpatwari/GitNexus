@@ -216,6 +216,11 @@ describe('copyBuildOutput', () => {
       git(checkout, 'ls-files', '--stage', '--', 'gitnexus/case.ts', 'public-manifest.json'),
     );
     expect(git(prepared, 'remote')).toBe('');
+    expect(git(prepared, 'rev-list', '--count', 'HEAD')).toBe('1');
+    expect(git(prepared, 'show', 'HEAD:gitnexus/case.ts')).toBe('export const value = 1;');
+    expect(git(prepared, 'grep', '--cached', '-l', 'value = 1')).toBe('gitnexus/case.ts');
+    const privateBlob = git(checkout, 'rev-parse', ':.env');
+    expect(() => git(prepared, 'cat-file', '-e', privateBlob)).toThrow();
     expect(existsSync(path.join(prepared, '.env'))).toBe(false);
     expect(readFileSync(path.join(prepared, 'public-manifest.json'), 'utf8')).toBe('{}');
     expect(readFileSync(path.join(prepared, 'gitnexus', 'case.ts'), 'utf8')).toContain('value = 2');

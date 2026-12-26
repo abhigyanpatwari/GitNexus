@@ -2492,6 +2492,37 @@ describe('LocalBackend.callTool', () => {
     expect(perSymbolCalls).toHaveLength(0);
   });
 
+  it('impactByUid keeps an unsupported explicit relation filter empty', async () => {
+    const resolvedRepoPath = path.resolve('/tmp/test-project');
+    (listRegisteredRepos as any).mockResolvedValue([
+      { ...MOCK_REPO_ENTRY, path: resolvedRepoPath },
+    ]);
+    backend = new LocalBackend();
+    await backend.init();
+    mockSymbolRows([{ id: 'func:main', name: 'main', type: 'Function', filePath: 'src/index.ts' }]);
+    const bfsSpy = vi
+      .spyOn(
+        backend as unknown as { _runImpactBFS: LocalBackend['_runImpactBFS'] },
+        '_runImpactBFS',
+      )
+      .mockResolvedValue({ byDepth: {} });
+
+    await backend.impactByUid('test-project', 'func:main', 'upstream', {
+      maxDepth: 3,
+      relationTypes: ['TAINTED'],
+      minConfidence: 0,
+      includeTests: false,
+    });
+
+    expect(bfsSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ id: 'func:main' }),
+      'Function',
+      'upstream',
+      expect.objectContaining({ relationTypes: [], hasExplicitRelationTypes: true }),
+    );
+  });
+
   it('dispatches detect_changes tool', async () => {
     // detect_changes calls execFileSync which we haven't mocked at module level,
     // so it will throw a git error — that's fine, we test the error path
@@ -3156,6 +3187,33 @@ describe('LocalBackend impact mode (KTD1/KTD5/KTD12)', () => {
     });
     expect(callgraph).toEqual(absent);
     expect(undef).toEqual(absent);
+  });
+
+  it('keeps defaults for an intentionally empty relationship filter', async () => {
+    resolveSingleTarget();
+    const bfsSpy = vi
+      .spyOn(
+        backend as unknown as { _runImpactBFS: LocalBackend['_runImpactBFS'] },
+        '_runImpactBFS',
+      )
+      .mockResolvedValue({ byDepth: {} });
+
+    await backend.callTool('impact', {
+      target: 'main',
+      direction: 'upstream',
+      relationTypes: [],
+    });
+
+    expect(bfsSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ id: 'func:main' }),
+      'Function',
+      'upstream',
+      expect.objectContaining({
+        relationTypes: expect.arrayContaining(['CALLS', 'IMPORTS']),
+        hasExplicitRelationTypes: false,
+      }),
+    );
   });
 
   it("mode:'pdg' routes to the PDG traversal and attaches interprocedural symbol reach", async () => {
@@ -5766,6 +5824,29 @@ describe('LocalBackend.resolveRepo branch scope (#2106)', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('resolves the flat branch and graph published during the registry refresh on the same request', async () => {
+    const metadata = path.join(BRANCH_ENTRY.storagePath, 'meta.json');
+    writeFileSync(metadata, JSON.stringify({ ...BRANCH_ENTRY, branch: 'previous' }));
+    const graphPath = `lbug.generation.${'a'.repeat(32)}`;
+    const publishedGraph = path.join(BRANCH_ENTRY.storagePath, graphPath);
+    vi.mocked(listRegisteredRepos).mockImplementationOnce(async () => {
+      writeFileSync(publishedGraph, 'published graph');
+      writeFileSync(
+        metadata,
+        JSON.stringify({ ...BRANCH_ENTRY, graphPath, lastCommit: 'published' }),
+      );
+      return [BRANCH_ENTRY];
+    });
+    const before = vi.mocked(listRegisteredRepos).mock.calls.length;
+    const handle = await backend.resolveRepo('multi', 'main');
+    expect(handle).toMatchObject({
+      branch: 'main',
+      lbugPath: publishedGraph,
+      lastCommit: 'published',
+    });
+    expect(vi.mocked(listRegisteredRepos).mock.calls.length - before).toBe(1);
   });
 
   it('a stale cached label errors instead of serving the flat handle (#2364 F1 arm i)', async () => {
