@@ -88,10 +88,18 @@ export function listSourceFiles(root: string): string[] {
   return files.filter((file) => !isShadowedDeclaration(file, listed)).sort();
 }
 
-const isCreateRequireCall = (node: t.Node | null | undefined): boolean =>
-  t.isCallExpression(node) &&
-  (t.isIdentifier(node.callee, { name: 'createRequire' }) ||
-    (t.isMemberExpression(node.callee) && staticMemberName(node.callee) === 'createRequire'));
+const isCall = (node: t.Node | null | undefined) =>
+  t.isCallExpression(node) || t.isOptionalCallExpression(node);
+
+function isCreateRequireCall(node: t.Node | null | undefined): boolean {
+  if (!isCall(node)) return false;
+  const { callee } = node;
+  if (t.isIdentifier(callee)) return callee.name === 'createRequire';
+  return (
+    (t.isMemberExpression(callee) || t.isOptionalMemberExpression(callee)) &&
+    staticMemberName(callee) === 'createRequire'
+  );
+}
 
 function isTypeReference(parent: AstNode): boolean {
   // In ns.Foo it is the enclosing construct that determines whether ns is a value.
@@ -159,15 +167,12 @@ function runsLater(parent: AstNode, child: AstNode): boolean {
   }
   if (!t.isFunction(parent) || ('key' in parent && parent.key === child)) return false;
   const call = parent.parent;
-  return !(
-    (t.isCallExpression(call) || t.isOptionalCallExpression(call)) &&
-    call.callee === parent
-  );
+  return !(isCall(call) && call.callee === parent);
 }
 
 /** Only inspect execution context for actual loads. Synchronous require needs no await. */
 function loadKind(node: AstNode): ImportKind {
-  let atLoad = t.isCallExpression(node);
+  let atLoad = isCall(node);
   for (let child = node; child.parent; child = child.parent) {
     if (runsLater(child.parent, child)) return 'deferred';
     if (t.isAwaitExpression(child.parent)) atLoad = true;
@@ -199,7 +204,8 @@ function rawImportOf(
       };
     case 'ImportExpression':
       return { specifier: staticStringValue(node.source), kind: loadKind(node), commonJs: false };
-    case 'CallExpression': {
+    case 'CallExpression':
+    case 'OptionalCallExpression': {
       const { callee } = node;
       const loads = t.isIdentifier(callee)
         ? requires.has(callee.name)

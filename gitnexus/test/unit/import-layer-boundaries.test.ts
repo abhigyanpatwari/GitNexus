@@ -152,6 +152,13 @@ describe('importsOfFile', () => {
   // tsc does not resolve require() calls in TypeScript files.
   it.each([
     ["require('./c.cjs');", 'static'],
+    ["require?.('./c.cjs');", 'static'],
+    ["const r = createRequire(import.meta.url); r?.('./c.cjs');", 'static'],
+    [
+      "const r = module?.createRequire(import.meta.url); const f = () => r?.('./c.cjs');",
+      'deferred',
+    ],
+    ["createRequire?.(import.meta.url)?.('./c.cjs');", 'static'],
     ["(() => require('./c.cjs'))();", 'static'],
     ["(() => require('./c.cjs'))?.();", 'static'],
     ["const later = () => require('./c.cjs');", 'deferred'],
@@ -172,12 +179,13 @@ describe('importsOfFile', () => {
       require('./c.cjs');
       require('./c.cjs');
       class A { field = require('./c.cjs'); }
-      import(name); import(name); require(target);
+      import(name); import(name); require(target); require?.(target);
     `);
     expect(result.edges).toEqual([edge('a.ts', 'c.cts'), edge('a.ts', 'c.cts', 'deferred')]);
     expect(result.unresolvedSpecifiers).toEqual([
       COMPUTED_IMPORT,
       COMPUTED_IMPORT,
+      COMPUTED_REQUIRE,
       COMPUTED_REQUIRE,
     ]);
   });
