@@ -225,6 +225,46 @@ it('follows a named binary without a manifest path to a redirected build module'
   }
 });
 
+for (const [root, declaration] of [
+  ['tests/check.rs', '#[path="../src/build/mod.rs"] mod build;'],
+  ['build.rs', '#[path="src/build/mod.rs"] mod build;'],
+  ['src/main.rs', 'mod build { mod proof; pub fn entry() { proof::read() } }'],
+] as const) {
+  it(`follows the external child selected from ${root} without a manifest path`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gn-rust-target-child-'));
+    try {
+      mkdirSync(join(dir, 'src/build'), { recursive: true });
+      mkdirSync(join(dir, 'tests'));
+      writeFileSync(
+        join(dir, 'Cargo.toml'),
+        '[package]\nname="app"\nversion="0.1.0"\nedition="2021"\n',
+      );
+      writeFileSync(join(dir, 'src/lib.rs'), '');
+      writeFileSync(join(dir, root), declaration + '\nfn main() { build::entry() }');
+      if (root !== 'src/main.rs')
+        writeFileSync(join(dir, 'src/build/mod.rs'), 'mod proof; pub fn entry() { proof::read() }');
+      writeFileSync(join(dir, 'src/build/proof.rs'), 'pub fn read() {}');
+      execFileSync(compilerPath('rustc'), ['--edition=2021', '--emit=metadata', root], {
+        cwd: dir,
+        timeout: 30_000,
+      });
+      const result = await runPipelineFromRepo(dir, () => {}, { workerPoolSize: 1 });
+      assert.deepEqual(
+        getRelationships(result, 'CALLS')
+          .map(({ source, target, targetFilePath }) => [source, target, targetFilePath])
+          .sort(([a = ''], [b = '']) => a.localeCompare(b)),
+        [
+          ['entry', 'read', 'src/build/proof.rs'],
+          ['main', 'entry', root === 'src/main.rs' ? root : 'src/build/mod.rs'],
+        ],
+      );
+      assert.deepEqual(findDanglingEdges(result), []);
+    } finally {
+      cleanupTempDirSync(dir);
+    }
+  });
+}
+
 it('selects a path under an inline module even when implicit lookup is ambiguous', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'gn-rust-inline-build-'));
   try {

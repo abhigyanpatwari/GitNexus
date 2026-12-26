@@ -220,6 +220,9 @@ function admitsCandidate(
 
 /** Never enumerate through an ignored directory or a directory link. */
 function* childNames(repoRoot: string, relative: string): Generator<string> {
+  // Optional target directories are often absent. Avoid two realpath
+  // calls and an exception on each miss. Check ancestors before opening.
+  if (!lstatSync(path.join(repoRoot, relative), { throwIfNoEntry: false })?.isDirectory()) return;
   const root = realpathSync.native(repoRoot);
   const directory = path.join(root, relative);
   if (realpathSync.native(directory) !== directory) return;

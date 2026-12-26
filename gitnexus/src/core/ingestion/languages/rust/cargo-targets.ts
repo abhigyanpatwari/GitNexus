@@ -63,7 +63,7 @@ function cargoPackageEdition(
 export function cargoTargetRoots(
   manifest: string,
   content: string,
-  files: ReadonlySet<string> | { readonly binaries: Iterable<string> },
+  files: ReadonlySet<string> | { readonly binaries: (folder: string) => Iterable<string> },
   workspaceEditions?: ReadonlyMap<string, string>,
 ): readonly string[] | undefined {
   let data: Table;
@@ -115,11 +115,12 @@ export function cargoTargetRoots(
       if (kind === 'bin' && available(relative('src/main.rs'))) {
         discovered.set(pkg.name, relative('src/main.rs'));
       }
-      const prefix = `${relative(folder)}/`;
-      const inferBinaries =
-        kind === 'bin' &&
-        (automatic || explicit.some((entry) => table(entry) && entry.path === undefined));
-      const binaries = scanning && inferBinaries ? files.binaries : [];
+      const directory = relative(folder);
+      const prefix = directory + '/';
+      // All four kinds support both name.rs and name/main.rs. A pathless
+      // explicit target still needs discovery even with auto-discovery off.
+      const infer = automatic || explicit.some((entry) => table(entry) && entry.path === undefined);
+      const binaries = scanning && infer ? files.binaries(directory) : [];
       const candidates = scanning ? binaries : files;
       for (const file of candidates) {
         if (!file.startsWith(prefix)) continue;
@@ -152,7 +153,7 @@ export function cargoTargetRoots(
     if (!available(file)) return undefined;
     if (roots.has(file)) return undefined; // Multiple target roles need separate identities.
     roots.add(file);
-  } else if (!scanning && pkg.build !== false && files.has(relative('build.rs'))) {
+  } else if (pkg.build !== false && available(relative('build.rs'))) {
     if (roots.has(relative('build.rs'))) return undefined;
     roots.add(relative('build.rs'));
   }

@@ -248,6 +248,66 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     },
   );
 
+  it.each([
+    ['test', 'tests', 'check.rs'],
+    ['example', 'examples', 'check/main.rs'],
+    ['bench', 'benches', 'check.rs'],
+  ])(
+    'tracks inferred and pathless %s targets that redirect into src/build',
+    async (kind, folder, file) => {
+      await fs.unlink(path.join(repo, 'src/build.rs'));
+      await fs.writeFile(path.join(repo, 'src/main.rs'), 'fn main() {}');
+      await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod proof;');
+      const entry = folder + '/' + file;
+      const target = path.join(repo, entry);
+      const relative = path.posix.relative(path.posix.dirname(entry), 'src/build/mod.rs');
+      const ignored = await createWatchIgnorePredicate(repo);
+      const check = async (visible: boolean) => {
+        const paths = (await walkRepositoryPaths(repo)).map((item) => item.path);
+        expect(paths.includes(child)).toBe(visible);
+        expect(ignored(child)).toBe(!visible);
+        expect(paths).not.toContain('src/build/cache/deep/output.rs');
+      };
+      await check(false);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, `#[path="${relative}"] mod build; fn main() {}`);
+      expect(ignored.declarationCoverageChanged(entry)).toBe(true);
+      await check(true);
+      await fs.writeFile(path.join(repo, 'other.rs'), 'fn main() {}');
+      const disabled = manifest + `auto${folder}=false\n`;
+      const named = disabled + `[[${kind}]]\nname="check"\n`;
+      for (const config of [disabled, named, named + 'path="other.rs"\n']) {
+        await fs.writeFile(path.join(repo, 'Cargo.toml'), config);
+        expect(ignored.declarationCoverageChanged('Cargo.toml')).toBe(true);
+        await check(config === named);
+      }
+      await fs.writeFile(path.join(repo, '.gitnexusignore'), folder + '/\n');
+      await fs.writeFile(path.join(repo, 'Cargo.toml'), manifest);
+      expect((await createWatchIgnorePredicate(repo))(child)).toBe(true);
+    },
+  );
+
+  it('honors implicit, disabled and relocated package build scripts', async () => {
+    await fs.unlink(path.join(repo, 'src/build.rs'));
+    await fs.writeFile(path.join(repo, 'src/main.rs'), 'fn main() {}');
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod proof;');
+    const ignored = await createWatchIgnorePredicate(repo);
+    expect(ignored(child)).toBe(true);
+    await fs.writeFile(
+      path.join(repo, 'build.rs'),
+      '#[path="src/build/mod.rs"] mod support; fn main() {}',
+    );
+    expect(ignored.declarationCoverageChanged('build.rs')).toBe(true);
+    await fs.writeFile(path.join(repo, 'other.rs'), 'fn main() {}');
+    for (const value of ['', 'build=false', 'build=true', 'build="other.rs"']) {
+      await fs.writeFile(path.join(repo, 'Cargo.toml'), manifest + value);
+      ignored.declarationCoverageChanged('Cargo.toml');
+      const visible = value === '' || value === 'build=true';
+      expect(ignored(child)).toBe(!visible);
+      expect((await walkRepositoryPaths(repo)).some((item) => item.path === child)).toBe(visible);
+    }
+  });
+
   it('does not let an ignored binary expose a redirected module', async () => {
     await fs.writeFile(path.join(repo, 'src/main.rs'), 'fn main() {}');
     await fs.unlink(path.join(repo, 'src/build.rs'));
@@ -477,6 +537,30 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     expect(ignored.declarationCoverageChanged(owner)).toBe(true);
     expect(ignored(copied)).toBe(true);
     expect(ignored(child)).toBe(false);
+  });
+
+  it('follows only the children of an inline module and refreshes its declaration', async () => {
+    await fs.unlink(path.join(repo, 'src/build.rs'));
+    const ignored = await createWatchIgnorePredicate(repo);
+    expect(ignored(child)).toBe(true);
+    const main = path.join(repo, 'src/main.rs');
+    const files = async () =>
+      (await walkRepositoryPaths(repo))
+        .map((entry) => entry.path)
+        .filter((file) => file.startsWith('src/build/'));
+    for (const declaration of [
+      'mod /* inline */ r#build { mod proof; }',
+      '#[path="build"] mod selected { #[path="proof.rs"] mod source; }',
+    ]) {
+      await fs.writeFile(main, declaration + ' fn main() {}');
+      expect(ignored.declarationCoverageChanged('src/main.rs')).toBe(true);
+      expect(ignored(child)).toBe(false);
+      expect(await files()).toEqual([child]);
+      await fs.writeFile(main, '#[cfg(any())] mod build { mod proof; } fn main() {}');
+      expect(ignored.declarationCoverageChanged('src/main.rs')).toBe(true);
+      expect(ignored(child)).toBe(true);
+      expect(await files()).toEqual([]);
+    }
   });
 
   it('skips parsing when neither owner exists and notices a new declaration file', async () => {
