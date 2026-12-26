@@ -21,6 +21,13 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { cppInlineNamespaceNames } from './adl.js';
+import {
+  sameTemplateArguments,
+  templateArgumentKeys,
+  type ArgumentList,
+  type ResolveArgument,
+} from './base-template-arguments.js';
+import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import { extractCppVisibility } from './member-visibility.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
 import { preferCppConstraint } from './constraint-order.js';
@@ -292,31 +299,62 @@ function templateArgumentsOf(type: string): string | undefined {
   return result + normalizeTemplateSpacing(text.slice(start, end)) + text.slice(end);
 }
 
-/** Match only the written specialization of the object or a resolved base.
- * The ordinary access and subobject checks still apply after lookup. */
+/** Rebind at every hop. In Middle<A, B> : Derived<B>, the first parameter
+ * of Derived comes from the second argument of Middle. */
+function* inheritedTemplateArguments(
+  receiver: SymbolDefinition,
+  target: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+  argumentsOf: ReturnType<typeof templateArgumentKeys>,
+  initial: ArgumentList | undefined,
+) {
+  const pending = new Map([[receiver, initial]]);
+  for (const [child, args] of pending) {
+    for (const edge of conversionParents.get(child.nodeId) ?? []) {
+      const parent = edge.id;
+      if (!parent || (parent !== target.nodeId && !isAncestor(target.nodeId, parent))) continue;
+      const base = scopes.defs.get(parent);
+      if (!base || pending.has(base)) continue;
+      const inherited = argumentsOf(base, edge.templateArguments, child, args);
+      if (parent === target.nodeId) yield inherited;
+      else pending.set(base, inherited);
+    }
+  }
+}
+
+/** Match a specialization along the actual inheritance path. Access and
+ * subobject checks still apply after lookup. */
 export function cppMatchesClassTemplate(
-  receiver: string,
+  receiver: SymbolDefinition,
   target: SymbolDefinition,
   qualifier: string,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
+  resolve: ResolveArgument,
 ): boolean {
-  const args = templateArgumentsOf(qualifier);
-  if (!args || !target.typeParameters?.length) return false;
-  if (receiver === target.nodeId) {
-    if (!site.explicitReceiver) return false;
-    const binding = findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, scopes, {
-      position: site.atRange,
-    });
-    return !!binding && templateArgumentsOf(binding.rawName) === args;
-  }
-  const matches = (id: string) =>
+  const written = templateArgumentsOf(qualifier);
+  if (!written || !target.typeParameters?.length) return false;
+  // A directly written Base<int> is independent of scope and substitution.
+  if (
+    CPP_FUNDAMENTAL_POINTEE.test(written.slice(1, -1)) &&
     conversionParents
-      .get(id)
-      ?.some((edge) => edge.id === target.nodeId && edge.templateArguments === args);
-  if (matches(receiver)) return true;
-  for (const base of ancestorsByDefId.get(receiver) ?? []) {
-    if (matches(base)) return true;
+      .get(receiver.nodeId)
+      ?.some((edge) => edge.id === target.nodeId && edge.templateArguments === written)
+  )
+    return true;
+  const argumentsOf = templateArgumentKeys(scopes, resolve);
+  const wanted = argumentsOf(target, written);
+  if (!wanted || wanted.includes(undefined)) return false;
+  const binding =
+    receiver.typeParameters?.length && site.explicitReceiver
+      ? findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, scopes, {
+          position: site.atRange,
+        })
+      : undefined;
+  const initial = binding && argumentsOf(receiver, templateArgumentsOf(binding.rawName), binding);
+  if (receiver.nodeId === target.nodeId) return sameTemplateArguments(wanted, initial);
+  for (const args of inheritedTemplateArguments(receiver, target, scopes, argumentsOf, initial)) {
+    if (sameTemplateArguments(wanted, args)) return true;
   }
   return false;
 }

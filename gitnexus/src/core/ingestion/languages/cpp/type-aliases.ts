@@ -33,6 +33,8 @@ import {
 } from './implicit-object.js';
 import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
+import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
+import { parseCppTypeTerm } from './template-specialization.js';
 import {
   bindCppClassFriends,
   type CppAccessContext,
@@ -1303,6 +1305,44 @@ export function resolveCppAliasReceivers(
   return replacements;
 }
 
+/** The base specifier, receiver declaration and written qualifier can each
+ * name a different type with the same spelling. Look up each at its source. */
+function templateArgumentName(
+  name: string,
+  origin: SymbolDefinition | TypeRef | undefined,
+  site: ReferenceSite,
+  index: AliasIndex,
+) {
+  const { scopes } = index;
+  let id: ScopeId | null | undefined = site.inScope;
+  let point: Position | undefined = site.atRange;
+  if (origin) {
+    if ('nodeId' in origin) {
+      id = classScope(origin.nodeId, scopes)?.parent;
+      point = origin.declarationRange;
+    } else {
+      id = origin.declaredAtScope;
+      point = origin.lookupPosition ?? origin.bindingRange;
+    }
+  }
+  const from = id && scopes.scopeTree.getScope(id);
+  if (!from) return;
+  const unit = scopes.scopeTree.getScope(site.inScope)?.filePath ?? from.filePath;
+  index = indexForTranslationUnit(index, unit);
+  const use = { file: from.filePath, point: point ?? from.range, index };
+  const type = lookupType(name, from, use);
+  if (!type || 'tag' in type) return;
+  if (!isAlias(type)) return type.nodeId;
+  if (type.declaredType && CPP_FUNDAMENTAL_POINTEE.test(type.declaredType)) {
+    const builtin = parseCppTypeTerm(type.declaredType);
+    if (builtin?.kind === 'named') return builtin.name;
+  }
+  const target = chaseAlias(type, use);
+  if (!target || index.indirections.has(type.nodeId) || index.qualifiers.has(type.nodeId))
+    return type.nodeId;
+  return target.nodeId;
+}
+
 /** In object.Alias::f(), look up Alias in the object's class before the
  * surrounding scope. Explicit qualification selects that class's member,
  * even if a derived declaration hides or overrides it. */
@@ -1327,7 +1367,9 @@ export function cppQualifiedMemberOwner(
   if (
     angle >= 0 &&
     !isAlias(alias.definition) &&
-    !cppMatchesClassTemplate(owner.nodeId, target, path, site, scopes)
+    !cppMatchesClassTemplate(owner, target, path, site, scopes, (argument, origin) =>
+      templateArgumentName(argument, origin, site, index),
+    )
   )
     return;
   if (

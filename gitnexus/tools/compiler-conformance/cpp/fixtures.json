@@ -46,6 +46,12 @@
     "edges": 1
   },
   {
+    "project": "cpp-template-base",
+    "families": ["read"],
+    "sites": 13,
+    "edges": 13
+  },
+  {
     "project": "cpp-explicit-enumerator",
     "families": ["numeric"],
     "sites": 4,

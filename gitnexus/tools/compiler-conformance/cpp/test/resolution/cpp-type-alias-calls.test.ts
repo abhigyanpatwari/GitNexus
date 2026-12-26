@@ -574,6 +574,18 @@ describe('C++ type-alias qualified calls', () => {
       void wrongCount(Derived& d) { d.Base<int, int>::run(); }
       void missingArgument(Derived& d) { d.Base<>::run(); }
       void wrongSelf(Base<int>& b) { b.Base<long>::run(); }
+      template<class T> struct Child : Base<T> {};
+      using T = long;
+      void shadowParameter(Child<int>& d) { d.Base<T>::run(); }
+      template<class A, class B> struct Middle : Child<B> {};
+      void wrongAncestor(Middle<int, char>& d) { d.Base<int>::run(); }
+      namespace api {
+        struct Key {};
+        struct Item : Base<Key> {};
+      }
+      struct Key {};
+      void shadowArgument(api::Item& d) { d.Base<Key>::run(); }
+      void shadowObject(Base<Key>& d) { struct Key {}; d.Base<Key>::run(); }
       struct Locked : private Base<int> {};
       void lockedBase(Locked& d) { d.Base<int>::run(); }
       struct Plain { void run(); };
@@ -583,6 +595,9 @@ describe('C++ type-alias qualified calls', () => {
       struct Packet : Symbol<'x'>, Sized<sizeof("a::b")> {};
       void differentCharacter(Packet& p) { p.Symbol< 'y' >::run(); }
       void differentString(Packet& p) { p.Sized<sizeof("a :: b")>::run(); }
+      template<class T, char C> struct Code { void run() {} };
+      template<class T> struct Tagged : Code<T, ','> {};
+      void mixedShadow(Tagged<int>& d) { d.Code<T, ','>::run(); }
     `,
   });
 
@@ -935,10 +950,15 @@ describe('C++ type-alias qualified calls', () => {
     ['wrongCount', templateBase, []],
     ['missingArgument', templateBase, []],
     ['wrongSelf', templateBase, []],
+    ['shadowParameter', templateBase, []],
+    ['wrongAncestor', templateBase, []],
+    ['shadowArgument', templateBase, []],
+    ['shadowObject', templateBase, []],
     ['lockedBase', templateBase, []],
     ['notTemplate', templateBase, []],
     ['differentCharacter', templateBase, []],
     ['differentString', templateBase, []],
+    ['mixedShadow', templateBase, []],
     ['permittedFriend', qualifiedFriends, ['Method:main.cpp:Outer.detail.Secret.run#0']],
     ['impostor', qualifiedFriends, []],
     ['beforeDirectiveMember', directive, []],
