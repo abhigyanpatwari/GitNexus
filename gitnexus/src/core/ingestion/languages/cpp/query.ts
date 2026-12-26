@@ -356,6 +356,21 @@ const CPP_SCOPE_QUERY = `
   declarator: (pointer_declarator
     declarator: (identifier) @declaration.name)) @declaration.variable
 
+;; A pointer declaration claims a variable, even without an initializer.
+(declaration
+  declarator: (function_declarator
+    declarator: (parenthesized_declarator
+      (pointer_declarator declarator: (identifier) @declaration.name)))) @declaration.variable
+
+;; The grammar reads int (*fp)(); as two calls. A primitive type cast
+;; cannot itself be called. Do not apply this rule to callable objects.
+(expression_statement
+  (call_expression
+    function: (call_expression
+      function: (primitive_type)
+      arguments: (argument_list . (pointer_expression
+        operator: "*" argument: (identifier) @declaration.name) .)))) @declaration.variable
+
 ;; ─── Declarations — macro definitions ───────────────────────────────
 (preproc_def
   name: (identifier) @declaration.name) @declaration.macro

@@ -3,6 +3,7 @@ import {
   constants,
   fstatSync,
   lstatSync,
+  opendirSync,
   openSync,
   readSync,
   readlinkSync,
@@ -217,6 +218,22 @@ function admitsCandidate(
   }
 }
 
+/** Never enumerate through an ignored directory or a directory link. */
+function* childNames(repoRoot: string, relative: string): Generator<string> {
+  const root = realpathSync.native(repoRoot);
+  const directory = path.join(root, relative);
+  if (realpathSync.native(directory) !== directory) return;
+  const entries = opendirSync(directory);
+  try {
+    for (let entry = entries.readSync(); entry; entry = entries.readSync()) {
+      if (entry.isDirectory()) yield entry.name + '/';
+      else if (entry.isFile()) yield entry.name;
+    }
+  } finally {
+    entries.closeSync();
+  }
+}
+
 interface SourceRule {
   readonly rule: DeclaredSourceDirectory;
   readonly directory: string;
@@ -312,9 +329,39 @@ function gatherDeclarations(
     checked.set(relative, present);
     return present;
   };
+  function* readDirectory(relative: string) {
+    if (
+      !isRepoRelative(relative) ||
+      ownerIgnored(relative, true, undefined, watchPresence) ||
+      ignoredAncestor(relative)
+    )
+      return;
+    // A new entry can provide a declaration even when no file in this
+    // directory existed in the previous snapshot.
+    observe(relative);
+    observe(relative + '/');
+    try {
+      for (const name of childNames(repoRoot, relative)) {
+        if (
+          name.endsWith('/') &&
+          ownerIgnored(relative + '/' + name.slice(0, -1), true, undefined, watchPresence)
+        )
+          continue;
+        yield name;
+      }
+    } catch {
+      // An absent or unreadable directory contributes no new candidates.
+    }
+  }
   let alternatives: readonly (readonly string[])[] = [];
   try {
-    alternatives = rule.fileCandidates({ directory, readSource, exists, watchPresence });
+    alternatives = rule.fileCandidates({
+      directory,
+      readSource,
+      readDirectory,
+      exists,
+      watchPresence,
+    });
   } catch {
     // An unavailable parser or incomplete source does not establish membership.
     admittedOwner = undefined;
@@ -370,6 +417,7 @@ export function createDeclaredSourcePaths(
     { source: SourceRule; evidence: SourceEvidence; inputs: Set<string> }
   >();
   const dependents = new Map<string, Set<string>>();
+  let hasDirectoryInputs = false;
   const gather = (source: SourceRule) => {
     const inputs = new Set<string>();
     const evidence = gatherDeclarations(
@@ -380,6 +428,7 @@ export function createDeclaredSourcePaths(
       maxBytes,
       (path) => {
         inputs.add(path);
+        if (path.endsWith('/')) hasDirectoryInputs = true;
         let owners = dependents.get(path);
         if (!owners) {
           owners = new Set();
@@ -450,7 +499,18 @@ export function createDeclaredSourcePaths(
     },
     coverageChanged(relative: string): boolean {
       let changed = false;
-      for (const owner of dependents.get(relative) ?? []) {
+      const exact = dependents.get(relative);
+      if (!exact && !hasDirectoryInputs) return false;
+      const affected = new Set(exact);
+      for (
+        let slash = hasDirectoryInputs ? relative.indexOf('/') : -1;
+        slash >= 0;
+        slash = relative.indexOf('/', slash + 1)
+      ) {
+        const owners = dependents.get(relative.slice(0, slash + 1));
+        if (owners) for (const owner of owners) affected.add(owner);
+      }
+      for (const owner of affected) {
         const { source, evidence } = cache.get(owner)!;
         const next = gather(source).evidence;
         if (

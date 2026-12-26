@@ -24,17 +24,35 @@ function sourceRoot(directory: string): string | undefined {
   if (directory.startsWith('src/')) return 'src';
 }
 
+type DirectoryContext = Parameters<DeclaredSourceDirectory['fileCandidates']>[0];
+
+/** Cargo infers a binary from either bin/name.rs or bin/name/main.rs.
+ * Do not descend into the rest of an explicitly visible bin directory. */
+function* inferredBinaries(root: string, { readDirectory, exists }: DirectoryContext) {
+  const directory = root + '/bin';
+  for (const name of readDirectory?.(directory) ?? []) {
+    if (name.startsWith('.') || !relativeSpec(name)) continue;
+    const file = directory + '/' + name;
+    if (name.endsWith('/')) {
+      if (exists(file + 'main.rs', 'probe')) yield file + 'main.rs';
+    } else if (name.endsWith('.rs')) yield file;
+  }
+}
+
 /** A module can itself be named src. Try every enclosing source root,
  * using the same manifest paths and automatic target rules as resolution. */
-function moduleRoots(
-  directory: string,
-  readSource: (file: string) => string | undefined,
-): string[][] {
+function moduleRoots(context: DirectoryContext): string[][] {
+  const { directory, readSource } = context;
   const roots: string[][] = [];
   for (let root = sourceRoot(directory); root; root = sourceRoot(root)) {
     const manifest = path.posix.join(path.posix.dirname(root), 'Cargo.toml');
     const content = readSource(manifest);
-    const targets = content === undefined ? undefined : cargoTargetRoots(manifest, content, 'scan');
+    const targets =
+      content === undefined
+        ? undefined
+        : cargoTargetRoots(manifest, content, {
+            binaries: inferredBinaries(root, context),
+          });
     for (const file of targets ?? [root + '/lib.rs', root + '/main.rs']) {
       // A crate root named build.rs is not itself a module declaration.
       if (file === directory + '.rs' || file.startsWith(directory + '/')) continue;
@@ -187,7 +205,8 @@ export const rustBuildModuleDirectory: DeclaredSourceDirectory = {
     const directory = BUILD_DIRECTORY.exec(relative)?.[1];
     return directory && (watching || sourceRoot(directory)) ? directory : undefined;
   },
-  fileCandidates({ directory, readSource, exists, watchPresence }) {
+  fileCandidates(context) {
+    const { directory, readSource, exists, watchPresence } = context;
     if (!sourceRoot(directory)) {
       // A custom Cargo target can live anywhere. A second spelling can
       // invalidate its calls without admitting any generated output.
@@ -223,6 +242,6 @@ export const rustBuildModuleDirectory: DeclaredSourceDirectory = {
       parsed.set(file, items);
       return items;
     };
-    return collectCandidates(directory, moduleRoots(directory, readSource), declarations, exists);
+    return collectCandidates(directory, moduleRoots(context), declarations, exists);
   },
 };

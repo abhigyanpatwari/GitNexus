@@ -63,7 +63,7 @@ function cargoPackageEdition(
 export function cargoTargetRoots(
   manifest: string,
   content: string,
-  files: ReadonlySet<string> | 'scan',
+  files: ReadonlySet<string> | { readonly binaries: Iterable<string> },
   workspaceEditions?: ReadonlyMap<string, string>,
 ): readonly string[] | undefined {
   let data: Table;
@@ -79,7 +79,7 @@ export function cargoTargetRoots(
     return undefined;
   const dir = path.posix.dirname(manifest);
   const edition = cargoPackageEdition(manifest, data, workspaceEditions);
-  const scanning = files === 'scan';
+  const scanning = 'binaries' in files;
   if (edition === undefined && !(scanning && table(pkg.edition) && pkg.edition.workspace === true))
     return undefined;
   const available = (file: string) => scanning || files.has(file);
@@ -100,6 +100,14 @@ export function cargoTargetRoots(
       example: 'autoexamples',
     }[kind];
     if (pkg[autoKey] !== undefined && typeof pkg[autoKey] !== 'boolean') return undefined;
+    const listed = data[kind];
+    const explicit = kind === 'lib' && listed !== undefined ? [listed] : (listed ?? []);
+    if (!Array.isArray(explicit)) return undefined;
+    // Cargo 2015's opt-in discovery rule is PER target kind: an explicit
+    // binary does not disable integration tests, examples, benches or the lib.
+    const legacy = edition === '2015' && explicit.length > 0;
+    const automatic = pkg[autoKey] === true || (pkg[autoKey] !== false && !legacy);
+    if (!automatic && explicit.length === 0) continue;
     const discovered = new Map<string, string>();
     if (kind === 'lib') {
       if (available(relative('src/lib.rs'))) discovered.set(pkg.name, relative('src/lib.rs'));
@@ -108,18 +116,19 @@ export function cargoTargetRoots(
         discovered.set(pkg.name, relative('src/main.rs'));
       }
       const prefix = `${relative(folder)}/`;
-      for (const file of scanning ? [] : files) {
+      const inferBinaries =
+        kind === 'bin' &&
+        (automatic || explicit.some((entry) => table(entry) && entry.path === undefined));
+      const binaries = scanning && inferBinaries ? files.binaries : [];
+      const candidates = scanning ? binaries : files;
+      for (const file of candidates) {
         if (!file.startsWith(prefix)) continue;
         const tail = file.slice(prefix.length);
         const match = /^([^/]+)\.rs$/.exec(tail) ?? /^([^/]+)\/main\.rs$/.exec(tail);
         if (match) discovered.set(match[1]!, file);
+        if (discovered.size > MAX_FILES) return undefined;
       }
     }
-    const explicit = data[kind] === undefined ? [] : kind === 'lib' ? [data[kind]] : data[kind];
-    if (!Array.isArray(explicit)) return undefined;
-    // Cargo 2015's opt-in discovery rule is PER target kind: an explicit
-    // binary does not disable integration tests, examples, benches or the lib.
-    const legacy = edition === '2015' && explicit.length > 0;
     const overridden = new Set<string>();
     for (const entry of explicit) {
       if (!table(entry)) return undefined;
@@ -133,7 +142,7 @@ export function cargoTargetRoots(
       roots.add(file);
       overridden.add(name);
     }
-    if (pkg[autoKey] === true || (pkg[autoKey] !== false && !legacy)) {
+    if (automatic) {
       for (const [name, file] of discovered) if (!overridden.has(name)) roots.add(file);
     }
   }

@@ -214,6 +214,57 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).not.toContain(child);
   });
 
+  it.each(['src/bin/tool.rs', 'src/bin/tool/main.rs'])(
+    'tracks an inferred binary at %s that selects a module outside the unignored directory',
+    async (entry) => {
+      await fs.writeFile(path.join(repo, '.gitnexusignore'), '!src/bin/\n');
+      await fs.writeFile(path.join(repo, 'src/main.rs'), 'fn main() {}');
+      await fs.unlink(path.join(repo, 'src/build.rs'));
+      await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod proof;');
+      const file = path.join(repo, entry);
+      const relative = path.posix.relative(path.posix.dirname(entry), 'src/build/mod.rs');
+      const source = `#[path="${relative}"] mod build; fn main() {}`;
+      const ignored = await createWatchIgnorePredicate(repo);
+      const check = async (visible: boolean) => {
+        const scan = await walkRepositoryPaths(repo);
+        expect(scan.some((f) => f.path === child)).toBe(visible);
+        expect(ignored(child)).toBe(!visible);
+        expect(ignored('src/build/cache/deep/output.rs')).toBe(true);
+      };
+      await check(false);
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, source);
+      expect(ignored.declarationCoverageChanged(entry)).toBe(true);
+      await check(true);
+      const disabled = manifest + 'autobins=false\n';
+      for (const config of [disabled, disabled + '[[bin]]\nname="tool"\n']) {
+        await fs.writeFile(path.join(repo, 'Cargo.toml'), config);
+        expect(ignored.declarationCoverageChanged('Cargo.toml')).toBe(true);
+        await check(config !== disabled);
+      }
+      await fs.unlink(file);
+      expect(ignored.declarationCoverageChanged(entry)).toBe(true);
+      await check(false);
+    },
+  );
+
+  it('does not let an ignored binary expose a redirected module', async () => {
+    await fs.writeFile(path.join(repo, 'src/main.rs'), 'fn main() {}');
+    await fs.unlink(path.join(repo, 'src/build.rs'));
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod proof;');
+    await fs.mkdir(path.join(repo, 'src/bin/tool'), { recursive: true });
+    await fs.writeFile(
+      path.join(repo, 'src/bin/tool/main.rs'),
+      '#[path="../../build/mod.rs"] mod build; fn main() {}',
+    );
+    for (const rules of ['', '!src/bin/\nsrc/bin/tool/\n']) {
+      await fs.writeFile(path.join(repo, '.gitnexusignore'), rules);
+      expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).not.toContain(child);
+      const ignored = await createWatchIgnorePredicate(repo);
+      expect(ignored(child)).toBe(true);
+    }
+  });
+
   it.each(['target', 'out', 'node_modules'])(
     'does not read an owner under an ignored %s ancestor to admit a child',
     async (ancestor) => {

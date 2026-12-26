@@ -16,6 +16,87 @@ import {
 const { runSource, runSources } = createCallableFixtures(runPipelineFromRepo);
 
 describe('callable value flow', () => {
+  it('writes a qualified pointer to its namespace even when a local has the same name', async () => {
+    const result = await runSource(
+      'cpp',
+      `
+namespace ns { int (*fp)(); }
+namespace other { int (*fp)(); }
+int target() { return 0; }
+int different() { return 1; }
+int local_target() { return 2; }
+void install() {
+  ns /* :: */ :: fp = &target;
+  other::fp = different;
+}
+int run() {
+  auto fp = local_target;
+  (void)fp;
+  return ::ns::fp();
+}
+int second() { return other::fp(); }
+int local() {
+  auto fp = local_target;
+  ns::fp = target;
+  return fp();
+}
+`,
+    );
+    const calls = getRelationships(result, 'CALLS');
+    for (const [source, target] of [
+      ['run', 'target'],
+      ['second', 'different'],
+      ['local', 'local_target'],
+    ]) {
+      expect(calls.filter((edge) => edge.source === source).map((edge) => edge.target)).toEqual([
+        target,
+      ]);
+    }
+  });
+
+  it('matches qualified pointer writes and calls through the same declaring scope', async () => {
+    const result = await runSource(
+      'cpp',
+      `
+int target() { return 0; }
+namespace ns { int (*fp)(); }
+int run() { ns::fp = target; return ns::fp(); }
+`,
+    );
+    expect(
+      getRelationships(result, 'CALLS')
+        .filter((edge) => edge.source === 'run')
+        .map((edge) => edge.target),
+    ).toEqual(['target']);
+  });
+
+  it('keeps qualified pointer writes and reads together across namespace blocks', async () => {
+    const result = await runSource(
+      'cpp',
+      `
+int target() { return 0; }
+int different() { return 1; }
+namespace ns { int (*fp)(); int (*second)(); }
+namespace ns {
+  int from_bare() { fp = target; return ns::fp(); }
+  int to_bare() { ns::second = different; return second(); }
+}
+namespace separate { int fp() { return 2; } }
+int direct() { ns::fp = target; return separate::fp(); }
+`,
+    );
+    const calls = getRelationships(result, 'CALLS');
+    for (const [source, target] of [
+      ['from_bare', 'target'],
+      ['to_bare', 'different'],
+      ['direct', 'fp'],
+    ]) {
+      expect(calls.filter((edge) => edge.source === source).map((edge) => edge.target)).toEqual([
+        target,
+      ]);
+    }
+  });
+
   it('uses a qualified pointer from another block of a reopened namespace', async () => {
     const result = await runSource(
       'cpp',

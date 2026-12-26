@@ -348,6 +348,9 @@ export interface DeclaredSourceDirectory {
   fileCandidates(context: {
     readonly directory: string;
     readonly readSource: (relativePath: string) => string | undefined;
+    /** Immediate names in a visible directory. Directory names end with a slash.
+     * Changes under this directory invalidate the declaration snapshot. */
+    readonly readDirectory?: (relativePath: string) => Iterable<string>;
     /** A preliminary probe does not establish a declared owner for the watcher. */
     readonly exists: (relativePath: string, mode?: 'probe') => boolean;
     /** Creation or removal changes resolution even if the source is ignored. */

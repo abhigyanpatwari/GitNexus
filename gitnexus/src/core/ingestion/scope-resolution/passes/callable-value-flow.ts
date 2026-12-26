@@ -1489,6 +1489,26 @@ function bindingLookupPosition(
   return position;
 }
 
+function lexicalBindingScope(
+  filePath: string,
+  operand: CallableFlowOperand,
+  scopes: ScopeResolutionIndexes,
+  destination: boolean,
+): ScopeId | undefined {
+  const claim = lookupNameClaim(operand.inScope, operand.name, scopes, {
+    position: bindingLookupPosition(operand, scopes, destination),
+    purpose: 'value',
+  });
+  if (claim.scope?.kind !== 'Module' || claim.bindings.length !== 1) return claim.scope?.id;
+  // A reopened namespace can see a sibling's variable through a module
+  // augmentation. Match its declaration, keeping ordinary locals lexical.
+  const def = claim.bindings[0]?.def;
+  if (def?.type !== 'Variable' || def.filePath !== filePath || !def.namespacePrefix)
+    return claim.scope.id;
+  const qualified = `.${def.namespacePrefix}.${operand.name}`;
+  return qualifiedBindingScope(filePath, operand, qualified, scopes) ?? claim.scope.id;
+}
+
 function canonicalBindingKey(
   filePath: string,
   operand: CallableFlowOperand,
@@ -1501,13 +1521,8 @@ function canonicalBindingKey(
       ? `${filePath}\0${operand.inScope}\0${operand.qualifiedName}`
       : `${filePath}\0${owner}\0${operand.name}`;
   }
-  const claim = lookupNameClaim(operand.inScope, operand.name, scopes, {
-    position: bindingLookupPosition(operand, scopes, destination),
-    purpose: 'value',
-  });
-  if (claim.scope !== undefined) {
-    return `${filePath}\0${claim.scope.id}\0${operand.name}`;
-  }
+  const lexical = lexicalBindingScope(filePath, operand, scopes, destination);
+  if (lexical !== undefined) return `${filePath}\0${lexical}\0${operand.name}`;
   let current: ScopeId | null = operand.inScope;
   const visited = new Set<ScopeId>();
   let enclosingFunction: ScopeId | undefined;

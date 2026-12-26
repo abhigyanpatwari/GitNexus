@@ -206,6 +206,9 @@ interface FunctionInfo {
 
 interface ValueBindingIndex {
   readonly assignmentRegionIdsByName: ReadonlyMap<string, ReadonlySet<number>>;
+  /** A qualified assignment can initialize a pointer from another function.
+   * Only the scope pass can decide which namespace owns that pointer. */
+  readonly qualifiedStoreNames: Set<string>;
   /**
    * Regions holding a store whose destination is a MEMBER path (`o->run =
    * handler`, `self.f = target`), keyed by the member name. Only these gate a
@@ -516,6 +519,7 @@ function buildValueBindingIndex(
   for (const owner of formalByOwner.keys()) if (owner !== undefined) anchorIds.add(owner);
   return {
     assignmentRegionIdsByName,
+    qualifiedStoreNames: new Set(),
     memberStoreRegionIdsByName,
     formalByOwner,
     formalNames,
@@ -906,13 +910,25 @@ function emitAssignmentFact(
   options: CallableFlowCaptureOptions,
   out: CaptureMatch[],
 ): void {
-  const destination = operandSyntax(
+  const written = operandSyntax(
     assignment.destination,
     options,
     options.bindingNodeTypes.has(assignment.container.type),
   );
   const source = operandSyntax(assignment.source, options, false, undefined, valueBindings);
-  if (destination === undefined || source === undefined) return;
+  if (written === undefined || source === undefined) return;
+  // A write to a qualified variable and an invocation of it must share
+  // the declaring scope. An ordinary object field stays a member store.
+  const destination = asValueBinding(written, assignment.destination, options);
+  // An assignment (unlike a declaration) can write through a bare name
+  // to an enclosing namespace. The scope pass checks its exact owner.
+  if (
+    destination.expressionKind === 'binding' &&
+    options.assignmentNodeTypes.has(assignment.container.type) &&
+    options.callableReferenceNodeTypes
+  ) {
+    valueBindings.qualifiedStoreNames.add(destination.name);
+  }
 
   const signature =
     options.expectedSignature?.(assignment.container, assignment.destination) ??
@@ -992,6 +1008,7 @@ function emitAssignmentFact(
     const match: Record<string, ReturnType<typeof nodeToCapture>> = {
       '@callable-flow.seed': nodeToCapture('@callable-flow.seed', assignment.container),
       '@callable-flow.destination': operandCapture('@callable-flow.destination', destination),
+      ...(destination.callableReference ? operandMetadataCaptures('destination', destination) : {}),
       '@callable-flow.target': operandCapture('@callable-flow.target', flowSource),
       '@callable-flow.target-name': syntheticCapture(
         '@callable-flow.target-name',
@@ -1059,6 +1076,7 @@ function hasCalleeBinding(
 ): boolean {
   const { name } = callee;
   if (!callee.callableReference) return isVisibleValueBinding(call, name, bindings, options);
+  if (bindings.qualifiedStoreNames.has(name)) return true;
   const assignments = bindings.assignmentRegionIdsByName.get(name);
   const signatures = bindings.signatureByNameAndRegion.get(name);
   if (!assignments && !signatures) return false;
@@ -1104,12 +1122,20 @@ function invokeBinding(
 ): OperandSyntax {
   if (!isBinding)
     return knownCallableNames.has(callee.name) ? asCallableDesignator(callee) : callee;
-  if (!callee.callableReference) return callee;
+  return asValueBinding(callee, node, options);
+}
+
+function asValueBinding(
+  operand: OperandSyntax,
+  node: SyntaxNode,
+  options: CallableFlowCaptureOptions,
+): OperandSyntax {
+  if (!operand.callableReference) return operand;
   // A root-qualified reference may have just one identifier leaf.
-  const written = callee.qualifiedName ?? coreOperandNode(node, options).text;
+  const written = operand.qualifiedName ?? coreOperandNode(node, options).text;
   const raw = written.includes('/') ? qualifiedTokens(coreOperandNode(node, options)) : written;
   return {
-    ...callee,
+    ...operand,
     expressionKind: 'binding',
     qualifiedName: (options.normalizeQualifiedName?.(raw) ?? raw).replace(/\s+/g, ''),
   };

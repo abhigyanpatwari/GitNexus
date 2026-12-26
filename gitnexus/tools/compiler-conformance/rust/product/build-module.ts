@@ -185,6 +185,46 @@ it('follows a custom Cargo binary through a nested directory-form build module',
   }
 });
 
+it('follows a named binary without a manifest path to a redirected build module', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gn-rust-inferred-target-'));
+  try {
+    mkdirSync(join(dir, 'src/bin/tool'), { recursive: true });
+    mkdirSync(join(dir, 'src/build'), { recursive: true });
+    writeFileSync(join(dir, '.gitnexusignore'), '!src/bin/\n');
+    writeFileSync(
+      join(dir, 'Cargo.toml'),
+      '[package]\nname="app"\nversion="0.1.0"\nedition="2021"\nautobins=false\n[[bin]]\nname="tool"\n',
+    );
+    writeFileSync(
+      join(dir, 'src/bin/tool/main.rs'),
+      '#[path="../../build/mod.rs"] mod build; fn main() { build::entry() }',
+    );
+    writeFileSync(join(dir, 'src/build/mod.rs'), 'mod part; pub fn entry() { part::read() }');
+    writeFileSync(join(dir, 'src/build/part.rs'), 'pub fn read() {}');
+    execFileSync(
+      compilerPath('rustc'),
+      ['--edition=2021', '--emit=metadata', 'src/bin/tool/main.rs'],
+      {
+        cwd: dir,
+        timeout: 30_000,
+      },
+    );
+    const result = await runPipelineFromRepo(dir, () => {}, { workerPoolSize: 1 });
+    assert.deepEqual(
+      getRelationships(result, 'CALLS')
+        .map(({ source, target }) => [source, target])
+        .sort(([a = ''], [b = '']) => a.localeCompare(b)),
+      [
+        ['entry', 'read'],
+        ['main', 'entry'],
+      ],
+    );
+    assert.deepEqual(findDanglingEdges(result), []);
+  } finally {
+    cleanupTempDirSync(dir);
+  }
+});
+
 it('selects a path under an inline module even when implicit lookup is ambiguous', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'gn-rust-inline-build-'));
   try {
