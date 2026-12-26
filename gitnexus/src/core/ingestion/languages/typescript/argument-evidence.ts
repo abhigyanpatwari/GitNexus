@@ -43,6 +43,30 @@ function constructionType(argument: SyntaxNode, preserveNames: boolean): string 
   return signed ? numericType(signed) : (primitiveInitializerType(value) ?? '');
 }
 
+/** Only retain result arguments whose nominal components are known. */
+export function resultTypeArgument(type: SyntaxNode): string {
+  if (type.type === 'type_identifier' || type.type === 'nested_type_identifier')
+    return canonicalTypeScriptName(type.text);
+  if (type.type === 'intersection_type') {
+    const parts = type.namedChildren.filter((node) => !node.isExtra);
+    if (parts.length === 2 && parts.every((part) => part.type === 'type_identifier'))
+      return parts.map((part) => canonicalTypeScriptName(part.text)).join(' & ');
+  }
+  if (type.type === 'generic_type') {
+    const base = type.childForFieldName('name');
+    const args = type
+      .childForFieldName('type_arguments')
+      ?.namedChildren.filter((node) => !node.isExtra);
+    if (
+      base?.type === 'type_identifier' &&
+      args?.length === 1 &&
+      args[0].type === 'type_identifier'
+    )
+      return canonicalTypeScriptName(base.text) + '<' + canonicalTypeScriptName(args[0].text) + '>';
+  }
+  return '';
+}
+
 export function constructionTypes(types: SyntaxNode, preserveNames = false): string[] {
   return types.namedChildren
     .filter((type) => !type.isExtra)

@@ -29,7 +29,7 @@ import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js'
 import { validateTsIndexElement } from './index-operand.js';
 import { PROMISE_APPLICATION, awaitedBinding, classMemberSide, classScope } from './awaited.js';
 import { canonicalTypeScriptName } from './identifiers.js';
-import { literalValue } from './argument-evidence.js';
+import { acceptsConstructionTypes, literalValue, resultTypeArgument } from './argument-evidence.js';
 import { singleReturnExpression } from './default-factory.js';
 import { nonNullableArms, stripNullableUnion, tsQualifiedTypeLookupSpelling } from './interpret.js';
 import { newExprConstructorName } from './param-destructuring.js';
@@ -84,7 +84,7 @@ export type Input = {
 
 export interface GenericResults {
   signatures?: Record<string, Signature>;
-  calls?: Record<string, Input>;
+  calls?: Record<string, ExplicitResult>;
   hasDeclaredResults?: true;
   hasStatementCall?: true;
   annotatedConstructors?: Record<string, true>;
@@ -180,13 +180,7 @@ export function captureGenericCall(
   }
   const types = call.childForFieldName('type_arguments');
   if (types) {
-    input.types = types.namedChildren
-      .filter((type) => !type.isExtra)
-      .map((type) =>
-        type.type === 'type_identifier' || type.type === 'nested_type_identifier'
-          ? canonicalTypeScriptName(type.text)
-          : '',
-      );
+    input.types = types.namedChildren.filter((type) => !type.isExtra).map(resultTypeArgument);
   } else if (args.length === 1) {
     const arg = args[0];
     const binding = genericArgumentName(arg);
@@ -227,6 +221,21 @@ function constructorHasThen(ctor: SymbolDefinition | undefined, indexes: ScopeRe
   return !scope || scope.bindings.has('then') || scope.typeBindings.has('then');
 }
 
+/** Resolve an inherited then method at its own declaration. A simple name
+ * is only usable if it recovers this exact base in the class scope. */
+function inheritedThen(owner: SymbolDefinition, scope: Scope, indexes: ScopeResolutionIndexes) {
+  const type: TypeRef = {
+    rawName: owner.qualifiedName,
+    declaredAtScope: scope.id,
+    lookupPosition: owner.declarationRange,
+    lookupPurpose: 'type',
+    source: 'assignment-inferred',
+  };
+  if (instanceOwner(type, indexes, true)?.nodeId !== owner.nodeId) return;
+  const value = awaitedBinding(type, indexes);
+  if (value !== type) return value;
+}
+
 function genericPropertyUtility(
   name: 'Readonly' | 'Awaited',
   argument: TypeRef,
@@ -234,16 +243,37 @@ function genericPropertyUtility(
   files: TagsByFile,
 ) {
   if (name === 'Readonly') return argument;
-  const source = instanceOwner(argument, indexes);
+  const source = instanceOwner(argument, indexes, true);
   const own = source && guardClassShape(source, indexes, files);
   if (own?.nonRequired?.includes('then') && !own.base) return argument;
-  const value = awaitedBinding(argument, indexes);
+  return verifiedDelivery(argument, indexes, files, source, own);
+}
+
+function verifiedDelivery(
+  argument: TypeRef,
+  indexes: ScopeResolutionIndexes,
+  files: TagsByFile,
+  source: SymbolDefinition | undefined,
+  own: GuardShape | undefined,
+) {
+  let value = awaitedBinding(argument, indexes);
   // This pass precedes MRO construction. A base may supply a thenable.
-  let owner = value && instanceOwner(value, indexes);
+  let owner = value && instanceOwner(value, indexes, true);
   for (let i = 0; owner && i < INTERSECTION_LIMIT; i++) {
-    const shape = owner.nodeId === source?.nodeId ? own : guardClassShape(owner, indexes, files);
-    if (!shape || shape.bindings.has('then') || shape.readonlyFields?.[':then']) return;
-    if (constructorHasThen(shape.bindings.get('constructor')?.[0]?.def, indexes)) return;
+    const shape =
+      owner.nodeId === source?.nodeId ? own : guardClassShape(owner, indexes, files, true);
+    if (
+      !shape ||
+      shape.readonlyFields?.[':then'] ||
+      constructorHasThen(shape.bindings.get('constructor')?.[0]?.def, indexes)
+    )
+      return;
+    if (shape.bindings.has('then')) {
+      if (value !== argument || owner.nodeId === source?.nodeId) return;
+      value = inheritedThen(owner, shape.scope, indexes);
+      owner = value && instanceOwner(value, indexes, true);
+      continue;
+    }
     if (!shape.base) return value;
     owner = shape.base;
   }
@@ -528,23 +558,63 @@ function inferredInput(
   let name = input.types?.[signature.slot];
   if (!input.types && signature.infer)
     name = signature.infer === 'construct' ? input.binding : input.instance;
-  if (name)
-    return {
-      rawName: name,
-      declaredAtScope: site.inScope,
-      lookupPosition: site.atRange,
-      lookupPurpose: input.types ? 'type' : 'value',
-      source: 'assignment-inferred',
-    };
+  if (!name) return;
+  const result: TypeRef = {
+    rawName: name,
+    declaredAtScope: site.inScope,
+    lookupPosition: site.atRange,
+    lookupPurpose: input.types ? 'type' : 'value',
+    source: 'assignment-inferred',
+  };
+  return input.types && name.includes(' & ') ? intersectionResult(result, indexes, guards) : result;
 }
 
-function selfOwner(site: ReferenceSite, name: string, indexes: ScopeResolutionIndexes) {
+/** A disjoint data-only arm cannot contribute an instance method. Only
+ * inspect two complete shapes without inherited or synthesized keys. */
+function intersectionResult(type: TypeRef, indexes: ScopeResolutionIndexes, files: TagsByFile) {
+  const parts = type.rawName.split(' & ').map((rawName) => {
+    const member = { ...type, rawName };
+    const owner = instanceOwner(member, indexes, true);
+    const shape = owner && guardClassShape(owner, indexes, files);
+    if (
+      !shape ||
+      shape.base ||
+      shape.parameterProperties ||
+      shape.bindings.size > INTERSECTION_LIMIT
+    )
+      return;
+    return { member, bindings: shape.bindings };
+  });
+  const [a, b] = parts;
+  if (!a || !b || parts.length !== 2) return;
+  for (const name of a.bindings.keys()) if (b.bindings.has(name)) return;
+  const fields = (part: typeof a) =>
+    Array.from(part.bindings.values()).every((list) => {
+      const field = soleBindingDefinition(list);
+      return field?.type === 'Property' && typeof guardMemberShape(field, files) === 'string';
+    });
+  if (fields(b)) return a.member;
+  if (fields(a)) return b.member;
+}
+
+function selfOwner(
+  site: ReferenceSite,
+  name: string,
+  indexes: ScopeResolutionIndexes,
+  explicit?: TagsByFile,
+) {
   const receiver = guardedCallBinding(site, name, indexes, true);
   if (!receiver) return;
+  // A class value alias calls the static method even when the instance has a namesake.
+  if (explicit && receiver.lookupPurpose === 'value' && receiver.source !== 'constructor-inferred')
+    return;
   const tested = guardedReceiverBinding(receiver, site, indexes);
-  return tested
-    ? narrowedReceiverOwner(receiver, site, indexes, tested)
-    : receiverDeclaration(receiver, indexes);
+  if (tested) return narrowedReceiverOwner(receiver, site, indexes, tested);
+  if (explicit) {
+    const projected = projectedOwner(receiver, site, indexes, explicit);
+    if (projected !== undefined) return projected;
+  }
+  return receiverDeclaration(receiver, indexes);
 }
 
 /** An inherited method returns the instance on which it was invoked.
@@ -640,9 +710,9 @@ export function selfResult(
   return instanceReturn(def, owner, site, indexes);
 }
 
-function instanceOwner(type: TypeRef, indexes: ScopeResolutionIndexes) {
+function instanceOwner(type: TypeRef, indexes: ScopeResolutionIndexes, allowInterface = false) {
   const owner = receiverDeclaration(type, indexes);
-  return owner?.type === 'Class' ? owner : undefined;
+  if (owner?.type === 'Class' || (allowInterface && owner?.type === 'Interface')) return owner;
 }
 
 function receiverDeclaration(type: TypeRef, indexes: ScopeResolutionIndexes) {
@@ -1487,8 +1557,12 @@ function signatureAt(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
   signatures: Declarations,
-  alias?: TypeRef,
+  input: Input,
+  tags: TagsByFile,
 ) {
+  if (input.returned) return;
+  if (site.callForm === 'member') return memberSignature(site, indexes, input.types, tags);
+  const alias = input.callee;
   const targets = findAllCallableBindingsInScope(
     alias?.declaredAtScope ?? site.inScope,
     alias?.rawName ?? site.name,
@@ -1556,6 +1630,58 @@ function assignmentWrites(
   return returned && distinctUnion(union.names, site, indexes, tags) ? union.writes : null;
 }
 
+/** Only an instance method whose declared result is exactly one of its own
+ * type parameters can substitute that slot at the call site. */
+function memberSignature(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  types: Input['types'],
+  tags: TagsByFile,
+) {
+  const name = site.explicitReceiver?.name;
+  if (!name || site.receiverChain) return;
+  const owner = selfOwner(site, name, indexes, tags);
+  const method = owner && selfMethod(owner, site.name, indexes);
+  if (method?.type !== 'Method' || !method.typeParameters || !method.returnType) return;
+  const slot = method.typeParameters.findIndex((type) => type.name === method.returnType);
+  if (slot < 0) return;
+  if (
+    method.parameterCount !== site.arity ||
+    !acceptsConstructionTypes(method.typeParameters, types)
+  )
+    return null;
+  return { slot };
+}
+
+type ExplicitResult = Input & { scope?: ScopeId; awaited?: boolean };
+
+/** Reuse the producer span recorded for an assignment or an immediate
+ * receiver. The compiler arguments belong to the producer, not its consumer. */
+function explicitAssignments(file: ParsedFile, channel: ReturnType<typeof declarationScope>) {
+  const types = channel?.explicitCallTypes;
+  if (!types) return;
+  let slots: Map<string, ExplicitResult> | undefined;
+  function add(key: string, use: ExplicitResult) {
+    const supplied = types?.[key];
+    if (!supplied || supplied === true || channel?.genericResults?.calls?.[key]) return;
+    slots ??= new Map();
+    slots.set(key, { ...use, types: [...supplied] });
+  }
+  for (const assignment of file.callResultAssignmentSites ?? []) {
+    if (assignment.element && assignment.element !== 'await') continue;
+    add(sourceRangeKey(assignment.callSite), {
+      local: assignment.lhs,
+      scope: assignment.inScope,
+      awaited: assignment.element === 'await',
+    });
+  }
+  for (const receiver in channel.wrappedReceiverCalls)
+    add(channel.wrappedReceiverCalls[receiver], { receiver });
+  for (const receiver in channel.awaitedReceiverCalls)
+    add(channel.awaitedReceiverCalls[receiver], { receiver, awaited: true });
+  return slots;
+}
+
 function refineFile(
   file: ParsedFile,
   indexes: ScopeResolutionIndexes,
@@ -1564,23 +1690,31 @@ function refineFile(
   results: Results,
   tags: TagsByFile,
 ) {
-  const facts = declarationScope(file.captureSideChannel)?.genericResults;
-  if (!facts?.calls || (!signatures.size && !facts.hasDeclaredResults)) return;
+  const declarations = declarationScope(file.captureSideChannel);
+  const facts = declarations?.genericResults ?? {};
   const calls = facts.calls;
+  const explicit = explicitAssignments(file, declarations);
+  if (
+    !explicit &&
+    (!calls || (!signatures.size && !facts.hasDeclaredResults && !declarations?.explicitCallTypes))
+  )
+    return;
   const direct: DirectReceivers = new Map();
   const refineCall = (
     site: ReferenceSite,
-    input: Input,
+    input: ExplicitResult,
     call: string | undefined,
     signature: Signature | null | undefined,
   ) => {
-    const value = signature
+    let value = signature
       ? inferredInput(input, signature, site, indexes, facts, tags)
       : input.returned;
+    if (input.awaited && value && !isClassIntersection(value))
+      value = genericPropertyUtility('Awaited', value, indexes, tags);
     if (input.receiver) {
       const target = isClassIntersection(value)
         ? value
-        : value && instanceOwner(value, indexes)?.nodeId;
+        : value && instanceOwner(value, indexes, !!input.types)?.nodeId;
       direct.set(input.receiver, target ?? null);
       return;
     }
@@ -1588,23 +1722,23 @@ function refineFile(
     const type = isClassIntersection(value) ? localIntersectionType(value, indexes, tags) : value;
     const selected: Assignment = {
       call,
-      type: type && instanceOwner(type, indexes) ? type : undefined,
+      type: type && instanceOwner(type, indexes, !!input.types) ? type : undefined,
     };
     const union = input.writtenUnion;
     if (union) selected.writes = assignmentWrites(union, signature, type, site, indexes, tags);
-    const locals = results.get(site.inScope) ?? new Map<string, Assignment>();
+    const scope = input.scope ?? site.inScope;
+    const locals = results.get(scope) ?? new Map<string, Assignment>();
     locals.set(input.local, selected);
     if (input.aliases) for (const name of input.aliases) locals.set(name, selected);
-    results.set(site.inScope, locals);
+    results.set(scope, locals);
   };
   for (const site of file.referenceSites) {
-    if (site.kind !== 'call' || site.callForm !== 'free') continue;
+    if (site.kind !== 'call' || (site.callForm !== 'free' && !declarations?.explicitCallTypes))
+      continue;
     const call = sourceRangeKey(site.atRange);
-    const input = calls[call];
+    const input = calls?.[call] ?? explicit?.get(call);
     if (!input) continue;
-    const signature = input.returned
-      ? undefined
-      : signatureAt(site, indexes, signatures, input.callee);
+    const signature = signatureAt(site, indexes, signatures, input, tags);
     const recognized = !!input.returned || signature !== undefined;
     if (!recognized && !input.writtenUnion) continue;
     refineCall(site, input, recognized ? call : undefined, signature);
@@ -1624,7 +1758,7 @@ export const refineGenericResults: NonNullable<ScopeResolver['refineImportedRefe
     if (channel?.projections || channel?.receiverGuards) tags.set(file.filePath, channel);
     const facts = channel?.genericResults;
     if (facts?.signatures) signatures.set(file.filePath, facts.signatures);
-    if (facts?.hasDeclaredResults) hasDeclaredResults = true;
+    if (facts?.hasDeclaredResults || channel?.explicitCallTypes) hasDeclaredResults = true;
   }
   const replacements = refineLiteralConstructions(files, indexes);
   if (!signatures.size && !hasDeclaredResults) return replacements;

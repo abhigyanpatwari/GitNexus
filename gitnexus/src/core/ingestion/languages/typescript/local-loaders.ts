@@ -80,6 +80,7 @@ import {
   acceptsArgumentEvidence,
   acceptsConstructionTypes,
   constructionTypes,
+  resultTypeArgument,
   argumentLiteral,
   constTupleSpread,
   literalValue,
@@ -873,13 +874,54 @@ function remainingGuardTypes(
 
 /** Track same-scope const aliases without following chains at each use.
  * A copied function is looked up at its initializer, even under a later shadow. */
-function resultAliasCollector(filePath: string, facts: GenericResults) {
-  const calls = facts.calls;
-  if (!calls) return;
+function resultAliasCollector(
+  filePath: string,
+  facts: GenericResults,
+  explicit?: ReceiverFacts['explicitCallTypes'],
+) {
+  if (!facts.calls && !explicit) return;
+  const calls = facts.calls ?? {};
+  let changes: ReturnType<typeof indexBindingWrites> | undefined;
+  // The lexical pass sees grouped initializers and inline signatures that
+  // the assignment query cannot express. Never carry a result past a write.
+  function specialized(entry: LocatedNode, value: SyntaxNode, writes: readonly BindingWrite[]) {
+    if (!explicit) return;
+    const root = unwrapWriteTarget(value, false);
+    const awaited = root?.type === 'await_expression';
+    const call = awaited
+      ? unwrapWriteTarget(root.namedChildren.find((child) => !child.isExtra) ?? null, false)
+      : root;
+    if (call?.type !== 'call_expression') return;
+    const key = rangeKey(rangeOf(call));
+    const supplied = explicit[key];
+    if (!supplied || supplied === true || calls[key]) return;
+    const { node, scope } = entry;
+    const name = node.childForFieldName('name');
+    if (name?.type !== 'identifier' || node.childForFieldName('type')) return;
+    const local = canonicalTypeScriptName(name.text);
+    const kind = node.parent?.childForFieldName('kind')?.type;
+    if (kind === 'let') {
+      changes ??= indexBindingWrites(writes);
+      if (changes.get(scope)?.has(local)) return;
+    } else if (kind !== 'const') return;
+    const types = supplied.includes('')
+      ? call
+          .childForFieldName('type_arguments')
+          ?.namedChildren.filter((type) => !type.isExtra)
+          .map((type, i) => supplied[i] || resultTypeArgument(type))
+      : undefined;
+    facts.calls = calls;
+    calls[key] = {
+      local,
+      awaited,
+      types: types ?? [...supplied],
+      scope: makeScopeId({ filePath, range: scope.anchor.range, kind: scope.kind }),
+    };
+  }
   type Origin = GenericInput | SyntaxNode;
   const names = new Map<LexicalScope, Map<string, Origin>>();
   const snapshots = new Map<number, GenericInput>();
-  let members: Map<number, Map<string, SyntaxNode>> | undefined;
+  let members: Map<number, Map<string, SyntaxNode | null>> | undefined;
 
   // A wide inline parameter may supply many arguments. Read its syntax once
   // per file, and release the nodes with this collector.
@@ -888,11 +930,11 @@ function resultAliasCollector(filePath: string, facts: GenericResults) {
     if (!byName) {
       byName = new Map();
       for (const member of shape.namedChildren) {
-        if (member.type !== 'property_signature') continue;
+        if (member.type !== 'property_signature' && member.type !== 'method_signature') continue;
         const name = member.childForFieldName('name');
         if (!name) continue;
         const property = canonicalTypeScriptName(name.text);
-        if (!byName.has(property)) byName.set(property, member);
+        byName.set(property, byName.has(property) ? null : member);
       }
       members ??= new Map();
       members.set(shape.id, byName);
@@ -909,7 +951,7 @@ function resultAliasCollector(filePath: string, facts: GenericResults) {
     const shape = declared && names.get(declared)?.get(root);
     if (!declared || !shape || !('type' in shape) || shape.type !== 'object_type') return;
     const property = objectTypeMember(shape, key);
-    if (property) return { property, declared };
+    if (property?.type === 'property_signature') return { property, declared };
   }
   let hasAlias = false;
   function remember(scope: LexicalScope, name: string, source: Origin) {
@@ -959,14 +1001,60 @@ function resultAliasCollector(filePath: string, facts: GenericResults) {
       source: byValue ? 'assignment-inferred' : 'annotation',
     };
   }
-  function callee(input: GenericInput, source: Origin, owner: LexicalScope, node: SyntaxNode) {
+  function callee(
+    input: GenericInput,
+    source: Origin,
+    owner: LexicalScope,
+    node: SyntaxNode,
+    scope: LexicalScope,
+  ) {
     if (!('type' in source) || source.endIndex > node.startIndex) return;
     if (source.type === 'identifier') input.callee = reference(source, owner, true);
-    if (source.type !== 'function_type' || source.childForFieldName('type_parameters')) return;
-    const result = source.childForFieldName('return_type');
+    if (source.type !== 'function_type' && source.type !== 'method_signature') return;
+    const annotation = source.childForFieldName('return_type');
+    const result =
+      annotation?.type === 'type_annotation'
+        ? annotation.namedChildren.find((child) => !child.isExtra)
+        : annotation;
     if (result?.type !== 'type_identifier') return;
-    input.returned = reference(result, owner);
+    const types = source.childForFieldName('type_parameters');
+    if (types && !input.types) return;
+    const name = canonicalTypeScriptName(result.text);
+    const slot =
+      types?.namedChildren
+        .filter((p) => !p.isExtra)
+        .findIndex(
+          (p) => canonicalTypeScriptName(p.childForFieldName('name')?.text ?? '') === name,
+        ) ?? -1;
+    if (slot < 0) input.returned = reference(result, owner);
+    else {
+      const argument = node
+        .childForFieldName('type_arguments')
+        ?.namedChildren.filter((child) => !child.isExtra)[slot];
+      if (argument?.type !== 'type_identifier') return;
+      input.returned = reference(argument, scope);
+    }
     facts.hasDeclaredResults = true;
+  }
+  function bindCallee(
+    input: GenericInput,
+    node: SyntaxNode,
+    scope: LexicalScope,
+    fn: SyntaxNode | null,
+    escaped?: ReturnType<typeof indexEscapedNames>,
+  ) {
+    const member = fn?.type === 'member_expression';
+    const target = member ? fn.childForFieldName('object') : fn;
+    if (target?.type !== 'identifier') return;
+    const name = canonicalTypeScriptName(target.text);
+    const owner = bindingOwner(scope, name, escaped);
+    const source = owner && names.get(owner)?.get(name);
+    if (!owner || !source) return;
+    if (!member) return callee(input, source, owner, node, scope);
+    const key = fn.childForFieldName('property');
+    if (!key || !('type' in source) || source.type !== 'object_type') return;
+    const method = objectTypeMember(source, canonicalTypeScriptName(key.text));
+    if (method?.type === 'method_signature') callee(input, method, owner, node, scope);
   }
   function applySnapshot(input: GenericInput, fact: GenericInput, dot: number) {
     if (dot >= 0) {
@@ -990,13 +1078,10 @@ function resultAliasCollector(filePath: string, facts: GenericResults) {
     fn: SyntaxNode | null,
     escaped?: ReturnType<typeof indexEscapedNames>,
   ) => {
-    if (!hasAlias || fn?.type !== 'identifier') return;
+    if (!hasAlias) return;
     const input = calls[rangeKey(rangeOf(node))];
     if (!input) return;
-    const name = canonicalTypeScriptName(fn.text);
-    const owner = bindingOwner(scope, name, escaped);
-    const source = owner && names.get(owner)?.get(name);
-    if (owner && source) callee(input, source, owner, node);
+    bindCallee(input, node, scope, fn, escaped);
     if (!input.binding || input.narrowed) return;
     const dot = input.binding.indexOf('.');
     if (snapshots.size) {
@@ -1012,7 +1097,7 @@ function resultAliasCollector(filePath: string, facts: GenericResults) {
     const type = member?.property.childForFieldName('type')?.lastNamedChild;
     if (type?.type === 'type_identifier') input.narrowed = reference(type, member.declared);
   };
-  return { annotation, declaration, use, calls, snapshots, propertyInput };
+  return { annotation, declaration, use, calls, snapshots, propertyInput, specialized };
 }
 
 function emitNarrowedUse(
@@ -3596,7 +3681,8 @@ export function synthesizeTsLocalImports(
   } = options;
   const valueAliases = receiverFacts?.valueAliases;
   const resultCalls = results?.calls;
-  const aliases = results && resultAliasCollector(filePath, results);
+  const aliases =
+    results && resultAliasCollector(filePath, results, receiverFacts?.explicitCallTypes);
   const { root, nodes, depths, parentById } = 'nodes' in source ? source : indexNamedTree(source);
   clearRegistrationHandles(root, cachedTree);
   const scopes = new Map<string, LexicalScope>();
@@ -5226,6 +5312,7 @@ export function synthesizeTsLocalImports(
         continue;
       }
       recordArgumentConstant(entry, value);
+      aliases?.specialized(entry, value, bindingWrites);
       aliases?.declaration(entry.node, entry.scope, value);
       if (constFunctionResult(value)) recordFunction(entry);
       if (value.type === 'call_expression' || value.type === 'await_expression') {

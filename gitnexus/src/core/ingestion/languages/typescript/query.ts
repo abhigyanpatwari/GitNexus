@@ -1003,6 +1003,25 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 ;; Type bindings — await chain: \`const u = await find()\` / \`await svc.m()\`.
 ${awaitAliasQuery}
 
+;; Recovered calls can be grouped under await. Keep the written type arguments
+;; on the exact call and the result on the unannotated constant.
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @call-result-assignment.lhs @call-result-assignment.scope
+    !type
+    value: (await_expression
+      "await" @call-result-assignment.element
+      [
+        (call_expression
+          function: (identifier)
+          type_arguments: (type_arguments)) @call-result-assignment.call
+        (parenthesized_expression
+          (call_expression
+            function: [(identifier) (member_expression)]
+            type_arguments: (type_arguments)) @call-result-assignment.call)
+      ])))
+
 ;; Awaited generic calls re-associate: \`await fn<T>(...)\` parses as
 ;; \`call_expression(function: await_expression(identifier), type_arguments, arguments)\`
 ;; — NOT as an await_expression wrapping a call_expression. Handle both

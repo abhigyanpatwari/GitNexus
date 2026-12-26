@@ -1338,12 +1338,14 @@ export function captureTsJsReceiver(
     operand.type === 'new_expression' ? groupedConstructionReceiver(operand) : undefined;
   const wrapped = receiver.id !== operand.id || constructed !== undefined;
   const member = grouped['@reference.call.member'];
-  // A decoded escape can change the width of a receiver just like a
-  // wrapper. Keep the producer's syntax range when the spelling can differ.
+  // Keep the exact producer range across wrappers and decoded escapes.
+  // Explicit type arguments need it to specialize a directly chained call.
   if (
     member &&
     (operand.type === 'call_expression' || operand.type === 'new_expression') &&
-    (wrapped || grouped['@reference.receiver'].text.includes('\\'))
+    (wrapped ||
+      grouped['@reference.receiver'].text.includes('\\') ||
+      (operand.type === 'call_expression' && operand.childForFieldName('type_arguments')))
   ) {
     facts.wrappedReceiverCalls ??= {};
     facts.wrappedReceiverCalls[sourceRangeKey(member.range)] = sourceRangeKey(

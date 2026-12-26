@@ -1,5 +1,10 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { canonicalTypeScriptName, numericLiteralValue, unwrapLiteral } from './identifiers.js';
+import {
+  canonicalTypeScriptName,
+  constAssertionOperand,
+  numericLiteralValue,
+  unwrapLiteral,
+} from './identifiers.js';
 
 const PRIMITIVE_RESULTS = new Set(['boolean', 'number', 'symbol', 'bigint', 'object']);
 const DECLARATION_NAMES = new Set(['identifier', 'type_identifier']);
@@ -57,11 +62,12 @@ function addDeclaration(
 function addLexicalValues(decl: SyntaxNode, out: Map<string, ValueFact | undefined>): void {
   const immutable = decl.firstChild?.type === 'const';
   for (const item of decl.namedChildren) {
-    const literal = item.childForFieldName('value');
-    const value = immutable ? constantValue(literal) : undefined;
-    const numeric = value === 'number' && literal ? numericLiteralValue(literal.text) : undefined;
+    const initializer = immutable ? item.childForFieldName('value') : null;
+    const bare = unwrapLiteral(initializer);
+    const literal = unwrapLiteral(constAssertionOperand(bare) ?? bare);
+    const numeric = literal?.type === 'number' ? numericLiteralValue(literal.text) : undefined;
     addDeclaration(out, item.childForFieldName('name'), {
-      value,
+      value: constantValue(initializer),
       declaredAt: item.startIndex,
       numeric: typeof numeric === 'number' ? numeric : undefined,
     });
@@ -119,6 +125,7 @@ const LEADING_PATH = new Set([
   'call_expression',
   'subscript_expression',
   'parenthesized_expression',
+  'expression_statement',
   'return_statement',
 ]);
 

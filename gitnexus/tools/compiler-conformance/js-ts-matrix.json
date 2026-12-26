@@ -615,7 +615,13 @@
       "tests": [
         {
           "test": "typescript/test/resolution/generic-results.test.ts",
-          "cases": ["retains derived generic inputs when a guard tests their own base"]
+          "cases": [
+            "retains derived generic inputs when a guard tests their own base",
+            "keeps explicitly selected interface results in the caller scope across await",
+            "keeps explicitly selected interface results for an instance method with no free function",
+            "binds explicit generic receivers through grouped calls, projections and inherited thenables",
+            "uses the declared callback result, lexical alias and owner of the selected type argument"
+          ]
         },
         "typescript/test/resolution/generic-interface-dispatch.test.ts",
         "typescript/test/resolution/generic-field-receiver-matrix.test.ts",
@@ -731,7 +737,8 @@
             "uses inherited instance indexes below exact keys and narrower index domains",
             "follows forwarded type parameters through inherited and static indexes",
             "hides only overridden static keys on an anonymous base",
-            "keeps an opaque instance override from exposing an anonymous base field"
+            "keeps an opaque instance override from exposing an anonymous base field",
+            "keeps const-asserted numeric keys at their declaration and read sites"
           ]
         },
         "typescript/test/resolution/typed-indexed-invocations.test.ts",

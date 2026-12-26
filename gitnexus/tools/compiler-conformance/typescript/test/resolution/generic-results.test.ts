@@ -600,6 +600,80 @@ export function hidden(x: { item: Base }, next: Base) {
   );
 });
 
+it('keeps explicitly selected interface results in the caller scope across await', async () => {
+  await assertCachedCalls(
+    {
+      'producer.ts': `export interface Base { id: string }
+export interface Item extends Base { read(): number }
+export interface Other extends Base { read(): number }
+export function select<T extends Base>(key: string): T { throw key; }`,
+      'app.ts': `import { Item as Imported, Other, Base, select } from './producer.js';
+class Item { read() { return 3; } }
+class T { read() { return 4; } }
+interface Local extends Base { read(): number }
+interface Task extends Base { read(): number; then(resolve: (x: Imported) => void): void }
+export function plain() { const value = select<Imported>('a'); value.read(); }
+export function direct() { select<Local>('a').read(); }
+export async function saved() { const value = await select<Local>('a'); value.read(); }
+export async function grouped() { const value = await (select<Imported>('a')); value.read(); }
+export async function promoted() { const value = await select<Task>('a'); value.read(); }
+export function union() { const value = select<Local | Imported>('a'); value.read(); }
+export function annotated() { const value: Other = select<Local>('a'); value.read(); }`,
+    },
+    [
+      ...['plain', 'direct', 'saved', 'grouped', 'promoted', 'union', 'annotated'].map(
+        (name) => `Function:app.ts:${name} -> Function:producer.ts:select`,
+      ),
+      ...['plain', 'grouped', 'promoted'].map(
+        (name) => `Function:app.ts:${name} -> Method:producer.ts:Item.read#0`,
+      ),
+      ...['direct', 'saved'].map((name) => `Function:app.ts:${name} -> Method:app.ts:Local.read#0`),
+      'Function:app.ts:annotated -> Method:producer.ts:Other.read#0',
+    ],
+  );
+});
+
+it('keeps explicitly selected interface results for an instance method with no free function', async () => {
+  await assertCachedCalls(
+    {
+      'service.ts': `export interface Item { read(): void }
+export class Other { read() {} }
+export class Service {
+  select<T>(key: string): T { throw key; }
+  choose<X, Y>(key: string): Y { throw key; }
+  fixed<T>(key: string): Other { throw key; }
+  static select<T>(key: string): Other { throw key; }
+}`,
+      'consumer.ts': `import { Item as Imported, Other, Service } from './service.js';
+class Item { read() {} }
+class T { read() {} }
+class Promise { read() {} }
+export function plain(s: Service) { const value = s.select<Imported>('a'); value.read(); }
+export async function saved(s: Service) { const value = await s.select<Imported>('a'); value.read(); }
+export async function made() { const s = new Service(); const value = await s.select<Imported>('a'); value.read(); }
+export function alias() { const cls = Service; const value = cls.select<Imported>('a'); value.read(); }
+export function second(s: Service) { const value = s.choose<Other, Imported>('a'); value.read(); }
+export function fixed(s: Service) { const value = s.fixed<Imported>('a'); value.read(); }
+export async function wrapped(s: Service) { const value = await s.select<Promise>('a'); value.read(); }`,
+    },
+    [
+      ...['plain', 'saved', 'made', 'wrapped'].map(
+        (name) => `Function:consumer.ts:${name} -> Method:service.ts:Service.select#1@4:2`,
+      ),
+      ...['plain', 'saved', 'made', 'second'].map(
+        (name) => `Function:consumer.ts:${name} -> Method:service.ts:Item.read#0`,
+      ),
+      'Function:consumer.ts:made -> Class:service.ts:Service',
+      'Function:consumer.ts:alias -> Method:service.ts:Service.select#1@7:2',
+      'Function:consumer.ts:alias -> Method:service.ts:Other.read#0',
+      'Function:consumer.ts:second -> Method:service.ts:Service.choose#1',
+      'Function:consumer.ts:fixed -> Method:service.ts:Service.fixed#1',
+      'Function:consumer.ts:fixed -> Method:service.ts:Other.read#0',
+      'Function:consumer.ts:wrapped -> Method:consumer.ts:Promise.read#0',
+    ],
+  );
+});
+
 it('instantiates a generic result at the call, with the selected declaration intact on replay', async () => {
   await assertCachedCalls(
     {
@@ -764,6 +838,68 @@ export function overlapping() {
       'Function:app.ts:overlapping -> Function:app.ts:id',
       'Function:app.ts:overlapping -> Class:app.ts:Similar',
       'Function:app.ts:overlapping -> Class:app.ts:Same',
+    ],
+  );
+});
+
+it('binds explicit generic receivers through grouped calls, projections and inherited thenables', async () => {
+  const direct = ['chain', 'awaited', 'grouped', 'single', 'picked', 'promoted', 'ambiguous'];
+  await assertCachedCalls(
+    {
+      'api.ts': `export interface View { read(): number }
+export class Result { read() { return 1; } }
+export class Service { load<T>(key: string): T { throw key; } }
+export interface Thenable { read(): number; then(resolve: (v: Result) => void): void }`,
+      'app.ts': `import { Service, View as Selected, Result, Thenable } from './api.js';
+class View { read() { return 2; } }
+class T { read() { return 3; } }
+interface Derived extends Thenable { id: string }
+export function chain(s: Service) { return s.load<Selected>('x').read(); }
+export async function awaited(s: Service) { return (await s.load<Selected>('x')).read(); }
+export async function grouped(s: Service) { const v = await ((s.load<Selected>('x'))); return v.read(); }
+export async function single(s: Service) { let v = await s.load<Selected>('x'); return v.read(); }
+export async function picked(s: Pick<Service, 'load'>) { const v = await s.load<Selected>('x'); return v.read(); }
+export async function promoted(s: Service) { const v = await s.load<Derived>('x'); return v.read(); }
+export async function ambiguous(s: Service) { const v = await s.load<Selected | Result>('x'); return v.read(); }`,
+    },
+    [
+      ...direct.map((name) => `Function:app.ts:${name} -> Method:api.ts:Service.load#1`),
+      ...['chain', 'awaited', 'grouped', 'single', 'picked'].map(
+        (name) => `Function:app.ts:${name} -> Method:api.ts:View.read#0`,
+      ),
+      'Function:app.ts:promoted -> Method:api.ts:Result.read#0',
+    ],
+  );
+});
+
+it('uses the declared callback result, lexical alias and owner of the selected type argument', async () => {
+  await assertCachedCalls(
+    {
+      'api.ts': `export class View { read() { return 1; } }
+export class Result { read() { return 2; } }
+export interface Base { id: string }
+export function load<T>(key: string): T { throw key; }
+export class Service { select<T>(key: string): T { throw key; } }`,
+      'app.ts': `import { load, Service, View as Selected, Result, Base } from './api.js';
+class T { read() { return 3; } }
+class Promise<T> { read() { return 4; } }
+export async function alias() { const obtain = load; const v = await obtain<Selected>('x'); return v.read(); }
+export async function fixed(load: <T>(key: string) => Result) { const v = await load<Selected>('x'); return v.read(); }
+export function inline(s: {select<T>(key: string): Result}) { const v = s.select<Selected>('x'); return v.read(); }
+export function slot(s: {select<T>(key: string): T}) { const v = s.select<Selected>('x'); return v.read(); }
+export async function shadow(s: Service) { const v = await s.select<Promise<Selected>>('x'); return v.read(); }
+export function data() { return load<Selected & Base>('x').read(); }`,
+    },
+    [
+      'Function:app.ts:alias -> Function:api.ts:load',
+      'Function:app.ts:alias -> Method:api.ts:View.read#0',
+      'Function:app.ts:fixed -> Method:api.ts:Result.read#0',
+      'Function:app.ts:inline -> Method:api.ts:Result.read#0',
+      'Function:app.ts:slot -> Method:api.ts:View.read#0',
+      'Function:app.ts:shadow -> Method:api.ts:Service.select#1',
+      'Function:app.ts:shadow -> Method:app.ts:Promise.read#0',
+      'Function:app.ts:data -> Function:api.ts:load',
+      'Function:app.ts:data -> Method:api.ts:View.read#0',
     ],
   );
 });

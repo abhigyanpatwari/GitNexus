@@ -215,9 +215,9 @@ const typescriptScopeResolver: ScopeResolver = {
   receiverMemberLookupCoversAllCalls: true,
   receiverCallSite: tsReceiverCallSite,
   callResultAssignmentApplies: (site, indexes) =>
-    isAwaitedAssignment(site, indexes) ||
     tsIterationAssignment(site, indexes) ||
-    (!hasGenericAssignment(site, indexes) && tsCallResultAssignmentApplies(site, indexes)),
+    (!hasGenericAssignment(site, indexes) &&
+      (isAwaitedAssignment(site, indexes) || tsCallResultAssignmentApplies(site, indexes))),
   callResultElementType: (...args) => tsAwaitedResult(...args) ?? resolveIterationResult(...args),
   populateRangeBindings(files, indexes, context) {
     shareAmbientNamespaces(indexes, context?.model);

@@ -537,6 +537,39 @@ function sibling(store: Selected) { store[1].save(); }`,
   );
 });
 
+it('keeps const-asserted numeric keys at their declaration and read sites', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Entry { save() {} }
+class Narrow extends Entry { override save() {} }
+class Other extends Entry { override save() {} }
+const first = (0 as const);
+const second = <const>1;
+class Table {
+  static [slot: number]: Entry;
+  static [first]: Narrow;
+  static [second]: Other;
+}
+function exact() { Table[first].save(); }
+function alternate() { Table[1].save(); }
+function fallback() { Table[2].save(); }
+function shadowed(first: 0 | 1) { Table[first].save(); }
+declare const key: number;
+const unresolved = key as 0 | 1;
+function ambiguous() { Table[unresolved].save(); }`,
+    },
+    [
+      'Function:app.ts:exact -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:alternate -> Method:app.ts:Other.save#0',
+      'Function:app.ts:fallback -> Method:app.ts:Entry.save#0',
+    ],
+    ({ graph }) => {
+      assert.ok(graph.getNode('Function:app.ts:ambiguous'));
+      assert.ok(graph.getNode('Function:app.ts:shadowed'));
+    },
+  );
+});
+
 it('captures each typed local once without copying the whole annotation to every binding', () => {
   const names = Array.from({ length: 32 }, (_, i) => 'item' + i);
   const types = names.map((_, i) => (i % 2 ? 'Blue' : 'Red'));

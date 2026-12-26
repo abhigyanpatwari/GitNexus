@@ -1505,7 +1505,21 @@ export function projectedOwner(
   receiver: TypeRef,
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
+  early?: Workspace['files'],
 ): SymbolDefinition | null | undefined {
+  // Generic results are bound before the workspace projection index exists.
+  // An inline Pick only needs its annotation and lexical declaration scope.
+  if (early) {
+    const { declaredAtScope: scope, lookupPosition: position } = receiver;
+    if (!instanceAnnotation(receiver) || !position) return;
+    const file = indexes.scopeTree.getScope(scope)?.filePath;
+    const fact =
+      file && early.get(file)?.projections?.[position.startLine + ':' + position.startCol];
+    if (!fact || fact.kind !== 'pick') return;
+    const context = { scope, position, indexes };
+    const picked = resolveProjectedMember(fact, site.name, context, context);
+    return picked && picked.owner;
+  }
   const target = projectedMember(receiver, site.name, indexes);
   return target && guardedAliasOwner(target.owner, receiver, site, indexes);
 }
