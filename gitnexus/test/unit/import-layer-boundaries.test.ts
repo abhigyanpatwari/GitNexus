@@ -1,29 +1,27 @@
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import os from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { rmSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
-  BASELINE_COMPUTED_IMPORTS,
   BASELINE_INITIALIZATION_CYCLES,
   BASELINE_LAYER_VIOLATIONS,
+  BASELINE_UNRESOLVED,
   LOWER_LAYER,
   UPPER_LAYERS,
 } from '../../tools/import-graph/import-boundary-baseline.js';
+import { writeImportGraphFixture } from '../../tools/import-graph/import-graph-fixture.js';
 import {
+  COMPUTED_IMPORT,
+  COMPUTED_REQUIRE,
   describeCycle,
   describeEdge,
   findInitializationCycles,
   findLayerViolations,
+  importsOfFile,
   scanSourceImports,
   SOURCE_FILE,
   type SourceImport,
 } from '../../tools/import-graph/source-import-graph.js';
-import { writeImportGraphFixture } from '../../tools/import-graph/import-graph-fixture.js';
-
-const srcRoot = path.resolve(__dirname, '../../src');
-const scan = scanSourceImports(srcRoot);
-const { edges } = scan;
 
 const edge = (source: string, target: string, kind: SourceImport['kind'] = 'static') => ({
   source,
@@ -31,107 +29,77 @@ const edge = (source: string, target: string, kind: SourceImport['kind'] = 'stat
   kind,
 });
 
-/**
- * What is in `actual` but not `accepted`, and what `accepted` lists that no
- * longer exists. Counts occurrences, so a second identical entry is still new.
- */
-function diffBaseline(actual: readonly string[], accepted: readonly string[]) {
-  const remaining = new Map<string, number>();
-  for (const entry of accepted) remaining.set(entry, (remaining.get(entry) ?? 0) + 1);
-  const added: string[] = [];
-  for (const entry of actual) {
-    const left = remaining.get(entry) ?? 0;
-    if (left > 0) remaining.set(entry, left - 1);
-    else added.push(entry);
-  }
-  const stale = [...remaining].flatMap(([entry, left]) => Array<string>(left).fill(entry));
-  return { added, stale };
+// A sorted array diff shows new (+) and stale (-) entries, including duplicate calls.
+function expectBaseline(actual: readonly string[], accepted: readonly string[], fix: string) {
+  expect(
+    [...actual].sort(),
+    `+ ${fix}\n- Remove fixed entries from import-boundary-baseline.ts`,
+  ).toEqual([...accepted].sort());
 }
 
-describe('import layer boundaries', () => {
-  it('keeps core from importing cli, mcp or server beyond the baseline', () => {
-    const actual = findLayerViolations(edges, LOWER_LAYER, UPPER_LAYERS).map(describeEdge);
-    const { added } = diffBaseline(actual, BASELINE_LAYER_VIOLATIONS);
-    expect(added, 'new core -> cli/mcp/server imports; move the shared code into core').toEqual([]);
+describe('import layer boundaries in gitnexus/src', () => {
+  const { files, edges, unresolved } = scanSourceImports(path.resolve(__dirname, '../../src'));
+
+  it('scans real sources and accounts for every unresolved load', () => {
+    expect(files.length).toBeGreaterThan(0);
+    expect(edges.length).toBeGreaterThan(1000);
+    expect(new Set(edges.map((e) => e.kind))).toEqual(new Set(['static', 'deferred', 'type-only']));
+    expectBaseline(unresolved, BASELINE_UNRESOLVED, 'Use a resolvable literal import.');
   });
 
-  it('has no layer baseline entry that was already fixed', () => {
-    const actual = findLayerViolations(edges, LOWER_LAYER, UPPER_LAYERS).map(describeEdge);
-    const { stale } = diffBaseline(actual, BASELINE_LAYER_VIOLATIONS);
-    expect(stale, 'fixed; delete these lines from import-boundary-baseline.ts').toEqual([]);
+  it('keeps core independent of cli, mcp and server', () => {
+    const violations = findLayerViolations(edges, LOWER_LAYER, UPPER_LAYERS);
+    expectBaseline(
+      violations.map(describeEdge),
+      BASELINE_LAYER_VIOLATIONS,
+      'Move shared code below the interface layer.',
+    );
   });
 
-  it('adds no static initialization cycle beyond the baseline', () => {
-    const { added, stale } = diffBaseline(
+  it('prevents new static initialization cycles', () => {
+    expectBaseline(
       findInitializationCycles(edges).map(describeCycle),
       BASELINE_INITIALIZATION_CYCLES,
+      'Break the cycle or load the dependency lazily.',
     );
-    expect(added, 'new static import cycles; break the cycle or import lazily').toEqual([]);
-    expect(stale, 'fixed; delete these lines from import-boundary-baseline.ts').toEqual([]);
-  });
-
-  it('scans the real sources completely, with every import kind present', () => {
-    // A scanner that silently finds nothing, or drops imports, would pass every check above.
-    expect(scan.files.length).toBeGreaterThan(0);
-    const { added, stale } = diffBaseline(scan.unresolved, BASELINE_COMPUTED_IMPORTS);
-    expect(added, 'imports the scan cannot follow; use a literal relative path').toEqual([]);
-    expect(stale, 'fixed; delete these lines from import-boundary-baseline.ts').toEqual([]);
-    expect(edges.length).toBeGreaterThan(1000);
-    for (const kind of ['static', 'deferred', 'type-only'] as const) {
-      expect(
-        edges.some((e) => e.kind === kind),
-        `no ${kind} imports found`,
-      ).toBe(true);
-    }
   });
 });
 
-/** The gate as the real-source tests apply it: what is new against a baseline. */
-const newViolations = (found: readonly SourceImport[], baseline: readonly string[]) =>
-  diffBaseline(found.map(describeEdge), baseline).added;
+describe('findLayerViolations', () => {
+  it('reports only the first hop into an upper layer, including type-only and deferred edges', () => {
+    const direct = edge('core/a.ts', 'mcp/b.ts');
+    const indirect = edge('utils/u.ts', 'server/s.ts', 'type-only');
+    const edges = [
+      direct,
+      edge('core/a.ts', 'utils/u.ts', 'deferred'),
+      edge('utils/u.ts', 'core/a.ts'),
+      indirect,
+      edge('mcp/b.ts', 'cli/c.ts'),
+      edge('utils/unrelated.ts', 'cli/c.ts'),
+    ];
+    expect(findLayerViolations(edges, LOWER_LAYER, UPPER_LAYERS)).toEqual([direct, indirect]);
+  });
+});
 
-describe('baseline gate on synthetic graphs', () => {
-  const baseline = ['core/a.ts -> mcp/old.ts (static)'];
-  const baselinedEdge = edge('core/a.ts', 'mcp/old.ts');
-
-  it('fails on a new direct core -> upper edge', () => {
-    const added = edge('core/a.ts', 'cli/new.ts');
+describe('findInitializationCycles', () => {
+  it('returns every static cycle, even when cycles share a file', () => {
     expect(
-      newViolations(findLayerViolations([baselinedEdge, added], 'core', UPPER_LAYERS), baseline),
-    ).toEqual([describeEdge(added)]);
+      findInitializationCycles([
+        edge('a.ts', 'b.ts'),
+        edge('b.ts', 'a.ts'),
+        edge('a.ts', 'c.ts'),
+        edge('c.ts', 'a.ts'),
+      ]),
+    ).toEqual([
+      ['a.ts', 'b.ts', 'a.ts'],
+      ['a.ts', 'c.ts', 'a.ts'],
+    ]);
   });
 
-  it('fails on a new transitive edge, even when type-only or deferred', () => {
-    const hop = edge('utils/u.ts', 'server/s.ts', 'type-only');
-    const found = findLayerViolations(
-      [baselinedEdge, edge('core/a.ts', 'utils/u.ts', 'deferred'), hop],
-      'core',
-      UPPER_LAYERS,
+  it.each(['type-only', 'deferred'] as const)('excludes a cycle closed by a %s import', (kind) => {
+    expect(findInitializationCycles([edge('a.ts', 'b.ts'), edge('b.ts', 'a.ts', kind)])).toEqual(
+      [],
     );
-    expect(newViolations(found, baseline)).toEqual([describeEdge(hop)]);
-  });
-
-  it('fails on a second identical entry when the baseline lists it once', () => {
-    const entry = 'cli/w.ts: <computed import()>';
-    expect(diffBaseline([entry, entry], [entry]).added).toEqual([entry]);
-  });
-
-  it('fails on a new static cycle', () => {
-    const cycles = findInitializationCycles([
-      edge('a.ts', 'b.ts'),
-      edge('b.ts', 'a.ts'),
-      edge('x.ts', 'y.ts'),
-      edge('y.ts', 'x.ts'),
-    ]).map(describeCycle);
-    expect(diffBaseline(cycles, ['a.ts > b.ts > a.ts']).added).toEqual(['x.ts > y.ts > x.ts']);
-  });
-
-  it('passes a cycle closed by a type-only or deferred import', () => {
-    for (const kind of ['type-only', 'deferred'] as const) {
-      expect(findInitializationCycles([edge('x.ts', 'y.ts'), edge('y.ts', 'x.ts', kind)])).toEqual(
-        [],
-      );
-    }
   });
 
   it('fails when the cycle search cannot finish', () => {
@@ -142,40 +110,87 @@ describe('baseline gate on synthetic graphs', () => {
   });
 });
 
-describe('findLayerViolations', () => {
-  it('reports a direct import from the lower layer', () => {
-    const direct = edge('core/a.ts', 'mcp/b.ts');
-    expect(findLayerViolations([direct], 'core', ['mcp'])).toEqual([direct]);
+describe('importsOfFile', () => {
+  const files = new Set(['a.ts', 'b.ts', 'c.cts']);
+  const imports = (text: string) => importsOfFile('.', 'a.ts', text, files);
+
+  it.each([
+    ["import { T } from './b.js'; type A = T;", 'type-only'],
+    ["import { T as U } from './b.js'; const a: U = 0;", 'type-only'],
+    ["import { T } from './b.js'; type A = typeof T;", 'type-only'],
+    ["import * as ns from './b.js'; type A = ns.T;", 'type-only'],
+    ["import { T } from './b.js'; type A = T; obj.T();", 'type-only'],
+    ["import { T } from './b.js'; export type { T };", 'type-only'],
+    ["import { T } from './b.js'; const a: T = new T();", 'static'],
+    ["import { T } from './b.js'; type A = T; obj[T]();", 'static'],
+    ["import { T, f } from './b.js'; type A = T; f();", 'static'],
+    ["import { T } from './b.js'; class A extends T {}", 'static'],
+    ["import { T } from './b.js'; type A = T; export { T };", 'static'],
+    ["void import('./b.js');", 'deferred'],
+    ["await Promise.all([import('./b.js')]);", 'static'],
+    ["async function f() { await import('./b.js'); }", 'deferred'],
+    ["(async () => await import('./b.js'))();", 'static'],
+  ] as const)('classifies %s as %s', (text, kind) => {
+    expect(imports(text).edges).toEqual([edge('a.ts', 'b.ts', kind)]);
   });
 
-  it('reports a transitive import through a neutral layer, on its last hop', () => {
-    const hop = edge('utils/shared.ts', 'cli/c.ts');
-    const reported = findLayerViolations([edge('core/a.ts', 'utils/shared.ts'), hop], 'core', [
-      'cli',
+  it('keeps an erased import in the layer graph without creating a runtime cycle', () => {
+    const sources = new Set(['core/a.ts', 'cli/b.ts']);
+    const { edges } = importsOfFile(
+      '.',
+      'core/a.ts',
+      "import { T } from '../cli/b.js'; type A = T;",
+      sources,
+    );
+    const graph = [...edges, edge('cli/b.ts', 'core/a.ts')];
+    expect(findLayerViolations(graph, LOWER_LAYER, UPPER_LAYERS)).toEqual([
+      edge('core/a.ts', 'cli/b.ts', 'type-only'),
     ]);
-    expect(reported).toEqual([hop]);
+    expect(findInitializationCycles(graph)).toEqual([]);
   });
 
-  it('ignores upper-layer files that core never reaches', () => {
-    const unrelated = edge('server/a.ts', 'mcp/b.ts');
-    expect(findLayerViolations([unrelated], 'core', ['mcp', 'server'])).toEqual([]);
+  // tsc does not resolve require() calls in TypeScript files.
+  it.each([
+    ["require('./c.cjs');", 'static'],
+    ["(() => require('./c.cjs'))();", 'static'],
+    ["(() => require('./c.cjs'))?.();", 'static'],
+    ["const later = () => require('./c.cjs');", 'deferred'],
+    ["class A { field = require('./c.cjs'); }", 'deferred'],
+    ["class A { static field = require('./c.cjs'); }", 'static'],
+    ["class A { [require('./c.cjs')] = 1; }", 'static'],
+    ["class A { [require('./c.cjs')]() {} }", 'static'],
+    ["function f() { return { [require('./c.cjs')]() {} }; }", 'deferred'],
+    ["createRequire(import.meta.url)('./c.cjs');", 'static'],
+    ["const r = module.createRequire(import.meta.url); r('./c.cjs');", 'static'],
+    ["function f() { const r = createRequire(import.meta.url); return r('./c.cjs'); }", 'deferred'],
+  ] as const)('classifies %s as %s', (text, kind) => {
+    expect(imports(text).edges).toEqual([edge('a.ts', 'c.cts', kind)]);
   });
 
-  it('does not follow edges out of an upper layer', () => {
-    const edgesOut = [edge('core/a.ts', 'mcp/b.ts'), edge('mcp/b.ts', 'cli/c.ts')];
-    expect(findLayerViolations(edgesOut, 'core', ['mcp', 'cli'])).toEqual([edgesOut[0]]);
+  it('deduplicates by target and kind but keeps each unresolved call for the editor', () => {
+    const result = imports(`
+      require('./c.cjs');
+      require('./c.cjs');
+      class A { field = require('./c.cjs'); }
+      import(name); import(name); require(target);
+    `);
+    expect(result.edges).toEqual([edge('a.ts', 'c.cts'), edge('a.ts', 'c.cts', 'deferred')]);
+    expect(result.unresolvedSpecifiers).toEqual([
+      COMPUTED_IMPORT,
+      COMPUTED_IMPORT,
+      COMPUTED_REQUIRE,
+    ]);
   });
 });
 
 describe('scanSourceImports', () => {
   const root = writeImportGraphFixture();
   afterAll(() => rmSync(root, { recursive: true, force: true }));
+  const scanned = scanSourceImports(root);
 
   it('classifies static, type-only and deferred imports', () => {
     const kinds = Object.fromEntries(
-      scanSourceImports(root)
-        .edges.filter((e) => e.source === 'main.ts')
-        .map((e) => [e.target, e.kind]),
+      scanned.edges.filter((e) => e.source === 'main.ts').map((e) => [e.target, e.kind]),
     );
     expect(kinds).toEqual({
       'v.ts': 'static',
@@ -200,8 +215,7 @@ describe('scanSourceImports', () => {
     });
   });
 
-  it('scans declaration files, with their imports type-only', () => {
-    const scanned = scanSourceImports(root);
+  it('skips shadowed declarations and treats other declaration imports as type-only', () => {
     expect(scanned.files).toContain('decl.d.ts');
     expect(scanned.files).not.toContain('pair.d.ts');
     expect(scanned.edges.filter((e) => e.source === 'decl.d.ts')).toEqual([
@@ -209,159 +223,54 @@ describe('scanSourceImports', () => {
     ]);
   });
 
-  it('reports relative and computed imports it cannot resolve', () => {
-    expect(scanSourceImports(root).unresolved).toEqual([
+  it('identifies unresolved loads by expression, including repeated calls', () => {
+    expect(scanned.unresolved).toEqual([
       'broken.ts: ./missing.js',
       'broken.ts: ./v',
       'broken.ts: ./absent.json',
       'cjs/use.cts: ./types',
-      'computed.ts: <computed import()>',
+      'computed.ts: import(name)',
+      'computed.ts: require(first)',
+      'computed.ts: require(first)',
+      'computed.ts: require(second)',
     ]);
   });
 
-  it('catches a layer violation and cycle through an .mjs import with a .ts sibling', () => {
-    const scanned = scanSourceImports(root);
-    expect(findLayerViolations(scanned.edges, 'core', ['cli']).map(describeEdge)).toEqual([
-      'neutral/bridge.mts -> cli/run.ts (static)',
+  it('finds a violation and cycle through an .mjs import with a .ts sibling', () => {
+    expect(findLayerViolations(scanned.edges, LOWER_LAYER, UPPER_LAYERS).map(describeEdge)).toEqual(
+      ['neutral/bridge.mts -> cli/run.ts (static)', 'utils/far.ts -> server/api.ts (static)'],
+    );
+    expect(findInitializationCycles(scanned.edges)).toEqual([
+      ['cli/run.ts', 'core/entry.ts', 'neutral/bridge.mts', 'cli/run.ts'],
     ]);
-    expect(findInitializationCycles(scanned.edges).map(describeCycle)).toEqual([
-      expect.stringMatching(/core\/entry\.ts > neutral\/bridge\.mts > cli\/run\.ts/),
-    ]);
   });
 
-  it('counts a relative require() as a static import', () => {
-    // Outside the shared fixture: tsc does not resolve require() calls in TS files.
-    const dir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'import-require-')));
-    try {
-      mkdirSync(path.join(dir, 'core'));
-      mkdirSync(path.join(dir, 'server'));
-      writeFileSync(path.join(dir, 'core', 'a.cts'), "const b = require('../server/b.cjs');");
-      writeFileSync(
-        path.join(dir, 'server', 'b.cts'),
-        "const a = require('../core/a.cjs');\nexport const later = () => require('../core/late.cjs');",
-      );
-      writeFileSync(path.join(dir, 'core', 'late.cts'), '');
-      // An immediately called function runs at load time: still static.
-      writeFileSync(path.join(dir, 'core', 'boot.cts'), "(() => require('../server/b.cjs'))();");
-      writeFileSync(path.join(dir, 'core', 'opt.cts'), "(() => require('../server/b.cjs'))?.();");
-      const { edges: found } = scanSourceImports(dir);
-      // A require() inside a function runs later, like import().
-      expect(found).toEqual([
-        edge('core/a.cts', 'server/b.cts'),
-        edge('core/boot.cts', 'server/b.cts'),
-        edge('core/opt.cts', 'server/b.cts'),
-        edge('server/b.cts', 'core/a.cts'),
-        edge('server/b.cts', 'core/late.cts', 'deferred'),
-      ]);
-      expect(findInitializationCycles(found).map(describeCycle)).toEqual([
-        'core/a.cts > server/b.cts > core/a.cts',
-      ]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('follows createRequire aliases, defers instance fields and flags computed requires', () => {
-    const dir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'import-require-')));
-    try {
-      mkdirSync(path.join(dir, 'core'));
-      mkdirSync(path.join(dir, 'server'));
-      writeFileSync(path.join(dir, 'server', 'b.cts'), '');
-      writeFileSync(
-        path.join(dir, 'core', 'alias.ts'),
-        "import { createRequire } from 'node:module';\nconst _require = createRequire(import.meta.url);\n_require('../server/b.cjs');\ncreateRequire(import.meta.url)('../server/b.cjs');",
-      );
-      // An instance field runs when the class is constructed; a static one, at load time.
-      writeFileSync(
-        path.join(dir, 'core', 'fields.cts'),
-        "class A { dep = require('../server/b.cjs'); static now = require('../server/b.cjs'); }",
-      );
-      writeFileSync(
-        path.join(dir, 'core', 'lazy.cts'),
-        "class A { dep = require('../server/b.cjs'); }",
-      );
-      // A computed field key runs where the class is defined.
-      writeFileSync(
-        path.join(dir, 'core', 'key.cts'),
-        "class A { [require('../server/b.cjs')] = 1; }",
-      );
-      writeFileSync(
-        path.join(dir, 'core', 'inner.ts'),
-        "import { createRequire } from 'node:module';\nexport function f() {\n  const r = createRequire(import.meta.url);\n  return r('../server/b.cjs');\n}",
-      );
-      writeFileSync(
-        path.join(dir, 'core', 'computed.cts'),
-        "const target = '../server/b.cjs';\nrequire(target);",
-      );
-      const scanned = scanSourceImports(dir);
-      expect(scanned.edges).toEqual([
-        edge('core/alias.ts', 'server/b.cts'),
-        edge('core/fields.cts', 'server/b.cts', 'deferred'),
-        edge('core/fields.cts', 'server/b.cts'),
-        edge('core/inner.ts', 'server/b.cts', 'deferred'),
-        edge('core/key.cts', 'server/b.cts'),
-        edge('core/lazy.cts', 'server/b.cts', 'deferred'),
-      ]);
-      expect(scanned.unresolved).toEqual(['core/computed.cts: <computed require()>']);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  describe('agrees with the TypeScript compiler', () => {
-    // The scanner re-implements module resolution; tsc is the reference it must match.
+  it('lists and resolves the same TypeScript files as tsc', () => {
     const tscBin = path.resolve(__dirname, '../../node_modules/typescript/lib/tsc.js');
-    // tsc prints forward slashes and may change the drive-letter case on Windows;
-    // path.relative accepts both slashes there and compares the drive case-insensitively.
+    const output = execFileSync(
+      process.execPath,
+      [tscBin, '-p', root, '--traceResolution', '--listFilesOnly'],
+      { encoding: 'utf8' },
+    );
+    // path.relative handles Windows drive-letter case and forward slashes in compiler output.
     const relative = (file: string) => path.relative(root, file).split(path.sep).join('/');
-    const insideRoot = (file: string) => {
-      const rel = path.relative(root, file);
-      return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-    };
-    const tsc = (...args: string[]): string[] => {
-      writeFileSync(
-        path.join(root, 'tsconfig.json'),
-        JSON.stringify({
-          compilerOptions: {
-            module: 'nodenext',
-            noEmit: true,
-            allowImportingTsExtensions: true,
-            resolveJsonModule: true,
-            jsx: 'preserve',
-            types: [],
-          },
-          include: ['**/*'],
-        }),
-      );
-      const run = spawnSync(process.execPath, [tscBin, '-p', root, ...args], { encoding: 'utf8' });
-      if (run.error) throw run.error;
-      return run.stdout.split(/\r?\n/);
-    };
-
-    it('resolves every relative import to the file tsc picks', () => {
-      const pairs = new Set<string>();
-      let from = '';
-      for (const line of tsc('--traceResolution')) {
-        const resolving = /^======== Resolving module '(\..*)' from '(.*)'\. ========$/.exec(line);
-        if (resolving) from = relative(resolving[2]);
-        const resolved = /^======== Module name '\..*' was successfully resolved to '(.*)'\./.exec(
-          line,
-        );
-        if (resolved) pairs.add(`${from} -> ${relative(resolved[1])}`);
+    const included: string[] = [];
+    const pairs = new Set<string>();
+    let from = '';
+    for (const line of output.split(/\r?\n/)) {
+      if (path.isAbsolute(line) && SOURCE_FILE.test(line)) {
+        const file = relative(line);
+        if (!file.startsWith('../') && !path.isAbsolute(file)) included.push(file);
       }
-      const scanned = new Set(
-        scanSourceImports(root).edges.map((e) => `${e.source} -> ${e.target}`),
+      const resolving = /^======== Resolving module '(\..*)' from '(.*)'\. ========$/.exec(line);
+      if (resolving) from = relative(resolving[2]);
+      const resolved = /^======== Module name '\..*' was successfully resolved to '(.*)'\./.exec(
+        line,
       );
-      expect(pairs.size).toBeGreaterThan(10);
-      expect([...scanned].sort()).toEqual([...pairs].sort());
-    });
-
-    it('scans every TypeScript file tsc includes', () => {
-      const included = tsc('--listFilesOnly')
-        .filter(insideRoot)
-        .map(relative)
-        .filter((file) => SOURCE_FILE.test(file));
-      expect(scanSourceImports(root).files).toEqual(included.sort());
-    });
+      if (resolved) pairs.add(`${from} -> ${relative(resolved[1])}`);
+    }
+    expect(pairs.size).toBeGreaterThan(10);
+    expect(scanned.files).toEqual(included.sort());
+    expect(new Set(scanned.edges.map((e) => `${e.source} -> ${e.target}`))).toEqual(pairs);
   });
 });

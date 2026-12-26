@@ -1,35 +1,25 @@
 /**
- * File-level import graph of `gitnexus/src`, read straight from source.
+ * Dependency checks must run on a clean checkout, without a GitNexus index.
+ * Resolve relative TypeScript imports in the CLI's NodeNext package. All edges
+ * count for layer boundaries. Only loads that order initialization form cycles.
  *
- * The indexed graph behind `readInitializationImports` needs a prior
- * `analyze` run, so it cannot gate CI. This scans the sources with the same
- * parse-only Babel helper the other boundary tests use, and classifies each
- * edge the way `edge-reasons.ts` does: `type-only` edges are erased at
- * compile time and `deferred` ones (`import()` not inside a top-level `await`) run after module
- * initialization, so only `static` edges can force initialization order.
- *
- * A computed `require(x)` is reported as unresolved, like a computed `import()`.
- * A `createRequire(...)` result is followed like `require`, assuming its base is
- * the file itself (`import.meta.url`), as every use in `src` is today.
- *
- * shortcut: not modelled are non-relative aliases (`paths`,
- * `#imports`), and workers or child processes started from
- * `new URL('./x.js', import.meta.url)`. None of these reach a relative file
- * today, and the `new URL` launches in `core` start files in `core` or
- * scripts outside `src`; extend here if that changes.
- * An `import()` counts as `static` when it sits anywhere inside a top-level
- * `await` operand, without following the promise: `const p = import('./x');
- * await p;`, `for await` over one and one inside a `new Promise` executor stay
- * `deferred`, and `await f(import('./x'))` is `static` even if `f` ignores it.
- * An async function called on the spot counts as load time, so an `await
- * import()` inside one is `static` though nothing waits for it. Follow the
- * promise and the call if a real cycle hides behind either.
+ * This is a syntax check. It assumes createRequire(import.meta.url), treats
+ * calls through its aliases file-wide, and follows neither promise values nor
+ * call chains. An import() in a top-level await operand counts as static.
+ * Package aliases, workers and child-process entry points are outside the graph.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { generate } from '@babel/generator';
 import * as t from '@babel/types';
 import { findImportCycles } from '../../src/core/graph/import-cycles.js';
-import { forEachChild, parseTypeScript, staticStringValue } from '../parse-typescript-source.js';
+import {
+  collectDescendants,
+  parseTypeScript,
+  staticMemberName,
+  staticStringValue,
+  type AstNode,
+} from '../parse-typescript-source.js';
 
 export type ImportKind = 'static' | 'deferred' | 'type-only';
 
@@ -47,12 +37,10 @@ export const COMPUTED_IMPORT = '<computed import()>';
 export const COMPUTED_REQUIRE = '<computed require()>';
 
 interface RawImport {
-  specifier: string;
+  /** Undefined for a computed target. */
+  specifier: string | undefined;
   kind: ImportKind;
-  /**
-   * Resolution rules when they do not follow the file's mode: CommonJS for
-   * `import x = require()` and `require()`, ESM for `import()`.
-   */
+  /** Override the file's mode for require() and import(). */
   commonJs?: boolean;
 }
 
@@ -83,108 +71,147 @@ export const isShadowedDeclaration = (file: string, listed: ReadonlySet<string>)
     (twin) => twin !== file && listed.has(twin),
   );
 
-export function listSourceFiles(root: string, dir = root): string[] {
+export function listSourceFiles(root: string): string[] {
   const files: string[] = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (entry.name !== 'node_modules') files.push(...listSourceFiles(root, full));
-    } else if (SOURCE_FILE.test(entry.name)) {
-      files.push(path.relative(root, full).split(path.sep).join('/'));
+  function visit(dir: string) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name !== 'node_modules') visit(full);
+      } else if (SOURCE_FILE.test(entry.name)) {
+        files.push(path.relative(root, full).split(path.sep).join('/'));
+      }
     }
   }
+  visit(root);
   const listed = new Set(files);
   return files.filter((file) => !isShadowedDeclaration(file, listed)).sort();
 }
 
-/** `import type {…}`, or a braced list whose every specifier is `type`. */
-function isTypeOnly(
-  declarationKind: string | null | undefined,
-  specifiers: readonly t.Node[],
-  isTypeSpecifier: (specifier: t.Node) => boolean,
-): boolean {
-  if (declarationKind === 'type') return true;
-  return specifiers.length > 0 && specifiers.every(isTypeSpecifier);
-}
-
-/** `createRequire(…)` or `module.createRequire(…)`. */
 const isCreateRequireCall = (node: t.Node | null | undefined): boolean =>
   t.isCallExpression(node) &&
   (t.isIdentifier(node.callee, { name: 'createRequire' }) ||
-    (t.isMemberExpression(node.callee) &&
-      !node.callee.computed &&
-      t.isIdentifier(node.callee.property, { name: 'createRequire' })));
+    (t.isMemberExpression(node.callee) && staticMemberName(node.callee) === 'createRequire'));
 
-/**
- * Names bound to a `createRequire(…)` result anywhere in the file.
- * shortcut: one set per file, ignoring shadowing; scope it if a name is reused.
- */
-function requireAliases(node: t.Node, out = new Set<string>()): Set<string> {
-  forEachChild(node, (child) => {
-    if (
-      t.isVariableDeclarator(child) &&
-      t.isIdentifier(child.id) &&
-      isCreateRequireCall(child.init)
-    ) {
-      out.add(child.id.name);
-    }
-    requireAliases(child, out);
-  });
-  return out;
+function isTypeReference(parent: AstNode): boolean {
+  // In ns.Foo it is the enclosing construct that determines whether ns is a value.
+  let context = parent;
+  while (t.isTSQualifiedName(context) && context.parent) context = context.parent;
+  if (!t.isExportSpecifier(context)) return t.isTSType(context);
+  return (
+    context.exportKind === 'type' ||
+    t.isExportNamedDeclaration(context.parent, { exportKind: 'type' })
+  );
 }
 
 /**
- * `inFunction`: the node runs only when an enclosing function is called.
- * `awaited`: the node sits inside an `await` operand, e.g. `await Promise.all([import(…)])`.
- * `requires`: names that load like `require` (see `requireAliases`).
+ * Collect bindings before classifying imports so declaration order does not
+ * matter. With verbatimModuleSyntax off, tsc erases imports used only as types.
+ * A possible value use anywhere in the file keeps the edge, even if shadowed.
  */
-function rawImportOf(
-  node: t.Node,
-  inFunction: boolean,
-  awaited: boolean,
-  requires: ReadonlySet<string>,
-): RawImport | undefined {
-  if (t.isImportDeclaration(node)) {
-    const typeOnly = isTypeOnly(
-      node.importKind,
-      node.specifiers,
-      (s) => t.isImportSpecifier(s) && s.importKind === 'type',
+function fileBindings(nodes: readonly AstNode[]) {
+  const requires = new Set(['require']);
+  const types = new Set<string>();
+  const values = new Set<string>();
+  for (const node of nodes) {
+    if (t.isVariableDeclarator(node) && t.isIdentifier(node.id) && isCreateRequireCall(node.init)) {
+      requires.add(node.id.name);
+    }
+    if (!t.isIdentifier(node) && !t.isJSXIdentifier(node)) continue;
+    const parent = node.parent;
+    if (!parent || !t.isReferenced(node, parent, parent.parent)) continue;
+    if (isTypeReference(parent)) types.add(node.name);
+    else values.add(node.name);
+  }
+  for (const name of values) types.delete(name);
+  return { requires, types };
+}
+
+function isTypeOnly(
+  node: t.ImportDeclaration | t.ExportNamedDeclaration | t.ExportAllDeclaration,
+  types: ReadonlySet<string>,
+): boolean {
+  if (node.type === 'ImportDeclaration') {
+    if (node.importKind === 'type') return true;
+    return (
+      node.specifiers.length > 0 &&
+      node.specifiers.every(
+        (s) => t.isImportSpecifier(s, { importKind: 'type' }) || types.has(s.local.name),
+      )
     );
-    return { specifier: node.source.value, kind: typeOnly ? 'type-only' : 'static' };
   }
-  if ((t.isExportNamedDeclaration(node) || t.isExportAllDeclaration(node)) && node.source) {
-    const specifiers = t.isExportNamedDeclaration(node) ? node.specifiers : [];
-    const typeOnly = isTypeOnly(
-      node.exportKind,
-      specifiers,
-      (s) => t.isExportSpecifier(s) && s.exportKind === 'type',
-    );
-    return { specifier: node.source.value, kind: typeOnly ? 'type-only' : 'static' };
-  }
-  if (t.isTSImportEqualsDeclaration(node) && t.isTSExternalModuleReference(node.moduleReference)) {
-    const kind = node.importKind === 'type' ? 'type-only' : 'static';
-    return { specifier: node.moduleReference.expression.value, kind, commonJs: true };
-  }
-  if (t.isTSImportType(node)) return { specifier: node.source.value, kind: 'type-only' };
-  if (t.isImportExpression(node)) {
-    const specifier = staticStringValue(node.source) ?? COMPUTED_IMPORT;
-    // A top-level `await import()` holds this module's initialization until the target finishes.
-    const atLoad = !inFunction && awaited;
-    return { specifier, kind: atLoad ? 'static' : 'deferred', commonJs: false };
-  }
-  // `require('./x')` loads its target as it runs: at the top level that orders
-  // initialization like a static import; inside a function it runs later, like `import()`.
+  if (node.exportKind === 'type') return true;
+  return (
+    node.type === 'ExportNamedDeclaration' &&
+    node.specifiers.length > 0 &&
+    node.specifiers.every((s) => t.isExportSpecifier(s, { exportKind: 'type' }))
+  );
+}
+
+/** Computed keys execute at definition time, instance initializers at construction. */
+function runsLater(parent: AstNode, child: AstNode): boolean {
   if (
-    t.isCallExpression(node) &&
-    ((t.isIdentifier(node.callee) &&
-      (node.callee.name === 'require' || requires.has(node.callee.name))) ||
-      isCreateRequireCall(node.callee))
+    t.isClassProperty(parent) ||
+    t.isClassPrivateProperty(parent) ||
+    t.isClassAccessorProperty(parent)
   ) {
-    const specifier =
-      (node.arguments[0] && staticStringValue(node.arguments[0])) ?? COMPUTED_REQUIRE;
-    return { specifier, kind: inFunction ? 'deferred' : 'static', commonJs: true };
+    return !parent.static && parent.value === child;
   }
-  return undefined;
+  if (!t.isFunction(parent) || ('key' in parent && parent.key === child)) return false;
+  const call = parent.parent;
+  return !(
+    (t.isCallExpression(call) || t.isOptionalCallExpression(call)) &&
+    call.callee === parent
+  );
+}
+
+/** Only inspect execution context for actual loads. Synchronous require needs no await. */
+function loadKind(node: AstNode): ImportKind {
+  let atLoad = t.isCallExpression(node);
+  for (let child = node; child.parent; child = child.parent) {
+    if (runsLater(child.parent, child)) return 'deferred';
+    if (t.isAwaitExpression(child.parent)) atLoad = true;
+  }
+  return atLoad ? 'static' : 'deferred';
+}
+
+function rawImportOf(
+  node: AstNode,
+  { types, requires }: ReturnType<typeof fileBindings>,
+): RawImport | undefined {
+  switch (node.type) {
+    case 'ImportDeclaration':
+    case 'ExportNamedDeclaration':
+    case 'ExportAllDeclaration':
+      if (!node.source) return;
+      return {
+        specifier: node.source.value,
+        kind: isTypeOnly(node, types) ? 'type-only' : 'static',
+      };
+    case 'TSImportType':
+      return { specifier: node.source.value, kind: 'type-only' };
+    case 'TSImportEqualsDeclaration':
+      if (!t.isTSExternalModuleReference(node.moduleReference)) return;
+      return {
+        specifier: node.moduleReference.expression.value,
+        kind: node.importKind === 'type' ? 'type-only' : 'static',
+        commonJs: true,
+      };
+    case 'ImportExpression':
+      return { specifier: staticStringValue(node.source), kind: loadKind(node), commonJs: false };
+    case 'CallExpression': {
+      const { callee } = node;
+      const loads = t.isIdentifier(callee)
+        ? requires.has(callee.name)
+        : isCreateRequireCall(callee);
+      if (!loads) return;
+      return {
+        specifier: staticStringValue(node.arguments[0]),
+        kind: loadKind(node),
+        commonJs: true,
+      };
+    }
+  }
 }
 
 export function resolveRelative(
@@ -203,14 +230,15 @@ export function resolveRelative(
   }
   const extension = path.posix.extname(written);
   const suffixes = TS_SUFFIXES_BY_JS_EXTENSION[extension];
-  const candidates = suffixes
-    ? suffixes.map((suffix) => written.slice(0, -extension.length) + suffix)
-    : commonJs
-      ? COMMONJS_SUFFIXES.map((suffix) => written + suffix)
-      : [];
-  const found = candidates.find((candidate) => sourceFiles.has(candidate));
-  // CommonJS (with resolveJsonModule) then tries JSON, which is not a listed source file.
-  if (found || suffixes || !commonJs) return found;
+  if (suffixes) {
+    const base = written.slice(0, -extension.length);
+    return suffixes.map((suffix) => base + suffix).find((file) => sourceFiles.has(file));
+  }
+  if (!commonJs) return undefined;
+  const found = COMMONJS_SUFFIXES.map((suffix) => written + suffix).find((file) =>
+    sourceFiles.has(file),
+  );
+  if (found) return found;
   return existsSync(path.join(root, `${written}.json`)) ? `${written}.json` : undefined;
 }
 
@@ -222,66 +250,36 @@ export interface SourceImportScan {
   unresolved: string[];
 }
 
-/**
- * Every import in a parsed file, in source order, with whether it sits inside
- * a function that runs later. An immediately called function runs at load
- * time, so it does not count. An instance field's value runs when the class is
- * constructed, so it counts like a function body.
- * `outside`: whether `node` itself sits in such a function, for a method's computed key.
- */
-function collectRawImports(
-  node: t.Node,
-  requires: ReadonlySet<string>,
-  inFunction = false,
-  out: RawImport[] = [],
-  awaited = false,
-  outside = inFunction,
-): RawImport[] {
-  forEachChild(node, (child) => {
-    // Babel puts a method's key inside the method, but a computed key runs where the method is defined.
-    const computedKey =
-      t.isFunction(node) && 'computed' in node && node.computed && node.key === child;
-    const instanceField =
-      (t.isClassProperty(node) ||
-        t.isClassPrivateProperty(node) ||
-        t.isClassAccessorProperty(node)) &&
-      !node.static &&
-      node.value === child;
-    const here = computedKey ? outside : inFunction || instanceField;
-    const raw = rawImportOf(child, here, awaited, requires);
-    if (raw) out.push(raw);
-    const calledOnTheSpot =
-      (t.isCallExpression(node) || t.isOptionalCallExpression(node)) && node.callee === child;
-    const runsLater = t.isFunction(child) && !calledOnTheSpot;
-    collectRawImports(
-      child,
-      requires,
-      here || runsLater,
-      out,
-      awaited || t.isAwaitExpression(child),
-      here,
-    );
-  });
-  return out;
+const computedMarker = (call: AstNode) =>
+  t.isImportExpression(call) ? COMPUTED_IMPORT : COMPUTED_REQUIRE;
+
+/** Ignore whitespace and comments. A computed table key distinguishes identical loaders. */
+function computedSite(node: AstNode): string {
+  const print = (part: t.Node) => generate(part, { comments: false, concise: true }).code;
+  const call = print(node);
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (t.isObjectProperty(parent) && parent.computed) return `[${print(parent.key)}] ${call}`;
+  }
+  return call;
 }
 
-/**
- * One file's imports, read from `text`: its edges, and the specifiers it
- * cannot resolve. Throws Babel's SyntaxError when `text` does not parse.
- */
+/** The editor matches computed loads by kind. The full scan records their exact sites. */
 export function importsOfFile(
   root: string,
   file: string,
   text: string,
   sourceFiles: ReadonlySet<string>,
+  describeComputed: (node: AstNode) => string = computedMarker,
 ): { edges: SourceImport[]; unresolvedSpecifiers: string[] } {
   const edges = new Map<string, SourceImport>();
   const unresolvedSpecifiers: string[] = [];
-  const { ast } = parseTypeScript(file, text);
-  for (const raw of collectRawImports(ast, requireAliases(ast))) {
-    // A computed target could be relative, so it cannot be vouched for either.
-    if (raw.specifier === COMPUTED_IMPORT || raw.specifier === COMPUTED_REQUIRE) {
-      unresolvedSpecifiers.push(raw.specifier);
+  const nodes = collectDescendants(parseTypeScript(file, text).ast);
+  const bindings = fileBindings(nodes);
+  for (const node of nodes) {
+    const raw = rawImportOf(node, bindings);
+    if (!raw) continue;
+    if (raw.specifier === undefined) {
+      unresolvedSpecifiers.push(describeComputed(node));
       continue;
     }
     if (!raw.specifier.startsWith('.')) continue;
@@ -307,12 +305,8 @@ export function scanSourceImports(root: string): SourceImportScan {
   const edges: SourceImport[] = [];
   const unresolved: string[] = [];
   for (const file of files) {
-    const found = importsOfFile(
-      root,
-      file,
-      readFileSync(path.join(root, file), 'utf8'),
-      sourceFiles,
-    );
+    const text = readFileSync(path.join(root, file), 'utf8');
+    const found = importsOfFile(root, file, text, sourceFiles, computedSite);
     edges.push(...found.edges);
     unresolved.push(...found.unresolvedSpecifiers.map((s) => describeUnresolved(file, s)));
   }
@@ -322,8 +316,14 @@ export function scanSourceImports(root: string): SourceImportScan {
 /** One baseline line for an edge: `importer -> imported (kind)`. */
 export const describeEdge = (e: SourceImport): string => `${e.source} -> ${e.target} (${e.kind})`;
 
-/** One baseline line for a cycle: `a > b > … > a`. */
-export const describeCycle = (files: readonly string[]): string => files.join(' > ');
+/** Name a shared directory once so long cycles stay readable in baseline diffs. */
+export function describeCycle(files: readonly string[]): string {
+  const dir = path.posix.dirname(files[0]);
+  if (dir !== '.' && files.every((file) => path.posix.dirname(file) === dir)) {
+    return `${dir}: ${files.map((file) => path.posix.basename(file)).join(' > ')}`;
+  }
+  return files.join(' > ');
+}
 
 /**
  * Cycles over `static` edges only, each as its files with the first repeated
@@ -331,9 +331,7 @@ export const describeCycle = (files: readonly string[]): string => files.join(' 
  * vouch for new cycles.
  */
 export function findInitializationCycles(edges: readonly SourceImport[]): string[][] {
-  const report = findImportCycles(
-    edges.filter((e) => e.kind === 'static').map(({ source, target }) => ({ source, target })),
-  );
+  const report = findImportCycles(edges.filter((e) => e.kind === 'static'));
   if (report.enumeration !== 'complete') {
     throw new Error(`cycle search was ${report.enumeration}; it cannot vouch for new cycles`);
   }
@@ -355,16 +353,17 @@ export function findLayerViolations(
   upper: readonly string[],
 ): SourceImport[] {
   const outgoing = new Map<string, string[]>();
+  const reached = new Set<string>();
   for (const { source, target } of edges) {
-    outgoing.set(source, [...(outgoing.get(source) ?? []), target]);
+    const targets = outgoing.get(source);
+    if (targets) targets.push(target);
+    else outgoing.set(source, [target]);
+    if (layerOf(source) === lower) reached.add(source);
   }
-  const reached = new Set(edges.map((e) => e.source).filter((file) => layerOf(file) === lower));
-  const queue = [...reached];
-  for (const file of queue) {
+  // Set iteration visits newly added files once, even when a path loops back.
+  for (const file of reached) {
     for (const next of outgoing.get(file) ?? []) {
-      if (reached.has(next) || upper.includes(layerOf(next))) continue;
-      reached.add(next);
-      queue.push(next);
+      if (!upper.includes(layerOf(next))) reached.add(next);
     }
   }
   return edges
