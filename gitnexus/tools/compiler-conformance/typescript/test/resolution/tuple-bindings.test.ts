@@ -83,6 +83,42 @@ function implicit(rows: Local) { rows[1].save(); Local.prototype[1].save(); }`,
   );
 });
 
+it('keeps declared indexes when a local Array shadows the built-in', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `export {};
+class Item { save() {} }
+class RecordValue { save() {} }
+class Narrow extends Item { override save() {} }
+class Special extends RecordValue { override save() {} }
+class Array<T> { 0!: T; static 0: Special; }
+class Rows extends Array<Narrow> {
+  [n: number]: Item;
+  static [n: number]: RecordValue;
+}
+function instance(rows: Rows) { rows[1].save(); }
+function own() { Rows[1].save(); }
+function inherited(rows: Rows) { rows[0].save(); }
+function inheritedStatic() { Rows[0].save(); }
+function prototype() { Rows.prototype[1].save(); }
+class OnlyStatic extends Array<Item> { static [n: number]: RecordValue; }
+function staticIndex() { OnlyStatic[1].save(); }
+function noInstance(rows: OnlyStatic) { rows[1].save(); }
+class Bare extends Array<Item> {}
+function missing(rows: Bare) { rows[1].save(); Bare[1].save(); }
+function invalid(rows: Rows) { rows['bad'].save(); Rows['bad'].save(); }`,
+    },
+    [
+      'Function:app.ts:instance -> Method:app.ts:Item.save#0',
+      'Function:app.ts:own -> Method:app.ts:RecordValue.save#0',
+      'Function:app.ts:inherited -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:inheritedStatic -> Method:app.ts:Special.save#0',
+      'Function:app.ts:prototype -> Method:app.ts:Item.save#0',
+      'Function:app.ts:staticIndex -> Method:app.ts:RecordValue.save#0',
+    ],
+  );
+});
+
 it('resolves derived class indexes after checking exact inherited keys on both sides', async () => {
   await assertCachedCalls(
     {
@@ -199,6 +235,144 @@ function read(a: Derived<Decoy>, b: Plain<Decoy>) { a[1].save(); b[1].save(); }`
   await assertCachedCalls(
     { ...files, 'unrelated.ts': 'export class Values<T> { [n: number]: T; }' },
     [],
+  );
+});
+
+it('preserves inherited fields through opaque indexes and fixed generic bases', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Entry { save() {} }
+class Narrow extends Entry { override save() {} }
+class Other extends Entry { override save() {} }
+class Decoy { save() {} }
+class Base { 0!: Narrow; static 0: Narrow; }
+class Rows<T> extends Base {
+  [n: number]: Narrow | Other;
+  static [n: number]: Narrow | Other;
+  1!: Other;
+  static 1: Other;
+}
+function inherited(rows: Rows<Decoy>) { rows[0].save(); }
+function inheritedStatic() { Rows[0].save(); }
+function own(rows: Rows<Decoy>) { rows[1].save(); }
+function ownStatic() { Rows[1].save(); }
+function ambiguous(rows: Rows<Decoy>) { rows[2].save(); Rows[2].save(); }
+class Hidden extends Base { [n: number]: Narrow | Other; override 0: any = undefined; }
+function hidden(rows: Hidden) { rows[0].save(); }
+class Bag<T> { 0!: T; }
+class Fixed extends Bag<Narrow> {}
+class Derived extends Fixed { [n: number]: Entry; }
+function selected(rows: Derived) { rows[0].save(); }
+function index(rows: Derived) { rows[1].save(); }
+class Numeric<T> { [n: number]: T; }
+class FixedIndex extends Numeric<Narrow> {}
+class Words extends FixedIndex { [n: string]: Entry; }
+function numeric(rows: Words) { rows[2].save(); }
+function text(rows: Words) { rows['key'].save(); }`,
+    },
+    [
+      'Function:app.ts:inherited -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:inheritedStatic -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:own -> Method:app.ts:Other.save#0',
+      'Function:app.ts:ownStatic -> Method:app.ts:Other.save#0',
+      'Function:app.ts:selected -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:index -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:numeric -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:text -> Method:app.ts:Entry.save#0',
+    ],
+  );
+});
+
+it('uses literal class keys only from the visible constant at the declaration', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Entry { save() {} }
+class Narrow extends Entry { override save() {} }
+class Fine extends Entry { override save() {} }
+const key = 2;
+class Base { [key]!: Narrow; static [key]: Fine; }
+class Derived extends Base { [n: number]: Entry; static [n: number]: Entry; }
+function read(rows: Derived) { rows[2].save(); }
+function staticRead() { Derived[2].save(); }
+function shadowed() {
+  const key = 4;
+  class Nested { [key]!: any }
+  class Table extends Nested { [n: number]: Entry; }
+  return (rows: Table) => rows[4].save();
+}`,
+    },
+    [
+      'Function:app.ts:read -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:staticRead -> Method:app.ts:Fine.save#0',
+    ],
+  );
+});
+
+it('selects the exact merged declaration before a derived index', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': 'export class Remote {}',
+      'app.ts': `import { Remote } from './lib.js';
+class Entry { save() {} }
+class Narrow extends Entry { override save() {} }
+declare module './lib.js' { interface Remote { 1: Narrow; 2: any; } }
+class StaticItem extends Entry { override save() {} }
+class Local { static 1: StaticItem; }
+interface Local { 1: Narrow; 2: any; }
+class LocalRows extends Local { [n: number]: Entry; static [n: number]: Entry; }
+class RemoteRows extends Remote { [n: number]: Entry; }
+function local(rows: LocalRows) { rows[1].save(); }
+function localStatic() { LocalRows[1].save(); }
+function remote(rows: RemoteRows) { rows[1].save(); }
+function other(rows: LocalRows) { rows[3].save(); }
+function remoteIndex(rows: RemoteRows) { rows[3].save(); }
+function blocked(l: LocalRows, r: RemoteRows) { l[2].save(); r[2].save(); }
+declare const opaque: any;
+class Base {}
+namespace Base { export const selected: Narrow = new Narrow(); export const hidden = opaque; }
+class Table extends Base { static [s: string]: Entry; }
+declare const item: Narrow;
+namespace Table { export const extra: Narrow = item; }
+function localExport() { Table['extra'].save(); }
+function selected() { Table['selected'].save(); }
+function fallback() { Table['other'].save(); }
+function hidden() { Table['hidden'].save(); }`,
+    },
+    [
+      'Function:app.ts:local -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:localStatic -> Method:app.ts:StaticItem.save#0',
+      'Function:app.ts:remote -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:other -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:remoteIndex -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:selected -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:localExport -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:fallback -> Method:app.ts:Entry.save#0',
+      'File:app.ts -> Class:app.ts:Narrow',
+    ],
+  );
+});
+
+it('retains the fields of an anonymous class heritage expression', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Entry { save() {} }
+class Narrow extends Entry { override save() {} }
+class Store extends (class { 0!: Narrow; 1!: any; static 0: Narrow; }) {
+  [n: number]: Entry;
+  static [n: number]: Entry;
+}
+function exact(rows: Store) { rows[0].save(); }
+function exactStatic() { Store[0].save(); }
+function other(rows: Store) { rows[2].save(); }
+function otherStatic() { Store[2].save(); }
+function blocked(rows: Store) { rows[1].save(); }`,
+    },
+    [
+      'Function:app.ts:exact -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:exactStatic -> Method:app.ts:Narrow.save#0',
+      'Function:app.ts:other -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:otherStatic -> Method:app.ts:Entry.save#0',
+    ],
   );
 });
 

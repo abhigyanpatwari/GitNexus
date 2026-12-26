@@ -51,6 +51,7 @@ import {
 import { selectionOf, tsconfigFor, type TsconfigScope } from './tsconfig.js';
 import {
   effectivePrograms,
+  hasRetainedCompanions,
   mappedDeclarationTargets,
   projectFileSelections,
   selectProjectRoots,
@@ -412,6 +413,7 @@ export function classMemberBindings(
   id: SymbolDefinition['nodeId'],
   indexes: ScopeResolutionIndexes,
   domains: number,
+  extension?: SymbolDefinition['nodeId'],
 ) {
   const def = indexes.defs.get(id);
   const at = def?.declarationRange;
@@ -428,11 +430,15 @@ export function classMemberBindings(
   const owners =
     indexes.bindingAugmentations.get(scope.parent)?.get(name) ??
     indexes.scopeTree.getScope(scope.parent)?.bindings.get(name);
-  if (owners?.length !== 1) return;
+  if (!owners?.length) return;
+  const paired =
+    extension && owners.length === 2 && owners.some(({ def }) => def.nodeId === extension);
+  const namespace = !paired && owners.length > 1 ? owners : undefined;
+  if (namespace && namespaceFamilyOwner(namespace, indexes)?.nodeId !== id) return;
   const bindings = scope.bindings;
   let count = domains;
   for (const group of bindings.values()) count += group.length;
-  if (count === shape.members) return bindings;
+  if (count === shape.members) return { bindings, namespace };
 }
 
 export function classValue(
@@ -662,6 +668,7 @@ function projectMembers(
       !scopes[0].files &&
       !scopes[0].include &&
       !scopes[0].exclude &&
+      !hasRetainedCompanions(config?.tsconfigs) &&
       mappedDeclarationTargets(scopes[0]).next().done)
   )
     return;

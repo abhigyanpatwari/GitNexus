@@ -1202,3 +1202,37 @@ it('keeps Node package URLs distinct from direct require paths', async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('stops private imports at malformed package manifests inside and beyond the workspace scan', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-malformed-package-'));
+  try {
+    const source = "import { draw } from '#paint'; export function render() { return draw(); }";
+    const deep = 'level/'.repeat(26);
+    writeFixtureRepo(root, {
+      'package.json': JSON.stringify({ imports: { '#paint': './outer.mjs' } }),
+      'outer.mjs': 'export function draw() {}',
+      'nested/entry.mjs': source,
+      'nested/package.json': '{',
+      [deep + 'entry.mjs']: source,
+      [deep + 'package.json']: '{',
+      'open/entry.mjs': source,
+    });
+    const errors = [['ERR_INVALID_PACKAGE_CONFIG', 'ERR_INVALID_PACKAGE_CONFIG']];
+    assert.deepEqual(nodeTargets(path.join(root, 'nested'), ['#paint']), errors);
+    assert.deepEqual(nodeTargets(path.join(root, deep), ['#paint']), errors);
+    assert.deepEqual(nodeTargets(path.join(root, 'open'), ['#paint']), [
+      ['../outer.mjs', '../outer.mjs'],
+    ]);
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('IMPORTS'), (e) => [e.sourceId, e.targetId]),
+      [['File:open/entry.mjs', 'File:outer.mjs']],
+    );
+    assert.deepEqual(
+      Array.from(graph.iterRelationshipsByType('CALLS'), (e) => [e.sourceId, e.targetId]),
+      [['Function:open/entry.mjs:render', 'Function:outer.mjs:draw']],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

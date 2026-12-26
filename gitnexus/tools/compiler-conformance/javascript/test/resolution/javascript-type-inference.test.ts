@@ -22,6 +22,13 @@ it('keeps example imports out of JSDoc array receiver scope', async () => {
       parameter,
     'alias.js': '/** Example `@typedef {string} User in a snippet` */\n' + parameter,
     'template.js': '/** @param {User[]} users Example `@template User` */',
+    'word.js': "/** Example x@import { User } from './types.js' */\n" + parameter,
+    'ticks.js': "/** Example ``@import { User } from './types.js'`` */\n" + parameter,
+    'textAlias.js': '/** Example x@typedef {string} User */\n' + parameter,
+    'textCallback.js': '/** Example .@callback User */\n' + parameter,
+    'textParameter.js': '/** @param {User[]} users Example x@template User */',
+    'classExample.js':
+      '/** Example `@template T` */\nconst Array = class {};\n/** @param {Array<User>} users */',
   };
   const files: Record<string, string> = {
     'types.js': 'export class User { save() {} } export { User as Other }',

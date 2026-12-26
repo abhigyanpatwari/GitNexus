@@ -101,6 +101,8 @@ describe('JSDoc array binding scope', () => {
     ['class ReadonlyArray {}', 'ReadonlyArray<Item>', '', true],
     ['const Array = class {};', 'Array<Item>', '', false],
     ['/** @template U */ const Array = class {};', 'Array<Item>', '', true],
+    ['/** Example `@template U` */ const Array = class {};', 'Array<Item>', '', false],
+    ['/** Example x@template U */ const Array = class {};', 'Array<Item>', '', false],
     ['const Array = 42;', 'Array<Item>', '', false],
     ['const Array = undefined;', 'Array<Item>', '', false],
     ['const Array = void 0;', 'Array<Item>', '', false],

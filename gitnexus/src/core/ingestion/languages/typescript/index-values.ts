@@ -1,5 +1,5 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { canonicalTypeScriptName, numericLiteralValue } from './identifiers.js';
+import { canonicalTypeScriptName, numericLiteralValue, unwrapLiteral } from './identifiers.js';
 
 const PRIMITIVE_RESULTS = new Set(['boolean', 'number', 'symbol', 'bigint', 'object']);
 const DECLARATION_NAMES = new Set(['identifier', 'type_identifier']);
@@ -10,6 +10,7 @@ interface ValueFact {
   readonly result?: string;
   readonly instance?: string;
   readonly numeric?: number;
+  readonly declaredAt?: number;
 }
 export interface TsIndexValueFacts {
   declarations?: Map<string, ValueFact | undefined>;
@@ -61,12 +62,16 @@ function addLexicalValues(decl: SyntaxNode, out: Map<string, ValueFact | undefin
     const numeric = value === 'number' && literal ? numericLiteralValue(literal.text) : undefined;
     addDeclaration(out, item.childForFieldName('name'), {
       value,
+      declaredAt: item.startIndex,
       numeric: typeof numeric === 'number' ? numeric : undefined,
     });
   }
 }
 
+const moduleValues = new WeakMap<SyntaxNode, Map<string, ValueFact | undefined>>();
 function topLevelValues(root: SyntaxNode): Map<string, ValueFact | undefined> {
+  const previous = moduleValues.get(root);
+  if (previous) return previous;
   const out = new Map<string, ValueFact | undefined>();
   for (const statement of root.namedChildren) {
     const decl = statement.childForFieldName('declaration') ?? statement;
@@ -86,7 +91,27 @@ function topLevelValues(root: SyntaxNode): Map<string, ValueFact | undefined> {
         addDeclaration(out, id ?? decl.lastNamedChild?.childForFieldName('name'));
     }
   }
+  moduleValues.set(root, out);
   return out;
+}
+
+/** Class keys are evaluated while the class is declared, so a later const
+ * cannot supply a key. Inner classes can have different lexical bindings. */
+export function declaredClassKey(key: SyntaxNode): string | undefined {
+  const id = unwrapLiteral(key);
+  if (id?.type !== 'identifier') return;
+  const owner = key.parent?.parent?.parent;
+  if (owner?.type !== 'class_declaration' && owner?.type !== 'abstract_class_declaration') return;
+  const statement = owner.parent?.type === 'export_statement' ? owner.parent : owner;
+  const root = statement.parent;
+  if (root?.type !== 'program') return;
+  const fact = topLevelValues(root).get(canonicalTypeScriptName(id.text));
+  if (
+    fact?.numeric !== undefined &&
+    fact.declaredAt !== undefined &&
+    fact.declaredAt < owner.startIndex
+  )
+    return String(fact.numeric);
 }
 
 const LEADING_PATH = new Set([

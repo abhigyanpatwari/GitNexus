@@ -108,24 +108,14 @@ function staticLoader(
   return node && !nodePackageIsEsm(ctx.fromFile, ctx.workspacePackages) ? 'require' : 'import';
 }
 
-// The compiler defaults to Bundler unless the module kind implies a Node loader.
-function usesBundler(config: TsconfigScope) {
-  return config.moduleResolution
-    ? config.moduleResolution === 'bundler'
-    : !nodeModule.test(config.module ?? '');
-}
-
-function isNativeJavaScript(
-  ctx: TsModuleResolutionContext,
-  compilerScript: boolean,
-  bundled: boolean,
-): boolean {
+function isNativeJavaScript(ctx: TsModuleResolutionContext, compilerScript: boolean): boolean {
   if (/\.[mc]js$/.test(ctx.fromFile)) return true;
-  if (bundled || !ctx.fromFile.endsWith('.js')) return false;
-  // Without a declared package type, an unmanaged require still uses the
-  // runtime extension order. A compiler-selected script can prefer typed sources.
-  if (!compilerScript && ctx.loader === 'require') return true;
-  return nodePackageType(ctx.fromFile, ctx.workspacePackages) !== undefined;
+  // A compiled .js file can reference the output of a .ts file, including
+  // in a CommonJS package. Unmanaged require still uses Node's extension order.
+  if (compilerScript || !ctx.fromFile.endsWith('.js')) return false;
+  return (
+    ctx.loader === 'require' || nodePackageType(ctx.fromFile, ctx.workspacePackages) !== undefined
+  );
 }
 
 /**
@@ -135,7 +125,7 @@ function isNativeJavaScript(
 export function resolveTsModule(specifier: string, ctx: TsModuleResolutionContext): string | null {
   if (specifier === '') return null;
   const scope = tsconfigFor(ctx.tsconfigs, ctx.fromFile);
-  const projects = includedSolutionProjects(ctx.tsconfigs, scope, ctx.fromFile);
+  const projects = projectsForImport(ctx.tsconfigs, scope, ctx.fromFile);
   if (!projects?.length) return resolveInProject(specifier, ctx, scope);
 
   // A solution owns no files. Its projects may have different options yet
@@ -172,14 +162,24 @@ function projectFileOptions(
 /** A files/include list selects roots. Their imports can pull additional
  * scripts into the same program. Both family passes share a scan, while
  * final import linking receives the config index for just that pass. */
+type ScriptMembers = Map<string, readonly TsconfigScope[] | undefined>;
 const importsByScan = new WeakMap<
   ReadonlySet<string>,
   {
-    members: Set<string>;
+    members: ScriptMembers;
     typedImports: Map<string, string[]>;
   }
 >();
-const importsByIndex = new WeakMap<TsconfigIndex, { members: Set<string>; typedPass: boolean }>();
+const importsByIndex = new WeakMap<TsconfigIndex, { members: ScriptMembers; typedPass: boolean }>();
+
+/** An empty solution has no options of its own. A dependency outside its
+ * projects' root sets inherits the importing projects, including on replay. */
+function projectsForImport(index: TsconfigIndex | null, scope: TsconfigScope | null, file: string) {
+  const roots = includedSolutionProjects(index, scope, file);
+  const inherited = index && importsByIndex.get(index)?.members.get(file);
+  if (!inherited?.length) return roots;
+  return roots?.length ? [...new Set([...roots, ...inherited])] : inherited;
+}
 
 const scriptFile = /\.[cm]?jsx?$/i;
 
@@ -192,6 +192,17 @@ function followsImports(scope: TsconfigScope | null): scope is TsconfigScope {
   );
 }
 
+/** A second project can reach a file after its first visit. Revisit its
+ * resolved dependencies only when a new owner joins, including in cycles. */
+function addScriptOwner(members: ScriptMembers, file: string, projects?: readonly TsconfigScope[]) {
+  const prior = members.get(file);
+  if (!members.has(file)) members.set(file, projects);
+  else if (prior && projects?.some((project) => !prior.includes(project)))
+    members.set(file, [...new Set([...prior, ...projects])]);
+  else return false;
+  return true;
+}
+
 export function scriptProjectWorklist(
   options: Pick<
     JsFamilyScopeContextOptions,
@@ -201,9 +212,11 @@ export function scriptProjectWorklist(
 ) {
   const { resolutionConfig: config, allScannedPaths: scan, primaryFilePaths: paths } = options;
   const index = (config as { tsconfigs?: TsconfigIndex } | undefined)?.tsconfigs;
-  if (!index?.scopes.some(followsImports)) return;
+  const programs = index?.scopes.filter(followsImports);
+  if (!programs?.length) return;
+  const competing = programs.length > 1;
   const state = importsByScan.get(scan) ?? {
-    members: new Set<string>(),
+    members: new Map<string, readonly TsconfigScope[] | undefined>(),
     typedImports: new Map<string, string[]>(),
   };
   const { members, typedImports } = state;
@@ -216,24 +229,28 @@ export function scriptProjectWorklist(
     members.has(file) || selectionOf(project)(file);
   for (const file of paths) {
     const scope = tsconfigFor(index, file);
-    if (followsImports(scope)) {
-      if (!included(scope, file)) {
+    if (!members.has(file)) {
+      // A solution can declare allowJs while delegating all of its roots.
+      const projects = includedSolutionProjects(index, scope, file);
+      const selected = projects
+        ? projects.length > 0
+        : !followsImports(scope) || selectionOf(scope)(file);
+      if (!selected) {
         deferred.add(file);
         continue;
       }
-      members.add(file);
+      if (!projects && followsImports(scope)) members.set(file, undefined);
     }
     queue.push(file);
   }
-  const include = (target: string) => {
+  const include = (target: string, projects?: readonly TsconfigScope[]) => {
     const work = [target];
     for (const file of work) {
-      if (members.has(file)) continue;
-      members.add(file);
+      if (!addScriptOwner(members, file, projects)) continue;
       if (deferred.delete(file)) queue.push(file);
       const dependencies = typedImports.get(file);
       if (!dependencies) continue;
-      typedImports.delete(file);
+      if (!projects || !competing) typedImports.delete(file);
       for (const path of dependencies) work.push(path);
     }
   };
@@ -241,17 +258,23 @@ export function scriptProjectWorklist(
     queue,
     deferred,
     follow(from: string, target: string) {
-      if (members.has(target)) return;
+      if (members.has(target) && !members.get(target)) return;
       const scope = tsconfigFor(index, from);
-      if (!followsImports(scope) || tsconfigFor(index, target) !== scope) return;
-      if (included(scope, from)) include(target);
-      // Typed files use the same compiler resolution inside and outside
-      // a project. Retain only their resolved paths until a script imports them.
-      else if (typedPass && !scriptFile.test(from)) {
+      if (scope === null || tsconfigFor(index, target) !== scope) return;
+      const projects = projectsForImport(index, scope, from)?.filter(followsImports);
+      if (!projects && !followsImports(scope)) return;
+      if (!projects && included(scope, from)) return include(target);
+      // A referenced project can arrive through a longer path. Keep just
+      // the resolved paths needed to propagate that ownership without reparsing.
+      if (
+        (projects?.length && competing) ||
+        (!projects?.length && typedPass && !scriptFile.test(from))
+      ) {
         const edges = typedImports.get(from);
         if (edges) edges.push(target);
         else typedImports.set(from, [target]);
       }
+      if (projects?.length) include(target, projects);
     },
   };
 }
@@ -300,9 +323,8 @@ function resolveWithOptions(
 ): string | null {
   const compilerScript = script && project !== null;
   // Explicit Node launchers retain their loader's conditions and extensions.
-  const bundled = compilerScript && usesBundler(project);
-  const nativeScript = script && isNativeJavaScript(ctx, compilerScript, bundled);
-  const typescript = !script || (bundled && !nativeScript);
+  const nativeScript = script && isNativeJavaScript(ctx, compilerScript);
+  const typescript = !script || (compilerScript && !nativeScript);
   const conditions = packageConditions(ctx, project, typescript, nativeScript);
   const files = projectFileOptions(conditions, project);
 

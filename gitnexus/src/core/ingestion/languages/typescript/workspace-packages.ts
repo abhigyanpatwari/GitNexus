@@ -161,19 +161,18 @@ function readUnscannedPackage(repoRoot: string, directory: string): UnscannedPac
       // where O_NOFOLLOW is unavailable. Read through that same descriptor.
       const entry = lstatSync(manifest, { bigint: true });
       if (!entry.isFile() || entry.dev !== opened.dev || entry.ino !== opened.ino) return null;
-      const contents = JSON.parse(readFileSync(fd, 'utf8'));
-      return contents && typeof contents === 'object'
-        ? {
-            esm: declaredModuleFormat(contents.type),
-            express: declaredExpressFour(contents),
-            imports: collectImports(contents.imports, directory),
-          }
-        : null;
+      const contents = JSON.parse(readFileSync(fd, 'utf8')) ?? {};
+      return {
+        esm: declaredModuleFormat(contents.type),
+        express: declaredExpressFour(contents),
+        imports: collectImports(contents.imports, directory),
+      };
     } finally {
       closeSync(fd);
     }
-  } catch {
-    return null;
+  } catch (error) {
+    // A malformed manifest still ends the enclosing package's scope.
+    return error instanceof SyntaxError ? { esm: undefined, express: undefined } : null;
   }
 }
 
@@ -425,8 +424,8 @@ function resolveLegacyPackage(
   files: ReadonlySet<string>,
   { moduleSuffixes }: PackageConditions,
 ): string | null {
-  // The workspace root itself is not an installed dependency.
-  if (!pkg.dir) return null;
+  // A root package can be installed through a direct node_modules link.
+  if (!pkg.dir && !pkg.linkedRoot) return null;
   const options = { typescript: true, moduleSuffixes, extensions: NODE_TS_EXTENSIONS };
   if (subpath) return resolveFile(joinRepoPath(pkg.dir, subpath), files, options);
   const entry = pkg.typings ?? pkg.nodeMain;
@@ -1119,8 +1118,9 @@ async function readWorkspaceDirectoryManifest(
     }
   }
   if (!hasManifest) return;
+  // A present but malformed package.json cannot inherit a parent's private imports.
   const manifest = await readJsonFile(path.join(dir, 'package.json'));
-  if (manifest) return { dir, manifest };
+  return { dir, manifest: manifest ?? {} };
 }
 
 // The next directory may be discovered by the preceding read. Yield one read at a time.
@@ -1284,10 +1284,8 @@ async function readManifest(
         parsed.main !== '' && {
           nodeMain: path.posix.join(packageDir, parsed.main),
         }),
-      ...(declaresExports && {
-        declaresExports: true,
-        ...(await rootPackageLink(repoRoot, packageDir, name)),
-      }),
+      ...(declaresExports && { declaresExports: true }),
+      ...(await rootPackageLink(repoRoot, packageDir, name)),
       subpathExports,
       subpathImports: imports ?? new Map(),
     },

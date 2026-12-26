@@ -22,6 +22,16 @@ describe('JSDoc text helpers', () => {
     ].join('\n');
     expect([...jsDocImportNames(text)]).toEqual(['Local', 'User']);
   });
+  it('requires a tag boundary while retaining compact documentation markers', () => {
+    const text = [
+      '/**@import { First } from "one"',
+      ' * A name@import { Wrong } from "x"',
+      ' * ``@import { StillWrong } from "x"``',
+      ' *@import { Last } from "two"',
+      ' */',
+    ].join('\n');
+    expect([...jsDocImportNames(text)]).toEqual(['First', 'Last']);
+  });
   it.each([
     ["@import { Array } from 'x'", ['{ Array }']],
     ['@import {X as Array}   from "y"', ['{X as Array}']],

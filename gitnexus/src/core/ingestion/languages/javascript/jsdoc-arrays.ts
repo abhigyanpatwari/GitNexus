@@ -48,9 +48,10 @@ function claimsArrayType(root: SyntaxNode, claim: NameClaim): boolean {
   const value = declarator?.childForFieldName('value');
   if (value?.type === 'class') {
     // A non-generic class expression supplies only a value for this generic type reference.
-    return [node.previousNamedSibling, value.previousNamedSibling].some(
-      (doc) => doc?.type === 'comment' && /@template\b/u.test(doc.text),
-    );
+    return [node.previousNamedSibling, value.previousNamedSibling].some((doc) => {
+      const text = templateText(doc);
+      return text !== undefined && text.search(TEMPLATE_PARAMETERS) >= 0;
+    });
   }
   return !VALUE_LITERALS.has(value?.type ?? '');
 }
@@ -64,9 +65,13 @@ function* lexicalArrayNames(text: string, root: SyntaxNode): Iterable<string> {
 }
 
 const IDENTIFIER = String.raw`[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*`;
+// A tag may touch the opening comment or a line's leading star.
+// Punctuation and letters adjacent to an @ are part of the prose.
+const TAG_START = String.raw`(?:^/\*\*|^[ \t]*\*|^|\s)@`;
+const IMPORT_TAG = new RegExp(String.raw`${TAG_START}import\s`, 'gmu');
 const JSDOC_ALIAS = new RegExp(
-  String.raw`@(?:typedef\s+(?:\{[^@]*?\}\s*)?|callback\s+)(${IDENTIFIER})(?=\s|\*/|$)`,
-  'gu',
+  String.raw`${TAG_START}(?:typedef\s+(?:\{[^@]*?\}\s*)?|callback\s+)(${IDENTIFIER})(?=\s|\*/|$)`,
+  'gmu',
 );
 
 /**
@@ -75,7 +80,7 @@ const JSDOC_ALIAS = new RegExp(
  * Scanned tag by tag, so the cost stays linear in the comment's length.
  */
 export function* jsDocImportBindings(text: string): Iterable<string> {
-  for (const tag of text.matchAll(/@import\s/gu)) {
+  for (const tag of text.matchAll(IMPORT_TAG)) {
     const rest = text.slice(tag.index + tag[0].length);
     const nextTag = rest.indexOf('@');
     const scope = nextTag < 0 ? rest : rest.slice(0, nextTag);
@@ -152,8 +157,8 @@ function jsDocAliasShadows(nodes: readonly SyntaxNode[]): Set<string> {
 
 const TYPE_NAMES = new RegExp(IDENTIFIER, 'gu');
 const TEMPLATE_PARAMETERS = new RegExp(
-  String.raw`@template\s+(?:\{[^@]*\}\s*)?\[?(${IDENTIFIER}(?:\s*,\s*${IDENTIFIER})*)`,
-  'gu',
+  String.raw`${TAG_START}template\s+(?:\{[^@]*\}\s*)?\[?(${IDENTIFIER}(?:\s*,\s*${IDENTIFIER})*)`,
+  'gmu',
 );
 
 /**
@@ -177,12 +182,16 @@ export function splitCommaList(list: string): string[] {
   });
 }
 
+function templateText(doc: SyntaxNode | null) {
+  if (doc?.type !== 'comment') return;
+  const text = doc.text;
+  if (text.startsWith('/**') && text.includes('@template'))
+    return joinJsDocLines(jsDocTagText(text));
+}
+
 function hasTemplateParameter(node: SyntaxNode, typeNames: ReadonlySet<string>): boolean {
-  const doc = node.previousNamedSibling;
-  if (doc?.type !== 'comment' || !doc.text.startsWith('/**') || !doc.text.includes('@template')) {
-    return false;
-  }
-  const text = joinJsDocLines(jsDocTagText(doc.text));
+  const text = templateText(node.previousNamedSibling);
+  if (!text) return false;
   for (const [, params] of text.matchAll(TEMPLATE_PARAMETERS)) {
     if (splitCommaList(params).some((name) => typeNames.has(name))) return true;
   }

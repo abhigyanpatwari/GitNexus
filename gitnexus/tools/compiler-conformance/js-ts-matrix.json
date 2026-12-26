@@ -275,7 +275,8 @@
             "uses implicit Bundler resolution for included JavaScript under ESNext",
             "uses implicit Bundler resolution for included JavaScript under CommonJS",
             "applies the compiler jsconfig default before inherited options and honors an explicit override",
-            "ignores JavaScript glob matches in a TS-only solution project"
+            "ignores JavaScript glob matches in a TS-only solution project",
+            "stops private imports at malformed package manifests inside and beyond the workspace scan"
           ]
         },
         {
@@ -294,7 +295,15 @@
             "uses declarations and main before module in Preserve dependencies without exports",
             "uses declarations and main before module in NodeNext dependencies without exports",
             "binds an export assignment to its class in type and value space",
-            "distinguishes ambient require declarations from shadowed load calls across replay"
+            "distinguishes ambient require declarations from shadowed load calls across replay",
+            "preserves declarations beside implementations selected by private imports and exports",
+            "refreshes declaration mappings in standalone walks at every package depth",
+            "propagates referenced compiler projects through transitive script imports (0)",
+            "propagates referenced compiler projects through transitive script imports (1)",
+            "keeps source substitutions for compiler-selected CommonJS scripts under NodeNext",
+            "uses the legacy main of a linked root with exports true when a nested project disables them",
+            "uses the legacy main of a linked root with exports false when a nested project disables them",
+            "withholds transitive script targets when a second project reaches the shared importer later"
           ]
         },
         {
@@ -681,7 +690,12 @@
             "only a whole CommonJS object assignment marks its named properties as values",
             "a mixed CommonJS assignment keeps value and type publication separate through barrels",
             "static private names and public string keys stay distinct in app.ts",
-            "static private names and public string keys stay distinct in app.js"
+            "static private names and public string keys stay distinct in app.js",
+            "retains type-only imports through mapped and rest types on cache replay",
+            "retains type-only imports inside wrapped type operators in types.ts",
+            "retains type-only imports beside runtime spreads in types.ts",
+            "retains type-only imports inside wrapped type operators in types.tsx",
+            "retains type-only imports beside runtime spreads in types.tsx"
           ]
         },
         {
@@ -693,7 +707,12 @@
             "keeps unproved instance and static keys out of wildcard dispatch on replay",
             "resolves derived class indexes after checking exact inherited keys on both sides",
             "respects inherited numeric indexes and blocks opaque or merged keys on replay",
-            "rejects ambiguous generic class indexes even without other indexed declarations"
+            "rejects ambiguous generic class indexes even without other indexed declarations",
+            "preserves inherited fields through opaque indexes and fixed generic bases",
+            "uses literal class keys only from the visible constant at the declaration",
+            "selects the exact merged declaration before a derived index",
+            "retains the fields of an anonymous class heritage expression",
+            "keeps declared indexes when a local Array shadows the built-in"
           ]
         },
         "typescript/test/resolution/typed-indexed-invocations.test.ts",

@@ -1091,12 +1091,86 @@ function importCallTypeStart(call: SyntaxNode, source: string) {
   if (validImportTypeArguments(call)) return op.endIndex;
 }
 
-function importTypeSuffix(node: SyntaxNode, source: string): boolean {
-  const at = afterTrivia(node.tree.rootNode, source, node.endIndex);
+// An ambiguous tuple rest can absorb a subsequent "type T = ..." into an
+// error node. Require the type keyword before projecting that assignment.
+function isSplitTypeAlias(node: SyntaxNode | null | undefined): boolean {
+  if (node?.type !== 'assignment_expression' || !node.parent?.isError) return false;
+  const keyword = node.previousSibling;
+  return (keyword?.isError ? keyword.lastChild : keyword)?.text === 'type';
+}
+
+function previousImportToken(node: SyntaxNode) {
+  let value = node;
+  while (value.parent?.startIndex === node.startIndex) value = value.parent;
+  let prefix = value.previousSibling;
+  while (prefix?.type === 'comment') prefix = prefix.previousSibling;
+  return prefix;
+}
+
+// A tuple rest can look like a binding pattern. Disambiguate its type
+// without touching spread expressions such as [...typeof import('m')].
+function restImportChange(prefix: SyntaxNode | null) {
+  const query = prefix?.type === 'typeof' ? prefix : undefined;
+  let rest = query ? previousImportToken(query) : prefix;
+  while (rest?.type === '(') rest = previousImportToken(rest);
+  if (rest?.type !== '...') return;
+  const spread = rest.parent;
+  if (spread?.type === 'spread_element' && !isSplitTypeAlias(spread.parent?.parent)) return;
+  return query ?? rest;
+}
+
+// keyof requires a primary type, even when the type starts with readonly.
+function importTypePrefix(call: SyntaxNode) {
+  let value = call;
+  while (value.parent?.startIndex === call.startIndex) value = value.parent;
+  const prefix = previousImportToken(value);
+  if (prefix?.type === 'keyof' || (prefix?.isError && prefix.text === 'keyof')) return prefix;
+  if (prefix?.type === 'readonly' && previousImportToken(prefix)?.type === 'keyof') return prefix;
+  const rest = restImportChange(prefix);
+  if (rest) return rest;
+  if (
+    value.type === 'binary_expression' &&
+    (value.parent?.isError || isSplitTypeAlias(value.parent)) &&
+    (value.childForFieldName('operator')?.type === '<' ||
+      value.firstNamedChild?.childForFieldName('operator')?.type === '<')
+  )
+    return value;
+}
+
+function importTypeSuffix(call: SyntaxNode, source: string): boolean {
+  if (call.parent?.type !== 'member_expression') return false;
+  let member = call.parent;
+  while (member.parent?.type === 'member_expression') member = member.parent;
+  const owner = member.parent;
+  if (
+    member.hasError ||
+    owner?.type === 'type_query' ||
+    owner?.type === 'instantiation_expression' ||
+    (!owner?.hasError && !importTypeMember(member))
+  )
+    return false;
+  const at = afterTrivia(member.tree.rootNode, source, member.endIndex);
   return (
     (source[at] === '[' || source[at] === '<') &&
-    !/[\r\n\u2028\u2029]/u.test(source.slice(node.endIndex, at))
+    !/[\r\n\u2028\u2029]/u.test(source.slice(member.endIndex, at))
   );
+}
+
+function importTypeSuffixChange(
+  call: SyntaxNode,
+  source: string,
+  checkPrefix: boolean,
+  changes: Change[],
+) {
+  const prefix = checkPrefix ? importTypePrefix(call) : undefined;
+  if ((!prefix && !importTypeSuffix(call, source)) || !validImportTypeArguments(call)) return;
+  if (prefix?.type === 'typeof' || prefix?.type === 'readonly') {
+    const at = prefix.startIndex;
+    changes.push({ at, end: at, token: '|' });
+    if (prefix.type === 'typeof') return;
+  }
+  const at = call.startIndex;
+  changes.push({ at, end: at, token: prefix?.type === '...' ? '|typeof ' : 'typeof ' });
 }
 
 // The grammar splits an import type from its suffix, sometimes inserting
@@ -1104,12 +1178,14 @@ function importTypeSuffix(node: SyntaxNode, source: string): boolean {
 // original import call and the qualifier under an array, lookup or generic.
 export function importTypeChanges(root: SyntaxNode, source: string): Change[] {
   // The grammar can silently parse A | import('m').B[] as (A | import('m').B)[].
+  const keys = source.includes('keyof');
   if (
-    (!source.includes('[') && !source.includes('<')) ||
+    (!keys && !source.includes('[') && !source.includes('<')) ||
     !/\bimport\s*[(/]/u.test(source) ||
     !isTypedGrammar(root)
   )
     return [];
+  const checkPrefix = keys || root.hasError;
   const changes: Change[] = [];
   for (const keyword of root.descendantsOfType('import')) {
     const call = keyword.parent;
@@ -1119,21 +1195,7 @@ export function importTypeChanges(root: SyntaxNode, source: string): Change[] {
       changes.push({ at: start, end: start, token: '|' });
       continue;
     }
-    if (call.parent?.type !== 'member_expression') continue;
-    let member = call.parent;
-    while (member.parent?.type === 'member_expression') member = member.parent;
-    const owner = member.parent;
-    if (
-      member.hasError ||
-      owner?.type === 'type_query' ||
-      owner?.type === 'instantiation_expression' ||
-      (!owner?.hasError && !importTypeMember(member)) ||
-      !importTypeSuffix(member, source) ||
-      !validImportTypeArguments(call)
-    )
-      continue;
-    const at = call.startIndex;
-    changes.push({ at, end: at, token: 'typeof ' });
+    importTypeSuffixChange(call, source, checkPrefix, changes);
   }
   return changes;
 }
@@ -1163,15 +1225,28 @@ function validImportTypeBoundary(query: SyntaxNode): boolean {
   return first !== '|' && (first !== '&' || op?.type === '|');
 }
 
-function importTypeArgument(query: SyntaxNode) {
+function importTypeArgument(query: SyntaxNode, token: string) {
   let arg = query;
   while (arg.parent?.type === 'union_type' || arg.parent?.type === 'intersection_type')
     arg = arg.parent;
   const owner = arg.parent;
-  if (owner?.type !== 'type_arguments' || owner.hasError) return false;
-  return (
-    owner.parent?.type === 'call_expression' || owner.parent?.type === 'instantiation_expression'
-  );
+  if (owner?.type === 'type_arguments')
+    return (
+      token === '|' &&
+      !owner.hasError &&
+      (owner.parent?.type === 'call_expression' ||
+        owner.parent?.type === 'instantiation_expression')
+    );
+  if (owner?.type === 'index_type_query')
+    return (
+      token === '|' &&
+      arg.id === query.id &&
+      query.firstNamedChild?.type === 'readonly_type' &&
+      query.firstNamedChild.lastNamedChild?.type === 'array_type'
+    );
+  while (arg.parent?.type === 'parenthesized_type' || arg.parent?.type === 'array_type')
+    arg = arg.parent;
+  return arg.parent?.type === 'rest_type' && query.firstNamedChild?.startIndex === query.startIndex;
 }
 
 // Reject unary expressions and require the synthetic marker to disappear
@@ -1180,12 +1255,12 @@ export function validImportTypeChanges(root: SyntaxNode, changes: readonly Chang
   return changes.every(({ at, token }) => {
     const marker = root.descendantForIndex(at);
     const query = marker.parent;
-    if (token === '|')
+    if (token === '|' || token === '|typeof ')
       return (
         marker.type === '|' &&
         marker.endIndex === at &&
         query?.type === 'union_type' &&
-        importTypeArgument(query)
+        importTypeArgument(query, token)
       );
     return (
       marker.type === 'typeof' &&
@@ -1193,6 +1268,7 @@ export function validImportTypeChanges(root: SyntaxNode, changes: readonly Chang
       query?.type === 'type_query' &&
       query.firstNamedChild?.startIndex === at &&
       (query.firstNamedChild.type === 'instantiation_expression' ||
+        query.parent?.type === 'index_type_query' ||
         query.parent?.type === 'array_type' ||
         query.parent?.type === 'lookup_type') &&
       validImportTypeBoundary(query)

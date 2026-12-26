@@ -1,5 +1,11 @@
 import path from 'node:path';
 import { JS_TO_TS, scriptExtension } from './file-candidates.js';
+import type { ModuleConfig } from './module-exports.js';
+import {
+  loadNodeWorkspacePackages,
+  type NodeWorkspacePackage,
+  type NodeWorkspacePackages,
+} from './workspace-packages.js';
 import {
   loadTsconfigIndex,
   selectionOf,
@@ -100,45 +106,99 @@ function* declarationTemplates({ pattern, targets }: TsPathMapping) {
   }
 }
 
-/** An explicit paths substitution can select a declaration before its sibling.
- * Preserve it for import resolution without adding it to the project roots. */
+function* declarationCandidates(mapping: TsPathMapping, suffixes: Iterable<string>) {
+  for (const target of declarationTemplates(mapping)) {
+    const extension = scriptExtension(target);
+    if (!extension.startsWith('.d.')) continue;
+    const stem = target.slice(0, -extension.length);
+    for (const suffix of suffixes) yield stem + suffix + extension;
+  }
+}
+
+/** Explicit mappings can select a declaration before its sibling. Preserve
+ * candidates for import resolution without adding them to the project roots. */
 export function* mappedDeclarationTargets(project: TsconfigScope) {
   const suffixes = project.moduleSuffixes?.length ? project.moduleSuffixes : [''];
-  for (const mapping of project.paths) {
-    for (const target of declarationTemplates(mapping)) {
-      const extension = scriptExtension(target);
-      if (!extension.startsWith('.d.')) continue;
-      const stem = target.slice(0, -extension.length);
-      for (const suffix of suffixes) yield stem + suffix + extension;
+  for (const mapping of project.paths) yield* declarationCandidates(mapping, suffixes);
+}
+
+/** The loader chooses the active branch at each use, after the scan. */
+function* packageFiles(entry: NodeWorkspacePackage['entries'][number]): Generator<string> {
+  if (!entry) return;
+  if (typeof entry === 'string') yield entry;
+  else if ('literal' in entry) yield entry.literal;
+  else if ('conditions' in entry)
+    for (const [, child] of entry.conditions) yield* packageFiles(child);
+  else if ('alternatives' in entry)
+    for (const child of entry.alternatives) yield* packageFiles(child);
+}
+
+function* packageMappings(packages?: NodeWorkspacePackages | null) {
+  if (!packages) return;
+  for (const imports of packages.packageImports?.values() ?? []) yield* imports;
+  for (const pkg of packages.byName.values()) {
+    if (!pkg.declaresExports) continue;
+    yield ['.', pkg.entries] as const;
+    yield* pkg.subpathExports;
+  }
+}
+
+function* packageDeclarations(
+  packages: NodeWorkspacePackages | null | undefined,
+  suffixes: ReadonlySet<string>,
+) {
+  for (const [pattern, entries] of packageMappings(packages)) {
+    for (const entry of entries) {
+      for (const file of packageFiles(entry)) {
+        if (file.includes('.d.') || file.includes('*'))
+          yield* declarationCandidates({ pattern, targets: [file] }, suffixes);
+      }
     }
   }
 }
 
-function declarationAliases(projects: readonly TsconfigScope[]) {
+/** Each star in a package target repeats the same captured text. */
+function wildcardDeclaration(target: string) {
+  const parts = target.split('*');
+  const prefix = parts[0];
+  const suffix = parts[parts.length - 1];
+  const stars = parts.length - 1;
+  const fixed = target.length - stars;
+  return (file: string) => {
+    if (file.length < fixed || !file.startsWith(prefix) || !file.endsWith(suffix)) return false;
+    if (stars === 1) return true;
+    const width = (file.length - fixed) / stars;
+    if (!Number.isInteger(width)) return false;
+    const stem = file.slice(prefix.length, prefix.length + width);
+    return file === target.replaceAll('*', () => stem);
+  };
+}
+
+function declarationAliases(
+  projects: readonly TsconfigScope[],
+  packages?: NodeWorkspacePackages | null,
+) {
   const targets = new Set<string>();
-  for (const project of projects)
+  const suffixes = new Set<string>();
+  for (const project of projects) {
     for (const target of mappedDeclarationTargets(project)) targets.add(target);
-  if (!targets.size) return null;
-  const patterns: [string, string][] = [];
-  for (const target of targets) {
-    const star = target.indexOf('*');
-    if (star >= 0) patterns.push([target.slice(0, star), target.slice(star + 1)]);
+    for (const suffix of project.moduleSuffixes?.length ? project.moduleSuffixes : [''])
+      suffixes.add(suffix);
   }
-  return (file: string) =>
-    targets.has(file) ||
-    patterns.some(
-      ([prefix, suffix]) =>
-        file.length >= prefix.length + suffix.length &&
-        file.startsWith(prefix) &&
-        file.endsWith(suffix),
-    );
+  if (!projects.length) suffixes.add('');
+  for (const target of packageDeclarations(packages, suffixes)) targets.add(target);
+  if (!targets.size) return null;
+  const patterns: Array<(file: string) => boolean> = [];
+  for (const target of targets)
+    if (target.includes('*')) patterns.push(wildcardDeclaration(target));
+  return (file: string) => targets.has(file) || patterns.some((matches) => matches(file));
 }
 
 function companionRoots(
   omitted: Set<string>,
   files: ReadonlySet<string>,
   projects: readonly TsconfigScope[],
-  mapped = declarationAliases(projects),
+  mapped: ReturnType<typeof declarationAliases>,
 ) {
   for (const project of projects) {
     for (const file of project.files ?? []) omitted.delete(file);
@@ -154,6 +214,11 @@ function companionRoots(
 // An implementation can change the wildcard roots while an alias or another
 // project keeps the declaration in the scan.
 const watchedCompanions = new WeakMap<TsconfigIndex, readonly string[]>();
+
+/** A retained declaration is a candidate for imports, not automatically a global root. */
+export function hasRetainedCompanions(index?: TsconfigIndex | null) {
+  return !!index && !!watchedCompanions.get(index)?.length;
+}
 
 export function companionInputFiles(index: TsconfigIndex | null) {
   const files = index?.configFiles ?? [];
@@ -177,11 +242,10 @@ export async function ignoredCompanions(
   files: ReadonlySet<string>,
   loaded: readonly unknown[],
 ) {
-  const indexes = loaded.map(
-    (config) => (config as { tsconfigs: TsconfigIndex | null })?.tsconfigs,
-  );
+  const configs = loaded as readonly ModuleConfig[];
+  const indexes = configs.map((config) => config?.tsconfigs ?? null);
   const projects = indexes.length ? effectivePrograms(indexes[0]) : undefined;
-  const mapped = projects && declarationAliases(projects);
+  const mapped = projects && declarationAliases(projects, configs[0]?.nodeWorkspacePackages);
   const competing = projects && projects.length > 1;
   const watched = competing || mapped ? new Map<string, readonly string[]>() : undefined;
   const omitted = new Set<string>();
@@ -194,7 +258,14 @@ export async function ignoredCompanions(
 
   if (omitted.size) {
     const programs = projects ?? effectivePrograms(await loadTsconfigIndex(root));
-    companionRoots(omitted, files, programs, mapped);
+    const aliases =
+      mapped === undefined
+        ? declarationAliases(
+            programs,
+            await loadNodeWorkspacePackages(root, { fresh: true, filePaths: [...files] }),
+          )
+        : mapped;
+    companionRoots(omitted, files, programs, aliases);
   }
   if (watched) collectCompanionInputs(indexes, watched, omitted);
   return omitted;

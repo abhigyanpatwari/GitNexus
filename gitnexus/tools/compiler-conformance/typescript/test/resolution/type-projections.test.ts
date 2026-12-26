@@ -710,7 +710,104 @@ export function optional(x:Optional) { if (x instanceof Textual) x.check(); }`,
   );
 });
 
+const tupleImports = [
+  "type Keys = { [K in keyof /* gap */ import('./model.js').Item]: import('./model.js').Item[K] };",
+  "type Items = [import('./model.js').Item, ...import('./model.js').Item[]];",
+  "type Wrapped = import('./model.js').Batch<import('./model.js').Item>;",
+  "type Query = typeof import('./model.js').create;",
+].join('\n');
+
+test('retains type-only imports through mapped and rest types on cache replay', async () => {
+  await assertCachedCalls(
+    {
+      'model.ts':
+        'export class Item { field = 1 } export interface Batch<T> { value: T } export declare function create(): Item;',
+      'types.ts': tupleImports,
+      'types.d.mts': tupleImports,
+      'runtime.ts': tupleImports + "\nexport const load = () => import('./model.js');",
+    },
+    [],
+    ({ graph }) => {
+      assert.deepEqual([...graph.iterRelationshipsByType('ACCESSES')], []);
+      assert.deepEqual(
+        Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+          edge.sourceId,
+          edge.targetId,
+          edge.reason,
+        ]).sort(),
+        [
+          ['File:runtime.ts', 'File:model.ts', 'typescript-scope: import (deferred)'],
+          ['File:types.d.mts', 'File:model.ts', 'typescript-scope: import (type-only)'],
+          ['File:types.ts', 'File:model.ts', 'typescript-scope: import (type-only)'],
+        ],
+      );
+    },
+  );
+});
+
 for (const file of ['types.ts', 'types.tsx']) {
+  test('retains type-only imports inside wrapped type operators in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    for (const [type, count] of [
+      ["[...import('./model.js').Rows<import('./model.js').Item>]", 2],
+      ["[...(import('./model.js').Item)[]]", 1],
+      ["[...(import('./model.js').Item[])]", 1],
+      ["[...typeof import('./model.js').Item[]]", 1],
+      ["keyof readonly import('./model.js').Item[]", 1],
+    ] as const) {
+      const source = [
+        'type Probe = ' + type + ';',
+        "const kinds = [...typeof import('./model.js')];",
+        "const letters = [...(import('./model.js').then.name)];",
+      ].join('\n');
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false, type);
+      const imports = (typescriptProvider.emitScopeCaptures?.(source, file, tree) ?? [])
+        .filter((group) => group['@import.statement'])
+        .map((group) => [group['@import.statement'].text, !!group['@import.type-only']]);
+      assert.deepEqual(
+        imports,
+        [
+          ...Array.from({ length: count }, () => ["import('./model.js')", true]),
+          ["import('./model.js')", false],
+          ["import('./model.js')", false],
+        ],
+        type,
+      );
+    }
+  });
+
+  test('retains type-only imports beside runtime spreads in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    const source = [
+      tupleImports,
+      "type Mixed = keyof import('./model.js').Item | string;",
+      "type Group = [... /* gap */ import('./model.js').Batch<number>[]];",
+      "const letters = [...import('./model.js').then['name']];",
+    ].join('\n');
+    const raw = parser.parse(source);
+    const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+    assert.equal(tree.rootNode.hasError, false);
+    const imports = (typescriptProvider.emitScopeCaptures?.(source, file, tree) ?? [])
+      .filter((group) => group['@import.statement'])
+      .map((group) => [group['@import.statement'].range.startLine, !!group['@import.type-only']]);
+    assert.deepEqual(imports, [
+      [1, true],
+      [1, true],
+      [2, true],
+      [2, true],
+      [3, true],
+      [3, true],
+      [4, true],
+      [5, true],
+      [6, true],
+      [7, false],
+    ]);
+    const mixed = tree.rootNode.namedChildren.find((node) => node.startPosition.row === 4);
+    assert.equal(mixed?.childForFieldName('value')?.type, 'union_type');
+  });
+
   test(
     'keeps import type suffixes and runtime import expressions distinct in ' + file,
     async () => {

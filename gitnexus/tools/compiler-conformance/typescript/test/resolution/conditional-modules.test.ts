@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createFileResultsFixture } from '../../../../../test/helpers/file-results-fixture.js';
+import { walkRepositoryPaths } from '../../../../../dist/core/ingestion/filesystem-walker.js';
 import { resolveTsModule } from '../../../../../dist/core/ingestion/languages/typescript/module-resolution.js';
 import { loadNodeWorkspacePackages } from '../../../../../dist/core/ingestion/languages/typescript/workspace-packages.js';
 import { readJsResolutionInputs } from '../../../../../dist/core/ingestion/languages/typescript/resolution-config-files.js';
@@ -1801,3 +1802,266 @@ export function render() {
     }
   },
 );
+
+it('preserves declarations beside implementations selected by private imports and exports', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-package-declarations-'));
+  try {
+    const files: Record<string, string> = {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { ...options, ...node } }),
+      'package.json': JSON.stringify({
+        name: 'palette',
+        exports: {
+          '.': { types: './api.d.ts', default: './other.js' },
+          './tiles/*': { types: './tiles/*.d.ts', default: './other.js' },
+        },
+        imports: {
+          '#paint': { types: './paint.d.ts', default: './other.js' },
+          '#icons/*': { types: './icons/*.d.ts', default: './other.js' },
+          '#fonts/*': { types: './fonts/*/*.d.ts', default: './other.js' },
+          '#unused': { types: './unused.d.ts', default: './other.js' },
+        },
+      }),
+      'entry.ts': `import {draw} from '#paint';
+import {draw as icon} from '#icons/star';
+import {draw as font} from '#fonts/serif';
+import {draw as api} from 'palette';
+import {draw as tile} from 'palette/tiles/color';
+export function render() { return draw() + icon() + font() + api() + tile(); }
+export function refused() { return hidden(); }`,
+      'other.ts': draw,
+      'unused.ts': draw,
+      'unused.d.ts': 'export {}; declare global { function hidden(): number }',
+    };
+    const targets = ['api', 'fonts/serif/serif', 'icons/star', 'paint', 'tiles/color'];
+    for (const stem of targets) {
+      files[stem + '.ts'] = draw;
+      files[stem + '.d.ts'] = 'export declare function draw(): number;';
+    }
+    writeFixtureRepo(root, files);
+    const { pipeline } = await compareProject(root, {}, ['entry.ts:7:35 TS2304']);
+    assert.deepEqual(
+      edgeIds(pipeline.graph, 'IMPORTS'),
+      targets.map((stem) => ['File:entry.ts', 'File:' + stem + '.d.ts']),
+    );
+    assert.deepEqual(
+      edgeIds(pipeline.graph, 'CALLS'),
+      targets.map((stem) => ['Function:entry.ts:render', 'Function:' + stem + '.d.ts:draw']),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('refreshes declaration mappings in standalone walks at every package depth', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-standalone-companions-'));
+  const deep = 'sub/'.repeat(26);
+  try {
+    const manifest = JSON.stringify({ imports: { '#paint': './paint.d.ts' } });
+    for (const dir of ['', deep]) {
+      writeFixtureRepo(root, {
+        [dir + 'package.json']: manifest,
+        [dir + 'paint.ts']: draw,
+        [dir + 'paint.d.ts']: 'export declare function draw(): number;',
+      });
+    }
+    const declarations = async () =>
+      (await walkRepositoryPaths(root))
+        .map((file) => file.path)
+        .filter((name) => name.endsWith('.d.ts'))
+        .sort();
+    assert.deepEqual(await declarations(), ['paint.d.ts', deep + 'paint.d.ts']);
+    await writeFile(path.join(root, 'package.json'), '{}');
+    assert.deepEqual(await declarations(), [deep + 'paint.d.ts']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each([{}, { allowJs: true }])(
+  'propagates referenced compiler projects through transitive script imports (%#)',
+  async (solution) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-solution-closure-'));
+    try {
+      const app = 'tsconfig.app.json';
+      const source =
+        "import { draw } from './paint.js'; export function render() { return draw(); }";
+      writeFixtureRepo(root, {
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: solution,
+          files: [],
+          references: [{ path: './' + app }],
+        }),
+        [app]: JSON.stringify({
+          files: ['entry.js'],
+          compilerOptions: { ...options, ...bundler, allowJs: true, checkJs: true },
+        }),
+        'entry.js': "import './bridge.js';",
+        'bridge.js': source,
+        'outside.js': source,
+        'paint.d.ts': 'export declare function draw(): void;',
+      });
+      const trace = compilerImportTrace(root, path.join(root, app));
+      assert.equal(
+        trace.get(path.join(root, 'bridge.js'))?.get('./paint.js'),
+        path.join(root, 'paint.d.ts'),
+      );
+      assert.equal(trace.has(path.join(root, 'outside.js')), false);
+      const { graph } = await runPipelineFromRepo(root, () => {});
+      assert.deepEqual(edgeIds(graph, 'IMPORTS'), [
+        ['File:bridge.js', 'File:paint.d.ts'],
+        ['File:entry.js', 'File:bridge.js'],
+      ]);
+      assert.deepEqual(edgeIds(graph, 'CALLS'), [
+        ['Function:bridge.js:render', 'Function:paint.d.ts:draw'],
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it('keeps source substitutions for compiler-selected CommonJS scripts under NodeNext', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-cjs-output-'));
+  try {
+    const source = "const { draw } = require('./paint'); function render() { return draw(); }";
+    writeFixtureRepo(root, {
+      'tsconfig.json': JSON.stringify({
+        files: ['src/entry.js'],
+        compilerOptions: {
+          ...node,
+          allowJs: true,
+          rootDir: 'src',
+          outDir: 'dist',
+          types: [],
+        },
+      }),
+      'package.json': JSON.stringify({ type: 'commonjs' }),
+      'src/entry.js': source,
+      'src/outside.js': source,
+      'src/launcher.cjs': source,
+      'src/paint.ts': draw,
+    });
+    const selected = compilerImportTrace(root, path.join(root, 'tsconfig.json')).get(
+      path.join(root, 'src/entry.js'),
+    );
+    assert.equal(selected?.get('./paint'), path.join(root, 'src/paint.ts'));
+    const { graph } = await runPipelineFromRepo(root, () => {});
+    assert.deepEqual(edgeIds(graph, 'IMPORTS'), [['File:src/entry.js', 'File:src/paint.ts']]);
+    assert.deepEqual(edgeIds(graph, 'CALLS'), [
+      ['Function:src/entry.js:render', 'Function:src/paint.ts:draw'],
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each([true, false])(
+  'uses the legacy main of a linked root with exports %s when a nested project disables them',
+  async (declaresExports) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-linked-legacy-'));
+    try {
+      const name = '@demo/host';
+      const from = 'nested/entry.ts';
+      const config = path.join(root, 'tsconfig.json');
+      writeFixtureRepo(root, {
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: {
+            ...options,
+            ...bundler,
+            allowJs: true,
+            resolvePackageJsonExports: false,
+          },
+        }),
+        'package.json': JSON.stringify({
+          name,
+          ...(declaresExports && { exports: './decoy.js' }),
+          main: './actual.js',
+        }),
+        'nested/package.json': '{}',
+        [from]: "import { draw } from '@demo/host'; export function render() { return draw(); }",
+        'actual.js': draw,
+        'decoy.js': draw,
+      });
+      const check = async (target?: string) => {
+        const selected = compilerImportTrace(root, config).get(path.join(root, from))?.get(name);
+        assert.equal(selected, target && path.join(root, target));
+        const { graph } = await runPipelineFromRepo(root, () => {});
+        assert.deepEqual(
+          edgeIds(graph, 'IMPORTS'),
+          target ? [['File:' + from, 'File:' + target]] : [],
+        );
+        assert.deepEqual(
+          edgeIds(graph, 'CALLS'),
+          target ? [['Function:' + from + ':render', 'Function:' + target + ':draw']] : [],
+        );
+      };
+      await check();
+      const scope = path.join(root, 'node_modules', '@demo');
+      await mkdir(scope, { recursive: true });
+      await symlink(root, path.join(scope, 'host'), 'junction');
+      await check('actual.js');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it('withholds transitive script targets when a second project reaches the shared importer later', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-solution-overlap-'));
+  try {
+    const app = 'tsconfig.app.json';
+    const other = 'tsconfig.lib.json';
+    const program = (entry: string, suffixes: string[]) =>
+      JSON.stringify({
+        files: [entry],
+        compilerOptions: { ...options, ...bundler, allowJs: true, moduleSuffixes: suffixes },
+      });
+    const fixture = await createFileResultsFixture(
+      root,
+      {
+        'tsconfig.json': JSON.stringify({
+          files: [],
+          references: [{ path: app }, { path: other }],
+        }),
+        [app]: program('entry.js', ['']),
+        [other]: program('z.js', ['.native', '']),
+        'entry.js': "import './bridge.js';",
+        'z.js': "import './late.js';",
+        'late.js': "import './bridge.js';",
+        'bridge.js': "import './consumer.js';",
+        'consumer.js':
+          "import { draw } from './paint.js'; export function render() { return draw(); }",
+        'paint.d.ts': 'export declare function draw(): number;',
+        'paint.native.d.ts': 'export declare function draw(): string;',
+      },
+      bundledParseWorker,
+    );
+    const selected = (config: string) =>
+      compilerImportTrace(fixture.repo, path.join(fixture.repo, config))
+        .get(path.join(fixture.repo, 'consumer.js'))
+        ?.get('./paint.js');
+    const target = path.join(fixture.repo, 'paint.d.ts');
+    assert.equal(selected(app), target);
+    assert.equal(selected(other), path.join(fixture.repo, 'paint.native.d.ts'));
+    const check = async (cache: Parameters<typeof fixture.run>[0], agreed: boolean) => {
+      const result = await fixture.run(cache);
+      if (cache === 'reuse') assert.equal(result.reparsedFileCount, 0);
+      assert.deepEqual(
+        edgeIds(result.graph, 'IMPORTS').filter(([from]) => from === 'File:consumer.js'),
+        agreed ? [['File:consumer.js', 'File:paint.d.ts']] : [],
+      );
+      assert.deepEqual(
+        edgeIds(result.graph, 'CALLS'),
+        agreed ? [['Function:consumer.js:render', 'Function:paint.d.ts:draw']] : [],
+      );
+    };
+    await check('cold', false);
+    await check('reuse', false);
+    await writeFile(path.join(fixture.repo, other), program('z.js', ['']));
+    assert.equal(selected(other), target);
+    await check('reuse', true);
+    await check('none', true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

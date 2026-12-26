@@ -18,6 +18,7 @@ import {
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import {
+  type NamespaceMember,
   namespaceFamilyOwner,
   publishedNamespaceMember,
   publishedTypeMember,
@@ -31,10 +32,12 @@ import {
   canonicalTypeSpelling,
   hasParameterPropertyModifier,
   literalMethodName,
+  unwrapLiteral,
   isArrayElementIndex,
   isValueIdentifier,
 } from './identifiers.js';
 import { classMemberBindings, projectAugmentsArray } from './global-declarations.js';
+import { declaredClassKey } from './index-values.js';
 import { newExprConstructorName } from './param-destructuring.js';
 import { enumArgument } from './enum-arguments.js';
 import { resolveTsTarget } from './import-target.js';
@@ -84,6 +87,7 @@ type ProjectionContext = DeclarationContext & {
   onPrivateType?: () => void;
 };
 interface DeclaredSignature extends IndexSignature {
+  namespaceMember?: NamespaceMember;
   def: SymbolDefinition;
   scope: ScopeId;
 }
@@ -92,10 +96,12 @@ interface AliasApplication {
   source: TypeRef;
   spelling: string;
 }
-const signaturesByTree = new WeakMap<
-  ScopeResolutionIndexes['scopeTree'],
-  { byId: ReadonlyMap<string, DeclaredSignature>; merged: ReadonlySet<string> }
->();
+interface SignatureIndex {
+  byId: ReadonlyMap<string, DeclaredSignature>;
+  merged: ReadonlySet<string>;
+  extensions: ReadonlyMap<string, DeclaredSignature>;
+}
+const signaturesByTree = new WeakMap<ScopeResolutionIndexes['scopeTree'], SignatureIndex>();
 
 export function indexKeyType(spelling: string | undefined): IndexKeyType | undefined {
   if (spelling === 'number' || spelling === 'string' || spelling === 'symbol') return spelling;
@@ -127,11 +133,7 @@ function soleIndexSignature(declaration: SyntaxNode): IndexSignature | undefined
   const heritage = declaration.namedChildren.find(
     (n) => n.type === 'extends_type_clause' || n.type === 'class_heritage',
   );
-  if (body.type === 'class_body')
-    return classIndices(
-      body.namedChildren,
-      heritage?.namedChildren.find((child) => child.type === 'extends_clause'),
-    );
+  if (body.type === 'class_body') return declaredClassIndices(body, heritage);
   if (heritage) return inheritedIndexSignature(declaration, heritage, body);
   const mapped = mappedIndexSignature(body);
   if (mapped) return mapped;
@@ -189,7 +191,10 @@ function mappedIndexSignature(body: SyntaxNode): IndexSignature | undefined {
 function memberName(node: SyntaxNode): string | undefined {
   const name = node.childForFieldName('name');
   if (name?.type === 'property_identifier') return canonicalTypeScriptName(name.text);
-  return literalMethodName(name);
+  return (
+    literalMethodName(name) ??
+    (name?.type === 'computed_property_name' ? declaredClassKey(name) : undefined)
+  );
 }
 
 function resultSpelling(member: SyntaxNode, field = 'type'): string | undefined {
@@ -273,7 +278,7 @@ function recordClassIndexBase(
 ) {
   const array = parent && arrayClassIndex(parent);
   if (array) {
-    fact.base = 'Array';
+    fact.base = `Array<${array}>`;
     // A declared instance number index overrides the built-in element.
     const overrides = members.some(
       (m) =>
@@ -281,10 +286,20 @@ function recordClassIndexBase(
         !isStaticField(m) &&
         m.childForFieldName('index_type')?.text === 'number',
     );
-    if (!overrides) addIndexDomain(fact, 'number', array);
+    if (!overrides) {
+      // Mark only the synthetic index so a local base can discard it.
+      fact.array = 'Array';
+      addIndexDomain(fact, 'number', array);
+    }
     return true;
   }
-  if (!members.some((m) => m.type === 'index_signature' && resultSpelling(m))) return false;
+  // An intermediate class can supply the concrete argument for a base field
+  // without declaring an index of its own.
+  if (
+    !members.some((m) => m.type === 'index_signature') &&
+    !parent?.childForFieldName('type_arguments')
+  )
+    return false;
   if (!parent) return true;
   const base = parent.childForFieldName('value');
   if (base?.type !== 'identifier' && base?.type !== 'member_expression') return false;
@@ -292,6 +307,25 @@ function recordClassIndexBase(
     canonicalTypeSpelling(base.text) +
     canonicalTypeSpelling(parent.childForFieldName('type_arguments')?.text ?? '');
   return true;
+}
+
+/** An anonymous class expression has no named heritage target. Its fields
+ * can use the surrounding scope when neither class introduces type names. */
+function declaredClassIndices(body: SyntaxNode, heritage?: SyntaxNode) {
+  const parent = heritage?.namedChildren.find((child) => child.type === 'extends_clause');
+  const base = parent && unwrapLiteral(parent.childForFieldName('value'));
+  if (
+    base?.type === 'class' &&
+    !base.childForFieldName('name') &&
+    !base.childForFieldName('type_parameters') &&
+    !body.parent?.childForFieldName('type_parameters') &&
+    !base.namedChildren.some((child) => child.type === 'class_heritage')
+  ) {
+    const fields = base.childForFieldName('body')?.namedChildren;
+    if (fields?.every((m) => m.isExtra || m.type === 'public_field_definition'))
+      return classIndices([...body.namedChildren, ...fields]);
+  }
+  return classIndices(body.namedChildren, parent);
 }
 
 function classIndices(
@@ -311,7 +345,7 @@ function classIndices(
   }
   if (!staticKnown) delete fact.staticIndex;
   if (!instanceKnown) return fact.staticIndex && { base: fact.base, staticIndex: fact.staticIndex };
-  if (fact.key || fact.staticIndex || fact.namedProperties) return fact;
+  if (fact.base || fact.key || fact.staticIndex || fact.namedProperties) return fact;
 }
 
 function recordClassMember(fact: IndexSignature, member: SyntaxNode, indexed: boolean) {
@@ -388,8 +422,10 @@ function recordStaticField(fact: IndexSignature, member: SyntaxNode) {
 
 function addClassIndex(fact: IndexSignature, member: SyntaxNode) {
   const key = indexKeyType(member.childForFieldName('index_type')?.text);
-  const value = resultSpelling(member);
-  if (!key || !value) return false;
+  // An opaque index still owns its domain. It must not erase exact properties
+  // or let a wider index supply a result for a key in that domain.
+  const value = resultSpelling(member) ?? 'unknown';
+  if (!key) return false;
   if (member.firstChild?.text === 'static') {
     fact.staticIndex ??= {};
     if (key === 'symbol' || fact.staticIndex[key]) return false;
@@ -524,7 +560,23 @@ interface DeclarationCounts {
   merged: Set<string>;
   filePaths: ReadonlySet<string>;
   external: Map<string, SymbolDefinition[]>;
-  augmentations: Map<string, Set<string | null>>;
+  augmentations: Map<string, Map<string | null, string | undefined>>;
+  pairs: Map<string, string>;
+}
+
+/** Only an isolated declaration pair can supply a single additional
+ * member list. A third declaration invalidates the pair on both sides. */
+function noteMerge(tally: DeclarationCounts, first: string, second?: string) {
+  const prior = tally.pairs.get(first);
+  if (prior) {
+    tally.pairs.delete(first);
+    tally.pairs.delete(prior);
+  } else if (!tally.merged.has(first) && second) {
+    tally.pairs.set(first, second);
+    tally.pairs.set(second, first);
+  }
+  tally.merged.add(first);
+  if (second) tally.merged.add(second);
 }
 
 function countDeclaration(
@@ -535,18 +587,15 @@ function countDeclaration(
 ): void {
   const key = `${space.id}\0${name}`;
   const previous = tally.seen.get(key);
-  if (previous) {
-    tally.merged.add(previous);
-    tally.merged.add(def.nodeId);
-  } else tally.seen.set(key, def.nodeId);
+  if (previous) noteMerge(tally, previous, def.nodeId);
+  else tally.seen.set(key, def.nodeId);
   if (space.augmentation !== undefined) {
-    const targets = tally.augmentations.get(name) ?? new Set<string | null>();
-    targets.add(
-      resolveTsTarget(space.augmentation, {
-        fromFile: def.filePath,
-        allFilePaths: tally.filePaths,
-      }),
-    );
+    const targets = tally.augmentations.get(name) ?? new Map<string | null, string | undefined>();
+    const target = resolveTsTarget(space.augmentation, {
+      fromFile: def.filePath,
+      allFilePaths: tally.filePaths,
+    });
+    targets.set(target, targets.has(target) ? undefined : def.nodeId);
     tally.augmentations.set(name, targets);
     tally.merged.add(def.nodeId);
   } else if (space.externalModule && def.isExported !== false) {
@@ -580,9 +629,10 @@ function countFileDeclarations(
 
 /** A function or ordinary block owns its declarations, including inside a script file.
  * An external module augmentation can add members to an exported interface in another file. */
-function countDeclarations(files: readonly ParsedFile[], names: ReadonlySet<string>): Set<string> {
+function countDeclarations(files: readonly ParsedFile[], names: ReadonlySet<string>) {
   const tally: DeclarationCounts = {
     seen: new Map(),
+    pairs: new Map(),
     merged: new Set(),
     external: new Map(),
     augmentations: new Map(),
@@ -591,10 +641,11 @@ function countDeclarations(files: readonly ParsedFile[], names: ReadonlySet<stri
   for (const file of files) countFileDeclarations(file, names, tally);
   for (const [name, targets] of tally.augmentations) {
     for (const def of tally.external.get(name) ?? []) {
-      if (targets.has(null) || targets.has(def.filePath)) tally.merged.add(def.nodeId);
+      if (targets.has(null)) noteMerge(tally, def.nodeId);
+      else if (targets.has(def.filePath)) noteMerge(tally, def.nodeId, targets.get(def.filePath));
     }
   }
-  return tally.merged;
+  return tally;
 }
 
 export function indexTsSignatures(
@@ -605,13 +656,23 @@ export function indexTsSignatures(
   const names = new Set(signatures.flatMap(({ def }) => simpleName(def) ?? []));
   const invocations = indexedInvocationFiles(files, names);
   if (!names.size) return;
-  const merged = countDeclarations(files, names);
+  const { merged, pairs } = countDeclarations(files, names);
   if (invocations) registerIndexedInvocations(indexes.scopeTree, invocations, merged);
   const byId = new Map<string, DeclaredSignature>();
+  const extensions = new Map<string, DeclaredSignature>();
   for (const signature of signatures) {
-    if (!merged.has(signature.def.nodeId)) byId.set(signature.def.nodeId, signature);
+    const id = signature.def.nodeId;
+    if (!merged.has(id)) byId.set(id, signature);
+    else if (
+      !signature.def.typeParameters?.length &&
+      (signature.def.type === 'Class' ||
+        (signature.def.type === 'Interface' && signature.namedProperties && !signature.key))
+    ) {
+      const peer = pairs.get(id);
+      if (peer) extensions.set(peer, signature);
+    }
   }
-  signaturesByTree.set(indexes.scopeTree, { byId, merged });
+  signaturesByTree.set(indexes.scopeTree, { byId, merged, extensions });
 }
 
 export function uniqueDeclaration(
@@ -644,12 +705,13 @@ export function declaredIndexResult(name: string, context: DeclarationContext, p
  * Follow it only if the element parameter passes through unchanged. */
 function signatureBase(signature: DeclaredSignature, indexes: ScopeResolutionIndexes) {
   const { array, scope, def } = signature;
-  if (def.type === 'Class' && signature.base === 'Array') {
+  if (def.type === 'Class' && signature.base?.startsWith('Array<')) {
     const claim = lookupNameClaim(scope, 'Array', indexes, {
       purpose: 'value',
       position: def.declarationRange,
     });
-    return claim.status === 'absent' && !projectAugmentsArray(scope, indexes) ? undefined : null;
+    if (claim.status !== 'absent') return signature.base;
+    return projectAugmentsArray(scope, indexes) ? null : undefined;
   }
   if (!array || array === true) return signature.base;
   if (bindsTypeParameter(scope, array, indexes)) return null;
@@ -662,8 +724,20 @@ function signatureBase(signature: DeclaredSignature, indexes: ScopeResolutionInd
   return parameters?.length === 1 && parameters[0].name === signature.value ? array : null;
 }
 
-// A shadowed Array does not supply the built-in number index. The
-// derived class's own declarations still describe their exact keys.
+// A local Array can contribute inherited keys. Keep the class's own
+// declarations and remove only the assumed built-in element type.
+function withoutArrayIndex(signature: DeclaredSignature): DeclaredSignature {
+  if (signature.array !== 'Array') return signature;
+  const own = { ...signature };
+  delete own.array;
+  if (own.key === 'number') {
+    delete own.key;
+    delete own.value;
+  } else delete own.numericValue;
+  return own;
+}
+
+// A global augmentation may introduce unknown inherited keys.
 function explicitClassProperties(signature: DeclaredSignature): DeclaredSignature | undefined {
   const { def, scope, staticIndex, namedProperties } = signature;
   if (def.type !== 'Class' || (!namedProperties && !staticIndex?.properties)) return;
@@ -679,18 +753,23 @@ function explicitClassProperties(signature: DeclaredSignature): DeclaredSignatur
  * declaring scope, except when the extends clause supplies a type argument. */
 function inheritedProperty(
   base: DeclaredSignature,
-  property: IndexProperty | undefined,
-  derived: DeclaredSignature,
-  direct: boolean,
+  property: IndexProperty | true | undefined,
+  owner: DeclaredSignature,
+  chain: readonly string[],
+  signatures: ReadonlyMap<string, DeclaredSignature>,
 ) {
+  if (property === true) return base;
   const selected = property ? property.value : (base.numericValue ?? base.value);
   const parameter =
     base.def.typeParameters?.findIndex((p) => canonicalTypeScriptName(p.name) === selected) ?? -1;
   if (parameter < 0) return base;
-  if (!direct || !derived.base) return;
+  const at = chain.indexOf(base.def.nodeId);
+  const derived = at === 0 ? owner : signatures.get(chain[at - 1]);
+  // An intermediate class with type parameters needs a second substitution.
+  if (!derived?.base || (at !== 0 && derived.def.typeParameters?.length)) return;
   const value = typeApplicationArguments(derived.base)?.[parameter];
   if (!value) return;
-  if (!property) return { ...derived, numericValue: value };
+  if (!property) return { ...derived, key: 'number' as const, value, numericValue: undefined };
   return { ...derived, namedProperties: [{ name: property.name, value }] };
 }
 
@@ -717,15 +796,11 @@ function classProperty(
 // An untyped field can hide a wildcard even when it has no index fact.
 // A single known field on the opposite side cannot hide it.
 function classHidesIndex(
-  id: SymbolDefinition['nodeId'],
+  members: ReadonlyMap<string, readonly unknown[]>,
   base: DeclaredSignature | undefined,
-  token: string | undefined,
+  token: string,
   staticSide: boolean,
-  indexes: ScopeResolutionIndexes,
 ) {
-  const members = classMemberBindings(id, indexes, indexDomains(base));
-  if (!members) return true;
-  if (!token) return false;
   let name: string | undefined;
   if (token.startsWith('p:')) name = token.slice(2);
   else
@@ -738,6 +813,50 @@ function classHidesIndex(
   return hit && (hit.length > 1 || !classProperty(base, token, !staticSide));
 }
 
+// Keep each side of a class/interface merge in its declaration scope.
+// The class can contribute static fields at the same keys as the interface.
+function verifiedExtension(
+  id: SymbolDefinition['nodeId'],
+  signatures: SignatureIndex,
+  token: string | undefined,
+  staticSide: boolean,
+  indexes: ScopeResolutionIndexes,
+) {
+  const extension = signatures.extensions.get(id);
+  if (extension?.def.type !== 'Interface') return null;
+  const evidence = classMemberBindings(id, indexes, 0, extension.def.nodeId);
+  if (!evidence || evidence.namespace) return null;
+  if (!token) return;
+  const owner = signatures.extensions.get(extension.def.nodeId);
+  if (classProperty(owner, token, staticSide)) return owner;
+  if (classHidesIndex(evidence.bindings, owner, token, staticSide)) return null;
+  if (classProperty(extension, token, staticSide)) return extension;
+}
+
+/** A declaration can hide the wildcard without supplying a known result.
+ * Return null for that case and undefined to continue along the chain. */
+function inheritedOverride(
+  id: SymbolDefinition['nodeId'],
+  base: DeclaredSignature | undefined,
+  signature: DeclaredSignature,
+  token: string | undefined,
+  staticSide: boolean,
+  indexes: ScopeResolutionIndexes,
+  signatures: SignatureIndex,
+) {
+  if (signatures.merged.has(id))
+    return verifiedExtension(id, signatures, token, staticSide, indexes);
+  const evidence = classMemberBindings(id, indexes, indexDomains(base));
+  if (!evidence) return null;
+  if (!token) return;
+  if (classHidesIndex(evidence.bindings, base, token, staticSide)) return null;
+  if (!staticSide || !evidence.namespace) return;
+  if (!token.startsWith('p:')) return null;
+  const member = publishedNamespaceMember(evidence.namespace, [token.slice(2)], indexes, 'value');
+  if (member === null) return null;
+  if (member) return { ...signature, namespaceMember: member };
+}
+
 // Instance number indexes are more specific than a string index on the
 // derived class. An exact property anywhere in the chain still wins.
 function inheritedClassIndex(
@@ -748,22 +867,20 @@ function inheritedClassIndex(
   narrow: boolean,
 ) {
   const chain = indexes.methodDispatch.mroFor(signature.def.nodeId);
-  if (!chain.length || chain.length > MAX_CHAIN_DEPTH) return;
   const signatures = signaturesByTree.get(indexes.scopeTree);
-  if (chain.some((id) => signatures?.merged.has(id))) return;
+  if (!signatures || !chain.length || chain.length > MAX_CHAIN_DEPTH) return;
   let numeric: DeclaredSignature | undefined;
   for (const id of chain) {
-    const base = signatures?.byId.get(id);
+    const base = signatures.byId.get(id);
     const property = classProperty(base, token, staticSide);
     if (base && property)
-      return property === true
-        ? base
-        : inheritedProperty(base, property, signature, id === chain[0]);
-    if (classHidesIndex(id, base, token, staticSide, indexes)) return;
+      return inheritedProperty(base, property, signature, chain, signatures.byId);
+    const override = inheritedOverride(id, base, signature, token, staticSide, indexes, signatures);
+    if (override !== undefined) return override ?? undefined;
     if (narrow && !numeric && (base?.key === 'number' || base?.numericValue)) numeric = base;
   }
   return numeric
-    ? inheritedProperty(numeric, undefined, signature, numeric.def.nodeId === chain[0])
+    ? inheritedProperty(numeric, undefined, signature, chain, signatures.byId)
     : signature;
 }
 
@@ -775,10 +892,12 @@ function classIndexAt(
   numeric: boolean,
 ): DeclaredSignature | undefined {
   if (!signature?.base) return signature;
-  if (signature.base === 'Array')
-    return signatureBase(signature, indexes) === null
-      ? explicitClassProperties(signature)
-      : signature;
+  if (signature.base.startsWith('Array<')) {
+    const base = signatureBase(signature, indexes);
+    if (base === undefined) return signature;
+    if (base === null) return explicitClassProperties(signature);
+    signature = withoutArrayIndex(signature);
+  }
   const exact = token && /^[ph]:/u.test(token) ? token : undefined;
   const narrow = !staticSide && numeric && signature.key === 'string' && !signature.numericValue;
   if (!exact && !narrow) return signature;
@@ -804,12 +923,12 @@ export function boundStaticIndex(
   if (owner?.type !== 'Class') return;
   const signature = classIndexAt(signatures.get(owner.nodeId), token, indexes, !prototype, numeric);
   if (!signature) return;
-  if (!family) return { signature };
+  if (!family) return { signature, member: signature.namespaceMember };
   // A namespace export can refine the class's index. A hashed spelling
   // cannot be looked up in the namespace, so leave it unresolved.
   if (!token.startsWith('p:')) return;
   const member = publishedNamespaceMember(bindings, [token.slice(2)], indexes, 'value');
-  if (member !== null) return { signature, member };
+  if (member !== null) return { signature, member: member ?? signature.namespaceMember };
 }
 
 // Constructor metadata alone says nothing about an instance subscript.
