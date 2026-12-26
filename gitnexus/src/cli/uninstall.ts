@@ -45,6 +45,7 @@ import {
 import { composeWin32Command } from '../core/embeddings/runtime-install.js';
 import { getEditorTargets, detectIndentation, isEnoent } from './editor-targets.js';
 import { LEGACY_SKILL_DIR_NAMES } from './setup.js';
+import { manageReasonixMcp } from './reasonix-mcp.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -525,6 +526,17 @@ export const uninstallCommand = async (options?: { force?: boolean }) => {
   }
 
   await uninstallCodex(result, dryRun, targets.codex.configFile, targets.codex.tomlSection);
+
+  try {
+    const status = await manageReasonixMcp(dryRun ? 'preview' : 'remove');
+    if (status === 'unavailable') {
+      result.skipped.push('Reasonix MCP (Reasonix CLI not on PATH)');
+    } else if (status === 'existing' || status === 'removed') {
+      result.removed.push('Reasonix MCP server in user configuration');
+    }
+  } catch (error) {
+    result.errors.push(`Reasonix: ${error instanceof Error ? error.message : String(error)}`);
+  }
 
   // ─── Hooks ───────────────────────────────────────────────────────
   for (const hook of targets.hooks) {
