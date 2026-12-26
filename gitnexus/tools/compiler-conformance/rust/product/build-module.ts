@@ -22,7 +22,12 @@ for (const name of ['rust-dir-build', 'rust-file-build', 'rust-dir-build-path'])
   });
 }
 
-function assertRustError(dir: string, code: string | RegExp, flags: readonly string[] = []) {
+function assertRustError(
+  dir: string,
+  code: string | RegExp,
+  flags: readonly string[] = [],
+  entry = 'src/lib.rs',
+) {
   const check = spawnSync(
     compilerPath('rustc'),
     [
@@ -31,7 +36,7 @@ function assertRustError(dir: string, code: string | RegExp, flags: readonly str
       '--emit=metadata',
       '--error-format=json',
       ...flags,
-      'src/lib.rs',
+      entry,
     ],
     { cwd: dir, encoding: 'utf8', timeout: 30_000 },
   );
@@ -56,15 +61,15 @@ function assertRustCompiles(dir: string, flags: readonly string[] = []) {
   );
 }
 
-async function assertAmbiguousModule(create: (dir: string) => void) {
+async function assertAmbiguousModule(create: (dir: string) => void, entry = 'src/lib.rs') {
   const dir = mkdtempSync(join(tmpdir(), 'gn-rust-ambiguous-build-'));
   try {
     create(dir);
-    assertRustError(dir, 'E0761');
+    assertRustError(dir, 'E0761', [], entry);
     // The topology can come from Cargo or from layout and module declarations.
     for (const manifest of [true, false]) {
       if (!manifest) unlinkSync(join(dir, 'Cargo.toml'));
-      const result = await runPipelineFromRepo(dir, () => {});
+      const result = await runPipelineFromRepo(dir, () => {}, { workerPoolSize: 1 });
       const functions = getNodesByLabel(result, 'Function');
       assert.ok(functions.includes('entry') && functions.includes('probe'));
       assert.deepEqual(getRelationships(result, 'CALLS'), []);
@@ -86,6 +91,72 @@ it('rejects conflicting build owners under a nested module when rustc reports E0
     }
   });
 });
+
+it('rejects a repository-level collision reached through a parent directory', () => {
+  return assertAmbiguousModule((dir) => {
+    mkdirSync(join(dir, 'src'));
+    mkdirSync(join(dir, 'build'));
+    copyFileSync(join(fixtures, 'rust-dir-build/Cargo.toml'), join(dir, 'Cargo.toml'));
+    writeFileSync(
+      join(dir, 'src/lib.rs'),
+      '#[path=".."] pub mod parent { pub mod build; }\npub fn probe() { parent::build::entry(); }',
+    );
+    writeFileSync(join(dir, 'build.rs'), 'pub fn entry() {} fn main() {}');
+    writeFileSync(join(dir, 'build/mod.rs'), 'pub fn entry() {}');
+  });
+});
+
+it('rejects a hidden second build owner beside a Cargo example', () => {
+  const entry = 'examples/demo.rs';
+  return assertAmbiguousModule((dir) => {
+    mkdirSync(join(dir, 'examples/build'), { recursive: true });
+    copyFileSync(join(fixtures, 'rust-dir-build/Cargo.toml'), join(dir, 'Cargo.toml'));
+    writeFileSync(join(dir, entry), 'mod build; pub fn probe() { build::entry(); } fn main() {}');
+    writeFileSync(join(dir, 'examples/build.rs'), 'pub fn entry() {}');
+    writeFileSync(join(dir, 'examples/build/mod.rs'), 'pub fn entry() {}');
+  }, entry);
+});
+
+for (const [description, root, file, declaration] of [
+  [
+    'a nested module named src',
+    'pub mod foo { pub mod src { pub mod build; } }',
+    'foo/src',
+    'foo::src',
+  ],
+  ['a redirected parent', '#[path="bridge.rs"] pub mod bridge;', 'foo', 'bridge'],
+  ['an ordinary parent', 'pub mod bridge;', 'foo', 'bridge'],
+  ...(process.platform === 'win32'
+    ? []
+    : [['a relative drive-like name', '#[path="C:/bridge.rs"] pub mod bridge;', 'C:', 'bridge']]),
+]) {
+  it('follows the compiler through ' + description + ' to a declared build child', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gn-rust-redirect-'));
+    try {
+      const owner = join(dir, 'src', file);
+      mkdirSync(join(owner, 'build'), { recursive: true });
+      writeFileSync(
+        join(dir, 'src/lib.rs'),
+        root + '\npub fn probe() { ' + declaration + '::build::part::entry() }',
+      );
+      if (file === 'foo')
+        writeFileSync(join(dir, 'src/bridge.rs'), '#[path="foo/build.rs"] pub mod build;');
+      if (file === 'C:')
+        writeFileSync(join(owner, 'bridge.rs'), '#[path="build.rs"] pub mod build;');
+      writeFileSync(join(owner, 'build.rs'), '#[path="build/part.rs"] pub mod part;');
+      writeFileSync(join(owner, 'build/part.rs'), 'pub fn entry() {}');
+      assertRustCompiles(dir);
+      const result = await runPipelineFromRepo(dir, () => {}, { workerPoolSize: 1 });
+      assert.deepEqual(
+        getRelationships(result, 'CALLS').map(({ source, target }) => [source, target]),
+        [['probe', 'entry']],
+      );
+      assert.deepEqual(findDanglingEdges(result), []);
+    } finally {
+      cleanupTempDirSync(dir);
+    }
+  });
+}
 
 it('selects a path under an inline module even when implicit lookup is ambiguous', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'gn-rust-inline-build-'));
@@ -528,6 +599,11 @@ it('matches aliases, raw pointers and callbacks in directory module receivers', 
         'impl<T> Slot<Vec<*mut T>> { pub fn write() {} }',
         'impl<T> Slot<fn(T) -> T> { pub fn call() {} }',
         'impl Slot<unsafe extern "C" fn(*mut u8)> { pub fn callback() {} }',
+        "impl Slot<for<'a> fn(&'a str)> { pub fn ranked() {} }",
+        "impl Slot<for<'a> fn(&'a str) -> &'a str> { pub fn identity() {} }",
+        "impl Slot<for<'r#a> fn(&'a str)> { pub fn raw() {} }",
+        "impl Slot<for<'a> fn(for<'b> fn(&'a str, &'b str))> { pub fn nested() {} }",
+        "impl<'a> Slot<fn(&'a str)> { pub fn early() {} }",
       ].join('\n'),
     );
     writeFileSync(
@@ -543,6 +619,11 @@ it('matches aliases, raw pointers and callbacks in directory module receivers', 
         '    build::Slot::<Vec<*mut u8>>::write();',
         '    build::Slot::<fn(u8) -> u8>::call();',
         '    build::Slot::<unsafe extern "C" fn(ptr: *mut u8) -> ()>::callback();',
+        "    build::Slot::<for<'b> fn(value: &'b str)>::ranked();",
+        '    build::Slot::<fn(&str) -> &str>::identity();',
+        "    build::Slot::<for<'b> fn(&'r#b str)>::raw();",
+        "    build::Slot::<for<'x> fn(for<'y> fn(&'x str, &'y str))>::nested();",
+        "    build::Slot::<fn(&'static str)>::early();",
         '}',
       ].join('\n'),
     );
@@ -555,6 +636,11 @@ it('matches aliases, raw pointers and callbacks in directory module receivers', 
       'bytes',
       'call',
       'callback',
+      'early',
+      'identity',
+      'nested',
+      'ranked',
+      'raw',
       'read',
       'text',
       'view',
@@ -568,6 +654,11 @@ it('matches aliases, raw pointers and callbacks in directory module receivers', 
 
 for (const [description, attributes, rejected, flags = []] of [
   ['allowed on mod build', '#[allow(overflowing_literals)]', false],
+  [
+    'a sibling cfg removes the denied module',
+    '#![allow(overflowing_literals)]\n#[cfg_attr(feature="strict",cfg(any()),deny(overflowing_literals))]',
+    false,
+  ],
   ['denied on mod build', '#![allow(overflowing_literals)]\n#[deny(overflowing_literals)]', true],
   [
     'denied by an enabled feature',
@@ -673,6 +764,38 @@ for (const [code, declaration, imports, path, parameters = '', body = `${path}::
     'fn inner() -> u32 { build::Pair::<T,T>::make() } 0',
   ],
   ['E0401', repeated, '', 'Alias', '<T>', 'type Alias = build::Pair<T,T>; Alias::make()'],
+  [
+    'E0401',
+    'pub fn make() -> u32 { 1 }',
+    'fn target() {}',
+    'target',
+    '<const target: usize>',
+    'fn inner() { target(); } 0',
+  ],
+  [
+    'E0599',
+    "pub struct Slot<T>(T); impl Slot<for<'a> fn(&'a str)> { pub fn make() -> u32 { 1 } }",
+    '',
+    "build::Slot::<fn(&'static str)>",
+  ],
+  [
+    'E0599',
+    "pub struct Slot<T>(T); impl Slot<for<'a> fn(&'a str, &'a str)> { pub fn make() -> u32 { 1 } }",
+    '',
+    "build::Slot::<for<'a,'b> fn(&'a str, &'b str)>",
+  ],
+  [
+    'E0599',
+    "pub struct Slot<T>(T); impl<'a> Slot<fn(&'a str)> { pub fn make() -> u32 { 1 } }",
+    '',
+    'build::Slot::<fn(&str)>',
+  ],
+  [
+    'E0599',
+    "pub struct Slot<T>(T); impl Slot<for<'a> fn(for<'b> fn(&'a str, &'b str))> { pub fn make() -> u32 { 1 } }",
+    '',
+    "build::Slot::<for<'a> fn(for<'b> fn(&'b str, &'a str))>",
+  ],
   ['E0599', buffer, '', 'build::Buffer::<4>'],
   ['E0599', buffer + ' pub type Alias = Buffer<5>;', exported, selected],
   ['E0308', buffer, '', 'build::Buffer::<3u8>'],
@@ -841,7 +964,7 @@ for (const [code, declaration, imports, path, parameters = '', body = `${path}::
   ],
   ['E0761', 'pub type Alias = crate::Item;', exported, selected],
 ] as const) {
-  it(`rejects ${path}::make() when rustc reports ${code} for ${declaration}`, async () => {
+  it(`rejects ${body} when rustc reports ${code} for ${declaration}`, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gn-rust-rejected-alias-'));
     try {
       cpSync(join(fixtures, 'rust-build-type-alias'), dir, { recursive: true });
@@ -858,7 +981,8 @@ for (const [code, declaration, imports, path, parameters = '', body = `${path}::
         ].join('\n'),
       );
       assertRustError(dir, code);
-      const result = await runPipelineFromRepo(dir, () => {});
+      // Each case indexes a fresh crate with just a handful of files.
+      const result = await runPipelineFromRepo(dir, () => {}, { workerPoolSize: 1 });
       const functions = getNodesByLabel(result, 'Function');
       assert.ok(functions.includes('probe') && functions.includes('make'));
       assert.deepEqual(getRelationships(result, 'CALLS'), []);

@@ -2,7 +2,7 @@ import type { Range } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ImportResolutionWorkspace } from '../../scope-resolution/contract/scope-resolver.js';
 import { rustModuleLocations } from './module-tree.js';
-import { cfgOperands, cfgPredicate } from './visibility.js';
+import { cfgOperands, cfgPredicate, rustAttributesExcludeItem } from './visibility.js';
 
 type Level = 'allow' | 'deny' | 'forbid';
 
@@ -16,7 +16,8 @@ export interface OverflowRule {
 
 function conditionalLevel([predicate, ...attributes]: SyntaxNode[][]): Level | undefined {
   const active = cfgPredicate(predicate ?? []);
-  if (active === false) return;
+  // If this branch removes the item, the sibling lint never applies to it.
+  if (active === false || rustAttributesExcludeItem(attributes)) return;
   let result: Level | undefined;
   for (const [attribute, tree] of attributes) {
     if (!attribute || !tree) continue;

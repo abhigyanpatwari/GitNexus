@@ -848,7 +848,15 @@ function resolveQualifiedModuleCall(
   }
 
   const callerModule = callerModuleOf(callerParsed, site.inScope, scopes, index);
-  if (callerModule === undefined) return undefined;
+  if (callerModule === undefined) {
+    // A custom entry point (e.g. examples/demo.rs) has no conventional
+    // crate directory. Its declared modules can still rule out a global
+    // name guess when the compiler rejects the path.
+    const anchored = ['self', 'super', 'crate', '$crate'].includes(qualifier[0]);
+    const declaredPath = anchored ? qualifier : ['self', ...qualifier];
+    if (declaredModule({ declaredPath }, lookup) === null) rejectQualifiedCall(lookup);
+    return undefined;
+  }
 
   const anchored = resolveAnchoredModulePath(qualifier, callerModule);
   if (anchored === undefined) return undefined;
@@ -1061,7 +1069,10 @@ function asDeclaredModule(
   return target && { ...target, declaredFile: first.file };
 }
 
-function declaredModule(target: DeclaredCandidate, lookup: QualifiedLookup): DeclaredTarget {
+function declaredModule(
+  target: Pick<DeclaredCandidate, 'declaredPath' | 'declaredFile'>,
+  lookup: QualifiedLookup,
+): DeclaredTarget {
   const facts = qualifiedFacts.get(lookup.scopes.defs);
   const segments = target.declaredPath;
   if (!facts || !segments || segments.length < 2) return undefined;

@@ -11,12 +11,10 @@ import {
   type RustModuleDeclaration,
 } from './cargo-module-files.js';
 
-const BUILD_DIRECTORY = /^(.*\/build)(?:\.rs|\/mod\.rs)?$/s;
+const BUILD_DIRECTORY = /^((?:.*\/)?build)(?:\.rs|\/mod\.rs)?$/s;
 
 function relativeSpec(spec: string): boolean {
-  return (
-    spec !== '' && !path.win32.isAbsolute(spec) && !spec.includes('\\') && !spec.includes('\0')
-  );
+  return spec !== '' && !path.isAbsolute(spec) && !spec.includes('\\') && !spec.includes('\0');
 }
 
 function sourceRoot(directory: string): string | undefined {
@@ -25,47 +23,44 @@ function sourceRoot(directory: string): string | undefined {
   if (directory.startsWith('src/')) return 'src';
 }
 
-function nextOwner(
-  group: readonly string[],
-  base: string,
-  directory: string,
-  exists: (file: string) => boolean,
-): { owner: boolean; child: [string, string] } | undefined {
-  const last = group.at(-1);
-  if (!last) return;
-  const owner = last === directory + '.rs' || last === directory + '/mod.rs';
-  const parent = path.posix.dirname(last);
-  if (!owner && !(parent.startsWith(base + '/') && directory.startsWith(parent + '/'))) return;
-  const child = selectedChild(group, exists);
-  if (child) return { owner, child };
-}
-
-/** Follow declarations from a crate root only along the requested directory's
- * ancestors. An inline module can skip levels. An ambiguous parent stops the
- * walk, while an explicit #[path] can still select either spelling. */
+/** A module can itself be named src. Try every enclosing source root.
+ * Follow explicit paths even when they leave the directory chain. Defer
+ * ordinary siblings until a redirect is needed to reach the owner. */
 function* buildOwners(
   directory: string,
   declarations: (file: string) => readonly RustModuleDeclaration[],
   exists: (file: string) => boolean,
 ): Generator<[string, string]> {
-  const root = sourceRoot(directory);
-  if (!root) return;
-  const pending: [string, string][] = [
-    [root + '/lib.rs', root],
-    [root + '/main.rs', root],
-  ];
+  const pending: string[][] = [];
+  for (let root = sourceRoot(directory); root; root = sourceRoot(root)) {
+    pending.push([root + '/lib.rs'], [root + '/main.rs']);
+  }
+  const siblings: string[][] = [];
+  const queueOwner = (group: string[]) => {
+    const last = group.at(-1);
+    if (!last || last.startsWith('../')) return;
+    const parent = path.posix.dirname(last);
+    if (group.length === 1 || parent === directory || directory.startsWith(parent + '/')) {
+      pending.push(group);
+    } else siblings.push(group);
+  };
+  let found = false;
   const visited = new Set<string>();
-  for (let next = pending.pop(); next; next = pending.pop()) {
+  for (;;) {
+    const candidate = pending.pop() ?? (found ? undefined : siblings.pop());
+    if (!candidate) return;
+    const next = selectedChild(candidate, exists);
+    if (!next) continue;
     const [file, base] = next;
     const key = file + '\0' + base;
     if (visited.has(key)) continue;
     visited.add(key);
-    for (const group of childGroups(file, base, declarations(file))) {
-      const selected = nextOwner(group, base, directory, exists);
-      if (!selected) continue;
-      if (selected.owner) yield selected.child;
-      else pending.push(selected.child);
+    if (file === directory + '.rs' || file === directory + '/mod.rs') {
+      found = true;
+      yield next;
+      continue;
     }
+    for (const group of childGroups(file, base, declarations(file))) queueOwner(group);
   }
 }
 
@@ -110,7 +105,7 @@ function selectedChild(
 ): [string, string] | undefined {
   const last = group.at(-1);
   if (!last) return;
-  const selected = group.length === 1 ? group : group.filter(exists);
+  const selected = group.length === 1 ? group : group.filter((file) => exists(file));
   if (selected.length === 1) return [selected[0], path.posix.dirname(last)];
 }
 
@@ -148,11 +143,24 @@ function collectCandidates(
  * declared module below a source root can lift the directory ignore. */
 export const rustBuildModuleDirectory: DeclaredSourceDirectory = {
   directoryName: 'build',
-  directoryFor(relative) {
+  directoryFor(relative, watching) {
     const directory = BUILD_DIRECTORY.exec(relative)?.[1];
-    return directory && sourceRoot(directory) ? directory : undefined;
+    return directory && (watching || sourceRoot(directory)) ? directory : undefined;
   },
-  fileCandidates({ directory, readSource, exists }) {
+  fileCandidates({ directory, readSource, exists, watchPresence }) {
+    if (!sourceRoot(directory)) {
+      // A custom Cargo target can live anywhere. A second spelling can
+      // invalidate its calls without admitting any generated output.
+      if (exists(directory + '.rs')) watchPresence?.(directory + '/mod.rs');
+      return [];
+    }
+    // Skip parsing an ordinary output directory. Watch only for an owner
+    // appearing, leaving admission to the declaration walk on the next event.
+    if (!exists(directory + '.rs', 'probe') && !exists(directory + '/mod.rs', 'probe')) {
+      watchPresence?.(directory + '.rs');
+      watchPresence?.(directory + '/mod.rs');
+      return [];
+    }
     let parser: Parser | undefined;
     const parsed = new Map<string, readonly RustModuleDeclaration[]>();
     const declarations = (file: string) => {

@@ -134,13 +134,21 @@ describe('Cargo manifest target metadata', () => {
     }
   });
 
-  it.each(['cargo', 'layout', 'unsupported'])(
-    'tracks a second build module owner in both %s resolution receipts',
-    async (mode) => {
+  it.each([
+    ['cargo', 'src', 'lib.rs'],
+    ['layout', 'src', 'lib.rs'],
+    ['unsupported', 'src', 'lib.rs'],
+    ['cargo', 'examples', 'demo.rs'],
+    ['cargo', 'tests', 'demo.rs'],
+    ['layout', 'custom', 'entry.rs'],
+    ['layout', '.', 'entry.rs'],
+  ])(
+    'tracks a second build module owner in both %s resolution receipts under %s',
+    async (mode, base, entry) => {
       const dir = fixture({
-        'src/lib.rs': 'mod build;',
-        'src/build.rs': 'pub fn entry() {}',
-        'src/build/unrelated.rs': '',
+        [base + '/' + entry]: 'mod build;',
+        [base + '/build.rs']: 'pub fn entry() {}',
+        [base + '/build/unrelated.rs']: '',
       });
       if (mode !== 'layout')
         fs.writeFileSync(path.join(dir, 'Cargo.toml'), mode === 'cargo' ? PACKAGE : '[invalid');
@@ -150,7 +158,7 @@ describe('Cargo manifest target metadata', () => {
         return snapshot;
       };
       const initial = await settings();
-      const other = path.join(dir, 'src/build/mod.rs');
+      const other = path.join(dir, base, 'build/mod.rs');
       fs.writeFileSync(other, 'pub fn entry() {}');
       const conflict = await settings();
       expect(conflict).not.toEqual(initial);

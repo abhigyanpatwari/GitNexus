@@ -203,15 +203,37 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
       '#[path="build/env/bridge.rs"] mod bridge;',
     );
     await fs.writeFile(path.join(repo, bridge), '#[path="../proof.rs"] mod proof;');
-    for (const hidden of [false, true]) {
+    const ignored = await createWatchIgnorePredicate(repo);
+    const input = 'src/build/env/pyvenv.cfg';
+    expect(ignored(child)).toBe(false);
+    for (const hidden of [true, false]) {
+      expect(ignored.watchesDeclarationPresence(input, false)).toBe(true);
       if (hidden) await fs.writeFile(marker, 'home = python\n');
+      else await fs.unlink(marker);
+      expect(ignored.declarationCoverageChanged(input)).toBe(true);
       const files = new Set((await walkRepositoryPaths(repo)).map((file) => file.path));
-      const ignored = await createWatchIgnorePredicate(repo);
+      const fresh = await createWatchIgnorePredicate(repo);
+      expect(fresh.watchesDeclarationPresence(input, false)).toBe(true);
       for (const file of [bridge, child]) {
         expect(files.has(file), file).toBe(!hidden);
         expect(ignored(file), file).toBe(hidden);
+        expect(fresh(file), file).toBe(hidden);
       }
     }
+  });
+
+  it('watches the other spelling of an example module without admitting its output', async () => {
+    const other = 'examples/build/mod.rs';
+    await fs.mkdir(path.join(repo, 'examples/build'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'examples/demo.rs'), 'mod build; fn main() {}');
+    await fs.writeFile(path.join(repo, 'examples/build.rs'), 'pub fn entry() {}');
+    const ignored = await createWatchIgnorePredicate(repo);
+    expect(ignored.watchesDeclarationPresence('examples/build', true)).toBe(true);
+    expect(ignored.watchesDeclarationPresence(other, false)).toBe(true);
+    expect(ignored.watchesDeclarationPresence('examples/build/output.rs', false)).toBe(false);
+    await fs.writeFile(path.join(repo, other), 'pub fn entry() {}');
+    expect(ignored(other)).toBe(true);
+    expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).not.toContain(other);
   });
 
   it('tracks a source outside the build directory that declares a child back inside it', async () => {
@@ -306,6 +328,17 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     expect(ignored.declarationCoverageChanged('src/lib.rs')).toBe(true);
     expect(ignored(child)).toBe(false);
     expect(ignored(copied)).toBe(false);
+
+    // A competing owner invalidates only the implicit lookup. Recheck
+    // both spellings on the next event, including the previously absent one.
+    const other = 'src/build/mod.rs';
+    await fs.writeFile(path.join(repo, other), 'mod proof;\n');
+    expect(ignored.declarationCoverageChanged(other)).toBe(true);
+    expect(ignored(child)).toBe(true);
+    expect(ignored(copied)).toBe(false);
+    await fs.unlink(path.join(repo, other));
+    expect(ignored.declarationCoverageChanged(other)).toBe(true);
+    expect(ignored(child)).toBe(false);
   });
 
   it('selects literal paths without falling back to competing files', async () => {
@@ -328,6 +361,23 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     expect(ignored.declarationCoverageChanged(owner)).toBe(true);
     expect(ignored(copied)).toBe(true);
     expect(ignored(child)).toBe(false);
+  });
+
+  it('skips parsing when neither owner exists and notices a new declaration file', async () => {
+    await fs.unlink(path.join(repo, 'src/build.rs'));
+    const parse = vi.spyOn(Parser.prototype, 'parse');
+    try {
+      const ignored = await createWatchIgnorePredicate(repo);
+      const owner = 'src/build/mod.rs';
+      expect(ignored(child)).toBe(true);
+      expect(ignored.watchesDeclarationPresence(owner, false)).toBe(true);
+      expect(parse).not.toHaveBeenCalled();
+      await fs.writeFile(path.join(repo, owner), 'mod proof;');
+      expect(ignored.declarationCoverageChanged(owner)).toBe(true);
+      expect(ignored(child)).toBe(false);
+    } finally {
+      parse.mockRestore();
+    }
   });
 
   it('keeps ignored, redirected and undeclared output trees pruned', async () => {

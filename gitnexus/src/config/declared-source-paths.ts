@@ -16,7 +16,12 @@ import {
   MAX_FILE_SIZE_UPPER_BOUND_BYTES,
 } from '../core/ingestion/utils/max-file-size.js';
 
-type IgnoreRule = (relativePath: string, isDirectory: boolean, defaultPath?: string) => boolean;
+type IgnoreRule = (
+  relativePath: string,
+  isDirectory: boolean,
+  defaultPath?: string,
+  watchPresence?: (relativePath: string) => void,
+) => boolean;
 
 function isRepoRelative(relative: string): boolean {
   return (
@@ -220,6 +225,7 @@ interface SourceRule {
 interface SourceEvidence {
   readonly paths: DeclaredPaths;
   readonly watched: Set<string>;
+  readonly presence: ReadonlySet<string>;
   readonly admittedOwner: string | undefined;
 }
 
@@ -232,6 +238,19 @@ function gatherDeclarations(
   observe: (relativePath: string) => void,
 ): SourceEvidence {
   const watched = new Set<string>();
+  const presence = new Set<string>();
+  // These inputs can change admission, but must never admit a file. Track
+  // the directories needed to reach them even when a marker already exists.
+  const watchPresence = (relative: string) => {
+    if (!isRepoRelative(relative)) return;
+    observe(relative);
+    presence.add(relative);
+    for (let dir = path.posix.dirname(relative); dir !== '.'; dir = path.posix.dirname(dir)) {
+      if (presence.has(dir + '/')) break;
+      presence.add(dir + '/');
+      observe(dir);
+    }
+  };
   let admittedOwner: string | undefined;
   // A path-based ignore can depend on a marker in the original directory.
   // Check each ancestor once per snapshot, exempting only the provider's directory.
@@ -241,7 +260,7 @@ function gatherDeclarations(
       if (dir === directory) continue;
       let ignored = ignoredDirectories.get(dir);
       if (ignored === undefined) {
-        ignored = ownerIgnored(dir, true);
+        ignored = ownerIgnored(dir, true, undefined, watchPresence);
         ignoredDirectories.set(dir, ignored);
       }
       if (ignored) return true;
@@ -268,11 +287,16 @@ function gatherDeclarations(
       return undefined;
     }
   };
-  const exists = (relative: string) => {
+  // A probe and multiple declarations can check the same pair of paths.
+  // Share only this snapshot's I/O. A later watch event gathers fresh evidence.
+  const checked = new Map<string, boolean>();
+  const exists = (relative: string, mode?: 'probe') => {
     if (!isRepoRelative(relative))
       throw new Error('Expected a repository-relative declaration path');
     observe(relative);
-    if (rule.directoryFor(relative) === directory) watched.add(relative);
+    if (mode !== 'probe' && rule.directoryFor(relative) === directory) watched.add(relative);
+    const cached = checked.get(relative);
+    if (cached !== undefined) return cached;
     const parent = path.posix.dirname(relative);
     const parentPath = path.join(repoRoot, parent);
     const entry = lstatSync(parentPath, { throwIfNoEntry: false });
@@ -283,11 +307,14 @@ function gatherDeclarations(
     ) {
       return true;
     }
-    return lstatSync(path.join(repoRoot, relative), { throwIfNoEntry: false }) !== undefined;
+    const present =
+      lstatSync(path.join(repoRoot, relative), { throwIfNoEntry: false }) !== undefined;
+    checked.set(relative, present);
+    return present;
   };
   let alternatives: readonly (readonly string[])[] = [];
   try {
-    alternatives = rule.fileCandidates({ directory, readSource, exists });
+    alternatives = rule.fileCandidates({ directory, readSource, exists, watchPresence });
   } catch {
     // An unavailable parser or incomplete source does not establish membership.
     admittedOwner = undefined;
@@ -299,7 +326,7 @@ function gatherDeclarations(
     paths.files.set(admittedOwner, [admittedOwner]);
     if (!paths.directories.has(directory)) paths.directories.set(directory, false);
   }
-  return { paths, watched, admittedOwner };
+  return { paths, watched, presence, admittedOwner };
 }
 
 function watchesSource(
@@ -372,7 +399,7 @@ export function createDeclaredSourcePaths(
     cache.set(source.directory, entry);
     return entry;
   };
-  const enclosing = (relative: string) => {
+  const enclosing = (relative: string, watching = false) => {
     // This runs for every ignored output. Slice the original prefix only
     // at a matching component, without splitting and joining the full path.
     for (let start = 0; start < relative.length; ) {
@@ -384,7 +411,7 @@ export function createDeclaredSourcePaths(
       const directory = relative.slice(0, end);
       const cached = cache.get(directory);
       if (cached) return cached;
-      if (rule.directoryFor(directory) === directory && isRepoRelative(directory))
+      if (rule.directoryFor(directory, watching) === directory && isRepoRelative(directory))
         return gather({ rule, directory });
     }
     return undefined;
@@ -403,7 +430,12 @@ export function createDeclaredSourcePaths(
     /** Chokidar can encounter an ignored competing file or its parent first.
      * Keep only the path to that file observable, pruning adjacent output. */
     watchesPresence(relative: string, isDirectory?: boolean): boolean {
-      const entry = enclosing(relative);
+      const entry = enclosing(relative, true);
+      for (const owner of dependents.get(relative) ?? []) {
+        const presence = cache.get(owner)?.evidence.presence;
+        if (isDirectory !== true && presence?.has(relative)) return true;
+        if (isDirectory !== false && presence?.has(relative + '/')) return true;
+      }
       if (entry)
         return watchesCompetitor(entry.evidence, relative, entry.source.directory, isDirectory);
       // The competing owner may be a sibling of the ignored directory.
@@ -425,6 +457,7 @@ export function createDeclaredSourcePaths(
           evidence.admittedOwner !== next.admittedOwner ||
           !sameCandidates(evidence.paths.files, next.paths.files) ||
           !sameMembers(evidence.paths.competitors, next.paths.competitors) ||
+          !sameMembers(evidence.presence, next.presence) ||
           !sameMembers(evidence.watched, next.watched)
         )
           changed = true;

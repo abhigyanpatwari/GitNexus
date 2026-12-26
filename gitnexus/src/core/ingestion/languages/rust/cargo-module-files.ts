@@ -233,9 +233,9 @@ export function childFiles(
   if (declaration.resolvedFile !== undefined) return [declaration.resolvedFile];
   // An absolute attribute on this item or an enclosing inline module
   // cannot select a repository-relative file. Keep the declaration itself.
-  if (path.win32.isAbsolute(attributeDir)) return [];
+  if (path.isAbsolute(attributeDir)) return [];
   if (declaration.path !== undefined) {
-    if (path.win32.isAbsolute(declaration.path)) return [];
+    if (path.isAbsolute(declaration.path)) return [];
     return [path.posix.join(attributeDir, declaration.path)];
   }
   const dir = path.posix.join(childDir, declaration.name);
@@ -248,9 +248,9 @@ export function inlineDirectory(
 ): string {
   // Inline items are still in this file. Preserve an unavailable base so
   // their external children cannot fall back to the declaring directory.
-  if (path.win32.isAbsolute(at.attributeDir)) return at.attributeDir;
+  if (path.isAbsolute(at.attributeDir)) return at.attributeDir;
   if (decl.path === undefined) return path.posix.join(at.childDir, decl.name);
-  if (path.win32.isAbsolute(decl.path)) return decl.path;
+  if (path.isAbsolute(decl.path)) return decl.path;
   return path.posix.join(at.attributeDir, decl.path);
 }
 
@@ -589,7 +589,7 @@ export function rustModuleFiles(
         const value = attribute.childForFieldName('value');
         if (!value || override !== undefined) return undefined;
         override = rustStringValue(value);
-        if (override === undefined || path.win32.isAbsolute(override) || override.includes('\\'))
+        if (override === undefined || path.isAbsolute(override) || override.includes('\\'))
           return undefined;
       }
       const body = node.childForFieldName('body');

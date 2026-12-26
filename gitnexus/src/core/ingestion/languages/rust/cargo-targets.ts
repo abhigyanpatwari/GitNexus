@@ -625,27 +625,35 @@ export function rustFilesShareCargoTarget(
 }
 
 /** The scanner may omit build/mod.rs when its sibling build.rs exists.
- * Observe the manifest walk's directory entries throughout the source tree
+ * Observe the manifest walk's existing entries for all target layouts
  * so we can detect E0761 without an extra probe or reading the hidden source. */
 function observeBuildOwners(root: string, conflicts: string[]): FSOption {
   const pending = new Set<string>();
-  const src = path.sep + 'src';
-  const offset = root.endsWith(path.sep) ? root.length - 1 : root.length;
   return {
     readdir(directory, options, done) {
-      const relative = directory.slice(offset);
-      if (!relative.endsWith(src) && !relative.includes(src + path.sep))
-        return readdir(directory, options, done);
       readdir(directory, options, (error, entries) => {
         if (!error) {
           const present = (name: string) =>
             entries.some((e) => e.name === name && (e.isFile() || e.isSymbolicLink()));
-          if (pending.has(directory) && present('mod.rs')) {
+          if (pending.delete(directory) && present('mod.rs')) {
             const stem = path.relative(root, directory).split(path.sep).join('/');
             conflicts.push(stem + '.rs', stem + '/mod.rs');
           }
-          if (pending.size < MAX_FILES && present('build.rs'))
-            pending.add(path.join(directory, 'build'));
+          if (pending.size < MAX_FILES && present('build.rs')) {
+            // A lone build script has no parent. A manifest, a sibling
+            // entry point or a source tree can make it a module as well.
+            const hasModuleParent =
+              directory !== root ||
+              present('Cargo.toml') ||
+              entries.some(
+                (entry) =>
+                  (entry.name === 'src' && entry.isDirectory()) ||
+                  (entry.name !== 'build.rs' &&
+                    entry.name.endsWith('.rs') &&
+                    (entry.isFile() || entry.isSymbolicLink())),
+              );
+            if (hasModuleParent) pending.add(path.join(directory, 'build'));
+          }
         }
         done(error, entries);
       });

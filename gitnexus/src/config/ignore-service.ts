@@ -399,6 +399,7 @@ export const isHardcodedIgnoredDirectory = (name: string): boolean => {
 export const isHardcodedIgnoredDirectoryAtPath = (
   repoRoot: string,
   directoryPath: string,
+  watchPresence?: (relativePath: string) => void,
 ): boolean => {
   const name = nodePath.basename(directoryPath);
   if (isHardcodedIgnoredDirectory(name)) return true;
@@ -406,7 +407,9 @@ export const isHardcodedIgnoredDirectoryAtPath = (
   const relative = nodePath.relative(repoRoot, directoryPath).replace(/\\/g, '/');
   if (isRootArtifactDirectory(relative, name)) return true;
 
-  return name === 'env' && existsSync(nodePath.join(directoryPath, 'pyvenv.cfg'));
+  if (name !== 'env') return false;
+  watchPresence?.(relative + '/pyvenv.cfg');
+  return existsSync(nodePath.join(directoryPath, 'pyvenv.cfg'));
 };
 
 /**
@@ -541,13 +544,13 @@ async function createPathPolicy(repoPath: string, options?: IgnoreOptions) {
   const declarations = createDeclaredSourcePaths(
     repoPath,
     declaredSourceDirectories,
-    (rel, dir, defaultPath = rel) => {
+    (rel, dir, defaultPath = rel, watchPresence) => {
       const decided = userRule(rel, dir);
       if (decided !== undefined) return decided;
       // The provider's directory has already been removed from defaultPath.
       // An ignored ancestor still excludes the source of a declaration.
       return dir
-        ? isHardcodedIgnoredDirectoryAtPath(repoPath, nodePath.join(repoPath, rel))
+        ? isHardcodedIgnoredDirectoryAtPath(repoPath, nodePath.join(repoPath, rel), watchPresence)
         : shouldIgnorePath(defaultPath);
     },
     shouldIgnorePath,
