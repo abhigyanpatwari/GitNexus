@@ -16,6 +16,8 @@ import type { GraphNode } from 'gitnexus-shared';
 import { KnowledgeGraph } from '../graph/types.js';
 
 const HEADING_RE = /^(#{1,6})\s+(.+)$/;
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/;
 const LINK_RE = /\[([^\]]*)\]\(([^)]+)\)/g;
 
 interface MdFile {
@@ -48,9 +50,34 @@ export const processMarkdown = (
     // --- Extract headings and build hierarchy ---
     // First pass: collect all heading positions so we can compute endLine spans
     const headings: { level: number; heading: string; lineNum: number }[] = [];
+    let fenceChar: '`' | '~' | null = null;
+    let fenceLen = 0;
 
     for (let i = 0; i < lines.length; i++) {
-      const match = lines[i].match(HEADING_RE);
+      const line = lines[i];
+      if (fenceChar !== null) {
+        const closeMatch = FENCE_CLOSE_RE.exec(line);
+        if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+          fenceChar = null;
+          fenceLen = 0;
+        }
+        continue;
+      }
+
+      const openMatch = FENCE_OPEN_RE.exec(line);
+      if (openMatch) {
+        const marker = openMatch[1];
+        const info = openMatch[2];
+        // CommonMark: backtick fence info strings cannot contain backticks
+        // (also prevents inline code spans like ```code``` from opening a fence).
+        if (marker[0] === '~' || !info.includes('`')) {
+          fenceChar = marker[0] as '`' | '~';
+          fenceLen = marker.length;
+          continue;
+        }
+      }
+
+      const match = line.match(HEADING_RE);
       if (!match) continue;
 
       headings.push({
