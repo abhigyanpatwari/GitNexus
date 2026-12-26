@@ -541,7 +541,7 @@ ${HOT_READ_STALENESS_NOTE}${GROUP_READ_SECTION}"@<group>" starts at the first le
           type: 'array',
           items: { type: 'string' },
           description:
-            'Filter: CALLS, IMPORTS, EXTENDS, IMPLEMENTS, HAS_METHOD, HAS_PROPERTY, METHOD_OVERRIDES, METHOD_IMPLEMENTS, ACCESSES (default: usage-based, ACCESSES excluded by default). DI edges require INJECTS; Spring proxy/advice edges require ADVISED_BY.',
+            'Filter: CALLS, IMPORTS, EXTENDS, IMPLEMENTS, HAS_METHOD, HAS_PROPERTY, METHOD_OVERRIDES, METHOD_IMPLEMENTS, ACCESSES (default: usage-based; includes ACCESSES for Class, Interface, Method, and Property targets — pass ["CALLS"] for calls only). DI edges require INJECTS; Spring proxy/advice edges require ADVISED_BY.',
         },
         includeTests: { type: 'boolean', description: 'Include test files.' },
         minConfidence: {
