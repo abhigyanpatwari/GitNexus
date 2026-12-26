@@ -160,7 +160,7 @@ const callablePairName = `[
 const methodNamePatterns = `(property_identifier) (string) (number)
   (computed_property_name ${methodPropertyKeyQuery})`;
 const returnTypePatterns = `(type_identifier) (nested_type_identifier) (generic_type)
-  (array_type) (readonly_type) (union_type)`;
+  (array_type) (readonly_type) (union_type) (conditional_type)`;
 
 // The constructor parameter and its field share a name but bind in
 // different scopes. A modifier is required even for an optional field.
@@ -803,7 +803,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (required_parameter
   pattern: (identifier) @type-binding.name
   type: (type_annotation
-    (type_query [(identifier) (member_expression)] @type.constructor-value) @type-binding.type)) @type-binding.parameter
+    (type_query [(identifier) (member_expression) @type.projection] @type.constructor-value) @type-binding.type)) @type-binding.parameter
 
 [(required_parameter
    pattern: (identifier) @type-binding.name
@@ -828,7 +828,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (required_parameter
   pattern: (identifier) @type-binding.name
   type: (type_annotation
-    (union_type) @type-binding.type)) @type-binding.parameter
+    [(union_type) (conditional_type)] @type-binding.type)) @type-binding.parameter
 
 (required_parameter
   pattern: (identifier) @type-binding.name
@@ -859,7 +859,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (optional_parameter
   pattern: (identifier) @type-binding.name
   type: (type_annotation
-    (union_type) @type-binding.type)) @type-binding.parameter
+    [(union_type) (conditional_type)] @type-binding.type)) @type-binding.parameter
 
 (optional_parameter
   pattern: (identifier) @type-binding.name
@@ -891,7 +891,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (variable_declarator
   name: (identifier) @type-binding.name
   type: (type_annotation
-    (union_type) @type-binding.type)) @type-binding.annotation
+    [(union_type) (conditional_type)] @type-binding.type)) @type-binding.annotation
 
 ;; Array types: \`User[]\` / \`readonly User[]\` — stripArraySuffix unwraps.
 (variable_declarator
@@ -1090,7 +1090,7 @@ ${forOfQuery}
 (public_field_definition
   name: (property_identifier) @type-binding.name
   type: (type_annotation
-    (union_type) @type-binding.type)) @type-binding.annotation
+    [(union_type) (conditional_type)] @type-binding.type)) @type-binding.annotation
 
 (public_field_definition
   name: (property_identifier) @type-binding.name
@@ -1177,7 +1177,7 @@ ${forOfQuery}
 (function_declaration
   name: (identifier) @type-binding.name
   return_type: (type_annotation
-    (union_type) @type-binding.type)) @type-binding.return
+    [(union_type) (conditional_type)] @type-binding.type)) @type-binding.return
 
 (function_signature
   name: (identifier) @type-binding.name
@@ -1202,7 +1202,7 @@ ${forOfQuery}
 (function_signature
   name: (identifier) @type-binding.name
   return_type: (type_annotation
-    (union_type) @type-binding.type)) @type-binding.return
+    [(union_type) (conditional_type)] @type-binding.type)) @type-binding.return
 
 (method_definition
   name: [${methodNamePatterns} (private_property_identifier)] @type-binding.name

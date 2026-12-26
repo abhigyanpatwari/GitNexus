@@ -6,10 +6,12 @@ import {
   type ParsedFile,
   type Range,
   type ReferenceSite,
+  type ScopeId,
   type SourcePosition,
   type SymbolDefinition,
   type TypeRef,
 } from 'gitnexus-shared';
+import type { TypeReferenceBinding } from '../../scope-resolution/contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   bindsTypeParameter,
@@ -482,19 +484,7 @@ function projection(type: SyntaxNode, parameter?: string): Projection | undefine
   if (type.type === 'intersection_type') return intersectionProjection(type) ?? { kind: 'opaque' };
 }
 
-/** An inline import names a published type without declaring a local binding. */
-function importTypeAlias(type: SyntaxNode): TypeAliasProjection | undefined {
-  // A missing semicolon can split Item['field'] or Item[] after Item.
-  // The member alone then names the wrong receiver.
-  if (type.parent?.hasError) return;
-  let call: SyntaxNode | null = type;
-  if (type.type === 'type_query') {
-    // A recovered generic import has an empty marker. Written typeof
-    // describes the constructor value instead of the instance type.
-    const applied = type.firstNamedChild;
-    if (type.firstChild?.text !== '' || applied?.type !== 'instantiation_expression') return;
-    call = applied.childForFieldName('function');
-  }
+export function importTypePath(call: SyntaxNode | null) {
   let path = '';
   while (call?.type === 'member_expression') {
     // On import types the grammar's property field can point through
@@ -511,14 +501,34 @@ function importTypeAlias(type: SyntaxNode): TypeAliasProjection | undefined {
     call.childForFieldName('function')?.type !== 'import'
   )
     return;
+  return { path, call };
+}
+
+/** An inline import names a published type without declaring a local binding. */
+function importTypeAlias(type: SyntaxNode): TypeAliasProjection | undefined {
+  // A missing semicolon can split Item['field'] or Item[] after Item.
+  // The member alone then names the wrong receiver.
+  if (type.parent?.hasError) return;
+  let call: SyntaxNode | null = type;
+  if (type.type === 'type_query') {
+    // A recovered generic import has an empty marker. Written typeof
+    // describes the constructor value instead of the instance type.
+    const applied = type.firstNamedChild;
+    if (type.firstChild?.text !== '' || applied?.type !== 'instantiation_expression') return;
+    call = applied.childForFieldName('function');
+  }
+  const target = importTypePath(call);
+  if (!target) return;
   return {
     kind: 'import',
-    type: path,
-    at: syntheticCapture('@import.statement', call, '').range,
+    type: target.path,
+    at: syntheticCapture('@import.statement', target.call, '').range,
   };
 }
 
 function typeAliasApplication(type: SyntaxNode): Projection | undefined {
+  if (type.type === 'type_query' && type.firstNamedChild?.type === 'identifier')
+    return { kind: 'alias', type: 'typeof ' + canonicalTypeScriptName(type.firstNamedChild.text) };
   if (type.type === 'type_query') return importTypeAlias(type);
   if (type.type === 'union_type') return primitiveUnionProjection(type) ?? nullableAlias(type);
   if (
@@ -914,6 +924,7 @@ export function indexTypeProjections(
   let callbacks: { filePath: string; site: ContextualFunction }[] | undefined;
   let restricted = false;
   let guarded = false;
+  const sites = new Map<string, readonly ReferenceSite[]>();
   function collectProjections(filePath: string, facts: TypeProjections) {
     for (const key in facts) {
       const fact = facts[key];
@@ -935,6 +946,7 @@ export function indexTypeProjections(
       pending ??= [];
       pending.push(channel.importedResults);
     }
+    sites.set(file.filePath, file.referenceSites);
     if (!includeProjection(channel)) continue;
     workspace.files.set(file.filePath, channel);
     guarded ||= !!channel.receiverGuards;
@@ -950,7 +962,7 @@ export function indexTypeProjections(
     bindContextualParameters(site, filePath, workspace, indexes),
   );
   if (restricted) restrictedConstructors.set(indexes.scopeTree, workspace);
-  if (guarded) indexReceiverGuards(workspace.files, indexes);
+  if (guarded) indexReceiverGuards(workspace.files, indexes, sites);
 }
 
 export function projectionDeclarations(indexes: ScopeResolutionIndexes) {
@@ -1492,20 +1504,28 @@ export function projectedOwner(
   return target && guardedAliasOwner(target.owner, receiver, site, indexes);
 }
 
+export function importedMember(
+  fact: Extract<TypeAliasProjection, { kind: 'import' }>,
+  scope: ScopeId,
+  indexes: ScopeResolutionIndexes,
+) {
+  const edge = indexes.imports
+    .edgesAt(scope)
+    ?.find((item) => item.typeOnly && item.atRange && rangesEqual(item.atRange, fact.at));
+  if (!edge?.targetFile) return;
+  // Qualify through the module's published namespace without binding a
+  // name in the caller or changing its type-only dependency.
+  return fact.type.includes('.')
+    ? publishedNamespaceMember([], fact.type.split('.'), indexes, 'type', [
+        { ...edge, kind: 'namespace' },
+      ])?.def
+    : indexes.moduleExports?.get(edge.targetFile, fact.type)?.def;
+}
+
 function aliasTypeOwner(fact: TypeAliasProjection, context: Context) {
   const { scope, indexes, position } = context;
   if (fact.kind === 'import') {
-    const edge = indexes.imports
-      .edgesAt(scope)
-      ?.find((item) => item.typeOnly && item.atRange && rangesEqual(item.atRange, fact.at));
-    if (!edge?.targetFile) return;
-    // Qualify through the module's published namespace without binding a
-    // name in the caller or changing its type-only dependency.
-    const def = fact.type.includes('.')
-      ? publishedNamespaceMember([], fact.type.split('.'), indexes, 'type', [
-          { ...edge, kind: 'namespace' },
-        ])?.def
-      : indexes.moduleExports?.get(edge.targetFile, fact.type)?.def;
+    const def = importedMember(fact, scope, indexes);
     // TS2694: module.exports = { Item } publishes a constructor value, but no
     // named instance type. Inspect the declaring file even through a barrel.
     if (
@@ -1521,6 +1541,50 @@ function aliasTypeOwner(fact: TypeAliasProjection, context: Context) {
     position,
     uniqueQualifiedNameFallback: false,
   });
+}
+
+function importTypeRanges(file: ParsedFile) {
+  let imports: Map<string, Range> | undefined;
+  for (const entry of file.parsedImports) {
+    if (entry.kind !== 'side-effect' || !('typeOnly' in entry && entry.typeOnly) || !entry.atRange)
+      continue;
+    imports ??= new Map();
+    imports.set(entry.atRange.startLine + ':' + entry.atRange.startCol, entry.atRange);
+  }
+  return imports;
+}
+
+/** Inline import types have no lexical binding. Only an import at the
+ * reference's own start can select a target, even across cache replay. */
+export function bindImportTypeReferences(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+) {
+  const bindings = new Map<ReferenceSite, TypeReferenceBinding>();
+  for (const file of files) {
+    const imports = importTypeRanges(file);
+    if (!imports) continue;
+    for (const site of file.referenceSites) {
+      if (site.kind !== 'type-reference' || site.lookupPurpose !== 'type' || !site.rawQualifiedName)
+        continue;
+      const at = imports.get(site.atRange.startLine + ':' + site.atRange.startCol);
+      if (!at) continue;
+      const definition = aliasTypeOwner(
+        { kind: 'import', type: site.rawQualifiedName, at },
+        { scope: site.inScope, position: at, indexes },
+      );
+      bindings.set(
+        site,
+        definition
+          ? { definition }
+          : {
+              reason: 'type-reference-unresolved',
+              detail: 'No unique published type at this inline import',
+            },
+      );
+    }
+  }
+  return bindings;
 }
 
 function aliasProjectionTarget(
@@ -1566,6 +1630,15 @@ function mappedOwner(
   return key === undefined ? null : projectionTarget(owner, key);
 }
 
+// typeof selects a class value through bindConstructorAliases. Its
+// annotation cannot supply instance members, including through a chain.
+function instanceAnnotation(receiver: TypeRef) {
+  return (
+    receiver.lookupPurpose !== 'value' &&
+    (receiver.source === 'parameter-annotation' || receiver.source === 'annotation')
+  );
+}
+
 /** The type argument belongs to the use scope, while names in the alias
  * body belong to its own scope. A remapped key can change the field name. */
 function projectedMember(
@@ -1574,8 +1647,7 @@ function projectedMember(
   indexes: ScopeResolutionIndexes,
   step?: MappedKey['step'],
 ) {
-  const annotated = receiver.source === 'parameter-annotation' || receiver.source === 'annotation';
-  if (!annotated) return;
+  if (!instanceAnnotation(receiver)) return;
   const workspace = workspaces.get(indexes.scopeTree);
   if (!(workspace?.active || step)) return;
   const source = { scope: receiver.declaredAtScope, position: receiver.lookupPosition, indexes };
@@ -1734,8 +1806,10 @@ export function projectedFieldType(
   bindingScope: Context['scope'],
 ) {
   const head = tsAppliedName(receiver.declaredSpelling ?? receiver.rawName);
-  const annotated = receiver.source === 'annotation' || receiver.source === 'parameter-annotation';
-  if (head && (annotated || immutableTupleBinding(receiver, indexes, bindingScope))) {
+  if (
+    head &&
+    (instanceAnnotation(receiver) || immutableTupleBinding(receiver, indexes, bindingScope))
+  ) {
     const owner = declaration(head, {
       scope: receiver.declaredAtScope,
       position: receiver.lookupPosition,

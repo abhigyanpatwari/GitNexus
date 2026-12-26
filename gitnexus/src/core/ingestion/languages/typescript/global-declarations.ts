@@ -35,6 +35,7 @@ import { classScope } from './awaited.js';
 import {
   constructorEvidence,
   constructedResult,
+  importedMember,
   privateMemberOwner,
   projectedOwner,
   projectionDeclarations,
@@ -263,10 +264,16 @@ export function bindConstructorAliases(
   indexes: ScopeResolutionIndexes,
 ) {
   function aliasOwner(scope: Scope, binding: TypeRef, range: Range) {
-    const start =
-      binding.source === 'parameter-annotation' && binding.lookupPurpose === 'value'
-        ? parameterQueryScope(scope, range, aliases[sourceRangeKey(range)])
-        : scope.id;
+    const query = binding.source === 'parameter-annotation' && binding.lookupPurpose === 'value';
+    if (query) {
+      const imported = declarationScope(file.captureSideChannel)?.projections?.[
+        range.startLine + ':' + range.startCol
+      ];
+      if (imported?.kind === 'import') return importedMember(imported, scope.id, indexes);
+    }
+    const start = query
+      ? parameterQueryScope(scope, range, aliases[sourceRangeKey(range)])
+      : scope.id;
     const target = immutableAliasTarget(start, range, indexes, file.filePath, aliases);
     if (!target) return;
     return 'qualified' in target

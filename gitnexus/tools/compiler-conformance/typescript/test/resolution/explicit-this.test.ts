@@ -48,3 +48,34 @@ ${annotation('Receiver')}export function imported(${param('Receiver')}) {
     );
   });
 }
+
+it('retains the instance owner for explicit polymorphic and applied class receivers', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Other { get() {} }
+class Box<T> {
+  get() {}
+  touch(this: this) { this.get(); }
+  named(this: Box<T>) { this.get(); }
+  static get() {}
+  other(this: Other) { this.get(); }
+  dynamic(this: any) { this.get(); }
+  blocked(this: this | Other) { this.get(); }
+  inner<Box extends Other>(this: this) { this.get(); }
+  constrained<Box extends Other>(this: Box) { this.get(); }
+}
+class Wrapped<Wrapped extends Other> {
+  get() {}
+  same(this: this) { this.get(); }
+}`,
+    },
+    [
+      'Method:app.ts:Box.touch#0 -> Method:app.ts:Box.get#0@3:2',
+      'Method:app.ts:Box.named#0 -> Method:app.ts:Box.get#0@3:2',
+      'Method:app.ts:Box.other#0 -> Method:app.ts:Other.get#0',
+      'Method:app.ts:Box.inner#0 -> Method:app.ts:Box.get#0@3:2',
+      'Method:app.ts:Box.constrained#0 -> Method:app.ts:Other.get#0',
+      'Method:app.ts:Wrapped.same#0 -> Method:app.ts:Wrapped.get#0',
+    ],
+  );
+});

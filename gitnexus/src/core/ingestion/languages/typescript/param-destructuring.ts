@@ -541,6 +541,13 @@ export function captureIndexedBinding(
   emitArrayBinding(local, slot, '@type-binding.destructured', out);
 }
 
+// Only a written tuple slot is guaranteed to exist. Array elements
+// and the repeated tail of a rest tuple can both be absent.
+function fixedTupleElement(type: SyntaxNode) {
+  const element = type.parent?.type === 'type_annotation' ? type.parent.parent : type;
+  return element?.parent?.type === 'tuple_type';
+}
+
 function arrayBindingSpelling(
   source: SyntaxNode,
   binding: ArrayBinding,
@@ -554,11 +561,20 @@ function arrayBindingSpelling(
     const remaining = slot?.consumed ? path.slice(slot.consumed) : path;
     return tupleBinding(element, remaining, rest, defaulted);
   }
-  const normalized =
-    parameter || defaulted !== undefined
-      ? leafParameterType(slot.type, slot.optional, defaulted !== undefined, true)
-      : null;
-  if (normalized && defaulted === undefined) return normalized;
+  // A default cannot select one of several named owners. Only a known
+  // constructor rules out a default that is itself undefined.
+  let normalized: string | null = null;
+  if (defaulted !== undefined)
+    normalized = normalizeDestructureParamType(slot.type.text, Boolean(defaulted), true);
+  else if (parameter) normalized = leafParameterType(slot.type, slot.optional, false, true);
+  // Formal bindings retain nullish guards. A local annotation cannot
+  // use that evidence, so leave a union on the deferred tuple path.
+  if (
+    normalized &&
+    (parameter || !normalized.includes('|')) &&
+    (defaulted === undefined || (!slot.optional && fixedTupleElement(slot.type)))
+  )
+    return normalized;
   return tupleBinding('[' + (normalized ?? element) + ']', [0], false, defaulted);
 }
 

@@ -63,3 +63,90 @@ export function invalid(s: Factory) {
     ],
   );
 });
+
+it('matches an annotated class argument by declaration in a public method overload', async () => {
+  await assertCachedCalls(
+    {
+      'api.ts': `export class Item { private value = 1; }
+export class Store {
+  set(key: string, value: Item): void;
+  set(key: unknown, value: unknown): void {}
+}`,
+      'app.ts': `import { Item as RecordValue, Store } from './api.js';
+class Item { private value = 1; }
+class Child extends RecordValue {}
+function direct(store: Store, item: RecordValue) { store.set('a', item); }
+function derived(store: Store, item: Child) { store.set('a', item); }
+function local(store: Store, item: Child) { const copy: RecordValue = item; store.set('a', copy); }
+function bounded<T extends RecordValue>(store: Store, item: T) { store.set('a', item); }
+function chain<U extends RecordValue, T extends U>(store: Store, item: T) { store.set('a', item); }
+function both<T extends Child | RecordValue>(store: Store, item: T) { store.set('a', item); }
+function mixed<T extends Child | Item>(store: Store, item: T) { store.set('a', item); }
+function other<U extends Item, T extends U>(store: Store, item: T) { store.set('a', item); }
+function copied(store: Store, item: RecordValue) { const copy = item; store.set('a', copy); }
+function created(store: Store) { const copy = new RecordValue(); store.set('a', copy); }
+function present(store: Store, item?: RecordValue) { if (item) store.set('a', item); }
+function narrowed(store: Store, item: RecordValue | null) { if (item) store.set('a', item); }
+function wrong<T extends Item>(store: Store, item: T) { store.set('a', item); }
+function absent(store: Store, item?: RecordValue) { const copy = item; store.set('a', copy); }
+function missing(store: Store, item?: RecordValue) { if (!item) store.set('a', item); }
+function invalid(store: Store, item: RecordValue) { store.set(1, item); store.set('a'); }
+function decoy(store: Store, item: Item) { store.set('a', item); }
+function unknown(store: Store, item: unknown) { store.set('a', item); }
+function optional(store: Store, item?: RecordValue) { store.set('a', item); }
+function nullable(store: Store, item: RecordValue | null) { store.set('a', item); }
+function shadow<RecordValue>(store: Store, item: RecordValue) { store.set('a', item); }`,
+    },
+    [
+      'Function:app.ts:bounded -> Method:api.ts:Store.set#2',
+      'Function:app.ts:chain -> Method:api.ts:Store.set#2',
+      'Function:app.ts:both -> Method:api.ts:Store.set#2',
+      'Function:app.ts:copied -> Method:api.ts:Store.set#2',
+      'Function:app.ts:created -> Class:api.ts:Item',
+      'Function:app.ts:created -> Method:api.ts:Store.set#2',
+      'Function:app.ts:present -> Method:api.ts:Store.set#2',
+      'Function:app.ts:narrowed -> Method:api.ts:Store.set#2',
+      'Function:app.ts:direct -> Method:api.ts:Store.set#2',
+      'Function:app.ts:derived -> Method:api.ts:Store.set#2',
+      'Function:app.ts:local -> Method:api.ts:Store.set#2',
+    ],
+  );
+});
+
+it('checks inline constructions without treating array or regex literals as local classes', async () => {
+  await assertCachedCalls(
+    {
+      'api.ts': `export class Item { private tag = 1; }
+export class Store {
+  set(key: string, item: Item): void;
+  set(key: unknown, item: unknown) {}
+}`,
+      'app.ts': `import { Item as RecordValue, Store } from './api.js';
+class Item { private tag = 1; }
+function direct(s: Store) { s.set('a', new RecordValue()); }
+function rejected(s: Store) { s.set(1, new RecordValue()); }
+function shadow(s: Store) { s.set('a', new Item()); }
+class Array { private tag = 1; }
+class RegExp { private tag = 1; }
+class Matcher {
+  set(key: string, item: Array): void;
+  set(key: unknown, item: unknown) {}
+  match(key: string, item: RegExp): void;
+  match(key: unknown, item: unknown) {}
+}
+function declared(s: Matcher) { s.set('a', new Array()); }
+function regular(s: Matcher) { s.match('a', new RegExp()); }
+function literals(s: Matcher) { s.set('a', []); s.match('a', /x/); }`,
+    },
+    [
+      'Function:app.ts:direct -> Class:api.ts:Item',
+      'Function:app.ts:direct -> Method:api.ts:Store.set#2',
+      'Function:app.ts:rejected -> Class:api.ts:Item',
+      'Function:app.ts:shadow -> Class:app.ts:Item',
+      'Function:app.ts:declared -> Class:app.ts:Array',
+      'Function:app.ts:declared -> Method:app.ts:Matcher.set#2',
+      'Function:app.ts:regular -> Class:app.ts:RegExp',
+      'Function:app.ts:regular -> Method:app.ts:Matcher.match#2',
+    ],
+  );
+});

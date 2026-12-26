@@ -491,7 +491,10 @@
         },
         {
           "test": "typescript/test/resolution/file-iteration.test.ts",
-          "cases": ["keeps iterator keys distinct from values and rejects unsupported sources"]
+          "cases": [
+            "keeps iterator keys distinct from values and rejects unsupported sources",
+            "projects the surviving array after a nullish iteration guard"
+          ]
         },
         {
           "test": "typescript/test/resolution/tuple-bindings.test.ts",
@@ -500,7 +503,8 @@
             "projects only the required public field of a proven generic receiver",
             "keeps imported array rest bindings in their original scope",
             "projects built-in arrays in generic tuple slots without capturing shadowed names",
-            "an asserted optional tuple slot proves only the selected element"
+            "an asserted optional tuple slot proves only the selected element",
+            "retains the declared tuple receiver when its default constructs a subclass"
           ]
         },
         "typescript/test/resolution/tuple-binding-cost.test.ts",
@@ -621,7 +625,8 @@
         {
           "test": "typescript/test/resolution/overload-empty-call.test.ts",
           "cases": [
-            "selects a zero-argument signature without admitting the optional implementation"
+            "selects a zero-argument signature without admitting the optional implementation",
+            "filters method overloads by explicit type arguments before matching values"
           ]
         },
         "typescript/test/resolution/overload-single-signature.test.ts",
@@ -650,7 +655,8 @@
             "uses incompatible method results while preserving compatible union owners",
             "a token touching a closed block sees the outer receiver in .js",
             "a token touching a closed block sees the outer receiver in .ts",
-            "assignments narrow destructured union parameters at the selected leaf"
+            "assignments narrow destructured union parameters at the selected leaf",
+            "matches discriminants before choosing an owner in nullable unions"
           ]
         },
         "typescript/test/resolution/tuple-guards.test.ts",
@@ -662,6 +668,8 @@
       "reference": "projection",
       "contract": "Propagate justified members through indexed and projected types. Reject mismatched keys, domains and unknown receivers.",
       "tests": [
+        "typescript/test/resolution/inline-import-qualifiers.test.ts",
+        "typescript/test/resolution/inline-import-types.test.ts",
         "typescript/test/resolution/type-intersections.test.ts",
         "typescript/test/resolution/type-mapped-keys.test.ts",
         {
@@ -695,7 +703,9 @@
             "retains type-only imports inside wrapped type operators in types.ts",
             "retains type-only imports beside runtime spreads in types.ts",
             "retains type-only imports inside wrapped type operators in types.tsx",
-            "retains type-only imports beside runtime spreads in types.tsx"
+            "retains type-only imports beside runtime spreads in types.tsx",
+            "union arms stay inside unparenthesized conditional types",
+            "a conditional branch never supplies a receiver for the whole type"
           ]
         },
         {
@@ -712,7 +722,8 @@
             "uses literal class keys only from the visible constant at the declaration",
             "selects the exact merged declaration before a derived index",
             "retains the fields of an anonymous class heritage expression",
-            "keeps declared indexes when a local Array shadows the built-in"
+            "keeps declared indexes when a local Array shadows the built-in",
+            "uses inherited instance indexes below exact keys and narrower index domains"
           ]
         },
         "typescript/test/resolution/typed-indexed-invocations.test.ts",
@@ -901,7 +912,10 @@
             "uses JSDoc collection annotations without suppressing an application object",
             "preserves caller types through identity and nullable aliases",
             "rejects a generic registration for mixed receivers but keeps explicit writes and shadows",
-            "requires a declared collection key before ruling out a receiver"
+            "requires a declared collection key before ruling out a receiver",
+            "checks each collection alternative in the declaring module of its aliases",
+            "keeps the surviving registration separate from other literals and later writes",
+            "checks the object that survives a JSDoc union guard before dispatch"
           ]
         },
         "typescript/test/resolution/hoisted-return-opt-in-boundaries.test.ts",

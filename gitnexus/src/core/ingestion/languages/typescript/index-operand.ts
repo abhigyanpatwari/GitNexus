@@ -1403,7 +1403,7 @@ function selectedTsElement(
     : boundIndexSignature(
         name,
         context,
-        token,
+        token ?? operand,
         matchesIndex('number', operand),
         name !== container,
       );

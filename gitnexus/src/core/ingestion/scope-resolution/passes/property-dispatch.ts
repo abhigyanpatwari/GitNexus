@@ -967,6 +967,17 @@ function dispatchOrigin(
     purpose: 'value',
   });
   const binding = claim.typeBinding;
+  // A later assignment can replace an inferred type. When lexical lookup
+  // rejected its range, the old declaration cannot identify this value.
+  const write = !binding && claim.scope?.typeBindings.get(base)?.bindingRange;
+  if (
+    write &&
+    endsBefore(write, site.atRange) &&
+    claim.bindings.some(
+      ({ declarationRange }) => declarationRange && endsBefore(declarationRange, write),
+    )
+  )
+    return null;
   // An explicitly unbound owner on a bare local has no receiver path
   // to recover. An implicit receiver can still have a lexical self type.
   if (name === '' && !chain && base === site.explicitReceiver?.name && binding?.source !== 'self')
@@ -1183,6 +1194,23 @@ export function emitPropertyDispatchCalls(
     }
   }
 
+  // Preserve ordered coverage for the callable-flow cell when its only
+  // writes occur after the already resolved call. No pairs are emitted.
+  function resolvedCoverage(
+    filePath: string,
+    site: ReferenceSite,
+    receiver: DispatchOwner | undefined,
+    owned: OwnerAssignments | undefined,
+    calleeCapture: CalleeIdCaptureCtx | undefined,
+  ) {
+    if (!owned?.ordered || owned.scope !== executionScope(site.inScope)) return;
+    if (
+      owned.writes.every((write) => !write.loop && endsBefore(site.atRange, write.site.atRange))
+    ) {
+      return { filePath, site, receiver, generic: undefined, owned, pairs: 0, calleeCapture };
+    }
+  }
+
   // The budget and emission walks must agree about which receivers can
   // dispatch. A resolved call or an unrelated owner costs no candidate pairs.
   function dispatchSite(
@@ -1193,15 +1221,15 @@ export function emitPropertyDispatchCalls(
     if (site.kind !== 'call' || site.callForm !== 'member') return undefined;
     let generic = registrations.get(site.name);
     const byOwner = ownedRegistrations.get(site.name);
-    if (
-      (!generic && !byOwner) ||
-      namespaceOptions?.resolvedCallSites?.has(selectedCallKey(parsed.filePath, site.atRange))
-    )
-      return undefined;
+    if (!generic && !byOwner) return undefined;
+    const selected = namespaceOptions?.resolvedCallSites?.has(
+      selectedCallKey(parsed.filePath, site.atRange),
+    );
     const receiverName = site.propertyOwner?.name ?? site.explicitReceiver?.name;
     const ownerName = receiverName || site.explicitReceiver?.name;
     const receiver = byOwner && ownerName ? dispatchOwner(site, ownerName, scopes) : undefined;
     const owned = receiver && byOwner?.get(dispatchOwnerKey(receiver));
+    if (selected) return resolvedCoverage(parsed.filePath, site, receiver, owned, calleeCapture);
     if (
       owned?.localInitializer ||
       (generic &&

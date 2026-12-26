@@ -56,12 +56,17 @@ import {
   refineGenericResults,
 } from './generic-results.js';
 import { representativeUnionOwner } from './union-receiver.js';
-import { indexTypeProjections, projectedChainOwner } from './type-projections.js';
+import {
+  bindImportTypeReferences,
+  indexTypeProjections,
+  projectedChainOwner,
+} from './type-projections.js';
 import { rejectInstanceFieldInvocation, resolveLiteralReceiverMember } from './receiver-binding.js';
 import { suppressDestructuredReceiver } from './destructured-receiver.js';
 import {
   populateTsRangeBindings,
   tsDeclaredReceiverType,
+  tsGuardedLiteralMember,
   tsIterationAssignment,
   resolveIterationResult,
 } from './range-bindings.js';
@@ -139,6 +144,7 @@ async function loadResolutionConfig(repoPath: string, options?: WorkspacePackage
 
 const typescriptScopeResolver: ScopeResolver = {
   resolveDependentReferences: blockDynamicCalls,
+  bindTypeReferences: bindImportTypeReferences,
   postResolutionBindingSites: returnedCallBindingSites,
   // Scope hooks, including Nuxt auto-imports, consume the extracted facts.
   postExtractSourceTextPolicy: 'uncached-files',
@@ -197,7 +203,8 @@ const typescriptScopeResolver: ScopeResolver = {
     memberCallReceivers.get(site) ??
     narrowedCallResult(site, scopes) ??
     projectedChainOwner(site, scopes),
-  resolveDeclaredReceiverMember: resolveLiteralReceiverMember,
+  resolveDeclaredReceiverMember: (...args) =>
+    resolveLiteralReceiverMember?.(...args) ?? tsGuardedLiteralMember(...args),
   interfaceMembersAreTypeOnly: true,
   suppressReceiverLookup: (binding, context) =>
     suppressDestructuredReceiver(binding, context) || suppressAwaitedReceiver(binding, context),

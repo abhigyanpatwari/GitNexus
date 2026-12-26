@@ -181,3 +181,47 @@ export function use(find: unknown) {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+for (const strictNullChecks of [true, false]) {
+  it(`checks nullish generic constraints with strictNullChecks=${strictNullChecks}`, async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-nullish-bounds-'));
+    try {
+      writeFixtureRepo(root, {
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: {
+            target: 'ES2022',
+            module: 'NodeNext',
+            strict: true,
+            strictNullChecks,
+            noEmit: true,
+            types: [],
+            rootDir: '.',
+          },
+        }),
+        'factory.ts': `export class A { run() { return 'A' as const; } }
+export class B { run() { return 'B' as const; } }
+export function choose<T extends null>(x: number): A;
+export function choose<T>(x: number): B;
+export function choose(x: number): A | B { throw x; }
+export function absent<T extends undefined>(x: number): A;
+export function absent<T>(x: number): B;
+export function absent(x: number): A | B { throw x; }`,
+        'app.ts': `import { choose as pick } from './factory.js';
+import * as api from './factory.js';
+class A { run() {} }
+class B { run() {} }
+export function numeric() { return pick<number>(1).run(); }
+export function other() { return api.absent<number>(1).run(); }
+export function exact() { return pick<null>(1).run(); }
+export function empty() { return api.absent<undefined>(1).run(); }
+export function nullable() { return pick<undefined>(1).run(); }
+export function optional() { return api.absent<null>(1).run(); }`,
+      });
+      const { counts } = await compareProject(root);
+      assert.equal(counts.CALLS, 12);
+      assert.equal(counts.IMPORTS, 2);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+}

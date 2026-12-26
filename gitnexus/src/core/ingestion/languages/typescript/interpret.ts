@@ -35,7 +35,7 @@ import {
   splitTopLevelArguments,
   typeApplicationArguments,
 } from '../../utils/template-arguments.js';
-import { syntaxOffsets } from '../../utils/type-parameters.js';
+import { syntaxOffsets, ungroupedOffsets } from '../../utils/type-parameters.js';
 import { ITERABLE_FIELD_PREFIX, iterableContainer } from './iteration.js';
 
 /** Shared empty result for the non-type-only path — see `typeOnly` below. */
@@ -313,9 +313,13 @@ export function interpretTsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
     };
   }
 
-  // Qualifiers and unions inside an indexed access or intersection belong to
-  // the projection, not to the receiver. Keep the complete annotation.
-  if (captures['@type.projection'] || PROMISE_APPLICATION.test(typeCap.text)) {
+  // A qualifier or union can belong to an inner type or conditional branch.
+  // Keep the whole annotation until its receiver is known.
+  if (
+    captures['@type.projection'] ||
+    PROMISE_APPLICATION.test(typeCap.text) ||
+    hasOuterConditional(typeCap.text)
+  ) {
     return {
       boundName: canonicalTypeScriptName(nameCap.text),
       rawTypeName: typeCap.text,
@@ -541,7 +545,21 @@ function hasOuterSignature(text: string): boolean {
   return false;
 }
 
+// An outer conditional binds less tightly than unions in either branch
+// or in the checked type. A conditional inside a type argument does not.
+function hasOuterConditional(text: string): boolean {
+  if (!text.includes('?')) return false;
+  let depth = 0;
+  for (const i of ungroupedOffsets(text)) {
+    if (text[i] === '<') depth++;
+    else if (text[i] === '>') depth--;
+    else if (text[i] === '?' && depth === 0) return true;
+  }
+  return false;
+}
+
 export function nonNullableArms(text: string) {
+  if (hasOuterConditional(text)) return [text];
   const arms = splitTopLevelArguments(text, '|');
   if (arms.length > 1 && hasOuterSignature(arms[0])) return [text];
   return arms.filter((part) => part !== 'null' && part !== 'undefined');

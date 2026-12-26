@@ -62,7 +62,7 @@ import {
 } from './argument-evidence.js';
 import { declarationScope } from './module-kind.js';
 import { immutableAliasTarget } from './callable-aliases.js';
-import { staticGetterKey } from './identifiers.js';
+import { canonicalTypeScriptName, staticGetterKey } from './identifiers.js';
 import { assignmentAt } from './receiver-guards.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { boundIndexSignature } from './index-signatures.js';
@@ -1202,8 +1202,13 @@ export function bindClassReceiverAliases(
   indexes: ScopeResolutionIndexes,
 ) {
   for (const file of files) {
-    const aliases = declarationScope(file.captureSideChannel)?.valueAliases;
-    if (aliases) bindConstructorAliases(file, aliases, indexes);
+    const facts = declarationScope(file.captureSideChannel);
+    if (
+      facts?.valueAliases ||
+      (facts?.projections &&
+        file.parsedImports.some((e) => e.kind === 'side-effect' && 'typeOnly' in e && e.typeOnly))
+    )
+      bindConstructorAliases(file, facts.valueAliases ?? {}, indexes);
   }
 }
 
@@ -2096,6 +2101,105 @@ function acceptsClassArgument(name: string, scope: ScopeId, index: number, check
   return classArgumentMatch(required, actual, indexes);
 }
 
+function matchesDeclaredClass(
+  actual: SymbolDefinition,
+  required: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+): boolean {
+  return (
+    actual.nodeId === required.nodeId ||
+    indexes.methodDispatch.mroFor(actual.nodeId).includes(required.nodeId)
+  );
+}
+
+function instanceDeclaration(
+  scope: ScopeId,
+  name: string,
+  indexes: ScopeResolutionIndexes,
+  position?: SourcePosition,
+) {
+  if (!isNamedType(name)) return;
+  const def = findClassBindingInScope(scope, name, indexes, undefined, {
+    purpose: 'type',
+    position,
+    uniqueQualifiedNameFallback: false,
+  });
+  if (def?.type === 'Class' && !def.typeParameters?.length) return def;
+}
+
+// A type parameter can distribute over several directly named bounds.
+// Verify every arm in its declaration scope, without expanding nested aliases.
+function parameterInstances(binding: TypeRef, indexes: ScopeResolutionIndexes) {
+  const { declaredAtScope: scope, lookupPosition: position, rawName } = binding;
+  const direct = instanceDeclaration(scope, rawName, indexes, position);
+  if (direct) return direct;
+  const local = typeParameterAt(scope, rawName, indexes);
+  if (!local?.parameter.bound) return;
+  const arms = primitiveAlternatives(local.parameter.bound);
+  if (!arms.length) return;
+  return arms.map((arm) => instanceDeclaration(local.scope.id, arm, indexes, local.scope.range));
+}
+
+function boundInstanceArgument(evidence: BindingArgument, { site, indexes }: OverloadCheck) {
+  const binding = spreadBinding(evidence.binding, site, indexes);
+  if (!binding) return;
+  const { declaredAtScope: scope, lookupPosition: position, source } = binding;
+  const name = binding.declaredSpelling ?? binding.rawName;
+  if (source === 'constructor-inferred') return classValue(scope, name, indexes, position);
+  if (source === 'annotation') return instanceDeclaration(scope, name, indexes, position);
+  if (source !== 'parameter-annotation') return;
+  if (evidence.union) {
+    const remaining = visibleAlternatives(evidence.union, evidence, site, indexes);
+    if (remaining?.length !== 1 || remaining[0] !== binding.rawName) return;
+    return parameterInstances(binding, indexes);
+  }
+  // A copy can lose the optional marker on the original parameter.
+  const origin = indexes.scopeTree.getScope(scope);
+  const owner = origin?.ownedDefs.find(
+    (def) =>
+      def.parameterCount &&
+      def.declarationRange &&
+      sourceRangeKey(def.declarationRange) === sourceRangeKey(origin.range),
+  );
+  if (owner && owner.requiredParameterCount === owner.parameterCount)
+    return instanceDeclaration(scope, name, indexes, position);
+}
+
+function instanceOperand(index: number, check: OverloadCheck) {
+  const { site, indexes } = check;
+  const lookup = site.argumentDetails?.[index]?.lookup;
+  if (lookup?.kind === 'call') {
+    const type = site.argumentTypes?.[index];
+    if (type && canonicalTypeScriptName(type) === lookup.name)
+      return classValue(site.inScope, lookup.name, indexes, site.atRange);
+    return;
+  }
+  const evidence = evidenceByCall.get(site)?.[index];
+  if (evidence && typeof evidence === 'object' && 'binding' in evidence)
+    return boundInstanceArgument(evidence, check);
+}
+
+// A matching declaration proves applicability. Different declarations
+// can still be structurally compatible, so a mismatch is inconclusive.
+function acceptsInstanceArgument(
+  name: string,
+  scope: ScopeId,
+  index: number,
+  check: OverloadCheck,
+) {
+  const { site, indexes } = check;
+  if (primitiveTypes.has(name) || hasSpreadArguments(site)) return;
+  if (typeParameterAt(scope, name, indexes)) return;
+  const required = instanceDeclaration(scope, name, indexes);
+  if (!required) return;
+  const actual = instanceOperand(index, check);
+  if (Array.isArray(actual))
+    return (
+      actual.every((item) => item && matchesDeclaredClass(item, required, indexes)) || undefined
+    );
+  if (actual && matchesDeclaredClass(actual, required, indexes)) return true;
+}
+
 function optionalParameter(signature: SymbolDefinition, index: number) {
   return (
     signature.parameterCount !== undefined &&
@@ -2148,7 +2252,11 @@ function acceptsParameter(
   const enumValue = call.enumArguments?.get(index);
   // A reference may supply a class value to a typeof parameter. Its
   // presence alone cannot exclude a primitive overload before binding.
-  if (!type && evidence == null && !enumValue) return;
+  if (
+    (!type && evidence == null && !enumValue) ||
+    check.site.argumentDetails?.[index]?.lookup?.kind === 'call'
+  )
+    return acceptsInstanceArgument(annotation, scope, index, check);
   const checked = enumValue
     ? acceptsEnum(annotation, enumValue, signature, scope, indexes)
     : acceptsArgumentEvidence(annotation, type, evidence, mode, fieldUndefinedType);
@@ -2174,11 +2282,7 @@ function satisfiesExplicitReceiver(scope: Scope, { site, indexes }: OverloadChec
       uniqueQualifiedNameFallback: false,
     },
   );
-  return (
-    !!required &&
-    (actual.nodeId === required.nodeId ||
-      indexes.methodDispatch.mroFor(actual.nodeId).includes(required.nodeId))
-  );
+  return !!required && matchesDeclaredClass(actual, required, indexes);
 }
 
 function acceptsPrimitiveArguments(
@@ -2314,6 +2418,22 @@ export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = 
   const signatures = methods.filter((def) => def.isOverloadSignature);
   // Static and instance overload families can share an owner and a spelling.
   if (!signatures.length || methods.length - signatures.length > 1) return undefined;
+  return resolveMethodOverloads(signatures, site, indexes);
+};
+
+function resolveMethodOverloads(
+  signatures: SymbolDefinition[],
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+): ReceiverMemberResolution | undefined {
+  // The caller's explicit type arguments can exclude non-generic methods
+  // even when their value parameters would otherwise match.
+  const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
+  if (
+    file &&
+    projectionDeclarations(indexes)?.get(file)?.explicitCallTypes?.[callRangeKey(site.atRange)]
+  )
+    return resolveTsOverloadSet(signatures, site, indexes);
   const empty = site.arity === 0;
   const generic =
     (empty || signatures.length === 1) &&
@@ -2327,7 +2447,7 @@ export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = 
   return empty || signatures.length === 1 || hasSpreadArguments(site)
     ? { kind: 'unknown', candidateIds: signatures.map((sig) => sig.nodeId) }
     : undefined;
-};
+}
 
 // A literal union satisfies a scalar constraint when every arm does.
 // Mixed scalars exclude each individual scalar overload. Opaque bounds
@@ -2375,7 +2495,14 @@ function applicableSignatures(
 ) {
   const types = overloadEvidence(site, indexes);
   if (!types) return signatures;
-  const viable = signatures.filter((sig) => acceptsConstructionTypes(sig.typeParameters, types));
+  const strict =
+    types !== true && types.some(isNullish) ? callStrictNullChecks(site, indexes) : true;
+  const accepts = (sig: SymbolDefinition, strictNullChecks: boolean) =>
+    acceptsConstructionTypes(sig.typeParameters, types, strictNullChecks);
+  // A shared source must not select a different overload in another project.
+  if (strict === 'mixed' && signatures.some((sig) => !accepts(sig, true) && accepts(sig, false)))
+    return;
+  const viable = signatures.filter((sig) => accepts(sig, strict !== false));
   // Unsupported bounds cannot prove a particular generic overload.
   if (
     viable.some((sig) =>
@@ -2934,6 +3061,7 @@ function selectProjectOverload(
         primitiveTypes.has(type) ||
         call.evidence?.[i] != null ||
         call.enumArguments?.has(i) ||
+        site.argumentDetails?.[i]?.lookup?.kind === 'call' ||
         (type === '' && argumentsByCall.has(site)),
     )
   )

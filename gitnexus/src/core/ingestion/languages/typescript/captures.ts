@@ -47,6 +47,7 @@ import {
 } from './generic-results.js';
 import { recordGuardDeclaration, type ReceiverGuards } from './receiver-guards.js';
 import {
+  importTypePath,
   recordParameterProjection,
   recordProjection,
   type TypeProjections,
@@ -70,6 +71,7 @@ import {
   type Capture,
   type CaptureMatch,
   type IndexOperand,
+  type ReferenceSite,
   type SymbolDefinition,
 } from 'gitnexus-shared';
 import { anonymousDefaultClassKeyword } from '../../class-extractors/configs/typescript-javascript.js';
@@ -88,7 +90,11 @@ import {
   addEsmExportMarkerCaptures,
   recordEsmDefault,
 } from '../../ts-js-export-marker.js';
-import { importTypeMember, splitImportStatement } from './import-decomposer.js';
+import {
+  importTypeMember,
+  splitImportStatement,
+  validImportTypeArguments,
+} from './import-decomposer.js';
 import { getTsParser, getTsScopeQueryForTree, tsCachedTreeMatchesGrammar } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { synthesizeTsReceiverBinding } from './receiver-binding.js';
@@ -545,9 +551,25 @@ export function captureTsJsArguments(
 ) {
   const args = tsJsCallArguments(call);
   const tagged = args[0]?.type === 'template_string' && args[0].parent?.id === call.id;
-  const types = args.map((arg, index) =>
-    tagged && index === 0 ? 'TemplateStringsArray' : inferArgType(arg),
-  );
+  let details: NonNullable<ReferenceSite['argumentDetails']>[number][] | undefined;
+  const types = args.map((arg, index) => {
+    if (tagged && index === 0) return 'TemplateStringsArray';
+    const ctor = arg.type === 'new_expression' && arg.childForFieldName('constructor');
+    if (ctor && ctor.type === 'identifier') {
+      // Array and RegExp literals have the same type spelling as a direct
+      // construction. Only a written callee requires a value lookup.
+      details ??= args.map(() => ({}));
+      details[index] = { lookup: { kind: 'call', name: canonicalTypeScriptName(ctor.text) } };
+      return ctor.text;
+    }
+    return inferArgType(arg);
+  });
+  if (details)
+    grouped['@reference.argument-details'] = syntheticCapture(
+      '@reference.argument-details',
+      call,
+      JSON.stringify(details),
+    );
   const evidence = args.map((arg, index) => {
     if (tagged && index === 0) return { templateObject: true as const };
     const value = argumentOperand(arg, jsDocCast);
@@ -688,6 +710,44 @@ function captureGroupedConstructor(
   return true;
 }
 
+// Only the terminal member of an inline import denotes a type. Route it
+// through ordinary type capture so signature and alias owners are preserved.
+function captureImportType(
+  member: SyntaxNode,
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+) {
+  const parent = member.parent;
+  if (parent?.type === 'member_expression' || parent?.type === 'arguments' || member.hasError)
+    return false;
+  const anchor = parent?.type === 'instantiation_expression' ? parent : member;
+  // Recovered generic imports have an empty marker. A written typeof
+  // queries a value, so it cannot name the instance type.
+  if (anchor.parent?.type === 'type_query' && anchor.parent.firstChild?.text !== '') return false;
+  const target = importTypePath(member);
+  const terminal = member.lastNamedChild;
+  if (!target || !terminal || !validImportTypeArguments(target.call)) return false;
+  delete grouped['@reference.read.member'];
+  delete grouped['@reference.receiver'];
+  delete nodes['@reference.read.member'];
+  delete nodes['@reference.receiver'];
+  grouped['@reference.name'] = tsJsScopeCapture('@reference.name', terminal);
+  nodes['@reference.name'] = terminal;
+  grouped['@reference.qualified-name'] = syntheticCapture(
+    '@reference.qualified-name',
+    member,
+    target.path,
+  );
+  grouped['@reference.lookup-purpose'] = syntheticCapture(
+    '@reference.lookup-purpose',
+    member,
+    'type',
+  );
+  grouped['@reference.type_reference'] = nodeToCapture('@reference.type_reference', anchor);
+  nodes['@reference.type_reference'] = anchor;
+  return true;
+}
+
 /**
  * Classify the access by the operation using its value. Grouping and a non-null
  * assertion preserve a member reference: `(s.run)()` and `this.onChange!(v)` call it.
@@ -723,7 +783,7 @@ export function classifyMemberAccess(
     member.descendantForIndex(member.startIndex).type === 'import' &&
     importTypeMember(member)
   )
-    return false;
+    return captureImportType(member, grouped, nodes);
   return !member || classifyMemberOperation(member, grouped, nodes);
 }
 
@@ -868,7 +928,7 @@ export function dropRebindingFacts(
   sites: ReadonlySet<string>,
   additional?: ReadonlySet<string>,
 ): void {
-  if (!sites.size) return;
+  if (!sites.size && !additional?.size) return;
   let kept = 0;
   for (const match of out) {
     const name = match['@type-binding.name'];

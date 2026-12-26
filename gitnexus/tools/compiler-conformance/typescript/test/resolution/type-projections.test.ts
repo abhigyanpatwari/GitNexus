@@ -21,6 +21,60 @@ import {
   stripNullableUnion,
 } from '../../../../../dist/core/ingestion/languages/typescript/interpret.js';
 
+test('union arms stay inside unparenthesized conditional types', () => {
+  for (const conditional of [
+    'T extends string ? A : B | null',
+    'T extends string ? A | undefined : B',
+    'T | U extends string ? A : B | null',
+    '(T) extends (() => string) ? A : B | null',
+    'T extends U ? A : U extends V ? B : C | null',
+  ]) {
+    assert.deepEqual(nonNullableArms(conditional), [conditional]);
+    assert.equal(stripNullableUnion(conditional), conditional);
+  }
+  for (const nested of [
+    '(T extends string ? A : B | null)',
+    'Map<T extends string ? A : B | null, C>',
+    '{ value?: A | B }',
+    '[A, B?]',
+    "'a?b:c'",
+  ]) {
+    assert.equal(stripNullableUnion(nested + ' | undefined'), nested);
+  }
+  for (const type of ['T extends string ? A : B | null', 'T extends string ? A : N.B[]']) {
+    const captures = emitTsScopeCaptures(
+      `class A {} class B {} namespace N { export class B {} }
+function read<T>(value: ${type}, option?: ${type}): ${type} {
+  const copy: ${type} = value;
+  return copy;
+}
+class Holder<T> { field!: ${type} }`,
+      'app.ts',
+    );
+    for (const name of ['value', 'option', 'read', 'copy', 'field']) {
+      const match = captures.find(
+        (entry) =>
+          entry['@type-binding.name']?.text === name && entry['@type-binding.type']?.text === type,
+      );
+      assert.ok(match, name);
+      assert.equal(interpretTsTypeBinding(match)?.rawTypeName, type, name);
+    }
+  }
+});
+
+test('a conditional branch never supplies a receiver for the whole type', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class A { save() {} }
+namespace N { export class B { save() {} } }
+class B { save() {} }
+function uncertain<T>(value: T extends string ? A : N.B) { value.save(); }
+function known(value: B | null) { value?.save(); }`,
+    },
+    ['Function:app.ts:known -> Method:app.ts:B.save#0'],
+  );
+});
+
 test('nullable results stay inside function and constructor signatures', () => {
   for (const signature of [
     '() => User | null',

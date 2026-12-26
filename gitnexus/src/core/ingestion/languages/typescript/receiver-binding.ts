@@ -245,6 +245,11 @@ function buildDeclaredThisBinding(
   documented = false,
 ): CaptureMatch | null {
   const isStatic = fn.type === 'method_definition' && hasMethodModifier(fn, 'static');
+  const polymorphic = !documented && declared === 'this';
+  if (polymorphic) {
+    const owner = findEnclosingType(fn);
+    declared = owner && getTypeDeclName(owner);
+  }
   if (!documented && declared?.startsWith('typeof ')) {
     if (isStatic && declared.slice(7) === fn.parent?.parent?.childForFieldName('name')?.text)
       return null;
@@ -260,7 +265,7 @@ function buildDeclaredThisBinding(
     ...(name.startsWith('typeof ') && {
       '@type-binding.value-owner': syntheticCapture('@type-binding.value-owner', anchor, ''),
     }),
-    '@type.declared-this': syntheticCapture('@type.declared-this', fn, name),
+    '@type.declared-this': syntheticCapture('@type.declared-this', fn, polymorphic ? 'this' : name),
   };
 }
 
@@ -272,6 +277,12 @@ function thisParameter(fn: SyntaxNode): string | null | undefined {
   const type = first.childForFieldName('type')?.lastNamedChild;
   if (type?.type === 'type_query' && type.lastNamedChild?.type === 'identifier')
     return 'typeof ' + type.lastNamedChild.text;
+  if (type?.type === 'this_type' && CLASS_MEMBER_FUNCTION_TYPES.has(fn.type)) return 'this';
+  if (type?.type === 'generic_type' && CLASS_MEMBER_FUNCTION_TYPES.has(fn.type)) {
+    const owner = findEnclosingType(fn);
+    const name = owner && getTypeDeclName(owner);
+    if (type.childForFieldName('name')?.text === name) return name;
+  }
   return type?.type === 'type_identifier' ? type.text : null;
 }
 

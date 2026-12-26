@@ -293,14 +293,8 @@ function recordClassIndexBase(
     }
     return true;
   }
-  // An intermediate class can supply the concrete argument for a base field
-  // without declaring an index of its own.
-  if (
-    !members.some((m) => m.type === 'index_signature') &&
-    !parent?.childForFieldName('type_arguments')
-  )
-    return false;
-  if (!parent) return true;
+  // A derived class can inherit an index without declaring any members.
+  if (!parent) return members.some((m) => m.type === 'index_signature');
   const base = parent.childForFieldName('value');
   if (base?.type !== 'identifier' && base?.type !== 'member_expression') return false;
   fact.base =
@@ -759,7 +753,7 @@ function inheritedProperty(
   signatures: ReadonlyMap<string, DeclaredSignature>,
 ) {
   if (property === true) return base;
-  const selected = property ? property.value : (base.numericValue ?? base.value);
+  const selected = property ? property.value : base.value;
   const parameter =
     base.def.typeParameters?.findIndex((p) => canonicalTypeScriptName(p.name) === selected) ?? -1;
   if (parameter < 0) return base;
@@ -769,7 +763,7 @@ function inheritedProperty(
   if (!derived?.base || (at !== 0 && derived.def.typeParameters?.length)) return;
   const value = typeApplicationArguments(derived.base)?.[parameter];
   if (!value) return;
-  if (!property) return { ...derived, key: 'number' as const, value, numericValue: undefined };
+  if (!property) return { ...derived, key: base.key, value, numericValue: undefined };
   return { ...derived, namedProperties: [{ name: property.name, value }] };
 }
 
@@ -857,19 +851,25 @@ function inheritedOverride(
   if (member) return { ...signature, namespaceMember: member };
 }
 
-// Instance number indexes are more specific than a string index on the
-// derived class. An exact property anywhere in the chain still wins.
+// The closest instance index wins within one domain, but a number index
+// is more specific than a string index for a numeric key. Static indexes
+// belong only to the class that declares them.
+function instanceIndexRank(signature: DeclaredSignature, domain: IndexKeyType) {
+  if (signature.key === domain || (domain === 'number' && signature.numericValue)) return 2;
+  return domain === 'number' && signature.key === 'string' ? 1 : 0;
+}
+
 function inheritedClassIndex(
   signature: DeclaredSignature,
   token: string | undefined,
   indexes: ScopeResolutionIndexes,
   staticSide: boolean,
-  narrow: boolean,
+  domain: IndexKeyType,
 ) {
   const chain = indexes.methodDispatch.mroFor(signature.def.nodeId);
   const signatures = signaturesByTree.get(indexes.scopeTree);
   if (!signatures || !chain.length || chain.length > MAX_CHAIN_DEPTH) return;
-  let numeric: DeclaredSignature | undefined;
+  let selected = signature;
   for (const id of chain) {
     const base = signatures.byId.get(id);
     const property = classProperty(base, token, staticSide);
@@ -877,11 +877,22 @@ function inheritedClassIndex(
       return inheritedProperty(base, property, signature, chain, signatures.byId);
     const override = inheritedOverride(id, base, signature, token, staticSide, indexes, signatures);
     if (override !== undefined) return override ?? undefined;
-    if (narrow && !numeric && (base?.key === 'number' || base?.numericValue)) numeric = base;
+    if (
+      !staticSide &&
+      base &&
+      instanceIndexRank(base, domain) > instanceIndexRank(selected, domain)
+    )
+      selected = base;
   }
-  return numeric
-    ? inheritedProperty(numeric, undefined, signature, chain, signatures.byId)
-    : signature;
+  if (selected === signature) return signature;
+  if (domain === 'number' && selected.numericValue)
+    selected = {
+      ...selected,
+      key: 'number',
+      value: selected.numericValue,
+      numericValue: undefined,
+    };
+  return inheritedProperty(selected, undefined, signature, chain, signatures.byId);
 }
 
 function classIndexAt(
@@ -899,10 +910,11 @@ function classIndexAt(
     signature = withoutArrayIndex(signature);
   }
   const exact = token && /^[ph]:/u.test(token) ? token : undefined;
-  const narrow = !staticSide && numeric && signature.key === 'string' && !signature.numericValue;
-  if (!exact && !narrow) return signature;
+  const domain = numeric ? 'number' : indexKeyType(token);
+  if (!exact && (staticSide || !domain || instanceIndexRank(signature, domain) === 2))
+    return signature;
   if (classProperty(signature, exact, staticSide)) return signature;
-  return inheritedClassIndex(signature, exact, indexes, staticSide, narrow);
+  return inheritedClassIndex(signature, exact, indexes, staticSide, domain ?? 'string');
 }
 
 export function boundStaticIndex(

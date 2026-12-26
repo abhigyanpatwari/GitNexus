@@ -30,7 +30,7 @@ import {
   projectedFieldType,
   projectedMapAlias,
 } from './type-projections.js';
-import { excludesCollectionHost } from './union-receiver.js';
+import { collectionGuard, guardedObjectMember } from './union-receiver.js';
 import { projectAugmentsArray } from './global-declarations.js';
 import { validateTsIndexElement } from './index-operand.js';
 import {
@@ -50,7 +50,7 @@ import {
 import { ITERABLE_FIELD_PREFIX, ITERATOR_ALIAS_PREFIX, iterableContainer } from './iteration.js';
 import { TUPLE_BINDING_PREFIX, tupleElements, writtenArrayElement } from './tuple-elements.js';
 
-/** A constructor default must supply the same owner, even across an imported alias. */
+/** A default from a subclass also preserves the declared slot type. */
 function matchingDefault(
   fallback: string,
   binding: TypeRef,
@@ -66,8 +66,15 @@ function matchingDefault(
     purpose: 'type',
     position: source.lookupPosition,
   }).bindings;
-  const owner = soleBindingDefinition(declared)?.nodeId;
-  return !!owner && soleBindingDefinition(value)?.nodeId === owner;
+  const owner = soleBindingDefinition(declared);
+  const constructed = soleBindingDefinition(value);
+  if (!owner || !constructed) return false;
+  return (
+    owner.nodeId === constructed.nodeId ||
+    (owner.type === 'Class' &&
+      constructed.type === 'Class' &&
+      indexes.methodDispatch.mroFor(constructed.nodeId).includes(owner.nodeId))
+  );
 }
 
 function projectedBinding(
@@ -157,7 +164,8 @@ function iteratorValue(
   asynchronous: boolean,
   indexes: ScopeResolutionIndexes,
 ): string | readonly string[] | TypeRef | undefined {
-  const spelling = source.declaredSpelling ?? source.rawName;
+  // A nullish arm cannot supply an iteration value. Keep competing containers unresolved.
+  const spelling = stripNullableUnion(source.declaredSpelling ?? source.rawName);
   let array: string | undefined;
   if (spelling.endsWith('[]')) {
     array = writtenArrayElement(spelling);
@@ -310,7 +318,7 @@ function externalCollection(
   name: string,
   binding: TypeRef,
   indexes: ScopeResolutionIndexes,
-  externalNames: ReadonlySet<string>,
+  externalNames: Pick<ReadonlySet<string>, 'has'>,
 ) {
   if (writtenArrayElement(name) || tupleElements(name))
     return projectAugmentsArray(binding.declaredAtScope, indexes) ? undefined : 'Array';
@@ -320,45 +328,97 @@ function externalCollection(
     return host;
 }
 
-/** A generic registration cannot identify the callee while a host object
- * remains a possible receiver. Guards must concern this exact value. */
-function hasCollectionAlternative(
-  arms: readonly string[],
+function collectionArm(
   binding: TypeRef,
   indexes: ScopeResolutionIndexes,
-  externalNames: ReadonlySet<string>,
-  site?: ReferenceSite,
+  externalNames: Pick<ReadonlySet<string>, 'has'>,
 ) {
-  for (const arm of arms) {
-    const host = externalCollection(tsAppliedName(arm) ?? arm, binding, indexes, externalNames);
-    if (host && (!site || !excludesCollectionHost(site, host, indexes))) return true;
-  }
-  return false;
+  const spelling = binding.declaredSpelling ?? binding.rawName;
+  const arms = spelling.includes('|') ? nonNullableArms(spelling) : undefined;
+  if (arms && arms.length > 1) return arms;
+  const type = arms?.[0] ?? spelling;
+  const name = tsAppliedName(type) ?? type;
+  const host = externalCollection(name, binding, indexes, externalNames);
+  if (host) return host;
+  if (!isNamedType(name) || bindsTypeParameter(binding.declaredAtScope, name, indexes)) return;
+  return (
+    projectedCollectionAlias(name, binding, indexes)?.source ??
+    intrinsicArray(binding, name, indexes)
+  );
 }
 
+/** Share one bound across nested unions. A generic registration is unsafe
+ * with any host arm. A proven guard can return the surviving application arms. */
 function declaredCollection(
   binding: TypeRef,
   indexes: ScopeResolutionIndexes,
-  externalNames: ReadonlySet<string>,
-  site?: ReferenceSite,
+  externalNames: Pick<ReadonlySet<string>, 'has'>,
+  excludes?: (host: string) => boolean,
 ) {
-  for (let depth = 0; depth < INTERSECTION_LIMIT; depth++) {
-    const spelling = binding.declaredSpelling ?? binding.rawName;
-    const arms = spelling.includes('|') ? nonNullableArms(spelling) : undefined;
-    if (arms && arms.length > 1)
-      return hasCollectionAlternative(arms, binding, indexes, externalNames, site)
-        ? null
-        : undefined;
-    const type = arms?.[0] ?? spelling;
-    const name = tsAppliedName(type) ?? type;
-    const host = externalCollection(name, binding, indexes, externalNames);
-    if (host) return host;
-    if (!isNamedType(name) || bindsTypeParameter(binding.declaredAtScope, name, indexes)) return;
-    const alias = projectedCollectionAlias(name, binding, indexes);
-    if (!alias) return intrinsicArray(binding, name, indexes);
-    binding = alias.source;
+  let pending: TypeRef[] | undefined;
+  let candidates: TypeRef[] | undefined;
+  let surviving: TypeRef[] | undefined;
+  function queue(arms: string[], remaining: number) {
+    pending ??= [];
+    if (arms.length + pending.length >= remaining) return false;
+    for (const type of arms) pending.push(atSource(binding, binding, type));
+    return true;
   }
+  function hostResult(host: string) {
+    if (!pending) return host;
+    if (!excludes?.(host)) return null;
+    candidates ??= [];
+    surviving = candidates;
+  }
+  for (let remaining = INTERSECTION_LIMIT; remaining > 0; remaining--) {
+    const arm = collectionArm(binding, indexes, externalNames);
+    if (Array.isArray(arm)) {
+      if (!queue(arm, remaining)) return null;
+    } else if (typeof arm === 'string') {
+      const result = hostResult(arm);
+      if (result !== undefined) return result;
+    } else if (arm) {
+      binding = arm;
+      continue;
+    } else if (excludes) {
+      candidates ??= [];
+      candidates.push(binding);
+    }
+    const next = pending?.pop();
+    if (!next) return surviving;
+    binding = next;
+  }
+  return null;
 }
+
+/** A remaining key must agree on the same declaration in every surviving object. */
+export const tsGuardedLiteralMember: NonNullable<ScopeResolver['resolveDeclaredReceiverMember']> = (
+  binding,
+  memberName,
+  site,
+  indexes,
+) => {
+  if (
+    site.kind !== 'call' ||
+    memberName !== site.name ||
+    (binding.source !== 'parameter-annotation' && binding.source !== 'annotation')
+  )
+    return;
+  const guard = collectionGuard(binding, site, indexes);
+  if (!guard) return;
+  const objects = declaredCollection(binding, indexes, guard.keys, guard.excludes);
+  if (!Array.isArray(objects)) return;
+  let definition;
+  for (const object of objects) {
+    const name = object.rawName;
+    if (!name.startsWith('typeof ')) return;
+    const member = guardedObjectMember(name.slice(7), object, site, indexes, guard);
+    if (member === undefined || (member && definition && definition.nodeId !== member.nodeId))
+      return;
+    if (member) definition = member;
+  }
+  if (definition) return { kind: 'resolved', definition };
+};
 
 function collectionIndex(
   source: TypeRef,
@@ -408,7 +468,6 @@ export const tsDeclaredReceiverType: NonNullable<ScopeResolver['declaredReceiver
   steps,
   indexes,
   externalNames,
-  site,
 ) => {
   if (binding.source === 'constructor-inferred' && !binding.rawName.startsWith('globalThis.'))
     return;
@@ -419,7 +478,8 @@ export const tsDeclaredReceiverType: NonNullable<ScopeResolver['declaredReceiver
       binding = next;
     }
   }
-  return declaredCollection(binding, indexes, externalNames, steps?.length ? undefined : site);
+  const result = declaredCollection(binding, indexes, externalNames);
+  return typeof result === 'object' ? null : result;
 };
 
 function mapLookupValue(source: TypeRef, indexes: ScopeResolutionIndexes, actual?: string) {

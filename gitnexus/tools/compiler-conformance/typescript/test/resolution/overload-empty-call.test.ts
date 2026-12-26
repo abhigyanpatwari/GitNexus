@@ -83,3 +83,32 @@ export function invoke(a: Receiver, b: Generic) {
     assert.ok(!targets.includes('Method:app.ts:Left.run#0'));
   });
 });
+
+it('filters method overloads by explicit type arguments before matching values', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Left { run() {} }
+class Right { run() {} }
+class Bank {
+  pick(x: number): Left;
+  pick<T>(x: unknown): Right;
+  pick(x: unknown): Left | Right { throw x; }
+}
+function direct(b: Bank) { b.pick<string>(5).run(); }
+function saved(b: Bank) { const result = b.pick<string>(5); result.run(); }
+function numeric(b: Bank) { b.pick(5).run(); }
+function text(b: Bank) { b.pick('x').run(); }
+function invalid(b: Bank) { b.pick<string, number>(5).run(); }`,
+    },
+    [
+      'Function:app.ts:direct -> Method:app.ts:Bank.pick#1',
+      'Function:app.ts:direct -> Method:app.ts:Right.run#0',
+      'Function:app.ts:saved -> Method:app.ts:Bank.pick#1',
+      'Function:app.ts:saved -> Method:app.ts:Right.run#0',
+      'Function:app.ts:numeric -> Method:app.ts:Bank.pick#1',
+      'Function:app.ts:numeric -> Method:app.ts:Left.run#0',
+      'Function:app.ts:text -> Method:app.ts:Bank.pick#1',
+      'Function:app.ts:text -> Method:app.ts:Right.run#0',
+    ],
+  );
+});

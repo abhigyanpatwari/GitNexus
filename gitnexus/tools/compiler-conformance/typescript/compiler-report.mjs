@@ -779,6 +779,18 @@ function reportProject(
       }
     }
 
+    function recordImportType(node) {
+      if (node.argument.kind === SyntaxKind.LiteralType)
+        edge('IMPORTS', node.getSourceFile(), importedDeclaration(node.argument.literal));
+      if (node.qualifier && !node.isTypeOf) {
+        const type = resolveAliasDeclaration(
+          checker.getSymbolAtLocation(node.qualifier),
+          SymbolFlags.Type,
+        );
+        edge('USES', enclosingCaller(node), type, node);
+      }
+    }
+
     function visit(node) {
       if (inventory) recordDeclaration(node);
       switch (node.kind) {
@@ -803,8 +815,7 @@ function reportProject(
           recordReturnRead(node);
           break;
         case SyntaxKind.ImportType:
-          if (node.argument.kind === SyntaxKind.LiteralType)
-            edge('IMPORTS', node.getSourceFile(), importedDeclaration(node.argument.literal));
+          recordImportType(node);
           break;
         case SyntaxKind.ImportEqualsDeclaration: {
           // Only require("path") brings in a file. A qualified entity name

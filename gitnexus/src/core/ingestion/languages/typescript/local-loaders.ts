@@ -736,7 +736,8 @@ function assignedReceiverType(
   if (!source) return;
   const region = 'arms' in guard ? guard : undefined;
   const arms = region?.arms ?? namedUnion(bindingAnnotation(declaredIn, guard.name));
-  if (!arms) return;
+  const alias = 'deferred' in guard && guard.deferred?.test.kind === 'tag';
+  if (!arms && !alias) return;
   let lookup = source.scope ?? atUse;
   while (lookup.parent && lookup.node && !containsNode(lookup.node, source.write))
     lookup = lookup.parent;
@@ -744,7 +745,7 @@ function assignedReceiverType(
   const isDeclaredArm = (type: SyntaxNode, at: LexicalScope) => {
     // File facts are checked by declaration identity after import linking.
     // Synthetic bindings require proof in the current file.
-    if (region?.aliases) return true;
+    if (region?.aliases || alias) return true;
     const name = canonicalTypeScriptName(type.text);
     return (
       arms.includes(name) &&
@@ -1066,7 +1067,7 @@ function guardAnnotation(annotation: SyntaxNode | undefined, unions: Map<number,
   if (annotation?.type !== 'union_type') return annotation?.type === 'type_identifier';
   let supported = unions.get(annotation.id);
   if (supported === undefined) {
-    supported = !!namedUnion(annotation);
+    supported = !!namedUnion(annotation, false, true);
     unions.set(annotation.id, supported);
   }
   return supported;
@@ -1189,10 +1190,18 @@ function emitInstanceofGuard(
     // The checker preserves a guard across ordinary calls. A write in a
     // different function is not an assignment in this control-flow graph.
     if (use.node.startIndex < cutoff) return applyGuard(use);
+    applyWrite(use);
+  }
+  function applyWrite(use: InstanceofGuard['uses'][number]) {
     // The underlying parameter or constructor region owns assignments.
     // Several deferred predicates can apply to a single source expression.
     if (guard.primitive && use.argument) use.argument.beforeWrite = guard.primitive;
-    if (deferred || guard.primitive || dot >= 0) return;
+    if (guard.primitive || dot >= 0) return;
+    if (
+      deferred &&
+      (deferred.test.kind !== 'tag' || bindingAnnotation(owner, name)?.type !== 'type_identifier')
+    )
+      return;
     const fact = assignedReceiverType(
       use.node,
       use.scope,
@@ -1202,6 +1211,10 @@ function emitInstanceofGuard(
       guard,
       owner,
     );
+    if (deferred) {
+      if (fact !== undefined) recordUnionWrite(deferred.facts, use.node, fact, filePath);
+      return;
+    }
     if (fact) emitNarrowedUse(filePath, out, use, fact);
     else if (use.input && bindingAnnotation(owner, name)?.type === 'type_identifier')
       delete use.input.narrowed;
@@ -1363,11 +1376,11 @@ function joinedArgument(
   writes: readonly SyntaxNode[],
   region: ArgumentSource,
 ): ArgumentPaths | undefined {
-  const prior = latestWrite(writes, write);
   const { statement, alternate, branch, opposite } = path;
   const otherUse = opposite && containsNode(opposite, use);
   if (!otherUse && !reachesUse(statement, use))
-    return nestedPaths(statement, use, write, !!region.argumentType, prior);
+    return nestedPaths(statement, use, write, !!region.argumentType, writes);
+  const prior = latestWrite(writes, write);
   const condition = unwrapWriteTarget(statement.childForFieldName('condition'), false);
   if (!condition) return;
   const one = condition.type === 'true' || condition.type === 'false';
@@ -1497,7 +1510,7 @@ function argumentPaths(
   const last = latestWrite(direct, use);
   if (!last) return;
   const paths = conditionalArgument(use, last, direct, region);
-  if (!paths || paths.prior || !region.initializer) return paths;
+  if (!paths || paths.unreachable || paths.prior || !region.initializer) return paths;
   if (paths.earlier) return;
   const initial = receiverInitializer(region, use, direct);
   if (initial) return { ...paths, prior: initial.rhs };
@@ -1680,21 +1693,23 @@ function registerUnionRegion(
   argumentNames?: ReadonlySet<string>,
 ) {
   const { name, scope, initializer } = region;
-  const arms = namedUnion(annotation);
+  const argument = argumentNames?.has(name);
+  const arms = namedUnion(annotation, false, !argument);
   let argumentType: string[] | undefined;
-  if (!arms && argumentNames?.has(name)) {
+  if (!arms && argument) {
     argumentType =
       annotation.type === 'type_identifier'
         ? [canonicalTypeScriptName(annotation.text)]
         : namedUnion(annotation, true);
   }
-  if (!arms && !argumentType) return;
+  const receiverArms = arms ?? (argumentType && namedUnion(annotation, false, true));
+  if (!receiverArms && !argumentType) return;
   const regions = parameters.get(scope) ?? new Map<string, ParameterRegion>();
   // Redeclaring a var (including a parameter) writes to the same binding.
   if (initializer?.parent?.type === 'variable_declaration' && regions.has(name)) return;
   regions.set(name, {
     ...region,
-    arms: arms ?? [],
+    arms: receiverArms ?? [],
     argumentType,
     uses: [],
   });
@@ -2607,7 +2622,8 @@ function createInstanceofNarrowingCollector(
     if (!parameters.size) return;
     const owner = bindingOwner(scope, name);
     const region = owner && parameters.get(owner)?.get(name);
-    if (!!region?.argumentType !== argument) return;
+    // A nullable union may supply both primitive argument facts and object receivers.
+    if (argument ? !region?.argumentType : !region?.arms.length) return;
     if (region && facts && member && !guardedCall(member)) return;
     return region;
   }
@@ -3926,7 +3942,7 @@ export function synthesizeTsLocalImports(
       const literal = owner.parent;
       if (literal?.kind === 'Object' && literal.node) {
         literalUses ??= [];
-        literalUses.push({ receiver: literal.node.id });
+        literalUses.push({ receiver: literal.node.id, node, method: owner.node });
       }
       return;
     }
@@ -4554,8 +4570,14 @@ export function synthesizeTsLocalImports(
       const receiver = out[i]['@type.declared-this'];
       const scope = scopes.get(scopeKey(receiver.range, 'Function'));
       if (!scope?.parent) continue;
-      if (!bodyShadowsReceiver(scope, receiver.text)) continue;
-      const owner = scope.parent;
+      const self = receiver.text === 'this';
+      if (!self && !bodyShadowsReceiver(scope, receiver.text)) continue;
+      // A class declaration's outer binding precedes its own type parameters.
+      const enclosing = scope.parent;
+      const owner =
+        self && enclosing.node?.type.endsWith('class_declaration')
+          ? (enclosing.parent ?? enclosing)
+          : enclosing;
       out[i] = {
         ...out[i],
         '@type.lookup-scope': {
@@ -5079,6 +5101,7 @@ export function synthesizeTsLocalImports(
       const result = booleanAssignments(last, writes, node, initial, arg.binding);
       return result === 'boolean' ? { ...arg, widened: 'boolean' } : result;
     }
+    if (paths.unreachable) return { ...arg, widened: 'boolean' };
     return guardedChoice(
       paths,
       initial,

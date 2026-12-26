@@ -311,3 +311,47 @@ export function reversed(x: Numeric | Large) {
     ],
   );
 });
+
+test('matches discriminants before choosing an owner in nullable unions', async () => {
+  await assertCachedCalls(
+    {
+      'pets.ts': `export class Cat { readonly kind = 'cat'; speak() {} }
+export class Dog { readonly kind = 'dog'; speak() {} }
+export type Pet = Cat | Dog | null;`,
+      'app.ts': `import { Cat, Dog, Pet } from './pets';
+function checked(x: Cat | Dog | null) {
+  if (x && x.kind === 'dog') x.speak();
+}
+function optional(x: Cat | Dog | undefined) {
+  if (x?.kind === 'dog') x.speak();
+}
+function aliased(x: Pet) {
+  if (!x) return;
+  if (x.kind === 'dog') x.speak();
+}
+function shadow(x: Cat | Dog | null, cat: Cat) {
+  if (x && x.kind === 'dog') { const x = cat; x.speak(); }
+}
+function aliasedWrite(x: Pet, dog: Dog) {
+  if (x?.kind === 'cat') { x = dog; x.speak(); }
+}
+function conditional(x: Pet, dog: Dog, flag: boolean) {
+  if (x && x.kind === 'cat') { if (flag) x = dog; x.speak(); }
+}
+function consume(x: Cat | Dog | null) { return x?.kind; }
+function reset(x: Cat | Dog | null, dog: Dog) {
+  consume(x);
+  if (x && x.kind === 'cat') { x = dog; x.speak(); }
+}`,
+    },
+    [
+      'Function:app.ts:checked -> Method:pets.ts:Dog.speak#0',
+      'Function:app.ts:optional -> Method:pets.ts:Dog.speak#0',
+      'Function:app.ts:aliased -> Method:pets.ts:Dog.speak#0',
+      'Function:app.ts:shadow -> Method:pets.ts:Cat.speak#0',
+      'Function:app.ts:aliasedWrite -> Method:pets.ts:Dog.speak#0',
+      'Function:app.ts:reset -> Function:app.ts:consume',
+      'Function:app.ts:reset -> Method:pets.ts:Dog.speak#0',
+    ],
+  );
+});

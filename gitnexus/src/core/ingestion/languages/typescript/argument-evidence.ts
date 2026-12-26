@@ -15,7 +15,15 @@ import {
   signedNumericLiteral,
 } from './identifiers.js';
 
-const scalarConstraints = new Set(['string', 'number', 'boolean', 'bigint', 'symbol']);
+const scalarConstraints = new Set([
+  'string',
+  'number',
+  'boolean',
+  'bigint',
+  'symbol',
+  'null',
+  'undefined',
+]);
 
 /** Preserve argument positions. 'any' and 'never' can satisfy a scalar
  * constraint, and a reference may name a type parameter or an alias. */
@@ -30,6 +38,7 @@ function constructionType(argument: SyntaxNode, preserveNames: boolean): string 
     return canonicalTypeScriptName(type.text);
   if (type.type !== 'literal_type') return '';
   const value = type.firstNamedChild;
+  if (preserveNames && (value?.type === 'null' || value?.type === 'undefined')) return value.type;
   const signed = value && signedNumericLiteral(value);
   return signed ? numericType(signed) : (primitiveInitializerType(value) ?? '');
 }
@@ -43,6 +52,7 @@ export function constructionTypes(types: SyntaxNode, preserveNames = false): str
 export function acceptsConstructionTypes(
   parameters: readonly TypeParameter[] | undefined,
   supplied: true | readonly string[] | undefined,
+  strictNullChecks = true,
 ) {
   if (!supplied) return true;
   if (!parameters?.length) return false;
@@ -50,7 +60,9 @@ export function acceptsConstructionTypes(
   if (supplied.length > parameters.length) return false;
   return parameters.every(({ bound, defaultType }, i) => {
     if (i >= supplied.length) return defaultType !== undefined;
-    return !supplied[i] || !bound || !scalarConstraints.has(bound) || supplied[i] === bound;
+    const type = supplied[i];
+    if (!strictNullChecks && (type === 'null' || type === 'undefined')) return true;
+    return !type || !bound || !scalarConstraints.has(bound) || type === bound;
   });
 }
 

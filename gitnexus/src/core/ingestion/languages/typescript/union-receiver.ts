@@ -1,6 +1,7 @@
 import {
   importNameFiltersAllow,
   makeScopeId,
+  rangesOverlap,
   soleBindingDefinition,
   type Range,
   type ReferenceSite,
@@ -162,13 +163,18 @@ type Workspace = Map<string, NonNullable<ReturnType<typeof declarationScope>>>;
 type TagOwners = Map<string, SymbolDefinition | null>;
 interface GuardIndex {
   files: Workspace;
+  sites: ReadonlyMap<string, readonly ReferenceSite[]>;
   byTag?: WeakMap<SymbolDefinition | TypeRef, Map<string, TagOwners | null>>;
 }
 const workspaces = new WeakMap<ScopeResolutionIndexes['scopeTree'], GuardIndex>();
 
 /** Share the per-analysis declaration index with class shapes and aliases. */
-export function indexReceiverGuards(files: Workspace, indexes: ScopeResolutionIndexes) {
-  workspaces.set(indexes.scopeTree, { files });
+export function indexReceiverGuards(
+  files: Workspace,
+  indexes: ScopeResolutionIndexes,
+  sites: GuardIndex['sites'],
+) {
+  workspaces.set(indexes.scopeTree, { files, sites });
 }
 
 function namespacePredicateTarget(
@@ -360,7 +366,7 @@ function collectTagOwners(
   context: Parameters<typeof uniqueDeclaration>[1],
   key: string,
 ): TagOwners | null | undefined {
-  const names = typeof union === 'string' ? union.split('|').map((arm) => arm.trim()) : union;
+  const names = typeof union === 'string' ? nonNullableArms(union) : union;
   const owners: TagOwners = new Map();
   for (const name of names) {
     if (!simpleUnionArm(name)) return;
@@ -437,32 +443,160 @@ const requiredCollectionKeys: ReadonlyMap<string, readonly string[]> = new Map([
   ['WeakMap', ['delete', 'get', 'has', 'set']],
 ]);
 
-/** Only the exact unshadowed constructor or a missing required key can
- * remove the collection alternative at this use. */
-export function excludesCollectionHost(
+function writtenReceiverMember(
+  refs: readonly ReferenceSite[],
+  binding: TypeRef,
   site: ReferenceSite,
-  host: string,
   indexes: ScopeResolutionIndexes,
 ) {
-  const workspace = workspaces.get(indexes.scopeTree)?.files;
-  const guards = workspace && guardsForSite(site, indexes, undefined, workspace);
-  return guards?.some(({ test, negate }) => {
-    if (!negate) return false;
-    if (test.kind === 'presence') {
-      // A negative check for the called member also rules out the application call.
-      return test.key !== site.name && requiredCollectionKeys.get(host)?.includes(test.key);
-    }
-    if (test.kind !== 'instanceof') return false;
+  for (const ref of refs) {
+    const owner = ref.propertyOwner;
+    if (!owner || ref.propertyKey !== site.name || ref.kind !== 'value-ref') continue;
+    if (ref.inScope === site.inScope && !owner.loop && declaredEarlier(site.atRange, ref.atRange))
+      continue;
+    if (ref.inScope === site.inScope && owner.name === site.explicitReceiver?.name) return true;
+    const write = findReceiverTypeBinding(ref.inScope, owner.name, indexes, {
+      purpose: 'value',
+      position: ref.atRange,
+    });
+    // Copies share the source annotation, even after acquiring a local binding range.
+    const start = binding.lookupPosition;
+    if (
+      start &&
+      write?.declaredAtScope === binding.declaredAtScope &&
+      write.lookupPosition?.startLine === start.startLine &&
+      write.lookupPosition.startCol === start.startCol
+    )
+      return true;
+  }
+  return false;
+}
+
+export function collectionGuard(
+  binding: TypeRef,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  const state = workspaces.get(indexes.scopeTree);
+  if (!state) return;
+  const guards = guardsForSite(site, indexes, binding, state.files);
+  const guard = guards?.length === 1 && guards[0];
+  if (!guard || !guard.negate) return;
+  const { test } = guard;
+  const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
+  const refs = file && state.sites.get(file);
+  if (!refs || writtenReceiverMember(refs, binding, site, indexes)) return;
+  let key: string | undefined;
+  let constructorName: string | undefined;
+  if (test.kind === 'presence' && test.key !== site.name) key = test.key;
+  else if (test.kind === 'instanceof') {
     const { rawName, declaredAtScope, lookupPosition } = test.type;
-    if (rawName !== host && rawName !== 'globalThis.' + host) return false;
-    const name = rawName === host ? host : 'globalThis';
-    return (
+    const global = rawName.startsWith('globalThis.');
+    const name = global ? 'globalThis' : rawName;
+    if (
       lookupNameClaim(declaredAtScope, name, indexes, {
         purpose: 'value',
         position: lookupPosition,
-      }).status === 'absent'
-    );
+      }).status !== 'absent'
+    )
+      return;
+    constructorName = global ? rawName.slice('globalThis.'.length) : rawName;
+  } else return;
+  return {
+    key,
+    sites: state.sites,
+    keys: requiredCollectionKeys,
+    excludes: (host: string) =>
+      key !== undefined
+        ? requiredCollectionKeys.get(host)?.includes(key) === true
+        : host === constructorName,
+  };
+}
+
+function literalScope(name: string, source: TypeRef, indexes: ScopeResolutionIndexes) {
+  if (!simpleUnionArm(name)) return;
+  const scope = source.declaredAtScope;
+  const position = source.lookupPosition;
+  let claim = lookupNameClaim(scope, name, indexes, { purpose: 'value', position });
+  if (claim.status === 'blocked') {
+    // A type query may refer to a type-only import of a value.
+    const typed = lookupNameClaim(scope, name, indexes, { purpose: 'type', position });
+    if (typed.scope?.id !== claim.scope?.id || !typed.bindings[0]?.via?.typeOnly) return;
+    claim = typed;
+  }
+  const def = soleBindingDefinition(claim.bindings);
+  if (
+    claim.status !== 'resolved' ||
+    claim.typeBinding ||
+    !def?.freshObject ||
+    !def.declarationRange ||
+    !def.nameRange ||
+    def.type !== 'Const'
+  )
+    return;
+  const parent =
+    claim.scope?.filePath === def.filePath
+      ? claim.scope.id
+      : indexes.moduleScopes.get(def.filePath);
+  if (!parent) return;
+  // Multiple const declarators can share a range. Use the first literal after this exact name.
+  let literal;
+  for (const id of indexes.scopeTree.getChildren(parent)) {
+    const child = indexes.scopeTree.getScope(id);
+    if (
+      child?.kind === 'Object' &&
+      rangesOverlap(def.declarationRange, child.range) &&
+      declaredEarlier(def.nameRange, child.range) &&
+      declaredEarlier(child.range, literal?.range)
+    )
+      literal = child;
+  }
+  return literal;
+}
+
+function literalRegistration(
+  refs: readonly ReferenceSite[],
+  scope: ScopeId,
+  name: string,
+  member: string,
+  key?: string,
+) {
+  let selected: ReferenceSite | undefined;
+  let excluded = false;
+  for (const value of refs) {
+    if (value.propertyOwner?.name === name && value.propertyKey === member) return;
+    if (value.kind !== 'value-ref' || value.inScope !== scope || value.propertyOwner) continue;
+    if (value.propertyKey === key) excluded = true;
+    if (value.propertyKey === member) {
+      if (selected || value.explicitReceiver) return;
+      selected = value;
+    }
+  }
+  if (excluded) return null;
+  return selected;
+}
+
+/** Match object registrations by their own lexical scope. A key on another
+ * literal cannot eliminate this arm, even when its function has the same name. */
+export function guardedObjectMember(
+  name: string,
+  source: TypeRef,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  guard: NonNullable<ReturnType<typeof collectionGuard>>,
+) {
+  const literal = literalScope(name, source, indexes);
+  if (!literal) return;
+  const refs = guard.sites.get(literal.filePath);
+  if (!refs) return;
+  const selected = literalRegistration(refs, literal.id, name, site.name, guard.key);
+  if (selected === null) return null;
+  if (!selected) return;
+  const targets = findAllCallableBindingsInScope(selected.inScope, selected.name, indexes, {
+    purpose: 'value',
+    position: selected.atRange,
   });
+  if (targets.length === 1) return targets[0];
 }
 
 /** A copy keeps the source's annotation with a new binding range.
@@ -591,7 +725,7 @@ function guardedOwner(
   if (guards === undefined) return;
   if (spelling.startsWith(TUPLE_BINDING_PREFIX))
     return guards && (guardedTupleOwner(workspace, indexes, receiver, guards, false)?.def ?? null);
-  let context = { scope: receiver.declaredAtScope, position: receiver.lookupPosition, indexes };
+  const context = { scope: receiver.declaredAtScope, position: receiver.lookupPosition, indexes };
   const single = guards?.length === 1 ? guards[0] : undefined;
   const tag =
     single && !single.negate && single.test.kind === 'tag' && !single.test.samePrimitive
@@ -599,9 +733,20 @@ function guardedOwner(
       : undefined;
   if (spelling.includes('|')) {
     if (tag) return strictTagOwner(state, receiver, spelling, context, tag);
-    const names = spelling.split('|').map((arm) => arm.trim());
-    return narrowGuardedMembers(names, guards, workspace, context);
+    return narrowGuardedMembers(nonNullableArms(spelling), guards, workspace, context);
   }
+  const declared = guardAliasUnion(spelling, context, workspace);
+  if (!declared) return;
+  if (tag) return strictTagOwner(state, declared.alias, declared.union, declared.context, tag);
+  return narrowGuardedMembers(declared.union, guards, workspace, declared.context);
+}
+
+export function guardAliasUnion(
+  spelling: string,
+  context: Parameters<typeof uniqueDeclaration>[1],
+  workspace: Workspace,
+) {
+  const { indexes } = context;
   if (!simpleUnionArm(spelling) || bindsTypeParameter(context.scope, spelling, indexes)) return;
   const alias = uniqueDeclaration(spelling, context);
   if (alias?.type !== 'TypeAlias' || !alias.declarationRange) return;
@@ -618,6 +763,5 @@ function guardedOwner(
     }),
     position: alias.declarationRange,
   };
-  if (tag) return strictTagOwner(state, alias, union, context, tag);
-  return narrowGuardedMembers(union, guards, workspace, context);
+  return { alias, union, context };
 }

@@ -300,7 +300,92 @@ function literalInvocation(member: SyntaxNode | null | undefined) {
     return site;
 }
 
-export type LiteralUse<Scope> = { node: SyntaxNode; scope: Scope } | { receiver: number };
+export type LiteralUse<Scope> =
+  | { node: SyntaxNode; scope: Scope }
+  | { receiver: number; node: SyntaxNode; method?: SyntaxNode };
+
+type MutationWindow = { first: number; afterWrite: number };
+type MethodMutation = MutationWindow & {
+  root: number;
+  keys: Set<string | undefined>;
+  delegate?: string;
+};
+
+function invokesMember(member: SyntaxNode) {
+  const target = outerParenthesizedExpression(member);
+  const call = target.parent;
+  return call?.type === 'call_expression' && call.childForFieldName('function')?.id === target.id;
+}
+
+function writtenMethod(node: SyntaxNode, method?: SyntaxNode) {
+  if (node.type !== 'this' || !method) return;
+  const member = node.parent;
+  if (member?.childForFieldName('object')?.id !== node.id) return;
+  const assignment = member.parent;
+  const write =
+    (assignment?.type === 'assignment_expression' ||
+      assignment?.type === 'augmented_assignment_expression') &&
+    assignment.childForFieldName('left')?.id === member.id;
+  if (!write && !invokesMember(member)) return;
+  const field = method.type === 'function_expression' ? method.parent : method;
+  const name =
+    field && propertyName(field.childForFieldName('name') ?? field.childForFieldName('key'));
+  const key = propertyName(
+    member.childForFieldName('property') ?? member.childForFieldName('index'),
+  );
+  if (name) return { name, key, write };
+}
+
+function recordInvocation(
+  methods: ReadonlyMap<string, MethodMutation>,
+  root: number,
+  node: SyntaxNode,
+  local: boolean,
+  explicitWrite?: SyntaxNode,
+) {
+  const member = node.parent;
+  if (!member || member.childForFieldName('object')?.id !== node.id) return;
+  if (!invokesMember(member)) return;
+  const name = propertyName(
+    member.childForFieldName('property') ?? member.childForFieldName('index'),
+  );
+  let span = methods.get(root + ':' + (name ?? ''));
+  // A known receiver call can invoke another mutator. Bound the work by
+  // using the literal's possible keys instead of walking the call chain.
+  if (span?.delegate !== undefined && methods.has(root + ':' + span.delegate))
+    span = methods.get(root + ':');
+  if (!span) return;
+  const at = local ? node.startIndex : 0;
+  span.first = Math.min(span.first, at);
+  if (!local || (explicitWrite && at >= explicitWrite.endIndex))
+    span.afterWrite = Math.min(span.afterWrite, at);
+}
+
+/** Fold each method once, irrespective of its call count. A closure or
+ * a computed write can invalidate a copy without identifying its new target. */
+function appliedWrites(methods: ReadonlyMap<string, MethodMutation>) {
+  const changes = new Map<number, Map<string | undefined, MutationWindow>>();
+  for (const { root, first, afterWrite, keys } of methods.values()) {
+    if (first === Infinity) continue;
+    const times = changes.get(root) ?? new Map<string | undefined, MutationWindow>();
+    for (const key of keys) {
+      const span = times.get(key) ?? { first, afterWrite };
+      span.first = Math.min(span.first, first);
+      span.afterWrite = Math.min(span.afterWrite, afterWrite);
+      times.set(key, span);
+    }
+    changes.set(root, times);
+  }
+  return (root: number, key: string, afterWrite: boolean, before: number) => {
+    const times = changes.get(root);
+    if (!times) return false;
+    const reaches = (span?: MutationWindow) => {
+      const at = afterWrite ? span?.afterWrite : span?.first;
+      return at !== undefined && at < Infinity && at <= before;
+    };
+    return reaches(times.get(key)) || reaches(times.get(undefined));
+  };
+}
 
 /** Resolve object methods and data fields only after checking all uses of
  * the root. A later write or escape can invalidate an earlier closure. */
@@ -314,6 +399,7 @@ function captureNestedLiterals<Scope>(
   hasDeclaredType?: (declaration: SyntaxNode) => boolean,
 ) {
   const unsafe = new Set<number>();
+  let mutations: Map<string, MethodMutation> | undefined;
   const pending: Array<
     | { root: SyntaxNode; key: string; target: string }
     | { root: SyntaxNode; call: SyntaxNode; inner: SyntaxNode }
@@ -391,17 +477,53 @@ function captureNestedLiterals<Scope>(
       pending.push({ root, call, inner });
   }
 
-  for (const use of uses) {
-    if ('receiver' in use) {
-      unsafe.add(use.receiver);
-      continue;
-    }
-    const { node, scope } = use;
+  function inspectUse(node: SyntaxNode, scope: Scope) {
     const name = canonicalTypeScriptName(node.text);
     const owner = lookup(scope, name);
-    if (!owner) continue;
+    if (!owner) return;
     const root = objects.get(name)?.get(owner);
-    if (root && !unsafe.has(root.id) && fields.get(root.id)) inspectField(node, root, owner);
+    if (!root) return;
+    if (mutations)
+      recordInvocation(
+        mutations,
+        root.id,
+        node,
+        scope === owner,
+        changed.get(owner)?.get(name)?.write,
+      );
+    if (!unsafe.has(root.id) && fields.get(root.id)) inspectField(node, root, owner);
+  }
+
+  function noteReceiver(root: number, node: SyntaxNode, method?: SyntaxNode) {
+    const effect = writtenMethod(node, method);
+    if (!effect) return;
+    mutations ??= new Map();
+    // An unresolved call key may select any mutating method of this literal.
+    for (const name of [effect.name, '']) {
+      const id = root + ':' + name;
+      const mutation: MethodMutation = mutations.get(id) ?? {
+        root,
+        keys: new Set<string | undefined>(),
+        first: Infinity,
+        afterWrite: Infinity,
+      };
+      if (effect.write) mutation.keys.add(effect.key);
+      else if (name) {
+        const key = effect.key ?? '';
+        mutation.delegate = mutation.delegate === undefined || mutation.delegate === key ? key : '';
+      }
+      mutations.set(id, mutation);
+    }
+  }
+
+  // A closure declared before the literal can invoke its methods later.
+  for (const use of uses) {
+    if (!('receiver' in use)) continue;
+    unsafe.add(use.receiver);
+    noteReceiver(use.receiver, use.node, use.method);
+  }
+  for (const use of uses) {
+    if (!('receiver' in use)) inspectUse(use.node, use.scope);
   }
   for (const entry of pending) {
     if (unsafe.has(entry.root.id)) continue;
@@ -416,6 +538,7 @@ function captureNestedLiterals<Scope>(
     facts.nestedLiterals ??= {};
     facts.nestedLiterals[sourceRangeKey(site)] = syntheticCapture('@scope.object', inner, '').range;
   }
+  return mutations && appliedWrites(mutations);
 }
 
 /** Resolve each literal field where the object was constructed. An extraction
@@ -525,16 +648,18 @@ export function localCallableAliases<Scope>(
     if (kind === 'const' && value.type !== 'object') recordAlias(node, scope, name, value, change);
   }
   for (const { node, scope } of declarations) collectDeclaration(node, scope);
-  if (receiverFacts && literalUses && fields.size)
-    captureNestedLiterals(
-      literalUses,
-      lookup,
-      objects,
-      fields,
-      receiverFacts,
-      changed,
-      hasDeclaredType,
-    );
+  const replaced =
+    receiverFacts && literalUses && objects.size
+      ? captureNestedLiterals(
+          literalUses,
+          lookup,
+          objects,
+          fields,
+          receiverFacts,
+          changed,
+          hasDeclaredType,
+        )
+      : undefined;
   if (!aliases.length && !registrations.size) return;
   const copies = new Map<string, CaptureMatch | null>();
   function copyTarget(
@@ -581,11 +706,20 @@ export function localCallableAliases<Scope>(
     const change = changed.get(origin)?.get(alias.receiver);
     if (!literal && change?.reassigned) return savedReceiver(entry, origin, change);
     const modified = change && (origin !== scope || change.at <= node.startIndex);
-    if (modified) {
+    const invoked =
+      literal &&
+      alias.key &&
+      replaced?.(
+        literal.id,
+        alias.key,
+        !!(modified && change.write),
+        scope === origin ? node.startIndex : Infinity,
+      );
+    if (modified || invoked) {
       // A stale member copy must not pick up a later, unrelated write.
       if (!literal) return;
       copies.set(sourceRangeKey(nodeToCapture('@callable-flow.destination', name).range), null);
-      if (origin !== scope || !change.write) return;
+      if (invoked || origin !== scope || !change?.write) return;
     }
     return copyTarget(entry, literal, origin, modified ? change.write : undefined);
   }

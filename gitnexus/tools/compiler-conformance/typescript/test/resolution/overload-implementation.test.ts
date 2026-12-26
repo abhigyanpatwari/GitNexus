@@ -127,3 +127,126 @@ export function unknown(value:any){return value().read()}`,
     },
   );
 });
+
+it('preserves the assignment reaching a loop exit before a terminal return', async () => {
+  const cases = [
+    ['after', 'Either', 'while (loop) { value = true; if (stop) break; return; }'],
+    [
+      'later',
+      'Either',
+      'while (loop) { value = true; if (stop) { break; } value = false; throw value; }',
+    ],
+    ['once', 'One', 'do { value = true; if (stop) break; return; } while (loop);'],
+    ['labelled', 'Either', 'outer: while (loop) { value = true; if (stop) break outer; return; }'],
+    [
+      'labelledOnce',
+      'One',
+      'outer: do { value = true; if (stop) break outer; return; } while (loop);',
+    ],
+    [
+      'outerExit',
+      'Either',
+      'outer: while (loop) { value = true; while (stop) { break outer; } return; }',
+    ],
+    [
+      'innerExit',
+      'Zero',
+      'outer: while (loop) { value = true; inner: while (stop) { break inner; } return; }',
+    ],
+    [
+      'protectedExit',
+      'Either',
+      'while (loop) { value = true; try { if (stop) break; } finally { value = false; } return; }',
+    ],
+    [
+      'skippedFinally',
+      'Either',
+      'while (loop) { value = true; if (stop) break; try { return; } finally { value = false; } return; }',
+    ],
+    [
+      'guardedExit',
+      'Zero',
+      'while (loop) { try { if (stop) break; } finally { value = true; } return; }',
+    ],
+    [
+      'compoundReturn',
+      'Zero',
+      'while (loop) { value = true; try { return; } finally {} if (loop) break; return; }',
+    ],
+    [
+      'bothReturn',
+      'Zero',
+      'while (loop) { value = true; if (loop) return; else throw 1; if (stop) break; return; }',
+    ],
+    ['guarded', 'Zero', 'while (loop) { if (stop) value = true; return; }'],
+    ['guardedFirst', 'Zero', 'while (loop) { if (stop) break; if (loop) value = true; return; }'],
+    [
+      'guardedFinally',
+      'Either',
+      'while (loop) { value = true; try { if (stop) break; } finally { if (loop) value = false; } return; }',
+    ],
+    [
+      'guardedTransfer',
+      'Either',
+      'while (loop) { try { if (stop) value = true; } finally {} if (loop) break; return; }',
+    ],
+    [
+      'guardedSkipped',
+      'Zero',
+      'while (loop) { try { if (false) value = true; } finally {} if (loop) break; return; }',
+    ],
+    [
+      'guardedReturned',
+      'Zero',
+      'while (loop) { try { if (stop) { value = true; return; } } finally {} if (loop) break; return; }',
+    ],
+    ['otherExit', 'Zero', 'while (loop) { if (stop) value = true; else break; return; }'],
+    ['noPredecessor', 'Either', 'do { value = true; return; } while (loop);'],
+    ['repeats', 'Either', 'for (;;) { value = true; if (stop) continue; return; }'],
+    [
+      'onlyBreak',
+      'Zero',
+      'while (true) { value = true; if (stop) continue; value = false; if (loop) break; return; }',
+    ],
+    ['canFinish', 'One', 'do { value = true; if (stop) continue; return; } while (false);'],
+    ['before', 'Zero', 'while (loop) { if (stop) break; value = true; return; }'],
+    ['nested', 'Zero', 'while (loop) { value = true; while (stop) { break; } return; }'],
+    ['prior', 'One', 'value = true; while (loop) { value = false; return; }'],
+    ['continued', 'Either', 'while (loop) { value = true; if (stop) continue; return; }'],
+    ['skipped', 'Zero', 'while (loop) { value = true; if (false) break; return; }'],
+    ['returned', 'Zero', 'while (loop) { value = true; if (stop) return; return; }'],
+    ['leading', 'One', 'do { const x = 1; value = true; if (stop) break; return; } while (loop);'],
+    [
+      'unreachable',
+      'Zero',
+      'while (loop) { value = true; return; const x = 1; if (stop) break; throw x; }',
+    ],
+    [
+      'outerSwitch',
+      'Either',
+      'outer: while (loop) { value = true; switch (stop) { case true: break outer; } return; }',
+    ],
+  ] as const;
+  await assertCachedCalls(
+    {
+      'factory.ts': `class Zero { run() {} }
+class One { run() {} }
+class Either { run() {} }
+export function select(value: false): Zero;
+export function select(value: true): One;
+export function select(value: boolean): Either;
+export function select(value: boolean): Zero | One | Either { throw value; }`,
+      'app.ts': [
+        "import { select } from './factory.js';",
+        ...cases.map(
+          ([name, , body]) =>
+            `function ${name}(loop: boolean, stop: boolean) { let value = false; ${body} return select(value).run(); }`,
+        ),
+      ].join('\n'),
+    },
+    cases.flatMap(([caller, owner]) => [
+      `Function:app.ts:${caller} -> Function:factory.ts:select`,
+      `Function:app.ts:${caller} -> Method:factory.ts:${owner}.run#0`,
+    ]),
+  );
+});

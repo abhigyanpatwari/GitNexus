@@ -19,7 +19,11 @@ import { getTsParser } from '../../../../src/core/ingestion/languages/typescript
 import { synthesizeTsLocalImports } from '../../../../src/core/ingestion/languages/typescript/local-loaders.js';
 import { isRegistrationHandle } from '../../../../src/core/ingestion/ts-js-hoc-utils.js';
 import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
-import { emitTsScopeCaptures } from '../../../../src/core/ingestion/languages/typescript/captures.js';
+import {
+  dropRebindingFacts,
+  emitTsScopeCaptures,
+} from '../../../../src/core/ingestion/languages/typescript/captures.js';
+import { sourceRangeKey } from '../../../../src/core/ingestion/utils/ast-helpers.js';
 
 function tagsFor(src: string): string[][] {
   const matches = emitTsScopeCaptures(src, 'test.ts');
@@ -598,6 +602,18 @@ describe('emitTsScopeCaptures — type bindings', () => {
       expect.objectContaining({ isParameter: true }),
     ]);
     expect(claims('function inner').filter((c) => c.name === 'x')).toHaveLength(1);
+  });
+
+  it('filters additional parameter writes even with no var redeclarations', () => {
+    const src = 'function f(x: Base, y: Base) { x = new Sub(); y = new Sub(); }';
+    const matches = [...emitTsScopeCaptures(src, 'test.ts')];
+    const writes = matches.filter((match) => match['@type-binding.write']);
+    expect(writes).toHaveLength(2);
+    const first = sourceRangeKey(writes[0]['@type-binding.name'].range);
+    dropRebindingFacts(matches, new Set(), new Set([first]));
+    expect(matches.filter((match) => match['@type-binding.write'])).toEqual([writes[1]]);
+    expect(matches.filter((match) => match['@type-binding.parameter'])).toHaveLength(2);
+    expect(matches.filter((match) => match['@reference.call.constructor'])).toHaveLength(2);
   });
 
   it('preserves typed destructured parameters while dropping their assignment facts', () => {

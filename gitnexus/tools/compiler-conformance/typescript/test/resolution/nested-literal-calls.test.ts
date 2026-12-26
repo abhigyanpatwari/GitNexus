@@ -91,3 +91,73 @@ export function typed() {
     ],
   );
 });
+
+it('stops copying the original callback after a method writes through this', async () => {
+  const box = 'const box = { run: first, replace() { this.run = next; } };';
+  const save = 'const saved = box.run; return saved();';
+  const source = `function first() { return 1; }
+function next() { return 2; }
+function third() { return 3; }
+export function changed() { ${box} box.replace(); ${save} }
+export function earlier() { ${box} box.run = third; box.replace(); ${save} }
+export function overwritten() { ${box} box.replace(); box.run = third; ${save} }
+export function dynamic(flag = true) { const key = flag ? 'replace' : 'run'; ${box} box[key](); ${save} }
+export function delegated() {
+  const box = { run: first, replace() { this.run = next }, reset() { this.replace() } };
+  box.reset(); ${save}
+}
+export function delegatedRead() {
+  const box = { run: first, replace() { this.run = next }, read() { return this.run }, check() { this.read() } };
+  box.check(); ${save}
+}
+export function grouped() { ${box} (box.replace)(); ${save} }
+export function between() {
+  ${box} box.replace(); box.run = third;
+  const saved = box.run;
+  box.replace();
+  return saved();
+}
+export function bound() { ${box} box.replace(); const saved = box.run.bind(box); return saved(); }
+export function unused() { ${box} ${save} }
+export function future() {
+  ${box} box.replace();
+  const saved = box.run;
+  box.run = third;
+  return saved();
+}
+export function before() {
+  ${box}
+  const saved = box.run;
+  box.replace();
+  return saved();
+}
+export function separate() {
+  ${box}
+  const other = { run: first, replace() { this.run = next; } };
+  other.replace();
+  ${save}
+}
+export function independent() {
+  const box = { run: first, value: 0, change() { this.value = 2; } };
+  box.change();
+  ${save}
+}
+export function hoisted() {
+  function invoke() { box.replace() }
+  ${box}
+  invoke();
+  ${save}
+}`;
+  const files = { 'one.ts': source, 'two.js': source };
+  const expected = Object.keys(files).flatMap((file) => [
+    ...['before', 'unused', 'separate', 'independent', 'delegatedRead'].map(
+      (name) => 'Function:' + file + ':' + name + ' -> Function:' + file + ':first',
+    ),
+    `Method:${file}:delegated.reset@8:59#0 -> Method:${file}:delegated.replace@8:28#0`,
+    `Method:${file}:delegatedRead.check@12:87#0 -> Method:${file}:delegatedRead.read@12:59#0`,
+    `Function:${file}:hoisted -> Function:${file}:hoisted.invoke@48:2`,
+    'Function:' + file + ':between -> Function:' + file + ':third',
+    'Function:' + file + ':overwritten -> Function:' + file + ':third',
+  ]);
+  await assertCachedCalls(files, expected);
+});

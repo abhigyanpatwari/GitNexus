@@ -1036,7 +1036,7 @@ export function importTypeMember(call: SyntaxNode): boolean {
   );
 }
 
-function validImportTypeArguments(call: SyntaxNode): boolean {
+export function validImportTypeArguments(call: SyntaxNode): boolean {
   const args = call.childForFieldName('arguments');
   if (!args || args.hasError) return false;
   const tokens = args.children.filter((node) => node.type !== 'comment');

@@ -119,6 +119,59 @@ function invalid(rows: Rows) { rows['bad'].save(); Rows['bad'].save(); }`,
   );
 });
 
+it('uses inherited instance indexes below exact keys and narrower index domains', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class Entry { save() {} }
+class Fine extends Entry { override save() {} }
+export class Base { [key: string]: Entry; private value!: Fine; hidden!: any; }
+export class Pair<T> { [key: string]: T; }
+export class Numeric { [key: number]: Fine; static [key: number]: Entry; }`,
+      'app.ts': `import { Base as Source, Numeric, Pair } from './lib.js';
+class Entry { save() {} }
+class Child extends Source {}
+class Plain { [key: string]: Entry; }
+class Derived extends Plain {}
+class Labels { [key: symbol]: Entry; }
+class Alias extends Labels {}
+function directLabel(rows: Labels, key: symbol) { rows[key].save(); }
+function inheritedLabel(rows: Alias, key: symbol) { rows[key].save(); }
+function ownText(rows: Plain, key: string) { rows[key].save(); }
+function inheritedText(rows: Derived, key: string) { rows[key].save(); }
+function inherited(child: Child) { child['x'].save(); }
+function exact(child: Child) { child['value'].save(); }
+function opaque(child: Child) { child['hidden'].save(); }
+function prototype() { Child.prototype['x'].save(); }
+class Numbered extends Numeric {}
+function numeric(child: Numbered) { child[1].save(); }
+class Typed extends Pair<Entry> {}
+function applied(child: Typed) { child['x'].save(); }
+class Mixed extends Source { [key: number]: any; }
+function text(child: Mixed) { child['x'].save(); }
+function masked(child: Mixed) { child[1].save(); }`,
+    },
+    [
+      'Function:app.ts:directLabel -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:inheritedLabel -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:ownText -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:inheritedText -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:inherited -> Method:lib.ts:Entry.save#0',
+      'Function:app.ts:exact -> Method:lib.ts:Fine.save#0',
+      'Function:app.ts:prototype -> Method:lib.ts:Entry.save#0',
+      'Function:app.ts:numeric -> Method:lib.ts:Fine.save#0',
+      'Function:app.ts:applied -> Method:app.ts:Entry.save#0',
+      'Function:app.ts:text -> Method:lib.ts:Entry.save#0',
+    ],
+    ({ graph }) => {
+      assert.ok(
+        [...graph.iterRelationshipsByType('EXTENDS')].some(
+          (edge) => edge.sourceId === 'Class:app.ts:Child' && edge.targetId === 'Class:lib.ts:Base',
+        ),
+      );
+    },
+  );
+});
+
 it('resolves derived class indexes after checking exact inherited keys on both sides', async () => {
   await assertCachedCalls(
     {
@@ -544,6 +597,78 @@ export function uncertain(entries: Map<Key | undefined, Value>) {
   );
 });
 
+it('retains the declared tuple receiver when its default constructs a subclass', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `export class A { save() {} }
+export class B extends A { override save() {} }
+export type Pair = [A];`,
+      'app.ts': `import { A as Parent, B as Derived, type Pair } from './lib.js';
+class A { save() {} }
+class B extends A { override save() {} }
+class Compatible { save() {} }
+declare const saved: Compatible;
+declare function make(): Compatible;
+declare function fallback(): Compatible | undefined;
+function guarded([x = fallback()]: [A | undefined]) { x?.save(); }
+function annotated(pair: [A]) { const [x = make()]: [A] = pair; x.save(); }
+function assigned(pair: [A | undefined]) {
+  const [x = new Compatible()]: [A | undefined] = pair;
+  x.save();
+}
+function competing([x = make()]: [A | B]) { x.save(); }
+function structural([x = new Compatible()]: [A]) { x.save(); }
+function instance([x = saved]: readonly [slot: A]) { x.save(); }
+function factory([x = make()]: [A]) { x.save(); }
+function undefinedSlot([x = new Compatible()]: [A | undefined]) { x.save(); }
+function nullable([x = new Compatible()]: [A | null]) { x?.save(); }
+function required([x = new B()]: [A]) { x.save(); }
+function imported([x = new Derived()]: Pair) { x.save(); }
+function optional([x = new Derived()]: [Parent?]) { x.save(); }
+function maybe([x = new Derived()]: [Parent | undefined]) { x.save(); }
+function local(pair: Pair) { const [x = new Derived()] = pair; x.save(); }
+function unknown([x = new B()]: [any]) { x.save(); }`,
+    },
+    [
+      'Function:app.ts:guarded -> Function:app.ts:fallback',
+      'Function:app.ts:guarded -> Method:app.ts:A.save#0',
+      'Function:app.ts:annotated -> Function:app.ts:make',
+      'Function:app.ts:annotated -> Method:app.ts:A.save#0',
+      'Function:app.ts:assigned -> Class:app.ts:Compatible',
+      'Function:app.ts:assigned -> Method:app.ts:A.save#0',
+      'Function:app.ts:competing -> Function:app.ts:make',
+      'Function:app.ts:structural -> Class:app.ts:Compatible',
+      'Function:app.ts:structural -> Method:app.ts:A.save#0',
+      'Function:app.ts:instance -> Method:app.ts:A.save#0',
+      'Function:app.ts:factory -> Function:app.ts:make',
+      'Function:app.ts:factory -> Method:app.ts:A.save#0',
+      'Function:app.ts:undefinedSlot -> Class:app.ts:Compatible',
+      'Function:app.ts:undefinedSlot -> Method:app.ts:A.save#0',
+      'Function:app.ts:nullable -> Class:app.ts:Compatible',
+      'Function:app.ts:nullable -> Method:app.ts:A.save#0',
+      'Function:app.ts:required -> Class:app.ts:B',
+      'Function:app.ts:required -> Method:app.ts:A.save#0',
+      'Function:app.ts:imported -> Class:lib.ts:B',
+      'Function:app.ts:imported -> Method:lib.ts:A.save#0',
+      'Function:app.ts:optional -> Class:lib.ts:B',
+      'Function:app.ts:optional -> Method:lib.ts:A.save#0',
+      'Function:app.ts:maybe -> Class:lib.ts:B',
+      'Function:app.ts:maybe -> Method:lib.ts:A.save#0',
+      'Function:app.ts:local -> Class:lib.ts:B',
+      'Function:app.ts:local -> Method:lib.ts:A.save#0',
+      'Function:app.ts:unknown -> Class:app.ts:B',
+    ],
+    ({ graph }) => {
+      assert.deepEqual(
+        [...graph.iterRelationshipsByType('EXTENDS')]
+          .map(({ sourceId, targetId }) => sourceId + ' -> ' + targetId)
+          .sort(),
+        ['Class:app.ts:B -> Class:app.ts:A', 'Class:lib.ts:B -> Class:lib.ts:A'],
+      );
+    },
+  );
+});
+
 it('requires evidence for defaults and refuses optional paths through unresolved owners', async () => {
   await assertCachedCalls(
     {
@@ -552,6 +677,12 @@ it('requires evidence for defaults and refuses optional paths through unresolved
 class Red { red = true; save() {} }
 class Blue { blue = true; save() {} }
 type Pair = [Red, Blue];
+declare function maybe(): Red | undefined;
+function possiblyMissing(pair: [Red | undefined]) {
+  const [r = maybe()]: [Red | undefined] = pair;
+  r.save();
+}
+function possiblyNull(pair: [Red | null]) { const [r = new Red()]: [Red | null] = pair; r.save(); }
 function defaultObject([r = {}]: [Red?]) { r.save(); }
 function localDefaultObject(pair: [Red?]) { const [r = {}] = pair; r?.save(); }
 function defaultOther([r = new Blue()]: [Red?]) { r.save(); }
@@ -563,6 +694,8 @@ function optionalNested([[r]]: [Pair?]) { r.save(); }
 function optionalParent(pair: [Pair?]) { const [[r]] = pair; r.save(); }`,
     },
     [
+      'Function:app.ts:possiblyMissing -> Function:app.ts:maybe',
+      'Function:app.ts:possiblyNull -> Class:app.ts:Red',
       'Function:app.ts:defaultOther -> Class:app.ts:Blue',
       'Function:app.ts:defaultIteration -> Class:app.ts:Blue',
       'Function:app.ts:defaultShadow -> Class:app.ts:Red',

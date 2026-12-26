@@ -692,6 +692,7 @@ const checked = import('#draw') satisfies Promise<unknown>;`,
     const { counts } = await compareProject(fixture.repo);
     assert.equal(counts.IMPORTS, 13);
     assert.equal(counts.CALLS, 4);
+    assert.equal(counts.USES, 15);
     for (const cache of ['cold', 'reuse'] as const) {
       const result = await fixture.run(cache);
       const typeOnly = 'typescript-scope: import (type-only)';
@@ -716,6 +717,26 @@ const checked = import('#draw') satisfies Promise<unknown>;`,
         ['Function:entry.mts:explicit', 'Method:legacy.cts:Draw.read#0'],
         ['Function:entry.mts:implicit', 'Method:modern.mts:Draw.read#0'],
       ]);
+      assert.deepEqual(
+        Array.from(result.graph.iterRelationshipsByType('USES'), (edge) => edge.id).sort(),
+        [
+          'rel:USES:File:nested.cts->Interface:legacy.cts:Draw:6:21:6:41',
+          'rel:USES:File:nested.cts->Interface:legacy.cts:Draw:7:31:7:51',
+          'rel:USES:Function:entry.cts:explicit->TypeAlias:entry.cts:Selected:4:31:4:39',
+          'rel:USES:Function:entry.cts:implicit->TypeAlias:entry.cts:Draw:3:32:3:36',
+          'rel:USES:Function:entry.mts:explicit->TypeAlias:entry.mts:Selected:4:31:4:39',
+          'rel:USES:Function:entry.mts:implicit->TypeAlias:entry.mts:Draw:3:32:3:36',
+          'rel:USES:TypeAlias:entry.cts:Draw->Interface:legacy.cts:Draw:1:12:1:32',
+          'rel:USES:TypeAlias:entry.cts:Selected->Interface:modern.mts:Draw:2:16:2:79',
+          'rel:USES:TypeAlias:entry.mts:Draw->Interface:modern.mts:Draw:1:12:1:32',
+          'rel:USES:TypeAlias:entry.mts:Selected->Interface:legacy.cts:Draw:2:16:2:80',
+          'rel:USES:TypeAlias:nested.cts:Factory->Interface:legacy.cts:Draw:3:23:3:43',
+          'rel:USES:TypeAlias:nested.cts:Factory->Interface:legacy.cts:Draw:3:46:3:66',
+          'rel:USES:TypeAlias:nested.cts:Fields->Interface:legacy.cts:Draw:4:31:4:51',
+          'rel:USES:TypeAlias:nested.cts:Future->Interface:legacy.cts:Draw:2:22:2:42',
+          'rel:USES:TypeAlias:nested.cts:Maybe->Interface:legacy.cts:Draw:1:13:1:33',
+        ],
+      );
       if (cache === 'reuse') assert.equal(result.parseCacheHitFileCount, 6);
     }
   } finally {

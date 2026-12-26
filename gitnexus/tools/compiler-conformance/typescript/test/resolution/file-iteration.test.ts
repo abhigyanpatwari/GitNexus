@@ -172,3 +172,33 @@ function custom(items: Bag) { for (const x of items.filter(x => !!x)) x.run(); }
     ],
   );
 });
+
+it('projects the surviving array after a nullish iteration guard', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': 'export class User { save() {} }',
+      'app.ts': `import { User as Member } from './models';
+class User { save() {} }
+function visit(users: Member[] | undefined) {
+  if (!users) return;
+  for (const u of users) u.save();
+}
+function readonlyList(users: readonly Member[] | null) {
+  if (users) for (const u of users) u.save();
+}
+function mixed(users: Member[] | User[] | undefined) {
+  if (!users) return;
+  for (const u of users) u.save();
+}
+function shadow(users: Member[] | undefined, other: User[]) {
+  if (!users) return;
+  { const users = other; for (const u of users) u.save(); }
+}`,
+    },
+    [
+      'Function:app.ts:visit -> Method:models.ts:User.save#0',
+      'Function:app.ts:readonlyList -> Method:models.ts:User.save#0',
+      'Function:app.ts:shadow -> Method:app.ts:User.save#0',
+    ],
+  );
+});

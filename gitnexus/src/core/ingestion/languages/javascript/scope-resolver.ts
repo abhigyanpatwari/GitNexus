@@ -60,6 +60,7 @@ import {
 import {
   populateTsRangeBindings,
   tsDeclaredReceiverType,
+  tsGuardedLiteralMember,
   tsIterationAssignment,
   resolveIterationResult,
 } from '../typescript/range-bindings.js';
@@ -185,7 +186,9 @@ const javascriptScopeResolver: ScopeResolver = {
   language: SupportedLanguages.JavaScript,
   languageProvider: javascriptProvider,
   resolveDeclaredReceiverMember: (...args) =>
-    resolveDocumentedClassMember(...args) ?? resolveLiteralReceiverMember?.(...args),
+    resolveDocumentedClassMember(...args) ??
+    resolveLiteralReceiverMember?.(...args) ??
+    tsGuardedLiteralMember(...args),
   resolveConstructorCall: checkConstructorScope,
   isBareClassReceiverCandidate: isQualifiedClassReceiverCandidate,
   resolveQualifiedConstructor: resolveTsQualifiedConstructor,

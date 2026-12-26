@@ -294,6 +294,130 @@ export function ctor(item: Both) { if ('constructor' in item) return; item.add('
     );
   });
 
+  it('checks each collection alternative in the declaring module of its aliases', async () => {
+    await assertCachedCalls(
+      {
+        'lib.ts': `export function add(value: string) { return value; }
+export const actions = { add };
+export type Local = typeof actions;
+export type Builtin = Set<string>;
+export type Alias = Builtin;
+export type Deep = Alias;
+export type Combined = Deep | Local;
+export type Nullable = Deep | null;
+export type Identity<T> = T;`,
+        'barrel.ts': `export type { Alias as Bag, Local as App, Combined as Either } from './lib';`,
+        'check.ts': `import { actions, type Builtin as Remote, type Deep, type Nullable, type Identity } from './lib';
+import type { Bag, App, Either } from './barrel';
+type Builtin = Set<string>;
+type Local = typeof actions;
+type Nested = Builtin;
+type Mix = Nested | Local;
+type Copy = Local;
+export function probe(x: Builtin | Local) { x.add('a'); }
+export function imported(x: Remote | App) { x.add('a'); }
+export function reexported(x: App | Bag) { x.add('a'); }
+export function indirect(x: Deep | Local) { x.add('a'); }
+export function nested(x: Mix | Local) { x.add('a'); }
+export function repeated(x: Either | Copy) { x.add('a'); }
+export function nullable(x: App | Nullable) { x?.add('a'); }
+export function projected(x: Identity<Builtin> | Local) { x.add('a'); }
+export function map(x: Map<string, App | Deep>) { x.get('a')?.add('a'); }
+export function shadow<Builtin extends Local>(x: Builtin | Local) { x.add('a'); }
+export function target(x: Local | Copy) { x.add('a'); }
+export function explicit(x: Deep | Local) { x.add = custom; x.add('a'); }
+function custom(value: string) { return value; }`,
+        'local.ts': `import { actions, type Builtin as Original, type Alias as Imported } from './lib';
+type Set<T> = typeof actions;
+type Builtin = Set<string>;
+type Local = typeof actions;
+export function local(x: Builtin | Local) { x.add('a'); }
+export function remote(x: Original | Local) { x.add('a'); }
+export function deeper(x: Imported | Local) { x.add('a'); }`,
+      },
+      [
+        'Function:check.ts:shadow -> Function:lib.ts:add',
+        'Function:check.ts:target -> Function:lib.ts:add',
+        'Function:check.ts:explicit -> Function:check.ts:custom',
+        'Function:local.ts:local -> Function:lib.ts:add',
+      ],
+    );
+  });
+
+  it('keeps the surviving registration separate from other literals and later writes', async () => {
+    await assertCachedCalls(
+      {
+        'lib.ts': `export function add(value: string) { return value; }
+export function alternate(value: string) { return value; }
+export function has(value: string) { return !!value; }
+export const original = { add };
+export const other = { add: alternate, has };
+export type Mixed = Set<string> | typeof original | typeof other;
+export type Single = Set<string> | typeof original;
+export type Alternate = Set<string> | typeof other;
+export type Builtin = Set<string>;
+export type Local = typeof original;`,
+        'check.ts': `import {original, type Mixed, type Single, type Alternate, type Builtin, type Local} from './lib';
+export function custom(value:string) { return value; }
+export function branch(item: Mixed) { if ('has' in item) return; item.add('x'); }
+export function inside(item: Mixed) { if ('has' in item) item.add('x'); }
+export function direct(item: Single) { if ('has' in item) return; item.add('x'); }
+export function ctor(item: Single) { if (item instanceof Set) return; item.add('x'); }
+export function badCtor(item: Alternate) { if (item instanceof Set) return; item.add('x'); }
+export function unknown(item: Mixed) { if (item instanceof Set) return; item.add('x'); }
+export function explicit(item: Single) { if ('has' in item) return; item.add = custom; item.add('x'); }
+export function nested(item: Single) { if ('has' in item) return; { item.add = custom; } item.add('x'); }
+export function later(item: Single) { if ('has' in item) return; item.add('x'); item.add = custom; }
+export function changed(item: Single, next: Single) { if ('has' in item) return; item = next; item.add('x'); }
+export function alias(item: Single) { const copy = item; if ('has' in copy) return; copy.add('x'); }
+export function aliasAfter(item: Single) { if ('has' in item) return; const copy = item; copy.add('x'); }
+export function reassigned(item: Single, next: Single) { let copy = item; if ('has' in copy) return; copy = next; copy.add('x'); }
+export function rebound(item: Single, next: Single) { let copy: Single = item; if ('has' in copy) return; copy = next; copy.add('x'); }
+export function escaped(item: Single) { if ('has' in item) return; const copy = item; copy.add = custom; item.add('x'); }
+export function changedCopy(item: Single) { if ('has' in item) return; const copy = item; copy.add = custom; copy.add('x'); }
+export function untyped(item: Single, other: any) { if ('has' in item) return; item = other; item.add('x'); }
+export function aliased(item: Builtin | Local) { if ('has' in item) return; item.add('x'); }
+export function foreign(item: Set<string> | typeof original) { if (!('has' in item)) item.add('x'); }
+// The compiler reports TS2339 because both arms require has.
+export function unreached(item: Alternate) { if ('has' in item) return; item.add('x'); }`,
+      },
+      [
+        ...['branch', 'direct', 'ctor', 'later', 'alias', 'aliasAfter', 'aliased', 'foreign'].map(
+          (name) => `Function:check.ts:${name} -> Function:lib.ts:add`,
+        ),
+        'Function:check.ts:badCtor -> Function:lib.ts:alternate',
+        ...['explicit', 'nested', 'changedCopy'].map(
+          (name) => `Function:check.ts:${name} -> Function:check.ts:custom`,
+        ),
+      ],
+    );
+  });
+
+  it('checks the object that survives a JSDoc union guard before dispatch', async () => {
+    await assertCachedCalls(
+      {
+        'lib.js': `export function add(value) { return value; }
+export function alternate(value) { return value; }
+export function has(value) { return !!value; }
+export const original = { add };
+export const other = { add: alternate, has };`,
+        'check.js': `import { original, other } from './lib.js';
+/** @param {Set<string> | typeof original | typeof other} item */
+export function branch(item) { if ('has' in item) return; item.add('x'); }
+/** @param {Set<string> | typeof original} item */
+export function ctor(item) { if (item instanceof Set) return; item.add('x'); }
+/** @param {Set<string> | typeof original | typeof other} item */
+export function remainsUnknown(item) { if (item instanceof Set) return; item.add('x'); }
+/** @param {Set<string> | typeof original | typeof other} item */
+export function mixed(item) { item.add('x'); }`,
+      },
+      [
+        'Function:check.js:branch -> Function:lib.js:add',
+        'Function:check.js:ctor -> Function:lib.js:add',
+      ],
+    );
+  });
+
   it('uses JSDoc collection annotations without suppressing an application object', async () => {
     await assertCachedCalls(
       {

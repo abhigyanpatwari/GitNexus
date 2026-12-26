@@ -31,7 +31,7 @@ import { PROMISE_APPLICATION, awaitedBinding, classMemberSide, classScope } from
 import { canonicalTypeScriptName } from './identifiers.js';
 import { literalValue } from './argument-evidence.js';
 import { singleReturnExpression } from './default-factory.js';
-import { stripNullableUnion, tsQualifiedTypeLookupSpelling } from './interpret.js';
+import { nonNullableArms, stripNullableUnion, tsQualifiedTypeLookupSpelling } from './interpret.js';
 import { newExprConstructorName } from './param-destructuring.js';
 import { declarationScope, memberShape } from './module-kind.js';
 import { genericArgumentName } from './local-loaders.js';
@@ -55,6 +55,7 @@ import { assignmentAt, type Guard } from './receiver-guards.js';
 import {
   declaredTag,
   guardedAliasOwner,
+  guardAliasUnion,
   predicateTarget,
   representativeUnionOwner,
 } from './union-receiver.js';
@@ -1258,7 +1259,7 @@ function compatibleArm(
 }
 
 function assignedArms(
-  names: string[],
+  names: readonly string[],
   receiver: TypeRef,
   write: TypeRef,
   target: SymbolDefinition,
@@ -1283,7 +1284,10 @@ function assignedArms(
  * declarations. Preserve their order and use the same signature checks. */
 export function assignedUnionOwner(...args: Parameters<typeof representativeUnionOwner>) {
   const [receiver, site, indexes, model, staticOnly] = args;
-  if (site.kind !== 'call' || !receiver.rawName.includes('|')) return;
+  if (site.kind !== 'call') return;
+  const direct = receiver.rawName.includes('|');
+  if (!direct && receiver.source !== 'annotation' && receiver.source !== 'parameter-annotation')
+    return;
   const files = projectionDeclarations(indexes);
   const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
   if (!files || !file) return;
@@ -1295,16 +1299,31 @@ export function assignedUnionOwner(...args: Parameters<typeof representativeUnio
     indexes,
   );
   if (write === undefined) return;
+  const alias = direct
+    ? undefined
+    : guardAliasUnion(
+        receiver.rawName,
+        {
+          scope: receiver.declaredAtScope,
+          position: receiver.lookupPosition,
+          indexes,
+        },
+        files,
+      );
+  if (!direct && !alias) return;
   if (!write || receiverCallProducer(site)?.callForm === 'constructor') return null;
-  const names = receiver.rawName.split('|').map((x) => x.trim());
+  const names = alias?.union ?? nonNullableArms(receiver.rawName);
   if (names.length > INTERSECTION_LIMIT) return null;
+  const source = alias
+    ? { ...receiver, declaredAtScope: alias.context.scope, lookupPosition: alias.context.position }
+    : receiver;
   const target = instanceOwner(write, indexes);
   if (!target) return null;
-  const remaining = assignedArms(names, receiver, write, target, indexes, files);
+  const remaining = assignedArms(names, source, write, target, indexes, files);
   if (!remaining) return null;
   if (remaining.length === 1) return target;
   if (remaining.length === names.length) return;
-  const narrowed = { ...receiver, rawName: remaining.join(' | '), declaredSpelling: undefined };
+  const narrowed = { ...source, rawName: remaining.join(' | '), declaredSpelling: undefined };
   return representativeUnionOwner(narrowed, site, indexes, model, staticOnly) ?? null;
 }
 

@@ -71,9 +71,18 @@ export function positionOf(node: SyntaxNode) {
   return row + 1 + ':' + column;
 }
 
+// A nullish member cannot own a discriminant or supply an invoked method.
+function ignoredUnionArm(arm: SyntaxNode, skipNullish: boolean) {
+  if (arm.type === 'comment') return true;
+  if (!skipNullish || arm.type !== 'literal_type') return false;
+  const kind = arm.firstNamedChild?.type;
+  return kind === 'null' || kind === 'undefined';
+}
+
 export function namedUnion(
   annotation: SyntaxNode | undefined,
   includePrimitives = false,
+  skipNullish = false,
 ): string[] | undefined {
   // Primitive evidence is serialized at each use. Leave oversized annotations unresolved.
   if (includePrimitives && annotation && annotation.endIndex - annotation.startIndex > 4096) return;
@@ -81,7 +90,7 @@ export function namedUnion(
   const names: string[] = [];
   const pending = [annotation];
   for (let arm = pending.pop(); arm; arm = pending.pop()) {
-    if (arm.type === 'comment') continue;
+    if (ignoredUnionArm(arm, skipNullish)) continue;
     if (arm.type === 'type_identifier') names.push(canonicalTypeScriptName(arm.text));
     else if (arm.type === 'union_type' || (includePrimitives && arm.type === 'parenthesized_type'))
       pending.push(...arm.namedChildren.reverse());
@@ -219,7 +228,7 @@ function recordUnionAlias(facts: ReceiverGuards, alias: SyntaxNode) {
   if (alias.childForFieldName('type_parameters')) return;
   const value = alias.childForFieldName('value');
   if (value?.type !== 'union_type' && value?.type !== 'readonly_type') return;
-  const union = namedUnion(value) ?? tupleUnion(value);
+  const union = namedUnion(value, false, true) ?? tupleUnion(value);
   if (!union) return;
   facts.aliases ??= {};
   facts.aliases[positionOf(alias)] = union;
@@ -281,7 +290,7 @@ export function tagTest(
   destructuredKey?: SyntaxNode,
 ) {
   const receiver = destructuredKey ? member : member.childForFieldName('object');
-  if (receiver?.type !== 'identifier' || member.childForFieldName('optional_chain')) return;
+  if (receiver?.type !== 'identifier') return;
   const property =
     destructuredKey ?? member.childForFieldName('property') ?? member.childForFieldName('index');
   if (!property) return;
