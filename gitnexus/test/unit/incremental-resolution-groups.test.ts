@@ -148,6 +148,9 @@ describe('incremental resolution groups', () => {
       ['tsconfig.json', jsFamily],
       ['packages/app/tsconfig.app.json', jsFamily],
       ['jsconfig.json', jsFamily],
+      ['types/global.d.ts', jsFamily],
+      ['types\\global.d.mts', jsFamily],
+      ['types/global.d.cts', jsFamily],
       ['packages/utils/package.json', jsFamily],
       ['pnpm-workspace.yaml', jsFamily],
       ['pnpm-workspace.yml', jsFamily],
@@ -238,6 +241,11 @@ describe('incremental resolution groups', () => {
     it('matches config names only, not lookalikes, and accepts Windows separators', () => {
       for (const path of [
         'tsconfig.json.bak',
+        'types/global.ts',
+        'types/global.mts',
+        'types/global.cts',
+        'types/global.d.tsx',
+        'types/global.d.ts.bak',
         'my-package.json',
         'go.mod.orig',
         'go.work.sum',
@@ -459,11 +467,15 @@ describe('incremental resolution groups', () => {
       await fs.writeFile(target, manifest('module', '^4.18.0'));
       const module = await captureResolutionInputs(root, jsFamily, before.digests);
       expect(module.changed).toEqual(
-        new Set([SupportedLanguages.JavaScript, SupportedLanguages.TypeScript]),
+        new Set([
+          SupportedLanguages.JavaScript,
+          SupportedLanguages.TypeScript,
+          SupportedLanguages.Vue,
+        ]),
       );
       await fs.writeFile(target, manifest('module', '^5.0.0'));
       expect((await captureResolutionInputs(root, jsFamily, module.digests)).changed).toEqual(
-        module.changed,
+        new Set([SupportedLanguages.JavaScript, SupportedLanguages.TypeScript]),
       );
     });
 

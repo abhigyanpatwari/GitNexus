@@ -14,6 +14,7 @@ import { glob, globIterate } from 'glob';
 import { createIgnoreFilter } from '../../config/ignore-service.js';
 import { mapConcurrent } from '../../lib/utils.js';
 
+import type { SupportedLanguages } from 'gitnexus-shared';
 import { logger } from '../logger.js';
 
 /** Lightweight entry — path + size from stat, no content in memory */
@@ -30,27 +31,6 @@ export interface FilePath {
 export const READ_CONCURRENCY = 32;
 const ANALYZE_PROGRESS_ACTIVE_ENV = 'GITNEXUS_ANALYZE_PROGRESS_ACTIVE';
 
-const DECLARATION_COMPANION_SUFFIXES = [
-  { declaration: '.d.ts', implementations: ['.ts', '.tsx'] },
-  { declaration: '.d.mts', implementations: ['.mts'] },
-  { declaration: '.d.cts', implementations: ['.cts'] },
-] as const;
-
-const hasImplementationSibling = (
-  declarationPath: string,
-  scannedPaths: ReadonlySet<string>,
-): boolean => {
-  const companion = DECLARATION_COMPANION_SUFFIXES.find(({ declaration }) =>
-    declarationPath.endsWith(declaration),
-  );
-  if (!companion) return false;
-
-  // Keep standalone declarations. Only suppress declaration output that sits
-  // beside an implementation with the corresponding module suffix.
-  const stem = declarationPath.slice(0, -companion.declaration.length);
-  return companion.implementations.some((suffix) => scannedPaths.has(`${stem}${suffix}`));
-};
-
 const warnLargeFileSkip = (message: string): void => {
   if (process.env[ANALYZE_PROGRESS_ACTIVE_ENV] === '1') {
     // analyze.ts routes console.warn through the progress bar logger while
@@ -66,6 +46,8 @@ const warnLargeFileSkip = (message: string): void => {
 };
 
 export interface WalkRepositoryOptions {
+  /** Resolution snapshots captured by onPathsDiscovered for this scan. */
+  resolutionConfigs?: ReadonlyMap<SupportedLanguages, unknown>;
   /** Capture required metadata before stat/size filtering can omit its inputs. */
   onPathsDiscovered?: (paths: readonly string[]) => Promise<void>;
   /** Reject incomplete directory enumeration instead of treating it as empty. */
@@ -125,6 +107,27 @@ const isDanglingSymlink = async (filePath: string, error: unknown): Promise<bool
     return false;
   }
 };
+
+async function filterCompanions(
+  repoPath: string,
+  entries: ScannedFile[],
+  snapshots: WalkRepositoryOptions['resolutionConfigs'],
+) {
+  // The MCP backend imports the walker without scanning a repository.
+  const { resolutionInputReaders } = await import('./languages/analyze-config.js');
+  const scannedPaths = new Set(entries.map((entry) => entry.path));
+  let deduplicatedEntries = entries;
+  for (const reader of resolutionInputReaders) {
+    if (!reader.excludedCompanions) continue;
+    const loaded = reader.providers
+      .map((id) => snapshots?.get(id))
+      .filter((config) => config !== undefined);
+    const excluded = await reader.excludedCompanions(repoPath, scannedPaths, loaded);
+    if (excluded.size)
+      deduplicatedEntries = deduplicatedEntries.filter(({ path }) => !excluded.has(path));
+  }
+  return deduplicatedEntries;
+}
 
 export const walkRepositoryPaths = async (
   repoPath: string,
@@ -227,10 +230,7 @@ export const walkRepositoryPaths = async (
     }
   }
 
-  const scannedPaths = new Set(entries.map((entry) => entry.path));
-  const deduplicatedEntries = entries.filter(
-    (entry) => !hasImplementationSibling(entry.path, scannedPaths),
-  );
+  const deduplicatedEntries = await filterCompanions(repoPath, entries, options.resolutionConfigs);
 
   // Filesystem/glob traversal order is not stable across filesystems or repeated
   // scans. Canonicalize once at the scan boundary so every downstream phase sees

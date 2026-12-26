@@ -1,3 +1,4 @@
+import { availableParallelism } from 'node:os';
 import { runResolutionChecks } from '../check-resolution.mjs';
 import { runTestFiles } from '../test-runner.mjs';
 import assert from 'node:assert/strict';
@@ -10,6 +11,7 @@ import { resolveDefGraphId } from '../../../dist/core/ingestion/scope-resolution
 import { buildGraphNodeLookup } from '../../../dist/core/ingestion/scope-resolution/graph-bridge/node-lookup.js';
 import { compareReports, relationshipSite } from '../compare.mjs';
 import { graphDeclaration } from '../gitnexus-report.mjs';
+import { publishedFreeCalls } from '../native/graph.mjs';
 import { compilerReport, emptyReport, graphRelations, relations } from './compiler-report.mjs';
 
 export function publishedMethodOwners(graph) {
@@ -48,20 +50,42 @@ export function publishedPropertyAccess(edge) {
   return { kind, start: line + ':' + col, end: endLine + ':' + endCol };
 }
 
+const positionTypeLabels = new Set(['Class', 'Interface', 'TypeAlias', 'Enum']);
+
+function registerTypePosition(positions, id, def, parent, position) {
+  const previous = positions.get(id);
+  if (previous && previous.position !== position) {
+    // Merged interfaces and enums use the first declaration. A reopened
+    // namespace shares its exports, but its private declarations stay local.
+    const prior = previous.def;
+    const sharedExport = def.namedExports?.some((name) => prior.namedExports?.includes(name));
+    assert.ok(
+      (def.type === 'Interface' || def.type === 'Enum') &&
+        def.qualifiedName &&
+        def.qualifiedName === prior.qualifiedName &&
+        (parent === previous.parent || sharedExport),
+      id + ' merges ' + previous.position + ' and ' + position,
+    );
+    const a = prior.declarationRange;
+    const b = def.declarationRange;
+    if (a.startLine < b.startLine || (a.startLine === b.startLine && a.startCol < b.startCol))
+      return;
+  }
+  positions.set(id, { def, parent, position });
+}
+
 function publishedClassPositions(graph, classes, typeParameters) {
-  // Class nodes carry a line. The real graph bridge joins their IDs to the
-  // exact scope declarations, including two local classes on that same line.
+  // Type nodes carry a line. Use the actual graph bridge to recover their
+  // declaration columns, even for local types sharing both line and name.
   const classPositions = new Map();
   const lookup = buildGraphNodeLookup(graph);
-  for (const def of classes) {
+  for (const { def, parent } of classes) {
     const id = resolveDefGraphId(def.filePath, def, lookup);
     if (!id || !def.declarationRange) continue;
     const { startLine, startCol } = def.declarationRange;
     const position = def.filePath + '#' + startLine + ':' + startCol;
-    const previous = classPositions.get(id);
-    assert.ok(!previous || previous === position, id + ' merges ' + previous + ' and ' + position);
-    classPositions.set(id, position);
-    if (def.typeParameters?.length) {
+    registerTypePosition(classPositions, id, def, parent, position);
+    if (def.type === 'Class' && def.typeParameters?.length) {
       typeParameters.edges.push({
         from: position,
         to: JSON.stringify(
@@ -79,18 +103,14 @@ function publishedClassPositions(graph, classes, typeParameters) {
 
 function graphIdentities(classPositions, owners) {
   function graphIdentity(node) {
-    if (node.label === 'Class') {
-      const position = classPositions.get(node.id);
-      assert.ok(position, 'No scope declaration for published class ' + node.id);
+    if (positionTypeLabels.has(node.label)) {
+      const position = classPositions.get(node.id)?.position;
+      assert.ok(position, 'No scope declaration for published type ' + node.id);
       return position;
-    }
-    if (['Interface', 'TypeAlias', 'Enum'].includes(node.label)) {
-      const { filePath, startLine, name } = node.properties;
-      return filePath + '#' + (startLine + 1) + ':' + name;
     }
     return graphDeclaration(node);
   }
-  function callableIdentity(node) {
+  function callableIdentity(node, callSource = false) {
     const owner = owners.get(node.id);
     if (node.label === 'Method' && ['Interface', 'Const', 'Variable'].includes(owner?.label))
       return graphDeclaration(node);
@@ -99,6 +119,7 @@ function graphIdentities(classPositions, owners) {
           graphIdentity(owner),
           node.properties.isStatic === true,
           node.properties.name,
+          ...(callSource ? [graphDeclaration(node)] : []),
         ])
       : graphIdentity(node);
   }
@@ -115,12 +136,15 @@ function recordPropertyAccess(result, graph, { graphIdentity, callableIdentity }
     const { kind, start, end } = access;
     const report = result[kind === 'read' ? 'PROPERTY_READS' : 'PROPERTY_WRITES'];
     const target = graphIdentity(field);
-    report.edges.push({ from: callableIdentity(caller), to: target });
+    const owner = callableIdentity(caller);
+    report.edges.push({ from: owner, to: target });
     report.sites.push({
       file: caller.properties.filePath,
       start,
       end,
       status: 'resolved',
+      owner,
+      ...(caller.label === 'Method' && { ownerDeclaration: graphDeclaration(caller) }),
       target,
     });
   }
@@ -181,18 +205,23 @@ function recordRelationship(result, graph, relation, edge, context) {
   const key = site && siteKey(site);
   // The checker binds an indirect invocation through a parameter to its signature.
   if (edge.reason === 'callable-value-flow' && parameterRanges.has(key)) return;
-  const endpoints = { from: callableIdentity(from), to: callableIdentity(to) };
+  const endpoints = { from: callableIdentity(from, kind === 'CALLS'), to: callableIdentity(to) };
   if (kind === 'CALLS' && site) {
     endpoints.site = site;
     endpoints.declaration = graphIdentity(to);
   }
   result[kind].edges.push(endpoints);
-  if (site && site.start !== site.end && !(kind === 'CALLS' && boundRanges.has(key))) {
-    result[kind].sites.push({ ...site, status: 'resolved', target: graphIdentity(to) });
+  if (!site || site.start === site.end || (kind === 'CALLS' && boundRanges.has(key))) return;
+  const binding = { ...site, status: 'resolved', target: graphIdentity(to) };
+  if (kind !== 'CALLS') {
+    binding.owner = endpoints.from;
+    if (from.label === 'Method') binding.ownerDeclaration = graphDeclaration(from);
   }
+  result[kind].sites.push(binding);
 }
 
-function graphReport(graph, { boundCalls, parameterCalls, classes, methodReturns }, options) {
+function graphReport(graph, bindings, options) {
+  const { boundCalls, parameterCalls, classes, methodReturns, freeCalls } = bindings;
   const result = emptyReport();
   const positions = publishedClassPositions(graph, classes, result.CLASS_TYPE_PARAMETERS);
   const owners = publishedMethodOwners(graph);
@@ -213,7 +242,8 @@ function graphReport(graph, { boundCalls, parameterCalls, classes, methodReturns
       recordRelationship(result, graph, relation, edge, context);
     }
   }
-  return result;
+  const freeCallSites = publishedFreeCalls(graph, freeCalls, identities.callableIdentity);
+  return { observed: result, freeCallSites };
 }
 
 function siteKey(site) {
@@ -221,7 +251,7 @@ function siteKey(site) {
 }
 
 // Only an exact match at an unchecked construction site is outside the compiler's call contract.
-function compareCallObservations(reference, calls) {
+function compareCallObservations(reference, calls, freeCallSites, failures) {
   const constructedTargets = new Map(
     reference.uncheckedMemberSites
       .filter((site) => site.constructedTarget)
@@ -230,24 +260,38 @@ function compareCallObservations(reference, calls) {
   const edges = calls.edges.filter(
     ({ site, declaration }) => !site || constructedTargets.get(siteKey(site)) !== declaration,
   );
-  comparePublishedCalls(
-    reference.publishedCalls,
-    edges.map(({ from, to, site }) => ({
-      ...(site && site.start !== site.end ? site : {}),
-      caller: from,
-      target: to,
-    })),
-  );
+  // Publication and lexical binding are independent observations. A missing
+  // graph edge must not hide unrelated discrepancies in the same project.
+  try {
+    comparePublishedCalls(
+      reference.publishedCalls,
+      edges.map(({ from, to, site }) => ({
+        ...(site && site.start !== site.end ? site : {}),
+        caller: from,
+        target: to,
+      })),
+      freeCallSites,
+    );
+  } catch (error) {
+    failures.push(error);
+  }
   return {
     edges: edges.map(({ from, to }) => ({ from, to })),
     sites: calls.sites.filter((site) => constructedTargets.get(siteKey(site)) !== site.target),
   };
 }
 
-// Some relationship IDs encode only an endpoint pair. For those pairs the
-// observer separately verifies the binding at each compiler site.
-export function comparePublishedCalls(expected, published) {
-  const pair = ({ caller, target }) => JSON.stringify([caller, target]);
+// Free calls publish one edge per caller/target pair. Verify each contributing
+// range before aggregation independently of the lexical binding at that site.
+export function comparePublishedCalls(expected, published, freeCallSites) {
+  // Member calls and local aliases can share a target with a direct call.
+  // Only separate their compiler-proven spans if every site contributing
+  // to the direct aggregate can be verified independently.
+  const members = new Set(
+    freeCallSites && expected.filter((call) => call.member || call.alias).map(siteKey),
+  );
+  const pair = (call) =>
+    JSON.stringify([call.caller, call.target, !!call.start && members.has(siteKey(call))]);
   const row = (call) => JSON.stringify([siteKey(call), call.caller, call.target]);
   const remaining = new Map();
   for (const call of expected) {
@@ -264,17 +308,17 @@ export function comparePublishedCalls(expected, published) {
   const collapsed = new Set();
   for (const call of published) {
     const endpoints = pair(call);
-    if (call.start) {
-      const site = row(call);
-      assert.ok(!located.has(site), 'Duplicate published CALLS ' + site);
-      assert.ok(remaining.get(endpoints)?.delete(site), 'Unexpected published CALLS ' + site);
-      located.add(site);
-      locatedPairs.add(endpoints);
-    } else {
+    if (!call.start) {
       assert.ok(remaining.has(endpoints), 'Unexpected published CALLS ' + endpoints);
       assert.ok(!collapsed.has(endpoints), 'Duplicate published CALLS ' + endpoints);
       collapsed.add(endpoints);
+      continue;
     }
+    const site = row(call);
+    assert.ok(!located.has(site), 'Duplicate published CALLS ' + site);
+    assert.ok(remaining.get(endpoints)?.delete(site), 'Unexpected published CALLS ' + site);
+    located.add(site);
+    locatedPairs.add(endpoints);
   }
   for (const [endpoints, sites] of remaining) {
     assert.ok(
@@ -283,6 +327,14 @@ export function comparePublishedCalls(expected, published) {
     );
     if (sites.size) assert.ok(collapsed.has(endpoints), 'Missing published CALLS ' + [...sites][0]);
     else assert.ok(!collapsed.has(endpoints), 'Duplicate published CALLS ' + endpoints);
+  }
+  if (!freeCallSites) return;
+  for (const call of freeCallSites) {
+    const site = row(call);
+    assert.ok(remaining.get(pair(call))?.delete(site), 'Unexpected aggregated CALLS ' + site);
+  }
+  for (const sites of remaining.values()) {
+    assert.equal(sites.size, 0, 'Missing aggregated CALLS ' + sites.values().next().value);
   }
 }
 
@@ -395,11 +447,14 @@ function recordReferenceBinding(file, site, binding, scopeTree, definitions, rep
   }
 }
 
-function recordBindings(observation, reports) {
+function recordBindings(observation, reports, classes, methodReturns) {
   const definitions = new Map(
     observation.parsedFiles.flatMap((file) => file.localDefs.map((def) => [def.nodeId, def])),
   );
   for (const file of observation.parsedFiles) {
+    // Keep context definitions for cross-file targets. Observe each file in its own pass.
+    if (observation.indexes.nameFallbackFiles?.has(file.filePath) === false) continue;
+    recordDeclarationPositions(file, classes, methodReturns);
     reports.parameterCalls.push(...parameterInvocations(file, observation.indexes));
     for (const site of file.referenceSites) {
       const binding = observation.referenceBindings.get(site);
@@ -418,7 +473,48 @@ function recordBindings(observation, reports) {
 const fixturesDirectory = fileURLToPath(new URL('../../../test/fixtures/', import.meta.url));
 const manifest = JSON.parse(readFileSync(new URL('./projects.json', import.meta.url), 'utf8'));
 
-export async function compareProject(root, options = {}, expectedDiagnostics = []) {
+function recordDeclarationPositions(file, classes, methodReturns) {
+  for (const { ownedDefs, parent } of file.scopes) {
+    for (const def of ownedDefs) {
+      if (positionTypeLabels.has(def.type)) classes.push({ def, parent });
+      if (methodReturns && def.type === 'Method' && def.declarationRange) {
+        const { startLine, startCol } = def.declarationRange;
+        methodReturns.set(file.filePath + '#' + startLine + ':' + startCol, def.returnType);
+      }
+    }
+  }
+}
+
+// Non-call edges with source ranges must agree on the owning declaration
+// at each site. CALLS compares owners separately before aggregation.
+const ownedSites = new Set([
+  'USES',
+  'CALLABLE_PROPERTIES',
+  'FUNCTION_VALUES',
+  'PROPERTY_READS',
+  'PROPERTY_WRITES',
+]);
+
+function comparisonReport(producer, relation, report, exactOwners) {
+  if (!ownedSites.has(relation)) return { producer, ...report };
+  const sites = report.sites.map((site) => {
+    const pair = [site.owner, site.target];
+    if (exactOwners.has(siteKey(site))) pair.push(site.ownerDeclaration);
+    assert.ok(
+      pair.every((value) => typeof value === 'string' && value.trim()),
+      'Incomplete ' + relation + ' reference at ' + siteKey(site),
+    );
+    return { ...site, target: JSON.stringify(pair) };
+  });
+  return { producer, sites, edges: report.edges };
+}
+
+export async function compareProject(
+  root,
+  { onCompilerReport, ...options } = {},
+  expectedDiagnostics = [],
+  onReports = null,
+) {
   const key = path.relative(fixturesDirectory, root).split(path.sep).join('/');
   const inventory = manifest.declarationInventory.includes(key);
   const methodFacts = manifest.methodFacts.includes(key);
@@ -428,12 +524,15 @@ export async function compareProject(root, options = {}, expectedDiagnostics = [
     propertyAccess,
     projects: manifest.compilerProjects[key],
   });
+  // Graph extraction can fail before the full observation callback runs.
+  onCompilerReport?.(reference);
   assert.ok(
     relations.some((kind) => reference[kind].edges.length || reference[kind].sites.length),
     root + ': TypeScript reported no project-local declarations at any reference',
   );
   const bindings = {
     boundCalls: [],
+    freeCalls: [],
     parameterCalls: [],
     typeParameters: [],
     reads: [],
@@ -445,25 +544,19 @@ export async function compareProject(root, options = {}, expectedDiagnostics = [
     ...options,
     // Keep local declarations observable when a property read could bind to a same-named variable.
     ...(propertyAccess ? { keepLocalValueSymbols: true } : {}),
+    onFreeCallSite(site) {
+      bindings.freeCalls.push(site);
+      options.onFreeCallSite?.(site);
+    },
     onScopeResolved(observation) {
-      for (const file of observation.parsedFiles) {
-        for (const def of file.localDefs) {
-          if (def.type === 'Class') classes.push(def);
-          if (methodFacts && def.type === 'Method' && def.declarationRange) {
-            const { startLine, startCol } = def.declarationRange;
-            methodReturns.set(file.filePath + '#' + startLine + ':' + startCol, def.returnType);
-          }
-        }
-      }
-      recordBindings(observation, bindings);
+      recordBindings(observation, bindings, classes, methodFacts ? methodReturns : undefined);
     },
   });
-  const observed = graphReport(
+  const { observed, freeCallSites } = graphReport(
     pipeline.graph,
     { ...bindings, classes, methodReturns },
     { inventory, methodFacts, propertyAccess },
   );
-  observed.CALLS = compareCallObservations(reference, observed.CALLS);
   observed.TYPE_PARAMETER_USES.sites = bindings.typeParameters;
   // Each compiler-selected variable read must have a binding at the same range.
   // The observer also sees property reads, argument reads and other syntax.
@@ -473,24 +566,32 @@ export async function compareProject(root, options = {}, expectedDiagnostics = [
   );
   const checkedReads = new Set(reference.VARIABLE_READS.sites.map(siteKey));
   observed.VARIABLE_READS.sites = bindings.reads.filter((site) => checkedReads.has(siteKey(site)));
+  // Collect every independent observation before the first comparison can throw.
+  onReports?.({ reference, observed, publishedCalls: observed.CALLS.edges, freeCallSites });
+  const failures = [];
+  // The audit retains observed, including the original source ranges on published calls.
+  const calls = compareCallObservations(reference, observed.CALLS, freeCallSites, failures);
   for (const relation of relations) {
-    if (!reference[relation].edges.length && !reference[relation].sites.length) {
-      assert.deepEqual(
-        observed[relation],
-        { sites: [], edges: [] },
-        root + ': unexpected ' + relation,
-      );
-      continue;
-    }
+    const actual = relation === 'CALLS' ? calls : observed[relation];
     try {
+      if (!reference[relation].edges.length && !reference[relation].sites.length) {
+        assert.deepEqual(actual, { sites: [], edges: [] }, root + ': unexpected ' + relation);
+        continue;
+      }
+      const exactOwners = new Set(
+        reference[relation].sites.filter((site) => site.ownerDeclaration).map(siteKey),
+      );
       compareReports(
-        { producer: 'TypeScript', ...reference[relation] },
-        { producer: 'GitNexus', ...observed[relation] },
+        comparisonReport('TypeScript', relation, reference[relation], exactOwners),
+        comparisonReport('GitNexus', relation, actual, exactOwners),
       );
     } catch (cause) {
-      throw new Error(path.basename(root) + ' ' + relation, { cause });
+      failures.push(new Error(path.basename(root) + ' ' + relation, { cause }));
     }
   }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length)
+    throw new AggregateError(failures, failures.map((error) => error.message).join('\n'));
   return {
     pipeline,
     counts: Object.fromEntries(
@@ -521,15 +622,23 @@ export async function compareProjects(fixtures, diagnostics, diagnosticsOnly = n
     throw new AggregateError(failures, `${failures.length} TypeScript conformance fixtures failed`);
 }
 
+export function registeredTypeScriptProjects() {
+  const corpus = path.join(fixturesDirectory, 'compiler-conformance');
+  return [
+    ...readdirSync(corpus, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith('typescript-'))
+      .map((entry) => 'compiler-conformance/' + entry.name),
+    ...manifest.projects,
+    ...manifest.diagnosticsOnly,
+  ];
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const controls = ['controls.test.mjs', 'capture-controls.test.mjs', 'product/mcp-tools.ts'].map(
     (file) => fileURLToPath(new URL(file, import.meta.url)),
   );
   runTestFiles(controls, { serial: false });
 
-  const corpus = fileURLToPath(
-    new URL('../../../test/fixtures/compiler-conformance/', import.meta.url),
-  );
   const diagnostics = JSON.parse(
     readFileSync(new URL('./diagnostics.json', import.meta.url), 'utf8'),
   );
@@ -539,13 +648,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       diagnostics,
     );
   } else {
-    const projects = [
-      ...readdirSync(corpus, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory() && entry.name.startsWith('typescript-'))
-        .map((entry) => 'compiler-conformance/' + entry.name),
-      ...manifest.projects,
-      ...manifest.diagnosticsOnly,
-    ];
+    const projects = registeredTypeScriptProjects();
     const registered = new Set(projects);
     assert.equal(registered.size, projects.length, 'Duplicate TypeScript project registration');
     for (const key of Object.keys(diagnostics))
@@ -555,6 +658,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       diagnostics,
       new Set(manifest.diagnosticsOnly),
     );
-    runResolutionChecks(import.meta.url);
+    // Each suite may launch both a native compiler and a parse worker.
+    // Leave small hosts serial and cap larger hosts at two test processes.
+    runResolutionChecks(import.meta.url, {
+      parallel: availableParallelism() > 1 && process.availableMemory() >= 4 * 1024 ** 3,
+    });
   }
 }

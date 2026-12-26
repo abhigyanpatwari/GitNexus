@@ -1015,6 +1015,19 @@ export async function run(token: string) {
   });
 });
 
+it('keeps a qualified type reference without reading its namespace prefixes as values', () => {
+  const name = 'api.lib.Models.More.User';
+  const matches = emitTsScopeCaptures(`type T = ${name};\nconst value = ${name};`, 'test.ts');
+  expect(matches.flatMap((m) => m['@reference.type_reference']?.text ?? [])).toEqual([name]);
+  const reads = matches.flatMap((m) => m['@reference.read.member'] ?? []);
+  expect(reads.map((read) => [read.range.startLine, read.text])).toEqual([
+    [2, 'api.lib'],
+    [2, 'api.lib.Models'],
+    [2, 'api.lib.Models.More'],
+    [2, name],
+  ]);
+});
+
 describe('emitTsScopeCaptures — member reads under `await obj.m<T>()`', () => {
   // `await svc.verify<string>(t)` parses as
   // `call_expression(function: await_expression(member_expression))`, so the

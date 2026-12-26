@@ -8,29 +8,4 @@
  * Vue-specific guessing is required — the exact-path branch finds them first.
  */
 
-import type { NodeWorkspacePackages } from '../typescript/workspace-packages.js';
-import { resolveTsTarget } from '../typescript/import-target.js';
-import type { TsconfigIndex } from '../typescript/tsconfig.js';
-
-interface VueResolutionConfig {
-  readonly tsconfigs?: TsconfigIndex | null;
-  readonly nodeWorkspacePackages?: NodeWorkspacePackages | null;
-}
-
-/** Build the Vue `resolveImportTarget` adapter. */
-export function makeVueResolveImportTarget(): (
-  targetRaw: string,
-  fromFile: string,
-  allFilePaths: ReadonlySet<string>,
-  resolutionConfig?: unknown,
-) => string | readonly string[] | null {
-  return (targetRaw, fromFile, allFilePaths, resolutionConfig) => {
-    const cfg = resolutionConfig as VueResolutionConfig | undefined;
-    return resolveTsTarget(targetRaw, {
-      fromFile,
-      allFilePaths,
-      tsconfigs: cfg?.tsconfigs ?? null,
-      nodeWorkspacePackages: cfg?.nodeWorkspacePackages ?? null,
-    });
-  };
-}
+export { makeTsResolveImportTarget as makeVueResolveImportTarget } from '../typescript/import-target.js';

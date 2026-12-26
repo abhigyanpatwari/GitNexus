@@ -1,13 +1,21 @@
-/** Object binding patterns in formal parameters, shared by the two ECMAScript grammars. */
+/** Binding patterns in formal parameters, shared by the two ECMAScript grammars. */
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { canonicalTypeScriptName, literalMethodName } from './identifiers.js';
+import {
+  canonicalTypeScriptName,
+  isValueIdentifier,
+  JS_IDENT_PART,
+  isArrayElementIndex,
+  literalMethodName,
+  SIMPLE_IDENT_RE,
+} from './identifiers.js';
 import { recordParamGuards, type ParamAccessGuard } from './module-kind.js';
 import { reducesToContainedType } from './interpret.js';
+import { namedUnion } from './receiver-guards.js';
+import { TUPLE_BINDING_PREFIX, tupleBinding } from './tuple-elements.js';
 
 const MAX_DESTRUCTURE_DEPTH = 6;
-export const JS_IDENT_PART = String.raw`[$_\p{ID_Start}][$\p{ID_Continue}\u200C\u200D]*`;
-const SIMPLE_IDENT_RE = new RegExp(`^${JS_IDENT_PART}$`, 'u');
+export { JS_IDENT_PART } from './identifiers.js';
 const DOTTED_IDENT_RE = new RegExp(String.raw`^${JS_IDENT_PART}(?:\.${JS_IDENT_PART})*$`, 'u');
 const UNINFORMATIVE_TYPES = new Set([
   'any',
@@ -197,40 +205,34 @@ export function createParamFieldEmitter(out: CaptureMatch[]): EmitParamField {
   };
 }
 
+/** TypeScript wraps formals. JavaScript uses the pattern itself or the left side of a default. */
+function parameterPattern(param: SyntaxNode): SyntaxNode {
+  return param.childForFieldName('pattern') ?? param.childForFieldName('left') ?? param;
+}
+
 function objectPattern(param: SyntaxNode): SyntaxNode | null {
-  const pattern = param.childForFieldName('pattern') ?? param.childForFieldName('left') ?? param;
+  const pattern = parameterPattern(param);
   return pattern.type === 'object_pattern' ? pattern : null;
 }
 
-/** Names bound by `...rest` elements of an object pattern, nested object patterns included. */
-function collectRestBinders(pattern: SyntaxNode, depth = 0): string[] {
-  if (depth >= MAX_DESTRUCTURE_DEPTH) return [];
-  const names: string[] = [];
-  for (const child of pattern.namedChildren) {
-    if (child?.type === 'rest_pattern') {
-      const binder = child.firstNamedChild;
-      if (binder && BINDING_IDENTIFIERS.has(binder.type))
-        names.push(canonicalTypeScriptName(binder.text));
-      continue;
-    }
-    const target = child && patternProperty(child)?.target;
-    if (target?.type === 'object_pattern') names.push(...collectRestBinders(target, depth + 1));
-  }
-  return names;
+/** Both ordinary and rest parameters can destructure a tuple. */
+export function arrayParameterPattern(pattern: SyntaxNode | null) {
+  if (pattern?.type === 'rest_pattern') pattern = pattern.firstNamedChild;
+  return pattern?.type === 'array_pattern' ? pattern : undefined;
 }
 
 /** Preserve the local binder, a `...rest` binder included, even when no receiver type can be proved. */
 export function captureDestructuredParamNames(
   fn: SyntaxNode,
   match: Record<string, Capture>,
+  boundNames: (pattern: SyntaxNode) => readonly SyntaxNode[],
 ): void {
   const names: string[] = [];
   for (const param of fn.childForFieldName('parameters')?.namedChildren ?? []) {
-    const pattern = param && objectPattern(param);
-    if (pattern) {
-      for (const field of collectObjectPatternFields(pattern)) names.push(field.localName);
-      names.push(...collectRestBinders(pattern));
-    }
+    const target = param && parameterPattern(param);
+    const pattern = target?.type === 'rest_pattern' ? target.firstNamedChild : target;
+    if (pattern?.type !== 'array_pattern' && pattern?.type !== 'object_pattern') continue;
+    for (const local of boundNames(pattern)) names.push(canonicalTypeScriptName(local.text));
   }
   if (names.length)
     match['@scope.lexical-names'] = syntheticCapture(
@@ -262,12 +264,27 @@ function declaredFieldAnnotation(
     const member = inlineProperty(node, field.path[consumed]);
     if (!member) return undefined;
     leafDefaulted = providesObjectDefault(field.defaults[consumed]);
-    optional = member.children.some((child) => child?.type === '?') && !leafDefaulted;
+    optional = member.children.some((child) => child?.type === '?');
     node = member.childForFieldName('type')?.lastNamedChild ?? null;
     consumed++;
-    if (optional && consumed < field.path.length) return undefined;
+    if (optional && !leafDefaulted && consumed < field.path.length) return undefined;
   }
   return node ? { node, consumed, optional, leafDefaulted } : undefined;
+}
+
+/** A named union is evidence for a bound value. A carrier still needs
+ * one object type before we can select another property from it. */
+function leafParameterType(node: SyntaxNode, optional: boolean, defaulted: boolean, leaf: boolean) {
+  // A default removes undefined, but cannot select a receiver from an optional union.
+  if (leaf && !optional) {
+    const arms = namedUnion(node);
+    if (arms?.length) return arms.join(' | ');
+  }
+  return normalizeDestructureParamType(
+    optional && !defaulted ? node.text + ' | undefined' : node.text,
+    defaulted,
+    leaf,
+  );
 }
 
 function declaredFieldType(
@@ -278,32 +295,133 @@ function declaredFieldType(
   const evidence = declaredFieldAnnotation(field, annotation, defaulted);
   if (!evidence) return;
   const { node, consumed, optional, leafDefaulted } = evidence;
-  const spelling = optional ? node.text + ' | undefined' : node.text;
-  const name = normalizeDestructureParamType(
-    spelling,
-    leafDefaulted,
-    consumed === field.path.length,
-  );
+  const name = leafParameterType(node, optional, leafDefaulted, consumed === field.path.length);
   return name ? { name, consumed, anchor: node } : undefined;
 }
 
-/** Count commas in the binding pattern, including elisions. A spread
- * or optional slot cannot prove a single definite element type. */
+function arrayBindingTarget(child: SyntaxNode) {
+  if (child.type === 'assignment_pattern') return child.childForFieldName('left');
+  if (child.type === 'rest_pattern') return child.namedChildren.find((node) => !node.isExtra);
+  return child;
+}
+
+/** Commas, including elisions, advance the slot. Nested patterns own their commas. */
+function* arrayPositions(pattern: SyntaxNode) {
+  const stack = [{ children: pattern.children.values(), index: 0 }];
+  const path: number[] = [];
+  for (let frame = stack.at(-1); frame; frame = stack.at(-1)) {
+    const child = frame.children.next().value;
+    // A value spread hides the positions of the remaining literal elements.
+    if (!child || child.type === 'spread_element') {
+      stack.pop();
+      path.pop();
+      continue;
+    }
+    if (child.type === ',') frame.index++;
+    if (!child.isNamed || child.isExtra) continue;
+    const local = arrayBindingTarget(child);
+    if (local?.type !== pattern.type) {
+      yield { path: [...path, frame.index], child, local };
+    } else if (child.type === 'rest_pattern') {
+      // Rest is last and destructures the remaining slots at the current offset.
+      frame.children = local.children.values();
+    } else {
+      path.push(frame.index);
+      stack.push({ children: local.children.values(), index: 0 });
+    }
+  }
+}
+
+interface ArrayBinding {
+  local: SyntaxNode;
+  path: number[];
+  rest: boolean;
+  /** Undefined means absent. An empty string records a default without a known constructor. */
+  defaulted: string | undefined;
+}
+
+export function* arrayBindings(pattern: SyntaxNode): Generator<ArrayBinding> {
+  for (const { path, child, local } of arrayPositions(pattern)) {
+    if (local?.type !== 'identifier') continue;
+    const value = child.type === 'assignment_pattern' && child.childForFieldName('right');
+    yield {
+      local,
+      path,
+      rest: child.type === 'rest_pattern',
+      defaulted: value ? (newExprConstructorName(value) ?? '') : undefined,
+    };
+  }
+}
+
+/** A labeled rest element has a rest_pattern name, an unlabeled one is a rest_type. */
+function isTupleSpread(element: SyntaxNode): boolean {
+  return element.type === 'rest_type' || element.childForFieldName('name')?.type === 'rest_pattern';
+}
+
+function fixedPositions(type: SyntaxNode) {
+  const elements = type.namedChildren.filter((item) => !item.isExtra);
+  const spread = elements.findIndex(isTupleSpread);
+  const last = elements[spread];
+  const rest =
+    last?.type === 'rest_type'
+      ? last.firstNamedChild
+      : last?.childForFieldName('type')?.lastNamedChild;
+  const repeated =
+    spread === elements.length - 1 && rest?.type === 'array_type'
+      ? rest.firstNamedChild
+      : undefined;
+  return { elements, fixed: spread < 0 ? elements.length : spread, repeated };
+}
+
+type TuplePositions = Map<number, ReturnType<typeof fixedPositions>>;
+
+function tupleMemberType(tuple: SyntaxNode, index: number, positions: TuplePositions) {
+  let slots = positions.get(tuple.id);
+  if (!slots) {
+    slots = fixedPositions(tuple);
+    positions.set(tuple.id, slots);
+  }
+  if (index >= slots.fixed) {
+    if (slots.repeated) return { type: slots.repeated, optional: false };
+    return;
+  }
+  const slot = slots.elements[index];
+  const optional = slot.type === 'optional_parameter' || slot.type === 'optional_type';
+  if (slot.type === 'optional_type') return { type: slot.firstNamedChild, optional };
+  if (slot.type === 'required_parameter' || slot.type === 'optional_parameter')
+    return { type: slot.childForFieldName('type')?.lastNamedChild, optional };
+  return { type: slot, optional };
+}
+
+function tupleParameterSlot(tuple: SyntaxNode, binding: ArrayBinding, positions: TuplePositions) {
+  let type = tuple;
+  let optional = false;
+  let consumed = 0;
+  for (; consumed < binding.path.length; consumed++) {
+    if (optional || (binding.rest && consumed === binding.path.length - 1)) break;
+    const index = binding.path[consumed];
+    while (type.type === 'readonly_type' || type.type === 'parenthesized_type') {
+      type = type.lastNamedChild;
+    }
+    if (type.type === 'array_type') {
+      type = type.firstNamedChild;
+      continue;
+    }
+    if (type.type !== 'tuple_type') break;
+    const member = tupleMemberType(type, index, positions);
+    if (!member) break;
+    if (!member.type) return;
+    type = member.type;
+    optional = member.optional;
+  }
+  return { type, optional, consumed };
+}
+
 function* tupleParameterElements(pattern: SyntaxNode, tuple: SyntaxNode) {
-  if (tuple.type !== 'tuple_type') return;
-  const elements = tuple.namedChildren.filter((item) => item.type !== 'comment');
-  let index = 0;
-  for (const child of pattern.children) {
-    if (child.type === ',') index++;
-    if (child.type !== 'identifier') continue;
-    const element = elements[index];
-    if (!element || element.type === 'rest_type') return;
-    if (element.type === 'optional_type' || element.type === 'optional_parameter') continue;
-    const type =
-      element.type === 'required_parameter'
-        ? element.childForFieldName('type')?.lastNamedChild
-        : element;
-    if (type) yield { local: child, type };
+  const positions = new Map<number, ReturnType<typeof fixedPositions>>();
+  for (const binding of arrayBindings(pattern)) {
+    const slot = tupleParameterSlot(tuple, binding, positions);
+    if (slot?.consumed === binding.path.length) yield { local: binding.local, type: slot.type };
   }
 }
 
@@ -313,12 +431,13 @@ export function* typedParameterElements(parameter: SyntaxNode) {
   const pattern = parameter.childForFieldName('pattern');
   const type = parameter.childForFieldName('type')?.lastNamedChild;
   if (!pattern || !type) return;
-  if (pattern.type === 'identifier') yield { local: pattern, type };
-  if (pattern.type === 'array_pattern') yield* tupleParameterElements(pattern, type);
+  if (isValueIdentifier(pattern)) yield { local: pattern, type };
+  const array = arrayParameterPattern(pattern);
+  if (array) yield* tupleParameterElements(array, type);
   if (pattern.type !== 'object_pattern') return;
   for (const field of collectObjectPatternFields(pattern)) {
     const fact = declaredFieldAnnotation(field, type, false);
-    if (fact && !fact.optional && fact.consumed === field.path.length)
+    if (fact && (!fact.optional || fact.leafDefaulted) && fact.consumed === field.path.length)
       yield { local: field.localNode, type: fact.node };
   }
 }
@@ -366,30 +485,137 @@ function inferredFieldType(
   return undefined;
 }
 
-function emitDestructuredParams(param: SyntaxNode, out: CaptureMatch[]): void {
-  for (const { local, type } of typedParameterElements(param)) {
-    const name = normalizeDestructureParamType(type.text, false, true);
-    if (name) emitDirectParamBinding(canonicalTypeScriptName(local.text), name, local, out);
+function emitArrayBinding(local: SyntaxNode, type: string, marker: string, out: CaptureMatch[]) {
+  out.push({
+    '@type-binding.name': syntheticCapture(
+      '@type-binding.name',
+      local,
+      canonicalTypeScriptName(local.text),
+    ),
+    '@type-binding.type': syntheticCapture('@type-binding.type', local, type),
+    [marker]: syntheticCapture(marker, local, type),
+  });
+}
+
+/** A saved constant subscript selects the same slot as positional destructuring.
+ * Delay resolution until lexical claims, tuple aliases and their imports are bound. */
+export function captureIndexedBinding(
+  local: SyntaxNode,
+  value: SyntaxNode,
+  out: CaptureMatch[],
+): void {
+  const declaration = local.parent;
+  if (
+    declaration?.parent?.childForFieldName('kind')?.type !== 'const' ||
+    declaration.childForFieldName('type')
+  )
+    return;
+  const path: number[] = [];
+  let source = value;
+  while (source.type === 'subscript_expression') {
+    const key = literalMethodName(source.childForFieldName('index'));
+    const index = Number(key);
+    if (
+      path.length === MAX_DESTRUCTURE_DEPTH ||
+      !isArrayElementIndex(index) ||
+      String(index) !== key
+    )
+      return;
+    path.push(index);
+    source = source.childForFieldName('object');
+    if (!source) return;
+  }
+  if (source.type !== 'identifier') return;
+  path.reverse();
+  const slot = tupleBinding(source.text, path, 'index', undefined);
+  emitArrayBinding(local, slot, '@type-binding.destructured', out);
+}
+
+function arrayBindingSpelling(
+  source: SyntaxNode,
+  binding: ArrayBinding,
+  slot: ReturnType<typeof tupleParameterSlot>,
+  parameter: boolean,
+): string {
+  const { path, rest, defaulted } = binding;
+  const raw = slot?.type.text ?? source.text;
+  const element = slot?.optional ? raw + '?' : raw;
+  if (slot?.consumed !== path.length) {
+    const remaining = slot?.consumed ? path.slice(slot.consumed) : path;
+    return tupleBinding(element, remaining, rest, defaulted);
+  }
+  const normalized =
+    parameter || defaulted !== undefined
+      ? leafParameterType(slot.type, slot.optional, defaulted !== undefined, true)
+      : null;
+  if (normalized && defaulted === undefined) return normalized;
+  return tupleBinding('[' + (normalized ?? element) + ']', [0], false, defaulted);
+}
+
+function emitDestructuredParams(param: SyntaxNode, pattern: SyntaxNode, out: CaptureMatch[]): void {
+  const type = param.childForFieldName('type')?.lastNamedChild;
+  const value = param.childForFieldName('value');
+  const parameter = param.type !== 'variable_declarator';
+  const marker = parameter ? '@type-binding.parameter' : '@type-binding.annotation';
+  const source = type ?? value;
+  if (!source) return;
+  if (type || source.type === 'identifier') {
+    // Project written slots once. A deferred local needs only its own element,
+    // while an alias or source identifier still needs the path after binding.
+    const positions: TuplePositions = new Map();
+    for (const binding of arrayBindings(pattern)) {
+      const slot = type && tupleParameterSlot(type, binding, positions);
+      const spelling = arrayBindingSpelling(source, binding, slot, parameter);
+      emitArrayBinding(binding.local, spelling, type ? marker : '@type-binding.destructured', out);
+    }
+    return;
+  }
+  emitArrayConstructors(source, pattern, out);
+}
+
+function emitArrayConstructors(source: SyntaxNode, pattern: SyntaxNode, out: CaptureMatch[]): void {
+  const literal =
+    source.type === 'as_expression' && source.lastChild?.type === 'const'
+      ? source.firstNamedChild
+      : source;
+  if (literal?.type !== 'array') return;
+  const constructors = new Map<string, string>();
+  for (const { child, path } of arrayPositions(literal)) {
+    const name = newExprConstructorName(child);
+    if (name) constructors.set(path.join(','), name);
+  }
+  for (const { local, path, rest } of arrayBindings(pattern)) {
+    const name = !rest && constructors.get(path.join(','));
+    if (name) emitArrayBinding(local, name, '@type-binding.constructor', out);
+  }
+}
+
+function emitObjectParameter(param: SyntaxNode, emit: EmitParamField): void {
+  const pattern = objectPattern(param);
+  if (!pattern) return;
+  const type = param.childForFieldName('type')?.lastNamedChild;
+  const value = param.childForFieldName('value');
+  for (const field of collectObjectPatternFields(pattern)) {
+    const evidence = type
+      ? declaredFieldType(field, type, providesObjectDefault(value))
+      : inferredFieldType(field, value);
+    if (evidence) emit(field, evidence);
   }
 }
 
 export function synthesizeTsDestructuredParamBindings(root: SyntaxNode, out: CaptureMatch[]): void {
   const emit = createParamFieldEmitter(out);
-  for (const param of root.descendantsOfType('required_parameter')) {
-    if (param.childForFieldName('pattern')?.type === 'array_pattern') {
-      emitDestructuredParams(param, out);
-      continue;
+  const bindings = root.descendantsOfType(['array_pattern', 'required_parameter']);
+  for (const pattern of bindings) {
+    if (pattern.type === 'array_pattern' && pattern.parent?.type === 'variable_declarator') {
+      emitDestructuredParams(pattern.parent, pattern, out);
     }
-    const pattern = objectPattern(param);
-    if (!pattern) continue;
-    const type = param.childForFieldName('type')?.lastNamedChild;
-    const value = param.childForFieldName('value');
-    for (const field of collectObjectPatternFields(pattern)) {
-      const evidence = type
-        ? declaredFieldType(field, type, providesObjectDefault(value))
-        : inferredFieldType(field, value);
-      if (evidence) emit(field, evidence);
-    }
+  }
+  for (const param of bindings) {
+    if (param.type !== 'required_parameter') continue;
+    const array = arrayParameterPattern(param.childForFieldName('pattern'));
+    if (array) emitDestructuredParams(param, array, out);
+    else emitObjectParameter(param, emit);
   }
 }
 
@@ -420,7 +646,15 @@ export function recordParamAccessGuards(
   filePath: string,
   matches: readonly CaptureMatch[],
 ): void {
-  if (!matches.some((match) => match['@scope.lexical-names'])) return;
+  if (
+    !matches.some(
+      (match) =>
+        match['@scope.lexical-names'] ||
+        match['@type-binding.map-tuple-entry'] ||
+        match['@type-binding.type']?.text.startsWith(TUPLE_BINDING_PREFIX),
+    )
+  )
+    return;
   const safe: Record<string, ParamAccessGuard> = {};
   for (const access of root.descendantsOfType('member_expression')) {
     const optional =

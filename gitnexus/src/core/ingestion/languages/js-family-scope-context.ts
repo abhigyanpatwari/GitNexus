@@ -21,7 +21,7 @@
  * language is a parameter — each provider passes its own sibling.
  */
 
-import type { ParsedFile } from 'gitnexus-shared';
+import type { ParsedFile, ParsedImport } from 'gitnexus-shared';
 import { getLanguageFromFilename, SupportedLanguages } from 'gitnexus-shared';
 import { extractParsedFile } from '../scope-extractor-bridge.js';
 import type { LanguageProvider } from '../language-provider.js';
@@ -59,15 +59,19 @@ export interface JsFamilyScopeContextOptions {
 function enqueueSiblingTargets(
   parsed: ParsedFile,
   current: string,
-  resolveTargets: (targetRaw: string, fromFile: string) => readonly string[],
+  resolveTargets: (
+    parsedImport: ParsedImport,
+    fromFile: string,
+    owner: ParsedFile,
+  ) => readonly string[],
   allScannedPaths: ReadonlySet<string>,
   siblingLanguage: SupportedLanguages.TypeScript | SupportedLanguages.JavaScript,
   visited: Set<string>,
   queue: string[],
 ): void {
   for (const parsedImport of parsed.parsedImports) {
-    if (parsedImport.targetRaw.trim().length === 0) continue;
-    for (const targetPath of resolveTargets(parsedImport.targetRaw, current)) {
+    if (!parsedImport.targetRaw?.trim()) continue;
+    for (const targetPath of resolveTargets(parsedImport, current, parsed)) {
       if (!allScannedPaths.has(targetPath)) continue;
       if (getLanguageFromFilename(targetPath) !== siblingLanguage) continue;
       if (visited.has(targetPath)) continue;
@@ -98,8 +102,21 @@ export function collectJsFamilyScopeContextPaths(
     resolutionConfig,
   } = options;
 
-  const resolveTargets = (targetRaw: string, fromFile: string): readonly string[] => {
-    const resolved = resolveImportTarget(targetRaw, fromFile, allScannedPaths, resolutionConfig);
+  const resolveTargets = (
+    parsedImport: ParsedImport,
+    fromFile: string,
+    owner: ParsedFile,
+  ): readonly string[] => {
+    const resolved = resolveImportTarget(
+      parsedImport.targetRaw,
+      fromFile,
+      allScannedPaths,
+      resolutionConfig,
+      {
+        parsedFiles: [owner],
+        parsedImport,
+      },
+    );
     if (resolved === null) return [];
     if (typeof resolved === 'string') return [resolved];
     return resolved;

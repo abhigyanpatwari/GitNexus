@@ -13,6 +13,10 @@
 
 import { describe, it, expect } from 'vitest';
 import { emitJsScopeCaptures } from '../../../../src/core/ingestion/languages/javascript/captures.js';
+import {
+  collectCommonJsModuleKind,
+  declarationScope,
+} from '../../../../src/core/ingestion/languages/typescript/module-kind.js';
 
 function matchesFor(src: string) {
   return emitJsScopeCaptures(src, 'test.js');
@@ -285,8 +289,8 @@ describe('emitJsScopeCaptures — JSDoc @extends / @implements (#1646)', () => {
 
     expect(jsDocInherits(matchedExtends)).toEqual([
       {
-        name: 'Base',
-        qualifiedName: undefined,
+        name: 'ns.Base',
+        qualifiedName: 'ns.Base',
         kind: undefined,
         typeArguments: '<Map<string, number>>',
       },
@@ -420,4 +424,135 @@ describe('emitJsScopeCaptures — JSDoc @extends / @implements (#1646)', () => {
       ),
     ).toBe(true);
   });
+});
+
+it('captures only local names in direct, defaulted and mixed parameter patterns', () => {
+  const matches =
+    matchesFor(String.raw`function direct([first, , [inner = fallback()], ...tail], [last] = []) {}
+function mixed([{key: target}, ...[extra]], {rows: [nested]}) {}
+function rest(...[{entry: callback}]) {}
+function escaped([\u0069tem]) {}
+function plain(value) {}`);
+  const names = matches.flatMap((match) => {
+    const capture = match['@scope.lexical-names'];
+    return capture ? [[capture.range.startLine, JSON.parse(capture.text)]] : [];
+  });
+  expect(names).toEqual([
+    [1, ['first', 'inner', 'tail', 'last']],
+    [2, ['target', 'extra', 'nested']],
+    [3, ['callback']],
+    [4, ['item']],
+  ]);
+});
+
+it.each([
+  'class User {}',
+  "import * as api from './api.js'; import { User } from './impl.js';",
+  "/** @import * as api from './api.js' */\nconst { User } = require('./impl');",
+  "const api = require('./api'); const { User } = require('./impl');",
+])('preserves a qualified JSDoc return beside a constructor namesake in %s', (declarations) => {
+  const matches = matchesFor(`${declarations}
+/** @returns {Promise<api.User>} */
+async function read() { return new User(); }`);
+  const result = matches.find((match) => match['@type-binding.return']);
+  expect(result?.['@type-binding.type']?.text).toBe('Promise<api.User>');
+});
+
+it('keeps a CommonJS construction separate from the written qualification', () => {
+  const matches = matchesFor(`const { User } = require('./impl');
+/** @returns {Promise<api.User>} */
+async function direct() { return new User(); }
+/** @returns {Promise<api.User>} */
+async function shadowed(User) { return new User(); }
+/** @returns {Promise<api.User>} */
+async function mixed(flag) { if (flag) return new User(); return other(); }`);
+  const results = matches.filter((match) => match['@type-binding.return']);
+  expect(results.map((match) => match['@type-binding.type']?.text)).toEqual([
+    'Promise<api.User>',
+    'Promise<api.User>',
+    'Promise<api.User>',
+  ]);
+  expect(results.map((match) => match['@jsdoc.constructed-result']?.text)).toEqual([
+    'Promise<User>',
+    undefined,
+    undefined,
+  ]);
+});
+
+it('captures local spread and literal arguments independently of import text', () => {
+  const source = [
+    'function local(a, b) {}',
+    "function invoke(...args) { local(...args, 'tag'); }",
+    'function empty() { local(); }',
+  ].join('\n');
+  const facts = (text: string) => {
+    matchesFor(text);
+    return declarationScope(collectCommonJsModuleKind('test.js'))?.callArguments;
+  };
+  const script = facts(source);
+  expect(Object.values(script ?? {})).toEqual([[{ spread: 'args' }, "'tag'"]]);
+  expect(facts(source + '\n/* unrelated import */')).toEqual(script);
+});
+
+it('anchors named JSDoc field types in the comment without adding function owners', () => {
+  const matches = matchesFor(
+    [
+      'class Store {',
+      '  /** @type {User} */',
+      '  user;',
+      '  /** @type {number} */',
+      '  count;',
+      '  /** @returns {Wrong} */',
+      '  data;',
+      '}',
+    ].join('\n'),
+  );
+  const refs = matches.filter((m) => m['@reference.type_reference']);
+  expect(refs.map((m) => m['@reference.name'])).toEqual([
+    {
+      name: '@reference.name',
+      text: 'User',
+      range: { startLine: 2, startCol: 13, endLine: 2, endCol: 17 },
+    },
+  ]);
+  expect(refs[0]['@reference.lookup-purpose']?.text).toBe('type');
+  expect(refs[0]['@reference.caller-scope']).toBeUndefined();
+});
+
+it('shadows only the local names from a multiline JSDoc import', () => {
+  const matches = matchesFor(
+    [
+      '/**',
+      ' * @import {',
+      ' *   User as Local,',
+      ' *   Item',
+      " * } from './models.js'",
+      ' */',
+      '/** @type {Item} */',
+      'let item;',
+      '/** @type {Local} */',
+      'let local;',
+      '/** @type {User} */',
+      'let user;',
+    ].join('\n'),
+  );
+  const refs = matches.filter((m) => m['@reference.type_reference']);
+  expect(refs.map((m) => m['@reference.name']?.text)).toEqual(['User']);
+});
+
+it('leaves only erased JSDoc receivers and their copies without a property owner', () => {
+  const members = matchesFor(`/** @import * as api from './api.js' */
+import { tags } from './values.js';
+function erased() { return api.tag(); }
+function parameter(api) { return api.tag(); }
+function local() { const api = tags; return (api).tag(); }
+function alias() { const copy = api; return copy.tag(); }
+function hoisted() { if (true) { var api = tags; } return api.tag(); }`).filter(
+    (match) => match['@reference.call.member'],
+  );
+  expect(
+    members.map(
+      (match) => (match['@reference.property-owner'] ?? match['@reference.receiver']).text,
+    ),
+  ).toEqual(['', 'api', 'api', '', 'api']);
 });

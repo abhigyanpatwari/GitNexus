@@ -1,23 +1,52 @@
 import path from 'node:path';
 import { compareCodeUnits } from '../../../../lib/utils.js';
-import { lookupLexicalName, makeScopeId } from 'gitnexus-shared';
+import {
+  lookupLexicalName,
+  makeScopeId,
+  nameClaimsFor,
+  soleBindingDefinition,
+} from 'gitnexus-shared';
+import { sourceRangeKey } from '../../utils/ast-helpers.js';
+import { immutableAliasTarget, literalValueKey } from './callable-aliases.js';
 import type {
   BindingRef,
   ParsedFile,
+  Range,
   ReferenceSite,
+  Scope,
   ScopeId,
   SymbolDefinition,
+  TypeRef,
 } from 'gitnexus-shared';
 import {
+  bindsTypeParameter,
+  claimedClassValue,
   findClassBindingInScope,
   findReceiverTypeBinding,
+  lookupNameClaim,
   moduleScopeIdOf,
 } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { declarationScope } from './module-kind.js';
-import { namespaceExportsForBindings } from '../../scope-resolution/scope/published-namespace-member.js';
-import { fileSelection, tsconfigFor, type TsconfigScope } from './tsconfig.js';
+import { constructorEvidence, projectedOwner } from './type-projections.js';
+import { tsQualifiedTypeLookupSpelling } from './interpret.js';
+import {
+  declaredNamespaceValue,
+  namespaceExportsForBindings,
+  namespaceFamilyOwner,
+  registerNamespaceFamily,
+  registerNamespaceAlias,
+} from '../../scope-resolution/scope/published-namespace-member.js';
+import { selectionOf, tsconfigFor, type TsconfigScope } from './tsconfig.js';
+import {
+  effectivePrograms,
+  mappedDeclarationTargets,
+  projectFileSelections,
+  selectProjectRoots,
+  type ProjectSelections,
+} from './declaration-companions.js';
 import {
   isProjectModule,
   topLevelDeclarationsAreProgramGlobal,
@@ -90,8 +119,26 @@ export function callStrictNullChecks(
   return modes.length === 1 ? false : 'mixed';
 }
 
-const scriptDeclarations = new WeakSet<SymbolDefinition>();
 const visibleGlobals = new WeakMap<ParsedFile, ReadonlyMap<string, readonly BindingRef[]>>();
+
+// JavaScript's import closure can omit declarations that apply to the whole
+// program. Keep their namespace names only, never a target for dispatch.
+type AmbientLookup = (scope: Scope, name: string) => boolean;
+const ambientNamespaces = new WeakMap<
+  ScopeResolutionIndexes['scopeTree'] | SemanticModel,
+  AmbientLookup
+>();
+
+export function shareAmbientNamespaces(indexes: ScopeResolutionIndexes, model?: SemanticModel) {
+  if (!model) return;
+  const names = ambientNamespaces.get(indexes.scopeTree);
+  if (names) ambientNamespaces.set(model, names);
+  else ambientNamespaces.delete(model);
+}
+
+export function hasAmbientNamespace(model: SemanticModel, scope: Scope | undefined, name: string) {
+  return !scope || ambientNamespaces.get(model)?.(scope, name) === true;
+}
 
 /** Keep a single project table when each importer shadows a different name. */
 class UnshadowedGlobals implements ReadonlyMap<string, BindingRef[]> {
@@ -162,47 +209,309 @@ export const projectNameFallback: ScopeResolver['isGlobalNameFallbackPlausible']
   site,
 }) =>
   candidate.filePath === callerParsed.filePath ||
-  !scriptDeclarations.has(candidate) ||
   !!visibleGlobals
     .get(callerParsed)
     ?.get(site?.name ?? candidate.qualifiedName ?? '')
     ?.some((ref) => ref.def.nodeId === candidate.nodeId);
 
-/** A unique spelling in the graph cannot make an out-of-scope script class visible. */
+/** Classes and interfaces both use class scopes. Neither escapes its enclosing block. */
+function hiddenLocalClass(owner: SymbolDefinition, at: ScopeId, indexes: ScopeResolutionIndexes) {
+  if ((owner.type !== 'Class' && owner.type !== 'Interface') || !owner.declarationRange)
+    return false;
+  const parent = indexes.scopeTree.getParent(
+    makeScopeId({ filePath: owner.filePath, range: owner.declarationRange, kind: 'Class' }),
+  );
+  return (
+    (parent?.kind === 'Function' || parent?.kind === 'Block') &&
+    at !== parent.id &&
+    !indexes.scopeTree.getAncestors(at).includes(parent.id)
+  );
+}
+
+/** A signature sees the other parameters and a named function expression.
+ * A declaration in the body cannot shadow the value in a parameter's query. */
+function parameterQueryScope(scope: Scope, at: Range, query?: string) {
+  if (!query || !scope.parent || scope.kind !== 'Function') return scope.id;
+  const local = nameClaimsFor(scope, query.split('.', 1)[0]);
+  const bodyOnly =
+    local.length &&
+    local.every(
+      ({ isParameter, range }) =>
+        !isParameter &&
+        (range.startLine > at.endLine ||
+          (range.startLine === at.endLine && range.startCol >= at.endCol)),
+    );
+  return bodyOnly ? scope.parent : scope.id;
+}
+
+/** Register a class value at its immutable initializer. The lexical claim
+ * selects that value for constructions and static access, even when an
+ * unrelated declaration supplies a type under the same name. */
+export function bindConstructorAliases(
+  file: ParsedFile,
+  aliases: Record<string, string>,
+  indexes: ScopeResolutionIndexes,
+) {
+  function aliasOwner(scope: Scope, binding: TypeRef, range: Range) {
+    const start =
+      binding.source === 'parameter-annotation' && binding.lookupPurpose === 'value'
+        ? parameterQueryScope(scope, range, aliases[sourceRangeKey(range)])
+        : scope.id;
+    const target = immutableAliasTarget(start, range, indexes, file.filePath, aliases);
+    if (!target) return;
+    return 'qualified' in target
+      ? qualifiedConstructorOwner(target.qualified, target.scope, indexes, target.at, file)
+      : soleBindingDefinition(target.bindings);
+  }
+
+  const additions = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
+  for (const scope of file.scopes) {
+    for (const [name, binding] of scope.typeBindings) {
+      const range = binding.bindingRange;
+      if (
+        !range ||
+        (binding.source !== 'assignment-inferred' && binding.source !== 'parameter-annotation')
+      )
+        continue;
+      const def = aliasOwner(scope, binding, range);
+      if (def?.type !== 'Class') continue;
+      const bucket = additions.get(scope.id) ?? new Map<string, BindingRef[]>();
+      if (bucket.has(name)) continue;
+      bucket.set(name, [{ def, origin: 'local', declarationRange: range }]);
+      additions.set(scope.id, bucket);
+    }
+  }
+}
+
+/** Resolve private object members at the data property's declaration. */
+export function literalConstructorOwner(
+  path: string,
+  scope: ScopeId,
+  indexes: ScopeResolutionIndexes,
+  position: Pick<Range, 'startLine' | 'startCol'> | undefined,
+  file: ParsedFile,
+  rootClaim?: ReturnType<typeof lookupNameClaim>,
+) {
+  const facts = declarationScope(file.captureSideChannel);
+  if (!facts?.literalValues) return;
+  const dot = path.indexOf('.');
+  if (dot <= 0 || path.includes('.', dot + 1)) return;
+  const claim =
+    rootClaim ??
+    lookupNameClaim(scope, path.slice(0, dot), indexes, { purpose: 'value', position });
+  if (claim.status === 'blocked' || !claim.scope || claim.typeBinding) return;
+  const object = soleBindingDefinition(claim.bindings);
+  if (!object?.freshObject || !object.nameRange || object.filePath !== file.filePath) return;
+  const name = facts.literalValues[literalValueKey(object.nameRange, path.slice(dot + 1))];
+  if (!name) return;
+  const value = lookupNameClaim(claim.scope.id, name, indexes, {
+    purpose: 'value',
+    position: object.nameRange,
+  });
+  if (value.status === 'blocked') return;
+  const source = value.typeBinding?.bindingRange;
+  const original =
+    facts.valueAliases && source && value.scope?.filePath === file.filePath
+      ? immutableAliasTarget(value.scope.id, source, indexes, file.filePath, facts.valueAliases)
+      : undefined;
+  const target = soleBindingDefinition(
+    original && !('qualified' in original) ? original.bindings : value.bindings,
+  );
+  return target?.type === 'Class' ? target : undefined;
+}
+
+function qualifiedConstructorOwner(
+  path: string,
+  scope: ScopeId,
+  indexes: ScopeResolutionIndexes,
+  position: ReferenceSite['atRange'],
+  file: ParsedFile,
+) {
+  const dot = path.lastIndexOf('.');
+  const published = declaredNamespaceValue(
+    path.slice(0, dot),
+    path.slice(dot + 1),
+    scope,
+    indexes,
+    position,
+  );
+  if (published !== undefined) {
+    const owner = published?.size === 1 ? published.values().next().value?.def : undefined;
+    return owner?.type === 'Class' ? owner : undefined;
+  }
+  // A named import can acquire a type-only namespace through a re-export.
+  // Its target file supplies annotations but cannot supply a constructor.
+  const root = path.slice(0, path.indexOf('.'));
+  const claim = lookupNameClaim(scope, root, indexes, { purpose: 'value', position });
+  if (claim.imports.some((edge) => edge.kind === 'namespace' && edge.typeOnly)) return;
+  const literal = literalConstructorOwner(path, scope, indexes, position, file, claim);
+  if (literal) return literal;
+  const owner = findClassBindingInScope(scope, path, indexes, undefined, {
+    purpose: 'value',
+    position,
+    uniqueQualifiedNameFallback: false,
+  });
+  if (owner?.type === 'Class') return owner;
+}
+
+/** Type parameters shadow types only. In a construction, consult the
+ * independently claimed value rather than the parameter's bound. */
+export function constructorValue(
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined | null {
+  return constructedBinding(site.inScope, site.name, site.atRange, scopes);
+}
+
+export function constructedBinding(
+  scope: ScopeId,
+  name: string,
+  position: TypeRef['lookupPosition'],
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined | null {
+  if (!bindsTypeParameter(scope, name, scopes)) return;
+  return classValue(scope, name, scopes, position) ?? null;
+}
+
+export function classValue(
+  scope: ScopeId,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  position?: TypeRef['lookupPosition'],
+) {
+  const claim = lookupNameClaim(scope, name, scopes, { purpose: 'value', position });
+  return claimedClassValue(claim, name, scopes);
+}
+
+/** A qualified construction selects a value in the written namespace.
+ * A missing member cannot be supplied by a same-named local class. */
+export const resolveTsQualifiedConstructor: NonNullable<
+  ScopeResolver['resolveQualifiedConstructor']
+> = ({ call, rawQualifiedName, callerParsed }) => {
+  if (!call) return;
+  const { site, scopes } = call;
+  if (!rawQualifiedName.includes('.')) {
+    const value = constructorValue(site, scopes);
+    if (value === undefined) return;
+    return value ? [[value]] : [];
+  }
+  const owner = qualifiedConstructorOwner(
+    rawQualifiedName,
+    site.inScope,
+    scopes,
+    site.atRange,
+    callerParsed,
+  );
+  return owner ? [[owner]] : [];
+};
+
+/** A unique class named B cannot by itself establish the value of A.B. */
+export const isQualifiedClassReceiverCandidate: ScopeResolver['isBareClassReceiverCandidate'] = ({
+  candidate,
+  spelling,
+  inScope,
+  scopes,
+}) => {
+  if (!spelling.includes('.')) return true;
+  const owner = findClassBindingInScope(inScope, spelling, scopes, undefined, {
+    purpose: 'value',
+    uniqueQualifiedNameFallback: false,
+  });
+  return owner?.nodeId === candidate.nodeId;
+};
+
+export const checkConstructorScope = ((owner, _constructors, site, indexes) => {
+  if (
+    constructorEvidence(owner, site, indexes) === 'inaccessible' ||
+    (!site.rawQualifiedName &&
+      owner.qualifiedName === site.name &&
+      hiddenLocalClass(owner, site.inScope, indexes))
+  ) {
+    return { kind: 'inapplicable', candidateIds: [] };
+  }
+}) satisfies NonNullable<ScopeResolver['resolveConstructorCall']>;
+
+type ScriptVisibility = (
+  caller: ScopeId,
+  candidate: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+) => boolean;
+
+function hiddenReceiverBinding(
+  binding: TypeRef,
+  owner: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+  local: boolean,
+  visibleScript?: ScriptVisibility,
+) {
+  if (
+    binding.rawName !== owner.qualifiedName ||
+    (binding.source !== 'annotation' &&
+      binding.source !== 'parameter-annotation' &&
+      binding.source !== 'constructor-inferred')
+  )
+    return false;
+  if (!local && indexes.scopeTree.getScope(binding.declaredAtScope)?.filePath === owner.filePath)
+    return false;
+  const qualified = tsQualifiedTypeLookupSpelling(binding, indexes);
+  if (qualified === null) return true;
+  if (!qualified && visibleScript?.(binding.declaredAtScope, owner, indexes)) return false;
+  return !findClassBindingInScope(
+    qualified?.scope ?? binding.declaredAtScope,
+    qualified?.spelling ?? binding.rawName,
+    indexes,
+    undefined,
+    {
+      purpose: binding.source === 'constructor-inferred' ? 'value' : 'type',
+      position: binding.lookupPosition,
+      uniqueQualifiedNameFallback: false,
+    },
+  );
+}
+
+/** A unique spelling cannot make an out-of-scope receiver declaration visible. */
 export function receiverTypeIsOutOfScope(
   owner: SymbolDefinition,
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
+  visibleScript?: ScriptVisibility,
 ): boolean {
-  if (!scriptDeclarations.has(owner) || !site.explicitReceiver?.name || !owner.qualifiedName)
-    return false;
+  if (!site.explicitReceiver?.name || !owner.qualifiedName) return false;
+  if (owner.type !== 'Class' && owner.type !== 'Interface') return false;
+  const local = hiddenLocalClass(owner, site.inScope, indexes);
+  if (!local && indexes.scopeTree.getScope(site.inScope)?.filePath === owner.filePath) return false;
   const receiver = site.explicitReceiver.name;
-  if (
-    receiver === owner.qualifiedName ||
-    /^new\s+([\p{ID_Start}$_][\p{ID_Continue}$]*)\s*[(<]/u.exec(receiver)?.[1] ===
-      owner.qualifiedName
-  ) {
-    return !findClassBindingInScope(site.inScope, owner.qualifiedName, indexes, undefined, {
-      purpose: 'value',
-      position: site.atRange,
-      uniqueQualifiedNameFallback: false,
-    });
+  // A visible alias or its parameter may share the imported owner's name.
+  // Only the selected type declaration establishes visibility through that alias.
+  function visibleProjectedType(binding: TypeRef | undefined) {
+    return (
+      binding?.lookupPurpose === 'type' &&
+      projectedOwner(binding, site, indexes)?.nodeId === owner.nodeId
+    );
   }
-  const binding = findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, indexes, {
+
+  const sameName = receiver === owner.qualifiedName;
+  const constructed = /^new\s+([\p{ID_Start}$_][\p{ID_Continue}$]*)\s*[(<]/u.exec(receiver)?.[1];
+  if (sameName || constructed === owner.qualifiedName) {
+    const visible =
+      visibleScript?.(site.inScope, owner, indexes) ||
+      findClassBindingInScope(site.inScope, owner.qualifiedName, indexes, undefined, {
+        purpose: 'value',
+        position: site.atRange,
+        uniqueQualifiedNameFallback: false,
+      });
+    if (visible || !sameName) return !visible;
+  }
+  const binding = findReceiverTypeBinding(site.inScope, receiver, indexes, {
     purpose: 'value',
     position: site.atRange,
   });
-  if (
-    !binding ||
-    (binding.source !== 'annotation' && binding.source !== 'parameter-annotation') ||
-    binding.rawName !== owner.qualifiedName
-  )
-    return false;
-  return !findClassBindingInScope(binding.declaredAtScope, binding.rawName, indexes, undefined, {
-    purpose: 'type',
-    position: binding.lookupPosition,
-    uniqueQualifiedNameFallback: false,
-  });
+  if (sameName) return !visibleProjectedType(binding);
+  return (
+    !!binding &&
+    hiddenReceiverBinding(binding, owner, indexes, local, visibleScript) &&
+    !visibleProjectedType(binding)
+  );
 }
 
 export function rememberDeclarationProjects(
@@ -224,16 +533,8 @@ export function rememberDeclarationProjects(
   }
 }
 
-function includeDirectory(pattern: string): string {
-  const prefix = pattern.split(/[?*]/, 1)[0];
-  if (prefix.endsWith('/')) return prefix.slice(0, -1);
-  if (prefix === pattern && !path.posix.extname(prefix)) return prefix;
-  return prefix.slice(0, Math.max(0, prefix.lastIndexOf('/')));
-}
-
 type GlobalProject = TsconfigScope | string;
 type ProjectRoots = Map<GlobalProject, Set<ParsedFile>>;
-type ProjectSelections = Map<string, Map<TsconfigScope, ReturnType<typeof fileSelection>>>;
 
 function addMember<K, V>(groups: Map<K, Set<V>>, key: K, member: V) {
   const group = groups.get(key);
@@ -245,18 +546,10 @@ function indexProjectRoots(
   project: TsconfigScope,
   byPath: ReadonlyMap<string, ParsedFile>,
   roots: ProjectRoots,
-  selections: ProjectSelections,
 ) {
   for (const name of project.files ?? []) {
     const file = byPath.get(name);
     if (file) addMember(roots, project, file);
-  }
-  const selected = fileSelection(project);
-  for (const pattern of project.include ?? (project.files ? [] : [project.dir])) {
-    const directory = includeDirectory(pattern);
-    const existing = selections.get(directory);
-    if (existing) existing.set(project, selected);
-    else selections.set(directory, new Map([[project, selected]]));
   }
 }
 
@@ -265,15 +558,11 @@ function selectFileProjects(
   owner: GlobalProject,
   roots: ProjectRoots,
   selections: ProjectSelections,
+  byPath: ReadonlyMap<string, ParsedFile>,
 ) {
   if (typeof owner === 'string') addMember(roots, owner, file);
-  let dir = file.filePath;
-  do {
-    dir = dir.slice(0, Math.max(0, dir.lastIndexOf('/')));
-    for (const [project, selected] of selections.get(dir) ?? []) {
-      if (selected(file.filePath)) addMember(roots, project, file);
-    }
-  } while (dir);
+  for (const project of selectProjectRoots(file.filePath, selections, byPath))
+    addMember(roots, project, file);
 }
 
 function includeDependencies(
@@ -301,24 +590,22 @@ function projectMembers(
   indexes: ScopeResolutionIndexes,
   projectOf: (file: ParsedFile) => GlobalProject,
 ) {
-  const index = config?.tsconfigs;
-  const scopes = index?.standalonePrograms?.length
-    ? [...(index.programs ?? []), ...index.standalonePrograms]
-    : (index?.programs ?? index?.scopes);
+  const scopes = effectivePrograms(config?.tsconfigs);
   if (
-    !scopes?.length ||
+    !scopes.length ||
     (scopes.length === 1 &&
       !scopes[0].dir &&
       !scopes[0].files &&
       !scopes[0].include &&
-      !scopes[0].exclude)
+      !scopes[0].exclude &&
+      mappedDeclarationTargets(scopes[0]).next().done)
   )
     return;
   const byPath = new Map(files.map((file) => [file.filePath, file]));
   const roots: ProjectRoots = new Map();
-  const selections: ProjectSelections = new Map();
-  for (const project of scopes) indexProjectRoots(project, byPath, roots, selections);
-  for (const file of files) selectFileProjects(file, projectOf(file), roots, selections);
+  const selections = projectFileSelections(scopes);
+  for (const project of scopes) indexProjectRoots(project, byPath, roots);
+  for (const file of files) selectFileProjects(file, projectOf(file), roots, selections, byPath);
 
   const membership = new Map<ParsedFile, Set<GlobalProject>>();
   for (const [project, members] of roots) {
@@ -348,7 +635,7 @@ function declarationPositions(
     : scope.scriptNames;
 }
 
-function visiblePrograms(
+export function visiblePrograms(
   owner: GlobalProject,
   projects: ReadonlySet<GlobalProject> | undefined,
   standalone: ReadonlySet<TsconfigScope>,
@@ -387,6 +674,7 @@ function recordProjectNullModes(
 }
 
 class GlobalBindings {
+  readonly ambientNames = new Map<GlobalProject, Set<string>>();
   private readonly globals = new Map<GlobalProject, GlobalTable>();
   private readonly declaredNamespaces = new Map<ParsedFile, Set<SymbolDefinition>>();
   private readonly definitionsByBucket = new WeakMap<
@@ -413,13 +701,6 @@ class GlobalBindings {
   ) {
     const scope = declarationScope(file.captureSideChannel);
     if (!scope) return;
-    if (scope.scriptNames?.length) {
-      const candidates = new Set(scope.scriptNames);
-      for (const def of file.localDefs) {
-        if (def.nameRange && candidates.has(`${def.nameRange.startLine}:${def.nameRange.startCol}`))
-          scriptDeclarations.add(def);
-      }
-    }
     const projects = membership ? membership.get(file) : [projectOf(file)];
     for (const project of projects ?? []) {
       const names = declarationPositions(scope, file.filePath, project, this.packages);
@@ -448,7 +729,10 @@ class GlobalBindings {
       const refs = symbols.get(qualifiedName) ?? [];
       refs.push({ def, origin: 'namespace' });
       symbols.set(qualifiedName, refs);
-      if (def.type === 'Namespace') addMember(this.declaredNamespaces, file, def);
+      if (def.type === 'Namespace') {
+        addMember(this.declaredNamespaces, file, def);
+        addMember(this.ambientNames, project, qualifiedName);
+      }
     }
   }
 
@@ -541,12 +825,12 @@ class GlobalBindings {
   }
 }
 
-function declarationPrograms(
+export function declarationPrograms(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
   config: Projects | undefined,
 ) {
-  const projectOf = (file: ParsedFile) =>
+  const projectOf = (file: Pick<ParsedFile, 'filePath'>) =>
     tsconfigFor(config?.tsconfigs ?? null, file.filePath) ??
     owningPackage(file.filePath, config?.nodeWorkspacePackages)?.dir ??
     '';
@@ -682,21 +966,121 @@ export function indexEmbeddedProjectOptions(
   implicitIndexFiles.set(indexes.scopeTree, permissive);
 }
 
+/** Several declarations in the same lexical scope can publish a single
+ * namespace. An import may select just one declaration. Keep every body's
+ * exports reachable from it, without sharing any private bindings. */
+export function indexLocalNamespaceFamily(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+  if (!def.qualifiedName || !def.declarationRange) return;
+  const id = makeScopeId({
+    filePath: def.filePath,
+    range: def.declarationRange,
+    kind: 'Namespace',
+  });
+  const parent = scopes.scopeTree.getParent(id);
+  if (!parent) return;
+  // In a reopened parent the other declarations can be in sibling bodies.
+  const enclosing =
+    parent.kind === 'Namespace' && def.namedExports?.includes(def.qualifiedName)
+      ? scopes.accessibleNamespacesByScope.get(parent.id)?.[0]
+      : undefined;
+  const family =
+    (enclosing && scopes.namespaceFqnBindings.get(enclosing)?.get(def.qualifiedName)) ??
+    parent.bindings.get(def.qualifiedName);
+  if (
+    !family ||
+    family.length < 2 ||
+    family.find(({ def }) => def.type === 'Namespace')?.def.nodeId !== def.nodeId
+  )
+    return;
+  // An import can select the value augmented by the namespace.
+  const members = family.filter(({ def }) =>
+    ['Class', 'Function', 'Enum', 'Namespace'].includes(def.type),
+  );
+  if (members.length > 1) registerNamespaceFamily(id, members, scopes);
+}
+
+/** Bind local aliases only to values published by the selected namespace.
+ * Keep the alias declaration and the remote definition at their own locations. */
+export function bindNamespaceAliases(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+) {
+  function aliasDefinition(scope: ScopeId, target: string, range: Range) {
+    const dot = target.lastIndexOf('.');
+    if (dot < 0) {
+      const root = lookupNameClaim(scope, target, indexes, { purpose: 'value', position: range });
+      return namespaceFamilyOwner(root.bindings, indexes);
+    }
+    const members = declaredNamespaceValue(
+      target.slice(0, dot),
+      target.slice(dot + 1),
+      scope,
+      indexes,
+      range,
+    );
+    if (members?.size === 1) return members.values().next().value?.def;
+    if (members) return namespaceFamilyOwner(members.values(), indexes);
+  }
+
+  const additions = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
+  for (const file of files) {
+    const aliases = declarationScope(file.captureSideChannel)?.namespaceAliases;
+    if (!aliases) continue;
+    for (const { scope, name, target, range } of aliases) {
+      const def = aliasDefinition(scope, target, range);
+      if (!def) continue;
+      registerNamespaceAlias(indexes, name);
+      const bucket = additions.get(scope) ?? new Map();
+      bucket.set(name, [{ def, origin: 'namespace', declarationRange: range }]);
+      additions.set(scope, bucket);
+    }
+  }
+}
+
+/** Remember the programs of imported scripts without retaining their parsed files. */
+function indexAmbientNamespaces(
+  tree: ScopeResolutionIndexes['scopeTree'],
+  ambientNames: GlobalBindings['ambientNames'],
+  { membership, projectOf }: ReturnType<typeof declarationPrograms>,
+) {
+  if (!ambientNames.size) return;
+  const scripts = membership ? new Map<string, readonly GlobalProject[]>() : undefined;
+  ambientNamespaces.set(tree, (scope, name) => {
+    if (!scripts) return ambientNames.get(projectOf(scope))?.has(name) ?? false;
+    const projects = scripts.get(scope.filePath);
+    if (projects) return projects.some((project) => ambientNames.get(project)?.has(name));
+    // A JavaScript root can be absent from the TypeScript import closure.
+    for (const [project, names] of ambientNames) {
+      if (!names.has(name)) continue;
+      const included =
+        typeof project === 'string'
+          ? project === projectOf(scope)
+          : selectionOf(project)(scope.filePath);
+      if (included) return true;
+    }
+    return false;
+  });
+  return scripts;
+}
+
 /** Publish globals at the module scope so lexical declarations retain precedence. */
 export function bindGlobalDeclarations(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
 ) {
   implicitIndexFiles.delete(indexes.scopeTree);
+  ambientNamespaces.delete(indexes.scopeTree);
   const config = projectsByFiles.get(files);
   const nullModes = projectNullOverrides(indexes, config);
   if (!projectsByFiles.has(files)) return;
-  const { projectOf, membership, standalone } = declarationPrograms(files, indexes, config);
+  const programs = declarationPrograms(files, indexes, config);
+  const { projectOf, membership, standalone } = programs;
   const programIds = new Map(config?.tsconfigs?.scopes.map((scope, index) => [scope, index]));
   const permissive = new Set<string>();
   implicitIndexFiles.set(indexes.scopeTree, permissive);
   const bindings = new GlobalBindings(indexes, programIds, config?.nodeWorkspacePackages);
   for (const file of files) bindings.collect(file, membership, projectOf);
+  const scriptPrograms = indexAmbientNamespaces(indexes.scopeTree, bindings.ambientNames, programs);
   for (const file of files) {
     visibleGlobals.delete(file);
     const owner = projectOf(file);
@@ -705,6 +1089,8 @@ export function bindGlobalDeclarations(
     const visible = visiblePrograms(owner, projects, standalone);
     if (nullModes) recordProjectNullModes(file.filePath, visible, nullModes);
     if (visible.some(acceptsImplicitAny)) permissive.add(file.filePath);
+    if (scriptPrograms && /\.[cm]?jsx?$/i.test(file.filePath))
+      scriptPrograms.set(file.filePath, visible);
     bindings.publish(file, visible.includes(owner) ? [owner] : visible);
   }
 }

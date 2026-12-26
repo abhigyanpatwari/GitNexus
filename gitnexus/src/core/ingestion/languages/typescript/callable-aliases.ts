@@ -1,0 +1,652 @@
+import type { Capture, CaptureMatch, Range, ScopeId } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import {
+  nodeToCapture,
+  sourceRangeKey,
+  syntheticCapture,
+  type SyntaxNode,
+} from '../../utils/ast-helpers.js';
+import { canonicalTypeScriptName, methodPropertyName } from './identifiers.js';
+import { propertyValueNode } from './property-assignment-loop.js';
+import { callableKinds } from './unbound-callables.js';
+import type { ReceiverFacts } from './awaited.js';
+
+/** Follow immutable copies where each initializer was written. A caller's
+ * shadowing declaration cannot change an earlier copy. */
+export function immutableAliasTarget(
+  scope: ScopeId,
+  at: Range,
+  scopes: ScopeResolutionIndexes,
+  file: string,
+  aliases: Record<string, string>,
+  mayRead?: (scope: ScopeId, at: Range, claim: ReturnType<typeof lookupNameClaim>) => boolean,
+) {
+  for (let depth = 0; depth < 8; depth++) {
+    const original = aliases[sourceRangeKey(at)];
+    if (!original) return;
+    if (original.includes('.')) return { qualified: original, scope, at };
+    const claim = lookupNameClaim(scope, original, scopes, { purpose: 'value', position: at });
+    if (claim.status === 'blocked' || (mayRead && !mayRead(scope, at, claim))) return;
+    const next = claim.typeBinding?.bindingRange;
+    if (!next || claim.scope?.filePath !== file || !aliases[sourceRangeKey(next)]) return claim;
+    scope = claim.scope.id;
+    at = next;
+  }
+}
+
+function propertyName(node: SyntaxNode | null) {
+  if (!node) return;
+  if (node.type === 'property_identifier' || node.type === 'shorthand_property_identifier')
+    return canonicalTypeScriptName(node.text);
+  return methodPropertyName(node);
+}
+
+export function literalBindings(object: SyntaxNode) {
+  const fields = new Map<string, SyntaxNode>();
+  for (const field of object.namedChildren) {
+    if (field.isExtra) continue;
+    const shorthand = field.type === 'shorthand_property_identifier';
+    const key = propertyName(
+      shorthand ? field : (field.childForFieldName('key') ?? field.childForFieldName('name')),
+    );
+    if (!key || key === '__proto__' || fields.has(key)) return;
+    fields.set(key, field);
+  }
+  return fields;
+}
+
+function literalCallable(field: SyntaxNode | undefined) {
+  if (field?.type === 'shorthand_property_identifier') return field;
+  if (
+    field?.type === 'method_definition' &&
+    !field.children.some((c) => c.type === 'get' || c.type === 'set')
+  )
+    return field;
+  const value = propertyValueNode(field?.childForFieldName('value') ?? undefined);
+  return value && (value.type === 'identifier' || callableKinds.has(value.type))
+    ? value
+    : undefined;
+}
+
+/** A private, unescaped object installs each value on one lexical owner.
+ * Keep exported registries on the shared dispatch path. */
+function localRegistrations(
+  owner: SyntaxNode,
+  fields: ReturnType<typeof literalBindings>,
+  records: Map<string, Capture>,
+) {
+  if (!fields) return;
+  const capture = syntheticCapture(
+    '@reference.property-owner',
+    owner,
+    canonicalTypeScriptName(owner.text),
+  );
+  for (const field of fields.values()) {
+    const value = literalCallable(field);
+    if (value?.type === 'identifier' || value?.type === 'shorthand_property_identifier')
+      records.set(sourceRangeKey(nodeToCapture('@reference.value-ref', value).range), capture);
+  }
+}
+
+function boundValue(call: SyntaxNode) {
+  const fn = call.childForFieldName('function');
+  if (fn?.type !== 'member_expression' || fn.childForFieldName('property')?.text !== 'bind') return;
+  const args = call.childForFieldName('arguments');
+  // A partial application shifts callback argument positions.
+  if (
+    args?.type !== 'arguments' ||
+    args.namedChildCount !== 1 ||
+    args.firstNamedChild?.type === 'spread_element'
+  )
+    return;
+  return propertyValueNode(fn.childForFieldName('object') ?? undefined);
+}
+
+function aliasCopy(
+  node: SyntaxNode,
+  name: SyntaxNode,
+  source: SyntaxNode,
+  receiver?: string,
+  member?: string,
+): CaptureMatch {
+  if (member)
+    return {
+      '@callable-flow.seed': nodeToCapture('@callable-flow.seed', node),
+      '@callable-flow.destination': nodeToCapture('@callable-flow.destination', name),
+      '@callable-flow.target': syntheticCapture('@callable-flow.target', source, member),
+      '@callable-flow.target-name': syntheticCapture('@callable-flow.target-name', source, member),
+      '@callable-flow.target-qualified-name': syntheticCapture(
+        '@callable-flow.target-qualified-name',
+        source,
+        receiver + '.' + member,
+      ),
+    };
+  return {
+    '@callable-flow.copy': nodeToCapture('@callable-flow.copy', node),
+    '@callable-flow.destination': nodeToCapture('@callable-flow.destination', name),
+    '@callable-flow.destination-kind': syntheticCapture(
+      '@callable-flow.destination-kind',
+      name,
+      'binding',
+    ),
+    '@callable-flow.source': syntheticCapture(
+      '@callable-flow.source',
+      source,
+      canonicalTypeScriptName(source.text),
+    ),
+    '@callable-flow.source-kind': syntheticCapture('@callable-flow.source-kind', source, 'binding'),
+  };
+}
+
+export type AliasWrite<Scope> = {
+  name: string;
+  scope: Scope;
+  at: number;
+  assignment?: true;
+  write?: SyntaxNode;
+};
+
+type Change = { at: number; reassigned: boolean; initial?: SyntaxNode; write?: SyntaxNode };
+
+function firstAliasWrites<Scope>(
+  writes: readonly AliasWrite<Scope>[],
+  lookup: (scope: Scope, name: string) => Scope | undefined,
+) {
+  const changed = new Map<Scope, Map<string, Change>>();
+  for (const { name, scope, at, assignment, write } of writes) {
+    const owner = lookup(scope, name);
+    if (!owner) continue;
+    const first = changed.get(owner) ?? new Map<string, Change>();
+    const previous = first.get(name);
+    // A closure may run before or after the writer, irrespective of source order.
+    first.set(name, {
+      at: owner === scope ? Math.min(previous?.at ?? at, at) : 0,
+      reassigned: !!assignment || !!previous?.reassigned,
+      write: !previous && owner === scope ? write : undefined,
+    });
+    changed.set(owner, first);
+  }
+  return changed;
+}
+
+/** A property retains its value when the local variable is reassigned.
+ * Follow an initial identifier only before its first same-scope assignment. */
+function capturedValue<Scope>(
+  value: SyntaxNode,
+  scope: Scope,
+  lookup: (scope: Scope, name: string) => Scope | undefined,
+  changed: Map<Scope, Map<string, Change>>,
+  bound: boolean,
+) {
+  const name = canonicalTypeScriptName(value.text);
+  const origin = lookup(scope, name);
+  const change = origin && changed.get(origin)?.get(name);
+  if (!change) return value;
+  if (!change.reassigned) return bound ? undefined : value;
+  const initial = change.initial;
+  if (
+    !initial ||
+    origin !== scope ||
+    initial.startIndex >= value.startIndex ||
+    change.at <= value.startIndex
+  )
+    return;
+  const source = canonicalTypeScriptName(initial.text);
+  const owner = lookup(scope, source);
+  if (owner && !changed.get(owner)?.has(source)) return initial;
+}
+
+function callableSource(value: SyntaxNode, allowBind: boolean) {
+  const bound = value.type === 'call_expression';
+  const source = bound && allowBind ? boundValue(value) : value;
+  if (!source) return;
+  if (bound && source.type === 'identifier')
+    return { receiver: canonicalTypeScriptName(source.text), source, bound };
+  if (source.type !== 'member_expression' && source.type !== 'subscript_expression') return;
+  const owner = source.childForFieldName('object');
+  const property = source.childForFieldName('property') ?? source.childForFieldName('index');
+  const key = propertyName(property);
+  if (owner?.type !== 'identifier' || !property || !key) return;
+  return { receiver: canonicalTypeScriptName(owner.text), source: property, bound, key };
+}
+
+/** Only one unconditional assignment in the extraction's own block can
+ * replace a known value. A conditional or escaped write stays opaque. */
+function directAssignment(write: SyntaxNode, alias: SyntaxNode) {
+  const block = alias.parent?.parent;
+  if (
+    write.type !== 'assignment_expression' ||
+    !block ||
+    (block.type !== 'statement_block' && block.type !== 'program')
+  )
+    return false;
+  let expression = write;
+  while (expression.parent?.type === 'parenthesized_expression') expression = expression.parent;
+  return (
+    expression.parent?.type === 'expression_statement' && expression.parent.parent?.id === block.id
+  );
+}
+
+function assignedCallable(write: SyntaxNode, alias: SyntaxNode, receiver: string, key?: string) {
+  if (!directAssignment(write, alias)) return;
+  let left = propertyValueNode(write.childForFieldName('left') ?? undefined);
+  let right = propertyValueNode(write.childForFieldName('right') ?? undefined);
+  if (!key)
+    return left?.type === 'identifier' &&
+      canonicalTypeScriptName(left.text) === receiver &&
+      right?.type === 'identifier'
+      ? right
+      : undefined;
+  if (left?.type === 'object_pattern' && right?.type === 'object') {
+    const pair = left.firstNamedChild;
+    if (left.namedChildCount !== 1 || right.namedChildCount !== 1 || pair?.type !== 'pair_pattern')
+      return;
+    const sourceKey = propertyName(pair.childForFieldName('key'));
+    if (!sourceKey) return;
+    left = propertyValueNode(pair.childForFieldName('value') ?? undefined);
+    right = literalCallable(literalBindings(right)?.get(sourceKey));
+  }
+  const destination = left && callableSource(left, false);
+  if (destination?.receiver !== receiver || destination.key !== key) return;
+  if (right?.type === 'identifier' || right?.type === 'shorthand_property_identifier') return right;
+}
+
+/** Use the binding's source range for a data property. A same-named
+ * binding in a different lexical scope owns a different literal. */
+export function literalValueKey(owner: Range, key: string) {
+  return sourceRangeKey(owner) + '.' + key;
+}
+
+// Only reads of a data property leave the container private.
+function literalDataRead(parent: SyntaxNode | null) {
+  return (
+    parent?.type === 'type_query' ||
+    parent?.type === 'class_heritage' ||
+    parent?.type === 'extends_clause' ||
+    parent?.type === 'variable_declarator' ||
+    parent?.type === 'new_expression' ||
+    parent?.type === 'arguments' ||
+    parent?.type === 'binary_expression'
+  );
+}
+
+function literalInvocation(member: SyntaxNode | null | undefined) {
+  if (member?.type !== 'member_expression') return;
+  const site = member.parent;
+  if (site?.type === 'call_expression' && site.childForFieldName('function')?.id === member.id)
+    return site;
+  if (
+    (site?.type === 'jsx_opening_element' || site?.type === 'jsx_self_closing_element') &&
+    site.childForFieldName('name')?.id === member.id
+  )
+    return site;
+}
+
+export type LiteralUse<Scope> = { node: SyntaxNode; scope: Scope } | { receiver: number };
+
+/** Resolve object methods and data fields only after checking all uses of
+ * the root. A later write or escape can invalidate an earlier closure. */
+function captureNestedLiterals<Scope>(
+  uses: readonly LiteralUse<Scope>[],
+  lookup: (scope: Scope, name: string) => Scope | undefined,
+  objects: Map<string, Map<Scope, SyntaxNode>>,
+  fields: Map<number, ReturnType<typeof literalBindings>>,
+  facts: ReceiverFacts,
+  changed: Map<Scope, Map<string, Change>>,
+  hasDeclaredType?: (declaration: SyntaxNode) => boolean,
+) {
+  const unsafe = new Set<number>();
+  const pending: Array<
+    | { root: SyntaxNode; key: string; target: string }
+    | { root: SyntaxNode; call: SyntaxNode; inner: SyntaxNode }
+  > = [];
+  function recordDataProperty(root: SyntaxNode, owner: Scope, key: string, inner: SyntaxNode) {
+    const declaration = root.parent;
+    if (
+      declaration?.type !== 'variable_declarator' ||
+      !declaration.parent ||
+      declaration.childForFieldName('type') ||
+      hasDeclaredType?.(declaration.parent)
+    )
+      return;
+    const identifier = declaration.childForFieldName('name');
+    const value = capturedValue(inner, owner, lookup, changed, false);
+    if (identifier?.type !== 'identifier' || !value) return;
+    const range = nodeToCapture('@reference.value-ref', identifier).range;
+    pending.push({
+      root,
+      key: literalValueKey(range, key),
+      target: canonicalTypeScriptName(value.text),
+    });
+  }
+
+  function inspectDirectMethod(root: SyntaxNode, call: SyntaxNode, field: SyntaxNode | undefined) {
+    if (literalCallable(field)?.type === 'method_definition')
+      pending.push({ root, call, inner: root });
+    else unsafe.add(root.id);
+  }
+
+  function inspectField(node: SyntaxNode, root: SyntaxNode, owner: Scope) {
+    const field = node.parent;
+    const method = field?.parent;
+    if (method?.type === 'jsx_closing_element' || method?.parent?.type === 'jsx_closing_element')
+      return;
+    const direct = literalInvocation(field);
+    const call = literalInvocation(method);
+    if (
+      node.startIndex < root.endIndex ||
+      field?.type !== 'member_expression' ||
+      (!direct && !call && !literalDataRead(method))
+    ) {
+      unsafe.add(root.id);
+      return;
+    }
+    const key = propertyName(field.childForFieldName('property'));
+    const entry = key ? fields.get(root.id)?.get(key) : undefined;
+    if (direct) return inspectDirectMethod(root, direct, entry);
+    if (!call && literalCallable(entry)?.type === 'method_definition') return;
+    const inner =
+      entry?.type === 'shorthand_property_identifier' ? entry : entry?.childForFieldName('value');
+    if (inner?.type === 'identifier' || inner?.type === 'shorthand_property_identifier') {
+      if (key) recordDataProperty(root, owner, key, inner);
+      return;
+    }
+    if (inner?.type === 'number' || inner?.type === 'string') return;
+    // An accessor or an escaped nested object can change any sibling property.
+    if (!call || !method || inner?.type !== 'object') {
+      unsafe.add(root.id);
+      return;
+    }
+    inspectNestedMethod(root, inner, method, call);
+  }
+
+  function inspectNestedMethod(
+    root: SyntaxNode,
+    inner: SyntaxNode,
+    method: SyntaxNode,
+    call: SyntaxNode,
+  ) {
+    if (unsafe.has(inner.id)) return;
+    if (!fields.has(inner.id)) fields.set(inner.id, literalBindings(inner));
+    const member = propertyName(method.childForFieldName('property'));
+    if (member && literalCallable(fields.get(inner.id)?.get(member))?.type === 'method_definition')
+      pending.push({ root, call, inner });
+  }
+
+  for (const use of uses) {
+    if ('receiver' in use) {
+      unsafe.add(use.receiver);
+      continue;
+    }
+    const { node, scope } = use;
+    const name = canonicalTypeScriptName(node.text);
+    const owner = lookup(scope, name);
+    if (!owner) continue;
+    const root = objects.get(name)?.get(owner);
+    if (root && !unsafe.has(root.id) && fields.get(root.id)) inspectField(node, root, owner);
+  }
+  for (const entry of pending) {
+    if (unsafe.has(entry.root.id)) continue;
+    if ('target' in entry) {
+      facts.literalValues ??= {};
+      facts.literalValues[entry.key] = entry.target;
+      continue;
+    }
+    const { call, inner } = entry;
+    if (unsafe.has(inner.id)) continue;
+    const site = syntheticCapture('@reference.call.member', call, '').range;
+    facts.nestedLiterals ??= {};
+    facts.nestedLiterals[sourceRangeKey(site)] = syntheticCapture('@scope.object', inner, '').range;
+  }
+}
+
+/** Resolve each literal field where the object was constructed. An extraction
+ * in a nested scope must not capture a same-named local there. */
+export function localCallableAliases<Scope>(
+  declarations: readonly { node: SyntaxNode; scope: Scope }[],
+  lookup: (scope: Scope, name: string) => Scope | undefined,
+  writes: readonly AliasWrite<Scope>[] | undefined,
+  allowBind: boolean,
+  receiverFacts?: ReceiverFacts,
+  literalUses?: readonly LiteralUse<Scope>[],
+  hasDeclaredType?: (declaration: SyntaxNode) => boolean,
+) {
+  const valueAliases = receiverFacts?.valueAliases;
+  const objects = new Map<string, Map<Scope, SyntaxNode>>();
+  const fields = new Map<number, ReturnType<typeof literalBindings>>();
+  const changed = firstAliasWrites(writes ?? [], lookup);
+  const unsafeBind = new Map<Scope, Set<string>>();
+  const registrations = new Map<string, Capture>();
+  type Alias = {
+    node: SyntaxNode;
+    scope: Scope;
+    name: SyntaxNode;
+    alias: NonNullable<ReturnType<typeof callableSource>>;
+  };
+  const aliases: Alias[] = [];
+
+  function checkValueAlias(node: SyntaxNode, scope: Scope) {
+    if (!valueAliases || !changed.size) return;
+    // A const can copy a mutable class name. Later writes leave the saved
+    // value intact, but an earlier or deferred write can replace the class.
+    const key = sourceRangeKey(nodeToCapture('@type-binding.alias', node).range);
+    const root = valueAliases[key]?.split('.', 1)[0];
+    const owner = root && lookup(scope, root);
+    const mutation = owner ? changed.get(owner)?.get(root) : undefined;
+    if (mutation?.reassigned && (owner !== scope || mutation.at < node.startIndex))
+      delete valueAliases[key];
+  }
+
+  function recordObject(node: SyntaxNode, scope: Scope, name: SyntaxNode, value: SyntaxNode) {
+    const key = canonicalTypeScriptName(name.text);
+    const bindings = objects.get(key) ?? new Map<Scope, SyntaxNode>();
+    bindings.set(scope, value);
+    objects.set(key, bindings);
+    if (!changed.get(scope)?.has(key) && node.parent?.parent?.type !== 'export_statement') {
+      const entries = literalBindings(value);
+      fields.set(value.id, entries);
+      localRegistrations(name, entries, registrations);
+    }
+  }
+
+  function recordAlias(
+    node: SyntaxNode,
+    scope: Scope,
+    name: SyntaxNode,
+    value: SyntaxNode,
+    change: Change | undefined,
+  ) {
+    const alias = callableSource(value, allowBind);
+    if (alias) aliases.push({ node, scope, name, alias });
+    // An extracted callable can have its own bind property installed.
+    if (!change || alias?.bound) return;
+    const receiver =
+      value.type === 'identifier' ? canonicalTypeScriptName(value.text) : alias?.receiver;
+    const owner = receiver && lookup(scope, receiver);
+    if (receiver && owner) {
+      const names = unsafeBind.get(owner) ?? new Set<string>();
+      names.add(receiver);
+      unsafeBind.set(owner, names);
+    }
+  }
+
+  function collectDeclaration(node: SyntaxNode, scope: Scope) {
+    const name = node.childForFieldName('name');
+    if (name?.type !== 'identifier') return;
+    const kind = node.parent?.firstChild?.type;
+    const change = changed.get(scope)?.get(canonicalTypeScriptName(name.text));
+    if (kind !== 'const' && kind !== 'let') return;
+    const value = propertyValueNode(node.childForFieldName('value') ?? undefined);
+    if (!value) return;
+    if (kind === 'let' && change?.reassigned) {
+      if (valueAliases)
+        delete valueAliases[sourceRangeKey(nodeToCapture('@type-binding.alias', node).range)];
+      if (value.type === 'identifier') change.initial = value;
+      return;
+    }
+    checkValueAlias(node, scope);
+    if (kind === 'let') return;
+    if (value.type === 'object') recordObject(node, scope, name, value);
+    else recordAlias(node, scope, name, value, change);
+  }
+  for (const { node, scope } of declarations) collectDeclaration(node, scope);
+  if (receiverFacts && literalUses && fields.size)
+    captureNestedLiterals(
+      literalUses,
+      lookup,
+      objects,
+      fields,
+      receiverFacts,
+      changed,
+      hasDeclaredType,
+    );
+  if (!aliases.length && !registrations.size) return;
+  const copies = new Map<string, CaptureMatch | null>();
+  function copyTarget(
+    { node, name, alias }: Alias,
+    literal: SyntaxNode | undefined,
+    origin: Scope,
+    write?: SyntaxNode,
+  ) {
+    const { receiver, source, bound, key } = alias;
+    let target: SyntaxNode | undefined;
+    let qualified: string | undefined;
+    if (literal && key) {
+      if (!fields.has(literal.id)) fields.set(literal.id, literalBindings(literal));
+      target = literalCallable(fields.get(literal.id)?.get(key));
+      if (target && write) target = assignedCallable(write, node, receiver, key);
+      if (target?.type === 'method_definition' || (target && callableKinds.has(target.type)))
+        qualified = key;
+    } else if (!literal && bound && !key?.includes('.')) {
+      target = source;
+      qualified = key;
+    }
+    if (target && !qualified) target = capturedValue(target, origin, lookup, changed, bound);
+    return target && aliasCopy(node, name, target, receiver, qualified);
+  }
+  // A bound callable keeps the function or receiver selected when the alias was made.
+  // Use the original name only while its own binding is stable.
+  function savedReceiver(entry: Alias, origin: Scope, change: Change) {
+    const { node, scope, alias } = entry;
+    if (scope !== origin || !alias.bound) return;
+    const value =
+      change.at > node.startIndex
+        ? change.initial
+        : change.write && assignedCallable(change.write, node, alias.receiver);
+    if (!value || value.endIndex > node.startIndex) return;
+    const name = canonicalTypeScriptName(value.text);
+    const owner = lookup(scope, name);
+    if (!owner || changed.get(owner)?.has(name) || unsafeBind.get(owner)?.has(name)) return;
+    if (!alias.key) return aliasCopy(node, entry.name, value);
+    return aliasCopy(node, entry.name, alias.source, name, alias.key);
+  }
+
+  function copiedCallable(entry: Alias, origin: Scope, literal: SyntaxNode | undefined) {
+    const { node, scope, name, alias } = entry;
+    const change = changed.get(origin)?.get(alias.receiver);
+    if (!literal && change?.reassigned) return savedReceiver(entry, origin, change);
+    const modified = change && (origin !== scope || change.at <= node.startIndex);
+    if (modified) {
+      // A stale member copy must not pick up a later, unrelated write.
+      if (!literal) return;
+      copies.set(sourceRangeKey(nodeToCapture('@callable-flow.destination', name).range), null);
+      if (origin !== scope || !change.write) return;
+    }
+    return copyTarget(entry, literal, origin, modified ? change.write : undefined);
+  }
+
+  function recordCopy(entry: Alias) {
+    const { scope, alias } = entry;
+    const { receiver, bound } = alias;
+    const record = objects.get(receiver);
+    if (!record && !bound) return;
+    const origin = lookup(scope, receiver);
+    if (!origin || (bound && unsafeBind.get(origin)?.has(receiver))) return;
+    const fact = copiedCallable(entry, origin, record?.get(origin));
+    if (fact) copies.set(sourceRangeKey(fact['@callable-flow.destination'].range), fact);
+  }
+  for (const entry of aliases) recordCopy(entry);
+  return copies.size || registrations.size ? { copies, registrations } : undefined;
+}
+
+export function escapesLiteral(
+  node: SyntaxNode,
+  parent: SyntaxNode | undefined,
+  localNames: ReadonlySet<string>,
+) {
+  if (!parent) return false;
+  switch (parent.type) {
+    case 'member_expression':
+    case 'subscript_expression':
+      return (
+        parent.parent?.type === 'unary_expression' && parent.parent.firstChild?.type === 'delete'
+      );
+    case 'variable_declarator':
+    case 'required_parameter':
+    case 'optional_parameter':
+      return parent.childForFieldName('value')?.id === node.id;
+    case 'formal_parameters':
+      return false;
+    case 'arguments': {
+      // Only a saved method bound to its own outer receiver is an extraction.
+      // Local receivers can be mutated before later copies in this scope.
+      const call = parent.parent;
+      const binding = call?.parent;
+      if (
+        call?.type !== 'call_expression' ||
+        binding?.type !== 'variable_declarator' ||
+        binding.parent?.firstChild?.type !== 'const' ||
+        binding.childForFieldName('name')?.type !== 'identifier'
+      )
+        return true;
+      const alias = callableSource(call, true);
+      return (
+        !alias?.key ||
+        localNames.has(alias.receiver) ||
+        alias.receiver !== canonicalTypeScriptName(node.text)
+      );
+    }
+    default:
+      return true;
+  }
+}
+
+/** Replace an existing inferred copy in place, retaining deterministic order. */
+export function applyCallableAliases(
+  out: CaptureMatch[],
+  aliases: ReturnType<typeof localCallableAliases>,
+  indexedCalls?: ReadonlySet<string>,
+) {
+  if (!aliases && !indexedCalls) return;
+  const { copies, registrations } = aliases ?? {};
+  function registeredProperty(match: CaptureMatch) {
+    const value = match['@reference.value-ref'];
+    if (!value || !match['@reference.property-key'] || match['@reference.property-owner'])
+      return match;
+    const owner = registrations?.get(sourceRangeKey(value.range));
+    return owner ? { ...match, '@reference.property-owner': owner } : match;
+  }
+  function replacement(capture: CaptureMatch) {
+    // The selected property or immutable function already owns the call.
+    // Keep argument flow, without treating the binding as an indirect call.
+    const invocation = capture['@callable-flow.invoke'];
+    if (invocation && indexedCalls?.has(sourceRangeKey(invocation.range))) return;
+    if (!copies) return capture;
+    const destination = capture['@callable-flow.destination'];
+    if (!destination) return registeredProperty(capture);
+    const id = sourceRangeKey(destination.range);
+    const copy = copies.get(id);
+    if (copy === undefined) return registeredProperty(capture);
+    copies.delete(id);
+    return copy;
+  }
+  let kept = 0;
+  for (const capture of out) {
+    const match = replacement(capture);
+    if (match) out[kept++] = match;
+  }
+  out.length = kept;
+  if (!copies) return;
+  for (const copy of copies.values()) if (copy) out.push(copy);
+}

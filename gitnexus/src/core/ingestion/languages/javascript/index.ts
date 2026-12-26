@@ -47,9 +47,6 @@
  *      needs the finalize layer to treat a called namespace binding as the
  *      target module's default export. `const mod = require('./mod'); mod()`
  *      happens to resolve because the names coincide.
- *   7. **Anonymous ESM default** — `export default function () {}` (no name)
- *      is not indexed either. Same class as the CJS default above, different
- *      construct; not addressed by #2723.
  *
  * ## CommonJS export forms (#2723)
  *

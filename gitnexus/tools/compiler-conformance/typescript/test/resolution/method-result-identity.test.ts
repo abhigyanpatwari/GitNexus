@@ -1,0 +1,405 @@
+import { test } from 'node:test';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+
+test('the selected static or instance method supplies the next receiver across imports', async () => {
+  const shared = 'Method:models.ts:Portal.create#0@4:2';
+  const local = 'Method:models.ts:Portal.create#0@5:2';
+  await assertCachedCalls(
+    {
+      'models.ts': `export class Saved { run() { return 1; } }
+export class Fresh { run() { return 2; } }
+export class Portal {
+  static create() { return new Saved(); }
+  create() { return new Fresh(); }
+}`,
+      'use.ts': `import { Portal as Parent } from './models.js';
+export function direct() { return Parent.create().run(); }
+export function fromNew() { return new Parent().create().run(); }
+export function parameter(C: typeof Parent) { return C.create().run(); }
+export function value(object: Parent) { return object.create().run(); }
+export function saved(C: typeof Parent) { const x = C.create(); return x.run(); }
+export function fresh(object: Parent) { const x = object.create(); return x.run(); }
+export function shadow(Parent: any) { return Parent.create().run(); }
+export function dynamic(object: any) { return object.create().run(); }
+class Other { create() { return new Fallback(); } }
+class Fallback { run() { return 3; } }
+export function ordinary(object: Other) { return object.create().run(); }`,
+    },
+    [
+      shared + ' -> Class:models.ts:Saved',
+      local + ' -> Class:models.ts:Fresh',
+      'Function:use.ts:fromNew -> Class:models.ts:Portal',
+      ...['direct', 'parameter', 'saved'].flatMap((name) => [
+        'Function:use.ts:' + name + ' -> ' + shared,
+        'Function:use.ts:' + name + ' -> Method:models.ts:Saved.run#0',
+      ]),
+      ...['fromNew', 'value', 'fresh'].flatMap((name) => [
+        'Function:use.ts:' + name + ' -> ' + local,
+        'Function:use.ts:' + name + ' -> Method:models.ts:Fresh.run#0',
+      ]),
+      'Function:use.ts:ordinary -> Method:use.ts:Other.create#0',
+      'Function:use.ts:ordinary -> Method:use.ts:Fallback.run#0',
+      'Method:use.ts:Other.create#0 -> Class:use.ts:Fallback',
+    ],
+  );
+});
+
+test('a JS class can declare its instance factory first', async () => {
+  const local = 'Method:legacy.js:Factory.create#0@4:2';
+  const shared = 'Method:legacy.js:Factory.create#0@5:2';
+  await assertCachedCalls(
+    {
+      'legacy.js': `class Static { run() { return 1; } }
+class Instance { run() { return 2; } }
+export class Factory {
+  create() { return new Instance(); }
+  static create() { return new Static(); }
+}
+export function directJs() { return Factory.create().run(); }
+export function instanceJs() { return new Factory().create().run(); }
+export function localJs() { const factory = new Factory(); return factory.create().run(); }`,
+    },
+    [
+      local + ' -> Class:legacy.js:Instance',
+      shared + ' -> Class:legacy.js:Static',
+      'Function:legacy.js:directJs -> ' + shared,
+      'Function:legacy.js:directJs -> Method:legacy.js:Static.run#0',
+      ...['instanceJs', 'localJs'].flatMap((name) => [
+        'Function:legacy.js:' + name + ' -> Class:legacy.js:Factory',
+        'Function:legacy.js:' + name + ' -> ' + local,
+        'Function:legacy.js:' + name + ' -> Method:legacy.js:Instance.run#0',
+      ]),
+    ],
+  );
+});
+
+test('a type parameter does not hide a concrete construction in a generic method', async () => {
+  const make = 'Method:kit.ts:Factory.make#0@4:2';
+  const build = 'Method:kit.ts:Factory.make#0@5:2';
+  const typed = 'Method:kit.ts:Factory.typed#1';
+  await assertCachedCalls(
+    {
+      'kit.ts': `class Product<T> { run() {return 1} }
+class Shared { run(){return 2} }
+export class Factory<T> {
+  static make(){return new Shared()}
+  make(){return new Product<T>()}
+  typed<V>(v: V){return new Product<V>()}
+}`,
+      'use.ts': `import { Factory as Imported } from './kit.js';
+class Product { run(){return 0} }
+class Owner { value!: Imported<number> }
+export function nested(v:Owner){return v.value.make().run()}
+export function method(v:Imported<string>){return v.typed(1).run()}
+export function saved(v:Imported<Product>){const x=v.make();return x.run()}
+export function shared(){return Imported.make().run()}
+export function dynamic(v:any){return v.make().run()}`,
+    },
+    [
+      make + ' -> Class:kit.ts:Shared',
+      build + ' -> Class:kit.ts:Product',
+      typed + ' -> Class:kit.ts:Product',
+      'Function:use.ts:shared -> ' + make,
+      'Function:use.ts:shared -> Method:kit.ts:Shared.run#0',
+      'Function:use.ts:method -> ' + typed,
+      'Function:use.ts:nested -> ' + build,
+      'Function:use.ts:saved -> ' + build,
+      ...['method', 'nested', 'saved'].map(
+        (name) => 'Function:use.ts:' + name + ' -> Method:kit.ts:Product.run#0',
+      ),
+    ],
+  );
+});
+
+test('generic constructor names keep their value bindings through capture and replay', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': `export class Item { constructor(public n: number) {} run() { return this.n } }
+export class Other { run() { return 0 } }
+export class Factory<Item> {
+  make(n: number) { const Copy = Item; return new Copy(n) }
+  typed(C: typeof Other) { return new C() }
+}`,
+      'use.ts': `import { Factory, Item, Other } from './models.js';
+import type { Item as TypeOnly } from './models.js';
+class Wrong { other() { return 0 } }
+export function local<Item extends Other>() { return new Item(1).run() }
+export function saved(v: Factory<Other>) { const x = v.make(2); return x.run() }
+export function typed(v: Factory<Other>) { return v.typed(Other).run() }
+export function invalid<Item extends Other>() { return new Item(false).run() }
+export function missing<Missing extends Other>() { return new Missing().run() }
+export function erased<TypeOnly extends Other>() { return new TypeOnly().run() }
+export function dynamic<Item extends Other>(Item: any) { return new Item().run() }
+export function wrong(v: Factory<Other>) { return v.make('two').run() }
+export function wrongCount(v: Factory<Other>) { return v.make().run() }
+export function wrongType(v: Factory<Other>) { return v.make<Other>(1).run() }
+export function disjoint(v: Factory<Other>) { const x = v.typed(Wrong); return x.run() }
+export function primitive(v: Factory<Other>) { return v.typed(1).run() }`,
+    },
+    [
+      'Method:models.ts:Factory.make#1 -> Class:models.ts:Item',
+      'Method:models.ts:Factory.typed#1 -> Class:models.ts:Other',
+      'Function:use.ts:local -> Class:models.ts:Item',
+      'Function:use.ts:local -> Method:models.ts:Item.run#0',
+      'Function:use.ts:saved -> Method:models.ts:Factory.make#1',
+      'Function:use.ts:saved -> Method:models.ts:Item.run#0',
+      'Function:use.ts:typed -> Method:models.ts:Factory.typed#1',
+      'Function:use.ts:typed -> Method:models.ts:Other.run#0',
+    ],
+  );
+});
+
+test('factory visibility belongs to the selected declaration including its class side', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': `class A { run() { return 1 } }
+class B { run() { return 2 } }
+export class Factory {
+  static make() { return new A() }
+  private make() { const C = B; return new C() }
+  protected create() { return new A() }
+  local() { return this.make().run() }
+}`,
+      'use.ts': `import { Factory } from './models.js';
+export function direct() { return Factory.make().run() }
+export function privateCall(f: Factory) { const x = f.make(); return x.run() }
+export function outside(f: Factory) { return f.create().run() }
+export class Child extends Factory {
+  inherited() { return super.create().run() }
+  allowed(c: Child) { return c.create().run() }
+  disallowed(f: Factory) { return f.create().run() }
+  hidden() { return this.make().run() }
+}`,
+    },
+    [
+      'Method:models.ts:Factory.make#0@4:2 -> Class:models.ts:A',
+      'Method:models.ts:Factory.make#0@5:2 -> Class:models.ts:B',
+      'Method:models.ts:Factory.create#0 -> Class:models.ts:A',
+      'Method:models.ts:Factory.local#0 -> Method:models.ts:Factory.make#0@5:2',
+      'Method:models.ts:Factory.local#0 -> Method:models.ts:B.run#0',
+      'Function:use.ts:direct -> Method:models.ts:Factory.make#0@4:2',
+      'Function:use.ts:direct -> Method:models.ts:A.run#0',
+      ...['inherited#0', 'allowed#1'].flatMap((name) => [
+        'Method:use.ts:Child.' + name + ' -> Method:models.ts:Factory.create#0',
+        'Method:use.ts:Child.' + name + ' -> Method:models.ts:A.run#0',
+      ]),
+    ],
+  );
+});
+
+test('a class argument must provide the required constructor and instance methods', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Expected { constructor() {} run() { return 1 } }
+class Static { static run() { return 2 } }
+class Field { run = 1 }
+class Text { run() { return 'x' } }
+class Private { private constructor() {} run() { return 1 } }
+class Required { constructor(n: number) {} run() { return 1 } }
+abstract class Abstract { run() { return 1 } }
+class Arity { run(s: string) { return 1 } }
+class Valid { run() { return 2 } }
+class Factory { make(C: typeof Expected) { return new C() } }
+export function wrongSide(f: Factory) { return f.make(Static).run() }
+export function wrongKind(f: Factory) { return f.make(Field).run() }
+export function wrongReturn(f: Factory) { return f.make(Text).run() }
+export function hidden(f: Factory) { return f.make(Private).run() }
+export function required(f: Factory) { return f.make(Required).run() }
+export function abstract(f: Factory) { return f.make(Abstract).run() }
+export function needs(f: Factory) { return f.make(Arity).run() }
+export function valid(f: Factory) { return f.make(Valid).run() }`,
+    },
+    [
+      'Method:app.ts:Factory.make#1 -> Class:app.ts:Expected',
+      'Function:app.ts:valid -> Method:app.ts:Factory.make#1',
+      'Function:app.ts:valid -> Method:app.ts:Expected.run#0',
+    ],
+  );
+});
+
+test('a rejected type argument or overload cannot produce a constructed receiver', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class A<T extends string, N extends number = number> { run() { return 1 } }
+class B { constructor(n: 1); constructor(n: number) {} run() { return 2 } }
+class Factory {
+  wrong() { return new A<((/* nested */ number))>() }
+  shape() { return new A<object>() }
+  top() { return new A<unknown>() }
+  neg() { return new A<-2>() }
+  excess() { return new A<string, 1, 2>() }
+  literal() { const C = B; return new C(2) }
+  correct() { return new A<'ok'>() }
+}
+export function bad(f: Factory) { return f.wrong().run() }
+export function many(f: Factory) { return f.excess().run() }
+export function literal(f: Factory) { return f.literal().run() }
+export function valid(f: Factory) { return f.correct().run() }
+export function object(f: Factory) { return f.shape().run() }
+export function top(f: Factory) { return f.top().run() }
+export function negative(f: Factory) { return f.neg().run() }
+export function nested() { return new A<(number)>().run() }
+export function signed() { return new A<-1n>().run() }
+export function wrongShape() { return new A<object>().run() }
+export function rejected() { return new B(2).run() }
+export function constraint() { return new A<'ok', boolean>().run() }
+export function allowed() { return new B(1).run() }`,
+    },
+    [
+      'Method:app.ts:Factory.correct#0 -> Class:app.ts:A',
+      'Function:app.ts:bad -> Method:app.ts:Factory.wrong#0',
+      'Function:app.ts:object -> Method:app.ts:Factory.shape#0',
+      'Function:app.ts:top -> Method:app.ts:Factory.top#0',
+      'Function:app.ts:negative -> Method:app.ts:Factory.neg#0',
+      'Function:app.ts:many -> Method:app.ts:Factory.excess#0',
+      'Function:app.ts:literal -> Method:app.ts:Factory.literal#0',
+      'Function:app.ts:valid -> Method:app.ts:Factory.correct#0',
+      'Function:app.ts:valid -> Method:app.ts:A.run#0',
+      'Function:app.ts:allowed -> Class:app.ts:B',
+      'Function:app.ts:allowed -> Method:app.ts:B.run#0',
+    ],
+  );
+});
+
+test('a method returning this follows the instance only after a valid invocation', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': `export class Base {
+  step(): this { return this; }
+  withNumber(n: number): this { return this; }
+  protected hidden(): this { return this; }
+  run() {}
+}
+export class Child extends Base { override run() {} }
+export class Other { run() {} }`,
+      'app.ts': `import { Base, Child as Target, Other } from './models.js';
+class Child { run() {} }
+export function good(x: Target) { const y = x.withNumber(1); return y.run(); }
+export function inherited(x: Target) { if (x instanceof Base) return x.step().run(); }
+export function illTyped(x: Target) { return x.withNumber("bad").run(); }
+export function invalid(x: Target) { const y = x.step(1); return y.run(); }
+export function extra(x: Target) { return x.step<Other>().run(); }
+export function inaccessible(x: Target) { return x.hidden().run(); }
+export function invalidNew() { return new Target(0).step().run(); }
+export function staticAlias() { const C = Target; return C.step().run(); }
+export function ambiguous(x: Target | Other) { return x.step().run(); }
+export function dynamic(x: any) { return x.step().run(); }`,
+    },
+    [
+      'Function:app.ts:good -> Method:models.ts:Base.withNumber#1',
+      'Function:app.ts:good -> Method:models.ts:Child.run#0',
+      'Function:app.ts:inherited -> Method:models.ts:Base.step#0',
+      'Function:app.ts:inherited -> Method:models.ts:Child.run#0',
+    ],
+  );
+});
+
+test('indexed and awaited this results select the concrete receiver on replay', async () => {
+  const base = 'Method:models.ts:Base.';
+  const run = 'Method:models.ts:Child.run#0';
+  await assertCachedCalls(
+    {
+      'models.ts': `
+        export class Base {
+          one(): this[] { return [this]; }
+          matrix(): this[][] { return [[this]]; }
+          keyed(n: number): this[] { return [this]; }
+          async ready(): Promise<this> { return this; }
+          async open(n: number): Promise<this> { return this; }
+          run() {}
+        }
+        export class Child extends Base { override run() {} }
+        export class Decoy { run() {} }
+      `,
+      'app.ts': `
+        import { Child as Source } from './models.js';
+        class Child { run() {} }
+        export function made() { return new Source().one()[0].run(); }
+        export function saved(x: Source) { const a = x.one()[0]; a.run(); }
+        export function nested(x: Source, i: number) { x.matrix()[i][0].run(); }
+        export function grouped(x: Source) { (x.one())[0].run(); }
+        export async function direct(x: Source) { (await x.ready()).run(); }
+        export async function stored(x: Source) { const a = await x.ready(); a.run(); }
+        export function invalidIndex(x: Source) { x.one()[false].run(); }
+        export function missingIndex(x: Source) { x.one().run(); }
+        export function rejected(x: Source) { x.keyed('bad')[0].run(); }
+        export async function rejectedWait(x: Source) { (await x.open()).run(); }
+        export function missingWait(x: Source) { x.ready().run(); }
+      `,
+    },
+    [
+      'Function:app.ts:made -> Class:models.ts:Child',
+      'Function:app.ts:made -> ' + base + 'one#0',
+      'Function:app.ts:made -> ' + run,
+      'Function:app.ts:saved -> ' + base + 'one#0',
+      'Function:app.ts:saved -> ' + run,
+      'Function:app.ts:nested -> ' + base + 'matrix#0',
+      'Function:app.ts:nested -> ' + run,
+      'Function:app.ts:grouped -> ' + base + 'one#0',
+      'Function:app.ts:grouped -> ' + run,
+      'Function:app.ts:direct -> ' + base + 'ready#0',
+      'Function:app.ts:direct -> ' + run,
+      'Function:app.ts:stored -> ' + base + 'ready#0',
+      'Function:app.ts:stored -> ' + run,
+      'Function:app.ts:invalidIndex -> ' + base + 'one#0',
+      'Function:app.ts:missingIndex -> ' + base + 'one#0',
+      'Function:app.ts:missingWait -> ' + base + 'ready#0',
+    ],
+  );
+});
+
+for (const ext of ['js', 'ts']) {
+  test('an imported constructor proves the factory result on replay in ' + ext, async () => {
+    const owner = 'owner.' + ext;
+    const maker = 'maker.' + ext;
+    const app = 'app.' + ext;
+    const caller = 'Function:' + app + ':';
+    const factory = 'Function:' + maker + ':';
+    const create = 'Method:' + maker + ':Factory.create#0';
+    const open = 'Method:' + maker + ':Factory.open#0';
+    const constructed = ' -> Class:' + owner + ':Entry';
+    const run = ' -> Method:' + owner + ':Entry.run#0';
+    await assertCachedCalls(
+      {
+        [owner]: `export class Entry { run() { return 1; } }
+export class Other { run() { return 2; } }
+export class Replaced { constructor() { return new Other(); } run() { return 3; } }`,
+        [maker]: `import { Entry as Product, Replaced } from './owner.js';
+export function make() { return new Product(); }
+export class Factory {
+  create() { return new Product(); }
+  static open() { return new Product(); }
+}
+export function unsafe() { return new Replaced(); }
+export function shadow(Product) { return new Product(); }`,
+        [app]: `import { make, Factory, unsafe, shadow } from './maker.js';
+class Product { run() { return -1; } }
+class Entry { run() { return -2; } }
+export function direct() { return make().run(); }
+export function saved() { const e = make(); return e.run(); }
+export function member() { return new Factory().create().run(); }
+export function viaClass() { return Factory.open().run(); }
+export function changed() { return unsafe().run(); }
+export function unknown(value) { return shadow(value).run(); }`,
+      },
+      [
+        caller + 'direct -> ' + factory + 'make',
+        caller + 'direct' + run,
+        caller + 'saved -> ' + factory + 'make',
+        caller + 'saved' + run,
+        caller + 'member -> Class:' + maker + ':Factory',
+        caller + 'member -> ' + create,
+        caller + 'member' + run,
+        caller + 'viaClass -> ' + open,
+        caller + 'viaClass' + run,
+        caller + 'changed -> ' + factory + 'unsafe',
+        caller + 'unknown -> ' + factory + 'shadow',
+        factory + 'make' + constructed,
+        create + constructed,
+        open + constructed,
+        factory + 'unsafe -> Class:' + owner + ':Replaced',
+        'Method:' + owner + ':Replaced.constructor#0 -> Class:' + owner + ':Other',
+      ],
+    );
+  });
+}

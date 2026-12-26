@@ -249,7 +249,7 @@ function isCompilerPropertyKey(key: SyntaxNode | null): boolean {
 }
 
 /** `exports`, `module.exports` or a literal subscript naming the same object. */
-function isExportsObject(node: SyntaxNode | null): boolean {
+export function isExportsObject(node: SyntaxNode | null): boolean {
   if (node === null) return false;
   if (node.type === 'identifier') return canonicalTypeScriptName(node.text) === 'exports';
   if (node.type !== 'member_expression' && node.type !== 'subscript_expression') return false;

@@ -1,7 +1,86 @@
 import { it } from '../../../support/fixtures.js';
 import { checkConfigChanges, type ConfigCase } from '../../../support/incremental.js';
 
+const ambientCaller = {
+  'impl.js': 'class User { run() {} hidden() {} }\nmodule.exports = { User };',
+  'app.js': `const { User } = require('./impl');
+/** @returns {Promise<api.User>} */
+async function read() { return new User(); }
+async function visible() { const x = await read(); x.run(); }
+async function hidden() { const x = await read(); x.hidden(); }`,
+};
+
+const ambientTargets = {
+  caller: 'Function:app.js:hidden',
+  before: ['Function:app.js:read', 'Method:impl.js:User.hidden#0'],
+  after: ['Function:app.js:read'],
+};
+
+const companionFiles = {
+  ...ambientCaller,
+  'tsconfig.json': '{"compilerOptions":{"allowJs":true,"checkJs":true},"include":["*.js","*.ts"]}',
+  'global.d.ts': 'declare namespace api { type User = { run(): void } }',
+  'global.ts': 'export class Placeholder {}',
+};
+
 const cases: ConfigCase[] = [
+  {
+    name: 'a global type alias constrains an unchanged JavaScript caller',
+    files: {
+      'tsconfig.json':
+        '{"compilerOptions":{"allowJs":true,"checkJs":true},"include":["*.js","*.d.ts"]}',
+      'types/tsconfig.json': '{"include":["*.d.ts"]}',
+      'types/global.d.ts': 'declare namespace api { type User = { run(): void } }',
+      'global.d.ts': 'export declare namespace api { type User = { run(): void } }',
+      ...ambientCaller,
+    },
+    edit: { 'global.d.ts': 'declare namespace api { type User = { run(): void } }' },
+    ...ambientTargets,
+  },
+  {
+    name: 'an including project constrains a JavaScript caller outside its own directory',
+    files: {
+      ...ambientCaller,
+      'tsconfig.json': '{"files":["other.ts"]}',
+      'other.ts': 'export {};',
+      'types/global.d.ts': 'declare namespace api { type User = { run(): void } }',
+      'types/tsconfig.json':
+        '{"compilerOptions":{"allowJs":true,"checkJs":true},"include":["*.d.ts"]}',
+    },
+    edit: {
+      'types/tsconfig.json':
+        '{"compilerOptions":{"allowJs":true,"checkJs":true},"include":["*.d.ts","../*.js"]}',
+    },
+    ...ambientTargets,
+  },
+  {
+    name: 'explicit files restore a declaration beside an unchanged implementation',
+    files: companionFiles,
+    edit: {
+      'tsconfig.json':
+        '{"compilerOptions":{"allowJs":true,"checkJs":true},"include":["*.js","*.ts"],"files":["global.d.ts"]}',
+    },
+    ...ambientTargets,
+  },
+  {
+    name: 'removing an implementation exposes the declaration kept by an unused alias',
+    files: {
+      ...companionFiles,
+      'tsconfig.json':
+        '{"compilerOptions":{"allowJs":true,"checkJs":true,"paths":{"unused":["./global.d.ts"]}}}',
+    },
+    edit: { 'global.ts': null },
+    ...ambientTargets,
+  },
+  {
+    name: 'an implementation stops shadowing a declaration retained by another project',
+    files: {
+      ...companionFiles,
+      'types/tsconfig.json': '{"files":["../global.d.ts"]}',
+    },
+    edit: { 'global.ts': null },
+    ...ambientTargets,
+  },
   {
     name: 'an ignored package switches from CommonJS to ESM at unchanged HEAD',
     files: {

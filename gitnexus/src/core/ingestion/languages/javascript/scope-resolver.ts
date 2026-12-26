@@ -22,9 +22,8 @@
  *   - `fieldFallbackOnMethodLookup: true` — JavaScript is dynamically typed;
  *     the field-fallback heuristic is ENABLED (unlike TypeScript, which
  *     disables it because the type-binding layer is precise).
- *   - `allowGlobalFreeCallFallback: true` — CJS `require` patterns and
- *     global helpers (e.g. `process`, `console`) benefit from workspace-
- *     wide unique-name fallback. TypeScript uses explicit imports.
+ *   - `allowGlobalFreeCallFallback: true` — classic scripts can share
+ *     top-level bindings within one program. Modules need explicit imports.
  *   - `hoistTypeBindingsToModule: true` — JSDoc `@returns {T}` bindings are
  *     synthesized on the function scope and hoisted, matching TypeScript's
  *     method return-type hoisting strategy for cross-file chain resolution.
@@ -34,49 +33,102 @@
  */
 
 import type { ParsedFile } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import { soleBindingDefinition, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
-import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
-import type {
-  ElementAccessRoute,
-  ScopeResolver,
-} from '../../scope-resolution/contract/scope-resolver.js';
+import {
+  lookupNameClaim,
+  populateClassOwnedMembers,
+} from '../../scope-resolution/scope/walkers.js';
+import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import {
+  resolveTsFunctionOverload,
+  resolveTsNamespaceCall,
+} from '../typescript/function-overloads.js';
 import { canonicalizeEcmaWorkspaceBindings } from '../typescript/canonicalize-bindings.js';
+import { bindFunctionExpressionNames } from '../typescript/unbound-callables.js';
 import { javascriptProvider, typescriptProvider } from '../typescript.js';
 import { javascriptParseContext } from './parse-context.js';
 import { jsMergeBindings } from './merge-bindings.js';
-import { jsDocArrayElement } from './jsdoc-arrays.js';
+import { jsArrayElementType } from './jsdoc-arrays.js';
+import {
+  isAwaitedAssignment,
+  tsAwaitedResult,
+  suppressAwaitedReceiver,
+  thenableResults,
+  tsAwaitedType,
+} from '../typescript/awaited.js';
+import {
+  populateTsRangeBindings,
+  tsIterationAssignment,
+  resolveIterationResult,
+} from '../typescript/range-bindings.js';
 import { jsArityCompatibility } from './arity.js';
 import { makeJsResolveImportTarget } from './import-target.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
-import { createGlobalReceiverLookup } from '../typescript/global-declarations.js';
-import { resolveLiteralReceiverMember } from '../typescript/receiver-binding.js';
+import { tsQualifiedTypeLookupSpelling } from '../typescript/interpret.js';
+import {
+  checkConstructorScope,
+  isQualifiedClassReceiverCandidate,
+  resolveTsQualifiedConstructor,
+  createGlobalReceiverLookup,
+  hasAmbientNamespace,
+  receiverTypeIsOutOfScope,
+} from '../typescript/global-declarations.js';
+import {
+  prototypeOwner,
+  rejectInstanceFieldInvocation,
+  resolveLiteralReceiverMember,
+} from '../typescript/receiver-binding.js';
+import {
+  bindClassReceiverAliases,
+  indexClassReceivers,
+  refineLiteralConstructions,
+  resolveDocumentedClassMember,
+  memberCallReceivers,
+  nestedLiteralTargets,
+  isMemberResultAssignment,
+  tsReceiverCallSite,
+} from '../typescript/call-arguments.js';
 import {
   bindModuleFormatExports,
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
   typescriptModuleExports,
 } from '../typescript/module-exports.js';
-import { isCommonJsExportAssignment } from '../typescript/cjs-export-receiver.js';
+import {
+  createCommonJsReceiverNamespaceResolver,
+  isCommonJsExportAssignment,
+} from '../typescript/cjs-export-receiver.js';
 import {
   loadNodeWorkspacePackages,
   type WorkspacePackageOptions,
 } from '../typescript/workspace-packages.js';
-import { isJsSelfBoundCallableFallbackPlausible } from './callable-visibility.js';
+import {
+  isJsSelfBoundCallableFallbackPlausible,
+  jsScriptVisible,
+  visibleScriptBase,
+  indexJsScriptVisibility,
+  rememberJsProjects,
+} from './callable-visibility.js';
 import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
 import { selectJsUnionReceiverOwner } from './union-receiver.js';
+import {
+  guardedReceiverBinding,
+  indexTypeProjections,
+  prototypeMethod,
+} from '../typescript/type-projections.js';
+import {
+  narrowedCallResult,
+  narrowedReceiverOwner,
+  selfResult,
+} from '../typescript/generic-results.js';
 
 import { suppressDestructuredReceiver } from '../typescript/destructured-receiver.js';
-
-/**
- * `elementTypeOf` for JavaScript: only an array spelling — JSDoc `{User[]}`,
- * `{Array<User>}` or `{ReadonlyArray<User>}` — yields its element under a
- * subscript. Any other generic (`Map<string, User>`, `Promise<User>`) is not
- * an integer-indexed container and declines, as do the `await` and accessor
- * routes.
- */
-function jsArrayElementType(type: string, via: ElementAccessRoute): string | undefined {
-  return via.kind === 'index' ? jsDocArrayElement(type) : undefined;
-}
+import {
+  blockDynamicCalls,
+  emitReturnedCalls,
+  resolveCommonJsMember,
+  returnedCallBindingSites,
+} from '../typescript/returned-callables.js';
 
 async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
   return {
@@ -85,7 +137,46 @@ async function loadResolutionConfig(repoPath: string, options?: WorkspacePackage
   };
 }
 
+/** A direct construction of a named import is independent evidence only when the
+ * documented namespace is unbound. A qualified declaration in a sibling
+ * language may be visible even when this file has no import for it. */
+const selectJsConstructedResult: NonNullable<ScopeResolver['selectReceiverTypeOwner']> = (
+  receiver,
+  _site,
+  scopes,
+  model,
+) => {
+  if (!receiver.awaited) return;
+  const producer = lookupNameClaim(receiver.declaredAtScope, receiver.rawName, scopes, {
+    position: receiver.lookupPosition,
+    purpose: 'value',
+  });
+  const result = producer.typeBinding;
+  if (result?.source !== 'return-annotation' || !result.declaredSpelling) return;
+  const written = tsAwaitedType(result.declaredSpelling);
+  const owner = tsAwaitedType(result.rawName);
+  if (!owner || !written?.endsWith('.' + owner)) return;
+  const qualifier = written.slice(0, -owner.length - 1);
+  if (
+    soleBindingDefinition(producer.bindings)?.type !== 'Function' ||
+    lookupNameClaim(result.declaredAtScope, qualifier, scopes).status !== 'absent' ||
+    hasAmbientNamespace(model, scopes.scopeTree.getScope(result.declaredAtScope), qualifier)
+  )
+    return null;
+  const resolved = lookupNameClaim(result.declaredAtScope, owner, scopes, { purpose: 'value' });
+  const target = soleBindingDefinition(resolved.bindings);
+  return target?.type === 'Class' &&
+    resolved.bindings.every(
+      (binding) => binding.origin === 'import' && binding.via?.kind === 'named',
+    )
+    ? target
+    : null;
+};
+
 const javascriptScopeResolver: ScopeResolver = {
+  resolveDependentReferences: blockDynamicCalls,
+  postResolutionBindingSites: returnedCallBindingSites,
+  emitPostResolutionEdges: emitReturnedCalls,
   postExtractSourceTextPolicy: 'uncached-files',
   populateWorkspaceReferences(files, context) {
     canonicalizeEcmaWorkspaceBindings(files);
@@ -93,6 +184,7 @@ const javascriptScopeResolver: ScopeResolver = {
       | Awaited<ReturnType<typeof loadResolutionConfig>>
       | undefined;
     bindModuleFormatExports(files, null, config?.nodeWorkspacePackages ?? null);
+    rememberJsProjects(files, config);
   },
   // A JSDoc array spelling types `repos[0].save()`; see jsArrayElementType.
   elementTypeOf: jsArrayElementType,
@@ -100,8 +192,24 @@ const javascriptScopeResolver: ScopeResolver = {
   constructionSyntax: { keyword: 'new' },
   language: SupportedLanguages.JavaScript,
   languageProvider: javascriptProvider,
-  resolveDeclaredReceiverMember: resolveLiteralReceiverMember,
-  suppressReceiverLookup: suppressDestructuredReceiver,
+  resolveDeclaredReceiverMember: (...args) =>
+    resolveDocumentedClassMember(...args) ?? resolveLiteralReceiverMember?.(...args),
+  resolveConstructorCall: checkConstructorScope,
+  isBareClassReceiverCandidate: isQualifiedClassReceiverCandidate,
+  resolveQualifiedConstructor: resolveTsQualifiedConstructor,
+  qualifiedTypeLookupSpelling: (type, scopes) =>
+    type.source === 'constructor-inferred'
+      ? tsQualifiedTypeLookupSpelling(type, scopes)
+      : undefined,
+  receiverMemberLookupCoversAllCalls: true,
+  resolveReceiverMember(owner, _name, site, indexes) {
+    const nested = nestedLiteralTargets.get(site);
+    if (nested) return nested.member;
+    if (receiverTypeIsOutOfScope(owner, site, indexes, jsScriptVisible))
+      return { kind: 'inapplicable', candidateIds: [] };
+  },
+  suppressReceiverLookup: (binding, context) =>
+    suppressDestructuredReceiver(binding, context) || suppressAwaitedReceiver(binding, context),
   importEdgeReason: 'javascript-scope: import',
   importsBindAtLexicalScope: true,
   ownedMembersBindAtModuleScope: false,
@@ -142,16 +250,53 @@ const javascriptScopeResolver: ScopeResolver = {
   // Adapter: jsArityCompatibility uses (def, callsite); contract is (callsite, def).
   arityCompatibility: (callsite, def) => jsArityCompatibility(def, callsite),
 
-  selectReceiverTypeOwner: selectJsUnionReceiverOwner,
+  selectReceiverTypeOwner(...args) {
+    const constructed = selectJsConstructedResult(...args);
+    if (constructed !== undefined) return constructed;
+    const selected = thenableResults.get(args[1])?.def ?? selectJsUnionReceiverOwner(...args);
+    if (selected !== undefined) return selected;
+    const guard = guardedReceiverBinding(args[0], args[1], args[2]);
+    return guard && narrowedReceiverOwner(args[0], args[1], args[2], guard);
+  },
 
   buildMro: (graph, parsedFiles, nodeLookup) =>
     buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),
 
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
 
-  // JavaScript `super` keyword: same pattern as TypeScript.
-  isSuperReceiver: (text) => /^super(\s*\(|\s*\.|\s*\[|\s*$)/.test(text.trim()),
+  refineImportedReferences: refineLiteralConstructions,
+  resolveImplicitInheritanceBase: visibleScriptBase,
+  populateImportNamespaces(files, indexes) {
+    bindFunctionExpressionNames(files, indexes);
+    indexJsScriptVisibility(files, indexes);
+    indexTypeProjections(files, indexes);
+    bindClassReceiverAliases(files, indexes);
+  },
+  // An inherited factory can be distinguished from a namesake only after MRO construction.
+  populateNamespaceSiblings: (files, indexes) => indexClassReceivers(files, indexes, selfResult),
+  populateRangeBindings: populateTsRangeBindings,
+  resolveReceiverChainOwner: (site, scopes) =>
+    nestedLiteralTargets.get(site)?.owner ??
+    thenableResults.get(site) ??
+    memberCallReceivers.get(site) ??
+    narrowedCallResult(site, scopes) ??
+    prototypeOwner(site, scopes, prototypeMethod),
+  resolveNamespaceCall: resolveTsNamespaceCall,
+  resolveUnqualifiedCall: resolveTsFunctionOverload,
+  receiverCallSite: tsReceiverCallSite,
+  callResultAssignmentApplies: (site, indexes) =>
+    isAwaitedAssignment(site, indexes) ||
+    tsIterationAssignment(site, indexes) ||
+    isMemberResultAssignment(site, indexes),
+  callResultElementType: (...args) => tsAwaitedResult(...args) ?? resolveIterationResult(...args),
+  // JSDoc casts on grouped calls use the same assertion shape as TypeScript.
+  stripReceiverCastExpressions: true,
+  castsAreTypeAssertions: true,
+  isSuperReceiver: (text) => text.trim() === 'super',
+  invocationRejection: rejectInstanceFieldInvocation,
 
+  createReceiverNamespaceResolver: createCommonJsReceiverNamespaceResolver,
+  resolveExternalReceiverMember: resolveCommonJsMember,
   isModuleExportAssignment: isCommonJsExportAssignment,
 
   // JavaScript is dynamically typed — enable the field-fallback heuristic
@@ -168,10 +313,9 @@ const javascriptScopeResolver: ScopeResolver = {
   // and hoisted to Module scope by `jsBindingScopeFor` (identical to the
   // TypeScript `tsBindingScopeFor` `@type-binding.return` branch).
   hoistTypeBindingsToModule: true,
+  hoistedTypeBindingsRequireOwner: true,
 
-  // CJS-heavy codebases often have utility functions exported without
-  // explicit imports at the call site. Workspace-wide unique-name fallback
-  // recovers these edges.
+  // Only shared script bindings and visible lexical declarations qualify.
   allowGlobalFreeCallFallback: true,
   isGlobalNameFallbackPlausible: isJsSelfBoundCallableFallbackPlausible,
   createGlobalReceiverLookup,

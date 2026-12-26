@@ -36,10 +36,11 @@ describe('ensureAndParse', () => {
   });
 
   it('reuses the parser for the same grammar key across interleaved languages', async () => {
+    const rootNode = { type: 'program', hasError: false };
     const tsParse = vi
       .fn()
-      .mockReturnValueOnce({ lang: 'ts', content: 'first' })
-      .mockReturnValueOnce({ lang: 'ts', content: 'second' });
+      .mockReturnValueOnce({ lang: 'ts', content: 'first', rootNode })
+      .mockReturnValueOnce({ lang: 'ts', content: 'second', rootNode });
     const pyParse = vi.fn().mockReturnValue({ lang: 'py', content: 'middle' });
 
     createParserForLanguage.mockImplementation(async (language: string, filePath?: string) => {
@@ -54,17 +55,18 @@ describe('ensureAndParse', () => {
     const pyMiddle = await ensureAndParse('value = 1', 'middle.py');
     const tsSecond = await ensureAndParse('const two = 2;', 'second.ts');
 
-    expect(tsFirst).toEqual({ lang: 'ts', content: 'first' });
+    expect(tsFirst).toEqual({ lang: 'ts', content: 'first', rootNode });
     expect(pyMiddle).toEqual({ lang: 'py', content: 'middle' });
-    expect(tsSecond).toEqual({ lang: 'ts', content: 'second' });
+    expect(tsSecond).toEqual({ lang: 'ts', content: 'second', rootNode });
     expect(createParserForLanguage).toHaveBeenCalledTimes(2);
     expect(tsParse).toHaveBeenCalledTimes(2);
     expect(pyParse).toHaveBeenCalledTimes(1);
   });
 
   it('uses separate parser instances for .ts and .tsx', async () => {
-    const tsParse = vi.fn().mockReturnValue({ lang: 'ts' });
-    const tsxParse = vi.fn().mockReturnValue({ lang: 'tsx' });
+    const rootNode = { type: 'program', hasError: false };
+    const tsParse = vi.fn().mockReturnValue({ lang: 'ts', rootNode });
+    const tsxParse = vi.fn().mockReturnValue({ lang: 'tsx', rootNode });
 
     createParserForLanguage.mockImplementation(async (_language: string, filePath?: string) => {
       if (filePath?.endsWith('.tsx')) return { parse: tsxParse };

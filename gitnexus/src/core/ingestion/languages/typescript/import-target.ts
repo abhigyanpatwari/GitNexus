@@ -18,6 +18,8 @@
  */
 
 import type { ParsedImport, WorkspaceIndex } from 'gitnexus-shared';
+import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import type { TsParsedImport } from './interpret.js';
 import type { NodeWorkspacePackages } from './workspace-packages.js';
 import { resolveTsModule } from './module-resolution.js';
 import type { TsconfigIndex } from './tsconfig.js';
@@ -32,6 +34,24 @@ export interface TsResolveContext {
   readonly nodeWorkspacePackages?: NodeWorkspacePackages | null;
 }
 
+export function makeTsResolveImportTarget(): ScopeResolver['resolveImportTarget'] {
+  return (targetRaw, fromFile, allFilePaths, resolutionConfig, context) => {
+    const cfg = resolutionConfig as
+      | Pick<TsResolveContext, 'tsconfigs' | 'nodeWorkspacePackages'>
+      | undefined;
+    return resolveTsTarget(
+      targetRaw,
+      {
+        fromFile,
+        allFilePaths,
+        tsconfigs: cfg?.tsconfigs ?? null,
+        nodeWorkspacePackages: cfg?.nodeWorkspacePackages ?? null,
+      },
+      context?.parsedImport,
+    );
+  };
+}
+
 export function resolveTsImportTarget(
   parsedImport: ParsedImport,
   workspaceIndex: WorkspaceIndex,
@@ -39,14 +59,9 @@ export function resolveTsImportTarget(
   const ctx = narrowTsContext(workspaceIndex);
   if (ctx === null) return null;
 
-  // Dynamic imports carry `targetRaw` only for diagnostics; when the
-  // expression isn't a string literal we can't resolve a file.
-  // A string-literal dynamic import (`import('./m')`) resolves like a
-  // static import — fall through to the shared path resolver.
-  if (parsedImport.kind === 'dynamic-unresolved' && parsedImport.targetRaw === null) return null;
-  if (parsedImport.targetRaw === null || parsedImport.targetRaw === '') return null;
+  if (!parsedImport.targetRaw) return null;
 
-  return resolveTsTarget(parsedImport.targetRaw, ctx);
+  return resolveTsTarget(parsedImport.targetRaw, ctx, parsedImport);
 }
 
 /**
@@ -58,8 +73,16 @@ export function resolveTsImportTarget(
  * Returns `null` when `targetRaw` is empty, names an external package, or names
  * something no declared config maps into the repo.
  */
-export function resolveTsTarget(targetRaw: string, ctx: TsResolveContext): string | null {
+export function resolveTsTarget(
+  targetRaw: string,
+  ctx: TsResolveContext,
+  parsedImport?: TsParsedImport,
+): string | null {
+  // A synthetic data request records its file dependency separately. Its
+  // bindings have no JS declarations, even when the URL names a JS file.
+  if (parsedImport?.dataOnly || parsedImport?.kind === 'dynamic-unresolved') return null;
   return resolveTsModule(targetRaw, {
+    loader: parsedImport?.kind === 'dynamic-resolved' ? 'import' : parsedImport?.loader,
     fromFile: ctx.fromFile,
     allFilePaths: ctx.allFilePaths,
     tsconfigs: ctx.tsconfigs ?? null,

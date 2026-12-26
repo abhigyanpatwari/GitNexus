@@ -19,7 +19,11 @@
  * Cypher: MATCH (c:Class)-[r:CodeRelation {type: 'METHOD_OVERRIDES'}]->(m:Method)
  */
 
-import type { HeritageSubstitutions } from './heritage-substitutions.js';
+import {
+  methodContractSignatures,
+  type HeritageSubstitutions,
+  type MethodContract,
+} from './heritage-substitutions.js';
 import { KnowledgeGraph } from '../graph/types.js';
 import { generateId } from '../../lib/utils.js';
 import {
@@ -69,7 +73,7 @@ function buildAdjacency(graph: KnowledgeGraph) {
   // methodMap: classId → methodIds[]
   const methodMap = new Map<string, string[]>();
   // Track which edge type each parent link came from
-  const parentEdgeType = new Map<string, Map<string, 'EXTENDS' | 'IMPLEMENTS'>>();
+  const parentEdgeType = new Map<string, EdgeTypes>();
 
   // Three typed iterations replace one full-relationship-map scan
   // with per-edge type checks. Each consumes only the edges of the
@@ -91,18 +95,21 @@ function buildAdjacency(graph: KnowledgeGraph) {
     edgeTypes.set(rel.targetId, 'EXTENDS');
   }
   for (const rel of graph.iterRelationshipsByType('IMPLEMENTS')) {
+    let edgeTypes = parentEdgeType.get(rel.sourceId);
+    if (!edgeTypes) {
+      edgeTypes = new Map();
+      parentEdgeType.set(rel.sourceId, edgeTypes);
+    }
+    if (edgeTypes.get(rel.targetId) === 'EXTENDS') {
+      edgeTypes.set(rel.targetId, 'BOTH');
+      continue;
+    }
     let parents = parentMap.get(rel.sourceId);
     if (!parents) {
       parents = [];
       parentMap.set(rel.sourceId, parents);
     }
     parents.push(rel.targetId);
-
-    let edgeTypes = parentEdgeType.get(rel.sourceId);
-    if (!edgeTypes) {
-      edgeTypes = new Map();
-      parentEdgeType.set(rel.sourceId, edgeTypes);
-    }
     edgeTypes.set(rel.targetId, 'IMPLEMENTS');
   }
   for (const rel of graph.iterRelationshipsByType('HAS_METHOD')) {
@@ -159,7 +166,7 @@ function resolveByMroOrder(
 function resolveCsharpJava(
   methodName: string,
   defs: MethodDef[],
-  parentEdgeTypes: Map<string, 'EXTENDS' | 'IMPLEMENTS'> | undefined,
+  parentEdgeTypes: EdgeTypes | undefined,
 ): Resolution {
   const classDefs: MethodDef[] = [];
   const interfaceDefs: MethodDef[] = [];
@@ -205,14 +212,26 @@ function resolveCsharpJava(
 }
 
 type Adjacency = ReturnType<typeof buildAdjacency>;
-type EdgeTypes = Map<string, 'EXTENDS' | 'IMPLEMENTS'>;
+type ParentRelation = 'EXTENDS' | 'IMPLEMENTS' | 'BOTH';
+type EdgeTypes = Map<string, ParentRelation>;
+
+function extendsParent(edge?: ParentRelation) {
+  return edge === 'EXTENDS' || edge === 'BOTH';
+}
 type SpecializeMethod = ReturnType<HeritageSubstitutions['forClass']>;
 
-/** Group inherited declarations by name, retaining the first visit to each method. */
+function inheritedMethodKey(method: GraphNode, separate: boolean | undefined): string {
+  const { name, isStatic } = method.properties;
+  if (!separate) return name;
+  return (isStatic ? 'S' : 'I') + name;
+}
+
+/** Group inherited declarations by lookup key, retaining the first visit to each method. */
 function inheritedMethodDefinitions(
   graph: KnowledgeGraph,
   mroOrder: string[],
   methodMap: Adjacency['methodMap'],
+  separate: boolean | undefined,
 ): Map<string, MethodDef[]> {
   const methodsByName = new Map<string, MethodDef[]>();
   for (const ancestorId of mroOrder) {
@@ -221,12 +240,12 @@ function inheritedMethodDefinitions(
     for (const methodId of methodMap.get(ancestorId) ?? []) {
       const method = graph.getNode(methodId);
       if (!method || method.label === 'Property') continue;
-      const name = method.properties.name;
-      const defs = methodsByName.get(name);
+      const key = inheritedMethodKey(method, separate);
+      const defs = methodsByName.get(key);
       if (defs?.some((d) => d.methodId === methodId)) continue;
       const def = { classId: ancestorId, className: ancestor.properties.name, methodId };
       if (defs) defs.push(def);
-      else methodsByName.set(name, [def]);
+      else methodsByName.set(key, [def]);
     }
   }
   return methodsByName;
@@ -284,22 +303,39 @@ function collectMroAmbiguities(
   classId: string,
   mroOrder: string[],
   methodMap: Adjacency['methodMap'],
-  strategy: MroStrategy | undefined,
+  provider: LanguageProvider,
   edgeTypes: EdgeTypes,
 ) {
   const ambiguities: MethodAmbiguity[] = [];
   let overrideEdges = 0;
   let ambiguityCount = 0;
   const ownMethods = methodMap.get(classId);
-  for (const [methodName, defs] of inheritedMethodDefinitions(graph, mroOrder, methodMap)) {
-    if (defs.length < 2) continue;
-    // An own declaration shadows the inherited methods of the same name.
-    if (ownMethods?.some((mid) => graph.getNode(mid)?.properties.name === methodName)) continue;
+  const separate = provider.separateStaticAndInstanceMethods;
+  const bases = provider.implementsIsContractOnly
+    ? mroOrder.filter((id) => edgeTypes.get(id) !== 'IMPLEMENTS')
+    : mroOrder;
+  if (bases.length < 2) return { ambiguities, overrideEdges, ambiguityCount };
+  for (const defs of inheritedMethodDefinitions(graph, bases, methodMap, separate).values()) {
+    // Overloads in one ancestor do not compete in the inheritance order.
+    if (defs.length < 2 || defs.every((def) => def.classId === defs[0].classId)) continue;
+    const inherited = graph.getNode(defs[0].methodId)?.properties;
+    if (!inherited) continue;
+    const methodName = inherited.name;
+    if (
+      ownMethods?.some((mid) => {
+        const own = graph.getNode(mid)?.properties;
+        return (
+          own?.name === methodName &&
+          compatibleMethodReceivers(separate, own.isStatic, inherited.isStatic)
+        );
+      })
+    )
+      continue;
     const { resolvedTo, reason, confidence } = resolveMethodCollision(
       methodName,
       defs,
       mroOrder,
-      strategy,
+      provider.mroStrategy,
       edgeTypes,
     );
     ambiguities.push({ methodName, definedIn: defs, resolvedTo, reason });
@@ -318,7 +354,7 @@ function extendsClassParents(
 ): string[] {
   const edgeTypes = adjacency.parentEdgeType.get(ownerId);
   return (adjacency.parentMap.get(ownerId) ?? []).filter((parentId) => {
-    if (edgeTypes?.get(parentId) !== 'EXTENDS') return false;
+    if (!extendsParent(edgeTypes?.get(parentId))) return false;
     const parent = graph.getNode(parentId);
     return parent && parent.label !== 'Interface' && parent.label !== 'Trait';
   });
@@ -578,12 +614,18 @@ export function computeMRO(
     const classNode = graph.getNode(classId);
     const language = classNode?.properties.language as SupportedLanguages | undefined;
     if (!language) continue;
-    const strategy = getProvider(language).mroStrategy;
+    const provider = getProvider(language);
+    const strategy = provider.mroStrategy;
     const ancestors =
       strategy === 'depth-first'
         ? depthFirstAncestors(classId, directParents, parentMap)
         : gatherAncestors(classId, parentMap);
-    const edgeTypes = buildTransitiveEdgeTypes(classId, parentMap, parentEdgeType);
+    const edgeTypes = buildTransitiveEdgeTypes(
+      classId,
+      parentMap,
+      parentEdgeType,
+      provider.implementsIsContractOnly,
+    );
     ancestorsMap.set(classId, ancestors);
     edgeTypesMap.set(classId, edgeTypes);
 
@@ -592,7 +634,7 @@ export function computeMRO(
     const mro = order
       .map((id) => graph.getNode(id)?.properties.name)
       .filter((name): name is string => name !== undefined);
-    const collisions = collectMroAmbiguities(graph, classId, order, methodMap, strategy, edgeTypes);
+    const collisions = collectMroAmbiguities(graph, classId, order, methodMap, provider, edgeTypes);
     entries.push({
       classId,
       className: classNode.properties.name,
@@ -659,6 +701,64 @@ function parameterTypesMatch(
   return { match: exact, confident: exact };
 }
 
+function implementationKeys(
+  node: GraphNode,
+  owner: string,
+  contract: string,
+  signatures: readonly MethodContract[] | undefined,
+  specialize: SpecializeMethod | undefined,
+) {
+  const keys: { key: string; signature: MethodContract; types: string[]; result: string }[] = [];
+  for (const signature of signatures ?? [node.properties as MethodContract]) {
+    const params = signature.parameterTypes ?? [];
+    if (params.length !== signature.parameterCount || !params.every(Boolean)) return;
+    const types = specialize ? specialize(owner, node.id, params, contract) : params;
+    const result = specializeReturn(specialize, owner, node.id, signature.returnType, contract);
+    if (!types || !result) return;
+    keys.push({ key: JSON.stringify([types, result]), signature, types, result });
+  }
+  return keys;
+}
+
+/** A shared method node satisfies an overloaded contract only when every
+ * public signature is present. The implementation can have a broader,
+ * non-callable signature, so never use it to fill a missing public overload. */
+function matchesMethodContract(
+  method: GraphNode,
+  owner: string,
+  contract: GraphNode,
+  contractOwner: string,
+  expected: string[],
+  specialize?: ReturnType<HeritageSubstitutions['forClass']>,
+): { match: boolean; confident: boolean } {
+  const declared = (method.properties.parameterTypes as string[] | undefined) ?? [];
+  const implementation = methodContractSignatures.get(method);
+  const supplied = implementation?.signatures;
+  const required = methodContractSignatures.get(contract)?.signatures;
+  if (!supplied && !required)
+    return parameterTypesMatch(
+      specialize ? specialize(owner, method.id, declared, contractOwner) : declared,
+      expected,
+      method.properties.parameterCount as number | undefined,
+      contract.properties.parameterCount as number | undefined,
+    );
+  const keys = implementationKeys(method, owner, contractOwner, supplied, specialize);
+  const target = implementationKeys(contract, contractOwner, contractOwner, required, specialize);
+  if (!keys?.length || !target?.length) return { match: false, confident: false };
+  const exact = new Set(keys.map(({ key }) => key));
+  const covers = !supplied && implementation?.coversOverload;
+  const match =
+    target.every(({ key }) => exact.has(key)) ||
+    (!!covers &&
+      target.every(
+        ({ signature, types, result }) =>
+          result === keys[0].result &&
+          signature.requiredParameterCount === types.length &&
+          covers(keys[0].types, types, result),
+      ));
+  return { match, confident: match };
+}
+
 // A missing flag means the provider did not classify the receiver.
 function compatibleMethodReceivers(
   separate: boolean | undefined,
@@ -666,6 +766,47 @@ function compatibleMethodReceivers(
   right: boolean | undefined,
 ): boolean {
   return !separate || left === undefined || right === undefined || left === right;
+}
+
+type MethodImplementation = { methodId: string; confident: boolean };
+
+/** Only an absent declaration (undefined) permits inherited lookup.
+ * A same-side declaration that is incompatible or ambiguous blocks it. */
+function matchOwnImplementation(
+  candidates: readonly GraphNode[] | undefined,
+  classId: string,
+  contract: GraphNode,
+  contractOwner: string,
+  expected: string[],
+  specialize: SpecializeMethod | undefined,
+  separate: boolean | undefined,
+): MethodImplementation | null | undefined {
+  if (!candidates) return undefined;
+  let winner: MethodImplementation | undefined;
+  let declared = false;
+  for (const candidate of candidates) {
+    if (
+      !compatibleMethodReceivers(
+        separate,
+        candidate.properties.isStatic,
+        contract.properties.isStatic,
+      )
+    )
+      continue;
+    declared = true;
+    const result = matchesMethodContract(
+      candidate,
+      classId,
+      contract,
+      contractOwner,
+      expected,
+      specialize,
+    );
+    if (!result.match) continue;
+    if (winner) return null;
+    winner = { methodId: candidate.id, confident: result.confident };
+  }
+  return declared ? (winner ?? null) : undefined;
 }
 
 /**
@@ -683,9 +824,9 @@ function emitMethodImplementsEdges(
   graph: KnowledgeGraph,
   parentMap: Map<string, string[]>,
   methodMap: Map<string, string[]>,
-  parentEdgeType: Map<string, Map<string, 'EXTENDS' | 'IMPLEMENTS'>>,
+  parentEdgeType: Map<string, EdgeTypes>,
   ancestorsMap: Map<string, string[]>,
-  edgeTypesMap: Map<string, Map<string, 'EXTENDS' | 'IMPLEMENTS'>>,
+  edgeTypesMap: Map<string, EdgeTypes>,
   substitutions?: HeritageSubstitutions,
 ): number {
   let edgeCount = 0;
@@ -702,35 +843,19 @@ function emitMethodImplementsEdges(
     const ownMethodIds = methodMap.get(classId) ?? [];
     let specialize: ReturnType<HeritageSubstitutions['forClass']> | undefined;
 
-    // Build a lookup: methodName → Array<{methodId, parameterTypes, parameterCount}> for own methods
-    const ownMethodsByName = new Map<
-      string,
-      Array<{
-        methodId: string;
-        parameterTypes: string[];
-        parameterCount?: number;
-        isStatic?: boolean;
-      }>
-    >();
+    const ownMethodsByName = new Map<string, GraphNode[]>();
     for (const methodId of ownMethodIds) {
       const methodNode = graph.getNode(methodId);
       if (!methodNode || methodNode.label === 'Property') continue;
       // Abstract methods don't satisfy interface contracts
       if (methodNode.properties.isAbstract === true) continue;
       const name = methodNode.properties.name as string;
-      const parameterTypes = (methodNode.properties.parameterTypes as string[] | undefined) ?? [];
-      const parameterCount = methodNode.properties.parameterCount as number | undefined;
       let bucket = ownMethodsByName.get(name);
       if (!bucket) {
         bucket = [];
         ownMethodsByName.set(name, bucket);
       }
-      bucket.push({
-        methodId,
-        parameterTypes,
-        parameterCount,
-        isStatic: methodNode.properties.isStatic,
-      });
+      bucket.push(methodNode);
     }
 
     // Use pre-computed ancestors and edge types; fall back to computing if missing (safety)
@@ -748,7 +873,7 @@ function emitMethodImplementsEdges(
 
       const isInterfaceLike = ancestorNode.label === 'Interface' || ancestorNode.label === 'Trait';
       const classifiedEdgeType = ancestorEdgeTypes.get(ancestorId);
-      if (!isInterfaceLike && classifiedEdgeType !== 'IMPLEMENTS') continue;
+      if (!isInterfaceLike && (!classifiedEdgeType || classifiedEdgeType === 'EXTENDS')) continue;
 
       // Get ancestor's methods
       const ancestorMethodIds = methodMap.get(ancestorId) ?? [];
@@ -756,6 +881,7 @@ function emitMethodImplementsEdges(
       for (const ancestorMethodId of ancestorMethodIds) {
         const ancestorMethodNode = graph.getNode(ancestorMethodId);
         if (!ancestorMethodNode || ancestorMethodNode.label === 'Property') continue;
+        if (methodContractSignatures.get(ancestorMethodNode)?.signatures?.length === 0) continue;
 
         specialize ??= substitutions?.forClass(classId, parentMap);
         const ancestorName = ancestorMethodNode.properties.name as string;
@@ -765,84 +891,32 @@ function emitMethodImplementsEdges(
           ? specialize(ancestorId, ancestorMethodId, declaredTypes)
           : declaredTypes;
         if (ancestorParamTypes === null) continue;
-        const ancestorParamCount = ancestorMethodNode.properties.parameterCount as
-          | number
-          | undefined;
 
-        // Find matching method in own class by name + parameterTypes/arity
-        const candidates = ownMethodsByName
-          .get(ancestorName)
-          ?.filter((candidate) =>
-            compatibleMethodReceivers(
-              separate,
-              candidate.isStatic,
-              ancestorMethodNode.properties.isStatic,
-            ),
-          );
-
-        // Unit 3: If no own method matches, walk the EXTENDS chain to find inherited concrete method
-        if (!candidates || candidates.length === 0) {
-          const inherited = findInheritedMethod(
-            classId,
-            ancestorName,
-            ancestorParamTypes,
-            ancestorParamCount,
-            graph,
-            parentMap,
-            methodMap,
-            parentEdgeType,
-            ancestorMethodId,
-            ancestorId,
-            specialize,
-            separate,
-          );
-          if (inherited) {
-            const edgeKey = `${inherited.methodId}->${ancestorMethodId}`;
-            if (!emitted.has(edgeKey)) {
-              emitted.add(edgeKey);
-              graph.addRelationship({
-                id: generateId('METHOD_IMPLEMENTS', edgeKey),
-                sourceId: inherited.methodId,
-                targetId: ancestorMethodId,
-                type: 'METHOD_IMPLEMENTS',
-                confidence: inherited.confident
-                  ? EdgeConfidence.methodImplementationMatch
-                  : EdgeConfidence.methodImplementationLenientMatch,
-                reason: '',
-              });
-              edgeCount++;
-            }
-          }
-          continue;
-        }
-
-        // Unit 4: Filter candidates by type/arity match, then check for ambiguity
-        const matching: Array<{
-          methodId: string;
-          parameterTypes: string[];
-          parameterCount?: number;
-          confident: boolean;
-        }> = [];
-        for (const c of candidates) {
-          const result = parameterTypesMatch(
-            specialize
-              ? specialize(classId, c.methodId, c.parameterTypes, ancestorId)
-              : c.parameterTypes,
-            ancestorParamTypes,
-            c.parameterCount,
-            ancestorParamCount,
-          );
-          if (result.match) {
-            matching.push({ ...c, confident: result.confident });
-          }
-        }
-
-        if (matching.length === 0) continue;
-
-        // If multiple candidates match at name+arity level, emit no edge (ambiguous)
-        if (matching.length > 1) continue;
-
-        const winner = matching[0];
+        let winner = matchOwnImplementation(
+          ownMethodsByName.get(ancestorName),
+          classId,
+          ancestorMethodNode,
+          ancestorId,
+          ancestorParamTypes,
+          specialize,
+          separate,
+        );
+        // A declaration without a unique match blocks inherited implementations.
+        if (winner === null) continue;
+        winner ??= findInheritedMethod(
+          classId,
+          ancestorName,
+          ancestorParamTypes,
+          graph,
+          parentMap,
+          methodMap,
+          parentEdgeType,
+          ancestorMethodNode,
+          ancestorId,
+          specialize,
+          separate,
+        );
+        if (!winner || winner.methodId === ancestorMethodId) continue;
         const edgeKey = `${winner.methodId}->${ancestorMethodId}`;
         if (emitted.has(edgeKey)) continue;
         emitted.add(edgeKey);
@@ -876,19 +950,18 @@ function findInheritedMethod(
   classId: string,
   methodName: string,
   targetParamTypes: string[],
-  targetParamCount: number | undefined,
   graph: KnowledgeGraph,
   parentMap: Map<string, string[]>,
   methodMap: Map<string, string[]>,
-  parentEdgeType: Map<string, Map<string, 'EXTENDS' | 'IMPLEMENTS'>>,
-  /** Method ID to exclude from results (prevents self-edges when the ancestor
+  parentEdgeType: Map<string, EdgeTypes>,
+  /** Method to exclude from results (prevents self-edges when the ancestor
    *  method being matched lives on an IMPLEMENTS parent). */
-  excludeMethodId: string,
+  contract: GraphNode,
   contractOwner: string,
   specialize?: ReturnType<HeritageSubstitutions['forClass']>,
   separate?: boolean,
-): { methodId: string; parameterTypes: string[]; confident: boolean } | null {
-  const targetStatic = graph.getNode(excludeMethodId)?.properties.isStatic;
+): MethodImplementation | null {
+  const targetStatic = contract.properties.isStatic;
   const visited = new Set<string>();
   const queue: string[] = [];
 
@@ -897,7 +970,7 @@ function findInheritedMethod(
   const directEdges = parentEdgeType.get(classId);
   for (const pid of directParents) {
     const et = directEdges?.get(pid);
-    if (et === 'EXTENDS') {
+    if (extendsParent(et)) {
       // Also check that the parent is not an Interface/Trait
       const parentNode = graph.getNode(pid);
       if (parentNode && parentNode.label !== 'Interface' && parentNode.label !== 'Trait') {
@@ -912,10 +985,7 @@ function findInheritedMethod(
   let currentLevel = [...queue];
 
   while (currentLevel.length > 0) {
-    const matches = new Map<
-      string,
-      { methodId: string; parameterTypes: string[]; confident: boolean }
-    >();
+    const matches = new Map<string, MethodImplementation>();
     const nextLevel: string[] = [];
 
     for (const ancestorId of currentLevel) {
@@ -935,20 +1005,16 @@ function findInheritedMethod(
         )
           continue;
 
-        const mParamTypes = (mNode.properties.parameterTypes as string[] | undefined) ?? [];
-        const mParamCount = mNode.properties.parameterCount as number | undefined;
-        const ptResult = parameterTypesMatch(
-          specialize ? specialize(ancestorId, mid, mParamTypes, contractOwner) : mParamTypes,
+        const ptResult = matchesMethodContract(
+          mNode,
+          ancestorId,
+          contract,
+          contractOwner,
           targetParamTypes,
-          mParamCount,
-          targetParamCount,
+          specialize,
         );
         if (ptResult.match) {
-          matches.set(mid, {
-            methodId: mid,
-            parameterTypes: mParamTypes,
-            confident: ptResult.confident,
-          });
+          matches.set(mid, { methodId: mid, confident: ptResult.confident });
         }
       }
 
@@ -958,7 +1024,7 @@ function findInheritedMethod(
       for (const gp of grandparents) {
         if (visited.has(gp)) continue;
         const gpEdge = ancestorEdges?.get(gp);
-        if (gpEdge === 'EXTENDS') {
+        if (extendsParent(gpEdge)) {
           const gpNode = graph.getNode(gp);
           if (gpNode && gpNode.label !== 'Interface' && gpNode.label !== 'Trait') {
             nextLevel.push(gp);
@@ -986,11 +1052,7 @@ function findInheritedMethod(
   }
 
   // Collect all matches from the IMPLEMENTS BFS — return null if ambiguous (>1 match)
-  const implMatches: Array<{
-    methodId: string;
-    parameterTypes: string[];
-    confident: boolean;
-  }> = [];
+  const implMatches: MethodImplementation[] = [];
   const implVisited = new Set<string>();
   while (implBfsQueue.length > 0) {
     const ifaceId = implBfsQueue.shift()!;
@@ -1005,7 +1067,7 @@ function findInheritedMethod(
     // Check this interface/trait's methods for a non-abstract default
     const methods = methodMap.get(ifaceId) ?? [];
     for (const mid of methods) {
-      if (mid === excludeMethodId) continue; // prevent self-edges
+      if (mid === contract.id) continue; // prevent self-edges
       const mNode = graph.getNode(mid);
       if (!mNode || mNode.label === 'Property') continue;
       if (mNode.properties.isAbstract === true) continue;
@@ -1015,20 +1077,16 @@ function findInheritedMethod(
       )
         continue;
 
-      const mParamTypes = (mNode.properties.parameterTypes as string[] | undefined) ?? [];
-      const mParamCount = mNode.properties.parameterCount as number | undefined;
-      const ptResult = parameterTypesMatch(
-        specialize ? specialize(ifaceId, mid, mParamTypes, contractOwner) : mParamTypes,
+      const ptResult = matchesMethodContract(
+        mNode,
+        ifaceId,
+        contract,
+        contractOwner,
         targetParamTypes,
-        mParamCount,
-        targetParamCount,
+        specialize,
       );
       if (ptResult.match) {
-        implMatches.push({
-          methodId: mid,
-          parameterTypes: mParamTypes,
-          confident: ptResult.confident,
-        });
+        implMatches.push({ methodId: mid, confident: ptResult.confident });
       }
     }
 
@@ -1055,34 +1113,37 @@ function findInheritedMethod(
 function buildTransitiveEdgeTypes(
   classId: string,
   parentMap: Map<string, string[]>,
-  parentEdgeType: Map<string, Map<string, 'EXTENDS' | 'IMPLEMENTS'>>,
-): Map<string, 'EXTENDS' | 'IMPLEMENTS'> {
-  const result = new Map<string, 'EXTENDS' | 'IMPLEMENTS'>();
+  parentEdgeType: Map<string, EdgeTypes>,
+  contractOnly = false,
+): EdgeTypes {
+  const result: EdgeTypes = new Map();
   const directEdges = parentEdgeType.get(classId);
   if (!directEdges) return result;
 
-  // BFS: propagate edge type from direct parents
-  const queue: Array<{ id: string; edgeType: 'EXTENDS' | 'IMPLEMENTS' }> = [];
-  const directParents = parentMap.get(classId) ?? [];
-
-  for (const pid of directParents) {
-    const et = directEdges.get(pid) ?? 'EXTENDS';
-    if (!result.has(pid)) {
-      result.set(pid, et);
-      queue.push({ id: pid, edgeType: et });
-    }
+  // When contracts do not supply methods, preserve both paths to a base
+  // that is also implemented. Each ancestor enters the queue at most twice.
+  const queue: Array<{ id: string; relation: ParentRelation }> = [];
+  function enqueue(id: string, relation: ParentRelation) {
+    const seen = result.get(id);
+    if (seen && (!contractOnly || seen === relation || seen === 'BOTH')) return;
+    const next = seen ? 'BOTH' : relation;
+    result.set(id, next);
+    queue.push({ id, relation: next });
   }
 
-  while (queue.length > 0) {
-    const { id, edgeType } = queue.shift()!;
-    const grandparents = parentMap.get(id) ?? [];
-    for (const gp of grandparents) {
-      if (!result.has(gp)) {
-        result.set(gp, edgeType);
-        queue.push({ id: gp, edgeType });
-      }
+  for (const [id, relation] of directEdges) enqueue(id, relation);
+  for (const { id, relation } of queue) {
+    for (const parent of parentMap.get(id) ?? []) {
+      const link = contractOnly ? parentEdgeType.get(id)?.get(parent) : undefined;
+      enqueue(parent, inheritedRelation(relation, link));
     }
   }
 
   return result;
+}
+
+function inheritedRelation(relation: ParentRelation, link?: ParentRelation): ParentRelation {
+  if (relation === 'IMPLEMENTS' || link === 'IMPLEMENTS') return 'IMPLEMENTS';
+  if (link === 'BOTH') return 'BOTH';
+  return relation;
 }

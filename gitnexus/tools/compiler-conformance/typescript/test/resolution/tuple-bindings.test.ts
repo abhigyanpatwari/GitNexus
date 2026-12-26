@@ -1,0 +1,563 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { it } from 'node:test';
+import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { runPipelineFromRepo } from '../../../support/fixtures.js';
+import { emitTsScopeCaptures } from '../../../../../dist/core/ingestion/languages/typescript/captures.js';
+import { tsElementType } from '../../../../../dist/core/ingestion/languages/typescript/index-operand.js';
+import { indexAccessRoute } from '../../../../../dist/core/ingestion/scope-resolution/passes/index-access.js';
+import { decodeReceiverChain } from '../../../../../dist/core/ingestion/utils/receiver-chain-codec.js';
+import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
+import { compareProject } from '../../check.mjs';
+
+for (const [project, files, title] of [
+  [
+    'typescript-tuple-bindings',
+    3,
+    'matches tuple receivers by caller, site, declaration and owner on cold and replayed graphs',
+  ],
+  [
+    'typescript-indexed-owners',
+    6,
+    'selects named fields and numeric and string indexes by declaration on cold and replayed graphs',
+  ],
+] as const) {
+  it(title, async (t) => {
+    const root = path.resolve(
+      import.meta.dirname,
+      '../../../../../test/fixtures/compiler-conformance',
+      project,
+    );
+    const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-tuple-bindings-'));
+    t.after(() => fs.rmSync(storage, { recursive: true, force: true }));
+    const identity = await runtimeParseIdentity();
+    const cache = await loadParseCache(storage, identity, storage);
+    const cold = await compareProject(root, { parseCache: cache, workerPoolSize: 1 });
+    assert.equal(cold.pipeline.usedWorkerPool, true);
+    await saveParseCache(storage, cache);
+    const replay = await loadParseCache(storage, identity, storage);
+    const warm = await compareProject(root, { parseCache: replay, workerPoolSize: 1 });
+    assert.equal(warm.pipeline.usedWorkerPool, false);
+    assert.equal(warm.pipeline.parseCacheHitFileCount, files);
+    assert.deepEqual(warm.counts, cold.counts);
+  });
+}
+
+it('keeps unproved instance and static keys out of wildcard dispatch on replay', async () => {
+  await assertCachedCalls(
+    {
+      'rows.ts': `export {};
+class Entry { save() {} }
+class Known {
+  [slot: number]: Entry;
+  1!: any;
+  static [slot: number]: Entry;
+  static 2: any;
+  clear() {}
+}
+function live(rows: Known) { rows[2].save(); }
+function otherSide() { Known[1].save(); }
+function opaque(rows: Known) { rows[1].save(); Known[2].save(); }
+const computed = 3;
+class Uncertain {
+  [slot: number]: Entry;
+  [computed]!: any;
+}
+function unproved(rows: Uncertain) { rows[3].save(); }
+function shadow<Known>(rows: Known) { rows[2].save(); }
+class Redirected {
+  constructor(Entry: any, readonly nested = new Entry()) {}
+}
+function owner(rows: Redirected) { rows['nested'].save(); }
+class Array<T> { [slot: number]: any }
+class Local extends Array<Entry> {}
+function implicit(rows: Local) { rows[1].save(); Local.prototype[1].save(); }`,
+    },
+    [
+      'Function:rows.ts:live -> Method:rows.ts:Entry.save#0',
+      'Function:rows.ts:otherSide -> Method:rows.ts:Entry.save#0',
+    ],
+  );
+});
+
+it('captures each typed local once without copying the whole annotation to every binding', () => {
+  const names = Array.from({ length: 32 }, (_, i) => 'item' + i);
+  const types = names.map((_, i) => (i % 2 ? 'Blue' : 'Red'));
+  const source = 'const [' + names.join(',') + ']: [' + types.join(',') + '] = row;';
+  const bindings = emitTsScopeCaptures(source, 'locals.ts').filter(
+    (match) => match['@type-binding.annotation'] && match['@type-binding.name'],
+  );
+  assert.deepEqual(
+    bindings.map((match) => match['@type-binding.name'].text),
+    names,
+  );
+  assert.deepEqual(
+    bindings.map((match) => match['@type-binding.type'].text.match(/\b(?:Red|Blue)\b/g)),
+    types.map((type) => [type]),
+  );
+  const nested = emitTsScopeCaptures('const [[a], [, b]]: [Pair, Pair] = rows;', 'nested.ts');
+  assert.deepEqual(
+    nested
+      .filter((match) => match['@type-binding.annotation'])
+      .map((match) => match['@type-binding.type'].text.match(/\bPair\b/g)),
+    [['Pair'], ['Pair']],
+  );
+});
+
+it('walks deeply nested patterns and constructor literals without recursive stack growth', () => {
+  const open = '['.repeat(3000);
+  const close = ']'.repeat(3000);
+  const source = 'const ' + open + 'leaf' + close + ' = ' + open + 'new Blue()' + close + ';';
+  const captures = emitTsScopeCaptures(source, 'locals.ts');
+  assert.deepEqual(
+    captures
+      .filter((match) => match['@type-binding.name']?.text === 'leaf')
+      .map((match) => match['@type-binding.type'].text),
+    ['Blue'],
+  );
+});
+
+it('uses the applied arguments of tuple spreads and declines uncertain slots on replay', async () => {
+  await assertCachedCalls(
+    {
+      'decl.ts': `class Hidden { save() {} }
+export type Pair<T> = [T, T];
+export type Maybe<T> = [T, T?];
+export type Mixed<T> = [T, Hidden, T];`,
+      'app.ts': `import type { Pair, Maybe, Mixed } from './decl.js';
+class Blue { save() {} }
+class Red { save() {} }
+class Hidden { save() {} }
+class T { save() {} }
+type Loop<T> = [...Loop<T>];
+function local(pair: Pair<Blue>) { const [, ...rest] = pair; rest[0].save(); }
+function spread([, item]: [Red, ...Pair<Blue>]) { item.save(); }
+function guarded([, ...tail]: Maybe<Red>) { tail[0]?.save(); }
+function unsafe([, ...tail]: Maybe<Red>) { tail[0].save(); }
+function outside([, ...tail]: Pair<Blue>) { tail[1].save(); }
+function shadow<Blue>([, ...tail]: Pair<Blue>) { tail[0].save(); }
+function union([, ...tail]: Pair<Blue | Red>) { tail[0].save(); }
+function recursive([item]: [...Loop<Blue>]) { item.save(); }
+function hidden([...rest]: Mixed<Blue>) { rest[1].save(); }
+function visible([...rest]: Mixed<Blue>) { rest[2].save(); }`,
+    },
+    [
+      'Function:app.ts:local -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:spread -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:guarded -> Method:app.ts:Red.save#0',
+      'Function:app.ts:visible -> Method:app.ts:Blue.save#0',
+    ],
+  );
+});
+
+it('keeps imported array rest bindings in their original scope', async () => {
+  await assertCachedCalls(
+    {
+      'decl.ts': `class Item { save() {} }
+class Decoy { save() {} }
+type Alias = Decoy[];
+export type Rows = Item[];
+export type Frozen = readonly Item[];
+export type Forward<T> = ReadonlyArray<T>;
+export type Nested = [Rows];`,
+      'app.ts': `import type { Rows as Alias, Frozen as Renamed, Forward, Nested } from './decl.js';
+class Item { save() {} }
+function typed(rows: Alias) { const [...rest]: Alias = rows; rest[0].save(); }
+function inferred(rows: Alias) { const [, ...rest] = rows; rest[0].save(); }
+function formal([...rest]: Renamed) { rest[0].save(); }
+function spread([, ...rest]: [string, ...Alias]) { rest[0].save(); }
+function nested([[...rest]]: Nested) { rest[0].save(); }
+function applied([...rest]: Forward<Item>) { rest[0].save(); }`,
+    },
+    [
+      ...['typed', 'inferred', 'formal', 'spread', 'nested'].map(
+        (name) => 'Function:app.ts:' + name + ' -> Method:decl.ts:Item.save#0',
+      ),
+      'Function:app.ts:applied -> Method:app.ts:Item.save#0',
+    ],
+  );
+});
+
+it('projects built-in arrays in generic tuple slots without capturing shadowed names', async () => {
+  await assertCachedCalls(
+    {
+      'decl.ts': `class Blue { save() {} }
+class T { save() {} }
+export type Matrix<T> = [Array<T>, ReadonlyArray<T>];
+export type Table<T> = [Array<Array<T>>];`,
+      'app.ts': `import type { Matrix, Table } from './decl.js';
+class Blue { save() {} }
+class Red { save() {} }
+function mutable([row]: Matrix<Blue>) { row[0].save(); }
+function immutable([, row]: Matrix<Red>) { row[0].save(); }
+function first(rows: Matrix<Blue>) { const [row] = rows; row[0].save(); }
+function local(rows: Matrix<Blue>) { const [, row] = rows; row[0].save(); }
+function nested([row]: Table<Red>) { row[0][0].save(); }
+function indirect(rows: Matrix<Blue>) { rows[0][0].save(); }
+function shadow<Blue>([row]: Matrix<Blue>) { row[0].save(); }
+function mixed([row]: Matrix<Blue | Red>) { row[0].save(); }`,
+      'consumer.ts': `import type { Matrix } from './decl.js';
+class Blue { save() {} }
+class Decoy { save() {} }
+type Array<T> = [Decoy];
+type ReadonlyArray<T> = [Decoy];
+function hidden([row]: Matrix<Blue>) { row[0].save(); }
+function hiddenReadonly([, row]: Matrix<Blue>) { row[0].save(); }
+type Own<T> = [Array<T>, ReadonlyArray<T>];
+function own([row]: Own<Blue>) { row[0].save(); }
+function ownReadonly([, row]: Own<Blue>) { row[0].save(); }`,
+    },
+    [
+      'Function:app.ts:mutable -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:immutable -> Method:app.ts:Red.save#0',
+      'Function:app.ts:first -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:local -> Method:app.ts:Blue.save#0',
+      'Function:app.ts:nested -> Method:app.ts:Red.save#0',
+      'Function:app.ts:indirect -> Method:app.ts:Blue.save#0',
+      'Function:consumer.ts:hidden -> Method:consumer.ts:Blue.save#0',
+      'Function:consumer.ts:hiddenReadonly -> Method:consumer.ts:Blue.save#0',
+      'Function:consumer.ts:own -> Method:consumer.ts:Decoy.save#0',
+      'Function:consumer.ts:ownReadonly -> Method:consumer.ts:Decoy.save#0',
+    ],
+  );
+});
+
+it('keeps a defaulted Map key in the first slot and its value in the second', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Key { save() {} }
+class Value { save() {} }
+class Decoy { save() {} }
+export function defaults(entries: Map<Key, Value>) {
+  for (const [key = new Key(), value,] of entries) {
+    key.save();
+    value.save();
+  }
+}
+export function uncertain(entries: Map<Key | undefined, Value>) {
+  for (const [key = new Decoy(), value] of entries) { key.save(); value.save(); }
+}`,
+    },
+    [
+      'Function:app.ts:defaults -> Class:app.ts:Key',
+      'Function:app.ts:defaults -> Method:app.ts:Key.save#0',
+      'Function:app.ts:defaults -> Method:app.ts:Value.save#0',
+      'Function:app.ts:uncertain -> Class:app.ts:Decoy',
+      'Function:app.ts:uncertain -> Method:app.ts:Value.save#0',
+    ],
+  );
+});
+
+it('requires evidence for defaults and refuses optional paths through unresolved owners', async () => {
+  await assertCachedCalls(
+    {
+      'owners.ts': 'export class Red { save() {} } export type Slot = [Red?];',
+      'app.ts': `import type { Slot } from './owners.js';
+class Red { red = true; save() {} }
+class Blue { blue = true; save() {} }
+type Pair = [Red, Blue];
+function defaultObject([r = {}]: [Red?]) { r.save(); }
+function localDefaultObject(pair: [Red?]) { const [r = {}] = pair; r?.save(); }
+function defaultOther([r = new Blue()]: [Red?]) { r.save(); }
+function defaultIteration(rows: [Red?][]) { for (const [r = new Blue()] of rows) r?.save(); }
+function defaultShadow([r = new Red()]: Slot) { r.save(); }
+function typedDefaultOther(pair: [Red?]) { const [r = new Blue()]: [Red?] = pair; r.save(); }
+function optionalConflict(pair: [Red?]) { const [r = new Blue()] = pair; r.save(); }
+function optionalNested([[r]]: [Pair?]) { r.save(); }
+function optionalParent(pair: [Pair?]) { const [[r]] = pair; r.save(); }`,
+    },
+    [
+      'Function:app.ts:defaultOther -> Class:app.ts:Blue',
+      'Function:app.ts:defaultIteration -> Class:app.ts:Blue',
+      'Function:app.ts:defaultShadow -> Class:app.ts:Red',
+      'Function:app.ts:typedDefaultOther -> Class:app.ts:Blue',
+      'Function:app.ts:optionalConflict -> Class:app.ts:Blue',
+    ],
+  );
+});
+
+it('refuses type parameters shadowing the only named class in optional tuple indices', async (t) => {
+  const source = `class Red { save() {} }
+type Optional<T> = [T?];
+function optionalShadow<Red>(pair: [Red?]) { pair[0]?.save(); }
+function optionalAliasShadow<Red>(pair: Optional<Red>) { pair[0]?.save(); }`;
+  await assertCachedCalls({ 'app.ts': source }, []);
+  // A later dispatch guard can mask a wrong type selected by the provider.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-tuple-shadow-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, 'app.ts'), source);
+  const projected: (string | undefined)[] = [];
+  await runPipelineFromRepo(root, () => {}, {
+    workerPoolSize: 1,
+    onScopeResolved({ parsedFiles, indexes }) {
+      for (const site of parsedFiles[0].referenceSites) {
+        if (site.kind !== 'call') continue;
+        const step = decodeReceiverChain(site.receiverChain)?.steps[0];
+        const pair = indexes.scopeTree.getScope(site.inScope)?.typeBindings.get('pair');
+        assert.ok(step?.kind === 'index' && pair);
+        const route = indexAccessRoute(step.operand, site, indexes, pair);
+        projected.push(tsElementType(pair.declaredSpelling ?? pair.rawName, route));
+      }
+    },
+  });
+  assert.deepEqual(projected, [undefined, undefined]);
+});
+
+it('uses the declared enum slot only with the right guard and binding on cold and replayed graphs', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Service { save() {} }
+class Decoy { save() {} }
+enum Slot { First = 0, Last = 1, Missing = 3 }
+type Selection = [Service, Decoy?];
+function valid(pair: Selection) { pair[Slot.Last]?.save(); }
+function unguarded(pair: Selection) { pair[Slot.Last].save(); }
+function wrong(pair: Selection) { pair[Slot.Missing]?.save(); }
+function dynamic(pair: Selection, key: 0 | 1) { pair[key]?.save(); }
+function shadow(pair: Selection, Slot: { First: number }) { pair[Slot.First]?.save(); }
+function nested(items: [[Service, Decoy]], key: 0 | 1) { items[0][key].save(); }`,
+    },
+    ['Function:app.ts:valid -> Method:app.ts:Decoy.save#0'],
+  );
+});
+
+it('keeps optional guards, enum bindings and type arguments tied to their own scope', async () => {
+  await assertCachedCalls(
+    {
+      'owners.ts': `class Hidden { save() {} }
+class T { save() {} }
+export type Rows = [[Hidden]?];
+export type Piece<T> = [T];
+export type Parts<T> = Array<Piece<T>>;
+export type Mixed<T> = Array<[T[], Hidden]>;
+export class Cell<T> { [index: number]: T; }
+export type Cells<T> = Array<Cell<T>>;`,
+      'app.ts': `import type { Rows, Parts, Piece, Mixed, Cells, Cell } from './owners.js';
+class Hidden { save() {} }
+class T { save() {} }
+enum Slot { First = 0 }
+function guarded(xs: Rows) { xs[Slot.First]?.[0].save(); }
+function grouped(xs: Rows) { (xs[0]?.[Slot.First])?.save(); }
+function unguarded(xs: Rows) { xs[Slot.First][0].save(); }
+function brokenChain(xs: Rows) { (xs[0]?.[0]).save(); }
+function shadowed(xs: Rows, Slot: { First: number }) { xs[Slot.First]?.[0].save(); }
+function exact(xs: Parts<Hidden>) { const [piece] = xs; piece[0].save(); }
+function direct([entry]: Piece<Hidden>) { entry.save(); }
+function parameter<Hidden>([entry]: Piece<Hidden>) { entry.save(); }
+function unknown<Hidden>(xs: Parts<Hidden>) { const [piece] = xs; piece[0].save(); }
+function indirect<Hidden>(xs: Parts<Hidden>) { xs[0][0].save(); }
+function mixed<Hidden>(xs: Mixed<Hidden>) { const [row] = xs; row[0][0].save(); }
+function sibling<Hidden>(xs: Mixed<Hidden>) { const [row] = xs; row[1].save(); }
+function cell<Hidden>(xs: Cells<Hidden>) { const [entry] = xs; entry[0].save(); xs[0][0].save(); }`,
+    },
+    [
+      'Function:app.ts:guarded -> Method:owners.ts:Hidden.save#0',
+      'Function:app.ts:grouped -> Method:owners.ts:Hidden.save#0',
+      'Function:app.ts:exact -> Method:app.ts:Hidden.save#0',
+      'Function:app.ts:direct -> Method:app.ts:Hidden.save#0',
+      'Function:app.ts:sibling -> Method:owners.ts:Hidden.save#0',
+    ],
+  );
+});
+
+it('projects only the required public field of a proven generic receiver', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Product { save() {} }
+class Other { save() {} }
+class T { save() {} }
+class Box<T> { value!: T; }
+class Optional<T> { value?: T; }
+class Readable<T> { readonly value!: T; }
+class Secret<T> { private readonly value!: T; }
+class Protected<T> { protected value!: T; }
+class Mixed<T> { value!: T | Other; }
+class Static<T> { static value: Other; }
+type Boxes<T> = Array<Box<T>>;
+function exact(box: Box<Product>) { box.value.save(); }
+function readonlyField(box: Readable<Product>) { box.value.save(); }
+function shadow<Product>(box: Box<Product>) { box.value.save(); }
+function shadowSlot<Product>(boxes: Boxes<Product>) { const [box] = boxes; box.value.save(); }
+function optional(box: Optional<Product>) { box.value.save(); }
+function optionalSlot(xs: [Box<Product>?]) { const [box] = xs; box.value.save(); }
+function secret(box: Secret<Product>) { box.value.save(); }
+function protectedField(box: Protected<Product>) { box.value.save(); }
+function fixedUnion(box: Mixed<Product>) { box.value.save(); }
+function union(box: Box<Product | Other>) { box.value.save(); }
+function wrongSide(box: Static<Product>) { box.value.save(); }
+function rebound(box: Box<Product>, next: any) {
+  let value = box.value;
+  value = next;
+  value.save();
+}
+function replaced(boxes: Boxes<Product>, next: any) {
+  let [box] = boxes;
+  box = next;
+  box.value.save();
+}`,
+      'owner.ts': `class Product { save() {} }
+class Packet<T> { value!: T; }
+export type Packets = Array<Packet<Product>>;`,
+      'consumer.ts': `import type { Packets } from './owner.js';
+export function privateOwner(packets: Packets) {
+  const [, packet] = packets;
+  packet.value.save();
+}`,
+    },
+    [
+      'Function:app.ts:exact -> Method:app.ts:Product.save#0',
+      'Function:app.ts:readonlyField -> Method:app.ts:Product.save#0',
+      'Function:consumer.ts:privateOwner -> Method:owner.ts:Product.save#0',
+    ],
+  );
+});
+
+it('keeps a fixed prefix and refuses uncertain receivers after spreads or at dynamic indices', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Red { save() {} }
+class Blue { save() {} }
+type Pair = [Red, Blue];
+function shadowedAlias<Pair extends readonly unknown[]>(tuple: Pair) { tuple[1].save(); }
+function unsafeRest([, ...tail]: [Red, ...Blue[]]) { tail.save(); }
+function unsafeIteration(rows: [Red, Blue?][]) { for (const [, b] of rows) b.save(); }
+function openIteration(rows: [Red, ...Red[], [Blue]][]) { for (const [, [b]] of rows) b.save(); }
+function unsafeTypedNull(pair: [Red | null]) { const [r]: [Red | null] = pair; r.save(); }
+function named([first, , end]: [first: Red, ...middle: Red[], end: Blue]) {
+  first.save(); end.save();
+}
+function elided([, end]: [...Red[], Blue]) { end.save(); }
+function indexed(tuple: [Red, ...Red[], Blue], index: number) {
+  tuple[0].save(); tuple[2].save(); tuple[index].save();
+}
+function local(tuple: [Red, ...Red[], Blue]) {
+  const [first, , end] = tuple;
+  first.save(); end.save();
+}
+function unsafe([, value]: [Red, Blue?]) { value.save(); }
+function unsafeLocal(pair: [Red, Blue?]) { const [, b] = pair; b.save(); }
+function unsafeIndex(pair: [Red, Blue?]) { pair[1].save(); }
+function unsafeTyped(pair: [Red, Blue?]) { const [, b]: [Red, Blue?] = pair; b.save(); }
+function nullable([value]: [Blue | null]) { value.save(); }
+function outside(pair: [Blue]) { pair[1].save(); }
+function nonIndex(pair: [Red]) { pair[-1].save(); pair['00'].save(); pair[1.5].save(); }
+function singleDynamic(pair: [Blue], n: number) { pair[n + 1].save(); }
+function unsafeBase(pair: [Red, Blue?]) { pair?.[1].save(); }
+function genericTuple<Red>([value]: [Red, Blue]) { value.save(); }
+function genericList<Blue>([value]: Blue[]) { value.save(); }
+function mixed([value]: Array<Red | Blue>) { value.save(); }
+function constrained<T extends Blue[]>([, end]: [...T, Red]) { end.save(); }
+function afterLeading([a, b]: [...prefix: Red[], last: Blue]) { b.save(); }
+function shadow<Array extends Iterable<unknown>>([value]: Array) { value.save(); }
+type ReadonlyArray<T> = Iterable<unknown>;
+function declared([value]: ReadonlyArray<Blue>) { value.save(); }`,
+    },
+    [
+      'Function:app.ts:named -> Method:app.ts:Red.save#0',
+      'Function:app.ts:indexed -> Method:app.ts:Red.save#0',
+      'Function:app.ts:local -> Method:app.ts:Red.save#0',
+    ],
+  );
+});
+
+it('keeps indexed and saved elements anchored to their original declarations on replay', async () => {
+  const root = path.resolve(
+    import.meta.dirname,
+    '../../../../../test/fixtures/compiler-conformance/typescript-indexed-owners',
+  );
+  const imported = ' -> Method:lib.ts:';
+  const caller = 'Function:app.ts:';
+  await assertCachedCalls(
+    {
+      'app.ts': fs.readFileSync(path.join(root, 'app.ts'), 'utf8'),
+      'lib.ts': fs.readFileSync(path.join(root, 'lib.ts'), 'utf8'),
+    },
+    [
+      ...['qualified', 'named', 'alias', 'imported', 'savedAlias', 'savedIndex'].map(
+        (name) => caller + name + imported + 'Actual.check#0',
+      ),
+      ...['nested', 'namedArray', 'member', 'destructured'].map(
+        (name) => caller + name + imported + 'Unit.check#0',
+      ),
+      caller + 'builtin -> Method:app.ts:Decoy.check#0',
+      caller + 'local -> Method:app.ts:Actual.check#0',
+    ],
+  );
+});
+
+it('keeps constructor indexes separate from instance indexes and follows guarded fields on replay', async () => {
+  const root = path.resolve(
+    import.meta.dirname,
+    '../../../../../test/fixtures/compiler-conformance/typescript-indexed-owners',
+  );
+  const consumer = 'Function:static-consumer.ts:';
+  const local = 'Function:static-catalog.ts:';
+  const catalog = ' -> Method:static-catalog.ts:';
+  await assertCachedCalls(
+    {
+      'static-consumer.ts': fs.readFileSync(path.join(root, 'static-consumer.ts'), 'utf8'),
+      'static-catalog.ts': fs.readFileSync(path.join(root, 'static-catalog.ts'), 'utf8'),
+    },
+    [
+      'File:static-catalog.ts -> Class:static-catalog.ts:Selected',
+      local + 'separateLine' + catalog + 'Entry.check#0',
+      local + 'distinct' + catalog + 'T.check#0',
+      ...['boundInstance', 'constrained', 'localMember'].map(
+        (name) => local + name + catalog + 'Selected.check#0',
+      ),
+      consumer + 'decoy -> Method:static-consumer.ts:Entry.check#0',
+      ...['instance', 'prototypeKey'].map((name) => consumer + name + catalog + 'Row.check#0'),
+      ...[
+        'byName',
+        'byNumber',
+        'ordinaryKey',
+        'otherKey',
+        'overwritten',
+        'plainString',
+        'later.fn@98:49',
+      ].map((name) => consumer + name + catalog + 'Entry.check#0'),
+      ...[
+        'dotMember',
+        'guardExits',
+        'guarded',
+        'importedMember',
+        'inheritedIndex',
+        'namedMember',
+        'numberKey',
+        'numericString',
+        'viaAlias',
+      ].map((name) => consumer + name + catalog + 'Selected.check#0'),
+    ],
+  );
+});
+
+it('declines hidden namespace members and ambiguous slot or field owners on replay', async () => {
+  await assertCachedCalls(
+    {
+      'lib.ts': `class Target { check() {} }
+type Hidden<T> = Target[];
+export type Published<T> = Target[];`,
+      'app.ts': `import * as Lib from './lib.js';
+class Decoy { check() {} }
+class Other { check() {} }
+type Slot = { item: Decoy | Other };
+function hidden(xs: Lib.Hidden<Decoy>) { xs[0].check(); }
+function absent(xs: Lib.Missing<Decoy>) { xs[0].check(); }
+function visible(xs: Lib.Published<Decoy>) { xs[0].check(); }
+function ambiguous(xs: [Decoy, Other], key: 0 | 1) { const item = xs[key]; item.check(); }
+function owners(xs: (Decoy | Other)[]) { const item = xs[0]; item.check(); }
+function named(row: Slot) { const { item } = row; item.check(); }
+function dynamic(xs: any) { const item = xs[0]; item.check(); }
+function property(xs: Decoy[]) { const item = xs['01']; item.check(); }
+function mutable(xs: Decoy[], value: any) { let item = xs[0]; item = value; item.check(); }
+function mismatch(xs: Decoy[]) { const item: Other = xs[0]; item.check(); }`,
+    },
+    [
+      'Function:app.ts:visible -> Method:lib.ts:Target.check#0',
+      'Function:app.ts:mismatch -> Method:app.ts:Other.check#0',
+    ],
+  );
+});

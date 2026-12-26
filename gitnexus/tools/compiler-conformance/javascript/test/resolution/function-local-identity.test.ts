@@ -1,6 +1,14 @@
 import { describe, it, expect } from '../../../support/fixtures.js';
 import { analyzeLocalIdentity as analyze } from '../../../support/worker.js';
 describe('a function-local callable does not collide with a file-level one', () => {
+  it('owns an adjacent call in the enclosing JavaScript function', async () => {
+    const { calls } = await analyze(
+      'touch.js',
+      'export function render() {function save() {}save()}',
+    );
+    expect(calls).toEqual(['Function:touch.js:render -> Function:touch.js:render.save@0:26']);
+  });
+
   it.each(['js'])(
     'keeps a lexical for initializer distinct from its body and module in .%s',
     async (extension) => {

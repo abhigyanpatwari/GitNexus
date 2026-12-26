@@ -18,40 +18,113 @@
  * ## The order, and why it is this order
  *
  *   1. relative / absolute — a path is a path; nothing else can claim it.
- *   2. `#`-prefixed — package.json `imports`, which is scoped to the importing
- *      package and shadows everything else by design.
- *   3. tsconfig `paths` — explicit mappings win over `baseUrl`, and the LONGEST
+ *   2. tsconfig `paths` — explicit mappings win over `baseUrl`, and the LONGEST
  *      matching pattern wins among them (tsc's rule, not first-declared).
- *   4. tsconfig `baseUrl` — the rule that makes `import 'src/utils/foo'` legal.
+ *   3. tsconfig `baseUrl` — the rule that makes `import 'src/utils/foo'` legal.
  *      Note it applies only when a config actually declares one; without it,
  *      TypeScript treats a non-relative specifier as a package lookup, and so
  *      does this module.
+ *   4. package.json `imports` — scoped to the importing package. Node resolves
+ *      `#` specifiers directly here, TypeScript first tries declared aliases.
  *   5. workspace package — the manifest map, resolved through that package's
  *      own `exports` / `main` / `module` / `types`.
  *   6. anything else — external. `null`.
  */
 
-import type { NodeWorkspacePackages } from './workspace-packages.js';
+import type { NodeWorkspacePackages, PackageConditions } from './workspace-packages.js';
 import {
   matchSubpathMap,
   nodePackageNameOf,
-  owningPackage,
+  nodePackageIsEsm,
+  nodePackageType,
+  nodePackageImports,
+  nodeUrlPath,
   resolveNodeWorkspaceImport,
   substituteStar,
 } from './workspace-packages.js';
-import { resolveFile } from './file-candidates.js';
 import {
-  projectTsconfigFor,
-  sameResolutionOptions,
+  NODE_REQUIRE_EXTENSIONS,
+  NODE_TS_EXTENSIONS,
+  resolveFile,
+  scriptExtension,
+  type FileResolutionOptions,
+} from './file-candidates.js';
+import {
+  includedSolutionProjects,
+  selectionOf,
+  tsconfigFor,
   type TsconfigIndex,
   type TsPathMapping,
+  type TsconfigScope,
 } from './tsconfig.js';
 
 export interface TsModuleResolutionContext {
+  /** Explicit loader syntax. Static TypeScript imports depend on the emit mode. */
+  readonly loader?: 'import' | 'require';
   readonly fromFile: string;
   readonly allFilePaths: ReadonlySet<string>;
   readonly tsconfigs: TsconfigIndex | null;
   readonly workspacePackages: NodeWorkspacePackages | null;
+}
+
+const nodeModule = /^node(?:16|18|20|next)$/;
+
+function packageConditions(
+  ctx: TsModuleResolutionContext,
+  config: TsconfigScope | null,
+  typescript: boolean,
+  nativeScript = false,
+): PackageConditions {
+  const node = !typescript || nodeModule.test(config?.moduleResolution ?? config?.module ?? '');
+  // TS7 defaults CommonJS to Bundler. Only an explicit legacy compiler lookup
+  // disables self-references. Native scripts still use their own package scope.
+  const node10 =
+    typescript && (config?.moduleResolution === 'node10' || config?.moduleResolution === 'node');
+  return {
+    loader: ctx.loader ?? staticLoader(ctx, config, typescript, node),
+    typescript,
+    nativeScript,
+    node,
+    custom: typescript ? config?.customConditions : undefined,
+    moduleSuffixes: typescript ? config?.moduleSuffixes : undefined,
+    allowJs: config?.allowJs ?? config?.checkJs,
+    // Node16/Next use the loader's package maps even for explicit false.
+    // Bundler can disable either lookup. Node10 has neither, including self-name lookup.
+    resolvePackageJsonImports: node || (!node10 && config?.resolvePackageJsonImports !== false),
+    resolvePackageJsonExports: node || (!node10 && config?.resolvePackageJsonExports !== false),
+    selfReferenceFrom: node10 ? undefined : ctx.fromFile,
+  };
+}
+
+function staticLoader(
+  ctx: TsModuleResolutionContext,
+  config: TsconfigScope | null,
+  typescript: boolean,
+  node: boolean,
+): 'import' | 'require' {
+  if (!typescript || /\.m[jt]s$/.test(ctx.fromFile)) return 'import';
+  if (/\.c[jt]s$/.test(ctx.fromFile) || config?.module === 'commonjs') return 'require';
+  return node && !nodePackageIsEsm(ctx.fromFile, ctx.workspacePackages) ? 'require' : 'import';
+}
+
+// The compiler defaults to Bundler unless the module kind implies a Node loader.
+function usesBundler(config: TsconfigScope) {
+  return config.moduleResolution
+    ? config.moduleResolution === 'bundler'
+    : !nodeModule.test(config.module ?? '');
+}
+
+function isNativeJavaScript(
+  ctx: TsModuleResolutionContext,
+  compilerScript: boolean,
+  bundled: boolean,
+): boolean {
+  if (/\.[mc]js$/.test(ctx.fromFile)) return true;
+  if (bundled || !ctx.fromFile.endsWith('.js')) return false;
+  // Without a declared package type, an unmanaged require still uses the
+  // runtime extension order. A compiler-selected script can prefer typed sources.
+  if (!compilerScript && ctx.loader === 'require') return true;
+  return nodePackageType(ctx.fromFile, ctx.workspacePackages) !== undefined;
 }
 
 /**
@@ -60,48 +133,120 @@ export interface TsModuleResolutionContext {
  */
 export function resolveTsModule(specifier: string, ctx: TsModuleResolutionContext): string | null {
   if (specifier === '') return null;
+  const scope = tsconfigFor(ctx.tsconfigs, ctx.fromFile);
+  const projects = includedSolutionProjects(ctx.tsconfigs, scope, ctx.fromFile);
+  if (!projects?.length) return resolveInProject(specifier, ctx, scope);
+
+  // A solution owns no files. Its projects may have different options yet
+  // select the same file. Never fall through to a third target on conflict.
+  const target = resolveInProject(specifier, ctx, projects[0]);
+  for (let i = 1; target !== null && i < projects.length; i++) {
+    if (resolveInProject(specifier, ctx, projects[i]) !== target) return null;
+  }
+  return target;
+}
+
+function projectFileOptions(
+  conditions: PackageConditions,
+  config: TsconfigScope | null,
+): FileResolutionOptions {
+  const { typescript, node, nativeScript } = conditions;
+  const native = typescript ? node : nativeScript === true;
+  let extensions: readonly string[] | undefined;
+  if (!typescript && native) extensions = NODE_REQUIRE_EXTENSIONS;
+  else if (typescript && config !== null) extensions = NODE_TS_EXTENSIONS;
+  return {
+    // A mixed project may bind an emitted name to its signature, while
+    // native JavaScript must still find the file the Node loader selects.
+    typescript: typescript || (!native && conditions.allowJs === true),
+    substituteDeclarations: typescript,
+    sourceFallback: !native,
+    literalFirst: !typescript,
+    moduleSuffixes: conditions.moduleSuffixes,
+    exact: native && conditions.loader === 'import',
+    extensions,
+  };
+}
+
+interface ImportRedirects {
+  readonly active: Set<string>;
+  attempts: number;
+  incomplete: boolean;
+}
+
+function resolveInProject(
+  specifier: string,
+  ctx: TsModuleResolutionContext,
+  config: TsconfigScope | null,
+  redirects?: ImportRedirects,
+): string | null {
+  const script = /\.[cm]?jsx?$/i.test(ctx.fromFile);
+  // A nearby compiler project can select ordinary JavaScript or even a
+  // native launcher. Its paths and suffixes do not govern excluded scripts.
+  const compilerScript =
+    script &&
+    config !== null &&
+    (config.allowJs ?? config.checkJs) === true &&
+    selectionOf(config)(ctx.fromFile);
+  // Explicit Node launchers retain their loader's conditions and extensions.
+  const bundled = compilerScript && usesBundler(config);
+  const nativeScript = script && isNativeJavaScript(ctx, compilerScript, bundled);
+  const typescript = !script || (bundled && !nativeScript);
+  const conditions = packageConditions(ctx, config, typescript, nativeScript);
+  const files = projectFileOptions(conditions, config);
 
   // 1. A path specifier.
-  if (specifier.startsWith('.')) {
-    const joined = joinFrom(ctx.fromFile, specifier);
-    return joined === null ? null : resolveFile(joined, ctx.allFilePaths);
-  }
-  if (specifier.startsWith('/')) {
-    return resolveFile(specifier.slice(1), ctx.allFilePaths);
-  }
+  if (specifier.startsWith('/') || specifier.startsWith('.'))
+    return resolvePathSpecifier(specifier, ctx, conditions, files);
 
-  // 2. Package-internal `#imports`. Scoped to the importing package, so it is
-  //    looked up there and nowhere else — a `#` specifier that the package does
-  //    not declare is an error in Node, not a repo-wide search.
-  if (specifier.startsWith('#')) {
-    return resolveSubpathImport(specifier, ctx);
+  const internal = specifier.startsWith('#');
+
+  if (config && (!script || compilerScript)) {
+    const alias = resolveCompilerAlias(specifier, ctx, config, files, nativeScript);
+    if (alias !== null) return alias;
   }
 
-  const config = projectTsconfigFor(ctx.tsconfigs, ctx.fromFile, sameResolutionOptions);
+  if (!ctx.workspacePackages) return null;
+  if (internal) return resolveSubpathImport(specifier, ctx, conditions, config, redirects);
+  return resolveNodeWorkspaceImport(specifier, ctx.workspacePackages, ctx.allFilePaths, conditions);
+}
 
-  // 3. `paths`, longest matching pattern first.
-  if (config !== null && config.paths.length > 0) {
-    const viaPaths = resolveViaPaths(specifier, config.paths, ctx.allFilePaths);
-    if (viaPaths !== null) return viaPaths;
+/** Direct require() looks up a literal path. Native import uses a file URL. */
+function resolvePathSpecifier(
+  specifier: string,
+  ctx: TsModuleResolutionContext,
+  conditions: PackageConditions,
+  files: FileResolutionOptions,
+) {
+  const path =
+    conditions.nativeScript && conditions.loader === 'import' ? nodeUrlPath(specifier) : specifier;
+  if (path === null) return null;
+  const joined = path.startsWith('/') ? path.slice(1) : joinFrom(ctx.fromFile, path);
+  return joined === null ? null : resolveFile(joined, ctx.allFilePaths, files);
+}
+
+function resolveCompilerAlias(
+  specifier: string,
+  ctx: TsModuleResolutionContext,
+  config: TsconfigScope,
+  files: FileResolutionOptions,
+  nativeScript: boolean,
+) {
+  if (!config.paths.length && config.baseUrl === null) return null;
+  let aliases = files;
+  if (nativeScript) {
+    const { node, loader } = packageConditions(ctx, config, true);
+    aliases = {
+      typescript: true,
+      substituteDeclarations: true,
+      moduleSuffixes: config.moduleSuffixes,
+      extensions: NODE_TS_EXTENSIONS,
+      exact: node && loader === 'import',
+    };
   }
-
-  // 4. `baseUrl`.
-  if (config !== null && config.baseUrl !== null) {
-    const viaBaseUrl = resolveFile(joinRepo(config.baseUrl, specifier), ctx.allFilePaths);
-    if (viaBaseUrl !== null) return viaBaseUrl;
-  }
-
-  // 5. A package that lives in this repo.
-  const viaWorkspace = resolveNodeWorkspaceImport(
-    specifier,
-    ctx.workspacePackages,
-    ctx.allFilePaths,
-  );
-  if (viaWorkspace !== null) return viaWorkspace;
-
-  // 6. External. Nothing in the repo declared it, so it resolves to nothing —
-  //    which for a registry dependency is the correct and complete answer.
-  return null;
+  const mapped = resolveViaPaths(specifier, config.paths, ctx.allFilePaths, aliases);
+  if (mapped !== null || config.baseUrl === null) return mapped;
+  return resolveFile(joinRepo(config.baseUrl, specifier), ctx.allFilePaths, aliases);
 }
 
 /**
@@ -116,55 +261,108 @@ function resolveViaPaths(
   specifier: string,
   paths: readonly TsPathMapping[],
   allFiles: ReadonlySet<string>,
+  options: FileResolutionOptions,
 ): string | null {
-  const matches: { mapping: TsPathMapping; stem: string | null; prefixLength: number }[] = [];
+  let best: TsPathMapping | undefined;
+  let stem: string | null = null;
+  let prefixLength = -1;
 
   for (const mapping of paths) {
     const star = mapping.pattern.indexOf('*');
     if (star === -1) {
       if (mapping.pattern === specifier) {
-        matches.push({ mapping, stem: null, prefixLength: mapping.pattern.length });
+        best = mapping;
+        stem = null;
+        break;
       }
       continue;
     }
+    if (star <= prefixLength) continue;
     const prefix = mapping.pattern.slice(0, star);
     const suffix = mapping.pattern.slice(star + 1);
     if (!specifier.startsWith(prefix) || !specifier.endsWith(suffix)) continue;
     if (specifier.length < prefix.length + suffix.length) continue;
-    matches.push({
-      mapping,
-      stem: specifier.slice(prefix.length, specifier.length - suffix.length),
-      prefixLength: prefix.length,
-    });
+    best = mapping;
+    stem = specifier.slice(prefix.length, specifier.length - suffix.length);
+    prefixLength = star;
   }
 
-  // An exact (starless) pattern outranks any wildcard, THEN longer prefix wins.
-  // Sorting on prefix length alone left that first rule to luck: `a` and `a*`
-  // both match `a` with prefix length 1, so whichever was declared first won.
-  matches.sort(
-    (a, b) => Number(a.stem !== null) - Number(b.stem !== null) || b.prefixLength - a.prefixLength,
-  );
-
-  for (const match of matches) {
-    for (const target of match.mapping.targets) {
-      const candidate = match.stem === null ? target : substituteStar(target, match.stem);
-      const resolved = resolveFile(candidate, allFiles);
-      if (resolved !== null) return resolved;
-    }
+  // Only targets from the winning pattern participate, even if every target misses.
+  if (!best) return null;
+  for (const target of best.targets) {
+    const candidate = stem === null ? target : substituteStar(target, stem);
+    const resolved = resolveFile(candidate, allFiles, {
+      ...options,
+      literalFirst: options.literalFirst || scriptExtension(target) !== '',
+    });
+    if (resolved !== null) return resolved;
   }
   return null;
 }
 
+/** The compiler looks up non-relative imports targets again, including paths.
+ * A wildcard may grow on every expansion without repeating an exact name. */
+function resolveCompilerRedirect(
+  target: string,
+  ctx: TsModuleResolutionContext,
+  config: TsconfigScope | null,
+  redirects: ImportRedirects,
+): string | null {
+  if (!target.startsWith('#') && nodePackageNameOf(target) === null) return null;
+  if (redirects.active.has(target) || redirects.attempts >= 64 || target.length > 4096) {
+    redirects.incomplete = true;
+    return null;
+  }
+  redirects.attempts++;
+  redirects.active.add(target);
+  const resolved = resolveInProject(target, ctx, config, redirects);
+  redirects.active.delete(target);
+  return resolved;
+}
+
+/** Bundler and NodeNext support slash-prefixed private names in the compiler. */
+function validPrivateName(
+  specifier: string,
+  config: TsconfigScope | null,
+  { typescript, node }: PackageConditions,
+) {
+  if (specifier === '#') return false;
+  if (!specifier.startsWith('#/')) return true;
+  return typescript && (!node || (config?.moduleResolution ?? config?.module) === 'nodenext');
+}
+
 /** Resolve `#name` against the importing file's own package manifest. */
-function resolveSubpathImport(specifier: string, ctx: TsModuleResolutionContext): string | null {
+function resolveSubpathImport(
+  specifier: string,
+  ctx: TsModuleResolutionContext,
+  conditions: PackageConditions,
+  config: TsconfigScope | null,
+  redirects?: ImportRedirects,
+): string | null {
   const packages = ctx.workspacePackages;
-  if (packages === null) return null;
-  const owner = owningPackage(ctx.fromFile, packages);
-  if (owner === null) return null;
+  if (packages === null || conditions.resolvePackageJsonImports === false) return null;
+  if (!validPrivateName(specifier, config, conditions)) return null;
+  const imports = nodePackageImports(ctx.fromFile, packages);
+  if (!imports) return null;
   // `imports` takes pattern keys (`"#internal/*"`) exactly like `exports`, so
   // it gets the same matcher rather than an exact lookup.
-  for (const stem of matchSubpathMap(owner.subpathImports, specifier) ?? []) {
-    const resolved = resolveFile(stem, ctx.allFilePaths);
+  for (const stem of matchSubpathMap(imports, specifier, conditions) ?? []) {
+    if (stem === null) return null;
+    let resolved: string | null;
+    if (typeof stem === 'string') {
+      resolved = resolveFile(stem, ctx.allFilePaths, {
+        typescript: conditions.typescript,
+        moduleSuffixes: conditions.moduleSuffixes,
+        exact: packages.packageImports !== undefined,
+      });
+    } else if (conditions.typescript) {
+      redirects ??= { active: new Set([specifier]), attempts: 0, incomplete: false };
+      resolved = resolveCompilerRedirect(stem.package, ctx, config, redirects);
+      // An incomplete walk gives no evidence that a later alternative is reachable.
+      if (redirects.incomplete) return null;
+    } else {
+      resolved = resolveNodeWorkspaceImport(stem.package, packages, ctx.allFilePaths, conditions);
+    }
     if (resolved !== null) return resolved;
   }
   return null;

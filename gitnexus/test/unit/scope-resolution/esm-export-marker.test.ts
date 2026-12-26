@@ -97,6 +97,29 @@ describe('@declaration.is-exported (TypeScript emitter)', () => {
     expect(v.b).toBeUndefined();
   });
 
+  it.each([
+    ['x.js', emitJsScopeCaptures, javascriptProvider],
+    ['x.ts', emitTsScopeCaptures, typescriptProvider],
+  ] as const)(
+    'publishes CommonJS object slots without exporting the local declaration in %s',
+    (file, emit, provider) => {
+      const source = `function run() {}
+function hidden() {}
+module.exports = { run, launch: run, removed: hidden };
+module.exports.removed = undefined;`;
+      const parsed = extract(emit(source, file), file, provider);
+      const captureSideChannel = provider.collectCaptureSideChannel?.(file);
+      const local = parsed.localDefs.find((def) => def.qualifiedName === 'run');
+      expect(local?.namedExports).toEqual(['run', 'launch']);
+      expect(local?.isExported).toBeUndefined();
+      const published = typescriptModuleExports({ ...parsed, captureSideChannel });
+      expect(published.get('run')).toBe(local);
+      expect(published.get('launch')).toBe(local);
+      expect(published.has('removed')).toBe(false);
+      expect(published.has('hidden')).toBe(false);
+    },
+  );
+
   it('emits NO verdict for an ambient .d.ts', () => {
     const v = verdicts(emitTsScopeCaptures, 'declare function a(): void;\n', 'lib.d.ts');
     expect(v.a).toBeUndefined();

@@ -29,6 +29,8 @@ import { validateRenameResolution, type RenameResolutionVersion } from './resolu
 
 export interface RenameOptions extends SharedRenameOptions {
   plan_token?: string;
+  /** Check a source snapshot before restoring a missing member identity from it. */
+  matchesIndexedSource?: (file: string, source: string) => Promise<boolean>;
 }
 export interface RenameResult extends SharedRenameResult {
   /** Single-use preview capability; expires after 15 minutes or a server restart. */

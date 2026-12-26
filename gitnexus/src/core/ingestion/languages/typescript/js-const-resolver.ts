@@ -35,12 +35,16 @@
  */
 
 import type Parser from 'tree-sitter';
+import { isSymbolShadowed, templatePieceText } from './identifiers.js';
+import { isDataModuleRequest, typeOnlyModuleElement } from './import-decomposer.js';
+import { recoverJsTsSyntax } from './syntax-recovery.js';
 import { decodeIdentifierEscapes, decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import {
   dirOf,
   MAX_FOLD_LENGTH,
   normalizePosix,
   resolveConstant as foldConstant,
+  type ImportBinding,
   type ImportResolver,
   type ModuleConstants,
   type Operand,
@@ -64,8 +68,8 @@ const JS_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.c
  */
 const MAX_REEXPORT_HOPS = 8;
 
-/** The synthetic local name a bare `export default <expr>` binds to. */
-const DEFAULT_LOCAL = '__default__';
+/** ECMA-262's synthetic default binding cannot collide with an identifier. */
+const DEFAULT_LOCAL = '*default*';
 
 /**
  * Per-file facts beyond the agnostic {@link ModuleConstants}: which exported
@@ -152,10 +156,26 @@ function buildBasenameIndex(repoKeys: ReadonlySet<string>): BasenameIndex {
   return index;
 }
 
+/** Constant expressions can reference imports indirectly, as in Base + Paths.save.
+ * Only expose the public bindings used by those operands to the constant fold. */
+function constantExpressionImports(key: string, local: ModuleConstants, facts: JsRepoFacts) {
+  if (!local.imports.size || !local.exprs.size) return;
+  let imports: Map<string, ImportBinding> | undefined;
+  for (const terms of local.exprs.values()) {
+    for (const term of terms) {
+      if (term.kind !== 'ref' || imports?.has(term.name)) continue;
+      const target = resolveJsValueBinding(key, term.name, facts);
+      if (target === undefined) continue;
+      imports ??= new Map();
+      if (target) imports.set(term.name, target);
+    }
+  }
+  return imports;
+}
+
 /** Build the {@link JsRepoFacts} projections from per-file facts. */
 export function buildJsRepoFacts(byFile: ReadonlyMap<string, JsModuleFacts>): JsRepoFacts {
   const constants = new Map<string, ModuleConstants>();
-  for (const [key, value] of byFile) constants.set(key, value.constants);
   const keys = new Set(byFile.keys());
   const index = buildBasenameIndex(keys);
   const memo = new Map<string, string | null>();
@@ -174,7 +194,13 @@ export function buildJsRepoFacts(byFile: ReadonlyMap<string, JsModuleFacts>): Js
     memo.set(memoKey, resolved);
     return resolved;
   };
-  return { byFile, constants, keys, resolveImport };
+  const facts = { byFile, constants, keys, resolveImport };
+  for (const [key, { constants: local }] of byFile) {
+    constants.set(key, local);
+    const imports = constantExpressionImports(key, local, facts);
+    if (imports) constants.set(key, { ...local, imports });
+  }
+  return facts;
 }
 
 /**
@@ -330,18 +356,6 @@ function literalStringOf(node: Parser.SyntaxNode): string | null {
   return null;
 }
 
-/**
- * The decoded text of one static piece of an interpolated template: a
- * `string_fragment` as written, an `escape_sequence` decoded, or `null` for
- * anything else (a substitution, or an escape that cannot be decoded).
- */
-function templatePieceText(node: Parser.SyntaxNode): string | null {
-  // A template's cooked value normalizes CRLF and CR line terminators to LF.
-  if (node.type === 'string_fragment') return node.text.replace(/\r\n?/g, '\n');
-  if (node.type === 'escape_sequence') return decodeStringLiteral(`\`${node.text}\``);
-  return null;
-}
-
 /** The static key a property name node denotes (`FOO`, `'foo'`, `"foo"`). */
 function staticKeyOf(node: Parser.SyntaxNode): string | null {
   if (node.type === 'property_identifier' || node.type === 'identifier') return node.text;
@@ -401,9 +415,14 @@ function flattenObjectLiteral(
  * A member reference inside either (`${API_ROUTE_PATH.LISTS}`) becomes a
  * dotted `ref`, which the flattened table above resolves directly.
  */
-export function parseJsConstOperands(node: Parser.SyntaxNode, depth = 0): Operand[] | null {
+export function parseJsConstOperands(
+  node: Parser.SyntaxNode,
+  depth = 0,
+  preserveAssertions = false,
+): Operand[] | null {
   if (depth > MAX_EXPR_DEPTH) return null;
   const n = unwrapTsExpression(node);
+  if (preserveAssertions && n !== node) return null;
 
   const literal = literalStringOf(n);
   if (literal !== null) return [{ kind: 'literal', value: literal }];
@@ -415,18 +434,25 @@ export function parseJsConstOperands(node: Parser.SyntaxNode, depth = 0): Operan
     return dotted === null ? null : [{ kind: 'ref', name: dotted }];
   }
 
-  if (n.type === 'binary_expression') {
-    const operator = n.childForFieldName('operator');
-    if (operator?.text !== '+') return null;
-    const left = n.childForFieldName('left');
-    const right = n.childForFieldName('right');
-    if (!left || !right) return null;
-    const l = parseJsConstOperands(left, depth + 1);
-    const r = parseJsConstOperands(right, depth + 1);
-    return l === null || r === null ? null : [...l, ...r];
-  }
+  if (n.type === 'binary_expression') return concatenatedOperands(n, depth, preserveAssertions);
 
-  if (n.type === 'template_string') return parseTemplateOperands(n, depth);
+  if (!preserveAssertions && n.type === 'template_string') return parseTemplateOperands(n, depth);
+
+  return null;
+}
+
+function concatenatedOperands(
+  n: Parser.SyntaxNode,
+  depth: number,
+  preserveAssertions: boolean,
+): Operand[] | null {
+  if (n.childForFieldName('operator')?.text !== '+') return null;
+  const left = n.childForFieldName('left');
+  const right = n.childForFieldName('right');
+  if (!left || !right) return null;
+  const l = parseJsConstOperands(left, depth + 1, preserveAssertions);
+  const r = parseJsConstOperands(right, depth + 1, preserveAssertions);
+  if (l && r) return [...l, ...r];
 
   return null;
 }
@@ -670,24 +696,31 @@ function recordDeclaration(
   }
 }
 
-/** Record one `import … from 'm'` statement's local bindings. */
+/** Record value imports. A type-only or unrelated local named axios
+ * also rules out the fallback based on its spelling. */
 function recordImportStatement(
   stmt: Parser.SyntaxNode,
   imports: Map<string, { module: string; originalName: string }>,
-): void {
+): boolean {
   const source = stmt.childForFieldName('source');
   const moduleSpec = source ? literalStringOf(source) : null;
-  if (moduleSpec === null) return;
+  if (moduleSpec === null) return false;
+  const erased = typeOnlyModuleElement(stmt) || isDataModuleRequest(stmt);
+  let shadowsAxios = false;
+  const record = (local: string, originalName: string, typeOnly = erased) => {
+    if (local === 'axios' && (typeOnly || moduleSpec !== 'axios')) shadowsAxios = true;
+    if (!typeOnly) imports.set(local, { module: moduleSpec, originalName });
+  };
   for (const clause of stmt.namedChildren) {
     if (clause.type !== 'import_clause') continue;
     for (const spec of clause.namedChildren) {
       // `import Default from 'm'`
       if (spec.type === 'identifier') {
-        imports.set(spec.text, { module: moduleSpec, originalName: 'default' });
+        record(spec.text, 'default');
       } else if (spec.type === 'namespace_import') {
         const alias = spec.namedChild(0);
         // `import * as NS from 'm'` — `NS.X` resolves to the target's `X`.
-        if (alias) imports.set(alias.text, { module: moduleSpec, originalName: '*' });
+        if (alias) record(alias.text, '*');
       } else if (spec.type === 'named_imports') {
         for (const named of spec.namedChildren) {
           if (named.type !== 'import_specifier') continue;
@@ -695,11 +728,12 @@ function recordImportStatement(
           const aliasNode = named.childForFieldName('alias');
           if (!nameNode) continue;
           const local = (aliasNode ?? nameNode).text;
-          imports.set(local, { module: moduleSpec, originalName: nameNode.text });
+          record(local, nameNode.text, erased || typeOnlyModuleElement(named));
         }
       }
     }
   }
+  return shadowsAxios;
 }
 
 /**
@@ -710,6 +744,15 @@ function recordImportStatement(
  * one would let an unrelated same-named local shadow the real export.
  */
 export function extractJsModuleFacts(tree: Parser.Tree): JsModuleFacts {
+  // The HTTP pre-pass can supply the raw tree. Recover contextual type
+  // names with the same grammar and source as normal ingestion.
+  let root = tree.rootNode;
+  if (root.hasError) {
+    const source = (tree as Parser.Tree & { input?: unknown }).input;
+    if (typeof source === 'string' && (source.includes('type') || source.includes('with')))
+      root = recoverJsTsSyntax(tree, source).rootNode;
+  }
+  const statements = root.namedChildren;
   const literals = new Map<string, string>();
   const exprs = new Map<string, readonly Operand[]>();
   const imports = new Map<string, { module: string; originalName: string }>();
@@ -728,9 +771,12 @@ export function extractJsModuleFacts(tree: Parser.Tree): JsModuleFacts {
   // resolved to nothing at all while the un-aliased one worked only because
   // `axios` happens to be the name the spelling shortcut trusts.
   let axiosShadowed = false;
-  for (const stmt of tree.rootNode.namedChildren) {
+  // All candidates here are module-level initializers. Check their shared
+  // binding once, including imports or hoisted declarations that appear later.
+  let requireShadowed: boolean | undefined;
+  for (const stmt of statements) {
     if (stmt.type === 'import_statement') {
-      recordImportStatement(stmt, imports);
+      if (recordImportStatement(stmt, imports)) axiosShadowed = true;
       continue;
     }
     const decl = stmt.type === 'export_statement' ? stmt.childForFieldName('declaration') : stmt;
@@ -745,16 +791,17 @@ export function extractJsModuleFacts(tree: Parser.Tree): JsModuleFacts {
       const nameNode = declarator.childForFieldName('name');
       const valueNode = declarator.childForFieldName('value');
       if (!nameNode || nameNode.type !== 'identifier') continue;
-      const required = valueNode === null ? null : requireSpecifierOf(valueNode);
+      let required = valueNode === null ? null : requireSpecifierOf(valueNode);
       if (required !== null) {
-        imports.set(nameNode.text, { module: required, originalName: 'default' });
-      } else if (nameNode.text === 'axios') {
-        axiosShadowed = true;
+        requireShadowed ??= isSymbolShadowed(declarator, 'require');
+        if (requireShadowed) required = null;
+        else imports.set(nameNode.text, { module: required, originalName: 'default' });
       }
+      if (nameNode.text === 'axios' && required !== 'axios') axiosShadowed = true;
     }
   }
 
-  for (const stmt of tree.rootNode.namedChildren) {
+  for (const stmt of statements) {
     if (stmt.type === 'lexical_declaration' || stmt.type === 'variable_declaration') {
       recordDeclaration(stmt, literals, exprs, clients, imports, axiosShadowed, null);
       continue;
@@ -791,15 +838,21 @@ export function extractJsModuleFacts(tree: Parser.Tree): JsModuleFacts {
       continue;
     }
 
+    if (typeOnlyModuleElement(stmt)) continue;
+    // Reserve explicit data exports against wildcard names without importing
+    // constants from the underlying JavaScript source.
+    const data = isDataModuleRequest(stmt);
+
     // `export * from './m'` / `export * as NS from './m'`. Neither has an
-    // export_clause; the namespace form additionally binds a local alias.
+    // export_clause. A re-export introduces no local binding. Keep its
+    // forwarding key distinct from any same-named private declaration.
     if (reexportFrom !== null && !stmt.namedChildren.some((c) => c.type === 'export_clause')) {
       const namespaceAlias = stmt.namedChildren.find((c) => c.type === 'namespace_export');
       const alias = namespaceAlias?.namedChild(0)?.text;
       if (alias !== undefined) {
-        imports.set(alias, { module: reexportFrom, originalName: '*' });
-        exports.set(alias, alias);
-      } else {
+        if (!data) imports.set('*' + alias, { module: reexportFrom, originalName: '*' });
+        exports.set(alias, '*' + alias);
+      } else if (!data) {
         starExports.push(reexportFrom);
       }
       continue;
@@ -809,14 +862,15 @@ export function extractJsModuleFacts(tree: Parser.Tree): JsModuleFacts {
     for (const clause of stmt.namedChildren) {
       if (clause.type !== 'export_clause') continue;
       for (const spec of clause.namedChildren) {
-        if (spec.type !== 'export_specifier') continue;
+        if (spec.type !== 'export_specifier' || typeOnlyModuleElement(spec)) continue;
         const nameNode = spec.childForFieldName('name');
         const aliasNode = spec.childForFieldName('alias');
         if (!nameNode) continue;
         const exported = (aliasNode ?? nameNode).text;
         if (reexportFrom !== null) {
-          imports.set(exported, { module: reexportFrom, originalName: nameNode.text });
-          exports.set(exported, exported);
+          if (!data)
+            imports.set('*' + exported, { module: reexportFrom, originalName: nameNode.text });
+          exports.set(exported, '*' + exported);
         } else {
           exports.set(exported, nameNode.text);
         }
@@ -831,13 +885,8 @@ export function extractJsModuleFacts(tree: Parser.Tree): JsModuleFacts {
  * Resolve a path reference at a call site to its literal string, or `null`.
  *
  * `ref` is the dotted name as written (`API_ROUTE_PATH.LINKS`, or a bare
- * `BASE_PATH`). Resolution order:
- *
- *   1. The dotted name as a constant of the CURRENT file — hits when the table
- *      is declared in the same file (flattened to dotted literal keys).
- *   2. The base name as an IMPORT of the current file — hop to the defining
- *      file and look the dotted name up there, re-hopping through barrels that
- *      re-export it, bounded by {@link MAX_REEXPORT_HOPS}.
+ * `BASE_PATH`). Resolve imports through the target's public value exports
+ * before the language-independent fold can look up a private namesake.
  *
  * Returns `null` on anything it cannot fully fold, which leaves the call site
  * exactly as unmatched as it is today — never a guessed path.
@@ -847,35 +896,36 @@ export function resolveJsMemberPath(
   ref: string,
   facts: JsRepoFacts,
 ): string | null {
-  const direct = foldConstant(fileKey, ref, facts.constants, facts.resolveImport, facts.keys);
-  if (direct !== null) return direct;
+  const target = resolveJsValueBinding(fileKey, ref, facts);
+  if (target === null) return null;
+  return foldConstant(
+    target?.module ?? fileKey,
+    target?.originalName ?? ref,
+    facts.constants,
+    foldedJsImport,
+    facts.keys,
+  );
+}
 
+// Operand imports in the fold projection already contain resolved file keys.
+const foldedJsImport: ImportResolver = (_from, target) => target;
+
+// undefined means a local reference. An import without a unique target is null.
+function resolveJsValueBinding(
+  fileKey: string,
+  ref: string,
+  facts: JsRepoFacts,
+): ImportBinding | null | undefined {
   const dot = ref.indexOf('.');
-  if (dot < 0) return null;
-  const base = ref.slice(0, dot);
-  const member = ref.slice(dot + 1);
-
+  const base = dot < 0 ? ref : ref.slice(0, dot);
   const binding = facts.byFile.get(fileKey)?.constants.imports.get(base);
-  if (!binding) return null;
+  if (!binding) return undefined;
   const targetKey = facts.resolveImport(fileKey, binding.module, facts.keys);
   if (targetKey === null) return null;
-
-  // `import * as NS from 'm'` — `NS.TABLE.KEY` addresses the target's own
-  // `TABLE.KEY`, so the namespace alias drops out of the reference entirely.
-  if (binding.originalName === '*') {
-    const nextDot = member.indexOf('.');
-    if (nextDot < 0) return null;
-    return resolveExportedMember(
-      targetKey,
-      member.slice(0, nextDot),
-      member.slice(nextDot + 1),
-      facts,
-      0,
-      new Set(),
-    );
-  }
-
-  return resolveExportedMember(targetKey, binding.originalName, member, facts, 0, new Set());
+  const member = dot < 0 ? '' : ref.slice(dot + 1);
+  return (
+    resolveExportedMember(targetKey, binding.originalName, member, facts, 0, new Set()) ?? null
+  );
 }
 
 /**
@@ -900,8 +950,18 @@ function resolveExportedMember(
   facts: JsRepoFacts,
   depth: number,
   seen: Set<string>,
-): string | null {
-  if (depth > MAX_REEXPORT_HOPS) return null;
+): ImportBinding | null | undefined {
+  // null means absent or already visited. Propagate an ambiguous or
+  // incomplete branch (undefined) even through a second star barrel.
+  if (depth > MAX_REEXPORT_HOPS) return undefined;
+  // Namespace imports and re-exports both address the public name
+  // in the first segment after the namespace.
+  if (exported === '*') {
+    if (!member) return null;
+    const dot = member.indexOf('.');
+    exported = dot < 0 ? member : member.slice(0, dot);
+    member = dot < 0 ? '' : member.slice(dot + 1);
+  }
   const guard = `${fileKey}::${exported}.${member}`;
   if (seen.has(guard)) return null;
   seen.add(guard);
@@ -909,52 +969,37 @@ function resolveExportedMember(
   const file = facts.byFile.get(fileKey);
   if (!file) return null;
 
-  const local = file.exports.get(exported) ?? exported;
-  const here = foldConstant(
-    fileKey,
-    `${local}.${member}`,
-    facts.constants,
-    facts.resolveImport,
-    facts.keys,
-  );
-  if (here !== null) return here;
-
-  const binding = file.constants.imports.get(exported);
-  if (binding) {
-    const targetKey = facts.resolveImport(fileKey, binding.module, facts.keys);
-    if (targetKey !== null) {
-      const viaImport = resolveExportedMember(
-        targetKey,
-        binding.originalName === '*' ? exported : binding.originalName,
-        member,
-        facts,
-        depth + 1,
-        seen,
-      );
-      if (viaImport !== null) return viaImport;
+  const local = file.exports.get(exported);
+  if (local !== undefined) {
+    const binding = file.constants.imports.get(local);
+    if (!binding) {
+      const name = member ? `${local}.${member}` : local;
+      return { module: fileKey, originalName: name };
     }
+    const targetKey = facts.resolveImport(fileKey, binding.module, facts.keys);
+    if (targetKey === null) return undefined;
+    return resolveExportedMember(targetKey, binding.originalName, member, facts, depth + 1, seen);
   }
+  if (exported === 'default') return null;
 
-  // Every star edge is walked, not just up to the first hit: two barrels
-  // re-exporting the same name is ambiguous in JS itself, so answering with
-  // whichever module happens to come first in `starExports` would be a guess
-  // dressed as a resolution.
-  let viaStar: string | null = null;
+  // ECMA-262 ResolveExport compares the defining module and binding.
+  // Distinct declarations can have identical strings, and two aliases
+  // can lead to the same declaration.
+  let viaStar: ImportBinding | null = null;
   for (const spec of file.starExports) {
     const targetKey = facts.resolveImport(fileKey, spec, facts.keys);
-    if (targetKey === null) continue;
+    if (targetKey === null) return undefined;
     const found = resolveExportedMember(targetKey, exported, member, facts, depth + 1, seen);
     if (found === null) continue;
-    if (viaStar !== null && viaStar !== found) return null;
+    if (
+      !found ||
+      (viaStar && (viaStar.module !== found.module || viaStar.originalName !== found.originalName))
+    )
+      return undefined;
     viaStar = found;
   }
 
   return viaStar;
-}
-
-/** The local binding an exported name refers to in `fileKey` (identity if unaliased). */
-function resolveExportLocal(facts: JsRepoFacts, fileKey: string, exported: string): string {
-  return facts.byFile.get(fileKey)?.exports.get(exported) ?? exported;
 }
 
 /**
@@ -1222,13 +1267,10 @@ export function isHttpClientRef(fileKey: string, name: string, facts: JsRepoFact
       continue;
     }
 
-    const binding = file.constants.imports.get(currentName);
-    if (!binding) return false;
-    const targetKey = facts.resolveImport(currentKey, binding.module, facts.keys);
-    if (targetKey === null) return false;
-
-    currentKey = targetKey;
-    currentName = resolveExportLocal(facts, targetKey, binding.originalName);
+    const target = resolveJsValueBinding(currentKey, currentName, facts);
+    if (!target) return false;
+    currentKey = target.module;
+    currentName = target.originalName;
   }
   return false;
 }

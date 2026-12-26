@@ -1,12 +1,19 @@
 import type { Capture } from 'gitnexus-shared';
 import {
-  anonymousDefaultClassKeyword,
+  anonymousDefaultKeyword,
   resolveTsJsContainerTypeOwner,
 } from '../../class-extractors/configs/typescript-javascript.js';
-import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  outerParenthesizedExpression,
+  syntheticCapture,
+  type SyntaxNode,
+} from '../../utils/ast-helpers.js';
+import { pairKeyName } from './unbound-callables.js';
 
 function enclosingMemberOwner(member: SyntaxNode) {
   for (let parent = member.parent; parent !== null; parent = parent.parent) {
+    if (parent.type === 'object_type' && parent.parent?.type === 'type_alias_declaration')
+      return resolveTsJsContainerTypeOwner(parent.parent);
     // Object members and executable-body locals belong to their own scope.
     if (
       parent.type === 'object' ||
@@ -25,21 +32,38 @@ function enclosingMemberOwner(member: SyntaxNode) {
   return null;
 }
 
-/** Keep class scope declarations on the graph's owner/member IDs. Reject an anonymous
- * parenthesized class candidate unless its export supplies the `default` binding. */
+/** Keep class scope declarations on the graph's owner/member IDs. Parentheses
+ * preserve the export or object key that names an anonymous callable. */
 export function synthesizeTsJsClassIdentity(
   captures: Record<string, Capture>,
   nodes: Record<string, SyntaxNode>,
 ): boolean {
   const type =
-    nodes['@declaration.class'] ?? nodes['@declaration.interface'] ?? nodes['@declaration.enum'];
+    nodes['@declaration.class'] ??
+    nodes['@declaration.interface'] ??
+    nodes['@declaration.enum'] ??
+    nodes['@declaration.type_alias'];
+  const candidate = type ?? nodes['@declaration.function'];
+  if (
+    candidate &&
+    !nodes['@declaration.name'] &&
+    (type ||
+      candidate.parent?.type === 'parenthesized_expression' ||
+      candidate.parent?.type === 'pair')
+  ) {
+    const owner = type ? undefined : outerParenthesizedExpression(candidate).parent;
+    const key = owner?.type === 'pair' ? owner.childForFieldName('key') : null;
+    const keyword = anonymousDefaultKeyword(candidate);
+    const text = pairKeyName(key) ?? keyword?.text;
+    const name =
+      key?.namedChildren.find((child) => child.type === 'string_fragment' && child.text === text) ??
+      key ??
+      keyword;
+    if (!name || !text) return false;
+    nodes['@declaration.name'] = name;
+    captures['@declaration.name'] = syntheticCapture('@declaration.name', name, text);
+  }
   if (type !== undefined) {
-    if (!nodes['@declaration.name']) {
-      const keyword = anonymousDefaultClassKeyword(type);
-      if (!keyword) return false;
-      nodes['@declaration.name'] = keyword;
-      captures['@declaration.name'] = nodeToCapture('@declaration.name', keyword);
-    }
     const owner = resolveTsJsContainerTypeOwner(type);
     if (owner !== null) {
       captures['@declaration.qualified_name'] = syntheticCapture(

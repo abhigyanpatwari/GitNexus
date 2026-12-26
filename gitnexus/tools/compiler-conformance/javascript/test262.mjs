@@ -1,0 +1,429 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { globSync, readFileSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { parseArgs } from 'node:util';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parse } from '@babel/parser';
+import { load } from 'js-yaml';
+import { getProvider } from '../../../dist/core/ingestion/languages/index.js';
+import { decodeIdentifierEscapes } from '../../../dist/core/ingestion/utils/ecmascript-literals.js';
+import { createTreeReleaser } from '../../../dist/core/tree-sitter/native-tree-release.js';
+import { createParserForLanguage } from '../../../dist/core/tree-sitter/parser-loader.js';
+import { compareCodeUnits } from '../compare.mjs';
+import { observeProgram, recordSyntax, syntaxInventory } from '../native/syntax.mjs';
+
+// A malformed negative must not become a positive grammar example.
+function metadataFor(source, file) {
+  const metadata = /\/\*---([\s\S]*?)---\*\//.exec(source);
+  assert.ok(metadata, 'Missing Test262 metadata in ' + file);
+  const data = load(metadata[1]);
+  const invalid = 'Invalid Test262 metadata in ' + file;
+  assert.ok(data && typeof data === 'object' && !Array.isArray(data), invalid);
+  const { flags = [], features = [], negative, esid } = data;
+  for (const tags of [flags, features])
+    assert.ok(Array.isArray(tags) && tags.every((tag) => typeof tag === 'string'), invalid);
+  if (flags.includes('onlyStrict'))
+    assert.ok(!flags.includes('raw') && !flags.includes('noStrict'), invalid);
+  if (negative !== undefined) {
+    assert.ok(['parse', 'resolution', 'runtime'].includes(negative?.phase), invalid);
+    assert.ok(typeof negative.type === 'string' && negative.type.trim(), invalid);
+  }
+  return { flags, features, negative, esid };
+}
+
+// See Test262 INTERPRETING.md. A module is already strict. Raw tests are never rewritten.
+function modes(flags) {
+  if (flags.includes('module')) return ['module'];
+  if (flags.includes('onlyStrict')) return ['strict'];
+  if (flags.includes('raw') || flags.includes('noStrict')) return ['script'];
+  return ['script', 'strict'];
+}
+
+const strictPrefix = '"use strict";\n';
+const contextual = new Set(['await', 'yield', 'of']);
+const babelKinds = new Map([
+  ['CallExpression', 'call'],
+  ['OptionalCallExpression', 'call'],
+  ['ImportExpression', 'call'],
+  ['TaggedTemplateExpression', 'tag'],
+  ['NewExpression', 'new'],
+]);
+
+function span(kind, start, end, prefix) {
+  return kind + '@' + (start - prefix) + '..' + (end - prefix);
+}
+
+// Babel can report the same token as both key and value of a shorthand.
+// Deduplicate contextual names only. Keep each call and each binding role.
+function babelSites(program, prefix) {
+  const pending = [program];
+  const names = new Set();
+  const sites = [];
+  const add = (kind, node) => sites.push(span(kind, node.start, node.end, prefix));
+  // Destructuring binds values, never property keys, default expressions or holes.
+  function babelBindings(kind, node) {
+    if (!node) return;
+    if (node.type === 'Identifier') add(kind, node);
+    else if (node.type === 'AssignmentPattern') babelBindings(kind, node.left);
+    else if (node.type === 'RestElement') babelBindings(kind, node.argument);
+    else if (node.type === 'ArrayPattern') {
+      for (const child of node.elements) babelBindings(kind, child);
+    } else if (node.type === 'ObjectPattern') {
+      for (const child of node.properties)
+        babelBindings(kind, child.type === 'RestElement' ? child : child.value);
+    } else assert.fail('Unexpected Babel binding pattern ' + node.type);
+  }
+  function recordBabelDeclaration(node) {
+    switch (node.type) {
+      case 'VariableDeclarator':
+        // Empty patterns and elisions can declare a pattern without binding a name.
+        if (node.id.type !== 'Identifier') add('variablePattern', node.id);
+        babelBindings('variable', node.id);
+        break;
+      case 'FunctionDeclaration':
+        add(node.generator ? 'generator' : 'function', node.id);
+        break;
+      case 'FunctionExpression':
+        add(node.generator ? 'generatorExpression' : 'functionExpression', node.id);
+        break;
+      case 'ClassDeclaration':
+        add('class', node.id);
+        break;
+      case 'ClassExpression':
+        add('classExpression', node.id);
+        break;
+    }
+  }
+  function recordBabelSite(node) {
+    const kind = babelKinds.get(node.type);
+    if (kind) add(kind, node);
+    if (node.id) recordBabelDeclaration(node);
+    if (node.type === 'CatchClause') babelBindings('catch', node.param);
+    if (node.params) for (const parameter of node.params) babelBindings('parameter', parameter);
+    if (node.type === 'Identifier' && contextual.has(node.name))
+      names.add(span(node.name, node.start, node.end, prefix));
+    switch (node.type) {
+      case 'ImportSpecifier':
+      case 'ImportDefaultSpecifier':
+      case 'ImportNamespaceSpecifier':
+        add('importLocal', node.local);
+        if (node.imported) add('imported', node.imported);
+        break;
+      case 'ExportSpecifier':
+      case 'ExportNamespaceSpecifier':
+      case 'ExportDefaultSpecifier':
+        add('exported', node.exported);
+        if (node.local) add('exportSource', node.local);
+        break;
+    }
+  }
+  while (pending.length) {
+    const node = pending.pop();
+    if (!node?.type) continue;
+    recordBabelSite(node);
+    for (const child of Object.values(node)) {
+      if (Array.isArray(child)) {
+        for (const element of child) pending.push(element);
+      } else if (child?.type) pending.push(child);
+    }
+  }
+  return sites.concat([...names]).sort(compareCodeUnits);
+}
+
+const providerDeclarations = new Map([
+  ['function_declaration', 'function'],
+  ['function_expression', 'functionExpression'],
+  ['generator_function_declaration', 'generator'],
+  ['generator_function', 'generatorExpression'],
+  ['class_declaration', 'class'],
+  ['class', 'classExpression'],
+]);
+
+function providerSites(root, prefix) {
+  const sites = [];
+  const add = (kind, node) => {
+    if (node) sites.push(span(kind, node.startIndex, node.endIndex, prefix));
+  };
+  // Only declaration roots license binding patterns. The same grammar nodes
+  // appear on the left of assignments and on non-declaring for-in/of heads.
+  function providerBindings(kind, node) {
+    if (!node || node.isExtra) return;
+    const type = node.type;
+    if (
+      type === 'identifier' ||
+      type === 'shorthand_property_identifier_pattern' ||
+      type === 'undefined'
+    )
+      add(kind, node);
+    else if (type === 'assignment_pattern' || type === 'object_assignment_pattern')
+      providerBindings(kind, node.childForFieldName('left'));
+    else if (type === 'pair_pattern') providerBindings(kind, node.childForFieldName('value'));
+    else if (
+      type === 'formal_parameters' ||
+      type === 'array_pattern' ||
+      type === 'object_pattern' ||
+      type === 'rest_pattern'
+    )
+      for (const child of node.namedChildren) providerBindings(kind, child);
+  }
+  function recordModuleSpecifier(node) {
+    const imported = node.type === 'import_specifier';
+    const name = node.childForFieldName('name');
+    const alias = node.childForFieldName('alias') ?? name;
+    add(imported ? 'imported' : 'exportSource', name);
+    add(imported ? 'importLocal' : 'exported', alias);
+  }
+  function recordProviderSite(node) {
+    const type = node.type;
+    const declaration = providerDeclarations.get(type);
+    if (declaration) return add(declaration, node.childForFieldName('name'));
+    switch (type) {
+      case 'variable_declarator':
+      case 'for_in_statement': {
+        if (type === 'for_in_statement' && !node.childForFieldName('kind')) return;
+        const binding = node.childForFieldName(type === 'variable_declarator' ? 'name' : 'left');
+        if (binding?.type === 'array_pattern' || binding?.type === 'object_pattern')
+          add('variablePattern', binding);
+        return providerBindings('variable', binding);
+      }
+      case 'formal_parameters':
+        return providerBindings('parameter', node);
+      case 'arrow_function':
+        return providerBindings('parameter', node.childForFieldName('parameter'));
+      case 'catch_clause':
+        return providerBindings('catch', node.childForFieldName('parameter'));
+      case 'import_clause':
+      case 'namespace_import':
+        return add(
+          'importLocal',
+          node.namedChildren.find((child) => child.type === 'identifier'),
+        );
+      case 'namespace_export':
+        return add(
+          'exported',
+          node.children.find((child) => ['identifier', 'string', 'default'].includes(child.type)),
+        );
+      case 'import_specifier':
+      case 'export_specifier':
+        return recordModuleSpecifier(node);
+      case 'new_expression':
+        return add('new', node);
+      case 'call_expression':
+        return add(
+          node.childForFieldName('arguments')?.type === 'template_string' ? 'tag' : 'call',
+          node,
+        );
+    }
+    // Babel decodes identifier escapes. Keep the original span on both sides.
+    const name = node.text;
+    const decoded = name.includes('\\') ? decodeIdentifierEscapes(name) : name;
+    if (contextual.has(decoded)) add(decoded, node);
+  }
+  for (const node of root.descendantsOfType([
+    'call_expression',
+    'new_expression',
+    'identifier',
+    'statement_identifier',
+    'property_identifier',
+    'shorthand_property_identifier',
+    'shorthand_property_identifier_pattern',
+    ...providerDeclarations.keys(),
+    'variable_declarator',
+    'for_in_statement',
+    'formal_parameters',
+    'arrow_function',
+    'catch_clause',
+    'import_clause',
+    'namespace_import',
+    'namespace_export',
+    'import_specifier',
+    'export_specifier',
+  ]))
+    recordProviderSite(node);
+  return sites.sort(compareCodeUnits);
+}
+
+// A clean parse can still turn an await operator into a call. Compare all
+// occurrences, retaining complete spans for repairs and disagreements.
+function occurrenceEvidence(program, actual, prefix, reparsed, spans) {
+  if (!program) return { actual, status: 'BLOCKED' };
+  const expected = babelSites(program, prefix);
+  if (!actual) return { expected, status: 'BLOCKED' };
+  const matches =
+    expected.length === actual.length && expected.every((site, i) => actual[i] === site);
+  if (!matches || reparsed) return { expected, actual, status: matches ? 'PASS' : 'FAIL' };
+  const counts = {};
+  for (const site of expected) {
+    const kind = site.slice(0, site.indexOf('@'));
+    counts[kind] = (counts[kind] ?? 0) + 1;
+  }
+  return { counts, status: 'PASS', ...(spans && { expected, actual }) };
+}
+
+// Opt in only on the exact Test262 feature. Untagged scripts and modules
+// retain the standard grammar, including for parse-phase negatives.
+const proposalSyntax = new Map([
+  ['import-defer', ['deferredImportEvaluation']],
+  ['source-phase-imports', ['sourcePhaseImports']],
+  ['decorators', ['decorators', 'decoratorAutoAccessors']],
+]);
+
+function observeSyntax(parser, text, origin, valid, { labels, plugins, spans }) {
+  const { file, mode } = origin;
+  const prefix = mode === 'strict' ? strictPrefix.length : 0;
+  let sites;
+  const { recovery, issues, providerRecovery, reparsed } = observeProgram(
+    parser,
+    text,
+    file,
+    mode === 'strict' ? 1 : 0,
+    (root, repaired) => {
+      if (valid || repaired) sites = providerSites(root, prefix);
+      if (valid && labels) recordSyntax(labels, root, { ...origin, reparsed: repaired }, prefix);
+    },
+    getProvider('javascript'),
+  );
+  const observed = {
+    actual: recovery ? 'recover' : 'accept',
+    provider: providerRecovery ? 'recover' : 'accept',
+    reparsed,
+    issues,
+  };
+  let program;
+  try {
+    program = parse(text, { sourceType: mode === 'module' ? 'module' : 'script', plugins }).program;
+    observed.babel = 'accept';
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    observed.babel = 'reject';
+    observed.babelReason = error.reasonCode;
+  }
+  if (valid || reparsed) observed.ast = occurrenceEvidence(program, sites, prefix, reparsed, spans);
+  return observed;
+}
+
+function auditVariant(parser, source, origin, metadata, options) {
+  const { flags, features, negative, esid } = metadata;
+  const phase = negative?.phase;
+  // Resolution and runtime negatives both require a syntactically valid program.
+  const expected = phase === 'parse' ? 'reject' : 'accept';
+  const text = origin.mode === 'strict' ? strictPrefix + source : source;
+  const { labels } = options;
+  const before = labels?.observed;
+  const result = observeSyntax(parser, text, origin, expected === 'accept', options);
+  const required = expected === 'accept' ? 'accept' : 'recover';
+  const status = result.actual === required ? 'PASS' : 'FAIL';
+  const providerStatus = result.provider === required ? 'PASS' : 'FAIL';
+  const spans =
+    expected === 'accept' || result.reparsed ? (result.ast?.status ?? 'BLOCKED') : 'PASS';
+  const verdict = status === 'PASS' && providerStatus === 'PASS' ? spans : 'FAIL';
+  // The first example of a grammar kind may have an unverified oracle.
+  if (labels && labels.observed !== before) {
+    for (const example of Object.values(labels.examples).slice(before)) example.verdict = verdict;
+  }
+  return {
+    ...origin,
+    features,
+    esid,
+    flags,
+    phase,
+    negativeType: negative?.type,
+    expected,
+    ...result,
+    status,
+    providerStatus,
+    verdict,
+  };
+}
+
+/** Parse the original tests, including their comments and line endings. Never execute a test. */
+export async function auditTest262(root, grammars, { spans = false } = {}) {
+  const catalogue = readFileSync(path.join(root, 'features.txt'), 'utf8');
+  const fingerprint = createHash('sha256').update(JSON.stringify(['features.txt', catalogue]));
+  const groups = catalogue.split('## Standard language features');
+  assert.equal(groups.length, 2, 'Unrecognized Test262 feature catalogue');
+  const proposals = new Set(groups[0].split(/\r?\n/));
+  const parser = await createParserForLanguage('javascript', 'test.js');
+  const labels = grammars && (grammars.javascript ??= syntaxInventory(parser));
+  const release = createTreeReleaser();
+  const variants = [];
+  const counts = {};
+  const files = globSync(['test/language/**/*', 'test/annexB/**/*'], {
+    cwd: root,
+    withFileTypes: true,
+  })
+    .filter((entry) => entry.isFile() && !entry.name.includes('_FIXTURE'))
+    .map((entry) => path.relative(root, path.join(entry.parentPath, entry.name)))
+    .sort();
+  let fileCount = 0;
+  for (const filename of files) {
+    const file = filename.split(path.sep).join('/');
+    const source = readFileSync(path.join(root, filename), 'utf8');
+    // Some Test262 sources lack a suffix. Require metadata for all .js files
+    // and every other file that starts a frontmatter block.
+    if (!file.endsWith('.js') && !source.includes('/*---')) continue;
+    const metadata = metadataFor(source, file);
+    fingerprint.update(JSON.stringify([file, source]));
+    fileCount++;
+    const { flags, features } = metadata;
+    const group = features.some((feature) => proposals.has(feature))
+      ? 'proposal'
+      : file.split('/')[1];
+    const plugins =
+      group === 'proposal' ? features.flatMap((tag) => proposalSyntax.get(tag) ?? []) : undefined;
+    const options = { labels, plugins, spans };
+    for (const mode of modes(flags)) {
+      const origin = { file, mode, group };
+      const result = auditVariant(parser, source, origin, metadata, options);
+      variants.push(result);
+      const key = [group, result.expected, result.actual, result.babel].join('/');
+      counts[key] = (counts[key] ?? 0) + 1;
+      await release();
+    }
+  }
+  assert.ok(fileCount, 'No Test262 grammar tests found');
+  const scope = {
+    status: 'Raw parser acceptance or recovery',
+    providerStatus: 'Provider acceptance or recovery after any reparse',
+    verdict: 'Both parser checks and the span comparison for every valid or reparsed program',
+    parseNegatives:
+      'Recovery shows an error or missing token. Its cause and location are unverified.',
+    spans: [
+      'Calls, constructions and tagged templates',
+      'Contextual identifiers await, yield and of',
+      'Named functions, generators and classes, variables, variable patterns, parameters and catch bindings',
+      'Import and export names',
+    ],
+    unmeasured: [
+      'Method and field declarations, async modifiers and anonymous declaration forms',
+      'Binding ownership, module resolution and runtime behavior',
+    ],
+  };
+  const require = createRequire(import.meta.url);
+  const versions = { node: process.versions.node };
+  for (const name of ['@babel/parser', 'tree-sitter', 'tree-sitter-javascript', 'js-yaml'])
+    versions[name] = require(name + '/package.json').version;
+  const inputs = { sha256: fingerprint.digest('hex'), versions };
+  return { inputs, files: fileCount, counts, variants, scope };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { positionals, values } = parseArgs({
+    allowPositionals: true,
+    options: { spans: { type: 'boolean' } },
+  });
+  const [root, output, syntaxPath] = positionals;
+  assert.ok(
+    root && output && positionals.length <= 3,
+    'Usage: node test262.mjs TEST262_DIRECTORY OUTPUT.json [SYNTAX.json] [--spans]',
+  );
+  if (syntaxPath) assert.notEqual(path.resolve(output), path.resolve(syntaxPath));
+  const grammars = syntaxPath && {};
+  const report = await auditTest262(root, grammars, values);
+  writeFileSync(output, JSON.stringify(report) + '\n');
+  if (syntaxPath) writeFileSync(syntaxPath, JSON.stringify(grammars, null, 2) + '\n');
+  console.log(report.files, 'files,', report.variants.length, 'variants', report.counts);
+  if (report.variants.some(({ verdict }) => verdict !== 'PASS')) process.exitCode = 1;
+}

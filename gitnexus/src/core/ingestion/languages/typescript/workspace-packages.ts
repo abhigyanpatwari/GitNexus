@@ -28,26 +28,58 @@ import {
 import path from 'path';
 import { getLanguageFromFilename, SupportedLanguages } from 'gitnexus-shared';
 import { declaredExpressFour } from './express-route-version.js';
-import { createRequire } from 'node:module';
+import { createRequire, isBuiltin } from 'node:module';
 import type Parser from 'tree-sitter';
 
 import { isHardcodedIgnoredDirectoryAtPath } from '../../../../config/ignore-service.js';
 import { logger } from '../../../logger.js';
-import { resolveFile } from './file-candidates.js';
+import { NODE_REQUIRE_EXTENSIONS, NODE_TS_EXTENSIONS, resolveFile } from './file-candidates.js';
 
 // `js-yaml` is CJS; the rest of this repository reaches it the same way
 // (`core/group/config-parser.ts`, `cli/group.ts`).
 const _require = createRequire(import.meta.url);
 const yaml = _require('js-yaml') as typeof import('js-yaml');
 
+/** Conditions apply to a single use of a specifier, including inside mixed modules. */
+export interface PackageConditions {
+  readonly loader: 'import' | 'require';
+  readonly typescript: boolean;
+  readonly nativeScript?: boolean;
+  readonly node: boolean;
+  readonly custom?: readonly string[];
+  readonly moduleSuffixes?: readonly string[];
+  readonly allowJs?: boolean;
+  readonly resolvePackageJsonImports?: boolean;
+  readonly resolvePackageJsonExports?: boolean;
+  readonly selfReferenceFrom?: string;
+}
+
+const DEFAULT_PACKAGE_CONDITIONS: PackageConditions = {
+  loader: 'import',
+  typescript: true,
+  node: true,
+};
+
+/** A private import can point to a package. Such a name is never a local file path. */
+type PackageStem = string | { readonly package: string } | null;
+type PackageFileTarget = { readonly literal: string; readonly urlPath: string | null };
+/** Retain ordered conditions separately from array alternatives. Node treats
+ * null inside an array differently from a selected null condition. */
+type PackageTarget =
+  | PackageStem
+  | { readonly invalid: true }
+  | PackageFileTarget
+  | { readonly conditions: readonly [string, PackageTarget][] }
+  | { readonly alternatives: readonly PackageTarget[] };
+type SubpathMap = ReadonlyMap<string, readonly PackageTarget[]>;
+
 /** One in-repo package. */
 export interface NodeWorkspacePackage {
   /** Repo-relative directory holding the `package.json` (`''` for the root). */
   readonly dir: string;
   /**
-   * Repo-relative entry stems for the package root (`import '@repo/utils'`),
-   * best first: declared `exports["."]`, then `module` / `main` / `types`, then
-   * the conventional `src/index` and `index`.
+   * The declared `exports["."]` target, if present, occupies the first entry.
+   * Otherwise the package uses legacy `module` / `main` / `types` stems.
    *
    * A published `dist/...` entry simply fails to match an indexed source file
    * (build output is not indexed) and the next candidate is tried, which is why
@@ -55,15 +87,23 @@ export interface NodeWorkspacePackage {
    * are what the package resolves to when it is consumed from source, which in
    * a workspace it always is.
    */
-  readonly entries: readonly string[];
+  readonly entries: readonly PackageTarget[];
+  /** Native Node retains the exact main filename, including its extension. */
+  readonly nodeMain?: string;
+  /** TypeScript reads typings before types when resolving without exports. */
+  readonly typings?: string;
+  /** A root-only exports declaration still closes the package's other paths. */
+  readonly declaresExports?: true;
+  /** A direct node_modules link makes the repository root a dependency of child packages. */
+  readonly linkedRoot?: true;
   /**
-   * Declared `exports` subpaths, specifier suffix -> repo-relative stems.
+   * Declared `exports` subpaths, specifier suffix -> repo-relative targets.
    * Keys are as written minus the leading `./`, so `"./nest"` is stored `nest`;
    * a pattern key keeps its `*` (`"./features/*"` -> `features/*`).
    */
-  readonly subpathExports: ReadonlyMap<string, readonly string[]>;
-  /** Declared `imports` map, `#name` -> repo-relative stems. */
-  readonly subpathImports: ReadonlyMap<string, readonly string[]>;
+  readonly subpathExports: SubpathMap;
+  /** Declared `imports` map, `#name` -> repo-relative targets. */
+  readonly subpathImports: SubpathMap;
 }
 
 export interface NodeWorkspacePackages {
@@ -75,8 +115,10 @@ export interface NodeWorkspacePackages {
   readonly expressDirs?: ReadonlyMap<string, boolean>;
   /** Package name (`@repo/utils`, `utils`) -> that package. */
   readonly byName: ReadonlyMap<string, NodeWorkspacePackage>;
-  /** Nearest package.json controls module format, including unnamed and non-workspace packages. */
-  readonly packageModules?: ReadonlyMap<string, boolean>;
+  /** Nearest package.json controls format. An unspecified type still ends the parent scope. */
+  readonly packageModules?: ReadonlyMap<string, boolean | undefined>;
+  /** Private imports belong to a directory, including unnamed and non-workspace packages. */
+  readonly packageImports?: ReadonlyMap<string, SubpathMap>;
 }
 
 const SCAN_MAX_DIRS = 20_000;
@@ -92,11 +134,17 @@ interface PackageFormatFrontier {
 
 /** What the nearest manifest of a directory beyond the scan says about its files. */
 interface UnscannedPackage {
-  readonly esm: boolean;
+  readonly esm: boolean | undefined;
+  readonly imports?: SubpathMap;
   /** The manifest's Express declaration, as `declaredExpressFour` reads it. */
   readonly express: boolean | undefined;
 }
 const formatsBeyondScan = new WeakMap<NodeWorkspacePackages, PackageFormatFrontier>();
+
+function declaredModuleFormat(type: unknown): boolean | undefined {
+  if (type === 'module') return true;
+  return type === 'commonjs' ? false : undefined;
+}
 
 /** Mirrors the directory walk: read only a regular, in-repo manifest and skip absent inputs. */
 function readUnscannedPackage(repoRoot: string, directory: string): UnscannedPackage | null {
@@ -115,7 +163,11 @@ function readUnscannedPackage(repoRoot: string, directory: string): UnscannedPac
       if (!entry.isFile() || entry.dev !== opened.dev || entry.ino !== opened.ino) return null;
       const contents = JSON.parse(readFileSync(fd, 'utf8'));
       return contents && typeof contents === 'object'
-        ? { esm: contents.type === 'module', express: declaredExpressFour(contents) }
+        ? {
+            esm: declaredModuleFormat(contents.type),
+            express: declaredExpressFour(contents),
+            imports: collectImports(contents.imports, directory),
+          }
         : null;
     } finally {
       closeSync(fd);
@@ -163,21 +215,49 @@ function packageBeyondScan(
   return null;
 }
 
-/** Node uses the nearest package.json, including unnamed packages. */
-export function nodePackageIsEsm(file: string, packages?: NodeWorkspacePackages | null): boolean {
-  if (!packages?.packageModules) return false;
+function nearestPackageDirectory(
+  file: string,
+  modules: ReadonlyMap<string, boolean | undefined>,
+): string {
+  let directory = file;
+  for (;;) {
+    const slash = directory.lastIndexOf('/');
+    directory = slash === -1 ? '' : directory.slice(0, slash);
+    if (!directory || modules.has(directory)) return directory;
+  }
+}
+
+/** True for module, false for commonjs, undefined without an explicit type. */
+export function nodePackageType(
+  file: string,
+  packages?: NodeWorkspacePackages | null,
+): boolean | undefined {
+  if (!packages?.packageModules) return undefined;
   const frontier = formatsBeyondScan.get(packages);
   if (frontier) {
     const declared = packageBeyondScan(path.posix.dirname(file), frontier);
     if (declared !== null) return declared.esm;
   }
-  let directory = file;
-  for (;;) {
-    const slash = directory.lastIndexOf('/');
-    directory = slash === -1 ? '' : directory.slice(0, slash);
-    const esm = packages.packageModules.get(directory);
-    if (esm !== undefined || !directory) return esm === true;
+  return packages.packageModules.get(nearestPackageDirectory(file, packages.packageModules));
+}
+
+/** Node uses the nearest package.json, including unnamed packages. */
+export function nodePackageIsEsm(file: string, packages?: NodeWorkspacePackages | null): boolean {
+  return nodePackageType(file, packages) === true;
+}
+
+/** A nearer manifest without an imports map blocks the enclosing package's private names. */
+export function nodePackageImports(
+  file: string,
+  packages: NodeWorkspacePackages,
+): SubpathMap | undefined {
+  const frontier = formatsBeyondScan.get(packages);
+  if (frontier) {
+    const declared = packageBeyondScan(path.posix.dirname(file), frontier);
+    if (declared !== null) return declared.imports;
   }
+  if (!packages.packageModules) return owningPackage(file, packages)?.subpathImports;
+  return packages.packageImports?.get(nearestPackageDirectory(file, packages.packageModules));
 }
 
 /**
@@ -235,6 +315,23 @@ export function owningPackage(
   return best;
 }
 
+/** Both loaders use legacy main resolution for the package root. A missing
+ * main falls back to index, never the compiler or bundler entry fields. */
+function resolveNativePackageRoot(pkg: NodeWorkspacePackage, files: ReadonlySet<string>) {
+  if (pkg.nodeMain) {
+    const hit = resolveFile(pkg.nodeMain, files, {
+      typescript: false,
+      extensions: NODE_REQUIRE_EXTENSIONS,
+    });
+    if (hit !== null) return hit;
+  }
+  for (const extension of NODE_REQUIRE_EXTENSIONS) {
+    const index = joinRepoPath(pkg.dir, 'index' + extension);
+    if (files.has(index)) return index;
+  }
+  return null;
+}
+
 /**
  * Resolve a bare specifier that names an in-repo package.
  *
@@ -246,19 +343,189 @@ export function resolveNodeWorkspaceImport(
   specifier: string,
   packages: NodeWorkspacePackages | null | undefined,
   allFiles: ReadonlySet<string>,
+  conditions: PackageConditions = DEFAULT_PACKAGE_CONDITIONS,
 ): string | null {
   if (!packages) return null;
   const packageName = nodePackageNameOf(specifier);
-  if (packageName === null) return null;
+  if (packageName === null || isBuiltin(specifier)) return null;
   const pkg = packages.byName.get(packageName);
-  if (pkg === undefined) return null;
+  const suffix = specifier.slice(packageName.length);
+  if (!pkg || !packageVisible(pkg, packages, conditions, suffix)) return null;
 
-  const subpath = specifier.slice(packageName.length).replace(/^\//, '');
-  for (const stem of entryStemsFor(pkg, subpath)) {
-    const hit = resolveFile(stem, allFiles);
+  const subpath = suffix.slice(1);
+  if (
+    conditions.resolvePackageJsonExports === false &&
+    !isSelfReference(pkg, packages, conditions.selfReferenceFrom)
+  ) {
+    return resolveLegacyPackage(pkg, subpath, allFiles, conditions);
+  }
+  if (!pkg.declaresExports && subpath === '')
+    return resolvePackageRootWithoutExports(pkg, allFiles, conditions);
+  const stems = entryStemsFor(pkg, subpath, conditions);
+  const selected = resolveExportStems(stems, pkg.declaresExports === true, allFiles, conditions);
+  if (selected !== undefined) return selected;
+  // A published build may have an explicitly discovered source entry.
+  // Never use it to bypass an absent, inactive or blocked root export.
+  if (!pkg.declaresExports || subpath !== '' || !stems.length) return null;
+  for (const entry of pkg.entries.slice(1)) {
+    if (typeof entry !== 'string') continue;
+    const hit = resolveFile(entry, allFiles, conditions);
     if (hit !== null) return hit;
   }
   return null;
+}
+
+function packageVisible(
+  pkg: NodeWorkspacePackage,
+  packages: NodeWorkspacePackages,
+  conditions: PackageConditions,
+  suffix: string,
+) {
+  if (!pkg.declaresExports) return true;
+  if (suffix === '/' && !conditions.typescript) return false;
+  // The root package is visible by self-name only within its own package scope.
+  if (pkg.dir || pkg.linkedRoot || !conditions.selfReferenceFrom) return true;
+  return isSelfReference(pkg, packages, conditions.selfReferenceFrom);
+}
+
+function resolvePackageRootWithoutExports(
+  pkg: NodeWorkspacePackage,
+  files: ReadonlySet<string>,
+  conditions: PackageConditions,
+) {
+  if (conditions.nativeScript) return resolveNativePackageRoot(pkg, files);
+  // With no map to consult, the compiler uses the same directory lookup
+  // as when exports are disabled. A workspace may only have source files.
+  if (conditions.typescript) {
+    const target = resolveLegacyPackage(pkg, '', files, conditions);
+    if (target !== null) return target;
+  }
+  const stems = pkg.entries.filter((entry): entry is string => typeof entry === 'string');
+  return resolveExportStems(stems, false, files, conditions) ?? null;
+}
+
+/** Bundler still consults the nearest package's own exports by name. */
+function isSelfReference(
+  pkg: NodeWorkspacePackage,
+  packages: NodeWorkspacePackages,
+  from: string | undefined,
+): boolean {
+  if (!pkg.declaresExports || !from) return false;
+  const frontier = formatsBeyondScan.get(packages);
+  if (frontier && packageBeyondScan(path.posix.dirname(from), frontier)) return false;
+  if (!packages.packageModules) return owningPackage(from, packages) === pkg;
+  return nearestPackageDirectory(from, packages.packageModules) === pkg.dir;
+}
+
+/** A linked dependency without exports lookup uses TypeScript's directory search.
+ * A typed index precedes the second pass for a JavaScript main. */
+function resolveLegacyPackage(
+  pkg: NodeWorkspacePackage,
+  subpath: string,
+  files: ReadonlySet<string>,
+  { moduleSuffixes }: PackageConditions,
+): string | null {
+  // The workspace root itself is not an installed dependency.
+  if (!pkg.dir) return null;
+  const options = { typescript: true, moduleSuffixes, extensions: NODE_TS_EXTENSIONS };
+  if (subpath) return resolveFile(joinRepoPath(pkg.dir, subpath), files, options);
+  const entry = pkg.typings ?? pkg.nodeMain;
+  const primary = entry && resolveFile(entry, files, options);
+  if (primary && !/\.[cm]?jsx?$/.test(primary)) return primary;
+  const index = resolveFile(joinRepoPath(pkg.dir, 'index'), files, options);
+  if (index && !/\.[cm]?jsx?$/.test(index)) return index;
+  if (pkg.nodeMain) {
+    const main = resolveFile(pkg.nodeMain, files, {
+      typescript: false,
+      moduleSuffixes,
+      extensions: ['.js', '.jsx'],
+    });
+    if (main && /\.[cm]?jsx?$/.test(main)) return main;
+  }
+  return index;
+}
+
+/** A blocked target is terminal (null). Only a missing file (undefined)
+ * permits trying an explicitly discovered source entry. */
+function resolveExportStems(
+  stems: readonly PackageStem[],
+  declaresExports: boolean,
+  allFiles: ReadonlySet<string>,
+  conditions: PackageConditions,
+): string | null | undefined {
+  const nativeSubpath = conditions.nativeScript && !declaresExports;
+  // The compiler searches exports for a source or declaration first when
+  // JavaScript is excluded. Private imports instead use the first match.
+  const deferJs = declaresExports && conditions.typescript && !conditions.allowJs;
+  let runtime: string | undefined;
+  for (const stem of stems) {
+    if (typeof stem !== 'string') return null;
+    const hit = resolveFile(stem, allFiles, {
+      typescript: conditions.typescript,
+      moduleSuffixes: conditions.moduleSuffixes,
+      exact: declaresExports || (nativeSubpath && conditions.loader === 'import'),
+      extensions: nativeSubpath ? NODE_REQUIRE_EXTENSIONS : undefined,
+    });
+    if (hit === null) continue;
+    if (!deferJs || !/\.[cm]?jsx?$/.test(hit)) return hit;
+    runtime ??= hit;
+  }
+  return runtime;
+}
+
+function activeCondition(key: string, conditions: PackageConditions): boolean {
+  if (key === 'default' || key === conditions.loader) return true;
+  if (key === 'node' && conditions.node) return true;
+  if (!conditions.typescript) return key === 'node-addons' || key === 'module-sync';
+  return key === 'types' || conditions.custom?.includes(key) === true;
+}
+
+function selectTargets(
+  entries: readonly PackageTarget[],
+  conditions: PackageConditions,
+): PackageStem[] {
+  const selected: PackageStem[] = [];
+  // A terminal branch stops its enclosing condition map. Node chooses a URL
+  // before looking at the filesystem, while TypeScript can try later branches
+  // when a declaration is missing.
+  function terminal(entry: PackageTarget): boolean {
+    if (entry === null) {
+      // An explicit block ends the compiler's search before a JS-only retry.
+      if (conditions.typescript) selected.push(null);
+      return true;
+    }
+    if (typeof entry === 'string' || 'package' in entry) {
+      selected.push(entry);
+      return !conditions.typescript;
+    }
+    // Invalid targets can be skipped by the compiler. Node may try a
+    // later array item but never a later condition after selecting one.
+    if ('invalid' in entry) return !conditions.typescript;
+    if ('literal' in entry) {
+      const target = selectedFileTarget(entry, conditions);
+      if (target !== undefined) selected.push(target);
+      return !conditions.typescript;
+    }
+    if ('conditions' in entry) {
+      return entry.conditions.some(([key, child]) => {
+        if (activeCondition(key, conditions)) return terminal(child);
+        if (!conditions.typescript || !key.startsWith('types@')) return false;
+        // The index has no project compiler version. Keep earlier choices,
+        // but stop before selecting a fallback that may be shadowed.
+        selected.push(null);
+        return true;
+      });
+    }
+    let blocked = !conditions.typescript && entry.alternatives.length === 0;
+    for (const child of entry.alternatives) {
+      if (!terminal(child)) continue;
+      if (conditions.typescript || selected.length > 0) return true;
+      blocked = true;
+    }
+    return blocked;
+  }
+  entries.some(terminal);
+  return selected;
 }
 
 /**
@@ -271,41 +538,52 @@ export function resolveNodeWorkspaceImport(
  * only, so a declared `"#internal/*"` could never match `#internal/foo`.
  */
 export function matchSubpathMap(
-  map: ReadonlyMap<string, readonly string[]>,
+  map: SubpathMap,
   specifier: string,
-): readonly string[] | null {
+  conditions: PackageConditions,
+): readonly PackageStem[] | null {
   const exact = map.get(specifier);
-  if (exact !== undefined) return exact;
+  if (exact !== undefined) return selectTargets(exact, conditions);
 
-  const patterns = [...map.entries()]
-    .filter(([key]) => key.includes('*'))
-    .map(([key, stems]) => {
-      const star = key.indexOf('*');
-      return { prefix: key.slice(0, star), suffix: key.slice(star + 1), stems };
-    })
-    .filter(
-      ({ prefix, suffix }) =>
-        specifier.startsWith(prefix) &&
-        specifier.endsWith(suffix) &&
-        specifier.length >= prefix.length + suffix.length,
-    )
-    .sort((a, b) => b.prefix.length - a.prefix.length);
-
-  for (const { prefix, suffix, stems } of patterns) {
-    const stem = specifier.slice(prefix.length, specifier.length - suffix.length);
-    return stems.map((target) => substituteStar(target, stem));
+  let best: readonly PackageTarget[] | undefined;
+  let prefix = -1;
+  let suffix = 0;
+  for (const [key, targets] of map) {
+    const star = key.indexOf('*');
+    if (star < 0 || star < prefix) continue;
+    const tail = key.length - star - 1;
+    if (star === prefix && tail <= suffix) continue;
+    if (specifier.length <= star + tail) continue;
+    if (!specifier.startsWith(key.slice(0, star)) || !specifier.endsWith(key.slice(star + 1)))
+      continue;
+    best = targets;
+    prefix = star;
+    suffix = tail;
   }
-  return null;
+  if (!best) return null;
+  const stem = specifier.slice(prefix, specifier.length - suffix);
+  return selectTargets(best, conditions).map((target) =>
+    substitutePackageStar(target, stem, conditions),
+  );
+}
+
+function substitutePackageStar(
+  target: PackageStem,
+  stem: string,
+  conditions: PackageConditions,
+): PackageStem {
+  if (target === null) return null;
+  if (typeof target !== 'string') return { package: target.package.replaceAll('*', () => stem) };
+  if (conditions.typescript) return target.replaceAll('*', () => stem);
+  const path = nodeUrlPath(stem);
+  if (path === null || invalidPackageSegment.test(path)) return null;
+  if (/[?#]/.test(stem) && target.includes('*')) return target.slice(0, target.indexOf('*')) + path;
+  return target.replaceAll('*', () => path);
 }
 
 /**
- * Substitute a subpath pattern's single `*`.
- *
- * Node's subpath patterns and TypeScript's `paths` both allow AT MOST one `*`,
- * so replacing the first occurrence is the specified behaviour rather than a
- * partial one — but `String.replace` with a string needle says that only by
- * accident, and reads as a bug to anyone (CodeQL included) who has met the
- * replace-all footgun. Slicing at the known index states the rule instead.
+ * Substitute a TypeScript `paths` target's single `*`. Node package
+ * patterns can repeat the captured text in the target, handled above.
  */
 export function substituteStar(target: string, stem: string): string {
   const star = target.indexOf('*');
@@ -313,10 +591,14 @@ export function substituteStar(target: string, stem: string): string {
 }
 
 /** Candidate stems for one specifier into `pkg`, best first. */
-function entryStemsFor(pkg: NodeWorkspacePackage, subpath: string): readonly string[] {
-  if (subpath === '') return pkg.entries;
+function entryStemsFor(
+  pkg: NodeWorkspacePackage,
+  subpath: string,
+  conditions: PackageConditions,
+): readonly PackageStem[] {
+  if (subpath === '') return selectTargets(pkg.entries.slice(0, 1), conditions);
 
-  const declared = matchSubpathMap(pkg.subpathExports, subpath);
+  const declared = matchSubpathMap(pkg.subpathExports, subpath, conditions);
   if (declared !== null) return declared;
 
   // A package with NO `exports` map is not restricted: Node resolves any
@@ -330,7 +612,7 @@ function entryStemsFor(pkg: NodeWorkspacePackage, subpath: string): readonly str
   // `@repo/utils/deep/thing` to `packages/utils/src/deep/thing.ts` for a
   // package whose manifest never said `deep/thing` lives under `src/`, and the
   // import would be broken in the real project too.
-  if (pkg.subpathExports.size > 0) return [];
+  if (pkg.declaresExports || pkg.subpathExports.size > 0) return [];
   return [joinRepoPath(pkg.dir, subpath)];
 }
 
@@ -625,17 +907,17 @@ async function readJsonFile(filePath: string): Promise<Record<string, unknown> |
 }
 
 /** A checkout can sit inside a package. A node_modules directory ends that package's scope. */
-async function inheritsEsmPackage(repoRoot: string): Promise<boolean> {
+async function inheritsEsmPackage(repoRoot: string): Promise<boolean | undefined> {
   const directory = path.resolve(repoRoot);
-  if (path.basename(directory) === 'node_modules') return false;
+  if (path.basename(directory) === 'node_modules') return undefined;
   try {
     const manifest = JSON.parse(await fs.readFile(path.join(directory, 'package.json'), 'utf8'));
-    return manifest?.type === 'module';
+    return declaredModuleFormat(manifest?.type);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
   }
   const parent = path.dirname(directory);
-  return parent !== directory && inheritsEsmPackage(parent);
+  return parent === directory ? undefined : inheritsEsmPackage(parent);
 }
 
 /** A manifest above the checkout: the parsed object, `absent` (no file) or `unreadable` (anything else). */
@@ -677,10 +959,13 @@ async function inheritedExpressFour(repoRoot: string): Promise<boolean | undefin
 /** What a checkout inside a package inherits from the manifests above it: its module format and its Express range. */
 async function inheritRootFormats(
   repoRoot: string,
-  packageModules: Map<string, boolean>,
+  packageModules: Map<string, boolean | undefined>,
   expressDirs: Map<string, boolean>,
 ): Promise<void> {
-  if (!packageModules.has('') && (await inheritsEsmPackage(repoRoot))) packageModules.set('', true);
+  if (!packageModules.has('')) {
+    const format = await inheritsEsmPackage(repoRoot);
+    if (format !== undefined) packageModules.set('', format);
+  }
   if (expressDirs.has('')) return;
   const inherited = await inheritedExpressFour(repoRoot);
   if (inherited !== undefined) expressDirs.set('', inherited);
@@ -767,9 +1052,13 @@ async function loadWorkspacePackageSnapshot(
   };
   const directories = new Set<string>();
   for (const file of options.filePaths) {
-    // The extensions language detection gives JavaScript and TypeScript (`.mjs`, `.cts`, ...).
+    // Vue scripts select the same conditional targets as standalone scripts.
     const language = getLanguageFromFilename(file);
-    if (language === SupportedLanguages.JavaScript || language === SupportedLanguages.TypeScript)
+    if (
+      language === SupportedLanguages.JavaScript ||
+      language === SupportedLanguages.TypeScript ||
+      language === SupportedLanguages.Vue
+    )
       directories.add(path.posix.dirname(file));
   }
   for (const directory of directories) {
@@ -778,13 +1067,15 @@ async function loadWorkspacePackageSnapshot(
     packageBeyondScan(directory, capture, () => false);
   }
   const packageModules = new Map(packages.packageModules);
+  const packageImports = new Map(packages.packageImports);
   const expressDirs = new Map(packages.expressDirs);
   for (const [directory, declared] of capture.declarations) {
     if (declared === null) continue;
     packageModules.set(directory, declared.esm);
+    if (declared.imports?.size) packageImports.set(directory, declared.imports);
     if (declared.express !== undefined) expressDirs.set(directory, declared.express);
   }
-  return { byName: packages.byName, packageModules, expressDirs };
+  return { byName: packages.byName, packageModules, packageImports, expressDirs };
 }
 
 function cachedWorkspacePackages(repoRoot: string): Promise<NodeWorkspacePackages | null> {
@@ -858,26 +1149,29 @@ async function loadNodeWorkspacePackagesUncached(
 ): Promise<NodeWorkspacePackages | null> {
   const scope = await loadWorkspaceScope(repoRoot);
   const byName = new Map<string, NodeWorkspacePackage>();
-  const packageModules = new Map<string, boolean>();
+  const packageModules = new Map<string, boolean | undefined>();
+  const packageImports = new Map<string, SubpathMap>();
   const expressDirs = new Map<string, boolean>();
   const unscanned = new Set<string>();
   for await (const entry of workspaceManifests(repoRoot, unscanned)) {
     if (!entry) continue;
     const { dir, manifest } = entry;
     const relDir = repoRelativeDir(repoRoot, dir);
-    packageModules.set(relDir, manifest.type === 'module');
+    packageModules.set(relDir, declaredModuleFormat(manifest.type));
+    const imports = collectImports(manifest.imports, relDir);
+    if (imports?.size) packageImports.set(relDir, imports);
     const express = declaredExpressFour(manifest);
     if (express !== undefined) expressDirs.set(relDir, express);
     // A manifest outside the declared workspace supplies its format but is not addressable.
     if (!admits(scope, relDir)) continue;
-    const pkg = await readManifest(manifest, repoRoot, dir);
+    const pkg = await readManifest(manifest, repoRoot, dir, imports);
     // BFS visits shallower directories first, so a top-level package outranks a nested duplicate.
     if (pkg !== null && !byName.has(pkg.name)) byName.set(pkg.name, pkg.package);
   }
 
   await inheritRootFormats(repoRoot, packageModules, expressDirs);
   if (unscanned.size > 0) {
-    const packages = { byName, packageModules, expressDirs };
+    const packages = { byName, packageModules, packageImports, expressDirs };
     formatsBeyondScan.set(packages, {
       repoRoot: await fs.realpath(repoRoot),
       roots: unscanned,
@@ -887,23 +1181,47 @@ async function loadNodeWorkspacePackagesUncached(
     });
     return packages;
   }
+  if (packageImports.size) return { byName, packageModules, packageImports, expressDirs };
   return completeWorkspacePackages(byName, packageModules, expressDirs);
 }
 
 function completeWorkspacePackages(
   byName: Map<string, NodeWorkspacePackage>,
-  packageModules: Map<string, boolean>,
+  packageModules: Map<string, boolean | undefined>,
   expressDirs: Map<string, boolean>,
 ): NodeWorkspacePackages | null {
   if (expressDirs.size) return { byName, packageModules, expressDirs };
-  if ([...packageModules.values()].includes(true)) return { byName, packageModules };
+  // A nearer unnamed manifest also ends the parent package's self-name scope.
+  if ([...byName.values()].some((pkg) => pkg.declaresExports)) return { byName, packageModules };
+  if ([...packageModules.values()].some((format) => format !== undefined))
+    return { byName, packageModules };
   return byName.size === 0 ? null : { byName };
+}
+
+function declaredTypings(parsed: Record<string, unknown>, dir: string) {
+  for (const field of ['typings', 'types']) {
+    const value = parsed[field];
+    if (typeof value === 'string' && value !== '') return { typings: path.posix.join(dir, value) };
+  }
+  return {};
+}
+
+async function rootPackageLink(root: string, dir: string, name: string) {
+  if (dir || !/^(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(name)) return {};
+  const link = path.join(root, 'node_modules', name);
+  try {
+    const target = path.resolve(path.dirname(link), await fs.readlink(link));
+    return target === path.resolve(root) ? { linkedRoot: true as const } : {};
+  } catch {
+    return {};
+  }
 }
 
 async function readManifest(
   parsed: Record<string, unknown>,
   repoRoot: string,
   dir: string,
+  imports: SubpathMap | undefined,
 ): Promise<{ name: string; package: NodeWorkspacePackage } | null> {
   const name = typeof parsed.name === 'string' ? parsed.name : '';
   if (name === '') return null;
@@ -911,9 +1229,8 @@ async function readManifest(
   const packageDir = repoRelativeDir(repoRoot, dir);
   const rebase = (raw: string): string => joinRepoPath(packageDir, stripEntryPrefixes(raw));
 
-  const subpathExports = new Map<string, readonly string[]>();
-  const rootExports: string[] = [];
-  collectExports(parsed.exports, subpathExports, rootExports, rebase);
+  const subpathExports = new Map<string, readonly PackageTarget[]>();
+  const rootExports = collectExports(parsed.exports, subpathExports, packageDir);
 
   // `exports`, when present, is the package's ENTIRE public interface: Node
   // ignores `main` outright and refuses any subpath the map does not list. This
@@ -922,7 +1239,7 @@ async function readManifest(
   // `"./feature"` still answered a bare `@repo/pkg` with `src/index`, an edge
   // for an import that does not resolve in the real project.
   const declaresExports = parsed.exports !== undefined && parsed.exports !== null;
-  const entries: string[] = [...rootExports];
+  const entries: string[] = [];
   if (!declaresExports) {
     for (const field of ['module', 'main', 'types', 'typings']) {
       const value = parsed[field];
@@ -957,86 +1274,112 @@ async function readManifest(
     );
   }
 
-  const subpathImports = new Map<string, readonly string[]>();
-  collectImports(parsed.imports, subpathImports, rebase);
-
-  return { name, package: { dir: packageDir, entries, subpathExports, subpathImports } };
+  return {
+    name,
+    package: {
+      dir: packageDir,
+      entries: [...rootExports, ...entries],
+      ...declaredTypings(parsed, packageDir),
+      ...(typeof parsed.main === 'string' &&
+        parsed.main !== '' && {
+          nodeMain: path.posix.join(packageDir, parsed.main),
+        }),
+      ...(declaresExports && {
+        declaresExports: true,
+        ...(await rootPackageLink(repoRoot, packageDir, name)),
+      }),
+      subpathExports,
+      subpathImports: imports ?? new Map(),
+    },
+  };
 }
 
 /**
- * Walk an `exports` value into the root-entry list and the subpath map.
- *
- * `exports` nests three ways at once — a bare string, a subpath map, and
- * condition maps (`import` / `require` / `types` / `default`) at any depth — so
- * this collects string leaves per subpath rather than assuming a shape.
+ * The top level of `exports` is either a subpath map or shorthand for ".".
  */
 function collectExports(
   node: unknown,
-  subpaths: Map<string, readonly string[]>,
-  rootStems: string[],
-  rebase: (raw: string) => string,
-  currentSubpath: string | null = '',
-): void {
-  if (typeof node === 'string') {
-    if (currentSubpath === null) return;
-    if (currentSubpath === '') {
-      push(rootStems, rebase(node));
-      return;
-    }
-    subpaths.set(currentSubpath, [...(subpaths.get(currentSubpath) ?? []), rebase(node)]);
-    return;
+  subpaths: Map<string, readonly PackageTarget[]>,
+  dir: string,
+): PackageTarget[] {
+  if (node == null) return [];
+  if (typeof node !== 'object' || Array.isArray(node)) return [packageTarget(node, dir)];
+  const fields = Object.entries(node);
+  if (!fields.some(([key]) => key.startsWith('.'))) return [packageTarget(node, dir)];
+  let root: PackageTarget[] = [];
+  for (const [key, value] of fields) {
+    if (key === '.') root = [packageTarget(value, dir)];
+    else if (key.startsWith('./')) subpaths.set(key.slice(2), [packageTarget(value, dir)]);
   }
-  // An array is an ordered FALLBACK LIST, not an opaque value: Node tries each
-  // entry in turn. `{"./feature": ["./dist/feature.js", "./src/feature.ts"]}` is
-  // the shape a workspace package publishes to say "built output, or source" —
-  // and the source arm is the one that matters here, because `dist/` is build
-  // output and is not indexed. Skipping arrays dropped the declaration entirely
-  // and left the package looking as though it declared no subpath exports.
-  if (Array.isArray(node)) {
-    for (const element of node)
-      collectExports(element, subpaths, rootStems, rebase, currentSubpath);
-    return;
-  }
-  if (node === null || typeof node !== 'object') return;
+  return root;
+}
 
-  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-    if (key.startsWith('.')) {
-      // A subpath key: `"."` is the package root, `"./nest"` the subpath `nest`.
-      collectExports(
-        value,
-        subpaths,
-        rootStems,
-        rebase,
-        key === '.' ? '' : key.replace(/^\.\//, ''),
-      );
-    } else {
-      // A condition key — stays on whatever subpath we were already resolving.
-      collectExports(value, subpaths, rootStems, rebase, currentSubpath);
-    }
+function collectImports(node: unknown, dir: string): SubpathMap | undefined {
+  if (!node || typeof node !== 'object') return;
+  const imports = new Map<string, readonly PackageTarget[]>();
+  for (const [key, value] of Object.entries(node)) {
+    if (key.startsWith('#')) imports.set(key, [packageTarget(value, dir, true)]);
+  }
+  return imports;
+}
+
+const encodedSeparator = /%(?:2f|5c)/i;
+const invalidPackageSegment = /(?:^|\/)(?:\.{1,2}|node_modules)(?:\/|$)/i;
+
+function urlPathname(value: string) {
+  const suffix = value.search(/[?#]/);
+  return suffix === -1 ? value : value.slice(0, suffix);
+}
+
+/** Node decodes a file URL once. TypeScript probes the literal target. */
+export function nodeUrlPath(value: string): string | null {
+  const path = urlPathname(value);
+  if (!path.includes('%')) return path;
+  if (encodedSeparator.test(path)) return null;
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return null;
   }
 }
 
-/** Walk an `imports` map (`"#env": "./src/env.node.ts"`) into stems. */
-function collectImports(
-  node: unknown,
-  out: Map<string, readonly string[]>,
-  rebase: (raw: string) => string,
-  currentKey: string | null = null,
-): void {
-  if (typeof node === 'string') {
-    if (currentKey === null) return;
-    out.set(currentKey, [...(out.get(currentKey) ?? []), rebase(node)]);
-    return;
+// An invalid target lets Node try another array entry. URL decoding happens
+// after selection, so a malformed URL blocks the remaining alternatives.
+function selectedFileTarget(entry: PackageFileTarget, conditions: PackageConditions) {
+  if (conditions.typescript) return entry.literal;
+  if (conditions.loader === 'require' && encodedSeparator.test(entry.literal)) return null;
+  if (entry.urlPath !== null && invalidPackageSegment.test(entry.urlPath)) return undefined;
+  return entry.urlPath;
+}
+
+function packageFileTarget(relative: string, dir: string): PackageTarget {
+  const raw = urlPathname(relative);
+  if (invalidPackageSegment.test(raw)) return { invalid: true };
+  const literal = joinRepoPath(dir, relative);
+  if (raw === relative && !raw.includes('%')) return literal;
+  const path = nodeUrlPath(raw);
+  return { literal, urlPath: path === null ? null : joinRepoPath(dir, path) };
+}
+
+/** Record the manifest once. Loader choice belongs to the importing site.
+ * Retain emitted extensions, since foo.mjs and foo.cjs have distinct sources. */
+function packageTarget(node: unknown, dir: string, imports = false): PackageTarget {
+  if (Array.isArray(node))
+    return { alternatives: node.map((item) => packageTarget(item, dir, imports)) };
+  if (node !== null && typeof node === 'object') {
+    return {
+      conditions: Object.entries(node).map(([key, value]) => [
+        key,
+        packageTarget(value, dir, imports),
+      ]),
+    };
   }
-  // Same ordered-fallback rule as `exports` — see `collectExports`.
-  if (Array.isArray(node)) {
-    for (const element of node) collectImports(element, out, rebase, currentKey);
-    return;
-  }
-  if (node === null || typeof node !== 'object') return;
-  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-    collectImports(value, out, rebase, key.startsWith('#') ? key : currentKey);
-  }
+  if (node === null) return null;
+  if (typeof node !== 'string') return { invalid: true };
+  if (node.startsWith('./')) return packageFileTarget(node.slice(2), dir);
+  if (!imports || node.startsWith('../') || node.startsWith('/') || node.includes(':'))
+    return { invalid: true };
+  return { package: node };
 }
 
 /**

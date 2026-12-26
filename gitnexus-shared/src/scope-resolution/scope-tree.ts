@@ -230,7 +230,8 @@ function rangeStrictlyContains(outer: Range, inner: Range): boolean {
   return outerStartsAtOrBefore && outerEndsAtOrAfter;
 }
 
-function rangesEqual(a: Range, b: Range): boolean {
+/** Compare both endpoints in the same file without allocating range keys. */
+export function rangesEqual(a: Range, b: Range): boolean {
   return (
     a.startLine === b.startLine &&
     a.startCol === b.startCol &&

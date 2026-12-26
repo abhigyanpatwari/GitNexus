@@ -65,6 +65,7 @@ export function cachedNameClaim(
   const {
     purpose = 'value',
     callee = false,
+    declarationOnly = false,
     preservePosition = false,
     skipEnclosingClasses = false,
     position,
@@ -80,6 +81,7 @@ export function cachedNameClaim(
       entry.column === column &&
       entry.purpose === purpose &&
       entry.callee === callee &&
+      entry.declarationOnly === declarationOnly &&
       entry.preservePosition === preservePosition &&
       entry.skipEnclosingClasses === skipEnclosingClasses
     )
@@ -94,6 +96,7 @@ export function cachedNameClaim(
     column,
     purpose,
     callee,
+    declarationOnly,
     preservePosition,
     skipEnclosingClasses,
     result,

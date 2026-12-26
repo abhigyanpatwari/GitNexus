@@ -1,4 +1,5 @@
 import type { ParsedFile, Range, ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import { rangesEqual as sameRange } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 
@@ -76,10 +77,6 @@ export function registerReceiverHead(
     headsByWorkspace.set(scopes, heads);
   }
   heads.set(`${filePath}\0${sourceRangeKey(outerCall)}`, head);
-}
-
-function sameRange(a: Range, b: Range): boolean {
-  return sourceRangeKey(a) === sourceRangeKey(b);
 }
 
 export function getInferredMethodResults(

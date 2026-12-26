@@ -70,6 +70,12 @@ function jsUnionTypeBinding(
 }
 
 export function interpretJsImport(captures: CaptureMatch): ParsedImport | null {
+  // A path naming a declaration file can provide JSDoc types, but cannot
+  // import a runtime value (TS2846). Package keys can redirect anywhere.
+  const path = captures['@import.source'];
+  if (path && /^(?:\.{1,2})?\/.*\.d\.[cm]?ts$/.test(path.text)) {
+    return interpretTsImport({ ...captures, '@import.type-only': path });
+  }
   return interpretTsImport(captures);
 }
 
@@ -94,6 +100,10 @@ export function interpretJsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   const binding = interpretTsTypeBinding(resolvedTags);
   if (!binding) return null;
   const written = typeCap?.text.trim();
+  const constructed = captures['@jsdoc.constructed-result'];
+  if (constructed && written?.includes('.')) {
+    return { ...binding, rawTypeName: constructed.text, declaredSpelling: written };
+  }
   if (captures['@jsdoc.shadowed-array']) {
     // A custom container is neither an indexable array nor a receiver of
     // the methods shared by its element types.

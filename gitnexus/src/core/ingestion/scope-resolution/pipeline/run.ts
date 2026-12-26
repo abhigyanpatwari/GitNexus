@@ -537,6 +537,18 @@ function explicitInheritanceBase(
 ): SymbolDefinition | undefined {
   const start = site.lookupScope ?? site.inScope;
   const options = { position: site.atRange, purpose: site.lookupPurpose ?? 'type' } as const;
+  // Where the provider has complete lexical claims and selected an explicit
+  // namespace, a unique project-wide spelling is not a binding. A visible
+  // implicit base can still be supplied by the provider after this lookup.
+  if (
+    (!site.rawQualifiedName || site.lookupScope !== undefined) &&
+    site.lookupPurpose &&
+    scopes.scopeTree.getScope(start)?.lookupPolicy?.nameClaimsComplete
+  )
+    return findClassBindingInScope(start, site.name, scopes, undefined, {
+      ...options,
+      uniqueQualifiedNameFallback: false,
+    });
   if (site.rawQualifiedName !== site.name || !site.name.includes('.')) {
     return resolveInheritanceBaseInScope(
       start,
@@ -2094,6 +2106,14 @@ export function runScopeResolution(
           readonlyModel,
         )
       : 0;
+  // Context files contribute targets here and publish sites in their own pass.
+  const observe = input.onFreeCallSite;
+  const onFreeCallSite =
+    observe && providerFiles
+      ? (site: PublishedFreeCallSite) => {
+          if (providerFiles.has(site.filePath)) observe(site);
+        }
+      : observe;
   const freeCallExtras = callableFlowOnly
     ? 0
     : emitFreeCallFallback(
@@ -2145,7 +2165,7 @@ export function runScopeResolution(
           recordResolutionOutcome,
           recordSourceBinding,
           calleeIdSink: calleeIdAccumulator,
-          onFreeCallSite: input.onFreeCallSite,
+          onFreeCallSite,
           skipSites: deferredIndirectSites,
         },
       );
@@ -2452,6 +2472,8 @@ export function runScopeResolution(
           calleeIds: calleeIdAccumulator,
           language: provider.language,
           collapseByCallerTarget: provider.collapseMemberCallsByCallerTarget === true,
+          separateStaticAndInstanceMethods:
+            provider.languageProvider?.separateStaticAndInstanceMethods,
           isCallableValueTarget: provider.isCallableValueTarget,
           hasFileLocalCallableLinkage: provider.hasFileLocalCallableLinkage,
           qualifiedTypeLookupSpelling: provider.qualifiedTypeLookupSpelling,

@@ -60,6 +60,7 @@
  */
 
 import type { BindingRef, NodeLabel } from 'gitnexus-shared';
+import type { NamespaceMember } from '../../scope-resolution/scope/published-namespace-member.js';
 
 /** Declaration spaces a TypeScript binding can occupy. */
 type Space = 'value' | 'type' | 'namespace';
@@ -132,6 +133,38 @@ function spacesOf(type: NodeLabel): readonly Space[] {
     default:
       return ['value'];
   }
+}
+
+// Namespace type lookup ignores declarations that exist only as values.
+// Published parts of one interface or enum in a file share a graph node.
+// Keep the compiler's first declaration and reject competing type owners.
+export function selectNamespaceType(members: Iterable<NamespaceMember>): NamespaceMember | null {
+  let owner: NamespaceMember | null = null;
+  for (const member of members) {
+    const { def } = member;
+    if (!spacesOf(def.type).includes('type')) continue;
+    if (!owner) {
+      owner = member;
+      continue;
+    }
+    const prior = owner.def;
+    if (
+      (def.type !== 'Interface' && def.type !== 'Enum') ||
+      def.type !== prior.type ||
+      def.filePath !== prior.filePath ||
+      member.local !== owner.local ||
+      !def.qualifiedName ||
+      def.qualifiedName !== prior.qualifiedName ||
+      !def.declarationRange ||
+      !prior.declarationRange
+    )
+      return null;
+    const a = def.declarationRange;
+    const b = prior.declarationRange;
+    if (a.startLine < b.startLine || (a.startLine === b.startLine && a.startCol < b.startCol))
+      owner = member;
+  }
+  return owner;
 }
 
 export function typescriptMergeBindings(bindings: readonly BindingRef[]): readonly BindingRef[] {

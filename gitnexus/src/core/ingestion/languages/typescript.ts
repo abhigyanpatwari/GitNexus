@@ -11,16 +11,26 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { shebangClassifier } from '../utils/shebang.js';
 import { isBuiltin } from 'node:module';
 import type Parser from 'tree-sitter';
-import { blockCallableIdentity, unboundCallableName } from './typescript/unbound-callables.js';
-import { methodPropertyName } from './typescript/identifiers.js';
+import {
+  blockCallableIdentity,
+  callableKinds,
+  pairKeyName,
+  unboundCallableName,
+} from './typescript/unbound-callables.js';
+import { methodPropertyName, unwrapLiteral } from './typescript/identifiers.js';
 import { closureFieldInitializer } from './typescript/callable-fields.js';
 import { linkMiniProgramCalls } from './typescript/mini-program.js';
 import type { CaptureMatch, NodeLabel, ParsedFile } from 'gitnexus-shared';
 import { defineLanguage } from '../language-provider.js';
-import type { AstFrameworkPatternConfig, LanguageProvider } from '../language-provider.js';
+import type {
+  AstFrameworkPatternConfig,
+  CaptureMap,
+  LanguageProvider,
+} from '../language-provider.js';
 import {
   typescriptClassConfig,
   javascriptClassConfig,
+  namespaceCallableName,
   resolveTsJsEnclosingTypeOwner,
   createTsJsClassExtractor,
 } from '../class-extractors/configs/typescript-javascript.js';
@@ -29,6 +39,7 @@ import {
   createLeadingDocDescriptionExtractor,
   isCjsDefaultExportAssignment,
   isPrototypeMemberAssignmentNode,
+  outerParenthesizedExpression,
 } from '../utils/ast-helpers.js';
 import {
   cjsExportedNameFor,
@@ -96,6 +107,7 @@ import { createFieldExtractor } from '../field-extractors/generic.js';
 import { javascriptConfig } from '../field-extractors/configs/typescript-javascript.js';
 import { createMethodExtractor } from '../method-extractors/generic.js';
 import { withMergedInterfaceMethodIds } from './typescript/interface-method-ids.js';
+import { overloadImplementation } from './typescript/overload-implementation.js';
 import {
   typescriptMethodConfig,
   javascriptMethodConfig,
@@ -115,6 +127,8 @@ import {
   DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET,
   deriveDefaultExportHocName,
   isBlockedCallbackRegistrationCall,
+  isComponentHelper,
+  isHelperOnlyWrapper,
   isRegistrationHandle,
 } from '../ts-js-hoc-utils.js';
 import {
@@ -139,6 +153,8 @@ import {
   jsArityCompatibility,
 } from './javascript/index.js';
 import { extractDispatchGuardRoutes } from '../route-extractors/dispatch-guard.js';
+import { tsElementType } from './typescript/index-operand.js';
+import { jsArrayElementType } from './javascript/jsdoc-arrays.js';
 import { extractDataRouteTableRoutes } from '../route-extractors/data-route-table.js';
 import {
   extractNestInheritanceFacts,
@@ -165,6 +181,7 @@ import { extractTrpcRoutes, shouldScanForTrpcRoutes } from '../route-extractors/
 import { extractConvexEndpointProperties } from './typescript/convex-endpoint-metadata.js';
 import { extractToolDefinitions } from './typescript/tool-definitions.js';
 import { typescriptRenameProvider } from './typescript/rename.js';
+import { recoverJsTsSyntax } from './typescript/syntax-recovery.js';
 import {
   isJsResolutionConfigFile,
   jsResolutionConfigFilesRead,
@@ -241,27 +258,6 @@ function nestProject(
 const extractJsTsTextRoutes = (path: string, content: string) =>
   shouldScanForTrpcRoutes(path) ? extractTrpcRoutes(path, content) : [];
 
-const pairKeyName = (keyNode: SyntaxNode | null | undefined): string | null => {
-  if (!keyNode) return null;
-  if (keyNode.type === 'property_identifier' || keyNode.type === 'identifier') {
-    return keyNode.text;
-  }
-  if (keyNode.type === 'string') {
-    return keyNode.children?.find((c: SyntaxNode) => c.type === 'string_fragment')?.text ?? null;
-  }
-  return null;
-};
-
-// Graph method metadata uses the same literal keys as the definition query.
-const tsJsMethodNames = {
-  extractLiteralName: (node: SyntaxNode, filePath?: string) =>
-    methodPropertyName(node.childForFieldName('name'), filePath),
-  extractName(node: SyntaxNode) {
-    const key = node.childForFieldName('name');
-    return key?.type === 'computed_property_name' ? undefined : key?.text;
-  },
-};
-
 /**
  * TypeScript/JavaScript: arrow_function and function_expression are
  * anonymous AST nodes — they take their name from the surrounding
@@ -283,10 +279,10 @@ const tsJsMethodNames = {
  *     const — the sole way to give them a named caller anchor.
  *
  * Bare expression-statement callbacks and returned function expressions get
- * their own name or a position name. Other contexts without a static name
- * (computed keys, return-from-arrow positions) return null. The parent walk in
- * findEnclosingFunctionId then continues up to the next named ancestor
- * (or to the file).
+ * their own name or a position name. This includes functions returned directly
+ * as an arrow body. For contexts without a static name, such as computed keys,
+ * returning null lets findEnclosingFunctionId continue to the next named
+ * ancestor or the file.
  */
 const tsExtractFunctionName = (
   node: SyntaxNode,
@@ -302,14 +298,26 @@ const tsExtractFunctionName = (
     const funcName = methodPropertyName(nameNode, filePath);
     return funcName === undefined ? null : { funcName, label: 'Method' };
   }
-  if (node.type !== 'arrow_function' && node.type !== 'function_expression') return null;
+  if (
+    node.type === 'function_declaration' ||
+    node.type === 'generator_function_declaration' ||
+    node.type === 'function_signature'
+  ) {
+    const funcName = node.childForFieldName('name')?.text;
+    const identityName = funcName && namespaceCallableName(node, funcName);
+    return identityName ? { funcName, identityName, label: 'Function' } : null;
+  }
+  if (!callableKinds.has(node.type)) return null;
 
   const unboundName = unboundCallableName(node);
   if (unboundName !== undefined)
     return {
       funcName: unboundName,
       label: 'Function',
-      ...(node.childForFieldName('name') === null ? { identityName: null } : {}),
+      // The module's unique default has a stable public name, unlike an inline callback.
+      ...(unboundName !== 'default' && node.childForFieldName('name') === null
+        ? { identityName: null }
+        : {}),
     };
 
   const parent = node.parent;
@@ -334,10 +342,11 @@ const tsExtractFunctionName = (
   // Object property pair: `{ addItem: (item) => ... }`.
   // tree-sitter-typescript uses `pair`; tree-sitter-javascript also exposes
   // `pair`. (Older grammars used `property_assignment`; we accept both.)
-  if (parent.type === 'pair' || parent.type === 'property_assignment') {
+  const owner = outerParenthesizedExpression(node).parent;
+  if (owner?.type === 'pair' || owner?.type === 'property_assignment') {
     // computed_property_name (`[ACTION_KEY]`) and other dynamic keys have
     // no static name — pairKeyName returns null and we stay anonymous.
-    return { funcName: pairKeyName(parent.childForFieldName?.('key')), label: 'Function' };
+    return { funcName: pairKeyName(owner.childForFieldName?.('key')), label: 'Function' };
   }
 
   // HOC-wrapped variable declarations: `const Button = forwardRef((p, r) => { ... })`,
@@ -353,7 +362,7 @@ const tsExtractFunctionName = (
   // Function when it's actually a Const holding an array.
   if (parent.type === 'arguments') {
     const callExpr = parent.parent;
-    if (!callExpr || callExpr.type !== 'call_expression') {
+    if (callExpr?.type !== 'call_expression' || isComponentHelper(node)) {
       return { funcName: null, label: 'Function' };
     }
 
@@ -424,20 +433,48 @@ const tsExtractFunctionName = (
   return { funcName: null, label: 'Function' };
 };
 
-const skipRegistrationHandleFunction: NonNullable<
-  LanguageProvider['shouldSkipDefinitionCapture']
-> = (captures, label) => label === 'Function' && isRegistrationHandle(captures.name?.parent);
+function skipWrapperDefinition(captures: CaptureMap) {
+  const declaration = captures.name?.parent;
+  if (isRegistrationHandle(declaration)) return true;
+  if (captures.callable) return isComponentHelper(captures.callable);
+  const owner =
+    declaration?.type === 'variable_declarator' ? declaration : captures['definition.function'];
+  const kind = captures['hoc.arrow'] ? 'arrow_function' : 'function_expression';
+  return isHelperOnlyWrapper(
+    owner?.childForFieldName('value'),
+    !!captures['hoc.nested'],
+    owner?.type === 'pair' ? kind : undefined,
+  );
+}
 
-// The worker compares raw capture names during its pre-scan. A literal field
-// publishes a decoded name, so discard the property twin at the provider.
+// The worker compares raw capture names during its pre-scan. A callable
+// with a decoded or inferred key can otherwise leave a second Property.
 const skipDuplicateDefinition: NonNullable<LanguageProvider['shouldSkipDefinitionCapture']> = (
   captures,
   label,
-) =>
-  skipRegistrationHandleFunction(captures, label) ||
-  (label === 'Property' &&
-    !!captures['name.literal'] &&
-    !!closureFieldInitializer(captures['definition.property']));
+) => {
+  if (overloadImplementation(captures['definition.method'] ?? captures['definition.function']))
+    return true;
+  if (label === 'Function') return skipWrapperDefinition(captures);
+  if (label !== 'Property') return false;
+  const property = captures['definition.property'];
+  if (property?.type !== 'pair')
+    return !!captures['name.literal'] && !!closureFieldInitializer(property);
+  const value = property.childForFieldName('value');
+  if (value?.type === 'parenthesized_expression') {
+    const fn = unwrapLiteral(value);
+    return (
+      !!fn &&
+      callableKinds.has(fn.type) &&
+      (fn.type === 'function_expression' || !fn.childForFieldName('name')) &&
+      !!pairKeyName(property.childForFieldName('key'))
+    );
+  }
+  return (
+    !!captures.name?.text.includes('\\') &&
+    (value?.type === 'arrow_function' || value?.type === 'function_expression')
+  );
+};
 
 export const BUILT_INS: ReadonlySet<string> = new Set([
   'console',
@@ -558,6 +595,11 @@ export const EXTERNAL_RECEIVER_NAMES: ReadonlySet<string> = new Set([
   // ECMAScript. `Reflect` is a receiver only: kept out of `BUILT_INS` so a
   // program callable named `Reflect` still gets its call-result type.
   'Reflect',
+  // A qualified host result can be opaque even when other host methods
+  // return their original arguments.
+  'Reflect.get',
+  'Proxy',
+  'eval',
   'Object',
   'Array',
   'String',
@@ -580,16 +622,16 @@ export const EXTERNAL_RECEIVER_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * `this` is the only receiver keyword JavaScript and TypeScript bind, and it
- * is bound by every function form except an arrow (#2701). The query files
- * tag those forms with `@receiver-owner.this`; this hook just reads the tag,
- * so the node-type list stays in the one place that already names grammar
- * nodes. See `Scope.ownsReceivers` for what the marker does to the walk.
+ * Non-arrow functions own `this` (#2701). An object method also has its own
+ * home object for `super`, even when nested inside a derived class method.
  */
 const TS_OWNED_RECEIVERS: ReadonlySet<string> = new Set(['this']);
+const OBJECT_METHOD_RECEIVERS: ReadonlySet<string> = new Set(['this', 'super']);
 
-const tsScopeOwnsReceivers = (match: CaptureMatch): ReadonlySet<string> | undefined =>
-  match['@receiver-owner.this'] === undefined ? undefined : TS_OWNED_RECEIVERS;
+const tsScopeOwnsReceivers = (match: CaptureMatch): ReadonlySet<string> | undefined => {
+  if (match['@receiver-owner.super']) return OBJECT_METHOD_RECEIVERS;
+  return match['@receiver-owner.this'] === undefined ? undefined : TS_OWNED_RECEIVERS;
+};
 
 // Keyed by tree, not ParsedFile: workers retain ParsedFiles for the whole chunk,
 // while a file's tree, and with it this AST-holding context, is released per file.
@@ -671,6 +713,7 @@ const httpExtraction = {
 export const typescriptProvider = defineLanguage({
   socketIoEndpoints: findTypeScriptEndpoints,
   id: SupportedLanguages.TypeScript,
+  recoverParseTree: recoverJsTsSyntax,
   rename: typescriptRenameProvider,
   extensions: ['.ts', '.tsx', '.mts', '.cts'],
   isResolutionConfigFile: isJsResolutionConfigFile,
@@ -711,6 +754,7 @@ export const typescriptProvider = defineLanguage({
     appliesTo: canSkipWrappedCallables,
   },
   mroStrategy: 'depth-first',
+  implementsIsContractOnly: true,
   separateStaticAndInstanceMethods: true,
   typeConfig: typescriptConfig,
   scopeOwnsReceivers: tsScopeOwnsReceivers,
@@ -720,7 +764,6 @@ export const typescriptProvider = defineLanguage({
   methodExtractor: withMergedInterfaceMethodIds(
     createMethodExtractor({
       ...typescriptMethodConfig,
-      ...tsJsMethodNames,
       extractFunctionName: tsExtractFunctionName,
     }),
   ),
@@ -764,6 +807,7 @@ export const typescriptProvider = defineLanguage({
   cfgVisitor: createTypeScriptCfgVisitor(),
   interpretImport: interpretTsImport,
   interpretTypeBinding: interpretTsTypeBinding,
+  elementTypeOf: tsElementType,
   bindingScopeFor: tsBindingScopeFor,
   importOwningScope: tsImportOwningScope,
   // Merge precedence is decided from BindingRef origin + declaration
@@ -790,6 +834,7 @@ export const typescriptProvider = defineLanguage({
 export const javascriptProvider = defineLanguage({
   socketIoEndpoints: findTypeScriptEndpoints,
   id: SupportedLanguages.JavaScript,
+  recoverParseTree: recoverJsTsSyntax,
   rename: typescriptRenameProvider,
   extensions: ['.js', '.jsx', '.mjs', '.cjs'],
   isResolutionConfigFile: isJsResolutionConfigFile,
@@ -825,6 +870,7 @@ export const javascriptProvider = defineLanguage({
     },
   ] satisfies AstFrameworkPatternConfig[],
   treeSitterQueries: JAVASCRIPT_QUERIES,
+  separateStaticAndInstanceMethods: true,
   typeConfig: typescriptConfig,
   scopeOwnsReceivers: tsScopeOwnsReceivers,
   exportChecker: tsExportChecker,
@@ -832,11 +878,12 @@ export const javascriptProvider = defineLanguage({
   fieldExtractor: Object.assign(createFieldExtractor(javascriptConfig), {
     extractLiteralName: typescriptFieldExtractor.extractLiteralName,
   }),
-  methodExtractor: createMethodExtractor({
-    ...javascriptMethodConfig,
-    ...tsJsMethodNames,
-    extractFunctionName: tsExtractFunctionName,
-  }),
+  methodExtractor: withMergedInterfaceMethodIds(
+    createMethodExtractor({
+      ...javascriptMethodConfig,
+      extractFunctionName: tsExtractFunctionName,
+    }),
+  ),
   variableExtractor: createVariableExtractor(javascriptVariableConfig),
   shouldSkipDefinitionCapture: skipDuplicateDefinition,
   definitionPropertiesExtractor: extractConvexEndpointProperties,
@@ -871,6 +918,7 @@ export const javascriptProvider = defineLanguage({
   cfgVisitor: createTypeScriptCfgVisitor(),
   interpretImport: interpretJsImport,
   interpretTypeBinding: interpretJsTypeBinding,
+  elementTypeOf: jsArrayElementType,
   bindingScopeFor: jsBindingScopeFor,
   importOwningScope: jsImportOwningScope,
   mergeBindings: (_scope, bindings) => jsMergeBindings(bindings),

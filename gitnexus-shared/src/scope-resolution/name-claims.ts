@@ -33,6 +33,18 @@ export interface NameClaimSources {
   readonly bindingsAt?: (scope: Scope, name: string) => readonly BindingRef[];
   readonly importsAt?: (scope: Scope) => readonly ImportEdge[];
 }
+/** Multiple import paths can name one declaration. Preserve ambiguity across IDs. */
+export function soleBindingDefinition(
+  bindings: readonly BindingRef[],
+): BindingRef['def'] | undefined {
+  const first = bindings[0]?.def;
+  if (!first) return;
+  for (let i = 1; i < bindings.length; i++) {
+    if (bindings[i].def.nodeId !== first.nodeId) return;
+  }
+  return first;
+}
+
 const NO_BINDINGS: readonly BindingRef[] = Object.freeze([]);
 const NO_CLAIMS: readonly NameClaim[] = Object.freeze([]);
 const NO_IMPORTS: readonly ImportEdge[] = Object.freeze([]);
@@ -188,6 +200,8 @@ function visibleClaims(
   options: NameLookupOptions,
 ): readonly NameClaim[] {
   const claims = nameClaimsFor(scope, name);
+  if (options.declarationOnly && !options.callee && claims.some((c) => c.invalidatesValue))
+    return claims.filter((c) => !c.invalidatesValue);
   if (options.callee !== true || !claims.some((c) => c.neverCallee === true)) return claims;
   return claims.filter((c) => c.neverCallee !== true);
 }
@@ -522,6 +536,16 @@ export function lookupLexicalName(
         (typeBinding === undefined || isInferredFact(typeBinding.source))
       )
         typeBinding = carriedConstructor;
+      // A value assignment cannot supply a type to a separate type-only
+      // declaration, even when both declarations share a scope and name.
+      if (
+        options.purpose === 'type' &&
+        typeBinding &&
+        isInferredWrite(typeBinding.source) &&
+        selected.status === 'selected' &&
+        selected.claims.every((claim) => claim.purpose === 'type')
+      )
+        typeBinding = undefined;
       const usable = usableBindings(bindings, options.purpose);
       const result: NameClaimResult = {
         status:

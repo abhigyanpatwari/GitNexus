@@ -1,0 +1,1482 @@
+import {
+  makeScopeId,
+  rangesEqual,
+  rangesOverlap,
+  type BindingRef,
+  type ParsedFile,
+  type Range,
+  type ReferenceSite,
+  type SourcePosition,
+  type SymbolDefinition,
+  type TypeRef,
+} from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import {
+  bindsTypeParameter,
+  findClassBindingInScope,
+  findReceiverTypeBinding,
+  isShapeLike,
+  lookupNameClaim,
+} from '../../scope-resolution/scope/walkers.js';
+import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
+import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  decodeReceiverChain,
+  type DecodedReceiverChain,
+} from '../../utils/receiver-chain-codec.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import {
+  canonicalTypeScriptName,
+  literalMethodName,
+  hasParameterPropertyModifier,
+  primitiveInitializerType,
+  qualifiedHeritageName,
+  staticGetterKey,
+} from './identifiers.js';
+import { declaredTupleOwner, indexedOwners, uniqueDeclaration } from './index-signatures.js';
+import { tsAppliedName } from './interpret.js';
+import { TUPLE_BINDING_PREFIX } from './tuple-elements.js';
+import { namedUnion } from './receiver-guards.js';
+import { isLiteralParameter } from './argument-evidence.js';
+import { declarationScope, memberShape } from './module-kind.js';
+import { isCallableFieldDefinition } from './callable-fields.js';
+import { classMemberSide, classScope, type ReceiverFacts } from './awaited.js';
+import { returnAfterConst, singleReturnExpression } from './default-factory.js';
+import { newExprConstructorName } from './param-destructuring.js';
+import { prototypeOwner } from './receiver-binding.js';
+import {
+  guardedAliasOwner,
+  guardedTupleChainOwner,
+  indexReceiverGuards,
+  snapshotGuard,
+} from './union-receiver.js';
+import { namespaceFieldOwner, staticIndexOwner } from './index-operand.js';
+
+// The key and owner names come from grammar nodes. Only their scopes and declaration
+// identities are deferred until imports and lexical bindings are available.
+type TypeAliasProjection =
+  | { kind: 'alias'; type: string }
+  | { kind: 'application'; type: string; argument?: string }
+  | { kind: 'import'; type: string; at: Range };
+
+type Projection =
+  | TypeAliasProjection
+  | { kind: 'index' | 'pick'; base: string; key: string }
+  | Intersection
+  | { kind: 'opaque'; argumentType?: string }
+  | { kind: 'map'; type: string; key: string; value: string }
+  | { kind: 'optional'; type: string }
+  | { kind: 'method-access'; access: 'private' | 'protected' | 'accessor' }
+  | {
+      kind: 'shape';
+      members: number;
+      abstract?: true;
+      explicitConstructor?: true;
+      // A leading colon marks an inferred primitive (e.g. :number).
+      // null means a method body with no proved return type.
+      methodResults?: Record<string, string | null>;
+      restrictions?: Record<string, 'private' | 'protected'>;
+      accessors?: Record<string, true>;
+      bases?: string[];
+      nonRequired?: string[];
+      parameterFields?: string[];
+      parameterProperties?: Record<string, string | true>;
+      readonlyFields?: Record<string, string | true>;
+    }
+  | { kind: 'mapped'; remap?: MappedKey }
+  | { kind: 'conditional'; test: string; yes: string; no: string };
+type Intersection = { kind: 'intersection'; bases: string[]; otherKeys: string[] };
+type MappedKey = {
+  prefix: string;
+  suffix: string;
+  capitalize: boolean;
+  step: 'field' | 'call';
+};
+export type TypeProjections = Record<string, Projection>;
+
+function name(node?: SyntaxNode | null) {
+  if (node?.type === 'type_identifier') return canonicalTypeScriptName(node.text);
+}
+
+function literal(node?: SyntaxNode | null) {
+  if (node?.type === 'literal_type') return literalMethodName(node.firstNamedChild);
+}
+
+const primitives = new Set(['number', 'string', 'boolean', 'bigint', 'symbol']);
+export const INTERSECTION_LIMIT = 32;
+
+function intersectionKeys(type: SyntaxNode, bases: string[], keys: string[]) {
+  if (type.type !== 'object_type') {
+    const base = name(type);
+    if (!base) return false;
+    bases.push(base);
+    return true;
+  }
+  for (const member of type.namedChildren) {
+    if (member.isExtra) continue;
+    const key = member.childForFieldName('name');
+    if (
+      (member.type !== 'property_signature' && member.type !== 'method_signature') ||
+      key?.type !== 'property_identifier'
+    )
+      return false;
+    keys.push(canonicalTypeScriptName(key.text));
+  }
+  return true;
+}
+
+/** Inline members may shadow a named member but have no named owner. */
+function intersectionProjection(type: SyntaxNode): Intersection | undefined {
+  const bases: string[] = [];
+  const otherKeys: string[] = [];
+  const pending = [type];
+  for (const part of pending) {
+    if (part.type === 'intersection_type' || part.type === 'parenthesized_type') {
+      if (pending.length + part.namedChildCount > 2 * INTERSECTION_LIMIT) return;
+      for (const child of part.namedChildren) if (!child.isExtra) pending.push(child);
+    } else if (!intersectionKeys(part, bases, otherKeys)) return;
+  }
+  if (bases.length) return { kind: 'intersection', bases, otherKeys };
+}
+
+type ProjectionShape = Extract<Projection, { kind: 'shape' }>;
+
+function recordReadonlyProperty(shape: ProjectionShape, node: SyntaxNode, tokens = node.children) {
+  const annotation = node.childForFieldName('type');
+  if (!annotation || !tokens.some((token) => token.type === 'readonly')) return;
+  const key = node.childForFieldName('name') ?? node.childForFieldName('pattern');
+  if (key?.type !== 'identifier' && key?.type !== 'property_identifier') return;
+  // Literal members and parameter properties can lack a class type binding.
+  const parameter = node.type === 'required_parameter' || node.type === 'optional_parameter';
+  const value = parameter || node.type === 'property_signature' ? annotation.lastNamedChild : null;
+  const base = value?.type === 'generic_type' ? value.childForFieldName('name') : value;
+  let type = parameter ? name(value) : undefined;
+  if (base?.type === 'nested_type_identifier') type = qualifiedHeritageName(base);
+  shape.readonlyFields ??= {};
+  shape.readonlyFields[':' + canonicalTypeScriptName(key.text)] = type ?? true;
+}
+
+// Only parameter properties contribute keys to a class instance. The
+// constructor's ordinary parameters do not participate in assignability.
+function recordParameterProperty(shape: ProjectionShape, parameter: SyntaxNode) {
+  const key = parameter.childForFieldName('pattern');
+  if (key?.type !== 'identifier') return;
+  const tokens = parameter.children;
+  if (!hasParameterPropertyModifier(tokens)) return;
+  recordReadonlyProperty(shape, parameter, tokens);
+  if (parameter.type === 'optional_parameter') return;
+  const type = parameter.childForFieldName('type')?.lastNamedChild;
+  let kind = type?.type === 'predefined_type' ? type.text : undefined;
+  if (!type) kind = primitiveInitializerType(parameter.childForFieldName('value'));
+  shape.parameterProperties ??= {};
+  shape.parameterProperties[':' + canonicalTypeScriptName(key.text)] =
+    kind && primitives.has(kind) ? kind : true;
+}
+
+function shapeMemberName(key: SyntaxNode | null) {
+  return key?.type === 'property_identifier'
+    ? canonicalTypeScriptName(key.text)
+    : literalMethodName(key);
+}
+
+function recordReadonlyParameters(shape: ProjectionShape, member: SyntaxNode) {
+  const key = member.childForFieldName('name');
+  const name = shapeMemberName(key);
+  // A computed ['constructor'] is an ordinary method, unlike a quoted constructor.
+  if (name === undefined || (name === 'constructor' && key?.type === 'computed_property_name'))
+    return;
+  const access = member.namedChildren.find((node) => node.type === 'accessibility_modifier')?.text;
+  if (access === 'private' || access === 'protected') {
+    shape.restrictions ??= {};
+    shape.restrictions[':' + name] = access;
+    // Static and instance methods may share a name and differ in visibility.
+    const { row, column } = member.startPosition;
+    shape.restrictions[row + 1 + ':' + column] = access;
+  }
+  if (name !== 'constructor') return;
+  shape.explicitConstructor = true;
+  for (const parameter of member.childForFieldName('parameters')?.namedChildren ?? []) {
+    if (parameter.type === 'required_parameter' || parameter.type === 'optional_parameter')
+      recordParameterProperty(shape, parameter);
+  }
+}
+
+function recordShape(
+  shape: ProjectionShape,
+  member: SyntaxNode,
+  modifiers: boolean,
+  hasReadonly: boolean,
+) {
+  // A static or optional key is not required on the instance.
+  if (member.childCount === member.namedChildCount) return;
+  const tokens = member.children;
+  if (tokens.some((token) => token.type === 'get' || token.type === 'set')) {
+    const { row, column } = member.startPosition;
+    shape.accessors ??= {};
+    shape.accessors[row + 1 + ':' + column] = true;
+  }
+  if (modifiers && tokens.some((token) => token.type === '?' || token.type === 'static')) {
+    const name = shapeMemberName(member.childForFieldName('name'));
+    if (name !== undefined) {
+      shape.nonRequired ??= [];
+      shape.nonRequired.push(name);
+    }
+    // An optional instance field can still be readonly.
+    if (tokens.some((token) => token.type === 'static')) return;
+  }
+  if (
+    hasReadonly &&
+    (member.type === 'public_field_definition' || member.type === 'property_signature')
+  ) {
+    recordReadonlyProperty(shape, member, tokens);
+  }
+}
+
+/** A single const can name the constructed value. No other declarations
+ * or writes may intervene, and the local cannot shadow its constructor. */
+function returnedConstruction(body: SyntaxNode) {
+  const pair = returnAfterConst(body);
+  if (
+    pair?.returned.type !== 'identifier' ||
+    canonicalTypeScriptName(pair.returned.text) !== pair.local
+  )
+    return;
+  const ctor = newExprConstructorName(pair.initializer);
+  if (ctor && ctor !== pair.local && !ctor.startsWith(pair.local + '.')) return ctor;
+}
+
+function recordMethodResult(shape: ProjectionShape, member: SyntaxNode) {
+  const parameters = member.childForFieldName('parameters');
+  if (!parameters || member.childForFieldName('return_type')) return;
+  const body = member.childForFieldName('body');
+  if (!body) return;
+  const result = singleReturnExpression(member);
+  const literal = primitiveInitializerType(result ?? null);
+  // Literal results are independent of parameter bindings. Consumers use
+  // the declaration's requiredParameterCount to check the actual arity.
+  if (parameters.namedChildCount && !result) return;
+  const key = member.childForFieldName('name');
+  const tokens = member.children;
+  if (
+    key?.type !== 'property_identifier' ||
+    tokens.some(
+      (token) =>
+        token.type === '?' ||
+        token.type === '*' ||
+        token.type === 'get' ||
+        token.type === 'set' ||
+        token.type === 'static',
+    )
+  )
+    return;
+  const async = tokens.some((token) => token.type === 'async');
+  // A parameter can shadow a constructor in the body.
+  let value: string | undefined;
+  if (!body.namedChildCount) value = 'void';
+  else if (!parameters.namedChildCount)
+    value = result ? newExprConstructorName(result) : returnedConstruction(body);
+  // Another member may be the only one returning a value in this class.
+  if (!result && !value && body.endIndex - body.startIndex <= 4096 && !body.text.includes('return'))
+    return;
+  let type = !async && literal ? ':' + literal : (value ?? null);
+  if (async && value) type = 'Promise<' + value + '>';
+  shape.methodResults ??= {};
+  shape.methodResults[':' + canonicalTypeScriptName(key.text)] = type;
+}
+
+function recordClassMethod(
+  shape: ProjectionShape,
+  member: SyntaxNode,
+  parameters: boolean,
+  constructions: boolean,
+) {
+  if (member.type !== 'method_definition' && member.type !== 'method_signature') return;
+  if (parameters) recordReadonlyParameters(shape, member);
+  if (constructions && member.type === 'method_definition') recordMethodResult(shape, member);
+}
+
+/** Only a public instance field written as the parameter itself forwards its type. */
+function parameterField(shape: ProjectionShape, member: SyntaxNode, parameter: string) {
+  if (member.type !== 'public_field_definition' && member.type !== 'property_signature') return;
+  const key = member.childForFieldName('name');
+  if (key?.type !== 'property_identifier') return;
+  if (name(member.childForFieldName('type')?.lastNamedChild) !== parameter) return;
+  const access = member.namedChildren.find((child) => child.type === 'accessibility_modifier');
+  if (access && access.text !== 'public') return;
+  shape.parameterFields ??= [];
+  shape.parameterFields.push(canonicalTypeScriptName(key.text));
+}
+
+function shapeMembers(type: SyntaxNode, parameter?: string) {
+  const shape: ProjectionShape = { kind: 'shape', members: 0 };
+  // Avoid enumerating each member's tokens on the usual modifier-free
+  // path. Bound the prefilter even for deeply nested declarations.
+  const classBody = type.type === 'class_body';
+  const text = type.endIndex - type.startIndex <= 4096 ? type.text : '';
+  const modifiers =
+    (classBody || type.type === 'interface_body') &&
+    (!text || /static|\?|\b(?:get|set)\b/u.test(text));
+  const hasReadonly = !text || text.includes('readonly');
+  const constructions = classBody && (!text || text.includes('return') || /\{\s*\}/u.test(text));
+  const parameters = classBody && (!text || /private|protected|constructor|\\/.test(text));
+  for (const member of type.namedChildren) {
+    // The grammar emits method decorators as siblings of declarations.
+    if (member.isExtra || member.type === 'decorator') continue;
+    shape.members++;
+    if (shape.members > INTERSECTION_LIMIT) continue;
+    if (parameters || constructions) recordClassMethod(shape, member, parameters, constructions);
+    if (modifiers || hasReadonly) recordShape(shape, member, modifiers, hasReadonly);
+    if (parameter) parameterField(shape, member, parameter);
+  }
+  return shape;
+}
+
+/** A quoted property, computed key or index signature can be absent from scope
+ * bindings. Comparing counts prevents an incomplete scope proving uniqueness. */
+function shapeEvidence(
+  anchor: SyntaxNode,
+  type: SyntaxNode,
+  parameter?: string,
+): Projection | undefined {
+  if (type.type !== 'interface_body' && type.type !== 'class_body' && type.type !== 'object_type')
+    return;
+  const shape = shapeMembers(type, parameter);
+  if (anchor.type === 'abstract_class_declaration') shape.abstract = true;
+  if (anchor.namedChildCount === 2) return shape;
+  const heritage = anchor.namedChildren.find(
+    (part) => part.type === 'extends_type_clause' || part.type === 'class_heritage',
+  );
+  if (!heritage) return shape;
+  const bases: string[] = [];
+  for (const part of heritage.namedChildren) {
+    if (part.isExtra) continue;
+    const parent = part.type === 'extends_clause' ? part.childForFieldName('value') : part;
+    if (parent?.type !== 'type_identifier' && parent?.type !== 'identifier') return;
+    bases.push(canonicalTypeScriptName(parent.text));
+  }
+  shape.bases = bases;
+  return shape;
+}
+
+/** One string-key substitution. Escape sequences, additional placeholders and
+ * arbitrary type functions cannot be inverted from the member spelling. */
+function mappedKeyTemplate(
+  alias: SyntaxNode,
+  key: string,
+  step: MappedKey['step'],
+): MappedKey | undefined {
+  if (alias.type !== 'template_literal_type') return;
+  let prefix = '',
+    suffix = '';
+  let expr: SyntaxNode | undefined;
+  for (const part of alias.namedChildren) {
+    if (part.type === 'template_type' && !expr) expr = part.firstNamedChild;
+    else if (part.type !== 'string_fragment') return;
+    else if (expr) suffix += part.text;
+    else prefix += part.text;
+  }
+  const capitalize = expr?.type === 'generic_type';
+  if (capitalize) {
+    const args = expr.childForFieldName('type_arguments');
+    if (name(expr.childForFieldName('name')) !== 'Capitalize' || args?.namedChildCount !== 1)
+      return;
+    expr = args.firstNamedChild;
+  }
+  if (expr?.type !== 'intersection_type' || expr.namedChildCount !== 2) return;
+  const left = expr.firstNamedChild,
+    right = expr.lastNamedChild;
+  if (
+    (name(left) === key && right.text === 'string') ||
+    (name(right) === key && left.text === 'string')
+  )
+    return { prefix, suffix, capitalize, step };
+}
+
+function mappedProjection(type: SyntaxNode, parameter: string): Projection | undefined {
+  if (type.type !== 'object_type' || type.namedChildCount !== 1) return;
+  const item = type.firstNamedChild;
+  const clause = item?.firstNamedChild;
+  if (clause?.type !== 'mapped_type_clause') return;
+  const key = name(clause.childForFieldName('name'));
+  const domain = clause.childForFieldName('type');
+  const annotation = item?.childForFieldName('type');
+  if (
+    !key ||
+    key === parameter ||
+    domain?.type !== 'index_type_query' ||
+    name(domain.firstNamedChild) !== parameter
+  )
+    return;
+  // T[K] is the child of the type field for all four modifiers (plain, ?, +?, -?).
+  // Optionality changes presence, while a successful read still belongs to T's key.
+  let value = annotation?.firstNamedChild;
+  const getter = value?.type === 'function_type';
+  if (getter) {
+    if (
+      value.childForFieldName('type_parameters') ||
+      value.childForFieldName('parameters')?.namedChildCount !== 0
+    )
+      return;
+    value = value.childForFieldName('return_type');
+  }
+  if (
+    value?.type !== 'lookup_type' ||
+    name(value.firstNamedChild) !== parameter ||
+    name(value.lastNamedChild) !== key
+  )
+    return;
+  const alias = clause.childForFieldName('alias');
+  if (!alias) return getter ? undefined : { kind: 'mapped' };
+  const remap = mappedKeyTemplate(alias, key, getter ? 'call' : 'field');
+  if (remap) return { kind: 'mapped', remap };
+}
+
+function projectionForParameter(type: SyntaxNode, parameter: string): Projection | undefined {
+  if (type.type === 'conditional_type' && name(type.childForFieldName('left')) === parameter) {
+    const test = type.childForFieldName('right')?.text;
+    const yes = name(type.childForFieldName('consequence'));
+    const no = name(type.childForFieldName('alternative'));
+    if (test && primitives.has(test) && yes && no) return { kind: 'conditional', test, yes, no };
+  }
+  return mappedProjection(type, parameter);
+}
+
+function projection(type: SyntaxNode, parameter?: string): Projection | undefined {
+  if (type.hasError) return;
+  if (type.type === 'member_expression') return importTypeAlias(type);
+  if (parameter) return projectionForParameter(type, parameter);
+  const alias = name(type);
+  if (alias) return { kind: 'alias', type: alias };
+  if (type.type === 'lookup_type') {
+    const base = name(type.firstNamedChild);
+    const key = literal(type.lastNamedChild);
+    if (base && key) return { kind: 'index', base, key };
+  }
+  if (type.type === 'generic_type' && name(type.childForFieldName('name')) === 'Pick') {
+    const args = type.childForFieldName('type_arguments');
+    const base = name(args?.firstNamedChild);
+    const key = literal(args?.lastNamedChild);
+    if (args?.namedChildCount === 2 && base && key) return { kind: 'pick', base, key };
+  }
+  if (type.type === 'intersection_type') return intersectionProjection(type) ?? { kind: 'opaque' };
+}
+
+/** An inline import names a published type without declaring a local binding. */
+function importTypeAlias(type: SyntaxNode): TypeAliasProjection | undefined {
+  // A missing semicolon can split Item['field'] or Item[] after Item.
+  // The member alone then names the wrong receiver.
+  if (type.parent?.hasError) return;
+  const call = type.childForFieldName('object');
+  const property = type.childForFieldName('property');
+  if (
+    property?.type !== 'property_identifier' ||
+    call?.type !== 'call_expression' ||
+    call.childForFieldName('function')?.type !== 'import'
+  )
+    return;
+  return {
+    kind: 'import',
+    type: canonicalTypeScriptName(property.text),
+    at: syntheticCapture('@import.statement', call, '').range,
+  };
+}
+
+function typeAliasApplication(type: SyntaxNode): Projection | undefined {
+  if (type.type === 'union_type') return primitiveUnionProjection(type);
+  if (
+    type.type === 'literal_type' ||
+    (type.type === 'predefined_type' && (type.text === 'any' || type.text === 'unknown'))
+  )
+    return { kind: 'opaque', argumentType: type.text };
+  if (type.type === 'predefined_type' && primitives.has(type.text))
+    return { kind: 'alias', type: type.text };
+  if (type.type === 'nested_type_identifier') {
+    const target = qualifiedHeritageName(type);
+    if (target) return { kind: 'application', type: target };
+  }
+  if (type.type !== 'generic_type') return;
+  const args = type.childForFieldName('type_arguments');
+  if (args?.namedChildCount !== 1) return;
+  const base = type.childForFieldName('name');
+  const value = args.firstNamedChild;
+  const target = name(base) ?? (base && qualifiedHeritageName(base));
+  if (!target || !value) return;
+  // Direct methods need only the owner. Keep a named argument separately
+  // for the property substitution path.
+  return {
+    kind: 'application',
+    type: target,
+    argument: name(value) ?? qualifiedHeritageName(value),
+  };
+}
+
+export const MAP_APPLICATION = /^(Map|ReadonlyMap|WeakMap)\s*</u;
+
+/** Only self-contained primitive alternatives can be read in a consumer's scope. */
+function primitiveUnionProjection(type: SyntaxNode): Projection | undefined {
+  const parts = namedUnion(type, true);
+  if (
+    parts?.every(
+      (part) =>
+        primitives.has(part) ||
+        part === 'null' ||
+        part === 'undefined' ||
+        part === 'unknown' ||
+        part === 'any' ||
+        isLiteralParameter(part),
+    )
+  )
+    return { kind: 'opaque', argumentType: parts.join('|') };
+}
+
+function mapApplication(type: SyntaxNode): Projection | undefined {
+  if (type.type !== 'generic_type' || type.hasError) return;
+  const container = MAP_APPLICATION.exec(type.text)?.[1];
+  const args = container && typeApplicationArguments(type.text);
+  if (container && args?.length === 2)
+    return { kind: 'map', type: container, key: args[0], value: args[1] };
+}
+
+export function projectedMapAlias(name: string, source: TypeRef, indexes: ScopeResolutionIndexes) {
+  const workspace = workspaces.get(indexes.scopeTree);
+  if (!workspace?.active) return;
+  const alias = declaration(name, {
+    scope: source.declaredAtScope,
+    position: source.lookupPosition,
+    indexes,
+  });
+  if (alias?.type !== 'TypeAlias' || !alias.declarationRange) return;
+  const fact = at(workspace, alias.filePath, alias.declarationRange);
+  if (fact?.kind !== 'map') return;
+  const { scope, position } = contextFor(alias.filePath, alias.declarationRange, indexes);
+  const binding: TypeRef = {
+    source: 'annotation',
+    rawName: fact.type,
+    declaredAtScope: scope,
+    lookupPosition: position,
+    lookupPurpose: 'type',
+  };
+  return { ...fact, parameters: alias.typeParameters, source: binding };
+}
+
+export function recordProjection(
+  anchor: SyntaxNode,
+  type: SyntaxNode | null,
+  facts?: TypeProjections,
+) {
+  if (!type) return facts;
+  const parameters = anchor.childForFieldName('type_parameters');
+  const parameter = parameters?.firstNamedChild;
+  const map = anchor.type === 'type_alias_declaration' && mapApplication(type);
+  if (!map && parameters && (parameters.namedChildCount !== 1 || parameter?.namedChildCount !== 1))
+    return facts;
+  const parameterName = name(parameter?.childForFieldName('name'));
+  const fact: Projection | false | undefined =
+    map ||
+    (anchor.type === 'property_signature'
+      ? { kind: 'optional', type: canonicalTypeScriptName(type.text) }
+      : (projection(type, parameterName) ??
+        (!type.hasError &&
+          ((anchor.type === 'type_alias_declaration' && typeAliasApplication(type)) ||
+            shapeEvidence(anchor, type, parameterName)))));
+  if (fact) {
+    facts ??= {};
+    const { row, column } = anchor.startPosition;
+    facts[row + 1 + ':' + column] = fact;
+  }
+  return facts;
+}
+
+type Workspace = {
+  files: Map<string, NonNullable<ReturnType<typeof declarationScope>>>;
+  importedResults?: Map<string, SymbolDefinition>;
+  getters: boolean;
+  active: boolean;
+};
+const workspaces = new WeakMap<ScopeResolutionIndexes['scopeTree'], Workspace>();
+const restrictedConstructors = new WeakMap<ScopeResolutionIndexes['scopeTree'], Workspace>();
+
+function restrictsConstruction(fact: Projection) {
+  return fact.kind === 'shape' && !!(fact.abstract || fact.restrictions?.[':constructor']);
+}
+
+/** Look up the actual constructor in the producer, never by its name at the call. */
+function bindImportedResult(
+  { scope, name, at: position, getter }: NonNullable<ReceiverFacts['importedResults']>[number],
+  workspace: Workspace,
+  indexes: ScopeResolutionIndexes,
+) {
+  const value = lookupNameClaim(scope, name, indexes, { position, purpose: 'value' });
+  if (value.bindings.length !== 1 || value.scope?.kind !== 'Module') return;
+  const { origin, def } = value.bindings[0];
+  if (origin !== 'import' || def.type !== 'Class' || !def.declarationRange) return;
+  const type = lookupNameClaim(value.scope.id, name, indexes, { position, purpose: 'type' });
+  if (type.bindings.length !== 1 || type.bindings[0].def.nodeId !== def.nodeId) return;
+  const key = simpleQualifiedName(def);
+  const source = workspace.files.get(def.filePath);
+  if (!key || source?.exportedConstructors?.[':' + key] !== sourceRangeKey(def.declarationRange))
+    return;
+  const target = constructorDeclaration(def.nodeId, def.nodeId, indexes);
+  if (!target || target.shape.explicitConstructor) return;
+  const fn = indexes.scopeTree.getScope(scope);
+  const parent = indexes.scopeTree.getParent(scope);
+  const producer = fn?.ownedDefs.find((d) => d.type === 'Method' || d.type === 'Function');
+  if (!fn || !parent || !producer || producer.isOverloadSignature) return;
+  const member = simpleQualifiedName(producer);
+  const peers = member ? parent.bindings.get(member) : undefined;
+  if (peers?.length !== 1 || peers[0].def.nodeId !== producer.nodeId) return;
+  if (!getter) {
+    workspace.importedResults ??= new Map();
+    workspace.importedResults.set(producer.nodeId, producer);
+  }
+  // Only the run's scope maps are writable. Reused declarations retain no import decision.
+  const bindings = parent.typeBindings as Map<string, TypeRef>;
+  bindings.set(getter ? staticGetterKey(scope) : scope, {
+    source: 'constructor-inferred',
+    rawName: name,
+    bindingRange: fn.range,
+    declaredAtScope: value.scope.id,
+    lookupPosition: position,
+    lookupPurpose: 'value',
+  });
+}
+
+function includeProjection(
+  channel: ReturnType<typeof declarationScope>,
+): channel is NonNullable<typeof channel> {
+  return !!(
+    channel?.projections ||
+    channel?.receiverGuards ||
+    channel?.valueAliases ||
+    channel?.explicitCallTypes ||
+    channel?.callArguments
+  );
+}
+
+export function indexTypeProjections(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+) {
+  const workspace: Workspace = { files: new Map(), getters: false, active: false };
+  let pending: NonNullable<ReceiverFacts['importedResults']>[] | undefined;
+  let restricted = false;
+  let guarded = false;
+  for (const file of files) {
+    const channel = declarationScope(file.captureSideChannel);
+    if (channel?.importedResults) {
+      pending ??= [];
+      pending.push(channel.importedResults);
+    }
+    if (!includeProjection(channel)) continue;
+    workspace.files.set(file.filePath, channel);
+    guarded ||= !!channel.receiverGuards;
+    const facts = channel.projections;
+    if (!facts || (workspace.getters && restricted)) continue;
+    for (const key in facts) {
+      const fact = facts[key];
+      workspace.active ||=
+        fact.kind !== 'shape' && fact.kind !== 'optional' && fact.kind !== 'method-access';
+      restricted ||= restrictsConstruction(fact);
+      workspace.getters ||= fact.kind === 'mapped' && fact.remap?.step === 'call';
+    }
+  }
+  // Guarded class intersections need the shape evidence even when the
+  // project has no aliases. Keep the projection fast path disabled there.
+  if (workspace.files.size) workspaces.set(indexes.scopeTree, workspace);
+  pending?.forEach((results) =>
+    results.forEach((result) => bindImportedResult(result, workspace, indexes)),
+  );
+  if (restricted) restrictedConstructors.set(indexes.scopeTree, workspace);
+  if (guarded) indexReceiverGuards(workspace.files, indexes);
+}
+
+export function projectionDeclarations(indexes: ScopeResolutionIndexes) {
+  return workspaces.get(indexes.scopeTree)?.files;
+}
+
+export function importedConstructionResults(indexes: ScopeResolutionIndexes) {
+  return workspaces.get(indexes.scopeTree)?.importedResults;
+}
+
+function at(workspace: Workspace | undefined, file: string, range?: SourcePosition) {
+  return range && workspace?.files.get(file)?.projections?.[range.startLine + ':' + range.startCol];
+}
+
+type InlineConstruction = { file: ParsedFile; inner: ReferenceSite; outer: ReferenceSite };
+
+// Static members and instance fields aren't on the prototype. An accessor
+// can supply a callable result, but the accessor itself isn't the callee.
+export function prototypeMethod(
+  path: readonly string[],
+  name: string,
+  indexes: ScopeResolutionIndexes,
+) {
+  for (const id of path) {
+    const members = classScope(indexes, id)?.bindings.get(name);
+    const member = members?.find(
+      ({ def }) => classMemberSide(def, id, indexes) === 'instance',
+    )?.def;
+    if (!member || isCallableFieldDefinition(member)) continue;
+    const owner = indexes.defs.get(id);
+    const { declarationRange: range, nameRange: key } = member;
+    if (!owner || !range) return;
+    if (key?.startLine === range.startLine && key.startCol === range.startCol) return owner;
+    const shape = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+    if (
+      shape?.kind !== 'shape' ||
+      shape.members > INTERSECTION_LIMIT ||
+      shape.accessors?.[range.startLine + ':' + range.startCol]
+    )
+      return;
+    return owner;
+  }
+}
+
+/** A documented receiver does not turn a getter's result into the getter method. */
+export function documentedMethodRejection(
+  def: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!def.ownerId || !def.declarationRange) return 'unknown';
+  const workspace = workspaces.get(indexes.scopeTree);
+  const member = at(workspace, def.filePath, def.declarationRange);
+  if (member?.kind === 'method-access') {
+    if (member.access === 'accessor') return 'unknown';
+    return accessibleFrom(def.ownerId, member.access, site, indexes) ? undefined : 'inapplicable';
+  }
+  const owner = indexes.defs.get(def.ownerId);
+  const shape = owner && at(workspace, owner.filePath, owner.declarationRange);
+  if (shape?.kind !== 'shape' || shape.members > INTERSECTION_LIMIT)
+    return /\.[cm]?jsx?$/iu.test(def.filePath) ? undefined : 'unknown';
+  const { startLine, startCol } = def.declarationRange;
+  const key = startLine + ':' + startCol;
+  if (shape.accessors?.[key]) return 'unknown';
+  if (!accessibleFrom(def.ownerId, shape.restrictions?.[key], site, indexes)) return 'inapplicable';
+}
+
+export function methodAccess(def: SymbolDefinition, indexes: ScopeResolutionIndexes) {
+  if (!def.ownerId || !def.declarationRange) return;
+  const owner = indexes.defs.get(def.ownerId);
+  if (!owner) return;
+  const shape = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+  if (shape?.kind !== 'shape' || !shape.restrictions) return;
+  const { startLine, startCol } = def.declarationRange;
+  return shape.restrictions[startLine + ':' + startCol];
+}
+
+export function accessibleFrom(
+  owner: string,
+  access: 'private' | 'protected' | undefined,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  receiver?: string,
+) {
+  if (!access) return true;
+  let scope = indexes.scopeTree.getScope(site.inScope);
+  while (scope) {
+    const caller =
+      scope.kind === 'Class' ? scope.ownedDefs.find((def) => def.type === 'Class') : undefined;
+    if (caller?.nodeId === owner) return true;
+    if (
+      caller &&
+      access === 'protected' &&
+      indexes.methodDispatch.mroFor(caller.nodeId).includes(owner)
+    ) {
+      // A subclass may construct its base, but may only use a protected method
+      // through its own instance type or one of its descendants.
+      if (
+        !receiver ||
+        receiver === caller.nodeId ||
+        indexes.methodDispatch.mroFor(receiver).includes(caller.nodeId)
+      )
+        return true;
+    }
+    scope = indexes.scopeTree.getParent(scope.id);
+  }
+  return false;
+}
+
+function constructorDeclaration(
+  id: string,
+  receiver: string,
+  indexes: ScopeResolutionIndexes,
+  inline?: InlineConstruction | ParsedFile,
+) {
+  const file = inline && ('file' in inline ? inline.file : inline);
+  const cls = indexes.defs.get(id);
+  const pos = cls?.declarationRange;
+  if (!pos || (inline && 'inner' in inline && cls.filePath !== file?.filePath)) return;
+  const channel =
+    file?.filePath === cls.filePath
+      ? declarationScope(file.captureSideChannel)
+      : workspaces.get(indexes.scopeTree)?.files.get(cls.filePath);
+  const shape = channel?.projections?.[pos.startLine + ':' + pos.startCol];
+  if (shape?.kind !== 'shape' || shape.members > INTERSECTION_LIMIT) return;
+  const access = shape.restrictions;
+  if (
+    inline &&
+    'inner' in inline &&
+    access &&
+    [inline.inner, inline.outer].some(
+      (site) => !accessibleFrom(id, access[':' + site.name], site, indexes, receiver),
+    )
+  )
+    return;
+  const scope = classScope(indexes, id);
+  if (!scope) return;
+  const constructors = shape.explicitConstructor ? scope.bindings.get('constructor') : undefined;
+  if (shape.explicitConstructor && !constructors) return;
+  return { shape, constructors };
+}
+
+/** An implicit derived constructor forwards to the first explicit constructor.
+ * Only the constructed class itself must be concrete. An inline receiver
+ * requires a complete local declaration, even in files without projections. */
+export function constructorEvidence(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  inline?: InlineConstruction | ParsedFile,
+) {
+  if (site.callForm !== 'constructor' || owner.type !== 'Class') return;
+  if (!inline && !restrictedConstructors.has(indexes.scopeTree)) return;
+  let constructors: readonly BindingRef[] | undefined;
+  for (const id of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
+    const entry = constructorDeclaration(id, owner.nodeId, indexes, inline);
+    if (!entry) return;
+    const { shape } = entry;
+    if (
+      (id === owner.nodeId && shape.abstract) ||
+      (!constructors && !accessibleFrom(id, shape.restrictions?.[':constructor'], site, indexes))
+    )
+      return 'inaccessible';
+    constructors ??= entry.constructors;
+    if (!shape.bases?.length || (!inline && constructors)) return constructors ?? 'default';
+  }
+}
+
+type Context = Parameters<typeof uniqueDeclaration>[1];
+function declaration(spelling: string, context: Context) {
+  if (bindsTypeParameter(context.scope, spelling, context.indexes)) return;
+  const def = uniqueDeclaration(spelling, context);
+  if (def?.declarationRange && isShapeLike(def.type)) return def;
+}
+
+export function primitiveResultAlias(spelling: string, context: Context, argument = false) {
+  const owner = declaration(spelling, context);
+  if (owner?.type !== 'TypeAlias' || owner.typeParameters?.length) return;
+  const fact = at(
+    workspaces.get(context.indexes.scopeTree),
+    owner.filePath,
+    owner.declarationRange,
+  );
+  if (argument && fact?.kind === 'opaque') return fact.argumentType;
+  if (fact?.kind === 'alias' && primitives.has(fact.type)) return fact.type;
+}
+
+function contextFor(filePath: string, position: Range, indexes: ScopeResolutionIndexes) {
+  const scope = makeScopeId({ filePath, range: position, kind: 'Class' });
+  return { scope, position, indexes };
+}
+
+function closedMembers(
+  def: SymbolDefinition,
+  ancestors: readonly string[],
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!def.declarationRange || def.typeParameters?.length) return;
+  const context = contextFor(def.filePath, def.declarationRange, indexes);
+  const evidence = at(workspaces.get(indexes.scopeTree), def.filePath, def.declarationRange);
+  const members = indexes.scopeTree.getScope(context.scope)?.bindings;
+  if (evidence?.kind !== 'shape' || evidence.members !== members?.size) return;
+  for (const base of evidence.bases ?? []) {
+    const parent = declaration(base, context);
+    if (!parent || !ancestors.includes(parent.nodeId)) return;
+  }
+  return members;
+}
+
+/** A missing declaration or an opaque alias cannot establish that the member
+ * belongs to a different arm. Return null on incomplete or conflicting evidence. */
+function declaringOwner(owner: SymbolDefinition, key: string, indexes: ScopeResolutionIndexes) {
+  const ancestors = indexes.methodDispatch.mroFor(owner.nodeId);
+  if (ancestors.length > INTERSECTION_LIMIT) return null;
+  let selected: SymbolDefinition | undefined;
+  for (const id of [owner.nodeId, ...ancestors]) {
+    const def = indexes.defs.get(id);
+    if (!def) return null;
+    const members = closedMembers(def, ancestors, indexes);
+    if (!members) return null;
+    if (!members.has(key)) continue;
+    if (id === owner.nodeId) return owner;
+    if (selected && selected.nodeId !== id) return null;
+    selected = def;
+  }
+  return selected;
+}
+
+/** Closed class bodies give evidence about required instance methods.
+ * Declaration merging, parameter properties and bases need a wider shape. */
+function argumentClass(def: SymbolDefinition, indexes: ScopeResolutionIndexes) {
+  const facts = workspaces.get(indexes.scopeTree);
+  const shape = at(facts, def.filePath, def.declarationRange);
+  if (shape?.kind !== 'shape' || shape.members > INTERSECTION_LIMIT || shape.parameterProperties)
+    return;
+  const scope = classScope(indexes, def.nodeId);
+  if (!scope || !def.qualifiedName) return;
+  const bindings = indexes.scopeTree.getParent(scope.id)?.bindings.get(def.qualifiedName);
+  if (bindings?.length !== 1 || bindings[0].def.nodeId !== def.nodeId) return;
+  const members = closedMembers(def, [], indexes);
+  if (!members) return;
+  const constructors = shape.explicitConstructor ? members.get('constructor') : undefined;
+  if (shape.explicitConstructor && constructors?.length !== 1) return;
+  return {
+    members,
+    shape,
+    ctor: constructors?.[0].def,
+    fields: facts?.files.get(def.filePath)?.indexedInvocations,
+  };
+}
+
+type ArgumentClass = NonNullable<ReturnType<typeof argumentClass>>;
+
+function argumentMethod(
+  left: ArgumentClass,
+  right: ArgumentClass,
+  name: string,
+  method: SymbolDefinition,
+) {
+  if (method.type !== 'Method' || method.parameterCount !== 0) return;
+  const peers = right.members.get(name);
+  if (!peers || right.shape.nonRequired?.includes(name))
+    return Object.hasOwn(Object.prototype, name) ? undefined : false;
+  if (peers.length !== 1) return;
+  const target = peers[0].def;
+  const shape = memberShape(target, right.fields);
+  // A getter takes no arguments. Its result can require several.
+  const required = typeof shape === 'object' ? shape.min : target.requiredParameterCount;
+  if (typeof shape === 'string' || required || right.shape.restrictions?.[':' + name]) return false;
+  const want = left.shape.methodResults?.[':' + name];
+  // A void method ignores the return value but still requires a callable member.
+  if (
+    want === 'void' &&
+    target.type === 'Method' &&
+    shape !== undefined &&
+    (required ?? target.parameterCount) === 0
+  )
+    return true;
+  const got = right.shape.methodResults?.[':' + name];
+  if (want?.startsWith(':') && got?.startsWith(':')) return want === got;
+}
+
+/** The presence of a class value alone says nothing about whether it
+ * implements a typeof parameter. Only simple closed signatures can agree. */
+export function classArgumentMatch(
+  required: SymbolDefinition,
+  actual: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+) {
+  const left = argumentClass(required, indexes);
+  const right = argumentClass(actual, indexes);
+  if (
+    !left ||
+    !right ||
+    left.shape.nonRequired?.length ||
+    left.shape.restrictions ||
+    left.ctor?.parameterCount
+  )
+    return;
+  // The compiler compares constructor visibility only if both signatures
+  // have declarations. Implicit constructors have no visibility declaration.
+  if (
+    (right.shape.abstract && !left.shape.abstract) ||
+    right.ctor?.requiredParameterCount ||
+    (left.ctor && right.shape.restrictions?.[':constructor'])
+  )
+    return false;
+  let complete =
+    !right.ctor || (right.ctor.requiredParameterCount ?? right.ctor.parameterCount) === 0;
+  for (const [name, entries] of left.members) {
+    if (name === 'constructor' && left.ctor) continue;
+    if (entries.length !== 1) return;
+    const match = argumentMethod(left, right, name, entries[0].def);
+    if (match === false) return false;
+    if (!match) complete = false;
+  }
+  if (complete) return true;
+}
+
+function intersectionMember(
+  base: string,
+  member: string,
+  context: Context,
+  pending: { fact: Intersection; context: Context }[],
+) {
+  const { indexes } = context;
+  const owner = declaration(base, context);
+  if (!owner?.declarationRange) return null;
+  if (owner.type === 'TypeAlias') {
+    const nested = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+    if (nested?.kind === 'intersection') {
+      pending.push({
+        fact: nested,
+        context: contextFor(owner.filePath, owner.declarationRange, indexes),
+      });
+      return;
+    }
+  }
+  return declaringOwner(owner, member, indexes);
+}
+
+/** Follow intersections in the alias's declaration scope. The shared budget
+ * bounds both recursive aliases and repeated references to the same subgraph. */
+function intersectionOwner(root: Intersection, source: Context, member: string) {
+  const pending = [{ fact: root, context: source }];
+  let selected: SymbolDefinition | undefined;
+  let remaining = INTERSECTION_LIMIT;
+  for (const { fact, context } of pending) {
+    if (fact.otherKeys.includes(member)) return null;
+    for (const base of fact.bases) {
+      if (--remaining < 0) return null;
+      const match = intersectionMember(base, member, context, pending);
+      if (match === null || (match && selected && selected.nodeId !== match.nodeId)) return null;
+      selected = match ?? selected;
+    }
+  }
+  return selected ?? null;
+}
+
+/** The field belongs to the class, but its type argument belongs to the application. */
+function genericFieldType(
+  receiver: TypeRef | undefined,
+  owner: SymbolDefinition,
+  field: SymbolDefinition,
+  key: string,
+  binding: TypeRef | undefined,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!receiver || owner.typeParameters?.length !== 1 || field.ownerId !== owner.nodeId) return;
+  const shape = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+  if (
+    shape?.kind !== 'shape' ||
+    shape.members > INTERSECTION_LIMIT ||
+    !shape.parameterFields?.includes(key) ||
+    shape.nonRequired?.includes(key)
+  )
+    return;
+  if (
+    binding?.source !== 'annotation' ||
+    !binding.bindingRange ||
+    !field.declarationRange ||
+    sourceRangeKey(binding.bindingRange) !== sourceRangeKey(field.declarationRange) ||
+    (binding.declaredSpelling ?? binding.rawName) !==
+      canonicalTypeScriptName(owner.typeParameters[0].name)
+  )
+    return;
+  const args = typeApplicationArguments(receiver.declaredSpelling ?? receiver.rawName);
+  if (args?.length !== 1) return;
+  const context = { scope: receiver.declaredAtScope, position: receiver.lookupPosition, indexes };
+  const type = canonicalTypeScriptName(args[0]);
+  const def = declaration(type, context);
+  if (def?.type === 'Class' || def?.type === 'Interface')
+    return { def, declaredSpelling: type, scope: context.scope, position: context.position };
+}
+
+/** Resolve the field's annotation where the field was declared. The caller can
+ * have a different declaration with the same spelling, even in the same file. */
+function fieldType(
+  owner: SymbolDefinition,
+  key: string,
+  indexes: ScopeResolutionIndexes,
+  memberRead = false,
+  receiver?: TypeRef,
+) {
+  if (!owner.declarationRange) return;
+  const context = contextFor(owner.filePath, owner.declarationRange, indexes);
+  const body = indexes.scopeTree.getScope(context.scope);
+  const entries = body?.bindings.get(key);
+  const field = entries?.[0]?.def;
+  if (entries?.length !== 1 || field?.type !== 'Property') return;
+  if (owner.typeParameters?.length)
+    return genericFieldType(receiver, owner, field, key, body?.typeBindings.get(key), indexes);
+  let type = field.declaredType;
+  if (owner.type === 'Class') {
+    const binding = body?.typeBindings.get(key);
+    if (
+      binding?.source !== 'annotation' ||
+      !binding.bindingRange ||
+      !field.declarationRange ||
+      binding.bindingRange.startLine !== field.declarationRange.startLine ||
+      binding.bindingRange.startCol !== field.declarationRange.startCol
+    )
+      return;
+    const fact = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+    if (!memberRead && fact?.kind === 'shape' && fact.nonRequired?.includes(key)) return;
+    type = binding.declaredSpelling ?? binding.rawName;
+  }
+  // A successful read can only call the present value. The independent
+  // indexed access type T['key'] still includes undefined for an optional key.
+  if (!type && memberRead) {
+    const fact = at(workspaces.get(indexes.scopeTree), field.filePath, field.declarationRange);
+    if (fact?.kind === 'optional') type = fact.type;
+  }
+  if (!type) return;
+  const def = declaration(tsAppliedName(type) ?? type, {
+    ...context,
+    position: field.declarationRange,
+  });
+  if (def)
+    return { def, declaredSpelling: type, scope: context.scope, position: field.declarationRange };
+}
+
+/** A capitalization can collapse distinct keys. Check the forward spelling
+ * against the complete source shape and require exactly one match. */
+function remappedKey(owner: SymbolDefinition, key: MappedKey, member: string, context: Context) {
+  const { indexes, scope, position } = context;
+  if (!owner.declarationRange || owner.type === 'Class') return;
+  if (
+    key.capitalize &&
+    (bindsTypeParameter(scope, 'Capitalize', indexes) ||
+      lookupNameClaim(scope, 'Capitalize', indexes, { purpose: 'type', position }).status !==
+        'absent')
+  )
+    return;
+  const evidence = at(workspaces.get(indexes.scopeTree), owner.filePath, owner.declarationRange);
+  if (evidence?.kind !== 'shape' || evidence.bases?.length || evidence.members > 128) return;
+  const source = contextFor(owner.filePath, owner.declarationRange, indexes);
+  const members = indexes.scopeTree.getScope(source.scope)?.bindings;
+  if (members?.size !== evidence.members) return;
+  let match: string | undefined;
+  for (const candidate of members.keys()) {
+    const mapped = key.capitalize
+      ? candidate.charAt(0).toUpperCase() + candidate.slice(1)
+      : candidate;
+    if (key.prefix + mapped + key.suffix !== member) continue;
+    if (match !== undefined) return;
+    match = candidate;
+  }
+  return match;
+}
+
+function projectionTarget(owner: SymbolDefinition | null | undefined, key: string) {
+  return owner ? { owner, key } : null;
+}
+
+export function projectedOwner(
+  receiver: TypeRef,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+): SymbolDefinition | null | undefined {
+  const target = projectedMember(receiver, site.name, indexes);
+  return target && guardedAliasOwner(target.owner, receiver, site, indexes);
+}
+
+function aliasTypeOwner(fact: TypeAliasProjection, context: Context) {
+  const { scope, indexes, position } = context;
+  if (fact.kind === 'import') {
+    const edge = indexes.imports
+      .edgesAt(scope)
+      ?.find((item) => item.typeOnly && item.atRange && rangesEqual(item.atRange, fact.at));
+    if (!edge?.targetFile) return;
+    const def = indexes.moduleExports?.get(edge.targetFile, fact.type)?.def;
+    return def && isShapeLike(def.type) ? def : undefined;
+  }
+  if (!fact.type.includes('.')) return declaration(fact.type, context);
+  return findClassBindingInScope(scope, fact.type, indexes, undefined, {
+    purpose: 'type',
+    position,
+    uniqueQualifiedNameFallback: false,
+  });
+}
+
+function aliasProjectionTarget(
+  fact: TypeAliasProjection,
+  context: Context,
+  member: string,
+  direct: boolean,
+) {
+  const { indexes } = context;
+  const workspace = workspaces.get(indexes.scopeTree);
+  // Each alias supplies its own lexical scope, even across imported and
+  // re-exported types. A cycle or an unknown target gives no owner.
+  for (let depth = 0; depth < INTERSECTION_LIMIT; depth++) {
+    const owner = aliasTypeOwner(fact, context);
+    if (!owner?.declarationRange) return null;
+    if (owner.type !== 'TypeAlias') return projectionTarget(owner, member);
+    const next = at(workspace, owner.filePath, owner.declarationRange);
+    if (
+      next?.kind !== 'alias' &&
+      next?.kind !== 'import' &&
+      (!direct || next?.kind !== 'application')
+    )
+      return projectionTarget(owner, member);
+    fact = next;
+    context = contextFor(owner.filePath, owner.declarationRange, indexes);
+  }
+  return null;
+}
+
+function mappedOwner(
+  remap: MappedKey | undefined,
+  member: string,
+  source: Context,
+  context: Context,
+  step?: MappedKey['step'],
+  argument?: string,
+) {
+  const owner = argument && declaration(argument, source);
+  if (!owner) return null;
+  if (!remap) return projectionTarget(owner, member);
+  if (step !== remap.step) return null;
+  const key = remappedKey(owner, remap, member, context);
+  return key === undefined ? null : projectionTarget(owner, key);
+}
+
+/** The type argument belongs to the use scope, while names in the alias
+ * body belong to its own scope. A remapped key can change the field name. */
+function projectedMember(
+  receiver: TypeRef,
+  member: string,
+  indexes: ScopeResolutionIndexes,
+  step?: MappedKey['step'],
+) {
+  const annotated = receiver.source === 'parameter-annotation' || receiver.source === 'annotation';
+  if (!annotated) return;
+  const workspace = workspaces.get(indexes.scopeTree);
+  if (!(workspace?.active || step)) return;
+  const source = { scope: receiver.declaredAtScope, position: receiver.lookupPosition, indexes };
+  const file = indexes.scopeTree.getScope(source.scope)?.filePath;
+  if (!file) return;
+  const inline = at(workspace, file, source.position);
+  if (inline) return resolveProjectedMember(inline, member, source, source, step);
+  const spelling = receiver.declaredSpelling ?? receiver.rawName;
+  const open = spelling.indexOf('<');
+  const base = open < 0 ? spelling : spelling.slice(0, open).trim();
+  const alias = declaration(base, source);
+  if (step === 'field' && (alias?.type === 'Class' || alias?.type === 'Interface'))
+    return projectionTarget(alias, member);
+  if (alias?.type !== 'TypeAlias' || !alias.declarationRange) return;
+  const fact = at(workspace, alias.filePath, alias.declarationRange);
+  if (!fact || fact.kind === 'shape' || (step && fact.kind === 'application'))
+    return step === 'field' && open < 0 ? projectionTarget(alias, member) : undefined;
+  const context = contextFor(alias.filePath, alias.declarationRange, indexes);
+  if (open < 0) return resolveProjectedMember(fact, member, context, source, step);
+  const args = typeApplicationArguments(spelling);
+  if (args?.length !== 1 || alias.typeParameters?.length !== 1) return null;
+  return resolveProjectedMember(
+    fact,
+    member,
+    context,
+    source,
+    step,
+    canonicalTypeScriptName(args[0]),
+  );
+}
+
+function resolveProjectedMember(
+  fact: Projection,
+  member: string,
+  context: Context,
+  source: Context,
+  step?: MappedKey['step'],
+  argument?: string,
+) {
+  const { indexes } = context;
+  if (step === 'call' && (fact.kind !== 'mapped' || !fact.remap)) return null;
+  switch (fact.kind) {
+    case 'opaque':
+      return null;
+    case 'application':
+    case 'import':
+    case 'alias':
+      return aliasProjectionTarget(fact, context, member, !step);
+    case 'conditional':
+      if (!argument || !primitives.has(argument)) return null;
+      return projectionTarget(
+        declaration(argument === fact.test ? fact.yes : fact.no, context),
+        member,
+      );
+    case 'mapped':
+      return mappedOwner(fact.remap, member, source, context, step, argument);
+    case 'intersection':
+      return projectionTarget(intersectionOwner(fact, context, member), member);
+    case 'pick':
+      if (bindsTypeParameter(context.scope, 'Pick', indexes)) return null;
+      // A user-defined Pick has its own members. Retain ordinary declaration lookup.
+      if (
+        lookupNameClaim(context.scope, 'Pick', indexes, {
+          purpose: 'type',
+          position: context.position,
+        }).status !== 'absent'
+      )
+        return;
+      if (member !== fact.key) return null;
+      return projectionTarget(declaration(fact.base, context), member);
+    case 'index': {
+      const base = declaration(fact.base, context);
+      return projectionTarget(base && fieldType(base, fact.key, indexes)?.def, member);
+    }
+  }
+}
+
+/** A site-local instanceof binding names the tested constructor. An earlier
+ * guard or a more specific annotation can still determine the method. */
+export function guardedReceiverBinding(
+  receiver: TypeRef,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (site.kind !== 'call') return;
+  const at = receiver.bindingRange;
+  if (
+    at &&
+    receiver.lookupPurpose === 'value' &&
+    receiver.declaredAtScope !== site.inScope &&
+    rangesOverlap(at, site.atRange)
+  )
+    return receiver;
+  return snapshotGuard(receiver, site, indexes);
+}
+
+/** A closure can use a copy initialized under an outer guard. Only climb
+ * the lexical chain for projections or files that recorded guard uses. */
+export function guardedCallBinding(
+  site: ReferenceSite,
+  name: string,
+  indexes: ScopeResolutionIndexes,
+  active = false,
+) {
+  if (!active) {
+    const scope = indexes.scopeTree.getScope(site.inScope);
+    const direct = scope?.typeBindings.get(name);
+    if (
+      !scope ||
+      direct ||
+      !workspaces.get(indexes.scopeTree)?.files.get(scope.filePath)?.receiverGuards?.uses
+    )
+      return direct;
+  }
+  return findReceiverTypeBinding(site.inScope, name, indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
+}
+
+export function isProjectedCall(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  if (!site.explicitReceiver) return false;
+  const active = !!workspaces.get(indexes.scopeTree)?.active;
+  if (site.receiverChain) return active && !!projectedChainOwner(site, indexes);
+  const type = guardedCallBinding(site, site.explicitReceiver.name, indexes, active);
+  // Preserve the selected method's return type for direct and saved chains.
+  return (
+    !!type &&
+    (!!guardedReceiverBinding(type, site, indexes) ||
+      (active && !!projectedOwner(type, site, indexes)))
+  );
+}
+
+/** The slot was bound in the consuming file even if the applied type is private to its producer. */
+function immutableTupleBinding(
+  receiver: TypeRef,
+  indexes: ScopeResolutionIndexes,
+  bindingScope: Context['scope'],
+) {
+  if (
+    receiver.source !== 'assignment-inferred' ||
+    receiver.lookupPurpose !== 'type' ||
+    !receiver.bindingRange
+  )
+    return false;
+  const file = indexes.scopeTree.getScope(bindingScope)?.filePath;
+  if (!file) return false;
+  const aliases = workspaces.get(indexes.scopeTree)?.files.get(file)?.valueAliases;
+  return !!aliases?.[sourceRangeKey(receiver.bindingRange)]?.startsWith(TUPLE_BINDING_PREFIX);
+}
+
+export function projectedFieldType(
+  receiver: TypeRef,
+  name: string,
+  indexes: ScopeResolutionIndexes,
+  bindingScope: Context['scope'],
+) {
+  const head = tsAppliedName(receiver.declaredSpelling ?? receiver.rawName);
+  const annotated = receiver.source === 'annotation' || receiver.source === 'parameter-annotation';
+  if (head && (annotated || immutableTupleBinding(receiver, indexes, bindingScope))) {
+    const owner = declaration(head, {
+      scope: receiver.declaredAtScope,
+      position: receiver.lookupPosition,
+      indexes,
+    });
+    if (
+      (owner?.type === 'Class' || owner?.type === 'Interface') &&
+      owner.typeParameters?.length === 1
+    )
+      return fieldType(owner, name, indexes, true, receiver);
+  }
+  const target = projectedMember(receiver, name, indexes, 'field');
+  if (target) return fieldType(target.owner, target.key, indexes, true);
+}
+
+function nestedIndexOwner(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  chain: DecodedReceiverChain,
+) {
+  const [first, second] = chain.steps;
+  if (
+    chain.steps.length === 2 &&
+    second.kind === 'index' &&
+    ((first.kind === 'field' && first.name === 'prototype') ||
+      (first.kind === 'index' &&
+        first.operand?.kind === 'literal' &&
+        first.operand.value === 'p:prototype'))
+  ) {
+    const instance = staticIndexOwner(site, indexes, chain.baseReceiverName, second.operand, true);
+    if (instance) return instance;
+  }
+  if (!chain.steps.every((s) => s.kind === 'index' && s.operand?.kind === 'literal')) return;
+  const tuple = findReceiverTypeBinding(site.inScope, chain.baseReceiverName, indexes, {
+    position: site.atRange,
+    purpose: 'value',
+  });
+  return tuple && declaredTupleOwner(tuple, chain.steps, indexes, site);
+}
+
+export function projectedChainOwner(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  const chain = decodeReceiverChain(site.receiverChain);
+  const prototype = prototypeOwner(site, indexes, prototypeMethod, chain);
+  if (prototype) return prototype;
+  if (!chain || chain.truncated) return;
+  if (chain.steps.length !== 1) return nestedIndexOwner(site, indexes, chain);
+  function guardedResult(result: ReturnType<typeof staticIndexOwner>) {
+    if (!result) return;
+    const def = guardedAliasOwner(result.def, undefined, site, indexes);
+    if (def) return def === result.def ? result : { def, declaredSpelling: def.qualifiedName };
+  }
+  const [step] = chain.steps;
+  if (step.kind === 'index')
+    return (
+      guardedTupleChainOwner(site, indexes, chain.baseReceiverName) ??
+      guardedResult(staticIndexOwner(site, indexes, chain.baseReceiverName, step.operand)) ??
+      indexedOwners.get(site.atRange)
+    );
+  if (step.kind !== 'field' && step.kind !== 'call') return;
+  // The chain codec records a call but omits its arguments.
+  if (
+    step.kind === 'call' &&
+    (!workspaces.get(indexes.scopeTree)?.getters || !site.explicitReceiver?.name.endsWith('()'))
+  )
+    return;
+  const receiver = findReceiverTypeBinding(site.inScope, chain.baseReceiverName, indexes, {
+    position: site.atRange,
+    purpose: 'value',
+  });
+  if (step.kind === 'field')
+    return receiver
+      ? projectedFieldType(receiver, step.name, indexes, site.inScope)
+      : guardedResult(namespaceFieldOwner(site, indexes, chain.baseReceiverName, step.name));
+  if (!receiver) return;
+  const target = projectedMember(receiver, step.name, indexes, step.kind);
+  if (target) return fieldType(target.owner, target.key, indexes, true);
+}

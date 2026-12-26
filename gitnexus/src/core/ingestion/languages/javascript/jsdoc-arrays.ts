@@ -1,8 +1,16 @@
 import type { CaptureMatch, NameClaim } from 'gitnexus-shared';
+import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
+import { tsAwaitedType } from '../typescript/awaited.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalTypeScriptName } from '../typescript/identifiers.js';
 
 const ARRAY_APPLICATION = /^(ReadonlyArray|Array)<(.+)>$/u;
+
+/** JSDoc arrays yield elements by subscript. Promises yield values by await. */
+export function jsArrayElementType(type: string, via: ElementAccessRoute): string | undefined {
+  if (via.kind === 'await') return tsAwaitedType(type);
+  return via.kind === 'index' ? jsDocArrayElement(type) : undefined;
+}
 
 /** Read exactly one array dimension from the written JSDoc type. */
 export function jsDocArrayElement(type: string): string | undefined {
@@ -76,11 +84,21 @@ export function* jsDocImportBindings(text: string): Iterable<string> {
   }
 }
 
+const IMPORTED_TYPE_NAME = new RegExp(
+  String.raw`(?:^|[\s{,])(${IDENTIFIER})(?=\s*(?:[,}]|$))`,
+  'gu',
+);
+
 function* jsDocArrayNames(text: string): Iterable<string> {
   for (const [, name] of text.matchAll(JSDOC_ALIAS)) yield name;
+  if (text.includes('@import')) yield* jsDocImportNames(text);
+}
+
+export function* jsDocImportNames(text: string): Iterable<string> {
+  if (!text.startsWith('/**')) return;
   // @import introduces the local name after "as", or the original name if unaliased.
-  for (const bindings of jsDocImportBindings(text)) {
-    for (const [, name] of bindings.matchAll(/\b(ReadonlyArray|Array)\b(?=\s*(?:[,}]|$))/gu)) {
+  for (const bindings of jsDocImportBindings(joinJsDocLines(text))) {
+    for (const [, name] of bindings.matchAll(IMPORTED_TYPE_NAME)) {
       yield name;
     }
   }
@@ -99,10 +117,10 @@ function arrayContainerShadows(matches: readonly CaptureMatch[], root: SyntaxNod
   return scopes;
 }
 
-function jsDocAliasShadows(root: SyntaxNode): Set<string> {
+function jsDocAliasShadows(nodes: readonly SyntaxNode[]): Set<string> {
   const scopes = new Set<string>();
-  for (const doc of root.descendantsOfType('comment')) {
-    if (!doc.text.startsWith('/**') || !doc.parent) continue;
+  for (const doc of nodes) {
+    if (doc.type !== 'comment' || !doc.text.startsWith('/**') || !doc.parent) continue;
     for (const name of jsDocArrayNames(doc.text)) {
       scopes.add(`${name}:${sourceRangeKey(syntheticCapture('', doc.parent, '').range)}`);
     }
@@ -149,31 +167,47 @@ function hasTemplateParameter(node: SyntaxNode, typeNames: ReadonlySet<string>):
   return false;
 }
 
-/** The element hook sees only the spelling. Retain the lexical decision with its JSDoc binding. */
-export function jsDocArrayTypeCaptures(matches: readonly CaptureMatch[]) {
-  let containers: Set<string> | undefined;
+/** Both a documentation reference and a receiver annotation must respect
+ * lexical aliases and template parameters before looking for a class. */
+export function jsDocTypeShadows(nodes?: readonly SyntaxNode[]) {
   let aliases: Set<string> | undefined;
-  return (node: SyntaxNode, type: string): CaptureMatch => {
-    const capture = syntheticCapture('@type-binding.type', node, type);
-    const result = { '@type-binding.type': capture };
-    if (!jsDocArrayElement(type)) return result;
-    const container = ARRAY_APPLICATION.exec(type.replace(/\s+/gu, ''))?.[1];
-    if (container) containers ??= arrayContainerShadows(matches, node.tree.rootNode);
-    const fileAliases = (aliases ??= jsDocAliasShadows(node.tree.rootNode));
-    const names = type.match(TYPE_NAMES) ?? [];
+  return (
+    node: SyntaxNode,
+    names: readonly string[],
+    container?: string,
+    containers?: Set<string>,
+  ) => {
+    const fileAliases = (aliases ??= jsDocAliasShadows(
+      nodes ?? node.tree.rootNode.descendantsOfType('comment'),
+    ));
     const typeNames = new Set(names);
     for (let scope: SyntaxNode | null = node; scope; scope = scope.parent) {
       const scopeKey = sourceRangeKey(syntheticCapture('', scope, '').range);
       const shadowsContainer = container && containers?.has(`${container}:${scopeKey}`);
       const shadowsAlias =
         fileAliases.size && names.some((name) => fileAliases.has(`${name}:${scopeKey}`));
-      if (shadowsContainer || shadowsAlias || hasTemplateParameter(scope, typeNames)) {
-        return {
-          ...result,
-          '@jsdoc.shadowed-array': syntheticCapture('@jsdoc.shadowed-array', node, '1'),
-        };
-      }
+      if (shadowsContainer || shadowsAlias || hasTemplateParameter(scope, typeNames)) return true;
     }
-    return result;
+    return false;
+  };
+}
+
+/** The element hook sees only the spelling. Retain the lexical decision with its JSDoc binding. */
+export function jsDocArrayTypeCaptures(
+  matches: readonly CaptureMatch[],
+  shadowed = jsDocTypeShadows(),
+) {
+  let containers: Set<string> | undefined;
+  return (node: SyntaxNode, type: string): CaptureMatch => {
+    const capture = syntheticCapture('@type-binding.type', node, type);
+    const result = { '@type-binding.type': capture };
+    if (!jsDocArrayElement(type)) return result;
+    const container = ARRAY_APPLICATION.exec(type.replace(/\s+/gu, ''))?.[1];
+    if (container) containers ??= arrayContainerShadows(matches, node.tree.rootNode);
+    if (!shadowed(node, type.match(TYPE_NAMES) ?? [], container, containers)) return result;
+    return {
+      ...result,
+      '@jsdoc.shadowed-array': syntheticCapture('@jsdoc.shadowed-array', node, '1'),
+    };
   };
 }

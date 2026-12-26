@@ -96,14 +96,21 @@ export interface RenameProvider {
   readonly boundaryNames?: (name: string, peer: LanguageProvider) => readonly string[];
   /** Opaque source names unavailable as semantic occurrences; refusal evidence only. */
   readonly additionalInteropNames?: (source: RenameSource) => readonly string[];
-  /** Validate provider qualification after the graph bridge and source range agree. */
+  /** A qualified owner may recover the column alone. Restoring a receiver
+   * side from source also requires a matching indexed snapshot. */
+  readonly graphMember?: (
+    node: GraphNode,
+    source: RenameSource,
+  ) => { readonly startColumn: number; readonly isStatic?: boolean } | undefined;
+  /** Validate provider qualification after the graph bridge and source range agree.
+   * Return undefined to require the planner's ordinary qualified-name check. */
   readonly matchesGraphIdentity?: (context: {
     readonly definition: SymbolDefinition;
     readonly node: GraphNode;
     readonly definitions: readonly SymbolDefinition[];
     readonly graph: KnowledgeGraph;
     readonly files: ReadonlyMap<string, RenameSource>;
-  }) => boolean;
+  }) => boolean | undefined;
   readonly parseSource: (input: RenameParseInput) => RenameSource | Promise<RenameSource>;
   readonly canonicalName?: (
     name: string,

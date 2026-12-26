@@ -163,6 +163,7 @@ export const scanPhase: PipelinePhase<ScanOutput> = {
           });
         },
         {
+          resolutionConfigs,
           failStatForPaths: ctx.options?.previouslyIndexedPaths,
           onPathsDiscovered: async (paths) => {
             const inputs = paths.filter(

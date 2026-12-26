@@ -1,11 +1,128 @@
 import { decodeIdentifierEscapes, decodeStringLiteral } from '../../utils/ecmascript-literals.js';
+import { opaqueSpans } from '../../utils/type-parameters.js';
 import { legacyNumericPropertyValue } from '../javascript/numeric-properties.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+
+/** Skip only whitespace and comments recognized by the grammar. */
+export function afterTrivia(root: SyntaxNode, source: string, at: number) {
+  while (at < source.length) {
+    if (/\s/u.test(source[at])) {
+      at++;
+      continue;
+    }
+    if (source[at] !== '/') break;
+    const node = root.descendantForIndex(at);
+    if (node.type !== 'comment' || node.startIndex !== at || node.endIndex <= at) break;
+    at = node.endIndex;
+  }
+  return at;
+}
 
 /** Decode ECMAScript identifier escapes without changing written graph identities. */
 export const canonicalTypeScriptName = (name: string): string => decodeIdentifierEscapes(name);
 
+/** Both grammars give the spelling undefined its own node even in binding positions. */
+export function isValueIdentifier(
+  node: SyntaxNode | null | undefined,
+): node is SyntaxNode & { type: 'identifier' | 'undefined' } {
+  return node?.type === 'identifier' || node?.type === 'undefined';
+}
+
+/** Only modifiers written on constructor parameters introduce instance keys. */
+export function hasParameterPropertyModifier(tokens: readonly SyntaxNode[]) {
+  return tokens.some(
+    (token) =>
+      token.type === 'accessibility_modifier' ||
+      token.type === 'readonly' ||
+      token.type === 'override_modifier',
+  );
+}
+
+/** A property read uses its getter's result. Calling the property invokes the returned value. */
+export function staticGetterKey(scope: string) {
+  return 'get ' + scope;
+}
+
+export function unwrappedType(type: SyntaxNode | null | undefined) {
+  while (type?.type === 'parenthesized_type') {
+    type = type.namedChildren.find((child) => child && !child.isExtra);
+  }
+  return type;
+}
+
+export function numericType(value: string) {
+  return value.endsWith('n') ? 'bigint' : 'number';
+}
+
+/** Primitive defaults on both fields and constructor parameter properties. */
+export function primitiveInitializerType(value: SyntaxNode | null) {
+  if (!value) return;
+  if (value.type === 'number') return numericType(value.text);
+  if (value.type === 'string' || value.type === 'template_string') return 'string';
+  if (value.type === 'true' || value.type === 'false') return 'boolean';
+}
+
+/** Read a qualified name for heritage clauses and value aliases. Decode
+ * identifier escapes in each component and ignore trivia around dots. */
+export function qualifiedHeritageName(node: SyntaxNode): string | undefined {
+  if (
+    node.type !== 'member_expression' &&
+    node.type !== 'nested_type_identifier' &&
+    node.type !== 'nested_identifier'
+  )
+    return undefined;
+  const parts: string[] = [];
+  let current: SyntaxNode | null = node;
+  while (
+    current?.type === 'member_expression' ||
+    current?.type === 'nested_type_identifier' ||
+    current?.type === 'nested_identifier'
+  ) {
+    const member = current.childForFieldName('property') ?? current.childForFieldName('name');
+    if (!member || !['type_identifier', 'property_identifier', 'identifier'].includes(member.type))
+      return undefined;
+    parts.push(canonicalTypeScriptName(member.text));
+    current = current.childForFieldName('object') ?? current.childForFieldName('module');
+    if (current?.type === 'parenthesized_expression') current = unwrapLiteral(current);
+  }
+  if (!current || !['identifier', 'type_identifier'].includes(current.type)) return undefined;
+  parts.push(canonicalTypeScriptName(current.text));
+  parts.reverse();
+  return parts.join('.');
+}
+
 export { canonicalModuleExportName } from '../../utils/ecmascript-literals.js';
+
+export const JS_IDENT_PART = String.raw`[$_\p{ID_Start}][$\p{ID_Continue}\u200C\u200D]*`;
+export const SIMPLE_IDENT_RE = new RegExp(`^${JS_IDENT_PART}$`, 'u');
+
+export const keywordNames: ReadonlySet<string> = new Set(
+  'break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield implements interface let package private protected public static await'.split(
+    ' ',
+  ),
+);
+
+// Module bindings are strict, including the decoded spellings of escapes.
+export function isModuleBinding(spelling: string): boolean {
+  const name = canonicalTypeScriptName(spelling);
+  return (
+    SIMPLE_IDENT_RE.test(name) && name !== 'arguments' && name !== 'eval' && !keywordNames.has(name)
+  );
+}
+
+/** A type can contain both identifier escapes and literal source spellings.
+ * The latter are decoded exactly once, when comparing literal values. */
+export function canonicalTypeSpelling(text: string) {
+  if (!text.includes('\\')) return text;
+  if (!/['"`]/u.test(text)) return canonicalTypeScriptName(text);
+  let result = '';
+  let from = 0;
+  for (const { start, end } of opaqueSpans(text, 0)) {
+    result += canonicalTypeScriptName(text.slice(from, start)) + text.slice(start, end);
+    from = end;
+  }
+  return result + canonicalTypeScriptName(text.slice(from));
+}
 
 /** Query candidates for literalMethodName, which checks grouping and substitutions. */
 const literalKeys = `(string) (number) (template_string) (parenthesized_expression)
@@ -15,6 +132,30 @@ export const literalPropertyKeyQuery = `[${literalKeys}]`;
 // Keep one flat choice. Nested choices lose the literal alternatives in the grammar.
 export const methodPropertyKeyQuery = `[${literalKeys}
   (member_expression object: (identifier) property: (property_identifier))]`;
+
+// Only escaped identifiers and literal keys need the graph's name decoder.
+// Both negative predicates allow the alternative where their capture is absent.
+export const graphMethodKeyQuery = String.raw`[
+  (property_identifier) @name @_plain
+  (private_property_identifier) @name @_plain
+  (property_identifier) @name @name.literal @_escaped
+  (private_property_identifier) @name @name.literal @_escaped
+  (string) @name @name.literal
+  (number) @name @name.literal
+  (computed_property_name ${methodPropertyKeyQuery}) @name @name.literal
+] (#not-match? @_plain "\\\\") (#not-match? @_escaped "^[^\\\\]*$")`;
+
+// An escaped key needs the provider to infer the name from the callable's pair.
+// Keep the ordinary identifier capture on the pair for the generic extractor.
+export const graphCallablePairQuery = String.raw`
+(pair
+  key: (property_identifier) @name
+  value: [(arrow_function) (function_expression)] @callable
+  (#not-match? @name "\\\\")) @definition.function
+(pair
+  key: (property_identifier) @_key
+  value: [(arrow_function) (function_expression)] @definition.function
+  (#match? @_key "\\\\"))`;
 
 /** ECMAScript well-known symbols (ECMA-262 §6.1.5.1 / §20.4.2 + Explicit Resource Management). */
 const WELL_KNOWN_SYMBOLS: ReadonlySet<string> = new Set([
@@ -68,7 +209,28 @@ export function isArrayElementIndex(value: number | bigint | undefined): boolean
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 0xffffffff;
 }
 
-function unwrapLiteral(node: SyntaxNode | null): SyntaxNode | null {
+/**
+ * The decoded text of one static piece of an interpolated template: a
+ * `string_fragment` as written, an `escape_sequence` decoded, or `null` for
+ * anything else (a substitution, or an escape that cannot be decoded).
+ */
+export function templatePieceText(node: SyntaxNode): string | null {
+  // A template's cooked value normalizes CRLF and CR line terminators to LF.
+  if (node.type === 'string_fragment') return node.text.replace(/\r\n?/g, '\n');
+  if (node.type === 'escape_sequence') return decodeStringLiteral(`\`${node.text}\``);
+  return null;
+}
+
+/** A const assertion preserves the literal type, unlike a normal assertion. */
+export function constAssertionOperand(value: SyntaxNode | null) {
+  if (!value || (value.type !== 'as_expression' && value.type !== 'type_assertion')) return;
+  const parts = value.namedChildren.filter((node) => node.type !== 'comment');
+  if (value.type === 'as_expression')
+    return value.children.some((node) => node.type === 'const') ? parts[0] : undefined;
+  if (parts[0]?.children.some((node) => node.type === 'const')) return parts[1];
+}
+
+export function unwrapLiteral(node: SyntaxNode | null): SyntaxNode | null {
   while (node?.type === 'computed_property_name' || node?.type === 'parenthesized_expression') {
     node = node.namedChildren.find((child) => child.type !== 'comment') ?? null;
   }
@@ -339,18 +501,27 @@ export function wellKnownSymbolMethodName(node: SyntaxNode | null): string | und
   if (node?.type !== 'member_expression') return undefined;
   const object = node.childForFieldName('object');
   const property = node.childForFieldName('property');
+  const name = property?.type === 'property_identifier' && canonicalTypeScriptName(property.text);
   if (
     object?.type !== 'identifier' ||
-    object.text !== 'Symbol' ||
-    property?.type !== 'property_identifier' ||
-    !WELL_KNOWN_SYMBOLS.has(property.text) ||
+    canonicalTypeScriptName(object.text) !== 'Symbol' ||
+    !name ||
+    !WELL_KNOWN_SYMBOLS.has(name) ||
     isSymbolShadowed(object, 'Symbol')
   ) {
     return undefined;
   }
-  return `[Symbol.${property.text}]`;
+  return `[Symbol.${name}]`;
 }
 
 export function methodPropertyName(node: SyntaxNode | null, filePath?: string): string | undefined {
-  return literalMethodName(node, filePath) ?? wellKnownSymbolMethodName(node);
+  if (node?.type === 'property_identifier' || node?.type === 'private_property_identifier')
+    return node.text.includes('\\') ? canonicalTypeScriptName(node.text) : undefined;
+  const key = literalMethodName(node, filePath);
+  if (key === undefined) return wellKnownSymbolMethodName(node);
+  // String keys can spell a private name or a well-known symbol. Retain bracket
+  // notation for those strings, including strings that themselves spell this encoding.
+  return key.startsWith('#') || key.startsWith('[Symbol.') || key.startsWith('["')
+    ? `[${JSON.stringify(key)}]`
+    : key;
 }

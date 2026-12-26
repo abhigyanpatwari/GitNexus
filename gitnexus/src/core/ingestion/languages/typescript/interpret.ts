@@ -16,6 +16,7 @@
  */
 
 import { publishedNamespaceMember } from '../../scope-resolution/scope/published-namespace-member.js';
+import { PROMISE_APPLICATION } from './awaited.js';
 import type {
   CaptureMatch,
   ParsedImport,
@@ -25,29 +26,70 @@ import type {
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
-import { canonicalModuleExportName, canonicalTypeScriptName } from './identifiers.js';
+import {
+  canonicalModuleExportName,
+  canonicalTypeScriptName,
+  SIMPLE_IDENT_RE,
+} from './identifiers.js';
+import {
+  splitTopLevelArguments,
+  typeApplicationArguments,
+} from '../../utils/template-arguments.js';
+import { ITERABLE_FIELD_PREFIX, iterableContainer } from './iteration.js';
 
 /** Shared empty result for the non-type-only path — see `typeOnly` below. */
 const NO_TYPE_ONLY: { typeOnly?: true } = Object.freeze({});
 
 // ─── interpretImport ──────────────────────────────────────────────────────
 
-export function interpretTsImport(captures: CaptureMatch): ParsedImport | null {
+/** Destructuring can give require() and await import() identical binding shapes.
+ * Keep the loader on the provider's parsed import through worker and cache replay. */
+export type TsParsedImport = ParsedImport & {
+  readonly loader?: 'import' | 'require';
+  /** A synthetic module reserves the name without providing a JS declaration. */
+  readonly dataOnly?: true;
+};
+
+type ImportForm = Pick<TsParsedImport, 'loader' | 'dataOnly'>;
+
+export function interpretTsImport(captures: CaptureMatch): TsParsedImport | null {
   // Markers attached by `splitImportStatement` (import-decomposer.ts):
   //   @import.kind      : one of the kinds documented there
   //   @import.name      : imported name from the source module
   //   @import.alias     : local alias name (for default / aliased / namespace forms)
   //   @import.source    : module path (always present except dynamic-unresolved)
   //   @import.type-only : presence-only — this specifier is erased by `tsc`
-  const kindCap = captures['@import.kind'];
-  const nameCap = captures['@import.name'];
-  const aliasCap = captures['@import.alias'];
+  const kind = captures['@import.kind']?.text;
   const sourceCap = captures['@import.source'];
-  const owner = captures['@import.lookup-scope'];
-  const lexicalOwner = owner ? { declaredAtScope: owner.text as ScopeId } : {};
+  const data = captures['@import.data'];
+  // Keep the captured spelling for lexical shadowing. Only explicit exports
+  // also need an unresolved binding to reserve their name against stars.
+  if (data && !captures['@import.exports-only'] && !captures['@import.type-only'])
+    return sourceCap ? { kind: 'side-effect', targetRaw: sourceCap.text } : null;
+  if (kind === 'dynamic') {
+    // `import('./m')` / `import(x)`. The decomposer marks literal-
+    // string arguments with `@import.literal` so we can promote them
+    // to `dynamic-resolved` here — that lets the shared finalizer
+    // produce a file-level IMPORTS edge for lazy-loaded modules.
+    // Non-literal arguments stay `dynamic-unresolved` (target is
+    // runtime-computed and unreachable to the static finalizer).
+    const isLiteral = captures['@import.literal'] !== undefined;
+    if (isLiteral && sourceCap !== undefined) {
+      return { kind: 'dynamic-resolved', targetRaw: sourceCap.text };
+    }
+    return {
+      kind: 'dynamic-unresolved',
+      localName: '',
+      targetRaw: sourceCap?.text ?? null,
+    };
+  }
 
-  const kind = kindCap?.text;
-  if (kind === undefined) return null;
+  if (kind === undefined || sourceCap === undefined) return null;
+  const loader = captures['@import.loader']?.text;
+  let form: ImportForm;
+  if (data) form = { dataOnly: true };
+  else if (loader === 'require' || loader === 'import') form = { loader };
+  else form = {};
 
   // Spread rather than `typeOnly: <boolean>` so a value import keeps the exact
   // object shape it had before this marker existed — every `ParsedImport`
@@ -57,22 +99,37 @@ export function interpretTsImport(captures: CaptureMatch): ParsedImport | null {
   // type-only would otherwise each allocate an object to contribute nothing.
   const typeOnly: { typeOnly?: true } =
     captures['@import.type-only'] !== undefined ? { typeOnly: true } : NO_TYPE_ONLY;
-  const publication = captures['@import.exports-only'] === undefined ? {} : { exportsOnly: true };
+  if (kind === 'side-effect')
+    return { kind: 'side-effect', targetRaw: sourceCap.text, ...form, ...typeOnly };
+  if (kind.startsWith('reexport')) return reexportBinding(captures, sourceCap.text, form, typeOnly);
+  return localImportBinding(captures, sourceCap.text, form, typeOnly);
+}
 
-  switch (kind) {
+function localImportBinding(
+  captures: CaptureMatch,
+  targetRaw: string,
+  form: ImportForm,
+  typeOnly: typeof NO_TYPE_ONLY,
+): TsParsedImport | null {
+  const nameCap = captures['@import.name'];
+  const aliasCap = captures['@import.alias'];
+  const owner = captures['@import.lookup-scope'];
+  const lexicalOwner = owner ? { declaredAtScope: owner.text as ScopeId, ...form } : form;
+
+  switch (captures['@import.kind']?.text) {
     case 'default': {
       // `import D from './m'` — semantically "alias for the module's
       // default export". We map to ParsedImport `alias` with
       // importedName='default' so the finalize algorithm looks up the
       // target module's `default` export for cross-file resolution.
-      if (sourceCap === undefined || aliasCap === undefined) return null;
+      if (aliasCap === undefined) return null;
       return {
         kind: 'alias',
         ...lexicalOwner,
         localName: aliasCap.text,
         importedName: 'default',
         alias: aliasCap.text,
-        targetRaw: sourceCap.text,
+        targetRaw,
         ...typeOnly,
       };
     }
@@ -80,19 +137,19 @@ export function interpretTsImport(captures: CaptureMatch): ParsedImport | null {
       // Module keys use their semantic identifier spelling; local bindings keep
       // their written spelling to match ordinary scope captures and graph IDs.
       // `import { X } from './m'` (plus type-only forms).
-      if (sourceCap === undefined || nameCap === undefined) return null;
+      if (nameCap === undefined) return null;
       return {
         kind: 'named',
         ...lexicalOwner,
         localName: nameCap.text,
         importedName: canonicalTypeScriptName(nameCap.text),
-        targetRaw: sourceCap.text,
+        targetRaw,
         ...typeOnly,
       };
     }
     case 'named-alias': {
       // `import { X as Y } from './m'`.
-      if (sourceCap === undefined || nameCap === undefined || aliasCap === undefined) {
+      if (nameCap === undefined || aliasCap === undefined) {
         return null;
       }
       const importedName = canonicalModuleExportName(nameCap.text);
@@ -103,41 +160,57 @@ export function interpretTsImport(captures: CaptureMatch): ParsedImport | null {
         localName: aliasCap.text,
         importedName,
         alias: aliasCap.text,
-        targetRaw: sourceCap.text,
+        targetRaw,
         ...typeOnly,
       };
     }
     case 'namespace': {
       // `import * as N from './m'` — `N` binds the whole module.
-      if (sourceCap === undefined || aliasCap === undefined) return null;
+      if (aliasCap === undefined) return null;
       return {
         kind: 'namespace',
         ...lexicalOwner,
         localName: aliasCap.text,
-        importedName: sourceCap.text,
-        targetRaw: sourceCap.text,
+        importedName: targetRaw,
+        targetRaw,
         ...typeOnly,
       };
     }
+    default:
+      return null;
+  }
+}
+
+function reexportBinding(
+  captures: CaptureMatch,
+  targetRaw: string,
+  form: ImportForm,
+  typeOnly: typeof NO_TYPE_ONLY,
+): TsParsedImport | null {
+  const nameCap = captures['@import.name'];
+  const aliasCap = captures['@import.alias'];
+  const publication = captures['@import.exports-only'] === undefined ? {} : { exportsOnly: true };
+  switch (captures['@import.kind']?.text) {
     case 'reexport': {
       // Re-export names are public module keys, not local lexical bindings.
       // Decode them just like the names requested from the source module.
       // `export { X } from './m'`.
-      if (sourceCap === undefined || nameCap === undefined) return null;
+      if (nameCap === undefined) return null;
       const name = canonicalModuleExportName(nameCap.text);
       if (name === null) return null;
       return {
         kind: 'reexport',
         localName: name,
         importedName: name,
-        targetRaw: sourceCap.text,
+        targetRaw,
+        ...form,
         ...typeOnly,
         ...publication,
       };
     }
     case 'reexport-alias': {
       // `export { X as Y } from './m'`.
-      if (sourceCap === undefined || nameCap === undefined || aliasCap === undefined) {
+      if (nameCap === undefined || aliasCap === undefined) {
         return null;
       }
       const importedName = canonicalModuleExportName(nameCap.text);
@@ -148,53 +221,30 @@ export function interpretTsImport(captures: CaptureMatch): ParsedImport | null {
         localName: alias,
         importedName,
         alias,
-        targetRaw: sourceCap.text,
+        targetRaw,
+        ...form,
         ...typeOnly,
         ...publication,
       };
     }
     case 'reexport-wildcard': {
       // `export * from './m'` — no local name, just a blanket passthrough.
-      if (sourceCap === undefined) return null;
-      return { kind: 'wildcard', targetRaw: sourceCap.text, ...typeOnly, ...publication };
+      return { kind: 'wildcard', targetRaw, ...form, ...typeOnly, ...publication };
     }
     case 'reexport-namespace': {
       // `export * as ns from './m'` publishes the target module object.
-      if (sourceCap === undefined || aliasCap === undefined) return null;
+      if (aliasCap === undefined) return null;
       const alias = canonicalModuleExportName(aliasCap.text);
       if (alias === null) return null;
       return {
         kind: 'namespace',
         localName: alias,
-        importedName: sourceCap.text,
-        targetRaw: sourceCap.text,
+        importedName: targetRaw,
+        targetRaw,
+        ...form,
         ...typeOnly,
         ...publication,
       };
-    }
-    case 'dynamic': {
-      // `import('./m')` / `import(x)`. The decomposer marks literal-
-      // string arguments with `@import.literal` so we can promote them
-      // to `dynamic-resolved` here — that lets the shared finalizer
-      // produce a file-level IMPORTS edge for lazy-loaded modules.
-      // Non-literal arguments stay `dynamic-unresolved` (target is
-      // runtime-computed and unreachable to the static finalizer).
-      const isLiteral = captures['@import.literal'] !== undefined;
-      if (isLiteral && sourceCap !== undefined) {
-        return { kind: 'dynamic-resolved', targetRaw: sourceCap.text };
-      }
-      return {
-        kind: 'dynamic-unresolved',
-        localName: '',
-        targetRaw: sourceCap?.text ?? null,
-      };
-    }
-    case 'side-effect': {
-      // `import './polyfill'` — bare-source, no local binding. The
-      // finalize layer resolves to a target file and emits a
-      // file-level IMPORTS edge; no `BindingRef` is materialized.
-      if (sourceCap === undefined) return null;
-      return { kind: 'side-effect', targetRaw: sourceCap.text };
     }
     default:
       return null;
@@ -209,7 +259,7 @@ export function interpretTsImport(captures: CaptureMatch): ParsedImport | null {
  * TypeScript-specific strips:
  *
  *   - Trailing `?` on optional parameters: `(u?: User)` → `User`
- *   - `Promise<User>` / `Array<User>` / `ReadonlyArray<User>` / `Readonly<User>`
+ *   - `Array<User>` / `ReadonlyArray<User>` / `Readonly<User>`
  *     → `User`  (wrappers that are transparent to chain propagation)
  *   - Single-arg `List<User>` / `Iterable<User>` / `Iterator<User>` —
  *     mirrors Python/C#'s generic-collection strip for for-of loops
@@ -224,6 +274,53 @@ export function interpretTsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   const nameCap = captures['@type-binding.name'];
   const typeCap = captures['@type-binding.type'];
   if (nameCap === undefined || typeCap === undefined) return null;
+
+  // A class query names a value. Resolve through the parameter's own
+  // verified class binding so a homonymous type cannot supply the owner.
+  if (captures['@type.constructor-value']) {
+    const boundName = canonicalTypeScriptName(nameCap.text);
+    return {
+      boundName,
+      rawTypeName: boundName,
+      declaredSpelling: typeCap.text,
+      source: 'parameter-annotation',
+      lookupPurpose: 'value',
+    };
+  }
+
+  const member = captures['@type.iterable-member'];
+  if (member) {
+    if (
+      captures['@type.optional-member'] ||
+      (!typeCap.text.endsWith('[]') && !iterableContainer.test(typeCap.text))
+    )
+      return null;
+    return {
+      boundName: ITERABLE_FIELD_PREFIX + canonicalTypeScriptName(nameCap.text + '.' + member.text),
+      rawTypeName: typeCap.text,
+      source: 'annotation',
+    };
+  }
+
+  const iteration = captures['@type.iteration'];
+  if (iteration) {
+    return {
+      boundName: canonicalTypeScriptName(nameCap.text),
+      rawTypeName: iteration.text,
+      declaredSpelling: iteration.text,
+      source: 'assignment-inferred',
+    };
+  }
+
+  // Qualifiers and unions inside an indexed access or intersection belong to
+  // the projection, not to the receiver. Keep the complete annotation.
+  if (captures['@type.projection'] || PROMISE_APPLICATION.test(typeCap.text)) {
+    return {
+      boundName: canonicalTypeScriptName(nameCap.text),
+      rawTypeName: typeCap.text,
+      source: bindingSource(captures),
+    };
+  }
 
   // A literal owner is an identifier. Even `object` and `unknown` can name
   // concrete values, so do not run them through annotation normalization.
@@ -251,11 +348,7 @@ export function interpretTsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   const isInstanceofNarrow = captures['@type-binding.instanceof-narrow'] !== undefined;
   const isAlias = captures['@type-binding.alias'] !== undefined;
   const preserveRawTypeName =
-    isDestructured ||
-    isMemberAlias ||
-    isMapTupleEntry ||
-    isInstanceofNarrow ||
-    (isAlias && rawType.includes('.'));
+    isDestructured || isMemberAlias || isMapTupleEntry || isInstanceofNarrow || isAlias;
   if (!preserveRawTypeName) {
     rawType = stripQualifier(rawType);
   }
@@ -265,11 +358,20 @@ export function interpretTsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   // constructor-inferred capture from the inner `new_expression`). By
   // returning null here we let the scope-extractor's tie-break select
   // the next-best binding for the same name.
-  if (UNINFORMATIVE_TYPES.has(rawType)) return null;
+  if (UNINFORMATIVE_TYPES.has(rawType)) {
+    // An explicit unknown receiver blocks the implicit static class receiver.
+    if (!captures['@type.declared-this']) return null;
+    rawType = 'unknown';
+  }
 
+  const constructorArgs = captures['@type.constructor-arguments'];
+  const declaredSpelling = constructorArgs
+    ? typeCap.text + constructorArgs.text
+    : captures['@type.iterator']?.text;
   return {
     boundName: canonicalTypeScriptName(nameCap.text),
     rawTypeName: rawType,
+    ...(declaredSpelling ? { declaredSpelling } : {}),
     source: bindingSource(captures),
   };
 }
@@ -308,6 +410,45 @@ function normalizeBindingType(text: string): string {
   }
 }
 
+/** Only one non-nullish arm can contribute members after a guard or optional access. */
+export function tsReceiverName(spelling: string): string | undefined {
+  if (!spelling.includes('|')) return tsAppliedName(spelling);
+  const base = stripNullableUnion(spelling);
+  if (base !== spelling && (SIMPLE_IDENT_RE.test(base) || QUALIFIED_NAME.test(base))) return base;
+  return tsAppliedName(base);
+}
+
+/** Resolve only a complete application at member lookup. The class still owns
+ * the member in Box<T>. An array suffix or indexed access changes the owner. */
+export function tsAppliedName(spelling: string): string | undefined {
+  const open = spelling.indexOf('<');
+  if (open <= 0) return;
+  const head = spelling.slice(0, open).trim();
+  const name = head.includes('.') ? qualifiedTypeHead(head) : head;
+  if (
+    (SIMPLE_IDENT_RE.test(name) || QUALIFIED_NAME.test(name)) &&
+    typeApplicationArguments(spelling)
+  )
+    return name;
+}
+
+export function isNamedType(spelling: string): boolean {
+  return (
+    SIMPLE_IDENT_RE.test(spelling) ||
+    QUALIFIED_NAME.test(spelling) ||
+    tsAppliedName(spelling) !== undefined
+  );
+}
+
+function qualifiedTypeHead(name: string) {
+  // Consume each whitespace run once and remove runs adjoining a dot.
+  return canonicalTypeScriptName(name).replace(
+    /\s+/g,
+    (space: string, offset: number, text: string) =>
+      text[offset - 1] === '.' || text[offset + space.length] === '.' ? '' : space,
+  );
+}
+
 const QUALIFIED_NAME =
   /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*(?:\.[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)+$/u;
 
@@ -317,16 +458,14 @@ export function tsQualifiedTypeLookupSpelling(
   scopes?: ScopeResolutionIndexes,
 ): { spelling: string; scope: ScopeId } | null | undefined {
   const written = typeRef.declaredSpelling;
-  if (!written?.includes('.') || typeRef.rawName.includes('.') || scopes === undefined) {
-    return undefined;
-  }
-  // Consume each whitespace run once and remove runs adjoining a dot.
-  const spelling = canonicalTypeScriptName(normalizeBindingType(written)).replace(
-    /\s+/g,
-    (space: string, offset: number, text: string) =>
-      text[offset - 1] === '.' || text[offset + space.length] === '.' ? '' : space,
-  );
-  if (!QUALIFIED_NAME.test(spelling) || !spelling.endsWith(`.${typeRef.rawName.trim()}`)) {
+  if (!written?.includes('.') || !scopes) return;
+  // Index steps retain the complete qualified element. Parameter annotations
+  // can also carry a normalized leaf that lost its namespace.
+  const exact = written === typeRef.rawName;
+  const original = exact ? written : normalizeBindingType(written);
+  const spelling = tsAppliedName(original) ?? qualifiedTypeHead(original);
+  const leaf = tsAppliedName(typeRef.rawName) ?? typeRef.rawName.trim();
+  if (!QUALIFIED_NAME.test(spelling) || (!exact && !spelling.endsWith(`.${leaf}`))) {
     return undefined;
   }
   const root = spelling.slice(0, spelling.indexOf('.'));
@@ -334,14 +473,15 @@ export function tsQualifiedTypeLookupSpelling(
     position: typeRef.lookupPosition,
     purpose: typeRef.lookupPurpose ?? 'type',
   });
-  if (claim.scope && claim.imports.some((edge) => edge.kind === 'namespace'))
-    return { spelling, scope: claim.scope.id };
   const local = publishedNamespaceMember(
     claim.bindings,
     spelling.split('.').slice(1),
     scopes,
     typeRef.lookupPurpose ?? 'type',
+    claim.imports,
   );
+  if (local === undefined && claim.scope && claim.imports.some((edge) => edge.kind === 'namespace'))
+    return { spelling, scope: claim.scope.id };
   return local ? { spelling: local.local, scope: local.scope } : null;
 }
 
@@ -374,13 +514,16 @@ function stripReadonly(text: string): string {
  *  single remaining discriminating arm. Preserves multi-arm unions
  *  of real types (`User | Admin`) since the concrete receiver type is
  *  ambiguous. */
-function stripNullableUnion(text: string): string {
-  const parts = text.split('|').map((p) => p.trim());
-  if (parts.length < 2) return text;
-  const NULLS = new Set(['null', 'undefined']);
-  const nonNull = parts.filter((p) => !NULLS.has(p));
-  if (nonNull.length === 1) return nonNull[0];
-  return text;
+export function stripNullableUnion(text: string): string {
+  if (!text.includes('|')) return text;
+  const names = nonNullableArms(text);
+  return names.length === 1 ? names[0] : text;
+}
+
+export function nonNullableArms(text: string) {
+  return splitTopLevelArguments(text, '|').filter(
+    (part) => part !== 'null' && part !== 'undefined',
+  );
 }
 
 /** Single-arg generic wrappers transparent to receiver-type chain
@@ -417,9 +560,12 @@ function stripArraySuffix(text: string): string {
  *  list today — `.values()` / `.keys()` use method-call syntax and are
  *  resolved via the member-call chain, not via a dotted type. */
 function stripQualifier(text: string): string {
-  const lastDot = text.lastIndexOf('.');
-  if (lastDot === -1) return text;
-  return text.slice(lastDot + 1);
+  if (!text.includes('.') || text.startsWith('[')) return text;
+  const open = text.indexOf('<');
+  // A qualifier in an argument belongs to the argument, never to its owner.
+  if (open >= 0 && !tsAppliedName(text)) return text;
+  const lastDot = text.lastIndexOf('.', open < 0 ? text.length : open);
+  return text.slice(lastDot + 1).trimStart();
 }
 
 /**

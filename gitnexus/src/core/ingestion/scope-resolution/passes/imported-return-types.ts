@@ -67,6 +67,7 @@ import {
   namesAtScope,
   namespaceTypeBindingFor,
   isClassLike,
+  isShapeLike,
   namespaceImportAllowsMember,
   findClassBindingInScope,
 } from '../scope/walkers.js';
@@ -509,13 +510,14 @@ export function followChainPostFinalize(
     // answers a call of that name, never the type: a function and a struct may
     // share a name when the language keeps values and types apart.
     const namesType =
-      purpose === 'type' && claim.bindings.some((binding) => isClassLike(binding.def.type));
+      purpose === 'type' && claim.bindings.some((binding) => isShapeLike(binding.def.type));
     let next =
       namesType && claim.typeBinding?.source === 'return-annotation'
         ? undefined
         : claim.typeBinding;
     if (
       !namesType &&
+      claim.bindings.length > 0 &&
       (next === undefined || claim.bindings.some((binding) => binding.origin !== 'local'))
     ) {
       const candidates = new Map<string, TypeRef>();
@@ -533,8 +535,8 @@ export function followChainPostFinalize(
       if (candidates.size === 1) next = candidates.values().next().value;
     }
     if (claim.status !== 'absent' && next === undefined) return current;
-    if (claim.status === 'absent')
-      next = findReceiverTypeBinding(lookupScope, current.rawName, scopes, lookup);
+    // An absent claim already carries the type from an undeclared write.
+    // Continue with the namespace fallbacks without walking the scopes again.
     if (next === current) next = undefined;
     // Scope-independent fallbacks (#1871), mirroring findReceiverTypeBinding's
     // precedence: named namespaces accessible from this file

@@ -8,6 +8,7 @@
  */
 import { describe, it, expect, runPipelineFromRepo } from '../../../support/fixtures.js';
 import { labelsFor, parseFilesWithWorkers } from '../../../support/worker.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { bundledParseWorker as DIST_WORKER_URL } from '../../../bundled-worker.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -291,6 +292,343 @@ describe('#2723 calls resolve to the CJS-exported function', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   };
+
+  it('binds only the declaring write to a CommonJS callable on cold and replayed graphs', async () => {
+    const source = `exports.read = function () {};
+module.exports.save = () => 1;
+function shadow(module, exports, box) {
+  module.exports.save = 2;
+  exports.read = 3;
+  box.read = 4;
+}
+function bare() { read(); return save; }
+read();
+save();`;
+    await assertCachedCalls(
+      { 'a.cjs': source, 'b.cts': source, 'native.mjs': source },
+      [],
+      ({ graph }) => {
+        const writes = [...graph.iterRelationshipsByType('ACCESSES')]
+          .filter((edge) => edge.reason === 'scope-resolution: write')
+          .map((edge) => edge.id)
+          .sort();
+        expect(writes).toEqual([
+          'rel:ACCESSES:File:a.cjs->Function:a.cjs:read:write:1:0:1:29',
+          'rel:ACCESSES:File:a.cjs->Function:a.cjs:save:write:2:0:2:29',
+          'rel:ACCESSES:File:b.cts->Function:b.cts:read:write:1:0:1:29',
+          'rel:ACCESSES:File:b.cts->Function:b.cts:save:write:2:0:2:29',
+        ]);
+      },
+    );
+  });
+
+  it('separates local callables from colliding export initializers on replay', async () => {
+    const source = `function save() {}
+exports.save = function () {};
+function load() {}
+module.exports.load = () => 1;
+function local() { save(); load(); }
+function keep() {}
+exports.keep = keep;
+function direct() { keep(); }
+let cache = null;
+exports.cache = function(v) { cache = v; return cache; };`;
+    const files = ['out.cjs', 'out.cts'];
+    await assertCachedCalls(
+      { 'out.cjs': source, 'out.cts': source },
+      files.flatMap((file) => [
+        `Function:${file}:local -> Function:${file}:save`,
+        `Function:${file}:local -> Function:${file}:load`,
+        `Function:${file}:direct -> Function:${file}:keep`,
+      ]),
+      ({ graph }) => {
+        const ids = (type: 'ACCESSES' | 'USES') =>
+          [...graph.iterRelationshipsByType(type)].map((edge) => edge.id).sort();
+        expect(ids('ACCESSES')).toEqual(
+          files
+            .flatMap((file) => [
+              `rel:ACCESSES:File:${file}->Function:${file}:cache:write:10:0:10:56`,
+              `rel:ACCESSES:File:${file}->Function:${file}:keep:write:7:0:7:19`,
+              `rel:ACCESSES:Function:${file}:cache->Const:${file}:cache:read:10:48:10:53`,
+            ])
+            .sort(),
+        );
+        expect(ids('USES')).toEqual(
+          files.map((file) => `rel:USES:File:${file}->Function:${file}:keep:7:15:7:19`),
+        );
+      },
+    );
+  });
+
+  it('keeps live CommonJS assignments with their module across closures and cache replay', async () => {
+    await assertCachedCalls(
+      {
+        'a.js': `exports.run = function (v) { return v; };
+exports.check = function (v) { return exports.run(v); };
+function local() {}
+function missing() { return exports.local(); }
+function shadow(exports) { return exports.run(); }
+function cross() { return module.exports.run(); }`,
+        'b.cts': `module.exports.run = (v: number) => v;
+module.exports.check = (v: number) => module.exports.run(v);
+function shadow(module: any) { return module.exports.run(); }
+function cross() { return exports.run(); }`,
+        'key.cjs':
+          'exports.run = () => 1; exports[key] = null; function use() { return exports.run(); }',
+        'replaced.cjs':
+          'module.exports.run = () => 1; module.exports = {}; function use() { return module.exports.run(); }',
+        'changed.cjs':
+          'exports.run = () => 1; exports.run = null; function use() { return exports.run(); }',
+        'escaped.cts': `exports.run = () => 1;
+function clear(alias: any = exports) { alias.run = null; }
+clear();
+function use() { return exports.run(); }`,
+        'native.mjs': 'exports.run = () => 1; function use() { return exports.run(); }',
+      },
+      [
+        'Function:a.js:check -> Function:a.js:run',
+        'Function:a.js:cross -> Function:a.js:run',
+        'Function:b.cts:check -> Function:b.cts:run',
+        'Function:b.cts:cross -> Function:b.cts:run',
+        'File:escaped.cts -> Function:escaped.cts:clear',
+      ],
+    );
+  });
+
+  it('keeps CommonJS object exports with their actual importers on replay', async () => {
+    const registry = String.raw`function r\u0075n() { return 1; }
+let play = () => 2;
+module.exports = { run, start: play };
+play = undefined;`;
+    const library =
+      registry +
+      `
+function self() { return module.exports.start(); }
+function detached() { return exports.run(); }`;
+    const changed = `function cleared() { return 1; }
+let replaced = () => 2;
+replaced = undefined;
+module.exports = { cleared, replaced };
+module.exports.cleared = undefined;`;
+    const client = (ext: string) => `const mod = require('./lib.${ext}');
+const { run: direct, start: renamed } = require('./lib.${ext}');
+const other = require('./changed.${ext}');
+function invoke() { return mod.run(); }
+function invokePair() { return mod.start(); }
+function call() { return direct(); }
+function callPair() { return renamed(); }
+function unrelated(exports) { return exports.run(); }
+function dynamic(receiver) { return receiver.start(); }
+function invalid() { other.cleared(); other.replaced(); }`;
+    const extensions = ['cjs', 'cts'];
+    await assertCachedCalls(
+      {
+        'lib.cjs': library,
+        'lib.cts': library,
+        'decoy.cjs': registry,
+        'decoy.cts': registry,
+        'changed.cjs': changed,
+        'changed.cts': changed,
+        'app.cjs': client('cjs'),
+        'app.cts': client('cts'),
+      },
+      extensions.flatMap((ext) => [
+        `Function:lib.${ext}:self -> Function:lib.${ext}:play`,
+        `Function:app.${ext}:invoke -> Function:lib.${ext}:r\\u0075n`,
+        `Function:app.${ext}:invokePair -> Function:lib.${ext}:play`,
+        `Function:app.${ext}:call -> Function:lib.${ext}:r\\u0075n`,
+        `Function:app.${ext}:callPair -> Function:lib.${ext}:play`,
+      ]),
+      ({ graph }) => {
+        const uses = [...graph.iterRelationshipsByType('USES')];
+        for (const ext of extensions)
+          expect(
+            uses
+              .filter((edge) => edge.sourceId === `File:lib.${ext}`)
+              .map((edge) => edge.targetId)
+              .sort(),
+          ).toEqual([`Function:lib.${ext}:play`, `Function:lib.${ext}:r\\u0075n`]);
+      },
+    );
+  });
+
+  it('keeps CommonJS export keys out of bare value references on replay', async () => {
+    // checkJs reports TS2304 for the unbound reads and TS18004 for the shorthand.
+    // A property with the same name creates no local, even in its own module.
+    await assertCachedCalls(
+      {
+        'direct.cjs': 'exports.f = () => 1; exports.run = f; exports.run();',
+        'object.cts':
+          'module.exports.f = () => 1; module.exports = {run: f}; module.exports.run();',
+        'short.cts': 'exports.f = () => 1; module.exports = { f };',
+        'collision.cjs':
+          'function f(){ return 4; } exports.f = () => 1; exports.run = f; exports.run();',
+        'inside.cts': 'exports.f = () => 1; function invoke() {function f(){} exports.run = f;}',
+      },
+      ['File:collision.cjs -> Function:collision.cjs:f'],
+      ({ graph }) => {
+        expect([...graph.iterRelationshipsByType('USES')].map((edge) => edge.id).sort()).toEqual([
+          'rel:USES:File:collision.cjs->Function:collision.cjs:f:1:61:1:62',
+          'rel:USES:Function:inside.cts:invoke->Function:inside.cts:invoke.f@0:40:1:69:1:70',
+        ]);
+      },
+    );
+  });
+
+  it('keeps CommonJS export keys out of bare calls and callbacks on replay', async () => {
+    await assertCachedCalls(
+      {
+        'alias.cjs': 'const e = exports; e.f = () => 1; e.f(); exports.run = f; f();',
+        'named.cjs': 'module.exports = function f(){ return f(); }; const bag = { run:f }; f();',
+        'derived.cjs': 'module.exports = function(){}; const bag = {run: derived}; derived();',
+        'plain.cjs': 'function side(){}\nfunction top(){exports.f=()=>side(); exports.f();}',
+        'free.cts': 'exports.f = () => 1; f();',
+        'argument.cjs':
+          'exports.f = () => 1; function consume(cb = () => 1) {return cb();} consume(f);',
+        'user.cts': 'module.exports.f = () => 1; const fn = module.exports.f; fn();',
+        'wrapper.cjs': 'exports.g = () => 0; this.f = () => 1; this.f(); f();',
+        'lib.cjs': 'exports.f = () => 1; module.exports.run = () => exports.f(); exports.f();',
+        'client.cjs': `const mod = require('./lib.cjs');
+const { f } = require('./lib.cjs');
+function fromObject() { return mod.f(); }
+function fromBinding() { return f(); }
+const bag = { run: f };`,
+      },
+      [
+        'File:alias.cjs -> Function:alias.cjs:f',
+        'Function:named.cjs:f -> Function:named.cjs:f',
+        'Function:plain.cjs:top -> Function:plain.cjs:top.f@1:15',
+        'Function:plain.cjs:top.f@1:15 -> Function:plain.cjs:side',
+        'File:argument.cjs -> Function:argument.cjs:consume',
+        'File:user.cts -> Function:user.cts:f',
+        'File:wrapper.cjs -> Function:wrapper.cjs:f',
+        'File:lib.cjs -> Function:lib.cjs:f',
+        'Function:lib.cjs:run -> Function:lib.cjs:f',
+        'Function:client.cjs:fromObject -> Function:lib.cjs:f',
+        'Function:client.cjs:fromBinding -> Function:lib.cjs:f',
+      ],
+      ({ graph }) => {
+        const calls = [...graph.iterRelationshipsByType('CALLS')].map((edge) => edge.id);
+        expect(calls).toContain('rel:CALLS:File:alias.cjs->Function:alias.cjs:f:1:34:1:39');
+        expect(calls).toContain('rel:CALLS:File:wrapper.cjs->Function:wrapper.cjs:f:1:39:1:47');
+        expect([...graph.iterRelationshipsByType('USES')].map((edge) => edge.id)).toEqual([
+          'rel:USES:File:client.cjs->Function:lib.cjs:f:5:19:5:20',
+        ]);
+      },
+    );
+  });
+
+  it('waits for CommonJS member initialization in the module body on replay', async () => {
+    const sameLine = 'module.exports.ready?.(); exports.ready = () => 1; module.exports.ready();';
+    const fields = 'class C { static { module.exports.go?.(); } seen = module.exports.go(); }';
+    await assertCachedCalls(
+      {
+        'same.cts': sameLine,
+        'deferred.cjs': `function later() { return exports.ready(); }
+exports.ready?.().go();
+exports.ready = () => ({go() {}});
+later();`,
+        'argument.cts': `function side() { return 1; }
+try { module.exports.ready(side()); } catch {}
+module.exports.ready = (x: number) => x;`,
+        'local.cjs': 'function local() {} exports.ready?.(); exports.ready = local;',
+        'block.cjs':
+          '{ const active = true; if (active) exports.ready?.(); } exports.ready = () => 1;',
+        'object.cts': `function local() { return 1; }
+module.exports.go?.(); module.exports = { go: local };
+function after() { return module.exports.go(); }`,
+        'empty.cjs': `function ready() {}
+module.exports = {}; module.exports.ready?.(); module.exports = { ready };`,
+        'repeated.cts': `function ready() {}
+module.exports = { go: ready }; module.exports.go(); module.exports = { go: ready };`,
+        'gap.cts': `function ready() {}
+module.exports = { ready }; module.exports = {}; module.exports.ready?.(); module.exports = { ready };`,
+        'shadow.cjs':
+          'var exports = {ready() {}}; exports.ready(); module.exports.ready = () => 1;',
+        'wrapped.cts': `const run = () => 1; const copy = run;
+module.exports.go = copy; (module.exports.go)(); module.exports.go = () => 2;`,
+        'literal.cjs': `module.exports = { go() {} }; module.exports['go']();`,
+        'unbound.cjs': 'exports.f = () => 1; const alias = f; exports.run = alias; exports.run();',
+        'unset.cjs': 'module.exports.go = f; module.exports.go?.(); var f = () => 1;',
+        'getter.cjs': 'module.exports = { get go() { return () => 1; } }; module.exports.go();',
+        'collapsed.cjs': 'exports.go = () => 1; exports.go(); exports.go = () => 2; exports.go();',
+        'building.cjs': `function old() {} function next() {}
+module.exports.go = old; module.exports = {go: next, seen: module.exports.go()};`,
+        'building.cts': `function next() {}
+module.exports = {go: next, seen: module.exports.go?.()};`,
+        'hoisted.cjs': `function old() {} function next() {}
+exports.go = old; change(); exports.go();
+function change() { exports.go = next; }`,
+        'hoisted.cts': `function old() {} function next() {}
+module.exports.go = old; change(); module.exports.go();
+function change() { module.exports = {go: next}; }`,
+        'static.cts': `function old() {} function next() {} module.exports.go = old;
+class C { static seen = module.exports.go(); }
+module.exports = {go: next};`,
+        'instance.cjs': `function next() {}
+${fields}
+module.exports = {go: next}; new C();`,
+      },
+      [
+        'File:same.cts -> Function:same.cts:ready',
+        'Function:deferred.cjs:later -> Function:deferred.cjs:ready',
+        'File:deferred.cjs -> Function:deferred.cjs:later',
+        'File:argument.cts -> Function:argument.cts:side',
+        'Function:object.cts:after -> Function:object.cts:local',
+        'File:repeated.cts -> Function:repeated.cts:ready',
+        'File:shadow.cjs -> Method:shadow.cjs:exports.ready#0',
+        'File:wrapped.cts -> Function:wrapped.cts:run',
+        'File:literal.cjs -> Method:literal.cjs:go#0',
+        'File:building.cjs -> Function:building.cjs:old',
+        'File:hoisted.cjs -> Function:hoisted.cjs:change',
+        'File:hoisted.cts -> Function:hoisted.cts:change',
+        'Class:static.cts:C -> Function:static.cts:old',
+        'Class:instance.cjs:C -> Function:instance.cjs:next',
+        'File:instance.cjs -> Class:instance.cjs:C',
+      ],
+      ({ graph }) => {
+        const calls = [...graph.iterRelationshipsByType('CALLS')];
+        const edge = calls.find(({ sourceId }) => sourceId === 'File:same.cts');
+        const start = sameLine.lastIndexOf('module.exports');
+        expect(edge?.id.endsWith(`:1:${start}:1:${sameLine.length - 1}`)).toBe(true);
+        const instance = calls.find(({ sourceId }) => sourceId === 'Class:instance.cjs:C');
+        const field = fields.indexOf('module.exports.go()');
+        expect(instance?.id.endsWith(`:2:${field}:2:${field + 'module.exports.go()'.length}`)).toBe(
+          true,
+        );
+      },
+    );
+  });
+
+  it('distinguishes immediate CommonJS calls on both sides of a replacement', async () => {
+    const direct = (name: string) => `module.exports.go = ${name};`;
+    const object = (name: string) => `module.exports = { go: ${name} };`;
+    const program = (first: string, last: string) => `function earlier() {}
+function later() {}
+${first}
+module.exports.go();
+${last}
+module.exports.go();`;
+    const files = {
+      'publish.cjs': program(direct('earlier'), object('later')),
+      'overwrite.cts': program(object('earlier'), direct('later')),
+      'repeated.cts': program(object('earlier'), object('later')),
+      'direct.cjs': program(direct('earlier'), direct('later')),
+    };
+    await assertCachedCalls(
+      files,
+      Object.keys(files).flatMap((file) => [
+        `File:${file} -> Function:${file}:earlier`,
+        `File:${file} -> Function:${file}:later`,
+      ]),
+      ({ graph }) => {
+        for (const edge of graph.iterRelationshipsByType('CALLS')) {
+          const line = edge.targetId.endsWith(':earlier') ? 4 : 6;
+          expect(edge.id.endsWith(`:${line}:0:${line}:19`)).toBe(true);
+        }
+      },
+    );
+  });
 
   it('same-file call resolves', async () => {
     expect(

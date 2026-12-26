@@ -52,7 +52,10 @@ import { callableFieldQuery } from '../typescript/callable-fields.js';
 import { unboundCallableQuery } from '../typescript/unbound-callables.js';
 import { propertyAssignmentQuery } from '../typescript/property-assignment-loop.js';
 import { nullTernaryQuery } from '../typescript/null-ternary-query.js';
-import JS from 'tree-sitter-javascript';
+import { TSX_JSX_QUERY_SUFFIX as JSX_QUERY_SUFFIX } from '../typescript/jsx.js';
+import { awaitAliasQuery } from '../typescript/awaited.js';
+import { forOfQuery } from '../typescript/iteration.js';
+import { JS_GRAMMAR } from './grammar.js';
 import {
   ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
   DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE,
@@ -60,7 +63,7 @@ import {
   wrappedCallableDeclarationQueries,
 } from '../../ts-js-hoc-utils.js';
 
-const JS_GRAMMAR = JS as Parameters<Parser['setLanguage']>[0];
+export { jsCachedTreeMatchesGrammar } from './grammar.js';
 
 /** True when the file should be parsed with the JSX-extended query. */
 function isJsxFile(filePath: string): boolean {
@@ -270,14 +273,6 @@ ${callableFieldQuery('field_definition', 'scope')}
 
 (pair
   key: (property_identifier) @declaration.name
-  value: (function_expression) @declaration.function)
-
-(pair
-  key: (string (string_fragment) @declaration.name)
-  value: (arrow_function) @declaration.function)
-
-(pair
-  key: (string (string_fragment) @declaration.name)
   value: (function_expression) @declaration.function)
 
 ;; HOC-wrapped pair values: create: procedure.mutation(async ({ input }) => { ... }).
@@ -642,6 +637,10 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declarati
   (variable_declarator
     name: (identifier) @declaration.name)) @declaration.const
 
+(using_declaration
+  (variable_declarator
+    name: (identifier) @declaration.name)) @declaration.const
+
 (export_statement
   declaration: (lexical_declaration
     (variable_declarator
@@ -676,7 +675,13 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declarati
 (variable_declarator
   name: (identifier) @type-binding.name
   value: (new_expression
-    constructor: (member_expression) @type-binding.type)) @type-binding.constructor
+    constructor: [(member_expression) (parenthesized_expression)] @type-binding.type)) @type-binding.constructor
+
+;; A grouped initializer can wrap the allocation instead of its callee.
+(variable_declarator
+  name: (identifier) @type-binding.name
+  value: (parenthesized_expression
+    [(new_expression) (parenthesized_expression)]) @type-binding.type) @type-binding.constructor
 
 ;; Class field initializer: \`class C { p = new Outer(); }\` (#2807).
 ;; JavaScript has no field annotations at all, so a class field's type can only
@@ -718,18 +723,19 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declarati
   value: (call_expression
     function: (member_expression) @type-binding.type)) @type-binding.alias
 
-;; Await chain: const u = await getUser() / await svc.getUser()
-(variable_declarator
-  name: (identifier) @type-binding.name
-  value: (await_expression
-    (call_expression
-      function: (identifier) @type-binding.type))) @type-binding.alias
+;; Include assigned calls through typed imports. The provider requires
+;; declaration evidence before it propagates a result.
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @call-result-assignment.lhs @call-result-assignment.scope
+    value: (call_expression
+      function: [(identifier)
+                 (member_expression object: [(super) (identifier) (new_expression)])
+                 (subscript_expression object: (super))]) @call-result-assignment.call))
 
-(variable_declarator
-  name: (identifier) @type-binding.name
-  value: (await_expression
-    (call_expression
-      function: (member_expression) @type-binding.type))) @type-binding.alias
+;; Await chain: const u = await getUser() / await svc.getUser()
+${awaitAliasQuery}
 
 ;; Null ternary: const u = id ? new User() : null / id ? getUser() : null.
 ;; See the matching block in typescript/query.ts.
@@ -759,90 +765,32 @@ ${nullTernaryQuery('javascript')}
   left: (identifier) @type-binding.name
   right: (identifier) @type-binding.type) @type-binding.alias
 
-;; For-of element: for (const u of users) / for (const u of getUsers())
-(for_in_statement
-  left: (identifier) @type-binding.name
-  right: (identifier) @type-binding.type) @type-binding.alias
-
-(for_in_statement
-  left: (identifier) @type-binding.name
-  right: (call_expression
-    function: (identifier) @type-binding.type)) @type-binding.alias
-
-(for_in_statement
-  left: (identifier) @type-binding.name
-  right: (call_expression
-    function: (member_expression) @type-binding.type)) @type-binding.alias
-
-(for_in_statement
-  left: (identifier) @type-binding.name
-  right: (member_expression) @type-binding.type) @type-binding.alias
+${forOfQuery}
 
 ;; ── References ────────────────────────────────────────────────────────────
 
 ;; Free calls: fn(args). The dynamic-import filter runs in captures.ts.
 (call_expression
-  function: (identifier) @reference.name) @reference.call.free
+  function: [(identifier) (parenthesized_expression)] @reference.name) @reference.call.free
 
 ;; Awaited free call: await fn<T>(...) re-associated by tree-sitter.
 (call_expression
   function: (await_expression
     (identifier) @reference.name)) @reference.call.free
 
-;; Member calls: obj.method() (includes optional chain).
-(call_expression
-  function: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.call.member
-
-(call_expression
-  function: (subscript_expression
-    object: (_) @reference.receiver
-    index: ${methodPropertyKeyQuery} @reference.name @literal.key)) @reference.call.member
-
-;; Awaited member call: await svc.m<T>(...)
-(call_expression
-  function: (await_expression
-    (member_expression
-      object: (_) @reference.receiver
-      property: (property_identifier) @reference.name))) @reference.call.member
-
-;; Private member call: this.#m()
-(call_expression
-  function: (member_expression
-    object: (_) @reference.receiver
-    property: (private_property_identifier) @reference.name)) @reference.call.member
-
 ;; Constructor calls: new User() / new ns.User()
 (new_expression
-  constructor: (identifier) @reference.name) @reference.call.constructor
+  constructor: [(identifier) (parenthesized_expression)] @reference.name) @reference.call.constructor
 
 (new_expression
   constructor: (member_expression
-    property: (property_identifier) @reference.name) @reference.call.constructor.qualified) @reference.call.constructor
+    property: (property_identifier) @reference.name) @reference.call.constructor.qualified @reference.qualified-name) @reference.call.constructor
 
-;; Write access: obj.field = value
-(assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.write.member
+;; Classify reads, writes and calls from their enclosing operation, across grouping.
+(subscript_expression
+  object: (_) @reference.receiver
+  index: ${methodPropertyKeyQuery} @reference.name @literal.key) @reference.read.member
 
-(augmented_assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.write.member
-
-(assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (private_property_identifier) @reference.name)) @reference.write.member
-
-(augmented_assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (private_property_identifier) @reference.name)) @reference.write.member
-
-;; Read access: obj.field (in read context; captures.ts filters non-reads).
 (member_expression
   object: (_) @reference.receiver
   property: (property_identifier) @reference.name) @reference.read.member
@@ -965,30 +913,6 @@ ${propertyAssignmentQuery}
 
 `;
 
-/** JSX-only suffix — appended when compiling against the JSX grammar for .jsx files. */
-const JSX_QUERY_SUFFIX = `
-;; <Foo />
-((jsx_self_closing_element
-  name: (identifier) @reference.name) @reference.call.free
-  (#match? @reference.name "^[A-Z]"))
-
-;; <Foo> ... </Foo>
-((jsx_opening_element
-  name: (identifier) @reference.name) @reference.call.free
-  (#match? @reference.name "^[A-Z]"))
-
-;; <Foo.Bar />
-(jsx_self_closing_element
-  name: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.call.member
-
-(jsx_opening_element
-  name: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.call.member
-`;
-
 let _jsParser: Parser | null = null;
 let _jsQuery: Parser.Query | null = null;
 let _jsxParser: Parser | null = null;
@@ -1024,12 +948,4 @@ export function getJsScopeQuery(filePath?: string): Parser.Query {
     _jsQuery = new Parser.Query(JS_GRAMMAR, JAVASCRIPT_SCOPE_QUERY);
   }
   return _jsQuery;
-}
-
-/** Validate that a cached Tree was produced by the JS grammar. */
-export function jsCachedTreeMatchesGrammar(tree: unknown): boolean {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const lang = (tree as any)?.getLanguage?.() ?? (tree as any)?.language;
-  if (lang === undefined || lang === null) return true;
-  return lang === JS_GRAMMAR;
 }

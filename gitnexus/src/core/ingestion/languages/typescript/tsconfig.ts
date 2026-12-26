@@ -53,6 +53,12 @@ export interface TsconfigScope {
   readonly moduleDetection?: string;
   readonly module?: string;
   readonly moduleResolution?: string;
+  readonly resolvePackageJsonImports?: boolean;
+  readonly resolvePackageJsonExports?: boolean;
+  readonly customConditions?: readonly string[];
+  readonly moduleSuffixes?: readonly string[];
+  readonly allowJs?: boolean;
+  readonly checkJs?: boolean;
   readonly jsx?: string;
   readonly files?: readonly string[];
   readonly include?: readonly string[];
@@ -132,6 +138,16 @@ export function tsconfigFor(index: TsconfigIndex | null, filePath: string): Tsco
   return nearest.get('') ?? null;
 }
 
+/** Projects in an empty solution that actually include this file. */
+export function includedSolutionProjects(
+  index: TsconfigIndex | null,
+  scope: TsconfigScope | null,
+  filePath: string,
+) {
+  const members = scope && index ? solutionMembersByIndex.get(index)?.get(scope) : undefined;
+  return members?.filter((member) => selectionOf(member)(filePath));
+}
+
 /**
  * The config whose module options apply to `filePath`: {@link tsconfigFor},
  * except that a solution-style config defers to the projects it references.
@@ -151,15 +167,13 @@ export function projectTsconfigFor(
   agree: (a: TsconfigScope, b: TsconfigScope) => boolean,
 ): TsconfigScope | null {
   const scope = tsconfigFor(index, filePath);
-  const members = scope && index ? solutionMembersByIndex.get(index)?.get(scope) : undefined;
-  if (!members) return scope;
-  const including = members.filter((member) => selectionOf(member)(filePath));
-  if (including.length === 0) return scope;
+  const including = includedSolutionProjects(index, scope, filePath);
+  if (!including?.length) return scope;
   const [first, ...rest] = including;
   return rest.every((other) => agree(first, other)) ? first : scope;
 }
 
-function selectionOf(scope: TsconfigScope): (file: string) => boolean {
+export function selectionOf(scope: TsconfigScope): (file: string) => boolean {
   let selected = selectionByScope.get(scope);
   if (!selected) {
     selected = fileSelection(scope);
@@ -211,8 +225,10 @@ export function fileSelection(scope: TsconfigScope) {
   const patterns = scope.include ?? (scope.files ? [] : [descendants(scope.dir)]);
   const include = patterns.map((p) => compile(p, false));
   const exclude = scope.exclude?.map((p) => compile(p, true)) ?? [];
+  const allowJs = scope.allowJs ?? scope.checkJs;
   return (file: string) => {
     if (files.has(file)) return true;
+    if (!allowJs && /\.[cm]?jsx?$/i.test(file)) return false;
     if (!include.some((pattern) => pattern.match(file))) return false;
     // An exclude matching a directory also excludes every descendant.
     for (
@@ -385,6 +401,12 @@ interface ResolvedOptions {
   moduleDetection?: string;
   module?: string;
   moduleResolution?: string;
+  resolvePackageJsonImports?: boolean;
+  resolvePackageJsonExports?: boolean;
+  customConditions?: string[];
+  moduleSuffixes?: string[];
+  allowJs?: boolean;
+  checkJs?: boolean;
   jsx?: string;
   files?: string[];
   include?: string[];
@@ -423,7 +445,9 @@ async function readCompilerOptions(
   // load the right alias pattern and point every target at the wrong place.
   const inherited = await readExtended(parsed.extends, dir, depth, reads);
 
-  const own: ResolvedOptions = {};
+  // tsc --showConfig treats the jsconfig default as a local option. Even
+  // an inherited allowJs: false yields to it. An explicit local false wins.
+  const own: ResolvedOptions = path.basename(absPath) === 'jsconfig.json' ? { allowJs: true } : {};
   for (const key of ['files', 'include', 'exclude'] as const) {
     const list = parsed[key];
     if (Array.isArray(list)) {
@@ -436,6 +460,10 @@ async function readCompilerOptions(
   if (compilerOptions !== null && typeof compilerOptions === 'object') {
     const opts = compilerOptions as Record<string, unknown>;
     for (const key of [
+      'allowJs',
+      'checkJs',
+      'resolvePackageJsonImports',
+      'resolvePackageJsonExports',
       'noResolve',
       'strict',
       'noImplicitAny',
@@ -446,6 +474,12 @@ async function readCompilerOptions(
     }
     for (const key of ['moduleDetection', 'module', 'moduleResolution', 'jsx'] as const) {
       if (typeof opts[key] === 'string') own[key] = opts[key].toLowerCase();
+    }
+    for (const key of ['customConditions', 'moduleSuffixes'] as const) {
+      const values = opts[key];
+      if (Array.isArray(values)) {
+        own[key] = values.filter((value): value is string => typeof value === 'string');
+      }
     }
     for (const key of ['baseUrl', 'outDir', 'declarationDir'] as const) {
       if (typeof opts[key] === 'string') own[key] = path.resolve(dir, opts[key]);

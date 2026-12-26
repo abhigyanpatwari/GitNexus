@@ -37,6 +37,15 @@ describe('parseTypeParameterList', () => {
   it.each([
     // spelling                              expected
     ['<T>', [{ name: 'T' }]],
+    ['<ÅRight, 変数>', [{ name: 'ÅRight' }, { name: '変数' }]],
+    ['<in A\u030a : Repo>', [{ name: 'A\u030a', bound: 'Repo' }]],
+    [
+      '<𝒯extends extends Repo, extends𝒰>',
+      [{ name: '𝒯extends', bound: 'Repo' }, { name: 'extends𝒰' }],
+    ],
+    ["<'αTest, Δ>", [{ name: 'Δ' }]],
+    ['<X\u200CY, Z\u200DT>', [{ name: 'X\u200CY' }, { name: 'Z\u200DT' }]],
+    ['<\\u03A9Δ, \\U0001D4AFΩ, X\\u{C5}Suffix, T>', [{ name: 'T' }]],
     ['<T, U>', [{ name: 'T' }, { name: 'U' }]],
     // `extends` (TypeScript, Java) and `:` (Kotlin, Rust) both introduce a bound.
     ['<T extends Repo>', [{ name: 'T', bound: 'Repo' }]],

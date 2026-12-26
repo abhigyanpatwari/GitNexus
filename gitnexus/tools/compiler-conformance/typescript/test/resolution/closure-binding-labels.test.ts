@@ -179,6 +179,62 @@ class Box {
     );
   }, 120_000);
 
+  it('leaves indirect field signatures unknown while preserving ownership on replay', async () => {
+    await assertCachedCalls(
+      {
+        'app.ts': `type Handler = (value: string) => void;
+interface Indirect { (value: string): void }
+function send() {}
+class C {
+  handle: Handler = () => {};
+  static asserted = (() => send()) as Handler;
+  indirect: Indirect = function (s: string, extra?: number): number { return 1; };
+  direct: (s: string) => void = () => {};
+  plain = (): number => 42;
+  use() { this.handle('x'); C.asserted('a'); this.indirect('y'); this.direct('a'); this.plain(); }
+}
+class Pair { static field: Handler = (x: string) => {}; field: Handler = () => {}; }
+function usePair(p: Pair) { p.field('s'); Pair.field('s'); }`,
+        'js.js': 'class JS { event = (n) => 42; }',
+      },
+      [
+        ...['handle', 'asserted', 'indirect', 'direct', 'plain'].map(
+          (field) => `Method:app.ts:C.use#0 -> Method:app.ts:C.${field}`,
+        ),
+        'Method:app.ts:C.asserted -> Function:app.ts:send',
+        'Function:app.ts:usePair -> Method:app.ts:Pair.field#0@12:56',
+        'Function:app.ts:usePair -> Method:app.ts:Pair.field#1@12:13',
+      ],
+      ({ graph }) => {
+        for (const [field, isStatic] of [
+          ['C.handle', false],
+          ['C.asserted', true],
+          ['C.indirect', false],
+          ['Pair.field#0@12:56', false],
+          ['Pair.field#1@12:13', true],
+        ] as const) {
+          const props = graph.getNode(`Method:app.ts:${field}`)?.properties;
+          expect(props?.isStatic).toBe(isStatic);
+          expect(props?.visibility).toBe('public');
+          expect(props?.parameterCount).toBeUndefined();
+          expect(props?.requiredParameterCount).toBeUndefined();
+          expect(props?.parameterTypes).toBeUndefined();
+          expect(props?.returnType).toBeUndefined();
+        }
+        expect(graph.getNode('Method:app.ts:C.direct')?.properties).toMatchObject({
+          parameterCount: 1,
+          parameterTypes: ['string'],
+          returnType: 'void',
+        });
+        expect(graph.getNode('Method:app.ts:C.plain')?.properties).toMatchObject({
+          parameterCount: 0,
+          returnType: 'number',
+        });
+        expect(graph.getNode('Method:js.js:JS.event')?.properties.parameterCount).toBe(1);
+      },
+    );
+  }, 120_000);
+
   it('uses the public signature of a callable field before inferring from its body', async () => {
     await assertCachedCalls(
       {

@@ -15,7 +15,11 @@ function calls({ graph }: PipelineResult) {
 }
 
 /** Replay the worker's per-file packs, which store both parse facts and scopes. */
-export async function assertCachedCalls(files: Record<string, string>, expected: string[]) {
+export async function assertCachedCalls(
+  files: Record<string, string>,
+  expected: string[],
+  verify?: (result: PipelineResult) => void,
+) {
   const identity = await runtimeParseIdentity();
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-call-replay-'));
   const root = path.join(temp, 'repo');
@@ -30,6 +34,7 @@ export async function assertCachedCalls(files: Record<string, string>, expected:
     });
     assert.equal(cold.usedWorkerPool, true);
     assert.deepEqual(calls(cold), [...expected].sort(compareCodeUnits));
+    verify?.(cold);
     await saveParseCache(storage, cache);
     const replay = await loadParseCache(storage, identity, storage);
     const published = replay.fileResults?.live;
@@ -47,6 +52,10 @@ export async function assertCachedCalls(files: Record<string, string>, expected:
     assert.equal(warm.parseCacheHitFileCount, Object.keys(files).length);
     assert.deepEqual(warm.scopeExtractionFailures, []);
     assert.deepEqual(calls(warm), calls(cold));
+    const callEdges = ({ graph }: PipelineResult) =>
+      [...graph.iterRelationshipsByType('CALLS')].sort((a, b) => compareCodeUnits(a.id, b.id));
+    assert.deepEqual(callEdges(warm), callEdges(cold));
+    verify?.(warm);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

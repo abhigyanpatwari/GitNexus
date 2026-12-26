@@ -58,9 +58,7 @@ describe('B2 — rootless `exports` refuses the bare specifier', () => {
       JSON.stringify({ name: '@repo/rooted', exports: { '.': './src/index.ts' } }),
     );
     r.w('packages/rooted/src/index.ts', 'export const ok = 1;\n');
-    // exports as a bare STRING — Node's shorthand for `{".": "<string>"}`. The
-    // walker's `currentSubpath === ''` default treats a top-level string as the
-    // root export directly.
+    // A bare string is Node's shorthand for the root export.
     r.w(
       'packages/stringform/package.json',
       JSON.stringify({ name: '@repo/stringform', exports: './src/index.ts' }),
@@ -84,21 +82,21 @@ describe('B2 — rootless `exports` refuses the bare specifier', () => {
     expect(pkgs!.byName.get('@repo/subonly')?.entries).toEqual([]);
     expect(pkgs!.byName.get('@repo/submain')?.entries).toEqual([]);
     // The subpath the map DOES declare still resolves.
-    // Entries are extension-less stems.
+    // Keep the declared extension so it can select the right source family.
     expect(pkgs!.byName.get('@repo/subonly')?.subpathExports.get('feature')).toEqual([
-      'packages/subonly/src/feature',
+      'packages/subonly/src/feature.ts',
     ]);
   });
 
   it('a `"."` export still resolves the root', async () => {
     const pkgs = await loadNodeWorkspacePackages(dir);
-    expect(pkgs!.byName.get('@repo/rooted')?.entries).toEqual(['packages/rooted/src/index']);
+    expect(pkgs?.byName.get('@repo/rooted')?.entries).toEqual(['packages/rooted/src/index.ts']);
   });
 
   it('a string-form `exports` (Node shorthand for `{".": "..."}`) resolves the root', async () => {
     const pkgs = await loadNodeWorkspacePackages(dir);
     expect(pkgs!.byName.get('@repo/stringform')?.entries).toEqual([
-      'packages/stringform/src/index',
+      'packages/stringform/src/index.ts',
     ]);
   });
 
@@ -110,7 +108,7 @@ describe('B2 — rootless `exports` refuses the bare specifier', () => {
     expect(pkg!.entries).toEqual([]);
     // The pattern itself IS recorded (so `@repo/patternonly/anything` still
     // resolves) — the refusal is scoped to the bare specifier only.
-    expect(pkg!.subpathExports.get('*')).toEqual(['packages/patternonly/src/*']);
+    expect(pkg?.subpathExports.get('*')).toEqual(['packages/patternonly/src/*.ts']);
     expect(
       resolveNodeWorkspaceImport(
         '@repo/patternonly/anything',
@@ -363,7 +361,7 @@ describe('M6 — name collision: the root package always wins over an admitted n
     const winner = pkgs!.byName.get('@repo/dup');
     expect(winner).toBeDefined();
     expect(winner!.dir).toBe('');
-    expect(winner!.entries).toEqual(['root-src/index']);
+    expect(winner?.entries).toEqual(['root-src/index.ts']);
     // Repeated scans (memo invalidated each time) keep picking the same winner.
     invalidateNodeWorkspacePackages(dir);
     const second = await loadNodeWorkspacePackages(dir);

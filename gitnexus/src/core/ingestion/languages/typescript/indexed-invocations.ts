@@ -1,6 +1,7 @@
-import type { ParsedFile, Range, ScopeTree, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, Range, ScopeTree } from 'gitnexus-shared';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import type { CallEvidence } from './argument-evidence.js';
 import { expandedSpreadArity } from './call-arguments.js';
@@ -11,15 +12,27 @@ import {
   enclosingCallableField,
 } from './callable-fields.js';
 import { receiverTypeIsOutOfScope } from './global-declarations.js';
-import { declarationScope } from './module-kind.js';
+import { primitiveInitializerType, unwrappedType } from './identifiers.js';
+import { declarationScope, memberShape } from './module-kind.js';
 
-// A primitive has no call signatures. A fixed parameter list supplies an upper bound.
-type Shape = number | 'primitive' | { min: number; max: number };
+// Strings denote non-callable values. A field can also contribute
+// its primitive kind to a guarded argument's structural comparison.
+type Shape =
+  | number
+  | 'primitive'
+  | 'object'
+  | 'number'
+  | 'string'
+  | 'boolean'
+  | 'bigint'
+  | { min: number; max: number };
 export interface IndexedInvocations {
   calls: Record<string, number>;
   /** Exact call below the trailing subscripts in e.g. xs[i].make(1)[j].save(). */
   producers?: Record<string, string>;
   members: Record<string, Shape>;
+  /** Required class method bodies with a written union parameter and return annotation. */
+  unionMethods?: Record<string, true>;
   arguments?: CallEvidence;
 }
 const primitiveTypes = new Set([
@@ -60,6 +73,7 @@ function getterShape(member: SyntaxNode): Shape | undefined {
   const value = only?.type === 'return_statement' ? only.firstNamedChild : undefined;
   const result = annotation ?? value;
   if (!result) return;
+  if (!annotation && (result.type === 'object' || result.type === 'array')) return 'object';
   if (annotation ? primitiveTypes.has(result.text) : primitiveInitializers.has(result.type))
     return 'primitive';
   if (!functionNodes.has(result.type)) return;
@@ -72,13 +86,26 @@ function getterShape(member: SyntaxNode): Shape | undefined {
 }
 
 function invocationShape(member: SyntaxNode): Shape | undefined {
-  if (member.parent?.type !== 'class_body') return;
+  const body = member.parent?.type;
+  if (body === 'interface_body' && member.type === 'property_signature') {
+    const type = member.childForFieldName('type')?.lastNamedChild;
+    if (type?.type === 'predefined_type') return annotatedFieldShape(type);
+  }
+  if (body !== 'class_body') return;
   if (member.type === 'method_definition') {
     if (member.children.some((child) => child.type === 'get')) return getterShape(member);
     if (member.children.some((child) => child.type === 'set')) return;
     return maximumParameters(member);
   }
   if (member.type === 'public_field_definition') return fieldInvocationShape(member);
+}
+
+function annotatedFieldShape(annotation: SyntaxNode): Shape | undefined {
+  const name = annotation.text;
+  if (name === 'number' || name === 'string' || name === 'boolean' || name === 'bigint')
+    return name;
+  if (primitiveTypes.has(name)) return 'primitive';
+  if (annotation.type === 'function_type') return maximumParameters(annotation);
 }
 
 function fieldInvocationShape(member: SyntaxNode): Shape | undefined {
@@ -88,14 +115,21 @@ function fieldInvocationShape(member: SyntaxNode): Shape | undefined {
     return signature && maximumParameters(signature);
   }
   const annotation = member.childForFieldName('type')?.lastNamedChild;
-  if (annotation) {
-    if (primitiveTypes.has(annotation.text)) return 'primitive';
-    if (annotation.type === 'function_type') return maximumParameters(annotation);
-    return;
-  }
+  if (annotation) return annotatedFieldShape(annotation);
   const value = member.childForFieldName('value');
   if (!value) return;
+  const kind = primitiveInitializerType(value);
+  if (kind) return kind;
   if (primitiveInitializers.has(value.type)) return 'primitive';
+}
+
+function hasUnionParameter(member: SyntaxNode): boolean {
+  const params = member.childForFieldName('parameters');
+  if (!params?.text.includes('|')) return false;
+  return params.namedChildren.some(
+    (param) =>
+      unwrappedType(param.childForFieldName('type')?.lastNamedChild)?.type === 'union_type',
+  );
 }
 
 export function recordIndexedInvocationMember(
@@ -106,8 +140,19 @@ export function recordIndexedInvocationMember(
   if (!member) return;
   // A closure-valued field is declared at its function; the field holds the written type.
   const shape = invocationShape(enclosingCallableField(member) ?? member);
-  if (shape !== undefined)
-    facts.members[`${member.startPosition.row + 1}:${member.startPosition.column}`] = shape;
+  if (shape === undefined) return;
+  const key = `${member.startPosition.row + 1}:${member.startPosition.column}`;
+  facts.members[key] = shape;
+  if (
+    typeof shape === 'number' &&
+    member.type === 'method_definition' &&
+    member.childForFieldName('return_type') &&
+    hasUnionParameter(member) &&
+    !member.children.some((child) => child.type === '?')
+  ) {
+    facts.unionMethods ??= {};
+    facts.unionMethods[key] = true;
+  }
 }
 
 export function recordIndexedInvocation(
@@ -116,13 +161,17 @@ export function recordIndexedInvocation(
   at: Range,
   args: readonly SyntaxNode[],
 ): void {
-  const receiver = call.childForFieldName('function')?.childForFieldName('object');
+  const object = call.childForFieldName('function')?.childForFieldName('object');
+  const receiver = object && unwrapTransparentReceiver(object);
   // A spread may be empty. Every other argument contributes to the minimum count.
   if (receiver?.type !== 'subscript_expression') return;
   const key = sourceRangeKey(at);
   facts.calls[key] = args.filter((arg) => arg.type !== 'spread_element').length;
-  let producer = receiver.childForFieldName('object');
-  while (producer?.type === 'subscript_expression') producer = producer.childForFieldName('object');
+  let producer: SyntaxNode | null = receiver;
+  while (producer?.type === 'subscript_expression') {
+    producer = producer.childForFieldName('object');
+    if (producer) producer = unwrapTransparentReceiver(producer);
+  }
   if (producer?.type === 'call_expression') {
     facts.producers ??= {};
     facts.producers[key] = sourceRangeKey(
@@ -170,14 +219,6 @@ export function registerIndexedInvocations(
   workspaces.set(tree, { facts, merged });
 }
 
-function memberShape(
-  def: SymbolDefinition,
-  facts: Map<string, IndexedInvocations>,
-): Shape | undefined {
-  const at = def.declarationRange;
-  if (at) return facts.get(def.filePath)?.members[`${at.startLine}:${at.startCol}`];
-}
-
 /** A valid index can select a property whose written type cannot be called with these arguments. */
 export const resolveIndexedInvocation: NonNullable<ScopeResolver['resolveReceiverMember']> = (
   owner,
@@ -201,12 +242,12 @@ export const resolveIndexedInvocation: NonNullable<ScopeResolver['resolveReceive
   ];
   if (candidates.length !== 1) return;
   const member = candidates[0];
-  const shape = memberShape(member, workspace.facts);
+  const shape = memberShape(member, workspace.facts.get(member.filePath));
   if (shape === undefined || excludeMember?.(member)) return;
   const spread = expandedSpreadArity(site, indexes, facts?.arguments?.[key]);
   const count = spread ?? fixed;
   const max = typeof shape === 'object' ? shape.max : shape;
-  if (max === 'primitive' || count > max)
+  if (typeof max === 'string' || count > max)
     return { kind: 'inapplicable', candidateIds: [member.nodeId] };
   if (spread === undefined && (site.arity !== fixed || typeof shape !== 'object')) return;
   const min = typeof shape === 'object' ? shape.min : member.requiredParameterCount;

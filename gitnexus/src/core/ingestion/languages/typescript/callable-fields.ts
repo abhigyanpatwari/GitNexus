@@ -1,15 +1,43 @@
+import type { SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   assertionChains,
   JS_INITIALIZER_WRAPPERS,
   TS_INITIALIZER_WRAPPERS,
 } from '../../ts-js-hoc-utils.js';
-import { methodPropertyKeyQuery } from './identifiers.js';
+import { graphMethodKeyQuery, methodPropertyKeyQuery, unwrappedType } from './identifiers.js';
+import { callableKinds as functions } from './unbound-callables.js';
 
 type FieldKind = 'public_field_definition' | 'field_definition';
-const functions = new Set(['arrow_function', 'function_expression', 'generator_function']);
 const fieldChains = [...TS_INITIALIZER_WRAPPERS, ...assertionChains('type_assertion')];
 const wrappers = new Set(fieldChains.flat());
+
+export function isClassField(node: SyntaxNode): node is SyntaxNode & { type: FieldKind } {
+  return node.type === 'public_field_definition' || node.type === 'field_definition';
+}
+
+/** The field query captures the initializer as the method declaration. The
+ * key precedes that range, whereas a method definition encloses its key. */
+export function isCallableFieldDefinition(def: SymbolDefinition): boolean {
+  const { nameRange: key, declarationRange: value } = def;
+  if (def.type !== 'Method' || !def.ownerId || !key || !value) return false;
+  return (
+    key.endLine < value.startLine ||
+    (key.endLine === value.startLine && key.endCol <= value.startCol)
+  );
+}
+
+/** Keys and arrow parameters can spell modifiers. Only the grammar token counts. */
+export function hasMethodModifier(node: SyntaxNode, token: string): boolean {
+  for (let i = 0; i < node.childCount; i++) {
+    if (node.child(i)?.type === token) return true;
+  }
+  return false;
+}
+
+export function isStaticField(field: SyntaxNode): boolean {
+  return hasMethodModifier(field, 'static');
+}
 
 function initializerChains(kind: FieldKind) {
   return kind === 'field_definition' ? JS_INITIALIZER_WRAPPERS : fieldChains;
@@ -43,9 +71,11 @@ export function callableFieldQuery(kind: FieldKind, phase: 'graph' | 'scope'): s
       chain.reduceRight((value, wrapper) => wrapInitializer(value, wrapper), inner),
     ),
   ];
-  // Capture the key in each alternative so the grammar compiles the
-  // initializer chains once, while only literal keys get the extra tag.
-  const callableKeys = `[
+  // Capture the key in each alternative to compile the initializer chains once.
+  const callableKeys =
+    phase === 'graph'
+      ? graphMethodKeyQuery
+      : `[
     (property_identifier) ${name}
     (private_property_identifier) ${name}
     (string) ${name}${literal}
@@ -60,7 +90,7 @@ export function callableFieldQuery(kind: FieldKind, phase: 'graph' | 'scope'): s
 
 /** Drop the property twin only for a wrapper chain declared by the query. */
 export function closureFieldInitializer(field: SyntaxNode | undefined): SyntaxNode | undefined {
-  if (field?.type !== 'public_field_definition' && field?.type !== 'field_definition') return;
+  if (!field || !isClassField(field)) return;
   let value = field.childForFieldName('value');
   if (!value) return;
   if (functions.has(value.type)) return value;
@@ -78,19 +108,22 @@ export function closureFieldInitializer(field: SyntaxNode | undefined): SyntaxNo
   return matched ? value : undefined;
 }
 
+/** Locate the declaration even when the initializer is parenthesized or asserted. */
+export function initializerParent(fn: SyntaxNode): SyntaxNode | null {
+  let parent = fn.parent;
+  while (parent && wrappers.has(parent.type)) parent = parent.parent;
+  return parent;
+}
+
 /** The field carries its written signature even when the body is parenthesized. */
 export function enclosingCallableField(fn: SyntaxNode): SyntaxNode | undefined {
   if (!functions.has(fn.type)) return;
-  let parent = fn.parent;
-  while (parent && wrappers.has(parent.type)) parent = parent.parent;
-  if (parent?.type === 'public_field_definition' || parent?.type === 'field_definition')
-    return parent;
+  const parent = initializerParent(fn);
+  if (parent && isClassField(parent)) return parent;
 }
 
 function writtenFunctionType(type: SyntaxNode | null | undefined): SyntaxNode | undefined {
-  while (type?.type === 'parenthesized_type') {
-    type = type.namedChildren.find((child) => child && !child.isExtra);
-  }
+  type = unwrappedType(type);
   return type?.type === 'function_type' ? type : undefined;
 }
 

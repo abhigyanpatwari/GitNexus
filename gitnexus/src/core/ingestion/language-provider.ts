@@ -731,6 +731,8 @@ interface LanguageProviderConfig {
   readonly mroStrategy?: MroStrategy;
   /** Static and instance methods have separate override and implementation contracts. */
   readonly separateStaticAndInstanceMethods?: boolean;
+  /** Implemented contracts constrain a class without contributing methods to its lookup order. */
+  readonly implementsIsContractOnly?: boolean;
   /** The structural resolver publishes all method-to-contract edges. An
    * embedded owner's interfaces need not hold for the embedding type. */
   readonly providesStructuralMethodImplementations?: boolean;

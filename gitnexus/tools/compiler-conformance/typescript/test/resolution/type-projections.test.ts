@@ -1,0 +1,794 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
+import { compareProject } from '../../check.mjs';
+import { createParserForLanguage } from '../../../../../dist/core/tree-sitter/parser-loader.js';
+import { typescriptProvider } from '../../../../../dist/core/ingestion/languages/typescript.js';
+
+test('projected receiver calls and type references match the compiler after cache replay', async (t) => {
+  const root = path.resolve(
+    import.meta.dirname,
+    '../../../../../test/fixtures/compiler-conformance/typescript-type-projections',
+  );
+  const storage = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-projections-'));
+  t.after(() => rmSync(storage, { recursive: true, force: true }));
+  const identity = await runtimeParseIdentity();
+  const cache = await loadParseCache(storage, identity, storage);
+  const cold = await compareProject(root, { parseCache: cache, workerPoolSize: 1 });
+  assert.equal(cold.pipeline.usedWorkerPool, true);
+  await saveParseCache(storage, cache);
+  const replay = await loadParseCache(storage, identity, storage);
+  const warm = await compareProject(root, { parseCache: replay, workerPoolSize: 1 });
+  assert.equal(warm.pipeline.usedWorkerPool, false);
+  assert.equal(warm.pipeline.parseCacheHitFileCount, 2);
+  assert.deepEqual(warm.counts, cold.counts);
+});
+
+test('projected owners require an exact key, declaration and non-overlapping field', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `export {};
+class Left { run() {} }
+class Right { run() {} }
+interface State { left: Left; right: Right }
+type Selected = State['right'];
+type Pick<T, K> = { other: T };
+type CustomPick = Pick<State, 'right'>;
+interface Optional { right?: Right }
+type Changes<T> = { [P in keyof T]: Left | Right };
+type Decide<T> = T extends number ? Left : Right;
+function direct(v: Selected) { v.run(); }
+function dynamic<K extends keyof State>(v: State[K]) { v.run(); }
+function ambiguous(v: State['left' | 'right']) { v.run(); }
+function generic<State>(v: State['right']) { v.run(); }
+function shadowed<Selected>(v: Selected) { v.run(); }
+function conflict(v: State & { right: Left }) { v.right.run(); }
+function open(v: State & { [key: string]: Left }) { v.right.run(); }
+function shadowedPick(v: Pick<State, 'right'>) { v.right.run(); }
+function customPick(v: CustomPick) { v.right.run(); }
+function optional(v: Optional['right']) { v.run(); }
+function mapped(v: Changes<State>) { v.right.run(); }
+function unknown<T>(v: Decide<T>) { v.run(); }`,
+    },
+    ['Function:app.ts:direct -> Method:app.ts:Right.run#0'],
+  );
+});
+
+test('import types select only published declarations and introduce no local values', async () => {
+  await assertCachedCalls(
+    {
+      'library.ts': `export class Item { payload: any; read() {} push() {} }
+class Hidden { read() {} }`,
+      'decoy.ts': 'export class Item { read() {} }',
+      'barrel.ts': "export type { Item as Visible } from './library.js';",
+      'ambiguous.ts': "export * from './library.js'; export * from './decoy.js';",
+      'owners.ts': `export type Public = import('./barrel.js').Visible;
+export type Other = import('./decoy.js').Item;
+export type Missing = import('./missing.js').Item;
+export type Private = import('./library.js').Hidden;
+export type Ambiguous = import('./ambiguous.js').Item;`,
+      'app.ts': `import type { Public, Other, Missing, Private, Ambiguous } from './owners.js';
+type Field = import('./library.js').Item['payload'];
+class Item { read() {} }
+class Hidden { read() {} }
+function selected(x: Public) { x.read(); }
+function dynamic(x: Field) { x.read(); }
+function other(x: Other) { x.read(); }
+function local(x: Item) { x.read(); }
+function shadowed<Public>(x: Public) { x.read(); }
+function unknown(x: Missing) { x.read(); }
+function hidden(x: Private) { x.read(); }
+function ambiguous(x: Ambiguous) { x.read(); }
+function direct(Item: import('./library.js').Item, other?: import('./decoy.js').Item) {
+  Item.read();
+  other?.read();
+}
+function masked(v: import('./library.js').Item, other: Item) {
+  { const v = other; v.read(); }
+  v.read();
+}
+function absent(x: import('./missing.js').Item) { x.read(); }
+function privateType(x: import('./library.js').Hidden) { x.read(); }
+function conflict(x: import('./ambiguous.js').Item) { x.read(); }
+function indexed(x: import('./library.js').Item['payload']) { x.read(); }
+function array(values: any) { const xs: import('./library.js').Item[] = values; xs.push(); }
+function erased() { new Public().read(); }`,
+    },
+    [
+      'Function:app.ts:selected -> Method:library.ts:Item.read#0',
+      'Function:app.ts:other -> Method:decoy.ts:Item.read#0',
+      'Function:app.ts:local -> Method:app.ts:Item.read#0',
+      'Function:app.ts:direct -> Method:library.ts:Item.read#0',
+      'Function:app.ts:direct -> Method:decoy.ts:Item.read#0',
+      'Function:app.ts:masked -> Method:app.ts:Item.read#0',
+      'Function:app.ts:masked -> Method:library.ts:Item.read#0',
+    ],
+  );
+});
+
+test('resolves direct methods through imported applications in each alias scope', async () => {
+  const foreign = [
+    'chosen',
+    'forward',
+    'nested',
+    'relayed',
+    'qualified',
+    'rebound',
+    'direct',
+    'optional',
+    'saved',
+  ];
+  await assertCachedCalls(
+    {
+      'actual.ts': `export class Factory<T> { check() {} }
+export class Peer { check() {} }`,
+      'owners.ts': `import type * as Model from './actual.js';
+import type { Factory } from './actual.js';
+export type Chosen = Factory<number>;
+export type Forward<T> = Factory<T>;
+export type Nested = Factory<Factory<string>>;
+export type Relayed = Forward<boolean>;
+export type Qualified = Model.Factory<{ check(): void }>;
+export type Bare = Model.Peer;
+export type Dynamic<T> = any;`,
+      'app.ts': `import type { Chosen, Forward, Nested, Relayed, Qualified, Bare, Dynamic } from './owners.js';
+class Factory<T> { check() {} }
+class T { check() {} }
+namespace Model { export class Factory<T> { check() {} } export class Peer { check() {} } }
+type Here = Factory<number>;
+type Alias<T> = Forward<T>;
+export function chosen(x: Chosen) { x.check(); }
+export function forward<T>(x: Forward<T>) { x.check(); }
+export function nested(x: Nested) { x.check(); }
+export function relayed(x: Relayed) { x.check(); }
+export function qualified(x: Qualified) { x.check(); }
+export function rebound(x: Alias<T>) { x.check(); }
+export function direct(x: import('./actual.js').Factory<number>) { x.check(); }
+export function optional(x?: import('./actual.js').Factory<string>) { x?.check(); }
+export function saved(x: import('./actual.js').Factory<string>) {
+  const value: import('./actual.js').Factory<string> = x;
+  value.check();
+}
+export function constructorValue(x: typeof import('./actual.js').Factory<string>) { x.check(); }
+export function bare(x: Bare) { x.check(); }
+export function local(x: Here) { x.check(); }
+export function dynamic(x: Dynamic<Here>) { x.check(); }`,
+    },
+    [
+      ...foreign.map((name) => `Function:app.ts:${name} -> Method:actual.ts:Factory.check#0`),
+      'Function:app.ts:bare -> Method:actual.ts:Peer.check#0',
+      'Function:app.ts:local -> Method:app.ts:Factory.check#0',
+    ],
+  );
+});
+
+test('keeps the declared and narrowed owners distinct for applied aliases', async () => {
+  const child = [
+    'predicate',
+    'saved',
+    'twice',
+    'rechecked',
+    'copied',
+    'qualified',
+    'inferred',
+    'declared',
+    'preserved',
+  ];
+  const base = ['ordinary', 'shadowed', 'hoisted'];
+  const predicates = ['predicate', 'twice', 'shadowed', 'copied', 'preserved'];
+  await assertCachedCalls(
+    {
+      'actual.ts': `export class Base<T> { check() {} }
+export class Child extends Base<number> { override check() {} extra = 1; }
+export class Last extends Child { override check() {} more = 2; }
+export function assertChild(x: Base<number>): asserts x is Child { if (!(x instanceof Child)) throw Error(); }
+export function isChild(x: Base<number>): x is Child { return x instanceof Child; }
+export function isLast(x: Base<number>): x is Last { return x instanceof Last; }
+export function flag(x: Base<number>): boolean { return x instanceof Child; }
+export function inferred(x: Base<number>) { return x instanceof Child; }`,
+      'owners.ts': `import { Base } from './actual.js';
+export type Chosen = Base<number>;
+export type Forward<T> = Base<T>;
+export const sample: Chosen = new Base<number>();`,
+      'consumer.ts': `import { sample } from './owners.js';
+import * as api from './actual.js';
+export function asserted() { api.assertChild(sample); sample.check(); }
+export function discarded() { api.isChild(sample); sample.check(); }`,
+      'app.ts': `import type { Chosen } from './owners.js';
+import { assertChild, isChild } from './actual.js';
+export function asserted(x: Chosen) { assertChild(x); x.check(); }
+export function discarded(x: Chosen) { isChild(x); x.check(); }
+export function prior(x: Chosen) { const y=x; assertChild(x); y.check(); }`,
+      'guards.ts': `import type { Chosen, Forward } from './owners.js';
+import { Child, isChild, isLast, flag } from './actual.js';
+import * as api from './actual.js';
+class Base { check() {} }
+const copy = isChild;
+export function predicate(x: Forward<number>) { if (isChild(x)) x.check(); }
+export function saved(x: Chosen) { if (x instanceof Child) { const y=x; y.check(); } }
+export function twice(x: Chosen) { if (isChild(x)) { const y=x; const z=y; z.check(); } }
+export function rechecked(x: Chosen) { if (x instanceof Child) { const y=x; if (flag(y)) y.check(); } }
+export function refined(x: Chosen) { if (x instanceof Child) { const y=x; if (isLast(y)) y.check(); } }
+export function ordinary(x: Chosen) { if (flag(x)) x.check(); }
+export function shadowed(x: Chosen, y: Chosen) { if (isChild(x)) { const x=y; x.check(); } }
+export function copied(x: Chosen) { if (copy(x)) x.check(); }
+export function hoisted(x: Chosen) { if (copy(x)) x.check(); function copy(v: Chosen) { return false; } }
+export function qualified(x: Chosen) { if (x instanceof api.Child) { let y=x; y!.check(); } }
+export function inferred(x: Chosen) { if (api.inferred(x)) x!.check(); }
+function belongs(x: Chosen): x is api.Child { return x instanceof api.Child; }
+export function declared(x: Chosen) { if (belongs(x)) x.check(); }
+export function preserved(x: Chosen, other: Chosen) { if (isChild(x)) { const y=x; x=other; y.check(); } }`,
+    },
+    [
+      ...child.map((name) => `Function:guards.ts:${name} -> Method:actual.ts:Child.check#0`),
+      ...base.map((name) => `Function:guards.ts:${name} -> Method:actual.ts:Base.check#0`),
+      ...predicates.map((name) => `Function:guards.ts:${name} -> Function:actual.ts:isChild`),
+      'File:owners.ts -> Class:actual.ts:Base',
+      'Function:consumer.ts:asserted -> Function:actual.ts:assertChild',
+      'Function:consumer.ts:asserted -> Method:actual.ts:Child.check#0',
+      'Function:consumer.ts:discarded -> Function:actual.ts:isChild',
+      'Function:consumer.ts:discarded -> Method:actual.ts:Base.check#0',
+      'Function:app.ts:asserted -> Function:actual.ts:assertChild',
+      'Function:app.ts:asserted -> Method:actual.ts:Child.check#0',
+      'Function:app.ts:discarded -> Function:actual.ts:isChild',
+      'Function:app.ts:discarded -> Method:actual.ts:Base.check#0',
+      'Function:app.ts:prior -> Function:actual.ts:assertChild',
+      'Function:app.ts:prior -> Method:actual.ts:Base.check#0',
+      'Function:guards.ts:refined -> Method:actual.ts:Last.check#0',
+      'Function:guards.ts:rechecked -> Function:actual.ts:flag',
+      'Function:guards.ts:refined -> Function:actual.ts:isLast',
+      'Function:guards.ts:ordinary -> Function:actual.ts:flag',
+      'Function:guards.ts:hoisted -> Function:guards.ts:hoisted.copy@13:61',
+      'Function:guards.ts:inferred -> Function:actual.ts:inferred',
+      'Function:guards.ts:declared -> Function:guards.ts:belongs',
+    ],
+  );
+});
+
+test('keeps the compiler-selected alias owner across ordered constructor guards', async () => {
+  const child = ['direct', 'parent', 'copied', 'alias', 'repeat', 'mixed', 'plain'];
+  const last = ['nested', 'first', 'last', 'ordered'];
+  const base = ['unrelated', 'different', 'renamed', 'reset', 'mismatch', 'optional'];
+  await assertCachedCalls(
+    {
+      'actual.ts': `export class Base<T> { check() {} common = 0 }
+export class Child extends Base<number> { override check() {} extra = 1 }
+export class Last extends Child { override check() {} more = 2 }
+export class Sibling extends Base<number> { override check() {} sibling = 3 }
+export class Other { check() {} label = '' }
+export class Compatible { check() {} common = 0 }
+export class Conflict { check() {} common = '' }
+export function isChild(x: Base<number>): x is Child { return x instanceof Child; }
+export function isLast(x: Base<number>): x is Last { return x instanceof Last; }
+export class Typed { constructor(public common: number) {} check() {} }
+export class Mismatch { constructor(public common: string) {} check() {} }
+export class Maybe { common?: number; check() {} }
+export class DerivedProperty extends Other { constructor(public common: number) { super(); } override check() {} }`,
+      'owners.ts': `import type { Base, Child, Sibling, Other } from './actual.js';
+export type Chosen = Base<number>;
+export type Extended = Child;
+export type Second = Sibling;
+export type Alternate = Other;`,
+      'app.ts': `import type { Chosen, Extended, Second, Alternate } from './owners.js';
+import { Typed, Mismatch, Maybe, DerivedProperty, Base, Child as C, Last, Sibling, Other, Compatible, Conflict, isChild, isLast } from './actual.js';
+class Child { check() {} }
+export function direct(x: Chosen) { if (x instanceof C) x.check(); }
+export function parent(x: Extended) { if (x instanceof Base) (x).check(); }
+export function copied(x: Extended) { const y=x; if (y instanceof Base) y.check(); }
+export function alias(x: Extended) { const Parent=Base; if (x instanceof Parent) x.check(); }
+export function repeat(x: Chosen) { if (x instanceof C && x instanceof Base) x.check(); }
+export function nested(x: Chosen) { if (x instanceof Last) if (x instanceof C) x.check(); }
+export function first(x: Chosen) { if (isLast(x) && x instanceof C) x.check(); }
+export function last(x: Chosen) { if (x instanceof C && isLast(x)) x.check(); }
+export function unrelated(x: Chosen) { if (x instanceof Other) x.check(); }
+export function other(x: Alternate) { if (x instanceof C) x.check(); }
+export function sibling(x: Second) { if (x instanceof C) x.check(); }
+export function mixed(x: Chosen) { if (isChild(x) && x instanceof Sibling) x.check(); }
+export function same(x: Chosen) { if (x instanceof Compatible) x.check(); }
+export function different(x: Chosen) { if (x instanceof Conflict) x.check(); }
+export function renamed(x: Chosen, y: Chosen) { if (x instanceof C) { const x=y; x.check(); } }
+export function reset(x: Chosen) { if (x instanceof C) { x=new Base<number>(); x.check(); } }
+export function typed(x: Chosen) { if (x instanceof Typed) x.check(); }
+export function mismatch(x: Chosen) { if (x instanceof Mismatch) x.check(); }
+export function optional(x: Chosen) { if (x instanceof Maybe) x.check(); }
+export function property(x: Chosen) { if (x instanceof DerivedProperty) x.check(); }
+export function plain(x: C) { if (x instanceof Base) x.check(); }
+export function ordered(x: C) { if (x instanceof Last && x instanceof Base) x.check(); }`,
+    },
+    [
+      ...child.map((name) => `Function:app.ts:${name} -> Method:actual.ts:Child.check#0`),
+      ...last.map((name) => `Function:app.ts:${name} -> Method:actual.ts:Last.check#0`),
+      ...base.map((name) => `Function:app.ts:${name} -> Method:actual.ts:Base.check#0`),
+      'Function:app.ts:other -> Method:actual.ts:Other.check#0',
+      'Function:app.ts:sibling -> Method:actual.ts:Sibling.check#0',
+      'Function:app.ts:same -> Method:actual.ts:Compatible.check#0',
+      'Function:app.ts:typed -> Method:actual.ts:Typed.check#0',
+      'Function:app.ts:property -> Method:actual.ts:DerivedProperty.check#0',
+      'Function:app.ts:first -> Function:actual.ts:isLast',
+      'Function:app.ts:last -> Function:actual.ts:isLast',
+      'Function:app.ts:mixed -> Function:actual.ts:isChild',
+      'Function:app.ts:reset -> Class:actual.ts:Base',
+    ],
+  );
+});
+
+test('compares required instance keys from constructor parameters and inherited declarations', async () => {
+  await assertCachedCalls(
+    {
+      'actual.ts': `export class Base<T> { check() {} common = 0 }
+export class Derived extends Base<number> { override check() {} }
+export class Plain { check() {} other = '' }
+export class Ordinary { check() {} constructor(common: number) {} }
+export class Optional { check() {} constructor(public common?: number) {} }
+export class Numeric { check() {} constructor(readonly common: number) {} }
+export class Text { check() {} constructor(readonly common: string) {} }
+export class Inherited extends Text { override check() {} }
+export class Other { check() {} constructor(public tag: number) {} }
+export class Implicit { check() {} constructor(public common = 0) {} }
+export class Incompatible { check() {} constructor(public common = 'wrong') {} }
+export class Merged { check() {} }
+export interface Merged { common: number }
+export interface Reverse { common: number }
+export class Reverse { check() {} }
+export class Mismatch { check() {} }
+export interface Mismatch { common: string }
+export class Maybe { check() {} }
+export interface Maybe { common?: number }
+export class Static { check() {} }
+export namespace Static { export const common = 0; }
+export class Both { static common = 'x'; constructor(public common: number) {} check() {} }`,
+      'owners.ts': `import type { Base, Derived, Numeric, Other } from './actual.js';
+export type Root = Base<number>;
+export type Child = Derived;
+export type Declared = Numeric;
+export type First = Other;`,
+      'app.ts': `import type { Root, Child, Declared, First } from './owners.js';
+import { Plain, Ordinary, Optional, Numeric as NumberField, Text, Inherited, Other, Implicit, Incompatible, Merged, Reverse, Mismatch, Maybe, Static, Both } from './actual.js';
+class Numeric { check() {} }
+export function plain(x: Root) { if (x instanceof Ordinary) x.check(); }
+export function optional(x: Root) { if (x instanceof Optional) x.check(); }
+export function same(x: Root) { if (x instanceof NumberField) x.check(); }
+export function wrong(x: Root) { if (x instanceof Text) x.check(); }
+export function inherited(x: Root) { if (x instanceof Inherited) x.check(); }
+export function different(x: Root) { if (x instanceof Other) x.check(); }
+export function initialized(x: Root) { if (x instanceof Implicit) x.check(); }
+export function mismatched(x: Root) { if (x instanceof Incompatible) x.check(); }
+export function prior(x: Child) { if (x instanceof Plain) x.check(); }
+export function declared(x: Declared) { if (x instanceof Plain) x.check(); }
+export function alternate(x: First) { if (x instanceof NumberField) x.check(); }
+export function augmented(x: Root) { if (x instanceof Merged) x.check(); }
+export function reverse(x: Root) { if (x instanceof Reverse) x.check(); }
+export function conflict(x: Root) { if (x instanceof Mismatch) x.check(); }
+export function maybe(x: Root) { if (x instanceof Maybe) x.check(); }
+export function outside(x: Root) { if (x instanceof Static) x.check(); }
+export function both(x: Root) { if (x instanceof Both) x.check(); }`,
+    },
+    [
+      'Function:app.ts:plain -> Method:actual.ts:Base.check#0',
+      'Function:app.ts:optional -> Method:actual.ts:Base.check#0',
+      'Function:app.ts:wrong -> Method:actual.ts:Base.check#0',
+      'Function:app.ts:inherited -> Method:actual.ts:Base.check#0',
+      'Function:app.ts:different -> Method:actual.ts:Base.check#0',
+      'Function:app.ts:mismatched -> Method:actual.ts:Base.check#0',
+      'Function:app.ts:conflict -> Method:actual.ts:Base.check#0',
+      'Function:app.ts:maybe -> Method:actual.ts:Base.check#0',
+      'Function:app.ts:outside -> Method:actual.ts:Base.check#0',
+      'Function:app.ts:same -> Method:actual.ts:Numeric.check#0',
+      'Function:app.ts:declared -> Method:actual.ts:Numeric.check#0',
+      'Function:app.ts:initialized -> Method:actual.ts:Implicit.check#0',
+      'Function:app.ts:prior -> Method:actual.ts:Derived.check#0',
+      'Function:app.ts:alternate -> Method:actual.ts:Other.check#0',
+      'Function:app.ts:augmented -> Method:actual.ts:Merged.check#0',
+      'Function:app.ts:reverse -> Method:actual.ts:Reverse.check#0',
+      'Function:app.ts:both -> Method:actual.ts:Both.check#0',
+    ],
+  );
+});
+
+test('uses the selected guarded method for direct and saved receiver results', async () => {
+  await assertCachedCalls(
+    {
+      'actual.ts': `export class Root { run() {} }
+export class Branch extends Root { override run() {} extra = 1 }
+export class Twig extends Branch { override run() {} more = 2 }
+export class OtherRun { run() {} label = '' }
+export class Base<T> { check(): Root { return new Root(); } common = 0 }
+export class Child extends Base<number> { override check(): Branch { return new Branch(); } extra = 1 }
+export class Last extends Child { override check(): Twig { return new Twig(); } more = 2 }
+export class Other { check(): OtherRun { return new OtherRun(); } label = '' }
+export function isLast(x: Base<number>): x is Last { return x instanceof Last; }
+export class AsyncBase { async check(): Promise<Root> { return new Root(); } common = 0 }
+export class AsyncChild extends AsyncBase { override async check(): Promise<Branch> { return new Branch(); } extra = 1 }`,
+      'owners.ts': `import type { Base, Child, AsyncChild, Other } from './actual.js';
+export type Chosen = Base<number>;
+export type Extended = Child;
+export type Future = AsyncChild;
+export type Alternate = Other;`,
+      'app.ts': `import type { Chosen, Extended, Future, Alternate } from './owners.js';
+import { Child, Last, Base, Root, Other, isLast, AsyncBase, AsyncChild } from './actual.js';
+class Decoy { check() {} run() {} }
+export function direct(x: Chosen) { if(x instanceof Child) x.check().run(); }
+export function parent(x: Extended) { if(x instanceof Base) x.check().run(); }
+export function save(x: Extended) { if(x instanceof Base) { const y=x.check(); y.run(); } }
+export function nested(x: Chosen) { if(x instanceof Last && x instanceof Base) x.check().run(); }
+export function predicate(x: Chosen) { if(isLast(x) && x instanceof Base) x.check().run(); }
+export function other(x: Chosen) { if(x instanceof Other) x.check().run(); }
+export function flat(x: Chosen) { x.check().run(); }
+export function plain(x: Child) { if(x instanceof Base) x.check().run(); }
+export function shadow(x: Chosen, y: Chosen) { if(x instanceof Child) {const x=y; x.check().run();} }
+export function typed(x: Extended) { if(x instanceof Base) { const y:Root=x.check(); y.run(); } }
+export function reset(x: Chosen) { if(x instanceof Child) { x=new Base<number>(); x.check().run(); } }
+export function primary(x: Extended, c:boolean) { if(x instanceof Base) { const y=c?x.check():null; if(y) y.run(); } }
+export function alternate(x: Extended, c:boolean) { if(x instanceof Base) { const y=c?null:x.check(); if(y) y.run(); } }
+export function clash(x: Extended, v: Root) { if(x instanceof Base) { const y=x.check(); {const y=v;y.run();} y.run(); } }
+export async function projected(x:Future) {if(x instanceof AsyncBase) { const y=await x.check(); y.run(); }}
+export async function staticType(x:Future) {if(x instanceof AsyncBase) { const y:Root=await x.check(); y.run(); }}
+export function opposite(x: Alternate) { if(x instanceof Last) x.check().run(); }
+export function nullable(x: Child | undefined) { if(x instanceof Base) {const y=x.check(); y.run();} }
+export async function possible(x: AsyncChild | undefined) { if(x instanceof AsyncBase) {const y=await x.check(); y.run();} }`,
+    },
+    [
+      'Method:actual.ts:Base.check#0 -> Class:actual.ts:Root',
+      'Method:actual.ts:Child.check#0 -> Class:actual.ts:Branch',
+      'Method:actual.ts:Last.check#0 -> Class:actual.ts:Twig',
+      'Method:actual.ts:Other.check#0 -> Class:actual.ts:OtherRun',
+      'Method:actual.ts:AsyncBase.check#0 -> Class:actual.ts:Root',
+      'Method:actual.ts:AsyncChild.check#0 -> Class:actual.ts:Branch',
+      ...[
+        'direct',
+        'parent',
+        'save',
+        'plain',
+        'typed',
+        'primary',
+        'alternate',
+        'clash',
+        'nullable',
+      ].map((name) => `Function:app.ts:${name} -> Method:actual.ts:Child.check#0`),
+      'Function:app.ts:nested -> Method:actual.ts:Last.check#0',
+      'Function:app.ts:predicate -> Method:actual.ts:Last.check#0',
+      ...['other', 'flat', 'shadow', 'reset'].map(
+        (name) => `Function:app.ts:${name} -> Method:actual.ts:Base.check#0`,
+      ),
+      ...[
+        'direct',
+        'parent',
+        'save',
+        'plain',
+        'primary',
+        'alternate',
+        'projected',
+        'clash',
+        'nullable',
+        'possible',
+      ].map((name) => `Function:app.ts:${name} -> Method:actual.ts:Branch.run#0`),
+      'Function:app.ts:nested -> Method:actual.ts:Twig.run#0',
+      'Function:app.ts:predicate -> Method:actual.ts:Twig.run#0',
+      ...['other', 'flat', 'shadow', 'typed', 'reset', 'staticType', 'clash'].map(
+        (name) => `Function:app.ts:${name} -> Method:actual.ts:Root.run#0`,
+      ),
+      'Function:app.ts:predicate -> Function:actual.ts:isLast',
+      'Function:app.ts:reset -> Class:actual.ts:Base',
+      ...['projected', 'staticType', 'possible'].map(
+        (name) => `Function:app.ts:${name} -> Method:actual.ts:AsyncChild.check#0`,
+      ),
+      'Function:app.ts:opposite -> Method:actual.ts:Other.check#0',
+      'Function:app.ts:opposite -> Method:actual.ts:OtherRun.run#0',
+    ],
+  );
+});
+
+test('retains the first incompatible signature when testing classes without type aliases', async () => {
+  await assertCachedCalls(
+    {
+      'actual.ts': `export class Root { run() {} }
+export class Branch extends Root { override run() {} extra = 1 }
+export class OtherRun { run() {} label = '' }
+export class Base { check(): Root { return new Root(); } common = 0 }
+export class Child extends Base { override check(): Branch { return new Branch(); } extra = 1 }
+export class Sibling extends Base { override check(): Branch { return new Branch(); } label = '' }
+export class Other { check(): OtherRun { return new OtherRun(); } label = '' }
+export class Plain { check(): Root { return new Root(); } }
+export class Bare { check(): Branch { return new Branch(); } }
+export class Built { check() { return new Branch(); } }
+export class Wide {
+  ${Array.from({ length: 36 }, (_, i) => 'field' + i + '=0;').join(' ')}
+  check(): Branch { return new Branch(); }
+}`,
+      'app.ts': `import { Child, Base, Other, Sibling, Plain, Bare, Built, Wide } from './actual.js';
+class Decoy { check() {} run() {} }
+export function direct(x:Child) { if (x instanceof Other) x.check().run(); }
+export function saved(x:Child) { if (x instanceof Other) { const y=x.check(); y.run(); } }
+export function reverse(x:Other) { if (x instanceof Child) x.check().run(); }
+export function sibling(x:Child) { if (x instanceof Sibling) x.check().run(); }
+export function ordered(x:Base) { if (x instanceof Child && x instanceof Other) x.check().run(); }
+export function compatible(x:Plain) { if (x instanceof Bare) x.check().run(); }
+export function incompatible(x:Bare) { if (x instanceof Plain) x.check().run(); }
+export function mutable(x:Child) { if (x instanceof Other) { x=new Child(); x.check().run(); } }
+export function nested(x:Child) { if (x instanceof Other) { const x=new Other(); x.check().run(); } }
+export function inferred(x:Built) { if (x instanceof Plain) x.check().run(); }
+export function wide(x:Plain) { if (x instanceof Wide) x.check().run(); }
+export function wideConflict(x:Other) { if (x instanceof Wide && x) x.check().run(); }
+export function widePrior(x:Wide) { if (x instanceof Other) x.check().run(); }
+export function copied(x:Base) { if (x instanceof Child && x instanceof Base) { const a=x; const copy=a; x=new Base(); copy.check().run(); } }
+export function restored(x:Base) { if (x instanceof Child && x instanceof Base) { x=new Base(); const copy=x; copy.check().run(); } }
+export function annotated(x:Base) { if (x instanceof Child && x instanceof Base) { const copy:Base=x; copy.check().run(); } }
+export function captured(x:Base) { if (x instanceof Child) { const copy=x; return () => copy.check().run(); } }`,
+    },
+    [
+      'Method:actual.ts:Base.check#0 -> Class:actual.ts:Root',
+      'Method:actual.ts:Child.check#0 -> Class:actual.ts:Branch',
+      'Method:actual.ts:Sibling.check#0 -> Class:actual.ts:Branch',
+      'Method:actual.ts:Other.check#0 -> Class:actual.ts:OtherRun',
+      'Method:actual.ts:Plain.check#0 -> Class:actual.ts:Root',
+      'Method:actual.ts:Bare.check#0 -> Class:actual.ts:Branch',
+      'Method:actual.ts:Built.check#0 -> Class:actual.ts:Branch',
+      'Method:actual.ts:Wide.check#0 -> Class:actual.ts:Branch',
+      'Function:app.ts:captured.fn@18:82 -> Method:actual.ts:Child.check#0',
+      'Function:app.ts:captured.fn@18:82 -> Method:actual.ts:Branch.run#0',
+      ...['direct', 'saved', 'sibling', 'ordered', 'mutable', 'copied'].map(
+        (name) => `Function:app.ts:${name} -> Method:actual.ts:Child.check#0`,
+      ),
+      ...['reverse', 'nested', 'wideConflict'].map(
+        (name) => `Function:app.ts:${name} -> Method:actual.ts:Other.check#0`,
+      ),
+      'Function:app.ts:compatible -> Method:actual.ts:Bare.check#0',
+      'Function:app.ts:incompatible -> Method:actual.ts:Bare.check#0',
+      ...[
+        'direct',
+        'saved',
+        'sibling',
+        'ordered',
+        'mutable',
+        'compatible',
+        'incompatible',
+        'inferred',
+        'wide',
+        'widePrior',
+        'copied',
+      ].map((name) => `Function:app.ts:${name} -> Method:actual.ts:Branch.run#0`),
+      ...['reverse', 'nested', 'wideConflict'].map(
+        (name) => `Function:app.ts:${name} -> Method:actual.ts:OtherRun.run#0`,
+      ),
+      'Function:app.ts:mutable -> Class:actual.ts:Child',
+      'Function:app.ts:nested -> Class:actual.ts:Other',
+      'Function:app.ts:inferred -> Method:actual.ts:Built.check#0',
+      'Function:app.ts:wide -> Method:actual.ts:Wide.check#0',
+      'Function:app.ts:widePrior -> Method:actual.ts:Wide.check#0',
+      'Function:app.ts:copied -> Class:actual.ts:Base',
+      'Function:app.ts:restored -> Class:actual.ts:Base',
+      'Function:app.ts:restored -> Method:actual.ts:Base.check#0',
+      'Function:app.ts:annotated -> Method:actual.ts:Base.check#0',
+      'Function:app.ts:restored -> Method:actual.ts:Root.run#0',
+      'Function:app.ts:annotated -> Method:actual.ts:Root.run#0',
+    ],
+  );
+});
+
+test('keeps decorated methods on their declaring class after a guard', async () => {
+  await assertCachedCalls(
+    {
+      'actual.ts': `function inspect<T>(value:T, _context:unknown):T { return value; }
+export class A { run() {} extra = 1; }
+export class B { run() {} other = true; }
+@inspect
+export class Decorated {
+  @inspect
+  check() { return new A(); }
+}
+export class Plain { check() { return new B(); } }`,
+      'app.ts': `import { Decorated, Plain } from './actual.js';
+export function method(x:Decorated) { if (x instanceof Plain) x.check().run(); }
+export function opposite(x:Plain) { if (x instanceof Decorated) x.check().run(); }`,
+    },
+    [
+      'Method:actual.ts:Decorated.check#0 -> Class:actual.ts:A',
+      'Method:actual.ts:Plain.check#0 -> Class:actual.ts:B',
+      'Function:app.ts:method -> Method:actual.ts:Decorated.check#0',
+      'Function:app.ts:method -> Method:actual.ts:A.run#0',
+      'Function:app.ts:opposite -> Method:actual.ts:Plain.check#0',
+      'Function:app.ts:opposite -> Method:actual.ts:B.run#0',
+    ],
+  );
+});
+
+test('distinguishes primitive and constructed method results under structural guards', async () => {
+  await assertCachedCalls(
+    {
+      'values.ts': `export class A { run() {} left = 1; }
+export class B { run() {} right = ''; }`,
+      'app.ts': `import { A, B } from './values.js';
+class LocalA { check() { const value = new A(); return value; } }
+class LocalB { check() { const value = new B(); return value; } }
+class TaskA { async check() { return new A(); } }
+class TaskB { async check() { return new B(); } }
+class Numeric { check() { return 1; } }
+class Same { check() { return 2; } }
+class Textual { check() { return 'x'; } }
+export function local(x:LocalB) { if (x instanceof LocalA) x.check().run(); }
+export function task(x:TaskA) { if (x instanceof TaskB) x.check(); }
+export function different(x:Numeric) { if (x instanceof Textual) x.check(); }
+export function compatible(x:Numeric) { if (x instanceof Same) x.check(); }
+class Defaulted { check(flag=true) { return 1; } }
+class Optional { check(flag?:boolean) { return 1; } }
+export function defaulted(x:Defaulted) { if (x instanceof Textual) x.check(); }
+export function optional(x:Optional) { if (x instanceof Textual) x.check(); }`,
+    },
+    [
+      'Method:app.ts:LocalA.check#0 -> Class:values.ts:A',
+      'Method:app.ts:LocalB.check#0 -> Class:values.ts:B',
+      'Method:app.ts:TaskA.check#0 -> Class:values.ts:A',
+      'Method:app.ts:TaskB.check#0 -> Class:values.ts:B',
+      'Function:app.ts:local -> Method:app.ts:LocalB.check#0',
+      'Function:app.ts:local -> Method:values.ts:B.run#0',
+      'Function:app.ts:task -> Method:app.ts:TaskA.check#0',
+      'Function:app.ts:different -> Method:app.ts:Numeric.check#0',
+      'Function:app.ts:compatible -> Method:app.ts:Same.check#0',
+      'Function:app.ts:defaulted -> Method:app.ts:Defaulted.check#1',
+      'Function:app.ts:optional -> Method:app.ts:Optional.check#1',
+    ],
+  );
+});
+
+for (const file of ['types.ts', 'types.tsx']) {
+  test(
+    'keeps import type suffixes and runtime import expressions distinct in ' + file,
+    async () => {
+      const parser = await createParserForLanguage(typescriptProvider.id, file);
+      const source = [
+        "let entries: import('fs').Dirent[];",
+        "function f(items: readonly import('./m').Item<string>[], value: import('./m').Item['key']) {}",
+        "type Options = import('./m', { with: { 'resolution-mode': 'require' } }).Item[];",
+        "type Part = `${import('./m').Item['key']}`;",
+        "void import('./m').then(mod => mod.Item);",
+        "void import('./m').then['name'];",
+        "type Factory = typeof import('./m').Item<string>;",
+      ].join('\n');
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false);
+      const groups = typescriptProvider.emitScopeCaptures?.(source, file, tree) ?? [];
+      assert.deepEqual(
+        groups
+          .filter((group) => group['@type-binding.type'])
+          .map((group) => [group['@type-binding.name'].text, group['@type-binding.type'].text]),
+        [
+          ['entries', "import('fs').Dirent[]"],
+          ['items', "readonly import('./m').Item<string>[]"],
+          ['value', "import('./m').Item['key']"],
+        ],
+      );
+      assert.deepEqual(
+        groups
+          .filter((group) => group['@import.statement'])
+          .map((group) => [
+            group['@import.statement'].range.startLine,
+            !!group['@import.type-only'],
+            group['@import.loader']?.text,
+          ]),
+        [
+          [1, true, undefined],
+          [2, true, undefined],
+          [2, true, undefined],
+          [3, true, 'require'],
+          [4, true, undefined],
+          [5, false, undefined],
+          [6, false, undefined],
+          [7, true, undefined],
+        ],
+      );
+      for (const invalid of [
+        "function f(items: import('./m').Item\n[]) {}",
+        "let value: import('./m', options).Item[];",
+        "let value: import('./m',).Item[];",
+        "let value: import('./m')?.Item[];",
+        "const value = import('./m').Item[];",
+        "type Broken = import('./m').Item<number> && Other;",
+        "const broken = value as import('./m').Item[].field;",
+      ]) {
+        const input = parser.parse(invalid);
+        assert.ok(
+          (typescriptProvider.recoverParseTree?.(input, invalid) ?? input).rootNode.hasError,
+        );
+      }
+    },
+  );
+
+  test('binds an imported array suffix before a union or intersection in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    for (const [operator, type] of [
+      ['|', 'union_type'],
+      ['&', 'intersection_type'],
+    ]) {
+      const source = `type R𝒯 = Other ${operator} import('./m').Item /* comment */ [];`;
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false);
+      const array = tree.rootNode.descendantsOfType('array_type')[0];
+      assert.equal(array?.text, "import('./m').Item /* comment */ []");
+      assert.equal(array?.parent?.type, type);
+      assert.equal(array?.startIndex, source.indexOf('import('));
+    }
+    const cast = "const result = value as import('./m').Item['key'];";
+    const rawCast = parser.parse(cast);
+    const tree = typescriptProvider.recoverParseTree?.(rawCast, cast) ?? rawCast;
+    assert.equal(tree.rootNode.hasError, false);
+    const lookup = tree.rootNode.descendantsOfType('lookup_type')[0];
+    assert.equal(lookup?.text, "import('./m').Item['key']");
+    assert.equal(lookup?.parent?.type, 'as_expression');
+  });
+
+  test('preserves conditional infer boundaries in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    const valid = [
+      '(infer U extends string ? 1 : 0)',
+      '{ [P in infer U extends keyof T ? 1 : 0]: T }',
+      '{ [P in keyof T as infer U extends P ? 1 : 0]: T }',
+      '[infer U extends string ? 1 : 0]',
+      '{ value: infer U extends string ? 1 : 0 }',
+      'Promise<infer U extends string ? 1 : 0>',
+      '() => infer U extends string ? 1 : 0',
+      'new () => (infer U extends string ? 1 : 0)',
+      'new () => infer U extends string ? 1 : 0',
+      '(new () => infer U extends string ? 1 : 0)',
+      '((new () => infer U extends string ? 1 : 0))',
+      'abstract new () => infer U extends string ? 1 : 0 /* gap */',
+      'T[infer U extends string ? keyof T : never]',
+      '((a: infer U extends string ? 1 : 0) => void)',
+      'keyof infer U extends string',
+      'infer U extends string',
+    ];
+    // The grammar accepts this index key. The checker rejects generic index keys (TS1337).
+    const syntaxOnly = ['{ [key: infer U extends string ? string : number]: T }'];
+    for (const operand of [...valid, ...syntaxOnly]) {
+      const source = 'type Picked𝒯<T> = T extends ' + operand + ' ? U : never';
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false, operand);
+      if (operand.includes('new () => infer U')) {
+        const [signature] = tree.rootNode.descendantsOfType('constructor_type');
+        assert.equal(
+          signature?.childForFieldName('type')?.text,
+          'infer U extends string ? 1 : 0',
+          operand,
+        );
+      }
+      const expected = operand.includes('?') ? 'infer U' : 'infer U extends string';
+      assert.deepEqual(
+        tree.rootNode.descendantsOfType('infer_type').map((node) => [node.startIndex, node.text]),
+        [[source.indexOf('infer U'), expected]],
+        operand,
+      );
+    }
+    for (const result of [
+      '(infer U)',
+      '(infer U) extends string ? 1 : 0',
+      '((infer U)) /* gap */ extends string ? 1 : 0',
+      'new () => (infer U) extends string ? 1 : 0',
+      '((infer U) extends string ? 1 : 0)',
+    ]) {
+      const source = 'type A<T> = T extends new () => ' + result + ' ? U : never';
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false, result);
+      const [signature] = tree.rootNode.descendantsOfType('constructor_type');
+      assert.equal(signature?.childForFieldName('type')?.text, result);
+    }
+    for (const operand of [
+      '(infer U\nextends string ? 1 : 0)',
+      '(a: infer U extends string ? 1 : 0) => void',
+      'new () => infer U\nextends string ? 1 : 0',
+      'new (a: infer U extends string ? 1 : 0) => void',
+      'new () => (infer U) extends string ? 1 :',
+    ]) {
+      const invalid = 'type A<T> = T extends ' + operand + ' ? U : never';
+      const raw = parser.parse(invalid);
+      assert.ok((typescriptProvider.recoverParseTree?.(raw, invalid) ?? raw).rootNode.hasError);
+    }
+  });
+}

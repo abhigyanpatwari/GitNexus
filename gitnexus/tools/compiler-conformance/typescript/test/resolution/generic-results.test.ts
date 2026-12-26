@@ -1,0 +1,766 @@
+import { it } from 'node:test';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+
+it('retains derived generic inputs when a guard tests their own base', async () => {
+  const child = ['derived', 'alias', 'predicate', 'property', 'optional', 'staticKey'];
+  // A required field on Peer preserves the first arm of the intersection.
+  const intersections = ['intersection', 'snapshot', 'saved'];
+  await assertCachedCalls(
+    {
+      'app.ts': `class Base { run() {} }
+class Child extends Base { override run() {} key = 1; }
+class Peer extends Base { override run() {} other = 1; }
+class Optional { run() {} option?: string; }
+class Static { run() {} static flag = true; }
+function id<T>(value: T): T { return value; }
+function isBase(x: Base): x is Base { return x instanceof Base; }
+export function derived(x: Child) { if (x instanceof Base) id(x).run(); }
+export function alias(x: Child) { const ok = x instanceof Base; if (ok) id(x).run(); }
+export function predicate(x: Child) { if (isBase(x)) id(x).run(); }
+export function property(x: { item: Child }) { if (x.item instanceof Base) id(x.item).run(); }
+export function optional(x: Optional) { if (x instanceof Child) id(x).run(); }
+export function staticKey(x: Static) { if (x instanceof Child) id(x).run(); }
+export function intersection(x: Peer) { const ok = x instanceof Child; if (ok) id(x).run(); }
+export function snapshot(x: Peer) { if (x instanceof Child) { const y = x; id(y).run(); } }
+export function saved(x: Peer) { if (x instanceof Child) { const y = id(x); y.run(); } }`,
+    },
+    [
+      ...[...child, ...intersections].map(
+        (name) => `Function:app.ts:${name} -> Function:app.ts:id`,
+      ),
+      ...child.map((name) => `Function:app.ts:${name} -> Method:app.ts:Child.run#0`),
+      ...intersections.map((name) => `Function:app.ts:${name} -> Method:app.ts:Peer.run#0`),
+      'Function:app.ts:predicate -> Function:app.ts:isBase',
+    ],
+  );
+});
+
+it('uses the selected method signature on an intersected generic argument', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Common {}
+class Numbers extends Common { run(n: number) {} }
+class Texts extends Common { run(s: string) {} }
+class First { run() {} own = 1; other(x: number) {} }
+class Second { run() {} peer = 1; other(x: string) {} }
+class Root { run() {} shared = 1; }
+class Earlier extends Root { override run() {} override shared = 2; }
+class Later extends Root { override run() {} other = 3; }
+function id<T>(x: T): T { return x; }
+export function numeric(x: Numbers) { if (x instanceof Texts) id(x).run(1); }
+export function textual(x: Numbers) { if (x instanceof Texts) id(x).run('key'); }
+export function separate(x: First) { if (x instanceof Second) id(x).run(); }
+export function inherited(x: Earlier) { if (x instanceof Later) id(x).run(); }`,
+    },
+    [
+      ...['numeric', 'textual', 'separate', 'inherited'].map(
+        (name) => `Function:app.ts:${name} -> Function:app.ts:id`,
+      ),
+      'Function:app.ts:numeric -> Method:app.ts:Numbers.run#1',
+      'Function:app.ts:textual -> Method:app.ts:Texts.run#1',
+      'Function:app.ts:separate -> Method:app.ts:First.run#0',
+      'Function:app.ts:inherited -> Method:app.ts:Later.run#0',
+    ],
+  );
+});
+
+it('distinguishes incompatible primitive properties on guarded class arguments', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Count { value = 1; run() {} }
+class More { value = 2; run() {} }
+class Label { value = 'a'; run() {} }
+class Amount { value: number = 3; run() {} }
+class Large { value = 42n; run() {} }
+function id<T>(x: T): T { return x; }
+export function conflict(x: Count) { if (x instanceof Label) id(x).run(); }
+export function sameKind(x: Count) { if (x instanceof More) id(x).run(); }
+export function annotated(x: Label) { if (x instanceof Amount) id(x).run(); }
+export function bigint(x: Large) { if (x instanceof Count) id(x).run(); }`,
+    },
+    [
+      ...['conflict', 'sameKind', 'annotated', 'bigint'].map(
+        (name) => `Function:app.ts:${name} -> Function:app.ts:id`,
+      ),
+      'Function:app.ts:conflict -> Method:app.ts:Count.run#0',
+      'Function:app.ts:sameKind -> Method:app.ts:More.run#0',
+      'Function:app.ts:annotated -> Method:app.ts:Label.run#0',
+      'Function:app.ts:bigint -> Method:app.ts:Large.run#0',
+    ],
+  );
+});
+
+it('keeps aliased tests on readonly named fields and constructor properties', async () => {
+  const base = ['writable', 'ordinary', 'pending', 'reassigned'];
+  const child = ['field', 'parameter', 'predicate', 'nested', 'reverse', 'qualified'];
+  await assertCachedCalls(
+    {
+      'owners.ts': `export class Base { run() {} }
+export class Child extends Base { override run() {} key = 1; }
+export class Mutable { item!: Base; constructor(item: Child) {} }
+export class Frozen { readonly item!: Base; }
+export class Locked { constructor(readonly item: Base) {} }
+export function check(x: Base): x is Child { return x instanceof Child; }`,
+      'app.ts': `import { Base as Root, Child as Actual, Mutable, Frozen, Locked, check } from './owners.js';
+import * as Types from './owners.js';
+class Qualified { readonly item!: Types.Base; }
+class Base { run() {} }
+class Child { run() {} }
+function probe(x: Root): boolean { return x instanceof Actual; }
+function id<T>(x: T): T { return x; }
+export function writable(x: Mutable) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function field(x: Frozen) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function parameter(x: Locked) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function predicate(x: Locked) { const ok = check(x.item); if (ok) id(x.item).run(); }
+export function ordinary(x: Mutable) { const ok = check(x.item); if (ok) id(x.item).run(); }
+export function nested(x: Mutable) { if (x.item instanceof Actual) { const ok = x.item instanceof Root; if (ok) id(x.item).run(); } }
+export function reverse(x: Frozen) { if (x.item instanceof Actual) { const ok = x.item instanceof Root; if (ok) id(x.item).run(); } }
+export function qualified(x: Qualified) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function pending(x: Mutable) { const ok = x.item instanceof Actual; if (ok) { if (probe(x.item)) id(x.item).run(); } }
+export function reassigned(x: Locked, next: Locked) { const ok = x.item instanceof Actual; x = next; if (ok) id(x.item).run(); }`,
+    },
+    [
+      ...[...base, ...child].map((name) => `Function:app.ts:${name} -> Function:app.ts:id`),
+      ...base.map((name) => `Function:app.ts:${name} -> Method:owners.ts:Base.run#0`),
+      ...child.map((name) => `Function:app.ts:${name} -> Method:owners.ts:Child.run#0`),
+      'Function:app.ts:predicate -> Function:owners.ts:check',
+      'Function:app.ts:ordinary -> Function:owners.ts:check',
+      'Function:app.ts:pending -> Function:app.ts:probe',
+    ],
+  );
+});
+
+it('resolves an aliased property test at its nearest unique declaration', async () => {
+  const child = ['direct', 'extended', 'fixed', 'inherited', 'nested'];
+  const base = ['mutable', 'own', 'write'];
+  // Both overrides declare item as any. Neither can inherit a run target.
+  const unknown = ['hidden', 'merged'];
+  await assertCachedCalls(
+    {
+      'owners.ts': `export class Base { run() {} }
+export class Child extends Base { override run() {} key = 1; }
+export interface Locked { readonly item: Base; }
+export interface Extended extends Locked {}
+export type Fixed = { readonly item: Base };
+export type Writable = { item: Base };
+export class Holder { readonly item!: Base; }
+export class Derived extends Holder { constructor() { super(); } }
+export class Replacement extends Holder { declare item: Base; }
+export class Hidden extends Holder { constructor(public override item = null as any) { super(); } }
+export interface Merged extends Writable {}
+export interface Merged { item: any; }`,
+      'app.ts': `import { Base as Root, Child as Actual } from './owners.js';
+import type { Locked as Config, Extended, Fixed, Writable, Derived, Replacement, Hidden, Merged } from './owners.js';
+class Base { run() {} }
+class Child { run() {} }
+class Locked { item!: Base; }
+function id<T>(x: T): T { return x; }
+export function direct(x: Config) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function extended(x: Extended) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function fixed(x: Fixed) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function mutable(x: Writable) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function inherited(x: Derived) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function own(x: Replacement) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function write(x: Fixed, next: Fixed) { const ok = x.item instanceof Actual; x = next; if (ok) id(x.item).run(); }
+export function nested(x: Config) { if (x.item instanceof Actual) { const ok = x.item instanceof Root; if (ok) id(x.item).run(); } }
+export function hidden(x: Hidden) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function merged(x: Merged) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }`,
+    },
+    [
+      ...[...base, ...child, ...unknown].map(
+        (name) => `Function:app.ts:${name} -> Function:app.ts:id`,
+      ),
+      ...base.map((name) => `Function:app.ts:${name} -> Method:owners.ts:Base.run#0`),
+      ...child.map((name) => `Function:app.ts:${name} -> Method:owners.ts:Child.run#0`),
+    ],
+  );
+});
+
+it('uses a generic property argument at its narrowed receiver and declaration', async () => {
+  const base = [
+    'plain',
+    'param',
+    'discarded',
+    'reset',
+    'mutable',
+    'staticFirst',
+    'maybeMutable',
+    'bound',
+    'writable',
+    'arrayReceiver',
+    'userReadonly',
+  ];
+  const child = [
+    'direct',
+    'alias',
+    'snapshot',
+    'predicate',
+    'asserted',
+    'member',
+    'readonly',
+    'first',
+    'inferred',
+    'optional',
+    'instanceFirst',
+    'argument',
+    'wider',
+    'view',
+    'listReceiver',
+    'userAwaited',
+  ];
+  await assertCachedCalls(
+    {
+      'actual.ts': `class Piece { run() {} }
+export class T { run() {} slice() {} readonly item!: Piece; }
+export class List<T> { run() {} readonly item!: T; }
+export class Source { run() {} then(done: (value: Piece) => void) {} }
+export class Optional { run() {} then?(done: (value: Piece) => void): void; }
+export class Static { run() {} static then(done: (value: Piece) => void) {} }
+class Numeric { then(done: (value: number) => void) {} }
+export class Inherited extends Numeric { toFixed() {} }
+export class Producer { toFixed() {} constructor(public then: (done: (value: number) => void) => void) {} }`,
+      'owners.ts': `import type * as Foreign from './actual.js';
+export class Base { run() {} }
+export class Child extends Base { override run() {} key = 1; }
+export class Box { item!: Base; }
+export class Locked { constructor(readonly item: Base) {} }
+export class Other { readonly item!: Child; }
+export class Peer extends Base { override run() {} other = 1; }
+export class Grand extends Child { override run() {} extra = true; }
+export class Maybe { readonly item?: Base; }
+export class StaticFirst { static readonly item: Child; item!: Base; }
+export class InstanceFirst { readonly item!: Child; static item: Base; }
+export class Unknown { static readonly item: Child; item!: any; }
+export class MaybeMutable { item?: Base; }
+class Root { run() {} }
+class T { run() {} }
+class List<T> { run() {} }
+class Array<T> { run() {} }
+export class Collections<T> {
+  readonly local!: List<Foreign.T>;
+  readonly foreign!: Foreign.List<Foreign.T>;
+  readonly array!: Array<T>;
+  readonly items!: T[];
+  readonly others!: Foreign.T[];
+  readonly frozen!: Readonly<Foreign.T>;
+  readonly settled!: Awaited<Foreign.T>;
+  readonly delivery!: Awaited<Foreign.Source>;
+  readonly optional!: Awaited<Foreign.Optional>;
+  readonly staticMethod!: Awaited<Foreign.Static>;
+  readonly inherited!: Awaited<Foreign.Inherited>;
+  readonly producer!: Awaited<Foreign.Producer>;
+}
+export class Holder<T> { constructor(readonly item: T) {} }
+export class Qualified<T> { readonly item!: Foreign.T; }
+export interface QualifiedView<T> { readonly item: Foreign.T; }
+export interface View<T> { readonly item: T; }
+export type Writable<T> = { item: T };
+export function check(x: Box): boolean { return x instanceof Other; }
+export function isOther(x: Box): x is Other { return x instanceof Other; }
+export function asOther(x: Box): asserts x is Other { if (!(x instanceof Other)) throw 0; }
+export function asChild(x: Base): asserts x is Child { if (!(x instanceof Child)) throw 0; }`,
+      'app.ts': `import { Base as Root, Child as Actual, Grand as Leaf, Maybe, Box, Locked, Other, Peer, check, isOther, asOther, asChild } from './owners.js';
+import type { StaticFirst, InstanceFirst, Unknown, MaybeMutable, Holder as Param, View, Writable, Qualified, QualifiedView, Collections } from './owners.js';
+import type * as Model from './actual.js';
+class T { run() {} slice() {} }
+class Array<T> { run() {} readonly item!: Root; }
+class List<T> { run() {} readonly item!: Actual; }
+class Readonly<T> { readonly item!: Root; }
+class Awaited<T> { readonly item!: Actual; }
+class Base { run() {} }
+class Child { run() {} }
+class Grand { run() {} }
+function id<T>(x: T): T { return x; }
+export function plain(x: Box) { id(x.item).run(); }
+export function inferred() { const x = new Other(); id(x.item).run(); }
+export function param(x: Locked) { const y = id(x.item); y.run(); }
+export function direct(x: Box) { if (x instanceof Other && x.item instanceof Root) id(x.item).run(); }
+export function alias(x: Box) { const ok = x instanceof Other; if (ok) id(x.item).run(); }
+export function snapshot(x: Box) { if (x instanceof Other && check(x)) { const y = x; id(y.item).run(); } }
+export function predicate(x: Box) { const y = x; if (isOther(y)) id(y.item).run(); }
+export function discarded(x: Box) { isOther(x); id(x.item).run(); }
+export function asserted(x: Box) { asOther(x); id(x.item).run(); }
+export function member(x: Box) { asChild(x.item); id(x.item).run(); }
+export function reset(x: Box, next: Box) { asOther(x); x = next; id(x.item).run(); }
+export function first(x: Locked) { const ok = x.item instanceof Actual; if (ok && x.item instanceof Peer) id(x.item).run(); }
+export function optional(x: Maybe) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function ancestor(x: Locked) { if (x.item instanceof Leaf && x.item instanceof Root) id(x.item).run(); }
+export function staticFirst(x: StaticFirst) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function instanceFirst(x: InstanceFirst) { const ok = x.item instanceof Root; if (ok) id(x.item).run(); }
+export function dynamic(x: Unknown) { id(x.item).run(); }
+export function maybeMutable(x: MaybeMutable) { const ok = x.item instanceof Actual; if (ok) id(x.item)?.run(); }
+export function argument(x: Param<Root>) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function wider(x: Param<Actual>) { const ok = x.item instanceof Root; if (ok) id(x.item).run(); }
+export function bound<T extends Root>(x: Param<T>) { id(x.item).run(); }
+export function view(x: View<Actual>) { id(x.item).run(); }
+export function writable(x: Writable<Root>) { const ok = x.item instanceof Actual; if (ok) id(x.item).run(); }
+export function qualified(x: Qualified<T>) { id(x.item).run(); }
+export function signature(x: QualifiedView<T>) { id(x.item).run(); }
+export function localList(x: Collections<T>) { id(x.local).run(); }
+export function foreignList(x: Collections<T>) { id(x.foreign).run(); }
+export function localArray(x: Collections<T>) { id(x.array).run(); }
+export function element(x: Collections<T>) { id(x.items).slice(); }
+export function foreignElement(x: Collections<T>) { id(x.others).slice(); }
+export function listReceiver(x: List<Model.T>) { id(x.item).run(); }
+export function arrayReceiver(x: Array<Model.T>) { id(x.item).run(); }
+export function modelReceiver(x: Model.List<Model.T>) { id(x.item).run(); }
+export function frozen(x: Collections<T>) { id(x.frozen).run(); }
+export function settled(x: Collections<T>) { id(x.settled).run(); }
+export function delivery(x: Collections<T>) { id(x.delivery).run(); }
+export function optionalThen(x: Collections<T>) { id(x.optional).run(); }
+export function staticThen(x: Collections<T>) { id(x.staticMethod).run(); }
+export function inherited(x: Collections<T>) { id(x.inherited).toFixed(); }
+export function producer(x: Collections<T>) { id(x.producer).toFixed(); }
+export function userReadonly(x: Readonly<Model.T>) { id(x.item).run(); }
+export function userAwaited(x: Awaited<Model.T>) { id(x.item).run(); }
+export function opaque(x: Param<any>) { id(x.item).run(); }
+export function readonly(x: Locked) { const a = x.item instanceof Actual; if (a) { const b = x.item instanceof Root; if (b) id(x.item).run(); } }
+export function mutable(x: Box) { const a = x.item instanceof Actual; if (a) { const b = x.item instanceof Root; if (b) id(x.item).run(); } }`,
+    },
+    [
+      ...[...base, ...child].map((name) => `Function:app.ts:${name} -> Function:app.ts:id`),
+      ...base.map((name) => `Function:app.ts:${name} -> Method:owners.ts:Base.run#0`),
+      ...child.map((name) => `Function:app.ts:${name} -> Method:owners.ts:Child.run#0`),
+      'Function:app.ts:inferred -> Class:owners.ts:Other',
+      'Function:app.ts:ancestor -> Function:app.ts:id',
+      'Function:app.ts:ancestor -> Method:owners.ts:Grand.run#0',
+      'Function:app.ts:dynamic -> Function:app.ts:id',
+      'Function:app.ts:opaque -> Function:app.ts:id',
+      'Function:app.ts:localList -> Function:app.ts:id',
+      'Function:app.ts:localList -> Method:owners.ts:List.run#0',
+      'Function:app.ts:foreignList -> Function:app.ts:id',
+      'Function:app.ts:foreignList -> Method:actual.ts:List.run#0',
+      'Function:app.ts:localArray -> Function:app.ts:id',
+      'Function:app.ts:localArray -> Method:owners.ts:Array.run#0',
+      'Function:app.ts:element -> Function:app.ts:id',
+      'Function:app.ts:foreignElement -> Function:app.ts:id',
+      'Function:app.ts:modelReceiver -> Function:app.ts:id',
+      'Function:app.ts:modelReceiver -> Method:actual.ts:T.run#0',
+      'Function:app.ts:frozen -> Function:app.ts:id',
+      'Function:app.ts:frozen -> Method:actual.ts:T.run#0',
+      'Function:app.ts:settled -> Function:app.ts:id',
+      'Function:app.ts:settled -> Method:actual.ts:T.run#0',
+      'Function:app.ts:delivery -> Function:app.ts:id',
+      'Function:app.ts:delivery -> Method:actual.ts:Piece.run#0',
+      'Function:app.ts:optionalThen -> Function:app.ts:id',
+      'Function:app.ts:optionalThen -> Method:actual.ts:Optional.run#0',
+      'Function:app.ts:staticThen -> Function:app.ts:id',
+      'Function:app.ts:staticThen -> Method:actual.ts:Static.run#0',
+      'Function:app.ts:inherited -> Function:app.ts:id',
+      'Function:app.ts:producer -> Function:app.ts:id',
+      'Function:app.ts:qualified -> Function:app.ts:id',
+      'Function:app.ts:qualified -> Method:actual.ts:T.run#0',
+      'Function:app.ts:signature -> Function:app.ts:id',
+      'Function:app.ts:signature -> Method:actual.ts:T.run#0',
+      'Function:app.ts:snapshot -> Function:owners.ts:check',
+      'Function:app.ts:predicate -> Function:owners.ts:isOther',
+      'Function:app.ts:discarded -> Function:owners.ts:isOther',
+      'Function:app.ts:asserted -> Function:owners.ts:asOther',
+      'Function:app.ts:member -> Function:owners.ts:asChild',
+      'Function:app.ts:reset -> Function:owners.ts:asOther',
+    ],
+  );
+});
+
+it('keeps the declaring namespace on assigned generic property results', async () => {
+  const targets = {
+    literal: 'actual.ts:T',
+    param: 'actual.ts:T',
+    optional: 'actual.ts:T',
+    wrapper: 'actual.ts:Generic',
+    wrappedParam: 'actual.ts:Generic',
+    frozen: 'actual.ts:T',
+    settled: 'actual.ts:T',
+    supplied: 'actual.ts:T',
+    ordinary: 'app.ts:Decoy',
+  };
+  await assertCachedCalls(
+    {
+      'actual.ts': `export class T { run() {} }
+export class Generic<U> { run() {} }`,
+      'owners.ts': `import type * as Models from './actual.js';
+class T { run() {} }
+export type Literal<T> = { readonly item: Models.T };
+export class Param<T> { constructor(readonly item: Models.T) {} }
+export class Optional<T> { constructor(readonly item?: Models.T) {} }
+export class Wrapped<T> { constructor(readonly item: Models.Generic<T>) {} }
+export class Ordinary<T> { constructor(item: Models.T) {} readonly item!: T; }
+export class Bucket<T> {
+  readonly item!: T;
+  readonly wrapper!: Models.Generic<T>;
+  readonly frozen!: Readonly<Models.T>;
+  readonly settled!: Awaited<Models.T>;
+}`,
+      'app.ts': `import type { Literal, Param, Optional, Wrapped, Ordinary, Bucket } from './owners.js';
+import type * as Source from './actual.js';
+class Decoy { run() {} }
+namespace Models {
+  export class T { run() {} }
+  export class Generic<U> { run() {} }
+}
+function id<A>(x: A): A { return x; }
+export function literal(x: Literal<Decoy>) { const out = id(x.item); out.run(); }
+export function param(x: Param<Decoy>) { id(x.item).run(); }
+export function optional(x: Optional<Decoy>) { id(x.item)?.run(); }
+export function wrapper(x: Bucket<Decoy>) { const out = id(x.wrapper); out.run(); }
+export function wrappedParam(x: Wrapped<Decoy>) { id(x.item).run(); }
+export function frozen(x: Bucket<Decoy>) { const out = id(x.frozen); out.run(); }
+export function settled(x: Bucket<Decoy>) { const out = id(x.settled); out.run(); }
+export function supplied(x: Bucket<Source.T>) { const out = id(x.item); out.run(); }
+export function ordinary(x: Ordinary<Decoy>) { id(x.item).run(); }`,
+    },
+    Object.entries(targets).flatMap(([name, owner]) => [
+      `Function:app.ts:${name} -> Function:app.ts:id`,
+      `Function:app.ts:${name} -> Method:${owner}.run#0`,
+    ]),
+  );
+});
+
+it('resolves forwarded and fixed property arguments in their own scopes', async () => {
+  const targets = {
+    powered: 'actual.ts:Payload',
+    relay: 'actual.ts:Payload',
+    fixed: 'owners.ts:Payload',
+    qualified: 'actual.ts:Payload',
+    local: 'actual.ts:Payload',
+    nominal: 'owners.ts:Payload',
+    renamed: 'actual.ts:Payload',
+    caller: 'app.ts:Payload',
+    bounded: 'actual.ts:Payload',
+  };
+  await assertCachedCalls(
+    {
+      'actual.ts': `export class Payload { run() {} }`,
+      'owners.ts': `import type * as Model from './actual.js';
+export class Payload { run() {} }
+class Real { run() {} }
+export class Holder<T> { constructor(readonly item: T) {} }
+export type Powered<T> = Holder<T>;
+export type Relay<U> = Powered<U>;
+export type Fixed<T> = Relay<Payload>;
+export type Qualified = Powered<Model.Payload>;
+export type LocalPayload = Payload;
+export type Renamed = Model.Payload;`,
+      'app.ts': `import type { Powered as Public, Relay, Fixed, Qualified, LocalPayload, Renamed } from './owners.js';
+import type { Payload as Real } from './actual.js';
+class Payload { run() {} }
+class Holder<T> { readonly item!: Payload; }
+namespace Model { export class Payload { run() {} } }
+type Forward<X> = Public<X>;
+function id<U>(x: U): U { return x; }
+export function powered(x: Public<Real>) { id(x.item).run(); }
+export function relay(x: Relay<Real>) { const out = id(x.item); out.run(); }
+export function fixed(x: Fixed<Real>) { const out = id(x.item); out.run(); }
+export function qualified(x: Qualified) { const out = id(x.item); out.run(); }
+export function local(x: Forward<Real>) { id(x.item).run(); }
+export function nominal(x: Public<LocalPayload>) { id(x.item).run(); }
+export function renamed(x: Public<Renamed>) { id(x.item).run(); }
+export function caller(x: Relay<Payload>) { id(x.item).run(); }
+export function bounded<X extends Real>(x: Public<X>) { id(x.item).run(); }
+export function dynamic(x: Public<any>) { id(x.item).run(); }`,
+    },
+    [
+      ...Object.entries(targets).flatMap(([name, owner]) => [
+        `Function:app.ts:${name} -> Function:app.ts:id`,
+        `Function:app.ts:${name} -> Method:${owner}.run#0`,
+      ]),
+      'Function:app.ts:dynamic -> Function:app.ts:id',
+    ],
+  );
+});
+
+it('infers a single instanceof predicate only for its unchanged parameter', async () => {
+  const calls = [
+    ['declaration', 'direct', 'Child'],
+    ['expression', 'arrow', 'Child'],
+    ['property', 'direct', 'Child'],
+    ['saved', 'direct', 'Child'],
+    ['annotation', 'typed', 'Base'],
+    ['context', 'contextual', 'Base'],
+    ['reassigned', 'changed', 'Base'],
+    ['shadowed', 'nested', 'Base'],
+    ['conjunction', 'both', 'Base'],
+    ['otherValue', 'unrelated', 'Base'],
+  ];
+  await assertCachedCalls(
+    {
+      'owners.ts': `export class Base { run() {} }
+export class Child extends Base { override run() {} enabled = true; }
+export function direct(x: Base) { return x instanceof Child; }
+export const arrow = (x: Base) => x instanceof Child;
+export function typed(x: Base): boolean { return x instanceof Child; }
+export const contextual: (x: Base) => boolean = (x: Base) => x instanceof Child;
+const other: Base = { run() {} };
+export function changed(x: Base) { x = other; return x instanceof Child; }
+export function nested(x: Base) { return ((x: Base) => x instanceof Child)(other); }
+export function both(x: Base) { return x instanceof Child && x.enabled; }
+export function unrelated(x: Base) { return other instanceof Child; }`,
+      'app.ts': `import { Base, direct as check, arrow, typed, contextual, changed, nested, both, unrelated } from './owners.js';
+class Child { run() {} }
+function id<T>(x: T): T { return x; }
+export function declaration(x: Base) { if (check(x)) id(x).run(); }
+export function expression(x: Base) { if (arrow(x)) id(x).run(); }
+export function property(x: { item: Base }) { if (check(x.item)) id(x.item).run(); }
+export function saved(x: Base) { const ok = check(x); if (ok) id(x).run(); }
+export function annotation(x: Base) { if (typed(x)) id(x).run(); }
+export function context(x: Base) { if (contextual(x)) id(x).run(); }
+export function reassigned(x: Base) { if (changed(x)) id(x).run(); }
+export function shadowed(x: Base) { if (nested(x)) id(x).run(); }
+export function conjunction(x: Base) { if (both(x)) id(x).run(); }
+export function otherValue(x: Base) { if (unrelated(x)) id(x).run(); }`,
+    },
+    calls.flatMap(([caller, guard, owner]) => [
+      `Function:app.ts:${caller} -> Function:owners.ts:${guard}`,
+      `Function:app.ts:${caller} -> Function:app.ts:id`,
+      `Function:app.ts:${caller} -> Method:owners.ts:${owner}.run#0`,
+    ]),
+  );
+});
+
+it('keeps guarded generic inputs with their branch and declared owner across replay', async () => {
+  const child = [
+    'property',
+    'saved',
+    'local',
+    'propertyPredicate',
+    'after',
+    'alias',
+    'copied',
+    'later',
+    'stable',
+    'loop',
+    'matched',
+  ];
+  const base = ['mutable', 'fallthrough', 'changed', 'replaced', 'explicit', 'hidden'];
+  await assertCachedCalls(
+    {
+      'owners.ts': `export class Base { run() {} }
+export class Child extends Base { override run() {} tag = true; }
+export class Decoy extends Base { override run() {} other = true; }
+export function isChild(value: Base): value is Child { return value instanceof Child; }`,
+      'app.ts': `import { Base, Child, isChild as check } from './owners.js';
+function id<T>(value: T): T { return value; }
+export function property(x: { item: Base }) { if (x.item instanceof Child) id(x.item).run(); }
+export function saved(x: { item: Base }) {
+  if (x.item instanceof Child) { const y = id(x.item); y.run(); }
+}
+export function local(x: Base) {
+  const row: { item: Base } = { item: x };
+  if (row.item instanceof Child) id(row.item).run();
+}
+export function propertyPredicate(x: { item: Base }) {
+  if (check(x.item)) { class Child { run() {} } id(x.item).run(); }
+}
+export function after(x: { item: Base }) {
+  if (!(x.item instanceof Child)) return;
+  id(x.item).run();
+}
+export function alias(x: Base) {
+  const ok = x instanceof Child;
+  if (ok) { const y = id(x); y.run(); }
+}
+export function copied(x: Base, next: Base) {
+  if (x instanceof Child) { const y = x; x = next; id(y).run(); }
+}
+export function later(x: Base) { if (!check(x)) return; id(x).run(); }
+export function stable(x: { readonly item: Base }) {
+  const ok = x.item instanceof Child;
+  if (ok) id(x.item).run();
+}
+export function mutable(x: { item: Base }) {
+  const ok = x.item instanceof Child;
+  if (ok) id(x.item).run();
+}
+export function loop(x: Base) { while (x instanceof Child) { id(x).run(); break; } }
+export function matched(x: Base) { switch (true) { case x instanceof Child: id(x).run(); break; } }
+export function fallthrough(x: Base, flag: boolean) {
+  switch (true) { case flag: case x instanceof Child: id(x).run(); break; }
+}
+export function changed(x: { item: Base }, next: Base) {
+  if (x.item instanceof Child) { x['item'] = next; id(x.item).run(); }
+}
+export function replaced(x: { item: Base }, next: Base) {
+  if (x.item instanceof Child) { [x.item] = [next]; id(x.item).run(); }
+}
+export function explicit(x: Base) { if (x instanceof Child) id<Base>(x).run(); }
+export function hidden(x: { item: Base }, next: Base) {
+  if (x.item instanceof Child) { const x: { item: Base } = { item: next }; id(x.item).run(); }
+}`,
+    },
+    [
+      ...[...child, ...base].map((name) => `Function:app.ts:${name} -> Function:app.ts:id`),
+      ...child.map((name) => `Function:app.ts:${name} -> Method:owners.ts:Child.run#0`),
+      ...base.map((name) => `Function:app.ts:${name} -> Method:owners.ts:Base.run#0`),
+      'Function:app.ts:propertyPredicate -> Function:owners.ts:isChild',
+      'Function:app.ts:later -> Function:owners.ts:isChild',
+    ],
+  );
+});
+
+it('instantiates a generic result at the call, with the selected declaration intact on replay', async () => {
+  await assertCachedCalls(
+    {
+      'factory.ts': `export function make<T>(Ctor: new () => T): T { return new Ctor(); }
+export function identity<T>(value: T) { return value; }
+export class Product { run() {} }`,
+      'app.ts': `import { Product as Imported, identity, make } from './factory.js';
+class Product { run() {} }
+class T { run() {} }
+export function local() {
+  make(Product).run();
+  identity(new Imported()).run();
+}
+export function stored() {
+  const value = make(Imported);
+  value.run();
+  const other = identity<Product>(new Product());
+  other.run();
+}
+export function guarded(item: Product) {
+  if (item instanceof Imported) {
+    identity(item).run();
+    const result = identity(item);
+    const copy = result;
+    copy.run();
+  }
+}`,
+    },
+    [
+      'Function:app.ts:local -> Function:factory.ts:make',
+      'Function:app.ts:local -> Method:app.ts:Product.run#0',
+      'Function:app.ts:local -> Function:factory.ts:identity',
+      'Function:app.ts:local -> Class:factory.ts:Product',
+      'Function:app.ts:local -> Method:factory.ts:Product.run#0',
+      'Function:app.ts:stored -> Function:factory.ts:make',
+      'Function:app.ts:stored -> Method:factory.ts:Product.run#0',
+      'Function:app.ts:stored -> Function:factory.ts:identity',
+      'Function:app.ts:stored -> Class:app.ts:Product',
+      'Function:app.ts:stored -> Method:app.ts:Product.run#0',
+      'Function:app.ts:guarded -> Function:factory.ts:identity',
+      'Function:app.ts:guarded -> Method:factory.ts:Product.run#0',
+      'Function:app.ts:guarded -> Method:factory.ts:Product.run#0',
+    ],
+  );
+});
+
+it('honors erased arguments, shadowed functions and competing signatures', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Left { run() {} }
+class Right { run() {} }
+class T { run() {} }
+function choose<T>(x:T):T;
+function choose(x:Left):Right;
+function choose(x:any):any { return x; }
+function identity<T>(x:T):T { return x; }
+export function unknown(value: any) {
+  choose(value).run();
+  const x = choose(value);
+  x.run();
+}
+export function erased() {
+  const item: any = new Left();
+  identity(item).run();
+}
+export function local(identity: any) {
+  identity(new Left()).run();
+}`,
+    },
+    [
+      'Function:app.ts:unknown -> Function:app.ts:choose',
+      'Function:app.ts:erased -> Class:app.ts:Left',
+      'Function:app.ts:erased -> Function:app.ts:identity',
+      'Function:app.ts:local -> Class:app.ts:Left',
+    ],
+  );
+});
+
+it('never treats a return type parameter as a same-named local class', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class T { run() {} }
+class Left { run() {} }
+class Right { run() {} }
+function identity<T>(x: T): T { return x; }
+declare function choose<T>(x: T, y: T): T;
+declare function load<T>(): T;
+function constructorItself<T>(Ctor: new () => T) { return Ctor; }
+class Item { bind() {} }
+export function dynamic(value: any) {
+  identity(value).run();
+  const unknown = identity(value);
+  unknown.run();
+}
+export function ambiguous(left: Left, right: Right) {
+  choose(left, right).run();
+  load<Left | Right>().run();
+  constructorItself(Item).bind(null);
+}`,
+    },
+    [
+      'Function:app.ts:dynamic -> Function:app.ts:identity',
+      'Function:app.ts:ambiguous -> Function:app.ts:choose',
+      'Function:app.ts:ambiguous -> Function:app.ts:load',
+      'Function:app.ts:ambiguous -> Function:app.ts:constructorItself',
+    ],
+  );
+});
+
+it('activates a union result write only after it runs and until the next possible write', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class A { readonly tag = 'a'; run() {} }
+class B { readonly tag = 'b'; run() {} }
+class T { run() {} }
+function id<T>(value: T): T { return value; }
+export function after() {
+  let item = id<A | B>(new A());
+  item = new B();
+  item.run();
+}
+export function before() {
+  let item = id<A | B>(new A());
+  const copy = item;
+  item = new B();
+  copy.run();
+}
+export function uncertain(flag: boolean) {
+  let item = id<A | B>(new A());
+  if (flag) item = new B();
+  item.run();
+}
+export function replaced(next: A | B) {
+  let item = id<A | B>(new A());
+  item = new B();
+  item = next;
+  item.run();
+}
+export function conditional(flag: boolean) {
+  let item = id<A | B>(new A());
+  item = new B();
+  if (flag) item = new A();
+  item.run();
+}
+class Similar { run() {} }
+class Same { run() {} }
+export function overlapping() {
+  let item = id<Similar | Same>(new Similar());
+  item = new Same();
+  const copy = item;
+  item.run();
+  copy.run();
+}`,
+    },
+    [
+      ...['after', 'before', 'uncertain', 'replaced', 'conditional'].flatMap((name) => [
+        `Function:app.ts:${name} -> Function:app.ts:id`,
+        `Function:app.ts:${name} -> Class:app.ts:A`,
+        `Function:app.ts:${name} -> Class:app.ts:B`,
+      ]),
+      'Function:app.ts:after -> Method:app.ts:B.run#0',
+      'Function:app.ts:overlapping -> Function:app.ts:id',
+      'Function:app.ts:overlapping -> Class:app.ts:Similar',
+      'Function:app.ts:overlapping -> Class:app.ts:Same',
+    ],
+  );
+});

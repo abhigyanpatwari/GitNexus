@@ -3,7 +3,8 @@
 import { SupportedLanguages } from 'gitnexus-shared';
 import type { FieldExtractionConfig } from '../generic.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { hasKeyword, findVisibility, typeFromAnnotation } from './helpers.js';
+import { findVisibility, typeFromAnnotation } from './helpers.js';
+import { hasMethodModifier, isStaticField } from '../../languages/typescript/callable-fields.js';
 import type { FieldVisibility } from '../../field-types.js';
 
 const VISIBILITY_KEYWORDS = new Set<FieldVisibility>(['public', 'private', 'protected']);
@@ -75,12 +76,10 @@ const shared: Omit<FieldExtractionConfig, 'language'> = {
     return findVisibility(node, VISIBILITY_KEYWORDS, 'public', 'modifiers');
   },
 
-  isStatic(node) {
-    return hasKeyword(node, 'static');
-  },
+  isStatic: isStaticField,
 
   isReadonly(node) {
-    return hasKeyword(node, 'readonly');
+    return hasMethodModifier(node, 'readonly');
   },
 };
 

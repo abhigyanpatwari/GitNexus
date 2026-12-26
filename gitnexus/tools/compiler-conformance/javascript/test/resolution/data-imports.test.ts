@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { SupportedLanguages } from 'gitnexus-shared';
+import { createParserForLanguage } from '../../../../../dist/core/tree-sitter/parser-loader.js';
+import {
+  buildJsRepoFacts,
+  extractJsModuleFacts,
+  isAxiosNamespace,
+  resolveJsMemberPath,
+} from '../../../../../dist/core/ingestion/languages/typescript/js-const-resolver.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+
+// ECMA-262 HostLoadImportedModule and TC39 Import Text. An attributed
+// request can refer to JS source as data, including the importing file.
+for (const ext of ['js', 'ts']) {
+  const language = ext === 'js' ? SupportedLanguages.JavaScript : SupportedLanguages.TypeScript;
+  test('data imports keep dependencies without callable JS exports in ' + ext, async () => {
+    await assertCachedCalls(
+      {
+        'service.js': `export default function invoke() {}
+export function run() {}`,
+        'decoy.js': `export function run() {}`,
+        'star.js': `export function forwarded() {}
+export function local() {}
+export function ordinaryStar() {}`,
+        ['main.' + ext]: String.raw`import ordinary from './service.js';
+import doc from './service.js' with { type: 'text' };
+import blob from './service.js' with {type: 'json'};
+import sheet from './service.js' with {type: 'css'};
+import custom from './service.js' with {type: 'custom'};
+import * as data from './service.js' with { 'typ\u0065': 'te\x78t' };
+import require from './service.js' with {type:'text'};
+import self from './main.js' with {type:'text'};
+export default function origin() {}
+export function plain() { return ordinary(); }
+import empty from './service.js' with {};
+export function plainAttributes() { return empty(); }
+export async function ordinaryOptions() {
+  const mod = await import('./service.js', {with:{}});
+  return mod.run();
+}
+export async function lazy() { const ns = await import('./service.js'); return ns.run(); }
+export function blocked() { doc(); blob(); data.default(); data.run(); self(); }
+export function attributed() { sheet(); custom(); }
+export function shadow() { const other = require('./decoy.js'); other.run(); }`,
+        ['barrel.' + ext]: `export {default as forwarded} from './service.js' with {type:'text'};
+export * as contents from './service.js' with {type:'json'};
+export {default as style} from './service.js' with {type:'css'};
+export * from './service.js' with {type:'text'};
+import raw from './service.js' with {type:'text'};
+export {raw as local};
+export * from './star.js';`,
+        ['reader.' + ext]:
+          `import {forwarded, contents, run, local, ordinaryStar, style} from './barrel.js';
+export function allowed() { ordinaryStar(); }
+export function blocked() { forwarded(); contents.run(); run(); local(); style(); }`,
+        ['delayed.' + ext]: `export async function blocked() {
+  const data = await import(/* asset */ './service.js', {with:{type:'text'}});
+  data.run();
+  data.default();
+}`,
+        ['options.' + ext]: `export async function blocked(options) {
+  const {run: dynamic} = await import('./service.js', {with:{type:'json'}});
+  const ns = await import('./service.js', {['with']:{['type']:'text'}});
+  const sheet = await import('./service.js', {with:{type:'css'}});
+  const other = await import('./service.js', {with:{type:'custom'}});
+  sheet.default(); other.run();
+  const unknown = await import('./service.js', options);
+  dynamic(); ns.run(); unknown.run();
+}`,
+      },
+      [
+        'Function:main.' + ext + ':plain -> Function:service.js:invoke',
+        'Function:main.' + ext + ':plainAttributes -> Function:service.js:invoke',
+        'Function:main.' + ext + ':ordinaryOptions -> Function:service.js:run',
+        'Function:main.' + ext + ':lazy -> Function:service.js:run',
+        'Function:reader.' + ext + ':allowed -> Function:star.js:ordinaryStar',
+      ],
+      ({ graph }) => {
+        const dependencies = Array.from(graph.iterRelationshipsByType('IMPORTS'), (edge) => [
+          edge.sourceId,
+          edge.targetId,
+          edge.reason?.endsWith('(deferred)'),
+        ]);
+        assert.deepEqual(dependencies.sort(), [
+          ['File:barrel.' + ext, 'File:service.js', false],
+          ['File:barrel.' + ext, 'File:star.js', false],
+          ['File:delayed.' + ext, 'File:service.js', true],
+          ['File:main.' + ext, 'File:service.js', false],
+          ['File:options.' + ext, 'File:service.js', true],
+          ['File:reader.' + ext, 'File:barrel.' + ext, false],
+        ]);
+      },
+    );
+  });
+
+  test('data modules cannot supply JS route constants or an axios client in ' + ext, async () => {
+    const app = 'app.' + ext;
+    const barrel = 'barrel.' + ext;
+    const parser = await createParserForLanguage(language, app);
+    const facts = (source: string) => extractJsModuleFacts(parser.parse(source));
+    const repo = buildJsRepoFacts(
+      new Map([
+        ['service.js', facts("export default '/direct'; export const route = '/forwarded';")],
+        ['star.js', facts("export const named = '/decoy'; export const ordinaryStar = '/star';")],
+        [
+          barrel,
+          facts(`export {default as named} from './service.js' with { type:'json' };
+export * from './service.js' with { type:'text' };
+export * from './star.js';`),
+        ],
+        [
+          app,
+          facts(`import ordinary from './service.js';
+import data from './service.js' with {type:'text'};
+import sheet from './service.js' with {type:'css'};
+import {named, route, ordinaryStar} from './barrel.${ext}';
+import axios from 'axios' with {type:'json'};`),
+        ],
+      ]),
+    );
+    assert.equal(resolveJsMemberPath(app, 'ordinary', repo), '/direct');
+    assert.equal(resolveJsMemberPath(app, 'ordinaryStar', repo), '/star');
+    for (const name of ['data', 'sheet', 'named', 'route'])
+      assert.equal(resolveJsMemberPath(app, name, repo), null, name);
+    assert.equal(isAxiosNamespace(app, 'axios', repo), false);
+  });
+
+  test('only unshadowed require supplies HTTP facts in ' + ext, async () => {
+    const parser = await createParserForLanguage(language, 'app.' + ext);
+    const facts = (source: string) => extractJsModuleFacts(parser.parse(source));
+    const calls = `const route = require('./service.js');
+const axios = require('axios');
+const http = require('axios');`;
+    const repo = buildJsRepoFacts(
+      new Map([
+        ['service.js', facts("export default '/direct';")],
+        ['plain.' + ext, facts(calls + 'function nested(require) {}')],
+        ['data.' + ext, facts(calls + "import require from './service.js' with {type:'text'};")],
+        ['local.' + ext, facts(calls + 'function require(path) { return path; }')],
+        ['pattern.' + ext, facts('const {load: require} = loader;' + calls)],
+      ]),
+    );
+    assert.equal(resolveJsMemberPath('plain.' + ext, 'route', repo), '/direct');
+    for (const file of ['data.', 'local.', 'pattern.'])
+      assert.equal(resolveJsMemberPath(file + ext, 'route', repo), null, file);
+    for (const name of ['axios', 'http']) {
+      assert.equal(isAxiosNamespace('plain.' + ext, name, repo), true, name);
+      for (const file of ['data.', 'local.', 'pattern.'])
+        assert.equal(isAxiosNamespace(file + ext, name, repo), false, file + name);
+    }
+  });
+}

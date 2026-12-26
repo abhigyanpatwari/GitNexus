@@ -10,6 +10,7 @@
   ],
   "methodFacts": ["lang-resolution/typescript-method-enrichment"],
   "propertyAccess": [
+    "lang-resolution/typescript-alias-fields",
     "compiler-conformance/typescript-block-shadowing",
     "compiler-conformance/typescript-property-access",
     "lang-resolution/ts-write-access",

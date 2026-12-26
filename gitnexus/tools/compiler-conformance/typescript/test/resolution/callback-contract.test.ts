@@ -1,0 +1,331 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import type { PublishedFreeCallSite } from '../../../../../dist/core/ingestion/scope-resolution/passes/free-call-fallback.js';
+import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
+import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
+import { relationshipSite } from '../../../compare.mjs';
+import { graphDeclaration } from '../../../gitnexus-report.mjs';
+import { publishedFreeCalls } from '../../../native/graph.mjs';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { FIXTURES, type PipelineOptions, runPipelineFromRepo } from '../../../support/fixtures.js';
+
+for (const ext of ['js', 'ts']) {
+  test('keeps component wrapper comparators out of the component in ' + ext, async () => {
+    const file = 'app.' + ext;
+    const fn = 'Function:' + file + ':';
+    await assertCachedCalls(
+      {
+        [file]: `function decoy(n) { return n; }
+function run() { return 1; }
+function memo(component, eq) { return component; }
+function Card() { return run(); }
+function forwardRef(render) { return render; }
+function decorate(fn) { return fn; }
+function withTimeout(ms, fn) { return fn; }
+export const F = memo(/* component */ Card, (a, b) => decoy(a));
+export const G = (memo(Card, (a, b) => decoy(a)));
+export const H = memo(() => run(), function cmp(a, b) { return decoy(a); });
+const handlers = {
+  select: memo(Card, () => decoy(0)),
+  other: memo(() => Card(), () => decoy(1)),
+  nested: memo(forwardRef(() => run()), () => decoy(2)),
+  compare: memo(Card, forwardRef(() => decoy(3))),
+  inner: decorate(memo(Card, () => decoy(4))),
+  valid: decorate(memo(() => run(), () => decoy(5))),
+  mixed: memo(function pick() { return Card(); }, () => decoy(6)),
+  options: withTimeout(10, () => run()),
+};
+export function app() {
+  return F() + G() + H() + handlers.select() + handlers.other() + handlers.nested()
+    + handlers.valid() + handlers.mixed() + handlers.options();
+}`,
+      },
+      [
+        fn + 'Card -> ' + fn + 'run',
+        'File:' + file + ' -> ' + fn + 'memo',
+        'File:' + file + ' -> ' + fn + 'decoy',
+        fn + 'H -> ' + fn + 'run',
+        fn + 'handlers.other -> ' + fn + 'Card',
+        fn + 'app -> ' + fn + 'H',
+        fn + 'app -> ' + fn + 'handlers.other',
+        fn + 'app -> Property:' + file + ':handlers.select',
+        fn + 'app -> ' + fn + 'handlers.nested',
+        fn + 'handlers.nested -> ' + fn + 'run',
+        'File:' + file + ' -> ' + fn + 'forwardRef',
+        'File:' + file + ' -> ' + fn + 'decorate',
+        'File:' + file + ' -> ' + fn + 'withTimeout',
+        fn + 'app -> ' + fn + 'handlers.valid',
+        fn + 'app -> ' + fn + 'handlers.mixed',
+        fn + 'app -> ' + fn + 'handlers.options',
+        fn + 'handlers.valid -> ' + fn + 'run',
+        fn + 'handlers.mixed -> ' + fn + 'Card',
+        fn + 'handlers.options -> ' + fn + 'run',
+      ],
+      ({ graph }) => {
+        for (const name of ['F', 'G', 'handlers.select', 'handlers.compare', 'handlers.inner']) {
+          assert.equal(
+            graph.nodes.some((node) => node.id === fn + name),
+            false,
+            name,
+          );
+        }
+      },
+    );
+  });
+}
+
+// TypeScript identifies the lexical body even when a file or a wrapper
+// owns the public graph edge. Check both observations on each pass.
+const callbackOwners: Record<string, Record<string, string>> = {
+  'typescript-hof-callbacks': {
+    'src/promise-ctor.ts@9:14': '8:22',
+    'src/promise-map.ts@8:35': '8:28',
+  },
+  'typescript-hoc-wrapped': {
+    'src/array-method-fp.ts@16:6': '15:43',
+    'src/array-method-fp.ts@19:57': '19:44',
+    'src/array-method-fp.ts@22:2': '21:43',
+    'src/negative-bare-call.ts@28:4': '27:22',
+    'src/nested.tsx@57:4': '56:40',
+    'src/block-callables.ts@32:17': '32:9',
+    'src/block-callables.ts@32:26': '32:9',
+    'src/block-callables.ts@37:29': '37:23',
+    'src/block-callables.ts@37:43': '37:37',
+    'src/block-callables.ts@41:29': '41:23',
+    'src/block-callables.ts@41:52': '41:38',
+    'src/block-callables.ts@44:31': '44:25',
+    'src/block-callables.ts@44:45': '44:39',
+  },
+};
+
+function callbackLexicalSites(
+  { parsedFiles, indexes }: Parameters<NonNullable<PipelineOptions['onScopeResolved']>>[0],
+  owners: Map<string, string[]>,
+) {
+  for (const file of parsedFiles) {
+    for (const site of file.referenceSites) {
+      if (site.kind !== 'call' || site.callForm !== 'free') continue;
+      let scope = indexes.scopeTree.getScope(site.inScope);
+      while (scope?.parent && scope.kind !== 'Function')
+        scope = indexes.scopeTree.getScope(scope.parent);
+      if (scope?.kind !== 'Function') continue;
+      const key = file.filePath + '@' + site.atRange.startLine + ':' + site.atRange.startCol;
+      const { startLine, startCol } = scope.range;
+      owners.set(key, [...(owners.get(key) ?? []), startLine + ':' + startCol]);
+    }
+  }
+}
+
+function captureFunctionNames(names: Map<string, string[]>): PipelineOptions['onScopeResolved'] {
+  return ({ parsedFiles }) => {
+    for (const file of parsedFiles) {
+      for (const def of file.localDefs) {
+        const { declarationRange: body, nameRange: key } = def;
+        if (def.type !== 'Function' || !body || !key) continue;
+        const id = `${def.filePath}#${body.startLine}:${body.startCol}`;
+        const span = `${key.startLine}:${key.startCol}-${key.endLine}:${key.endCol}`;
+        names.set(id, [...(names.get(id) ?? []), span]);
+      }
+    }
+  };
+}
+
+// These fixtures have two contracts. The compiler reports a selected signature.
+// GitNexus publishes possible executable declarations under named graph owners.
+// Keep all call ranges, including repeated calls aggregated into one graph edge.
+async function expectCallbackSites(
+  project: string,
+  expected: string[],
+  named?: { name: string; anchors: string[] },
+) {
+  const root = path.join(FIXTURES, project);
+  const storage = await mkdtemp(path.join(tmpdir(), 'gitnexus-callbacks-'));
+  try {
+    const identity = await runtimeParseIdentity();
+    let published: string[] | undefined;
+    for (const replay of [false, true]) {
+      const parseCache = await loadParseCache(storage, identity, storage);
+      const free: PublishedFreeCallSite[] = [];
+      const names = new Map<string, string[]>();
+      const owners = new Map<string, string[]>();
+      const captureNames = named && captureFunctionNames(names);
+      const result = await runPipelineFromRepo(root, () => {}, {
+        workerPoolSize: 1,
+        parseCache,
+        onScopeResolved(data) {
+          captureNames?.(data);
+          if (callbackOwners[project]) callbackLexicalSites(data, owners);
+        },
+        onFreeCallSite(site) {
+          free.push(site);
+        },
+      });
+      assert.equal(result.usedWorkerPool, !replay);
+      assert.deepEqual(result.scopeExtractionFailures, []);
+      if (replay) assert.equal(result.parseCacheHitFileCount, result.totalFileCount);
+      for (const [site, owner] of Object.entries(callbackOwners[project] ?? {}))
+        assert.deepEqual(owners.get(site), [owner], site);
+      const { graph } = result;
+      if (named) {
+        const anchors = graph.nodes
+          .filter((node) => node.properties.name === named.name)
+          .map((node) => {
+            assert.equal(node.label, 'Function', node.id);
+            const id = graphDeclaration(node);
+            const keys = names.get(id) ?? [];
+            assert.equal(keys.length, 1, id);
+            return `${id} @${keys[0]}`;
+          });
+        assert.deepEqual(anchors.sort(), named.anchors);
+      }
+      const sites = publishedFreeCalls(graph, free, graphDeclaration);
+      const aggregate = new Set(
+        free.map(({ callerId, targetId }) => 'rel:CALLS:' + callerId + '->' + targetId),
+      );
+      const ids: string[] = [];
+      for (const edge of graph.iterRelationshipsByType('CALLS')) {
+        ids.push(edge.id);
+        if (aggregate.delete(edge.id)) continue;
+        const owner = graph.getNode(edge.sourceId);
+        const site = relationshipSite('CALLS', edge, owner.properties.filePath);
+        assert.ok(site, 'Missing source range on ' + edge.id);
+        sites.push({
+          ...site,
+          caller: graphDeclaration(owner),
+          target: graphDeclaration(graph.getNode(edge.targetId)),
+        });
+      }
+      assert.equal(aggregate.size, 0);
+      const calls = sites.map(({ file, caller, start, end, target }) => {
+        assert.equal(file, caller.split('#')[0]);
+        return `${caller} @${start}-${end} -> ${target}`;
+      });
+      assert.deepEqual(calls.sort(), [...expected].sort());
+      if (replay) assert.deepEqual(ids.sort(), published);
+      else {
+        published = ids.sort();
+        await saveParseCache(storage, parseCache);
+      }
+    }
+  } finally {
+    await rm(storage, { recursive: true, force: true });
+  }
+}
+
+test('conditional call sites preserve every supported branch and exclude comparison operands', async () => {
+  // Both arms of the conditional can execute. The left operand of && cannot.
+  await expectCallbackSites('typescript-callable-alternatives', [
+    'index.ts#16:7 @18:8-18:16 -> sweep/index.ts#2:7',
+    'index.ts#21:7 @23:8-23:18 -> sweep/index.ts#1:7',
+    'index.ts#26:7 @28:8-28:16 -> sweep/index.ts#3:7',
+    'index.ts#31:7 @33:8-33:16 -> sweep/index.ts#4:7',
+    'index.ts#31:7 @33:8-33:16 -> sweep/index.ts#5:7',
+    'index.ts#36:7 @38:8-38:16 -> sweep/index.ts#6:7',
+    'index.ts#41:7 @43:8-43:16 -> sweep/index.ts#7:7',
+    'index.ts#46:7 @48:8-48:16 -> sweep/index.ts#8:7',
+    'index.ts#53:7 @55:8-55:16 -> sweep/index.ts#10:7',
+    'worker.ts#6:2 @8:10-8:20 -> sweep/index.ts#1:7',
+  ]);
+});
+
+test('callback ownership follows the named function and keeps adjacent actions separate', async () => {
+  // Anonymous Promise callbacks belong to the outer function. The named queryFn
+  // and actions own their calls. A function type alone provides no implementation.
+  await expectCallbackSites('typescript-hof-callbacks', [
+    'src/control.ts#6:22 @6:45-6:57 -> src/helpers.ts#6:25',
+    'src/promise-ctor.ts#7:20 @9:14-9:26 -> src/helpers.ts#6:25',
+    'src/promise-map.ts#7:22 @8:35-8:47 -> src/helpers.ts#6:25',
+    'src/query-hook.ts#14:26 @15:2-18:4 -> src/query-hook.ts#7:24',
+    'src/query-hook.ts#16:13 @16:19-16:30 -> src/helpers.ts#4:25',
+    'src/store.ts @39:24-39:41 -> src/store.ts#12:22',
+    'src/store.ts @39:24-46:1 -> src/store.ts#13:9',
+    'src/store.ts @40:2-45:3 -> src/store.ts#22:24',
+    'src/store.ts @41:4-44:7 -> src/store.ts#20:23',
+    'src/multi-action-store.ts @38:35-38:56 -> src/store.ts#12:22',
+    'src/multi-action-store.ts @38:35-53:1 -> src/store.ts#13:9',
+    'src/multi-action-store.ts @39:2-52:5 -> src/store.ts#20:23',
+    'src/multi-action-store.ts#41:13 @42:6-42:15 -> src/multi-action-store.ts#34:19',
+    'src/multi-action-store.ts#45:16 @46:6-46:15 -> src/multi-action-store.ts#35:19',
+    'src/multi-action-store.ts#49:15 @50:6-50:11 -> src/multi-action-store.ts#36:19',
+  ]);
+});
+
+test('wrapped call sites preserve lexical bindings and group sibling callbacks by initializer', async () => {
+  const calls = [
+    // Array callbacks keep their enclosing file. Their result variables are data.
+    'src/array-method-fp.ts @16:6-16:25 -> src/helpers.ts#7:23',
+    'src/array-method-fp.ts @19:57-19:76 -> src/helpers.ts#7:23',
+    'src/array-method-fp.ts @22:2-22:21 -> src/helpers.ts#7:23',
+    'src/block-callables.ts @8:21-8:39 -> src/block-callables.ts#4:0',
+    'src/block-callables.ts#8:26 @8:32-8:38 -> src/block-callables.ts#2:0',
+    'src/block-callables.ts @9:2-9:14 -> src/block-callables.ts#8:26',
+    // The shorthand property and the function it refers to have separate declarations.
+    'src/block-callables.ts @11:21-11:60 -> src/block-callables.ts#5:19',
+    'src/block-callables.ts @11:21-11:60 -> src/block-callables.ts#4:0',
+    'src/block-callables.ts#11:35 @11:49-11:56 -> src/block-callables.ts#3:0',
+    'src/block-callables.ts @12:2-12:14 -> src/block-callables.ts#11:35',
+    'src/block-callables.ts @15:19-15:37 -> src/block-callables.ts#4:0',
+    'src/block-callables.ts#15:24 @15:30-15:36 -> src/block-callables.ts#2:0',
+    'src/block-callables.ts#17:21 @17:27-17:34 -> src/block-callables.ts#3:0',
+    'src/block-callables.ts @18:2-18:14 -> src/block-callables.ts#17:21',
+    'src/block-callables.ts @20:0-20:12 -> src/block-callables.ts#15:24',
+    'src/block-callables.ts @23:21-23:39 -> src/block-callables.ts#4:0',
+    'src/block-callables.ts#23:26 @23:32-23:38 -> src/block-callables.ts#2:0',
+    'src/block-callables.ts @24:2-24:14 -> src/block-callables.ts#23:26',
+    // both() returns one callable. Both callbacks contribute calls to the
+    // wrapper, which GitNexus anchors at the first function argument.
+    'src/block-callables.ts @37:18-37:55 -> src/block-callables.ts#31:0',
+    'src/block-callables.ts#37:23 @37:29-37:35 -> src/block-callables.ts#2:0',
+    'src/block-callables.ts#37:23 @37:43-37:54 -> src/block-callables.ts#34:0',
+    'src/block-callables.ts @38:2-38:11 -> src/block-callables.ts#37:23',
+    'src/block-callables.ts @41:18-41:68 -> src/block-callables.ts#31:0',
+    'src/block-callables.ts#41:23 @41:29-41:36 -> src/block-callables.ts#3:0',
+    'src/block-callables.ts#41:23 @41:52-41:64 -> src/block-callables.ts#35:0',
+    'src/block-callables.ts @42:2-42:11 -> src/block-callables.ts#41:23',
+    'src/block-callables.ts @44:20-44:53 -> src/block-callables.ts#31:0',
+    'src/block-callables.ts#44:25 @44:31-44:37 -> src/block-callables.ts#2:0',
+    'src/block-callables.ts#44:25 @44:45-44:52 -> src/block-callables.ts#3:0',
+    'src/block-callables.ts @45:0-45:13 -> src/block-callables.ts#44:25',
+    'src/debounce.ts @9:31-11:7 -> src/debounce.ts#7:17',
+    'src/debounce.ts#9:40 @10:2-10:23 -> src/helpers.ts#7:23',
+    'src/export-default-hoc.ts @15:15-18:2 -> src/export-default-hoc.ts#13:27',
+    'src/export-default-hoc.ts#15:34 @16:2-16:12 -> src/helpers.ts#7:23',
+    'src/export-default-hoc.ts#15:34 @17:2-17:17 -> src/helpers.ts#5:22',
+    // A directly assigned arrow owns its key. Callable claims outrank Property.
+    'src/forward-ref.tsx @23:22-29:1 -> src/forward-ref.tsx#15:14',
+    'src/forward-ref.tsx#24:2 @25:16-25:64 -> src/helpers.ts#9:18',
+    'src/forward-ref.tsx#24:2 @26:4-26:15 -> src/helpers.ts#5:22',
+    'src/memo.tsx @14:20-19:2 -> src/memo.tsx#7:13',
+    'src/memo.tsx#14:36 @15:14-15:41 -> src/helpers.ts#9:18',
+    'src/memo.tsx#14:36 @16:2-16:15 -> src/helpers.ts#5:22',
+    'src/memo.tsx#14:36 @17:2-17:13 -> src/helpers.ts#5:22',
+    'src/negative-bare-call.ts @16:0-18:6 -> src/negative-bare-call.ts#12:20',
+    'src/negative-bare-call.ts#16:12 @17:2-17:12 -> src/helpers.ts#7:23',
+    'src/negative-bare-call.ts @20:0-22:2 -> src/negative-bare-call.ts#13:13',
+    'src/negative-bare-call.ts#20:20 @21:2-21:12 -> src/helpers.ts#7:23',
+    'src/negative-bare-call.ts @26:0-30:1 -> src/negative-bare-call.ts#25:13',
+    'src/negative-bare-call.ts @27:2-29:4 -> src/negative-bare-call.ts#13:13',
+    'src/negative-bare-call.ts @28:4-28:14 -> src/helpers.ts#7:23',
+    'src/nested.tsx @55:23-60:1 -> src/nested.tsx#48:13',
+    'src/nested.tsx @56:2-59:4 -> src/nested.tsx#49:19',
+    'src/nested.tsx @57:4-57:17 -> src/helpers.ts#5:22',
+    'src/observer.tsx @13:20-16:2 -> src/observer.tsx#7:17',
+    'src/observer.tsx#13:40 @14:2-14:15 -> src/helpers.ts#5:22',
+    'src/use-callback.ts @9:27-12:6 -> src/use-callback.ts#7:20',
+    'src/use-callback.ts#9:39 @10:12-10:22 -> src/helpers.ts#7:23',
+    'src/use-callback.ts#9:39 @11:2-11:8 -> src/helpers.ts#11:19',
+    'src/use-callback.ts @14:28-16:6 -> src/use-callback.ts#7:20',
+    'src/use-callback.ts#14:40 @15:2-15:16 -> src/helpers.ts#7:23',
+    'src/use-memo.ts @10:24-12:6 -> src/use-memo.ts#8:16',
+    'src/use-memo.ts#10:32 @11:9-11:20 -> src/helpers.ts#7:23',
+  ];
+  // The object key and the same-named local each name one distinct arrow.
+  // A duplicate Property or swapped name ranges must fail on either pass.
+  await expectCallbackSites('typescript-hoc-wrapped', calls, {
+    name: 'forwardRef',
+    anchors: ['src/forward-ref.tsx#15:14 @15:2-15:12', 'src/nested.tsx#49:19 @49:6-49:16'],
+  });
+});

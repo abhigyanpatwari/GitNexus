@@ -1,0 +1,364 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { createParserForLanguage } from '../../../../../dist/core/tree-sitter/parser-loader.js';
+import {
+  javascriptProvider,
+  typescriptProvider,
+} from '../../../../../dist/core/ingestion/languages/typescript.js';
+
+// CallExpression text and order from the compiler. Include the two distinct
+// invocations of a returned value even when they have the same start.
+const expressions: [string, string[]][] = [
+  ['a + make<number>()', ['make<number>()']],
+  ['a + make<T>() + make<T>()', ['make<T>()', 'make<T>()']],
+  ['a + make<T>()!()', ['make<T>()!()', 'make<T>()']],
+  ['a + make!<T>(v)', ['make!<T>(v)']],
+  ['a + make!()', ['make!()']],
+  ['a + kit.make!.go()', ['kit.make!.go()']],
+  ['a || make<T>()!.go<U>(v)', ['make<T>()!.go<U>(v)', 'make<T>()']],
+  ['a < typeof kit[k]!()', ['kit[k]!()']],
+  ['(a + make)!()', ['(a + make)!()']],
+  ['a != make(v)', ['make(v)']],
+  ['a !== make(v)', ['make(v)']],
+  ['apply(4) + make<number>()(5)', ['apply(4)', 'make<number>()(5)', 'make<number>()']],
+  ['a + kit.make<T, U>(v)', ['kit.make<T, U>(v)']],
+  ['a + b * make<T[]>(v)', ['make<T[]>(v)']],
+  ['a + make<T>() + kit.other<U>()', ['make<T>()', 'kit.other<U>()']],
+  ['a + make<T extends X ? T : X> /* note */ (v)', ['make<T extends X ? T : X> /* note */ (v)']],
+  ['a + make < T >\n(v)', ['make < T >\n(v)']],
+  ['a + (make<T>()(5))', ['make<T>()(5)', 'make<T>()']],
+  ['a + typeof make<T>()', ['make<T>()']],
+  ['a + !make<T>()', ['make<T>()']],
+  ['a + await /* note */ make<T>()', ['make<T>()']],
+  ['a + make<T>(v).go<U>(x)', ['make<T>(v).go<U>(x)', 'make<T>(v)']],
+  ['a < typeof make<T>()', ['make<T>()']],
+  ['a < make<() => T>(x)', ['make<() => T>(x)']],
+  ['a < make<T | U>(x)', ['make<T | U>(x)']],
+  ['a < kit.make<[T, U]>(x)', ['kit.make<[T, U]>(x)']],
+  ['a < make<(T)>(x)', ['make<(T)>(x)']],
+  ['make<typeof read()>(x)', ['read()']],
+  ['a + make</* first */ typeof /* operand */ api.read()>(x)', ['api.read()']],
+  ['make<typeof api?.field>(x)', []],
+  ['make<typeof api[k]()>(x)', ['api[k]()']],
+  ['make<typeof api.read>(x)', ['make<typeof api.read>(x)']],
+  ['fn<typeof x?.[k]>(x) || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x?.[0]>(x) || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x?.[read()]>(x) || q + run<T>()', ['read()', 'run<T>()']],
+  ['fn<typeof x?.[k] && B>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x /* gap */ ?. [k]>`v` || q + run<T>()', ['run<T>()']],
+  ['p < fn<typeof x[k].b>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x[k]?.b(c)>(x) || q + run<T>()', ['x[k]?.b(c)', 'run<T>()']],
+  ['fn<typeof x[k]?.[j]>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x.a?.[k]>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x[k?.b]>(x) || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x[read()]>(x) || q + run<T>()', ['read()', 'run<T>()']],
+  ['fn<typeof x[typeof read()]>(x) || q + run<T>()', ['read()', 'run<T>()']],
+  ['fn<a[k].b[c]>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<a[k].b<T>>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x[k] | typeof y?.z>`v` || q + run<T>()', ['run<T>()']],
+  ['p + fn<typeof x.a | typeof y?.b>(v).go() || q + run<T>()', ['(v).go()', 'run<T>()']],
+  ['p + fn<typeof f<T[k] && B>>(v).go() || q + run<T>()', ['(v).go()', 'run<T>()']],
+  ['fn<typeof x[+1]>(v) || q + run<T>()', ['run<T>()']],
+  ['fn<typeof x[-1]>(v) || q + run<T>()', ['fn<typeof x[-1]>(v)', 'run<T>()']],
+  ['fn<typeof obj[K]>(x)', ['fn<typeof obj[K]>(x)']],
+  ['fn<typeof f<T[k] & B>>(x)', ['fn<typeof f<T[k] & B>>(x)']],
+  ['a < typeof api?.read<T>()', ['api?.read<T>()']],
+  ['a < make<read()>(x) || b + run<T>()', ['read()', 'run<T>()']],
+  ['fn<typeof read()>`value` || b + run<T>()', ['read()', 'run<T>()']],
+  ['fn<typeof obj?.field>`value`', []],
+  ['a < make<A | B | C>(x)', ['make<A | B | C>(x)']],
+  ['a < make<A | B & C>(x)', ['make<A | B & C>(x)']],
+  ['p & a < make<A | B>(x)', ['make<A | B>(x)']],
+  ['p | a < fn<A | B>(x) & r < t<C | D>(y)', ['fn<A | B>(x)', 't<C | D>(y)']],
+  ['a < fn<A | B & C>(x) | q | r | s > (z)', ['fn<A | B & C>(x)']],
+  ['a < make<A<B>[]>(x)', ['make<A<B>[]>(x)']],
+  ['() => a < make<A<B>[]>(x)', ['make<A<B>[]>(x)']],
+  ['a < make<new (x: T) => U>(x)', ['make<new (x: T) => U>(x)']],
+  ['a < make<A | read()>(x) || b + run<T>()', ['read()', 'run<T>()']],
+  ['a < make<read() | B>(x) || b + run<T>()', ['read()', 'run<T>()']],
+  ['a < read() > `value` || b + run<T>()', ['read()', 'run<T>()']],
+  ['a < b || c > `value` || b + run<T>()', ['run<T>()']],
+  ['fn<A, T[k] && B>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<T[k] || B, C>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<T[A[k] && B]>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<T[(A || B)][k]>`v` || q + run<T>()', ['run<T>()']],
+  ['fn<a[k].b>`v` || q + run<T>()', ['run<T>()']],
+  ['a < b | read() > `value` || b + run<T>()', ['read()', 'run<T>()']],
+  ['a < b ? c : d > `value` || b + run<T>()', ['run<T>()']],
+  ['a < make<<T>(x: T) => T>(x)', ['make<<T>(x: T) => T>(x)']],
+  ['a + make<<T extends U>(x: T) => T>(x)', ['make<<T extends U>(x: T) => T>(x)']],
+  ['a << b > (x) || b + run<T>()', ['run<T>()']],
+  ['a << b > (x) || (() => x) > (v) || q + run<Y>()', ['run<Y>()']],
+  ['a < make<A + B>(x)', []],
+  ['a < make<(b && c)>(x)', []],
+  ['a < make<(b + c)>(x) || a + run<T>()', ['run<T>()']],
+  ['a < typeof kit[k]<X, Y>(v)', ['kit[k]<X, Y>(v)']],
+  ['a < typeof kit[k]<X, Y>(v).go<U>(v)', ['kit[k]<X, Y>(v).go<U>(v)', 'kit[k]<X, Y>(v)']],
+  ['a<typeof make<T>>()', ['a<typeof make<T>>()']],
+  ['a < typeof kit[k] > (v)', ['a < typeof kit[k] > (v)']],
+  ['make<T>(v) + a', ['make<T>(v)']],
+  ['fn<T[k] && B>(x)', []],
+  ['fn<F<T> || B>(x).go()', ['(x).go()']],
+  ['fn<(T) /* note */ || B>(x) || a + run<T>()', ['run<T>()']],
+  ['fn<typeof obj.fn && B>`value` || a + run<T>()', ['run<T>()']],
+  ['fn<A, T[k] && B>(x) || a + run<T>()', ['run<T>()']],
+  ['fn<T[A[k] && B]>(x) || a + run<T>()', ['run<T>()']],
+  ['fn<T[A[k] & B]>(x) || a + run<T>()', ['fn<T[A[k] & B]>(x)', 'run<T>()']],
+  [
+    'fn<T[k] && B>(x) || read<typeof O[k] | typeof P[k]>(x)',
+    ['read<typeof O[k] | typeof P[k]>(x)'],
+  ],
+  ['fn<T[k] & B>(x) || a + run<T>()', ['fn<T[k] & B>(x)', 'run<T>()']],
+  ['fn<"&&" | B>(x)', ['fn<"&&" | B>(x)']],
+  ['fn<T /* || */ & B>(x)', ['fn<T /* || */ & B>(x)']],
+  ['a + make < n && n > (v)', []],
+  ['a + make < n > +v', []],
+  ['a + make < n > v', []],
+];
+
+for (const file of ['calls.ts', 'calls.tsx']) {
+  test(
+    'preserves the callee, type arguments and spans in binary expressions in ' + file,
+    async () => {
+      const parser = await createParserForLanguage(typescriptProvider.id, file);
+      for (const [expression, expected] of expressions) {
+        const source = "const π = '🕰'; async function f() { return " + expression + '; }';
+        const raw = parser.parse(source);
+        const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+        assert.equal(tree.rootNode.hasError, false, expression);
+        const calls = tree.rootNode.descendantsOfType('call_expression');
+        const offsets = new Map<string, number>();
+        assert.deepEqual(
+          calls.map((call) => [call.startIndex, call.endIndex, call.text]),
+          expected.map((text) => {
+            const start = source.indexOf(text, offsets.get(text) ?? 0);
+            offsets.set(text, start + text.length);
+            return [start, start + text.length, text];
+          }),
+          expression,
+        );
+        for (const call of calls) {
+          assert.ok(
+            !['binary_expression', 'unary_expression', 'await_expression'].includes(
+              call.childForFieldName('function')!.type,
+            ),
+          );
+          if (!call.text.includes('<') || call.text.endsWith('(5)') || call.text.endsWith('!()'))
+            continue;
+          assert.equal(call.childForFieldName('type_arguments')?.type, 'type_arguments');
+        }
+      }
+      for (const invalid of [
+        'const result = a + make<T>(;',
+        'const result = fn<typeof x?.[]>(x) || q + run<T>();',
+        'const result = fn<typeof f<T[k] && >>(x) || q + run<T>();',
+        'const broken = ; const result = fn<typeof read()>`value` || a + run<T>();',
+      ]) {
+        const broken = parser.parse(invalid);
+        assert.equal(
+          (typescriptProvider.recoverParseTree?.(broken, invalid) ?? broken).rootNode.hasError,
+          true,
+          invalid,
+        );
+      }
+    },
+  );
+}
+
+for (const file of ['calls.ts', 'calls.tsx']) {
+  test('keeps the arguments of nested constructors with their owners in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    // The compiler distinguishes every NewExpression from a call on its result.
+    for (const [expression, constructors, calls] of [
+      ['new new F', ['new new F', 'new F'], []],
+      ['new new F()().run()', ['new new F()()', 'new F()'], ['new new F()().run()']],
+      ['new new F!()()', ['new new F!()()', 'new F!()'], []],
+      ['new new F<T>()', ['new new F<T>()', 'new F<T>()'], []],
+      ['new F!()', ['new F!()'], []],
+      ['a + new F!()', ['new F!()'], []],
+      ['new F! < other > x', ['new F!'], []],
+      ['new new F<A, B>(x)!(y)', ['new new F<A, B>(x)!(y)', 'new F<A, B>(x)'], []],
+      ['new F()?.(1)', ['new F()'], ['new F()?.(1)']],
+      ['new F!()?.<T>()', ['new F!()'], ['new F!()?.<T>()']],
+      [
+        'new new F<A, B>(x)(y)?.(z)',
+        ['new new F<A, B>(x)(y)', 'new F<A, B>(x)'],
+        ['new new F<A, B>(x)(y)?.(z)'],
+      ],
+      [
+        'use(new new F<A, B>(x)(y).run())',
+        ['new new F<A, B>(x)(y)', 'new F<A, B>(x)'],
+        ['use(new new F<A, B>(x)(y).run())', 'new new F<A, B>(x)(y).run()'],
+      ],
+      ['new new F<T>(x)(y)(z)', ['new new F<T>(x)(y)', 'new F<T>(x)'], ['new new F<T>(x)(y)(z)']],
+      ['new new F()[key()]()', ['new new F()[key()]()', 'new F()'], ['key()']],
+      ['new new F().C()', ['new new F().C()', 'new F()'], []],
+      ['new /* gap */ new F()()', ['new /* gap */ new F()()', 'new F()'], []],
+      ['new new new X(1)(2)(3)', ['new new new X(1)(2)(3)', 'new new X(1)(2)', 'new X(1)'], []],
+      ['new (new F()())', ['new (new F()())', 'new F()'], ['new F()()']],
+      ['new new.target()', ['new new.target()'], []],
+      ['obj.new.new()', [], ['obj.new.new()']],
+    ] as const) {
+      const source = "function f() { const π = '𐐀'; return " + expression + '; }';
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false, expression);
+      for (const [kind, expected] of [
+        ['new_expression', constructors],
+        ['call_expression', calls],
+      ] as const)
+        assert.deepEqual(
+          tree.rootNode
+            .descendantsOfType(kind)
+            .map((node) => [node.startIndex, node.endIndex, node.text]),
+          expected.map((text) => [source.indexOf(text), source.indexOf(text) + text.length, text]),
+          expression,
+        );
+    }
+    const separate = 'obj.new\nnew new F()()';
+    const parsed = parser.parse(separate);
+    const recovered = typescriptProvider.recoverParseTree?.(parsed, separate) ?? parsed;
+    assert.equal(recovered.rootNode.namedChildCount, 2);
+    assert.equal(recovered.rootNode.descendantsOfType('call_expression').length, 0);
+    for (const expression of [
+      'new new F(',
+      'new new Foo?.()',
+      'new new F(..)()',
+      'new F!() + new new Missing(,)',
+    ]) {
+      const raw = parser.parse(expression);
+      assert.ok(raw.rootNode.hasError, expression);
+      assert.equal(typescriptProvider.recoverParseTree?.(raw, expression), raw, expression);
+    }
+  });
+
+  test(
+    'preserves statement boundaries around optional constructor results in ' + file,
+    async () => {
+      const parser = await createParserForLanguage(typescriptProvider.id, file);
+      for (const prefix of [
+        'previous()\n',
+        'if (ready) previous()\r\n/* comment */ ',
+        'outer: ',
+        'if (ready) inner: ',
+        'switch (key) { case 1: ',
+      ]) {
+        const source = prefix + 'new F()?.(1);' + (prefix.startsWith('switch') ? ' }' : '');
+        const raw = parser.parse(source);
+        const root = (typescriptProvider.recoverParseTree?.(raw, source) ?? raw).rootNode;
+        assert.equal(root.hasError, false, source);
+        const calls = root.descendantsOfType('call_expression');
+        assert.deepEqual(
+          calls.map((node) => node.text),
+          prefix.includes('previous') ? ['previous()', 'new F()?.(1)'] : ['new F()?.(1)'],
+          source,
+        );
+        const target = calls.at(-1)?.childForFieldName('function');
+        assert.equal(target?.text, 'new F()');
+        assert.equal(target?.startIndex, prefix.length);
+        assert.equal(target?.endIndex, prefix.length + 7);
+      }
+      const separate = 'new F /*\n*/ !(x)';
+      const tree = parser.parse(separate);
+      const root = (typescriptProvider.recoverParseTree?.(tree, separate) ?? tree).rootNode;
+      assert.equal(root.hasError, false);
+      assert.equal(root.descendantsOfType('call_expression').length, 0);
+      assert.equal(root.descendantsOfType('new_expression')[0].text, 'new F');
+    },
+  );
+
+  test('keeps specialized tags distinct from comparisons in ' + file, async () => {
+    const parser = await createParserForLanguage(typescriptProvider.id, file);
+    for (const text of [
+      'fn<number>`value=${x}`',
+      '(fn<number>)`value`',
+      'kit.method<T, U>`value`',
+      'fn<Promise<T>>`nested`',
+      'fn<T[]> /* note */ `value`',
+      'fn<T | U>`value`',
+      'fn<A, T[k] & B>`v`',
+      'fn<A.B[k]>`v`',
+      'fn<A, { [k || v]: number }>`v`',
+      'fn<A, { [(fn<A, T[k] && B>`v`)]: number }>`outer`',
+      'fn<T /* && */ | U>`v`',
+      'fn<typeof obj.field>`value`',
+      'fn<typeof f<T[k] | B>>`ok`',
+      'fn<typeof obj[K]>`ok`',
+      'fn<<T>(x: T) => T>`value`',
+    ]) {
+      const source = "const π = '🕰'; const result = a + " + text + ';';
+      const raw = parser.parse(source);
+      const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+      assert.equal(tree.rootNode.hasError, false, source);
+      const calls = tree.rootNode.descendantsOfType('call_expression');
+      const start = source.indexOf(text);
+      assert.deepEqual(
+        calls.map((c) => [c.startIndex, c.endIndex, c.text]),
+        [[start, start + text.length, text]],
+        source,
+      );
+      assert.equal(calls[0].childForFieldName('arguments')?.type, 'template_string');
+      assert.equal(calls[0].descendantsOfType('type_arguments').length > 0, true);
+    }
+    const comparison = 'const result = a < b + c > `text`;';
+    const raw = parser.parse(comparison);
+    const tree = typescriptProvider.recoverParseTree?.(raw, comparison) ?? raw;
+    assert.equal(tree.rootNode.hasError, false);
+    assert.deepEqual(tree.rootNode.descendantsOfType('call_expression'), []);
+  });
+}
+
+test('preserves the callee across TSX expression boundaries', async () => {
+  const parser = await createParserForLanguage(typescriptProvider.id, 'view.tsx');
+  const source =
+    'const view = <Panel a={p < make<A | B | C>(x)} b={fn<typeof read()>`v`} c={q + run<T>()} />;';
+  const raw = parser.parse(source);
+  const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
+  assert.equal(tree.rootNode.hasError, false);
+  assert.deepEqual(
+    tree.rootNode.descendantsOfType('call_expression').map((n) => n.text),
+    ['make<A | B | C>(x)', 'read()', 'run<T>()'],
+  );
+});
+
+test('selects the declared template overload and receiver after replay', async () => {
+  const fn = 'Function:app.ts:';
+  const numeric = ['generic', 'explicit', 'saved', 'grouped'];
+  const text = ['implicit', 'ordinary'];
+  await assertCachedCalls(
+    {
+      'app.ts': `class TextValue { read(){ return 'text'; } }
+class Numeric { read(){ return 1; } }
+function select(strings: TemplateStringsArray): TextValue;
+function select<T>(strings: TemplateStringsArray): Numeric;
+function select<T>(strings: TemplateStringsArray): Numeric | TextValue { return new Numeric(); }
+function generic() { return select<number>\`arg\`.read(); }
+function explicit() { return (select<number>)\`arg\`.read(); }
+function implicit() { return select\`arg\`.read(); }
+function saved() { const value = select<number>\`arg\`; return value.read(); }
+function grouped() { const value = (select<number>)\`arg\`; return value.read(); }
+function ordinary() { const value = select\`arg\`; return value.read(); }
+class Kit { method<T>(strings: TemplateStringsArray, value: T){return value;} }
+function member(kit: Kit, n: number) { return n + kit.method<number>\`value=\${n}\`; }
+function groupedMember(kit: Kit, n: number) { return (kit.method<number>)\`value=\${n}\`; }`,
+    },
+    [
+      fn + 'select -> Class:app.ts:Numeric',
+      ...[...numeric, ...text].map((name) => fn + name + ' -> ' + fn + 'select'),
+      ...numeric.map((name) => fn + name + ' -> Method:app.ts:Numeric.read#0'),
+      ...text.map((name) => fn + name + ' -> Method:app.ts:TextValue.read#0'),
+      fn + 'member -> Method:app.ts:Kit.method#2',
+      fn + 'groupedMember -> Method:app.ts:Kit.method#2',
+    ],
+  );
+});
+
+test('keeps JavaScript comparisons as comparisons', async () => {
+  const parser = await createParserForLanguage(javascriptProvider.id, 'calls.js');
+  const source = 'const result = a + make < n > (v); const other = fn < T > `text`;';
+  const raw = parser.parse(source);
+  const tree = javascriptProvider.recoverParseTree?.(raw, source) ?? raw;
+  assert.equal(tree.rootNode.hasError, false);
+  assert.deepEqual(tree.rootNode.descendantsOfType('call_expression'), []);
+});

@@ -30,3 +30,33 @@ export function optionalField(value: unknown): WithText | WithoutText { return n
 export function admitsUndefined(value: { text?: undefined | string }): void;
 export function admitsUndefined(value: unknown): void;
 export function admitsUndefined(value: unknown) {}
+
+export function literalToken(value: "x|y" | "z" | ''): void;
+export function literalToken(value: string): void;
+export function literalToken(value: unknown): void;
+export function literalToken(value: unknown) {}
+
+export function literalCount(value: -1 | 0 | 1): void;
+export function literalCount(value: number): void;
+export function literalCount(value: unknown): void;
+export function literalCount(value: unknown) {}
+
+export function optionalCode(value?: 1n | 2n | boolean): void;
+export function optionalCode(value?: unknown): void;
+export function optionalCode(value?: unknown) {}
+
+export function optionalToken(value: "ok" | undefined): void;
+export function optionalToken(value: unknown): void;
+export function optionalToken(value: unknown) {}
+
+export function grouped(value: | ('x|y' /* | */ | 'z') | 'end'): void;
+export function grouped(value: string): void;
+export function grouped(value: string) {}
+
+export function disabled(value: false | undefined): void;
+export function disabled(value: unknown): void;
+export function disabled(value: unknown) {}
+
+export function enabled(value: true | 'ok'): void;
+export function enabled(value: unknown): void;
+export function enabled(value: unknown) {}

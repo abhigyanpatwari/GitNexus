@@ -456,21 +456,31 @@ function buildValueBindingIndex(
       lexicalRegionById,
       options,
     );
-    const functionOwner =
-      options.functionScopedValueBindings === true
-        ? nearestFunctionOwner(assignment.container, parentById, functionOwnerById, options)
-        : undefined;
-    const record = (index: Map<string, Set<number>>, name: string): void => {
+    const record = (
+      index: Map<string, Set<number>>,
+      name: string,
+      includeOwner = options.functionScopedValueBindings === true,
+    ): void => {
       let regionIds = index.get(name);
       if (regionIds === undefined) {
         regionIds = new Set();
         index.set(name, regionIds);
       }
       regionIds.add(region.id);
-      if (functionOwner !== undefined) regionIds.add(functionOwner.id);
+      if (includeOwner) {
+        const owner = nearestFunctionOwner(
+          assignment.container,
+          parentById,
+          functionOwnerById,
+          options,
+        );
+        if (owner) regionIds.add(owner.id);
+      }
     };
     for (const name of destinationNames) record(assignmentRegionIdsByName, name);
-    if (memberStoreName !== undefined) record(memberStoreRegionIdsByName, memberStoreName);
+    // A block may write a member of a receiver declared outside it. Keep
+    // the store visible for later reads. Resolution checks receiver identity.
+    if (memberStoreName !== undefined) record(memberStoreRegionIdsByName, memberStoreName, true);
   }
   for (const fn of functions) {
     for (const parameter of fn.parameters) {
@@ -933,12 +943,10 @@ function emitAssignmentFact(
   const signature =
     options.expectedSignature?.(assignment.container, assignment.destination) ??
     visibleCallableSignature(assignment.container, destination.name, valueBindings, options);
-  const sourceIsValueBinding = isVisibleValueBinding(
-    assignment.source,
-    source.name,
-    valueBindings,
-    options,
-  );
+  const sourceIsValueBinding =
+    isVisibleValueBinding(assignment.source, source.name, valueBindings, options) ||
+    (source.expressionKind === 'bound-member' &&
+      isVisibleMemberStore(assignment.source, source.name, valueBindings, options));
   if (
     options.bareNamesAreCalls === true &&
     source.directDesignator &&
@@ -1008,7 +1016,9 @@ function emitAssignmentFact(
     const match: Record<string, ReturnType<typeof nodeToCapture>> = {
       '@callable-flow.seed': nodeToCapture('@callable-flow.seed', assignment.container),
       '@callable-flow.destination': operandCapture('@callable-flow.destination', destination),
-      ...(destination.callableReference ? operandMetadataCaptures('destination', destination) : {}),
+      ...(destination.qualifiedName !== undefined
+        ? operandMetadataCaptures('destination', destination)
+        : {}),
       '@callable-flow.target': operandCapture('@callable-flow.target', flowSource),
       '@callable-flow.target-name': syntheticCapture(
         '@callable-flow.target-name',
@@ -1130,7 +1140,9 @@ function asValueBinding(
   node: SyntaxNode,
   options: CallableFlowCaptureOptions,
 ): OperandSyntax {
-  if (!operand.callableReference) return operand;
+  // A provider can normalize a member expression for its spelling alone.
+  // Only a declared reference syntax denotes a qualified variable here.
+  if (!operand.callableReference || !options.callableReferenceNodeTypes) return operand;
   // A root-qualified reference may have just one identifier leaf.
   const written = operand.qualifiedName ?? coreOperandNode(node, options).text;
   const raw = written.includes('/') ? qualifiedTokens(coreOperandNode(node, options)) : written;
@@ -1299,11 +1311,13 @@ function emitCallFacts(
     // pattern): when a visible assignment wrote this member's name-cell, the
     // member call is an indirect invoke through that cell (#2522 review, M3).
     // Gated on the store so plain accessor calls (`map.get(x)`) stay inert;
-    // name-keyed field collapse matches the solver's store/load model.
-    // ponytail: same-region joins only — cross-function vtable installs need
-    // a field-sensitive cell model.
+    // Keep a dotted receiver on both ends of a store. A wrapper or an
+    // indexed cell can instead name the binding inside the expression.
     if (isVisibleMemberStore(call, member.member.name, valueBindings, options)) {
-      emitInvoke(callSite, member.member, 'indirect', args.length, out, options, member.receiver);
+      const stored = callee?.qualifiedName?.endsWith('.' + member.member.name)
+        ? callee
+        : member.member;
+      emitInvoke(callSite, stored, 'indirect', args.length, out, options, member.receiver);
     }
     return;
   }

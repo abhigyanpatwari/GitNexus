@@ -1,5 +1,6 @@
 import type { TypeRef } from 'gitnexus-shared';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import { bindsTypeParameter } from '../../scope-resolution/scope/walkers.js';
 import {
   foldReceiverChainPosition,
   resolveCompoundReceiverTyped,
@@ -61,19 +62,24 @@ function unsafeProjection(
 }
 
 /**
- * Refuses a receiver only when it is a local bound by a destructured formal of
- * its declaring scope: `lexicalNames` is captured for those formals alone
- * (`captureDestructuredParamNames`). Every other receiver, and every receiver in
- * a file with no destructured parameter, returns false at the first check,
- * before any guard fact is read.
+ * Formal bindings have lexical names. A local projected from an optional
+ * tuple slot instead retains the element's `T?` spelling at its declaration.
  */
 export const suppressDestructuredReceiver: Lookup = (binding, ctx) => {
   const name = ctx.site.explicitReceiver?.name;
-  if (!name || !ctx.scopes.scopeTree.getScope(binding.declaredAtScope)?.lexicalNames?.has(name))
+  const optionalSlot =
+    binding.declaredSpelling?.endsWith('?') && binding.declaredSpelling === binding.rawName + '?';
+  if (
+    !name ||
+    (!optionalSlot &&
+      !ctx.scopes.scopeTree.getScope(binding.declaredAtScope)?.lexicalNames?.has(name))
+  )
     return false;
+  if (bindsTypeParameter(binding.declaredAtScope, binding.rawName, ctx.scopes)) return true;
   const facts = declarationScope(ctx.parsed.captureSideChannel);
   const range = ctx.site.atRange;
   const guard = facts?.safeParamAccesses?.[`${range.startLine}:${range.startCol}`];
+  if (optionalSlot) return guard !== true;
   if (!binding.rawName.startsWith('__destruct_param_:')) {
     return unsafeDereference(binding.declaredSpelling ?? binding.rawName, false, guard);
   }

@@ -1,9 +1,30 @@
 import type { ScopeResolver } from './scope-resolution/contract/scope-resolver.js';
-import type { SymbolDefinition } from 'gitnexus-shared';
+import type { GraphNode, SymbolDefinition } from 'gitnexus-shared';
 import { heritageTypeArgumentsKey } from './scope-resolution/utils/generic-instantiation.js';
 import { syntaxOffsets } from './utils/type-parameters.js';
 
 type Bindings = ReadonlyMap<string, string | null>;
+
+export type MethodContract = Pick<
+  SymbolDefinition,
+  'parameterTypes' | 'parameterCount' | 'requiredParameterCount' | 'returnType'
+>;
+
+/** A provider can prove that one public method accepts each required overload.
+ * A method with explicit overloads exposes only those signatures. An empty list
+ * marks a secondary declaration represented by its sibling. Rebuilt on replay. */
+export const methodContractSignatures = new WeakMap<
+  GraphNode,
+  {
+    readonly signatures?: readonly MethodContract[];
+    readonly coversOverload?: (
+      parameters: readonly string[],
+      required: readonly string[],
+      result: string,
+    ) => boolean;
+  }
+>();
+
 // Budget each expanded spelling independently so unrelated signatures still resolve.
 const maxExpandedTypeLength = 32 * 1024;
 

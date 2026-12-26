@@ -40,9 +40,10 @@ function withGraphPositions(
   sourceLineMap?: readonly number[],
 ): readonly CaptureMatch[] {
   return matches.map((match) => {
-    const anchor = DECLARATION_ANCHORS.map((name) => match[name]).find(
-      (capture) => capture !== undefined,
-    );
+    // A TypeScript overload signature may already point to its implementation.
+    const anchor =
+      match['@declaration.graph-position'] ??
+      DECLARATION_ANCHORS.map((name) => match[name]).find((capture) => capture !== undefined);
     if (anchor === undefined) return match;
     const startLine =
       (sourceLineMap?.[anchor.range.startLine - 1] ?? anchor.range.startLine - 1 + lineOffset) + 1;

@@ -33,12 +33,10 @@
 
 import type { TypeParameter } from 'gitnexus-shared';
 
-/** Matches a trailing identifier: the parameter's name sits at the END of the
- *  pre-bound text, after any keyword or variance modifier. Unicode is not
- *  attempted — every language measured restricts type-parameter names to ASCII
- *  identifier characters, and a name this rejects yields no parameter rather
- *  than a wrong one. */
-const TRAILING_IDENTIFIER = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/;
+// The name follows any modifier and precedes the bound. Keep the whole
+// Unicode identifier. An ASCII suffix can shadow an unrelated declaration.
+const TRAILING_IDENTIFIER =
+  /(?<![$\p{ID_Continue}\u200C\u200D])([$_\p{ID_Start}][$\p{ID_Continue}\u200C\u200D]*)\s*$/u;
 
 /**
  * The declared type parameters in `text`, in source order, or `undefined` when
@@ -125,7 +123,11 @@ function parseEntry(entry: string): TypeParameter | undefined {
   // and hiding any real declaration by that name from every lookup in the
   // declaration's body — a missing edge invented out of a construct that
   // declares no type at all.
-  if (namePart[matched.index - 1] === "'") return undefined;
+  const previous = namePart[matched.index - 1];
+  if (previous === "'") return undefined;
+
+  // Providers decode identifier escapes. Decline a trailing fragment if the token is still raw.
+  if (previous === '\\' || (previous === '}' && namePart.includes('\\'))) return undefined;
 
   const defaultType = head.length < entry.length ? entry.slice(head.length + 1).trim() : undefined;
   return { name, ...(bound && { bound }), ...(defaultType && { defaultType }) };
@@ -180,9 +182,12 @@ function findBoundIntroducer(head: string): { index: number; length: number } | 
 }
 
 function isWholeWord(text: string, index: number, length: number): boolean {
-  const before = index === 0 ? '' : text[index - 1]!;
-  const after = text[index + length] ?? '';
-  return !isIdentifierChar(before) && !isIdentifierChar(after);
+  // One code point on either side can occupy two UTF-16 code units.
+  const end = index + length;
+  return (
+    !/[$\p{ID_Continue}\u200C\u200D]$/u.test(text.slice(Math.max(0, index - 2), index)) &&
+    !/^[$\p{ID_Continue}\u200C\u200D]/u.test(text.slice(end, end + 2))
+  );
 }
 
 /** Operators in a grouped expression, e.g. `(N >= 1)`, cannot close the outer parameter list. */
@@ -231,7 +236,7 @@ function angleOperatorEnd(text: string, i: number): number | undefined {
 }
 
 /** Comments and quoted strings are opaque even when they contain each other's delimiters. */
-function* opaqueSpans(text: string, start: number) {
+export function* opaqueSpans(text: string, start: number) {
   let lastCommentEnd = start;
   const hasApostrophe = text.includes("'");
   let cursor = start;
@@ -333,8 +338,4 @@ function isLifetimePair(text: string, start: number, end: number, lastCommentEnd
     }
   }
   return separator && lifetimeNameEnd(text, end) !== undefined;
-}
-
-function isIdentifierChar(ch: string): boolean {
-  return ch.length === 1 && /[A-Za-z0-9_$]/.test(ch);
 }

@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compareCodeUnits } from './compare.mjs';
 import { runFixtureOwnership, runTestFiles } from './test-runner.mjs';
 
-function runNativeTests(files) {
+export function runNativeTests(files, { parallel = false } = {}) {
   const home = mkdtempSync(path.join(tmpdir(), 'gitnexus-resolution-'));
   const env = {
     ...process.env,
@@ -17,19 +17,27 @@ function runNativeTests(files) {
   delete env.GITNEXUS_STORAGE_PATH;
   delete env.GITNEXUS_STORAGE_ROOT;
   try {
-    runTestFiles(files, { env, nodeArgs: ['--import', 'tsx', '--experimental-test-module-mocks'] });
+    const nodeArgs = ['--import', 'tsx', '--experimental-test-module-mocks'];
+    if (parallel) {
+      const setup = new URL('./support/isolated-home.mjs', import.meta.url);
+      nodeArgs.push('--import', setup.href, '--test-concurrency=2');
+    }
+    runTestFiles(files, { env, nodeArgs, serial: !parallel });
   } finally {
     rmSync(home, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
 /** Discover every resolution suite next to the provider's compiler checks. */
-export function runResolutionChecks(providerUrl) {
+export function runResolutionChecks(providerUrl, options) {
   runFixtureOwnership(providerUrl);
   const directory = fileURLToPath(new URL('./test/resolution/', providerUrl));
   const names = globSync('*.test.ts', { cwd: directory }).sort(compareCodeUnits);
   assert.ok(names.length, 'Missing resolution suites in ' + directory);
-  runNativeTests(names.map((name) => path.join(directory, name)));
+  runNativeTests(
+    names.map((name) => path.join(directory, name)),
+    options,
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

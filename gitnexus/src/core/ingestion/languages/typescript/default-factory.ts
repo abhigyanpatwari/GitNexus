@@ -1,4 +1,9 @@
-import { FUNCTION_NODE_TYPES, type SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  FUNCTION_NODE_TYPES,
+  sourceRangeKey,
+  syntheticCapture,
+  type SyntaxNode,
+} from '../../utils/ast-helpers.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 
 const referenceWrappers = new Set([
@@ -28,6 +33,30 @@ const nonStringEvalArguments = new Set([
 function outerReference(node: SyntaxNode): SyntaxNode {
   while (node.parent && referenceWrappers.has(node.parent.type)) node = node.parent;
   return node;
+}
+
+/** The immutable result's declaration spelling or the invocation of the result itself. */
+export function factoryResultUse(inner: SyntaxNode) {
+  const result = outerReference(inner);
+  const outer = result.parent;
+  if (outer?.type === 'variable_declarator') {
+    const local = outer.childForFieldName('name');
+    if (
+      local?.type === 'identifier' &&
+      outer.childForFieldName('value')?.id === result.id &&
+      outer.parent?.childForFieldName('kind')?.type === 'const'
+    ) {
+      return sourceRangeKey(syntheticCapture('@type-binding.name', local, '').range);
+    }
+    return;
+  }
+  if (
+    outer?.type !== 'call_expression' ||
+    outer.childForFieldName('function')?.id !== result.id ||
+    outer.childForFieldName('arguments')?.type !== 'arguments'
+  )
+    return;
+  return syntheticCapture('@reference.call.free', outer, '').range;
 }
 
 /** Calling a factory creates its closure. A discarded result cannot execute the writer. */
@@ -61,14 +90,14 @@ function returnedCallableUses(
 }
 
 /** ECMA-262 13.3.6.1 requires an ordinary call to the identifier reference eval. */
-function mayCallDirectEval(ref: SyntaxNode): boolean {
+export function mayCallDirectEval(ref: SyntaxNode): boolean {
   if (ref.type !== 'identifier') return false;
   const callee = outerReference(ref);
   const call = callee.parent;
   if (
     call?.type !== 'call_expression' ||
     call.childForFieldName('function')?.id !== callee.id ||
-    call.children.some((child) => child.type === '?.')
+    call.children.some((child) => child.type === '?.' || child.type === 'optional_chain')
   )
     return false;
   const args = call.childForFieldName('arguments');
@@ -132,6 +161,52 @@ function factoryReferences(root: SyntaxNode): Map<string, SyntaxNode[]> {
   return references;
 }
 
+/** Only a single unconditional return can establish an expression's origin. */
+export function singleReturnExpression(factory: SyntaxNode): SyntaxNode | undefined {
+  const body = factory.childForFieldName('body');
+  let statement: SyntaxNode | undefined;
+  for (let node = body?.firstNamedChild; node; node = node.nextNamedSibling) {
+    if (node.isExtra) continue;
+    if (statement || node.type !== 'return_statement') return;
+    statement = node;
+  }
+  return statement?.namedChildren.find((node) => !node.isExtra);
+}
+
+/** A single immutable alias can precede the return. Additional statements,
+ * destructuring and annotated variables need separate binding evidence. */
+export function returnAfterConst(body: SyntaxNode | null) {
+  let first = body?.firstNamedChild;
+  while (first?.isExtra) first = first.nextNamedSibling;
+  if (first?.childForFieldName('kind')?.type !== 'const') return;
+  let next = first.nextNamedSibling;
+  while (next?.isExtra) next = next.nextNamedSibling;
+  if (next?.type !== 'return_statement') return;
+  let tail = next.nextNamedSibling;
+  while (tail?.isExtra) tail = tail.nextNamedSibling;
+  if (tail) return;
+  const declarations = first.namedChildren.filter((node) => !node.isExtra);
+  const alias = declarations[0];
+  if (declarations.length !== 1 || alias.childForFieldName('type')) return;
+  const name = alias.childForFieldName('name');
+  const initializer = alias.childForFieldName('value');
+  const returned = next.namedChildren.find((node) => !node.isExtra);
+  if (name?.type === 'identifier' && initializer && returned)
+    return { local: canonicalTypeScriptName(name.text), initializer, returned };
+}
+
+/** A synchronous factory whose only statement returns a literal function. */
+export function directFactoryReturn(factory: SyntaxNode): SyntaxNode | undefined {
+  if (factory.children.some((token) => token.type === 'async')) return;
+  const body = factory.childForFieldName('body');
+  const returned =
+    factory.type === 'arrow_function' && body?.type !== 'statement_block'
+      ? body
+      : singleReturnExpression(factory);
+  if (returned?.type === 'arrow_function' || returned?.type === 'function_expression')
+    return returned;
+}
+
 /** A direct return supplies the identity of the value exported by a local factory call. */
 export function defaultFactoryResult(root: SyntaxNode) {
   const statements = root.namedChildren;
@@ -154,19 +229,9 @@ export function defaultFactoryResult(root: SyntaxNode) {
         canonicalTypeScriptName(node.childForFieldName('name')?.text ?? '') === name,
     );
   const factory = declarations[0];
-  if (
-    declarations.length !== 1 ||
-    !factory ||
-    factory.children.some((token) => token.type === 'async')
-  )
-    return undefined;
-  const body = factory
-    .childForFieldName('body')
-    ?.namedChildren.filter((node) => node.type !== 'comment');
-  const returned =
-    body?.length === 1 && body[0].type === 'return_statement' ? body[0].lastNamedChild : undefined;
-  if (returned?.type !== 'arrow_function' && returned?.type !== 'function_expression')
-    return undefined;
+  if (declarations.length !== 1 || !factory) return;
+  const returned = directFactoryReturn(factory);
+  if (!returned) return;
   const callOffset = expression.startIndex;
   const hasDependency = statements.some(
     (node) =>

@@ -1,10 +1,10 @@
 import type { ParsedFile } from 'gitnexus-shared';
 import { canonicalizeBindings } from '../../scope-resolution/scope/canonicalize-bindings.js';
-import { canonicalTypeScriptName } from './identifiers.js';
+import { canonicalTypeScriptName, canonicalTypeSpelling } from './identifiers.js';
 
 /** Normalize lexical bindings while preserving the module keys decoded by the importer. */
 export function canonicalizeEcmaBindings(parsed: ParsedFile): ParsedFile {
-  return canonicalizeBindings(parsed, canonicalTypeScriptName, (entry) => {
+  return canonicalizeBindings(parsed, canonicalTypeSpelling, (entry) => {
     if (entry.kind === 'reexport' || entry.exportsOnly || !('localName' in entry)) return entry;
     return {
       ...entry,

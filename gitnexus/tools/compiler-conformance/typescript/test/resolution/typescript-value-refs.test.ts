@@ -118,9 +118,14 @@ ${cappedFunctions}
 `,
       'src/dispatch-capped.ts': `
 import { holder0 } from './capped';
+import { emitHook } from './provider';
 export function runCap(): void {
   holder0.common();
 }
+namespace Hooks { export let common: () => void; }
+export function runAssigned() { Hooks.common = emitHook; Hooks.common(); }
+export function runUnassigned() { Hooks.common(); }
+export function runMixed(box: any) { box.common = emitHook; box.common(); }
 `,
       // JavaScript twins (separate query file, same patterns).
       'src/js/provider.js': `
@@ -284,7 +289,16 @@ export function runJsBridge() {
       lang: 'typescript',
       skippedKeys: 1,
       fanoutCap: MAX_PROPERTY_DISPATCH_FANOUT,
+      // Both ordinary calls see the full key. The mixed receiver adds its own target.
+      skippedEdgePairs: 2 * (MAX_PROPERTY_DISPATCH_FANOUT + 1) + 1,
     });
+  });
+
+  it('excludes generic registrations only for the owned namespace call', () => {
+    const dispatched = calls
+      .filter(({ source }) => ['runAssigned', 'runUnassigned', 'runMixed'].includes(source))
+      .map(({ source, target, rel }) => [source, target, rel.reason]);
+    expect(dispatched).toEqual([['runAssigned', 'emitHook', DISPATCH_REASON]]);
   });
 
   it('every property-dispatch edge targets a registered hook', () => {
