@@ -319,18 +319,37 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const agreed = useFixture('cpp-alias-include-agreement', {
+    'Type.hpp': 'struct Item { static void run(); };\n',
+    'Alias.hpp': 'using Alias = Item;\ninline void fromHeader() { Alias::run(); }\n',
+    'Middle.hpp': '#include "Alias.hpp"\n',
+    'one.cpp': '#include "Type.hpp"\n#include "Alias.hpp"\n',
+    'two.cpp': '#include "Type.hpp"\n#include "Middle.hpp"\n',
+  });
+
   const conflicting = useFixture('cpp-alias-include-conflict', {
-    'Alias.hpp': 'using Alias = Item;\n',
+    'Alias.hpp': `
+      using Alias = Item;
+      using Object = Alias;
+      [[maybe_unused]] static void inHeader() { Alias::run(); }
+    `,
     'one.cpp': `
       struct Item { static void run(); };
       #include "Alias.hpp"
       void firstContext() { Alias::run(); }
+      void typedFirst(Object& x) { x.run(); }
     `,
     'Middle.hpp': '#include "Alias.hpp"\n',
     'two.cpp': `
       struct Item { static void run(); };
       #include "Middle.hpp"
       void secondContext() { Alias::run(); }
+      void typedSecond(Object& x) { x.run(); }
+    `,
+    'late.cpp': `
+      #include "Middle.hpp"
+      struct Item { static void run(); };
+      void lateContext() { Alias::run(); }
     `,
   });
 
@@ -804,8 +823,13 @@ describe('C++ type-alias qualified calls', () => {
     ['lateHeader', reversed, []],
     ['viaMiddle', nestedIncludes, ['Method:main.cpp:Item.run#0']],
     ['tooLate', includeCycle, []],
-    ['firstContext', conflicting, []],
-    ['secondContext', conflicting, []],
+    ['fromHeader', agreed, ['Method:Type.hpp:Item.run#0']],
+    ['inHeader', conflicting, []],
+    ['firstContext', conflicting, ['Method:one.cpp:Item.run#0']],
+    ['secondContext', conflicting, ['Method:two.cpp:Item.run#0']],
+    ['typedFirst', conflicting, ['Method:one.cpp:Item.run#0']],
+    ['typedSecond', conflicting, ['Method:two.cpp:Item.run#0']],
+    ['lateContext', conflicting, []],
     ['validHeaderAlias', headerAliases, ['Method:early.cpp:Source.Item.run#0']],
     ['validHeaderChain', headerAliases, ['Method:early.cpp:Source.Item.run#0']],
     ['validHeaderDirect', headerAliases, ['Method:early.cpp:Source.Item.run#0']],
@@ -1019,10 +1043,15 @@ it('restricts a common alias name to the headers of its translation unit', async
   const root = await mkdtemp(join(tmpdir(), 'cpp-alias-units-'));
   const units = 12;
   try {
-    const files: Record<string, string> = {};
+    const files: Record<string, string> = { 'Shared.hpp': 'using Local = Source;\n' };
     for (let i = 0; i < units; i++) {
       files[`H${i}.hpp`] = `namespace api { struct C${i} { int run(); }; using Handle = C${i}; }\n`;
-      files[`U${i}.cpp`] = `#include "H${i}.hpp"\nint f${i}(api::Handle h) { return h.run(); }\n`;
+      files[`U${i}.cpp`] = `#include "H${i}.hpp"
+struct Source { int run(); };
+#include "Shared.hpp"
+int f${i}(api::Handle h) { return h.run(); }
+int shared${i}(Local x) { return x.run(); }
+`;
     }
     writeFixtureRepo(root, files);
     let warmReads = -1;
@@ -1039,21 +1068,25 @@ it('restricts a common alias name to the headers of its translation unit', async
         populateCppTypeAliasScopes(parsedFiles, measured);
         const refs = parsedFiles.flatMap((file) =>
           file.scopes.flatMap((scope) =>
-            [...scope.typeBindings.values()].filter((ref) => ref.rawName === 'api::Handle'),
+            [...scope.typeBindings.values()].filter(
+              (ref) => ref.rawName === 'api::Handle' || ref.rawName === 'Local',
+            ),
           ),
         );
-        expect(refs.length).toBe(units);
+        expect(refs.length).toBe(2 * units);
         const lookup = () => refs.map((ref) => cppAliasReceiverOwner(ref, measured)?.filePath);
         const expected = lookup();
-        expect(new Set(expected).size).toBe(units);
+        expect(new Set(expected).size).toBe(2 * units);
+        refs.reverse();
         reads = 0;
-        expect(lookup()).toEqual(expected);
+        expect(lookup()).toEqual(expected.reverse());
         warmReads = reads;
       },
     });
     expect(result.scopeExtractionFailures).toEqual([]);
     for (let i = 0; i < units; i++) {
       expect(runTarget(result, `f${i}`)).toEqual([`Method:H${i}.hpp:api.C${i}.run#0`]);
+      expect(runTarget(result, `shared${i}`)).toEqual([`Method:U${i}.cpp:Source.run#0`]);
     }
     expect(warmReads).toBe(0);
   } finally {

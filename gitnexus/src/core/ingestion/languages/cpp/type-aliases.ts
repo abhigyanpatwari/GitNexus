@@ -105,8 +105,10 @@ interface AliasIndex {
   readonly anonymousParents: Set<string>;
   readonly members: Map<string, Candidates<ScopeId>>;
   readonly targets: Map<DefId, DefId | ForwardTag | null>;
-  readonly includedAt: Map<string, DeclarationPoint[]>;
+  readonly includedAt: Map<string, Candidates<DeclarationPoint>>;
   readonly visibleFrom: Map<string, Map<string, number>>;
+  readonly units: Map<string, AliasIndex>;
+  readonly unit?: string;
 }
 
 const byPass = new WeakMap<ScopeResolutionIndexes, AliasIndex>();
@@ -187,7 +189,27 @@ function createAliasIndex(scopes: ScopeResolutionIndexes): AliasIndex {
     targets: new Map(),
     includedAt: new Map(),
     visibleFrom: new Map(),
+    units: new Map(),
   };
+}
+
+/** Declarations and include edges are shared. An alias in a header can
+ * pick up a different target, cv or indirection from each including file.
+ * A call in a shared header still requires agreement across its includers. */
+function indexForTranslationUnit(index: AliasIndex, file: string): AliasIndex {
+  if (!index.includedAt.size || index.includedAt.has(file)) return index;
+  let local = index.units.get(file);
+  if (!local) {
+    local = {
+      ...index,
+      unit: file,
+      targets: new Map(),
+      qualifiers: new Map(),
+      indirections: new Map(),
+    };
+    index.units.set(file, local);
+  }
+  return local;
 }
 
 function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
@@ -198,13 +220,7 @@ function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
       const owner = aliasScope(scope, name, def, index.scopes, index.corrected);
       index.declaredIn.set(def.nodeId, owner);
       index.names.add(name);
-      // A cv-qualified typedef of an unnamed class owns the members and
-      // denotes the qualified type. Its target is already known.
-      if (def.declaredType && isClassLike(def.type)) {
-        stripAliasCv(def.declaredType, def.nodeId, index);
-        index.targets.set(def.nodeId, def.nodeId);
-        continue;
-      }
+      if (isClassLike(def.type)) continue;
       const fact = def.declarationRange && cppTypeNameAt(file.filePath, def.declarationRange);
       if (fact?.templateArity) {
         index.templateArities.set(def.nodeId, {
@@ -273,10 +289,7 @@ function indexNamespace(scope: Scope, index: AliasIndex): void {
     index.scopes.imports.forEachTarget(scope.id, (target, edge) => {
       if (edge.linkStatus === 'unresolved') return;
       // A forwarding header need not declare any aliases of its own.
-      const sites = index.includedAt.get(target);
-      const site = { file: scope.filePath, at: edge.atRange };
-      if (sites) sites.push(site);
-      else index.includedAt.set(target, [site]);
+      addScope(index.includedAt, target, { file: scope.filePath, at: edge.atRange });
     });
   }
   index.paths.set(scope.id, path);
@@ -406,16 +419,17 @@ function groupByFile<T extends ScopeId | DeclarationPoint>(
   return byFile;
 }
 
-/** A cached alias must agree in every translation unit. Any one unit is
- * therefore a safe upper bound for its candidates. Keep the full bucket
- * if the first chain cycles instead of reaching a translation unit. */
+/** Prefer the call's translation unit. For a shared header, any one
+ * includer bounds the candidates that can agree across all includers.
+ * Keep the full bucket if the first chain cycles. */
 function candidateUnit(use: Use): string | undefined {
   const { includedAt } = use.index;
   let file = use.file;
   if (!use.declaring || !includedAt.has(file)) return file;
+  if (use.index.unit) return use.index.unit;
   const seen = new Set<string>();
   while (!seen.has(file)) {
-    const parent = includedAt.get(file)?.[0];
+    const parent = includedAt.get(file)?.all[0];
     if (!parent) return file;
     seen.add(file);
     file = parent.file;
@@ -449,11 +463,14 @@ function candidates<T extends ScopeId | DeclarationPoint>(
  * without evidence vetoes the shared alias, and a cycle alone proves nothing.
  * Visit each forwarding header once, even in a diamond of includes. */
 function suppliedByIncluders(file: string, at: Position | undefined, use: Use): boolean {
-  const { includedAt, scopes } = use.index;
-  if (!use.declaring || !includedAt.has(use.file)) return false;
+  const { includedAt, scopes, unit } = use.index;
+  if (!includedAt.has(use.file)) return false;
+  const active = unit && cppIncludeClosure(scopes)(unit);
+  if (active && !active.has(file)) return false;
   const pending = new Set([use.file]);
   let supplied = false;
   const follow = ({ file: parent, at: include }: DeclarationPoint): boolean => {
+    if (active && !active.has(parent)) return true;
     if (!include) return false;
     if (parent === file) {
       supplied = true;
@@ -464,12 +481,18 @@ function suppliedByIncluders(file: string, at: Position | undefined, use: Use): 
     return true;
   };
   for (const header of pending) {
-    if (!includedAt.get(header)?.every(follow)) return false;
+    const parents = includedAt.get(header);
+    if (!parents || !(active ? candidates(parents, use) : parents.all).every(follow)) return false;
   }
   return supplied;
 }
 
-function visible(file: string, at: Position | undefined, use: Use): boolean {
+function visible(
+  file: string,
+  at: Position | undefined,
+  use: Use,
+  throughAlias = use.declaring !== undefined,
+): boolean {
   if (file === use.file) return before(at, use.point);
   // Qualified and typed calls run in separate passes, not in source order.
   // A successful include check covers later lines only. Store only pairs
@@ -480,7 +503,7 @@ function visible(file: string, at: Position | undefined, use: Use): boolean {
   if (known !== undefined && known <= line) return true;
   if (!cppHeaderVisibleBefore(use.index.scopes, use.file, line, file)) {
     // Includer evidence applies only to this declaration, not the whole file.
-    return suppliedByIncluders(file, at, use);
+    return throughAlias && suppliedByIncluders(file, at, use);
   }
   if (!headers) {
     headers = new Map();
@@ -973,6 +996,16 @@ function declaredAliasTarget(def: SymbolDefinition, index: AliasIndex): Lookup |
   if (typeof tag !== 'string') return tag;
 }
 
+/** A cv-qualified typedef of an unnamed class owns its members. Seed
+ * that identity and its qualifiers on first use in the current unit. */
+function cachedAliasTarget(def: SymbolDefinition, index: AliasIndex) {
+  const cached = index.targets.get(def.nodeId);
+  if (cached !== undefined || !def.declaredType || !isClassLike(def.type)) return cached;
+  stripAliasCv(def.declaredType, def.nodeId, index);
+  index.targets.set(def.nodeId, def.nodeId);
+  return def.nodeId;
+}
+
 /** Cache by identity. Seed a negative result before following a link to
  * terminate cycles, including aliases used as qualifiers. Simple chains
  * need no recursion or depth cap. */
@@ -982,7 +1015,7 @@ function chaseAlias(alias: SymbolDefinition, at: Use): SymbolDefinition | null {
   const chain: DefId[] = [];
   let inner: DefId | undefined;
   while (def && !('tag' in def) && isAlias(def)) {
-    const cached = index.targets.get(def.nodeId);
+    const cached = cachedAliasTarget(def, index);
     if (cached !== undefined) {
       inner = def.nodeId;
       def = typeof cached === 'string' ? index.scopes.defs.get(cached) : cached;
@@ -1069,6 +1102,13 @@ function matchesAliasArguments(
   return true;
 }
 
+function isAliasVisible(def: SymbolDefinition, target: SymbolDefinition, call: Use): boolean {
+  if (def.ownerId && def.ownerId === target.ownerId) return true;
+  // A call inside a header can depend on a declaration supplied before
+  // the include. Require the same evidence as at the alias declaration.
+  return visible(target.filePath, target.declarationRange, call, def.nodeId !== target.nodeId);
+}
+
 function resolveAlias(
   spelling: string,
   scopeId: ScopeId,
@@ -1083,6 +1123,10 @@ function resolveAlias(
   if (!TYPE_NAME.test(base)) return;
   const scope = index.scopes.scopeTree.getScope(scopeId);
   if (!scope) return;
+  const file = site?.atRange
+    ? (index.scopes.scopeTree.getScope(site.inScope)?.filePath ?? scope.filePath)
+    : scope.filePath;
+  index = indexForTranslationUnit(index, file);
   const use = { file: scope.filePath, point: position ?? scope.range, index };
   const def = lookupType(base, scope, use, receiver);
   if (def === undefined) return;
@@ -1094,17 +1138,9 @@ function resolveAlias(
   if (alias || !receiver) {
     if (!matchesAliasArguments(spelling, angle, index.templateArities.get(def.nodeId))) return null;
   }
-  const call = site?.atRange
-    ? {
-        file: index.scopes.scopeTree.getScope(site.inScope)?.filePath ?? use.file,
-        point: site.atRange,
-        index,
-      }
-    : use;
+  const call = site?.atRange ? { file, point: site.atRange, index } : use;
   const target = alias ? chaseAlias(def, call) : def;
-  if (!target) return null;
-  const sameClass = def.ownerId && def.ownerId === target.ownerId;
-  if (!sameClass && !visible(target.filePath, target.declarationRange, call)) return null;
+  if (!target || !isAliasVisible(def, target, call)) return null;
   const indirection = index.indirections.get(def.nodeId);
   return {
     target,
@@ -1321,7 +1357,7 @@ function cppQualifiedClassOwner(spelling: string, site: ReferenceSite, index: Al
   const def = lookupQualifier(spelling, from, {
     file: from.filePath,
     point: site.atRange ?? from.range,
-    index,
+    index: indexForTranslationUnit(index, from.filePath),
   });
   // Namespace functions still use ordinary namespace-member resolution.
   if (typeof def === 'string') return;

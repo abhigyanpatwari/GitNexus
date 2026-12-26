@@ -74,12 +74,12 @@ describe('C++ member-lookup capture side-channel', () => {
       usingDeclarations: [],
     });
     clearCppMemberLookupState();
-    applyCppCaptureSideChannel({ ...parsed, captureSideChannel: snapshot });
-    expect(collectCppMemberLookupSideChannel(file).classFriends).toEqual(classFriends);
     for (const [index, field] of [
       [0, 'target'],
       [1, 'relative'],
     ] as const) {
+      applyCppCaptureSideChannel({ ...parsed, captureSideChannel: snapshot });
+      expect(collectCppMemberLookupSideChannel(file).classFriends, field).toEqual(classFriends);
       const malformed = structuredClone(snapshot);
       malformed.memberLookup.classFriends[index][field] = 1;
       applyCppCaptureSideChannel({ ...parsed, captureSideChannel: malformed });

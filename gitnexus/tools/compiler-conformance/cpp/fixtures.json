@@ -241,8 +241,8 @@
   {
     "project": "cpp-alias-includes",
     "families": ["read", "id"],
-    "sites": 7,
-    "edges": 7
+    "sites": 9,
+    "edges": 9
   },
   {
     "project": "cpp-alias-ambiguous",
