@@ -1,3 +1,4 @@
+import { rustMacroFactsOf } from './import-target.js';
 import { registerRustIndexDeclarations } from './index-implementations.js';
 import type { ParsedFile, Scope, TypeRef } from 'gitnexus-shared';
 import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
@@ -285,6 +286,41 @@ export const rustScopeResolver: ScopeResolver = {
     emitRustTraitImplEdges(graph, parsedFiles, nodeLookup, scopes, recordTypeArguments),
 
   populateOwners: (parsed: ParsedFile) => populateRustOwners(parsed),
+  // The file parser can only predict a local Struct for a nominal trait
+  // receiver. Use the resolved definition for enums, aliases and imports.
+  emitPostResolutionEdges(graph, files, lookup, indexes) {
+    for (const file of files) {
+      const receivers = rustMacroFactsOf(file).traitReceivers;
+      if (!receivers) continue;
+      for (const scope of file.scopes) {
+        if (scope.kind !== 'Function' || !scope.parent) continue;
+        const parent = indexes.scopeTree.getScope(scope.parent);
+        if (parent?.kind !== 'Class') continue;
+        const { startLine, startCol } = parent.range;
+        const impl = receivers[startLine + ':' + startCol];
+        if (!impl || impl.type.includes('<') || impl.type.startsWith('&')) continue;
+        for (const method of scope.ownedDefs) {
+          if (method.type !== 'Method' || !method.ownerId) continue;
+          const owner = indexes.defs.get(method.ownerId);
+          if (!owner) continue;
+          const sourceId = resolveDefGraphId(owner.filePath, owner, lookup);
+          if (sourceId === generateId('Struct', `${file.filePath}:${impl.type}`)) continue;
+          const targetId = resolveDefGraphId(file.filePath, method, lookup);
+          if (!sourceId || !targetId || !graph.getNode(sourceId) || !graph.getNode(targetId))
+            continue;
+          graph.addRelationship({
+            id: generateId('HAS_METHOD', `${sourceId}->${targetId}`),
+            sourceId,
+            targetId,
+            type: 'HAS_METHOD',
+            confidence: EdgeConfidence.memberOwnership,
+            reason: '',
+          });
+        }
+      }
+    }
+  },
+
   populateWorkspaceOwners: populateRustWorkspaceOwners,
   resolveDependentReferences: resolveRustMacroArguments,
   receiverCallSite: rustMacroReceiverCall,
