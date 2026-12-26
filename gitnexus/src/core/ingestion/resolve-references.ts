@@ -147,7 +147,12 @@ function publishedTypeReference(
       options.purpose ?? 'type',
       claim.imports,
     );
-    if (nested && CLASS_KINDS.includes(nested.def.type)) return nested.def;
+    if (
+      nested &&
+      CLASS_KINDS.includes(nested.def.type) &&
+      (input.isNamespaceMemberVisible?.(nested.def) ?? true)
+    )
+      return nested.def;
     return;
   }
   if (parts.length !== 2 || options.purpose !== 'type') return;

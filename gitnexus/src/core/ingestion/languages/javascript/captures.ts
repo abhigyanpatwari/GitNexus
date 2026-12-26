@@ -1063,8 +1063,23 @@ function captureJsDocCallCast(grouped: Record<string, Capture>, nodes: Record<st
   return true;
 }
 
+// A backtick hides tags until the end of the line. Fenced code can span
+// multiple lines. Replace just the tag marker to preserve original offsets.
+function jsDocTagText(text: string): string {
+  if (!text.includes('`') || !text.includes('@')) return text;
+  let inline = false;
+  let fenced = false;
+  return text.replace(/`+|@|[\r\n\u2028\u2029]/gu, (token) => {
+    if (token === '@') return inline || fenced ? ' ' : token;
+    if (token.length >= 3) fenced = !fenced;
+    inline = token === '`' && !inline;
+    return token;
+  });
+}
+
 function precedingJsDoc(node: SyntaxNode): string | undefined {
-  return documentationNode(node)?.text;
+  const comment = documentationNode(node);
+  return comment && jsDocTagText(comment.text);
 }
 
 function documentationNode(node: SyntaxNode): SyntaxNode | undefined {
@@ -1218,13 +1233,13 @@ const DOC_INTRINSICS = new Set([
  * result references belong to the function even though its body starts later. */
 function emitDocTypeReferences(
   node: SyntaxNode,
-  comment: SyntaxNode,
+  text: string,
+  position: SyntaxNode['startPosition'],
   filePath: string,
   shadowed: ReturnType<typeof jsDocTypeShadows>,
   out: CaptureMatch[],
 ) {
-  const text = comment.text;
-  let { row, column } = comment.startPosition;
+  let { row, column } = position;
   let cursor = 0;
   for (const match of text.matchAll(DOC_TYPE_NAME)) {
     // A field has no function scope of its own for @param or @returns.
@@ -1297,8 +1312,8 @@ function synthesizeJsDocBindings(
     if (node.type === 'comment') continue;
     const comment = documentationNode(node);
     if (!comment) continue;
-    const text = comment.text;
-    emitDocTypeReferences(node, comment, filePath, shadowed, out);
+    const text = jsDocTagText(comment.text);
+    emitDocTypeReferences(node, text, comment.startPosition, filePath, shadowed, out);
     if (node.type === 'field_definition') {
       const field = jsDocBindableFieldName(node);
       if (field) emitJsDocFieldBinding(text, field, out);

@@ -301,7 +301,7 @@ function declarationKeywordChanges(root: Parser.SyntaxNode, source: string, chan
     const word = root.descendantForIndex(at);
     if (word.type !== name || word.startIndex !== at || !separatedDeclaration(word, source))
       continue;
-    const escaped = '\\u00' + name.charCodeAt(0).toString(16) + name.slice(1);
+    const escaped = String.raw`\u00${name.codePointAt(0)?.toString(16)}${name.slice(1)}`;
     changes.push({ at, end: word.endIndex, token: escaped + ';' });
   }
   if (!source.includes('abstract') && !source.includes('accessor')) return;

@@ -742,18 +742,29 @@ function matchesMethodContract(
       method.properties.parameterCount as number | undefined,
       contract.properties.parameterCount as number | undefined,
     );
+  const visibility = method.properties.visibility;
+  if (
+    contract.properties.visibility === 'public' &&
+    (visibility === 'private' || visibility === 'protected')
+  )
+    return { match: false, confident: false };
   const keys = implementationKeys(method, owner, contractOwner, supplied, specialize);
   const target = implementationKeys(contract, contractOwner, contractOwner, required, specialize);
   if (!keys?.length || !target?.length) return { match: false, confident: false };
+  // A compatible method overload can require an argument that the contract
+  // makes optional. Direct calls are checked against the concrete overloads.
   const exact = new Set(keys.map(({ key }) => key));
   const covers = !supplied && implementation?.coversOverload;
+  // A count cannot locate a default before a required parameter. Zero
+  // required parameters proves the implementation accepts every omission.
+  const allOptional = keys[0].signature.requiredParameterCount === 0;
   const match =
     target.every(({ key }) => exact.has(key)) ||
     (!!covers &&
       target.every(
         ({ signature, types, result }) =>
           result === keys[0].result &&
-          signature.requiredParameterCount === types.length &&
+          (signature.requiredParameterCount === types.length || allOptional) &&
           covers(keys[0].types, types, result),
       ));
   return { match, confident: match };

@@ -232,9 +232,8 @@ function contextualImportBinding(first: SyntaxNode | null, changes: Change[]) {
 function exportedAssignmentChange(statement: SyntaxNode, changes: Change[]) {
   const alias = statement.childForFieldName('declaration');
   if (alias?.type !== 'import_alias') return;
-  const last = alias.children
-    .filter((child) => !child.isMissing && child.type !== 'comment')
-    .at(-1);
+  let last = alias.lastChild;
+  while (last && (last.isMissing || last.type === 'comment')) last = last.previousSibling;
   if (
     last?.text !== 'require' ||
     nextImportToken(statement)?.firstNamedChild?.type !== 'parenthesized_expression'
@@ -253,8 +252,8 @@ function brokenImportHead(statement: SyntaxNode) {
   // the binding and require keyword inside one error node.
   if (statement.type !== 'expression_statement') return null;
   const keyword = statement.firstNamedChild?.childForFieldName('function');
-  const error = keyword?.type === 'import' && nextImportToken(keyword);
-  return error && error.isError ? error.firstChild : null;
+  const error = keyword?.type === 'import' ? nextImportToken(keyword) : null;
+  return error?.isError ? error.firstChild : null;
 }
 
 export function importKeywordChanges(root: SyntaxNode, source: string, changes: Change[]) {

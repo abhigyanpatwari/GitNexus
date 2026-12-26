@@ -42,6 +42,65 @@ export function seeded(box) { function other(){} box.go=other; const cb=box.go; 
     );
   });
 
+  it('reads the nearest closure write through nested blocks in ' + file, async () => {
+    await assertCachedCalls(
+      {
+        [file]: `function first() { return 1; }
+function second() { return 2; }
+let cb = first;
+export function known() {
+  cb = second;
+  { const guard = true; if (guard) { const keep = 1; cb(); } }
+  cb = first;
+  { const keep = 2; cb(); }
+}
+export function shadow() {
+  cb = second;
+  { const cb = first; cb(); }
+}
+export function uncertain(flag${file.endsWith('.ts') ? ': boolean' : ''}) {
+  cb = second;
+  if (flag) cb = first;
+  { const keep = 3; cb(); }
+}
+export function outer() {
+  let current = first;
+  function inner() {
+    current = second;
+    { const keep = 4; current(); }
+    function deferred() {
+      { const keep = 5; current(); }
+    }
+    return deferred;
+  }
+  return inner;
+}
+export function sibling() { cb(); }`,
+        [file.endsWith('.ts') ? 'other.ts' : 'other.js']: 'export function second() { return 0; }',
+      },
+      [
+        calls('known', 'second'),
+        calls('known', 'first'),
+        calls('shadow', 'first'),
+        calls('outer.inner@20:2', 'second'),
+      ],
+      ({ graph }) => {
+        const ids = Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => edge.id).sort();
+        const at = (source: string, target: string, span: string) =>
+          'rel:CALLS:' + fn(source) + '->' + fn(target) + ':' + span;
+        assert.deepEqual(
+          ids,
+          [
+            at('known', 'second', '6:53:6:57'),
+            at('known', 'first', '8:20:8:24'),
+            at('shadow', 'first', '12:22:12:26'),
+            at('outer.inner@20:2', 'second', '23:22:23:31'),
+          ].sort(),
+        );
+      },
+    );
+  });
+
   it('keeps callback writes local to their execution and argument in ' + file, async () => {
     await assertCachedCalls(
       {

@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import path from 'node:path';
 import {
   describe,
@@ -10,6 +11,54 @@ import {
   runPipelineFromRepo,
   type PipelineResult,
 } from '../../../support/fixtures.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+
+it('uses real JSDoc tags after inline and fenced examples', async () => {
+  const method = 'Method:doc.js:Good.run#0';
+  const fn = 'Function:doc.js:';
+  await assertCachedCalls(
+    {
+      'doc.js': `class Good { run(){return 1} }
+class Bogus { run(){return 2} }
+/** See \`a @type {Bogus}\` as a label. */
+export let untyped = 0;
+/** See \`a @type {Bogus}\`. @type {Good} */
+export let chosen;
+/** See \`a @param {Bogus} user\`. @param {Good} user */
+export function use(user){return user.run()}
+/** See \`a @returns {Bogus}\`. @returns {Good} */
+export function get(){return new Good()}
+/** Example:
+ * \`\`\`
+ * @type {Bogus}
+ * \`\`\`
+ * @type {Good}
+ */
+export let fenced;
+export function test(){return chosen.run() + get().run() + fenced.run();}`,
+    },
+    [
+      fn + 'use -> ' + method,
+      fn + 'get -> Class:doc.js:Good',
+      fn + 'test -> ' + fn + 'get',
+      fn + 'test -> ' + method,
+      fn + 'test -> ' + method,
+      fn + 'test -> ' + method,
+    ],
+    ({ graph }) => {
+      const uses = Array.from(graph.iterRelationshipsByType('USES'), ({ id }) => id);
+      assert.deepEqual(
+        uses.sort(),
+        [
+          'rel:USES:File:doc.js->Class:doc.js:Good:5:34:5:38',
+          'rel:USES:File:doc.js->Class:doc.js:Good:15:10:15:14',
+          'rel:USES:' + fn + 'use->Class:doc.js:Good:7:41:7:45',
+          'rel:USES:' + fn + 'get->Class:doc.js:Good:9:40:9:44',
+        ].sort(),
+      );
+    },
+  );
+});
 
 // ---------------------------------------------------------------------------
 // JavaScript constructor-inferred type resolution: const user = new User()

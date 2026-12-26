@@ -200,7 +200,7 @@ describe('resolveReferenceSites', () => {
     expect(bindings.get(shadowed)).toMatchObject({ status: 'blocked', targetDefIds: [] });
   });
 
-  it('drops a type reached through a namespace import when the provider refuses that member', () => {
+  it.each(['ns', 'ns.sub'])('checks namespace type visibility through %s', (prefix) => {
     const hidden = mkDef({
       nodeId: 'source.Hidden',
       type: 'Class',
@@ -214,28 +214,62 @@ describe('resolveReferenceSites', () => {
       filePath: 'source.ts',
     });
     const module = mkScope({ id: 'module', parent: null });
+    const nested = prefix === 'ns.sub';
+    const leaf = mkScope({ id: 'leaf', parent: null, filePath: 'source.ts' });
+    const sub = mkDef({
+      nodeId: 'barrel.sub',
+      type: 'Namespace',
+      filePath: 'barrel.ts',
+      qualifiedName: 'sub',
+    });
+    const members = new Map([
+      ['Hidden', hidden],
+      ['Shown', shown],
+    ]);
     const hiddenSite: ReferenceSite = {
       name: 'Hidden',
-      rawQualifiedName: 'ns.Hidden',
+      rawQualifiedName: prefix + '.Hidden',
       kind: 'type-reference',
       inScope: module.id,
-      atRange: range(3, 0, 3, 9),
+      atRange: range(3, 0, 3, prefix.length + 7),
     };
     const shownSite: ReferenceSite = {
       ...hiddenSite,
       name: 'Shown',
-      rawQualifiedName: 'ns.Shown',
-      atRange: range(4, 0, 4, 8),
+      rawQualifiedName: prefix + '.Shown',
+      atRange: range(4, 0, 4, prefix.length + 6),
     };
     const resolve = (isNamespaceMemberVisible?: (def: SymbolDefinition) => boolean) => {
       const imports = new Map<ScopeId, readonly ImportEdge[]>();
       imports.set(module.id, [
-        { kind: 'namespace', localName: 'ns', targetExportedName: '*', targetFile: 'source.ts' },
+        {
+          kind: 'namespace',
+          localName: 'ns',
+          targetExportedName: '*',
+          targetFile: nested ? 'barrel.ts' : 'source.ts',
+        },
       ]);
       const bindings = new Map<ReferenceSite, SourceBindingResolution>();
       resolveReferenceSites({
         scopes: {
-          ...makeIndexes([module], [hidden, shown], [hiddenSite, shownSite]),
+          ...makeIndexes(
+            nested ? [module, leaf] : [module],
+            [hidden, shown],
+            [hiddenSite, shownSite],
+          ),
+          moduleExports: nested
+            ? {
+                get(file, name) {
+                  if (file === 'barrel.ts' && name === 'sub')
+                    return { def: sub, via: [], namespaceTargetFile: 'source.ts' };
+                  const def = file === 'source.ts' && members.get(name);
+                  if (def) return { def, via: [] };
+                },
+                isReexported: (file, name) => file === 'barrel.ts' && name === 'sub',
+                values: (file) => (file === 'source.ts' ? members : new Map([['sub', sub]])),
+                ambiguities: [],
+              }
+            : undefined,
           imports: createEagerImportVisibility(imports),
         },
         ownedMembersByOwner: () => [],

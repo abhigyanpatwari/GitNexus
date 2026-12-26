@@ -18,6 +18,8 @@ export const service = {
   're\u0061d': () => left(),
   '\u0078': function invoke() { right(); },
   'fi\x6ed': (() => right()),
+  "a\x62": () => left(),
+  a: () => right(),
   re: () => right(),
   count: ((42)),
 };
@@ -28,6 +30,7 @@ export function local() { service.open(); service.go(); service.read(); service.
         [app]: `import { service, other, dynamic } from './registry';
 export function use() {
   service.open(); other.open(); service.close(); service.x(); service.find();
+  service.ab(); service.a();
   dynamic.runtimeKey();
 }`,
       },
@@ -38,6 +41,10 @@ export function use() {
         fn + 'service.read -> ' + fn + 'left',
         fn + 'service.x -> ' + fn + 'right',
         fn + 'service.find -> ' + fn + 'right',
+        fn + 'service.ab -> ' + fn + 'left',
+        fn + 'service.a -> ' + fn + 'right',
+        'Function:' + app + ':use -> ' + fn + 'service.ab',
+        'Function:' + app + ':use -> ' + fn + 'service.a',
         fn + 'service.re -> ' + fn + 'right',
         fn + 'other.open -> ' + fn + 'right',
         fn + 'local -> ' + fn + 'service.open',
@@ -67,6 +74,8 @@ export function use() {
             'local',
             'other.open',
             'right',
+            'service.a',
+            'service.ab',
             'service.close',
             'service.find',
             'service.go',

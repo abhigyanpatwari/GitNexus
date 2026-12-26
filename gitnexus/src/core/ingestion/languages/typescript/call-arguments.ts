@@ -2341,6 +2341,24 @@ export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = 
     : undefined;
 };
 
+// A literal union satisfies a scalar constraint when every arm does.
+// Mixed scalars exclude each individual scalar overload. Opaque bounds
+// cannot establish that an unconstrained fallback is the only choice.
+function overloadTypeBound(bound?: string): string {
+  if (!bound) return '';
+  if (primitiveTypes.has(bound) || bound === 'unknown' || bound === 'any' || bound === 'object')
+    return bound;
+  let scalar: string | undefined;
+  let mixed = false;
+  for (const part of primitiveAlternatives(bound)) {
+    const type = primitiveArgumentSpelling(part);
+    if (!type) return '';
+    scalar ??= type;
+    if (type !== scalar) mixed = true;
+  }
+  return mixed ? bound : (scalar ?? '');
+}
+
 /** Use the consumer's scope for type aliases and bounds, never the publisher's. */
 function overloadEvidence(site: ReferenceSite, indexes: ScopeResolutionIndexes) {
   const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
@@ -2355,7 +2373,7 @@ function overloadEvidence(site: ReferenceSite, indexes: ScopeResolutionIndexes) 
   return supplied.map((name) => {
     if (!name || primitiveTypes.has(name)) return name;
     const local = typeParameterAt(site.inScope, name, indexes);
-    if (local) return local.parameter.bound ?? '';
+    if (local) return overloadTypeBound(local.parameter.bound);
     return (
       primitiveResultAlias(name, { scope: site.inScope, position: site.atRange, indexes }) ?? ''
     );

@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { describe, it } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
@@ -5,6 +6,33 @@ import { checkStaticFields } from '../../../typescript/test/resolution/static-ca
 
 describe('class field methods in fields.js', () => {
   for (const [title, body] of Object.entries(checkStaticFields('fields.js'))) it(title, body);
+});
+
+test('counts a parameter named undefined on fields and methods', async () => {
+  await assertCachedCalls(
+    {
+      'fields.js': `export class Pair {
+  handler = (undefined, value) => value;
+  regular(undefined, value) { return value; }
+  only = (undefined) => undefined;
+  defaults = (undefined = 3, value = 2) => value;
+  empty = () => undefined;
+}`,
+    },
+    [],
+    ({ graph }) => {
+      const arity = [...graph.iterNodes()]
+        .filter(({ label }) => label === 'Method')
+        .map(({ properties: { name, parameterCount } }) => [name, parameterCount]);
+      assert.deepEqual(Object.fromEntries(arity), {
+        handler: 2,
+        regular: 2,
+        only: 1,
+        defaults: 2,
+        empty: 0,
+      });
+    },
+  );
 });
 
 test('a computed key keeps the outer receiver and the initializer sees the inner class', async () => {

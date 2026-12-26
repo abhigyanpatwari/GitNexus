@@ -90,8 +90,12 @@ export interface Optional {
 export interface Mixed {
   find(x: number): string;
   find(x: string): number;
+}
+export interface Pair {
+  find(x: number, y?: string): string;
+  find(x: string, y: number): string;
 }`,
-      'impl.ts': `import { Contract, Ordinary, Optional, Mixed } from './contract.js';
+      'impl.ts': `import { Contract, Ordinary, Optional, Mixed, Pair } from './contract.js';
 class Wide implements Contract, Ordinary {
   find(x: string | number): string { return ''; }
 }
@@ -99,6 +103,22 @@ class Base {
   find(x: number | (boolean | string)): string { return ''; }
 }
 class Derived extends Base implements Contract {}
+class OptionalWide implements Optional {
+  find(x?: string | number): string { return ''; }
+}
+class HiddenOverloads implements Optional {
+  private find(x?: number): string;
+  private find(x: string): string;
+  private find(x?: string | number): string { return ''; }
+}
+class RestrictedOverloads implements Optional {
+  protected find(x?: number): string;
+  protected find(x: string): string;
+  protected find(x?: string | number): string { return ''; }
+}
+class RequiredLast implements Pair {
+  find(x: string | number = 0, y: string | number): string { return ''; }
+}
 class Incompatible implements Optional, Mixed {
   find(x: string | number): string { return ''; }
 }
@@ -135,6 +155,7 @@ class Hidden implements Contract {
           .sort(),
         [
           ['Method:impl.ts:Base.find#1', target],
+          ['Method:impl.ts:OptionalWide.find#1', 'Method:contract.ts:Optional.find#1@7:2'],
           ['Method:impl.ts:Wide.find#1', target],
           ['Method:impl.ts:Wide.find#1', 'Method:contract.ts:Ordinary.find#1'],
         ],
@@ -235,6 +256,42 @@ export function run(a: Inherited, b: Dual, c: Distant, d: Leaf) {
         ['Method:owner.ts:Dual.read#0', root],
         ['Method:owner.ts:Leaf.read#0', root],
       ]);
+    },
+  );
+});
+
+it('keeps compatible method overloads without accepting a missing argument on the concrete class', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `interface Lookup {
+  find(x?: number): string;
+  find(x: string): string;
+}
+class Repo implements Lookup {
+  find(x: number): string;
+  find(x: string): string;
+  find(x: string | number): string { return ''; }
+}
+export function through(repo: Repo) {
+  const lookup: Lookup = repo;
+  return lookup.find();
+}
+export function direct(repo: Repo) { return repo.find(1); }
+// TS2554. The optional parameter belongs to Lookup alone.
+export function invalid(repo: Repo) { return repo.find(); }`,
+    },
+    [
+      'Function:app.ts:through -> Method:app.ts:Lookup.find#1@2:2',
+      'Function:app.ts:direct -> Method:app.ts:Repo.find#1',
+    ],
+    ({ graph }) => {
+      assert.deepEqual(
+        [...graph.iterRelationshipsByType('METHOD_IMPLEMENTS')].map(({ sourceId, targetId }) => [
+          sourceId,
+          targetId,
+        ]),
+        [['Method:app.ts:Repo.find#1', 'Method:app.ts:Lookup.find#1@2:2']],
+      );
     },
   );
 });

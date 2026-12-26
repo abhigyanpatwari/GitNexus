@@ -4173,7 +4173,7 @@ export function synthesizeTsLocalImports(
   // Direct eval can replace an exported class binding even in a strict module.
   if (
     receiverFacts?.exportedConstructors &&
-    (text.includes('eval') || text.includes('\\u')) &&
+    (text.includes('eval') || text.includes(String.raw`\u`)) &&
     calls.some(({ node }) => isDirectEval(node))
   )
     delete receiverFacts.exportedConstructors;

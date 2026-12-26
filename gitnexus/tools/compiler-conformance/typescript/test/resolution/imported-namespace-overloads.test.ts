@@ -5,6 +5,52 @@ import path from 'node:path';
 import { it } from 'node:test';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { runPipelineFromRepo, writeFixtureRepo } from '../../../support/fixtures.js';
+import { compareProject } from '../../check.mjs';
+
+it('uses literal bounds from the caller to select imported generic overloads', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-literal-bounds-'));
+  try {
+    writeFixtureRepo(root, {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'NodeNext',
+          strict: true,
+          noEmit: true,
+          types: [],
+          rootDir: '.',
+        },
+      }),
+      'factory.ts': `export class Textual { read() { return 'text' as const; } }
+export class Numeric { read() { return 'number' as const; } }
+export class Flag { read() { return 'flag' as const; } }
+export class Wide { read() { return 'wide' as const; } }
+export class Other { read() { return 'other' as const; } }
+export function pick<U extends string>(key: number): Textual;
+export function pick<U extends number>(key: number): Numeric;
+export function pick<U extends boolean>(key: number): Flag;
+export function pick<U extends bigint>(key: number): Wide;
+export function pick<U>(key: number): Other;
+export function pick(key: number): Textual | Numeric | Flag | Wide | Other { throw key; }`,
+      'entry.ts': `import * as api from './factory.js';
+import { pick } from './factory.js';
+class Other { read() {} }
+export function word<T extends 'a'>(): 'text' { return pick<T>(1).read(); }
+export function words<T extends ('a|b' | 'c')>(): 'text' { return api.pick<T>(1).read(); }
+export function numbers<T extends -1 | 2>(): 'number' { return pick<T>(1).read(); }
+export function flag<T extends false>(): 'flag' { return api.pick<T>(1).read(); }
+export function big<T extends -1n | 2n>(): 'wide' { return pick<T>(1).read(); }
+export function mixed<T extends 'a' | 1>(): 'other' { return api.pick<T>(1).read(); }
+export function broad<T extends unknown>(): 'other' { return pick<T>(1).read(); }
+export function primitive<T extends number>(): 'number' { return api.pick<T>(1).read(); }`,
+    });
+    const { counts } = await compareProject(root);
+    assert.equal(counts.CALLS, 16);
+    assert.equal(counts.IMPORTS, 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it('selects imported overloads through a namespace and keeps their return owners on replay', async () => {
   await assertCachedCalls(

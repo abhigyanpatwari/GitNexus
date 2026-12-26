@@ -14,6 +14,7 @@ import type {
   ParameterTypeClass,
   ParsedFile,
   Range,
+  Scope,
   ScopeId,
   SymbolDefinition,
   TypeRef,
@@ -1526,17 +1527,24 @@ function writeKey(key: string, { startLine, startCol }: Range) {
   return `${key}\0${startLine}:${startCol}`;
 }
 
-function deferredRead(scopes: ScopeResolutionIndexes, from: ScopeId, owner: ScopeId): boolean {
-  if (from === owner) return false;
+// Return the first deferred scope, undefined for a direct read, or null
+// when an incomplete or cyclic path cannot prove either case.
+function deferredRead(
+  scopes: ScopeResolutionIndexes,
+  from: ScopeId,
+  owner: ScopeId,
+): Scope | undefined | null {
+  if (from === owner) return;
   let id: ScopeId | null = from;
   const seen = new Set<ScopeId>();
   while (id !== null && id !== owner && !seen.has(id)) {
     seen.add(id);
     const scope = scopes.scopeTree.getScope(id);
-    if (!scope || scope.lookupPolicy?.deferParentActivation) return true;
+    if (!scope) return null;
+    if (scope.lookupPolicy?.deferParentActivation) return scope;
     id = scope.lookupPolicy?.parentScope ?? scope.parent;
   }
-  return id !== owner;
+  return id === owner ? undefined : null;
 }
 
 // A destination belongs to its own write. Its initializer still reads
@@ -1587,7 +1595,8 @@ function qualifiedBindingKey(
   if (scopes.scopeTree.getScope(owner)?.kind === 'Block') {
     const root = qualified.slice(0, qualified.indexOf('.'));
     const claim = lookupNameClaim(owner, root, scopes, { purpose: 'value', position });
-    if (claim.scope && !deferredRead(scopes, owner, claim.scope.id)) owner = claim.scope.id;
+    if (claim.scope && deferredRead(scopes, owner, claim.scope.id) === undefined)
+      owner = claim.scope.id;
   }
   return `${filePath}\0${owner}\0${qualified}`;
 }
@@ -1737,11 +1746,11 @@ function canonicalBindingKey(
   const byName = lexical.lookupPolicy?.callableWrites;
   if (!byName || !Object.hasOwn(byName, operand.name)) return key;
   const writes = byName[operand.name];
-  if (!deferredRead(scopes, operand.inScope, lexical.id))
-    return assignedValueKey(key, writes, operand, destination);
+  const deferred = deferredRead(scopes, operand.inScope, lexical.id);
+  if (deferred === undefined) return assignedValueKey(key, writes, operand, destination);
   // A closure can order its own writes, but its destinations must not
   // contaminate a captured initializer or a sibling closure's reads.
-  const own = scopes.scopeTree.getScope(operand.inScope)?.lookupPolicy?.callableWrites;
+  const own = deferred?.lookupPolicy?.callableWrites;
   if (own && Object.hasOwn(own, operand.name)) {
     const assigned = assignedValueKey(key, own[operand.name], operand, destination);
     if (assigned !== key) return assigned;

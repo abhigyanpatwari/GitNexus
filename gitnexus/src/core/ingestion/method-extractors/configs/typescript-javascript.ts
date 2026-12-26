@@ -50,6 +50,7 @@ function untypedParameterInfo(param: SyntaxNode): ParameterInfo | undefined {
   let name: SyntaxNode | null;
   switch (param.type) {
     case 'identifier':
+    case 'undefined':
     case 'object_pattern':
     case 'array_pattern':
       name = param;
