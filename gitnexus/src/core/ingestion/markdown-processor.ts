@@ -16,15 +16,118 @@ import type { GraphNode } from 'gitnexus-shared';
 import { KnowledgeGraph } from '../graph/types.js';
 
 const HEADING_RE = /^(#{1,6})\s+(.+)$/;
-const FENCE_OPEN_RE = /^(`{3,}|~{3,})(.*)$/;
-const FENCE_CLOSE_RE = /^(`{3,}|~{3,})[ \t]*$/;
-const HTML_COMMENT_OPEN_RE = /^<!--/;
-const HTML_COMMENT_CLOSE_RE = /-->/;
-const HTML_PRE_OPEN_RE = /^<pre(?:\s|>|$)/i;
-const HTML_PRE_CLOSE_RE = /<\/pre>/i;
-const THEMATIC_BREAK_RE = /^([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
-const LIST_MARKER_RE = /^([-+*]|\d{1,9}[.)])(?:[ \t]+|$)/;
+const HTML_RAW_CLOSE_RE = /<\/(?:pre|script|style|textarea)>/i;
 const LINK_RE = /\[([^\]]*)\]\(([^)]+)\)/g;
+
+const HTML_RAW_TAGS = new Set(['pre', 'script', 'style', 'textarea']);
+const HTML_BLOCK_TAGS = new Set([
+  'address',
+  'article',
+  'aside',
+  'base',
+  'basefont',
+  'blockquote',
+  'body',
+  'caption',
+  'center',
+  'col',
+  'colgroup',
+  'dd',
+  'details',
+  'dialog',
+  'dir',
+  'div',
+  'dl',
+  'dt',
+  'fieldset',
+  'figcaption',
+  'figure',
+  'footer',
+  'form',
+  'frame',
+  'frameset',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'head',
+  'header',
+  'hr',
+  'html',
+  'iframe',
+  'legend',
+  'li',
+  'link',
+  'main',
+  'menu',
+  'menuitem',
+  'nav',
+  'noframes',
+  'ol',
+  'optgroup',
+  'option',
+  'p',
+  'param',
+  'search',
+  'section',
+  'summary',
+  'table',
+  'tbody',
+  'td',
+  'tfoot',
+  'th',
+  'thead',
+  'title',
+  'tr',
+  'track',
+  'ul',
+]);
+
+type HtmlBlockEnd = 'raw' | '-->' | '?>' | '>' | ']]>' | 'blank';
+
+interface FenceState {
+  char: '`' | '~';
+  len: number;
+  containerIndent: number;
+}
+
+interface HtmlBlockState {
+  end: HtmlBlockEnd;
+  containerIndent: number;
+}
+
+interface HeadingScanState {
+  listIndents: number[];
+  lastListItemEmpty: boolean;
+  inParagraph: boolean;
+  fence: FenceState | null;
+  htmlBlock: HtmlBlockState | null;
+}
+
+const UNQUOTED_ATTR_STOP = new Set([' ', '\t', '"', "'", '=', '<', '>', '`']);
+
+function isSpaceTabOrEnd(ch: string | undefined): boolean {
+  return ch === undefined || ch === ' ' || ch === '\t';
+}
+
+function isBlankOrSpaces(text: string): boolean {
+  for (const ch of text) {
+    if (ch !== ' ' && ch !== '\t') return false;
+  }
+  return true;
+}
+
+function isAsciiLetter(ch: string | undefined): boolean {
+  if (!ch) return false;
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
+function isAsciiAlphaNum(ch: string | undefined): boolean {
+  if (!ch) return false;
+  return isAsciiLetter(ch) || (ch >= '0' && ch <= '9');
+}
 
 /** Measure leading space/tab indentation in CommonMark columns (tab stop = 4). */
 function measureIndent(text: string, startCol = 0): { indent: number; rest: string } {
@@ -43,6 +146,326 @@ function measureIndent(text: string, startCol = 0): { indent: number; rest: stri
     }
   }
   return { indent: col - startCol, rest: text.slice(i) };
+}
+
+function parseFenceMarker(text: string): { char: '`' | '~'; len: number; rest: string } | null {
+  const ch = text[0];
+  if (ch !== '`' && ch !== '~') return null;
+  let len = 1;
+  while (text[len] === ch) len++;
+  if (len < 3) return null;
+  return { char: ch, len, rest: text.slice(len) };
+}
+
+function isThematicBreak(text: string): boolean {
+  const ch = text[0];
+  if (ch !== '-' && ch !== '*' && ch !== '_') return false;
+  let count = 0;
+  for (const c of text) {
+    if (c === ch) count++;
+    else if (c !== ' ' && c !== '\t') return false;
+  }
+  return count >= 3;
+}
+
+function parseListMarkerLen(text: string): number {
+  const first = text[0];
+  if (first === '-' || first === '+' || first === '*') {
+    return isSpaceTabOrEnd(text[1]) ? 1 : 0;
+  }
+  let i = 0;
+  while (i < text.length && i < 9 && text[i] >= '0' && text[i] <= '9') i++;
+  if (i === 0) return 0;
+  const delim = text[i];
+  return (delim === '.' || delim === ')') && isSpaceTabOrEnd(text[i + 1]) ? i + 1 : 0;
+}
+
+function readTagName(
+  text: string,
+  start: number,
+  allowHyphen: boolean,
+): { name: string; end: number } | null {
+  if (!isAsciiLetter(text[start])) return null;
+  let i = start + 1;
+  while (i < text.length && (isAsciiAlphaNum(text[i]) || (allowHyphen && text[i] === '-'))) {
+    i++;
+  }
+  return { name: text.slice(start, i).toLowerCase(), end: i };
+}
+
+function skipSpacesTabs(text: string, pos: number): number {
+  let i = pos;
+  while (text[i] === ' ' || text[i] === '\t') i++;
+  return i;
+}
+
+function skipQuotedValue(text: string, pos: number, quote: string): number {
+  const close = text.indexOf(quote, pos + 1);
+  return close === -1 ? -1 : close + 1;
+}
+
+function skipAttrValue(text: string, pos: number): number {
+  const ch = text[pos];
+  if (ch === '"' || ch === "'") return skipQuotedValue(text, pos, ch);
+  let i = pos;
+  while (i < text.length && !UNQUOTED_ATTR_STOP.has(text[i])) i++;
+  return i > pos ? i : -1;
+}
+
+function isAttrNameStart(ch: string | undefined): boolean {
+  return isAsciiLetter(ch) || ch === '_' || ch === ':';
+}
+
+function isAttrNameChar(ch: string | undefined): boolean {
+  return isAsciiAlphaNum(ch) || ch === '_' || ch === '.' || ch === ':' || ch === '-';
+}
+
+function advanceHtmlAttr(text: string, pos: number): number {
+  if (!isAttrNameStart(text[pos])) return -1;
+  let i = pos + 1;
+  while (isAttrNameChar(text[i])) i++;
+  const eqPos = skipSpacesTabs(text, i);
+  if (text[eqPos] !== '=') return i;
+  const valStart = skipSpacesTabs(text, eqPos + 1);
+  return skipAttrValue(text, valStart);
+}
+
+function matchType7CloseTag(text: string): boolean {
+  const tag = readTagName(text, 2, true);
+  if (!tag || HTML_RAW_TAGS.has(tag.name)) return false;
+  const endPos = skipSpacesTabs(text, tag.end);
+  return text[endPos] === '>' && isBlankOrSpaces(text.slice(endPos + 1));
+}
+
+function matchType7OpenTag(text: string): boolean {
+  const tag = readTagName(text, 1, true);
+  if (!tag || HTML_RAW_TAGS.has(tag.name)) return false;
+  let i = tag.end;
+  while (i < text.length) {
+    const next = skipSpacesTabs(text, i);
+    const ch = text[next];
+    if (ch === '>') return isBlankOrSpaces(text.slice(next + 1));
+    if (ch === '/' && text[next + 1] === '>') return isBlankOrSpaces(text.slice(next + 2));
+    if (next === i) return false;
+    i = advanceHtmlAttr(text, next);
+    if (i === -1) return false;
+  }
+  return false;
+}
+
+function matchSpecialHtmlStart(text: string): HtmlBlockEnd | null {
+  if (text.startsWith('<!--')) return '-->';
+  if (text.startsWith('<?')) return '?>';
+  if (text.startsWith('<![CDATA[')) return ']]>';
+  if (text.startsWith('<!') && isAsciiLetter(text[2])) return '>';
+  return null;
+}
+
+function matchTagHtmlStart(text: string): HtmlBlockEnd | null {
+  const isClosing = text.startsWith('</');
+  const tag = readTagName(text, isClosing ? 2 : 1, false);
+  if (!tag) return null;
+  const after = text[tag.end];
+  const isRawBoundary = isSpaceTabOrEnd(after) || after === '>';
+  if (!isClosing && HTML_RAW_TAGS.has(tag.name) && isRawBoundary) {
+    return 'raw';
+  }
+  const isBlockBoundary = isRawBoundary || (after === '/' && text[tag.end + 1] === '>');
+  return HTML_BLOCK_TAGS.has(tag.name) && isBlockBoundary ? 'blank' : null;
+}
+
+/** Match CommonMark §4.6 HTML block Types 1–7 and return the closing mode. */
+function matchHtmlBlockStart(text: string, allowType7: boolean): HtmlBlockEnd | null {
+  if (!text.startsWith('<')) return null;
+  const special = matchSpecialHtmlStart(text);
+  if (special) return special;
+  const tagged = matchTagHtmlStart(text);
+  if (tagged) return tagged;
+  if (!allowType7) return null;
+  const isType7 = text.startsWith('</') ? matchType7CloseTag(text) : matchType7OpenTag(text);
+  return isType7 ? 'blank' : null;
+}
+
+function isHtmlBlockEnd(line: string, end: HtmlBlockEnd): boolean {
+  if (end === 'blank') return false;
+  if (end === 'raw') return HTML_RAW_CLOSE_RE.test(line);
+  return line.includes(end);
+}
+
+function advanceFence(
+  isBlank: boolean,
+  lineIndent: number,
+  lineRest: string,
+  state: HeadingScanState,
+): boolean {
+  const fence = state.fence;
+  if (!fence) return false;
+  if (isBlank) return true;
+  // CommonMark §5.2 / §4.5: fenced code blocks inside a list item do not
+  // lazily continue; any non-blank line indented less than the enclosing
+  // list item's content column ends the fence (and list item) first.
+  if (fence.containerIndent > 0 && lineIndent < fence.containerIndent) {
+    state.fence = null;
+    return false;
+  }
+  // Closing fences may be indented 0..3 spaces relative to their container.
+  const relIndent = lineIndent - fence.containerIndent;
+  const close = relIndent <= 3 ? parseFenceMarker(lineRest) : null;
+  if (close?.char === fence.char && close.len >= fence.len && isBlankOrSpaces(close.rest)) {
+    state.fence = null;
+  }
+  return true;
+}
+
+function advanceHtmlBlock(
+  line: string,
+  isBlank: boolean,
+  lineIndent: number,
+  state: HeadingScanState,
+): boolean {
+  const html = state.htmlBlock;
+  if (!html) return false;
+  if (isBlank) {
+    if (html.end === 'blank') state.htmlBlock = null;
+    return true;
+  }
+  if (html.containerIndent > 0 && lineIndent < html.containerIndent) {
+    state.htmlBlock = null;
+    return false;
+  }
+  if (isHtmlBlockEnd(line, html.end)) {
+    state.htmlBlock = null;
+  }
+  return true;
+}
+
+function popClosedLists(listIndents: number[], lineIndent: number): void {
+  while (listIndents.length > 0 && lineIndent < (listIndents.at(-1) ?? 0)) {
+    listIndents.pop();
+  }
+}
+
+function stripListMarkers(
+  lineIndent: number,
+  lineRest: string,
+  state: HeadingScanState,
+): { containerIndent: number; curCol: number; curRest: string } {
+  popClosedLists(state.listIndents, lineIndent);
+
+  let containerIndent = state.listIndents.at(-1) ?? 0;
+  let curCol = lineIndent;
+  let curRest = lineRest;
+
+  while (curCol - containerIndent <= 3 && !isThematicBreak(curRest)) {
+    const markerLen = parseListMarkerLen(curRest);
+    if (markerLen === 0) break;
+    const afterMarkerCol = curCol + markerLen;
+    const { indent: wsCols, rest: itemRest } = measureIndent(
+      curRest.slice(markerLen),
+      afterMarkerCol,
+    );
+    const isEmptyItem = itemRest.length === 0;
+    const contentIndent =
+      isEmptyItem || wsCols >= 5 ? afterMarkerCol + 1 : afterMarkerCol + wsCols;
+    state.listIndents.push(contentIndent);
+    containerIndent = contentIndent;
+    state.inParagraph = false;
+    if (isEmptyItem) {
+      state.lastListItemEmpty = true;
+      return { containerIndent, curCol: contentIndent, curRest: '' };
+    }
+    curCol = afterMarkerCol + wsCols;
+    curRest = itemRest;
+  }
+
+  return { containerIndent, curCol, curRest };
+}
+
+function tryOpenBlock(
+  curCol: number,
+  containerIndent: number,
+  curRest: string,
+  state: HeadingScanState,
+): boolean {
+  if (curCol - containerIndent > 3) return false;
+
+  if (isThematicBreak(curRest)) {
+    state.inParagraph = false;
+    return true;
+  }
+
+  const htmlEnd = matchHtmlBlockStart(curRest, !state.inParagraph);
+  if (htmlEnd) {
+    if (htmlEnd === 'blank' || !isHtmlBlockEnd(curRest, htmlEnd)) {
+      state.htmlBlock = { end: htmlEnd, containerIndent };
+    }
+    state.inParagraph = false;
+    return true;
+  }
+
+  const openFence = parseFenceMarker(curRest);
+  if (openFence && (openFence.char === '~' || !openFence.rest.includes('`'))) {
+    // CommonMark §4.5: backtick fence info strings cannot contain backticks
+    // (also prevents inline code spans like ```code``` from opening a fence).
+    state.fence = { char: openFence.char, len: openFence.len, containerIndent };
+    state.inParagraph = false;
+    return true;
+  }
+
+  return false;
+}
+
+function handleBlankLine(state: HeadingScanState): void {
+  if (state.lastListItemEmpty && state.listIndents.length > 0) {
+    state.listIndents.pop();
+    state.lastListItemEmpty = false;
+  }
+  state.inParagraph = false;
+}
+
+function extractMarkdownHeadings(
+  lines: string[],
+): { level: number; heading: string; lineNum: number }[] {
+  const headings: { level: number; heading: string; lineNum: number }[] = [];
+  const state: HeadingScanState = {
+    listIndents: [],
+    lastListItemEmpty: false,
+    inParagraph: false,
+    fence: null,
+    htmlBlock: null,
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const isBlank = line.trim() === '';
+    const { indent: lineIndent, rest: lineRest } = measureIndent(line);
+
+    if (advanceFence(isBlank, lineIndent, lineRest, state)) continue;
+    if (advanceHtmlBlock(line, isBlank, lineIndent, state)) continue;
+    if (isBlank) {
+      handleBlankLine(state);
+      continue;
+    }
+
+    state.lastListItemEmpty = false;
+    const { containerIndent, curCol, curRest } = stripListMarkers(lineIndent, lineRest, state);
+    if (curRest.length === 0 || tryOpenBlock(curCol, containerIndent, curRest, state)) continue;
+
+    const match = HEADING_RE.exec(line);
+    if (!match) {
+      state.inParagraph = true;
+      continue;
+    }
+
+    state.inParagraph = false;
+    headings.push({
+      level: match[1].length,
+      heading: match[2].trim(),
+      lineNum: i + 1, // 1-indexed
+    });
+  }
+
+  return headings;
 }
 
 interface MdFile {
@@ -74,140 +497,7 @@ export const processMarkdown = (
 
     // --- Extract headings and build hierarchy ---
     // First pass: collect all heading positions so we can compute endLine spans
-    const headings: { level: number; heading: string; lineNum: number }[] = [];
-    const listIndents: number[] = [];
-    let lastListItemEmpty = false;
-    let fenceChar: '`' | '~' | null = null;
-    let fenceLen = 0;
-    let fenceContainerIndent = 0;
-    let htmlCloseRe: RegExp | null = null;
-    let htmlContainerIndent = 0;
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      const isBlank = line.trim() === '';
-      const { indent: lineIndent, rest: lineRest } = measureIndent(line);
-
-      if (fenceChar !== null) {
-        if (isBlank) continue;
-        // CommonMark §5.2 / §4.5: fenced code blocks inside a list item do not
-        // lazily continue; any non-blank line indented less than the enclosing
-        // list item's content column ends the fence (and list item) first.
-        if (fenceContainerIndent > 0 && lineIndent < fenceContainerIndent) {
-          fenceChar = null;
-          fenceLen = 0;
-          fenceContainerIndent = 0;
-        } else {
-          // Closing fences may be indented 0..3 spaces relative to their container.
-          const relIndent = lineIndent - fenceContainerIndent;
-          const closeMatch = relIndent <= 3 ? FENCE_CLOSE_RE.exec(lineRest) : null;
-          if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
-            fenceChar = null;
-            fenceLen = 0;
-            fenceContainerIndent = 0;
-          }
-          continue;
-        }
-      }
-
-      if (htmlCloseRe !== null) {
-        if (isBlank) continue;
-        if (htmlContainerIndent > 0 && lineIndent < htmlContainerIndent) {
-          htmlCloseRe = null;
-          htmlContainerIndent = 0;
-        } else {
-          if (htmlCloseRe.test(line)) {
-            htmlCloseRe = null;
-            htmlContainerIndent = 0;
-          }
-          continue;
-        }
-      }
-
-      if (isBlank) {
-        if (lastListItemEmpty && listIndents.length > 0) {
-          listIndents.pop();
-          lastListItemEmpty = false;
-        }
-        continue;
-      }
-      lastListItemEmpty = false;
-
-      while (listIndents.length > 0 && lineIndent < listIndents[listIndents.length - 1]) {
-        listIndents.pop();
-      }
-
-      let containerIndent = listIndents.length > 0 ? listIndents[listIndents.length - 1] : 0;
-      let curCol = lineIndent;
-      let curRest = lineRest;
-
-      while (curCol - containerIndent <= 3 && !THEMATIC_BREAK_RE.test(curRest)) {
-        const listMatch = LIST_MARKER_RE.exec(curRest);
-        if (!listMatch) break;
-        const marker = listMatch[1];
-        const afterMarkerCol = curCol + marker.length;
-        const { indent: wsCols, rest: itemRest } = measureIndent(
-          curRest.slice(marker.length),
-          afterMarkerCol,
-        );
-        const isEmptyItem = itemRest.length === 0;
-        const contentIndent =
-          isEmptyItem || wsCols >= 5 ? afterMarkerCol + 1 : afterMarkerCol + wsCols;
-        listIndents.push(contentIndent);
-        containerIndent = contentIndent;
-        if (isEmptyItem) {
-          lastListItemEmpty = true;
-          curCol = contentIndent;
-          curRest = '';
-          break;
-        }
-        curCol = afterMarkerCol + wsCols;
-        curRest = itemRest;
-      }
-
-      if (curRest.length === 0) continue;
-
-      if (curCol - containerIndent <= 3) {
-        if (HTML_COMMENT_OPEN_RE.test(curRest)) {
-          if (!HTML_COMMENT_CLOSE_RE.test(curRest)) {
-            htmlCloseRe = HTML_COMMENT_CLOSE_RE;
-            htmlContainerIndent = containerIndent;
-          }
-          continue;
-        }
-
-        if (HTML_PRE_OPEN_RE.test(curRest)) {
-          if (!HTML_PRE_CLOSE_RE.test(curRest)) {
-            htmlCloseRe = HTML_PRE_CLOSE_RE;
-            htmlContainerIndent = containerIndent;
-          }
-          continue;
-        }
-
-        const openMatch = FENCE_OPEN_RE.exec(curRest);
-        if (openMatch) {
-          const marker = openMatch[1];
-          const info = openMatch[2];
-          // CommonMark §4.5: backtick fence info strings cannot contain backticks
-          // (also prevents inline code spans like ```code``` from opening a fence).
-          if (marker[0] === '~' || !info.includes('`')) {
-            fenceChar = marker[0] as '`' | '~';
-            fenceLen = marker.length;
-            fenceContainerIndent = containerIndent;
-            continue;
-          }
-        }
-      }
-
-      const match = line.match(HEADING_RE);
-      if (!match) continue;
-
-      headings.push({
-        level: match[1].length,
-        heading: match[2].trim(),
-        lineNum: i + 1, // 1-indexed
-      });
-    }
+    const headings = extractMarkdownHeadings(lines);
 
     // Second pass: create nodes with proper endLine spans
     const sectionStack: { level: number; id: string }[] = [];

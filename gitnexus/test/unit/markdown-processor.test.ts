@@ -205,4 +205,37 @@ describe('markdown-processor fenced code blocks', () => {
     expect(stats.sections).toBe(1);
     expect(getSections(graph, filePath).map((s) => s.properties.name)).toEqual(['Actual']);
   });
+
+  it('ignores fence markers inside standard and custom HTML blocks', () => {
+    const filePath = 'html-blocks.md';
+    const graph = setupGraph(filePath);
+    const content = [
+      '# Top',
+      '<div>',
+      '```',
+      '</div>',
+      '',
+      '## After div',
+      '<script>',
+      '```',
+      '</script>',
+      '## After script',
+      '<custom-widget data-kind="demo">',
+      '```',
+      '</custom-widget>',
+      '',
+      '## After custom widget',
+      '',
+    ].join('\n');
+
+    const stats = processMarkdown(graph, [{ path: filePath, content }], new Set([filePath]));
+
+    expect(stats.sections).toBe(4);
+    expect(getSections(graph, filePath).map((s) => s.properties.name)).toEqual([
+      'Top',
+      'After div',
+      'After script',
+      'After custom widget',
+    ]);
+  });
 });
