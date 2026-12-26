@@ -14,7 +14,9 @@ interface ContextPreview {
   incoming: Record<string, RelatedSymbol[]>;
   outgoing: Record<string, RelatedSymbol[]>;
   typed_properties?: RelatedSymbol[];
-  processes: { name: string; step_index: number; step_count: number }[];
+  processes: { id: string; name: string; step_index: number; step_count: number }[];
+  routes?: { url: string; method?: string }[];
+  is_entry_point?: boolean;
   epistemic?: string;
   boundaries?: string[];
   causes?: EpistemicCauses;
@@ -50,7 +52,10 @@ export function formatCompactContext(result: ContextPreview, limit: number): str
     incoming: relations(result.incoming),
     outgoing: relations(result.outgoing),
     typed_properties: group(result.typed_properties ?? [], related),
-    processes: group(result.processes, ({ name, step_index, step_count }) => ({
+    is_entry_point: result.is_entry_point,
+    routes: group(result.routes ?? [], ({ url, method }) => ({ url, method })),
+    processes: group(result.processes, ({ id, name, step_index, step_count }) => ({
+      id,
       name,
       step_index,
       step_count,

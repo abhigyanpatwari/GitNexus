@@ -327,7 +327,13 @@ describe('direct CLI tool commands', () => {
       incoming: { calls: refs, uses: [refs[0]] },
       outgoing: { accesses: refs },
       typed_properties: refs.map((ref) => ({ ...ref, declaredType: 'Frame' })),
-      processes: refs.map(({ name }) => ({ name, step_index: 2, step_count: 5 })),
+      processes: refs.map(({ name }) => ({
+        id: name,
+        name: 'same label',
+        step_index: 2,
+        step_count: 5,
+      })),
+      is_entry_point: true,
       staleness: { status: 'behind', hint: 'refresh' },
     };
     callToolMock.mockResolvedValue(payload);
@@ -355,7 +361,8 @@ describe('direct CLI tool commands', () => {
     expect(preview.incoming.uses.omitted).toBe(0);
     expect(preview.outgoing.accesses.omitted).toBe(1);
     expect(preview.typed_properties.items[0].declaredType).toBe('Frame');
-    expect(preview.processes.items[0]).toEqual(payload.processes[0]);
+    expect(preview.processes.items).toEqual(payload.processes.slice(0, 3));
+    expect(preview.is_entry_point).toBe(true);
     expect(preview.staleness).toEqual(payload.staleness);
     await contextCommand('Frame.flush', { compact: true, uid: 'method', limit: '1' });
     expect(JSON.parse(writeSyncMock.mock.calls[1][1]).hint).toContain('--compact and --limit');
@@ -363,6 +370,24 @@ describe('direct CLI tool commands', () => {
     expect(JSON.parse(writeSyncMock.mock.calls[1][1]).processes.omitted).toBe(3);
     await contextCommand('Frame.flush', { file: 'frame.ts' });
     expect(JSON.parse(writeSyncMock.mock.calls[2][1])).toEqual(payload);
+  });
+
+  it('bounds HTTP routes independently for handlers with no process', async () => {
+    const { contextCommand } = await import('../../src/cli/tool.js');
+    const routes = [{ url: '/orders', method: 'POST' }, { url: '/orders/:id' }];
+    callToolMock.mockResolvedValue({
+      status: 'found',
+      symbol: { name: 'handle' },
+      incoming: {},
+      outgoing: {},
+      processes: [],
+      routes,
+    });
+    await contextCommand('handle', { compact: true, limit: '1' });
+    expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toMatchObject({
+      routes: { items: [routes[0]], omitted: 1 },
+      processes: { items: [], omitted: 0 },
+    });
   });
 
   it('handles zero relationships and preserves ambiguity and failure payloads', async () => {

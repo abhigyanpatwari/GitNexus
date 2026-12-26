@@ -82,9 +82,10 @@ gitnexus status --json --repo example
 ```
 
 Compact context shows the symbol location, incoming and outgoing relationships,
-typed properties and process positions. Each group reports how many returned
-entries the preview omitted. The default is three per group. Omit `--compact`
-for full context. Explicit `--content` requests keep the full response.
+typed properties, HTTP routes, process IDs and step positions. Each group
+reports how many returned entries the preview omitted. The default is three
+per group. Omit both `--compact` and `--limit` for full context. Explicit
+`--content` requests keep the full response.
 The CLI tries literal names first. Only a miss can resolve `Class.method`
 through a unique ownership edge in the selected index and file. An explicit
 `--uid` bypasses that fallback.
