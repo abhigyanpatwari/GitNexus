@@ -1,0 +1,36 @@
+[
+  {
+    "name": "scrapy",
+    "repo": "scrapy/scrapy",
+    "commit": "155a504f24b9dd180b8786a4fa709f87cfe8fb66",
+    "directory": "scrapy",
+    "cases": [
+      ["spider start requests crawl", "scrapy/spiders/__init__.py"],
+      ["spider parse callback", "scrapy/spiders/__init__.py"],
+      ["spider sitemap rules", "scrapy/spiders/sitemap.py"],
+      ["CrawlSpider follow links", "scrapy/spiders/crawl.py"],
+      ["XMLFeedSpider parse_node", "scrapy/spiders/feed.py"],
+      ["spider crawler settings", "scrapy/crawler.py"],
+      ["spider start urls", "scrapy/spiders/__init__.py"],
+      ["sitemap spider filter", "scrapy/spiders/sitemap.py"]
+    ],
+    "entries": []
+  },
+  {
+    "name": "axios",
+    "repo": "axios/axios",
+    "commit": "cdcfd214c169a1acba8e267ab8e77ff4dfec3105",
+    "directory": "lib",
+    "cases": [
+      ["axios request dispatch", "lib/core/dispatchRequest.js"],
+      ["axios merge config", "lib/core/mergeConfig.js"],
+      ["axios request headers", "lib/core/AxiosHeaders.js"],
+      ["axios create instance", "lib/axios.js"],
+      ["axios error handling", "lib/core/AxiosError.js"],
+      ["request interceptor manager", "lib/core/InterceptorManager.js"],
+      ["axios adapter fetch", "lib/adapters/fetch.js"],
+      ["axios response status validate", "lib/core/settle.js"]
+    ],
+    "entries": ["lib/axios.js"]
+  }
+]
