@@ -408,6 +408,9 @@ const SPAWN_CLI = [
   // nocasematch semantics; bash availability/behavior differs on Windows and
   // macOS runners, so the suite must cover it beyond the Ubuntu full run.
   'test/unit/publish-rc-guard.test.ts',
+  // Spawns tsc and compares the paths it prints with the import scanner's, so
+  // drive letters, separators and temp-dir forms must hold on every runner.
+  'test/unit/import-layer-boundaries.test.ts',
 ];
 
 // Worker threads tests — exercise real worker_threads which have

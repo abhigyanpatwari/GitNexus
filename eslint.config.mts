@@ -6,12 +6,16 @@ import reactHooks from 'eslint-plugin-react-hooks';
 import prettierConfig from 'eslint-config-prettier';
 import requireSafeParse from './eslint-rules/require-safe-parse.ts';
 import noInlineConfidence from './eslint-rules/no-inline-confidence.ts';
+import importLayerBoundary from './eslint-rules/import-layer-boundary.ts';
+import noStaticImportCycle from './eslint-rules/no-static-import-cycle.ts';
 
 // Local plugin hosting custom rules that enforce GitNexus-specific invariants.
 const gitnexusLocalPlugin = {
   rules: {
     'require-safe-parse': requireSafeParse,
     'no-inline-confidence': noInlineConfidence,
+    'import-layer-boundary': importLayerBoundary,
+    'no-static-import-cycle': noStaticImportCycle,
   },
 } satisfies ESLint.Plugin;
 
@@ -74,6 +78,8 @@ export default [
       'gitnexus-web/playwright-report/**',
       'gitnexus-web/test-results/**',
       '**/*.d.ts',
+      // Source declarations stay linted: the import boundary rules scan them too.
+      '!gitnexus/src/**/*.d.ts',
       '.claude/**',
       '.history/**',
     ],
@@ -195,6 +201,24 @@ export default [
     },
     rules: {
       'gitnexus/no-inline-confidence': 'error',
+    },
+  },
+
+  // core must not reach cli/mcp/server, and no new static import cycles.
+  // Both check the whole src graph; the baseline of accepted entries lives in
+  // gitnexus/tools/import-graph/import-boundary-baseline.ts. Local rules, because
+  // eslint-plugin-boundaries misses core -> neutral folder -> server paths.
+  // Stale baseline entries are checked only by the Vitest gate.
+  {
+    files: ['gitnexus/src/**/*.{ts,tsx,mts,cts}'],
+    // The base TypeScript block only covers .ts/.tsx; src's .mts/.cts need the parser too.
+    languageOptions: { parser: tsParser },
+    plugins: {
+      gitnexus: gitnexusLocalPlugin,
+    },
+    rules: {
+      'gitnexus/import-layer-boundary': 'error',
+      'gitnexus/no-static-import-cycle': 'error',
     },
   },
 

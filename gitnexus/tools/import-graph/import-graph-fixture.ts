@@ -1,0 +1,99 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+// Run the compiler and the scanner on the same NodeNext tree, including intentional failures.
+const fixture = {
+  'package.json': JSON.stringify({ type: 'module' }),
+  'tsconfig.json': JSON.stringify({
+    compilerOptions: {
+      module: 'nodenext',
+      noEmit: true,
+      allowImportingTsExtensions: true,
+      resolveJsonModule: true,
+      jsx: 'preserve',
+      types: [],
+    },
+    include: ['**/*'],
+  }),
+  'main.ts': `
+    import { v } from './v.js';
+    import type { T } from './t.js';
+    import { type A, type B } from './ti.js';
+    import { type C, value } from './mix.js';
+    import './n.js';
+    export { r } from './r.js';
+    export type { RT } from './rt.js';
+    export type * from './ta.js';
+    import { esm } from './esm.mjs';
+    import { cjsm } from './cjsm.cjs';
+    import * as dir from './dir/index.js';
+    import * as comp from './comp/index.js';
+    import 'node:fs';
+    import external from 'zod';
+    export const lazy = () => import('./d.js');
+    export type Inline = import('./i.js').Shape;
+    import type Req = require('./req.js');
+    import type Bare = require('./bare');
+    import type { Amb } from './amb.js';
+    import type { E } from './explicit.ts';
+    import table from './table.json' with { type: 'json' };
+  `,
+  'dir/index.ts': '',
+  'comp/index.tsx': '',
+  'table.json': '{}',
+  'bare.ts': 'export type Bare = string;',
+  'amb.d.ts': 'export type Amb = string;',
+  'decl.d.ts': "export type { V } from './v.js';",
+  // Extension substitution and declaration shadowing.
+  'esm.mts': '',
+  'esm.ts': '',
+  'cjsm.cts': '',
+  'cjsm.ts': '',
+  'pair.ts': '',
+  'pair.d.ts': "import type { T } from './t.js';",
+  // Only the .mts sibling closes the cycle.
+  'core/entry.ts': "import '../neutral/bridge.mjs';",
+  'neutral/bridge.mts': "import '../cli/run.js';",
+  'neutral/bridge.ts': '',
+  'cli/run.ts': "import '../core/entry.js';",
+  'core/reach.ts': "import '../utils/hop.js';",
+  'utils/hop.ts': "import '../core/inner.js';",
+  'core/inner.ts': "import '../utils/far.js';",
+  'utils/far.ts': "import '../server/api.js';",
+  'server/api.ts': '',
+  // Extensionless CommonJS resolution works here, but import() still uses ESM.
+  'cjs/use.cts': "import type { B } from './types';\nexport const later = () => import('./types');",
+  'cjs/types.ts': 'export type B = string;',
+  'broken.ts': `
+    import { gone } from './missing.js';
+    import { bare } from './v';
+    import absent from './absent.json' with { type: 'json' };
+  `,
+  'computed.ts': `
+    export const load = (name: string) => import(name);
+    require(first);
+    require( /* same target */ first );
+    require(second);
+  `,
+};
+
+/** Shared by Vitest and ESLint. The caller owns the returned temporary directory. */
+export function writeImportGraphFixture(): string {
+  // tsc prints paths as given. Windows temp directories can have 8.3 short names.
+  const root = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'import-graph-')));
+  try {
+    for (const name of ['t', 'v', 'd', 'r', 'i', 'rt', 'ta', 'ti', 'mix', 'n', 'req', 'explicit']) {
+      writeFileSync(path.join(root, `${name}.ts`), '');
+    }
+    for (const [file, source] of Object.entries(fixture)) {
+      const full = path.join(root, file);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, source);
+    }
+    return root;
+  } catch (error) {
+    rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
+}
