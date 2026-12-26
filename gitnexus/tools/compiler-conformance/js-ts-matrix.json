@@ -620,7 +620,8 @@
             "keeps explicitly selected interface results in the caller scope across await",
             "keeps explicitly selected interface results for an instance method with no free function",
             "binds explicit generic receivers through grouped calls, projections and inherited thenables",
-            "uses the declared callback result, lexical alias and owner of the selected type argument"
+            "uses the declared callback result, lexical alias and owner of the selected type argument",
+            "selects methods on the exact inline parameter or return annotation"
           ]
         },
         "typescript/test/resolution/generic-interface-dispatch.test.ts",

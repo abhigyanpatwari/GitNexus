@@ -41,6 +41,7 @@ import {
   registerTsMethodContracts,
   rejectsFunctionCall,
   resolveTsConstructorCall,
+  resolveTsInlineMethod,
   resolveTsMemberArguments,
   tsCallResultAssignmentApplies,
   tsReceiverCallSite,
@@ -204,7 +205,9 @@ const typescriptScopeResolver: ScopeResolver = {
     narrowedCallResult(site, scopes) ??
     projectedChainOwner(site, scopes),
   resolveDeclaredReceiverMember: (...args) =>
-    resolveLiteralReceiverMember?.(...args) ?? tsGuardedLiteralMember(...args),
+    resolveLiteralReceiverMember?.(...args) ??
+    resolveTsInlineMethod(...args) ??
+    tsGuardedLiteralMember(...args),
   interfaceMembersAreTypeOnly: true,
   suppressReceiverLookup: (binding, context) =>
     suppressDestructuredReceiver(binding, context) || suppressAwaitedReceiver(binding, context),

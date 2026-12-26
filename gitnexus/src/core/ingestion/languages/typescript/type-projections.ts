@@ -78,6 +78,7 @@ type ContextualFunction = {
 
 type Projection =
   | ContextualFunction
+  | { kind: 'object-methods'; range: Range }
   | { kind: 'signature'; range: Range; parameters: (string | null)[] }
   | TypeAliasProjection
   | { kind: 'identity' }
@@ -743,6 +744,17 @@ export function recordParameterProjection(
   parameters: (node: SyntaxNode) => SyntaxNode[],
   facts?: TypeProjections,
 ) {
+  const literal = fn.type === 'method_signature' ? fn.parent : undefined;
+  const annotation = literal?.type === 'object_type' ? literal.parent : undefined;
+  const declaration = annotation?.type === 'type_annotation' ? annotation.parent : undefined;
+  if (literal && declaration) {
+    const { row, column } = declaration.startPosition;
+    facts ??= {};
+    facts['object:' + (row + 1) + ':' + column] ??= {
+      kind: 'object-methods',
+      range: syntheticCapture('@scope.object', literal, '').range,
+    };
+  }
   const signature = fn.type === 'function_type' || fn.type === 'method_signature';
   const context = signature ? undefined : contextualType(fn);
   if ((!signature && !context) || fn.childForFieldName('type_parameters')) return facts;
@@ -939,7 +951,12 @@ export function indexTypeProjections(
         callbacks.push({ filePath, site: fact });
         continue;
       }
-      if (fact.kind === 'signature' || (workspace.getters && restricted)) continue;
+      if (
+        fact.kind === 'signature' ||
+        fact.kind === 'object-methods' ||
+        (workspace.getters && restricted)
+      )
+        continue;
       workspace.active ||=
         fact.kind !== 'shape' && fact.kind !== 'optional' && fact.kind !== 'method-access';
       restricted ||= restrictsConstruction(fact);
@@ -969,6 +986,25 @@ export function indexTypeProjections(
   );
   if (restricted) restrictedConstructors.set(indexes.scopeTree, workspace);
   if (guarded) indexReceiverGuards(workspace.files, indexes, sites);
+}
+
+/** The parameter and return type may declare a method with the same
+ * spelling. Only the exact object annotation is the receiver’s contract. */
+export function annotatedObjectScope(binding: TypeRef, indexes: ScopeResolutionIndexes) {
+  if (!binding.rawName.startsWith('{')) return;
+  const scope = indexes.scopeTree.getScope(binding.declaredAtScope);
+  if (!scope) return;
+  const source =
+    binding.source === 'assignment-inferred'
+      ? scope.range
+      : instanceAnnotation(binding) && binding.lookupPosition;
+  if (!source) return;
+  const file = workspaces.get(indexes.scopeTree)?.files.get(scope.filePath);
+  const fact = file?.projections?.['object:' + source.startLine + ':' + source.startCol];
+  if (fact?.kind !== 'object-methods') return;
+  const id = makeScopeId({ filePath: scope.filePath, range: fact.range, kind: 'Object' });
+  const literal = indexes.scopeTree.getScope(id);
+  if (literal?.parent === scope.id) return literal;
 }
 
 export function projectionDeclarations(indexes: ScopeResolutionIndexes) {

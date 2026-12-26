@@ -894,12 +894,52 @@ export function data() { return load<Selected & Base>('x').read(); }`,
       'Function:app.ts:alias -> Function:api.ts:load',
       'Function:app.ts:alias -> Method:api.ts:View.read#0',
       'Function:app.ts:fixed -> Method:api.ts:Result.read#0',
+      'Function:app.ts:inline -> Method:app.ts:inline.select@5:27#1',
       'Function:app.ts:inline -> Method:api.ts:Result.read#0',
+      'Function:app.ts:slot -> Method:app.ts:slot.select@6:25#1',
       'Function:app.ts:slot -> Method:api.ts:View.read#0',
       'Function:app.ts:shadow -> Method:api.ts:Service.select#1',
       'Function:app.ts:shadow -> Method:app.ts:Promise.read#0',
       'Function:app.ts:data -> Function:api.ts:load',
       'Function:app.ts:data -> Method:api.ts:View.read#0',
+    ],
+  );
+});
+
+it('selects methods on the exact inline parameter or return annotation', async () => {
+  await assertCachedCalls(
+    {
+      'api.ts': `export class Service {
+  load<T>(key: string): { read(): number } { throw key; }
+  next(source: { read(): number }): { read(): number } { return source; }
+}
+export function read() { return 0; }`,
+      'app.ts': `import { Service, read } from './api.js';
+class Other { read() { return 4; } }
+export function stored(s: Service) { const v = s.load<string>('a'); return v.read(); }
+export function source(s: Service, x: { read(): number }) { const v = s.next(x); return v.read() + x.read() + read(); }
+export function declared(s: Service) { const v: Other = s.load<string>('a'); return v.read(); }
+export function optional(x?: { read(): number }) { return x?.read(); }
+export function overload(x: { read(key: number): number; read(key: string): string }) { return x.read('x'); }
+export function ambiguous(x: { read(): number } | Other) { return x.read(); }
+export function initialized() { const x: { read(): number } = new Other(); const alias = x; return alias.read(); }
+export function mutated(x: { read(): number }) { x = new Other(); return x.read(); }`,
+    },
+    [
+      'Function:app.ts:stored -> Method:api.ts:Service.load#1',
+      'Function:app.ts:stored -> Method:api.ts:Service.load.read@1:26#0',
+      'Function:app.ts:source -> Method:api.ts:Service.next#1',
+      'Function:app.ts:source -> Method:api.ts:Service.next.read@2:38#0',
+      'Function:app.ts:source -> Method:app.ts:source.read@3:40#0',
+      'Function:app.ts:source -> Function:api.ts:read',
+      'Function:app.ts:declared -> Method:api.ts:Service.load#1',
+      'Function:app.ts:declared -> Method:app.ts:Other.read#0',
+      'Function:app.ts:optional -> Method:app.ts:optional.read@5:31#0',
+      'Function:app.ts:overload -> Method:app.ts:overload.read@6:57#1',
+      'Function:app.ts:initialized -> Class:app.ts:Other',
+      'Function:app.ts:initialized -> Method:app.ts:initialized.read@8:43#0',
+      'Function:app.ts:mutated -> Class:app.ts:Other',
+      'Function:app.ts:mutated -> Method:app.ts:mutated.read@9:29#0',
     ],
   );
 });

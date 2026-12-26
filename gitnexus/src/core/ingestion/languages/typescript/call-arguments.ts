@@ -70,6 +70,7 @@ import { tupleElements } from './tuple-elements.js';
 import { isNamedType } from './interpret.js';
 import {
   accessibleFrom,
+  annotatedObjectScope,
   constructorEvidence,
   directReceiverOwner,
   documentedMethodRejection,
@@ -983,13 +984,20 @@ function mentionsSelf(type: string | undefined) {
   return type === 'this' || (type?.includes('this') && /(?:^|[<,[(])\s*this\b/u.test(type));
 }
 
-function collectSelfReturns(file: ParsedFile, names: Set<string>) {
+function collectSelfReturns(
+  file: ParsedFile,
+  names: Set<string>,
+  owners: Map<string, Set<string>>,
+) {
   for (const method of file.localDefs) {
-    if (
-      method.type !== 'Method' ||
-      (!mentionsSelf(method.returnType) && method.untypedReturnKind !== 'self')
-    )
-      continue;
+    if (method.type !== 'Method') continue;
+    // The selected method owns an anonymous return type. Its spelling
+    // cannot distinguish two declarations with matching method names.
+    if (method.ownerId && method.returnType?.startsWith('{')) {
+      const key = simpleQualifiedName(method);
+      if (key) addResultOwner(owners, key, method.ownerId);
+    }
+    if (!mentionsSelf(method.returnType) && method.untypedReturnKind !== 'self') continue;
     const name = simpleQualifiedName(method);
     if (name) names.add(name);
   }
@@ -1013,7 +1021,7 @@ function splitResultOwners(files: readonly ParsedFile[], indexes: ScopeResolutio
   const self = new Set<string>();
   addImportedResultOwners(owners, indexes);
   for (const file of files) {
-    collectSelfReturns(file, self);
+    collectSelfReturns(file, self, owners);
     for (const scope of file.scopes) {
       if (!scope.lookupPolicy?.ownsClassStaticReceiver || scope.kind !== 'Function') continue;
       const pair = splitMethodResult(scope, indexes, statics);
@@ -2516,6 +2524,28 @@ function applicableSignatures(
     return;
   return viable;
 }
+
+/** Anonymous contracts have no class owner. Their literal scope contains
+ * the actual signature declarations, including overloads in source order. */
+export const resolveTsInlineMethod: NonNullable<ScopeResolver['resolveDeclaredReceiverMember']> = (
+  binding,
+  memberName,
+  site,
+  indexes,
+) => {
+  if (site.kind !== 'call' || site.name !== memberName) return;
+  const members = annotatedObjectScope(binding, indexes)?.bindings.get(memberName);
+  if (
+    !members?.length ||
+    !members.every(({ def }) => def.type === 'Method' && def.isOverloadSignature)
+  )
+    return;
+  return resolveTsOverloadSet(
+    members.map(({ def }) => def),
+    site,
+    indexes,
+  );
+};
 
 export function resolveTsOverloadSet(
   signatures: SymbolDefinition[],

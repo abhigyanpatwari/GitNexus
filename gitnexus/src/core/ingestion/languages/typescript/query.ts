@@ -105,6 +105,7 @@ const projectedImportType = `(member_expression
 // An import type restored under a type_query has a zero-width marker.
 // A written typeof describes the constructor value instead.
 const projectedAnnotation = `[
+  (object_type (method_signature)) @type.projection @type-binding.type
   (generic_type) @type-binding.type
   (lookup_type) @type-binding.type
   (intersection_type) @type-binding.type
@@ -246,6 +247,10 @@ ${unboundCallableQuery('declaration.function')}
 ;; own bindings entirely while still treating it as a hoist boundary
 ;; (#2551).
 (object) @scope.object
+
+;; Inline method signatures belong to their exact annotation, so a parameter
+;; and return type with identical spellings cannot borrow each other's members.
+(type_annotation (object_type (method_signature)) @scope.object)
 
 ;; Statement blocks are BINDING scopes (#2699). ECMAScript gives every block its
 ;; own environment record, so \`let\`/\`const\`/\`class\`/\`function\` declared in
