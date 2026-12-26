@@ -9,7 +9,6 @@ import {
   LOWER_LAYER,
   UPPER_LAYERS,
 } from '../../tools/import-graph/import-boundary-baseline.js';
-import { writeImportGraphFixture } from '../../tools/import-graph/import-graph-fixture.js';
 import {
   COMPUTED_IMPORT,
   COMPUTED_REQUIRE,
@@ -22,6 +21,7 @@ import {
   SOURCE_FILE,
   type SourceImport,
 } from '../../tools/import-graph/source-import-graph.js';
+import { writeImportGraphFixture } from '../fixtures/import-graph-fixture.js';
 
 const edge = (source: string, target: string, kind: SourceImport['kind'] = 'static') => ({
   source,
