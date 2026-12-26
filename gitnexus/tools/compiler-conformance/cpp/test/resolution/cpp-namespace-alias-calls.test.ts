@@ -41,6 +41,18 @@ void class_hides_alias() { x::process(); }
 }
 void before_alias() { late::process(); }
 namespace late = a::b;
+void global_alias() { ::x::process(); }
+struct k { static void process(); };
+namespace n {
+namespace k = a::b;
+void nearer_alias() { k::process(); }
+}
+namespace m { namespace inner = a::b; }
+void inner_alias() { m::inner::process(); }
+namespace r { namespace z = a::b; }
+namespace r {
+void reopened() { z::process(); }
+}
 `,
     );
     result = await runPipelineFromRepo(root, () => {}, {});
@@ -59,12 +71,20 @@ namespace late = a::b;
       .map((edge) => edge.targetId)
       .sort();
   }
-  it.each(['direct', 'aliased', 'chained', 'nested', 'from_header', 'scoped'])(
-    '%s resolves to the namespace the alias names',
-    (caller) => {
-      expect(targets(caller)).toEqual(['Function:lib.h:process#0']);
-    },
-  );
+  it.each([
+    'direct',
+    'aliased',
+    'chained',
+    'nested',
+    'from_header',
+    'scoped',
+    'global_alias',
+    'nearer_alias',
+    'inner_alias',
+    'reopened',
+  ])('%s resolves to the namespace the alias names', (caller) => {
+    expect(targets(caller)).toEqual(['Function:lib.h:process#0']);
+  });
   it('keeps the real namespace outside the alias scope', () => {
     expect(targets('outside_scope')).toEqual(['Function:other.h:process#0']);
   });
