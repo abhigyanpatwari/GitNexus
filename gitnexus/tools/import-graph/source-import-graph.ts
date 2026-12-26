@@ -8,8 +8,11 @@
  * compile time and `deferred` ones (`import()` not inside a top-level `await`) run after module
  * initialization, so only `static` edges can force initialization order.
  *
- * shortcut: not modelled are a computed `require(x)`, a require under another
- * name (`createRequire(...)('./x')`), non-relative aliases (`paths`,
+ * A computed `require(x)` is reported as unresolved, like a computed `import()`.
+ * A `createRequire(...)` result is followed like `require`, assuming its base is
+ * the file itself (`import.meta.url`), as every use in `src` is today.
+ *
+ * shortcut: not modelled are non-relative aliases (`paths`,
  * `#imports`), and workers or child processes started from
  * `new URL('./x.js', import.meta.url)`. None of these reach a relative file
  * today, and the `new URL` launches in `core` start files in `core` or
@@ -40,6 +43,8 @@ export interface SourceImport {
 
 /** Stands in for an `import()` whose target is computed at run time. */
 export const COMPUTED_IMPORT = '<computed import()>';
+/** Stands in for a `require()` whose target is computed at run time. */
+export const COMPUTED_REQUIRE = '<computed require()>';
 
 interface RawImport {
   specifier: string;
@@ -102,11 +107,43 @@ function isTypeOnly(
   return specifiers.length > 0 && specifiers.every(isTypeSpecifier);
 }
 
+/** `createRequire(…)` or `module.createRequire(…)`. */
+const isCreateRequireCall = (node: t.Node | null | undefined): boolean =>
+  t.isCallExpression(node) &&
+  (t.isIdentifier(node.callee, { name: 'createRequire' }) ||
+    (t.isMemberExpression(node.callee) &&
+      !node.callee.computed &&
+      t.isIdentifier(node.callee.property, { name: 'createRequire' })));
+
+/**
+ * Names bound to a `createRequire(…)` result anywhere in the file.
+ * shortcut: one set per file, ignoring shadowing; scope it if a name is reused.
+ */
+function requireAliases(node: t.Node, out = new Set<string>()): Set<string> {
+  forEachChild(node, (child) => {
+    if (
+      t.isVariableDeclarator(child) &&
+      t.isIdentifier(child.id) &&
+      isCreateRequireCall(child.init)
+    ) {
+      out.add(child.id.name);
+    }
+    requireAliases(child, out);
+  });
+  return out;
+}
+
 /**
  * `inFunction`: the node runs only when an enclosing function is called.
  * `awaited`: the node sits inside an `await` operand, e.g. `await Promise.all([import(…)])`.
+ * `requires`: names that load like `require` (see `requireAliases`).
  */
-function rawImportOf(node: t.Node, inFunction: boolean, awaited: boolean): RawImport | undefined {
+function rawImportOf(
+  node: t.Node,
+  inFunction: boolean,
+  awaited: boolean,
+  requires: ReadonlySet<string>,
+): RawImport | undefined {
   if (t.isImportDeclaration(node)) {
     const typeOnly = isTypeOnly(
       node.importKind,
@@ -137,10 +174,15 @@ function rawImportOf(node: t.Node, inFunction: boolean, awaited: boolean): RawIm
   }
   // `require('./x')` loads its target as it runs: at the top level that orders
   // initialization like a static import; inside a function it runs later, like `import()`.
-  if (t.isCallExpression(node) && t.isIdentifier(node.callee, { name: 'require' })) {
-    const specifier = node.arguments[0] && staticStringValue(node.arguments[0]);
-    const kind = inFunction ? 'deferred' : 'static';
-    if (specifier !== undefined) return { specifier, kind, commonJs: true };
+  if (
+    t.isCallExpression(node) &&
+    ((t.isIdentifier(node.callee) &&
+      (node.callee.name === 'require' || requires.has(node.callee.name))) ||
+      isCreateRequireCall(node.callee))
+  ) {
+    const specifier =
+      (node.arguments[0] && staticStringValue(node.arguments[0])) ?? COMPUTED_REQUIRE;
+    return { specifier, kind: inFunction ? 'deferred' : 'static', commonJs: true };
   }
   return undefined;
 }
@@ -183,11 +225,13 @@ export interface SourceImportScan {
 /**
  * Every import in a parsed file, in source order, with whether it sits inside
  * a function that runs later. An immediately called function runs at load
- * time, so it does not count.
+ * time, so it does not count. An instance field's value runs when the class is
+ * constructed, so it counts like a function body.
  * `outside`: whether `node` itself sits in such a function, for a method's computed key.
  */
 function collectRawImports(
   node: t.Node,
+  requires: ReadonlySet<string>,
   inFunction = false,
   out: RawImport[] = [],
   awaited = false,
@@ -197,13 +241,26 @@ function collectRawImports(
     // Babel puts a method's key inside the method, but a computed key runs where the method is defined.
     const computedKey =
       t.isFunction(node) && 'computed' in node && node.computed && node.key === child;
-    const here = computedKey ? outside : inFunction;
-    const raw = rawImportOf(child, here, awaited);
+    const instanceField =
+      (t.isClassProperty(node) ||
+        t.isClassPrivateProperty(node) ||
+        t.isClassAccessorProperty(node)) &&
+      !node.static &&
+      node.value === child;
+    const here = computedKey ? outside : inFunction || instanceField;
+    const raw = rawImportOf(child, here, awaited, requires);
     if (raw) out.push(raw);
     const calledOnTheSpot =
       (t.isCallExpression(node) || t.isOptionalCallExpression(node)) && node.callee === child;
     const runsLater = t.isFunction(child) && !calledOnTheSpot;
-    collectRawImports(child, here || runsLater, out, awaited || t.isAwaitExpression(child), here);
+    collectRawImports(
+      child,
+      requires,
+      here || runsLater,
+      out,
+      awaited || t.isAwaitExpression(child),
+      here,
+    );
   });
   return out;
 }
@@ -220,9 +277,10 @@ export function importsOfFile(
 ): { edges: SourceImport[]; unresolvedSpecifiers: string[] } {
   const edges = new Map<string, SourceImport>();
   const unresolvedSpecifiers: string[] = [];
-  for (const raw of collectRawImports(parseTypeScript(file, text).ast)) {
+  const { ast } = parseTypeScript(file, text);
+  for (const raw of collectRawImports(ast, requireAliases(ast))) {
     // A computed target could be relative, so it cannot be vouched for either.
-    if (raw.specifier === COMPUTED_IMPORT) {
+    if (raw.specifier === COMPUTED_IMPORT || raw.specifier === COMPUTED_REQUIRE) {
       unresolvedSpecifiers.push(raw.specifier);
       continue;
     }

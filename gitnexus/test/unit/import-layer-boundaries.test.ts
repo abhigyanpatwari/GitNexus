@@ -261,6 +261,53 @@ describe('scanSourceImports', () => {
     }
   });
 
+  it('follows createRequire aliases, defers instance fields and flags computed requires', () => {
+    const dir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'import-require-')));
+    try {
+      mkdirSync(path.join(dir, 'core'));
+      mkdirSync(path.join(dir, 'server'));
+      writeFileSync(path.join(dir, 'server', 'b.cts'), '');
+      writeFileSync(
+        path.join(dir, 'core', 'alias.ts'),
+        "import { createRequire } from 'node:module';\nconst _require = createRequire(import.meta.url);\n_require('../server/b.cjs');\ncreateRequire(import.meta.url)('../server/b.cjs');",
+      );
+      // An instance field runs when the class is constructed; a static one, at load time.
+      writeFileSync(
+        path.join(dir, 'core', 'fields.cts'),
+        "class A { dep = require('../server/b.cjs'); static now = require('../server/b.cjs'); }",
+      );
+      writeFileSync(
+        path.join(dir, 'core', 'lazy.cts'),
+        "class A { dep = require('../server/b.cjs'); }",
+      );
+      // A computed field key runs where the class is defined.
+      writeFileSync(
+        path.join(dir, 'core', 'key.cts'),
+        "class A { [require('../server/b.cjs')] = 1; }",
+      );
+      writeFileSync(
+        path.join(dir, 'core', 'inner.ts'),
+        "import { createRequire } from 'node:module';\nexport function f() {\n  const r = createRequire(import.meta.url);\n  return r('../server/b.cjs');\n}",
+      );
+      writeFileSync(
+        path.join(dir, 'core', 'computed.cts'),
+        "const target = '../server/b.cjs';\nrequire(target);",
+      );
+      const scanned = scanSourceImports(dir);
+      expect(scanned.edges).toEqual([
+        edge('core/alias.ts', 'server/b.cts'),
+        edge('core/fields.cts', 'server/b.cts', 'deferred'),
+        edge('core/fields.cts', 'server/b.cts'),
+        edge('core/inner.ts', 'server/b.cts', 'deferred'),
+        edge('core/key.cts', 'server/b.cts'),
+        edge('core/lazy.cts', 'server/b.cts', 'deferred'),
+      ]);
+      expect(scanned.unresolved).toEqual(['core/computed.cts: <computed require()>']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   describe('agrees with the TypeScript compiler', () => {
     // The scanner re-implements module resolution; tsc is the reference it must match.
     const tscBin = path.resolve(__dirname, '../../node_modules/typescript/lib/tsc.js');
