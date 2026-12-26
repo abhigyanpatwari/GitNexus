@@ -16,6 +16,187 @@ import {
 const { runSource, runSources } = createCallableFixtures(runPipelineFromRepo);
 
 describe('callable value flow', () => {
+  it('writes a qualified pointer to its namespace even when a local has the same name', async () => {
+    const result = await runSource(
+      'cpp',
+      `
+namespace ns { int (*fp)(); }
+namespace other { int (*fp)(); }
+int target() { return 0; }
+int different() { return 1; }
+int local_target() { return 2; }
+void install() {
+  ns /* :: */ :: fp = &target;
+  other::fp = different;
+}
+int run() {
+  auto fp = local_target;
+  (void)fp;
+  return ::ns::fp();
+}
+int second() { return other::fp(); }
+int local() {
+  auto fp = local_target;
+  ns::fp = target;
+  return fp();
+}
+`,
+    );
+    const calls = getRelationships(result, 'CALLS');
+    for (const [source, target] of [
+      ['run', 'target'],
+      ['second', 'different'],
+      ['local', 'local_target'],
+    ]) {
+      expect(calls.filter((edge) => edge.source === source).map((edge) => edge.target)).toEqual([
+        target,
+      ]);
+    }
+  });
+
+  it('matches qualified pointer writes and calls through the same declaring scope', async () => {
+    const result = await runSource(
+      'cpp',
+      `
+int target() { return 0; }
+namespace ns { int (*fp)(); }
+int run() { ns::fp = target; return ns::fp(); }
+`,
+    );
+    expect(
+      getRelationships(result, 'CALLS')
+        .filter((edge) => edge.source === 'run')
+        .map((edge) => edge.target),
+    ).toEqual(['target']);
+  });
+
+  it('keeps qualified pointer writes and reads together across namespace blocks', async () => {
+    const result = await runSource(
+      'cpp',
+      `
+int target() { return 0; }
+int different() { return 1; }
+namespace ns { int (*fp)(); int (*second)(); }
+namespace ns {
+  int from_bare() { fp = target; return ns::fp(); }
+  int to_bare() { ns::second = different; return second(); }
+}
+namespace separate { int fp() { return 2; } }
+int direct() { ns::fp = target; return separate::fp(); }
+`,
+    );
+    const calls = getRelationships(result, 'CALLS');
+    for (const [source, target] of [
+      ['from_bare', 'target'],
+      ['to_bare', 'different'],
+      ['direct', 'fp'],
+    ]) {
+      expect(calls.filter((edge) => edge.source === source).map((edge) => edge.target)).toEqual([
+        target,
+      ]);
+    }
+  });
+
+  it('uses a qualified pointer from another block of a reopened namespace', async () => {
+    const result = await runSource(
+      'cpp',
+      `
+namespace ns { int target() { return 0; } }
+namespace ns { auto fp = ns::target; }
+namespace ns { int other() { return 1; } }
+int run() {
+  auto fp = ns::other;
+  (void)fp;
+  return ns::fp();
+}
+`,
+    );
+    expect(
+      getRelationships(result, 'CALLS')
+        .filter((edge) => edge.source === 'run')
+        .map((edge) => edge.target),
+    ).toEqual(['target']);
+  });
+
+  it('distinguishes a namespace function pointer from a same-named local', async () => {
+    const result = await runSource(
+      'cpp',
+      `
+namespace ns {
+  int target() { return 0; }
+  int other() { return 1; }
+  auto fp = target;
+  int indirect() { return ns::fp(); }
+  int wrapped() { return (ns::fp)(); }
+  int dereferenced() {
+    auto fp = other;
+    (void)fp;
+    return (*ns::fp)();
+  }
+  int shadowed() {
+    auto fp = other;
+    (void)fp;
+    return ns::fp();
+  }
+  int parameter(int (*fp)()) {
+    (void)fp;
+    return ns::fp();
+  }
+  int bare(int (*fp)()) { return fp(); }
+  int local() {
+    auto fp = other;
+    return fp();
+  }
+  int direct() {
+    auto target = other;
+    (void)target;
+    return ns::target();
+  }
+}
+namespace sibling {
+  auto fp = ns::other;
+  int outside() { return ns::fp(); }
+  int trivia() { return ns /* :: */ :: fp(); }
+  int line_comment() { return ns // separated
+    :: fp(); }
+  int commented_wrapper() { return (*::ns::/* suffix */fp)(); }
+  int nested() { return ((*(::ns::fp)))(); }
+}
+auto fp = ns::target;
+int global() {
+  auto fp = ns::other;
+  (void)fp;
+  return ::fp();
+}
+int exercise() { return ns::parameter(ns::other) + ns::bare(ns::other); }
+`,
+    );
+    const calls = getRelationships(result, 'CALLS');
+    for (const source of [
+      'indirect',
+      'direct',
+      'shadowed',
+      'parameter',
+      'outside',
+      'trivia',
+      'line_comment',
+      'commented_wrapper',
+      'global',
+      'wrapped',
+      'dereferenced',
+      'nested',
+    ]) {
+      expect(calls.filter((edge) => edge.source === source).map((edge) => edge.target)).toEqual([
+        'target',
+      ]);
+    }
+    for (const source of ['local', 'bare']) {
+      expect(calls.filter((edge) => edge.source === source).map((edge) => edge.target)).toEqual([
+        'other',
+      ]);
+    }
+  });
+
   it('uses a C++ function-pointer signature to select one overload and suppresses untyped overload sets', async () => {
     const result = await runSource(
       'cpp',

@@ -22,6 +22,14 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { rustIndexOperand } from './index-operand.js';
+import { rustStringValue } from './string-literal.js';
+import { collectOverflowLints, type OverflowRule } from './literal-lints.js';
+import {
+  argumentPattern,
+  parameterCounts,
+  receiverTypeArguments,
+  type ReceiverArgument,
+} from './receiver-arguments.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import {
   isExcludedRustItem,
@@ -29,6 +37,7 @@ import {
   rustAttributeMatches,
   rustVisibilityTokens,
   canonicalRustIdent,
+  unbraceArgument,
 } from './visibility.js';
 import { rustModuleDeclarations, type RustModuleDeclaration } from './cargo-module-files.js';
 import { collectRustNameClaims } from './lexical-bindings.js';
@@ -217,6 +226,10 @@ export interface RustBlockMacro {
   readonly block: readonly [startLine: number, startCol: number, endLine: number, endCol: number];
 }
 
+/** A fixed type is written in the impl's scope. A repeated parameter uses
+ * its first position as an identity. A fresh, unconstrained slot is null. */
+export type RustInherentArgument = string | number | ReceiverArgument | null;
+
 /**
  * A file's module-level macro facts the resolver needs across files, which no
  * declaration capture carries: each `macro_rules!` (and whether
@@ -226,6 +239,7 @@ export interface RustBlockMacro {
  */
 export interface RustMacroFacts {
   readonly indexDeclarations?: RustIndexDeclarations;
+  readonly overflowRules?: readonly OverflowRule[];
   readonly invocations?: Readonly<Record<string, RustMacroInput>>;
   readonly definitions?: Readonly<Record<string, MacroEvaluation>>;
   /** A #[proc_macro] export looks like a function in the source but names an opaque macro to callers. */
@@ -248,6 +262,10 @@ export interface RustMacroFacts {
    * rustc scopes to the whole block (1-based lines, as capture ranges are). */
   readonly blockMacros?: Readonly<Record<string, RustBlockMacro>>;
   readonly moduleDeclarations?: readonly RustModuleDeclaration[];
+  /** Inherent methods are reached through their owner, outside the module export surface. */
+  readonly inherentVisibility?: Readonly<Record<string, string>>;
+  /** Receiver constraints from an inherent impl, keyed by method position. */
+  readonly inherentSpecializations?: Readonly<Record<string, readonly RustInherentArgument[]>>;
   readonly traitReceivers?: Readonly<Record<string, RustTraitReceiver>>;
   /** Trait methods with bodies, keyed by their function scope. A null mode
    * can be invoked via an explicit Self but supplies no receiver evidence. */
@@ -289,6 +307,7 @@ function storeRustFacts(
     macroFactsByFile.set(filePath, { ...facts, traitReceivers });
   } else if (
     facts.traitDefaults ||
+    facts.overflowRules ||
     facts.indexDeclarations ||
     facts.invocations ||
     facts.definitions ||
@@ -322,6 +341,54 @@ function appendNestedExportedMacros(
   }
 }
 
+/** Only a repeated variable constrains a whole argument. Count nested
+ * uses too, so that Pair<T, Vec<T>> still enforces the shared T. */
+function specializationPattern(args: string[], names: Iterable<string>): RustInherentArgument[] {
+  // Reserve the argument indices for omitted defaults referring to fresh slots.
+  const parameters = new Map([...names].map((name, i) => [name, { head: args.length + i }]));
+  const pattern = args.map((text) => argumentPattern(text, parameters));
+  const counts = parameterCounts(pattern);
+  return pattern.map((arg) =>
+    typeof arg.head === 'number' && counts?.get(arg.head) === 1 ? null : arg,
+  );
+}
+
+/** An impl for Slot<T> with a fresh T applies to every Slot. An impl for
+ * Slot<u8> needs evidence for that instantiation before an alias can use it. */
+function inherentSpecialization(impl: SyntaxNode): RustInherentArgument[] | undefined {
+  const type = impl.childForFieldName('type');
+  if (type?.type !== 'generic_type') return;
+  // Read the same argument boundaries as the call site. A negative const
+  // literal can span two named children in the grammar.
+  const args = receiverTypeArguments(
+    rustTypeListCapture('@declaration.type-parameters', type).text,
+  );
+  if (!args?.length) return;
+  const first = new Map<string, number | null>();
+  for (const param of impl.childForFieldName('type_parameters')?.namedChildren ?? []) {
+    const name = param.childForFieldName('name')?.text;
+    if (name) first.set(canonicalRustIdent(name), null);
+  }
+  if (args.some((text) => text.includes('<') || text.includes('(') || /^[&*[]/.test(text)))
+    return specializationPattern(args, first.keys());
+  const pattern: RustInherentArgument[] = [];
+  for (const text of args) {
+    const name = canonicalRustIdent(unbraceArgument(text));
+    const previous = first.get(name);
+    if (previous === undefined) {
+      pattern.push(text);
+    } else if (previous === null) {
+      first.set(name, pattern.length);
+      pattern.push(null);
+    } else {
+      pattern[previous] = previous;
+      pattern.push(previous);
+    }
+  }
+  // Even all-fresh arguments constrain a trailing default omitted by the impl.
+  return pattern;
+}
+
 function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
   const macros: RustMacroFacts['macros'][number][] = [];
   const mods: RustMacroFacts['mods'][number][] = [];
@@ -345,12 +412,38 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
     }
   }
   appendNestedExportedMacros(root, macros);
+  // Collect these while the index implementation pass is already visiting
+  // methods. Trait impls inherit the trait's visibility.
+  let inherentVisibility: Record<string, string> | undefined;
+  let inherentSpecializations: Record<string, readonly RustInherentArgument[]> | undefined;
+  let previousImpl: number | undefined;
+  let specialization: RustInherentArgument[] | undefined;
+  const indexDeclarations = rustIndexDeclarations(root, (impl, method) => {
+    if (previousImpl !== impl.id) {
+      previousImpl = impl.id;
+      specialization = inherentSpecialization(impl);
+    }
+    if (specialization) {
+      inherentSpecializations ??= {};
+      inherentSpecializations[macroPosition(method)] = specialization;
+    }
+    const inline = rustInlineModulePath(impl);
+    if (!inline) return;
+    const restriction = rustVisibilityRestriction(method, inline);
+    if (restriction === null) return;
+    inherentVisibility ??= {};
+    inherentVisibility[macroPosition(method)] = restriction;
+  });
+  const overflowRules = collectOverflowLints(root);
   return {
     macros,
     mods,
+    ...(overflowRules && { overflowRules }),
     ...(proceduralMacros.length && { proceduralMacros }),
     moduleDeclarations: rustModuleDeclarations(root),
-    indexDeclarations: rustIndexDeclarations(root),
+    indexDeclarations,
+    ...(inherentVisibility && { inherentVisibility }),
+    ...(inherentSpecializations && { inherentSpecializations }),
   };
 }
 
@@ -791,22 +884,37 @@ function captureStructNamespaces(
     );
 }
 
+/** Strip trivia only from the nominal path. Preserve token boundaries in
+ * the argument list for the type-list reader. */
+function rustAliasCapture(tag: string, node: SyntaxNode): Capture {
+  if (node.type === 'scoped_type_identifier')
+    return syntheticCapture(tag, node, rustVisibilityTokens(node));
+  if (node.type !== 'generic_type') return nodeToCapture(tag, node);
+  const owner = node.childForFieldName('type');
+  const args = findChild(node, 'type_arguments');
+  if (!owner || !args) return nodeToCapture(tag, node);
+  return syntheticCapture(
+    tag,
+    node,
+    rustVisibilityTokens(owner) + rustTypeListCapture(tag, args).text,
+  );
+}
+
 function rustScopeCapture(tag: string, node: SyntaxNode): Capture {
   if (tag === '@declaration.type-parameters') return rustTypeListCapture(tag, node);
-  if (
-    tag === '@reference.name' &&
-    node.type === 'scoped_identifier' &&
-    node.parent?.type === 'macro_invocation'
-  ) {
+  if (tag === '@declaration.field-type' && node.parent?.type === 'type_item')
+    return rustAliasCapture(tag, node);
+  if (node.type !== 'scoped_identifier') return nodeToCapture(tag, node);
+  if (tag === '@reference.name' && node.parent?.type === 'macro_invocation') {
     const path = rustVisibilityTokens(node);
     if (path.startsWith('crate::')) return syntheticCapture(tag, node, path);
     return nodeToCapture(tag, node.childForFieldName('name') ?? node);
   }
-  if (node.type === 'scoped_identifier' && tag === '@reference.qualified-name') {
+  if (tag === '@reference.qualified-name') {
     // Trait::<T>::read can select a different impl from Trait::<U>::read.
     return rustTypeListCapture(tag, node);
   }
-  if (node.type === 'scoped_identifier' && tag === '@type-binding.type') {
+  if (tag === '@type-binding.type') {
     // A type binding still names the owner declaration without its arguments.
     const path = node.childForFieldName('path');
     const owner = path?.type === 'generic_type' ? path.childForFieldName('type') : undefined;
@@ -816,16 +924,52 @@ function rustScopeCapture(tag: string, node: SyntaxNode): Capture {
   return nodeToCapture(tag, node);
 }
 
-/** Hide nested block comments before the shared type-list reader scans their punctuation. */
+/** Only a direct str literal has a known byte length here. Preserve the
+ * usize suffix so a different const parameter type cannot claim this value. */
+function constStringLength(call: SyntaxNode): string | undefined {
+  const method = call.childForFieldName('function');
+  if (method?.type !== 'field_expression' || method.childForFieldName('field')?.text !== 'len')
+    return;
+  if (call.hasError || call.childForFieldName('arguments')?.namedChildCount !== 0) return;
+  const literal = method.childForFieldName('value');
+  if (!literal) return;
+  const value = rustStringValue(literal);
+  if (value !== undefined) return Buffer.byteLength(value) + 'usize';
+}
+
+function rustTypeListReplacement(part: SyntaxNode, owner: SyntaxNode): string | undefined {
+  switch (part.type) {
+    case 'call_expression':
+      return constStringLength(part);
+    case 'raw_string_literal': {
+      // Protect embedded quotes from the shared reader even when the
+      // surrounding const expression cannot be reduced to a literal.
+      const value = rustStringValue(part);
+      return value === undefined ? undefined : JSON.stringify(value);
+    }
+    case 'block_comment':
+      return part.text.includes('/*', 2) ? ' ' : undefined;
+    case 'lifetime_parameter':
+      return part.parent?.id === owner.id ? ' ' : undefined;
+  }
+}
+
+/** Keep Rust-specific tokens out of the shared list reader. The tail of a
+ * raw lifetime like 'r#type would otherwise look like a type name. */
 function rustTypeListCapture(tag: string, node: SyntaxNode): Capture {
   const capture = nodeToCapture(tag, node);
-  if (!capture.text.includes('/*')) return capture;
+  const parameters = node.type === 'type_parameters' && capture.text.includes("'");
+  if (!parameters && !capture.text.includes('/*') && !capture.text.includes('"')) return capture;
   let start = 0;
   let text = '';
-  for (const comment of node.descendantsOfType('block_comment')) {
-    if (!comment.text.includes('/*', 2)) continue;
-    text += capture.text.slice(start, comment.startIndex - node.startIndex) + ' ';
-    start = comment.endIndex - node.startIndex;
+  const tokens = ['block_comment', 'lifetime_parameter', 'call_expression', 'raw_string_literal'];
+  for (const part of node.descendantsOfType(tokens)) {
+    const offset = part.startIndex - node.startIndex;
+    if (offset < start) continue;
+    const replacement = rustTypeListReplacement(part, node);
+    if (replacement === undefined) continue;
+    text += capture.text.slice(start, offset) + replacement;
+    start = part.endIndex - node.startIndex;
   }
   return start === 0 ? capture : { ...capture, text: text + capture.text.slice(start) };
 }
@@ -846,6 +990,8 @@ function groupRustCaptures(match: Parser.QueryMatch): {
   for (const c of match.captures) {
     const tag = '@' + c.name;
     if (tag.startsWith('@_')) continue;
+    if (tag === '@declaration.type_alias' && isExcludedRustItem(c.node))
+      return { grouped: {}, nodeMap: {} };
     grouped[tag] = rustScopeCapture(tag, c.node);
     nodeMap[tag] = c.node;
   }

@@ -212,15 +212,22 @@ function unboundedRustParameters(root: SyntaxNode): [string, string[]][] {
   return result;
 }
 
-function indexMethodOwners(root: SyntaxNode): [string, string][] {
+type InherentMethodVisitor = (impl: SyntaxNode, method: SyntaxNode) => void;
+
+function indexMethodOwners(
+  root: SyntaxNode,
+  visitInherent?: InherentMethodVisitor,
+): [string, string][] {
   const out: [string, string][] = [];
   for (const item of root.descendantsOfType(['impl_item', 'trait_item'])) {
     const owner = item.childForFieldName('type');
     const trait =
       item.type === 'trait_item' ? item.childForFieldName('name') : item.childForFieldName('trait');
     const name = baseTypeName(owner, trait);
+    const visit = item.type === 'impl_item' && !trait ? visitInherent : undefined;
     for (const child of item.childForFieldName('body')?.namedChildren ?? []) {
       if (child.type !== 'function_item' && child.type !== 'function_signature_item') continue;
+      visit?.(item, child);
       const member = child.childForFieldName('name')?.text;
       if (member) out.push([member, name]);
     }
@@ -270,7 +277,10 @@ function inlineIndexModule(
   return modules.get(module.id);
 }
 
-export function rustIndexDeclarations(root: SyntaxNode): RustIndexDeclarations | undefined {
+export function rustIndexDeclarations(
+  root: SyntaxNode,
+  visitInherent?: InherentMethodVisitor,
+): RustIndexDeclarations | undefined {
   const types: Nominal[] = [],
     impls: Implementation[] = [];
   for (const item of root.namedChildren) {
@@ -288,7 +298,7 @@ export function rustIndexDeclarations(root: SyntaxNode): RustIndexDeclarations |
     } else if (item.childForFieldName('trait')) opaque = true;
   }
   const functionParams = unboundedRustParameters(root);
-  const methods = indexMethodOwners(root);
+  const methods = indexMethodOwners(root, visitInherent);
   if (types.length || impls.length || opaque || functionParams.length || methods.length)
     return { types, impls, opaque, functionParams, methods };
 }

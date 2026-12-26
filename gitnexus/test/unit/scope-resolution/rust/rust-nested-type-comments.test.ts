@@ -1,9 +1,36 @@
 import { describe, expect, it } from 'vitest';
 import { rustProvider } from '../../../../src/core/ingestion/languages/rust.js';
+import { arrayLengthSeparator } from '../../../../src/core/ingestion/languages/rust/visibility.js';
 import { typescriptProvider } from '../../../../src/core/ingestion/languages/typescript.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 
+describe('Rust array delimiters', () => {
+  it.each([
+    "&'a str",
+    "&'static [u8; 2]",
+    "(&'a str, C<';'>)",
+    "C<'\\''>",
+    "C<'𐌀'>",
+    "C< // '\n';' >",
+    "C< // '\r\n';' >",
+    'u8 /* outer /* inner */ ; ignored */',
+    'C<{r#"x" }; ignored"#.len()}>',
+    'C<{br##"/* "# }; ignored */"##.len()}>',
+    'C<{r"end\\\\".len()}>',
+  ])('finds the length after %s despite delimiters in comments and literals', (element) => {
+    expect(arrayLengthSeparator(element + "; { ';' as usize }")).toBe(element.length);
+  });
+});
+
 describe('comments inside generic type lists', () => {
+  it('keeps the type after a raw lifetime with a nested comment in its bound', () => {
+    const source = "type View<'r#type: /* /* , Fake */ */ 'static, T> = &'r#type T;";
+    const parsed = extractParsedFile(rustProvider, source, 'view.rs');
+    expect(parsed?.localDefs.find((d) => d.qualifiedName === 'View')?.typeParameters).toEqual([
+      { name: 'T' },
+    ]);
+  });
+
   it('keeps Rust parameter names and bounds around nested block comments', () => {
     const source = 'struct Pair<T /* 外 /* inner */ , Ghost, */ : Iterator<Item = u8>, U>(T, U);';
     const parsed = extractParsedFile(rustProvider, source, 'pair.rs');

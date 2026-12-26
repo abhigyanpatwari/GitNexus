@@ -9,9 +9,16 @@ import {
   type WatchFileLoop,
 } from '../../src/cli/analyze-watch.js';
 import { cleanupTempDir } from '../helpers/test-db.js';
+import { linkTestFile } from '../helpers/file-symlink.js';
 
 const tempDirs: string[] = [];
 const loops: WatchFileLoop[] = [];
+const refreshErrors: unknown[] = [];
+
+function recordRefreshError(error: unknown): void {
+  // The queue catches errors thrown by its reporter and can retry successfully.
+  refreshErrors.push(error);
+}
 
 async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -30,10 +37,46 @@ async function makeRepo(): Promise<string> {
   return repo;
 }
 
+async function observeModuleEvents(repo: string) {
+  const events: string[] = [];
+  const loop = await startWatchFileLoop(
+    repo,
+    30,
+    async (paths) => {
+      events.push(...paths);
+    },
+    recordRefreshError,
+  );
+  loops.push(loop);
+  return { events, loop };
+}
+
+// Notifications for different paths can settle in either order. Allow
+// awaitWriteFinish (100 ms plus polling) to deliver before draining the queue.
+async function settleWatch(loop: WatchFileLoop) {
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await loop.waitForIdle();
+  expect(refreshErrors).toEqual([]);
+}
+
+async function observeModuleEdits(repo: string) {
+  const { events, loop } = await observeModuleEvents(repo);
+  return async (file: string, contents?: string) => {
+    events.length = 0;
+    const absolute = path.join(repo, file);
+    if (contents === undefined) await fs.unlink(absolute);
+    else await fs.writeFile(absolute, contents);
+    await waitFor(() => events.includes(file));
+    await settleWatch(loop);
+    return [...new Set(events)];
+  };
+}
+
 afterEach(async () => {
   await Promise.all(loops.splice(0).map((loop) => loop.close()));
   await Promise.all(tempDirs.splice(0).map((dir) => cleanupTempDir(dir)));
   vi.unstubAllEnvs();
+  expect(refreshErrors.splice(0)).toEqual([]);
 });
 
 describe('watch filesystem integration', () => {
@@ -46,25 +89,140 @@ describe('watch filesystem integration', () => {
     await fs.writeFile(owner, '// No modules yet.\n');
     await fs.writeFile(path.join(repo, child), 'pub fn value() {}\n');
     await fs.writeFile(path.join(repo, 'src/build/output.rs'), 'mod unrelated {}\n');
-    const batches: string[][] = [];
-    loops.push(
-      await startWatchFileLoop(
-        repo,
-        30,
-        async (paths) => {
-          batches.push([...paths]);
-        },
-        (error) => {
-          throw error;
-        },
-      ),
-    );
+    const { events, loop } = await observeModuleEvents(repo);
     await fs.writeFile(owner, 'mod proof;\n');
-    await waitFor(() => batches.flat().includes('src/build.rs'));
+    await waitFor(() => events.includes('src/build.rs'));
     await fs.writeFile(path.join(repo, child), 'pub fn edited() {}\n');
     await fs.writeFile(path.join(repo, 'src/build/output.rs'), 'mod generated {}\n');
-    await waitFor(() => batches.flat().includes(child));
-    expect(batches.flat()).not.toContain('src/build/output.rs');
+    await waitFor(() => events.includes(child));
+    await settleWatch(loop);
+    expect(events).not.toContain('src/build/output.rs');
+  });
+
+  it.each([
+    ['.gitignore', 'src/build.rs'],
+    ['.gitnexusignore', 'src/build.rs'],
+    ['.gitignore', 'src/build/mod.rs'],
+    ['.gitnexusignore', 'src/build/'],
+  ])('tracks the presence of a competing owner excluded by %s (%s)', async (control, rule) => {
+    const repo = await makeRepo();
+    const excluded = rule.endsWith('/') ? rule + 'mod.rs' : rule;
+    const child = 'src/build/part.rs';
+    const owner = path.join(repo, excluded);
+    const marker = path.join(repo, 'marker.ts');
+    await fs.mkdir(path.join(repo, 'src/build'), { recursive: true });
+    await fs.writeFile(path.join(repo, control), rule + '\n');
+    await fs.writeFile(path.join(repo, 'src/lib.rs'), 'mod build;\n');
+    await fs.writeFile(path.join(repo, 'src/build.rs'), 'mod part;\n');
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod part;\n');
+    await fs.writeFile(path.join(repo, child), 'pub fn read() {}\n');
+    await fs.writeFile(marker, 'export {};\n');
+    const { events, loop } = await observeModuleEvents(repo);
+
+    // Changes to ignored content cannot remove the conflict.
+    await fs.writeFile(owner, 'mod other;\n');
+    await fs.writeFile(marker, 'export const first = 1;\n');
+    await waitFor(() => events.includes('marker.ts'));
+    await settleWatch(loop);
+    expect(events).not.toContain(excluded);
+
+    await fs.unlink(owner);
+    await waitFor(() => events.includes(excluded));
+    events.length = 0;
+    await fs.writeFile(path.join(repo, child), 'pub fn selected() {}\n');
+    if (rule.endsWith('/')) {
+      await fs.writeFile(marker, 'export const ignored = 0;\n');
+      await waitFor(() => events.includes('marker.ts'));
+      await settleWatch(loop);
+      expect(events).not.toContain(child);
+    } else {
+      await waitFor(() => events.includes(child));
+    }
+
+    events.length = 0;
+    await fs.writeFile(owner, 'mod part;\n');
+    await waitFor(() => events.includes(excluded));
+    await fs.writeFile(path.join(repo, child), 'pub fn ambiguous() {}\n');
+    await fs.writeFile(marker, 'export const second = 2;\n');
+    await waitFor(() => events.includes('marker.ts'));
+    await settleWatch(loop);
+    expect(events).not.toContain(child);
+  });
+
+  it.each([
+    ['src/build/part.rs', 'src/build/part.rs'],
+    ['src/build/part/', 'src/build/part/mod.rs'],
+  ])('refreshes only on removal or creation of a child hidden by %s', async (rule, hidden) => {
+    const repo = await makeRepo();
+    await fs.mkdir(path.join(repo, 'src/build/part'), { recursive: true });
+    await fs.writeFile(path.join(repo, '.gitignore'), rule + '\n');
+    await fs.writeFile(path.join(repo, 'src/lib.rs'), 'mod build;\n');
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod part;\n');
+    await fs.writeFile(path.join(repo, 'src/build/part.rs'), '');
+    await fs.writeFile(path.join(repo, 'src/build/part/mod.rs'), '');
+    const { events, loop } = await observeModuleEvents(repo);
+    const file = path.join(repo, hidden);
+    await fs.writeFile(file, 'pub fn read() {}\n');
+    await fs.writeFile(path.join(repo, 'src/build/part/copied.rs'), '');
+    await fs.writeFile(path.join(repo, 'marker.ts'), 'export {};\n');
+    await waitFor(() => events.includes('marker.ts'));
+    await settleWatch(loop);
+    expect(events).not.toContain(hidden);
+    expect(events).not.toContain('src/build/part/copied.rs');
+    await fs.unlink(file);
+    await waitFor(() => events.includes(hidden));
+    events.length = 0;
+    await fs.writeFile(file, '');
+    await waitFor(() => events.includes(hidden));
+  });
+
+  it('reports content edits after a regular file replaces a candidate symlink', async ({
+    skip,
+  }) => {
+    const repo = await makeRepo();
+    await fs.mkdir(path.join(repo, 'src/build'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'src/lib.rs'), 'mod build;\n');
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod part;\n');
+    await fs.writeFile(path.join(repo, 'src/other.rs'), '');
+    const child = 'src/build/part.rs';
+    await linkTestFile('../other.rs', path.join(repo, child), skip);
+    const edit = await observeModuleEdits(repo);
+    expect(await edit(child)).toEqual([child]);
+    expect(await edit(child, '')).toEqual([child]);
+    expect(await edit(child, 'pub fn read() {}\n')).toEqual([child]);
+  });
+
+  it('rearms ignored alternatives when explicit paths become one implicit declaration', async () => {
+    const repo = await makeRepo();
+    const owner = 'src/build/mod.rs';
+    const hidden = 'src/build/part/mod.rs';
+    await fs.mkdir(path.join(repo, 'src/build/part'), { recursive: true });
+    await fs.writeFile(path.join(repo, '.gitignore'), hidden + '\n');
+    await fs.writeFile(path.join(repo, 'src/lib.rs'), 'mod build;\n');
+    await fs.writeFile(
+      path.join(repo, owner),
+      '#[path = "part.rs"] mod a;\n#[path = "part/mod.rs"] mod b;\n',
+    );
+    await fs.writeFile(path.join(repo, 'src/build/part.rs'), '');
+    await fs.writeFile(path.join(repo, hidden), '');
+    const edit = await observeModuleEdits(repo);
+    expect(await edit(owner, 'mod part;\n')).toEqual([owner]);
+    expect(await edit(hidden)).toEqual([hidden]);
+    expect(await edit(hidden, '')).toEqual([hidden]);
+  });
+
+  it('starts watching nested files when a selected child declares a module', async () => {
+    const repo = await makeRepo();
+    const child = 'src/build/part.rs';
+    const nested = 'src/build/part/details.rs';
+    await fs.mkdir(path.join(repo, 'src/build/part'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'src/lib.rs'), 'mod build;\n');
+    await fs.writeFile(path.join(repo, 'src/build/mod.rs'), 'mod part;\n');
+    await fs.writeFile(path.join(repo, child), '');
+    await fs.writeFile(path.join(repo, nested), '');
+    const edit = await observeModuleEdits(repo);
+    expect(await edit(child, 'mod details;\n')).toEqual([child]);
+    expect(await edit(nested, 'pub fn value() {}\n')).toEqual([nested]);
   });
 
   it('fails startup and closes the watcher when the initial analysis fails', async () => {
@@ -84,7 +242,9 @@ describe('watch filesystem integration', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
-  it('updates declared children when an owner symlink target is edited or replaced', async () => {
+  it('updates declared children when an owner symlink target is edited or replaced', async ({
+    skip,
+  }) => {
     const repo = await makeRepo();
     const owner = path.join(repo, 'src/build.rs');
     const first = 'src/build/first.rs';
@@ -93,34 +253,23 @@ describe('watch filesystem integration', () => {
     await fs.writeFile(path.join(repo, 'src/main.rs'), 'mod build; fn main() {}\n');
     await fs.writeFile(path.join(repo, 'decls.rs'), '// Empty module.\n');
     await fs.writeFile(path.join(repo, 'other.rs'), 'mod second;\n');
-    await fs.symlink('../decls.rs', owner);
+    await linkTestFile('../decls.rs', owner, skip);
     for (const child of [first, second])
       await fs.writeFile(path.join(repo, child), 'pub fn value() {}\n');
-    const batches: string[][] = [];
-    loops.push(
-      await startWatchFileLoop(
-        repo,
-        30,
-        async (paths) => {
-          batches.push([...paths]);
-        },
-        (error) => {
-          throw error;
-        },
-      ),
-    );
+    const { events, loop } = await observeModuleEvents(repo);
     await fs.writeFile(path.join(repo, 'decls.rs'), 'mod first;\n');
-    await waitFor(() => batches.flat().includes('decls.rs'));
+    await waitFor(() => events.includes('decls.rs'));
     await fs.writeFile(path.join(repo, first), 'pub fn selected_first() {}\n');
-    await waitFor(() => batches.flat().includes(first));
-    const marker = batches.length;
-    await fs.symlink('../other.rs', owner + '.new');
+    await waitFor(() => events.includes(first));
+    events.length = 0;
+    await linkTestFile('../other.rs', owner + '.new', skip);
     await fs.rename(owner + '.new', owner);
-    await waitFor(() => batches.slice(marker).flat().includes('src/build.rs'));
+    await waitFor(() => events.includes('src/build.rs'));
     await fs.writeFile(path.join(repo, first), 'pub fn retired() {}\n');
     await fs.writeFile(path.join(repo, second), 'pub fn selected_second() {}\n');
-    await waitFor(() => batches.slice(marker).flat().includes(second));
-    expect(batches.slice(marker).flat()).not.toContain(first);
+    await waitFor(() => events.includes(second));
+    await settleWatch(loop);
+    expect(events).not.toContain(first);
   });
 
   it('never enqueues analyzer-owned .gitnexus writes created by the initial refresh', async () => {
@@ -137,14 +286,11 @@ describe('watch filesystem integration', () => {
           await fs.writeFile(path.join(repo, '.gitnexus', 'lbug'), 'index bytes', 'utf8');
         }
       },
-      (error) => {
-        throw error;
-      },
+      recordRefreshError,
     );
     loops.push(loop);
 
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    await loop.waitForIdle();
+    await settleWatch(loop);
 
     expect(batches).toEqual([[]]);
   });
@@ -158,9 +304,7 @@ describe('watch filesystem integration', () => {
       async (paths) => {
         batches.push([...paths]);
       },
-      (error) => {
-        throw error;
-      },
+      recordRefreshError,
     );
     loops.push(loop);
     expect(batches).toEqual([[]]);
@@ -245,9 +389,7 @@ describe('watch filesystem integration', () => {
       async (paths) => {
         batches.push([...paths]);
       },
-      (error) => {
-        throw error;
-      },
+      recordRefreshError,
     );
     loops.push(loop);
 
@@ -280,9 +422,7 @@ describe('watch filesystem integration', () => {
         async (paths) => {
           batches.push([...paths]);
         },
-        (error) => {
-          throw error;
-        },
+        recordRefreshError,
         undefined,
         undefined,
         noGitignore,
@@ -335,9 +475,7 @@ describe('watch filesystem integration', () => {
       async (paths) => {
         batches.push([...paths]);
       },
-      (error) => {
-        throw error;
-      },
+      recordRefreshError,
     );
     loops.push(loop);
 
@@ -377,9 +515,7 @@ describe('watch filesystem integration', () => {
           await fs.writeFile(path.join(repo, 'tracked.ts'), 'export const tracked = 2;', 'utf8');
         }
       },
-      (error) => {
-        throw error;
-      },
+      recordRefreshError,
     );
     loops.push(loop);
 
@@ -430,9 +566,7 @@ describe('watch filesystem integration', () => {
       async (paths) => {
         batches.push([...paths]);
       },
-      (error) => {
-        throw error;
-      },
+      recordRefreshError,
     );
     loops.push(loop);
 
@@ -454,9 +588,7 @@ describe('watch filesystem integration', () => {
       async (paths) => {
         batches.push([...paths]);
       },
-      (error) => {
-        throw error;
-      },
+      recordRefreshError,
       undefined,
       rc,
     );
